@@ -24,6 +24,8 @@ const MIN_BUCKET: usize = 4 * 1024;
 const MAX_BUCKET: usize = 16 * 1024 * 1024;
 /// Maximum number of live segment ids in one manifest.
 pub const MAX_SEGMENTS: usize = 1_000_000;
+/// Maximum length of `recovery_wrapped_crk` (a real wrapped CRK is 61 bytes).
+pub const MAX_WRAPPED_CRK: usize = 1024;
 
 /// The manifest: which segments are live, chained to its predecessor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +77,9 @@ pub(crate) fn seal_with(
     if m.segments.len() > MAX_SEGMENTS {
         return Err(Error::Format("too many segments in manifest".into()));
     }
+    if m.recovery_wrapped_crk.len() > MAX_WRAPPED_CRK {
+        return Err(Error::Format("wrapped CRK too large".into()));
+    }
     let body = Zeroizing::new(
         postcard::to_allocvec(m).map_err(|_| Error::Format("manifest encoding failed".into()))?,
     );
@@ -109,6 +114,11 @@ fn seal_body(body: &[u8], key: &[u8; 32], rng: &mut impl CryptoRng) -> Result<Ve
 }
 
 /// Authenticates and decodes a sealed manifest.
+///
+/// Authenticity only proves the manifest was sealed with the key; it does not
+/// prove freshness. Anti-rollback is the caller's job: keep a high-water mark
+/// of the highest accepted `seq` and its hash, reject anything older or
+/// forked, and publish a new manifest with compare-and-swap.
 pub fn open(bytes: &[u8], manifest_key: &[u8; 32]) -> Result<Manifest> {
     if !is_bucket(bytes.len()) {
         return Err(Error::Format("manifest size is not a valid bucket".into()));
@@ -134,6 +144,13 @@ pub fn open(bytes: &[u8], manifest_key: &[u8; 32]) -> Result<Manifest> {
     if m.segments.len() > MAX_SEGMENTS {
         return Err(Error::Format("too many segments in manifest".into()));
     }
+    if m.recovery_wrapped_crk.len() > MAX_WRAPPED_CRK {
+        return Err(Error::Format("wrapped CRK too large".into()));
+    }
+    // Genesis (seq 0) has no predecessor; every later manifest must chain to one.
+    if (m.seq == 0) != (m.prev == [0u8; 32]) {
+        return Err(Error::Format("inconsistent seq/prev chain link".into()));
+    }
     if rest.iter().any(|&b| b != 0) {
         return Err(Error::Format("non-zero manifest padding".into()));
     }
@@ -149,12 +166,17 @@ pub fn hash(sealed: &[u8]) -> [u8; 32] {
 /// `next.seq == prev.seq + 1` and `next.prev == hash(prev_sealed)`.
 ///
 /// The previous manifest must be opened to learn its `seq`, hence the key.
+///
+/// This checks one link only. The caller must also enforce anti-rollback:
+/// persist a high-water mark of the latest accepted `seq` and hash, refuse
+/// older or forked manifests, and write the successor with compare-and-swap.
 pub fn verify_successor(
     prev_sealed: &[u8],
     manifest_key: &[u8; 32],
     next: &Manifest,
 ) -> Result<()> {
     let prev = open(prev_sealed, manifest_key)?;
+    // A manifest at u64::MAX has no successor; treat it as a conflict, not a wrap.
     let expected_seq = prev.seq.checked_add(1).ok_or(Error::Conflict)?;
     let seq_ok = next.seq == expected_seq;
     let prev_ok = bool::from(next.prev.ct_eq(&hash(prev_sealed)));
@@ -241,11 +263,8 @@ mod tests {
         ));
         // Authentic manifest with too many ids is rejected on open.
         let body = postcard::to_allocvec(&sample(MAX_SEGMENTS + 1, 1)).unwrap();
-        let sealed = seal_body(&body, &KEY, &mut rng(5));
-        // body is 16 MB + small and may or may not fit; if it does, open must reject.
-        if let Ok(s) = sealed {
-            assert!(matches!(open(&s, &KEY), Err(Error::Format(_))));
-        }
+        let sealed = seal_body(&body, &KEY, &mut rng(5)).unwrap();
+        assert!(matches!(open(&sealed, &KEY), Err(Error::Format(_))));
     }
 
     #[test]
@@ -307,6 +326,38 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_crk_capped() {
+        let ok = Manifest::genesis(vec![1; MAX_WRAPPED_CRK]);
+        let sealed = seal_with(&ok, &KEY, &mut rng(13)).unwrap();
+        assert_eq!(open(&sealed, &KEY).unwrap(), ok);
+        let big = Manifest::genesis(vec![1; MAX_WRAPPED_CRK + 1]);
+        assert!(matches!(
+            seal_with(&big, &KEY, &mut rng(14)),
+            Err(Error::Format(_))
+        ));
+        let body = postcard::to_allocvec(&big).unwrap();
+        let sealed = seal_body(&body, &KEY, &mut rng(15)).unwrap();
+        assert!(matches!(open(&sealed, &KEY), Err(Error::Format(_))));
+    }
+
+    #[test]
+    fn open_rejects_inconsistent_chain_link() {
+        let genesis_with_prev = Manifest {
+            prev: [1; 32],
+            ..Manifest::genesis(vec![1])
+        };
+        let later_without_prev = Manifest {
+            seq: 3,
+            ..Manifest::genesis(vec![1])
+        };
+        for m in [genesis_with_prev, later_without_prev] {
+            let body = postcard::to_allocvec(&m).unwrap();
+            let sealed = seal_body(&body, &KEY, &mut rng(16)).unwrap();
+            assert!(matches!(open(&sealed, &KEY), Err(Error::Format(_))));
+        }
+    }
+
+    #[test]
     fn successor_requires_seq_plus_and_prev_hash() {
         let g = Manifest::genesis(vec![1; 61]);
         let g_sealed = seal_with(&g, &KEY, &mut rng(10)).unwrap();
@@ -341,6 +392,7 @@ mod tests {
         // seq overflow on prev does not panic
         let max = Manifest {
             seq: u64::MAX,
+            prev: [4u8; 32],
             ..g.clone()
         };
         let max_sealed = seal_with(&max, &KEY, &mut rng(12)).unwrap();
