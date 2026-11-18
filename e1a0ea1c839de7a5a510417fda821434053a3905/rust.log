@@ -1,0 +1,35 @@
++ cargo fmt --check
++ cargo clippy --workspace --all-targets -- -D warnings
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded proc-macro2 v1.0.107
+  Downloaded quote v1.0.47
+  Downloaded thiserror-impl v2.0.21
+  Downloaded unicode-ident v1.0.27
+  Downloaded syn v3.0.10
+  Downloaded thiserror v2.0.21
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling thiserror v2.0.21
+   Compiling syn v3.0.10
+   Compiling thiserror-impl v2.0.21
+    Checking signal-web-core v0.1.0 (/home/runner/work/signal-web/signal-web/core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 11.61s
++ cargo test --workspace
+   Compiling thiserror v2.0.21
+   Compiling signal-web-core v0.1.0 (/home/runner/work/signal-web/signal-web/core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.41s
+     Running unittests src/lib.rs (target/debug/deps/signal_web_core-893f1fc919c73706)
+
+running 1 test
+test tests::errors_display_readably ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests signal_web_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
