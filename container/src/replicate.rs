@@ -54,12 +54,23 @@ pub struct ReplicaRecord {
     /// Mark persisted just before a manifest write whose outcome is not yet recorded;
     /// a replica holding it is ours (e.g. crash after the write).
     pub in_flight: Option<HighWater>,
-    /// The user confirmed overwriting this diverged replica with the primary.
-    pub adopt: bool,
+    /// The user confirmed overwriting this diverged replica with the primary, as it
+    /// was observed then; cleared once used or when the replica no longer matches.
+    pub adopt: Option<ObservedMark>,
     /// Wall-clock time (ms since the Unix epoch) of the last successful sync.
     pub last_ok_at_ms: Option<u64>,
     /// Error of the last attempt, `None` after a successful one.
     pub last_error: Option<String>,
+}
+
+/// What a diverged replica held when it was reported; the user's confirmation in
+/// [`ReplicaSet::adopt_diverged`] is bound to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObservedMark {
+    /// The replica's manifest: `seq` if it could be opened, and SHA-256 of its bytes.
+    Manifest { seq: Option<u64>, hash: [u8; 32] },
+    /// The replica's header belongs to another container: SHA-256 of its bytes.
+    Header { hash: [u8; 32] },
 }
 
 /// Replication state; the caller persists it (encrypted) and passes it back.
@@ -97,6 +108,16 @@ pub enum ReplicaOutcome {
     Diverged {
         replica_seq: Option<u64>,
         primary_seq: u64,
+        /// Pass this to [`ReplicaSet::adopt_diverged`] after the user confirms.
+        observed: ObservedMark,
+    },
+    /// After the user's confirmation, the diverged replica (`replaced`) was
+    /// overwritten with the primary's `seq`. `rollback` is set if the replaced
+    /// manifest was older than the mark last written there.
+    Adopted {
+        seq: u64,
+        replaced: ObservedMark,
+        rollback: bool,
     },
     /// The attempt failed (network, provider, concurrent change); retry later.
     Failed { error: String },
@@ -149,6 +170,10 @@ enum Prepared {
 }
 
 struct Ready {
+    /// Adoption of a foreign header: replace the header at this etag first.
+    header_etag: Option<Etag>,
+    /// Set when this write overwrites a diverged replica the user confirmed.
+    adopted: Option<(ObservedMark, bool)>,
     /// Manifest to write: `None` = up to date; `Some(None)` = create; else CAS etag.
     write: Option<Option<Etag>>,
     rollback: Option<(Option<u64>, u64)>,
@@ -179,14 +204,17 @@ impl ReplicaSet {
         &self.state
     }
 
-    /// Records the user's confirmation that the diverged replica `id` may be
-    /// overwritten (header, manifest, unreferenced segments) by the next
-    /// [`ReplicaSet::replicate_once`]. Persist the state afterwards.
-    pub fn adopt_diverged(&mut self, id: &ReplicaId) -> Result<()> {
+    /// Records the user's confirmation that the diverged replica `id`, as reported in
+    /// `confirmed` (the `observed` mark of the [`ReplicaOutcome::Diverged`] shown to
+    /// the user), may be overwritten (header, manifest, unreferenced segments) by the
+    /// next [`ReplicaSet::replicate_once`]. If the replica no longer matches
+    /// `confirmed` by then, it is reported diverged again and the confirmation is
+    /// dropped. Persist the state afterwards.
+    pub fn adopt_diverged(&mut self, id: &ReplicaId, confirmed: ObservedMark) -> Result<()> {
         if !self.replicas.iter().any(|(r, _)| r == id) {
             return Err(Error::Format(format!("unknown replica {:?}", id.0)));
         }
-        self.state.replicas.entry(id.clone()).or_default().adopt = true;
+        self.state.replicas.entry(id.clone()).or_default().adopt = Some(confirmed);
         Ok(())
     }
 
@@ -274,17 +302,21 @@ impl ReplicaSet {
         for ((id, _), outcome) in self.replicas.iter().zip(outcomes) {
             let rec = self.state.replicas.entry(id.clone()).or_default();
             match &outcome {
-                ReplicaOutcome::Synced { .. } | ReplicaOutcome::Rollback { .. } => {
+                ReplicaOutcome::Synced { .. }
+                | ReplicaOutcome::Rollback { .. }
+                | ReplicaOutcome::Adopted { .. } => {
                     rec.last_seen = mark;
                     rec.in_flight = None;
-                    rec.adopt = false;
+                    rec.adopt = None;
                     rec.last_ok_at_ms = now_ms();
                     rec.last_error = None;
                 }
                 ReplicaOutcome::Diverged {
                     replica_seq,
                     primary_seq,
+                    ..
                 } => {
+                    rec.adopt = None;
                     rec.last_error = Some(match replica_seq {
                         Some(s) => format!("diverged: replica seq {s}, primary seq {primary_seq}"),
                         None => "diverged: replica holds a foreign container".into(),
@@ -332,8 +364,9 @@ enum Plan {
         etag: Option<Etag>,
         rollback: Option<(Option<u64>, u64)>,
         promote: Option<HighWater>,
+        adopted: Option<(ObservedMark, bool)>,
     },
-    Diverged(Option<u64>),
+    Diverged(Option<u64>, ObservedMark),
 }
 
 fn classify(
@@ -349,51 +382,49 @@ fn classify(
             etag: None,
             rollback: rec.last_seen.map(|ls| (None, ls.seq)),
             promote: None,
+            adopted: None,
         });
     };
-    let r = match manifest::open(&bytes, key) {
-        Ok(m) => HighWater {
-            seq: m.seq,
-            hash: manifest::hash(&bytes),
-        },
-        Err(Error::Crypto | Error::Format(_) | Error::Unsupported(_)) => {
-            if rec.adopt {
-                return Ok(Plan::Write {
-                    etag: Some(etag),
-                    rollback: None,
-                    promote: None,
-                });
-            }
-            return Ok(Plan::Diverged(None));
-        }
+    let hash = manifest::hash(&bytes);
+    let seq = match manifest::open(&bytes, key) {
+        Ok(m) => Some(m.seq),
+        Err(Error::Crypto | Error::Format(_) | Error::Unsupported(_)) => None,
         Err(e) => return Err(e),
     };
-    if same_mark(&r, &p) {
-        return Ok(Plan::InSync);
-    }
-    let write = |rollback, promote| Plan::Write {
+    let observed = ObservedMark::Manifest { seq, hash };
+    let write = |rollback, promote, adopted| Plan::Write {
         etag: Some(etag.clone()),
         rollback,
         promote,
+        adopted,
     };
-    if rec.adopt {
-        return Ok(write(None, None));
+    // Only exactly what the user confirmed is overwritten.
+    if rec.adopt == Some(observed) {
+        let rollback = matches!((seq, rec.last_seen), (Some(s), Some(ls)) if s < ls.seq);
+        return Ok(write(None, None, Some((observed, rollback))));
+    }
+    let Some(seq) = seq else {
+        return Ok(Plan::Diverged(None, observed));
+    };
+    let r = HighWater { seq, hash };
+    if same_mark(&r, &p) {
+        return Ok(Plan::InSync);
     }
     if r.seq >= p.seq {
-        return Ok(Plan::Diverged(Some(r.seq)));
+        return Ok(Plan::Diverged(Some(r.seq), observed));
     }
     let is = |m: Option<HighWater>| m.is_some_and(|m| same_mark(&r, &m));
     Ok(match rec.last_seen {
-        Some(ls) if r.seq < ls.seq => write(Some((Some(r.seq), ls.seq)), None),
-        _ if is(rec.last_seen) => write(None, None),
-        _ if is(rec.in_flight) => write(None, Some(r)),
-        Some(_) => Plan::Diverged(Some(r.seq)),
-        None if rec.in_flight.is_some() => Plan::Diverged(Some(r.seq)),
+        Some(ls) if r.seq < ls.seq => write(Some((Some(r.seq), ls.seq)), None, None),
+        _ if is(rec.last_seen) => write(None, None, None),
+        _ if is(rec.in_flight) => write(None, Some(r), None),
+        Some(_) => Plan::Diverged(Some(r.seq), observed),
+        None if rec.in_flight.is_some() => Plan::Diverged(Some(r.seq), observed),
         None => match floor {
             Some(f) if r.seq > f.seq || (r.seq == f.seq && !same_mark(&r, &f)) => {
-                Plan::Diverged(Some(r.seq))
+                Plan::Diverged(Some(r.seq), observed)
             }
-            _ => write(None, None),
+            _ => write(None, None, None),
         },
     })
 }
@@ -406,15 +437,18 @@ async fn prepare(
     floor: Option<HighWater>,
     key: &[u8; 32],
 ) -> Result<Prepared> {
-    let diverged = |replica_seq| {
+    let diverged = |replica_seq, observed| {
         Prepared::Done(ReplicaOutcome::Diverged {
             replica_seq,
             primary_seq: source.mark.seq,
+            observed,
         })
     };
     // 1. Header (written once). It is compared by the wrapped CRK it carries.
     // TODO(recovery-key rotation): rotation changes the wrapped CRK; replicas' headers
     // will then need an explicit update instead of being reported diverged.
+    let mut header_etag = None;
+    let mut header_adopted = None;
     if replica.put_if_absent(HEADER, &source.header).await? == PutOutcome::Conflict {
         let Some((h, etag)) = replica.get(HEADER).await? else {
             return Err(Error::Io("replica header changed concurrently".into()));
@@ -422,25 +456,35 @@ async fn prepare(
         let ours =
             decode_header(&h).is_ok_and(|b| b.recovery_wrapped_crk == source.recovery_wrapped_crk);
         if !ours {
-            if !rec.adopt {
-                return Ok(diverged(None));
+            let observed = ObservedMark::Header {
+                hash: manifest::hash(&h),
+            };
+            if rec.adopt != Some(observed) {
+                return Ok(diverged(None, observed));
             }
-            if replica.put_if_match(HEADER, &source.header, &etag).await? == PutOutcome::Conflict {
-                return Err(Error::Io("replica header changed concurrently".into()));
-            }
+            // Replaced in phase two, after the persist hook ran.
+            header_etag = Some(etag);
+            header_adopted = Some((observed, false));
         }
     }
-    // Decide about the manifest before uploading anything else.
-    let (write, rollback, promote) =
-        match classify(replica.get(MANIFEST).await?, source, rec, floor, key)? {
-            Plan::Diverged(s) => return Ok(diverged(s)),
-            Plan::InSync => (None, None, None),
+    let current = replica.get(MANIFEST).await?;
+    let (write, rollback, promote, adopted) = if header_adopted.is_some() {
+        // Another container: its manifest goes with the confirmed header.
+        let etag = current.map(|(_, e)| e);
+        (Some(etag), None, None, header_adopted)
+    } else {
+        // Decide about the manifest before uploading anything else.
+        match classify(current, source, rec, floor, key)? {
+            Plan::Diverged(s, o) => return Ok(diverged(s, o)),
+            Plan::InSync => (None, None, None, None),
             Plan::Write {
                 etag,
                 rollback,
                 promote,
-            } => (Some(etag), rollback, promote),
-        };
+                adopted,
+            } => (Some(etag), rollback, promote, adopted),
+        }
+    };
     // 2. Segments listed in the primary's manifest that the replica lacks.
     let present = replica.list(SEG_PREFIX).await?;
     let have: HashSet<&String> = present.iter().collect();
@@ -460,6 +504,8 @@ async fn prepare(
         }
     }
     Ok(Prepared::Ready(Ready {
+        header_etag,
+        adopted,
         write,
         rollback,
         promote,
@@ -473,7 +519,13 @@ async fn commit(
     source: &Source,
     r: Ready,
 ) -> Result<ReplicaOutcome> {
-    // 3. Manifest with compare-and-swap against what was classified.
+    // 3a. Confirmed adoption of a foreign container: its header first (CAS).
+    if let Some(etag) = &r.header_etag
+        && replica.put_if_match(HEADER, &source.header, etag).await? == PutOutcome::Conflict
+    {
+        return Ok(failed("replica header changed concurrently"));
+    }
+    // 3b. Manifest with compare-and-swap against what was classified.
     if let Some(etag) = &r.write {
         let outcome = match etag {
             None => replica.put_if_absent(MANIFEST, &source.sealed).await?,
@@ -494,14 +546,20 @@ async fn commit(
         replica.delete(name).await?;
         deleted += 1;
     }
-    Ok(match r.rollback {
-        Some((found_seq, last_seen_seq)) => ReplicaOutcome::Rollback {
+    let seq = source.mark.seq;
+    Ok(match (r.adopted, r.rollback) {
+        (Some((replaced, rollback)), _) => ReplicaOutcome::Adopted {
+            seq,
+            replaced,
+            rollback,
+        },
+        (None, Some((found_seq, last_seen_seq))) => ReplicaOutcome::Rollback {
             found_seq,
             last_seen_seq,
-            seq: source.mark.seq,
+            seq,
         },
-        None => ReplicaOutcome::Synced {
-            seq: source.mark.seq,
+        (None, None) => ReplicaOutcome::Synced {
+            seq,
             uploaded: r.uploaded,
             deleted,
         },
@@ -684,22 +742,28 @@ async fn check_chain_inner(
 /// ([`Error::DivergedReplicas`]; call again with only the chosen replica). With
 /// `known_high_water`, anything older or forked from it is refused
 /// ([`Error::Rollback`] if nothing else is left). A target holding only `seg/`
-/// objects (an interrupted restore) is wiped first; any other non-empty target fails
-/// with [`Error::Conflict`]. Fails with [`Error::Crypto`] if the recovery key opens
+/// objects (an interrupted restore) has them deleted, but only once a chain has
+/// verified and right before it is copied; any other non-empty target fails with
+/// [`Error::Conflict`]. `target_id` is the caller's configuration identity of the
+/// target; if a replica in `replicas` has the same id the target would alias a
+/// replica, and restore fails with [`Error::Conflict`] before touching anything. Fails with [`Error::Crypto`] if the recovery key opens
 /// no replica, [`Error::Format`] if no replica holds a complete chain.
 pub async fn restore(
     replicas: &[(ReplicaId, Arc<dyn ContainerBackend>)],
     rk: &RecoveryKey,
+    target_id: &ReplicaId,
     target: &dyn ContainerBackend,
     known_high_water: Option<HighWater>,
 ) -> Result<RestoreReport> {
+    if replicas.iter().any(|(id, _)| id == target_id) {
+        return Err(Error::Conflict);
+    }
     if target.get(HEADER).await?.is_some() || target.get(MANIFEST).await?.is_some() {
         return Err(Error::Conflict);
     }
-    // Segments alone are leftovers of an interrupted restore: nothing references them.
-    for name in target.list(SEG_PREFIX).await? {
-        target.delete(&name).await?;
-    }
+    // Segments alone are leftovers of an interrupted restore. They are deleted only
+    // right before the copy, so a failed restore never loses them.
+    let leftovers = target.list(SEG_PREFIX).await?;
     let reads = join_all(
         replicas
             .iter()
@@ -761,14 +825,15 @@ pub async fn restore(
         hashes.dedup();
         let single = hashes.len() == 1;
 
-        // With one manifest, verify and copy in one pass; with several, verify all.
+        // With one manifest, verify and copy in one pass (unless leftovers must go
+        // first); with several, verify all.
         let mut ok: Vec<usize> = Vec::new();
         let mut failed: Vec<usize> = Vec::new();
         for i in group.clone() {
             if single && !ok.is_empty() {
                 break;
             }
-            let tgt = if single { Some(target) } else { None };
+            let tgt = (single && leftovers.is_empty()).then_some(target);
             match check_chain(&candidates[i], tgt).await {
                 Ok(()) => ok.push(i),
                 Err(ChainFail::Target(e)) => return Err(e),
@@ -804,6 +869,16 @@ pub async fn restore(
         });
     };
     let c = &candidates[ci];
+    if !leftovers.is_empty() {
+        for name in &leftovers {
+            target.delete(name).await?;
+        }
+        match check_chain(c, Some(target)).await {
+            Ok(()) => {}
+            Err(ChainFail::Target(e)) => return Err(e),
+            Err(_) => return Err(Error::Io("chosen replica changed during restore".into())),
+        }
+    }
     let mark = HighWater {
         seq: c.manifest.seq,
         hash: c.hash,

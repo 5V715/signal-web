@@ -16,7 +16,7 @@ use container::backend::{
 };
 use container::engine::{Container, HighWater};
 use container::replicate::{
-    ReplicaId, ReplicaOutcome, ReplicaSet, ReplicaState, ReplicaStatus, restore,
+    ObservedMark, ReplicaId, ReplicaOutcome, ReplicaSet, ReplicaState, ReplicaStatus, restore,
 };
 use container::{Error, RecoveryKey, Result};
 use rand::SeedableRng;
@@ -31,6 +31,11 @@ fn rng(seed: u64) -> ChaCha20Rng {
 
 fn ok(_: &ReplicaState) -> Result<()> {
     Ok(())
+}
+
+/// Configuration identity of the restore target.
+fn tid() -> ReplicaId {
+    id("local")
 }
 
 fn id(s: &str) -> ReplicaId {
@@ -429,6 +434,7 @@ async fn diverged_replica_not_overwritten() {
         ReplicaOutcome::Diverged {
             replica_seq,
             primary_seq,
+            ..
         } => {
             assert_eq!((*replica_seq, *primary_seq), (Some(3), 2));
         }
@@ -557,7 +563,9 @@ async fn restore_picks_highest_and_flags_rollback() {
         (id("mem-stale"), Arc::new(stale)),
     ];
     let target = MemoryBackend::new();
-    let rep = restore(&replicas, &rk, &target, None).await.unwrap();
+    let rep = restore(&replicas, &rk, &tid(), &target, None)
+        .await
+        .unwrap();
     assert_eq!(rep.chosen, id("s3-current"));
     assert_eq!(rep.seq, 2);
     let mut rb = rep.rollbacks.clone();
@@ -577,13 +585,13 @@ async fn restore_picks_highest_and_flags_rollback() {
     let busy = MemoryBackend::new();
     copy_all(&current, &busy).await;
     assert!(matches!(
-        restore(&replicas, &rk, &busy, None).await,
+        restore(&replicas, &rk, &tid(), &busy, None).await,
         Err(Error::Conflict)
     ));
     // A wrong recovery key unlocks nothing.
     let wrong = RecoveryKey::generate_with(&mut rng(1234));
     assert!(matches!(
-        restore(&replicas, &wrong, &MemoryBackend::new(), None).await,
+        restore(&replicas, &wrong, &tid(), &MemoryBackend::new(), None).await,
         Err(Error::Crypto)
     ));
 }
@@ -607,7 +615,9 @@ async fn restore_rejects_broken_chain() {
         (id("stale"), Arc::new(stale.clone())),
     ];
     let target = MemoryBackend::new();
-    let rep = restore(&replicas, &rk, &target, None).await.unwrap();
+    let rep = restore(&replicas, &rk, &tid(), &target, None)
+        .await
+        .unwrap();
     assert_eq!((rep.chosen.clone(), rep.seq), (id("stale"), 1));
     let mut broken = rep.broken.clone();
     broken.sort();
@@ -625,7 +635,7 @@ async fn restore_rejects_broken_chain() {
     ];
     let target = MemoryBackend::new();
     assert!(matches!(
-        restore(&replicas, &rk, &target, None).await,
+        restore(&replicas, &rk, &tid(), &target, None).await,
         Err(Error::Format(_))
     ));
     assert!(snapshot(&target).await.is_empty());
@@ -637,7 +647,7 @@ async fn restore_refuses_below_known_high_water() {
     let replicas: Vec<(ReplicaId, Dyn)> = vec![(id("stale"), Arc::new(stale))];
     let target = MemoryBackend::new();
     assert!(matches!(
-        restore(&replicas, &rk, &target, Some(c.high_water())).await,
+        restore(&replicas, &rk, &tid(), &target, Some(c.high_water())).await,
         Err(Error::Rollback)
     ));
     assert!(snapshot(&target).await.is_empty());
@@ -647,7 +657,7 @@ async fn restore_refuses_below_known_high_water() {
         hash: [9; 32],
     };
     assert!(matches!(
-        restore(&replicas, &rk, &target, Some(fake)).await,
+        restore(&replicas, &rk, &tid(), &target, Some(fake)).await,
         Err(Error::Rollback)
     ));
     assert!(snapshot(&target).await.is_empty());
@@ -672,7 +682,7 @@ async fn restore_same_seq_fork_needs_user_choice() {
         (id("b"), Arc::new(b.clone())),
     ];
     let target = MemoryBackend::new();
-    match restore(&replicas, &rk, &target, None).await {
+    match restore(&replicas, &rk, &tid(), &target, None).await {
         Err(Error::DivergedReplicas(ids)) => {
             let mut ids = ids;
             ids.sort();
@@ -685,7 +695,9 @@ async fn restore_same_seq_fork_needs_user_choice() {
     }
     assert!(snapshot(&target).await.is_empty());
     // The user picks one by passing only that replica.
-    let rep = restore(&replicas[1..], &rk, &target, None).await.unwrap();
+    let rep = restore(&replicas[1..], &rk, &tid(), &target, None)
+        .await
+        .unwrap();
     assert_eq!((rep.chosen, rep.seq), (id("b"), 2));
 
     // When one side of the fork does not verify, the user still has to choose:
@@ -696,11 +708,13 @@ async fn restore_same_seq_fork_needs_user_choice() {
     }
     let target = MemoryBackend::new();
     assert!(matches!(
-        restore(&replicas, &rk, &target, None).await,
+        restore(&replicas, &rk, &tid(), &target, None).await,
         Err(Error::DivergedReplicas(_))
     ));
     assert!(snapshot(&target).await.is_empty());
-    let rep = restore(&replicas[..1], &rk, &target, None).await.unwrap();
+    let rep = restore(&replicas[..1], &rk, &tid(), &target, None)
+        .await
+        .unwrap();
     assert_eq!(rep.chosen, id("a"));
 }
 
@@ -713,7 +727,9 @@ async fn restore_then_newer_unreachable_replica_is_not_overwritten() {
         (id("newer"), Arc::new(newer.clone())),
     ];
     let target = MemoryBackend::new();
-    let rep = restore(&replicas, &rk, &target, None).await.unwrap();
+    let rep = restore(&replicas, &rk, &tid(), &target, None)
+        .await
+        .unwrap();
     assert_eq!((rep.chosen.clone(), rep.seq), (id("stale"), 1));
     assert_eq!(rep.unreachable, vec![id("newer")]);
     let mark = rep.state.restored_floor.unwrap();
@@ -908,23 +924,150 @@ async fn adopt_diverged_overwrites_after_confirmation() {
         "unconfigured entry pruned"
     );
     let st = set.replicate_once(&mkey(&c), ok).await;
+    let observed = |r: &str| match outcome(&st, r) {
+        ReplicaOutcome::Diverged { observed, .. } => *observed,
+        other => panic!("{r}: {other:?}"),
+    };
+    let (seen_ahead, seen_foreign) = (observed("ahead"), observed("foreign"));
+    assert!(matches!(seen_foreign, ObservedMark::Header { .. }));
+    assert!(set.adopt_diverged(&id("nope"), seen_ahead).is_err());
+
+    // The confirmation is bound to what the user saw: the fork moved on since.
+    set.adopt_diverged(&id("ahead"), seen_ahead).unwrap();
+    // Likewise a header mark other than the one reported.
+    set.adopt_diverged(&id("foreign"), ObservedMark::Header { hash: [0; 32] })
+        .unwrap();
+    let foreign_snap = snapshot(&foreign).await;
+    f.put(b"fork", b"y").unwrap();
+    f.commit().await.unwrap();
+    let man = ahead.get("manifest").await.unwrap().unwrap().0;
+    let st = set.replicate_once(&mkey(&c), ok).await;
     assert!(matches!(
         outcome(&st, "ahead"),
         ReplicaOutcome::Diverged { .. }
     ));
+    assert_eq!(ahead.get("manifest").await.unwrap().unwrap().0, man);
+    assert_eq!(
+        set.state().replicas[&id("ahead")].adopt,
+        None,
+        "stale confirmation dropped"
+    );
     assert!(matches!(
         outcome(&st, "foreign"),
         ReplicaOutcome::Diverged { .. }
     ));
-    set.adopt_diverged(&id("ahead")).unwrap();
-    set.adopt_diverged(&id("foreign")).unwrap();
-    assert!(set.adopt_diverged(&id("nope")).is_err());
+    assert_eq!(set.state().replicas[&id("foreign")].adopt, None);
+    assert_eq!(snapshot(&foreign).await, foreign_snap);
+
+    // Confirmed again with the current mark.
+    let ReplicaOutcome::Diverged { observed: now, .. } = outcome(&st, "ahead").clone() else {
+        unreachable!()
+    };
+    set.adopt_diverged(&id("ahead"), now).unwrap();
+    set.adopt_diverged(&id("foreign"), seen_foreign).unwrap();
+    // The persist hook runs before anything is overwritten; a failing one stops it.
+    let foreign_before = snapshot(&foreign).await;
+    let ahead_man = ahead.get("manifest").await.unwrap().unwrap().0;
+    let st = set
+        .replicate_once(&mkey(&c), |_: &ReplicaState| {
+            Err(Error::Io("disk full".into()))
+        })
+        .await;
+    assert!(matches!(
+        outcome(&st, "foreign"),
+        ReplicaOutcome::Failed { .. }
+    ));
+    assert!(matches!(
+        outcome(&st, "ahead"),
+        ReplicaOutcome::Failed { .. }
+    ));
+    let after = snapshot(&foreign).await;
+    for obj in &foreign_before {
+        assert!(after.contains(obj), "{} overwritten before persist", obj.0);
+    }
+    assert_eq!(ahead.get("manifest").await.unwrap().unwrap().0, ahead_man);
     let st = set.replicate_once(&mkey(&c), ok).await;
-    assert_synced(&st, "ahead", 1);
-    assert_synced(&st, "foreign", 1);
+    for (r, replaced) in [("ahead", now), ("foreign", seen_foreign)] {
+        match outcome(&st, r) {
+            ReplicaOutcome::Adopted {
+                seq,
+                replaced: got,
+                rollback,
+            } => assert_eq!((*seq, *got, *rollback), (1, replaced, false)),
+            other => panic!("{r}: {other:?}"),
+        }
+    }
     assert_mirrors(&c, &ahead).await;
     assert_mirrors(&c, &foreign).await;
-    assert!(!set.state().replicas[&id("ahead")].adopt);
+    assert_eq!(set.state().replicas[&id("ahead")].adopt, None);
+}
+
+#[tokio::test]
+async fn adopting_an_older_manifest_reports_rollback() {
+    let (pb, mut c, rk) = primary(12).await;
+    let mem = MemoryBackend::new();
+    let mut set = ReplicaSet::new(
+        Arc::new(pb.clone()),
+        vec![(id("mem"), Arc::new(mem.clone()))],
+        ReplicaState::default(),
+    );
+    // A fork of seq 1 made elsewhere (not a manifest this vault wrote).
+    let fork = MemoryBackend::new();
+    copy_all(&pb, &fork).await;
+    let (mut f, _) = Container::open_with_recovery(fork.clone(), &rk, None)
+        .await
+        .unwrap();
+    f.put(b"fork", b"x").unwrap();
+    f.commit().await.unwrap(); // fork seq 2
+    for v in [b"1", b"2"] {
+        c.put(b"x", v).unwrap();
+        c.commit().await.unwrap();
+    }
+    assert_synced(&set.replicate_once(&mkey(&c), ok).await, "mem", 3);
+    c.put(b"x", b"3").unwrap();
+    c.commit().await.unwrap(); // primary seq 4, last_seen 3
+    // The replica serves the forked seq-2 manifest: below last_seen, i.e. a
+    // rollback, which is repaired without confirmation.
+    overwrite(
+        &mem,
+        "manifest",
+        &fork.get("manifest").await.unwrap().unwrap().0,
+    )
+    .await;
+    let st = set.replicate_once(&mkey(&c), ok).await;
+    assert!(
+        matches!(
+            outcome(&st, "mem"),
+            ReplicaOutcome::Rollback {
+                found_seq: Some(2),
+                ..
+            }
+        ),
+        "{st:?}"
+    );
+
+    // Unopenable garbage while last_seen is 4: diverged; once adopted, the
+    // rollback signal is kept only for older openable manifests.
+    overwrite(&mem, "manifest", &[1u8; 4096]).await;
+    let st = set.replicate_once(&mkey(&c), ok).await;
+    let ReplicaOutcome::Diverged { observed, .. } = outcome(&st, "mem").clone() else {
+        panic!("{st:?}")
+    };
+    assert!(matches!(observed, ObservedMark::Manifest { seq: None, .. }));
+    set.adopt_diverged(&id("mem"), observed).unwrap();
+    let st = set.replicate_once(&mkey(&c), ok).await;
+    assert!(
+        matches!(
+            outcome(&st, "mem"),
+            ReplicaOutcome::Adopted {
+                seq: 4,
+                rollback: false,
+                ..
+            }
+        ),
+        "{st:?}"
+    );
+    assert_mirrors(&c, &mem).await;
 }
 
 /// Target whose header writes and deletes fail while `broken` is set.
@@ -968,7 +1111,7 @@ async fn restore_retries_after_interrupted_target() {
         broken: Arc::new(AtomicBool::new(true)),
     };
     assert!(matches!(
-        restore(&replicas, &rk, &target, None).await,
+        restore(&replicas, &rk, &tid(), &target, None).await,
         Err(Error::Io(_))
     ));
     assert!(
@@ -976,11 +1119,53 @@ async fn restore_retries_after_interrupted_target() {
         "leftovers expected"
     );
     target.broken.store(false, Ordering::SeqCst);
-    let rep = restore(&replicas, &rk, &target, None).await.unwrap();
+    let rep = restore(&replicas, &rk, &tid(), &target, None)
+        .await
+        .unwrap();
     assert_eq!(rep.seq, 2);
     assert_eq!(snapshot(&target.inner).await, snapshot(&current).await);
     let r = Container::open_with_crk(target.inner.clone(), rep.crk, Some(c.high_water()))
         .await
         .unwrap();
     assert_eq!(r.scan_prefix(b""), c.scan_prefix(b""));
+}
+
+#[tokio::test]
+async fn restore_never_wipes_a_replica_or_unverified_leftovers() {
+    let (_c, rk, stale, current) = staged().await;
+    // A replica that lost header and manifest still holds its segments.
+    let hurt = MemoryBackend::new();
+    copy_all(&current, &hurt).await;
+    hurt.delete("header").await.unwrap();
+    hurt.delete("manifest").await.unwrap();
+    let segs = snapshot(&hurt).await;
+    assert!(!segs.is_empty());
+
+    // The target aliases that replica: refused before anything is touched.
+    let replicas: Vec<(ReplicaId, Dyn)> = vec![
+        (id("stale"), Arc::new(stale.clone())),
+        (id("hurt"), Arc::new(hurt.clone())),
+    ];
+    assert!(matches!(
+        restore(&replicas, &rk, &id("hurt"), &hurt, None).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(snapshot(&hurt).await, segs);
+
+    // Leftovers stay put when no chain verifies.
+    let only_hurt: Vec<(ReplicaId, Dyn)> = vec![(id("hurt"), Arc::new(hurt.clone()))];
+    let target = MemoryBackend::new();
+    copy_all(&hurt, &target).await;
+    assert!(
+        restore(&only_hurt, &rk, &tid(), &target, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(snapshot(&target).await, segs);
+    // With a verifiable chain they are replaced by it.
+    let rep = restore(&replicas, &rk, &tid(), &target, None)
+        .await
+        .unwrap();
+    assert_eq!(rep.chosen, id("stale"));
+    assert_eq!(snapshot(&target).await, snapshot(&stale).await);
 }
