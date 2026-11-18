@@ -759,9 +759,9 @@ async fn check_chain_inner(
 /// ([`Error::DivergedReplicas`]; call again with only the chosen replica). With
 /// `known_high_water`, anything older or forked from it is refused
 /// ([`Error::Rollback`] if nothing else is left). A target holding only `seg/`
-/// objects (an interrupted restore) has them deleted, but only once a chain has
-/// verified and right before it is copied; any other non-empty target fails with
-/// [`Error::Conflict`]. `target_id` is the caller's configuration identity of the
+/// objects and at most the chosen replica's header, but no manifest (an interrupted
+/// restore), has them deleted, but only once a chain has verified and right before
+/// it is copied; any other non-empty target fails with [`Error::Conflict`]. `target_id` is the caller's configuration identity of the
 /// target; if a replica in `replicas` has the same id the target would alias a
 /// replica, and restore fails with [`Error::Conflict`] before touching anything. Fails with [`Error::Crypto`] if the recovery key opens
 /// no replica, [`Error::Format`] if no replica holds a complete chain.
@@ -775,12 +775,15 @@ pub async fn restore(
     if replicas.iter().any(|(id, _)| id == target_id) {
         return Err(Error::Conflict);
     }
-    if target.get(HEADER).await?.is_some() || target.get(MANIFEST).await?.is_some() {
+    if target.get(MANIFEST).await?.is_some() {
         return Err(Error::Conflict);
     }
-    // Segments alone are leftovers of an interrupted restore. They are deleted only
-    // right before the copy, so a failed restore never loses them.
+    // Segments, and a header without a manifest, are leftovers of an interrupted
+    // restore. They are deleted only right before the copy (and a header only if it
+    // is the chosen replica's), so a failed restore never loses them.
+    let leftover_header = target.get(HEADER).await?.map(|(h, _)| h);
     let leftovers = target.list(SEG_PREFIX).await?;
+    let clean_target = leftovers.is_empty() && leftover_header.is_none();
     let reads = join_all(
         replicas
             .iter()
@@ -850,7 +853,7 @@ pub async fn restore(
             if single && !ok.is_empty() {
                 break;
             }
-            let tgt = (single && leftovers.is_empty()).then_some(target);
+            let tgt = (single && clean_target).then_some(target);
             match check_chain(&candidates[i], tgt).await {
                 Ok(()) => ok.push(i),
                 Err(ChainFail::Target(e)) => return Err(e),
@@ -886,9 +889,16 @@ pub async fn restore(
         });
     };
     let c = &candidates[ci];
-    if !leftovers.is_empty() {
+    if !clean_target {
+        if leftover_header.as_ref().is_some_and(|h| *h != c.header) {
+            // A header of another container (or another wrap): not ours to wipe.
+            return Err(Error::Conflict);
+        }
         for name in &leftovers {
             target.delete(name).await?;
+        }
+        if leftover_header.is_some() {
+            target.delete(HEADER).await?;
         }
         match check_chain(c, Some(target)).await {
             Ok(()) => {}

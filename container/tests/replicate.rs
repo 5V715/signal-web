@@ -1282,3 +1282,47 @@ async fn diverged_replica_without_header_gets_no_header() {
     assert!(rep.get("header").await.unwrap().is_none());
     assert_eq!(snapshot(&rep).await, vec![("manifest".to_string(), fm)]);
 }
+
+/// A restore interrupted after the header but before the manifest left the
+/// candidate's header and some segments: retried, it is wiped and copied again.
+/// A target with any other header is refused and left alone.
+#[tokio::test]
+async fn restore_resumes_after_header_written_without_manifest() {
+    let (_c, rk, stale, current) = staged().await;
+    let replicas: Vec<(ReplicaId, Dyn)> = vec![(id("current"), Arc::new(current.clone()))];
+    let target = MemoryBackend::new();
+    copy_all(&current, &target).await;
+    target.delete("manifest").await.unwrap();
+    let rep = restore(&replicas, &rk, &tid(), &target, None)
+        .await
+        .unwrap();
+    assert_eq!(rep.seq, 2);
+    assert_eq!(snapshot(&target).await, snapshot(&current).await);
+
+    // Header of another container, no manifest: not ours to wipe.
+    let foreign = MemoryBackend::new();
+    Container::create(foreign.clone(), &mut rng(36))
+        .await
+        .unwrap();
+    foreign.delete("manifest").await.unwrap();
+    let before = snapshot(&foreign).await;
+    assert!(matches!(
+        restore(&replicas, &rk, &tid(), &foreign, None).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(snapshot(&foreign).await, before);
+
+    // Our header but no chain verifies: nothing is wiped.
+    let t2 = MemoryBackend::new();
+    copy_all(&stale, &t2).await;
+    t2.delete("manifest").await.unwrap();
+    let before = snapshot(&t2).await;
+    let broken = MemoryBackend::new();
+    copy_all(&current, &broken).await;
+    for name in broken.list("seg/").await.unwrap() {
+        broken.delete(&name).await.unwrap();
+    }
+    let only_broken: Vec<(ReplicaId, Dyn)> = vec![(id("broken"), Arc::new(broken))];
+    assert!(restore(&only_broken, &rk, &tid(), &t2, None).await.is_err());
+    assert_eq!(snapshot(&t2).await, before);
+}
