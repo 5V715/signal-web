@@ -61,7 +61,7 @@ nothing; sessions are approved and revoked on the phone.
 |---|---|---|
 | Who encrypts at rest | (a) browser encrypts, vault stores ciphertext — browser holds the long-term data key each session; (b) **vault encrypts at rest; browser↔vault channel is end-to-end encrypted** — browser never holds the long-term key | **(b)**: a compromised or revoked browser cannot keep decrypting later |
 | Transport | (a) **relay mailbox** (both sides dial the relay, it pipes Noise ciphertext); (b) WebRTC direct; (c) phone LAN IP over HTTPS (blocked by certificates and Private/Local Network Access) | **(a) first, (b) in V3**, (c) rejected |
-| Container layout | (a) object per record; (b) **append-only encrypted segments + sealed manifest**; (c) page-encrypted single file | **(b)**: few objects, streamable, range-readable, cheap to replicate |
+| Container layout | (a) object per record; (b) **append-only encrypted segments + sealed manifest**; (c) page-encrypted single file | **(b)**: few objects, streamable, cheap to replicate (range reads are future work, not in V1) |
 | Recovery | (A) **recovery key**; (B) none; (C) second vault device | **A** (owner) |
 | Vault app stack | Kotlin + Jetpack Compose + Rust core via UniFFI | builder's call confirmed: owner is a Kotlin developer, core is Rust |
 
@@ -85,17 +85,19 @@ nothing; sessions are approved and revoked on the phone.
 - **Recovery key**: 32 random bytes, shown once as 64 base32 characters in
   groups of 4 plus a QR code; wrap key = HKDF-SHA256(recovery key,
   "signal-web/vault/v1/recovery"). Shown again only after biometric
-  confirmation; can be rotated (re-wraps CRK).
+  confirmation. Rotation (re-wrapping the CRK under a new recovery key) is
+  **not implemented yet** (future work; replicas' headers would then need an
+  explicit update).
 - From CRK via HKDF: `enc` (segment AEAD), `mac` (record-key HMAC, as in M1),
   `manifest` (manifest sealing), `manifest-auth` (HMAC of the manifest's inner
   `auth_tag`), `replica-id` (opaque object names).
 
 ### Container format (V1)
 
-- `header`: format version, wrapped-CRK blobs (Keystore-wrapped blob is
-  device-local and never replicated; recovery-wrapped blob is replicated),
-  KDF info. No plaintext identifiers.
-- `segments/<random 128-bit id>`: immutable, AES-256-GCM framed chunks
+- `header`: format version and the recovery-wrapped CRK, nothing else (the
+  Keystore-wrapped CRK is device-local, kept outside the container and never
+  replicated). No plaintext identifiers.
+- `seg/<random 128-bit id>`: immutable, AES-256-GCM framed chunks
   (64 KiB) of record changes (put/delete with HMAC'd keys, as M1's
   EncryptedStore); padded to size buckets to blur record sizes.
 - `manifest`: list of live segment ids (no duplicates) + monotonically
@@ -107,21 +109,25 @@ nothing; sessions are approved and revoked on the phone.
   vault's background replication) can read `seq`/segment ids and copy sealed
   manifests, but cannot forge one (e.g. reseal a subset of segments at a
   higher `seq`). Opening the container and restore verify both; replication
-  copies sealed manifests unchanged and never needs `manifest-auth`. The vault keeps
-  the highest `seq` it has seen per replica; a lower one is reported as
-  rollback and refused.
+  copies sealed manifests unchanged and never needs `manifest-auth`. The vault
+  keeps the highest `seq` it has written to each replica; a replica serving a
+  lower one is reported as rollback and automatically repaired (the current
+  manifest is written again); restore never picks a manifest below the
+  caller's mark.
 - Compaction rewrites live records into new segments and drops old ones.
-- Writes: append to the active segment; a commit = new manifest. The browser's
+- Writes: a commit writes the pending batch as new segment(s) and then a new
+  manifest (compare-and-swap). The browser's
   "persist before ack" maps to a vault commit acknowledgement.
 
 ### Backends
 
-- Trait `ContainerBackend` (list/get/get_range/put_if_absent/put_if_match/
-  delete) with: local directory (Android app storage), S3 (SigV4, conditional
-  writes `If-None-Match`/`If-Match` for the manifest), WebDAV (`If-Match`
-  ETags). Credentials stay in the vault (encrypted with a Keystore key).
+- Trait `ContainerBackend` (list/get/put_if_absent/put_if_match/delete;
+  `get_range` is future work, not in V1) with: local directory (Android app
+  storage), S3 (SigV4, conditional writes `If-None-Match`/`If-Match` for the
+  manifest), WebDAV (`If-Match` ETags). Credentials stay in the vault (encrypted with a Keystore key).
 - Replication: asynchronous, segment-first then manifest; status visible in
-  the vault UI; failures retried with backoff.
+  the vault UI; failures retried with backoff (by the caller: V1's
+  `replicate_once` is one idempotent pass and reports per-replica errors).
 
 ### Pairing and sessions (V2)
 
@@ -167,6 +173,10 @@ credentials) → enter or scan recovery key → unwrap CRK → verify manifest c
   lasts; it cannot keep access after revocation.
 - The relay and replica providers see timing and sizes (padded), never
   content.
+- Single writer: a second vault device on the same replicas is not supported
+  (multiple writers are a non-goal). An old phone with replica credentials
+  that still holds the vault could overwrite newer data on a replica that it
+  last saw in sync with it.
 
 ## Calls made in the design review (controller's, owner may override)
 
@@ -194,6 +204,25 @@ credentials) → enter or scan recovery key → unwrap CRK → verify manifest c
 - The **RemoteBackend wire protocol and Noise transport framing** are owned
   by V2's plan and written as a protocol doc in `docs/protocol/vault.md`.
 - Manifest length is padded to buckets like segments.
+
+## V2 load notes
+
+V1 is correct under any call pattern but not cheap under every one. The V2
+vault and `RemoteBackend` must respect:
+
+- **Commits must be batched.** Every commit writes at least one new segment
+  (smallest bucket 64 KiB, however small the change) and a new sealed
+  manifest (at least 4 KiB), and lengthens the manifest by one 16-byte id.
+  Committing per Signal envelope or per key would multiply storage, upload
+  and listing cost; batch writes and commit once per acknowledgement window.
+- **Replica cost is at least 64 KiB per commit** (one minimum-size segment,
+  plus the re-uploaded manifest), on every replica, over mobile data too.
+- **An automatic compaction policy is required.** Nothing compacts by itself
+  in V1. Each commit adds a segment; replica listings refuse more than
+  `MAX_LIST_KEYS` = 100 000 keys (a manifest holds at most 1 000 000 ids),
+  after which replication to that replica fails. The vault must compact
+  (while unlocked) at a segment-count threshold well below that (e.g. a few
+  hundred to a few thousand live segments), and also when dead bytes dominate.
 
 ## Left to the builder
 

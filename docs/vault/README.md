@@ -11,9 +11,13 @@ exercises it before the Android vault exists. Design: `docs/superpowers/specs/20
 - A storage provider (or anyone with the bucket / WebDAV credentials) sees only
   ciphertext, object sizes, and timing. Keys, values and key names are encrypted or MACed.
 - Tampering is detected (AES-GCM, authenticated manifest); a replica that serves an
-  older manifest than the one last written there is reported as a **rollback**; replicas
+  older manifest than the one last written there is reported as a **rollback** and
+  automatically repaired (the current manifest is written to it again); replicas
   holding different valid manifests are reported as **diverged** and are never
   overwritten without explicit confirmation.
+- The manifest carries a second authenticator keyed from the root key, so the manifest
+  subkey alone (which replication uses) lets a holder read sequence numbers and segment
+  ids and copy manifests, but not forge one.
 - All keys derive from one 32-byte container root key (CRK). The **recovery key**
   (64 base32 characters) unwraps it; with the recovery key alone, the whole container
   can be restored from any replica.
@@ -90,7 +94,10 @@ The URL must not contain `user:password@`; it is rejected.
 
 ### Restore with the recovery key
 
-Into a new or empty directory, from any one replica. Nothing is created in the target
+Into a new or empty directory, from one replica: the CLI reads exactly the replica
+given on the command line (the library's `restore` can read several and picks the
+highest valid manifest; the CLI does not expose that yet). The source is probed for
+conditional writes first, like `replica add`. Nothing is created in the target
 unless the restore verifies; on failure it is left untouched.
 
 ```sh
@@ -138,6 +145,10 @@ restore from it into a new directory.
 
 - Single writer: one process at a time commits to a container; concurrent writers
   conflict, they do not merge. The whole index is held in memory.
+- Multiple writing devices are a non-goal: with two devices (e.g. an old phone or a
+  second copy of the directory) using the same replicas, the older one could overwrite
+  newer data on a replica it last saw in sync with itself.
+- Recovery key rotation is not implemented yet.
 - `.vaultctl` (Argon2id with 64 MiB, t=3, p=1, then AES-256-GCM) holds the recovery key,
   replication state and replica credentials. It is a testing aid for the CLI; the
   Android app keeps its keys in the Keystore instead. Do not use the CLI passphrase file
