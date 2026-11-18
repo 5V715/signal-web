@@ -882,7 +882,8 @@ async fn cmd_restore(dir: &Path, recovery_key: Option<String>, from: Kind) -> R<
     let rk = RecoveryKey::parse(&rk_text)?;
     let entry = kind_to_entry(&from, &[])?;
     let pass = passphrase(true)?;
-    let source = connect(&entry.cfg, false).await?;
+    // The source stays configured as a replica: probe it as `replica add` does.
+    let source = connect(&entry.cfg, true).await?;
     let rid = ReplicaId(entry.id.clone());
 
     // Everything is built in a sibling staging directory and moved into place only after
@@ -920,6 +921,13 @@ async fn cmd_restore(dir: &Path, recovery_key: Option<String>, from: Kind) -> R<
                 dir.display()
             ),
         });
+    }
+    // Make the rename itself durable (DIR now holds the restored vault either way).
+    if let Err(e) = std::fs::File::open(parent).and_then(|f| f.sync_all()) {
+        return fail(format!(
+            "restored into {}, but syncing its parent directory failed: {e}",
+            dir.display()
+        ));
     }
     println!("Secrets file written; the source is kept as a replica.");
     Ok(0)

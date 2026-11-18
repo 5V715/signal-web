@@ -394,3 +394,49 @@ fn failed_restore_leaves_target_untouched() {
     assert!(!r.exists());
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
 }
+
+/// `restore` probes the source's conditional writes like `replica add` does: the
+/// source is kept as a replica, so a provider ignoring preconditions is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_probes_source_conditional_writes() {
+    use container::backend::{WebDavBackend, WebDavConfig};
+    use container::engine::Container;
+    let dav = mock_webdav::MockWebDav::start(mock_webdav::Mode::IgnoreConditions);
+    let b = WebDavBackend::new(WebDavConfig {
+        base_url: dav.base_url(),
+        username: mock_webdav::USER.into(),
+        password: zeroize::Zeroizing::new(mock_webdav::PASSWORD.into()),
+        allow_insecure_http: false,
+        extra_root_ca_pem: None,
+    })
+    .unwrap();
+    let (_c, rk) = Container::create(b, &mut rand::rng()).await.unwrap();
+    let rk = rk.to_display().to_string();
+    let url = dav.base_url();
+    tokio::task::spawn_blocking(move || {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = tmp.path().join("restored");
+        let o = run(
+            &r,
+            &[
+                ("VAULTCTL_WEBDAV_PASSWORD", mock_webdav::PASSWORD),
+                ("VAULTCTL_RECOVERY_KEY", &rk),
+            ],
+            &[
+                "restore",
+                "webdav",
+                "--id",
+                "dav",
+                "--url",
+                &url,
+                "--username",
+                mock_webdav::USER,
+            ],
+        );
+        assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+        assert!(!r.exists());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    })
+    .await
+    .unwrap();
+}
