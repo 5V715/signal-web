@@ -5,6 +5,7 @@ pub mod chat;
 pub mod net;
 pub mod provision;
 pub mod store;
+pub mod stores;
 
 /// Errors surfaced by the core library.
 #[derive(Debug, thiserror::Error)]

@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! libsignal store implementations backed by the [`EncryptedStore`].
+//!
+//! One [`ProtocolStores`] serves one identity (ACI or PNI); records live in
+//! namespaces `<prefix>.identity`, `.prekey`, `.signed`, `.kyber`,
+//! `.kyberseen`, `.session`, `.senderkey`. libsignal's own serialized record
+//! bytes are the stored values.
+//!
+//! libsignal's decrypt entry points take several `&mut dyn Store` arguments at
+//! once, so `ProtocolStores` is a cheap `Clone` (shared `Rc` handle): pass a
+//! clone for each argument.
+//!
+//! Trust policy (mirrors Signal Desktop): receiving is always trusted; sending
+//! is trusted on first use or when the stored key matches. `save_identity`
+//! overwrites on change and reports `ReplacedExisting`; callers (Task 10)
+//! surface key-change events from that return value.
+//!
+//! Kyber: one-time keys are deleted when used. Last-resort keys (saved with
+//! [`ProtocolStores::save_last_resort_kyber_pre_key`]) are kept, and every
+//! `(kyber id, signed pre-key id, base key)` is recorded so a replay of the
+//! same pre-key message is rejected.
+
+use crate::CoreError;
+use crate::store::{EncryptedStore, KvBackend};
+use async_trait::async_trait;
+use libsignal_protocol::{
+    CiphertextMessageType, Direction, GenericSignedPreKey, IdentityChange, IdentityKey,
+    IdentityKeyPair, IdentityKeyStore, KyberPreKeyId, KyberPreKeyRecord, KyberPreKeyStore,
+    PreKeyId, PreKeyRecord, PreKeyStore, ProtocolAddress, PublicKey, SenderKeyRecord,
+    SenderKeyStore, SessionRecord, SessionStore, SignalProtocolError, SignedPreKeyId,
+    SignedPreKeyRecord, SignedPreKeyStore,
+};
+use serde::{Deserialize, Serialize};
+use std::rc::Rc;
+use uuid::Uuid;
+
+type Result<T> = std::result::Result<T, SignalProtocolError>;
+
+/// Which identity a [`ProtocolStores`] serves; selects the namespace prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityScope {
+    Aci,
+    Pni,
+}
+
+impl IdentityScope {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Aci => "aci",
+            Self::Pni => "pni",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct KyberEntry {
+    record: Vec<u8>,
+    last_resort: bool,
+}
+
+pub struct ProtocolStores<B: KvBackend + Clone> {
+    store: Rc<EncryptedStore<B>>,
+    scope: IdentityScope,
+    identity: IdentityKeyPair,
+    registration_id: u32,
+}
+
+impl<B: KvBackend + Clone> Clone for ProtocolStores<B> {
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            scope: self.scope,
+            identity: self.identity,
+            registration_id: self.registration_id,
+        }
+    }
+}
+
+/// Map a storage failure to a protocol error. `CoreError` messages never carry
+/// key material (store keys are hashed, values encrypted).
+fn st(e: CoreError) -> SignalProtocolError {
+    SignalProtocolError::InvalidState("store", e.to_string())
+}
+
+fn bad(what: &'static str) -> SignalProtocolError {
+    SignalProtocolError::InvalidState("store", format!("{what}: corrupt record"))
+}
+
+impl<B: KvBackend + Clone> ProtocolStores<B> {
+    pub fn new(
+        store: Rc<EncryptedStore<B>>,
+        scope: IdentityScope,
+        identity: IdentityKeyPair,
+        registration_id: u32,
+    ) -> Self {
+        Self {
+            store,
+            scope,
+            identity,
+            registration_id,
+        }
+    }
+
+    fn ns(&self, kind: &str) -> String {
+        format!("{}.{kind}", self.scope.prefix())
+    }
+
+    async fn get_bytes(&self, kind: &str, key: &str) -> Result<Option<Vec<u8>>> {
+        self.store
+            .get::<Vec<u8>>(&self.ns(kind), key)
+            .await
+            .map_err(st)
+    }
+
+    async fn put_bytes(&self, kind: &str, key: &str, v: &Vec<u8>) -> Result<()> {
+        self.store.put(&self.ns(kind), key, v).await.map_err(st)
+    }
+
+    /// Save a last-resort Kyber pre-key: it is never deleted on use; replays
+    /// are detected instead.
+    pub async fn save_last_resort_kyber_pre_key(
+        &self,
+        id: KyberPreKeyId,
+        record: &KyberPreKeyRecord,
+    ) -> Result<()> {
+        self.put_kyber(id, record, true).await
+    }
+
+    async fn put_kyber(
+        &self,
+        id: KyberPreKeyId,
+        record: &KyberPreKeyRecord,
+        last_resort: bool,
+    ) -> Result<()> {
+        let entry = KyberEntry {
+            record: record.serialize()?,
+            last_resort,
+        };
+        self.store
+            .put(&self.ns("kyber"), &id.to_string(), &entry)
+            .await
+            .map_err(st)
+    }
+}
+
+#[async_trait(?Send)]
+impl<B: KvBackend + Clone> IdentityKeyStore for ProtocolStores<B> {
+    async fn get_identity_key_pair(&self) -> Result<IdentityKeyPair> {
+        Ok(self.identity)
+    }
+
+    async fn get_local_registration_id(&self) -> Result<u32> {
+        Ok(self.registration_id)
+    }
+
+    async fn save_identity(
+        &mut self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> Result<IdentityChange> {
+        let key = address.to_string();
+        let new = identity.serialize().to_vec();
+        let old = self.get_bytes("identity", &key).await?;
+        match old {
+            Some(o) if o == new => Ok(IdentityChange::NewOrUnchanged),
+            other => {
+                self.put_bytes("identity", &key, &new).await?;
+                Ok(IdentityChange::from_changed(other.is_some()))
+            }
+        }
+    }
+
+    async fn is_trusted_identity(
+        &self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+        direction: Direction,
+    ) -> Result<bool> {
+        if direction == Direction::Receiving {
+            return Ok(true);
+        }
+        match self.get_bytes("identity", &address.to_string()).await? {
+            None => Ok(true),
+            Some(stored) => Ok(stored == identity.serialize().as_ref()),
+        }
+    }
+
+    async fn get_identity(&self, address: &ProtocolAddress) -> Result<Option<IdentityKey>> {
+        match self.get_bytes("identity", &address.to_string()).await? {
+            None => Ok(None),
+            Some(b) => Ok(Some(IdentityKey::decode(&b)?)),
+        }
+    }
+}
+
+#[async_trait(?Send)]
+impl<B: KvBackend + Clone> PreKeyStore for ProtocolStores<B> {
+    async fn get_pre_key(&self, id: PreKeyId) -> Result<PreKeyRecord> {
+        match self.get_bytes("prekey", &id.to_string()).await? {
+            Some(b) => PreKeyRecord::deserialize(&b),
+            None => Err(SignalProtocolError::InvalidPreKeyId),
+        }
+    }
+
+    async fn save_pre_key(&mut self, id: PreKeyId, record: &PreKeyRecord) -> Result<()> {
+        self.put_bytes("prekey", &id.to_string(), &record.serialize()?)
+            .await
+    }
+
+    async fn remove_pre_key(&mut self, id: PreKeyId) -> Result<()> {
+        self.store
+            .delete(&self.ns("prekey"), &id.to_string())
+            .await
+            .map_err(st)
+    }
+}
+
+#[async_trait(?Send)]
+impl<B: KvBackend + Clone> SignedPreKeyStore for ProtocolStores<B> {
+    async fn get_signed_pre_key(&self, id: SignedPreKeyId) -> Result<SignedPreKeyRecord> {
+        match self.get_bytes("signed", &id.to_string()).await? {
+            Some(b) => SignedPreKeyRecord::deserialize(&b),
+            None => Err(SignalProtocolError::InvalidSignedPreKeyId),
+        }
+    }
+
+    async fn save_signed_pre_key(
+        &mut self,
+        id: SignedPreKeyId,
+        record: &SignedPreKeyRecord,
+    ) -> Result<()> {
+        self.put_bytes("signed", &id.to_string(), &record.serialize()?)
+            .await
+    }
+}
+
+#[async_trait(?Send)]
+impl<B: KvBackend + Clone> KyberPreKeyStore for ProtocolStores<B> {
+    async fn get_kyber_pre_key(&self, id: KyberPreKeyId) -> Result<KyberPreKeyRecord> {
+        match self
+            .store
+            .get::<KyberEntry>(&self.ns("kyber"), &id.to_string())
+            .await
+            .map_err(st)?
+        {
+            Some(e) => KyberPreKeyRecord::deserialize(&e.record),
+            None => Err(SignalProtocolError::InvalidKyberPreKeyId),
+        }
+    }
+
+    async fn save_kyber_pre_key(
+        &mut self,
+        id: KyberPreKeyId,
+        record: &KyberPreKeyRecord,
+    ) -> Result<()> {
+        self.put_kyber(id, record, false).await
+    }
+
+    async fn mark_kyber_pre_key_used(
+        &mut self,
+        id: KyberPreKeyId,
+        ec_id: SignedPreKeyId,
+        base_key: &PublicKey,
+    ) -> Result<()> {
+        let kid = id.to_string();
+        let entry = self
+            .store
+            .get::<KyberEntry>(&self.ns("kyber"), &kid)
+            .await
+            .map_err(st)?
+            .ok_or(SignalProtocolError::InvalidKyberPreKeyId)?;
+        if !entry.last_resort {
+            return self.store.delete(&self.ns("kyber"), &kid).await.map_err(st);
+        }
+        let seen_key = format!("{kid}.{ec_id}");
+        let base = base_key.serialize().to_vec();
+        let mut seen: Vec<Vec<u8>> = self
+            .store
+            .get(&self.ns("kyberseen"), &seen_key)
+            .await
+            .map_err(st)?
+            .unwrap_or_default();
+        if seen.contains(&base) {
+            return Err(SignalProtocolError::InvalidMessage(
+                CiphertextMessageType::PreKey,
+                "reused base key".to_owned(),
+            ));
+        }
+        seen.push(base);
+        self.store
+            .put(&self.ns("kyberseen"), &seen_key, &seen)
+            .await
+            .map_err(st)
+    }
+}
+
+#[async_trait(?Send)]
+impl<B: KvBackend + Clone> SessionStore for ProtocolStores<B> {
+    async fn load_session(&self, address: &ProtocolAddress) -> Result<Option<SessionRecord>> {
+        match self.get_bytes("session", &address.to_string()).await? {
+            Some(b) => Ok(Some(
+                SessionRecord::deserialize(&b).map_err(|_| bad("session"))?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    async fn store_session(
+        &mut self,
+        address: &ProtocolAddress,
+        record: &SessionRecord,
+    ) -> Result<()> {
+        self.put_bytes("session", &address.to_string(), &record.serialize()?)
+            .await
+    }
+}
+
+#[async_trait(?Send)]
+impl<B: KvBackend + Clone> SenderKeyStore for ProtocolStores<B> {
+    async fn store_sender_key(
+        &mut self,
+        sender: &ProtocolAddress,
+        distribution_id: Uuid,
+        record: &SenderKeyRecord,
+    ) -> Result<()> {
+        self.put_bytes(
+            "senderkey",
+            &format!("{sender}.{distribution_id}"),
+            &record.serialize()?,
+        )
+        .await
+    }
+
+    async fn load_sender_key(
+        &mut self,
+        sender: &ProtocolAddress,
+        distribution_id: Uuid,
+    ) -> Result<Option<SenderKeyRecord>> {
+        match self
+            .get_bytes("senderkey", &format!("{sender}.{distribution_id}"))
+            .await?
+        {
+            Some(b) => Ok(Some(
+                SenderKeyRecord::deserialize(&b).map_err(|_| bad("sender key"))?,
+            )),
+            None => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::generate_prekeys;
+    use crate::provision::SystemRng;
+    use crate::store::{MemoryBackend, crypto::TEST_PARAMS};
+    use futures::executor::block_on;
+    use libsignal_protocol::{
+        CiphertextMessage, DeviceId, KeyPair, PreKeyBundle, Timestamp, message_decrypt,
+        message_encrypt, process_prekey_bundle,
+    };
+    use std::time::SystemTime;
+
+    type Stores = ProtocolStores<MemoryBackend>;
+
+    struct Party {
+        stores: Stores,
+        idk: IdentityKeyPair,
+        addr: ProtocolAddress,
+        backend: MemoryBackend,
+        signed: SignedPreKeyRecord,
+        ec: PreKeyRecord,
+        kyber: KyberPreKeyRecord,
+    }
+
+    fn addr(name: &str) -> ProtocolAddress {
+        ProtocolAddress::new(name.into(), DeviceId::try_from(1u32).unwrap())
+    }
+
+    async fn party_with(name: &str, scope: IdentityScope, backend: MemoryBackend) -> Party {
+        let mut rng = SystemRng;
+        let identity = IdentityKeyPair::generate(&mut rng);
+        let es = Rc::new(
+            EncryptedStore::create_with(backend.clone(), "pw", TEST_PARAMS)
+                .await
+                .unwrap(),
+        );
+        let mut stores = ProtocolStores::new(es, scope, identity, 42);
+        let kp = KeyPair::generate(&mut rng);
+        let sig = identity
+            .private_key()
+            .calculate_signature(&kp.public_key.serialize(), &mut rng)
+            .unwrap();
+        let signed = SignedPreKeyRecord::new(
+            SignedPreKeyId::from(7),
+            Timestamp::from_epoch_millis(1),
+            &kp,
+            &sig,
+        );
+        let (ecs, kys) = generate_prekeys(&identity, 100, 200, 1, &mut rng).unwrap();
+        let (ec, kyber) = (ecs[0].clone(), kys[0].clone());
+        stores
+            .save_signed_pre_key(signed.id().unwrap(), &signed)
+            .await
+            .unwrap();
+        stores.save_pre_key(ec.id().unwrap(), &ec).await.unwrap();
+        stores
+            .save_kyber_pre_key(kyber.id().unwrap(), &kyber)
+            .await
+            .unwrap();
+        Party {
+            stores,
+            idk: identity,
+            addr: addr(name),
+            backend,
+            signed,
+            ec,
+            kyber,
+        }
+    }
+
+    async fn party(name: &str) -> Party {
+        party_with(name, IdentityScope::Aci, MemoryBackend::new()).await
+    }
+
+    fn bundle(p: &Party) -> PreKeyBundle {
+        let idk = p.idk;
+        PreKeyBundle::new(
+            42,
+            p.addr.device_id(),
+            Some((p.ec.id().unwrap(), p.ec.public_key().unwrap())),
+            p.signed.id().unwrap(),
+            p.signed.public_key().unwrap(),
+            p.signed.signature().unwrap(),
+            p.kyber.id().unwrap(),
+            p.kyber.public_key().unwrap(),
+            p.kyber.signature().unwrap(),
+            *idk.identity_key(),
+        )
+        .unwrap()
+    }
+
+    async fn decrypt(me: &Party, from: &ProtocolAddress, m: &CiphertextMessage) -> Result<Vec<u8>> {
+        message_decrypt(
+            m,
+            from,
+            &me.addr,
+            &mut me.stores.clone(),
+            &mut me.stores.clone(),
+            &mut me.stores.clone(),
+            &me.stores.clone(),
+            &mut me.stores.clone(),
+            &mut SystemRng,
+        )
+        .await
+    }
+
+    async fn encrypt(me: &Party, to: &ProtocolAddress, text: &[u8]) -> CiphertextMessage {
+        message_encrypt(
+            text,
+            to,
+            &me.addr,
+            &mut me.stores.clone(),
+            &mut me.stores.clone(),
+            SystemTime::now(),
+            &mut SystemRng,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn establish(alice: &Party, bob: &Party) {
+        process_prekey_bundle(
+            &bob.addr,
+            &alice.addr,
+            &mut alice.stores.clone(),
+            &mut alice.stores.clone(),
+            &bundle(bob),
+            SystemTime::now(),
+            &mut SystemRng,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn session_roundtrip_between_two_stores() {
+        block_on(async {
+            let alice = party("alice").await;
+            let bob = party("bob").await;
+            establish(&alice, &bob).await;
+            let m = encrypt(&alice, &bob.addr, b"hello bob").await;
+            assert!(matches!(m, CiphertextMessage::PreKeySignalMessage(_)));
+            assert_eq!(decrypt(&bob, &alice.addr, &m).await.unwrap(), b"hello bob");
+            // One-time keys were consumed.
+            assert!(bob.stores.get_pre_key(bob.ec.id().unwrap()).await.is_err());
+            assert!(
+                bob.stores
+                    .get_kyber_pre_key(bob.kyber.id().unwrap())
+                    .await
+                    .is_err()
+            );
+            // Reply flows back through the persisted session.
+            let r = encrypt(&bob, &alice.addr, b"hi alice").await;
+            assert_eq!(decrypt(&alice, &bob.addr, &r).await.unwrap(), b"hi alice");
+            assert!(
+                bob.stores
+                    .load_session(&alice.addr)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        });
+    }
+
+    #[test]
+    fn kyber_prekey_marked_used() {
+        block_on(async {
+            let mut p = party("bob").await;
+            let id = p.kyber.id().unwrap();
+            let base = KeyPair::generate(&mut SystemRng).public_key;
+            p.stores
+                .mark_kyber_pre_key_used(id, p.signed.id().unwrap(), &base)
+                .await
+                .unwrap();
+            assert!(matches!(
+                p.stores.get_kyber_pre_key(id).await,
+                Err(SignalProtocolError::InvalidKyberPreKeyId)
+            ));
+            // Unknown key id is an error, not a silent success.
+            assert!(
+                p.stores
+                    .mark_kyber_pre_key_used(id, p.signed.id().unwrap(), &base)
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn last_resort_kyber_survives_use_and_rejects_replay() {
+        block_on(async {
+            let mut p = party("bob").await;
+            let id = p.kyber.id().unwrap();
+            let sid = p.signed.id().unwrap();
+            p.stores
+                .save_last_resort_kyber_pre_key(id, &p.kyber)
+                .await
+                .unwrap();
+            let b1 = KeyPair::generate(&mut SystemRng).public_key;
+            let b2 = KeyPair::generate(&mut SystemRng).public_key;
+            p.stores
+                .mark_kyber_pre_key_used(id, sid, &b1)
+                .await
+                .unwrap();
+            assert!(p.stores.get_kyber_pre_key(id).await.is_ok());
+            assert!(matches!(
+                p.stores.mark_kyber_pre_key_used(id, sid, &b1).await,
+                Err(SignalProtocolError::InvalidMessage(..))
+            ));
+            // A different base key is fine.
+            p.stores
+                .mark_kyber_pre_key_used(id, sid, &b2)
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn identity_change_is_detected() {
+        block_on(async {
+            let mut p = party("me").await;
+            let peer = addr("peer");
+            let k1 = *IdentityKeyPair::generate(&mut SystemRng).identity_key();
+            let k2 = *IdentityKeyPair::generate(&mut SystemRng).identity_key();
+            // TOFU: unknown is trusted.
+            assert!(
+                p.stores
+                    .is_trusted_identity(&peer, &k1, Direction::Sending)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                p.stores.save_identity(&peer, &k1).await.unwrap(),
+                IdentityChange::NewOrUnchanged
+            );
+            assert_eq!(
+                p.stores.save_identity(&peer, &k1).await.unwrap(),
+                IdentityChange::NewOrUnchanged
+            );
+            assert!(
+                p.stores
+                    .is_trusted_identity(&peer, &k1, Direction::Sending)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !p.stores
+                    .is_trusted_identity(&peer, &k2, Direction::Sending)
+                    .await
+                    .unwrap()
+            );
+            // Incoming messages are accepted (Desktop semantics).
+            assert!(
+                p.stores
+                    .is_trusted_identity(&peer, &k2, Direction::Receiving)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                p.stores.save_identity(&peer, &k2).await.unwrap(),
+                IdentityChange::ReplacedExisting
+            );
+            assert_eq!(p.stores.get_identity(&peer).await.unwrap(), Some(k2));
+        });
+    }
+
+    #[test]
+    fn pni_and_aci_namespaces_are_separate() {
+        block_on(async {
+            let backend = MemoryBackend::new();
+            let aci = party_with("me", IdentityScope::Aci, backend.clone()).await;
+            let es = aci.stores.store.clone();
+            let mut pni = ProtocolStores::new(
+                es,
+                IdentityScope::Pni,
+                IdentityKeyPair::generate(&mut SystemRng),
+                43,
+            );
+            let id = aci.ec.id().unwrap();
+            assert!(aci.stores.get_pre_key(id).await.is_ok());
+            assert!(pni.get_pre_key(id).await.is_err());
+            let peer = addr("peer");
+            let k = *IdentityKeyPair::generate(&mut SystemRng).identity_key();
+            pni.save_identity(&peer, &k).await.unwrap();
+            assert_eq!(aci.stores.get_identity(&peer).await.unwrap(), None);
+            assert_eq!(pni.get_identity(&peer).await.unwrap(), Some(k));
+        });
+    }
+
+    #[test]
+    fn store_survives_lock_and_unlock() {
+        block_on(async {
+            let alice = party("alice").await;
+            let bob = party("bob").await;
+            establish(&alice, &bob).await;
+            let m = encrypt(&alice, &bob.addr, b"one").await;
+            assert_eq!(decrypt(&bob, &alice.addr, &m).await.unwrap(), b"one");
+
+            // Lock (drop) and re-open both with the same backend + passphrase.
+            let reopen = |p: &Party| {
+                let backend = p.backend.clone();
+                let idk = p.idk;
+                async move {
+                    let es = Rc::new(EncryptedStore::unlock(backend, "pw").await.unwrap());
+                    ProtocolStores::new(es, IdentityScope::Aci, idk, 42)
+                }
+            };
+            let alice2 = Party {
+                stores: reopen(&alice).await,
+                ..alice
+            };
+            let bob2 = Party {
+                stores: reopen(&bob).await,
+                ..bob
+            };
+            let m = encrypt(&alice2, &bob2.addr, b"two").await;
+            assert_eq!(decrypt(&bob2, &alice2.addr, &m).await.unwrap(), b"two");
+            let r = encrypt(&bob2, &alice2.addr, b"three").await;
+            assert_eq!(decrypt(&alice2, &bob2.addr, &r).await.unwrap(), b"three");
+        });
+    }
+}

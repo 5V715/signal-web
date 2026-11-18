@@ -35,6 +35,7 @@ libsignal-core = { git = "https://github.com/signalapp/libsignal", tag = "v0.108
 # libsignal's CryptoRng comes from rand_core 0.9 (the rest of this crate uses rand 0.8).
 rand_core09 = { package = "rand_core", version = "0.9" }
 percent-encoding = "2"
+uuid = "1.5"
 # Backs SystemRng (rand_core 0.9 CryptoRng) on every target.
 getrandom03 = { package = "getrandom", version = "0.3" }
 
