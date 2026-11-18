@@ -440,13 +440,9 @@ async fn diverged_replica_not_overwritten() {
         }
         _ => unreachable!(),
     }
-    // Nothing was overwritten or deleted. (Segments the primary has may have been
-    // added: they are encrypted and harmless, but the manifest is untouched.)
+    // Nothing was written, overwritten or deleted.
     for (b, snap) in [&ahead, &same, &foreign].into_iter().zip(&snaps) {
-        let now = snapshot(b).await;
-        for obj in snap {
-            assert!(now.contains(obj), "object {} changed or vanished", obj.0);
-        }
+        assert_eq!(&snapshot(b).await, snap);
     }
 
     // A replica that the vault itself synced, then forked by another writer at a
@@ -1234,4 +1230,55 @@ async fn restore_with_max_seq_mark_does_not_overflow() {
         .await
         .unwrap();
     assert_eq!(rep.seq, u64::MAX);
+}
+
+/// A primary whose header does not carry the manifest's wrapped CRK is refused
+/// before anything reaches a replica.
+#[tokio::test]
+async fn primary_header_must_match_manifest() {
+    let (pb, c, _) = primary(32).await;
+    let foreign = MemoryBackend::new();
+    Container::create(foreign.clone(), &mut rng(33))
+        .await
+        .unwrap();
+    let fh = foreign.get("header").await.unwrap().unwrap().0;
+    overwrite(&pb, "header", &fh).await;
+    let rep = MemoryBackend::new();
+    let mut set = ReplicaSet::new(
+        Arc::new(pb),
+        vec![(id("r"), Arc::new(rep.clone()))],
+        ReplicaState::default(),
+    );
+    let st = set.replicate_once(&mkey(&c), ok).await;
+    assert!(
+        matches!(outcome(&st, "r"), ReplicaOutcome::Failed { .. }),
+        "{st:?}"
+    );
+    assert!(snapshot(&rep).await.is_empty());
+}
+
+/// A replica holding a manifest but no header is classified first: if it is
+/// diverged, it does not get our header.
+#[tokio::test]
+async fn diverged_replica_without_header_gets_no_header() {
+    let (pb, c, _) = primary(34).await;
+    let foreign = MemoryBackend::new();
+    Container::create(foreign.clone(), &mut rng(35))
+        .await
+        .unwrap();
+    let rep = MemoryBackend::new();
+    let fm = foreign.get("manifest").await.unwrap().unwrap().0;
+    rep.put_if_absent("manifest", &fm).await.unwrap();
+    let mut set = ReplicaSet::new(
+        Arc::new(pb),
+        vec![(id("r"), Arc::new(rep.clone()))],
+        ReplicaState::default(),
+    );
+    let st = set.replicate_once(&mkey(&c), ok).await;
+    assert!(
+        matches!(outcome(&st, "r"), ReplicaOutcome::Diverged { .. }),
+        "{st:?}"
+    );
+    assert!(rep.get("header").await.unwrap().is_none());
+    assert_eq!(snapshot(&rep).await, vec![("manifest".to_string(), fm)]);
 }

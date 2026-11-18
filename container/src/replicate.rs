@@ -6,8 +6,9 @@
 //! CRK, no plaintext identifiers), encrypted `seg/` objects and the sealed `manifest`.
 //!
 //! [`ReplicaSet::replicate_once`] brings every replica to the primary's current
-//! manifest, each replica independently and concurrently, in two phases: (1) header,
-//! classification of the replica's manifest and upload of the segments it lacks;
+//! manifest, each replica independently and concurrently, in two phases: (1)
+//! classification of the replica's header and manifest (a diverged replica is left
+//! untouched), then our header if it has none and upload of the segments it lacks;
 //! then the caller's persist hook stores the marks about to be written
 //! ([`ReplicaRecord::in_flight`]); (2) the manifest with compare-and-swap, a re-read
 //! of the replica's manifest, and only then deletion of unreferenced segments. It is
@@ -103,8 +104,8 @@ pub enum ReplicaOutcome {
     },
     /// The replica holds a manifest that is newer than, forks from, or does not
     /// belong to the primary's container (`replica_seq` is `None` if it cannot be
-    /// opened). Its manifest and segments were left alone (segments of the primary
-    /// may have been added); see [`ReplicaSet::adopt_diverged`].
+    /// opened). Nothing was written to it (header, manifest, segments); see
+    /// [`ReplicaSet::adopt_diverged`].
     Diverged {
         replica_seq: Option<u64>,
         primary_seq: u64,
@@ -343,6 +344,12 @@ async fn read_source(primary: &dyn ContainerBackend, key: &[u8; 32]) -> Result<S
         .await?
         .ok_or_else(|| Error::Format("no manifest".into()))?;
     let m = manifest::open(&sealed, key)?;
+    // Never spread a header that does not belong to the manifest it travels with.
+    if decode_header(&header)?.recovery_wrapped_crk != m.recovery_wrapped_crk {
+        return Err(Error::Format(
+            "primary header does not match its manifest".into(),
+        ));
+    }
     Ok(Source {
         header,
         mark: HighWater {
@@ -444,26 +451,26 @@ async fn prepare(
             observed,
         })
     };
-    // 1. Header (written once). It is compared by the wrapped CRK it carries.
+    // 1. Classify before writing anything: the header (compared by the wrapped CRK
+    // it carries), then the manifest. A diverged replica gets nothing from us, not
+    // even our header.
     // TODO(recovery-key rotation): rotation changes the wrapped CRK; replicas' headers
     // will then need an explicit update instead of being reported diverged.
     let mut header_etag = None;
     let mut header_adopted = None;
-    if replica.put_if_absent(HEADER, &source.header).await? == PutOutcome::Conflict {
-        let Some((h, etag)) = replica.get(HEADER).await? else {
-            return Err(Error::Io("replica header changed concurrently".into()));
-        };
+    let replica_header = replica.get(HEADER).await?;
+    if let Some((h, etag)) = &replica_header {
         let ours =
-            decode_header(&h).is_ok_and(|b| b.recovery_wrapped_crk == source.recovery_wrapped_crk);
+            decode_header(h).is_ok_and(|b| b.recovery_wrapped_crk == source.recovery_wrapped_crk);
         if !ours {
             let observed = ObservedMark::Header {
-                hash: manifest::hash(&h),
+                hash: manifest::hash(h),
             };
             if rec.adopt != Some(observed) {
                 return Ok(diverged(None, observed));
             }
             // Replaced in phase two, after the persist hook ran.
-            header_etag = Some(etag);
+            header_etag = Some(etag.clone());
             header_adopted = Some((observed, false));
         }
     }
@@ -473,7 +480,6 @@ async fn prepare(
         let etag = current.map(|(_, e)| e);
         (Some(etag), None, None, header_adopted)
     } else {
-        // Decide about the manifest before uploading anything else.
         match classify(current, source, rec, floor, key)? {
             Plan::Diverged(s, o) => return Ok(diverged(s, o)),
             Plan::InSync => (None, None, None, None),
@@ -485,7 +491,16 @@ async fn prepare(
             } => (Some(etag), rollback, promote, adopted),
         }
     };
-    // 2. Segments listed in the primary's manifest that the replica lacks.
+    // 2. The header (written once), if the replica has none yet.
+    if replica_header.is_none()
+        && replica.put_if_absent(HEADER, &source.header).await? == PutOutcome::Conflict
+    {
+        match replica.get(HEADER).await? {
+            Some((h, _)) if h == source.header => {}
+            _ => return Err(Error::Io("replica header changed concurrently".into())),
+        }
+    }
+    // 3. Segments listed in the primary's manifest that the replica lacks.
     let present = replica.list(SEG_PREFIX).await?;
     let have: HashSet<&String> = present.iter().collect();
     let mut uploaded = 0;
@@ -519,13 +534,13 @@ async fn commit(
     source: &Source,
     r: Ready,
 ) -> Result<ReplicaOutcome> {
-    // 3a. Confirmed adoption of a foreign container: its header first (CAS).
+    // 4a. Confirmed adoption of a foreign container: its header first (CAS).
     if let Some(etag) = &r.header_etag
         && replica.put_if_match(HEADER, &source.header, etag).await? == PutOutcome::Conflict
     {
         return Ok(failed("replica header changed concurrently"));
     }
-    // 3b. Manifest with compare-and-swap against what was classified.
+    // 4b. Manifest with compare-and-swap against what was classified.
     if let Some(etag) = &r.write {
         let outcome = match etag {
             None => replica.put_if_absent(MANIFEST, &source.sealed).await?,
@@ -535,7 +550,7 @@ async fn commit(
             return Ok(failed("replica manifest changed concurrently"));
         }
     }
-    // 4. Unreferenced segments, only if the replica still serves our manifest.
+    // 5. Unreferenced segments, only if the replica still serves our manifest.
     match replica.get(MANIFEST).await? {
         Some((m, _)) if bool::from(manifest::hash(&m).ct_eq(&source.mark.hash)) => {}
         _ => return Ok(failed("replica manifest changed concurrently")),
