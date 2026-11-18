@@ -98,6 +98,41 @@ test("retry_pair_is_forwarded_once_after_a_close", async () => {
   assert.deepEqual(w.sent, [{ t: "pair" }]);
 });
 
+test("confirm_forwarded_only_on_compare_screen", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "pairState", state: "pairing" });
+  // No code shown yet: nothing to confirm or cancel.
+  r.act({ t: "confirmSas" });
+  r.act({ t: "cancelPairing" });
+  assert.deepEqual(w.sent, []);
+  w.emit({ t: "pairSas", sas: "123456" });
+  w.emit({ t: "pairState", state: "awaitingApproval" });
+  r.act({ t: "confirmSas", sas: "000000" }); // extra fields are dropped
+  assert.deepEqual(w.sent, [{ t: "confirmSas" }]);
+  r.act({ t: "cancelPairing" });
+  assert.deepEqual(w.sent, [{ t: "confirmSas" }, { t: "cancelPairing" }]);
+  // Once closed: no more.
+  w.emit({ t: "pairState", state: "closed", reason: "denied" });
+  r.act({ t: "confirmSas" });
+  r.act({ t: "cancelPairing" });
+  assert.equal(w.sent.length, 2);
+  // A new pairing: code needed again before confirming.
+  r.act({ t: "retryPair" });
+  w.emit({ t: "pairState", state: "pairing" });
+  r.act({ t: "confirmSas" });
+  assert.deepEqual(w.sent.at(-1), { t: "pair" });
+  // Not on other screens.
+  w.emit({ t: "pairSas", sas: "123456" });
+  w.emit({ t: "state", state: "chats" });
+  r.act({ t: "confirmSas" });
+  r.act({ t: "cancelPairing" });
+  assert.deepEqual(w.sent.at(-1), { t: "pair" });
+});
+
 test("pair_events_reach_the_renderer_only_on_the_pair_screen", async () => {
   const env = fakeEnv();
   await S.startShell(env);

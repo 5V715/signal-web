@@ -17,6 +17,22 @@ test("valid_actions_are_accepted_and_stripped", () => {
   assert.deepEqual(parseRendererAction({ t: "startLinking" }), { t: "startLinking" });
   assert.deepEqual(parseRendererAction({ t: "startLinking", deviceName: "My PC" }), { t: "startLinking", deviceName: "My PC" });
   assert.deepEqual(parseRendererAction({ t: "lock" }), { t: "lock" });
+  assert.deepEqual(parseRendererAction({ t: "confirmSas", sas: "123456" }), { t: "confirmSas" });
+  assert.deepEqual(parseRendererAction({ t: "cancelPairing", x: 1 }), { t: "cancelPairing" });
+});
+
+test("sas_decision_actions_are_strict", () => {
+  for (const bad of [{ t: "confirmsas" }, { t: "confirmSas " }, { t: "ConfirmSas" }, { t: "cancel" },
+    Object.create({ t: "confirmSas" }), { t: ["confirmSas"] }]) {
+    assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+    assert.equal(parseShellCommand(bad), null, JSON.stringify(bad));
+  }
+  assert.deepEqual(parseShellCommand({ t: "confirmSas", y: 2 }), { t: "confirmSas" });
+  assert.deepEqual(parseShellCommand({ t: "cancelPairing" }), { t: "cancelPairing" });
+  // Prototype keys are not own fields.
+  const o = Object.create({ extra: 1 });
+  o.t = "confirmSas";
+  assert.deepEqual(parseRendererAction(o), { t: "confirmSas" });
 });
 
 test("invalid_actions_are_dropped", () => {

@@ -94,17 +94,36 @@ impl V {
         (client, seen)
     }
 
-    /// Pair and wait for the vault's approval.
+    /// Pair, confirm the code locally once shown, and wait for Active.
     fn pair(&mut self) -> (VC, Seen) {
         let (c, seen) = self.new_client(crate::remote::PING_INTERVAL_MS);
+        self.confirm_and_wait_active(&c, &seen);
+        (c, seen)
+    }
+
+    /// The user clicks "Codes match" once the code is shown; wait for Active.
+    fn confirm_and_wait_active(&mut self, c: &VC, seen: &Seen) {
+        let s = seen.clone();
+        run(
+            &mut self.pool,
+            &self.st,
+            eventually("sas shown", move || !s.sas.borrow().is_empty()),
+        );
+        c.confirm_sas().unwrap();
         let s = seen.clone();
         run(
             &mut self.pool,
             &self.st,
             eventually("active", move || s.has(&PairState::Active)),
         );
-        (c, seen)
     }
+}
+
+/// Sleep (real time) on the pool.
+fn settle(v: &mut V, ms: u64) {
+    run(&mut v.pool, &v.st, async move {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    });
 }
 
 /// The link flow of `link()` over an already active vault client.
@@ -378,6 +397,224 @@ fn nothing_is_accepted_before_approval_and_denial_closes() {
 }
 
 #[test]
+fn active_requires_local_sas_confirmation() {
+    let mut v = venv();
+    let (c, seen) = v.new_client(crate::remote::PING_INTERVAL_MS);
+    let st = v.st.approver.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("vault approved", move || {
+            !st.calls.lock().unwrap().is_empty()
+        }),
+    );
+    let sent = crate::remote::testkit::frames_sent();
+    // The vault answered Approved; without the local "Codes match" nothing
+    // opens: no Active, no store, no data request on the wire.
+    settle(&mut v, 400);
+    assert!(seen.has(&PairState::AwaitingApproval));
+    assert!(!seen.has(&PairState::Active));
+    assert_eq!(crate::remote::testkit::frames_sent(), sent, "nothing sent");
+    assert!(c.remote_backend().is_none());
+    assert!(run(&mut v.pool, &v.st, c.conversations()).is_err());
+    assert!(c.connect(Rc::new(|_| {})).is_err());
+    // Confirming opens the session.
+    c.confirm_sas().unwrap();
+    let s = seen.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("active", move || s.has(&PairState::Active)),
+    );
+    assert!(crate::remote::testkit::frames_sent() > sent);
+    assert!(run(&mut v.pool, &v.st, c.conversations()).is_ok());
+}
+
+#[test]
+fn confirmation_before_vault_approval_also_works() {
+    let mut v = venv();
+    v.st.approver.hold.store(true, Ordering::SeqCst);
+    let (c, seen) = v.new_client(crate::remote::PING_INTERVAL_MS);
+    let s = seen.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("sas shown", move || !s.sas.borrow().is_empty()),
+    );
+    c.confirm_sas().unwrap();
+    settle(&mut v, 200);
+    assert!(
+        !seen.has(&PairState::Active),
+        "the vault has not approved yet"
+    );
+    v.st.approver.hold.store(false, Ordering::SeqCst);
+    let s = seen.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("active", move || s.has(&PairState::Active)),
+    );
+}
+
+#[test]
+fn confirm_before_code_shown_is_refused() {
+    let mut v = venv();
+    let seen = Seen::default();
+    let cb = PairCallbacks {
+        on_offer: Rc::new(|_| {}),
+        on_sas: Rc::new(|_| {}),
+        on_state: {
+            let o = seen.states.clone();
+            Rc::new(move |s| o.borrow_mut().push(s))
+        },
+    };
+    let (c, fut) = Client::pair_with(
+        v.e.factory.clone(),
+        TokioClock,
+        &v.st.origin(),
+        "My Browser",
+        cb,
+        crate::remote::PING_INTERVAL_MS,
+    )
+    .unwrap();
+    v.pool.spawner().spawn_local(fut).unwrap();
+    // Nobody scans: no handshake, no code.
+    assert!(c.confirm_sas().is_err());
+    run(&mut v.pool, &v.st, c.lock());
+}
+
+#[test]
+fn cancel_aborts_with_denied() {
+    for vault_approved_first in [true, false] {
+        let mut v = venv();
+        v.st.approver
+            .hold
+            .store(!vault_approved_first, Ordering::SeqCst);
+        let (c, seen) = v.new_client(crate::remote::PING_INTERVAL_MS);
+        let st = v.st.approver.clone();
+        run(
+            &mut v.pool,
+            &v.st,
+            eventually("prompt", move || !st.calls.lock().unwrap().is_empty()),
+        );
+        let sent = crate::remote::testkit::frames_sent();
+        c.cancel_pairing();
+        let s = seen.clone();
+        run(
+            &mut v.pool,
+            &v.st,
+            eventually("closed", move || s.closed().is_some()),
+        );
+        assert_eq!(seen.closed().as_deref(), Some("denied"));
+        assert!(!seen.has(&PairState::Active));
+        // At most the goodbye went out; never a data request.
+        assert!(crate::remote::testkit::frames_sent() <= sent + 1);
+        assert!(
+            c.confirm_sas().is_err(),
+            "a cancelled session stays cancelled"
+        );
+        v.st.approver.hold.store(false, Ordering::SeqCst);
+        let server = v.st.server.clone();
+        run(
+            &mut v.pool,
+            &v.st,
+            eventually("vault ended the session", move || {
+                server.active_session().is_none() && !server.session_log().is_empty()
+            }),
+        );
+    }
+}
+
+#[test]
+fn impostor_vault_with_qr_text_cannot_reach_active_without_confirmation() {
+    use crate::remote::testkit::TestApprover;
+    use container::backend::MemoryBackend;
+    use container::engine::Container;
+    use std::sync::Arc;
+    use vault_server::{ServerConfig, SharedBackend, VaultServer};
+    let mut v = venv();
+    // The attacker read the QR text and runs its own vault, which approves
+    // itself. The user's real vault never gets the mailbox.
+    let impostor_approver = Arc::new(TestApprover::new(true));
+    let impostor = {
+        let appr = impostor_approver.clone();
+        v.st.rt.block_on(async move {
+            let backend: SharedBackend = Arc::new(MemoryBackend::default());
+            let (c, _rk) = Container::create(backend).await.unwrap();
+            VaultServer::new(
+                c,
+                zeroize::Zeroizing::new([7u8; 32]),
+                appr,
+                ServerConfig::default(),
+            )
+            .unwrap()
+        })
+    };
+    let seen = Seen::default();
+    let cb = PairCallbacks {
+        on_offer: {
+            let rt = v.st.rt.handle().clone();
+            let impostor = impostor.clone();
+            Rc::new(move |qr: &str| {
+                let offer = vault_proto::PairOffer::from_qr(qr).unwrap();
+                let impostor = impostor.clone();
+                rt.spawn(async move {
+                    if let Ok(h) = impostor.serve_offer(offer).await {
+                        let _ = h.finished().await;
+                    }
+                });
+            })
+        },
+        on_sas: {
+            let o = seen.sas.clone();
+            Rc::new(move |s: &str| o.borrow_mut().push(s.to_string()))
+        },
+        on_state: {
+            let o = seen.states.clone();
+            Rc::new(move |s| o.borrow_mut().push(s))
+        },
+    };
+    let (c, fut) = Client::pair_with(
+        v.e.factory.clone(),
+        TokioClock,
+        &v.st.origin(),
+        "My Browser",
+        cb,
+        crate::remote::PING_INTERVAL_MS,
+    )
+    .unwrap();
+    c.set_test_roots(v.e.roots());
+    v.pool.spawner().spawn_local(fut).unwrap();
+    let a = impostor_approver.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("impostor approved", move || {
+            !a.calls.lock().unwrap().is_empty()
+        }),
+    );
+    let sent = crate::remote::testkit::frames_sent();
+    settle(&mut v, 400);
+    // The browser shows the impostor's code but goes nowhere without the user.
+    assert!(!seen.has(&PairState::Active));
+    assert_eq!(crate::remote::testkit::frames_sent(), sent);
+    assert!(!c.is_linked());
+    assert!(c.remote_backend().is_none());
+    assert!(c.connect(Rc::new(|_| {})).is_err());
+    assert!(run(&mut v.pool, &v.st, c.conversations()).is_err());
+    // The user's phone showed no code, so the user cancels.
+    c.cancel_pairing();
+    let s = seen.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("closed", move || s.closed().is_some()),
+    );
+    assert_eq!(seen.closed().as_deref(), Some("denied"));
+    assert!(!seen.has(&PairState::Active));
+}
+
+#[test]
 fn ping_keeps_session_alive() {
     // The relay closes mailboxes idle for 1 s; pings every 300 ms keep ours open.
     let (pool, e) = env();
@@ -387,12 +624,7 @@ fn ping_keeps_session_alive() {
         st: Stack::with_idle(std::time::Duration::from_secs(1)),
     };
     let (c, seen) = v.new_client(300);
-    let s = seen.clone();
-    run(
-        &mut v.pool,
-        &v.st,
-        eventually("active", move || s.has(&PairState::Active)),
-    );
+    v.confirm_and_wait_active(&c, &seen);
     run(&mut v.pool, &v.st, async {
         tokio::time::sleep(std::time::Duration::from_millis(2600)).await;
     });
@@ -400,13 +632,8 @@ fn ping_keeps_session_alive() {
     assert!(run(&mut v.pool, &v.st, c.conversations()).is_ok());
 
     // Control: without pings the same relay ends the session.
-    let (_c2, seen2) = v.new_client(60_000);
-    let s = seen2.clone();
-    run(
-        &mut v.pool,
-        &v.st,
-        eventually("active", move || s.has(&PairState::Active)),
-    );
+    let (c2, seen2) = v.new_client(60_000);
+    v.confirm_and_wait_active(&c2, &seen2);
     let s = seen2.clone();
     run(
         &mut v.pool,

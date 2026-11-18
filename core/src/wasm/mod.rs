@@ -53,7 +53,8 @@ impl JsClient {
     /// `https://relay.example`; the mailbox is `{origin}/mailbox/<id>`).
     /// Resolves at once with the handle; the session runs in the background:
     /// - `onOffer(qrText)`: the text to show as a QR code for the phone,
-    /// - `onSas(sas)`: the 6-digit code to compare with the phone,
+    /// - `onSas(sas)`: the 6-digit code to compare with the phone; the user
+    ///   answers with [`Self::confirm_sas`] or [`Self::cancel_pairing`],
     /// - `onState(state, reason?)`: `"pairing"`, `"awaitingApproval"`,
     ///   `"active"` (the store is open), then finally `"closed"` with a reason
     ///   (the cache and all buffered writes are gone).
@@ -91,6 +92,27 @@ impl JsClient {
             wasm_bindgen_futures::spawn_local(run);
             Ok(JsClient { core }.into())
         })
+    }
+
+    /// The user confirmed that the phone shows the same code ("Codes match").
+    /// The session becomes `"active"` only after both this and the vault's
+    /// approval, in either order. Rejects before the code was shown or after
+    /// the pairing was cancelled.
+    #[wasm_bindgen(js_name = confirmSas)]
+    pub fn confirm_sas(&self) -> Promise {
+        let r = self.core.confirm_sas();
+        future_to_promise(async move {
+            r.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// The user cancelled the code comparison: unless already `"active"`, the
+    /// session ends (`"closed"`, reason `"denied"`).
+    #[wasm_bindgen(js_name = cancelPairing)]
+    pub fn cancel_pairing(&self) -> Promise {
+        self.core.cancel_pairing();
+        future_to_promise(async move { Ok(JsValue::UNDEFINED) })
     }
 
     #[wasm_bindgen(js_name = isLinked)]

@@ -460,6 +460,42 @@ struct Running {
     done: Rc<Signal>,
 }
 
+/// The user's answer in the browser to "does the phone show this code?".
+/// One decision per pairing; the first one wins.
+#[derive(Default)]
+struct SasCheck {
+    /// The code has been reported (`on_sas`); deciding before that is refused.
+    shown: Cell<bool>,
+    /// `Some(true)`: "Codes match"; `Some(false)`: cancelled.
+    decision: Cell<Option<bool>>,
+    decided: Signal,
+}
+
+impl SasCheck {
+    fn decide(&self, confirmed: bool) {
+        if self.decision.get().is_none() {
+            self.decision.set(Some(confirmed));
+            self.decided.fire();
+        }
+    }
+
+    /// Resolves once the user confirmed; never if they cancelled.
+    async fn confirmed(&self) {
+        self.decided.wait().await;
+        if self.decision.get() != Some(true) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Resolves once the user cancelled; never if they confirmed.
+    async fn cancelled(&self) {
+        self.decided.wait().await;
+        if self.decision.get() != Some(false) {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     factory: F,
     clock: C,
@@ -478,6 +514,8 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     ping_interval_ms: u64,
     /// The vault-backed backend while a session is active.
     remote: RefCell<Option<RemoteBackend>>,
+    /// The local half of the two-sided SAS check (see [`Client::confirm_sas`]).
+    sas_check: SasCheck,
     #[cfg(test)]
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
@@ -634,6 +672,7 @@ where
             pair: RefCell::new(None),
             ping_interval_ms,
             remote: RefCell::new(None),
+            sas_check: SasCheck::default(),
             #[cfg(test)]
             roots: RefCell::new(None),
         });
@@ -1520,6 +1559,35 @@ where
         Ok((client, fut))
     }
 
+    /// The user confirmed in the browser that the phone shows the same code
+    /// (the "Codes match" button). The session becomes `Active` only once both
+    /// this and the vault's `Approved` happened, in either order; until then no
+    /// store request is sent and nothing can be linked or connected. Refused
+    /// before the code was shown and after the pairing was cancelled or ended.
+    pub fn confirm_sas(&self) -> Result<(), CoreError> {
+        let check = &self.inner.sas_check;
+        if self.inner.pair.borrow().is_none() {
+            return Err(perr("no pairing in progress"));
+        }
+        if !check.shown.get() {
+            return Err(perr("no code to confirm yet"));
+        }
+        match check.decision.get() {
+            Some(false) => Err(perr("pairing was cancelled")),
+            _ => {
+                check.decide(true);
+                Ok(())
+            }
+        }
+    }
+
+    /// The user cancelled the code comparison (or closed the dialog): the
+    /// session ends with reason `denied` unless it is already `Active` (use
+    /// [`Self::lock`] then). Idempotent.
+    pub fn cancel_pairing(&self) {
+        self.inner.sas_check.decide(false);
+    }
+
     /// Test hook: the backend of the active session.
     #[cfg(test)]
     pub(crate) fn remote_backend(&self) -> Option<RemoteBackend> {
@@ -1588,20 +1656,24 @@ where
         };
         let rpc = Rc::new(remote::rpc::Rpc::new(Box::new(transport), noise));
         (cb.on_sas)(&rpc.sas());
+        self.sas_check.shown.set(true);
         (cb.on_state)(PairState::AwaitingApproval);
 
         let drive = rpc.drive().fuse();
         let main = self.vault_main(&rpc, device, cb).fuse();
         let ping = self.ping_loop(&rpc).fuse();
         let stopped = stop.wait().fuse();
-        pin_mut!(drive, main, ping, stopped);
-        let reason = futures::select_biased! {
-            r = main => r,
-            r = drive => r,
-            r = ping => r,
-            () = stopped => "locked".to_string(),
+        // Cancel counts only until Active (vault_main never returns after it).
+        let cancelled = self.sas_check.cancelled().fuse();
+        pin_mut!(drive, main, ping, stopped, cancelled);
+        let (reason, goodbye) = futures::select_biased! {
+            r = main => (r, false),
+            r = drive => (r, false),
+            r = ping => (r, false),
+            () = stopped => ("locked".to_string(), true),
+            () = cancelled => ("denied".to_string(), true),
         };
-        if reason == "locked" {
+        if goodbye {
             // Our own goodbye; the vault ends the session.
             let bye = rpc.close();
             let wait = self.clock.sleep_ms(CLOSE_WAIT_MS);
@@ -1625,6 +1697,15 @@ where
                 e => format!("pairing failed: {e}"),
             };
         }
+        // Two-sided check: the vault approved, now the user must confirm in
+        // the browser too (or already did). Whoever holds the QR text could
+        // have answered as the vault; only the user can tell that their phone
+        // showed this code. Until then the channel stays closed for requests.
+        self.sas_check.confirmed().await;
+        if self.sas_check.decision.get() != Some(true) {
+            return "denied".into();
+        }
+        rpc.set_approved();
         let backend = RemoteBackend::new(rpc.clone());
         *self.remote.borrow_mut() = Some(backend.clone());
         let store = Rc::new(EncryptedStore::transparent(backend));

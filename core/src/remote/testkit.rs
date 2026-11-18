@@ -50,6 +50,12 @@ impl Clock for TokioClock {
 
 thread_local! {
     static OPEN: RefCell<Vec<mpsc::UnboundedSender<()>>> = const { RefCell::new(Vec::new()) };
+    static FRAMES_SENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Frames the browser side of this test thread has written to any mailbox.
+pub(crate) fn frames_sent() -> usize {
+    FRAMES_SENT.with(|f| f.get())
 }
 
 /// Simulate a network drop: close every mailbox socket this test opened.
@@ -97,6 +103,7 @@ impl MailboxTransport for TokioMailbox {
             .as_mut()
             .ok_or_else(|| CoreError::Network("mailbox closed".into()))?;
         *self.sent.borrow_mut() += 1;
+        FRAMES_SENT.with(|f| f.set(f.get() + 1));
         sink.send(Message::Binary(frame.to_vec().into()))
             .await
             .map_err(|e| CoreError::Network(format!("mailbox send: {e}")))
@@ -186,6 +193,16 @@ pub(crate) struct TestApprover {
     pub calls: StdMutex<Vec<(String, String)>>,
 }
 
+impl TestApprover {
+    pub(crate) fn new(answer: bool) -> Self {
+        Self {
+            answer: AtomicBool::new(answer),
+            hold: AtomicBool::new(false),
+            calls: StdMutex::default(),
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Approver for TestApprover {
     async fn approve(&self, device_name: &str, sas: &str) -> bool {
@@ -237,11 +254,7 @@ impl Stack {
             (addr, tx)
         });
         let knobs = Arc::new(Knobs::default());
-        let approver = Arc::new(TestApprover {
-            answer: AtomicBool::new(true),
-            hold: AtomicBool::new(false),
-            calls: StdMutex::default(),
-        });
+        let approver = Arc::new(TestApprover::new(true));
         let server = {
             let backend: SharedBackend = knobs.clone();
             let appr = approver.clone();

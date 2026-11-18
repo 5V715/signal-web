@@ -36,7 +36,11 @@ interface PairView {
   stage: "connect" | "compare" | "waiting" | "closed";
   sas: string | null;
   reason: CloseReason;
+  /** The user's answer on the compare screen (sent once). */
+  decision: "none" | "confirmed" | "cancelled";
 }
+
+const PAIR_START: Readonly<PairView> = Object.freeze({ stage: "connect", sas: null, reason: "failed", decision: "none" });
 
 /** What the renderer needs from its window: the message event and its parent. */
 export interface RendererWindow {
@@ -56,7 +60,7 @@ const NOTICES: Record<Notice, string> = {
 /** Fixed text per close reason (the core's reason string is never shown). */
 const CLOSED_TEXT: Record<CloseReason, string> = {
   terminated: "The vault ended this session. It may have been replaced by a new connection or revoked on your phone.",
-  denied: "Your phone did not approve this browser.",
+  denied: "The pairing was cancelled in this browser or not approved on your phone.",
   locked: "This browser was disconnected from your vault.",
   failed: "The connection to your vault was lost or could not be completed.",
 };
@@ -66,7 +70,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   const st: RendererState = {
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
     release: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
-    pair: { stage: "connect", sas: null, reason: "failed" },
+    pair: { ...PAIR_START },
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
@@ -121,7 +125,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       retry.setAttribute("type", "button");
       retry.addEventListener("click", () => {
         if (st.pair.stage !== "closed") return;
-        st.pair = { stage: "connect", sas: null, reason: "failed" };
+        st.pair = { ...PAIR_START };
         st.qr = null;
         refreshPair();
         send({ t: "retryPair" });
@@ -141,8 +145,10 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       if (p.sas !== null) {
         // Text only: six validated ASCII digits, set through textContent.
         nodes.push(el("p", "sas", p.sas, doc),
-          el("p", "muted", "Confirm on your phone", doc),
-          el("p", "muted", "Check that your phone shows the same code before you approve.", doc));
+          el("p", "muted", "Confirm on your phone and here.", doc),
+          el("p", "", "Only confirm if your phone shows exactly this code.", doc),
+          el("p", "muted", "If your phone shows a different code or no code at all, press Cancel: someone else may have read your pairing code.", doc));
+        nodes.push(...decisionButtons(p));
       }
       if (waiting) {
         const w = el("p", "muted waiting", "Waiting for approval", doc);
@@ -151,6 +157,41 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       }
     }
     body.replaceChildren(...nodes);
+  }
+
+  /** "Codes match" (until pressed) and "Cancel" (until pressed) on the compare screen. */
+  function decisionButtons(p: PairView): HTMLElement[] {
+    if (p.decision === "cancelled") {
+      const c = el("p", "muted", "Cancelling…", doc);
+      c.setAttribute("role", "status");
+      return [c];
+    }
+    const out: HTMLElement[] = [];
+    const row = el("div", "decide", "", doc);
+    if (p.decision === "none") {
+      const ok = el("button", "primary", "Codes match", doc);
+      ok.setAttribute("type", "button");
+      ok.addEventListener("click", () => {
+        if (st.pair.sas === null || st.pair.decision !== "none" || st.pair.stage === "closed") return;
+        st.pair = { ...st.pair, decision: "confirmed" };
+        send({ t: "confirmSas" });
+        refreshPair();
+      });
+      row.appendChild(ok);
+    } else {
+      out.push(el("p", "muted", "Confirmed in this browser.", doc));
+    }
+    const cancel = el("button", "secondary", "Cancel", doc);
+    cancel.setAttribute("type", "button");
+    cancel.addEventListener("click", () => {
+      if (st.pair.sas === null || st.pair.decision === "cancelled" || st.pair.stage === "closed") return;
+      st.pair = { ...st.pair, decision: "cancelled" };
+      send({ t: "cancelPairing" });
+      refreshPair();
+    });
+    row.appendChild(cancel);
+    out.push(row);
+    return out;
   }
 
   // ---- link ----------------------------------------------------------------
@@ -381,7 +422,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     st.qr = null;
     st.linkStatus = "idle";
     st.connection = "connecting";
-    st.pair = { stage: "connect", sas: null, reason: "failed" };
+    st.pair = { ...PAIR_START };
     msgSection = null;
   }
 
@@ -440,12 +481,12 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         return;
       case "pairState":
         if (st.screen !== "pair") return;
-        if (u.state === "closed") st.pair = { stage: "closed", sas: null, reason: u.reason };
+        if (u.state === "closed") st.pair = { ...PAIR_START, stage: "closed", reason: u.reason };
         else if (u.state === "awaitingApproval") {
           if (st.pair.stage !== "closed") st.pair = { ...st.pair, stage: "waiting" };
         } else {
           st.qr = null;
-          st.pair = { stage: "connect", sas: null, reason: "failed" };
+          st.pair = { ...PAIR_START };
         }
         refreshPair();
         return;

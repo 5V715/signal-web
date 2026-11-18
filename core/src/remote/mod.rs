@@ -8,7 +8,8 @@
 //!   by `wasm::WsTransport` in the browser and by a tokio-tungstenite client
 //!   in the native tests.
 //! - [`rpc::Rpc`]: Noise transport, chunking and request/response matching.
-//!   Before the vault reports `Approved` only `OpenSession` and `Ping` are sent.
+//!   Before the vault reports `Approved` and the user confirmed the code in
+//!   the browser, only `OpenSession`, `Ping` and `Close` are sent.
 //! - [`RemoteBackend`]: a [`crate::store::KvBackend`] over that channel with a
 //!   RAM write-back cache. Reads hit the cache, then the vault; writes are
 //!   buffered; `flush` sends them in order and then `Commit`, resolving once the
@@ -41,11 +42,13 @@ pub trait MailboxTransport {
 /// Seconds between keepalive pings (protocol: at least every 30 s).
 pub const PING_INTERVAL_MS: u64 = 30_000;
 
-/// Send `OpenSession` and wait for the user's decision on the vault. On
-/// `Approved` the channel opens for store requests.
 /// Error message of a denied `OpenSession`.
 pub(crate) const DENIED: &str = "pairing denied on the vault";
 
+/// Send `OpenSession` and wait for the user's decision on the vault. `Ok` means
+/// the vault answered `Approved`; the caller opens the channel for store
+/// requests ([`rpc::Rpc::set_approved`]) only once the user also confirmed the
+/// code in the browser.
 pub(crate) async fn open_session(rpc: &rpc::Rpc, device_name: &str) -> Result<(), CoreError> {
     use vault_proto::{RequestBody, ResponseBody};
     match rpc
@@ -54,10 +57,7 @@ pub(crate) async fn open_session(rpc: &rpc::Rpc, device_name: &str) -> Result<()
         })
         .await?
     {
-        ResponseBody::Approved => {
-            rpc.set_approved();
-            Ok(())
-        }
+        ResponseBody::Approved => Ok(()),
         ResponseBody::Denied => Err(CoreError::Protocol(DENIED.into())),
         _ => Err(CoreError::Protocol(
             "unexpected answer to OpenSession".into(),

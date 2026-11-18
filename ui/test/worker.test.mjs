@@ -22,6 +22,8 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     messages: async (c, b, l) => { calls.push(["messages", c, b, l]); return JSON.stringify([msg(), msg({ id: "x", convId: "other" })]); },
     sendText: async (c, t) => { calls.push(["sendText", c, t]); return JSON.stringify({ message: msg({ id: "me.2", outgoing: true, status: "sent", body: t }), syncOk: true, persistError: null }); },
     lock: async () => { calls.push(["lock"]); },
+    confirmSas: async () => { calls.push(["confirmSas"]); },
+    cancelPairing: async () => { calls.push(["cancelPairing"]); },
     free: () => calls.push(["free"]),
   };
   let onState = null;
@@ -257,6 +259,23 @@ test("unlinked_locks_the_session_and_returns_to_pair", async () => {
     { t: "state", state: "pair" },
     { t: "pairState", state: "closed", reason: "locked" },
   ]);
+});
+
+test("sas_decision_reaches_the_pairing_client", async () => {
+  const { core, h } = await boot({ script: false });
+  await h({ t: "confirmSas" });
+  await h({ t: "cancelPairing" });
+  assert.deepEqual(core.calls.filter((c) => c[0] === "confirmSas" || c[0] === "cancelPairing"),
+    [["confirmSas"], ["cancelPairing"]]);
+});
+
+test("sas_decision_without_a_pairing_is_ignored", async () => {
+  const { core, h } = await boot();
+  for (let i = 0; i < 4; i++) await tick();
+  // Active and online: the decision no longer applies.
+  await h({ t: "confirmSas" });
+  await h({ t: "cancelPairing" });
+  assert.ok(!core.calls.some((c) => c[0] === "confirmSas" || c[0] === "cancelPairing"));
 });
 
 test("qr_rows_shape", () => {

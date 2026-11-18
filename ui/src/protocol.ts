@@ -44,6 +44,10 @@ export type RendererAction =
   | { t: "loadMore"; convId: string; before: number }
   | { t: "openLink"; url: string }
   | { t: "retryPair" }
+  /** Compare screen: the phone shows the same code ("Codes match"). */
+  | { t: "confirmSas" }
+  /** Compare screen: the codes differ or the phone shows none ("Cancel"). */
+  | { t: "cancelPairing" }
   | { t: "startLinking"; deviceName?: string }
   | { t: "lock" };
 
@@ -84,6 +88,8 @@ export type WorkerEvent =
 
 export type ShellCommand =
   | { t: "pair" }
+  | { t: "confirmSas" }
+  | { t: "cancelPairing" }
   | { t: "startLinking"; deviceName: string }
   | { t: "openConversation"; convId: string }
   | { t: "loadMore"; convId: string; before: number }
@@ -300,6 +306,8 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       return url ? { t, url } : null;
     }
     case "retryPair":
+    case "confirmSas":
+    case "cancelPairing":
       return { t };
     case "startLinking": {
       const raw = own(o, "deviceName");
@@ -354,6 +362,8 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
   const [o, t] = tg;
   switch (t) {
     case "pair":
+    case "confirmSas":
+    case "cancelPairing":
       return { t };
     case "startLinking": {
       const deviceName = str(o, "deviceName", LIMITS.deviceName);

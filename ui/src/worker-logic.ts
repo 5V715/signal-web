@@ -17,6 +17,10 @@ export interface CoreClient {
   messages(convId: string, beforeTs: number, limit: number): Promise<string>;
   sendText(convId: string, text: string): Promise<string>;
   lock(): Promise<void>;
+  /** The user saw the same code on the phone; rejects before the code was shown. */
+  confirmSas(): Promise<void>;
+  /** The user cancelled the code comparison; the session closes with "denied". */
+  cancelPairing(): Promise<void>;
   free?(): void;
 }
 
@@ -109,6 +113,8 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
   };
 
   let client: CoreClient | null = null;
+  /** The client between `pair()` and "active": the one a code decision goes to. */
+  let pairing: CoreClient | null = null;
   let starting = false;
   let lockRequested = false; // lock arrived while pairing was starting: honour it once the handle exists
   let generation = 0; // bumps on lock/unlink: late results of an old client are dropped
@@ -128,6 +134,7 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
   /** End the vault session of `c` from our side (lock, unlinked) and report it. */
   async function dropClient(c: CoreClient, reason: CloseReason): Promise<void> {
     if (client === c) client = null;
+    if (pairing === c) pairing = null;
     generation++;
     linkingGen = null;
     // Clear the screen first: the lock can take seconds (goodbye, loop teardown).
@@ -276,6 +283,7 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
           return;
         }
         client = c;
+        pairing = c;
         try {
           await active;
         } catch (e) {
@@ -287,10 +295,24 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
             postClosed(closeReason(e instanceof Error ? e.message : undefined));
           }
           return;
+        } finally {
+          if (pairing === c) pairing = null;
         }
         if (gen !== generation) return;
         if (await c.isLinked()) await goOnline(c, gen);
         else if (gen === generation) post({ t: "state", state: "link" });
+        return;
+      }
+      case "confirmSas":
+      case "cancelPairing": {
+        // Only for the session still comparing codes (not yet active).
+        const c = pairing;
+        if (!c) return;
+        try {
+          await (cmd.t === "confirmSas" ? c.confirmSas() : c.cancelPairing());
+        } catch {
+          // Refused (no code yet, already cancelled): the session reports its state.
+        }
         return;
       }
       case "startLinking": {

@@ -175,3 +175,4 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
   font-variant-numeric: tabular-nums; color: #1b1d22;
 }
 .card.pair .stack.center { align-items: center; text-align: center; }
+.decide { display: flex; justify-content: center; gap: 12px; }

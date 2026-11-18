@@ -13,7 +13,9 @@ export class Client {
    * http(s)://). Resolves at once with the handle; the session runs in the background:
    * onOffer gets the QR text for the phone, onSas the 6-digit code to compare, onState
    * "pairing" | "awaitingApproval" | "active" and finally "closed" with a reason (cache
-   * and buffered writes are gone). Nothing is persisted in the browser.
+   * and buffered writes are gone). "active" needs both the vault's approval and the
+   * user's confirmSas() (either order); cancelPairing() ends it with reason "denied".
+   * Nothing is persisted in the browser.
    */
   static pair(
     relayOrigin: string,
@@ -22,6 +24,10 @@ export class Client {
     onSas: (sas: string) => void,
     onState: (state: "pairing" | "awaitingApproval" | "active" | "closed", reason?: string) => void,
   ): Promise<Client>;
+  /** The user saw the same code on the phone ("Codes match"). Rejects before onSas. */
+  confirmSas(): Promise<void>;
+  /** The user cancelled the code comparison; the session closes with "denied". */
+  cancelPairing(): Promise<void>;
   isLinked(): Promise<boolean>;
   startLinking(deviceName: string, onUrl: (url: string) => void): Promise<void>;
   connect(onEvent: (json: string) => void): Promise<void>;

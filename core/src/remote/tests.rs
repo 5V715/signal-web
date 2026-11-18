@@ -44,6 +44,8 @@ pub(crate) async fn connect(st: &Stack, sp: &LocalSpawner) -> Result<Rc<Rpc>, Co
 pub(crate) async fn open(st: &Stack, sp: &LocalSpawner) -> Result<RemoteBackend, CoreError> {
     let rpc = connect(st, sp).await?;
     open_session(&rpc, "test browser").await?;
+    // The test plays the user who confirmed the code in the browser.
+    rpc.set_approved();
     Ok(RemoteBackend::new(rpc))
 }
 
@@ -210,6 +212,12 @@ fn requests_before_approval_not_sent() {
         assert_eq!(rpc.call(RequestBody::Ping).await.unwrap(), ResponseBody::Ok);
         st.approver.hold.store(false, Ordering::SeqCst);
         opening.await.unwrap();
+        // Vault approval alone does not open the channel locally.
+        assert!(matches!(
+            rpc.call(RequestBody::Get { key: b"k".to_vec() }).await,
+            Err(CoreError::Protocol(_))
+        ));
+        rpc.set_approved();
         // The vault never saw a premature request: the session is still alive.
         assert_eq!(rpc.call(RequestBody::Ping).await.unwrap(), ResponseBody::Ok);
         let b = RemoteBackend::new(rpc);

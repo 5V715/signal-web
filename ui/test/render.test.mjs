@@ -120,6 +120,56 @@ function renderer() {
   return { h, document, click: (e) => e.dispatchEvent(new window.Event("click")) };
 }
 
+/** A renderer wired to a fake port: `sent` collects its RendererActions. */
+function rendererWithPort() {
+  const { document, window } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const h = M.startRenderer({ parent, addEventListener: (_t, fn) => { onMsg = fn; } }, document);
+  const sent = [];
+  onMsg({ source: parent, ports: [{ postMessage: (a) => sent.push(a) }] });
+  return { h, document, sent, click: (e) => e.dispatchEvent(new window.Event("click")) };
+}
+
+const button = (document, label) =>
+  elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent === label);
+
+test("compare_screen_has_confirm_and_cancel", () => {
+  const { h, document, sent, click } = rendererWithPort();
+  h.apply({ t: "screen", screen: "pair" });
+  h.apply({ t: "pairState", state: "pairing" });
+  assert.equal(button(document, "Codes match"), undefined, "no confirm before a code");
+  h.apply({ t: "pairSas", sas: "012345" });
+  h.apply({ t: "pairState", state: "awaitingApproval" });
+  assert.match(text(document), /Compare code/);
+  assert.match(text(document), /Only confirm if your phone shows exactly this code/);
+  const ok = button(document, "Codes match");
+  const cancel = button(document, "Cancel");
+  assert.ok(ok && cancel, "both buttons on the compare screen");
+  assert.equal(ok.getAttribute("type"), "button");
+  assert.equal(cancel.getAttribute("type"), "button");
+  click(ok);
+  click(ok); // double click: one confirmation
+  assert.deepEqual(sent, [{ t: "confirmSas" }]);
+  assert.equal(button(document, "Codes match"), undefined, "confirm is gone once confirmed");
+  assert.match(text(document), /Waiting for approval/);
+  // Cancel stays available until the session is active.
+  click(button(document, "Cancel"));
+  assert.deepEqual(sent, [{ t: "confirmSas" }, { t: "cancelPairing" }]);
+});
+
+test("cancel_on_compare_screen_sends_cancel_only", () => {
+  const { h, document, sent, click } = rendererWithPort();
+  h.apply({ t: "screen", screen: "pair" });
+  h.apply({ t: "pairSas", sas: "999000" });
+  click(button(document, "Cancel"));
+  assert.deepEqual(sent, [{ t: "cancelPairing" }]);
+  h.apply({ t: "pairState", state: "closed", reason: "denied" });
+  assert.equal(button(document, "Codes match"), undefined);
+  assert.equal(button(document, "Cancel"), undefined);
+  assert.match(text(document), /cancelled/);
+});
+
 const UNLINKED = "This device was removed from your Signal account.";
 
 const QR = { t: "pairOffer", size: 21, modules: Array.from({ length: 21 }, (_, y) => Array.from({ length: 21 }, (_, x) => x === y)) };
@@ -224,7 +274,7 @@ test("session_terminated_shows_the_notice", () => {
   assert.match(text(document), /Vault disconnected/);
   assert.match(text(document), /The vault ended this session/);
   h.apply({ t: "pairState", state: "closed", reason: "denied" });
-  assert.match(text(document), /did not approve/);
+  assert.match(text(document), /cancelled in this browser or not approved on your phone/);
   assert.ok(!/The vault ended this session/.test(text(document)));
 });
 

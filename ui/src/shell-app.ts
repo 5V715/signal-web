@@ -68,6 +68,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let renderer: RendererPort | null = null;
   let release = 0;
   let pairClosed = false; // the vault session ended: a retry is allowed
+  // A code is on the pair screen and the session is still open: the "Codes
+  // match" / "Cancel" decision may be forwarded (the compare screen).
+  let comparing = false;
   let shownContent = false; // the current renderer has shown chats/messages
   let unlinkedNotice = false; // explain the next pair screen
   let dialog: HTMLElement | null = null;
@@ -205,6 +208,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
           toWorker({ t: "pair" });
         }
         return;
+      case "confirmSas":
+      case "cancelPairing":
+        if (screen === "pair" && comparing && !pairClosed) {
+          if (a.t === "cancelPairing") comparing = false;
+          toWorker({ t: a.t });
+        }
+        return;
       case "startLinking":
         if (screen === "link") toWorker({ t: "startLinking", deviceName: a.deviceName ?? env.deviceName });
         return;
@@ -245,6 +255,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     // drafts are gone with the old one).
     if (state === "pair" && shownContent) mount();
     if (state === "pair") pairClosed = false;
+    comparing = false;
     if (state === "chats" || state === "link") shownContent = true;
     if (state !== "chats") {
       closeDialog();
@@ -281,12 +292,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         renderer?.post(e);
         return;
       case "pairOffer":
-      case "pairSas":
         if (screen === "pair") renderer?.post(e);
+        return;
+      case "pairSas":
+        if (screen !== "pair" || pairClosed) return;
+        comparing = true;
+        renderer?.post(e);
         return;
       case "pairState":
         if (screen !== "pair") return;
         if (e.state === "closed") pairClosed = true;
+        if (e.state !== "awaitingApproval") comparing = false;
         renderer?.post(e);
         return;
       default:
