@@ -5,4 +5,5 @@
 //! All input is treated as attacker-controlled.
 
 pub mod http;
+pub mod tls;
 pub mod ws;

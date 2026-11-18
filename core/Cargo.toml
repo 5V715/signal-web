@@ -22,11 +22,17 @@ rand = "0.8"
 zeroize = "1"
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1"
 
 # rand 0.8 / aes-gcm / argon2 all use rand_core 0.6 -> getrandom 0.2, which needs
 # the `js` feature to build for wasm32-unknown-unknown (browser crypto.getRandomValues).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
+js-sys = "0.3.107"
+ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
 
 [dev-dependencies]
 futures = "0.3"
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
