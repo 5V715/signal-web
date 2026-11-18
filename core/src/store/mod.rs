@@ -162,6 +162,14 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
     }
 
     #[cfg(test)]
+    pub(crate) fn backend_for_test(&self) -> B
+    where
+        B: Clone,
+    {
+        self.backend.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn physical_key_for_test(&self, ns: &str, key: &str) -> Vec<u8> {
         self.physical_key(ns, key).expect("valid namespace")
     }
@@ -198,6 +206,7 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         match self.backend.get(&pk).await? {
             None => Ok(None),
             Some(blob) => {
+                let blob = Zeroizing::new(blob);
                 let (k, v) = self.decode::<T>(&pk, &blob)?;
                 if let Some(k) = k
                     && k != key
@@ -214,15 +223,18 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         pk: &[u8],
         key: &str,
         value: &T,
-    ) -> Result<Vec<u8>, CoreError> {
+    ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         match &self.mode {
-            Mode::Transparent => postcard::to_allocvec(value).map_err(storage),
+            // The record bytes are the secret itself: wiped when dropped.
+            Mode::Transparent => postcard::to_allocvec(value)
+                .map(Zeroizing::new)
+                .map_err(storage),
             Mode::Sealed(keys) => {
                 // Exact-size buffer: no reallocation, so no stale plaintext copies are left behind.
                 let n = postcard::experimental::serialized_size(&(key, value)).map_err(storage)?;
                 let mut plain = Zeroizing::new(vec![0u8; n]);
                 postcard::to_slice(&(key, value), &mut plain).map_err(storage)?;
-                crypto::seal(&keys.enc, pk, &plain)
+                crypto::seal(&keys.enc, pk, &plain).map(Zeroizing::new)
             }
         }
     }
@@ -261,6 +273,7 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         };
         let mut out = Vec::new();
         for (pk, blob) in self.backend.scan_prefix(&prefix).await? {
+            let blob = Zeroizing::new(blob);
             let (k, v) = self.decode::<T>(&pk, &blob)?;
             let k = match k {
                 Some(k) => k,

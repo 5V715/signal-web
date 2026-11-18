@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use vault_proto::msg::VaultMessage;
 use vault_proto::noise::{PairKeys, Session};
 use vault_proto::{Chunk, Chunker, Notice, Reassembler, Request, RequestBody, ResponseBody};
+use zeroize::{Zeroize, Zeroizing};
 
 fn closed_err(reason: &str) -> CoreError {
     CoreError::Network(format!("vault session closed: {reason}"))
@@ -141,15 +142,17 @@ impl Rpc {
                 let (tx, rx) = oneshot::channel();
                 self.pending.borrow_mut().insert(id, tx);
                 waiting.push(rx);
-                let msg = Request { id, body }.encode();
+                let msg = Zeroizing::new(Request { id, body }.encode());
                 let chunks = chunker
                     .split(&msg)
                     .map_err(|_| CoreError::Protocol("request too large".into()))?;
-                for c in chunks {
+                for mut c in chunks {
+                    let plain = Zeroizing::new(c.encode());
+                    c.payload.zeroize();
                     let frame = self
                         .noise
                         .borrow_mut()
-                        .encrypt(&c.encode())
+                        .encrypt(&plain)
                         .map_err(|_| CoreError::Protocol("encrypt failed".into()))?;
                     if let Err(e) = self.transport.send(&frame).await {
                         self.fail("send failed");
@@ -202,17 +205,19 @@ impl Rpc {
 
     /// `Ok(Some(reason))`: the vault ended the session; `Err(reason)`: protocol error.
     fn on_frame(&self, frame: &[u8]) -> Result<Option<String>, String> {
-        let plain = self
-            .noise
-            .borrow_mut()
-            .decrypt(frame)
-            .map_err(|_| "protocol error".to_string())?;
+        let plain = Zeroizing::new(
+            self.noise
+                .borrow_mut()
+                .decrypt(frame)
+                .map_err(|_| "protocol error".to_string())?,
+        );
         let chunk = Chunk::decode(&plain).map_err(|_| "protocol error".to_string())?;
         let Some(msg) = self
             .reasm
             .borrow_mut()
             .push(chunk)
             .map_err(|_| "protocol error".to_string())?
+            .map(Zeroizing::new)
         else {
             return Ok(None);
         };

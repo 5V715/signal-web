@@ -451,3 +451,108 @@ fn no_local_persistence() {
         );
     }
 }
+
+#[test]
+fn commit_failure_prevents_send() {
+    use crate::send::tests::Remote;
+    let mut v = venv();
+    let w = v.e.world.clone();
+    let (c1, seen1) = v.pair();
+    let _phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    let (_push, _events, _done) = connect_vault(&mut v, &c1);
+    let bob = random_aci().service_id_string();
+    let remote = run(&mut v.pool, &v.st, Remote::new(&[1]));
+    w.recipients
+        .borrow_mut()
+        .insert(bob.clone(), remote.keys_json(None));
+    let sends = |w: &World| w.requests_to("PUT", &format!("/v1/messages/{bob}")).len();
+    let connected = |w: Rc<World>, n: usize| {
+        eventually("signal connected", move || {
+            w.requests_to("GET", "/v2/keys?identity=aci").len() >= n
+        })
+    };
+    run(&mut v.pool, &v.st, connected(w.clone(), 1));
+
+    // The vault cannot commit: the ratchet step is not durable, so nothing
+    // may leave the device.
+    v.st.knobs.fail.store(true, Ordering::SeqCst);
+    let r = run(&mut v.pool, &v.st, c1.send_text(&bob, "lost?"));
+    assert!(r.is_err(), "send must fail when the commit fails: {r:?}");
+    assert_eq!(sends(&w), 0, "no ciphertext reached Signal");
+    let s = seen1.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("closed", move || s.closed().is_some()),
+    );
+
+    // A fresh session starts from the committed state and sends fine.
+    v.st.knobs.fail.store(false, Ordering::SeqCst);
+    let (c2, _s2) = v.pair();
+    let (_p2, _e2, _d2) = connect_vault(&mut v, &c2);
+    run(&mut v.pool, &v.st, connected(w.clone(), 2));
+    let out: Value =
+        serde_json::from_str(&run(&mut v.pool, &v.st, c2.send_text(&bob, "second try")).unwrap())
+            .unwrap();
+    assert!(out["persistError"].is_null(), "{out}");
+    assert_eq!(sends(&w), 1);
+}
+
+/// A flush from another task must not commit a half-handled envelope: while an
+/// envelope is being handled (here: held inside the store), commits wait.
+#[test]
+fn concurrent_send_during_receive_does_not_commit_partial_envelope() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    let alice = pool.run_until(Alice::new());
+    let env_bytes = pool.run_until(alice.message_to(&w, &phone, "half", T0 + 10));
+    // Hold the `unprocessed` plaintext record of that envelope: the ratchet has
+    // advanced, the record is not written yet.
+    let key = format!("{}.1.{}", alice.aci.service_id_string(), T0 + 10);
+    let phys = client
+        .store()
+        .unwrap()
+        .physical_key_for_test(crate::receive::NS_UNPROCESSED, &key);
+    *e.backend.gate.watch.borrow_mut() = Some((phys, 0));
+    let flushes_before = e.backend.flushes.get();
+    push_tx
+        .unbounded_send(WebSocketRequestMessage {
+            verb: Some("PUT".into()),
+            path: Some("/api/v1/message".into()),
+            body: Some(env_bytes),
+            headers: vec![format!("X-Signal-Timestamp:{}", T0 + 20)],
+            id: Some(55),
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get(), "envelope handling is suspended");
+
+    // Another task commits meanwhile (e.g. a send finishing, a PNI pre-key
+    // upload): it holds no identity lock, so only the commit gate stops it.
+    let sent: Rc<RefCell<Option<Result<(), CoreError>>>> = Rc::default();
+    let (session, s2) = (client.session().unwrap(), sent.clone());
+    pool.spawner()
+        .spawn_local(async move { *s2.borrow_mut() = Some(session.receiver.commit().await) })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(sent.borrow().is_none(), "commit waits for the envelope");
+    assert_eq!(
+        e.backend.flushes.get(),
+        flushes_before,
+        "no commit while an envelope is half handled"
+    );
+    assert!(w.acks.borrow().is_empty());
+
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    assert!(matches!(&*sent.borrow(), Some(Ok(_))));
+    assert!(e.backend.flushes.get() > flushes_before);
+    assert_eq!(*w.acks.borrow(), vec![(55, 200)]);
+}

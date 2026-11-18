@@ -93,13 +93,18 @@ struct AwaitSlot<'a>(&'a Inner);
 
 impl<'a> AwaitSlot<'a> {
     fn acquire(inner: &'a Inner) -> Option<Self> {
-        inner
-            .awaiting
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < MAX_AWAITING_APPROVAL).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Self(inner))
+        // Increment-if-below-limit (no `fetch_update`: deprecated on newer stable).
+        let mut cur = inner.awaiting.load(Ordering::SeqCst);
+        while cur < MAX_AWAITING_APPROVAL {
+            match inner
+                .awaiting
+                .compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Some(Self(inner)),
+                Err(now) => cur = now,
+            }
+        }
+        None
     }
 }
 

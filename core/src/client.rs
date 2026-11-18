@@ -873,7 +873,7 @@ where
             .await?;
         // Durable in the vault before success is reported. The message already
         // went out, so a failed commit is reported like a failed local write.
-        if let Err(e) = session.store.flush().await {
+        if let Err(e) = session.receiver.commit().await {
             out.persist_error.get_or_insert_with(|| e.to_string());
         }
         let sink = self.inner.sink.borrow().clone();
@@ -1078,7 +1078,7 @@ async fn upload_prekeys<B: KvBackend + Clone, R: Requester>(
         }
         s.store.put(NS, slot, &ids).await?;
         // Committed before the upload: an uploaded key is never missing in the vault.
-        s.store.flush().await?;
+        s.receiver.commit().await?;
     }
     let mut body = account::prekey_upload_body(&ecs, &kys)?;
     if let Some(obj) = body.as_object_mut() {
@@ -1308,7 +1308,7 @@ where
             s.sender.request_sync(k, self.clock.now_ms()).await?;
         }
         s.store.put(NS, K_SYNC_PENDING, &false).await?;
-        s.store.flush().await
+        s.receiver.commit().await
     }
 
     /// Handle server pushes until the connection ends.
@@ -1373,7 +1373,7 @@ where
             if !acks.is_empty() {
                 // Commit failed: nothing is acked or emitted; the session is dead
                 // (the backend closed it) and the server redelivers.
-                if s.store.flush().await.is_err() {
+                if s.receiver.commit().await.is_err() {
                     return;
                 }
                 for e in &events {

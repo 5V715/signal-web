@@ -9,6 +9,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use vault_proto::{RequestBody, ResponseBody};
+use zeroize::Zeroizing;
+
+/// Record bytes held in RAM: wiped when dropped (`discard`, `clear`, session end).
+type Secret = Zeroizing<Vec<u8>>;
 
 fn dead() -> CoreError {
     CoreError::Storage("vault session closed".into())
@@ -23,7 +27,7 @@ struct State {
     /// Everything known about the vault's state plus our unsent writes:
     /// `Some(v)` = value, `None` = known absent. Overlay entries win over
     /// anything the vault would say.
-    cache: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    cache: BTreeMap<Vec<u8>, Option<Secret>>,
     /// Keys whose cache entry has not been sent to the vault yet.
     dirty: BTreeSet<Vec<u8>>,
     /// A `Clear` is buffered: every key not in the cache is absent.
@@ -99,7 +103,7 @@ impl KvBackend for RemoteBackend {
         {
             let s = self.inner.state.borrow();
             if let Some(v) = s.cache.get(k) {
-                return Ok(v.clone());
+                return Ok(v.as_ref().map(|v| v.to_vec()));
             }
             if s.complete_for(k) {
                 return Ok(None);
@@ -118,13 +122,17 @@ impl KvBackend for RemoteBackend {
             return Err(dead());
         }
         // A concurrent write wins over what the vault knew.
-        Ok(s.cache.entry(k.to_vec()).or_insert(v).clone())
+        Ok(s.cache
+            .entry(k.to_vec())
+            .or_insert(v.map(Zeroizing::new))
+            .as_ref()
+            .map(|v| v.to_vec()))
     }
 
     async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
         self.live()?;
         let mut s = self.inner.state.borrow_mut();
-        s.cache.insert(k.to_vec(), Some(v.to_vec()));
+        s.cache.insert(k.to_vec(), Some(Zeroizing::new(v.to_vec())));
         s.dirty.insert(k.to_vec());
         Ok(())
     }
@@ -136,12 +144,12 @@ impl KvBackend for RemoteBackend {
             match s.cache.get(k) {
                 Some(Some(_)) => return Ok(false),
                 Some(None) => {
-                    s.cache.insert(k.to_vec(), Some(v.to_vec()));
+                    s.cache.insert(k.to_vec(), Some(Zeroizing::new(v.to_vec())));
                     s.dirty.insert(k.to_vec());
                     return Ok(true);
                 }
                 None if s.complete_for(k) => {
-                    s.cache.insert(k.to_vec(), Some(v.to_vec()));
+                    s.cache.insert(k.to_vec(), Some(Zeroizing::new(v.to_vec())));
                     s.dirty.insert(k.to_vec());
                     return Ok(true);
                 }
@@ -170,7 +178,7 @@ impl KvBackend for RemoteBackend {
             // write got in first (that one is sent at flush and wins).
             s.cache
                 .entry(k.to_vec())
-                .or_insert_with(|| Some(v.to_vec()));
+                .or_insert_with(|| Some(Zeroizing::new(v.to_vec())));
         }
         Ok(won)
     }
@@ -200,7 +208,7 @@ impl KvBackend for RemoteBackend {
                 return Err(dead());
             }
             for (k, v) in entries {
-                s.cache.entry(k).or_insert(Some(v));
+                s.cache.entry(k).or_insert(Some(Zeroizing::new(v)));
             }
             if !s.complete_for(p) {
                 s.scanned.retain(|q| !q.starts_with(p));
@@ -214,7 +222,7 @@ impl KvBackend for RemoteBackend {
         Ok(s.cache
             .range(p.to_vec()..)
             .take_while(|(k, _)| k.starts_with(p))
-            .filter_map(|(k, v)| v.as_ref().map(|v| (k.clone(), v.clone())))
+            .filter_map(|(k, v)| v.as_ref().map(|v| (k.clone(), v.to_vec())))
             .collect())
     }
 
@@ -240,10 +248,12 @@ impl KvBackend for RemoteBackend {
             let keys = std::mem::take(&mut s.dirty);
             let batch: Vec<RequestBody> = keys
                 .into_iter()
-                .map(|k| match s.cache.get(&k).cloned().flatten() {
-                    Some(value) => RequestBody::Put { key: k, value },
-                    None => RequestBody::Delete { key: k },
-                })
+                .map(
+                    |k| match s.cache.get(&k).and_then(|v| v.as_ref().map(|v| v.to_vec())) {
+                        Some(value) => RequestBody::Put { key: k, value },
+                        None => RequestBody::Delete { key: k },
+                    },
+                )
                 .collect();
             let clear = std::mem::take(&mut s.clear_pending);
             // `scanned` stays valid: after a Clear the cache holds the whole state,
@@ -282,5 +292,19 @@ impl KvBackend for RemoteBackend {
             self.discard();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod zeroize_tests {
+    use super::*;
+
+    /// Compile-time guard: cached record bytes are `Zeroizing`, so dropping the
+    /// state (`discard`, `clear`, session end) wipes them.
+    #[test]
+    fn cache_values_are_zeroizing() {
+        fn _wants(_: &BTreeMap<Vec<u8>, Option<Zeroizing<Vec<u8>>>>) {}
+        let s = State::default();
+        _wants(&s.cache);
     }
 }

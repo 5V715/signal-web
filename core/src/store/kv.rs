@@ -30,11 +30,27 @@ pub trait KvBackend {
 #[derive(Clone, Default)]
 pub struct MemoryBackend {
     map: Rc<RefCell<BTreeMap<Vec<u8>, Vec<u8>>>>,
+    #[cfg(test)]
+    flushes: Rc<std::cell::Cell<usize>>,
+    #[cfg(test)]
+    fail_flush: Rc<std::cell::Cell<bool>>,
 }
 
 impl MemoryBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Test-only: number of successful `flush` calls.
+    #[cfg(test)]
+    pub(crate) fn flush_count(&self) -> usize {
+        self.flushes.get()
+    }
+
+    /// Test-only: make `flush` fail (a vault commit that does not happen).
+    #[cfg(test)]
+    pub(crate) fn set_fail_flush(&self, fail: bool) {
+        self.fail_flush.set(fail);
     }
 
     /// Test-only: every raw (key, value) pair currently stored.
@@ -80,6 +96,14 @@ impl KvBackend for MemoryBackend {
     }
     async fn clear(&self) -> Result<(), CoreError> {
         self.map.borrow_mut().clear();
+        Ok(())
+    }
+    #[cfg(test)]
+    async fn flush(&self) -> Result<(), CoreError> {
+        if self.fail_flush.get() {
+            return Err(CoreError::Storage("injected commit failure".into()));
+        }
+        self.flushes.set(self.flushes.get() + 1);
         Ok(())
     }
 }

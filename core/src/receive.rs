@@ -89,7 +89,7 @@ pub(crate) const NS_CONV: &str = "conv";
 const NS_MSGIDX: &str = "msgidx";
 const NS_DEDUPE: &str = "dedupe";
 const NS_PENDING: &str = "pending";
-const NS_UNPROCESSED: &str = "unprocessed";
+pub(crate) const NS_UNPROCESSED: &str = "unprocessed";
 const NS_CONTACT: &str = "contact";
 
 pub(crate) fn msg_ns(conv_id: &str) -> String {
@@ -279,6 +279,10 @@ pub struct Receiver<B: KvBackend + Clone> {
     aci_lock: Mutex<()>,
     pni_lock: Mutex<()>,
     persist_lock: Mutex<()>,
+    /// Held by [`Self::handle`] for its whole run (taken after the identity
+    /// lock) and by [`Self::commit`]: a vault commit never lands between a
+    /// ratchet advance and the `unprocessed` plaintext record of one envelope.
+    commit_gate: Mutex<()>,
     wiped: Cell<bool>,
     /// Server time of the last `dedupe` prune.
     last_prune_ms: Cell<Option<u64>>,
@@ -335,6 +339,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             aci_lock: Mutex::new(()),
             pni_lock: Mutex::new(()),
             persist_lock: Mutex::new(()),
+            commit_gate: Mutex::new(()),
             wiped: Cell::new(false),
             last_prune_ms: Cell::new(None),
         })
@@ -370,6 +375,14 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// The PNI identity lock (pre-key maintenance writes the PNI stores).
     pub(crate) fn pni_lock(&self) -> &Mutex<()> {
         &self.pni_lock
+    }
+
+    /// Make all buffered writes durable (a vault commit), waiting for any
+    /// envelope being handled so that a commit never holds half of one.
+    /// Callers may hold the identity locks, never the persist lock.
+    pub(crate) async fn commit(&self) -> Result<(), CoreError> {
+        let _gate = self.commit_gate.lock().await;
+        self.store.flush().await
     }
 
     /// Whether the store was wiped (unlinked); senders must stop writing.
@@ -448,6 +461,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Scope::Pni => &self.pni_lock,
         };
         let _guard = lock.lock().await;
+        let _gate = self.commit_gate.lock().await;
         if self.wiped.get() {
             return Err(wiped_err());
         }

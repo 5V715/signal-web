@@ -97,13 +97,13 @@ async fn dev(name: &str, id: u32, reg: u32, identity: IdentityKeyPair) -> Dev {
     }
 }
 
-struct Remote {
+pub(crate) struct Remote {
     identity: IdentityKeyPair,
     devs: Vec<Dev>,
 }
 
 impl Remote {
-    async fn new(ids: &[u32]) -> Self {
+    pub(crate) async fn new(ids: &[u32]) -> Self {
         let identity = IdentityKeyPair::generate(&mut SystemRng);
         let mut devs = vec![];
         for &i in ids {
@@ -116,7 +116,7 @@ impl Remote {
         self.devs.iter().find(|d| d.id == id).unwrap()
     }
 
-    fn keys_json(&self, only: Option<u32>) -> Value {
+    pub(crate) fn keys_json(&self, only: Option<u32>) -> Value {
         let b64 = |b: &[u8]| STANDARD_NO_PAD.encode(b);
         let devices: Vec<Value> = self
             .devs
@@ -149,6 +149,8 @@ struct Put {
     sid: String,
     status: u16,
     body: Value,
+    /// Vault commits (backend flushes) completed when the PUT arrived.
+    flushes: usize,
 }
 
 #[derive(Default)]
@@ -156,6 +158,7 @@ struct Server {
     remotes: RefCell<HashMap<String, Remote>>,
     gets: RefCell<Vec<String>>,
     puts: RefCell<Vec<Put>>,
+    backend: RefCell<Option<MemoryBackend>>,
     /// Canned (status, body) answers for the next PUTs, in order.
     script: RefCell<VecDeque<(u16, String)>>,
 }
@@ -226,7 +229,17 @@ impl Requester for FakeChat {
             .borrow_mut()
             .pop_front()
             .unwrap_or((200, "{}".into()));
-        s.puts.borrow_mut().push(Put { sid, status, body });
+        let flushes = s
+            .backend
+            .borrow()
+            .as_ref()
+            .map_or(0, MemoryBackend::flush_count);
+        s.puts.borrow_mut().push(Put {
+            sid,
+            status,
+            body,
+            flushes,
+        });
         ok(status, resp.into_bytes())
     }
 }
@@ -255,6 +268,7 @@ async fn us() -> Us {
     let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, 1234);
     let aci = random_aci();
     let server = Rc::new(Server::default());
+    *server.backend.borrow_mut() = Some(store.backend_for_test());
     let receiver =
         Rc::new(Receiver::new(store.clone(), aci, OUR_DEVICE, stores.clone(), None).unwrap());
     let sender = Sender::new(
@@ -824,5 +838,46 @@ fn sync_request_without_other_devices_is_ok() {
             .await
             .unwrap();
         assert!(us.server.accepted().is_empty());
+    });
+}
+
+#[test]
+fn ratchet_is_committed_before_the_ciphertext_is_sent() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        let before = us.store.backend_for_test().flush_count();
+        us.sender.send_text(&bob, "hi", T0).await.unwrap();
+        let puts = us.server.accepted();
+        assert_eq!(puts.len(), 2, "recipient and own phone");
+        // Each PUT saw a vault commit that happened after the previous state change.
+        assert!(puts[0].flushes > before, "commit before the recipient PUT");
+        assert!(
+            puts[1].flushes > puts[0].flushes,
+            "commit before the sync PUT"
+        );
+    });
+}
+
+#[test]
+fn failed_commit_sends_nothing() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        us.store.backend_for_test().set_fail_flush(true);
+        assert!(us.sender.send_text(&bob, "never leaves", T0).await.is_err());
+        assert!(us.server.puts.borrow().is_empty(), "nothing was sent");
+        // The same holds for sync requests to our own devices.
+        assert!(
+            us.sender
+                .request_sync(sp::sync_message::request::Type::Contacts, T0)
+                .await
+                .is_err()
+        );
+        assert!(us.server.puts.borrow().is_empty());
     });
 }
