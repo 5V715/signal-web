@@ -1,0 +1,1453 @@
++ cargo fmt --check
++ cargo clippy --workspace --all-targets -- -D warnings
+    Updating crates.io index
+    Updating git repository `https://github.com/signalapp/libsignal`
+    Updating git repository `https://github.com/signalapp/SparsePostQuantumRatchet.git`
+ Downloading crates ...
+  Downloaded aead v0.5.2
+  Downloaded powerfmt v0.2.1
+  Downloaded proc-macro-crate v3.5.0
+  Downloaded potential_utf v0.1.6
+  Downloaded prost-derive v0.14.6
+  Downloaded rcgen v0.14.10
+  Downloaded ppv-lite86 v0.2.21
+  Downloaded rand_core v0.6.4
+  Downloaded postcard v1.1.3
+  Downloaded rand_pcg v0.10.3
+  Downloaded polyval v0.7.3
+  Downloaded quinn-udp v0.5.16
+  Downloaded quote v1.0.47
+  Downloaded rand_chacha v0.3.1
+  Downloaded rand_core v0.10.1
+  Downloaded prost-types v0.14.6
+  Downloaded rand_chacha v0.9.0
+  Downloaded rand_core v0.9.5
+  Downloaded prettyplease v0.3.0
+  Downloaded proc-macro2 v1.0.107
+  Downloaded prost v0.14.6
+  Downloaded prost-build v0.14.6
+  Downloaded qrcode v0.14.1
+  Downloaded tower-service v0.3.3
+  Downloaded quinn v0.11.12
+  Downloaded rand v0.8.8
+  Downloaded rayon-core v1.13.0
+  Downloaded toml_datetime v1.1.3+spec-1.1.0
+  Downloaded toml_parser v1.1.5+spec-1.1.0
+  Downloaded tower v0.5.3
+  Downloaded equivalent v1.0.3
+  Downloaded quick-xml v0.38.4
+  Downloaded quinn-proto v0.11.19
+  Downloaded rand v0.9.5
+  Downloaded rand v0.10.4
+  Downloaded rayon v1.12.0
+  Downloaded regex v1.13.1
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded embedded-io v0.6.1
+  Downloaded tower-layer v0.3.3
+  Downloaded sha1 v0.10.7
+  Downloaded tracing-core v0.1.36
+  Downloaded tokio-macros v2.7.2
+  Downloaded foldhash v0.1.5
+  Downloaded rusticata-macros v4.1.0
+  Downloaded errno v0.3.15
+  Downloaded futures-core v0.3.34
+  Downloaded shlex v2.0.1
+  Downloaded signal-hook-registry v1.4.8
+  Downloaded signature v2.2.0
+  Downloaded subtle v2.6.1
+  Downloaded tinystr v0.8.5
+  Downloaded digest v0.10.7
+  Downloaded form_urlencoded v1.2.2
+  Downloaded digest v0.11.3
+  Downloaded displaydoc v0.2.7
+  Downloaded fixedbitset v0.5.9
+  Downloaded fastrand v2.5.0
+  Downloaded derive-where v1.7.0
+  Downloaded ed25519 v2.2.3
+  Downloaded either v1.19.0
+  Downloaded embedded-io v0.4.0
+  Downloaded futures-channel v0.3.34
+  Downloaded derive_more v2.1.1
+  Downloaded ed25519-dalek v2.2.0
+  Downloaded derive_more-impl v2.1.1
+  Downloaded futures v0.3.34
+  Downloaded futures-macro v0.3.34
+  Downloaded scopeguard v1.2.0
+  Downloaded serde_urlencoded v0.7.1
+  Downloaded tracing-attributes v0.1.31
+  Downloaded find-msvc-tools v0.1.15
+  Downloaded hax-lib v0.3.7
+  Downloaded hpke-rs-crypto v0.7.0
+  Downloaded icu_normalizer_data v2.4.0
+  Downloaded tracing-subscriber v0.3.23
+  Downloaded hmac v0.12.1
+  Downloaded heck v0.5.0
+  Downloaded futures-io v0.3.34
+  Downloaded hpke-rs v0.7.0
+  Downloaded tokio-tungstenite v0.30.0
+  Downloaded sorted-vec v0.8.11
+  Downloaded strsim v0.11.1
+  Downloaded icu_properties v2.4.0
+  Downloaded rustc_version v0.4.1
+  Downloaded futures-executor v0.3.34
+  Downloaded futures-task v0.3.34
+  Downloaded hkdf v0.12.4
+  Downloaded httparse v1.10.1
+  Downloaded rtoolbox v0.0.6
+  Downloaded rustc-hash v2.1.3
+  Downloaded rustversion v1.0.23
+  Downloaded ryu v1.0.23
+  Downloaded sha1 v0.11.0
+  Downloaded sha2 v0.11.1
+  Downloaded slab v0.4.12
+  Downloaded sync_wrapper v1.0.2
+  Downloaded synstructure v0.14.0
+  Downloaded thiserror-impl v2.0.21
+  Downloaded thread_local v1.1.10
+  Downloaded time-core v0.1.9
+  Downloaded time-macros v0.2.32
+  Downloaded try-lock v0.2.5
+  Downloaded utf8_iter v1.1.0
+  Downloaded ctr v0.9.2
+  Downloaded data-encoding-macro v0.1.21
+  Downloaded deranged v0.5.9
+  Downloaded generic-array v0.14.7
+  Downloaded hkdf v0.13.0
+  Downloaded icu_collections v2.4.0
+  Downloaded indexmap v2.14.2
+  Downloaded lazy_static v1.5.1
+  Downloaded libcrux-platform v0.0.3
+  Downloaded matchers v0.2.0
+  Downloaded memchr v2.8.3
+  Downloaded num_enum v0.7.6
+  Downloaded password-hash v0.5.0
+  Downloaded pem v4.0.0
+  Downloaded rpassword v7.5.5
+  Downloaded rustls-pki-types v1.16.0
+  Downloaded semver v1.0.28
+  Downloaded serde_core v1.0.229
+  Downloaded serde_derive v1.0.229
+  Downloaded sha2 v0.10.9
+  Downloaded sharded-slab v0.1.7
+  Downloaded smallvec v1.16.6
+  Downloaded socket2 v0.6.5
+  Downloaded spin v0.9.9
+  Downloaded spki v0.7.3
+  Downloaded synstructure v0.13.2
+  Downloaded tempfile v3.27.0
+  Downloaded thiserror v2.0.21
+  Downloaded tokio-rustls v0.26.6
+  Downloaded toml_edit v0.25.19+spec-1.1.0
+  Downloaded untrusted v0.9.0
+  Downloaded utf8parse v0.2.2
+  Downloaded zerovec-derive v0.11.7
+  Downloaded anstyle v1.0.14
+  Downloaded anstyle-query v1.1.5
+  Downloaded anyhow v1.0.104
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded futures-util v0.3.34
+  Downloaded getrandom v0.2.17
+  Downloaded getrandom v0.3.4
+  Downloaded getrandom v0.4.3
+  Downloaded ghash v0.6.0
+  Downloaded hashbrown v0.15.5
+  Downloaded hashbrown v0.17.1
+  Downloaded hax-lib-macros v0.3.7
+  Downloaded hex v0.4.3
+  Downloaded hmac v0.13.0
+  Downloaded http-body v1.1.0
+  Downloaded hybrid-array v0.4.15
+  Downloaded hyper-util v0.1.21
+  Downloaded icu_properties_data v2.4.0
+  Downloaded inout v0.1.4
+  Downloaded libcrux-secrets v0.0.6
+  Downloaded lock_api v0.4.14
+  Downloaded minimal-lexical v0.2.1
+  Downloaded regex-automata v0.4.18
+  Downloaded rustls-webpki v0.103.17
+  Downloaded serde v1.0.229
+  Downloaded serde_json v1.0.154
+  Downloaded tinyvec v1.13.3
+  Downloaded url v2.5.8
+  Downloaded block-buffer v0.10.4
+  Downloaded libcrux-traits v0.0.8
+  Downloaded nom v7.1.3
+  Downloaded libc v0.2.191
+  Downloaded tower-http v0.6.11
+  Downloaded utf_types v1.0.0
+  Downloaded zmij v1.0.23
+  Downloaded heapless v0.7.17
+  Downloaded hyper-rustls v0.27.10
+  Downloaded ipnet v2.12.2
+  Downloaded itoa v1.0.19
+  Downloaded libcrux-intrinsics v0.0.8
+  Downloaded num-bigint v0.4.8
+  Downloaded libcrux-macros v0.0.3
+  Downloaded log v0.4.35
+  Downloaded multimap v0.10.1
+  Downloaded block-padding v0.4.2
+  Downloaded bytes v1.12.2
+  Downloaded cpubits v0.1.1
+  Downloaded cpufeatures v0.3.1
+  Downloaded crypto-common v0.1.7
+  Downloaded crypto-common v0.2.2
+  Downloaded hax-lib-macros v0.5.0
+  Downloaded http-body-util v0.1.5
+  Downloaded httpdate v1.0.3
+  Downloaded inout v0.2.6
+  Downloaded litemap v0.8.3
+  Downloaded oid-registry v0.8.1
+  Downloaded reqwest v0.12.28
+  Downloaded tungstenite v0.30.0
+  Downloaded universal-hash v0.5.1
+  Downloaded universal-hash v0.6.1
+  Downloaded version_check v0.9.5
+  Downloaded want v0.3.2
+  Downloaded webpki-roots v0.26.11
+  Downloaded zerofrom v0.1.8
+  Downloaded zerofrom-derive v0.1.8
+  Downloaded zeroize v1.9.2
+  Downloaded zeroize_derive v1.5.0
+  Downloaded aead v0.6.1
+  Downloaded anstream v1.0.0
+  Downloaded anstyle-parse v1.0.0
+  Downloaded block-buffer v0.12.1
+  Downloaded cbc v0.2.1
+  Downloaded chacha20 v0.10.2
+  Downloaded cipher v0.4.4
+  Downloaded cipher v0.5.2
+  Downloaded cpufeatures v0.2.17
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded libcrux-hacl-rs v0.0.5
+  Downloaded lru-slab v0.1.3
+  Downloaded once_cell v1.21.4
+  Downloaded syn v3.0.10
+  Downloaded aes-gcm-siv v0.12.1
+  Downloaded byteorder v1.5.0
+  Downloaded chacha20poly1305 v0.10.1
+  Downloaded clap v4.6.8
+  Downloaded der-parser v10.0.0
+  Downloaded futures-sink v0.3.34
+  Downloaded ghash v0.5.1
+  Downloaded is_terminal_polyfill v1.70.2
+  Downloaded itertools v0.15.0
+  Downloaded libcrux-sha3 v0.0.10
+  Downloaded mio v1.2.5
+  Downloaded nu-ansi-term v0.50.3
+  Downloaded typenum v1.20.1
+  Downloaded uuid v1.29.3
+  Downloaded writeable v0.6.4
+  Downloaded x25519-dalek v3.0.0
+  Downloaded aho-corasick v1.1.5
+  Downloaded asn1-rs v0.7.2
+  Downloaded http v1.5.0
+  Downloaded icu_provider v2.4.0
+  Downloaded idna_adapter v1.2.2
+  Downloaded libcrux-ml-kem v0.0.10
+  Downloaded zerotrie v0.2.5
+  Downloaded zerovec v0.11.9
+  Downloaded hash32 v0.2.1
+  Downloaded hax-lib v0.5.0
+  Downloaded hyper v1.12.0
+  Downloaded icu_locale_core v2.4.0
+  Downloaded libcrux-hmac v0.0.8
+  Downloaded libcrux-sha2 v0.0.8
+  Downloaded syn v2.0.119
+  Downloaded time v0.3.55
+  Downloaded aes-gcm v0.10.3
+  Downloaded clap_builder v4.6.7
+  Downloaded curve25519-dalek v5.0.0
+  Downloaded icu_normalizer v2.4.0
+  Downloaded rustls v0.23.46
+  Downloaded winnow v1.0.5
+  Downloaded zerocopy v0.8.63
+  Downloaded curve25519-dalek-derive v0.1.1
+  Downloaded regex-syntax v0.8.11
+  Downloaded rustix v1.1.6
+  Downloaded tracing v0.1.44
+  Downloaded argon2 v0.5.3
+  Downloaded asn1-rs-derive v0.6.0
+  Downloaded idna v1.1.0
+  Downloaded webpki-roots v1.0.12
+  Downloaded snow v0.9.6
+  Downloaded base64 v0.23.1
+  Downloaded ctr v0.10.1
+  Downloaded num-conv v0.2.2
+  Downloaded num_enum_derive v0.7.6
+  Downloaded poly1305 v0.8.0
+  Downloaded yasna v0.6.0
+  Downloaded autocfg v1.5.1
+  Downloaded bit-vec v0.9.1
+  Downloaded linux-raw-sys v0.12.1
+  Downloaded num-integer v0.1.47
+  Downloaded num-traits v0.2.19
+  Downloaded opaque-debug v0.3.1
+  Downloaded unicode-ident v1.0.27
+  Downloaded yoke v0.8.4
+  Downloaded zerocopy-derive v0.8.63
+  Downloaded aes v0.9.4
+  Downloaded assert_matches v1.5.0
+  Downloaded base64ct v1.8.3
+  Downloaded clap_lex v1.1.2
+  Downloaded cmov v0.5.4
+  Downloaded cobs v0.3.0
+  Downloaded colorchoice v1.0.5
+  Downloaded pin-project-lite v0.2.17
+  Downloaded tokio v1.54.1
+  Downloaded cfg_aliases v0.2.2
+  Downloaded const-str v1.1.0
+  Downloaded pkcs8 v0.10.2
+  Downloaded aes v0.8.4
+  Downloaded bitflags v2.13.2
+  Downloaded chacha20 v0.9.1
+  Downloaded curve25519-dalek v4.1.3
+  Downloaded polyval v0.6.2
+  Downloaded data-encoding v2.11.1
+  Downloaded data-encoding-macro-internal v0.1.19
+  Downloaded percent-encoding v2.3.2
+  Downloaded ring v0.17.14
+  Downloaded atomic-waker v1.1.2
+  Downloaded cfg-if v1.0.5
+  Downloaded ctutils v0.4.8
+  Downloaded const-oid v0.9.6
+  Downloaded blake2 v0.10.6
+  Downloaded cc v1.11.2
+  Downloaded base64 v0.22.1
+  Downloaded der v0.7.10
+  Downloaded const-oid v0.10.3
+  Downloaded yoke-derive v0.8.4
+  Downloaded async-trait v0.1.92
+  Downloaded x509-parser v0.18.1
+  Downloaded clap_derive v4.6.8
+  Downloaded asn1-rs-impl v0.2.0
+  Downloaded petgraph v0.8.3
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling libc v0.2.191
+   Compiling syn v3.0.10
+   Compiling syn v2.0.119
+    Checking cfg-if v1.0.5
+   Compiling serde_core v1.0.229
+   Compiling serde v1.0.229
+   Compiling serde_derive v1.0.229
+    Checking typenum v1.20.1
+   Compiling zeroize_derive v1.5.0
+    Checking getrandom v0.2.17
+    Checking subtle v2.6.1
+   Compiling getrandom v0.4.3
+    Checking rand_core v0.10.1
+    Checking zeroize v1.9.2
+   Compiling version_check v0.9.5
+    Checking rand_core v0.6.4
+   Compiling generic-array v0.14.7
+   Compiling semver v1.0.28
+   Compiling rustc_version v0.4.1
+   Compiling thiserror v2.0.21
+    Checking crypto-common v0.1.7
+    Checking bytes v1.12.2
+   Compiling thiserror-impl v2.0.21
+    Checking itoa v1.0.19
+    Checking hybrid-array v0.4.15
+    Checking pin-project-lite v0.2.17
+    Checking memchr v2.8.3
+    Checking stable_deref_trait v1.2.1
+    Checking cpufeatures v0.2.17
+   Compiling find-msvc-tools v0.1.15
+    Checking once_cell v1.21.4
+   Compiling shlex v2.0.1
+    Checking futures-core v0.3.34
+   Compiling cc v1.11.2
+    Checking cpufeatures v0.3.1
+   Compiling rustix v1.1.6
+    Checking crypto-common v0.2.2
+    Checking block-buffer v0.10.4
+    Checking rustls-pki-types v1.16.0
+   Compiling displaydoc v0.2.7
+   Compiling ring v0.17.14
+   Compiling synstructure v0.14.0
+    Checking futures-sink v0.3.34
+   Compiling zerocopy v0.8.63
+    Checking futures-channel v0.3.34
+    Checking digest v0.10.7
+   Compiling zerocopy-derive v0.8.63
+   Compiling futures-macro v0.3.34
+    Checking futures-io v0.3.34
+    Checking slab v0.4.12
+    Checking futures-task v0.3.34
+    Checking log v0.4.35
+    Checking untrusted v0.9.0
+    Checking futures-util v0.3.34
+   Compiling zerofrom-derive v0.1.8
+    Checking errno v0.3.15
+   Compiling heck v0.5.0
+    Checking signal-hook-registry v1.4.8
+    Checking zerofrom v0.1.8
+   Compiling yoke-derive v0.8.4
+    Checking block-buffer v0.12.1
+    Checking http v1.5.0
+   Compiling tokio-macros v2.7.2
+    Checking ppv-lite86 v0.2.21
+    Checking mio v1.2.5
+    Checking socket2 v0.6.5
+    Checking smallvec v1.16.6
+    Checking cmov v0.5.4
+   Compiling rustls v0.23.46
+    Checking percent-encoding v2.3.2
+    Checking ctutils v0.4.8
+    Checking tokio v1.54.1
+    Checking yoke v0.8.4
+    Checking rustls-webpki v0.103.17
+   Compiling httparse v1.10.1
+   Compiling zerovec-derive v0.11.7
+    Checking bitflags v2.13.2
+    Checking http-body v1.1.0
+    Checking zerovec v0.11.9
+    Checking webpki-roots v1.0.12
+    Checking data-encoding v2.11.1
+    Checking base64 v0.23.1
+   Compiling getrandom v0.3.4
+    Checking tracing-core v0.1.36
+    Checking inout v0.1.4
+   Compiling tracing-attributes v0.1.31
+    Checking tower-service v0.3.3
+    Checking try-lock v0.2.5
+    Checking want v0.3.2
+    Checking cipher v0.4.4
+    Checking sha2 v0.10.9
+    Checking universal-hash v0.5.1
+    Checking opaque-debug v0.3.1
+    Checking httpdate v1.0.3
+    Checking atomic-waker v1.1.2
+    Checking const-oid v0.10.3
+    Checking tracing v0.1.44
+    Checking digest v0.11.3
+    Checking hyper v1.12.0
+    Checking rand_core v0.9.5
+    Checking tinystr v0.8.5
+    Checking tokio-rustls v0.26.6
+    Checking chacha20 v0.10.2
+    Checking utf_types v1.0.0
+    Checking writeable v0.6.4
+    Checking ipnet v2.12.2
+    Checking litemap v0.8.3
+    Checking base64 v0.22.1
+    Checking hyper-util v0.1.21
+    Checking icu_locale_core v2.4.0
+    Checking utf8_iter v1.1.0
+    Checking rand v0.10.4
+    Checking rand_chacha v0.9.0
+    Checking potential_utf v0.1.6
+    Checking zerotrie v0.2.5
+   Compiling icu_properties_data v2.4.0
+   Compiling icu_normalizer_data v2.4.0
+    Checking scopeguard v1.2.0
+    Checking lock_api v0.4.14
+    Checking icu_provider v2.4.0
+    Checking icu_collections v2.4.0
+    Checking rand v0.9.5
+    Checking polyval v0.6.2
+    Checking http-body-util v0.1.5
+    Checking aead v0.5.2
+   Compiling heapless v0.7.17
+    Checking byteorder v1.5.0
+    Checking ghash v0.5.1
+    Checking hash32 v0.2.1
+    Checking spin v0.9.9
+    Checking ctr v0.9.2
+    Checking aes v0.8.4
+    Checking blake2 v0.10.6
+    Checking icu_properties v2.4.0
+    Checking aes-gcm v0.10.3
+    Checking icu_normalizer v2.4.0
+    Checking hmac v0.12.1
+    Checking cobs v0.3.0
+   Compiling curve25519-dalek-derive v0.1.1
+   Compiling equivalent v1.0.3
+   Compiling anyhow v1.0.104
+   Compiling hashbrown v0.17.1
+    Checking idna_adapter v1.2.2
+    Checking postcard v1.1.3
+   Compiling indexmap v2.14.2
+    Checking hkdf v0.12.4
+    Checking form_urlencoded v1.2.2
+    Checking utf8parse v0.2.2
+    Checking base64ct v1.8.3
+   Compiling either v1.19.0
+   Compiling itertools v0.15.0
+    Checking password-hash v0.5.0
+    Checking anstyle-parse v1.0.0
+    Checking idna v1.1.0
+    Checking futures-executor v0.3.34
+    Checking sync_wrapper v1.0.2
+   Compiling async-trait v0.1.92
+    Checking is_terminal_polyfill v1.70.2
+    Checking colorchoice v1.0.5
+    Checking tower-layer v0.3.3
+    Checking anstyle v1.0.14
+    Checking anstyle-query v1.1.5
+    Checking linux-raw-sys v0.12.1
+    Checking anstream v1.0.0
+    Checking tower v0.5.3
+   Compiling prost-derive v0.14.6
+    Checking futures v0.3.34
+    Checking url v2.5.8
+    Checking argon2 v0.5.3
+    Checking strsim v0.11.1
+    Checking fastrand v2.5.0
+    Checking ryu v1.0.23
+   Compiling zmij v1.0.23
+    Checking qrcode v0.14.1
+    Checking clap_lex v1.1.2
+    Checking clap_builder v4.6.7
+    Checking serde_urlencoded v0.7.1
+    Checking tempfile v3.27.0
+    Checking tower-http v0.6.11
+    Checking hyper-rustls v0.27.10
+   Compiling clap_derive v4.6.8
+    Checking rtoolbox v0.0.6
+   Compiling foldhash v0.1.5
+   Compiling serde_json v1.0.154
+   Compiling prettyplease v0.3.0
+   Compiling regex-syntax v0.8.11
+   Compiling regex-automata v0.4.18
+    Checking clap v4.6.8
+   Compiling prost v0.14.6
+   Compiling hashbrown v0.15.5
+    Checking rpassword v7.5.5
+    Checking reqwest v0.12.28
+    Checking sha1 v0.11.0
+    Checking quick-xml v0.38.4
+   Compiling hax-lib v0.3.7
+   Compiling fixedbitset v0.5.9
+   Compiling petgraph v0.8.3
+   Compiling regex v1.13.1
+   Compiling prost-types v0.14.6
+   Compiling hax-lib-macros v0.3.7
+   Compiling multimap v0.10.1
+   Compiling prost-build v0.14.6
+    Checking container v0.1.0 (/home/runner/work/signal-web/signal-web/container)
+   Compiling curve25519-dalek v4.1.3
+    Checking block-padding v0.4.2
+    Checking inout v0.2.6
+    Checking libcrux-secrets v0.0.6
+    Checking libcrux-traits v0.0.8
+    Checking tungstenite v0.30.0
+    Checking webpki-roots v0.26.11
+   Compiling libcrux-intrinsics v0.0.8
+    Checking lazy_static v1.5.1
+    Checking sharded-slab v0.1.7
+    Checking matchers v0.2.0
+    Checking tokio-tungstenite v0.30.0
+    Checking cipher v0.5.2
+   Compiling curve25519-dalek v5.0.0
+    Checking thread_local v1.1.10
+    Checking nu-ansi-term v0.50.3
+    Checking cpubits v0.1.1
+   Compiling libcrux-sha3 v0.0.10
+   Compiling crossbeam-utils v0.8.23
+   Compiling winnow v1.0.5
+    Checking tracing-subscriber v0.3.23
+   Compiling toml_parser v1.1.5+spec-1.1.0
+    Checking libcrux-platform v0.0.3
+   Compiling crossbeam-epoch v0.9.21
+   Compiling toml_datetime v1.1.3+spec-1.1.0
+   Compiling toml_edit v0.25.19+spec-1.1.0
+    Checking hmac v0.13.0
+    Checking sha2 v0.11.1
+    Checking poly1305 v0.8.0
+    Checking chacha20 v0.9.1
+    Checking universal-hash v0.6.1
+    Checking rand_chacha v0.3.1
+   Compiling snow v0.9.6
+   Compiling libcrux-macros v0.0.3
+   Compiling derive_more-impl v2.1.1
+    Checking hex v0.4.3
+   Compiling crossbeam-deque v0.8.8
+   Compiling rustversion v1.0.23
+    Checking libcrux-hacl-rs v0.0.5
+    Checking derive_more v2.1.1
+    Checking rand v0.8.8
+    Checking polyval v0.7.3
+    Checking chacha20poly1305 v0.10.1
+    Checking hkdf v0.13.0
+    Checking x25519-dalek v3.0.0
+   Compiling proc-macro-crate v3.5.0
+    Checking relay v0.1.0 (/home/runner/work/signal-web/signal-web/relay)
+    Checking aes v0.9.4
+    Checking libsignal-debug v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+   Compiling hax-lib v0.5.0
+   Compiling rayon-core v1.13.0
+   Compiling libcrux-ml-kem v0.0.10
+    Checking signature v2.2.0
+    Checking uuid v1.29.3
+    Checking ed25519 v2.2.3
+    Checking libcrux-sha2 v0.0.8
+    Checking libsignal-core v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+   Compiling num_enum_derive v0.7.6
+    Checking cbc v0.2.1
+    Checking ctr v0.10.1
+   Compiling spqr v1.7.0 (https://github.com/signalapp/SparsePostQuantumRatchet.git?tag=v1.7.0#3a69df8f)
+    Checking hpke-rs-crypto v0.7.0
+   Compiling hax-lib-macros v0.5.0
+    Checking hpke-rs v0.7.0
+   Compiling data-encoding-macro-internal v0.1.19
+    Checking num_enum v0.7.6
+    Checking libcrux-hmac v0.0.8
+    Checking ed25519-dalek v2.2.0
+    Checking ghash v0.6.0
+    Checking aead v0.6.1
+   Compiling libsignal-protocol v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+   Compiling libsignal-provisioning v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+    Checking num-conv v0.2.2
+    Checking deranged v0.5.9
+    Checking sorted-vec v0.8.11
+    Checking powerfmt v0.2.1
+    Checking time-core v0.1.9
+    Checking time v0.3.55
+    Checking aes-gcm-siv v0.12.1
+    Checking signal-crypto v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+    Checking rayon v1.12.0
+    Checking data-encoding-macro v0.1.21
+    Checking vault-proto v0.1.0 (/home/runner/work/signal-web/signal-web/vault-proto)
+   Compiling signal-web-core v0.1.0 (/home/runner/work/signal-web/signal-web/core)
+   Compiling derive-where v1.7.0
+    Checking assert_matches v1.5.0
+    Checking const-str v1.1.0
+    Checking yasna v0.6.0
+    Checking signer v0.1.0 (/home/runner/work/signal-web/signal-web/tools/signer)
+    Checking pem v4.0.0
+    Checking sha1 v0.10.7
+    Checking rcgen v0.14.10
+    Checking vault-server v0.1.0 (/home/runner/work/signal-web/signal-web/vault-server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 42s
++ cargo test --workspace
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling serde_core v1.0.229
+   Compiling typenum v1.20.1
+   Compiling getrandom v0.2.17
+   Compiling subtle v2.6.1
+   Compiling rand_core v0.10.1
+   Compiling serde v1.0.229
+   Compiling getrandom v0.4.3
+   Compiling rand_core v0.6.4
+   Compiling generic-array v0.14.7
+   Compiling zeroize v1.9.2
+   Compiling bitflags v2.13.2
+   Compiling crypto-common v0.1.7
+   Compiling log v0.4.35
+   Compiling bytes v1.12.2
+   Compiling thiserror v2.0.21
+   Compiling itoa v1.0.19
+   Compiling pin-project-lite v0.2.17
+   Compiling memchr v2.8.3
+   Compiling hybrid-array v0.4.15
+   Compiling once_cell v1.21.4
+   Compiling cpufeatures v0.2.17
+   Compiling futures-core v0.3.34
+   Compiling stable_deref_trait v1.2.1
+   Compiling cpufeatures v0.3.1
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.10.4
+   Compiling rustls-pki-types v1.16.0
+   Compiling futures-sink v0.3.34
+   Compiling linux-raw-sys v0.12.1
+   Compiling rustix v1.1.6
+   Compiling futures-channel v0.3.34
+   Compiling digest v0.10.7
+   Compiling untrusted v0.9.0
+   Compiling fastrand v2.5.0
+   Compiling futures-task v0.3.34
+   Compiling futures-io v0.3.34
+   Compiling slab v0.4.12
+   Compiling futures-util v0.3.34
+   Compiling ring v0.17.14
+   Compiling zerocopy v0.8.63
+   Compiling errno v0.3.15
+   Compiling percent-encoding v2.3.2
+   Compiling signal-hook-registry v1.4.8
+   Compiling rustls-webpki v0.103.17
+   Compiling block-buffer v0.12.1
+   Compiling http v1.5.0
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling smallvec v1.16.6
+   Compiling cmov v0.5.4
+   Compiling ppv-lite86 v0.2.21
+   Compiling ctutils v0.4.8
+   Compiling tokio v1.54.1
+   Compiling rustls v0.23.46
+   Compiling zerofrom v0.1.8
+   Compiling yoke v0.8.4
+   Compiling webpki-roots v1.0.12
+   Compiling data-encoding v2.11.1
+   Compiling base64 v0.23.1
+   Compiling httparse v1.10.1
+   Compiling http-body v1.1.0
+   Compiling inout v0.1.4
+   Compiling zerovec v0.11.9
+   Compiling cipher v0.4.4
+   Compiling sha2 v0.10.9
+   Compiling tracing-core v0.1.36
+   Compiling universal-hash v0.5.1
+   Compiling tower-service v0.3.3
+   Compiling try-lock v0.2.5
+   Compiling opaque-debug v0.3.1
+   Compiling want v0.3.2
+   Compiling tracing v0.1.44
+   Compiling getrandom v0.3.4
+   Compiling atomic-waker v1.1.2
+   Compiling const-oid v0.10.3
+   Compiling base64 v0.22.1
+   Compiling httpdate v1.0.3
+   Compiling hyper v1.12.0
+   Compiling digest v0.11.3
+   Compiling rand_core v0.9.5
+   Compiling tokio-rustls v0.26.6
+   Compiling chacha20 v0.10.2
+   Compiling scopeguard v1.2.0
+   Compiling ipnet v2.12.2
+   Compiling hyper-util v0.1.21
+   Compiling lock_api v0.4.14
+   Compiling rand v0.10.4
+   Compiling rand_chacha v0.9.0
+   Compiling polyval v0.6.2
+   Compiling tinystr v0.8.5
+   Compiling aead v0.5.2
+   Compiling utf_types v1.0.0
+   Compiling writeable v0.6.4
+   Compiling byteorder v1.5.0
+   Compiling litemap v0.8.3
+   Compiling hash32 v0.2.1
+   Compiling icu_locale_core v2.4.0
+   Compiling utf8_iter v1.1.0
+   Compiling ghash v0.5.1
+   Compiling rand v0.9.5
+   Compiling spin v0.9.9
+   Compiling potential_utf v0.1.6
+   Compiling ctr v0.9.2
+   Compiling aes v0.8.4
+   Compiling http-body-util v0.1.5
+   Compiling zerotrie v0.2.5
+   Compiling blake2 v0.10.6
+   Compiling icu_provider v2.4.0
+   Compiling aes-gcm v0.10.3
+   Compiling icu_collections v2.4.0
+   Compiling heapless v0.7.17
+   Compiling hmac v0.12.1
+   Compiling cobs v0.3.0
+   Compiling hkdf v0.12.4
+   Compiling postcard v1.1.3
+   Compiling icu_properties_data v2.4.0
+   Compiling icu_normalizer_data v2.4.0
+   Compiling icu_normalizer v2.4.0
+   Compiling icu_properties v2.4.0
+   Compiling base64ct v1.8.3
+   Compiling password-hash v0.5.0
+   Compiling form_urlencoded v1.2.2
+   Compiling futures-executor v0.3.34
+   Compiling idna_adapter v1.2.2
+   Compiling hashbrown v0.17.1
+   Compiling either v1.19.0
+   Compiling equivalent v1.0.3
+   Compiling utf8parse v0.2.2
+   Compiling anstyle-parse v1.0.0
+   Compiling idna v1.1.0
+   Compiling indexmap v2.14.2
+   Compiling futures v0.3.34
+   Compiling argon2 v0.5.3
+   Compiling sync_wrapper v1.0.2
+   Compiling anstyle v1.0.14
+   Compiling qrcode v0.14.1
+   Compiling anstyle-query v1.1.5
+   Compiling tower-layer v0.3.3
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling colorchoice v1.0.5
+   Compiling anstream v1.0.0
+   Compiling tower v0.5.3
+   Compiling url v2.5.8
+   Compiling itertools v0.15.0
+   Compiling tempfile v3.27.0
+   Compiling strsim v0.11.1
+   Compiling ryu v1.0.23
+   Compiling clap_lex v1.1.2
+   Compiling clap_builder v4.6.7
+   Compiling prost-derive v0.14.6
+   Compiling serde_urlencoded v0.7.1
+   Compiling tower-http v0.6.11
+   Compiling zmij v1.0.23
+   Compiling hyper-rustls v0.27.10
+   Compiling sha1 v0.11.0
+   Compiling rtoolbox v0.0.6
+   Compiling rpassword v7.5.5
+   Compiling clap v4.6.8
+   Compiling reqwest v0.12.28
+   Compiling serde_json v1.0.154
+   Compiling quick-xml v0.38.4
+   Compiling prost v0.14.6
+   Compiling petgraph v0.8.3
+   Compiling prost-types v0.14.6
+   Compiling container v0.1.0 (/home/runner/work/signal-web/signal-web/container)
+   Compiling prost-build v0.14.6
+   Compiling hax-lib v0.3.7
+   Compiling curve25519-dalek v4.1.3
+   Compiling block-padding v0.4.2
+   Compiling regex-syntax v0.8.11
+   Compiling regex-automata v0.4.18
+   Compiling inout v0.2.6
+   Compiling libcrux-secrets v0.0.6
+   Compiling tungstenite v0.30.0
+   Compiling webpki-roots v0.26.11
+   Compiling lazy_static v1.5.1
+   Compiling sharded-slab v0.1.7
+   Compiling matchers v0.2.0
+   Compiling tokio-tungstenite v0.30.0
+   Compiling libcrux-traits v0.0.8
+   Compiling thread_local v1.1.10
+   Compiling nu-ansi-term v0.50.3
+   Compiling tracing-subscriber v0.3.23
+   Compiling cipher v0.5.2
+   Compiling cpubits v0.1.1
+   Compiling libcrux-intrinsics v0.0.8
+   Compiling poly1305 v0.8.0
+   Compiling chacha20 v0.9.1
+   Compiling libcrux-platform v0.0.3
+   Compiling toml_edit v0.25.19+spec-1.1.0
+   Compiling libcrux-sha3 v0.0.10
+   Compiling chacha20poly1305 v0.10.1
+   Compiling relay v0.1.0 (/home/runner/work/signal-web/signal-web/relay)
+   Compiling curve25519-dalek v5.0.0
+   Compiling crossbeam-utils v0.8.23
+   Compiling hmac v0.13.0
+   Compiling sha2 v0.11.1
+   Compiling rand_chacha v0.3.1
+   Compiling universal-hash v0.6.1
+   Compiling hex v0.4.3
+   Compiling derive_more v2.1.1
+   Compiling libcrux-hacl-rs v0.0.5
+   Compiling polyval v0.7.3
+   Compiling rand v0.8.8
+   Compiling crossbeam-epoch v0.9.21
+   Compiling hkdf v0.13.0
+   Compiling x25519-dalek v3.0.0
+   Compiling snow v0.9.6
+   Compiling proc-macro-crate v3.5.0
+   Compiling aes v0.9.4
+   Compiling libsignal-debug v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+   Compiling uuid v1.29.3
+   Compiling libsignal-core v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+   Compiling libcrux-sha2 v0.0.8
+   Compiling num_enum_derive v0.7.6
+   Compiling crossbeam-deque v0.8.8
+   Compiling cbc v0.2.1
+   Compiling ctr v0.10.1
+   Compiling spqr v1.7.0 (https://github.com/signalapp/SparsePostQuantumRatchet.git?tag=v1.7.0#3a69df8f)
+   Compiling hpke-rs-crypto v0.7.0
+   Compiling signature v2.2.0
+   Compiling ed25519 v2.2.3
+   Compiling hpke-rs v0.7.0
+   Compiling hax-lib v0.5.0
+   Compiling num_enum v0.7.6
+   Compiling rayon-core v1.13.0
+   Compiling libcrux-ml-kem v0.0.10
+   Compiling libcrux-hmac v0.0.8
+   Compiling vault-proto v0.1.0 (/home/runner/work/signal-web/signal-web/vault-proto)
+   Compiling ghash v0.6.0
+   Compiling aead v0.6.1
+   Compiling libsignal-protocol v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+   Compiling libsignal-provisioning v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+   Compiling deranged v0.5.9
+   Compiling sorted-vec v0.8.11
+   Compiling powerfmt v0.2.1
+   Compiling time-core v0.1.9
+   Compiling num-conv v0.2.2
+   Compiling time v0.3.55
+   Compiling aes-gcm-siv v0.12.1
+   Compiling signal-crypto v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+   Compiling rayon v1.12.0
+   Compiling ed25519-dalek v2.2.0
+   Compiling data-encoding-macro v0.1.21
+   Compiling signal-web-core v0.1.0 (/home/runner/work/signal-web/signal-web/core)
+   Compiling assert_matches v1.5.0
+   Compiling const-str v1.1.0
+   Compiling yasna v0.6.0
+   Compiling pem v4.0.0
+   Compiling sha1 v0.10.7
+   Compiling rcgen v0.14.10
+   Compiling signer v0.1.0 (/home/runner/work/signal-web/signal-web/tools/signer)
+   Compiling vault-server v0.1.0 (/home/runner/work/signal-web/signal-web/vault-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 59s
+     Running unittests src/lib.rs (target/debug/deps/container-7e572b142133b57e)
+
+running 49 tests
+test backend::s3::sigv4::tests::amz_date_formats ... ok
+test backend::s3::sigv4::tests::sigv4_matches_aws_vectors ... ok
+test backend::s3::sigv4::tests::uri_encoding ... ok
+test backend::s3::tests::debug_redacts_secrets ... ok
+test backend::s3::tests::dotted_bucket_needs_path_style ... ok
+test backend::s3::tests::extra_root_ca_parsing ... ok
+test backend::s3::tests::parses_list_pages ... ok
+test backend::s3::tests::plain_http_only_for_loopback_or_opt_in ... ok
+test backend::s3::tests::prefix_segments_must_be_plain ... ok
+test backend::s3::tests::list_nesting_depth_is_capped ... ok
+test backend::s3::tests::rejects_bad_config ... ok
+test backend::s3::tests::url_styles ... ok
+test backend::webdav::tests::auth_header_is_sensitive_basic ... ok
+test backend::webdav::tests::credentials_are_checked ... ok
+test backend::webdav::tests::empty_multistatus_is_an_empty_list ... ok
+test backend::webdav::tests::extra_root_ca_must_parse ... ok
+test backend::webdav::tests::base_url_is_normalised_and_checked ... ok
+test backend::webdav::tests::parses_prefixes_encodings_and_absolute_hrefs ... ok
+test backend::webdav::tests::rejects_doctype_wrong_root_and_garbage ... ok
+test engine::tests::header_roundtrip_and_hostile_input ... ok
+test engine::tests::high_water_checks ... ok
+test keys::tests::debug_redacts_secrets ... ok
+test keys::tests::digit_aliases_map_to_letters ... ok
+test keys::tests::known_answer_wrap_blob_and_aad ... ok
+test keys::tests::known_answers ... ok
+test keys::tests::parse_ignores_any_whitespace ... ok
+test keys::tests::recovery_key_typo_detected ... ok
+test keys::tests::recovery_roundtrip_display_and_qr ... ok
+test keys::tests::subkeys_are_distinct_and_deterministic ... ok
+test keys::tests::wrap_unwrap_roundtrip_and_format ... ok
+test keys::tests::wrong_recovery_key_fails_unwrap ... ok
+test manifest::tests::auth_tag_binds_every_field ... ok
+test manifest::tests::duplicate_segment_ids_rejected ... ok
+test manifest::tests::manifest_roundtrip_padded ... ok
+test manifest::tests::nonzero_padding_and_garbage_rejected ... ok
+test manifest::tests::open_rejects_inconsistent_chain_link ... ok
+test engine::tests::large_batches_split_into_bounded_segments ... ok
+test manifest::tests::successor_requires_seq_plus_and_prev_hash ... ok
+test manifest::tests::tampered_objects_rejected ... ok
+test manifest::tests::wrapped_crk_capped ... ok
+test segment::tests::authenticated_but_malformed_streams_rejected ... ok
+test segment::tests::hostile_record_bodies_rejected ... ok
+test segment::tests::last_chunk_flag_prevents_truncation ... ok
+test segment::tests::padding_hides_exact_size ... ok
+test segment::tests::record_contents_zeroize_on_drop ... ok
+test segment::tests::segment_roundtrip ... ok
+test segment::tests::size_limits ... ok
+test segment::tests::tampered_objects_rejected ... ok
+test manifest::tests::size_limits ... ok
+
+test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.21s
+
+     Running unittests src/bin/vaultctl.rs (target/debug/deps/vaultctl-0411a903489e2053)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/engine.rs (target/debug/deps/engine-9544a63b0fb27734)
+
+running 23 tests
+test compaction_of_empty_container ... ok
+test commit_conflict_keeps_pending ... ok
+test compaction_preserves_state_and_drops_old_segments ... ok
+test crash_before_manifest_commit_recovers_last_state ... ok
+test crash_before_manifest_commit_recovers_last_state_local ... ok
+test create_on_non_empty_backend_conflicts ... ok
+test crud_and_scan_roundtrip ... ok
+test delete_then_reopen ... ok
+test gc_refuses_when_manifest_moved ... ok
+test manifest_forged_with_only_manifest_key_is_rejected ... ok
+test missing_manifest_is_rollback_or_incomplete_create ... ok
+test missing_segment_is_an_error ... ok
+test open_with_wrong_keys_fails ... ok
+test orphan_segments_garbage_collected ... ok
+test oversized_record_rejected_without_side_effects ... ok
+test reload_rejects_rollback ... ok
+test reload_with_missing_manifest_is_rollback ... ok
+test concurrent_manifest_commit_conflicts ... ok
+test reopen_with_high_water_rejects_rollback ... ok
+test scan_prefix_ordering ... ok
+test segment_id_collision_retries_once ... ok
+test successor_not_chained_to_high_water_is_rollback ... ok
+test reopen_replays_to_same_state ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.89s
+
+     Running tests/local.rs (target/debug/deps/local-dcb4ffb437e7119a)
+
+running 7 tests
+test concurrent_commit_across_instances ... ok
+test concurrent_manifest_commit_conflicts ... ok
+test local_atomic_write_survives_crash ... ok
+test local_etag_is_sha256_hex ... ok
+test local_open_cleans_probe_temp_files ... ok
+test local_open_creates_seg_and_probe_dirs ... ok
+test conformance_put_if_absent ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/memory.rs (target/debug/deps/memory-fefd7eb5eeaa710e)
+
+running 3 tests
+test clones_share_state ... ok
+test concurrent_manifest_commit_conflicts ... ok
+test conformance_put_if_absent ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/replicate.rs (target/debug/deps/replicate-7e42833411b8f368)
+
+running 23 tests
+test adopt_diverged_overwrites_after_confirmation ... ok
+test adopting_an_older_manifest_reports_rollback ... ok
+test crash_after_manifest_write_is_recognised ... ok
+test deletes_recheck_the_replica_manifest ... ok
+test diverged_replica_without_header_gets_no_header ... ok
+test one_replica_failure_does_not_block_others ... ok
+test primary_header_must_match_manifest ... ok
+test replica_failure_retries_and_reports ... ok
+test replica_rollback_is_flagged_and_repaired ... ok
+test replica_set_keeps_state_of_absent_replicas ... ok
+test replicate_is_idempotent ... ok
+test diverged_replica_not_overwritten ... ok
+test restore_never_wipes_a_replica_or_unverified_leftovers ... ok
+test replication_converges ... ok
+test restore_refuses_below_known_high_water ... ok
+test restore_picks_highest_and_flags_rollback ... ok
+test restore_rejects_manifest_forged_with_only_manifest_key ... ok
+test restore_rejects_broken_chain ... ok
+test restore_resumes_after_header_written_without_manifest ... ok
+test restore_retries_after_interrupted_target ... ok
+test restore_then_newer_unreachable_replica_is_not_overwritten ... ok
+test restore_with_max_seq_mark_does_not_overflow ... ok
+test restore_same_seq_fork_needs_user_choice ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.80s
+
+     Running tests/s3.rs (target/debug/deps/s3-d983755bc3498f7a)
+
+running 12 tests
+test conditional_request_conflict_409_is_conflict ... ok
+test concurrent_manifest_commit_conflicts ... ok
+test list_paginates_and_is_scoped_to_prefix ... ok
+test conformance_against_mock_s3 ... ok
+test missing_bucket_is_an_error_not_absence ... ok
+test mock_rejects_unsigned_requests ... ok
+test not_implemented_maps_to_unsupported ... ok
+test oversized_bodies_are_refused ... ok
+test probe_accepts_conforming_provider ... ok
+test probe_rejects_provider_without_conditional_writes ... ok
+test server_errors_are_io_errors_without_retry ... ok
+test list_rejects_stuck_alternating_and_endless_tokens ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.80s
+
+     Running tests/send.rs (target/debug/deps/send-72b6696a4e095758)
+
+running 1 test
+test arc_dyn_backend_runs_on_spawned_tasks ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/vaultctl.rs (target/debug/deps/vaultctl-baa82051d7bbd2a3)
+
+running 9 tests
+test create_refuses_nonempty_dir ... ok
+test diverged_replica_exits_2_and_adopt_needs_confirmation ... ok
+test failed_restore_leaves_target_untouched ... ok
+test restore_probes_source_conditional_writes ... ok
+test restore_refuses_nonempty_dir ... ok
+test secrets_file_is_private_encrypted_and_corruption_is_reported ... ok
+test webdav_url_with_credentials_and_empty_passphrase_are_rejected ... ok
+test cli_create_put_replicate_restore_roundtrip ... ok
+test wrong_passphrase_fails ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.28s
+
+     Running tests/webdav.rs (target/debug/deps/webdav-193224950610031e)
+
+running 16 tests
+test collections_are_created_lazily_and_recreated_if_removed ... ok
+test concurrent_manifest_commit_conflicts ... ok
+test debug_output_hides_credentials ... ok
+test delete_missing_is_ok_and_names_are_validated ... ok
+test follow_up_that_shows_other_content_is_an_error_not_an_etag ... ok
+test conformance_against_mock_webdav ... ok
+test list_decodes_hrefs_and_ignores_foreign_entries ... ok
+test missing_etag_on_put_is_fetched_with_follow_up_get ... ok
+test mkcol_405_means_already_exists ... ok
+test hostile_propfind_responses_are_rejected ... ok
+test probe_accepts_conforming_server ... ok
+test probe_rejects_server_without_etag_preconditions ... ok
+test probe_rejects_weak_etags ... ok
+test redirects_are_not_followed ... ok
+test requests_carry_basic_auth_and_wrong_password_fails ... ok
+test oversized_get_is_refused_and_missing_is_none ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.93s
+
+     Running unittests src/lib.rs (target/debug/deps/relay-19136e16bb473a55)
+
+running 2 tests
+test config::tests::defaults_and_overrides ... ok
+test tunnel::tests::ip_guard ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/relay-a023f6d0a6bd574e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mailbox.rs (target/debug/deps/mailbox-9b3682f65f0f30b5)
+
+running 17 tests
+test bad_id_rejected ... ok
+test close_propagates ... ok
+test id_is_free_again_after_both_ended ... ok
+test limits_shared_with_tunnel ... ok
+test first_may_send_before_peer_arrives ... ok
+test origin_rules_for_mailbox ... ok
+test oversize_frame_closes_pair ... ok
+test pairs_two_and_pipes_both_ways ... ok
+test shutdown_closes_mailboxes_1001 ... ok
+test no_payload_logging ... ok
+test text_frames_rejected ... ok
+test third_connection_rejected ... ok
+test total_limit_shared ... ok
+test unpaired_expires_after_60s ... ok
+test waiting_client_close_is_echoed ... ok
+test waiting_mailboxes_capped ... ok
+test slow_peer_backpressure_bounded ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+
+     Running tests/tunnel.rs (target/debug/deps/tunnel-07b9baa0167a49da)
+
+running 18 tests
+test caps_concurrent_connections ... ok
+test enforces_per_ip_limit ... ok
+test closes_idle_tunnel ... ok
+test origin_allowlist_enforced ... ok
+test keep_alive_requests_spanning_static_timeout_succeed ... ok
+test pipes_bytes_both_ways ... ok
+test rejects_host_not_in_allowlist ... ok
+test rejects_port_other_than_443 ... ok
+test rejects_text_frames ... ok
+test shutdown_closes_tunnels_with_1001 ... ok
+test pings_do_not_keep_stalled_tunnel_alive ... ok
+test slow_static_reader_is_cut_off ... ok
+test ssrf_private_ip_rejected ... ok
+test slow_but_progressing_static_reader_completes ... ok
+test static_headers_from_headers_json ... ok
+test static_timeout_does_not_kill_tunnels ... ok
+test static_traversal_rejected ... ok
+test stalled_client_does_not_pin_tunnel ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.75s
+
+     Running unittests src/lib.rs (target/debug/deps/signal_web_core-bf888541bc9b3509)
+
+running 172 tests
+test account::tests::debug_hides_secrets ... ok
+test account::tests::device_name_roundtrip_decrypts ... ok
+test account::tests::capabilities_reflect_e164 ... ok
+test account::tests::kyber_last_resort_signature_verifies ... ok
+test account::tests::link_body_has_expected_fields ... ok
+test account::tests::password_is_random_22_char_base64 ... ok
+test account::tests::link_body_matches_desktop_shape ... ok
+test account::tests::registration_ids_in_desktop_range_and_basic_auth_format ... ok
+test account::tests::signed_prekey_signature_verifies ... ok
+test chat::tests::acks_are_not_starved_by_an_incoming_burst ... ok
+test chat::tests::backoff_caps_at_60s ... ok
+test chat::tests::connect_and_request_over_fake_tls_server ... ok
+test chat::tests::incoming_request_surfaced_and_ack_encoded ... ok
+test chat::tests::keepalive_every_30s ... ok
+test chat::tests::keepalive_timeout_detected ... ok
+test chat::tests::keepalive_timeout_ends_driver ... ok
+test chat::tests::large_request_body_round_trips ... ok
+test chat::tests::malformed_frames_are_reported_and_non_binary_ignored ... ok
+test chat::tests::pending_requests_fail_when_driver_ends ... ok
+test chat::tests::request_ids_are_unique_and_matched ... ok
+test chat::tests::request_times_out_after_30s ... ok
+test chat::tests::response_without_status_is_malformed ... ok
+test chat::tests::single_20mib_transport_chunk_of_many_frames ... ok
+test chat::tests::upgrade_401_and_403_are_auth_failures ... ok
+test account::tests::prekey_upload_body_shape_and_ids ... ok
+test client::tests::auth_401_emits_unlinked_and_stops ... ok
+test client::tests::concurrent_uploads_use_disjoint_ids ... ok
+test client::tests::dropping_the_client_stops_the_connect_loop ... ok
+test client::tests::link_flow_end_to_end_with_fake_server ... ok
+test client::tests::lock_returns_when_connect_future_was_never_polled ... ok
+test client::tests::lock_while_qr_shown_cancels_linking ... ok
+test client::tests::locked_client_refuses_work ... ok
+test client::tests::lock_during_linking_never_leaves_a_session ... ok
+test client::tests::qr_matrix_is_square_and_binary ... ok
+test client::tests::reconnects_with_backoff_after_drop ... ok
+test client::tests::prekeys_refilled_when_low ... ok
+test client::tests::tunnel_url_encodes_host ... ok
+test model::tests::events_serialize_with_type_tag_and_camel_case ... ok
+test model::tests::status_never_moves_backwards ... ok
+test net::http::tests::bodyless_statuses_complete_at_head ... ok
+test net::http::tests::content_length_body_with_surplus_split_correctly ... ok
+test net::http::tests::encodes_request ... ok
+test net::http::tests::errors_are_sticky ... ok
+test net::http::tests::head_at_limit_is_accepted ... ok
+test net::http::tests::many_small_chunks_in_one_push_are_linear ... ok
+test net::http::tests::parses_chunked_response ... ok
+test net::http::tests::parses_content_length_response ... ok
+test net::http::tests::parses_response_split_across_pushes ... ok
+test net::http::tests::push_after_complete_is_an_error_but_surplus_survives ... ok
+test net::http::tests::rejects_ambiguous_framing ... ok
+test net::http::tests::rejects_bad_chunk_sizes ... ok
+test net::http::tests::rejects_body_over_limit ... ok
+test net::http::tests::rejects_chunked_total_over_limit ... ok
+test net::http::tests::rejects_header_injection ... ok
+test net::http::tests::rejects_malformed_heads ... ok
+test net::http::tests::rejects_oversized_head ... ok
+test net::http::tests::rejects_too_many_headers ... ok
+test net::http::tests::surplus_bytes_remain_available ... ok
+test net::tls::tests::close_notify_vs_truncation ... ok
+test net::tls::tests::data_after_close_notify_is_specific_error ... ok
+test net::tls::tests::handshake_and_echo_with_trusted_ca ... ok
+test net::tls::tests::large_record_burst ... ok
+test net::tls::tests::real_failure_is_sticky_for_read_and_write ... ok
+test net::tls::tests::rejects_expired_leaf ... ok
+test net::tls::tests::rejects_ip_literal_and_bad_host ... ok
+test net::tls::tests::rejects_tls12_only_server ... ok
+test net::tls::tests::rejects_untrusted_ca ... ok
+test net::tls::tests::rejects_wrong_hostname ... ok
+test net::tls::tests::roots_for_host_mapping ... ok
+test net::tls::tests::signal_root_does_not_trust_test_server ... ok
+test net::tls::tests::signal_root_parses ... ok
+test net::tls::tests::write_after_close_keeps_pending_plaintext_readable ... ok
+test net::tls::tests::write_before_handshake_is_buffered_and_flushed ... ok
+test net::tls::tests::write_beyond_outgoing_limit_fails_closed ... ok
+test net::tls::tests::write_rejected_after_close_or_eof_and_sticky ... ok
+test net::ws::tests::accept_key_matches_rfc6455_example ... ok
+test net::ws::tests::client_frames_are_masked ... ok
+test net::ws::tests::close_codes_are_validated ... ok
+test net::ws::tests::close_frames ... ok
+test net::ws::tests::decodes_simple_and_split_frames ... ok
+test net::ws::tests::delivers_interleaved_control_frames ... ok
+test net::ws::tests::encode_all_frame_kinds ... ok
+test net::ws::tests::errors_are_sticky ... ok
+test net::ws::tests::frame_at_limit_decodes ... ok
+test net::ws::tests::handshake_rejects_injection_and_reserved_headers ... ok
+test net::ws::tests::handshake_request_shape ... ok
+test net::ws::tests::many_small_frames_in_one_push_are_linear ... ok
+test net::ws::tests::push_rejects_unbounded_buffering ... ok
+test net::ws::tests::reassembles_fragmented_binary ... ok
+test net::ws::tests::rejects_frame_over_16mib ... ok
+test net::ws::tests::rejects_protocol_violations ... ok
+test net::ws::tests::rejects_reassembled_message_over_16mib ... ok
+test net::ws::tests::text_utf8_is_validated_on_whole_message ... ok
+test net::ws::tests::verify_accept_ok_and_case_insensitive ... ok
+test net::ws::tests::verify_accept_rejects_bad_responses ... ok
+test provision::tests::aci_string_is_used_when_binary_absent ... ok
+test provision::tests::address_request_yields_link_url ... ok
+test provision::tests::debug_does_not_print_secrets ... ok
+test provision::tests::envelope_before_address_is_error ... ok
+test provision::tests::envelope_decrypts_with_matching_key ... ok
+test provision::tests::envelope_without_pni_is_accepted ... ok
+test provision::tests::invalid_fields_are_rejected ... ok
+test provision::tests::mismatched_identity_key_is_rejected ... ok
+test provision::tests::mismatched_pni_identity_key_is_rejected ... ok
+test provision::tests::system_rng_fills_bytes ... ok
+test provision::tests::unknown_path_and_non_request_are_errors ... ok
+test provision::tests::url_matches_urlsearchparams_encoding ... ok
+test receive::tests::auth_failure_emits_unlinked_and_wipes ... ok
+test receive::tests::contacts_sync_pointer_is_kept_for_later_download ... ok
+test receive::tests::duplicate_envelope_stored_once ... ok
+test receive::tests::events_json_carries_no_key_material ... ok
+test receive::tests::group_message_goes_to_group_conversation ... ok
+test receive::tests::identity_change_emits_event_and_archives_sibling_sessions ... ok
+test receive::tests::new_device_with_different_identity_fires_identity_changed ... ok
+test receive::tests::old_dedupe_entries_are_pruned_at_most_hourly ... ok
+test receive::tests::persist_failure_after_decrypt_loses_nothing_on_redelivery ... ok
+test receive::tests::plaintext_content_cannot_carry_messages ... ok
+test receive::tests::production_trust_roots_decode ... ok
+test receive::tests::read_sync_marks_incoming_read ... ok
+test receive::tests::receipt_timestamps_are_capped_per_envelope ... ok
+test receive::tests::receipts_upgrade_outgoing_status_only_from_the_recipient ... ok
+test receive::tests::reconnect_redelivers_unacked ... ok
+test receive::tests::sealed_sender_decrypts ... ok
+test receive::tests::sealed_sender_with_untrusted_or_expired_certificate_is_rejected ... ok
+test receive::tests::sync_from_another_account_is_ignored ... ok
+test receive::tests::sync_sent_is_stored_outgoing ... ok
+test receive::tests::text_message_creates_conversation_and_message ... ok
+test receive::tests::typing_is_ignored ... ok
+test receive::tests::undecryptable_envelopes_emit_decryption_error_and_store_nothing ... ok
+test send::tests::bob_decrypts_text ... ok
+test send::tests::group_send_not_supported ... ok
+test client::tests::storage_failure_is_not_acked_and_redelivery_is_persisted_once ... ok
+test send::tests::handles_410_stale_devices ... ok
+test send::tests::handles_409_missing_devices ... ok
+test send::tests::note_to_self_sends_only_sync ... ok
+test send::tests::padding_matches_desktop ... ok
+test send::tests::rejects_empty_text ... ok
+test send::tests::second_409_fails_and_persists_failed ... ok
+test send::tests::sends_to_recipient_and_sync_to_self ... ok
+test send::tests::sync_failure_is_reported ... ok
+test send::tests::oversized_device_lists_are_rejected ... ok
+test send::tests::sync_request_without_other_devices_is_ok ... ok
+test send::tests::sync_request_goes_to_own_devices ... ok
+test send::tests::untrusted_identity_aborts_send ... ok
+test store::tests::concurrent_create_cannot_overwrite_header ... ok
+test store::tests::create_refuses_existing_store ... ok
+test store::tests::header_aad_binds_version_salt_and_params ... ok
+test store::tests::header_param_bounds_enforced_on_all_targets ... ok
+test store::tests::keys_are_opaque_in_backend ... ok
+test store::tests::list_returns_only_namespace ... ok
+test send::tests::timestamps_are_strictly_increasing ... ok
+test store::tests::put_get_roundtrip ... ok
+test store::tests::put_if_absent_is_atomic_and_never_overwrites ... ok
+test store::tests::tampered_header_params_fail_unlock ... ok
+test store::tests::value_swapped_between_keys_fails_auth ... ok
+test store::tests::wipe_clears_backend_including_header ... ok
+test store::tests::wipe_shared_clears_backend_through_shared_handle ... ok
+test store::tests::wrong_passphrase_is_rejected_and_store_unchanged ... ok
+test stores::tests::archive_sibling_sessions_archives_other_devices_only ... ok
+test stores::tests::concurrent_replays_cannot_both_pass ... ok
+test stores::tests::identity_change_is_detected ... ok
+test stores::tests::identity_is_shared_by_all_devices_of_a_name ... ok
+test stores::tests::kyber_prekey_marked_used ... ok
+test stores::tests::kyber_seen_is_per_triple_and_prunable ... ok
+test stores::tests::last_resort_kyber_survives_use_and_rejects_replay ... ok
+test store::tests::production_params_roundtrip_via_public_api ... ok
+test stores::tests::pni_and_aci_namespaces_are_separate ... ok
+test stores::tests::last_resort_prekey_message_replay_rejected_end_to_end ... ok
+test stores::tests::save_kyber_pre_key_never_downgrades_last_resort ... ok
+test stores::tests::session_roundtrip_between_two_stores ... ok
+test tests::errors_display_readably ... ok
+test stores::tests::store_survives_lock_and_unlock ... ok
+
+test result: ok. 172 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.84s
+
+     Running unittests src/lib.rs (target/debug/deps/signer-1cfaf076fa24cd89)
+
+running 18 tests
+test tests::keygen_writes_files_and_refuses_overwrite ... ok
+test tests::manifest_excludes_manifest_and_sig_files ... ok
+test tests::manifest_is_canonical_and_sorted ... ok
+test tests::missing_headers_file_gives_empty_headers_and_non_string_rejected ... ok
+test tests::non_ascii_and_quote_names_are_canonical ... ok
+test tests::sign_dist_refuses_stale_manifest ... ok
+test tests::sign_dist_does_not_follow_sig_symlink ... ok
+test tests::sign_dist_signs_matching_manifest_and_returns_pubkey ... ok
+test tests::verify_dist_accepts_good_dist ... ok
+test tests::sign_then_verify_roundtrip ... ok
+test tests::verify_dist_rejects_headers_changed_after_signing ... ok
+test tests::verify_dist_rejects_signed_manifest_with_duplicate_key ... ok
+test tests::verify_dist_rejects_signed_manifest_with_whitespace ... ok
+test tests::verify_dist_rejects_symlink ... ok
+test tests::verify_rejects_tampered_manifest ... ok
+test tests::verify_dist_rejects_wrong_key_and_missing_file ... ok
+test tests::version_is_limited_to_2_pow_53_minus_1 ... ok
+test tests::verify_rejects_unlisted_or_modified_file ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running unittests src/main.rs (target/debug/deps/signer-2021bfc39c61c3cc)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/vault_proto-e76a464a1133f4ac)
+
+running 22 tests
+test frame::tests::reassembler_rejects_interleaved_or_gapped ... ok
+test frame::tests::reassembler_requires_increasing_msg_id ... ok
+test frame::tests::chunking_roundtrip_and_cap ... ok
+test msg::tests::messages_roundtrip ... ok
+test msg::tests::qr_roundtrip_and_rejects_bad_prefix ... ok
+test msg::tests::rejects_trailing_bytes ... ok
+test msg::tests::relay_url_strictness ... ok
+test msg::tests::relay_url_validation ... ok
+test noise::tests::debug_is_redacted ... ok
+test noise::tests::forged_frame_poisons_both_directions ... ok
+test noise::tests::handshake_and_roundtrip ... ok
+test noise::tests::initiator_rejects_foreign_secret ... ok
+test noise::tests::mitm_relay_detected ... ok
+test noise::tests::oversize_frame_rejected ... ok
+test noise::tests::oversize_plaintext_rejected_and_poisons ... ok
+test noise::tests::pair_keys_are_fresh_and_consistent ... ok
+test noise::tests::reordered_frame_aborts ... ok
+test noise::tests::replayed_frame_aborts ... ok
+test noise::tests::sas_format_is_zero_padded_and_pinned ... ok
+test noise::tests::sas_matches_both_sides ... ok
+test noise::tests::zeroizing_resolver_interoperates_with_default ... ok
+test msg::tests::field_caps_on_decode ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.46s
+
+     Running unittests src/lib.rs (target/debug/deps/vault_server-93d287090b2a56b4)
+
+running 2 tests
+test transport::tests::mailbox_urls ... ok
+test transport::tests::extra_ca_must_parse ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/session.rs (target/debug/deps/session-e46d507255be3429)
+
+running 14 tests
+test commit_failure_reported_as_error ... ok
+test crud_commit_roundtrip ... ok
+test denied_approval_closes ... ok
+test handshake_with_wrong_browser_key_fails ... ok
+test approval_timeout_closes ... ok
+test idle_timeout_ends_session ... ok
+test lock_ends_session ... ok
+test lock_ends_session_awaiting_approval ... ok
+test malformed_message_closes_session ... ok
+test requests_before_approval_refused ... ok
+test second_session_terminates_first ... ok
+test timeout_ends_session ... ok
+test uncommitted_writes_discarded_when_session_ends ... ok
+test large_value_chunked_roundtrip ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.56s
+
+   Doc-tests container
+
+running 1 test
+test container/src/engine.rs - engine::Container<B>::create (line 236) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+test container/src/engine.rs - engine::Container<B>::create (line 243) - compile fail ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+all doctests ran in 0.52s; merged doctests compilation took 0.38s
+   Doc-tests relay
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests signal_web_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests signer
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests vault_proto
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests vault_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
