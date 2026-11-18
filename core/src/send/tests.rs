@@ -1,0 +1,664 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Send tests: a fake chat server answers `GET /v2/keys` and
+//! `PUT /v1/messages` from in-memory "remote" accounts whose devices hold real
+//! libsignal stores, so everything we send is decrypted by the other side.
+
+// Tests hold shared borrows of the fake server across awaits; nothing borrows it
+// mutably while they do (single-threaded executor).
+#![allow(clippy::await_holding_refcell_ref)]
+
+use super::*;
+use crate::account::generate_prekeys;
+use crate::model::{Conversation, MessageStatus};
+use crate::provision::{SystemRng, proto as sp};
+use crate::store::{EncryptedStore, MemoryBackend, crypto::TEST_PARAMS};
+use crate::stores::IdentityScope;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use futures::executor::block_on;
+use libsignal_protocol::{
+    CiphertextMessage, DeviceId, GenericSignedPreKey, IdentityKeyPair, IdentityKeyStore, KeyPair,
+    KyberPreKeyRecord, PreKeyRecord, PreKeySignalMessage, ProtocolAddress, SignalMessage,
+    SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore, Timestamp, message_decrypt,
+};
+use rand_core09::RngCore;
+use serde_json::{Value, json};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+
+type S = ProtocolStores<MemoryBackend>;
+
+const OUR_DEVICE: u32 = 2;
+const T0: u64 = 1_800_000_000_000;
+
+fn random_aci() -> Aci {
+    let mut b = [0u8; 16];
+    SystemRng.fill_bytes(&mut b);
+    Aci::from_uuid_bytes(b)
+}
+
+async fn new_store() -> Rc<EncryptedStore<MemoryBackend>> {
+    Rc::new(
+        EncryptedStore::create_with(MemoryBackend::new(), "pw", TEST_PARAMS)
+            .await
+            .unwrap(),
+    )
+}
+
+/// One device of a remote account (a contact, or our own phone).
+struct Dev {
+    id: u32,
+    reg: u32,
+    stores: S,
+    signed: SignedPreKeyRecord,
+    ecs: Vec<PreKeyRecord>,
+    kyber: KyberPreKeyRecord,
+    next_ec: Cell<usize>,
+}
+
+async fn dev(name: &str, id: u32, reg: u32, identity: IdentityKeyPair) -> Dev {
+    let _ = name;
+    let mut rng = SystemRng;
+    let mut stores = ProtocolStores::new(new_store().await, IdentityScope::Aci, identity, reg);
+    let kp = KeyPair::generate(&mut rng);
+    let sig = identity
+        .private_key()
+        .calculate_signature(&kp.public_key.serialize(), &mut rng)
+        .unwrap();
+    let signed = SignedPreKeyRecord::new(
+        SignedPreKeyId::from(7),
+        Timestamp::from_epoch_millis(1),
+        &kp,
+        &sig,
+    );
+    stores
+        .save_signed_pre_key(signed.id().unwrap(), &signed)
+        .await
+        .unwrap();
+    use libsignal_protocol::PreKeyStore;
+    let (ecs, kys) = generate_prekeys(&identity, 100, 200, 8, &mut rng).unwrap();
+    for ec in &ecs {
+        stores.save_pre_key(ec.id().unwrap(), ec).await.unwrap();
+    }
+    let kyber = kys[0].clone();
+    stores
+        .save_last_resort_kyber_pre_key(kyber.id().unwrap(), &kyber)
+        .await
+        .unwrap();
+    Dev {
+        id,
+        reg,
+        stores,
+        signed,
+        ecs,
+        kyber,
+        next_ec: Cell::new(0),
+    }
+}
+
+struct Remote {
+    identity: IdentityKeyPair,
+    devs: Vec<Dev>,
+}
+
+impl Remote {
+    async fn new(ids: &[u32]) -> Self {
+        let identity = IdentityKeyPair::generate(&mut SystemRng);
+        let mut devs = vec![];
+        for &i in ids {
+            devs.push(dev("", i, 1000 + i, identity).await);
+        }
+        Self { identity, devs }
+    }
+
+    fn dev(&self, id: u32) -> &Dev {
+        self.devs.iter().find(|d| d.id == id).unwrap()
+    }
+
+    fn keys_json(&self, only: Option<u32>) -> Value {
+        let b64 = |b: &[u8]| STANDARD_NO_PAD.encode(b);
+        let devices: Vec<Value> = self
+            .devs
+            .iter()
+            .filter(|d| only.is_none_or(|o| o == d.id))
+            .map(|d| {
+                let i = d.next_ec.get();
+                d.next_ec.set(i + 1);
+                let ec = &d.ecs[i];
+                json!({
+                    "deviceId": d.id,
+                    "registrationId": d.reg,
+                    "preKey": {"keyId": u32::from(ec.id().unwrap()),
+                        "publicKey": b64(&ec.public_key().unwrap().serialize())},
+                    "signedPreKey": {"keyId": u32::from(d.signed.id().unwrap()),
+                        "publicKey": b64(&d.signed.public_key().unwrap().serialize()),
+                        "signature": b64(&d.signed.signature().unwrap())},
+                    "pqPreKey": {"keyId": u32::from(d.kyber.id().unwrap()),
+                        "publicKey": b64(&d.kyber.public_key().unwrap().serialize()),
+                        "signature": b64(&d.kyber.signature().unwrap())},
+                })
+            })
+            .collect();
+        json!({"identityKey": b64(&self.identity.identity_key().serialize()), "devices": devices})
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Put {
+    sid: String,
+    status: u16,
+    body: Value,
+}
+
+#[derive(Default)]
+struct Server {
+    remotes: RefCell<HashMap<String, Remote>>,
+    gets: RefCell<Vec<String>>,
+    puts: RefCell<Vec<Put>>,
+    /// Canned (status, body) answers for the next PUTs, in order.
+    script: RefCell<VecDeque<(u16, String)>>,
+}
+
+impl Server {
+    fn add(&self, sid: &str, r: Remote) {
+        self.remotes.borrow_mut().insert(sid.into(), r);
+    }
+    fn script(&self, status: u16, body: Value) {
+        self.script
+            .borrow_mut()
+            .push_back((status, body.to_string()));
+    }
+    fn accepted(&self) -> Vec<Put> {
+        self.puts
+            .borrow()
+            .iter()
+            .filter(|p| p.status == 200)
+            .cloned()
+            .collect()
+    }
+}
+
+struct FakeChat(Rc<Server>);
+
+fn ok(status: u16, body: Vec<u8>) -> Result<Response, CoreError> {
+    Ok(Response {
+        status,
+        headers: vec![],
+        body,
+    })
+}
+
+#[async_trait(?Send)]
+impl Requester for FakeChat {
+    async fn request(
+        &self,
+        verb: &str,
+        path: &str,
+        _headers: Vec<String>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Response, CoreError> {
+        let s = &self.0;
+        if verb == "GET" {
+            s.gets.borrow_mut().push(path.to_owned());
+            let rest = path.strip_prefix("/v2/keys/").unwrap();
+            let (sid, dev) = rest.split_once('/').unwrap();
+            let remotes = s.remotes.borrow();
+            let Some(r) = remotes.get(sid) else {
+                return ok(404, vec![]);
+            };
+            let only = if dev == "*" {
+                None
+            } else {
+                let d: u32 = dev.parse().unwrap();
+                if !r.devs.iter().any(|x| x.id == d) {
+                    return ok(404, vec![]);
+                }
+                Some(d)
+            };
+            return ok(200, r.keys_json(only).to_string().into_bytes());
+        }
+        assert_eq!(verb, "PUT");
+        let sid = path.strip_prefix("/v1/messages/").unwrap().to_owned();
+        let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        let (status, resp) = s
+            .script
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or((200, "{}".into()));
+        s.puts.borrow_mut().push(Put { sid, status, body });
+        ok(status, resp.into_bytes())
+    }
+}
+
+struct Us {
+    store: Rc<EncryptedStore<MemoryBackend>>,
+    stores: S,
+    aci: Aci,
+    identity: IdentityKeyPair,
+    server: Rc<Server>,
+    sender: Sender<MemoryBackend, FakeChat>,
+}
+
+impl Us {
+    fn aci_str(&self) -> String {
+        self.aci.service_id_string()
+    }
+    fn addr(&self) -> ProtocolAddress {
+        ProtocolAddress::new(self.aci_str(), DeviceId::try_from(OUR_DEVICE).unwrap())
+    }
+}
+
+async fn us() -> Us {
+    let store = new_store().await;
+    let identity = IdentityKeyPair::generate(&mut SystemRng);
+    let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, 1234);
+    let aci = random_aci();
+    let server = Rc::new(Server::default());
+    let receiver =
+        Rc::new(Receiver::new(store.clone(), aci, OUR_DEVICE, stores.clone(), None).unwrap());
+    let sender = Sender::new(
+        receiver,
+        stores.clone(),
+        aci,
+        OUR_DEVICE,
+        FakeChat(server.clone()),
+    )
+    .unwrap();
+    Us {
+        store,
+        stores,
+        aci,
+        identity,
+        server,
+        sender,
+    }
+}
+
+/// Our own primary phone (device 1) registered on the fake server.
+async fn with_phone(us: &Us) {
+    let phone = Remote {
+        identity: us.identity,
+        devs: vec![dev("", 1, 77, us.identity).await],
+    };
+    us.server.add(&us.aci_str(), phone);
+}
+
+fn bob_name() -> String {
+    random_aci().service_id_string()
+}
+
+/// Decrypt the message addressed to `device` in `put` and return the
+/// unpadded `Content`.
+async fn open(us: &Us, remote: &Remote, device: u32, put: &Put) -> (i64, sp::Content) {
+    let msgs = put.body["messages"].as_array().unwrap();
+    let m = msgs
+        .iter()
+        .find(|m| m["destinationDeviceId"] == device)
+        .unwrap_or_else(|| panic!("no message for device {device}: {msgs:?}"));
+    let ty = m["type"].as_i64().unwrap();
+    let bytes = STANDARD.decode(m["content"].as_str().unwrap()).unwrap();
+    let ct = match ty {
+        3 => CiphertextMessage::PreKeySignalMessage(
+            PreKeySignalMessage::try_from(&bytes[..]).unwrap(),
+        ),
+        1 => CiphertextMessage::SignalMessage(SignalMessage::try_from(&bytes[..]).unwrap()),
+        t => panic!("unexpected type {t}"),
+    };
+    let d = remote.dev(device);
+    assert_eq!(m["destinationRegistrationId"], d.reg);
+    let name = put.sid.clone();
+    let me = ProtocolAddress::new(name, DeviceId::try_from(device).unwrap());
+    let mut s = d.stores.clone();
+    let plain = message_decrypt(
+        &ct,
+        &us.addr(),
+        &me,
+        &mut s.clone(),
+        &mut s.clone(),
+        &mut s.clone(),
+        &s.clone(),
+        &mut s,
+        &mut SystemRng,
+    )
+    .await
+    .unwrap();
+    // Desktop padding: 0x80 terminator then zeros; total length = 79 mod 80.
+    assert_eq!((plain.len() + 1) % 80, 0, "padded length");
+    let i = plain.iter().rposition(|b| *b != 0).unwrap();
+    assert_eq!(plain[i], 0x80);
+    (ty, sp::Content::decode(&plain[..i]).unwrap())
+}
+
+fn body_of(c: &sp::Content) -> (String, u64) {
+    match &c.content {
+        Some(sp::content::Content::DataMessage(d)) => {
+            (d.body.clone().unwrap(), d.timestamp.unwrap())
+        }
+        other => panic!("not a data message: {other:?}"),
+    }
+}
+
+fn sent_of(c: &sp::Content) -> sp::sync_message::Sent {
+    match &c.content {
+        Some(sp::content::Content::SyncMessage(sm)) => match &sm.content {
+            Some(sp::sync_message::Content::Sent(s)) => s.clone(),
+            other => panic!("not sent: {other:?}"),
+        },
+        other => panic!("not a sync message: {other:?}"),
+    }
+}
+
+fn devices_of(put: &Put) -> Vec<u64> {
+    let mut v: Vec<u64> = put.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["destinationDeviceId"].as_u64().unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn sends_to_recipient_and_sync_to_self() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+
+        let m = us.sender.send_text(&bob, "hello bob", T0).await.unwrap();
+        assert_eq!(m.id, format!("{}.{T0}", us.aci_str()));
+        assert_eq!(
+            (m.conv_id.as_str(), m.ts, m.outgoing),
+            (bob.as_str(), T0, true)
+        );
+        assert_eq!(m.status, MessageStatus::Sent);
+        assert_eq!(m.sender, us.aci_str());
+
+        let puts = us.server.accepted();
+        assert_eq!(puts.len(), 2);
+        let (to_bob, to_us) = (&puts[0], &puts[1]);
+        assert_eq!(to_bob.sid, bob);
+        assert_eq!(to_us.sid, us.aci_str());
+        for p in &puts {
+            assert_eq!(p.body["timestamp"], T0);
+            assert_eq!(p.body["online"], false);
+            assert_eq!(p.body["urgent"], true);
+        }
+        assert_eq!(devices_of(to_bob), vec![1]);
+        // Only the phone: never our own device.
+        assert_eq!(devices_of(to_us), vec![1]);
+        assert_eq!(
+            *us.server.gets.borrow(),
+            vec![
+                format!("/v2/keys/{bob}/*"),
+                format!("/v2/keys/{}/*", us.aci_str())
+            ]
+        );
+
+        let remotes = us.server.remotes.borrow();
+        let (ty, c) = open(&us, &remotes[&bob], 1, to_bob).await;
+        assert_eq!(ty, 3);
+        assert_eq!(body_of(&c), ("hello bob".to_string(), T0));
+        let (_, c) = open(&us, &remotes[&us.aci_str()], 1, to_us).await;
+        let sent = sent_of(&c);
+        assert_eq!(sent.destination_service_id.as_deref(), Some(bob.as_str()));
+        assert_eq!(sent.timestamp, Some(T0));
+        let d = sent.message.unwrap();
+        assert_eq!(
+            (d.body.as_deref(), d.timestamp),
+            (Some("hello bob"), Some(T0))
+        );
+
+        // Persisted like the receiver does.
+        let stored = us
+            .store
+            .get::<Message>(&format!("msg/{bob}"), &m.id)
+            .await
+            .unwrap();
+        assert_eq!(stored, Some(m.clone()));
+        let conv = us
+            .store
+            .get::<Conversation>("conv", &bob)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(conv.last_ts, T0);
+        assert_eq!(
+            us.store.get::<String>("msgidx", &m.id).await.unwrap(),
+            Some(bob)
+        );
+    });
+}
+
+#[test]
+fn bob_decrypts_text() {
+    block_on(async {
+        let us = us().await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        // No other devices of ours: the sync lookup finds nobody, still fine.
+        us.server.add(
+            &us.aci_str(),
+            Remote {
+                identity: us.identity,
+                devs: vec![dev("", OUR_DEVICE, 5, us.identity).await],
+            },
+        );
+        us.sender
+            .send_text(&bob, "héllo \u{1F600}", T0)
+            .await
+            .unwrap();
+        us.sender.send_text(&bob, "second", T0 + 1).await.unwrap();
+        let puts = us.server.accepted();
+        // Recipient only: nothing to sync to.
+        assert_eq!(puts.len(), 2);
+        let remotes = us.server.remotes.borrow();
+        let r = &remotes[&bob];
+        let (_, c1) = open(&us, r, 1, &puts[0]).await;
+        let (_, c2) = open(&us, r, 1, &puts[1]).await;
+        assert_eq!(body_of(&c1), ("héllo \u{1F600}".to_string(), T0));
+        assert_eq!(body_of(&c2), ("second".to_string(), T0 + 1));
+    });
+}
+
+#[test]
+fn handles_409_missing_devices() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1, 3]).await);
+        us.sender.send_text(&bob, "one", T0).await.unwrap();
+        assert_eq!(devices_of(&us.server.accepted()[0]), vec![1, 3]);
+
+        // Bob unlinks device 3 and links device 2.
+        {
+            let mut remotes = us.server.remotes.borrow_mut();
+            let r = remotes.get_mut(&bob).unwrap();
+            let identity = r.identity;
+            r.devs.retain(|d| d.id != 3);
+            r.devs.push(dev("", 2, 1002, identity).await);
+        }
+        us.server
+            .script(409, json!({"missingDevices": [2], "extraDevices": [3]}));
+        let before_puts = us.server.puts.borrow().len();
+        us.server.gets.borrow_mut().clear();
+        us.sender.send_text(&bob, "two", T0 + 1).await.unwrap();
+
+        let puts: Vec<Put> = us.server.puts.borrow()[before_puts..].to_vec();
+        let to_bob: Vec<&Put> = puts.iter().filter(|p| p.sid == bob).collect();
+        assert_eq!(to_bob.len(), 2);
+        assert_eq!(to_bob[0].status, 409);
+        assert_eq!(devices_of(to_bob[0]), vec![1, 3]);
+        assert_eq!(to_bob[1].status, 200);
+        assert_eq!(devices_of(to_bob[1]), vec![1, 2]);
+        // Only the missing device's bundle was fetched (sessions for 1 exist).
+        let gets = us.server.gets.borrow().clone();
+        assert_eq!(gets, vec![format!("/v2/keys/{bob}/2")]);
+
+        let remotes = us.server.remotes.borrow();
+        let r = &remotes[&bob];
+        let (ty2, c2) = open(&us, r, 2, to_bob[1]).await;
+        assert_eq!(ty2, 3);
+        assert_eq!(body_of(&c2).0, "two");
+        let (_, c1) = open(&us, r, 1, to_bob[1]).await;
+        assert_eq!(body_of(&c1).0, "two");
+        // The sync transcript went out after the recipient succeeded.
+        assert_eq!(puts.last().unwrap().sid, us.aci_str());
+    });
+}
+
+#[test]
+fn handles_410_stale_devices() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        us.sender.send_text(&bob, "one", T0).await.unwrap();
+
+        // Bob re-registers device 1: new registration id, fresh stores.
+        {
+            let mut remotes = us.server.remotes.borrow_mut();
+            let r = remotes.get_mut(&bob).unwrap();
+            let identity = r.identity;
+            r.devs = vec![dev("", 1, 4242, identity).await];
+        }
+        us.server.script(410, json!({"staleDevices": [1]}));
+        let before = us.server.puts.borrow().len();
+        us.server.gets.borrow_mut().clear();
+        us.sender.send_text(&bob, "two", T0 + 1).await.unwrap();
+
+        let puts: Vec<Put> = us.server.puts.borrow()[before..].to_vec();
+        let to_bob: Vec<&Put> = puts.iter().filter(|p| p.sid == bob).collect();
+        assert_eq!(to_bob.len(), 2);
+        assert_eq!(to_bob[0].status, 410);
+        assert_eq!(to_bob[1].status, 200);
+        assert_eq!(
+            to_bob[1].body["messages"][0]["destinationRegistrationId"],
+            4242
+        );
+        assert_eq!(to_bob[1].body["messages"][0]["type"], 3);
+        assert_eq!(*us.server.gets.borrow(), vec![format!("/v2/keys/{bob}/1")]);
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&bob], 1, to_bob[1]).await;
+        assert_eq!(body_of(&c).0, "two");
+    });
+}
+
+#[test]
+fn second_409_fails_and_persists_failed() {
+    block_on(async {
+        let us = us().await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        us.server
+            .script(409, json!({"missingDevices": [], "extraDevices": []}));
+        us.server
+            .script(409, json!({"missingDevices": [], "extraDevices": []}));
+        let e = us.sender.send_text(&bob, "x", T0).await.unwrap_err();
+        assert!(matches!(e, CoreError::Protocol(_)), "{e:?}");
+        let stored = us
+            .store
+            .list::<Message>(&format!("msg/{bob}"))
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].1.status, MessageStatus::Failed);
+    });
+}
+
+#[test]
+fn padding_matches_desktop() {
+    // Desktop padMessage: getPaddedMessageLength(len + 1) - 1 with 80-byte
+    // blocks and a 0x80 terminator.
+    for (len, want) in [
+        (0usize, 79usize),
+        (1, 79),
+        (77, 79),
+        (78, 79),
+        (79, 159),
+        (158, 159),
+        (159, 239),
+    ] {
+        let p = pad(vec![7u8; len]);
+        assert_eq!(p.len(), want, "len {len}");
+        assert_eq!(p[len], 0x80);
+        assert!(p[..len].iter().all(|b| *b == 7));
+        assert!(p[len + 1..].iter().all(|b| *b == 0));
+    }
+}
+
+#[test]
+fn untrusted_identity_aborts_send() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        // We already know a different identity key for Bob.
+        let other = IdentityKeyPair::generate(&mut SystemRng);
+        let mut stores = us.stores.clone();
+        stores
+            .save_identity(
+                &ProtocolAddress::new(bob.clone(), DeviceId::try_from(1u32).unwrap()),
+                other.identity_key(),
+            )
+            .await
+            .unwrap();
+        let e = us.sender.send_text(&bob, "hi", T0).await.unwrap_err();
+        assert!(
+            matches!(&e, CoreError::Protocol(m) if m == "identity changed"),
+            "{e:?}"
+        );
+        assert!(us.server.puts.borrow().is_empty());
+        assert!(
+            us.store
+                .list::<Message>(&format!("msg/{bob}"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            us.store
+                .get::<Conversation>("conv", &bob)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn group_send_not_supported() {
+    block_on(async {
+        let us = us().await;
+        let e = us.sender.send_text("g:00ff", "hi", T0).await.unwrap_err();
+        assert!(
+            matches!(&e, CoreError::Protocol(m) if m == "group send not supported in M1"),
+            "{e:?}"
+        );
+        assert!(us.server.puts.borrow().is_empty());
+    });
+}
+
+#[test]
+fn note_to_self_sends_only_sync() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let me = us.aci_str();
+        us.sender.send_text(&me, "note", T0).await.unwrap();
+        let puts = us.server.accepted();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].sid, me);
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&me], 1, &puts[0]).await;
+        assert_eq!(
+            sent_of(&c).destination_service_id.as_deref(),
+            Some(me.as_str())
+        );
+    });
+}

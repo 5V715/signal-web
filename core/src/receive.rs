@@ -361,6 +361,30 @@ impl<B: KvBackend + Clone> Receiver<B> {
         self.our_aci.service_id_string()
     }
 
+    /// The ACI identity lock. [`crate::send::Sender`] holds it across encrypt +
+    /// network + persist so sends and receives never interleave on the stores.
+    pub(crate) fn aci_lock(&self) -> &Mutex<()> {
+        &self.aci_lock
+    }
+
+    /// Whether the store was wiped (unlinked); senders must stop writing.
+    pub(crate) fn is_wiped(&self) -> bool {
+        self.wiped.get()
+    }
+
+    /// Persist an outgoing direct message (conversation created on demand,
+    /// `last_ts` bumped, id indexed). Caller holds [`Self::aci_lock`]; this
+    /// takes the persist lock (always after the identity lock). A message that
+    /// is already stored is left as is.
+    pub(crate) async fn persist_outgoing(&self, message: Message) -> Result<(), CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let target = Target::direct(message.conv_id.clone(), None);
+        self.store_message(&target, message).await.map(|_| ())
+    }
+
     /// The server rejected our credentials (401/403 on the authenticated
     /// socket): wipe the local store and report [`Event::Unlinked`]. Waits for
     /// an in-flight [`handle`](Self::handle); every later call fails.

@@ -39,14 +39,15 @@ use crate::CoreError;
 use crate::store::{EncryptedStore, KvBackend};
 use async_trait::async_trait;
 use libsignal_protocol::{
-    CiphertextMessageType, Direction, GenericSignedPreKey, IdentityChange, IdentityKey,
+    CiphertextMessageType, DeviceId, Direction, GenericSignedPreKey, IdentityChange, IdentityKey,
     IdentityKeyPair, IdentityKeyStore, KyberPreKeyId, KyberPreKeyRecord, KyberPreKeyStore,
     PreKeyId, PreKeyRecord, PreKeyStore, ProtocolAddress, PublicKey, SenderKeyRecord,
-    SenderKeyStore, SessionRecord, SessionStore, SignalProtocolError, SignedPreKeyId,
-    SignedPreKeyRecord, SignedPreKeyStore,
+    SenderKeyStore, SessionRecord, SessionStore, SessionUsabilityRequirements, SignalProtocolError,
+    SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
 };
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
+use std::time::SystemTime;
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, SignalProtocolError>;
@@ -164,6 +165,62 @@ impl<B: KvBackend + Clone> ProtocolStores<B> {
                 .put(&ns, &k, &record.serialize()?)
                 .await
                 .map_err(st)?;
+        }
+        Ok(())
+    }
+
+    /// Devices of `name` with a session that can encrypt right now (has a
+    /// current state, is not a stale unacknowledged pre-key session), sorted.
+    /// `now` is explicit: wasm32 has no `SystemTime::now`.
+    pub async fn usable_session_devices(
+        &self,
+        name: &str,
+        now: SystemTime,
+    ) -> Result<Vec<DeviceId>> {
+        let mut out = vec![];
+        for (k, bytes) in self
+            .store
+            .list::<Vec<u8>>(&self.ns("session"))
+            .await
+            .map_err(st)?
+        {
+            let Some((n, device)) = k.rsplit_once('.') else {
+                continue;
+            };
+            let Some(id) = device
+                .parse::<u32>()
+                .ok()
+                .and_then(|d| DeviceId::try_from(d).ok())
+            else {
+                continue;
+            };
+            if n != name {
+                continue;
+            }
+            let record = SessionRecord::deserialize(&bytes).map_err(|_| bad("session"))?;
+            if record.has_usable_sender_chain(now, SessionUsabilityRequirements::all())? {
+                out.push(id);
+            }
+        }
+        out.sort_by_key(|d| u32::from(*d));
+        Ok(out)
+    }
+
+    /// The remote registration id recorded in the session with `address`.
+    pub async fn load_session_registration_id(&self, address: &ProtocolAddress) -> Result<u32> {
+        self.load_session(address)
+            .await?
+            .ok_or_else(|| bad("session"))?
+            .remote_registration_id()
+    }
+
+    /// Archive the current session with `address` (server reported the
+    /// device gone or its registration stale). No-op without a session.
+    pub async fn archive_session(&self, address: &ProtocolAddress) -> Result<()> {
+        if let Some(mut record) = self.load_session(address).await? {
+            record.archive_current_state()?;
+            self.put_bytes("session", &address.to_string(), &record.serialize()?)
+                .await?;
         }
         Ok(())
     }

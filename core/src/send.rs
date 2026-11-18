@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Send pipeline (M1: 1:1 text, identified, no sealed sender).
+//!
+//! [`Sender::send_text`] builds `Content{DataMessage}`, pads it like Signal
+//! Desktop (`padMessage`), encrypts it for each device of the recipient
+//! (establishing sessions from `GET /v2/keys/{serviceId}/*` pre-key bundles
+//! when there is none), `PUT`s `/v1/messages/{serviceId}`, handles 409/410
+//! device mismatches (one retry each), then sends a `SyncMessage.Sent`
+//! transcript to our own other devices so the phone shows the message.
+//!
+//! Mirrors Signal-Desktop `OutgoingMessage.preload.ts`, `SendMessage` and
+//! `WebAPI.sendMessagesLegacy` / `getKeysForServiceId`.
+//!
+//! # Concurrency
+//!
+//! The whole send (encrypt, network, persist) holds the [`Receiver`]'s ACI
+//! lock, as [`ProtocolStores`] requires one operation at a time per identity.
+//!
+//! # Failure handling
+//!
+//! - Identity key changed (`CoreError::Protocol("identity changed")`): nothing
+//!   is sent and nothing is stored; the UI surfaces the safety-number change.
+//! - Any other recipient failure: the message is stored with
+//!   [`MessageStatus::Failed`] and the error returned.
+//! - A failing sync transcript does not fail the send (the recipient already
+//!   has the message); the phone just will not show it.
+//!
+//! All time comes from the caller (`now_ms`): wasm32 has no `SystemTime::now`.
+
+use crate::CoreError;
+use crate::chat::{Chat, Response};
+use crate::model::{Message, MessageStatus};
+use crate::provision::{SystemRng, proto as sp};
+use crate::receive::Receiver;
+use crate::store::KvBackend;
+use crate::stores::ProtocolStores;
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::alphabet::STANDARD as STANDARD_ALPHABET;
+use base64::engine::DecodePaddingMode;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+use libsignal_core::{Aci, ServiceId};
+use libsignal_protocol::{
+    CiphertextMessageType, DeviceId, IdentityKey, PreKeyBundle, ProtocolAddress, PublicKey,
+    SignalProtocolError, kem, message_encrypt, process_prekey_bundle,
+};
+use prost::Message as _;
+use rand_core09::RngCore;
+use serde::Deserialize;
+use std::rc::Rc;
+use std::time::{Duration, SystemTime};
+
+/// Desktop `MAX_MESSAGE_BODY_BYTE_LENGTH`; longer text must be an attachment.
+const MAX_BODY_BYTES: usize = 2048;
+/// Desktop `PADDING_BLOCK`.
+const PADDING_BLOCK: usize = 80;
+
+/// The server sends unpadded base64; tolerate either.
+const LENIENT_B64: GeneralPurpose = GeneralPurpose::new(
+    &STANDARD_ALPHABET,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
+/// What the sender needs from the chat connection (implemented by [`Chat`];
+/// tests substitute a fake server).
+#[async_trait(?Send)]
+pub trait Requester {
+    async fn request(
+        &self,
+        verb: &str,
+        path: &str,
+        headers: Vec<String>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Response, CoreError>;
+}
+
+#[async_trait(?Send)]
+impl Requester for Chat {
+    async fn request(
+        &self,
+        verb: &str,
+        path: &str,
+        headers: Vec<String>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Response, CoreError> {
+        Chat::request(self, verb, path, headers, body).await
+    }
+}
+
+fn perr(msg: impl Into<String>) -> CoreError {
+    CoreError::Protocol(msg.into())
+}
+
+fn identity_changed() -> CoreError {
+    perr("identity changed")
+}
+
+/// Map a libsignal failure; an untrusted identity is its own error.
+fn proto_err(what: &str, e: SignalProtocolError) -> CoreError {
+    match e {
+        SignalProtocolError::UntrustedIdentity(_) => identity_changed(),
+        e => perr(format!("{what}: {e}")),
+    }
+}
+
+fn systime(ms: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_millis(ms)
+}
+
+/// Desktop `padMessage`: `getPaddedMessageLength(len + 1) - 1` bytes (80-byte
+/// blocks counting the terminator), content then 0x80 then zeros.
+pub(crate) fn pad(mut v: Vec<u8>) -> Vec<u8> {
+    let len = v.len();
+    let with_terminator = len + 2;
+    let parts = with_terminator.div_ceil(PADDING_BLOCK);
+    v.resize(parts * PADDING_BLOCK - 1, 0);
+    v[len] = 0x80;
+    v
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeysResponse {
+    identity_key: String,
+    devices: Vec<DeviceKeys>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceKeys {
+    device_id: u32,
+    registration_id: u32,
+    pre_key: Option<PreKeyJson>,
+    signed_pre_key: Option<SignedPreKeyJson>,
+    pq_pre_key: Option<SignedPreKeyJson>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreKeyJson {
+    key_id: u32,
+    public_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SignedPreKeyJson {
+    key_id: u32,
+    public_key: String,
+    signature: String,
+}
+
+/// 409/410 bodies (`missingDevices`/`extraDevices`/`staleDevices`).
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Mismatch {
+    missing_devices: Vec<u32>,
+    extra_devices: Vec<u32>,
+    stale_devices: Vec<u32>,
+}
+
+fn b64(s: &str) -> Result<Vec<u8>, CoreError> {
+    LENIENT_B64
+        .decode(s)
+        .map_err(|e| perr(format!("bad base64 in pre-key bundle: {e}")))
+}
+
+fn device_id(d: u32) -> Result<DeviceId, CoreError> {
+    DeviceId::try_from(d).map_err(|_| perr(format!("bad device id {d}")))
+}
+
+fn bundle_for(identity: IdentityKey, d: &DeviceKeys) -> Result<PreKeyBundle, CoreError> {
+    let signed = d
+        .signed_pre_key
+        .as_ref()
+        .ok_or_else(|| perr("pre-key bundle without signed pre-key"))?;
+    let pq = d
+        .pq_pre_key
+        .as_ref()
+        .ok_or_else(|| perr("pre-key bundle without Kyber pre-key"))?;
+    fn bad(what: &str, e: impl std::fmt::Display) -> CoreError {
+        perr(format!("bad {what} in bundle: {e}"))
+    }
+    let pre_key = match &d.pre_key {
+        Some(p) => Some((
+            p.key_id.into(),
+            PublicKey::deserialize(&b64(&p.public_key)?).map_err(|e| bad("pre-key", e))?,
+        )),
+        None => None,
+    };
+    PreKeyBundle::new(
+        d.registration_id,
+        device_id(d.device_id)?,
+        pre_key,
+        signed.key_id.into(),
+        PublicKey::deserialize(&b64(&signed.public_key)?).map_err(|e| bad("signed pre-key", e))?,
+        b64(&signed.signature)?,
+        pq.key_id.into(),
+        kem::PublicKey::deserialize(&b64(&pq.public_key)?).map_err(|e| bad("Kyber key", e))?,
+        b64(&pq.signature)?,
+        identity,
+    )
+    .map_err(|e| bad("bundle", e))
+}
+
+/// One element of the `messages` array of `PUT /v1/messages/{serviceId}`.
+struct Outgoing {
+    ty: u8,
+    device: u32,
+    registration_id: u32,
+    content: Vec<u8>,
+}
+
+pub struct Sender<B: KvBackend + Clone, R: Requester> {
+    receiver: Rc<Receiver<B>>,
+    stores: ProtocolStores<B>,
+    chat: R,
+    our_aci: Aci,
+    device: DeviceId,
+}
+
+impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
+    /// `receiver` supplies the shared ACI lock and persistence; `stores` must
+    /// be the same ACI stores the receiver uses.
+    pub fn new(
+        receiver: Rc<Receiver<B>>,
+        stores: ProtocolStores<B>,
+        aci: Aci,
+        device_id: u32,
+        chat: R,
+    ) -> Result<Self, CoreError> {
+        Ok(Self {
+            receiver,
+            stores,
+            chat,
+            our_aci: aci,
+            device: self::device_id(device_id)?,
+        })
+    }
+
+    fn our_name(&self) -> String {
+        self.our_aci.service_id_string()
+    }
+
+    fn local(&self) -> ProtocolAddress {
+        ProtocolAddress::new(self.our_name(), self.device)
+    }
+
+    /// Send a text to a direct conversation (`conv_id` is the peer's service
+    /// id string). `now_ms` is the message's sent timestamp and the clock for
+    /// all libsignal operations.
+    pub async fn send_text(
+        &self,
+        conv_id: &str,
+        text: &str,
+        now_ms: u64,
+    ) -> Result<Message, CoreError> {
+        if conv_id.starts_with("g:") {
+            return Err(perr("group send not supported in M1"));
+        }
+        let dest = ServiceId::parse_from_service_id_string(conv_id)
+            .ok_or_else(|| perr("bad conversation id"))?;
+        if text.len() > MAX_BODY_BYTES {
+            return Err(perr("message body too long"));
+        }
+        let dest_str = dest.service_id_string();
+        let data = sp::DataMessage {
+            body: Some(text.to_owned()),
+            timestamp: Some(now_ms),
+            ..Default::default()
+        };
+        let mut message = Message {
+            id: format!("{}.{now_ms}", self.our_name()),
+            conv_id: dest_str.clone(),
+            sender: self.our_name(),
+            ts: now_ms,
+            body: text.to_owned(),
+            outgoing: true,
+            status: MessageStatus::Sent,
+        };
+
+        let _guard = self.receiver.aci_lock().lock().await;
+        if self.receiver.is_wiped() {
+            return Err(CoreError::Storage("store wiped (unlinked)".into()));
+        }
+
+        let note_to_self = dest_str == self.our_name();
+        let delivered = if note_to_self {
+            Ok(())
+        } else {
+            let content = sp::Content {
+                content: Some(sp::content::Content::DataMessage(data.clone())),
+                ..Default::default()
+            };
+            self.send_to(&dest_str, &content, now_ms, false).await
+        };
+        match delivered {
+            Ok(()) => {}
+            // Nothing was sent: leave no trace, the UI shows the change.
+            Err(e) if is_identity_changed(&e) => return Err(e),
+            Err(e) => {
+                message.status = MessageStatus::Failed;
+                self.receiver.persist_outgoing(message).await?;
+                return Err(e);
+            }
+        }
+
+        let mut padding = vec![0u8; 1 + (SystemRng.next_u32() & 0x1ff) as usize];
+        SystemRng.fill_bytes(&mut padding);
+        let sync = sp::Content {
+            content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+                content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                    destination_service_id: Some(dest_str.clone()),
+                    timestamp: Some(now_ms),
+                    message: Some(data),
+                    unidentified_status: vec![sp::sync_message::sent::UnidentifiedDeliveryStatus {
+                        destination_service_id: Some(dest_str),
+                        unidentified: Some(false),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })),
+                padding: Some(padding),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        // See module docs: a failed transcript does not fail the send.
+        let own = self.our_name();
+        let _ = self.send_to(&own, &sync, now_ms, true).await;
+
+        self.receiver.persist_outgoing(message.clone()).await?;
+        Ok(message)
+    }
+
+    /// Encrypt `content` for every device of `sid` and deliver it, handling
+    /// 409/410 with one retry. `own` = `sid` is our account: skip this device,
+    /// and having no other device is fine.
+    async fn send_to(
+        &self,
+        sid: &str,
+        content: &sp::Content,
+        now_ms: u64,
+        own: bool,
+    ) -> Result<(), CoreError> {
+        let now = systime(now_ms);
+        let plaintext = pad(content.encode_to_vec());
+        let skip = own.then_some(self.device);
+
+        let mut devices = self.known_devices(sid, skip, now).await?;
+        if devices.is_empty() {
+            self.fetch_bundles(sid, None, skip, now).await?;
+            devices = self.known_devices(sid, skip, now).await?;
+        }
+        for attempt in 0..2 {
+            if devices.is_empty() {
+                if own {
+                    return Ok(());
+                }
+                return Err(perr("recipient has no devices"));
+            }
+            let msgs = self.encrypt_all(sid, &devices, &plaintext, now).await?;
+            let resp = self.put(sid, &msgs, now_ms).await?;
+            match resp.status {
+                200 | 204 => return Ok(()),
+                409 | 410 if attempt == 0 => {
+                    let m: Mismatch = serde_json::from_slice(&resp.body).unwrap_or_default();
+                    let conn = |d: &u32| skip.is_none_or(|s| u32::from(s) != *d);
+                    if resp.status == 409 {
+                        for d in m.extra_devices.iter().filter(|d| conn(d)) {
+                            self.archive(sid, *d).await?;
+                        }
+                        for d in m.missing_devices.iter().filter(|d| conn(d)) {
+                            self.fetch_bundles(sid, Some(*d), skip, now).await?;
+                        }
+                    } else {
+                        for d in m.stale_devices.iter().filter(|d| conn(d)) {
+                            self.archive(sid, *d).await?;
+                            self.fetch_bundles(sid, Some(*d), skip, now).await?;
+                        }
+                    }
+                    devices = self.known_devices(sid, skip, now).await?;
+                }
+                409 | 410 => {
+                    return Err(perr(format!(
+                        "device mismatch persists after retry ({})",
+                        resp.status
+                    )));
+                }
+                s => return Err(CoreError::Network(format!("send failed: HTTP {s}"))),
+            }
+        }
+        unreachable!("loop returns on both attempts")
+    }
+
+    async fn known_devices(
+        &self,
+        sid: &str,
+        skip: Option<DeviceId>,
+        now: SystemTime,
+    ) -> Result<Vec<DeviceId>, CoreError> {
+        let all = self
+            .stores
+            .usable_session_devices(sid, now)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(all.into_iter().filter(|d| Some(*d) != skip).collect())
+    }
+
+    async fn archive(&self, sid: &str, device: u32) -> Result<(), CoreError> {
+        let addr = ProtocolAddress::new(sid.to_owned(), device_id(device)?);
+        self.stores
+            .archive_session(&addr)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
+    /// `GET /v2/keys/{sid}/{device|*}` and build sessions from the bundles
+    /// (signatures and identity trust are checked by libsignal).
+    async fn fetch_bundles(
+        &self,
+        sid: &str,
+        device: Option<u32>,
+        skip: Option<DeviceId>,
+        now: SystemTime,
+    ) -> Result<(), CoreError> {
+        let which = device.map_or("*".to_owned(), |d| d.to_string());
+        let resp = self
+            .chat
+            .request("GET", &format!("/v2/keys/{sid}/{which}"), vec![], None)
+            .await?;
+        match resp.status {
+            200 => {}
+            // A specific device that no longer exists is simply gone.
+            404 if device.is_some() => return Ok(()),
+            404 => return Err(perr("recipient not found")),
+            s => {
+                return Err(CoreError::Network(format!(
+                    "pre-key fetch failed: HTTP {s}"
+                )));
+            }
+        }
+        let keys: KeysResponse = serde_json::from_slice(&resp.body)
+            .map_err(|e| perr(format!("bad pre-key response: {e}")))?;
+        let identity = IdentityKey::decode(&b64(&keys.identity_key)?)
+            .map_err(|e| perr(format!("bad identity key: {e}")))?;
+        for d in &keys.devices {
+            if device.is_some_and(|w| w != d.device_id) || skip == Some(device_id(d.device_id)?) {
+                continue;
+            }
+            let bundle = bundle_for(identity, d)?;
+            let remote = ProtocolAddress::new(sid.to_owned(), device_id(d.device_id)?);
+            process_prekey_bundle(
+                &remote,
+                &self.local(),
+                &mut self.stores.clone(),
+                &mut self.stores.clone(),
+                &bundle,
+                now,
+                &mut SystemRng,
+            )
+            .await
+            .map_err(|e| proto_err("pre-key bundle", e))?;
+        }
+        Ok(())
+    }
+
+    async fn encrypt_all(
+        &self,
+        sid: &str,
+        devices: &[DeviceId],
+        plaintext: &[u8],
+        now: SystemTime,
+    ) -> Result<Vec<Outgoing>, CoreError> {
+        let mut out = vec![];
+        for d in devices {
+            let remote = ProtocolAddress::new(sid.to_owned(), *d);
+            let ct = message_encrypt(
+                plaintext,
+                &remote,
+                &self.local(),
+                &mut self.stores.clone(),
+                &mut self.stores.clone(),
+                now,
+                &mut SystemRng,
+            )
+            .await
+            .map_err(|e| proto_err("encrypt", e))?;
+            // Desktop/server envelope types: 1 = ciphertext, 3 = pre-key bundle.
+            let ty = match ct.message_type() {
+                CiphertextMessageType::Whisper => 1,
+                CiphertextMessageType::PreKey => 3,
+                t => return Err(perr(format!("unexpected ciphertext type {t:?}"))),
+            };
+            let registration_id = self
+                .stores
+                .load_session_registration_id(&remote)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            out.push(Outgoing {
+                ty,
+                device: u32::from(*d),
+                registration_id,
+                content: ct.serialize().to_vec(),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn put(&self, sid: &str, msgs: &[Outgoing], ts: u64) -> Result<Response, CoreError> {
+        let body = serde_json::json!({
+            "messages": msgs.iter().map(|m| serde_json::json!({
+                "type": m.ty,
+                "destinationDeviceId": m.device,
+                "destinationRegistrationId": m.registration_id,
+                "content": STANDARD.encode(&m.content),
+            })).collect::<Vec<_>>(),
+            "timestamp": ts,
+            "online": false,
+            "urgent": true,
+        });
+        self.chat
+            .request(
+                "PUT",
+                &format!("/v1/messages/{sid}"),
+                vec!["content-type:application/json".into()],
+                Some(body.to_string().into_bytes()),
+            )
+            .await
+    }
+}
+
+fn is_identity_changed(e: &CoreError) -> bool {
+    matches!(e, CoreError::Protocol(m) if m == "identity changed")
+}
+
+#[cfg(test)]
+mod tests;

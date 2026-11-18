@@ -28,7 +28,8 @@ pub struct Conversation {
 }
 
 /// Delivery state. Incoming: `Received` -> `Read`. Outgoing: `Sent` ->
-/// `Delivered` -> `Read`. Never moves backwards.
+/// `Delivered` -> `Read`; an outgoing send that could not be delivered is
+/// `Failed`. Never moves backwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MessageStatus {
@@ -36,12 +37,13 @@ pub enum MessageStatus {
     Sent,
     Delivered,
     Read,
+    Failed,
 }
 
 impl MessageStatus {
     fn rank(self) -> u8 {
         match self {
-            Self::Received | Self::Sent => 0,
+            Self::Received | Self::Sent | Self::Failed => 0,
             Self::Delivered => 1,
             Self::Read => 2,
         }
