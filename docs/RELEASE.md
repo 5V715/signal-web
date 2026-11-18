@@ -147,7 +147,7 @@ so is the browser's encrypted store.
 | `RELAY_MAX_TUNNELS_TOTAL` | `64` | Concurrent tunnels in total |
 | `RELAY_MAX_CONNECTIONS` | `256` | Concurrent HTTP connections (tunnels counted separately) |
 | `RELAY_IDLE_TIMEOUT_S` | `120` | Close a tunnel after this many seconds without payload |
-| `RELAY_STATIC_TIMEOUT_S` | `60` | Maximum lifetime of a plain HTTP connection |
+| `RELAY_STATIC_TIMEOUT_S` | `60` | A plain HTTP connection is cut after this many seconds without read or write progress (stalled readers); slow clients that keep reading and reused keep-alive connections are not cut |
 | `RUST_LOG` | `info` | Log filter (payloads are never logged) |
 
 Tunnel destinations are fixed: `chat.signal.org`, `cdn.signal.org`,

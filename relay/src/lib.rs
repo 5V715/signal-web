@@ -6,6 +6,7 @@
 //! `RELAY_TRUST_PROXY=true` behind it) or serve on a trusted LAN.
 
 pub mod config;
+mod progress;
 mod static_files;
 mod tunnel;
 
@@ -188,15 +189,22 @@ pub async fn serve(listener: TcpListener, cfg: Arc<Config>, shutdown: impl Futur
                 let state = state.clone();
                 move |req| route(state.clone(), req, peer)
             });
+            let progress = progress::Progress::new();
+            let io = progress::Tracked::new(stream, progress.clone());
+            // header_read_timeout also closes keep-alive connections idle
+            // between requests.
             let conn = hyper::server::conn::http1::Builder::new()
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(10))
-                .serve_connection(TokioIo::new(stream), svc)
+                .serve_connection(TokioIo::new(io), svc)
                 .with_upgrades();
             tokio::pin!(conn);
             tokio::select! {
-                // Bounds slow readers/writers: a plain HTTP connection lives at most static_timeout.
-                _ = tokio::time::timeout(static_timeout, &mut conn) => {}
+                _ = &mut conn => {}
+                // Bounds stalled readers/writers: no I/O progress for
+                // static_timeout cuts the connection (an upgraded tunnel has
+                // left `conn` by then and has its own idle timeout).
+                _ = progress.stalled(static_timeout) => {}
                 _ = stopped(&mut stop) => {
                     conn.as_mut().graceful_shutdown();
                     let _ = tokio::time::timeout(Duration::from_secs(5), conn).await;

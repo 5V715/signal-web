@@ -36,7 +36,9 @@ pub struct Config {
     pub max_frame_bytes: usize,
     /// Maximum concurrent HTTP connections (tunnels count separately).
     pub max_connections: usize,
-    /// Maximum lifetime of a plain HTTP connection (bounds slow static readers).
+    /// A plain HTTP connection is cut after this long without any read or
+    /// write progress (bounds stalled static readers; slow ones that keep
+    /// reading are not cut).
     pub static_timeout: Duration,
 }
 

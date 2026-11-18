@@ -511,3 +511,90 @@ async fn static_timeout_does_not_kill_tunnels() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+/// Read one HTTP/1.1 response with a Content-Length body from a kept-alive
+/// connection; `pace` throttles the body read (slow but progressing client).
+async fn read_response(s: &mut TcpStream, pace: Option<(usize, Duration)>) -> (u16, Vec<u8>) {
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 256 * 1024];
+    let split = loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p;
+        }
+        let n = s.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "connection closed before the response head");
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..split]).to_lowercase();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut body = buf[split + 4..].to_vec();
+    while body.len() < len {
+        let want = pace.map_or(chunk.len(), |(n, _)| n).min(len - body.len());
+        let n = s.read(&mut chunk[..want]).await.unwrap();
+        assert!(n > 0, "connection cut after {} of {len} bytes", body.len());
+        body.extend_from_slice(&chunk[..n]);
+        if let Some((_, d)) = pace {
+            tokio::time::sleep(d).await;
+        }
+    }
+    (status, body)
+}
+
+#[tokio::test]
+async fn keep_alive_requests_spanning_static_timeout_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        static_timeout: Duration::from_secs(1),
+        ..test_config(1, dir.path())
+    };
+    let r = start(cfg).await;
+    let mut s = TcpStream::connect(r.addr).await.unwrap();
+    // One keep-alive connection (as a reverse proxy reuses it), requests
+    // spread over more than static_timeout.
+    for i in 0..3 {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+        s.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let (status, body) =
+            tokio::time::timeout(Duration::from_secs(5), read_response(&mut s, None))
+                .await
+                .unwrap();
+        assert_eq!((status, &body[..]), (200, &b"ok"[..]), "request {i}");
+    }
+}
+
+#[tokio::test]
+async fn slow_but_progressing_static_reader_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = (0..32 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(dir.path().join("big.bin"), &data).unwrap();
+    let cfg = Config {
+        static_timeout: Duration::from_secs(1),
+        ..test_config(1, dir.path())
+    };
+    let r = start(cfg).await;
+    let mut s = TcpStream::connect(r.addr).await.unwrap();
+    s.write_all(b"GET /big.bin HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    // 32 MiB (far beyond socket buffers) at 256 KiB per 20 ms: over 2 s,
+    // twice static_timeout.
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(20),
+        read_response(&mut s, Some((256 * 1024, Duration::from_millis(20)))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+    assert!(body == data, "body differs");
+}
