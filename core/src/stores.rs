@@ -16,10 +16,20 @@
 //! overwrites on change and reports `ReplacedExisting`; callers (Task 10)
 //! surface key-change events from that return value.
 //!
+//! `Direction::Receiving` is always trusted (as in Desktop), so a changed
+//! identity on an incoming message is only surfaced if the caller acts on the
+//! `ReplacedExisting` return of `save_identity`.
+//!
+//! Concurrency: all encrypt/decrypt operations for one identity must be
+//! serialized by the caller (Task 10 enforces this with a queue). Only the
+//! Kyber replay check is additionally atomic (`put_if_absent`).
+//!
 //! Kyber: one-time keys are deleted when used. Last-resort keys (saved with
 //! [`ProtocolStores::save_last_resort_kyber_pre_key`]) are kept, and every
 //! `(kyber id, signed pre-key id, base key)` is recorded so a replay of the
-//! same pre-key message is rejected.
+//! same pre-key message is rejected. Each triple is its own record in the
+//! `kyberseen` namespace; [`ProtocolStores::prune_kyber_seen`] drops them on
+//! key rotation.
 
 use crate::CoreError;
 use crate::store::{EncryptedStore, KvBackend};
@@ -117,6 +127,19 @@ impl<B: KvBackend + Clone> ProtocolStores<B> {
         self.store.put(&self.ns(kind), key, v).await.map_err(st)
     }
 
+    /// Drop the recorded replay-detection entries for a Kyber key (call when
+    /// the key is rotated out).
+    pub async fn prune_kyber_seen(&self, id: KyberPreKeyId) -> Result<()> {
+        let ns = self.ns("kyberseen");
+        let prefix = format!("{id}.");
+        for (k, _) in self.store.list::<u8>(&ns).await.map_err(st)? {
+            if k.starts_with(&prefix) {
+                self.store.delete(&ns, &k).await.map_err(st)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Save a last-resort Kyber pre-key: it is never deleted on use; replays
     /// are detected instead.
     pub async fn save_last_resort_kyber_pre_key(
@@ -133,9 +156,16 @@ impl<B: KvBackend + Clone> ProtocolStores<B> {
         record: &KyberPreKeyRecord,
         last_resort: bool,
     ) -> Result<()> {
+        // Never downgrade an existing last-resort key to one-time.
+        let existing_lr = self
+            .store
+            .get::<KyberEntry>(&self.ns("kyber"), &id.to_string())
+            .await
+            .map_err(st)?
+            .is_some_and(|e| e.last_resort);
         let entry = KyberEntry {
             record: record.serialize()?,
-            last_resort,
+            last_resort: last_resort || existing_lr,
         };
         self.store
             .put(&self.ns("kyber"), &id.to_string(), &entry)
@@ -273,25 +303,24 @@ impl<B: KvBackend + Clone> KyberPreKeyStore for ProtocolStores<B> {
         if !entry.last_resort {
             return self.store.delete(&self.ns("kyber"), &kid).await.map_err(st);
         }
-        let seen_key = format!("{kid}.{ec_id}");
-        let base = base_key.serialize().to_vec();
-        let mut seen: Vec<Vec<u8>> = self
+        let hex: String = base_key
+            .serialize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let seen_key = format!("{kid}.{ec_id}.{hex}");
+        let fresh = self
             .store
-            .get(&self.ns("kyberseen"), &seen_key)
+            .put_if_absent(&self.ns("kyberseen"), &seen_key, &1u8)
             .await
-            .map_err(st)?
-            .unwrap_or_default();
-        if seen.contains(&base) {
+            .map_err(st)?;
+        if !fresh {
             return Err(SignalProtocolError::InvalidMessage(
                 CiphertextMessageType::PreKey,
                 "reused base key".to_owned(),
             ));
         }
-        seen.push(base);
-        self.store
-            .put(&self.ns("kyberseen"), &seen_key, &seen)
-            .await
-            .map_err(st)
+        Ok(())
     }
 }
 
@@ -669,6 +698,102 @@ mod tests {
             assert_eq!(decrypt(&bob2, &alice2.addr, &m).await.unwrap(), b"two");
             let r = encrypt(&bob2, &alice2.addr, b"three").await;
             assert_eq!(decrypt(&alice2, &bob2.addr, &r).await.unwrap(), b"three");
+        });
+    }
+
+    #[test]
+    fn kyber_seen_is_per_triple_and_prunable() {
+        block_on(async {
+            let mut p = party("bob").await;
+            let (id, sid) = (p.kyber.id().unwrap(), p.signed.id().unwrap());
+            p.stores
+                .save_last_resort_kyber_pre_key(id, &p.kyber)
+                .await
+                .unwrap();
+            let b = KeyPair::generate(&mut SystemRng).public_key;
+            p.stores.mark_kyber_pre_key_used(id, sid, &b).await.unwrap();
+            // Same base key under a different signed pre-key id is a different triple.
+            p.stores
+                .mark_kyber_pre_key_used(id, SignedPreKeyId::from(99), &b)
+                .await
+                .unwrap();
+            p.stores.prune_kyber_seen(id).await.unwrap();
+            p.stores.mark_kyber_pre_key_used(id, sid, &b).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn concurrent_replays_cannot_both_pass() {
+        block_on(async {
+            let p = party("bob").await;
+            let (id, sid) = (p.kyber.id().unwrap(), p.signed.id().unwrap());
+            p.stores
+                .save_last_resort_kyber_pre_key(id, &p.kyber)
+                .await
+                .unwrap();
+            let b = KeyPair::generate(&mut SystemRng).public_key;
+            let (mut s1, mut s2) = (p.stores.clone(), p.stores.clone());
+            let (r1, r2) = futures::join!(
+                s1.mark_kyber_pre_key_used(id, sid, &b),
+                s2.mark_kyber_pre_key_used(id, sid, &b)
+            );
+            assert_eq!(r1.is_ok() as u8 + r2.is_ok() as u8, 1);
+        });
+    }
+
+    #[test]
+    fn save_kyber_pre_key_never_downgrades_last_resort() {
+        block_on(async {
+            let mut p = party("bob").await;
+            let (id, sid) = (p.kyber.id().unwrap(), p.signed.id().unwrap());
+            p.stores
+                .save_last_resort_kyber_pre_key(id, &p.kyber)
+                .await
+                .unwrap();
+            p.stores.save_kyber_pre_key(id, &p.kyber).await.unwrap();
+            let b = KeyPair::generate(&mut SystemRng).public_key;
+            p.stores.mark_kyber_pre_key_used(id, sid, &b).await.unwrap();
+            assert!(p.stores.get_kyber_pre_key(id).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn last_resort_prekey_message_replay_rejected_end_to_end() {
+        block_on(async {
+            let alice = party("alice").await;
+            let bob = party("bob").await;
+            bob.stores
+                .save_last_resort_kyber_pre_key(bob.kyber.id().unwrap(), &bob.kyber)
+                .await
+                .unwrap();
+            // Bundle without a one-time EC pre-key.
+            let b = PreKeyBundle::new(
+                42,
+                bob.addr.device_id(),
+                None,
+                bob.signed.id().unwrap(),
+                bob.signed.public_key().unwrap(),
+                bob.signed.signature().unwrap(),
+                bob.kyber.id().unwrap(),
+                bob.kyber.public_key().unwrap(),
+                bob.kyber.signature().unwrap(),
+                *bob.idk.identity_key(),
+            )
+            .unwrap();
+            process_prekey_bundle(
+                &bob.addr,
+                &alice.addr,
+                &mut alice.stores.clone(),
+                &mut alice.stores.clone(),
+                &b,
+                SystemTime::now(),
+                &mut SystemRng,
+            )
+            .await
+            .unwrap();
+            let m = encrypt(&alice, &bob.addr, b"once").await;
+            assert_eq!(decrypt(&bob, &alice.addr, &m).await.unwrap(), b"once");
+            assert!(decrypt(&bob, &alice.addr, &m).await.is_err());
         });
     }
 }

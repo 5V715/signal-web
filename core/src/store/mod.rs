@@ -160,14 +160,36 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         }
     }
 
-    pub async fn put<T: Serialize>(&self, ns: &str, key: &str, value: &T) -> Result<(), CoreError> {
-        let pk = self.physical_key(ns, key);
+    fn seal_record<T: Serialize>(
+        &self,
+        pk: &[u8],
+        key: &str,
+        value: &T,
+    ) -> Result<Vec<u8>, CoreError> {
         // Exact-size buffer: no reallocation, so no stale plaintext copies are left behind.
         let n = postcard::experimental::serialized_size(&(key, value)).map_err(storage)?;
         let mut plain = Zeroizing::new(vec![0u8; n]);
         postcard::to_slice(&(key, value), &mut plain).map_err(storage)?;
-        let blob = crypto::seal(&self.keys.enc, &pk, &plain)?;
+        crypto::seal(&self.keys.enc, pk, &plain)
+    }
+
+    pub async fn put<T: Serialize>(&self, ns: &str, key: &str, value: &T) -> Result<(), CoreError> {
+        let pk = self.physical_key(ns, key);
+        let blob = self.seal_record(&pk, key, value)?;
         self.backend.put(&pk, &blob).await
+    }
+
+    /// Store only if the key is absent (atomic in the backend). Returns whether
+    /// the value was written.
+    pub async fn put_if_absent<T: Serialize>(
+        &self,
+        ns: &str,
+        key: &str,
+        value: &T,
+    ) -> Result<bool, CoreError> {
+        let pk = self.physical_key(ns, key);
+        let blob = self.seal_record(&pk, key, value)?;
+        self.backend.put_if_absent(&pk, &blob).await
     }
 
     pub async fn delete(&self, ns: &str, key: &str) -> Result<(), CoreError> {
