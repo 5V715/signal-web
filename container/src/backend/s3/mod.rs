@@ -11,23 +11,17 @@
 mod sigv4;
 
 use std::fmt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use reqwest::{Method, StatusCode, Url};
 use zeroize::Zeroizing;
 
+use super::http::{self, MAX_LIST_KEYS, MAX_META_BYTES, MAX_OBJECT_BYTES};
 use super::{ContainerBackend, Etag, PutOutcome, validate_name, validate_prefix};
 use crate::{Error, Result};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Upper bound on keys returned by one [`ContainerBackend::list`] call.
-const MAX_LIST_KEYS: usize = 100_000;
-/// Upper bound on an object download (segments are far smaller).
-const MAX_OBJECT_BYTES: usize = 64 << 20;
-/// Upper bound on list and error response bodies.
-const MAX_META_BYTES: usize = 16 << 20;
 /// Upper bound on ListObjectsV2 pages per list call.
 const MAX_LIST_PAGES: usize = 10_000;
 
@@ -94,43 +88,8 @@ fn bad(msg: &str) -> Error {
     Error::Format(format!("s3 config: {msg}"))
 }
 
-fn is_loopback_host(u: &Url) -> bool {
-    let Some(h) = u.host_str() else { return false };
-    if h.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    h.trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|a| a.is_loopback())
-}
-
-fn parse_root_cas(pem: &str) -> Result<Vec<reqwest::Certificate>> {
-    let certs = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
-        .map_err(|_| bad("invalid extra_root_ca_pem"))?;
-    if certs.is_empty() {
-        return Err(bad("extra_root_ca_pem contains no certificate"));
-    }
-    Ok(certs)
-}
-
-/// Reads a response body, failing once it exceeds `cap` bytes.
-async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
-    if resp.content_length().is_some_and(|n| n > cap as u64) {
-        return Err(Error::Io("s3 response body too large".into()));
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| Error::Io(format!("s3 response body: {}", e.without_url())))?
-    {
-        if buf.len() + chunk.len() > cap {
-            return Err(Error::Io("s3 response body too large".into()));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+async fn read_capped(resp: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
+    http::read_capped(resp, cap, "s3").await
 }
 
 fn validate_prefix_config(p: &str) -> Result<()> {
@@ -165,11 +124,7 @@ impl S3Backend {
         {
             return Err(bad("endpoint must be http(s)://host[:port] only"));
         }
-        if base.scheme() == "http" && !cfg.allow_insecure_http && !is_loopback_host(&base) {
-            return Err(bad(
-                "plain http is only allowed for loopback hosts (set allow_insecure_http)",
-            ));
-        }
+        http::check_scheme(&base, cfg.allow_insecure_http).map_err(bad)?;
         if cfg.region.is_empty()
             || !cfg
                 .region
@@ -196,17 +151,7 @@ impl S3Backend {
             return Err(bad("bucket names containing '.' require path_style"));
         }
         validate_prefix_config(&cfg.prefix)?;
-        let mut builder = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none());
-        if let Some(pem) = &cfg.extra_root_ca_pem {
-            for cert in parse_root_cas(pem)? {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
-        let client = builder
-            .build()
-            .map_err(|e| Error::Io(format!("s3 client: {}", e.without_url())))?;
+        let client = http::build_client(cfg.extra_root_ca_pem.as_deref(), "s3")?;
         Ok(Self {
             client,
             base,

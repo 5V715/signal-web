@@ -7,13 +7,16 @@
 //! updated with compare-and-swap ([`ContainerBackend::put_if_match`]) so that two
 //! writers cannot clobber each other.
 
+mod http;
 mod local;
 mod memory;
 mod s3;
+mod webdav;
 
 pub use local::LocalBackend;
 pub use memory::MemoryBackend;
 pub use s3::{S3Backend, S3Config};
+pub use webdav::{WebDavBackend, WebDavConfig};
 
 use crate::{Error, Result};
 
