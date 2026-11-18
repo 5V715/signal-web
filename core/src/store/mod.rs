@@ -133,6 +133,11 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         full[..NS_TAG_LEN].try_into().expect("16 <= 32")
     }
 
+    #[cfg(test)]
+    pub(crate) fn physical_key_for_test(&self, ns: &str, key: &str) -> Vec<u8> {
+        self.physical_key(ns, key)
+    }
+
     fn physical_key(&self, ns: &str, key: &str) -> Vec<u8> {
         let mut k = self.ns_tag(ns).to_vec();
         k.extend_from_slice(&crypto::hmac(

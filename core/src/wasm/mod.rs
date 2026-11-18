@@ -34,6 +34,9 @@ fn callback(f: Function) -> EventSink {
 }
 
 /// The worker's handle to the account: `Client.create` / `Client.unlock`.
+///
+/// Call `lock()` before dropping (`free()`) the handle: dropping only signals
+/// the connection loop to stop.
 #[wasm_bindgen(js_name = Client)]
 pub struct JsClient {
     core: Core,

@@ -314,6 +314,10 @@ struct Session<B: KvBackend + Clone> {
     pni_stores: Option<ProtocolStores<B>>,
     receiver: Rc<Receiver<B>>,
     sender: Sender<B, SharedChat>,
+    /// Per identity (ACI, PNI): serializes pre-key uploads from reading the
+    /// id counter to the server's answer, so concurrent uploads never reuse
+    /// ids.
+    upload_locks: [futures::lock::Mutex<()>; 2],
 }
 
 impl<B: KvBackend + Clone> Session<B> {
@@ -364,6 +368,7 @@ impl<B: KvBackend + Clone> Session<B> {
             pni_stores,
             receiver,
             sender,
+            upload_locks: Default::default(),
         })
     }
 
@@ -459,16 +464,56 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
 
+impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C> {
+    /// Drop every key-bearing handle (zeroized when the last one goes).
+    fn teardown(&self) {
+        self.chat.set(None);
+        *self.session.borrow_mut() = None;
+        *self.store.borrow_mut() = None;
+        *self.sink.borrow_mut() = None;
+    }
+}
+
 /// Cheap clonable handle (all clones share one state).
+///
+/// Call [`Client::lock`] before dropping the last handle: dropping it only
+/// signals the connection loop to stop (it winds down asynchronously) and
+/// releases this handle's references to the keys.
 pub struct Client<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     inner: Rc<Inner<B, F, C>>,
+    /// Shared by all clones; its drop (the last handle going away) stops the
+    /// connection loop, whose future holds `inner` but not this.
+    _handle: Rc<Handle<B, F, C>>,
+}
+
+struct Handle<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone>(Rc<Inner<B, F, C>>);
+
+impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Drop for Handle<B, F, C> {
+    fn drop(&mut self) {
+        let running = self.0.running.borrow_mut().take();
+        if let Some(r) = running {
+            r.stop.fire();
+        }
+        self.0.teardown();
+    }
 }
 
 impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Clone for Client<B, F, C> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            _handle: self._handle.clone(),
         }
+    }
+}
+
+/// Fires its signal when dropped (also when the owning future is dropped
+/// without ever being polled).
+struct FireOnDrop(Rc<Signal>);
+
+impl Drop for FireOnDrop {
+    fn drop(&mut self) {
+        self.0.fire();
     }
 }
 
@@ -490,15 +535,15 @@ fn base_headers() -> Vec<(String, String)> {
 
 /// libsignal-net's authenticated chat headers (`ChatHeaders::Auth` +
 /// user agent); Desktop has stories disabled by default here.
-fn auth_headers(account: &Account) -> Vec<(String, String)> {
-    vec![
+fn auth_headers(account: &Account) -> zeroize::Zeroizing<Vec<(String, String)>> {
+    zeroize::Zeroizing::new(vec![
         (
             "Authorization".into(),
             basic_auth_header(account).to_string(),
         ),
         ("X-Signal-Receive-Stories".into(), "false".into()),
         ("User-Agent".into(), USER_AGENT.into()),
-    ]
+    ])
 }
 
 struct LinkingGuard<'a>(&'a Cell<bool>);
@@ -531,19 +576,21 @@ where
     C: Clock + Clone + 'static,
 {
     fn with_store(factory: F, clock: C, store: Option<EncryptedStore<B>>) -> Self {
+        let inner = Rc::new(Inner {
+            factory,
+            clock,
+            store: RefCell::new(store.map(Rc::new)),
+            session: RefCell::new(None),
+            chat: SharedChat::default(),
+            sink: RefCell::new(None),
+            running: RefCell::new(None),
+            linking: Cell::new(false),
+            #[cfg(test)]
+            roots: RefCell::new(None),
+        });
         Self {
-            inner: Rc::new(Inner {
-                factory,
-                clock,
-                store: RefCell::new(store.map(Rc::new)),
-                session: RefCell::new(None),
-                chat: SharedChat::default(),
-                sink: RefCell::new(None),
-                running: RefCell::new(None),
-                linking: Cell::new(false),
-                #[cfg(test)]
-                roots: RefCell::new(None),
-            }),
+            _handle: Rc::new(Handle(inner.clone())),
+            inner,
         }
     }
 
@@ -655,17 +702,20 @@ where
             .await?;
         let device_id = check_link_response(&data, resp)?;
 
-        persist_link(&store, &data, &keys, device_id).await?;
-        // `lock()` while linking: the link is stored, but stay locked.
-        let current = self.inner.store.borrow().clone();
-        if !current.is_some_and(|s| Rc::ptr_eq(&s, &store)) {
+        let stored = StoredAccount::new(&data, &keys, device_id);
+        persist_link(&store, &data, &keys, &stored).await?;
+        let session = Rc::new(Session::new(store.clone(), &stored, inner.chat.clone())?);
+        // `lock()` while linking: the link is stored, but stay locked. No
+        // await between this check and the assignment, so a lock cannot
+        // slip in and leave a live session behind.
+        if !inner
+            .store
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| Rc::ptr_eq(s, &store))
+        {
             return Err(locked());
         }
-        let stored = store
-            .get::<StoredAccount>(NS, K_ACCOUNT)
-            .await?
-            .ok_or_else(|| storage("account vanished"))?;
-        let session = Rc::new(Session::new(store, &stored, inner.chat.clone())?);
         *inner.session.borrow_mut() = Some(session.clone());
 
         // Desktop `registerKeys` after linking; PNI failures are tolerated
@@ -699,9 +749,12 @@ where
         });
         *self.inner.sink.borrow_mut() = Some(on_event.clone());
         let inner = self.inner.clone();
+        // `done` fires when the loop ends or the future is dropped, even
+        // unpolled, so `lock()` never waits for a loop that cannot run.
+        let done = FireOnDrop(done);
         Ok(async move {
+            let _done = done;
             inner.run(&session, &stop, &on_event).await;
-            done.fire();
         }
         .boxed_local())
     }
@@ -846,7 +899,7 @@ async fn persist_link<B: KvBackend + Clone>(
     store: &Rc<EncryptedStore<B>>,
     data: &ProvisionData,
     keys: &LinkKeys,
-    device_id: u32,
+    account: &StoredAccount,
 ) -> Result<(), CoreError> {
     let mut sets = vec![(
         IdentityScope::Aci,
@@ -878,9 +931,7 @@ async fn persist_link<B: KvBackend + Clone>(
     }
     store.put(NS, K_SYNC_PENDING, &true).await?;
     // Last: the account's presence means "linked".
-    store
-        .put(NS, K_ACCOUNT, &StoredAccount::new(data, keys, device_id))
-        .await
+    store.put(NS, K_ACCOUNT, account).await
 }
 
 /// Generate, store and upload a batch of one-time pre-keys (`ec` / `pq`
@@ -896,6 +947,11 @@ async fn upload_prekeys<B: KvBackend + Clone, R: Requester>(
     let (identity, stores, lock) = s
         .identity_for(kind)
         .ok_or_else(|| perr("no PNI identity"))?;
+    let slot_lock = match kind {
+        IdentityKind::Aci => &s.upload_locks[0],
+        IdentityKind::Pni => &s.upload_locks[1],
+    };
+    let _upload = slot_lock.lock().await;
     let slot = key_ids_slot(kind);
     let mut ids = s
         .store
@@ -998,14 +1054,6 @@ where
     F: TransportFactory + 'static,
     C: Clock + Clone + 'static,
 {
-    /// Drop every key-bearing handle (zeroized when the last one goes).
-    fn teardown(&self) {
-        self.chat.set(None);
-        *self.session.borrow_mut() = None;
-        *self.store.borrow_mut() = None;
-        *self.sink.borrow_mut() = None;
-    }
-
     async fn handshake(
         &self,
         t: F::Transport,

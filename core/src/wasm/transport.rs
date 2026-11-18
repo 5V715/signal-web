@@ -160,14 +160,18 @@ impl Clock for WebClock {
 
     async fn sleep_ms(&self, ms: u64) {
         let delay = ms.min(i32::MAX as u64) as f64;
-        let p = Promise::new(&mut |resolve, _reject| {
-            let g = js_sys::global();
-            if let Ok(f) = Reflect::get(&g, &JsValue::from_str("setTimeout"))
-                .and_then(|f| f.dyn_into::<Function>())
-            {
-                let _ = f.call2(&g, &resolve, &JsValue::from_f64(delay));
+        // Without a timer every timeout and backoff would hang forever:
+        // fail loudly instead (both windows and workers have setTimeout).
+        let g = js_sys::global();
+        let set_timeout = Reflect::get(&g, &JsValue::from_str("setTimeout"))
+            .ok()
+            .and_then(|f| f.dyn_into::<Function>().ok())
+            .expect("setTimeout unavailable");
+        let p = Promise::new(&mut |resolve, reject| {
+            if let Err(e) = set_timeout.call2(&g, &resolve, &JsValue::from_f64(delay)) {
+                let _ = reject.call1(&JsValue::NULL, &e);
             }
         });
-        let _ = JsFuture::from(p).await;
+        JsFuture::from(p).await.expect("setTimeout failed");
     }
 }

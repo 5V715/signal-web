@@ -267,13 +267,106 @@ impl TransportFactory for Factory {
     }
 }
 
-type C = Client<MemoryBackend, Factory, FakeClock>;
+/// Memory backend whose operations can yield once (to interleave tasks) or
+/// be held at the n-th operation on one physical key.
+#[derive(Clone, Default)]
+struct TestBackend {
+    inner: MemoryBackend,
+    yield_ops: Rc<Cell<bool>>,
+    gate: Rc<Gate>,
+}
+
+#[derive(Default)]
+struct Gate {
+    watch: RefCell<Option<(Vec<u8>, usize)>>,
+    seen: Cell<usize>,
+    held: Cell<bool>,
+    open: Cell<bool>,
+    wakers: RefCell<Vec<std::task::Waker>>,
+}
+
+impl Gate {
+    fn release(&self) {
+        self.open.set(true);
+        for w in self.wakers.borrow_mut().drain(..) {
+            w.wake();
+        }
+    }
+}
+
+impl TestBackend {
+    async fn before(&self, k: &[u8]) {
+        if self.yield_ops.get() {
+            let mut yielded = false;
+            futures::future::poll_fn(|cx| {
+                if yielded {
+                    std::task::Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        let hit = match &*self.gate.watch.borrow() {
+            Some((wk, n)) if wk.as_slice() == k => {
+                let seen = self.gate.seen.get();
+                self.gate.seen.set(seen + 1);
+                seen == *n
+            }
+            _ => false,
+        };
+        if hit {
+            self.gate.held.set(true);
+            futures::future::poll_fn(|cx| {
+                if self.gate.open.get() {
+                    std::task::Poll::Ready(())
+                } else {
+                    self.gate.wakers.borrow_mut().push(cx.waker().clone());
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            self.gate.held.set(false);
+        }
+    }
+}
+
+#[async_trait(?Send)]
+impl KvBackend for TestBackend {
+    async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        self.before(k).await;
+        self.inner.get(k).await
+    }
+    async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
+        self.before(k).await;
+        self.inner.put(k, v).await
+    }
+    async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
+        self.before(k).await;
+        self.inner.put_if_absent(k, v).await
+    }
+    async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
+        self.before(k).await;
+        self.inner.delete(k).await
+    }
+    async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+        self.before(p).await;
+        self.inner.scan_prefix(p).await
+    }
+    async fn clear(&self) -> Result<(), CoreError> {
+        self.inner.clear().await
+    }
+}
+
+type C = Client<TestBackend, Factory, FakeClock>;
 
 struct Env {
     world: Rc<World>,
     clock: FakeClock,
     factory: Factory,
-    backend: MemoryBackend,
+    backend: TestBackend,
 }
 
 fn env() -> (LocalPool, Env) {
@@ -291,7 +384,7 @@ fn env() -> (LocalPool, Env) {
         world,
         clock,
         factory,
-        backend: MemoryBackend::new(),
+        backend: TestBackend::default(),
     };
     (pool, e)
 }
@@ -832,4 +925,145 @@ fn locked_client_refuses_work() {
         "wrong",
     ));
     assert!(matches!(r.err(), Some(CoreError::BadPassphrase)));
+}
+
+/// Prepare the fake server and phone for a link; returns the `onUrl` callback.
+fn prepare_link(e: &Env) -> (Rc<Phone>, impl Fn(&str) + 'static) {
+    let phone = Rc::new(Phone::new());
+    *e.world.our_identity.borrow_mut() =
+        Some(STANDARD_NO_PAD.encode(phone.aci_identity.identity_key().serialize()));
+    *e.world.link_answer.borrow_mut() = Some((
+        200,
+        json!({"uuid": phone.aci.service_id_string(),
+               "pni": uuid::Uuid::from_bytes(phone.pni_bytes).to_string(),
+               "deviceId": OUR_DEVICE}),
+    ));
+    let (tx, rx) = mpsc::unbounded();
+    *e.world.envelopes.borrow_mut() = Some(rx);
+    let p = phone.clone();
+    (phone, move |u: &str| {
+        tx.unbounded_send(p.envelope_for(u)).unwrap();
+    })
+}
+
+#[test]
+fn lock_during_linking_never_leaves_a_session() {
+    let mut hit = 0;
+    // Hold the n-th store operation on the account record, lock meanwhile.
+    for n in 0..3 {
+        let (mut pool, e) = env();
+        let client = pool.run_until(e.create());
+        let key = client.store().unwrap().physical_key_for_test(NS, K_ACCOUNT);
+        *e.backend.gate.watch.borrow_mut() = Some((key, n));
+        let (_phone, on_url) = prepare_link(&e);
+        let result: Rc<RefCell<Option<Result<(), CoreError>>>> = Rc::default();
+        let (c, r) = (client.clone(), result.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                *r.borrow_mut() = Some(c.start_linking("x", &on_url).await);
+            })
+            .unwrap();
+        pool.run_until_stalled();
+        if !e.backend.gate.held.get() {
+            // No n-th operation: linking finished without a lock window.
+            assert!(matches!(&*result.borrow(), Some(Ok(()))));
+            continue;
+        }
+        hit += 1;
+        pool.run_until(client.lock());
+        e.backend.gate.release();
+        pool.run_until_stalled();
+        assert!(
+            matches!(&*result.borrow(), Some(Err(_))),
+            "n={n}: {:?}",
+            result.borrow()
+        );
+        assert!(!client.is_linked(), "n={n}: session survived lock");
+        assert!(client.inner.session.borrow().is_none());
+        assert!(client.inner.store.borrow().is_none());
+    }
+    assert!(hit >= 1);
+}
+
+struct Recorder(RefCell<Vec<Value>>);
+
+#[async_trait(?Send)]
+impl Requester for Recorder {
+    async fn request(
+        &self,
+        _verb: &str,
+        _path: &str,
+        _headers: Vec<String>,
+        body: Option<Vec<u8>>,
+    ) -> Result<crate::chat::Response, CoreError> {
+        self.0
+            .borrow_mut()
+            .push(serde_json::from_slice(&body.unwrap()).unwrap());
+        Ok(crate::chat::Response {
+            status: 200,
+            headers: vec![],
+            body: vec![],
+        })
+    }
+}
+
+#[test]
+fn concurrent_uploads_use_disjoint_ids() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let s = client.session().unwrap();
+    let net = Recorder(RefCell::new(vec![]));
+    // Every store operation yields, so the two uploads interleave.
+    e.backend.yield_ops.set(true);
+    let (a, b) = pool.run_until(futures::future::join(
+        upload_prekeys(&s, &net, IdentityKind::Aci, true, true),
+        upload_prekeys(&s, &net, IdentityKind::Aci, true, true),
+    ));
+    a.unwrap();
+    b.unwrap();
+    let bodies = net.0.borrow();
+    assert_eq!(bodies.len(), 2);
+    for field in ["preKeys", "pqPreKeys"] {
+        let ids = |b: &Value| -> std::collections::BTreeSet<u64> {
+            b[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| k["keyId"].as_u64().unwrap())
+                .collect()
+        };
+        let (x, y) = (ids(&bodies[0]), ids(&bodies[1]));
+        assert_eq!((x.len(), y.len()), (100, 100));
+        assert!(x.is_disjoint(&y), "{field} ids reused");
+    }
+}
+
+#[test]
+fn dropping_the_client_stops_the_connect_loop() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (sink, _) = events_sink();
+    let done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(!done.get());
+    drop(client);
+    pool.run_until_stalled();
+    assert!(done.get(), "loop must end when the last handle is dropped");
+    let base = e.world.opens.borrow().len();
+    e.clock.advance(120_000);
+    pool.run_until_stalled();
+    assert_eq!(e.world.opens.borrow().len(), base);
+}
+
+#[test]
+fn lock_returns_when_connect_future_was_never_polled() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (sink, _) = events_sink();
+    drop(client.connect(sink).unwrap());
+    assert!(
+        futures::FutureExt::now_or_never(client.lock()).is_some(),
+        "lock() hung on an unpolled connect future"
+    );
+    assert!(!client.is_linked());
 }
