@@ -4,8 +4,9 @@ Wire protocol between the signal-web browser client and a vault (the Android app
 later, a dev vault now), carried through a relay mailbox. The browser keeps no
 user data; it reads and writes all state in the vault's encrypted container
 through request/response messages. Reference implementation of the message
-types, QR offer and chunking: the `vault-proto` crate. Design context:
-`docs/superpowers/specs/2026-11-18-vault-design.md` ("Pairing and sessions").
+types, QR offer and chunking: the `vault-proto` crate. Vault-side session
+server (mailbox dial, responder, approval, request serving): the `vault-server`
+crate. Design context: `docs/superpowers/specs/2026-11-18-vault-design.md` ("Pairing and sessions").
 
 ## Roles and transport
 

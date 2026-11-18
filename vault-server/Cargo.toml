@@ -1,0 +1,28 @@
+[package]
+name = "vault-server"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Vault side of the signal-web vault protocol: relay mailbox, Noise responder, approval and request serving"
+
+[dependencies]
+vault-proto = { path = "../vault-proto" }
+container = { path = "../container", default-features = false }
+thiserror.workspace = true
+async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net"] }
+# The public `rustls-tls-webpki-roots` feature enables tungstenite's rustls support; the
+# vault always passes its own `rustls::ClientConfig` (ring provider, webpki roots plus an
+# optional extra CA), so no default crypto provider and no OpenSSL are involved.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+webpki-roots = "1"
+tracing = "0.1"
+zeroize = "1"
+
+[dev-dependencies]
+relay = { path = "../relay" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
