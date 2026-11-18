@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Bootstrap: install the verifying service worker, wait until it controls this
-// page, then reload into the verified app (served by the worker as "/").
+// page, then navigate to the verified app (served by the worker as "/").
 const status = document.getElementById("status");
 const say = (msg) => { status.textContent = msg; };
 
@@ -23,10 +23,31 @@ async function main() {
     say("This browser does not support service workers, which signal-web needs to verify its code. Please use a current Chrome, Firefox or Safari (and not a private window that disables them).");
     return;
   }
-  const reload = () => location.reload();
-  if (navigator.serviceWorker.controller) { reload(); return; }
-  navigator.serviceWorker.addEventListener("controllerchange", reload, { once: true });
+  // The worker serves the verified app at "/" only (it serves this page as
+  // /index.html), so navigate there rather than reloading the current URL.
+  let entered = false;
+  const enterApp = () => {
+    if (entered) return;
+    entered = true;
+    location.replace("/");
+  };
+  if (navigator.serviceWorker.controller) {
+    if (location.pathname === "/") {
+      // Controlled, yet "/" showed the installer: navigating again would loop.
+      say("The service worker did not serve the app. Reload to retry; if this persists, report it.");
+      return;
+    }
+    enterApp();
+    return;
+  }
+  navigator.serviceWorker.addEventListener("controllerchange", enterApp, { once: true });
   const reg = await navigator.serviceWorker.register(swScriptUrl(), { updateViaCache: "none" });
+  if (reg.active) {
+    // Already active but not controlling (Shift+Reload bypasses the worker):
+    // controllerchange will not fire; a normal navigation is controlled.
+    enterApp();
+    return;
+  }
   const worker = reg.installing ?? reg.waiting ?? reg.active;
   worker?.addEventListener("statechange", () => {
     if (worker.state === "redundant") {
