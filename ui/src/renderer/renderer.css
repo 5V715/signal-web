@@ -67,6 +67,8 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .note { padding: 12px 14px; border-radius: 10px; font-size: 13px; line-height: 1.5; }
 .note.ok { background: #eaf6ef; color: #1d5c37; }
 .note.err { background: #fdf0ef; color: #a3261c; align-self: center; }
+.note.warn { background: #fff4e5; color: #7a4a0c; }
+.note[hidden] { display: none; }
 
 /* QR: one div per module */
 .qrbox {

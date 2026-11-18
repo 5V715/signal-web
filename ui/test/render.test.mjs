@@ -5,9 +5,10 @@ import { createHash } from "node:crypto";
 import { installDom, elements } from "./dom.mjs";
 import { XSS_PAYLOADS } from "./xss-corpus.mjs";
 
-let T, R, B;
+let T, R, B, M;
 before(async () => {
   installDom();
+  M = await import("../build/renderer/main.js");
   T = await import("../build/renderer/text.js");
   R = await import("../build/renderer/render.js");
   B = await import("../build/renderer-bundle.js");
@@ -108,4 +109,23 @@ test("renderer_csp_has_connect_none", () => {
   assert.equal(doc.match(/<script/g).length, 1);
   assert.ok(!/\bsrc=|\bhref=/.test(doc.replace(script, "").replace(style, "")));
   assert.ok(!/<\/script/i.test(script) && !/<\/style/i.test(style));
+});
+
+function renderer() {
+  const { document } = installDom();
+  const h = M.startRenderer({ parent: {}, addEventListener() {} }, document);
+  return { h, document };
+}
+
+const UNLINKED = "This device was removed from your Signal account; local data was wiped.";
+
+test("unlinked_notice_is_shown_on_the_create_screen", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "screen", screen: "create" });
+  assert.ok(!document.body.textContent.includes(UNLINKED));
+  h.apply({ t: "notice", notice: "unlinked" });
+  assert.ok(document.body.textContent.includes(UNLINKED));
+  assert.ok(document.body.textContent.includes("Create a passphrase"), "create form still there");
+  h.apply({ t: "screen", screen: "unlock" });
+  assert.ok(!document.body.textContent.includes(UNLINKED), "notice belongs to that screen only");
 });

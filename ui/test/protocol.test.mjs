@@ -71,6 +71,9 @@ test("view_updates_validate", () => {
   assert.equal(parseViewUpdate({ t: "screen", screen: "evil" }), null);
   assert.equal(parseViewUpdate({ t: "state", state: "chats" }), null);
   assert.equal(parseViewUpdate({ t: "unlinked" }), null);
+  assert.deepEqual(parseViewUpdate({ t: "notice", notice: "unlinked", x: 1 }), { t: "notice", notice: "unlinked" });
+  assert.equal(parseViewUpdate({ t: "notice", notice: "<b>any text</b>" }), null);
+  assert.equal(parseWorkerEvent({ t: "notice", notice: "unlinked" }), null, "only the shell issues notices");
 });
 
 test("shell_commands_validate", () => {

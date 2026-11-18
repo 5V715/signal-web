@@ -10,7 +10,7 @@
 
 import {
   parseViewUpdate,
-  type Conversation, type Message, type RendererAction, type Screen, type ViewUpdate,
+  type Conversation, type Message, type Notice, type RendererAction, type Screen, type ViewUpdate,
 } from "../protocol.js";
 import { el, renderConversationRow, renderMessage, renderQr } from "./render.js";
 import { safeText } from "./text.js";
@@ -42,6 +42,10 @@ export interface RendererHandle {
   apply(u: ViewUpdate): void;
 }
 
+const NOTICES: Record<Notice, string> = {
+  unlinked: "This device was removed from your Signal account; local data was wiped. Create a new passphrase to link it again.",
+};
+
 const SIGNED_NOTE = "Unlocking derives the key with Argon2id (64 MiB) — this takes about a second.";
 
 export function startRenderer(win: RendererWindow, doc: Document): RendererHandle {
@@ -58,7 +62,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
 
   // Live elements of the current screen (null when not shown).
   let ui: {
-    error?: HTMLElement; submit?: HTMLButtonElement; footer?: HTMLElement;
+    error?: HTMLElement; submit?: HTMLButtonElement; footer?: HTMLElement; notice?: HTMLElement;
     qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
     list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
   } = {};
@@ -83,6 +87,10 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         ? "Everything this browser stores — keys, sessions, messages — is encrypted with it. It never leaves this device and cannot be recovered."
         : "Enter your passphrase to decrypt your local data.", doc));
     form.appendChild(head);
+    const notice = el("div", "note warn", "", doc);
+    notice.setAttribute("role", "status");
+    notice.hidden = true;
+    form.appendChild(notice);
     const field = (id: string, label: string, auto: string): HTMLInputElement => {
       const wrap = el("div", "field", "", doc);
       const l = el("label", "", label, doc);
@@ -131,7 +139,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); onSubmit(); }
       });
     }
-    ui = { error, submit, footer };
+    ui = { error, submit, footer, notice };
     return form;
   }
 
@@ -372,6 +380,12 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         // integrityAlert is final: nothing can leave it.
         if (st.screen === "integrityAlert") return;
         show(u.screen);
+        return;
+      case "notice":
+        if (ui.notice) {
+          ui.notice.textContent = NOTICES[u.notice];
+          ui.notice.hidden = false;
+        }
         return;
       case "release":
         st.release = u.version;

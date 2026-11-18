@@ -56,7 +56,12 @@ export type ViewUpdate =
   | { t: "error"; where: ErrorWhere; code: ErrorCode; message: string }
   | { t: "identityChanged"; convId: string }
   | { t: "connection"; state: "connecting" | "online" | "offline" }
-  | { t: "release"; version: number };
+  | { t: "release"; version: number }
+  /** Shell-issued, fixed-text notice for the current screen (never worker data). */
+  | { t: "notice"; notice: Notice };
+
+/** "unlinked": the primary removed this device; the local store was wiped. */
+export type Notice = "unlinked";
 
 type Forwarded = Extract<ViewUpdate, {
   t: "qr" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection";
@@ -150,6 +155,7 @@ const CORE_STATES = ["unlock", "create", "link", "chats"] as const;
 const STATUSES = ["received", "sent", "delivered", "read", "failed"] as const;
 const WHERES = ["unlock", "link", "send", "core"] as const;
 const CODES = ["badPassphrase", "failed"] as const;
+const NOTICES = ["unlinked"] as const;
 
 export function parseConversation(x: unknown): Conversation | null {
   const o = rec(x);
@@ -301,6 +307,10 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
   if (t === "release") {
     const version = ts(o, "version");
     return version !== null ? { t, version } : null;
+  }
+  if (t === "notice") {
+    const notice = oneOf(o, "notice", NOTICES);
+    return notice ? { t, notice } : null;
   }
   return parseForwarded(o, t);
 }

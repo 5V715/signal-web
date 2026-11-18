@@ -261,3 +261,22 @@ test("rate_limited_send_is_reported_to_the_renderer", async () => {
   for (let i = 0; i < 6; i++) r.act({ t: "sendText", convId: "c", text: "m" });
   assert.deepEqual(r.got.at(-1), { t: "error", where: "send", code: "failed", message: "sending too fast, message dropped" });
 });
+
+test("unlinked_shows_notice_on_the_fresh_create_screen", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "unlinked" });
+  w.emit({ t: "state", state: "create" });
+  assert.ok(env.renderers[0].destroyed);
+  const fresh = env.renderers[1];
+  assert.deepEqual(fresh.got, [
+    { t: "release", version: 7 },
+    { t: "screen", screen: "create" },
+    { t: "notice", notice: "unlinked" },
+  ]);
+  // Only once: a later create screen (e.g. after reload) has no notice.
+  w.emit({ t: "state", state: "create" });
+  assert.equal(env.renderers.at(-1).got.filter((u) => u.t === "notice").length, 1);
+});

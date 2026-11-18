@@ -69,6 +69,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let release = 0;
   let unlockPending = false;
   let shownContent = false; // the current renderer has shown chats/messages
+  let unlinkedNotice = false; // explain the next create screen
   let dialog: HTMLElement | null = null;
   // Conversation ids the worker announced, and the one the renderer opened.
   // Renderer actions naming any other id are dropped, so a compromised
@@ -250,6 +251,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     }
     screen = state;
     renderer?.post({ t: "screen", screen: state });
+    if (state === "create" && unlinkedNotice) {
+      unlinkedNotice = false;
+      renderer?.post({ t: "notice", notice: "unlinked" });
+    }
   }
 
   function onWorker(e: WorkerEvent): void {
@@ -259,6 +264,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       case "unlinked":
         shownContent = true; // force a fresh renderer for the next screen
+        unlinkedNotice = true;
         known.clear();
         openConv = null;
         return;
