@@ -4,6 +4,20 @@
 const status = document.getElementById("status");
 const say = (msg) => { status.textContent = msg; };
 
+// register() is a TrustedScriptURL sink under the signed CSP's
+// `require-trusted-types-for 'script'`; the CSP allows this policy name.
+const SW_URL = "/sw.js";
+function swScriptUrl() {
+  if (!globalThis.trustedTypes) return SW_URL;
+  const policy = trustedTypes.createPolicy("signal-web-script-url", {
+    createScriptURL: (s) => {
+      if (s !== SW_URL) throw new TypeError("refusing unexpected service worker URL");
+      return s;
+    },
+  });
+  return policy.createScriptURL(SW_URL);
+}
+
 async function main() {
   if (!("serviceWorker" in navigator)) {
     say("This browser does not support service workers, which signal-web needs to verify its code. Please use a current Chrome, Firefox or Safari (and not a private window that disables them).");
@@ -12,7 +26,7 @@ async function main() {
   const reload = () => location.reload();
   if (navigator.serviceWorker.controller) { reload(); return; }
   navigator.serviceWorker.addEventListener("controllerchange", reload, { once: true });
-  const reg = await navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" });
+  const reg = await navigator.serviceWorker.register(swScriptUrl(), { updateViaCache: "none" });
   const worker = reg.installing ?? reg.waiting ?? reg.active;
   worker?.addEventListener("statechange", () => {
     if (worker.state === "redundant") {

@@ -9,8 +9,10 @@ import type { ShellCommand, ViewUpdate } from "./protocol.js";
 import { startShell, type RendererPort, type ShellEnv, type WorkerPort } from "./shell-app.js";
 
 interface TrustedHtmlPolicy { createHTML(s: string): unknown }
+interface TrustedScriptUrlPolicy { createScriptURL(s: string): unknown }
 interface TrustedTypesFactory {
   createPolicy(name: string, rules: { createHTML(s: string): string }): TrustedHtmlPolicy;
+  createPolicy(name: string, rules: { createScriptURL(s: string): string }): TrustedScriptUrlPolicy;
 }
 
 /** Trusted Types policy name the shell's CSP must allow (`trusted-types signal-web-srcdoc`). */
@@ -29,6 +31,29 @@ function rendererSrcdoc(): string {
     },
   });
   return srcdocPolicy.createHTML(RENDERER_SRCDOC) as string;
+}
+
+/**
+ * Trusted Types policy for the module Worker URL (`new Worker()` is a
+ * TrustedScriptURL sink under `require-trusted-types-for 'script'`). The shell
+ * CSP allows it as `trusted-types ... signal-web-script-url`.
+ */
+export const SCRIPT_URL_POLICY = "signal-web-script-url";
+let scriptUrlPolicy: TrustedScriptUrlPolicy | null = null;
+
+/** The worker script URL, as TrustedScriptURL where Trusted Types are enforced. */
+function workerScriptUrl(): string {
+  const url = new URL("./worker.js", import.meta.url).href;
+  const tt = (globalThis as { trustedTypes?: TrustedTypesFactory }).trustedTypes;
+  if (!tt) return url;
+  scriptUrlPolicy ??= tt.createPolicy(SCRIPT_URL_POLICY, {
+    // Only our own worker script may ever be turned into a script URL.
+    createScriptURL: (s: string) => {
+      if (s !== url) throw new TypeError("refusing unexpected worker script URL");
+      return s;
+    },
+  });
+  return scriptUrlPolicy.createScriptURL(url) as string;
 }
 
 function mountRenderer(onAction: (data: unknown) => void): RendererPort {
@@ -57,7 +82,7 @@ function mountRenderer(onAction: (data: unknown) => void): RendererPort {
 }
 
 function spawnWorker(onEvent: (data: unknown) => void): WorkerPort {
-  const w = new Worker(new URL("./worker.js", import.meta.url), { type: "module", name: "signal-web-core" });
+  const w = new Worker(workerScriptUrl(), { type: "module", name: "signal-web-core" });
   w.onmessage = (e: MessageEvent) => onEvent(e.data);
   return {
     post: (cmd: ShellCommand) => w.postMessage(cmd),
