@@ -125,8 +125,23 @@ fn load_identity(dir: &Path, pass: &str) -> R<Zeroizing<[u8; 32]>> {
     }
 }
 
+/// Printed when the mailbox was already taken: someone else may hold the pairing text.
+const MAILBOX_TAKEN_WARNING: &str = "\
+!!! WARNING !!!
+This pairing code was already used by another device: the relay mailbox is taken.
+Someone else may have read the pairing text and may be posing as your vault.
+Do NOT press \"Codes match\" in the browser. Press Cancel, close the tab and
+start over with a new code (and do not share the pairing text).";
+
+/// Host (and port) of the relay URL in the pairing text, for the prompt.
+fn relay_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split('/').next().unwrap_or(rest)
+}
+
 fn server_error(e: ServerError) -> String {
     match e {
+        ServerError::MailboxTaken => MAILBOX_TAKEN_WARNING.into(),
         ServerError::Relay(_) => format!("cannot reach the relay: {e}"),
         ServerError::BadOffer => "pairing text names a relay this vault will not use".into(),
         other => other.to_string(),
@@ -154,7 +169,7 @@ async fn serve(a: ServeArgs) -> R<()> {
     let server = VaultServer::new(
         container,
         identity,
-        Arc::new(TerminalApprover::new()),
+        Arc::new(TerminalApprover::new().with_relay_host(relay_host(&offer.relay_url))),
         ServerConfig::default(),
     )
     .map_err(server_error)?;

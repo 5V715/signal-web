@@ -134,7 +134,11 @@ nothing; sessions are approved and revoked on the phone.
 - Web app shows a QR: relay URL, mailbox id (random 128 bit), ephemeral
   X25519 public key, protocol version. Vault scans it.
 - Noise XX handshake over the mailbox; both sides show a 6-digit
-  short-authentication string; the user confirms on the phone. The vault then
+  short-authentication string; the user confirms on the phone **and in the
+  browser** ("Codes match"; as built, V2a fix wave: the browser goes Active only
+  after both, so a holder of the QR text posing as the vault cannot be
+  continued by click-through; a vault that finds the mailbox taken (HTTP 409)
+  warns that the code was already used). The vault then
   records the session (device name, time) in its session log. The browser
   generates a fresh key pair per session and forgets it at session end.
 - Each session: browser asks to open → vault shows "Allow <device>?" →

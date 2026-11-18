@@ -140,17 +140,26 @@ vault-dev serve --dir ~/vault --pair "signal-web-pair:v1:..."
 
 1. Open the web app. The "Connect to your vault" screen shows a QR code.
 2. Get the pairing text (`signal-web-pair:v1:...`) from it. **Gap:** the web app has no
-   "copy pairing text" button yet, only the QR. Scan the QR with a phone's camera or
-   QR reader app and copy the text it shows (a plain-text QR), then paste it between
-   the quotes. Do not paste it into untrusted apps; it is not secret (it holds a
-   one-time public key and a mailbox id) but it identifies your session.
+   "copy pairing text" button yet, only the QR. Read the QR with your phone's built-in
+   camera (or a scanner you already trust), copy the text and paste it between the
+   quotes. **Treat the text as a short-lived secret:** whoever has it within its 60 s
+   life can connect to the mailbox before your vault and pose as it toward the browser.
+   Do not use third-party QR apps or clipboard sync you do not trust, do not share
+   it, do not show the QR on a shared screen.
 3. Run the command within about 60 seconds of the QR appearing: the relay drops an
    unpaired mailbox after 60 s. Enter the passphrase when prompted (no echo).
-4. The terminal prints the device name, a 6-digit code and a prompt number, for example
-   `[#1] Code: 123456`. **Approve only if the code matches the one the browser shows**:
-   type `y 1` (the number is part of the answer) to allow, `n` to deny. End of input
-   denies. A mismatch means someone else may be in the middle: type `n`.
-5. The process exits (code 0) when the session ends (browser disconnect, denial,
+4. The terminal prints the device name, the relay host from the pairing text, a 6-digit
+   code and a prompt number, for example `[#1] Code: 123456`. **Approve only if the code
+   matches the one the browser shows and the relay is the address of the page you
+   opened**: type `y 1` (the number is part of the answer) to allow, `n` to deny. End of
+   input denies. A mismatch means someone else may be in the middle: type `n`.
+5. In the browser, press **Codes match** only if the terminal shows the same code
+   (either before or after approving there); otherwise press **Cancel**. The browser
+   opens the vault only after both confirmations. If `vault-dev` instead prints
+   `WARNING ... already used by another device` (the relay answered HTTP 409: the
+   mailbox is taken), someone else got the pairing text first: do **not** press Codes
+   match; press Cancel, close the tab and start over.
+6. The process exits (code 0) when the session ends (browser disconnect, denial,
    replaced, timeout; it prints `session ended: <reason>`). Run it again with the new
    QR text for the next session. Ctrl-C locks and exits.
 
@@ -177,7 +186,8 @@ Security caveats (development only):
   by the operating system alone; there is no Keystore, no biometric prompt, and an
   unlocked process's memory is readable by anything running as you.
 - The approval is a typed answer; the code comparison is the only protection against a
-  man in the middle at pairing time, so never approve without matching the code.
+  man in the middle at pairing time, so never approve without matching the code, and
+  never press Codes match in the browser unless this terminal showed that code.
 - One session is served per run, and only while the process is running; stdin must be
   a terminal you control (anything that can write to it can approve).
 - The printed prompt shows the browser-supplied device name escaped; treat it as untrusted.

@@ -90,6 +90,10 @@ pub enum ServerError {
     BadOffer,
     #[error("relay: {0}")]
     Relay(String),
+    /// The relay answered HTTP 409 on the mailbox: two parties already hold it.
+    /// Someone other than the browser may have used this pairing text.
+    #[error("relay mailbox already taken (HTTP 409)")]
+    MailboxTaken,
     #[error("TLS setup: {0}")]
     Tls(&'static str),
     #[error("handshake failed")]

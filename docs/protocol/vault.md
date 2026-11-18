@@ -62,8 +62,10 @@ okm = HKDF-SHA256(ikm = handshake_hash, salt = none, info = "signal-web/vault/v1
 sas = (u32_be(okm) mod 1_000_000), zero-padded to 6 decimal digits
 ```
 
-Both show it; the user confirms they match on the phone. A mismatch means the
-user aborts and nothing is stored.
+Both show it, and the user confirms the match on **both** sides: on the phone
+(the vault's approval) and in the browser ("Codes match"). A mismatch, or a
+browser code with no code on the phone, means the user aborts ("Cancel" in the
+browser, deny on the phone) and nothing is stored.
 
 ## Session states
 
@@ -75,7 +77,7 @@ Offer -> Handshake -> AwaitApproval -> Active -> Closed
 |---|---|---|
 | Offer | Browser shows the QR and waits on its mailbox | vault connects (-> Handshake); 60 s expiry (-> Closed) |
 | Handshake | Noise XX messages 1-3 as raw WS frames | success (-> AwaitApproval); any failure (-> Closed) |
-| AwaitApproval | SAS shown on both sides; the browser sent `OpenSession`; the vault shows "Allow <device>?" and asks for biometrics | `Approved` (-> Active); `Denied` or timeout (-> Closed) |
+| AwaitApproval | SAS shown on both sides; the browser sent `OpenSession`; the vault shows "Allow <device>?" and asks for biometrics; the browser asks "Codes match?" | vault side: `Approved` (-> Active). Browser side: `Approved` **and** the local "Codes match", in either order (-> Active); `Denied`, timeout or the local "Cancel" (-> Closed, reason `denied`) |
 | Active | Store requests are served | `Close`, disconnect, lock, timeout (default 12 h), revocation, replacement by a newer session (-> Closed) |
 | Closed | Keys discarded | terminal |
 
@@ -108,9 +110,12 @@ Implemented by `core/src/remote` (`RemoteBackend`) and `Client::pair` in
 `signal-web-core`; the browser connects to `{relay origin}/mailbox/<hex>` with
 its own WebSocket.
 
-- Before `Approved` the browser sends only `OpenSession` and `Ping`; the state
-  is reported to the UI as `pairing`, `awaitingApproval`, `active`, then
-  `closed(reason)`.
+- Before `Approved` and the user's local confirmation (`Client::confirm_sas`,
+  wasm `confirmSas()`) the browser sends only `OpenSession`, `Ping` and
+  `Close`, and links/connects nothing; `cancel_pairing` (wasm
+  `cancelPairing()`) ends the session with reason `denied`. The state is
+  reported to the UI as `pairing`, `awaitingApproval` (until both
+  confirmations), `active`, then `closed(reason)`.
 - It sends `Ping` every 30 s from the end of the handshake on.
 - Store requests go through a RAM write-back cache: reads hit the cache, then
   the vault (`Get`, `ScanPrefix`; scans merge the unsent writes);
@@ -227,6 +232,17 @@ Vault to browser: `VaultMessage::Response(Response{ id, body })` or
 - QR tampering (swapped mailbox or `browser_eph_pub`) breaks the prologue and
   fails the handshake; an attacker who instead substitutes the whole offer with
   their own is caught by the SAS comparison, which the user must perform.
+- The pairing text is a short-lived bearer secret: anyone who reads it within
+  its 60 s life (screen share, camera, an untrusted QR app or clipboard sync) can
+  take the second place in the mailbox before the user's vault and complete the
+  handshake as "the vault" (prologue and remote-static checks pass for them).
+  Their vault can answer `Approved` itself; the user's real vault gets HTTP 409
+  from the relay. Defence: the confirmation is two-sided. The browser goes
+  Active only after `Approved` *and* the user's "Codes match" in the browser,
+  which the user gives only when their own phone shows the same code; an
+  honest vault that got 409 shows no code and warns that the pairing code was
+  already used. Read the QR only with the phone's own camera or a trusted
+  scanner and never share the text.
 - The SAS is 6 digits (about 20 bits): it protects against an online
   man-in-the-middle in a single pairing attempt, not against offline guessing,
   because each attempt needs a fresh session and a user confirmation.

@@ -273,6 +273,10 @@ async fn approve_persists_put_and_commit() {
     let err = v.err.lock().unwrap().clone();
     assert!(err.contains("Test Laptop"), "{err}");
     assert!(err.contains(&sas), "SAS shown: {err}");
+    assert!(
+        err.contains(&format!("Relay: {}", relay.addr)),
+        "relay host shown: {err}"
+    );
     assert!(!err.contains(PASS));
     let n = prompt_number(&err);
     v.say(&format!("y {n}\n"));
@@ -363,4 +367,29 @@ async fn bad_offer_and_unreachable_relay_exit_nonzero() {
     let mut v = spawn_vault(dir.path(), PASS, &text, &tmp.path().join("pw"));
     assert!(!v.exit().await.success());
     v.wait_err("relay").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mailbox_taken_warns_not_to_confirm_the_browser() {
+    let relay = relay().await;
+    let dir = make_dir(PASS).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let o = offer(&relay, 5);
+    let id: String = o
+        .keys
+        .offer()
+        .mailbox_id
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let url = format!("ws://{}/mailbox/{id}", relay.addr);
+    // The browser and someone who read the pairing text hold both places.
+    let (_browser, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let (_impostor, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let mut v = spawn_vault(dir.path(), PASS, &o.text, &tmp.path().join("pw"));
+    assert!(!v.exit().await.success());
+    v.wait_err("WARNING").await;
+    let err = v.err.lock().unwrap().clone();
+    assert!(err.contains("already used by another device"), "{err}");
+    assert!(err.contains("Do NOT press \"Codes match\""), "{err}");
 }

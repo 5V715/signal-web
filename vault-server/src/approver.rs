@@ -34,6 +34,8 @@ pub trait Approver: Send + Sync {
 /// dropped. At end of input every prompt is denied.
 pub struct TerminalApprover {
     shared: Arc<Shared>,
+    /// Shown in every prompt: the relay the pairing text named.
+    relay_host: Option<String>,
 }
 
 struct Shared {
@@ -155,7 +157,17 @@ impl TerminalApprover {
         if spawned.is_err() {
             shared.close();
         }
-        Self { shared }
+        Self {
+            shared,
+            relay_host: None,
+        }
+    }
+
+    /// Show `host` (the relay named in the pairing text) in every prompt, so
+    /// the user can check it is the relay of the page they opened.
+    pub fn with_relay_host(mut self, host: impl Into<String>) -> Self {
+        self.relay_host = Some(host.into());
+        self
     }
 }
 
@@ -176,8 +188,18 @@ impl Approver for TerminalApprover {
             }
         }
         let _clear = ClearOnDrop(s, id);
+        let relay = self
+            .relay_host
+            .as_ref()
+            .map(|h| {
+                format!(
+                    "[#{id}] Relay: {}  (must be the address of the signal-web page you opened)\n",
+                    h.escape_debug()
+                )
+            })
+            .unwrap_or_default();
         s.say(&format!(
-            "\n[#{id}] Allow \"{}\" to open a vault session?\n[#{id}] Code: {sas}  (must match the browser)\n[#{id}] Type 'y {id}' to allow, 'n' to deny: ",
+            "\n[#{id}] Allow \"{}\" to open a vault session?\n{relay}[#{id}] Code: {sas}  (must match the browser)\n[#{id}] Type 'y {id}' to allow, 'n' to deny: ",
             device_name.escape_debug()
         ));
         rx.await.unwrap_or(false)
@@ -272,6 +294,28 @@ mod tests {
         writeln!(w, "y 1").unwrap(); // late answer to the cancelled prompt
         settle().await;
         assert!(!t.is_finished());
+        writeln!(w, "n").unwrap();
+        assert!(!t.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn prompt_shows_relay_host() {
+        let (r, mut w) = std::io::pipe().unwrap();
+        let out = Buf::default();
+        let a = Arc::new(
+            TerminalApprover::with_io(BufReader::new(r), out.clone())
+                .with_relay_host("relay.example\u{202e}"),
+        );
+        let t = tokio::spawn({
+            let a = a.clone();
+            async move { a.approve("A", "111111").await }
+        });
+        out.wait_for("Type 'y 1'").await;
+        assert!(
+            out.text().contains("Relay: relay.example\\u{202e}"),
+            "{}",
+            out.text()
+        );
         writeln!(w, "n").unwrap();
         assert!(!t.await.unwrap());
     }

@@ -97,7 +97,12 @@ pub(crate) async fn connect(url: &str, tls: Arc<rustls::ClientConfig>) -> Result
     let (ws, _) =
         tokio_tungstenite::connect_async_tls_with_config(req, Some(ws_cfg), true, Some(connector))
             .await
-            .map_err(|e| ServerError::Relay(relay_error(&e)))?;
+            .map_err(|e| match &e {
+                tokio_tungstenite::tungstenite::Error::Http(r) if r.status().as_u16() == 409 => {
+                    ServerError::MailboxTaken
+                }
+                _ => ServerError::Relay(relay_error(&e)),
+            })?;
     Ok(ws)
 }
 
