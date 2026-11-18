@@ -242,6 +242,52 @@ async fn compaction_preserves_state_and_drops_old_segments() {
 }
 
 #[tokio::test]
+async fn stats_track_live_and_dead_bytes() {
+    let backend = MemoryBackend::new();
+    let (mut c, rk) = Container::create(backend.clone()).await.unwrap();
+    let st = c.stats();
+    assert_eq!((st.segments, st.stored_bytes, st.live_bytes), (0, 0, 0));
+    c.put(b"k", &[1u8; 1000]).unwrap();
+    c.commit().await.unwrap();
+    let one = c.stats();
+    assert_eq!(one.segments, 1);
+    assert!(one.stored_bytes >= 1000);
+    assert_eq!(one.stored_bytes, one.live_bytes, "nothing dead yet");
+    assert_eq!(one.dead_ratio(), 0.0);
+    // Overwriting the same key three times: three quarters are dead.
+    for v in 2..5u8 {
+        c.put(b"k", &[v; 1000]).unwrap();
+        c.commit().await.unwrap();
+    }
+    let st = c.stats();
+    assert_eq!(st.segments, 4);
+    assert_eq!(st.stored_bytes, 4 * one.stored_bytes);
+    assert_eq!(st.live_bytes, one.live_bytes);
+    assert!((st.dead_ratio() - 0.75).abs() < 1e-9);
+    // Pending changes are not counted.
+    c.put(b"other", b"x").unwrap();
+    assert_eq!(c.stats(), st);
+    c.discard_pending();
+    // Reopening counts the same.
+    let hw = c.high_water();
+    let (mut c2, _) = Container::open_with_recovery(backend.clone(), &rk, Some(hw))
+        .await
+        .unwrap();
+    assert_eq!(c2.stats(), st);
+    c2.compact().await.unwrap();
+    let after = c2.stats();
+    assert_eq!(after.segments, 1);
+    assert_eq!(after.stored_bytes, after.live_bytes);
+    assert_eq!(after.live_bytes, one.live_bytes);
+    // A delete of everything leaves only dead bytes.
+    c2.delete(b"k");
+    c2.commit().await.unwrap();
+    let gone = c2.stats();
+    assert_eq!(gone.live_bytes, 0);
+    assert_eq!(gone.dead_ratio(), 1.0);
+}
+
+#[tokio::test]
 async fn compaction_of_empty_container() {
     let backend = MemoryBackend::new();
     let (mut c, _) = Container::create(backend.clone()).await.unwrap();

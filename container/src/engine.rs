@@ -192,6 +192,39 @@ struct Loaded {
     seq: u64,
     segments: Vec<[u8; 16]>,
     index: Index,
+    stored_bytes: u64,
+}
+
+/// Size accounting of the committed state, for a compaction policy.
+///
+/// Byte counts are record sizes (key + value + a fixed per-record overhead),
+/// not object sizes: segments are additionally padded to power-of-two buckets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    /// Segments listed in the current manifest.
+    pub segments: usize,
+    /// Bytes of all records in those segments (live, overwritten and deletes).
+    pub stored_bytes: u64,
+    /// Bytes the live committed entries would take as records.
+    pub live_bytes: u64,
+}
+
+impl Stats {
+    /// Share of `stored_bytes` that is overwritten or deleted (0.0 when empty).
+    pub fn dead_ratio(&self) -> f64 {
+        if self.stored_bytes == 0 {
+            return 0.0;
+        }
+        let dead = self.stored_bytes.saturating_sub(self.live_bytes);
+        dead as f64 / self.stored_bytes as f64
+    }
+}
+
+fn record_bytes(r: &Record) -> usize {
+    match r {
+        Record::Put { key, value, .. } => record_size(key, value),
+        Record::Delete { .. } => RECORD_OVERHEAD,
+    }
 }
 
 /// An open container. Not shareable across tasks: callers serialize access.
@@ -208,6 +241,8 @@ pub struct Container<B> {
     /// Uncommitted changes: `Some(value)` = put, `None` = delete.
     pending: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     segment_target: usize,
+    /// Record bytes in the listed segments (see [`Stats`]).
+    stored_bytes: u64,
 }
 
 impl<B> Drop for Container<B> {
@@ -292,6 +327,7 @@ impl<B: ContainerBackend> Container<B> {
             index: Index::default(),
             pending: BTreeMap::new(),
             segment_target: SEGMENT_TARGET,
+            stored_bytes: 0,
         };
         Ok((c, rk))
     }
@@ -341,6 +377,7 @@ impl<B: ContainerBackend> Container<B> {
             index: l.index,
             pending: BTreeMap::new(),
             segment_target: SEGMENT_TARGET,
+            stored_bytes: l.stored_bytes,
         })
     }
 
@@ -432,11 +469,16 @@ impl<B: ContainerBackend> Container<B> {
             return Ok(self.seq);
         }
         let next = self.seq.checked_add(1).ok_or(Error::Conflict)?;
+        let added: u64 = self
+            .pending_records()
+            .map(|r| record_bytes(&r) as u64)
+            .sum();
         let new_ids = self.write_segments(self.pending_records()).await?;
         let mut segments = self.segments.clone();
         segments.extend_from_slice(&new_ids);
         self.publish(next, segments, &new_ids).await?;
         self.apply_pending();
+        self.stored_bytes = self.stored_bytes.saturating_add(added);
         Ok(next)
     }
 
@@ -461,6 +503,7 @@ impl<B: ContainerBackend> Container<B> {
     pub async fn compact(&mut self) -> Result<u64> {
         let next = self.seq.checked_add(1).ok_or(Error::Conflict)?;
         // Records are produced from the live view one segment at a time.
+        let stored: u64 = self.live_records().map(|r| record_bytes(&r) as u64).sum();
         let new_ids = self.write_segments(self.live_records()).await?;
         let old = std::mem::take(&mut self.segments);
         if let Err(e) = self.publish(next, new_ids.clone(), &new_ids).await {
@@ -468,6 +511,7 @@ impl<B: ContainerBackend> Container<B> {
             return Err(e);
         }
         self.apply_pending();
+        self.stored_bytes = stored;
         for id in old.iter().filter(|id| !new_ids.contains(id)) {
             let _ = self.backend.delete(&seg_name(id)).await;
         }
@@ -516,6 +560,7 @@ impl<B: ContainerBackend> Container<B> {
         self.seq = l.seq;
         self.segments = l.segments;
         self.index = l.index;
+        self.stored_bytes = l.stored_bytes;
         Ok(())
     }
 
@@ -524,6 +569,20 @@ impl<B: ContainerBackend> Container<B> {
         HighWater {
             seq: self.seq,
             hash: self.hash,
+        }
+    }
+
+    /// Size accounting of the committed state (pending changes excluded).
+    pub fn stats(&self) -> Stats {
+        Stats {
+            segments: self.segments.len(),
+            stored_bytes: self.stored_bytes,
+            live_bytes: self
+                .index
+                .by_key
+                .iter()
+                .map(|(k, v)| record_size(k, v) as u64)
+                .sum(),
         }
     }
 
@@ -636,10 +695,7 @@ impl<B: ContainerBackend> Container<B> {
             let mut batch = Vec::new();
             let mut size = 0;
             while let Some(r) = records.peek() {
-                let s = match r {
-                    Record::Put { key, value, .. } => record_size(key, value),
-                    Record::Delete { .. } => RECORD_OVERHEAD,
-                };
+                let s = record_bytes(r);
                 if !batch.is_empty() && size + s > self.segment_target {
                     break;
                 }
@@ -752,6 +808,7 @@ async fn load<B: ContainerBackend>(
             return Err(Error::Format("manifest does not match header".into()));
         }
         let mut index = Index::default();
+        let mut stored_bytes = 0u64;
         for id in &m.segments {
             let Some((seg, _)) = backend.get(&seg_name(id)).await? else {
                 let moved = match backend.get(MANIFEST).await? {
@@ -766,7 +823,9 @@ async fn load<B: ContainerBackend>(
                 ));
             };
             for record in SegmentReader::open(&subkeys.enc, *id, &seg)? {
-                index.replay(&subkeys.mac, record?)?;
+                let record = record?;
+                stored_bytes = stored_bytes.saturating_add(record_bytes(&record) as u64);
+                index.replay(&subkeys.mac, record)?;
             }
         }
         return Ok(Loaded {
@@ -775,6 +834,7 @@ async fn load<B: ContainerBackend>(
             seq: m.seq,
             segments: m.segments,
             index,
+            stored_bytes,
         });
     }
     Err(Error::Conflict)
