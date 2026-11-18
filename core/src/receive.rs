@@ -31,8 +31,16 @@
 //! - `msg/<conv id>`: [`Message`] by message id (`<author>.<sent ts>`).
 //! - `msgidx`: message id -> conversation id (receipts and read syncs only
 //!   name the author and timestamp).
-//! - `dedupe`: `<sender service id>.<device>.<envelope timestamp>`, inserted
-//!   with `put_if_absent` before a message is persisted.
+//! - `dedupe`: `<sender service id>.<device>.<envelope timestamp>` -> server
+//!   time of receipt (ms), inserted with `put_if_absent` before a message is
+//!   persisted. Entries older than 30 days (server time) are pruned during
+//!   `handle`, at most once per hour of server time; the server does not keep
+//!   undelivered envelopes that long.
+//! - `unprocessed`: same key -> decrypted `Content` bytes, written right after
+//!   a successful decrypt and deleted once the content is persisted. If
+//!   persisting fails the envelope is not acked; its redelivery can no longer
+//!   be decrypted (libsignal `DuplicatedMessage`), so it is processed from
+//!   here instead (Desktop's unprocessed cache plays the same role).
 //! - `pending`/`contacts`: the contact-sync `AttachmentPointer` (protobuf
 //!   bytes; carries the attachment key) for download in M2.
 //! - `contact`: ACI -> display name (written by contact sync in M2; read here
@@ -68,6 +76,11 @@ pub const SERVER_TRUST_ROOTS: [&str; 2] = [
     "BUkY0I+9+oPgDCn4+Ac6Iu813yvqkDr/ga8DzLxFxuk6",
 ];
 
+/// Receipt / read-sync timestamps processed per envelope; the rest are ignored.
+const MAX_RECEIPTS_PER_ENVELOPE: usize = 100;
+const DEDUPE_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+const DEDUPE_PRUNE_INTERVAL_MS: u64 = 60 * 60 * 1000;
+
 /// Desktop `MAX_MESSAGE_BODY_BYTE_LENGTH`: longer bodies are dropped
 /// (`isBodyTooLong`); long text arrives as an attachment.
 const MAX_BODY_BYTES: usize = 2048;
@@ -76,6 +89,7 @@ const NS_CONV: &str = "conv";
 const NS_MSGIDX: &str = "msgidx";
 const NS_DEDUPE: &str = "dedupe";
 const NS_PENDING: &str = "pending";
+const NS_UNPROCESSED: &str = "unprocessed";
 const NS_CONTACT: &str = "contact";
 
 fn msg_ns(conv_id: &str) -> String {
@@ -199,10 +213,27 @@ struct Decrypted {
     plaintext: Vec<u8>,
     /// False for `PlaintextContent` (decryption-error receipts only).
     was_encrypted: bool,
+    /// Server time of receipt (ms), recorded with the dedupe entry.
+    received_ms: u64,
+    /// Processing a cached plaintext after a failed attempt: the dedupe
+    /// entry may already exist and must not block it.
+    replay: bool,
+}
+
+impl Decrypted {
+    fn key(&self, client_ts: u64) -> String {
+        format!("{}.{}.{client_ts}", self.sender, self.device)
+    }
 }
 
 enum Decrypt {
     Ok(Decrypted),
+    /// Already decrypted before (redelivery): process the cached plaintext
+    /// if a previous attempt failed to persist it, else ack without events.
+    Duplicate {
+        sender: String,
+        device: DeviceId,
+    },
     /// Ack without events (Desktop drops these silently).
     Drop,
     /// Ack and report [`Event::DecryptionError`].
@@ -249,6 +280,8 @@ pub struct Receiver<B: KvBackend + Clone> {
     pni_lock: Mutex<()>,
     persist_lock: Mutex<()>,
     wiped: Cell<bool>,
+    /// Server time of the last `dedupe` prune.
+    last_prune_ms: Cell<Option<u64>>,
 }
 
 fn wiped_err() -> CoreError {
@@ -267,12 +300,14 @@ fn finish(
                 device,
                 plaintext,
                 was_encrypted,
+                received_ms: 0,
+                replay: false,
             }),
             None => Decrypt::Failed(Some(sender)),
         },
         // A redelivered envelope whose keys are already used (Desktop acks
         // these without an error).
-        Err(SignalProtocolError::DuplicatedMessage(..)) => Decrypt::Drop,
+        Err(SignalProtocolError::DuplicatedMessage(..)) => Decrypt::Duplicate { sender, device },
         Err(_) => Decrypt::Failed(Some(sender)),
     }
 }
@@ -301,6 +336,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             pni_lock: Mutex::new(()),
             persist_lock: Mutex::new(()),
             wiped: Cell::new(false),
+            last_prune_ms: Cell::new(None),
         })
     }
 
@@ -328,6 +364,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// The server rejected our credentials (401/403 on the authenticated
     /// socket): wipe the local store and report [`Event::Unlinked`]. Waits for
     /// an in-flight [`handle`](Self::handle); every later call fails.
+    ///
+    /// Only this receiver stops writing. Owners of any other handle to the
+    /// same `EncryptedStore` / `ProtocolStores` (sender, session layer; Task
+    /// 12) must drop them on `Unlinked` and never write through them again:
+    /// writes after the wipe create orphan records without a header.
     pub async fn on_auth_failure(&self) -> Result<Event, CoreError> {
         let _a = self.aci_lock.lock().await;
         let _p = self.pni_lock.lock().await;
@@ -381,6 +422,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if self.wiped.get() {
             return Err(wiped_err());
         }
+        // Server time: sealed-sender validation time and dedupe clock.
+        let now_ms = env
+            .server_timestamp
+            .filter(|t| *t > 0)
+            .unwrap_or(server_timestamp_ms);
+        self.maybe_prune_dedupe(now_ms).await;
 
         use sp::envelope::Type;
         let ty = env
@@ -404,10 +451,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
             our_aci: self.our_aci_str(),
             changed: RefCell::new(vec![]),
         };
-        let validation_ms = env
-            .server_timestamp
-            .filter(|t| *t > 0)
-            .unwrap_or(server_timestamp_ms);
         let local = ProtocolAddress::new(local_name, self.device);
         let outcome = self
             .decrypt(
@@ -418,7 +461,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 stores,
                 &mut identity,
                 &local,
-                validation_ms,
+                now_ms,
             )
             .await;
         let mut events: Vec<Event> = identity
@@ -427,15 +470,37 @@ impl<B: KvBackend + Clone> Receiver<B> {
             .into_iter()
             .map(|conv_id| Event::IdentityChanged { conv_id })
             .collect();
-        let d = match outcome {
+        let mut d = match outcome {
             Decrypt::Ok(d) => d,
+            Decrypt::Duplicate { sender, device } => {
+                let key = format!("{sender}.{device}.{client_ts}");
+                let Some(plaintext) = self.store.get::<Vec<u8>>(NS_UNPROCESSED, &key).await? else {
+                    return Ok(events);
+                };
+                Decrypted {
+                    sender,
+                    device,
+                    plaintext,
+                    was_encrypted: true,
+                    received_ms: now_ms,
+                    replay: true,
+                }
+            }
             Decrypt::Drop => return Ok(events),
             Decrypt::Failed(sender) => {
                 events.push(Event::DecryptionError { sender });
                 return Ok(events);
             }
         };
+        d.received_ms = now_ms;
+        let key = d.key(client_ts);
+        if d.was_encrypted && !d.replay {
+            // Before anything else: the ratchet has advanced, so this is the
+            // only copy of the plaintext if persisting fails below.
+            self.store.put(NS_UNPROCESSED, &key, &d.plaintext).await?;
+        }
         let Ok(content) = sp::Content::decode(&d.plaintext[..]) else {
+            self.store.delete(NS_UNPROCESSED, &key).await?;
             events.push(Event::DecryptionError {
                 sender: Some(d.sender),
             });
@@ -460,7 +525,32 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         let _p = self.persist_lock.lock().await;
         events.extend(self.process_content(&d, client_ts, content).await?);
+        self.store.delete(NS_UNPROCESSED, &key).await?;
         Ok(events)
+    }
+
+    /// Drop `dedupe` entries older than [`DEDUPE_TTL_MS`] (server time), at
+    /// most once per [`DEDUPE_PRUNE_INTERVAL_MS`]. Best effort: errors are
+    /// ignored (a missed prune only costs space).
+    async fn maybe_prune_dedupe(&self, now_ms: u64) {
+        if now_ms == 0
+            || self
+                .last_prune_ms
+                .get()
+                .is_some_and(|last| now_ms < last.saturating_add(DEDUPE_PRUNE_INTERVAL_MS))
+        {
+            return;
+        }
+        self.last_prune_ms.set(Some(now_ms));
+        let _p = self.persist_lock.lock().await;
+        let Ok(entries) = self.store.list::<u64>(NS_DEDUPE).await else {
+            return;
+        };
+        for (k, at) in entries {
+            if at.saturating_add(DEDUPE_TTL_MS) < now_ms {
+                let _ = self.store.delete(NS_DEDUPE, &k).await;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -615,10 +705,15 @@ impl<B: KvBackend + Clone> Receiver<B> {
         Some(body.clone())
     }
 
-    /// Record `<sender>.<device>.<ts>`; `false` if it was already seen.
+    /// Record `<sender>.<device>.<ts>`; `false` if it was already seen (a
+    /// replay of our own cached plaintext always proceeds: the message-id
+    /// check in `store_message` keeps it idempotent).
     async fn first_delivery(&self, d: &Decrypted, client_ts: u64) -> Result<bool, CoreError> {
-        let key = format!("{}.{}.{client_ts}", d.sender, d.device);
-        self.store.put_if_absent(NS_DEDUPE, &key, &1u8).await
+        let fresh = self
+            .store
+            .put_if_absent(NS_DEDUPE, &d.key(client_ts), &d.received_ms)
+            .await?;
+        Ok(fresh || d.replay)
     }
 
     async fn on_data_message(
@@ -676,7 +771,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
             _ => {}
         }
-        for r in sm.read {
+        for r in sm.read.into_iter().take(MAX_RECEIPTS_PER_ENVELOPE) {
             let author = parse_service_id(r.sender_aci_binary.as_deref(), r.sender_aci.as_deref());
             if let (Some(ServiceId::Aci(a)), Some(ts)) = (author, r.timestamp) {
                 events.extend(self.mark_read(&a.service_id_string(), ts).await?);
@@ -789,7 +884,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     ) -> Result<Vec<Event>, CoreError> {
         let me = self.our_aci_str();
         let mut events = vec![];
-        for ts in timestamps {
+        for ts in timestamps.iter().take(MAX_RECEIPTS_PER_ENVELOPE) {
             let Some((conv, mut msg)) = self.load(&format!("{me}.{ts}")).await? else {
                 continue;
             };

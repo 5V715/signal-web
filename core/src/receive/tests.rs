@@ -19,6 +19,7 @@ use libsignal_protocol::{
 };
 use rand_core09::RngCore;
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::time::SystemTime;
 
 type S = ProtocolStores<MemoryBackend>;
@@ -939,5 +940,228 @@ fn events_json_carries_no_key_material() {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert!(!json.contains(&id_pub));
+    });
+}
+
+#[test]
+fn new_device_with_different_identity_fires_identity_changed() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a1 = alice().await;
+        establish(&a1, &us, 0).await;
+        rx.handle(&send(&a1, &us, &text("1", T0), T0).await, T0)
+            .await
+            .unwrap();
+        // Device 2 of the same account shows up with a different identity key.
+        let a2 = peer_with(a1.aci(), 2, IdentityKeyPair::generate(&mut SystemRng)).await;
+        establish(&a2, &us, 1).await;
+        let ev = rx
+            .handle(&send(&a2, &us, &text("2", T0 + 1), T0 + 1).await, T0)
+            .await
+            .unwrap();
+        assert_eq!(
+            ev.first(),
+            Some(&Event::IdentityChanged { conv_id: a1.aci() }),
+            "{ev:?}"
+        );
+        let rec = us.stores.load_session(&a1.addr).await.unwrap().unwrap();
+        assert_eq!(rec.archived_session_count(), 1, "device 1 session archived");
+    });
+}
+
+/// Backend that, once armed, fails the first `put` that follows a
+/// `put_if_absent` (i.e. persisting the message right after the dedupe insert).
+#[derive(Clone)]
+struct Flaky {
+    inner: MemoryBackend,
+    /// 0 off, 1 armed, 2 fail next put, 3 done.
+    state: Rc<Cell<u8>>,
+}
+
+#[async_trait(?Send)]
+impl KvBackend for Flaky {
+    async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        self.inner.get(k).await
+    }
+    async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
+        if self.state.get() == 2 {
+            self.state.set(3);
+            return Err(CoreError::Storage("injected failure".into()));
+        }
+        self.inner.put(k, v).await
+    }
+    async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
+        if self.state.get() == 1 {
+            self.state.set(2);
+        }
+        self.inner.put_if_absent(k, v).await
+    }
+    async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
+        self.inner.delete(k).await
+    }
+    async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+        self.inner.scan_prefix(p).await
+    }
+    async fn clear(&self) -> Result<(), CoreError> {
+        self.inner.clear().await
+    }
+}
+
+#[test]
+fn persist_failure_after_decrypt_loses_nothing_on_redelivery() {
+    block_on(async {
+        let us = us().await;
+        let flaky = Flaky {
+            inner: us.backend.clone(),
+            state: Rc::new(Cell::new(0)),
+        };
+        let fstore = Rc::new(EncryptedStore::unlock(flaky.clone(), "pw").await.unwrap());
+        let fstores = ProtocolStores::new(fstore.clone(), IdentityScope::Aci, us.identity, 1234);
+        let rx = Receiver::new(fstore, us.aci, OUR_DEVICE, fstores, None)
+            .unwrap()
+            .with_trust_roots(vec![us.root.public_key]);
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        rx.handle(&send(&a, &us, &text("first", T0), T0).await, T0)
+            .await
+            .unwrap();
+        // Ack our session so Alice's next message is DOUBLE_RATCHET (no
+        // put_if_absent during decrypt).
+        let reply = message_encrypt(
+            b"ack",
+            &a.addr,
+            &us.addr(),
+            &mut us.stores.clone(),
+            &mut us.stores.clone(),
+            SystemTime::now(),
+            &mut SystemRng,
+        )
+        .await
+        .unwrap();
+        message_decrypt(
+            &reply,
+            &us.addr(),
+            &a.addr,
+            &mut a.stores.clone(),
+            &mut a.stores.clone(),
+            &mut a.stores.clone(),
+            &a.stores.clone(),
+            &mut a.stores.clone(),
+            &mut SystemRng,
+        )
+        .await
+        .unwrap();
+        let env = send(&a, &us, &text("fragile", T0 + 1), T0 + 1).await;
+
+        flaky.state.set(1);
+        assert!(rx.handle(&env, T0 + 1).await.is_err(), "no ack");
+        assert_eq!(flaky.state.get(), 3, "failure was injected");
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+
+        // Redelivery: the ratchet keys are spent, the cached plaintext is used.
+        let ev = rx.handle(&env, T0 + 1).await.unwrap();
+        assert_eq!(added(&ev).len(), 1, "{ev:?}");
+        assert_eq!(added(&ev)[0].body, "fragile");
+        let ev = rx.handle(&env, T0 + 1).await.unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(us.messages(&a.aci()).await.len(), 2);
+        assert!(
+            us.store
+                .list::<Vec<u8>>("unprocessed")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn receipt_timestamps_are_capped_per_envelope() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let b = alice().await;
+        establish(&b, &us, 0).await;
+        let me = us.aci_str();
+        let conv = Conversation {
+            id: b.aci(),
+            kind: ConversationKind::Direct,
+            title: b.aci(),
+            last_ts: T0,
+            unread: 0,
+        };
+        us.store.put("conv", &conv.id, &conv).await.unwrap();
+        let ts: Vec<u64> = (0..150).map(|i| T0 + i).collect();
+        for t in &ts {
+            let m = Message {
+                id: format!("{me}.{t}"),
+                conv_id: b.aci(),
+                sender: me.clone(),
+                ts: *t,
+                body: "x".into(),
+                outgoing: true,
+                status: MessageStatus::Sent,
+            };
+            us.store
+                .put(&format!("msg/{}", b.aci()), &m.id, &m)
+                .await
+                .unwrap();
+            us.store.put("msgidx", &m.id, &b.aci()).await.unwrap();
+        }
+        let r = receipt(sp::receipt_message::Type::Read, &ts);
+        let ev = rx
+            .handle(&send(&b, &us, &r, T0 + 500).await, T0 + 500)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev).len(), 100);
+    });
+}
+
+#[test]
+fn old_dedupe_entries_are_pruned_at_most_hourly() {
+    block_on(async {
+        const DAY: u64 = 86_400_000;
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let keys = || async {
+            let mut k: Vec<String> = us
+                .store
+                .list::<u64>("dedupe")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            k.sort();
+            k
+        };
+        rx.handle(&send(&a, &us, &text("old", T0), T0).await, T0)
+            .await
+            .unwrap();
+        assert_eq!(keys().await.len(), 1);
+
+        // 31 days later (server time): the old entry goes.
+        let t1 = T0 + 31 * DAY;
+        rx.handle(&send(&a, &us, &text("new", t1), t1).await, t1)
+            .await
+            .unwrap();
+        assert_eq!(keys().await, vec![format!("{}.1.{t1}", a.aci())]);
+
+        // An ancient entry appearing now survives until an hour has passed.
+        us.store.put("dedupe", "stale", &0u64).await.unwrap();
+        let t2 = t1 + 10 * 60_000;
+        rx.handle(&send(&a, &us, &text("soon", t2), t2).await, t2)
+            .await
+            .unwrap();
+        assert!(keys().await.contains(&"stale".to_string()));
+        let t3 = t1 + 61 * 60_000;
+        rx.handle(&send(&a, &us, &text("later", t3), t3).await, t3)
+            .await
+            .unwrap();
+        assert!(!keys().await.contains(&"stale".to_string()));
+        assert_eq!(keys().await.len(), 3);
     });
 }

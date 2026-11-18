@@ -11,6 +11,10 @@
 //! once, so `ProtocolStores` is a cheap `Clone` (shared `Rc` handle): pass a
 //! clone for each argument.
 //!
+//! Identity keys are stored per service-id name, not per device: all devices
+//! of a Signal account share one identity key (Desktop keys identities by
+//! service id), so a device presenting a different key replaces it.
+//!
 //! Trust policy (mirrors Signal Desktop): receiving is always trusted; sending
 //! is trusted on first use or when the stored key matches. `save_identity`
 //! overwrites on change and reports `ReplacedExisting`; callers (Task 10)
@@ -213,13 +217,13 @@ impl<B: KvBackend + Clone> IdentityKeyStore for ProtocolStores<B> {
         address: &ProtocolAddress,
         identity: &IdentityKey,
     ) -> Result<IdentityChange> {
-        let key = address.to_string();
+        let key = address.name();
         let new = identity.serialize().to_vec();
-        let old = self.get_bytes("identity", &key).await?;
+        let old = self.get_bytes("identity", key).await?;
         match old {
             Some(o) if o == new => Ok(IdentityChange::NewOrUnchanged),
             other => {
-                self.put_bytes("identity", &key, &new).await?;
+                self.put_bytes("identity", key, &new).await?;
                 Ok(IdentityChange::from_changed(other.is_some()))
             }
         }
@@ -234,14 +238,14 @@ impl<B: KvBackend + Clone> IdentityKeyStore for ProtocolStores<B> {
         if direction == Direction::Receiving {
             return Ok(true);
         }
-        match self.get_bytes("identity", &address.to_string()).await? {
+        match self.get_bytes("identity", address.name()).await? {
             None => Ok(true),
             Some(stored) => Ok(stored == identity.serialize().as_ref()),
         }
     }
 
     async fn get_identity(&self, address: &ProtocolAddress) -> Result<Option<IdentityKey>> {
-        match self.get_bytes("identity", &address.to_string()).await? {
+        match self.get_bytes("identity", address.name()).await? {
             None => Ok(None),
             Some(b) => Ok(Some(IdentityKey::decode(&b)?)),
         }
@@ -432,8 +436,17 @@ mod tests {
     }
 
     async fn party_with(name: &str, scope: IdentityScope, backend: MemoryBackend) -> Party {
+        let identity = IdentityKeyPair::generate(&mut SystemRng);
+        party_with_identity(name, scope, backend, identity).await
+    }
+
+    async fn party_with_identity(
+        name: &str,
+        scope: IdentityScope,
+        backend: MemoryBackend,
+        identity: IdentityKeyPair,
+    ) -> Party {
         let mut rng = SystemRng;
-        let identity = IdentityKeyPair::generate(&mut rng);
         let es = Rc::new(
             EncryptedStore::create_with(backend.clone(), "pw", TEST_PARAMS)
                 .await
@@ -617,6 +630,37 @@ mod tests {
                 .mark_kyber_pre_key_used(id, sid, &b2)
                 .await
                 .unwrap();
+        });
+    }
+
+    #[test]
+    fn identity_is_shared_by_all_devices_of_a_name() {
+        block_on(async {
+            let mut p = party("me").await;
+            let d1 = addr("peer");
+            let d2 = ProtocolAddress::new("peer".into(), DeviceId::try_from(2u32).unwrap());
+            let k1 = *IdentityKeyPair::generate(&mut SystemRng).identity_key();
+            let k2 = *IdentityKeyPair::generate(&mut SystemRng).identity_key();
+            assert_eq!(
+                p.stores.save_identity(&d1, &k1).await.unwrap(),
+                IdentityChange::NewOrUnchanged
+            );
+            assert_eq!(p.stores.get_identity(&d2).await.unwrap(), Some(k1));
+            assert_eq!(
+                p.stores.save_identity(&d2, &k1).await.unwrap(),
+                IdentityChange::NewOrUnchanged
+            );
+            assert_eq!(
+                p.stores.save_identity(&d2, &k2).await.unwrap(),
+                IdentityChange::ReplacedExisting
+            );
+            assert_eq!(p.stores.get_identity(&d1).await.unwrap(), Some(k2));
+            assert!(
+                !p.stores
+                    .is_trusted_identity(&d1, &k1, Direction::Sending)
+                    .await
+                    .unwrap()
+            );
         });
     }
 
@@ -826,7 +870,10 @@ mod tests {
         block_on(async {
             let alice = party("alice").await;
             let bob1 = party("bob").await;
-            let bob2 = party_with("bob", IdentityScope::Aci, MemoryBackend::new()).await;
+            // All devices of an account share one identity key.
+            let bob2 =
+                party_with_identity("bob", IdentityScope::Aci, MemoryBackend::new(), bob1.idk)
+                    .await;
             let bob2_addr = ProtocolAddress::new("bob".into(), DeviceId::try_from(2u32).unwrap());
             let carol = party("carol").await;
             establish(&alice, &bob1).await;
