@@ -155,8 +155,8 @@ impl SegmentWriter {
         self.finish_with(&mut OsRng.unwrap_err())
     }
 
-    /// As [`finish`](Self::finish) with a caller-supplied RNG (for tests).
-    pub fn finish_with(self, rng: &mut impl CryptoRng) -> Vec<u8> {
+    /// As `finish` with a caller-supplied RNG; crate-private so production cannot inject a weak RNG.
+    pub(crate) fn finish_with(self, rng: &mut impl CryptoRng) -> Vec<u8> {
         let need = self.stream.len() + LEN_PREFIX;
         let mut total = MIN_BUCKET;
         let (n, cap) = loop {
@@ -485,6 +485,27 @@ mod tests {
         let mut s = ((cap - 4) as u32).to_be_bytes().to_vec();
         s.resize(cap, 1);
         assert!(read(&forged(&s)).is_err());
+    }
+
+    fn framed(body: &[u8]) -> Vec<u8> {
+        let mut s = (body.len() as u32).to_be_bytes().to_vec();
+        s.extend_from_slice(body);
+        s.extend_from_slice(&0u32.to_be_bytes());
+        forged(&s)
+    }
+
+    #[test]
+    fn hostile_record_bodies_rejected() {
+        // Put with a huge Vec length prefix (varint ~ 2^35) and no data behind it.
+        let mut body = vec![0u8]; // Put variant
+        body.extend_from_slice(&[0u8; 32]);
+        body.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x7f]);
+        assert!(read(&framed(&body)).is_err());
+        // Valid record followed by trailing bytes inside the same frame.
+        let mut body = postcard::to_allocvec(&Record::Delete { key_mac: [5; 32] }).unwrap();
+        assert_eq!(read(&framed(&body)).unwrap().len(), 1);
+        body.push(0);
+        assert!(read(&framed(&body)).is_err());
     }
 
     #[test]
