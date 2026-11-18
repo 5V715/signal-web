@@ -82,15 +82,11 @@ jobs:
           mkdir -p logs
           {
             set -ex
-            dirs=()
-            for d in web/test ui/test; do
-              if [ -d "$d" ]; then dirs+=("$d/**/*.test.mjs"); else echo "NOTICE: $d does not exist; skipping"; fi
-            done
-            if [ ${#dirs[@]} -eq 0 ]; then
-              echo "NOTICE: no test directories yet"
-              exit 0
-            fi
-            node --test "${dirs[@]}"
+            node --test 'web/test/**/*.test.mjs'
+            npm ci --prefix ui
+            npm run --prefix ui build
+            node --test 'ui/test/*.test.mjs'
+            scripts/check-sinks.sh
           } 2>&1 | tee logs/web.log
       - uses: actions/upload-artifact@v4
         if: always()
