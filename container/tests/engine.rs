@@ -49,11 +49,25 @@ impl<B: ContainerBackend> ContainerBackend for Faulty<B> {
     }
     async fn put_if_absent(&self, name: &str, data: &[u8]) -> Result<PutOutcome> {
         if name.starts_with("seg/") {
-            if self
-                .seg_conflicts
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-            {
+            // Decrement-if-positive without the `fetch_update`/`try_update`
+            // naming churn across toolchains (deprecated on newer stable).
+            let mut cur = self.seg_conflicts.load(Ordering::SeqCst);
+            let mut took = false;
+            while cur > 0 {
+                match self.seg_conflicts.compare_exchange(
+                    cur,
+                    cur - 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => {
+                        took = true;
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+            if took {
                 return Ok(PutOutcome::Conflict);
             }
             self.seg_puts.fetch_add(1, Ordering::SeqCst);
