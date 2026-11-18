@@ -32,12 +32,20 @@ libsignal-core = { git = "https://github.com/signalapp/libsignal", tag = "v0.108
 # libsignal's CryptoRng comes from rand_core 0.9 (the rest of this crate uses rand 0.8).
 rand_core09 = { package = "rand_core", version = "0.9" }
 percent-encoding = "2"
+# Backs SystemRng (rand_core 0.9 CryptoRng) on every target.
+getrandom03 = { package = "getrandom", version = "0.3" }
 
 # rand 0.8 / aes-gcm / argon2 all use rand_core 0.6 -> getrandom 0.2, which needs
 # the `js` feature to build for wasm32-unknown-unknown (browser crypto.getRandomValues).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
 js-sys = "0.3.107"
+# libsignal pulls getrandom 0.3 (via rand_core/rand 0.9) and 0.4 (via RustCrypto
+# crypto-common 0.2); on wasm32-unknown-unknown both need their `wasm_js` feature.
+# 0.3.4: the feature alone selects the backend (the --cfg getrandom_backend flag is
+# optional). 0.4.3: the feature is the only switch. 0.2 needs `js` (above).
+getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
 # rustls (ticketer) calls UnixTime::now(), which pki-types only provides on
 # wasm32-unknown-unknown with `web` (backed by web-time).

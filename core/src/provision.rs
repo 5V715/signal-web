@@ -23,8 +23,8 @@ use libsignal_protocol::{IdentityKey, IdentityKeyPair, PrivateKey, PublicKey};
 use libsignal_provisioning::RecvProvisionCiphertextState;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use prost::Message;
-use rand_core09::CryptoRng;
-use zeroize::Zeroize;
+use rand_core09::{CryptoRng, RngCore};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::CoreError;
 use crate::chat::ChatEvent;
@@ -52,6 +52,32 @@ fn form_encode(s: &str) -> String {
         .to_string()
         .replace("%20", "+")
 }
+
+/// OS-backed RNG implementing rand_core 0.9's `CryptoRng`, for [`Provisioner::new`].
+///
+/// Uses getrandom 0.3, which on wasm32-unknown-unknown calls
+/// `crypto.getRandomValues` (the `wasm_js` feature is enabled in Cargo.toml), so the
+/// wasm bindings can simply call `Provisioner::new(&mut SystemRng)`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemRng;
+
+impl RngCore for SystemRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        self.fill_bytes(&mut b);
+        u32::from_le_bytes(b)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        // An RNG failure must never yield predictable keys.
+        getrandom03::fill(dest).expect("system RNG unavailable");
+    }
+}
+impl CryptoRng for SystemRng {}
 
 /// Result of feeding a request to the [`Provisioner`].
 #[derive(Debug)]
@@ -157,6 +183,9 @@ impl Provisioner {
     }
 
     /// Handle one server request. Returns the step plus the HTTP status to ack with.
+    ///
+    /// After an `Err` the state is unchanged, but the caller must abort the
+    /// provisioning socket and not retry on it (the session cannot be trusted).
     pub fn on_request(&mut self, event: ChatEvent) -> Result<(ProvisionStep, u16), CoreError> {
         let ChatEvent::Request {
             verb, path, body, ..
@@ -317,32 +346,50 @@ fn build_data(msg: &mut proto::ProvisionMessage) -> Result<ProvisionData, CoreEr
             "pni and pni identity key pair must be present together",
         ));
     }
-    let provisioning_code = msg
-        .provisioning_code
-        .clone()
-        .filter(|c| !c.is_empty())
-        .ok_or_else(|| perr("provisioning code missing"))?;
-    let profile_key: [u8; 32] =
-        fixed(msg.profile_key.as_deref().unwrap_or_default(), "profileKey")?;
-    let master_key = opt_fixed::<32>(&msg.master_key, "masterKey")?;
-    let account_entropy_pool = msg.account_entropy_pool.clone().filter(|s| !s.is_empty());
+    // Secrets stay in Zeroizing wrappers until the very end so every early
+    // return wipes them.
+    let provisioning_code = Zeroizing::new(
+        msg.provisioning_code
+            .clone()
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| perr("provisioning code missing"))?,
+    );
+    let profile_key = Zeroizing::new(fixed::<32>(
+        msg.profile_key.as_deref().unwrap_or_default(),
+        "profileKey",
+    )?);
+    let master_key = Zeroizing::new(opt_fixed::<32>(&msg.master_key, "masterKey")?);
+    let account_entropy_pool =
+        Zeroizing::new(msg.account_entropy_pool.clone().filter(|s| !s.is_empty()));
     if master_key.is_none() && account_entropy_pool.is_none() {
         return Err(perr("neither masterKey nor accountEntropyPool present"));
     }
+    let ephemeral_backup_key = Zeroizing::new(opt_fixed::<32>(
+        &msg.ephemeral_backup_key,
+        "ephemeralBackupKey",
+    )?);
+    let media_root_backup_key = Zeroizing::new(opt_fixed::<32>(
+        &msg.media_root_backup_key,
+        "mediaRootBackupKey",
+    )?);
+    let auth_credential_salt = opt_fixed(&msg.auth_credential_salt, "authCredentialSalt")?;
+    // Infallible from here on.
+    let (mut provisioning_code, mut account_entropy_pool) =
+        (provisioning_code, account_entropy_pool);
     Ok(ProvisionData {
         number: msg.number.clone().filter(|s| !s.is_empty()),
         aci,
         pni,
         aci_identity,
         pni_identity,
-        provisioning_code,
-        profile_key,
-        master_key,
-        account_entropy_pool,
+        provisioning_code: std::mem::take(&mut *provisioning_code),
+        profile_key: *profile_key,
+        master_key: *master_key,
+        account_entropy_pool: account_entropy_pool.take(),
         read_receipts: msg.read_receipts.unwrap_or(false),
-        auth_credential_salt: opt_fixed(&msg.auth_credential_salt, "authCredentialSalt")?,
-        ephemeral_backup_key: opt_fixed(&msg.ephemeral_backup_key, "ephemeralBackupKey")?,
-        media_root_backup_key: opt_fixed(&msg.media_root_backup_key, "mediaRootBackupKey")?,
+        auth_credential_salt,
+        ephemeral_backup_key: *ephemeral_backup_key,
+        media_root_backup_key: *media_root_backup_key,
         user_agent: msg.user_agent.clone(),
     })
 }
@@ -526,6 +573,31 @@ mod tests {
             p.on_request(req("/v1/message", env)),
             Err(CoreError::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn mismatched_pni_identity_key_is_rejected() {
+        let mut m = message(true);
+        let other = IdentityKeyPair::generate(&mut rand09::rng());
+        m.pni_identity_key_public = Some(other.public_key().serialize().to_vec());
+        let (mut p, env) = ready(&m);
+        assert!(matches!(
+            p.on_request(req("/v1/message", env)),
+            Err(CoreError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn system_rng_fills_bytes() {
+        let mut p = Provisioner::new(&mut SystemRng);
+        assert!(matches!(
+            p.on_request(req("/v1/address", address_body("a"))),
+            Ok((ProvisionStep::Url(_), 200))
+        ));
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        SystemRng.fill_bytes(&mut a);
+        SystemRng.fill_bytes(&mut b);
+        assert_ne!(a, b);
     }
 
     #[test]
