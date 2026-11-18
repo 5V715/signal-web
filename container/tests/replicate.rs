@@ -1,0 +1,697 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Replication to several replicas and restore from them.
+
+#[path = "support/mock_s3.rs"]
+mod mock_s3;
+#[path = "support/mock_webdav.rs"]
+mod mock_webdav;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use container::backend::{
+    ContainerBackend, Etag, MemoryBackend, PutOutcome, S3Backend, S3Config, WebDavBackend,
+    WebDavConfig,
+};
+use container::engine::{Container, HighWater};
+use container::replicate::{
+    ReplicaId, ReplicaOutcome, ReplicaSet, ReplicaState, ReplicaStatus, restore,
+};
+use container::{Error, RecoveryKey, Result};
+use rand::SeedableRng;
+use rand_chacha::ChaCha20Rng;
+use zeroize::Zeroizing;
+
+type Dyn = Arc<dyn ContainerBackend>;
+
+fn rng(seed: u64) -> ChaCha20Rng {
+    ChaCha20Rng::seed_from_u64(seed)
+}
+
+fn id(s: &str) -> ReplicaId {
+    ReplicaId(s.into())
+}
+
+fn s3(mock: &mock_s3::MockS3) -> S3Backend {
+    S3Backend::new(S3Config {
+        endpoint: mock.endpoint(),
+        region: "us-east-1".into(),
+        bucket: "vault".into(),
+        prefix: "replica".into(),
+        access_key: "AKIAEXAMPLE".into(),
+        secret_key: Zeroizing::new("secret".into()),
+        path_style: true,
+        allow_insecure_http: false,
+        extra_root_ca_pem: None,
+    })
+    .unwrap()
+}
+
+fn webdav(mock: &mock_webdav::MockWebDav) -> WebDavBackend {
+    WebDavBackend::new(WebDavConfig {
+        base_url: mock.base_url(),
+        username: mock_webdav::USER.into(),
+        password: Zeroizing::new(mock_webdav::PASSWORD.into()),
+        allow_insecure_http: false,
+        extra_root_ca_pem: None,
+    })
+    .unwrap()
+}
+
+/// Backend wrapper whose every call fails with an I/O error while `down` is set.
+#[derive(Clone)]
+struct Flaky<B> {
+    inner: B,
+    down: Arc<AtomicBool>,
+}
+
+impl<B> Flaky<B> {
+    fn new(inner: B) -> Self {
+        Self {
+            inner,
+            down: Arc::new(AtomicBool::new(true)),
+        }
+    }
+    fn check(&self) -> Result<()> {
+        if self.down.load(Ordering::SeqCst) {
+            Err(Error::Io("replica unreachable".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl<B: ContainerBackend> ContainerBackend for Flaky<B> {
+    async fn get(&self, name: &str) -> Result<Option<(Vec<u8>, Etag)>> {
+        self.check()?;
+        self.inner.get(name).await
+    }
+    async fn put_if_absent(&self, name: &str, data: &[u8]) -> Result<PutOutcome> {
+        self.check()?;
+        self.inner.put_if_absent(name, data).await
+    }
+    async fn put_if_match(&self, name: &str, data: &[u8], etag: &Etag) -> Result<PutOutcome> {
+        self.check()?;
+        self.inner.put_if_match(name, data, etag).await
+    }
+    async fn delete(&self, name: &str) -> Result<()> {
+        self.check()?;
+        self.inner.delete(name).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.check()?;
+        self.inner.list(prefix).await
+    }
+}
+
+/// A primary container with a few committed records.
+async fn primary(seed: u64) -> (MemoryBackend, Container<MemoryBackend>, RecoveryKey) {
+    let b = MemoryBackend::new();
+    let (mut c, rk) = Container::create(b.clone(), &mut rng(seed)).await.unwrap();
+    c.put(b"alpha", b"1").unwrap();
+    c.put(b"beta", b"2").unwrap();
+    c.commit().await.unwrap();
+    (b, c, rk)
+}
+
+fn mkey(c: &Container<MemoryBackend>) -> Zeroizing<[u8; 32]> {
+    c.crk().subkeys().manifest
+}
+
+/// Every object of `b`: header, manifest and segments.
+async fn snapshot(b: &dyn ContainerBackend) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for n in ["header", "manifest"] {
+        if let Some((d, _)) = b.get(n).await.unwrap() {
+            out.push((n.to_string(), d));
+        }
+    }
+    for n in b.list("seg/").await.unwrap() {
+        let (d, _) = b.get(&n).await.unwrap().unwrap();
+        out.push((n, d));
+    }
+    out
+}
+
+async fn copy_all(src: &dyn ContainerBackend, dst: &dyn ContainerBackend) {
+    for (n, d) in snapshot(src).await {
+        assert!(matches!(
+            dst.put_if_absent(&n, &d).await.unwrap(),
+            PutOutcome::Written(_)
+        ));
+    }
+}
+
+/// Replaces `name` on `b` unconditionally.
+async fn overwrite(b: &dyn ContainerBackend, name: &str, data: &[u8]) {
+    match b.get(name).await.unwrap() {
+        Some((_, e)) => {
+            assert!(matches!(
+                b.put_if_match(name, data, &e).await.unwrap(),
+                PutOutcome::Written(_)
+            ));
+        }
+        None => {
+            b.put_if_absent(name, data).await.unwrap();
+        }
+    }
+}
+
+fn outcome<'a>(statuses: &'a [ReplicaStatus], r: &str) -> &'a ReplicaOutcome {
+    &statuses.iter().find(|s| s.id.0 == r).unwrap().outcome
+}
+
+fn assert_synced(statuses: &[ReplicaStatus], r: &str, seq: u64) {
+    match outcome(statuses, r) {
+        ReplicaOutcome::Synced { seq: s, .. } => assert_eq!(*s, seq, "{r}"),
+        other => panic!("{r}: expected Synced, got {other:?}"),
+    }
+}
+
+/// Replica holds exactly the primary's header, manifest and live segments.
+async fn assert_mirrors(primary: &Container<MemoryBackend>, replica: &dyn ContainerBackend) {
+    let want: Vec<String> = {
+        let mut v: Vec<String> = primary
+            .segment_ids()
+            .iter()
+            .map(|i| format!("seg/{}", data_encoding::HEXLOWER.encode(i)))
+            .collect();
+        v.sort();
+        v
+    };
+    let mut got = replica.list("seg/").await.unwrap();
+    got.sort();
+    assert_eq!(got, want);
+    let p = primary.backend();
+    for n in ["header", "manifest"] {
+        assert_eq!(
+            replica.get(n).await.unwrap().unwrap().0,
+            p.get(n).await.unwrap().unwrap().0,
+            "{n}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replication_converges() {
+    let (pb, mut c, rk) = primary(1).await;
+    let ms3 = mock_s3::MockS3::start("vault", mock_s3::Mode::Enforce, 2);
+    let mdav = mock_webdav::MockWebDav::start(mock_webdav::Mode::Enforce);
+    let mem = MemoryBackend::new();
+    let replicas: Vec<(ReplicaId, Dyn)> = vec![
+        (id("mem"), Arc::new(mem.clone())),
+        (id("s3"), Arc::new(s3(&ms3))),
+        (id("dav"), Arc::new(webdav(&mdav))),
+    ];
+    let mut set = ReplicaSet::new(
+        Arc::new(pb.clone()),
+        replicas.clone(),
+        ReplicaState::default(),
+    );
+
+    let st = set.replicate_once(&mkey(&c)).await;
+    for r in ["mem", "s3", "dav"] {
+        assert_synced(&st, r, 1);
+    }
+    for (_, b) in &replicas {
+        assert_mirrors(&c, b.as_ref()).await;
+    }
+
+    // More commits and a compaction: old segments must disappear from replicas.
+    c.put(b"gamma", b"3").unwrap();
+    c.commit().await.unwrap();
+    c.delete(b"alpha");
+    c.compact().await.unwrap();
+    let st = set.replicate_once(&mkey(&c)).await;
+    for r in ["mem", "s3", "dav"] {
+        match outcome(&st, r) {
+            ReplicaOutcome::Synced { seq, deleted, .. } => {
+                assert_eq!(*seq, 3);
+                assert_eq!(*deleted, 1, "{r}: the pre-compaction segment is removed");
+            }
+            other => panic!("{r}: {other:?}"),
+        }
+    }
+    for (_, b) in &replicas {
+        assert_mirrors(&c, b.as_ref()).await;
+    }
+    let hw = c.high_water();
+    for (rid, rec) in &set.state().replicas {
+        assert_eq!(rec.last_seen, Some(hw), "{rid:?}");
+        assert!(rec.last_ok_at_ms.is_some() && rec.last_error.is_none());
+    }
+
+    // Every replica opens with the recovery key and holds the primary's state.
+    let want = c.scan_prefix(b"");
+    let (m, _) = Container::open_with_recovery(mem, &rk, Some(hw))
+        .await
+        .unwrap();
+    assert_eq!(m.scan_prefix(b""), want);
+    let (s, _) = Container::open_with_recovery(s3(&ms3), &rk, Some(hw))
+        .await
+        .unwrap();
+    assert_eq!(s.scan_prefix(b""), want);
+    let (d, _) = Container::open_with_recovery(webdav(&mdav), &rk, Some(hw))
+        .await
+        .unwrap();
+    assert_eq!(d.scan_prefix(b""), want);
+
+    // State round-trips through serde for the caller to persist.
+    let bytes = postcard::to_allocvec(set.state()).unwrap();
+    let back: ReplicaState = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(&back, set.state());
+}
+
+#[tokio::test]
+async fn replica_failure_retries_and_reports() {
+    let (pb, c, _) = primary(2).await;
+    let flaky = Flaky::new(MemoryBackend::new());
+    let mut set = ReplicaSet::new(
+        Arc::new(pb),
+        vec![(id("nas"), Arc::new(flaky.clone()))],
+        ReplicaState::default(),
+    );
+    let st = set.replicate_once(&mkey(&c)).await;
+    match outcome(&st, "nas") {
+        ReplicaOutcome::Failed { error } => assert!(error.contains("unreachable"), "{error}"),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    let rec = &set.state().replicas[&id("nas")];
+    assert!(rec.last_error.as_deref().unwrap().contains("unreachable"));
+    assert_eq!(rec.last_seen, None);
+    assert_eq!(rec.last_ok_at_ms, None);
+
+    // The caller retries later (backoff is its job); the replica recovered.
+    flaky.down.store(false, Ordering::SeqCst);
+    let st = set.replicate_once(&mkey(&c)).await;
+    assert_synced(&st, "nas", 1);
+    let rec = &set.state().replicas[&id("nas")];
+    assert_eq!(rec.last_error, None);
+    assert_eq!(rec.last_seen, Some(c.high_water()));
+    assert!(rec.last_ok_at_ms.is_some());
+    assert_mirrors(&c, &flaky.inner).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_replica_failure_does_not_block_others() {
+    let (pb, c, _) = primary(3).await;
+    let ms3 = mock_s3::MockS3::start("vault", mock_s3::Mode::Fail(503), 2);
+    let mem = MemoryBackend::new();
+    let mdav = mock_webdav::MockWebDav::start(mock_webdav::Mode::Enforce);
+    let mut set = ReplicaSet::new(
+        Arc::new(pb),
+        vec![
+            (id("s3"), Arc::new(s3(&ms3))),
+            (id("mem"), Arc::new(mem.clone())),
+            (id("dav"), Arc::new(webdav(&mdav))),
+        ],
+        ReplicaState::default(),
+    );
+    let st = set.replicate_once(&mkey(&c)).await;
+    assert_eq!(st.len(), 3);
+    assert!(matches!(outcome(&st, "s3"), ReplicaOutcome::Failed { .. }));
+    assert_synced(&st, "mem", 1);
+    assert_synced(&st, "dav", 1);
+    assert_mirrors(&c, &mem).await;
+    assert_mirrors(&c, &webdav(&mdav)).await;
+    assert!(set.state().replicas[&id("s3")].last_error.is_some());
+}
+
+#[tokio::test]
+async fn replicate_is_idempotent() {
+    let (pb, c, _) = primary(4).await;
+    let mem = MemoryBackend::new();
+    let mut set = ReplicaSet::new(
+        Arc::new(pb),
+        vec![(id("mem"), Arc::new(mem.clone()))],
+        ReplicaState::default(),
+    );
+    let st = set.replicate_once(&mkey(&c)).await;
+    assert!(matches!(
+        outcome(&st, "mem"),
+        ReplicaOutcome::Synced {
+            seq: 1,
+            uploaded: 1,
+            deleted: 0
+        }
+    ));
+    let before = snapshot(&mem).await;
+    let etag = mem.get("manifest").await.unwrap().unwrap().1;
+    let state = set.state().clone();
+    for _ in 0..2 {
+        let st = set.replicate_once(&mkey(&c)).await;
+        assert!(matches!(
+            outcome(&st, "mem"),
+            ReplicaOutcome::Synced {
+                seq: 1,
+                uploaded: 0,
+                deleted: 0
+            }
+        ));
+    }
+    assert_eq!(snapshot(&mem).await, before);
+    assert_eq!(mem.get("manifest").await.unwrap().unwrap().1, etag);
+    assert_eq!(
+        set.state().replicas[&id("mem")].last_seen,
+        state.replicas[&id("mem")].last_seen
+    );
+
+    // Fresh state (e.g. lost) against an up-to-date replica is fine as well.
+    let mut again = ReplicaSet::new(
+        Arc::new(c.backend().clone()),
+        vec![(id("mem"), Arc::new(mem.clone()))],
+        ReplicaState::default(),
+    );
+    assert_synced(&again.replicate_once(&mkey(&c)).await, "mem", 1);
+    assert_eq!(snapshot(&mem).await, before);
+}
+
+#[tokio::test]
+async fn diverged_replica_not_overwritten() {
+    let (pb, mut c, rk) = primary(5).await;
+    // `ahead`: a fork that moved past the primary. `same`: a fork at the primary's seq.
+    let ahead = MemoryBackend::new();
+    copy_all(&pb, &ahead).await;
+    let (mut f, _) = Container::open_with_recovery(ahead.clone(), &rk, None)
+        .await
+        .unwrap();
+    f.put(b"fork", b"x").unwrap();
+    f.commit().await.unwrap();
+    f.put(b"fork", b"y").unwrap();
+    f.commit().await.unwrap(); // seq 3
+
+    let same = MemoryBackend::new();
+    copy_all(&pb, &same).await;
+    let (mut g, _) = Container::open_with_recovery(same.clone(), &rk, None)
+        .await
+        .unwrap();
+    g.put(b"other", b"z").unwrap();
+    g.commit().await.unwrap(); // seq 2
+    c.put(b"mine", b"m").unwrap();
+    c.commit().await.unwrap(); // primary seq 2, different hash
+
+    let foreign = MemoryBackend::new();
+    let (_other, _) = Container::create(foreign.clone(), &mut rng(99))
+        .await
+        .unwrap();
+
+    let snaps = [
+        snapshot(&ahead).await,
+        snapshot(&same).await,
+        snapshot(&foreign).await,
+    ];
+    let mut set = ReplicaSet::new(
+        Arc::new(pb),
+        vec![
+            (id("ahead"), Arc::new(ahead.clone())),
+            (id("same"), Arc::new(same.clone())),
+            (id("foreign"), Arc::new(foreign.clone())),
+        ],
+        ReplicaState::default(),
+    );
+    let st = set.replicate_once(&mkey(&c)).await;
+    for r in ["ahead", "same", "foreign"] {
+        assert!(
+            matches!(outcome(&st, r), ReplicaOutcome::Diverged { .. }),
+            "{r}: {:?}",
+            outcome(&st, r)
+        );
+        assert!(set.state().replicas[&id(r)].last_error.is_some());
+        assert_eq!(set.state().replicas[&id(r)].last_seen, None);
+    }
+    match outcome(&st, "ahead") {
+        ReplicaOutcome::Diverged {
+            replica_seq,
+            primary_seq,
+        } => {
+            assert_eq!((*replica_seq, *primary_seq), (Some(3), 2));
+        }
+        _ => unreachable!(),
+    }
+    // Nothing was overwritten or deleted. (Segments the primary has may have been
+    // added: they are encrypted and harmless, but the manifest is untouched.)
+    for (b, snap) in [&ahead, &same, &foreign].into_iter().zip(&snaps) {
+        let now = snapshot(b).await;
+        for obj in snap {
+            assert!(now.contains(obj), "object {} changed or vanished", obj.0);
+        }
+    }
+
+    // A replica that the vault itself synced, then forked by another writer at a
+    // seq the vault has seen, is diverged as well.
+    let mem = MemoryBackend::new();
+    let mut set = ReplicaSet::new(
+        Arc::new(c.backend().clone()),
+        vec![(id("mem"), Arc::new(mem.clone()))],
+        ReplicaState::default(),
+    );
+    assert_synced(&set.replicate_once(&mkey(&c)).await, "mem", 2);
+    let (mut h, _) = Container::open_with_recovery(mem.clone(), &rk, None)
+        .await
+        .unwrap();
+    h.put(b"intruder", b"i").unwrap();
+    h.commit().await.unwrap(); // replica seq 3 on a branch
+    c.put(b"mine2", b"m").unwrap();
+    c.commit().await.unwrap();
+    c.put(b"mine3", b"m").unwrap();
+    c.commit().await.unwrap(); // primary seq 4
+    let man = mem.get("manifest").await.unwrap().unwrap().0;
+    let st = set.replicate_once(&mkey(&c)).await;
+    assert!(
+        matches!(outcome(&st, "mem"), ReplicaOutcome::Diverged { .. }),
+        "{st:?}"
+    );
+    assert_eq!(mem.get("manifest").await.unwrap().unwrap().0, man);
+}
+
+#[tokio::test]
+async fn replica_rollback_is_flagged_and_repaired() {
+    let (pb, mut c, _) = primary(6).await;
+    let mem = MemoryBackend::new();
+    let mut set = ReplicaSet::new(
+        Arc::new(pb),
+        vec![(id("mem"), Arc::new(mem.clone()))],
+        ReplicaState::default(),
+    );
+    set.replicate_once(&mkey(&c)).await;
+    let old = mem.get("manifest").await.unwrap().unwrap().0;
+    c.put(b"x", b"1").unwrap();
+    c.commit().await.unwrap();
+    assert_synced(&set.replicate_once(&mkey(&c)).await, "mem", 2);
+    // The replica serves an old manifest again.
+    overwrite(&mem, "manifest", &old).await;
+    let st = set.replicate_once(&mkey(&c)).await;
+    match outcome(&st, "mem") {
+        ReplicaOutcome::Rollback {
+            found_seq,
+            last_seen_seq,
+            seq,
+        } => {
+            assert_eq!((*found_seq, *last_seen_seq, *seq), (Some(1), 2, 2));
+        }
+        other => panic!("expected Rollback, got {other:?}"),
+    }
+    assert_mirrors(&c, &mem).await;
+    // A deleted manifest is a rollback too, repaired the same way.
+    mem.delete("manifest").await.unwrap();
+    let st = set.replicate_once(&mkey(&c)).await;
+    assert!(matches!(
+        outcome(&st, "mem"),
+        ReplicaOutcome::Rollback {
+            found_seq: None,
+            last_seen_seq: 2,
+            seq: 2
+        }
+    ));
+    assert_mirrors(&c, &mem).await;
+}
+
+/// Sets up replicas at different seqs: `stale` at 1, `current` at 2.
+async fn staged() -> (
+    Container<MemoryBackend>,
+    RecoveryKey,
+    MemoryBackend,
+    MemoryBackend,
+) {
+    let (pb, mut c, rk) = primary(7).await;
+    let stale = MemoryBackend::new();
+    let current = MemoryBackend::new();
+    let mut set = ReplicaSet::new(
+        Arc::new(pb.clone()),
+        vec![(id("stale"), Arc::new(stale.clone()))],
+        ReplicaState::default(),
+    );
+    set.replicate_once(&mkey(&c)).await;
+    c.put(b"gamma", b"3").unwrap();
+    c.commit().await.unwrap();
+    let mut set = ReplicaSet::new(
+        Arc::new(pb),
+        vec![(id("current"), Arc::new(current.clone()))],
+        ReplicaState::default(),
+    );
+    assert_synced(&set.replicate_once(&mkey(&c)).await, "current", 2);
+    (c, rk, stale, current)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_picks_highest_and_flags_rollback() {
+    let (c, rk, stale, current) = staged().await;
+    let ms3 = mock_s3::MockS3::start("vault", mock_s3::Mode::Enforce, 2);
+    let s3b = s3(&ms3);
+    copy_all(&current, &s3b).await;
+    let mdav = mock_webdav::MockWebDav::start(mock_webdav::Mode::Enforce);
+    let dav = webdav(&mdav);
+    copy_all(&stale, &dav).await;
+    let down = Flaky::new(MemoryBackend::new());
+
+    let replicas: Vec<(ReplicaId, Dyn)> = vec![
+        (id("dav-stale"), Arc::new(dav)),
+        (id("s3-current"), Arc::new(s3b)),
+        (id("down"), Arc::new(down)),
+        (id("mem-stale"), Arc::new(stale)),
+    ];
+    let target = MemoryBackend::new();
+    let rep = restore(&replicas, &rk, &target, None).await.unwrap();
+    assert_eq!(rep.chosen, id("s3-current"));
+    assert_eq!(rep.seq, 2);
+    let mut rb = rep.rollbacks.clone();
+    rb.sort();
+    assert_eq!(rb, vec![id("dav-stale"), id("mem-stale")]);
+    assert_eq!(rep.unreachable, vec![id("down")]);
+    assert!(rep.diverged.is_empty() && rep.broken.is_empty());
+
+    // The target is a byte copy of the chosen replica and opens with the CRK.
+    assert_eq!(snapshot(&target).await, snapshot(&current).await);
+    let r = Container::open_with_crk(target, rep.crk, Some(c.high_water()))
+        .await
+        .unwrap();
+    assert_eq!(r.scan_prefix(b""), c.scan_prefix(b""));
+
+    // A non-empty target is refused.
+    let busy = MemoryBackend::new();
+    copy_all(&current, &busy).await;
+    assert!(matches!(
+        restore(&replicas, &rk, &busy, None).await,
+        Err(Error::Conflict)
+    ));
+    // A wrong recovery key unlocks nothing.
+    let wrong = RecoveryKey::generate_with(&mut rng(1234));
+    assert!(matches!(
+        restore(&replicas, &wrong, &MemoryBackend::new(), None).await,
+        Err(Error::Crypto)
+    ));
+}
+
+#[tokio::test]
+async fn restore_rejects_broken_chain() {
+    let (c, rk, stale, current) = staged().await;
+    // `current` lost the segment it got at seq 2; `tampered` has a corrupted one.
+    let tampered = MemoryBackend::new();
+    copy_all(&current, &tampered).await;
+    let last = c.segment_ids().last().unwrap();
+    let name = format!("seg/{}", data_encoding::HEXLOWER.encode(last));
+    current.delete(&name).await.unwrap();
+    let mut bytes = tampered.get(&name).await.unwrap().unwrap().0;
+    bytes[100] ^= 1;
+    overwrite(&tampered, &name, &bytes).await;
+
+    let replicas: Vec<(ReplicaId, Dyn)> = vec![
+        (id("current"), Arc::new(current.clone())),
+        (id("tampered"), Arc::new(tampered.clone())),
+        (id("stale"), Arc::new(stale.clone())),
+    ];
+    let target = MemoryBackend::new();
+    let rep = restore(&replicas, &rk, &target, None).await.unwrap();
+    assert_eq!((rep.chosen.clone(), rep.seq), (id("stale"), 1));
+    let mut broken = rep.broken.clone();
+    broken.sort();
+    assert_eq!(broken, vec![id("current"), id("tampered")]);
+    assert!(
+        rep.rollbacks.is_empty(),
+        "nothing valid is newer than the choice"
+    );
+    assert_eq!(snapshot(&target).await, snapshot(&stale).await);
+
+    // Only broken replicas: refused, and the target is left empty.
+    let replicas: Vec<(ReplicaId, Dyn)> = vec![
+        (id("current"), Arc::new(current)),
+        (id("tampered"), Arc::new(tampered)),
+    ];
+    let target = MemoryBackend::new();
+    assert!(matches!(
+        restore(&replicas, &rk, &target, None).await,
+        Err(Error::Format(_))
+    ));
+    assert!(snapshot(&target).await.is_empty());
+}
+
+#[tokio::test]
+async fn restore_refuses_below_known_high_water() {
+    let (c, rk, stale, _current) = staged().await;
+    let replicas: Vec<(ReplicaId, Dyn)> = vec![(id("stale"), Arc::new(stale))];
+    let target = MemoryBackend::new();
+    assert!(matches!(
+        restore(&replicas, &rk, &target, Some(c.high_water())).await,
+        Err(Error::Rollback)
+    ));
+    assert!(snapshot(&target).await.is_empty());
+    // At the mark itself, but with another hash: a fork, refused too.
+    let fake = HighWater {
+        seq: 1,
+        hash: [9; 32],
+    };
+    assert!(matches!(
+        restore(&replicas, &rk, &target, Some(fake)).await,
+        Err(Error::Rollback)
+    ));
+    assert!(snapshot(&target).await.is_empty());
+}
+
+#[tokio::test]
+async fn restore_same_seq_fork_needs_user_choice() {
+    let (pb, _c, rk) = primary(8).await;
+    let a = MemoryBackend::new();
+    let b = MemoryBackend::new();
+    copy_all(&pb, &a).await;
+    copy_all(&pb, &b).await;
+    for (backend, v) in [(&a, b"a"), (&b, b"b")] {
+        let (mut f, _) = Container::open_with_recovery(backend.clone(), &rk, None)
+            .await
+            .unwrap();
+        f.put(b"k", v).unwrap();
+        f.commit().await.unwrap();
+    }
+    let replicas: Vec<(ReplicaId, Dyn)> = vec![
+        (id("a"), Arc::new(a.clone())),
+        (id("b"), Arc::new(b.clone())),
+    ];
+    let target = MemoryBackend::new();
+    match restore(&replicas, &rk, &target, None).await {
+        Err(Error::DivergedReplicas(ids)) => {
+            let mut ids = ids;
+            ids.sort();
+            assert_eq!(ids, vec!["a".to_string(), "b".to_string()]);
+        }
+        other => panic!(
+            "expected DivergedReplicas, got {:?}",
+            other.map(|r| r.chosen)
+        ),
+    }
+    assert!(snapshot(&target).await.is_empty());
+    // The user picks one by passing only that replica.
+    let rep = restore(&replicas[1..], &rk, &target, None).await.unwrap();
+    assert_eq!((rep.chosen, rep.seq), (id("b"), 2));
+
+    // When one side of the fork is broken, the verifiable one wins and the other is
+    // reported as diverged.
+    let seg = b.list("seg/").await.unwrap();
+    for n in seg {
+        b.delete(&n).await.unwrap();
+    }
+    let target = MemoryBackend::new();
+    let rep = restore(&replicas, &rk, &target, None).await.unwrap();
+    assert_eq!(rep.chosen, id("a"));
+    assert_eq!(rep.diverged, vec![id("b")]);
+}

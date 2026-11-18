@@ -52,15 +52,15 @@ const RECORD_OVERHEAD: usize = 4 + 1 + 32 + 2 * 10;
 const LOAD_ATTEMPTS: usize = 3;
 
 /// Anti-rollback high-water mark: the latest manifest `seq` accepted and its hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HighWater {
     pub seq: u64,
     pub hash: [u8; 32],
 }
 
 #[derive(Serialize, Deserialize)]
-struct HeaderBody {
-    recovery_wrapped_crk: Vec<u8>,
+pub(crate) struct HeaderBody {
+    pub(crate) recovery_wrapped_crk: Vec<u8>,
 }
 
 fn encode_header(h: &HeaderBody) -> Result<Vec<u8>> {
@@ -69,7 +69,7 @@ fn encode_header(h: &HeaderBody) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_header(bytes: &[u8]) -> Result<HeaderBody> {
+pub(crate) fn decode_header(bytes: &[u8]) -> Result<HeaderBody> {
     if bytes.len() > MAX_HEADER {
         return Err(Error::Format("header too large".into()));
     }
@@ -89,7 +89,7 @@ fn decode_header(bytes: &[u8]) -> Result<HeaderBody> {
     Ok(h)
 }
 
-fn seg_name(id: &[u8; 16]) -> String {
+pub(crate) fn seg_name(id: &[u8; 16]) -> String {
     format!("{SEG_PREFIX}{}", data_encoding::HEXLOWER.encode(id))
 }
 
