@@ -53,6 +53,8 @@ struct World {
     reject_auth: Cell<Option<u16>>,
     /// Close accepted authenticated sockets right after the upgrade.
     drop_auth: Cell<bool>,
+    /// Close an authenticated socket once its push channel ends.
+    close_on_push_end: Cell<bool>,
     /// Upgrade heads per path.
     heads: RefCell<Vec<String>>,
     /// Provision envelopes queued by the test's onUrl.
@@ -237,6 +239,7 @@ async fn chat_socket(w: Rc<World>, mut s: FakeServer, head: String) {
                 request: Some(p),
                 response: None,
             }),
+            Err(None) if w.close_on_push_end.get() => return,
             Err(None) => pushes = None,
         }
     }
@@ -278,6 +281,8 @@ struct TestBackend {
     inner: MemoryBackend,
     yield_ops: Rc<Cell<bool>>,
     gate: Rc<Gate>,
+    /// The next `put` of this physical key fails (once).
+    fail_put: Rc<RefCell<Option<Vec<u8>>>>,
 }
 
 #[derive(Default)]
@@ -345,6 +350,11 @@ impl KvBackend for TestBackend {
     }
     async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
         self.before(k).await;
+        let fail = self.fail_put.borrow().as_deref() == Some(k);
+        if fail {
+            self.fail_put.borrow_mut().take();
+            return Err(CoreError::Storage("injected failure".into()));
+        }
         self.inner.put(k, v).await
     }
     async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
@@ -1114,4 +1124,88 @@ fn lock_while_qr_shown_cancels_linking() {
         ))
         .unwrap();
     assert!(!again.is_linked());
+}
+
+#[test]
+fn storage_failure_is_not_acked_and_redelivery_is_persisted_once() {
+    // Fail each write of the incoming message's records in turn.
+    for which in ["msg", "msgidx", "conv"] {
+        let (mut pool, e) = env();
+        let w = e.world.clone();
+        let (client, phone) = pool.run_until(link(&e));
+        w.close_on_push_end.set(true);
+        let (push_tx, push_rx) = mpsc::unbounded();
+        *w.pushes.borrow_mut() = Some(push_rx);
+        let (sink, events) = events_sink();
+        let _done = spawn_run(&pool, client.connect(sink).unwrap());
+        pool.run_until_stalled();
+
+        let alice = pool.run_until(Alice::new());
+        let ts = T0 + 10;
+        let env_bytes = pool.run_until(alice.message_to(&w, &phone, "once", ts));
+        let alice_id = alice.aci.service_id_string();
+        let msg_id = format!("{alice_id}.{ts}");
+        let store = client.store().unwrap();
+        let key = match which {
+            "msg" => store.physical_key_for_test(&msg_ns(&alice_id), &msg_id),
+            "msgidx" => store.physical_key_for_test("msgidx", &msg_id),
+            _ => store.physical_key_for_test(NS_CONV, &alice_id),
+        };
+        drop(store);
+        *e.backend.fail_put.borrow_mut() = Some(key);
+        let push = |tx: &mpsc::UnboundedSender<WebSocketRequestMessage>, id: u64| {
+            tx.unbounded_send(WebSocketRequestMessage {
+                verb: Some("PUT".into()),
+                path: Some("/api/v1/message".into()),
+                body: Some(env_bytes.clone()),
+                headers: vec![format!("X-Signal-Timestamp:{}", T0 + 20)],
+                id: Some(id),
+            })
+            .unwrap();
+        };
+        push(&push_tx, 1);
+        pool.run_until_stalled();
+        assert!(
+            e.backend.fail_put.borrow().is_none(),
+            "{which}: failure hit"
+        );
+        assert!(
+            w.acks.borrow().iter().all(|a| a.0 != 1),
+            "{which}: not acked"
+        );
+        let added = |ev: &[Value]| ev.iter().filter(|e| e["type"] == "messageAdded").count();
+        assert_eq!(added(&events.borrow()), 0, "{which}");
+
+        // The server drops the connection; after the reconnect it
+        // redelivers the unacknowledged envelope.
+        let (tx2, rx2) = mpsc::unbounded();
+        *w.pushes.borrow_mut() = Some(rx2);
+        drop(push_tx);
+        pool.run_until_stalled();
+        e.clock.advance(1_000);
+        pool.run_until_stalled();
+        push(&tx2, 2);
+        pool.run_until_stalled();
+        assert!(
+            w.acks.borrow().contains(&(2, 200)),
+            "{which}: redelivery acked"
+        );
+        assert_eq!(added(&events.borrow()), 1, "{which}: one messageAdded");
+        let msgs: Value = serde_json::from_str(
+            &pool
+                .run_until(client.messages(&alice_id, u64::MAX, 10))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(msgs.as_array().unwrap().len(), 1, "{which}: {msgs}");
+        assert_eq!(msgs[0]["body"], "once");
+        let convs: Value =
+            serde_json::from_str(&pool.run_until(client.conversations()).unwrap()).unwrap();
+        assert_eq!(convs.as_array().unwrap().len(), 1, "{which}: {convs}");
+        assert_eq!(convs[0]["id"], alice_id);
+        // Only a failure of the final (message) write counts it twice.
+        let unread = if which == "msg" { 2 } else { 1 };
+        assert_eq!(convs[0]["unread"], unread, "{which}");
+        pool.run_until(client.lock());
+    }
 }

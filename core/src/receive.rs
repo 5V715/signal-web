@@ -881,13 +881,17 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 unread: 0,
             },
         };
-        self.store.put(&ns, &message.id, &message).await?;
+        // The message record goes last: its presence (checked above) means
+        // "fully stored", so a redelivery after a failed write here redoes
+        // the index and conversation instead of skipping them. (A failure of
+        // the last write alone counts the message as unread twice.)
         self.store.put(NS_MSGIDX, &message.id, &target.id).await?;
         conv.last_ts = conv.last_ts.max(message.ts);
         if !message.outgoing {
             conv.unread = conv.unread.saturating_add(1);
         }
         self.store.put(NS_CONV, &conv.id, &conv).await?;
+        self.store.put(&ns, &message.id, &message).await?;
         Ok(vec![
             Event::MessageAdded { message },
             Event::ConversationUpdated { conversation: conv },
