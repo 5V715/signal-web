@@ -30,7 +30,7 @@ use rand::{CryptoRng, TryRngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::{ContainerBackend, Etag, PutOutcome};
 use crate::manifest::{self, MAX_WRAPPED_CRK, Manifest};
@@ -158,13 +158,14 @@ impl Index {
         match record {
             Record::Put {
                 key_mac: mac,
-                key,
-                value,
+                mut key,
+                mut value,
             } => {
                 if !bool::from(key_mac(mac_key, &key).ct_eq(&mac)) {
                     return Err(Error::Crypto);
                 }
-                self.insert(mac, key, value);
+                // Moved (not copied) into the index, which wipes them itself.
+                self.insert(mac, std::mem::take(&mut *key), std::mem::take(&mut *value));
             }
             Record::Delete { key_mac: mac } => self.remove_mac(&mac),
         }
@@ -554,8 +555,8 @@ impl<B: ContainerBackend> Container<B> {
             match v {
                 Some(v) => Some(Record::Put {
                     key_mac: mac,
-                    key: k.clone(),
-                    value: v.clone(),
+                    key: Zeroizing::new(k.clone()),
+                    value: Zeroizing::new(v.clone()),
                 }),
                 None => self
                     .index
@@ -572,8 +573,8 @@ impl<B: ContainerBackend> Container<B> {
         let mac_key = &self.subkeys.mac;
         self.live_entries().map(move |(k, v)| Record::Put {
             key_mac: key_mac(mac_key, k),
-            key: k.to_vec(),
-            value: v.to_vec(),
+            key: Zeroizing::new(k.to_vec()),
+            value: Zeroizing::new(v.to_vec()),
         })
     }
 

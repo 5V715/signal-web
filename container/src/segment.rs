@@ -32,17 +32,23 @@ pub const MAX_SEGMENT_SIZE: usize = 64 * 1024 * 1024;
 const LEN_PREFIX: usize = 4;
 
 /// A change to the container's key/value state.
+///
+/// The logical key and value are wiped when a record (or any clone of it) is
+/// dropped; `key_mac` is an HMAC and not secret. The wire encoding is that of plain
+/// byte vectors.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Record {
     Put {
         key_mac: [u8; 32],
-        key: Vec<u8>,
-        value: Vec<u8>,
+        key: Zeroizing<Vec<u8>>,
+        value: Zeroizing<Vec<u8>>,
     },
     Delete {
         key_mac: [u8; 32],
     },
 }
+
+impl zeroize::ZeroizeOnDrop for Record {}
 
 impl fmt::Debug for Record {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -318,8 +324,8 @@ mod tests {
     fn put(i: u32, vlen: usize) -> Record {
         Record::Put {
             key_mac: [i as u8; 32],
-            key: format!("key{i}").into_bytes(),
-            value: vec![i as u8; vlen],
+            key: Zeroizing::new(format!("key{i}").into_bytes()),
+            value: Zeroizing::new(vec![i as u8; vlen]),
         }
     }
 
@@ -333,6 +339,19 @@ mod tests {
 
     fn read(bytes: &[u8]) -> Result<Vec<Record>> {
         SegmentReader::open(&KEY, ID, bytes)?.collect()
+    }
+
+    #[test]
+    fn record_contents_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<Record>();
+        // The wire encoding is unchanged by the zeroizing wrappers.
+        let r = put(5, 3);
+        let enc = postcard::to_allocvec(&r).unwrap();
+        let plain =
+            postcard::to_allocvec(&(0u32, [5u8; 32], b"key5".to_vec(), vec![5u8; 3])).unwrap();
+        assert_eq!(&enc[1..], &plain[1..]);
+        assert_eq!(enc[0], 0);
     }
 
     #[test]
