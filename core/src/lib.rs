@@ -2,6 +2,7 @@
 
 pub mod chat;
 pub mod net;
+pub mod provision;
 pub mod store;
 
 /// Errors surfaced by the core library.

@@ -2,6 +2,10 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=proto/chat_websocket.proto");
-    prost_build::compile_protos(&["proto/chat_websocket.proto"], &["proto/"])
-        .expect("compile chat_websocket.proto (is protoc installed?)");
+    println!("cargo:rerun-if-changed=proto/DeviceMessages.proto");
+    prost_build::compile_protos(
+        &["proto/chat_websocket.proto", "proto/DeviceMessages.proto"],
+        &["proto/"],
+    )
+    .expect("compile protos (is protoc installed?)");
 }
