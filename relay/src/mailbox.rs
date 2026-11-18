@@ -60,6 +60,12 @@ enum Entry {
     },
 }
 
+pub enum Refuse {
+    /// Two participants already.
+    Full,
+    TooManyWaiting,
+}
+
 pub enum Join {
     First(oneshot::Receiver<Link>),
     Second(Link),
@@ -77,11 +83,17 @@ pub struct Slot {
 }
 
 impl Registry {
-    /// `None` when the mailbox already has two participants.
-    pub fn join(self: &Arc<Self>, id: &str) -> Option<(Join, Slot)> {
+    pub fn join(self: &Arc<Self>, id: &str, max_waiting: usize) -> Result<(Join, Slot), Refuse> {
         let mut g = self.map.lock().unwrap();
         let join = match g.remove(id) {
             None => {
+                let waiting = g
+                    .values()
+                    .filter(|e| matches!(e, Entry::Waiting(_)))
+                    .count();
+                if waiting >= max_waiting {
+                    return Err(Refuse::TooManyWaiting);
+                }
                 let (tx, rx) = oneshot::channel();
                 g.insert(id.to_string(), Entry::Waiting(tx));
                 Join::First(rx)
@@ -101,11 +113,11 @@ impl Registry {
             }
             Some(paired @ Entry::Paired { .. }) => {
                 g.insert(id.to_string(), paired);
-                return None;
+                return Err(Refuse::Full);
             }
         };
         drop(g);
-        Some((
+        Ok((
             join,
             Slot {
                 reg: self.clone(),
@@ -163,14 +175,14 @@ pub async fn run(
     permit: Permit,
     mut stop: watch::Receiver<bool>,
 ) {
-    let (_permit, _slot) = (permit, slot);
+    let _permit = permit;
     let tag = short(&id);
     let Ok(upgraded) = on_upgrade.await else {
         return;
     };
     let ws_cfg = WebSocketConfig::default()
-        .max_frame_size(Some(cfg.max_frame_bytes))
-        .max_message_size(Some(cfg.max_frame_bytes));
+        .max_frame_size(Some(cfg.mailbox_max_frame_bytes))
+        .max_message_size(Some(cfg.mailbox_max_frame_bytes));
     let mut ws =
         WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(ws_cfg)).await;
 
@@ -202,7 +214,11 @@ pub async fn run(
                         Some(Ok(Message::Text(_))) => {
                             break Waited::End(CloseCode::Unsupported, "binary only");
                         }
-                        Some(Ok(Message::Close(_)) | Err(_)) | None => break Waited::Gone,
+                        Some(Ok(Message::Close(f))) => {
+                            // Echo the client's close code.
+                            break Waited::End(f.map_or(CloseCode::Normal, |f| f.code), "");
+                        }
+                        Some(Err(_)) | None => break Waited::Gone,
                         Some(Ok(_)) => {} // ping/pong: allowed while waiting
                     },
                 }
@@ -210,11 +226,14 @@ pub async fn run(
             match waited {
                 Waited::Paired(l) => l,
                 Waited::End(code, reason) => {
+                    // Release the id first so a joiner cannot pair with a dead waiter.
+                    drop(slot);
                     close_ws(&mut ws, code, reason).await;
                     tracing::debug!(mailbox = %tag, "mailbox ended unpaired");
                     return;
                 }
                 Waited::Gone => {
+                    drop(slot);
                     tracing::debug!(mailbox = %tag, "mailbox waiter left");
                     return;
                 }

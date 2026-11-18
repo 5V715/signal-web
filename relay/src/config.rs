@@ -42,6 +42,11 @@ pub struct Config {
     pub static_timeout: Duration,
     /// An unpaired mailbox is closed (4408) after this long.
     pub mailbox_timeout: Duration,
+    /// Maximum simultaneously waiting (unpaired) mailboxes.
+    pub max_mailboxes_waiting: usize,
+    /// Mailbox frame cap (Noise messages are at most 65535 bytes), bounding
+    /// per-mailbox memory to roughly 16 frames per direction.
+    pub mailbox_max_frame_bytes: usize,
 }
 
 impl Default for Config {
@@ -65,6 +70,8 @@ impl Default for Config {
             max_connections: 256,
             static_timeout: Duration::from_secs(60),
             mailbox_timeout: Duration::from_secs(60),
+            max_mailboxes_waiting: 32,
+            mailbox_max_frame_bytes: 64 * 1024,
         }
     }
 }
@@ -126,6 +133,8 @@ mod tests {
         assert_eq!(c.port, 8080);
         assert_eq!(c.max_tunnels_per_ip, 8);
         assert_eq!(c.max_tunnels_total, 64);
+        assert_eq!(c.mailbox_timeout, Duration::from_secs(60));
+        assert_eq!(c.max_mailboxes_waiting, c.max_tunnels_total / 2);
         assert_eq!(c.idle_timeout, Duration::from_secs(120));
         assert!(c.allowed_origins.is_none() && !c.trust_proxy);
         let c = Config::from_lookup(|k| match k {

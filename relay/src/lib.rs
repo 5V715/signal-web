@@ -65,7 +65,11 @@ fn client_ip(cfg: &Config, req: &Request<Incoming>, peer: SocketAddr) -> IpAddr 
 
 /// Validate WebSocket upgrade headers and the Origin allowlist; returns the
 /// `Sec-WebSocket-Accept` value.
-fn ws_handshake(cfg: &Config, h: &hyper::HeaderMap) -> Result<String, (StatusCode, &'static str)> {
+fn ws_handshake(
+    cfg: &Config,
+    h: &hyper::HeaderMap,
+    origin_optional: bool,
+) -> Result<String, (StatusCode, &'static str)> {
     let is_ws = h
         .get(UPGRADE)
         .and_then(|v| v.to_str().ok())
@@ -84,10 +88,15 @@ fn ws_handshake(cfg: &Config, h: &hyper::HeaderMap) -> Result<String, (StatusCod
         return Err((StatusCode::BAD_REQUEST, "websocket upgrade required"));
     }
     if let Some(allowed) = &cfg.allowed_origins {
-        let ok = h
-            .get("origin")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|o| allowed.iter().any(|a| a == o));
+        let origin = h.get("origin");
+        // Native clients (the vault) send no Origin; a browser one must match.
+        let ok = if origin.is_none() && origin_optional {
+            true
+        } else {
+            origin
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|o| allowed.iter().any(|a| a == o))
+        };
         if !ok {
             return Err((StatusCode::FORBIDDEN, "origin not allowed"));
         }
@@ -114,7 +123,7 @@ async fn mailbox_route(
     let Some(id) = mailbox::parse_id(id) else {
         return text(StatusCode::BAD_REQUEST, "invalid mailbox id");
     };
-    let key = match ws_handshake(&state.cfg, req.headers()) {
+    let key = match ws_handshake(&state.cfg, req.headers(), true) {
         Ok(k) => k,
         Err((st, m)) => return text(st, m),
     };
@@ -123,9 +132,16 @@ async fn mailbox_route(
         tracing::info!("mailbox refused: limit");
         return text(StatusCode::TOO_MANY_REQUESTS, "too many connections");
     };
-    let Some((join, slot)) = state.mailboxes.join(id) else {
-        tracing::info!("mailbox refused: full");
-        return text(StatusCode::CONFLICT, "mailbox full");
+    let (join, slot) = match state.mailboxes.join(id, state.cfg.max_mailboxes_waiting) {
+        Ok(v) => v,
+        Err(mailbox::Refuse::Full) => {
+            tracing::info!("mailbox refused: full");
+            return text(StatusCode::CONFLICT, "mailbox full");
+        }
+        Err(mailbox::Refuse::TooManyWaiting) => {
+            tracing::info!("mailbox refused: too many waiting");
+            return text(StatusCode::TOO_MANY_REQUESTS, "too many waiting mailboxes");
+        }
     };
     let on_upgrade = hyper::upgrade::on(&mut req);
     tracing::info!("mailbox open");
@@ -143,7 +159,7 @@ async fn mailbox_route(
 
 async fn tunnel_route(state: &State, mut req: Request<Incoming>, peer: SocketAddr) -> Resp {
     let cfg = &state.cfg;
-    let key = match ws_handshake(cfg, req.headers()) {
+    let key = match ws_handshake(cfg, req.headers(), false) {
         Ok(k) => k,
         Err((st, m)) => return text(st, m),
     };

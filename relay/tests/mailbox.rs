@@ -146,8 +146,101 @@ async fn unpaired_expires_after_60s() {
     // Pings while waiting are fine and do not extend the deadline.
     a.send(Message::Ping(vec![1].into())).await.unwrap();
     assert_eq!(close_code(&mut a, Duration::from_secs(3)).await, Some(4408));
-    // The id is free again.
-    let _again = join(&r, ID).await.unwrap();
+    // The id is free again, immediately, and the new pair works.
+    let mut a2 = join(&r, ID).await.unwrap();
+    let mut b2 = join(&r, ID).await.unwrap();
+    a2.send(bin(b"x")).await.unwrap();
+    assert_eq!(next_bin(&mut b2).await, b"x");
+}
+
+#[tokio::test]
+async fn oversize_frame_closes_pair() {
+    let r = start(cfg()).await;
+    let mut a = join(&r, ID).await.unwrap();
+    let mut b = join(&r, ID).await.unwrap();
+    a.send(bin(&vec![0u8; 70 * 1024])).await.unwrap();
+    assert_eq!(close_code(&mut b, Duration::from_secs(3)).await, Some(1011));
+    let mut ok = bin(&[1u8; 65535]);
+    let _ = &mut ok;
+    let id2 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let mut c = join(&r, id2).await.unwrap();
+    let mut d = join(&r, id2).await.unwrap();
+    c.send(ok).await.unwrap();
+    assert_eq!(next_bin(&mut d).await.len(), 65535);
+}
+
+async fn join_with_origin(
+    r: &Relay,
+    id: &str,
+    origin: Option<&str>,
+) -> Result<Ws, tungstenite::Error> {
+    use tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://{}/mailbox/{id}", r.addr)
+        .into_client_request()
+        .unwrap();
+    if let Some(o) = origin {
+        req.headers_mut().insert("origin", o.parse().unwrap());
+    }
+    tokio_tungstenite::connect_async(req).await.map(|(w, _)| w)
+}
+
+#[tokio::test]
+async fn origin_rules_for_mailbox() {
+    let r = start(Config {
+        allowed_origins: Some(vec!["https://ok.example".into()]),
+        ..cfg()
+    })
+    .await;
+    // Missing Origin (native vault) is allowed.
+    join_with_origin(&r, ID, None).await.unwrap();
+    join_with_origin(&r, ID, Some("https://ok.example"))
+        .await
+        .unwrap();
+    let e = join_with_origin(&r, "11111111111111111111111111111111", Some("https://evil"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(http_status(e), 403);
+    // Without an allowlist any Origin is fine.
+    let r2 = start(cfg()).await;
+    join_with_origin(&r2, ID, Some("https://anything"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn waiting_mailboxes_capped() {
+    let r = start(Config {
+        max_mailboxes_waiting: 2,
+        ..cfg()
+    })
+    .await;
+    let _a = join(&r, "11111111111111111111111111111111").await.unwrap();
+    let _b = join(&r, "22222222222222222222222222222222").await.unwrap();
+    let e = join(&r, "33333333333333333333333333333333")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(http_status(e), 429);
+    // Joining an existing waiting mailbox is still allowed.
+    let _c = join(&r, "11111111111111111111111111111111").await.unwrap();
+    let _d = join(&r, "33333333333333333333333333333333").await.unwrap();
+}
+
+#[tokio::test]
+async fn waiting_client_close_is_echoed() {
+    let r = start(cfg()).await;
+    let mut a = join(&r, ID).await.unwrap();
+    a.close(None).await.unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(m) = a.next().await {
+            if m.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(end.is_ok(), "close handshake did not complete");
 }
 
 #[tokio::test]
