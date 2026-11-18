@@ -3,6 +3,7 @@
 //! Encrypted, replicated container for all persistent user data.
 
 pub mod keys;
+pub mod manifest;
 pub mod segment;
 
 pub use keys::{Crk, RecoveryKey, Subkeys, unwrap_crk, wrap_crk};
