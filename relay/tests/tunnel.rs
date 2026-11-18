@@ -11,6 +11,23 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::{self, Message};
 
+async fn flood_server() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let chunk = vec![7u8; 64 * 1024];
+                while s.write_all(&chunk).await.is_ok() {}
+            });
+        }
+    });
+    port
+}
+
 async fn echo_server() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
@@ -49,19 +66,21 @@ fn test_config(echo_port: u16, static_dir: &Path) -> Config {
 
 struct Relay {
     addr: SocketAddr,
-    _shutdown: oneshot::Sender<()>,
+    stop: Option<oneshot::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 async fn start(cfg: Config) -> Relay {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let (tx, rx) = oneshot::channel::<()>();
-    tokio::spawn(relay::serve(l, Arc::new(cfg), async move {
+    let handle = tokio::spawn(relay::serve(l, Arc::new(cfg), async move {
         let _ = rx.await;
     }));
     Relay {
         addr,
-        _shutdown: tx,
+        stop: Some(tx),
+        handle: Some(handle),
     }
 }
 
@@ -291,6 +310,8 @@ async fn static_traversal_rejected() {
         "/a%5Cb",
         "/%00",
         "/index.html%00.js",
+        "/%+f",
+        "/%4",
     ] {
         let (status, _, body) = raw_get(r.addr, p, "").await;
         assert!(status == 400 || status == 404, "{p} -> {status}");
@@ -319,7 +340,7 @@ async fn static_headers_from_headers_json() {
     std::fs::write(dir.path().join("app.wasm"), [0, 97, 115, 109]).unwrap();
     std::fs::write(
         dir.path().join(".headers.json"),
-        r#"{"Content-Security-Policy":"default-src 'self'","Cross-Origin-Opener-Policy":"same-origin","Cross-Origin-Embedder-Policy":"require-corp","Permissions-Policy":"camera=()"}"#,
+        r#"{"Content-Security-Policy":"default-src 'self'","Cross-Origin-Opener-Policy":"same-origin","Cross-Origin-Embedder-Policy":"require-corp","Permissions-Policy":"camera=()","Cache-Control":"max-age=999","Content-Type":"text/evil","X-Content-Type-Options":"sniff","Content-Length":"1"}"#,
     )
     .unwrap();
     let r = start(test_config(1, dir.path())).await;
@@ -337,7 +358,82 @@ async fn static_headers_from_headers_json() {
     ] {
         assert!(head.contains(h), "missing {h} in {head}");
     }
+    assert!(
+        !head.contains("max-age=999")
+            && !head.contains("text/evil")
+            && !head.contains("options: sniff")
+    );
     let (_, head, _) = raw_get(r.addr, "/", "").await;
     assert!(head.contains("content-type: text/html"));
     assert!(head.contains("content-security-policy"));
+}
+
+#[tokio::test]
+async fn stalled_client_does_not_pin_tunnel() {
+    let port = flood_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        max_tunnels_per_ip: 1,
+        idle_timeout: Duration::from_secs(1),
+        ..test_config(port, dir.path())
+    };
+    let r = start(cfg).await;
+    let _stalled = connect(&r, "127.0.0.1", port).await.unwrap(); // never read
+    let e = connect(&r, "127.0.0.1", port).await.err().unwrap();
+    assert_eq!(http_status(e), 429);
+    let mut ok = false;
+    for _ in 0..100 {
+        if connect(&r, "127.0.0.1", port).await.is_ok() {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "stalled tunnel must be reaped and its permit released");
+}
+
+#[tokio::test]
+async fn caps_concurrent_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        max_connections: 2,
+        ..test_config(1, dir.path())
+    };
+    let r = start(cfg).await;
+    let c1 = TcpStream::connect(r.addr).await.unwrap();
+    let _c2 = TcpStream::connect(r.addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let blocked =
+        tokio::time::timeout(Duration::from_millis(300), raw_get(r.addr, "/healthz", "")).await;
+    assert!(blocked.is_err(), "third connection must wait for a slot");
+    drop(c1);
+    let (status, _, _) =
+        tokio::time::timeout(Duration::from_secs(5), raw_get(r.addr, "/healthz", ""))
+            .await
+            .unwrap();
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn shutdown_closes_tunnels_with_1001() {
+    let port = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = start(test_config(port, dir.path())).await;
+    let mut ws = connect(&r, "127.0.0.1", port).await.unwrap();
+    r.stop.take().unwrap().send(()).unwrap();
+    let code = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(m) = ws.next().await {
+            if let Ok(Message::Close(Some(f))) = m {
+                return Some(u16::from(f.code));
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, Some(1001));
+    tokio::time::timeout(Duration::from_secs(8), r.handle.take().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
 }

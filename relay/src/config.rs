@@ -24,6 +24,8 @@ pub struct Config {
     pub allowed_origins: Option<Vec<String>>,
     pub static_dir: PathBuf,
     /// Use the first `X-Forwarded-For` hop as the client address for per-IP limits.
+    /// Only enable behind a reverse proxy that OVERWRITES (not appends to) the
+    /// `X-Forwarded-For` header; otherwise clients can spoof it to dodge limits.
     pub trust_proxy: bool,
     /// Destination host allowlist (lowercase, exact match).
     pub allowed_hosts: Vec<String>,
@@ -32,6 +34,8 @@ pub struct Config {
     /// Disable the SSRF guard (tests only).
     pub allow_private_ips: bool,
     pub max_frame_bytes: usize,
+    /// Maximum concurrent HTTP connections (tunnels count separately).
+    pub max_connections: usize,
 }
 
 impl Default for Config {
@@ -52,6 +56,7 @@ impl Default for Config {
             allowed_port: 443,
             allow_private_ips: false,
             max_frame_bytes: 1024 * 1024,
+            max_connections: 256,
         }
     }
 }
@@ -80,6 +85,7 @@ impl Config {
         c.bind = num(&get, "RELAY_BIND", c.bind)?;
         c.max_tunnels_per_ip = num(&get, "RELAY_MAX_TUNNELS_PER_IP", c.max_tunnels_per_ip)?;
         c.max_tunnels_total = num(&get, "RELAY_MAX_TUNNELS_TOTAL", c.max_tunnels_total)?;
+        c.max_connections = num(&get, "RELAY_MAX_CONNECTIONS", c.max_connections)?;
         c.idle_timeout = Duration::from_secs(num(&get, "RELAY_IDLE_TIMEOUT_S", 120u64)?);
         if let Some(v) = get("RELAY_ALLOWED_ORIGINS") {
             let list: Vec<String> = v

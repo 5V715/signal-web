@@ -12,9 +12,9 @@ mod tunnel;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::header::{CONNECTION, HeaderValue, SEC_WEBSOCKET_ACCEPT, UPGRADE};
 use hyper::service::service_fn;
@@ -26,15 +26,16 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 pub use config::Config;
 use tunnel::{Limits, Reject};
 
-type Resp = Response<Full<Bytes>>;
+use static_files::{Resp, full};
 
 struct State {
     cfg: Arc<Config>,
     limits: Arc<Limits>,
+    stop: tokio::sync::watch::Receiver<bool>,
 }
 
 fn text(status: StatusCode, msg: &'static str) -> Resp {
-    let mut r = Response::new(Full::new(Bytes::from_static(msg.as_bytes())));
+    let mut r = Response::new(full(Bytes::from_static(msg.as_bytes())));
     *r.status_mut() = status;
     r.headers_mut().insert(
         "content-type",
@@ -109,8 +110,14 @@ async fn tunnel_route(state: &State, mut req: Request<Incoming>, peer: SocketAdd
     };
     let on_upgrade = hyper::upgrade::on(&mut req);
     tracing::info!(%host, port, "tunnel open");
-    tokio::spawn(tunnel::run(on_upgrade, tcp, cfg.clone(), permit));
-    let mut r = Response::new(Full::new(Bytes::new()));
+    tokio::spawn(tunnel::run(
+        on_upgrade,
+        tcp,
+        cfg.clone(),
+        permit,
+        state.stop.clone(),
+    ));
+    let mut r = Response::new(full(Bytes::new()));
     *r.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     let hh = r.headers_mut();
     hh.insert(UPGRADE, HeaderValue::from_static("websocket"));
@@ -133,40 +140,83 @@ async fn route(
     })
 }
 
-/// Serve until `shutdown` resolves, then stop accepting and drain briefly.
+/// Serve until `shutdown` resolves, then stop accepting, close tunnels with 1001
+/// and wait up to 5 s for connections and tunnels to drain.
 pub async fn serve(listener: TcpListener, cfg: Arc<Config>, shutdown: impl Future<Output = ()>) {
+    if tokio::fs::metadata(cfg.static_dir.join(static_files::HEADERS_FILE))
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            dir = %cfg.static_dir.display(),
+            "{} not found: serving WITHOUT CSP/COOP/COEP/Permissions-Policy on first load",
+            static_files::HEADERS_FILE
+        );
+    }
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let slots = Arc::new(tokio::sync::Semaphore::new(cfg.max_connections));
     let state = Arc::new(State {
         cfg,
         limits: Arc::new(Limits::default()),
+        stop: stop_rx.clone(),
     });
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut tasks = tokio::task::JoinSet::new();
     tokio::pin!(shutdown);
     loop {
-        tokio::select! {
+        // Wait for a connection slot before accepting (backpressure via the kernel backlog).
+        let slot = tokio::select! {
             _ = &mut shutdown => break,
-            acc = listener.accept() => {
-                let Ok((stream, peer)) = acc else { continue };
+            p = slots.clone().acquire_owned() => p.expect("semaphore never closed"),
+        };
+        let (stream, peer) = tokio::select! {
+            _ = &mut shutdown => break,
+            acc = listener.accept() => match acc {
+                Ok(v) => v,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+        };
+        while tasks.try_join_next().is_some() {}
+        let state = state.clone();
+        let mut stop = stop_rx.clone();
+        tasks.spawn(async move {
+            let _slot = slot;
+            let svc = service_fn({
                 let state = state.clone();
-                let mut stop = stop_rx.clone();
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req| route(state.clone(), req, peer));
-                    let conn = hyper::server::conn::http1::Builder::new()
-                        .timer(hyper_util::rt::TokioTimer::new())
-                        .header_read_timeout(std::time::Duration::from_secs(10))
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .with_upgrades();
-                    tokio::pin!(conn);
-                    tokio::select! {
-                        _ = &mut conn => {}
-                        _ = stop.changed() => {
-                            conn.as_mut().graceful_shutdown();
-                            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), conn).await;
-                        }
-                    }
-                });
+                move |req| route(state.clone(), req, peer)
+            });
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(10))
+                .serve_connection(TokioIo::new(stream), svc)
+                .with_upgrades();
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = &mut conn => {}
+                _ = stopped(&mut stop) => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn).await;
+                }
             }
-        }
+        });
     }
     let _ = stop_tx.send(true);
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let drain = async {
+        while tasks.join_next().await.is_some() {}
+        while state.limits.total() > 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(5), drain)
+        .await
+        .is_err()
+    {
+        tracing::warn!("shutdown drain timed out");
+    }
+}
+
+async fn stopped(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|v| *v).await;
 }

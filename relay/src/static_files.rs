@@ -3,12 +3,51 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use bytes::Bytes;
-use http_body_util::Full;
+use bytes::{Bytes, BytesMut};
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::Frame;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Response, StatusCode};
+use tokio::io::AsyncReadExt;
 
-const HEADERS_FILE: &str = ".headers.json";
+pub const HEADERS_FILE: &str = ".headers.json";
+
+/// Headers the bundle's `.headers.json` may not override.
+const PROTECTED: [&str; 4] = [
+    "content-type",
+    "content-length",
+    "cache-control",
+    "x-content-type-options",
+];
+
+pub type Body = UnsyncBoxBody<Bytes, std::io::Error>;
+pub type Resp = Response<Body>;
+
+pub fn full(b: impl Into<Bytes>) -> Body {
+    Full::new(b.into())
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+fn file_body(file: tokio::fs::File, len: u64) -> Body {
+    let stream = futures_util::stream::unfold((file, len), |(mut f, remaining)| async move {
+        if remaining == 0 {
+            return None;
+        }
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        match f.read_buf(&mut buf).await {
+            Ok(0) => Some((Err(std::io::ErrorKind::UnexpectedEof.into()), (f, 0))),
+            Ok(n) => {
+                let n = (n as u64).min(remaining);
+                buf.truncate(n as usize);
+                Some((Ok(Frame::data(buf.freeze())), (f, remaining - n)))
+            }
+            Err(e) => Some((Err(e), (f, 0))),
+        }
+    });
+    StreamBody::new(stream).boxed_unsync()
+}
 
 fn content_type(path: &Path) -> &'static str {
     match path
@@ -36,8 +75,12 @@ fn percent_decode(s: &str) -> Option<String> {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' {
-            let h = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(h, 16).ok()?);
+            let (hi, lo) = (*b.get(i + 1)?, *b.get(i + 2)?);
+            if !hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit() {
+                return None;
+            }
+            let h = std::str::from_utf8(&[hi, lo]).ok()?.to_owned();
+            out.push(u8::from_str_radix(&h, 16).ok()?);
             i += 3;
         } else {
             out.push(b[i]);
@@ -80,8 +123,8 @@ fn relative_path(req_path: &str) -> Resolved {
     Resolved::File(rel)
 }
 
-fn plain(status: StatusCode, msg: &'static str) -> Response<Full<Bytes>> {
-    let mut r = Response::new(Full::new(Bytes::from_static(msg.as_bytes())));
+fn plain(status: StatusCode, msg: &'static str) -> Resp {
+    let mut r = Response::new(full(Bytes::from_static(msg.as_bytes())));
     *r.status_mut() = status;
     r.headers_mut().insert(
         "content-type",
@@ -91,7 +134,7 @@ fn plain(status: StatusCode, msg: &'static str) -> Response<Full<Bytes>> {
     r
 }
 
-fn apply_base_headers(r: &mut Response<Full<Bytes>>) {
+fn apply_base_headers(r: &mut Resp) {
     let h = r.headers_mut();
     h.insert("cache-control", HeaderValue::from_static("no-cache"));
     h.insert(
@@ -113,13 +156,16 @@ async fn bundle_headers(root: &Path) -> Vec<(HeaderName, HeaderValue)> {
     map.into_iter()
         .filter_map(|(k, v)| {
             let name = HeaderName::from_bytes(k.as_bytes()).ok()?;
+            if PROTECTED.contains(&name.as_str()) {
+                return None;
+            }
             let value = HeaderValue::from_str(v.as_str()?).ok()?;
             Some((name, value))
         })
         .collect()
 }
 
-pub async fn serve(root: &Path, method: &Method, req_path: &str) -> Response<Full<Bytes>> {
+pub async fn serve(root: &Path, method: &Method, req_path: &str) -> Resp {
     let head = method == Method::HEAD;
     if method != Method::GET && !head {
         let mut r = plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
@@ -142,19 +188,18 @@ pub async fn serve(root: &Path, method: &Method, req_path: &str) -> Response<Ful
     if !canon.starts_with(&canon_root) {
         return not_found();
     }
-    match tokio::fs::metadata(&canon).await {
-        Ok(m) if m.is_file() => {}
-        _ => return not_found(),
-    }
-    let Ok(data) = tokio::fs::read(&canon).await else {
+    let Ok(file) = tokio::fs::File::open(&canon).await else {
         return not_found();
     };
-    let len = data.len();
-    let mut r = Response::new(Full::new(if head {
-        Bytes::new()
+    let len = match file.metadata().await {
+        Ok(m) if m.is_file() => m.len(),
+        _ => return not_found(),
+    };
+    let mut r = Response::new(if head {
+        full(Bytes::new())
     } else {
-        Bytes::from(data)
-    }));
+        file_body(file, len)
+    });
     let h = r.headers_mut();
     h.insert(
         "content-type",
