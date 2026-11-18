@@ -104,13 +104,25 @@ impl LocalBackend {
     /// Blocking variant of [`LocalBackend::open`].
     pub fn open_blocking(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
+        let root_existed = root.is_dir();
         fs::create_dir_all(root.join("seg")).map_err(io_err)?;
+        fs::create_dir_all(root.join("probe")).map_err(io_err)?;
+        // Make the new directory entries durable before any object is written into them.
+        sync_dir(&root).map_err(io_err)?;
+        if !root_existed && let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync_dir(parent).map_err(io_err)?;
+        }
         let this = Self {
             root: Arc::new(root),
         };
         let _guard = this.lock()?;
-        clean_temp(&this.root).map_err(io_err)?;
-        clean_temp(&this.root.join("seg")).map_err(io_err)?;
+        for dir in [
+            this.root.to_path_buf(),
+            this.root.join("seg"),
+            this.root.join("probe"),
+        ] {
+            clean_temp(&dir).map_err(io_err)?;
+        }
         drop(_guard);
         Ok(this)
     }

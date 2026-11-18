@@ -94,3 +94,27 @@ async fn local_etag_is_sha256_hex() {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
 }
+
+#[tokio::test]
+async fn local_open_cleans_probe_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("probe")).unwrap();
+    std::fs::write(dir.path().join("probe").join(".tmp-beef"), b"partial probe").unwrap();
+    std::fs::write(dir.path().join("probe").join("abcd"), b"probe object").unwrap();
+    let backend = LocalBackend::open(dir.path()).await.unwrap();
+    assert!(!dir.path().join("probe").join(".tmp-beef").exists());
+    // real probe objects are left alone
+    assert_eq!(
+        backend.get("probe/abcd").await.unwrap().unwrap().0,
+        b"probe object"
+    );
+}
+
+#[tokio::test]
+async fn local_open_creates_seg_and_probe_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("fresh");
+    LocalBackend::open(&root).await.unwrap();
+    assert!(root.join("seg").is_dir());
+    assert!(root.join("probe").is_dir());
+}
