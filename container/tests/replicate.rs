@@ -117,9 +117,9 @@ impl<B: ContainerBackend> ContainerBackend for Flaky<B> {
 }
 
 /// A primary container with a few committed records.
-async fn primary(seed: u64) -> (MemoryBackend, Container<MemoryBackend>, RecoveryKey) {
+async fn primary() -> (MemoryBackend, Container<MemoryBackend>, RecoveryKey) {
     let b = MemoryBackend::new();
-    let (mut c, rk) = Container::create(b.clone(), &mut rng(seed)).await.unwrap();
+    let (mut c, rk) = Container::create(b.clone()).await.unwrap();
     c.put(b"alpha", b"1").unwrap();
     c.put(b"beta", b"2").unwrap();
     c.commit().await.unwrap();
@@ -206,7 +206,7 @@ async fn assert_mirrors(primary: &Container<MemoryBackend>, replica: &dyn Contai
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replication_converges() {
-    let (pb, mut c, rk) = primary(1).await;
+    let (pb, mut c, rk) = primary().await;
     let ms3 = mock_s3::MockS3::start("vault", mock_s3::Mode::Enforce, 2);
     let mdav = mock_webdav::MockWebDav::start(mock_webdav::Mode::Enforce);
     let mem = MemoryBackend::new();
@@ -276,7 +276,7 @@ async fn replication_converges() {
 
 #[tokio::test]
 async fn replica_failure_retries_and_reports() {
-    let (pb, c, _) = primary(2).await;
+    let (pb, c, _) = primary().await;
     let flaky = Flaky::new(MemoryBackend::new());
     let mut set = ReplicaSet::new(
         Arc::new(pb),
@@ -306,7 +306,7 @@ async fn replica_failure_retries_and_reports() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_replica_failure_does_not_block_others() {
-    let (pb, c, _) = primary(3).await;
+    let (pb, c, _) = primary().await;
     let ms3 = mock_s3::MockS3::start("vault", mock_s3::Mode::Fail(503), 2);
     let mem = MemoryBackend::new();
     let mdav = mock_webdav::MockWebDav::start(mock_webdav::Mode::Enforce);
@@ -331,7 +331,7 @@ async fn one_replica_failure_does_not_block_others() {
 
 #[tokio::test]
 async fn replicate_is_idempotent() {
-    let (pb, c, _) = primary(4).await;
+    let (pb, c, _) = primary().await;
     let mem = MemoryBackend::new();
     let mut set = ReplicaSet::new(
         Arc::new(pb),
@@ -380,7 +380,7 @@ async fn replicate_is_idempotent() {
 
 #[tokio::test]
 async fn diverged_replica_not_overwritten() {
-    let (pb, mut c, rk) = primary(5).await;
+    let (pb, mut c, rk) = primary().await;
     // `ahead`: a fork that moved past the primary. `same`: a fork at the primary's seq.
     let ahead = MemoryBackend::new();
     copy_all(&pb, &ahead).await;
@@ -403,9 +403,7 @@ async fn diverged_replica_not_overwritten() {
     c.commit().await.unwrap(); // primary seq 2, different hash
 
     let foreign = MemoryBackend::new();
-    let (_other, _) = Container::create(foreign.clone(), &mut rng(99))
-        .await
-        .unwrap();
+    let (_other, _) = Container::create(foreign.clone()).await.unwrap();
 
     let snaps = [
         snapshot(&ahead).await,
@@ -475,7 +473,7 @@ async fn diverged_replica_not_overwritten() {
 
 #[tokio::test]
 async fn replica_rollback_is_flagged_and_repaired() {
-    let (pb, mut c, _) = primary(6).await;
+    let (pb, mut c, _) = primary().await;
     let mem = MemoryBackend::new();
     let mut set = ReplicaSet::new(
         Arc::new(pb),
@@ -522,7 +520,7 @@ async fn staged() -> (
     MemoryBackend,
     MemoryBackend,
 ) {
-    let (pb, mut c, rk) = primary(7).await;
+    let (pb, mut c, rk) = primary().await;
     let stale = MemoryBackend::new();
     let current = MemoryBackend::new();
     let mut set = ReplicaSet::new(
@@ -662,7 +660,7 @@ async fn restore_refuses_below_known_high_water() {
 
 #[tokio::test]
 async fn restore_same_seq_fork_needs_user_choice() {
-    let (pb, _c, rk) = primary(8).await;
+    let (pb, _c, rk) = primary().await;
     let a = MemoryBackend::new();
     let b = MemoryBackend::new();
     copy_all(&pb, &a).await;
@@ -802,7 +800,7 @@ impl ContainerBackend for Racy {
 
 #[tokio::test]
 async fn deletes_recheck_the_replica_manifest() {
-    let (pb, c, rk) = primary(9).await;
+    let (pb, c, rk) = primary().await;
     let mem = MemoryBackend::new();
     copy_all(&pb, &mem).await; // replica in sync with the primary
     // Another writer prepares seq 2 with a new segment on a copy.
@@ -846,7 +844,7 @@ async fn deletes_recheck_the_replica_manifest() {
 
 #[tokio::test]
 async fn crash_after_manifest_write_is_recognised() {
-    let (pb, mut c, _) = primary(10).await;
+    let (pb, mut c, _) = primary().await;
     let mem = MemoryBackend::new();
     let replicas: Vec<(ReplicaId, Dyn)> = vec![(id("mem"), Arc::new(mem.clone()))];
     let mut set = ReplicaSet::new(
@@ -894,7 +892,7 @@ async fn crash_after_manifest_write_is_recognised() {
 
 #[tokio::test]
 async fn adopt_diverged_overwrites_after_confirmation() {
-    let (pb, c, rk) = primary(11).await;
+    let (pb, c, rk) = primary().await;
     let ahead = MemoryBackend::new();
     copy_all(&pb, &ahead).await;
     let (mut f, _) = Container::open_with_recovery(ahead.clone(), &rk, None)
@@ -903,9 +901,7 @@ async fn adopt_diverged_overwrites_after_confirmation() {
     f.put(b"fork", b"x").unwrap();
     f.commit().await.unwrap();
     let foreign = MemoryBackend::new();
-    Container::create(foreign.clone(), &mut rng(77))
-        .await
-        .unwrap();
+    Container::create(foreign.clone()).await.unwrap();
     let mut state = ReplicaState::default();
     state.replicas.insert(id("gone"), Default::default());
     let mut set = ReplicaSet::new(
@@ -1001,7 +997,7 @@ async fn adopt_diverged_overwrites_after_confirmation() {
 
 #[tokio::test]
 async fn adopting_an_older_manifest_reports_rollback() {
-    let (pb, mut c, rk) = primary(12).await;
+    let (pb, mut c, rk) = primary().await;
     let mem = MemoryBackend::new();
     let mut set = ReplicaSet::new(
         Arc::new(pb.clone()),
@@ -1208,7 +1204,7 @@ async fn restore_rejects_manifest_forged_with_only_manifest_key() {
 #[tokio::test]
 async fn restore_with_max_seq_mark_does_not_overflow() {
     use container::manifest::{self, Manifest};
-    let (pb, c, rk) = primary(31).await;
+    let (pb, c, rk) = primary().await;
     let rep_b = MemoryBackend::new();
     copy_all(&pb, &rep_b).await;
     let sub = c.crk().subkeys();
@@ -1237,11 +1233,9 @@ async fn restore_with_max_seq_mark_does_not_overflow() {
 /// before anything reaches a replica.
 #[tokio::test]
 async fn primary_header_must_match_manifest() {
-    let (pb, c, _) = primary(32).await;
+    let (pb, c, _) = primary().await;
     let foreign = MemoryBackend::new();
-    Container::create(foreign.clone(), &mut rng(33))
-        .await
-        .unwrap();
+    Container::create(foreign.clone()).await.unwrap();
     let fh = foreign.get("header").await.unwrap().unwrap().0;
     overwrite(&pb, "header", &fh).await;
     let rep = MemoryBackend::new();
@@ -1262,11 +1256,9 @@ async fn primary_header_must_match_manifest() {
 /// diverged, it does not get our header.
 #[tokio::test]
 async fn diverged_replica_without_header_gets_no_header() {
-    let (pb, c, _) = primary(34).await;
+    let (pb, c, _) = primary().await;
     let foreign = MemoryBackend::new();
-    Container::create(foreign.clone(), &mut rng(35))
-        .await
-        .unwrap();
+    Container::create(foreign.clone()).await.unwrap();
     let rep = MemoryBackend::new();
     let fm = foreign.get("manifest").await.unwrap().unwrap().0;
     rep.put_if_absent("manifest", &fm).await.unwrap();
@@ -1302,9 +1294,7 @@ async fn restore_resumes_after_header_written_without_manifest() {
 
     // Header of another container, no manifest: not ours to wipe.
     let foreign = MemoryBackend::new();
-    Container::create(foreign.clone(), &mut rng(36))
-        .await
-        .unwrap();
+    Container::create(foreign.clone()).await.unwrap();
     foreign.delete("manifest").await.unwrap();
     let before = snapshot(&foreign).await;
     assert!(matches!(
@@ -1332,7 +1322,7 @@ async fn restore_resumes_after_header_written_without_manifest() {
 /// temporarily not configured); only `forget_replica` drops it.
 #[tokio::test]
 async fn replica_set_keeps_state_of_absent_replicas() {
-    let (pb, c, _) = primary(37).await;
+    let (pb, c, _) = primary().await;
     let mut state = ReplicaState::default();
     let gone = ReplicaRecord {
         last_seen: Some(c.high_water()),

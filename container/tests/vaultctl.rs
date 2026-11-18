@@ -410,7 +410,7 @@ async fn restore_probes_source_conditional_writes() {
         extra_root_ca_pem: None,
     })
     .unwrap();
-    let (_c, rk) = Container::create(b, &mut rand::rng()).await.unwrap();
+    let (_c, rk) = Container::create(b).await.unwrap();
     let rk = rk.to_display().to_string();
     let url = dav.base_url();
     tokio::task::spawn_blocking(move || {

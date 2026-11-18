@@ -8,12 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use container::backend::{ContainerBackend, Etag, LocalBackend, MemoryBackend, PutOutcome};
 use container::engine::{Container, HighWater};
 use container::{Error, Result};
-use rand::SeedableRng;
-use rand_chacha::ChaCha20Rng;
-
-fn rng(seed: u64) -> ChaCha20Rng {
-    ChaCha20Rng::seed_from_u64(seed)
-}
 
 fn local() -> LocalBackend {
     LocalBackend::open_blocking(tempfile::tempdir().unwrap().keep()).unwrap()
@@ -104,9 +98,7 @@ fn kv(k: &str, v: &str) -> (Vec<u8>, Vec<u8>) {
 
 #[tokio::test]
 async fn crud_and_scan_roundtrip() {
-    let (mut c, _rk) = Container::create(MemoryBackend::new(), &mut rng(1))
-        .await
-        .unwrap();
+    let (mut c, _rk) = Container::create(MemoryBackend::new()).await.unwrap();
     assert_eq!(c.seq(), 0);
     c.put(b"a/1", b"one").unwrap();
     c.put(b"a/2", b"two").unwrap();
@@ -141,7 +133,7 @@ async fn crud_and_scan_roundtrip() {
 
 async fn crash_case<B: ContainerBackend + Clone>(backend: B) {
     let f = Faulty::new(backend.clone());
-    let (mut c, rk) = Container::create(f.clone(), &mut rng(2)).await.unwrap();
+    let (mut c, rk) = Container::create(f.clone()).await.unwrap();
     c.put(b"k", b"committed").unwrap();
     c.commit().await.unwrap();
     let hw = c.high_water();
@@ -181,9 +173,7 @@ async fn crash_before_manifest_commit_recovers_last_state_local() {
 #[tokio::test]
 async fn reopen_replays_to_same_state() {
     let backend = local();
-    let (mut c, rk) = Container::create(backend.clone(), &mut rng(3))
-        .await
-        .unwrap();
+    let (mut c, rk) = Container::create(backend.clone()).await.unwrap();
     for round in 0..5u32 {
         for i in 0..20u32 {
             c.put(
@@ -220,9 +210,7 @@ async fn reopen_replays_to_same_state() {
 #[tokio::test]
 async fn compaction_preserves_state_and_drops_old_segments() {
     let backend = local();
-    let (mut c, rk) = Container::create(backend.clone(), &mut rng(4))
-        .await
-        .unwrap();
+    let (mut c, rk) = Container::create(backend.clone()).await.unwrap();
     for round in 0..4u32 {
         c.put(b"same", format!("v{round}").as_bytes()).unwrap();
         c.put(format!("only{round}").as_bytes(), b"x").unwrap();
@@ -256,9 +244,7 @@ async fn compaction_preserves_state_and_drops_old_segments() {
 #[tokio::test]
 async fn compaction_of_empty_container() {
     let backend = MemoryBackend::new();
-    let (mut c, _) = Container::create(backend.clone(), &mut rng(5))
-        .await
-        .unwrap();
+    let (mut c, _) = Container::create(backend.clone()).await.unwrap();
     c.put(b"k", b"v").unwrap();
     c.commit().await.unwrap();
     c.delete(b"k");
@@ -273,7 +259,7 @@ async fn compaction_of_empty_container() {
 async fn orphan_segments_garbage_collected() {
     let backend = MemoryBackend::new();
     let f = Faulty::new(backend.clone());
-    let (mut c, rk) = Container::create(f.clone(), &mut rng(6)).await.unwrap();
+    let (mut c, rk) = Container::create(f.clone()).await.unwrap();
     c.put(b"keep", b"1").unwrap();
     c.commit().await.unwrap();
     c.put(b"orphaned", b"2").unwrap();
@@ -302,9 +288,7 @@ async fn orphan_segments_garbage_collected() {
 #[tokio::test]
 async fn gc_refuses_when_manifest_moved() {
     let backend = MemoryBackend::new();
-    let (mut a, rk) = Container::create(backend.clone(), &mut rng(7))
-        .await
-        .unwrap();
+    let (mut a, rk) = Container::create(backend.clone()).await.unwrap();
     let (mut b, _) = Container::open_with_recovery(backend.clone(), &rk, None)
         .await
         .unwrap();
@@ -321,9 +305,7 @@ async fn gc_refuses_when_manifest_moved() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_manifest_commit_conflicts() {
     let backend = local();
-    let (c, rk) = Container::create(backend.clone(), &mut rng(8))
-        .await
-        .unwrap();
+    let (c, rk) = Container::create(backend.clone()).await.unwrap();
     drop(c);
     for round in 0..5u32 {
         let (mut a, _) = Container::open_with_recovery(backend.clone(), &rk, None)
@@ -366,9 +348,7 @@ async fn concurrent_manifest_commit_conflicts() {
 #[tokio::test]
 async fn reopen_with_high_water_rejects_rollback() {
     let backend = MemoryBackend::new();
-    let (mut c, rk) = Container::create(backend.clone(), &mut rng(9))
-        .await
-        .unwrap();
+    let (mut c, rk) = Container::create(backend.clone()).await.unwrap();
     c.put(b"k", b"1").unwrap();
     c.commit().await.unwrap();
     let hw1 = c.high_water();
@@ -416,9 +396,7 @@ async fn reopen_with_high_water_rejects_rollback() {
 #[tokio::test]
 async fn reload_rejects_rollback() {
     let backend = MemoryBackend::new();
-    let (mut c, _) = Container::create(backend.clone(), &mut rng(10))
-        .await
-        .unwrap();
+    let (mut c, _) = Container::create(backend.clone()).await.unwrap();
     let (genesis, _) = backend.get("manifest").await.unwrap().unwrap();
     c.put(b"k", b"1").unwrap();
     c.commit().await.unwrap();
@@ -436,9 +414,7 @@ async fn reload_rejects_rollback() {
 #[tokio::test]
 async fn commit_conflict_keeps_pending() {
     let backend = MemoryBackend::new();
-    let (mut a, rk) = Container::create(backend.clone(), &mut rng(11))
-        .await
-        .unwrap();
+    let (mut a, rk) = Container::create(backend.clone()).await.unwrap();
     let (mut b, _) = Container::open_with_recovery(backend.clone(), &rk, None)
         .await
         .unwrap();
@@ -474,9 +450,7 @@ async fn commit_conflict_keeps_pending() {
 #[tokio::test]
 async fn delete_then_reopen() {
     let backend = local();
-    let (mut c, rk) = Container::create(backend.clone(), &mut rng(12))
-        .await
-        .unwrap();
+    let (mut c, rk) = Container::create(backend.clone()).await.unwrap();
     c.put(b"k", b"v").unwrap();
     c.put(b"k2", b"v2").unwrap();
     c.commit().await.unwrap();
@@ -498,9 +472,7 @@ async fn delete_then_reopen() {
 
 #[tokio::test]
 async fn scan_prefix_ordering() {
-    let (mut c, _) = Container::create(MemoryBackend::new(), &mut rng(13))
-        .await
-        .unwrap();
+    let (mut c, _) = Container::create(MemoryBackend::new()).await.unwrap();
     for k in [&b"ab"[..], b"a\xff", b"b", b"a", b"`z"] {
         c.put(k, b"c").unwrap();
     }
@@ -524,12 +496,10 @@ async fn scan_prefix_ordering() {
 #[tokio::test]
 async fn create_on_non_empty_backend_conflicts() {
     let backend = MemoryBackend::new();
-    let (c, _) = Container::create(backend.clone(), &mut rng(14))
-        .await
-        .unwrap();
+    let (c, _) = Container::create(backend.clone()).await.unwrap();
     drop(c);
     assert!(matches!(
-        Container::create(backend, &mut rng(15)).await,
+        Container::create(backend).await,
         Err(Error::Conflict)
     ));
     // a stray segment alone also makes the backend non-empty
@@ -539,7 +509,7 @@ async fn create_on_non_empty_backend_conflicts() {
         .await
         .unwrap();
     assert!(matches!(
-        Container::create(other, &mut rng(16)).await,
+        Container::create(other).await,
         Err(Error::Conflict)
     ));
 }
@@ -547,13 +517,9 @@ async fn create_on_non_empty_backend_conflicts() {
 #[tokio::test]
 async fn open_with_wrong_keys_fails() {
     let backend = MemoryBackend::new();
-    let (c, _) = Container::create(backend.clone(), &mut rng(17))
-        .await
-        .unwrap();
+    let (c, _) = Container::create(backend.clone()).await.unwrap();
     drop(c);
-    let (_, other_rk) = Container::create(MemoryBackend::new(), &mut rng(18))
-        .await
-        .unwrap();
+    let (_, other_rk) = Container::create(MemoryBackend::new()).await.unwrap();
     assert!(matches!(
         Container::open_with_recovery(backend.clone(), &other_rk, None).await,
         Err(Error::Crypto)
@@ -571,7 +537,7 @@ async fn open_with_wrong_keys_fails() {
 #[tokio::test]
 async fn segment_id_collision_retries_once() {
     let f = Faulty::new(MemoryBackend::new());
-    let (mut c, _) = Container::create(f.clone(), &mut rng(19)).await.unwrap();
+    let (mut c, _) = Container::create(f.clone()).await.unwrap();
     f.seg_conflicts.store(1, Ordering::SeqCst);
     c.put(b"k", b"v").unwrap();
     assert_eq!(c.commit().await.unwrap(), 1);
@@ -588,9 +554,7 @@ async fn segment_id_collision_retries_once() {
 #[tokio::test]
 async fn missing_segment_is_an_error() {
     let backend = MemoryBackend::new();
-    let (mut c, rk) = Container::create(backend.clone(), &mut rng(20))
-        .await
-        .unwrap();
+    let (mut c, rk) = Container::create(backend.clone()).await.unwrap();
     c.put(b"k", b"v").unwrap();
     c.commit().await.unwrap();
     let name = live_seg_names(&c).await.remove(0);
@@ -604,9 +568,7 @@ async fn missing_segment_is_an_error() {
 
 #[tokio::test]
 async fn oversized_record_rejected_without_side_effects() {
-    let (mut c, _) = Container::create(MemoryBackend::new(), &mut rng(21))
-        .await
-        .unwrap();
+    let (mut c, _) = Container::create(MemoryBackend::new()).await.unwrap();
     let huge = vec![0u8; 33 * 1024 * 1024];
     assert!(matches!(c.put(b"k", &huge), Err(Error::Unsupported(_))));
     assert!(matches!(
@@ -620,9 +582,7 @@ async fn oversized_record_rejected_without_side_effects() {
 #[tokio::test]
 async fn missing_manifest_is_rollback_or_incomplete_create() {
     let backend = MemoryBackend::new();
-    let (mut c, rk) = Container::create(backend.clone(), &mut rng(22))
-        .await
-        .unwrap();
+    let (mut c, rk) = Container::create(backend.clone()).await.unwrap();
     c.put(b"k", b"v").unwrap();
     c.commit().await.unwrap();
     let hw = c.high_water();
@@ -643,9 +603,7 @@ async fn missing_manifest_is_rollback_or_incomplete_create() {
 #[tokio::test]
 async fn reload_with_missing_manifest_is_rollback() {
     let backend = MemoryBackend::new();
-    let (mut c, _) = Container::create(backend.clone(), &mut rng(23))
-        .await
-        .unwrap();
+    let (mut c, _) = Container::create(backend.clone()).await.unwrap();
     backend.delete("manifest").await.unwrap();
     assert!(matches!(c.reload().await, Err(Error::Rollback)));
 }
@@ -653,9 +611,7 @@ async fn reload_with_missing_manifest_is_rollback() {
 #[tokio::test]
 async fn successor_not_chained_to_high_water_is_rollback() {
     let backend = MemoryBackend::new();
-    let (mut c, rk) = Container::create(backend.clone(), &mut rng(24))
-        .await
-        .unwrap();
+    let (mut c, rk) = Container::create(backend.clone()).await.unwrap();
     c.put(b"k", b"v").unwrap();
     c.commit().await.unwrap();
     let hw1 = c.high_water();
@@ -712,9 +668,7 @@ async fn successor_not_chained_to_high_water_is_rollback() {
 async fn manifest_forged_with_only_manifest_key_is_rejected() {
     use container::manifest::{self, Manifest};
     let backend = MemoryBackend::new();
-    let (mut c, rk) = Container::create(backend.clone(), &mut rng(25))
-        .await
-        .unwrap();
+    let (mut c, rk) = Container::create(backend.clone()).await.unwrap();
     c.put(b"a", b"1").unwrap();
     c.commit().await.unwrap();
     c.put(b"b", b"2").unwrap();

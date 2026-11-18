@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use hmac::{Hmac, Mac};
-use rand::CryptoRng;
+use rand::{CryptoRng, TryRngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -229,7 +229,32 @@ impl<B: ContainerBackend> Container<B> {
     /// manifest (seq 0). Returns the recovery key to show to the user once.
     ///
     /// Fails with [`Error::Conflict`] if the backend already holds any object.
-    pub async fn create(backend: B, rng: &mut impl CryptoRng) -> Result<(Self, RecoveryKey)> {
+    ///
+    /// Key material comes from the operating system RNG; callers cannot inject one:
+    ///
+    /// ```
+    /// # async fn f() {
+    /// use container::{backend::MemoryBackend, engine::Container};
+    /// let _ = Container::create(MemoryBackend::new()).await;
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// # async fn f() {
+    /// use container::{backend::MemoryBackend, engine::Container};
+    /// let _ = Container::create(MemoryBackend::new(), &mut rand::rng()).await;
+    /// # }
+    /// ```
+    pub async fn create(backend: B) -> Result<(Self, RecoveryKey)> {
+        Self::create_with(backend, &mut OsRng.unwrap_err()).await
+    }
+
+    /// As [`Container::create`] with a caller-supplied RNG; crate-private so production
+    /// cannot inject a weak RNG.
+    pub(crate) async fn create_with(
+        backend: B,
+        rng: &mut (impl CryptoRng + Send),
+    ) -> Result<(Self, RecoveryKey)> {
         if backend.get(HEADER).await?.is_some()
             || backend.get(MANIFEST).await?.is_some()
             || !backend.list(SEG_PREFIX).await?.is_empty()
@@ -759,7 +784,9 @@ mod tests {
     async fn large_batches_split_into_bounded_segments() {
         let backend = MemoryBackend::new();
         let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(1);
-        let (mut c, rk) = Container::create(backend.clone(), &mut rng).await.unwrap();
+        let (mut c, rk) = Container::create_with(backend.clone(), &mut rng)
+            .await
+            .unwrap();
         c.segment_target = 4096;
         for i in 0..40u32 {
             c.put(format!("k{i:02}").as_bytes(), &[i as u8; 500])

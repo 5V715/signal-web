@@ -623,7 +623,7 @@ async fn cmd_create(dir: &Path) -> R<u8> {
     let pass = passphrase(true)?;
     let existed = dir.exists();
     let backend = LocalBackend::open(dir).await?;
-    let (c, rk) = match Container::create(backend, &mut rand::rng()).await {
+    let (c, rk) = match Container::create(backend).await {
         Ok(v) => v,
         Err(e) => {
             cleanup_dir(dir, existed);
