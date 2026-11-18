@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+use super::*;
+
+fn parse_all(bytes: &[u8]) -> Result<Option<Response>, CoreError> {
+    ResponseParser::new().push(bytes)
+}
+
+fn ok(bytes: &[u8]) -> Response {
+    parse_all(bytes).unwrap().expect("complete response")
+}
+
+fn req(method: &str, path: &str, headers: &[(&str, &str)]) -> Request {
+    Request {
+        method: method.into(),
+        path: path.into(),
+        headers: headers
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect(),
+        body: vec![],
+    }
+}
+
+#[test]
+fn encodes_request() {
+    let r = req("GET", "/a?b=1", &[("Host", "cdn.example")]);
+    assert_eq!(
+        r.encode().unwrap(),
+        b"GET /a?b=1 HTTP/1.1\r\nHost: cdn.example\r\n\r\n"
+    );
+    let mut p = req("PUT", "/x", &[("Host", "h")]);
+    p.body = b"hello".to_vec();
+    assert_eq!(
+        p.encode().unwrap(),
+        b"PUT /x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello"
+    );
+}
+
+#[test]
+fn rejects_header_injection() {
+    for bad in ["a\r\nX: y", "a\nb", "a\rb", "a\0b"] {
+        assert!(req(bad, "/", &[]).encode().is_err(), "method {bad:?}");
+        assert!(req("GET", bad, &[]).encode().is_err(), "path {bad:?}");
+        assert!(
+            req("GET", "/", &[(bad, "v")]).encode().is_err(),
+            "name {bad:?}"
+        );
+        assert!(
+            req("GET", "/", &[("N", bad)]).encode().is_err(),
+            "value {bad:?}"
+        );
+    }
+    assert!(req("GET", "/ HTTP/1.1\r\n", &[]).encode().is_err());
+    assert!(req("", "/", &[]).encode().is_err());
+    assert!(req("GET", "", &[]).encode().is_err());
+    assert!(req("GET", "/", &[("", "v")]).encode().is_err());
+}
+
+#[test]
+fn parses_content_length_response() {
+    let r = ok(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A:  b c \r\n\r\nhello");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.reason, "OK");
+    assert_eq!(r.body, b"hello");
+    assert_eq!(r.header("x-a"), Some("b c"));
+    assert_eq!(r.header("CONTENT-LENGTH"), Some("5"));
+}
+
+#[test]
+fn parses_chunked_response() {
+    let r = ok(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n4;ext=1\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nTrailer: x\r\n\r\n");
+    assert_eq!(r.body, b"Wikipedia in\r\n\r\nchunks.");
+}
+
+#[test]
+fn parses_response_split_across_pushes() {
+    for (raw, want) in [
+        (&b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"[..], &b"hello"[..]),
+        (
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"[..],
+            &b"abcde"[..],
+        ),
+    ] {
+        let mut p = ResponseParser::new();
+        let mut got = None;
+        for (i, b) in raw.iter().enumerate() {
+            let r = p.push(&[*b]).unwrap();
+            if i + 1 < raw.len() {
+                assert!(r.is_none(), "early completion at {i}");
+            } else {
+                got = r;
+            }
+        }
+        assert_eq!(got.unwrap().body, want);
+    }
+}
+
+#[test]
+fn surplus_bytes_remain_available() {
+    let mut p = ResponseParser::new();
+    let mut raw = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".to_vec();
+    raw.extend_from_slice(&[0x82, 0x01, 0xAA]);
+    let r = p.push(&raw).unwrap().unwrap();
+    assert_eq!(r.status, 101);
+    assert!(r.body.is_empty());
+    assert_eq!(p.take_remaining(), vec![0x82, 0x01, 0xAA]);
+    assert!(p.take_remaining().is_empty());
+
+    // surplus after a Content-Length body and after chunked trailers
+    let mut p = ResponseParser::new();
+    assert!(
+        p.push(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiXYZ")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(p.take_remaining(), b"XYZ");
+    let mut p = ResponseParser::new();
+    assert!(
+        p.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nQQ")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(p.take_remaining(), b"QQ");
+}
+
+#[test]
+fn rejects_oversized_head() {
+    let mut raw = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+    raw.extend(std::iter::repeat_n(b'a', MAX_HEAD_BYTES));
+    // never terminated -> must error rather than buffer forever
+    assert!(parse_all(&raw).is_err());
+    raw.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+    assert!(parse_all(&raw).is_err());
+}
+
+#[test]
+fn head_at_limit_is_accepted() {
+    let prefix = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX: ";
+    let suffix = b"\r\n\r\n";
+    let fill = MAX_HEAD_BYTES - prefix.len() - suffix.len();
+    let mut raw = prefix.to_vec();
+    raw.extend(std::iter::repeat_n(b'a', fill));
+    raw.extend_from_slice(suffix);
+    assert_eq!(raw.len(), MAX_HEAD_BYTES);
+    assert!(parse_all(&raw).unwrap().is_some());
+}
+
+#[test]
+fn rejects_too_many_headers() {
+    let build = |n: usize| {
+        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n".to_vec();
+        for i in 0..n - 1 {
+            raw.extend_from_slice(format!("H{i}: v\r\n").as_bytes());
+        }
+        raw.extend_from_slice(b"\r\n");
+        raw
+    };
+    assert!(parse_all(&build(MAX_HEADERS)).unwrap().is_some());
+    assert!(parse_all(&build(MAX_HEADERS + 1)).is_err());
+}
+
+#[test]
+fn rejects_body_over_limit() {
+    let over = MAX_BODY_BYTES + 1;
+    let raw = format!("HTTP/1.1 200 OK\r\nContent-Length: {over}\r\n\r\n");
+    assert!(parse_all(raw.as_bytes()).is_err());
+    let ok_len = format!("HTTP/1.1 200 OK\r\nContent-Length: {MAX_BODY_BYTES}\r\n\r\n");
+    assert!(parse_all(ok_len.as_bytes()).unwrap().is_none());
+    let chunk = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{over:x}\r\n");
+    assert!(parse_all(chunk.as_bytes()).is_err());
+}
+
+#[test]
+fn rejects_chunked_total_over_limit() {
+    let mut p = ResponseParser::new();
+    p.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .unwrap();
+    let big = vec![0u8; (MAX_BODY_BYTES / 2) as usize];
+    for _ in 0..2 {
+        p.push(format!("{:x}\r\n", big.len()).as_bytes()).unwrap();
+        p.push(&big).unwrap();
+        p.push(b"\r\n").unwrap();
+    }
+    assert!(p.push(b"1\r\n").is_err()); // 100 MiB + 1
+}
+
+#[test]
+fn rejects_bad_chunk_sizes() {
+    let pre = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for line in [
+        "00000000000000001", // 17 hex digits
+        "FFFFFFFFFFFFFFFFF",
+        "FFFFFFFFFFFFFFFF", // 16 digits but over body limit
+        "g",
+        "",
+        "-1",
+        "+1",
+        " 1",
+        "0x1",
+    ] {
+        let mut raw = pre.to_vec();
+        raw.extend_from_slice(line.as_bytes());
+        raw.extend_from_slice(b"\r\nabc\r\n");
+        assert!(parse_all(&raw).is_err(), "chunk line {line:?}");
+    }
+    // overlong line without any CRLF must not buffer forever
+    let mut raw = pre.to_vec();
+    raw.extend(std::iter::repeat_n(b'1', 5000));
+    assert!(parse_all(&raw).is_err());
+    // missing CRLF after chunk data
+    let mut raw = pre.to_vec();
+    raw.extend_from_slice(b"3\r\nabcXX");
+    assert!(parse_all(&raw).is_err());
+}
+
+#[test]
+fn rejects_ambiguous_framing() {
+    let cases: &[&str] = &[
+        "Content-Length: 1\r\nTransfer-Encoding: chunked",
+        "Transfer-Encoding: chunked\r\nContent-Length: 1",
+        "Content-Length: 1\r\nContent-Length: 1",
+        "Content-Length: 1\r\nContent-Length: 2",
+        "Content-Length: abc",
+        "Content-Length: +1",
+        "Content-Length: -1",
+        "Content-Length: 1 2",
+        "Content-Length: 1,1",
+        "Content-Length: ",
+        "Content-Length: 99999999999999999999999",
+        "Transfer-Encoding: gzip, chunked",
+        "Transfer-Encoding: identity",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+    ];
+    for h in cases {
+        let raw = format!("HTTP/1.1 200 OK\r\n{h}\r\n\r\nx");
+        assert!(parse_all(raw.as_bytes()).is_err(), "{h:?}");
+    }
+    // no framing at all on a body-carrying status: close-delimited is unsupported
+    assert!(parse_all(b"HTTP/1.1 200 OK\r\nX: y\r\n\r\n").is_err());
+}
+
+#[test]
+fn rejects_malformed_heads() {
+    for raw in [
+        &b"HTTP/2 200 OK\r\n\r\n"[..],
+        b"HTTP/1.1 20 OK\r\n\r\n",
+        b"HTTP/1.1 abc OK\r\n\r\n",
+        b"HTTP/1.1 600 OK\r\n\r\n",
+        b"GARBAGE\r\n\r\n",
+        b"HTTP/1.1 204 No Content\r\nBad Header: x\r\n\r\n",
+        b"HTTP/1.1 204 No Content\r\n folded: x\r\n\r\n",
+        b"HTTP/1.1 204 No Content\r\nNoColon\r\n\r\n",
+        b"HTTP/1.1 204 No Content\r\nX: a\nb\r\n\r\n",
+        b"HTTP/1.1 204 No Content\r\nX: a\0b\r\n\r\n",
+        b"HTTP/1.1 204 No Content\r\nX: a\rb\r\n\r\n",
+    ] {
+        assert!(
+            parse_all(raw).is_err(),
+            "{:?}",
+            String::from_utf8_lossy(raw)
+        );
+    }
+}
+
+#[test]
+fn bodyless_statuses_complete_at_head() {
+    assert!(ok(b"HTTP/1.1 204 No Content\r\n\r\n").body.is_empty());
+    assert!(ok(b"HTTP/1.1 304 Not Modified\r\n\r\n").body.is_empty());
+}
+
+#[test]
+fn errors_are_sticky() {
+    let mut p = ResponseParser::new();
+    assert!(p.push(b"BOGUS\r\n\r\n").is_err());
+    assert!(p.push(b"HTTP/1.1 204 No Content\r\n\r\n").is_err());
+}

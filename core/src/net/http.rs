@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Minimal sans-IO HTTP/1.1 client: request encoding and an incremental response
+//! parser (Content-Length and chunked). Strict by design: anything ambiguous
+//! (request-smuggling shapes, oversized heads/bodies, malformed lines) is an error.
+
+use crate::CoreError;
+
+/// Maximum size of a response head, including the terminating blank line.
+pub const MAX_HEAD_BYTES: usize = 16 * 1024;
+/// Maximum number of response header fields.
+pub const MAX_HEADERS: usize = 100;
+/// Maximum body size (Content-Length, or total of all chunks).
+pub const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum length of a chunk-size line (hex digits plus extensions).
+const MAX_CHUNK_LINE: usize = 1024;
+/// Maximum hex digits in a chunk size.
+const MAX_CHUNK_DIGITS: usize = 16;
+
+fn err(msg: &str) -> CoreError {
+    CoreError::Network(format!("http: {msg}"))
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn is_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_token_byte)
+}
+
+/// No CR, LF, NUL or other control characters (HTAB allowed).
+fn clean_value(s: &str) -> bool {
+    s.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+}
+
+/// An HTTP/1.1 request.
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    /// Serialise the request. Adds `Content-Length` when the body is non-empty.
+    /// Rejects CR/LF/NUL (and other control bytes) anywhere in the head.
+    pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
+        if !is_token(&self.method) {
+            return Err(err("invalid method"));
+        }
+        if self.path.is_empty() || !self.path.bytes().all(|b| (0x21..0x7f).contains(&b)) {
+            return Err(err("invalid path"));
+        }
+        let mut out = Vec::with_capacity(128 + self.body.len());
+        out.extend_from_slice(self.method.as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(self.path.as_bytes());
+        out.extend_from_slice(b" HTTP/1.1\r\n");
+        for (n, v) in &self.headers {
+            if !is_token(n) || !clean_value(v) {
+                return Err(err("invalid header"));
+            }
+            if !self.body.is_empty() && n.eq_ignore_ascii_case("content-length") {
+                return Err(err("Content-Length is set automatically"));
+            }
+            out.extend_from_slice(n.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(v.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        if !self.body.is_empty() {
+            out.extend_from_slice(format!("Content-Length: {}\r\n", self.body.len()).as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&self.body);
+        Ok(out)
+    }
+}
+
+/// A fully parsed response.
+#[derive(Debug)]
+pub struct Response {
+    pub status: u16,
+    pub reason: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    /// First header with this name (case-insensitive).
+    pub fn header<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        self.headers_named(name).next()
+    }
+
+    /// All headers with this name (case-insensitive), in order.
+    pub fn headers_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Chunk {
+    Size,
+    Data(usize),
+    DataCrlf,
+    Trailers { lines: usize, bytes: usize },
+}
+
+enum State {
+    Head,
+    Body { resp: Response, len: usize },
+    Chunked { resp: Response, phase: Chunk },
+    Done,
+    Failed,
+}
+
+/// Incremental response parser. Feed bytes with [`push`](Self::push); after a
+/// response completes, bytes past its end are kept for [`take_remaining`](Self::take_remaining).
+pub struct ResponseParser {
+    buf: Vec<u8>,
+    state: State,
+}
+
+impl Default for ResponseParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Split on CRLF. Stray CR/LF/NUL inside a line are rejected by the line parsers.
+fn split_crlf(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = Some(buf);
+    std::iter::from_fn(move || {
+        let r = rest?;
+        match find_crlf(r) {
+            Some(i) => {
+                rest = Some(&r[i + 2..]);
+                Some(&r[..i])
+            }
+            None => {
+                rest = None;
+                Some(r)
+            }
+        }
+    })
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+/// Validate one `name: value` line (no folding, no bare CR/LF/NUL) and split it.
+fn parse_field(line: &[u8]) -> Result<(String, String), CoreError> {
+    if line.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
+        return Err(err("obsolete line folding"));
+    }
+    let colon = line
+        .iter()
+        .position(|b| *b == b':')
+        .ok_or_else(|| err("header without colon"))?;
+    let name = &line[..colon];
+    if name.is_empty() || !name.iter().all(|b| is_token_byte(*b)) {
+        return Err(err("invalid header name"));
+    }
+    let value = &line[colon + 1..];
+    if !value
+        .iter()
+        .all(|b| *b == b'\t' || (*b >= 0x20 && *b != 0x7f))
+    {
+        return Err(err("control byte in header value"));
+    }
+    let value = String::from_utf8_lossy(value)
+        .trim_matches([' ', '\t'])
+        .to_string();
+    Ok((String::from_utf8_lossy(name).into_owned(), value))
+}
+
+fn parse_status_line(line: &[u8]) -> Result<(u16, String), CoreError> {
+    let rest = line
+        .strip_prefix(b"HTTP/1.1 ")
+        .ok_or_else(|| err("bad status line"))?;
+    if rest.len() < 3 || !rest[..3].iter().all(u8::is_ascii_digit) {
+        return Err(err("bad status code"));
+    }
+    let reason = match &rest[3..] {
+        [] => &[][..],
+        [b' ', r @ ..] => r,
+        _ => return Err(err("bad status line")),
+    };
+    if !reason
+        .iter()
+        .all(|b| *b == b'\t' || (*b >= 0x20 && *b != 0x7f))
+    {
+        return Err(err("control byte in reason phrase"));
+    }
+    let status = rest[..3]
+        .iter()
+        .fold(0u16, |a, d| a * 10 + u16::from(d - b'0'));
+    if !(100..=599).contains(&status) {
+        return Err(err("status out of range"));
+    }
+    Ok((status, String::from_utf8_lossy(reason).into_owned()))
+}
+
+enum Framing {
+    None,
+    Length(usize),
+    Chunked,
+}
+
+fn framing(resp: &Response) -> Result<Framing, CoreError> {
+    let cls: Vec<&str> = resp.headers_named("content-length").collect();
+    let tes: Vec<&str> = resp.headers_named("transfer-encoding").collect();
+    if !tes.is_empty() {
+        if !cls.is_empty() {
+            return Err(err("both Content-Length and Transfer-Encoding"));
+        }
+        if tes.len() != 1 || !tes[0].eq_ignore_ascii_case("chunked") {
+            return Err(err("unsupported Transfer-Encoding"));
+        }
+        return Ok(Framing::Chunked);
+    }
+    if cls.len() > 1 {
+        return Err(err("duplicate Content-Length"));
+    }
+    if let Some(v) = cls.first() {
+        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(err("non-numeric Content-Length"));
+        }
+        let n: u64 = v.parse().map_err(|_| err("Content-Length overflow"))?;
+        if n > MAX_BODY_BYTES {
+            return Err(err("body too large"));
+        }
+        return Ok(Framing::Length(n as usize));
+    }
+    Ok(Framing::None)
+}
+
+impl ResponseParser {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            state: State::Head,
+        }
+    }
+
+    /// Feed received bytes. Returns the response once complete. Any error is
+    /// sticky: the connection must be dropped.
+    pub fn push(&mut self, data: &[u8]) -> Result<Option<Response>, CoreError> {
+        if matches!(self.state, State::Failed) {
+            return Err(err("parser failed earlier"));
+        }
+        self.buf.extend_from_slice(data);
+        match self.advance() {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                self.state = State::Failed;
+                self.buf.clear();
+                Err(e)
+            }
+        }
+    }
+
+    /// Bytes received after the end of the completed response (e.g. the first
+    /// WebSocket frame sent right after a 101). Empties the internal buffer.
+    pub fn take_remaining(&mut self) -> Vec<u8> {
+        if matches!(self.state, State::Done) {
+            std::mem::take(&mut self.buf)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn advance(&mut self) -> Result<Option<Response>, CoreError> {
+        loop {
+            match std::mem::replace(&mut self.state, State::Failed) {
+                State::Done => {
+                    self.state = State::Done;
+                    return Ok(None);
+                }
+                State::Failed => return Err(err("parser failed earlier")),
+                State::Head => match self.parse_head()? {
+                    None => {
+                        self.state = State::Head;
+                        return Ok(None);
+                    }
+                    Some((resp, fr)) => {
+                        let bodyless =
+                            resp.status < 200 || resp.status == 204 || resp.status == 304;
+                        self.state = match (bodyless, fr) {
+                            (true, _) | (_, Framing::Length(0)) => {
+                                self.state = State::Done;
+                                return Ok(Some(resp));
+                            }
+                            (_, Framing::None) => {
+                                return Err(err("close-delimited body unsupported"));
+                            }
+                            (_, Framing::Length(len)) => State::Body { resp, len },
+                            (_, Framing::Chunked) => State::Chunked {
+                                resp,
+                                phase: Chunk::Size,
+                            },
+                        };
+                    }
+                },
+                State::Body { mut resp, len } => {
+                    if self.buf.len() < len {
+                        self.state = State::Body { resp, len };
+                        return Ok(None);
+                    }
+                    resp.body = self.buf.drain(..len).collect();
+                    self.state = State::Done;
+                    return Ok(Some(resp));
+                }
+                State::Chunked {
+                    mut resp,
+                    mut phase,
+                } => {
+                    let finished = self.step_chunked(&mut resp, &mut phase)?;
+                    if finished {
+                        self.state = State::Done;
+                        return Ok(Some(resp));
+                    }
+                    self.state = State::Chunked { resp, phase };
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    fn parse_head(&mut self) -> Result<Option<(Response, Framing)>, CoreError> {
+        let Some(end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            if self.buf.len() >= MAX_HEAD_BYTES {
+                return Err(err("response head too large"));
+            }
+            return Ok(None);
+        };
+        if end + 4 > MAX_HEAD_BYTES {
+            return Err(err("response head too large"));
+        }
+        let head: Vec<u8> = self.buf.drain(..end + 4).take(end).collect();
+        let mut parts = split_crlf(&head);
+        let first = parts.next().ok_or_else(|| err("empty head"))?;
+        let (status, reason) = parse_status_line(first)?;
+        let mut headers = Vec::new();
+        for line in parts {
+            if headers.len() >= MAX_HEADERS {
+                return Err(err("too many headers"));
+            }
+            headers.push(parse_field(line)?);
+        }
+        let resp = Response {
+            status,
+            reason,
+            headers,
+            body: Vec::new(),
+        };
+        let fr = framing(&resp)?;
+        Ok(Some((resp, fr)))
+    }
+
+    /// Returns true when the final CRLF of the trailer section was consumed.
+    fn step_chunked(&mut self, resp: &mut Response, phase: &mut Chunk) -> Result<bool, CoreError> {
+        loop {
+            match *phase {
+                Chunk::Size => {
+                    let Some(i) = find_crlf(&self.buf) else {
+                        if self.buf.len() > MAX_CHUNK_LINE {
+                            return Err(err("chunk size line too long"));
+                        }
+                        return Ok(false);
+                    };
+                    if i > MAX_CHUNK_LINE {
+                        return Err(err("chunk size line too long"));
+                    }
+                    let line: Vec<u8> = self.buf.drain(..i + 2).take(i).collect();
+                    let (digits, ext) = match line.iter().position(|b| *b == b';') {
+                        Some(p) => (&line[..p], &line[p..]),
+                        None => (&line[..], &[][..]),
+                    };
+                    if !ext
+                        .iter()
+                        .all(|b| *b == b'\t' || (*b >= 0x20 && *b != 0x7f))
+                    {
+                        return Err(err("control byte in chunk extension"));
+                    }
+                    if digits.is_empty()
+                        || digits.len() > MAX_CHUNK_DIGITS
+                        || !digits.iter().all(u8::is_ascii_hexdigit)
+                    {
+                        return Err(err("bad chunk size"));
+                    }
+                    let size = u64::from_str_radix(std::str::from_utf8(digits).unwrap_or(""), 16)
+                        .map_err(|_| err("bad chunk size"))?;
+                    let total = (resp.body.len() as u64).checked_add(size);
+                    if total.is_none_or(|t| t > MAX_BODY_BYTES) {
+                        return Err(err("body too large"));
+                    }
+                    *phase = if size == 0 {
+                        Chunk::Trailers { lines: 0, bytes: 0 }
+                    } else {
+                        Chunk::Data(size as usize)
+                    };
+                }
+                Chunk::Data(n) => {
+                    let take = n.min(self.buf.len());
+                    resp.body.extend(self.buf.drain(..take));
+                    if take < n {
+                        *phase = Chunk::Data(n - take);
+                        return Ok(false);
+                    }
+                    *phase = Chunk::DataCrlf;
+                }
+                Chunk::DataCrlf => {
+                    if self.buf.len() < 2 {
+                        return Ok(false);
+                    }
+                    if &self.buf[..2] != b"\r\n" {
+                        return Err(err("missing CRLF after chunk data"));
+                    }
+                    self.buf.drain(..2);
+                    *phase = Chunk::Size;
+                }
+                Chunk::Trailers { lines, bytes } => {
+                    let Some(i) = find_crlf(&self.buf) else {
+                        if bytes + self.buf.len() > MAX_HEAD_BYTES {
+                            return Err(err("trailers too large"));
+                        }
+                        return Ok(false);
+                    };
+                    if i == 0 {
+                        self.buf.drain(..2);
+                        return Ok(true);
+                    }
+                    if lines >= MAX_HEADERS || bytes + i + 2 > MAX_HEAD_BYTES {
+                        return Err(err("trailers too large"));
+                    }
+                    let line: Vec<u8> = self.buf.drain(..i + 2).take(i).collect();
+                    parse_field(&line)?; // validated, then discarded
+                    *phase = Chunk::Trailers {
+                        lines: lines + 1,
+                        bytes: bytes + i + 2,
+                    };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
