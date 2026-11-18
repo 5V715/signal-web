@@ -12,6 +12,8 @@ pub mod store;
 pub mod stores;
 #[cfg(test)]
 mod testutil;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
 
 /// Errors surfaced by the core library.
 #[derive(Debug, thiserror::Error)]
