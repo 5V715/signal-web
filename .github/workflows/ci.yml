@@ -3,7 +3,9 @@ name: ci
 on:
   push:
     branches-ignore: [ci-logs]
-  pull_request:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: never
@@ -81,7 +83,7 @@ jobs:
             set -ex
             dirs=()
             for d in web/test ui/test; do
-              if [ -d "$d" ]; then dirs+=("$d"); else echo "NOTICE: $d does not exist; skipping"; fi
+              if [ -d "$d" ]; then dirs+=("$d/**/*.test.mjs"); else echo "NOTICE: $d does not exist; skipping"; fi
             done
             if [ ${#dirs[@]} -eq 0 ]; then
               echo "NOTICE: no test directories yet"
@@ -114,6 +116,7 @@ jobs:
         shell: bash
         env:
           SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RESULT_RUST: ${{ needs.rust.result }}
           RESULT_WASM: ${{ needs.wasm.result }}
           RESULT_WEB: ${{ needs.web.result }}
@@ -133,7 +136,7 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          repo_url="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          repo_url="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
           work="$RUNNER_TEMP/ci-logs-wt"
           rm -rf "$work"
           if git ls-remote --exit-code --heads "$repo_url" ci-logs >/dev/null 2>&1; then
@@ -148,7 +151,8 @@ jobs:
           mkdir -p "$work/$SHA"
           cp "$out"/* "$work/$SHA/"
           git -C "$work" add "$SHA"
-          git -C "$work" commit --quiet -m "ci logs for $SHA" || { echo "nothing to commit"; exit 0; }
+          if git -C "$work" diff --cached --quiet; then echo "nothing to commit"; exit 0; fi
+          git -C "$work" commit --quiet -m "ci logs for $SHA"
           for i in 1 2 3 4 5; do
             if git -C "$work" push origin HEAD:ci-logs; then exit 0; fi
             echo "push failed (attempt $i), fetching and rebasing"
