@@ -404,6 +404,7 @@ name = "container"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "async-trait",
  "data-encoding",
  "hkdf 0.12.4",
  "postcard",
@@ -412,7 +413,9 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "subtle",
+ "tempfile",
  "thiserror",
+ "tokio",
  "zeroize",
 ]
 

@@ -2,6 +2,7 @@
 
 //! Encrypted, replicated container for all persistent user data.
 
+pub mod backend;
 pub mod keys;
 pub mod manifest;
 pub mod segment;
