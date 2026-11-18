@@ -282,3 +282,115 @@ async fn diverged_replica_exits_2_and_adopt_needs_confirmation() {
     .await
     .unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secrets_file_is_private_encrypted_and_corruption_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let dav = mock_webdav::MockWebDav::start(mock_webdav::Mode::Enforce);
+    let url = dav.base_url();
+    tokio::task::spawn_blocking(move || {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("v");
+        let o = run(&d, &[], &["create"]);
+        assert_eq!(o.code, 0);
+        let rk = recovery_key(&o.stdout);
+        let o = run(
+            &d,
+            &[("VAULTCTL_WEBDAV_PASSWORD", mock_webdav::PASSWORD)],
+            &[
+                "replica",
+                "add",
+                "webdav",
+                "--url",
+                &url,
+                "--username",
+                mock_webdav::USER,
+            ],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+
+        let f = d.join(".vaultctl");
+        assert_eq!(
+            std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!d.join(".vaultctl.tmp").exists());
+        let mut blob = std::fs::read(&f).unwrap();
+        let has =
+            |hay: &[u8], needle: &str| hay.windows(needle.len()).any(|w| w == needle.as_bytes());
+        let compact = rk.replace('-', "");
+        for secret in [
+            rk.as_str(),
+            compact.as_str(),
+            mock_webdav::PASSWORD,
+            mock_webdav::USER,
+            url.as_str(),
+        ] {
+            assert!(!has(&blob, secret), "plaintext {secret:?} in secrets file");
+        }
+
+        let n = blob.len() - 5;
+        blob[n] ^= 1;
+        std::fs::write(&f, &blob).unwrap();
+        let o = run(&d, &[], &["get", "k"]);
+        assert_eq!(o.code, 1);
+        assert!(
+            o.stderr.contains("wrong passphrase or corrupted"),
+            "{}",
+            o.stderr
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn webdav_url_with_credentials_and_empty_passphrase_are_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("v");
+    assert_eq!(run(&d, &[], &["create"]).code, 0);
+    let o = run(
+        &d,
+        &[("VAULTCTL_WEBDAV_PASSWORD", "x")],
+        &[
+            "replica",
+            "add",
+            "webdav",
+            "--url",
+            "https://bob:hunter2@cloud.example/dav",
+            "--username",
+            "bob",
+        ],
+    );
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("must not contain credentials"));
+    assert!(!o.stderr.contains("hunter2") && !o.stdout.contains("hunter2"));
+    let o = ctl("", &[], "", &["--dir", d.to_str().unwrap(), "get", "k"]);
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("empty"), "{}", o.stderr);
+}
+
+#[test]
+fn failed_restore_leaves_target_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path().join("new");
+    let o = run(
+        &r,
+        &[
+            ("VAULTCTL_RECOVERY_KEY", "AAAA"),
+            ("VAULTCTL_WEBDAV_PASSWORD", "x"),
+        ],
+        &[
+            "restore",
+            "webdav",
+            "--url",
+            "http://127.0.0.1:9/x",
+            "--username",
+            "u",
+        ],
+    );
+    assert_eq!(o.code, 1);
+    assert!(!r.exists());
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}

@@ -74,9 +74,12 @@ enum Cmd {
     /// Copy the container to every replica.
     Replicate,
     /// Restore into a new, empty directory from a replica using the recovery key
-    /// (env VAULTCTL_RECOVERY_KEY, `--recovery-key`, or prompt).
+    /// (read from env VAULTCTL_RECOVERY_KEY or a prompt; nothing is created in DIR
+    /// unless the restore verifies).
     Restore {
-        #[arg(long)]
+        /// Recovery key. Hidden on purpose: command lines are visible to other local
+        /// users and end up in shell history; prefer the prompt or the environment.
+        #[arg(long, hide = true)]
         recovery_key: Option<String>,
         #[command(subcommand)]
         from: Kind,
@@ -340,16 +343,28 @@ fn open_secrets(blob: &[u8], pass: &str) -> R<Secrets> {
 fn save_secrets(dir: &Path, s: &Secrets, pass: &str) -> R<()> {
     let blob = seal_secrets(s, pass)?;
     let tmp = dir.join(format!("{SECRETS_FILE}.tmp"));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let mut f = opts.open(&tmp)?;
-    f.write_all(&blob)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, dir.join(SECRETS_FILE))?;
-    Ok(())
+    // A stale temp file is from an interrupted earlier save; it never holds the only copy.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let write = || -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&blob)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, dir.join(SECRETS_FILE))?;
+        std::fs::File::open(dir)?.sync_all()
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        CliError::from(e)
+    })
 }
 
 // ---------------------------------------------------------------------------------
@@ -365,6 +380,9 @@ fn env_or_prompt(env: &str, prompt: &str) -> R<Zeroizing<String>> {
 
 fn passphrase(confirm: bool) -> R<Zeroizing<String>> {
     if let Ok(v) = std::env::var(ENV_PASSPHRASE) {
+        if v.is_empty() {
+            return fail(format!("{ENV_PASSPHRASE} is empty"));
+        }
         return Ok(Zeroizing::new(v));
     }
     let p = Zeroizing::new(rpassword::prompt_password("Passphrase: ")?);
@@ -390,6 +408,46 @@ fn ensure_empty_dir(dir: &Path) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// Best-effort removal of everything inside `dir` (which was empty or new), and of
+/// `dir` itself if it did not exist before.
+fn cleanup_dir(dir: &Path, existed: bool) {
+    if existed {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let _ = if p.is_dir() {
+                    std::fs::remove_dir_all(&p)
+                } else {
+                    std::fs::remove_file(&p)
+                };
+            }
+        }
+    } else {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// True if the URL's authority carries `user[:password]@`.
+fn has_userinfo(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split(['/', '?', '#'])
+        .next()
+        .is_some_and(|a| a.contains('@'))
+}
+
+/// The URL without userinfo, for display.
+fn redact_url(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let (auth, tail) = rest.split_at(end);
+            let host = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+            format!("{scheme}://{host}{tail}")
+        }
+        None => url.to_string(),
+    }
 }
 
 fn read_pem(path: &Option<PathBuf>) -> R<Option<String>> {
@@ -430,6 +488,12 @@ fn kind_to_entry(kind: &Kind, existing: &[ReplicaEntry]) -> R<ReplicaEntry> {
             )
         }
         Kind::WebDav(a) => {
+            if has_userinfo(&a.url) {
+                return fail(
+                    "the WebDAV URL must not contain credentials (user:password@); \
+                     use --username and VAULTCTL_WEBDAV_PASSWORD",
+                );
+            }
             let password = env_or_prompt(ENV_DAV_PASSWORD, "WebDAV password: ")?;
             (
                 a.id.clone(),
@@ -557,8 +621,15 @@ impl Opened {
 async fn cmd_create(dir: &Path) -> R<u8> {
     ensure_empty_dir(dir)?;
     let pass = passphrase(true)?;
+    let existed = dir.exists();
     let backend = LocalBackend::open(dir).await?;
-    let (c, rk) = Container::create(backend, &mut rand::rng()).await?;
+    let (c, rk) = match Container::create(backend, &mut rand::rng()).await {
+        Ok(v) => v,
+        Err(e) => {
+            cleanup_dir(dir, existed);
+            return Err(e.into());
+        }
+    };
     let secrets = Secrets {
         recovery_key: (*rk.to_display()).clone(),
         high_water: Some(c.high_water()),
@@ -566,7 +637,14 @@ async fn cmd_create(dir: &Path) -> R<u8> {
         replicas: Vec::new(),
         last_observed: Default::default(),
     };
-    save_secrets(dir, &secrets, &pass)?;
+    if let Err(e) = save_secrets(dir, &secrets, &pass) {
+        // The recovery key was never shown: leave nothing half-created behind.
+        cleanup_dir(dir, existed);
+        return fail(format!(
+            "could not write the secrets file ({}); nothing was created",
+            e.msg
+        ));
+    }
 
     let out = std::io::stdout();
     let mut out = out.lock();
@@ -583,9 +661,10 @@ async fn cmd_create(dir: &Path) -> R<u8> {
     }
     writeln!(
         out,
-        "WARNING: this recovery key and QR code are shown only once and cannot be shown \
-         again. Write it down and store it offline. Anyone holding it can read your data; \
-         without it (and without this directory's passphrase file) your data cannot be recovered."
+        "WARNING: the recovery key and QR code are shown only once. The recovery key alone \
+         is enough to restore (and read) your data from any replica, so keep it offline and \
+         private, e.g. on paper. Anyone holding it can read your data; if it is lost and \
+         this directory is lost too, your data cannot be recovered."
     )?;
     Ok(0)
 }
@@ -634,7 +713,7 @@ async fn cmd_replica(dir: &Path, cmd: ReplicaCmd) -> R<u8> {
                         "s3",
                         format!("{endpoint} bucket={bucket} prefix={prefix:?}"),
                     ),
-                    ReplicaCfg::WebDav { url, .. } => ("webdav", url.clone()),
+                    ReplicaCfg::WebDav { url, .. } => ("webdav", redact_url(url)),
                 };
                 let seen = rec
                     .and_then(|r| r.last_seen)
@@ -815,10 +894,58 @@ async fn cmd_restore(dir: &Path, recovery_key: Option<String>, from: Kind) -> R<
     let source = connect(&entry.cfg, false).await?;
     let rid = ReplicaId(entry.id.clone());
 
-    let target = LocalBackend::open(dir).await?;
+    // Everything is built in a sibling staging directory and moved into place only after
+    // the restore verified and the secrets file was written; on any failure it is removed
+    // and DIR is left untouched.
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tag = [0u8; 6];
+    rand::rng().fill_bytes(&mut tag);
+    let name = dir
+        .file_name()
+        .map_or("vault".into(), |n| n.to_string_lossy().into_owned());
+    let staging = parent.join(format!(
+        ".{name}.restoring-{}",
+        data_encoding::HEXLOWER.encode(&tag)
+    ));
+    let result = restore_into(&staging, &rk, entry, source, rid, &pass).await;
+    let finish = result.and_then(|()| {
+        if dir.exists() {
+            std::fs::remove_dir(dir)?; // verified empty above
+        }
+        std::fs::rename(&staging, dir)?;
+        Ok(())
+    });
+    if let Err(e) = finish {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(CliError {
+            code: e.code,
+            msg: format!(
+                "{}; restore failed and nothing was created in {}",
+                e.msg,
+                dir.display()
+            ),
+        });
+    }
+    println!("Secrets file written; the source is kept as a replica.");
+    Ok(0)
+}
+
+async fn restore_into(
+    staging: &Path,
+    rk: &RecoveryKey,
+    entry: ReplicaEntry,
+    source: Arc<dyn ContainerBackend>,
+    rid: ReplicaId,
+    pass: &str,
+) -> R<()> {
+    let target = LocalBackend::open(staging).await?;
     let report = restore(
         &[(rid, source)],
-        &rk,
+        rk,
         &ReplicaId("local-target".into()),
         &target,
         None,
@@ -839,7 +966,7 @@ async fn cmd_restore(dir: &Path, recovery_key: Option<String>, from: Kind) -> R<
     println!("  unreachable:       [{}]", ids(&report.unreachable));
     println!("  broken:            [{}]", ids(&report.broken));
 
-    let (c, _crk) = Container::open_with_recovery(target, &rk, None).await?;
+    let (c, _crk) = Container::open_with_recovery(target, rk, None).await?;
     let secrets = Secrets {
         recovery_key: (*rk.to_display()).clone(),
         high_water: Some(c.high_water()),
@@ -847,9 +974,7 @@ async fn cmd_restore(dir: &Path, recovery_key: Option<String>, from: Kind) -> R<
         replicas: vec![entry],
         last_observed: Default::default(),
     };
-    save_secrets(dir, &secrets, &pass)?;
-    println!("Secrets file written; the source is kept as a replica.");
-    Ok(0)
+    save_secrets(staging, &secrets, pass)
 }
 
 async fn cmd_data(dir: &Path, cmd: Cmd) -> R<u8> {

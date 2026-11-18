@@ -30,11 +30,20 @@ cargo build -p container --release --bin vaultctl
 ## Quick start
 
 Every command takes `--dir D`, the local container directory (must be empty or new for
-`create`). The passphrase protecting the CLI's secrets file is read from
-`VAULTCTL_PASSPHRASE` or prompted.
+`create`). The passphrase protecting the CLI's secrets file is prompted for
+(recommended; an empty passphrase is refused). For scripts, read it without echo and
+export it for the session:
 
 ```sh
-export VAULTCTL_PASSPHRASE='choose-something-long'
+read -rs VAULTCTL_PASSPHRASE; export VAULTCTL_PASSPHRASE
+```
+
+Never type the secret into a command line or `export VAR='...'`: it would land in your
+shell history, and exported variables are visible to every child process you start (and
+to same-user processes via `/proc`). The same applies to `VAULTCTL_S3_SECRET_KEY`,
+`VAULTCTL_WEBDAV_PASSWORD` and `VAULTCTL_RECOVERY_KEY`; each is also prompted for when unset.
+
+```sh
 vaultctl --dir ~/vault create          # prints the recovery key + QR code once
 vaultctl --dir ~/vault put greeting hello
 vaultctl --dir ~/vault get greeting
@@ -51,7 +60,7 @@ docker run -d --name minio -p 9000:9000 \
   -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin123 \
   -v minio-data:/data minio/minio server /data
 # create a bucket "vault" (e.g. with `mc mb`), then:
-export VAULTCTL_S3_SECRET_KEY=minioadmin123      # or omit to be prompted
+# the S3 secret key (minioadmin123 here) is prompted for
 vaultctl --dir ~/vault replica add s3 --id minio \
   --endpoint http://127.0.0.1:9000 --region us-east-1 --bucket vault \
   --prefix my-vault --access-key minioadmin --path-style
@@ -68,7 +77,7 @@ Create an app password in Nextcloud (Settings, Security, "Create new app passwor
 and an empty folder, e.g. `vault`. The URL is the folder's WebDAV URL:
 
 ```sh
-export VAULTCTL_WEBDAV_PASSWORD='xxxxx-xxxxx-xxxxx-xxxxx-xxxxx'   # app password
+# the app password (xxxxx-xxxxx-...) is prompted for
 vaultctl --dir ~/vault replica add webdav --id nextcloud \
   --url https://cloud.example.com/remote.php/dav/files/alice/vault --username alice
 vaultctl --dir ~/vault replicate
@@ -76,14 +85,16 @@ vaultctl --dir ~/vault replicate
 
 Adding a replica first runs a conditional-write probe; if the server ignores
 `If-Match` / `If-None-Match`, the replica is refused and nothing is saved.
+The URL must not contain `user:password@`; it is rejected.
 `vaultctl replica list` shows replicas and their last sync (never secrets).
 
 ### Restore with the recovery key
 
-Into a new or empty directory, from any one replica:
+Into a new or empty directory, from any one replica. Nothing is created in the target
+unless the restore verifies; on failure it is left untouched.
 
 ```sh
-export VAULTCTL_RECOVERY_KEY='XXXX-XXXX-...'        # or omit to be prompted
+# the recovery key is prompted for
 vaultctl --dir ~/vault-restored restore s3 --id minio \
   --endpoint http://127.0.0.1:9000 --region us-east-1 --bucket vault \
   --prefix my-vault --access-key minioadmin --path-style
@@ -97,14 +108,20 @@ passphrase you provide) and keeps the source as a replica.
 
 If `replicate` reports `DIVERGED`, the replica holds a manifest this container does not
 descend from (e.g. another device wrote to it). Nothing is overwritten. To keep this
-container and overwrite the replica, run `vaultctl --dir D replica adopt <id>`, type the
-replica id again to confirm, then `replicate`. To keep the replica's content instead,
+container and overwrite the replica, run `vaultctl --dir D replica adopt <id>`. It shows
+what the replica held when `replicate` last reported it (manifest seq and a short hash,
+or "foreign container header hash") and asks you to type the replica id again. The
+confirmation applies only to exactly that state: if the replica changed since, the next
+`replicate` reports it diverged again and nothing is overwritten. Then run `replicate`;
+it prints `ADOPTED`, and exits 2 if the replaced manifest was older than the last one
+written there (a rollback). To keep the replica's content instead,
 restore from it into a new directory.
 
 ## Recovery key handling
 
 - It is shown once at `create`, as 16 groups of 4 characters plus a QR code. It cannot be
   displayed again (the CLI keeps a copy only inside its passphrase-encrypted secrets file).
+  The recovery key alone restores everything, so keep it offline and private.
 - Write it on paper (or use the QR) and keep it offline, apart from the passphrase.
   Anyone with it can read the data; without it, a lost device means lost data.
 - Typing is forgiving: case, spaces and dashes are ignored, and a checksum catches typos.
