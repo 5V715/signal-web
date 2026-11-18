@@ -266,7 +266,8 @@ impl TlsStream {
     pub fn write_app(&mut self, data: &[u8]) -> Result<()> {
         self.check()?;
         if self.eof || self.peer_closed || self.local_closed {
-            return Err(self.fail("write after close"));
+            // Not sticky: plaintext received before the close stays readable.
+            return Err(CoreError::Network("tls: write after close".into()));
         }
         match self.conn.writer().write_all(data) {
             Ok(()) => Ok(()),

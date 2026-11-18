@@ -332,3 +332,28 @@ fn write_beyond_outgoing_limit_fails_closed() {
         let _ = c.take_network();
     }
 }
+
+#[test]
+fn write_after_close_keeps_pending_plaintext_readable() {
+    use std::io::Write;
+    let (mut c, mut s) = established();
+    s.writer().write_all(b"last words").unwrap();
+    s.send_close_notify();
+    s2c(&mut s, &mut c).unwrap();
+    assert!(c.write_app(b"x").is_err());
+    assert_eq!(c.read_app().unwrap(), b"last words");
+    assert!(c.is_closed());
+    assert!(c.read_app().unwrap().is_empty());
+}
+
+#[test]
+fn real_failure_is_sticky_for_read_and_write() {
+    let p = pki();
+    let other = pki();
+    let mut c = TlsStream::new("chat.signal.org", Roots::Custom(vec![other.ca_der])).unwrap();
+    let mut s = server(&p, &[&rustls::version::TLS13]);
+    assert!(handshake(&mut c, &mut s).is_err());
+    assert!(c.read_app().is_err());
+    assert!(c.write_app(b"x").is_err());
+    assert!(c.feed_eof().is_err());
+}

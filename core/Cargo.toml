@@ -31,6 +31,9 @@ webpki-roots = "1"
 getrandom = { version = "0.2", features = ["js"] }
 js-sys = "0.3.107"
 ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
+# rustls (ticketer) calls UnixTime::now(), which pki-types only provides on
+# wasm32-unknown-unknown with `web` (backed by web-time).
+rustls-pki-types = { version = "1", features = ["web"] }
 
 [dev-dependencies]
 futures = "0.3"
