@@ -1,0 +1,146 @@
++ dirs=()
++ for d in web/test ui/test
++ '[' -d web/test ']'
++ dirs+=("$d/**/*.test.mjs")
++ for d in web/test ui/test
++ '[' -d ui/test ']'
++ echo 'NOTICE: ui/test does not exist; skipping'
+NOTICE: ui/test does not exist; skipping
++ '[' 1 -eq 0 ']'
++ node --test 'web/test/**/*.test.mjs'
+TAP version 13
+# Subtest: second_tab_does_not_get_lock
+ok 1 - second_tab_does_not_get_lock
+  ---
+  duration_ms: 0.852552
+  type: 'test'
+  ...
+# Subtest: lock_unsupported_returns_false
+ok 2 - lock_unsupported_returns_false
+  ---
+  duration_ms: 0.150787
+  type: 'test'
+  ...
+# Subtest: onLost_called_if_lock_request_settles
+ok 3 - onLost_called_if_lock_request_settles
+  ---
+  duration_ms: 2.935425
+  type: 'test'
+  ...
+# Subtest: placeholder_key_refuses_install
+ok 4 - placeholder_key_refuses_install
+  ---
+  duration_ms: 8.318856
+  type: 'test'
+  ...
+# Subtest: install_first_release_fetches_no_store_and_pins
+ok 5 - install_first_release_fetches_no_store_and_pins
+  ---
+  duration_ms: 22.832127
+  type: 'test'
+  ...
+# Subtest: install_rejects_bad_signature_and_bad_file_hash_and_cleans_up
+ok 6 - install_rejects_bad_signature_and_bad_file_hash_and_cleans_up
+  ---
+  duration_ms: 9.123512
+  type: 'test'
+  ...
+# Subtest: update_is_staged_then_activated_only_when_no_clients
+ok 7 - update_is_staged_then_activated_only_when_no_clients
+  ---
+  duration_ms: 17.096608
+  type: 'test'
+  ...
+# Subtest: install_refuses_downgrade_replay_and_older_than_staged
+ok 8 - install_refuses_downgrade_replay_and_older_than_staged
+  ---
+  duration_ms: 14.862123
+  type: 'test'
+  ...
+# Subtest: loadRelease_rejects_tampered_cached_manifest
+ok 9 - loadRelease_rejects_tampered_cached_manifest
+  ---
+  duration_ms: 3.386844
+  type: 'test'
+  ...
+# Subtest: responses_carry_signed_headers_only
+ok 10 - responses_carry_signed_headers_only
+  ---
+  duration_ms: 5.385109
+  type: 'test'
+  ...
+# Subtest: fetch_routing
+ok 11 - fetch_routing
+  ---
+  duration_ms: 6.332184
+  type: 'test'
+  ...
+# Subtest: verify_accepts_signed_manifest
+ok 12 - verify_accepts_signed_manifest
+  ---
+  duration_ms: 25.155375
+  type: 'test'
+  ...
+# Subtest: verify_rejects_wrong_key
+ok 13 - verify_rejects_wrong_key
+  ---
+  duration_ms: 6.557477
+  type: 'test'
+  ...
+# Subtest: verify_rejects_tampered_manifest_and_bad_lengths
+ok 14 - verify_rejects_tampered_manifest_and_bad_lengths
+  ---
+  duration_ms: 2.084064
+  type: 'test'
+  ...
+# Subtest: checkFile_rejects_modified_bytes
+ok 15 - checkFile_rejects_modified_bytes
+  ---
+  duration_ms: 2.443375
+  type: 'test'
+  ...
+# Subtest: downgrade_rejected
+ok 16 - downgrade_rejected
+  ---
+  duration_ms: 0.197467
+  type: 'test'
+  ...
+# Subtest: parseManifest_rejects_malformed
+ok 17 - parseManifest_rejects_malformed
+  ---
+  duration_ms: 0.518319
+  type: 'test'
+  ...
+# Subtest: decodePublicKey_refuses_placeholder
+ok 18 - decodePublicKey_refuses_placeholder
+  ---
+  duration_ms: 0.476527
+  type: 'test'
+  ...
+# Subtest: sw_script_hash_mismatch_alerts
+ok 19 - sw_script_hash_mismatch_alerts
+  ---
+  duration_ms: 4.043742
+  type: 'test'
+  ...
+# Subtest: sw_watch_fetch_failure_alerts
+ok 20 - sw_watch_fetch_failure_alerts
+  ---
+  duration_ms: 0.52533
+  type: 'test'
+  ...
+# Subtest: manifest_signed_by_cargo_signer_verifies
+ok 21 - manifest_signed_by_cargo_signer_verifies
+  ---
+  duration_ms: 22446.37074
+  type: 'test'
+  ...
+1..21
+# tests 21
+# suites 0
+# pass 21
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 23351.124212
