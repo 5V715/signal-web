@@ -24,6 +24,8 @@ use crate::{Error, Result};
 
 /// Upper bound on ListObjectsV2 pages per list call.
 const MAX_LIST_PAGES: usize = 10_000;
+/// Maximum element nesting accepted in a list response (as for WebDAV).
+const MAX_XML_DEPTH: usize = 16;
 
 /// Connection settings for [`S3Backend`].
 pub struct S3Config {
@@ -381,6 +383,9 @@ fn parse_list(xml: &str) -> Result<ListPage> {
     loop {
         match reader.read_event().map_err(|e| fmt_err(&e))? {
             Event::Start(e) => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(fmt_err(&"nesting too deep"));
+                }
                 stack.push(e.local_name().as_ref().to_vec());
                 text.clear();
             }
@@ -664,5 +669,22 @@ Cb5EjkYOPSa8MdI/aQIgfdEuDSRa1BmlEO2t2W2lrgTWDHTO36sl+jKWlvfdm8U=
         assert!(p.truncated);
         assert_eq!(p.next_token.as_deref(), Some("a+b&c="));
         assert!(parse_list("<ListBucketResult><Contents></ListBucketResult>").is_err());
+    }
+
+    #[test]
+    fn list_nesting_depth_is_capped() {
+        let nested = |n: usize| {
+            format!(
+                "<ListBucketResult>{}{}</ListBucketResult>",
+                "<x>".repeat(n),
+                "</x>".repeat(n)
+            )
+        };
+        assert!(parse_list(&nested(MAX_XML_DEPTH - 1)).is_ok());
+        assert!(matches!(
+            parse_list(&nested(MAX_XML_DEPTH)),
+            Err(Error::Format(_))
+        ));
+        assert!(parse_list(&nested(100_000)).is_err());
     }
 }
