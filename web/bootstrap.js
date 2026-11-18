@@ -12,7 +12,7 @@ async function main() {
   const reload = () => location.reload();
   if (navigator.serviceWorker.controller) { reload(); return; }
   navigator.serviceWorker.addEventListener("controllerchange", reload, { once: true });
-  const reg = await navigator.serviceWorker.register("/sw.js", { type: "module", updateViaCache: "none" });
+  const reg = await navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" });
   const worker = reg.installing ?? reg.waiting ?? reg.active;
   worker?.addEventListener("statechange", () => {
     if (worker.state === "redundant") {

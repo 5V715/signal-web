@@ -132,6 +132,51 @@ test("sw_watch_accepts_staged_manifest_hash", async () => {
   assert.equal(r2.alerts.length, 1);
 });
 
+test("sw_watch_waits_for_install_before_judging", async () => {
+  const cur = enc.encode("old sw"), next = enc.encode("new sw");
+  const manifest = await mf(cur);
+  const nextM = await mf(next);
+  const worker = Object.assign(new EventTarget(), { scriptURL: "https://x.test/sw.js", state: "installing" });
+  let staged = false; // the new SW stages its manifest only once its install finishes
+  const alerts = [];
+  const reg = new EventTarget();
+  reg.installing = worker;
+  const done = new Promise((res) => watchServiceWorker(reg, manifest, (a) => alerts.push(a), {
+    fetchFn: async () => ({ ok: true, arrayBuffer: async () => next.buffer.slice(next.byteOffset, next.byteOffset + next.byteLength) }),
+    extraManifests: async () => (staged ? [nextM] : []),
+    onChecked: res,
+  }));
+  await new Promise((r) => setTimeout(r, 10));
+  staged = true; worker.state = "installed"; worker.dispatchEvent(new Event("statechange"));
+  assert.equal(await done, true);
+  assert.deepEqual(alerts, []);
+});
+
+test("sw_watch_redundant_worker_no_alert", async () => {
+  const worker = Object.assign(new EventTarget(), { scriptURL: "https://x.test/sw.js", state: "installing" });
+  const reg = new EventTarget(); reg.installing = worker;
+  const alerts = [];
+  const done = new Promise((res) => watchServiceWorker(reg, { files: { "sw.js": "0".repeat(64) } }, (a) => alerts.push(a), {
+    fetchFn: async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(1) }), onChecked: res,
+  }));
+  await new Promise((r) => setTimeout(r, 10));
+  worker.state = "redundant"; worker.dispatchEvent(new Event("statechange"));
+  assert.equal(await done, null);
+  assert.deepEqual(alerts, []);
+});
+
+test("sw_watch_still_alerts_after_install_on_mismatch", async () => {
+  const worker = Object.assign(new EventTarget(), { scriptURL: "https://x.test/sw.js", state: "installing" });
+  const reg = new EventTarget(); reg.installing = worker;
+  const alerts = [];
+  const done = new Promise((res) => watchServiceWorker(reg, { files: { "sw.js": "0".repeat(64) } }, (a) => alerts.push(a), {
+    fetchFn: async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(1) }), extraManifests: async () => [], onChecked: res,
+  }));
+  worker.state = "installed"; worker.dispatchEvent(new Event("statechange"));
+  assert.equal(await done, false);
+  assert.equal(alerts.length, 1);
+});
+
 test("sw_watch_checks_worker_present_at_attach", async () => {
   const manifest = await mf(enc.encode("good"));
   const r = await watch({ served: enc.encode("evil"), manifest, attach: false, installing: { scriptURL: "https://x.test/sw.js" } });

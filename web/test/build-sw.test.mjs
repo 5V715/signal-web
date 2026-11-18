@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { buildSw } from "../build-sw.mjs";
 import { memoryMeta } from "../release.mjs";
 import { newKeypair, makeRelease, b64, HEADERS } from "./helpers.mjs";
@@ -16,6 +17,11 @@ test("built_sw_is_one_self_contained_script", () => {
   assert.ok(!/\bimport\s*\(/.test(code), "no dynamic import");
   assert.ok(!/\bimportScripts\b/.test(code));
   assert.ok(code.includes('const RELEASE_PUBLIC_KEY_B64 = "__RELEASE_PUBLIC_KEY__";'));
+});
+
+test("committed_web_sw_js_is_fresh_build_output", () => {
+  const committed = readFileSync(new URL("../sw.js", import.meta.url), "utf8");
+  assert.equal(committed, buildSw(), "run: node web/build-sw.mjs");
 });
 
 class FakeCache {

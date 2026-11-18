@@ -150,21 +150,40 @@ export function requestManifests(worker, { timeoutMs = 5000 } = {}) {
  *                                     return staged ? [staged] : []; } });
  * Manifests must come from the SW (verified), never from the network.
  * Checks any installing/waiting worker present at attach time and on every
- * `updatefound`: hashes the script bytes (no-store) and accepts the sw.js hash
- * of the current manifest or of a verified staged/newer one (extraManifests).
+ * `updatefound`: hashes the script bytes (no-store), waits for the worker to be
+ * installed (redundant = install refused, no alert), then re-queries
+ * extraManifests and accepts the sw.js hash of the current or a staged manifest.
  * Mismatch, fetch failure or no worker -> onAlert({type:"integrity-alert"}).
  * Limit: the browser's own update fetch can differ from ours.
  */
 export function watchServiceWorker(registration, manifest, onAlert, opts = {}) {
   const fetchFn = opts.fetchFn ?? ((u, i) => fetch(u, i));
+  const settleMs = opts.settleTimeoutMs ?? 60000;
+  // updatefound fires before the new worker's install has staged its manifest:
+  // wait until it is installed (or redundant) before comparing.
+  const settle = (worker) => new Promise((resolve) => {
+    const done = () => {
+      if (worker.state === "redundant") resolve("redundant");
+      else if (["installed", "activating", "activated"].includes(worker.state)) resolve("ready");
+      else return false;
+      return true;
+    };
+    if (typeof worker.addEventListener !== "function" || worker.state === undefined || done()) {
+      resolve("ready");
+      return;
+    }
+    const t = setTimeout(() => resolve("ready"), settleMs);
+    worker.addEventListener("statechange", () => { if (done()) clearTimeout(t); });
+  });
   const check = async (worker) => {
     let ok = false;
     try {
-      const extra = opts.extraManifests ? await opts.extraManifests() : [];
-      const accepted = new Set([manifest, ...extra].map((m) => m.files["sw.js"]).filter(Boolean));
       const res = await fetchFn(worker.scriptURL, { cache: "no-store" });
       if (!res.ok) throw new Error("bad status");
-      ok = accepted.has(await sha256Hex(new Uint8Array(await res.arrayBuffer())));
+      const hash = await sha256Hex(new Uint8Array(await res.arrayBuffer()));
+      if ((await settle(worker)) === "redundant") { opts.onChecked?.(null); return; } // install refused: no alert
+      const extra = opts.extraManifests ? await opts.extraManifests() : [];
+      ok = [manifest, ...extra].some((m) => m.files["sw.js"] === hash);
     } catch {
       ok = false;
     }
