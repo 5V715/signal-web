@@ -87,8 +87,10 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
   let client: CoreClient | null = null;
   let unlocking = false;
   let lockRequested = false; // lock arrived while unlocking: honour it once unlock resolves
-  let linking = false;
   let generation = 0; // bumps on lock/unlink: late results of an old client are dropped
+  // Generation whose client is linking (null: none). A link abandoned by
+  // lock/unlink belongs to an old generation and never blocks a new one.
+  let linkingGen: number | null = null;
 
   const postMessages = (convId: string, raw: unknown, append: boolean): void => {
     if (!Array.isArray(raw)) return;
@@ -126,6 +128,7 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
         const c = client;
         client = null;
         generation++;
+        linkingGen = null;
         void c?.lock().catch(() => {}).finally(() => c.free?.());
         post({ t: "unlinked" });
         post({ t: "state", state: "create" });
@@ -193,9 +196,9 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
       }
       case "startLinking": {
         const c = client;
-        if (!c || linking) return;
-        linking = true;
+        if (!c || linkingGen === generation) return;
         const gen = generation;
+        linkingGen = gen;
         post({ t: "linkStatus", status: "waiting" });
         try {
           await c.startLinking(cmd.deviceName, (url) => {
@@ -211,7 +214,7 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
           }
           return;
         } finally {
-          linking = false;
+          if (linkingGen === gen) linkingGen = null;
         }
         if (gen === generation) await goOnline(c, gen);
         return;
@@ -254,6 +257,7 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
         if (!c) return;
         client = null;
         generation++;
+        linkingGen = null;
         await c.lock().catch(() => {}); // dropping the handle below stops the loop anyway
         c.free?.();
         post({ t: "state", state: "unlock" });

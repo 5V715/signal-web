@@ -459,12 +459,23 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     chat: SharedChat,
     sink: RefCell<Option<EventSink>>,
     running: RefCell<Option<Running>>,
-    linking: Cell<bool>,
+    /// Set while [`Client::start_linking`] runs; fired by `lock()` (and by
+    /// dropping the last handle) to abandon the link.
+    link_stop: RefCell<Option<Rc<Signal>>>,
     #[cfg(test)]
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
 
 impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C> {
+    /// Abandon a link in progress (its provisioning socket closes and it
+    /// releases its store handle).
+    fn stop_linking(&self) {
+        let stop = self.link_stop.borrow_mut().take();
+        if let Some(s) = stop {
+            s.fire();
+        }
+    }
+
     /// Drop every key-bearing handle (zeroized when the last one goes).
     fn teardown(&self) {
         self.chat.set(None);
@@ -494,6 +505,7 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Drop for Handl
         if let Some(r) = running {
             r.stop.fire();
         }
+        self.0.stop_linking();
         self.0.teardown();
     }
 }
@@ -546,11 +558,15 @@ fn auth_headers(account: &Account) -> zeroize::Zeroizing<Vec<(String, String)>> 
     ])
 }
 
-struct LinkingGuard<'a>(&'a Cell<bool>);
+/// Clears [`Inner::link_stop`] when linking ends (if it is still ours).
+struct LinkingGuard<'a>(&'a RefCell<Option<Rc<Signal>>>, Rc<Signal>);
 
 impl Drop for LinkingGuard<'_> {
     fn drop(&mut self) {
-        self.0.set(false);
+        let mut slot = self.0.borrow_mut();
+        if slot.as_ref().is_some_and(|s| Rc::ptr_eq(s, &self.1)) {
+            *slot = None;
+        }
     }
 }
 
@@ -584,7 +600,7 @@ where
             chat: SharedChat::default(),
             sink: RefCell::new(None),
             running: RefCell::new(None),
-            linking: Cell::new(false),
+            link_stop: RefCell::new(None),
             #[cfg(test)]
             roots: RefCell::new(None),
         });
@@ -661,26 +677,41 @@ where
 
     /// Link this browser as a secondary device; `on_url` receives the
     /// `sgnl://linkdevice` URL to show as a QR code. Resolves once linked.
+    ///
+    /// [`Self::lock`] abandons it at any point (`Err`): the provisioning
+    /// socket closes, so a later scan of the shown QR links nothing, and the
+    /// store is only taken once the primary's envelope has arrived.
     pub async fn start_linking(
         &self,
         device_name: &str,
         on_url: &dyn Fn(&str),
     ) -> Result<(), CoreError> {
-        let store = self.store()?;
+        if self.inner.store.borrow().is_none() {
+            return Err(locked());
+        }
         if self.is_linked() {
             return Err(perr("already linked"));
         }
-        if self.inner.linking.replace(true) {
+        if self.inner.link_stop.borrow().is_some() {
             return Err(perr("linking already in progress"));
         }
-        let _guard = LinkingGuard(&self.inner.linking);
-        let inner = &self.inner;
+        let stop = Rc::new(Signal::default());
+        *self.inner.link_stop.borrow_mut() = Some(stop.clone());
+        let _guard = LinkingGuard(&self.inner.link_stop, stop.clone());
+        unless_stopped(self.link(device_name, on_url), &stop)
+            .await
+            .unwrap_or_else(|| Err(locked()))
+    }
 
+    async fn link(&self, device_name: &str, on_url: &dyn Fn(&str)) -> Result<(), CoreError> {
+        let inner = &self.inner;
         let data = inner
             .with_chat(PROVISIONING_PATH, &base_headers(), |chat| {
                 provision(chat, on_url)
             })
             .await?;
+        // Only now: no store handle (DEK) is held while the QR is shown.
+        let store = self.store()?;
 
         let mut rng = SystemRng;
         let keys = LinkKeys::generate(&data, &mut rng)?;
@@ -818,6 +849,7 @@ where
 
     /// Stop the connection loop (waits for it) and forget all keys.
     pub async fn lock(&self) {
+        self.inner.stop_linking();
         let running = self.inner.running.borrow_mut().take();
         if let Some(r) = running {
             r.stop.fire();

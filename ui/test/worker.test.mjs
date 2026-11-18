@@ -13,9 +13,10 @@ function fakeCore({ initialized = true, linked = true, password = "pw" } = {}) {
   let onEvent = null;
   let onUrl = null;
   let finishLink = null;
+  const links = [];
   const client = {
     isLinked: async () => linked,
-    startLinking: (name, cb) => { calls.push(["startLinking", name]); onUrl = cb; return new Promise((res, rej) => { finishLink = { res, rej }; }); },
+    startLinking: (name, cb) => { calls.push(["startLinking", name]); onUrl = cb; return new Promise((res, rej) => { finishLink = { res, rej }; links.push(finishLink); }); },
     connect: async (cb) => { calls.push(["connect"]); onEvent = cb; },
     conversations: async () => JSON.stringify([conv, { bogus: true }]),
     messages: async (c, b, l) => { calls.push(["messages", c, b, l]); return JSON.stringify([msg(), msg({ id: "x", convId: "other" })]); },
@@ -24,7 +25,7 @@ function fakeCore({ initialized = true, linked = true, password = "pw" } = {}) {
     free: () => calls.push(["free"]),
   };
   const core = {
-    calls, client,
+    calls, client, links,
     emit: (e) => onEvent(JSON.stringify(e)),
     scan: (url) => onUrl(url),
     finishLink: () => finishLink.res(),
@@ -178,3 +179,30 @@ test("lock_requested_while_unlocking_locks_after_unlock", async () => {
   assert.deepEqual(out.at(-1), { t: "state", state: "unlock" });
   assert.ok(!out.some((e) => e.t === "state" && e.state === "chats"));
 });
+
+test("lock_during_linking_then_unlock_can_link_again", async () => {
+  const { core, out, h } = await boot({ linked: false });
+  await h({ t: "unlock", passphrase: "pw", create: false });
+  const first = h({ t: "startLinking", deviceName: "d" });
+  await tick();
+  core.scan("sgnl://linkdevice?uuid=x&pub_key=y");
+  await tick();
+  await h({ t: "lock" }); // QR still shown; the old link never settles here
+  assert.deepEqual(out.at(-1), { t: "state", state: "unlock" });
+  await h({ t: "unlock", passphrase: "pw", create: false });
+  assert.deepEqual(out.at(-1), { t: "state", state: "link" });
+  const second = h({ t: "startLinking", deviceName: "d" });
+  await tick();
+  assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 2, "re-unlock can link");
+  assert.deepEqual(out.at(-1), { t: "linkStatus", status: "waiting" });
+  // The abandoned link settling late changes nothing for the new one.
+  core.links[0].rej(new Error("locked"));
+  await first;
+  assert.ok(!out.some((e) => e.t === "error"), "stale failure not reported");
+  await h({ t: "startLinking", deviceName: "again" });
+  assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 2, "new link still in progress");
+  core.links[1].res();
+  await second;
+  assert.ok(out.some((e) => e.t === "state" && e.state === "chats"));
+});
+

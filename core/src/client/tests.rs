@@ -154,9 +154,13 @@ async fn provisioning(w: Rc<World>, mut s: FakeServer) {
     let ack = s.read_msg().await.unwrap().response.unwrap();
     assert_eq!((ack.id, ack.status), (Some(1), Some(200)));
     let mut rx = w.envelopes.borrow_mut().take().expect("envelope channel");
-    let env = rx.next().await.unwrap();
+    let Some(env) = rx.next().await else { return };
     s.send_msg(request(2, "PUT", "/v1/message", vec![], env));
-    let ack = s.read_msg().await.unwrap().response.unwrap();
+    // A client that gave up (lock while the QR was shown) is gone by now.
+    let Some(ack) = s.read_msg().await else {
+        return;
+    };
+    let ack = ack.response.unwrap();
     assert_eq!((ack.id, ack.status), (Some(2), Some(200)));
     assert!(s.read_ws().await.is_none(), "client closes");
 }
@@ -1066,4 +1070,48 @@ fn lock_returns_when_connect_future_was_never_polled() {
         "lock() hung on an unpolled connect future"
     );
     assert!(!client.is_linked());
+}
+
+#[test]
+fn lock_while_qr_shown_cancels_linking() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let client = pool.run_until(e.create());
+    let weak = Rc::downgrade(&client.store().unwrap());
+    let (_phone, scan) = prepare_link(&e);
+    let url: Rc<RefCell<Option<String>>> = Rc::default();
+    let result: Rc<RefCell<Option<Result<(), CoreError>>>> = Rc::default();
+    let (c, r, u) = (client.clone(), result.clone(), url.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            let on_url = |s: &str| *u.borrow_mut() = Some(s.to_owned());
+            *r.borrow_mut() = Some(c.start_linking("x", &on_url).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(url.borrow().is_some(), "QR shown");
+    assert!(result.borrow().is_none(), "waiting for the scan");
+
+    pool.run_until(client.lock());
+    pool.run_until_stalled();
+    assert!(
+        matches!(&*result.borrow(), Some(Err(_))),
+        "{:?}",
+        result.borrow()
+    );
+    assert!(weak.upgrade().is_none(), "store (DEK) survived lock");
+
+    // The phone scans the old QR afterwards: nothing is linked.
+    scan(url.borrow().as_deref().unwrap());
+    pool.run_until_stalled();
+    assert!(w.requests_to("PUT", "/v1/devices/link").is_empty());
+    let again = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    assert!(!again.is_linked());
 }
