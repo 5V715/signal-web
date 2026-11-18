@@ -118,6 +118,23 @@ by the browser and echoed in the response; requests are answered in order.
 | Commit | - | Committed{ seq } | returns after `Container::commit` finished |
 | Clear | - | Ok | removes all entries, staged until Commit |
 | Close | - | Ok | vault then ends the session |
+| Ping | - | Ok | keepalive; allowed in every state, also before approval; touches no data |
+
+**Keepalive.** While Active, the browser MUST send `Ping` at least every 30 s
+(the relay closes mailboxes idle for longer than its idle timeout). `Ping` is
+also allowed in AwaitApproval (answered `Ok`; the session stays in
+AwaitApproval). It does not count as a data request: it does not reset a vault
+idle timeout.
+
+**Approval.** The vault shows one approval prompt at a time; further sessions
+wait for it (their approval timeout starts once their prompt is shown). At most
+2 sessions may wait for approval at once; an `OpenSession` beyond that is
+answered `Denied` and the session is closed.
+
+**Undecodable requests.** A request that fails to decode is answered
+`Error{TooLarge}` (size cap) or `Error{BadRequest}` with `id = 0`, then the
+session is closed. Frames that fail Noise decryption close the session without
+an answer.
 
 These mirror `KvBackend`. Reads see the session's staged writes. `Clear` has no
 dedicated storage primitive: the vault implements it as a scan of all keys

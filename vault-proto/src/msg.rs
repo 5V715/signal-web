@@ -155,15 +155,32 @@ pub struct Request {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestBody {
-    OpenSession { device_name: String },
-    Get { key: Vec<u8> },
-    Put { key: Vec<u8>, value: Vec<u8> },
-    PutIfAbsent { key: Vec<u8>, value: Vec<u8> },
-    Delete { key: Vec<u8> },
-    ScanPrefix { prefix: Vec<u8> },
+    OpenSession {
+        device_name: String,
+    },
+    Get {
+        key: Vec<u8>,
+    },
+    Put {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    PutIfAbsent {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    Delete {
+        key: Vec<u8>,
+    },
+    ScanPrefix {
+        prefix: Vec<u8>,
+    },
     Commit,
     Clear,
     Close,
+    /// Keepalive: answered `Ok`, allowed in any state (also before approval),
+    /// touches no data. Appended last so earlier variant tags stay stable.
+    Ping,
 }
 
 /// Vault to browser, answering the request with the same `id`.
@@ -232,7 +249,7 @@ impl Request {
                 check_len(key.len(), MAX_KEY)?;
                 check_len(value.len(), MAX_VALUE)?;
             }
-            RequestBody::Commit | RequestBody::Clear | RequestBody::Close => {}
+            RequestBody::Commit | RequestBody::Clear | RequestBody::Close | RequestBody::Ping => {}
         }
         Ok(())
     }
@@ -359,6 +376,7 @@ mod tests {
             RequestBody::Commit,
             RequestBody::Clear,
             RequestBody::Close,
+            RequestBody::Ping,
         ];
         for (i, body) in reqs.into_iter().enumerate() {
             let r = Request {
@@ -398,6 +416,23 @@ mod tests {
             assert_eq!(VaultMessage::decode(&m.encode()).unwrap(), m);
         }
         assert!(Request::decode(&[0xff, 0xff]).is_err());
+    }
+
+    #[test]
+    fn ping_wire_tag_is_pinned() {
+        // id 5, variant tag 9: Ping is appended after Close (tag 8).
+        let b = Request {
+            id: 5,
+            body: RequestBody::Ping,
+        }
+        .encode();
+        assert_eq!(b, [5, 9]);
+        let c = Request {
+            id: 5,
+            body: RequestBody::Close,
+        }
+        .encode();
+        assert_eq!(c, [5, 8]);
     }
 
     #[test]
