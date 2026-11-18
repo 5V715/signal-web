@@ -1,0 +1,13 @@
++ dirs=()
++ for d in web/test ui/test
++ '[' -d web/test ']'
++ echo 'NOTICE: web/test does not exist; skipping'
+NOTICE: web/test does not exist; skipping
++ for d in web/test ui/test
++ '[' -d ui/test ']'
++ echo 'NOTICE: ui/test does not exist; skipping'
+NOTICE: ui/test does not exist; skipping
++ '[' 0 -eq 0 ']'
++ echo 'NOTICE: no test directories yet'
+NOTICE: no test directories yet
++ exit 0
