@@ -75,6 +75,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // Renderer actions naming any other id are dropped, so a compromised
   // renderer cannot send to (or read) an arbitrary service id.
   const known = new Set<string>();
+  const groups = new Set<string>(); // M1 cannot send to these
   let openConv: string | null = null;
   const now = env.now ?? (() => Date.now());
   let tokens = SEND_BURST;
@@ -216,7 +217,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (screen === "chats" && a.convId === openConv) toWorker({ t: "loadMore", convId: a.convId, before: a.before });
         return;
       case "sendText":
-        if (screen !== "chats" || a.convId !== openConv) return;
+        if (screen !== "chats" || a.convId !== openConv || groups.has(a.convId)) return;
         if (!takeSendToken()) {
           renderer?.post({ t: "error", where: "send", code: "failed", message: "sending too fast, message dropped" });
           return;
@@ -247,6 +248,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (state !== "chats") {
       closeDialog();
       known.clear();
+      groups.clear();
       openConv = null;
     }
     screen = state;
@@ -266,10 +268,15 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         shownContent = true; // force a fresh renderer for the next screen
         unlinkedNotice = true;
         known.clear();
+        groups.clear();
         openConv = null;
         return;
       case "conversations":
-        for (const c of e.items) known.add(c.id);
+        for (const c of e.items) {
+          known.add(c.id);
+          if (c.kind === "group") groups.add(c.id);
+          else groups.delete(c.id);
+        }
         renderer?.post(e);
         return;
       case "error":

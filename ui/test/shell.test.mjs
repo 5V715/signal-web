@@ -280,3 +280,15 @@ test("unlinked_shows_notice_on_the_fresh_create_screen", async () => {
   w.emit({ t: "state", state: "create" });
   assert.equal(env.renderers.at(-1).got.filter((u) => u.t === "notice").length, 1);
 });
+
+test("send_to_a_group_is_dropped_in_m1", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "conversations", items: [{ id: "g:abc", kind: "group", title: "Team", lastTs: 1, unread: 0 }] });
+  r.act({ t: "openConversation", id: "g:abc" });
+  r.act({ t: "sendText", convId: "g:abc", text: "hi" });
+  assert.deepEqual(w.sent, [{ t: "openConversation", convId: "g:abc" }]);
+});

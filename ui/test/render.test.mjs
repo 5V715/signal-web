@@ -112,9 +112,9 @@ test("renderer_csp_has_connect_none", () => {
 });
 
 function renderer() {
-  const { document } = installDom();
+  const { document, window } = installDom();
   const h = M.startRenderer({ parent: {}, addEventListener() {} }, document);
-  return { h, document };
+  return { h, document, click: (e) => e.dispatchEvent(new window.Event("click")) };
 }
 
 const UNLINKED = "This device was removed from your Signal account; local data was wiped.";
@@ -128,4 +128,22 @@ test("unlinked_notice_is_shown_on_the_create_screen", () => {
   assert.ok(document.body.textContent.includes("Create a passphrase"), "create form still there");
   h.apply({ t: "screen", screen: "unlock" });
   assert.ok(!document.body.textContent.includes(UNLINKED), "notice belongs to that screen only");
+});
+
+test("group_conversation_has_no_composer_in_m1", () => {
+  const { h, document, click } = renderer();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [
+    { id: "g:abc", kind: "group", title: "Team", lastTs: 2, unread: 0 },
+    { id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0 },
+  ] });
+  const rowFor = (title) => elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(title));
+  click(rowFor("Team"));
+  const els = () => elements(document.body);
+  assert.ok(!els().some((e) => e.tagName === "TEXTAREA"), "no composer for a group");
+  assert.ok(!els().some((e) => e.className === "send"), "no send button for a group");
+  assert.ok(document.body.textContent.includes("Sending to groups arrives in a later version"));
+  click(rowFor("Lena"));
+  assert.ok(els().some((e) => e.tagName === "TEXTAREA"), "direct chats keep the composer");
+  assert.ok(!document.body.textContent.includes("Sending to groups arrives in a later version"));
 });

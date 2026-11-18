@@ -302,6 +302,15 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     msgSection.setAttribute("aria-label", "Messages");
     msgSection.setAttribute("aria-live", "polite");
     parts.push(msgSection);
+    if (c?.kind === "group") {
+      // M1 cannot send to groups (the core rejects group ids): no composer.
+      const hint = el("div", "composer muted small", "Sending to groups arrives in a later version.", doc);
+      hint.setAttribute("role", "note");
+      parts.push(hint);
+      ui.pane.replaceChildren(...parts);
+      refreshMessages(true);
+      return;
+    }
     const form = el("div", "composer", "", doc);
     const ta = el("textarea", "", "", doc);
     ta.rows = 1;
