@@ -68,7 +68,7 @@ rand09 = { package = "rand", version = "0.9" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Native vault-protocol tests: in-process relay and vault server, tokio mailbox client.
 relay = { path = "../relay" }
-vault-server = { path = "../vault-server" }
+vault-server = { path = "../vault-server", default-features = false }
 container = { path = "../container", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }

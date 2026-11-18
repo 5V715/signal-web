@@ -364,6 +364,16 @@ impl VaultServer {
         tracing::info!("vault unlocked");
     }
 
+    /// The container's high-water mark (for the caller to persist), if unlocked.
+    pub async fn high_water(&self) -> Option<container::engine::HighWater> {
+        self.inner
+            .container
+            .lock()
+            .await
+            .as_ref()
+            .map(|c| c.high_water())
+    }
+
     pub fn is_locked(&self) -> bool {
         self.inner.secret().is_none()
     }

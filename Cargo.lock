@@ -3434,11 +3434,15 @@ name = "vault-server"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "clap",
  "container",
  "futures-util",
+ "rand 0.9.5",
  "relay",
+ "rpassword",
  "rustls",
  "rustls-pki-types",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-tungstenite",
