@@ -29,7 +29,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::CoreError;
 use crate::chat::ChatEvent;
 
-mod proto {
+pub(crate) mod proto {
     include!(concat!(env!("OUT_DIR"), "/signalservice.rs"));
 }
 

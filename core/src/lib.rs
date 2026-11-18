@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod account;
 pub mod chat;
 pub mod net;
 pub mod provision;
