@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Offline release signer: canonical manifest, Ed25519 sign/verify.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use ed25519_dalek::{Signature, Signer};
+use rand::rngs::OsRng;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub use ed25519_dalek::{SigningKey, VerifyingKey};
+
+pub const MANIFEST: &str = "manifest.json";
+pub const SIGNATURE: &str = "manifest.sig";
+pub const HEADERS: &str = ".headers.json";
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("io error at {path}: {source}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("invalid {0}")]
+    Invalid(String),
+    #[error("verification failed: {0}")]
+    Verify(String),
+}
+
+fn io_err(path: &Path, source: std::io::Error) -> Error {
+    Error::Io {
+        path: path.display().to_string(),
+        source,
+    }
+}
+
+fn collect(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Result<(), Error> {
+    for entry in fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
+        let entry = entry.map_err(|e| io_err(dir, e))?;
+        let path = entry.path();
+        let ft = entry.file_type().map_err(|e| io_err(&path, e))?;
+        if ft.is_dir() {
+            collect(root, &path, out)?;
+        } else if ft.is_file() {
+            let rel = path.strip_prefix(root).expect("under root");
+            let parts: Vec<String> =
+                rel.components()
+                    .map(|c| {
+                        c.as_os_str().to_str().map(str::to_owned).ok_or_else(|| {
+                            Error::Invalid(format!("non-UTF-8 path {}", rel.display()))
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+            if parts.len() == 1 && [MANIFEST, SIGNATURE, HEADERS].contains(&parts[0].as_str()) {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(|e| io_err(&path, e))?;
+            out.insert(parts.join("/"), hex::encode(Sha256::digest(bytes)));
+        } else {
+            return Err(Error::Invalid(format!(
+                "{} is not a regular file or directory (symlinks are not allowed)",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn read_headers(dir: &Path) -> Result<BTreeMap<String, String>, Error> {
+    let path = dir.join(HEADERS);
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| io_err(&path, e))?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|e| Error::Invalid(format!("{HEADERS}: {e}")))?;
+    let Value::Object(map) = value else {
+        return Err(Error::Invalid(format!("{HEADERS} must be a JSON object")));
+    };
+    map.into_iter()
+        .map(|(k, v)| match v {
+            Value::String(s) => Ok((k, s)),
+            _ => Err(Error::Invalid(format!(
+                "{HEADERS}: value of {k:?} must be a string"
+            ))),
+        })
+        .collect()
+}
+
+/// Canonical manifest bytes: sorted keys, no whitespace.
+pub fn build_manifest(dir: &Path, version: u64) -> Result<Vec<u8>, Error> {
+    let mut files = BTreeMap::new();
+    collect(dir, dir, &mut files)?;
+    let headers = read_headers(dir)?;
+    // BTreeMap<&str, Value> keeps top-level keys sorted: files, headers, version.
+    let mut top: BTreeMap<&str, Value> = BTreeMap::new();
+    top.insert("files", serde_json::to_value(files).expect("map"));
+    top.insert("headers", serde_json::to_value(headers).expect("map"));
+    top.insert("version", Value::from(version));
+    Ok(serde_json::to_vec(&top).expect("serialize"))
+}
+
+pub fn sign(manifest: &[u8], sk: &SigningKey) -> [u8; 64] {
+    sk.sign(manifest).to_bytes()
+}
+
+pub fn verify(manifest: &[u8], sig: &[u8; 64], pk: &VerifyingKey) -> bool {
+    pk.verify_strict(manifest, &Signature::from_bytes(sig))
+        .is_ok()
+}
+
+fn fail<T>(msg: impl Into<String>) -> Result<T, Error> {
+    Err(Error::Verify(msg.into()))
+}
+
+/// Verify `<dir>/manifest.sig` over `<dir>/manifest.json`, then that the
+/// directory contents (files and headers) match the manifest exactly.
+pub fn verify_dist(dir: &Path, pk: &VerifyingKey) -> Result<(), Error> {
+    let mpath = dir.join(MANIFEST);
+    let spath = dir.join(SIGNATURE);
+    let manifest = fs::read(&mpath).map_err(|e| io_err(&mpath, e))?;
+    let sig_bytes = fs::read(&spath).map_err(|e| io_err(&spath, e))?;
+    let sig: [u8; 64] = match sig_bytes.try_into() {
+        Ok(s) => s,
+        Err(_) => return fail("manifest.sig is not 64 bytes"),
+    };
+    if !verify(&manifest, &sig, pk) {
+        return fail("signature does not match manifest.json");
+    }
+    let parsed: Value = serde_json::from_slice(&manifest)
+        .map_err(|e| Error::Verify(format!("manifest.json is not valid JSON: {e}")))?;
+    let Some(version) = parsed.get("version").and_then(Value::as_u64) else {
+        return fail("manifest.json has no numeric version");
+    };
+    let listed = parsed
+        .get("files")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::Verify("manifest.json has no files object".into()))?;
+    let mut actual = BTreeMap::new();
+    collect(dir, dir, &mut actual)?;
+    for (path, hash) in &actual {
+        match listed.get(path).and_then(Value::as_str) {
+            None => return fail(format!("unlisted file: {path}")),
+            Some(h) if h != hash => return fail(format!("hash mismatch: {path}")),
+            Some(_) => {}
+        }
+    }
+    for path in listed.keys() {
+        if !actual.contains_key(path) {
+            return fail(format!("missing file: {path}"));
+        }
+    }
+    // Catches headers drift and any non-canonical encoding.
+    if build_manifest(dir, version)? != manifest {
+        return fail("manifest.json does not match directory contents (headers changed?)");
+    }
+    Ok(())
+}
+
+/// Writes `<out>.key` (32-byte seed, mode 0600) and `<out>.pub` (32 bytes).
+/// Never overwrites existing files.
+pub fn generate_keypair(out: &Path) -> Result<VerifyingKey, Error> {
+    let with_ext = |ext: &str| {
+        let mut s = out.as_os_str().to_owned();
+        s.push(".");
+        s.push(ext);
+        PathBuf::from(s)
+    };
+    let (kp, pp) = (with_ext("key"), with_ext("pub"));
+    let sk = SigningKey::generate(&mut OsRng);
+    let pk = sk.verifying_key();
+    let create = |path: &Path, mode: u32| {
+        let mut o = fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, mode);
+        #[cfg(not(unix))]
+        let _ = mode;
+        o.open(path).map_err(|e| io_err(path, e))
+    };
+    let mut kf = create(&kp, 0o600)?;
+    kf.write_all(&sk.to_bytes()).map_err(|e| io_err(&kp, e))?;
+    let mut pf = match create(&pp, 0o644) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_file(&kp);
+            return Err(e);
+        }
+    };
+    pf.write_all(&pk.to_bytes()).map_err(|e| io_err(&pp, e))?;
+    Ok(pk)
+}
+
+fn read32(path: &Path) -> Result<[u8; 32], Error> {
+    let b = fs::read(path).map_err(|e| io_err(path, e))?;
+    b.try_into()
+        .map_err(|_| Error::Invalid(format!("{} must be exactly 32 bytes", path.display())))
+}
+
+pub fn load_signing_key(path: &Path) -> Result<SigningKey, Error> {
+    Ok(SigningKey::from_bytes(&read32(path)?))
+}
+
+pub fn load_verifying_key(path: &Path) -> Result<VerifyingKey, Error> {
+    VerifyingKey::from_bytes(&read32(path)?)
+        .map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn sample_dist() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("index.html"), "hi").unwrap();
+        fs::create_dir_all(d.path().join("a/b")).unwrap();
+        fs::write(d.path().join("a/b/z.js"), "z").unwrap();
+        fs::write(d.path().join("a/c.js"), "c").unwrap();
+        d
+    }
+
+    fn key() -> SigningKey {
+        SigningKey::from_bytes(&[7u8; 32])
+    }
+
+    #[test]
+    fn manifest_is_canonical_and_sorted() {
+        let d = sample_dist();
+        fs::write(d.path().join(HEADERS), r#"{"X-B": "2", "A-A": "1"}"#).unwrap();
+        let m = build_manifest(d.path(), 3).unwrap();
+        let s = String::from_utf8(m).unwrap();
+        let h = |b: &str| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b.as_bytes()));
+        let expected = format!(
+            r#"{{"files":{{"a/b/z.js":"{}","a/c.js":"{}","index.html":"{}"}},"headers":{{"A-A":"1","X-B":"2"}},"version":3}}"#,
+            h("z"),
+            h("c"),
+            h("hi")
+        );
+        assert_eq!(s, expected);
+    }
+
+    #[test]
+    fn manifest_excludes_manifest_and_sig_files() {
+        let d = sample_dist();
+        fs::write(d.path().join(MANIFEST), "x").unwrap();
+        fs::write(d.path().join(SIGNATURE), "x").unwrap();
+        fs::write(d.path().join(HEADERS), "{}").unwrap();
+        let m = String::from_utf8(build_manifest(d.path(), 1).unwrap()).unwrap();
+        assert!(!m.contains("manifest.json"));
+        assert!(!m.contains("manifest.sig"));
+        assert!(!m.contains(".headers.json"));
+        assert!(m.contains(r#""headers":{}"#));
+    }
+
+    #[test]
+    fn missing_headers_file_gives_empty_headers_and_non_string_rejected() {
+        let d = sample_dist();
+        let m = String::from_utf8(build_manifest(d.path(), 1).unwrap()).unwrap();
+        assert!(m.contains(r#""headers":{}"#));
+        fs::write(d.path().join(HEADERS), r#"{"A": 1}"#).unwrap();
+        assert!(build_manifest(d.path(), 1).is_err());
+    }
+
+    #[test]
+    fn sign_then_verify_roundtrip() {
+        let sk = key();
+        let sig = sign(b"hello", &sk);
+        assert!(verify(b"hello", &sig, &sk.verifying_key()));
+        assert!(!verify(b"hellO", &sig, &sk.verifying_key()));
+    }
+
+    #[test]
+    fn verify_rejects_tampered_manifest() {
+        let d = sample_dist();
+        let sk = key();
+        let m = build_manifest(d.path(), 1).unwrap();
+        let sig = sign(&m, &sk);
+        let mut t = m.clone();
+        t[5] ^= 1;
+        assert!(!verify(&t, &sig, &sk.verifying_key()));
+    }
+
+    fn signed_dist() -> (tempfile::TempDir, VerifyingKey) {
+        let d = sample_dist();
+        let sk = key();
+        let m = build_manifest(d.path(), 1).unwrap();
+        fs::write(d.path().join(MANIFEST), &m).unwrap();
+        fs::write(d.path().join(SIGNATURE), sign(&m, &sk)).unwrap();
+        (d, sk.verifying_key())
+    }
+
+    #[test]
+    fn verify_dist_accepts_good_dist() {
+        let (d, pk) = signed_dist();
+        verify_dist(d.path(), &pk).unwrap();
+    }
+
+    #[test]
+    fn verify_rejects_unlisted_or_modified_file() {
+        let (d, pk) = signed_dist();
+        fs::write(d.path().join("extra.js"), "evil").unwrap();
+        assert!(verify_dist(d.path(), &pk).is_err());
+        fs::remove_file(d.path().join("extra.js")).unwrap();
+        verify_dist(d.path(), &pk).unwrap();
+        fs::write(d.path().join("index.html"), "tampered").unwrap();
+        assert!(verify_dist(d.path(), &pk).is_err());
+    }
+
+    #[test]
+    fn verify_dist_rejects_wrong_key_and_missing_file() {
+        let (d, _) = signed_dist();
+        let other = SigningKey::from_bytes(&[9u8; 32]).verifying_key();
+        assert!(verify_dist(d.path(), &other).is_err());
+        let (d, pk) = signed_dist();
+        fs::remove_file(d.path().join("a/c.js")).unwrap();
+        assert!(verify_dist(d.path(), &pk).is_err());
+    }
+
+    #[test]
+    fn keygen_writes_files_and_refuses_overwrite() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("rel");
+        let pk = generate_keypair(&out).unwrap();
+        let sk = load_signing_key(&d.path().join("rel.key")).unwrap();
+        assert_eq!(sk.verifying_key(), pk);
+        assert_eq!(fs::read(d.path().join("rel.pub")).unwrap(), pk.to_bytes());
+        assert_eq!(fs::read(d.path().join("rel.key")).unwrap().len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(d.path().join("rel.key"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(load_verifying_key(&d.path().join("rel.pub")).unwrap(), pk);
+        assert!(generate_keypair(&out).is_err());
+    }
+}
