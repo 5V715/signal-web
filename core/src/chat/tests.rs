@@ -129,6 +129,26 @@ fn malformed_frames_are_reported_and_non_binary_ignored() {
 }
 
 #[test]
+fn response_without_status_is_malformed() {
+    let mut c = ChatConnection::new(0);
+    let f = Frame::Binary(
+        WebSocketMessage {
+            r#type: Some(2),
+            request: None,
+            response: Some(WebSocketResponseMessage {
+                id: Some(1),
+                status: None,
+                message: None,
+                headers: vec![],
+                body: None,
+            }),
+        }
+        .encode_to_vec(),
+    );
+    assert!(matches!(&c.on_frame(f)[..], [ChatEvent::Malformed(_)]));
+}
+
+#[test]
 fn keepalive_every_30s() {
     let mut c = ChatConnection::new(1_000);
     assert!(c.keepalive_due(30_999).is_none());
@@ -265,6 +285,7 @@ struct FakeServer {
     conn: ServerConnection,
     io: Pipe,
     plain: Vec<u8>,
+    hold: Option<Vec<u8>>,
 }
 
 impl FakeServer {
@@ -283,6 +304,7 @@ impl FakeServer {
             conn: ServerConnection::new(Arc::new(cfg)).unwrap(),
             io,
             plain: Vec::new(),
+            hold: None,
         }
     }
 
@@ -291,8 +313,14 @@ impl FakeServer {
         while self.conn.wants_write() {
             self.conn.write_tls(&mut out).unwrap();
         }
-        if !out.is_empty() {
-            let _ = self.io.tx.unbounded_send(out);
+        if out.is_empty() {
+            return;
+        }
+        match &mut self.hold {
+            Some(h) => h.extend_from_slice(&out),
+            None => {
+                let _ = self.io.tx.unbounded_send(out);
+            }
         }
     }
 
@@ -302,16 +330,17 @@ impl FakeServer {
         let data = self.io.rx.lock().await.next().await;
         let Some(data) = data else { return false };
         let mut s = &data[..];
+        let mut buf = [0u8; 4096];
         while !s.is_empty() {
             self.conn.read_tls(&mut s).unwrap();
             self.conn.process_new_packets().unwrap();
-        }
-        let mut buf = [0u8; 4096];
-        loop {
-            match self.conn.reader().read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => self.plain.extend_from_slice(&buf[..n]),
-                Err(_) => break,
+            // rustls buffers little plaintext: drain after every step.
+            loop {
+                match self.conn.reader().read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => self.plain.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
             }
         }
         self.flush();
@@ -351,6 +380,12 @@ impl FakeServer {
             }
             len = u16::from_be_bytes([self.plain[2], self.plain[3]]) as usize;
             hdr = 4;
+        } else if len == 127 {
+            if !self.need(10).await {
+                return None;
+            }
+            len = u64::from_be_bytes(self.plain[2..10].try_into().unwrap()) as usize;
+            hdr = 10;
         }
         if !self.need(hdr + 4 + len).await {
             return None;
@@ -366,14 +401,31 @@ impl FakeServer {
     }
 
     fn write_plain(&mut self, data: &[u8]) {
-        self.conn.writer().write_all(data).unwrap();
-        self.flush();
+        for chunk in data.chunks(16 * 1024) {
+            self.conn.writer().write_all(chunk).unwrap();
+            self.flush();
+        }
+    }
+
+    /// Start collecting server output instead of sending it.
+    fn hold(&mut self) {
+        self.hold = Some(Vec::new());
+    }
+
+    /// Send everything collected since `hold()` as ONE transport chunk.
+    fn release(&mut self) {
+        if let Some(h) = self.hold.take() {
+            let _ = self.io.tx.unbounded_send(h);
+        }
     }
 
     fn write_ws(&mut self, payload: &[u8]) {
         let mut f = vec![0x82];
         if payload.len() < 126 {
             f.push(payload.len() as u8);
+        } else if payload.len() > 0xffff {
+            f.push(127);
+            f.extend_from_slice(&(payload.len() as u64).to_be_bytes());
         } else {
             f.push(126);
             f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
@@ -422,6 +474,26 @@ fn hdrs() -> Vec<(String, String)> {
     vec![("X-Test".to_string(), "1".to_string())]
 }
 
+/// Client transport that logs, at each send, how many recvs had completed.
+struct Spy {
+    inner: Pipe,
+    recvs: Cell<usize>,
+    sends: Rc<RefCell<Vec<usize>>>,
+}
+
+#[async_trait(?Send)]
+impl Transport for Spy {
+    async fn send(&self, data: &[u8]) -> Result<(), CoreError> {
+        self.sends.borrow_mut().push(self.recvs.get());
+        self.inner.send(data).await
+    }
+    async fn recv(&self) -> Result<Option<Vec<u8>>, CoreError> {
+        let r = self.inner.recv().await;
+        self.recvs.set(self.recvs.get() + 1);
+        r
+    }
+}
+
 type Ack = (Option<u64>, Option<u32>);
 type DriverResult = Rc<RefCell<Option<Result<(), CoreError>>>>;
 
@@ -431,21 +503,43 @@ where
     F: FnOnce(FakeServer) -> Fut + 'static,
     Fut: std::future::Future<Output = ()> + 'static,
 {
+    let (chat, done, _) = start_spy(sp, clock, server_fn).await;
+    (chat, done)
+}
+
+/// Like `start`, also returning the client's send log (recv count at each send,
+/// cleared once connected).
+async fn start_spy<F, Fut>(
+    sp: &LocalSpawner,
+    clock: &FakeClock,
+    server_fn: F,
+) -> (Chat, DriverResult, Rc<RefCell<Vec<usize>>>)
+where
+    F: FnOnce(FakeServer) -> Fut + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
     let pki = make_pki(HOST);
+    let sends: Rc<RefCell<Vec<usize>>> = Rc::default();
     let (c, s) = pipe();
     sp.spawn_local(server_fn(FakeServer::new(&pki, s))).unwrap();
     let roots = Roots::Custom(vec![pki.ca_der.clone()]);
+    let spy = Spy {
+        inner: c,
+        recvs: Cell::new(0),
+        sends: sends.clone(),
+    };
     let (chat, driver) =
-        connect_with_roots(c, clock.clone(), HOST, "/v1/websocket/", &hdrs(), roots)
+        connect_with_roots(spy, clock.clone(), HOST, "/v1/websocket/", &hdrs(), roots)
             .await
             .expect("connect");
+    sends.borrow_mut().clear();
     let done: DriverResult = Rc::default();
     let done2 = done.clone();
     sp.spawn_local(async move {
         *done2.borrow_mut() = Some(driver.run().await);
     })
     .unwrap();
-    (chat, done)
+    (chat, done, sends)
 }
 
 fn req_msg(id: u64, verb: &str, path: &str, body: &[u8]) -> WebSocketMessage {
@@ -603,4 +697,91 @@ fn keepalive_timeout_ends_driver() {
         matches!(r, Err(CoreError::Network(ref m)) if m == "keepalive timeout"),
         "{r:?}"
     );
+}
+
+#[test]
+fn acks_are_not_starved_by_an_incoming_burst() {
+    const BURST: u64 = 200;
+    let mut pool = LocalPool::new();
+    let sp = pool.spawner();
+    let clock = FakeClock::default();
+    let sends = pool.run_until(async {
+        let (chat, _done, sends) = start_spy(&sp, &clock, |mut s| async move {
+            s.upgrade().await;
+            for i in 0..BURST {
+                s.send_msg(req_msg(1000 + i, "PUT", "/api/v1/message", b"e"));
+            }
+            while s.read_ws().await.is_some() {}
+        })
+        .await;
+        // Queued before the driver first runs, with the whole burst already pending.
+        chat.respond(1, 200).await.unwrap();
+        (chat, sends)
+    });
+    let (_chat, sends) = sends;
+    pool.run_until_stalled();
+    let log = sends.borrow();
+    assert!(!log.is_empty(), "ack was never sent");
+    assert!(
+        (log[0] as u64) < BURST / 4,
+        "ack went out only after {} of {BURST} burst chunks were read",
+        log[0]
+    );
+}
+
+#[test]
+fn large_request_body_round_trips() {
+    let body: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let expect = body.clone();
+    let mut pool = LocalPool::new();
+    let sp = pool.spawner();
+    let clock = FakeClock::default();
+    let resp = pool.run_until(async {
+        let (chat, done) = start(&sp, &clock, |mut s| async move {
+            s.upgrade().await;
+            let r = s.read_msg().await.unwrap().request.unwrap();
+            let b = r.body.unwrap();
+            s.send_msg(resp_msg(r.id.unwrap(), 200, &b));
+            while s.read_ws().await.is_some() {}
+        })
+        .await;
+        let resp = chat
+            .request("PUT", "/v1/big", vec![], Some(body))
+            .await
+            .unwrap();
+        assert!(done.borrow().is_none(), "driver must survive big frames");
+        resp
+    });
+    assert_eq!(resp.status, 200);
+    assert!(resp.body == expect, "echoed body differs");
+}
+
+#[test]
+fn single_20mib_transport_chunk_of_many_frames() {
+    const N: usize = 2000;
+    let body = vec![7u8; 10 * 1024];
+    let mut pool = LocalPool::new();
+    let sp = pool.spawner();
+    let clock = FakeClock::default();
+    let got = pool.run_until(async {
+        let (chat, done) = start(&sp, &clock, move |mut s| async move {
+            s.upgrade().await;
+            s.hold();
+            for i in 0..N {
+                s.send_msg(req_msg(i as u64, "PUT", "/api/v1/message", &body));
+            }
+            s.release();
+            while s.read_ws().await.is_some() {}
+        })
+        .await;
+        let mut incoming = chat.incoming().unwrap();
+        let mut got = 0;
+        while got < N {
+            incoming.next().await.expect("stream ended early");
+            got += 1;
+        }
+        assert!(done.borrow().is_none(), "driver died: {:?}", done.borrow());
+        got
+    });
+    assert_eq!(got, N);
 }

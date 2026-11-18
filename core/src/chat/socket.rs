@@ -18,6 +18,10 @@ use std::rc::Rc;
 
 /// Largest slice handed to the ws codec per `push`.
 const PUSH_CHUNK: usize = 1024 * 1024;
+/// Largest plaintext handed to TLS per `write_app` (TLS caps queued output at 1 MiB).
+const WRITE_CHUNK: usize = 256 * 1024;
+/// Largest ciphertext fed to TLS per `feed_network`, so plaintext stays bounded.
+const FEED_CHUNK: usize = 256 * 1024;
 const REQUEST_TIMEOUT_MS: u64 = 30_000;
 
 fn closed() -> CoreError {
@@ -114,7 +118,10 @@ impl Chat {
         self.incoming.borrow_mut().take()
     }
 
-    /// Answer a server request received via [`Self::incoming`].
+    /// Answer a server request received via [`Self::incoming`]. Resolves once
+    /// the ack is queued for the driver, not when it has been written; if the
+    /// connection dies first the server may redeliver, so handlers must
+    /// tolerate duplicates.
     pub async fn respond(&self, id: u64, status: u16) -> Result<(), CoreError> {
         self.cmd
             .unbounded_send(Command::Respond { id, status })
@@ -158,6 +165,9 @@ async fn flush<T: Transport>(tls: &mut TlsStream, transport: &T) -> Result<(), C
 }
 
 /// Handshake over `transport` and return the handle plus the driver future.
+///
+/// There is no handshake timeout here: the caller should race this future
+/// against a [`Clock`] timer and drop it on expiry.
 pub async fn connect<T: Transport, C: Clock + 'static>(
     transport: T,
     clock: C,
@@ -253,8 +263,11 @@ enum Wake<R> {
 impl Core {
     async fn send_frame<T: Transport>(&mut self, t: &T, f: &Frame) -> Result<(), CoreError> {
         let bytes = self.codec.encode(f)?;
-        self.tls.write_app(&bytes)?;
-        flush(&mut self.tls, t).await
+        for chunk in bytes.chunks(WRITE_CHUNK) {
+            self.tls.write_app(chunk)?;
+            flush(&mut self.tls, t).await?;
+        }
+        Ok(())
     }
 
     /// Decode and act on every complete ws frame. Ok(true) = peer closed.
@@ -322,25 +335,41 @@ impl Core {
         t: &T,
         data: Option<Vec<u8>>,
     ) -> Result<bool, CoreError> {
-        let eof = data.is_none();
-        match data {
-            Some(d) => self.tls.feed_network(&d)?,
-            None => self.tls.feed_eof()?,
+        let Some(data) = data else {
+            self.tls.feed_eof()?;
+            // Drain whatever was buffered; a truncation surfaces as an error here.
+            let plain = self.tls.read_app()?;
+            let closed = self.push_and_drain(t, &plain).await?;
+            let _ = flush(&mut self.tls, t).await;
+            return if closed || self.tls.is_closed() {
+                Ok(true)
+            } else {
+                Err(CoreError::Network("tunnel closed".into()))
+            };
+        };
+        for slice in data.chunks(FEED_CHUNK) {
+            self.tls.feed_network(slice)?;
+            let plain = self.tls.read_app()?;
+            flush(&mut self.tls, t).await?;
+            if self.push_and_drain(t, &plain).await? {
+                return Ok(true);
+            }
         }
-        let plain = self.tls.read_app()?;
+        Ok(self.tls.is_closed())
+    }
+
+    /// Push plaintext into the codec in <= 1 MiB chunks, handling frames after
+    /// each chunk. Ok(true) = peer closed the chat.
+    async fn push_and_drain<T: Transport>(
+        &mut self,
+        t: &T,
+        plain: &[u8],
+    ) -> Result<bool, CoreError> {
         for chunk in plain.chunks(PUSH_CHUNK) {
             self.codec.push(chunk)?;
-        }
-        flush(&mut self.tls, t).await?;
-        let peer_closed = self.drain_frames(t).await?;
-        if peer_closed {
-            return Ok(true);
-        }
-        if self.tls.is_closed() {
-            return Ok(true);
-        }
-        if eof {
-            return Err(CoreError::Network("tunnel closed".into()));
+            if self.drain_frames(t).await? {
+                return Ok(true);
+            }
         }
         Ok(false)
     }
@@ -409,8 +438,10 @@ impl<T: Transport, C: Clock> ChatDriver<T, C> {
             let wake = {
                 let mut sleep = clock.sleep_ms(core.conn.next_wakeup_ms(now)).fuse();
                 futures::select_biased! {
-                    r = recv => Wake::Net(r),
+                    // Commands first: acks and requests must not starve behind a
+                    // long run of ready network input.
                     c = cmd_rx.next() => Wake::Cmd(c),
+                    r = recv => Wake::Net(r),
                     _ = sleep => Wake::Tick,
                 }
             };

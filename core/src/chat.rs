@@ -134,8 +134,10 @@ impl ChatConnection {
             let Some(id) = r.id else {
                 return vec![ChatEvent::Malformed("response missing id".into())];
             };
-            let Ok(status) = u16::try_from(r.status.unwrap_or(0)) else {
-                return vec![ChatEvent::Malformed("response status out of range".into())];
+            let Some(Ok(status)) = r.status.map(u16::try_from) else {
+                return vec![ChatEvent::Malformed(
+                    "response status missing or out of range".into(),
+                )];
             };
             if self.keepalive.is_some_and(|(kid, _)| kid == id) {
                 self.keepalive = None;
