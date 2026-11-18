@@ -1,0 +1,450 @@
++ sudo apt-get update
+Get:1 file:/etc/apt/apt-mirrors.txt Mirrorlist [144 B]
+Get:5 https://packages.microsoft.com/ubuntu/26.04/prod resolute InRelease [3964 B]
+Hit:2 http://azure.archive.ubuntu.com/ubuntu resolute InRelease
+Get:3 http://azure.archive.ubuntu.com/ubuntu resolute-updates InRelease [137 kB]
+Get:4 http://azure.archive.ubuntu.com/ubuntu resolute-backports InRelease [137 kB]
+Get:6 http://azure.archive.ubuntu.com/ubuntu resolute-security InRelease [137 kB]
+Get:7 https://packages.microsoft.com/ubuntu/26.04/prod resolute/main amd64 Packages [165 kB]
+Get:8 https://packages.microsoft.com/ubuntu/26.04/prod resolute/main arm64 Packages [151 kB]
+Get:9 http://azure.archive.ubuntu.com/ubuntu resolute-updates/main amd64v3 Packages [874 kB]
+Get:10 http://azure.archive.ubuntu.com/ubuntu resolute-updates/main Translation-en [196 kB]
+Get:11 http://azure.archive.ubuntu.com/ubuntu resolute-updates/universe amd64v3 Packages [391 kB]
+Get:12 http://azure.archive.ubuntu.com/ubuntu resolute-updates/universe Translation-en [123 kB]
+Get:13 http://azure.archive.ubuntu.com/ubuntu resolute-security/main amd64v3 Packages [719 kB]
+Get:14 http://azure.archive.ubuntu.com/ubuntu resolute-security/main Translation-en [157 kB]
+Get:15 http://azure.archive.ubuntu.com/ubuntu resolute-security/universe amd64v3 Packages [221 kB]
+Get:16 http://azure.archive.ubuntu.com/ubuntu resolute-security/universe Translation-en [72.6 kB]
+Get:17 http://azure.archive.ubuntu.com/ubuntu resolute-security/restricted amd64v3 Packages [590 kB]
+Get:18 http://azure.archive.ubuntu.com/ubuntu resolute-security/restricted Translation-en [122 kB]
+Fetched 4196 kB in 1s (6878 kB/s)
+Reading package lists...
++ sudo apt-get install -y clang
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Solving dependencies...
+The following NEW packages will be installed:
+  clang
+0 upgraded, 1 newly installed, 0 to remove and 29 not upgraded.
+Need to get 3904 B of archives.
+After this operation, 21.5 kB of additional disk space will be used.
+Get:1 file:/etc/apt/apt-mirrors.txt Mirrorlist [144 B]
+Get:2 http://azure.archive.ubuntu.com/ubuntu resolute/universe amd64v3 clang amd64 1:21.1.6-71 [3904 B]
+Fetched 3904 B in 0s (62.3 kB/s)
+Selecting previously unselected package clang.
+(Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 213946 files and directories currently installed.)
+Preparing to unpack .../clang_1%3a21.1.6-71_amd64v3.deb ...
+Unpacking clang (1:21.1.6-71) ...
+Setting up clang (1:21.1.6-71) ...
+Processing triggers for man-db (2.13.1-1build1) ...
+Not building database; man-db/auto-update is not 'true'.
+
+Running kernel seems to be up-to-date.
+
+Restarting services...
+
+Service restarts being deferred:
+ systemctl restart hosted-compute-agent.service
+
+No containers need to be restarted.
+
+No user sessions are running outdated binaries.
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
++ rustup target add wasm32-unknown-unknown
+info: downloading component rust-std
++ cargo check -p signal-web-core --target wasm32-unknown-unknown
+    Updating crates.io index
+    Updating git repository `https://github.com/signalapp/libsignal`
+    Updating git repository `https://github.com/signalapp/SparsePostQuantumRatchet.git`
+ Downloading crates ...
+  Downloaded aead v0.5.2
+  Downloaded aead v0.6.1
+  Downloaded cbc v0.2.1
+  Downloaded const-oid v0.10.3
+  Downloaded hpke-rs v0.7.0
+  Downloaded libcrux-macros v0.0.3
+  Downloaded aes v0.8.4
+  Downloaded slab v0.4.12
+  Downloaded libcrux-sha2 v0.0.8
+  Downloaded base64ct v1.8.3
+  Downloaded thiserror v2.0.21
+  Downloaded cmov v0.5.4
+  Downloaded libcrux-platform v0.0.3
+  Downloaded sha2 v0.10.9
+  Downloaded libcrux-intrinsics v0.0.8
+  Downloaded block-padding v0.4.2
+  Downloaded polyval v0.6.2
+  Downloaded block-buffer v0.10.4
+  Downloaded block-buffer v0.12.1
+  Downloaded cc v1.11.2
+  Downloaded cipher v0.4.4
+  Downloaded zeroize_derive v1.5.0
+  Downloaded ctr v0.9.2
+  Downloaded opaque-debug v0.3.1
+  Downloaded rand v0.9.5
+  Downloaded bumpalo v3.20.4
+  Downloaded num_enum_derive v0.7.6
+  Downloaded rustls v0.23.46
+  Downloaded serde_json v1.0.154
+  Downloaded wasm-bindgen v0.2.130
+  Downloaded zerocopy-derive v0.8.63
+  Downloaded cfg-if v1.0.5
+  Downloaded chacha20 v0.10.2
+  Downloaded cipher v0.5.2
+  Downloaded const-str v1.1.0
+  Downloaded cpufeatures v0.3.1
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded ctr v0.10.1
+  Downloaded embedded-io v0.6.1
+  Downloaded errno v0.3.15
+  Downloaded getrandom v0.2.17
+  Downloaded libcrux-ml-kem v0.0.10
+  Downloaded num_enum v0.7.6
+  Downloaded once_cell v1.21.4
+  Downloaded ppv-lite86 v0.2.21
+  Downloaded prettyplease v0.3.0
+  Downloaded prost-derive v0.14.6
+  Downloaded quote v1.0.47
+  Downloaded rand_core v0.9.5
+  Downloaded rand_core v0.10.1
+  Downloaded regex-syntax v0.8.11
+  Downloaded rustc_version v0.4.1
+  Downloaded rustls-webpki v0.103.17
+  Downloaded rustversion v1.0.23
+  Downloaded serde_core v1.0.229
+  Downloaded sha2 v0.11.1
+  Downloaded untrusted v0.9.0
+  Downloaded base64 v0.22.1
+  Downloaded generic-array v0.14.7
+  Downloaded pin-project-lite v0.2.17
+  Downloaded polyval v0.7.3
+  Downloaded rand v0.8.8
+  Downloaded rand v0.10.4
+  Downloaded rand_chacha v0.3.1
+  Downloaded sha1 v0.10.7
+  Downloaded assert_matches v1.5.0
+  Downloaded bitflags v2.13.2
+  Downloaded digest v0.10.7
+  Downloaded equivalent v1.0.3
+  Downloaded sorted-vec v0.8.11
+  Downloaded zmij v1.0.23
+  Downloaded foldhash v0.1.5
+  Downloaded futures-task v0.3.34
+  Downloaded proc-macro-crate v3.5.0
+  Downloaded sha1 v0.11.0
+  Downloaded subtle v2.6.1
+  Downloaded universal-hash v0.5.1
+  Downloaded cpubits v0.1.1
+  Downloaded ctutils v0.4.8
+  Downloaded data-encoding v2.11.1
+  Downloaded derive_more v2.1.1
+  Downloaded futures-core v0.3.34
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded crypto-common v0.1.7
+  Downloaded async-trait v0.1.92
+  Downloaded data-encoding-macro-internal v0.1.19
+  Downloaded digest v0.11.3
+  Downloaded find-msvc-tools v0.1.15
+  Downloaded hex v0.4.3
+  Downloaded multimap v0.10.1
+  Downloaded anyhow v1.0.104
+  Downloaded displaydoc v0.2.7
+  Downloaded futures-sink v0.3.34
+  Downloaded cobs v0.3.0
+  Downloaded curve25519-dalek-derive v0.1.1
+  Downloaded either v1.19.0
+  Downloaded ghash v0.5.1
+  Downloaded heck v0.5.0
+  Downloaded inout v0.2.6
+  Downloaded futures-io v0.3.34
+  Downloaded ghash v0.6.0
+  Downloaded percent-encoding v2.3.2
+  Downloaded version_check v0.9.5
+  Downloaded universal-hash v0.6.1
+  Downloaded wasm-bindgen-macro v0.2.130
+  Downloaded wasm-bindgen-shared v0.2.130
+  Downloaded libcrux-hmac v0.0.8
+  Downloaded postcard v1.1.3
+  Downloaded rand_chacha v0.9.0
+  Downloaded rand_core v0.6.4
+  Downloaded tempfile v3.27.0
+  Downloaded thiserror-impl v2.0.21
+  Downloaded toml_datetime v1.1.3+spec-1.1.0
+  Downloaded toml_parser v1.1.5+spec-1.1.0
+  Downloaded zeroize v1.9.2
+  Downloaded libcrux-secrets v0.0.6
+  Downloaded libcrux-traits v0.0.8
+  Downloaded log v0.4.35
+  Downloaded password-hash v0.5.0
+  Downloaded prost v0.14.6
+  Downloaded prost-build v0.14.6
+  Downloaded rustls-pki-types v1.16.0
+  Downloaded semver v1.0.28
+  Downloaded shlex v2.0.1
+  Downloaded unicode-ident v1.0.27
+  Downloaded web-time v1.1.0
+  Downloaded embedded-io v0.4.0
+  Downloaded futures-macro v0.3.34
+  Downloaded libcrux-sha3 v0.0.10
+  Downloaded proc-macro2 v1.0.107
+  Downloaded prost-types v0.14.6
+  Downloaded serde v1.0.229
+  Downloaded serde_derive v1.0.229
+  Downloaded toml_edit v0.25.19+spec-1.1.0
+  Downloaded typenum v1.20.1
+  Downloaded uuid v1.29.3
+  Downloaded rayon-core v1.13.0
+  Downloaded cpufeatures v0.2.17
+  Downloaded data-encoding-macro v0.1.21
+  Downloaded hpke-rs-crypto v0.7.0
+  Downloaded inout v0.1.4
+  Downloaded itoa v1.0.19
+  Downloaded x25519-dalek v3.0.0
+  Downloaded crypto-common v0.2.2
+  Downloaded fastrand v2.5.0
+  Downloaded fixedbitset v0.5.9
+  Downloaded hax-lib-macros v0.5.0
+  Downloaded memchr v2.8.3
+  Downloaded regex v1.13.1
+  Downloaded aes-gcm-siv v0.12.1
+  Downloaded argon2 v0.5.3
+  Downloaded blake2 v0.10.6
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded futures-channel v0.3.34
+  Downloaded futures-executor v0.3.34
+  Downloaded getrandom v0.4.3
+  Downloaded hax-lib-macros v0.3.7
+  Downloaded hmac v0.13.0
+  Downloaded hybrid-array v0.4.15
+  Downloaded libcrux-hacl-rs v0.0.5
+  Downloaded wasm-bindgen-macro-support v0.2.130
+  Downloaded derive-where v1.7.0
+  Downloaded futures v0.3.34
+  Downloaded getrandom v0.3.4
+  Downloaded hmac v0.12.1
+  Downloaded rayon v1.12.0
+  Downloaded webpki-roots v1.0.12
+  Downloaded bytes v1.12.2
+  Downloaded hkdf v0.13.0
+  Downloaded indexmap v2.14.2
+  Downloaded syn v3.0.10
+  Downloaded winnow v1.0.5
+  Downloaded aes v0.9.4
+  Downloaded js-sys v0.3.107
+  Downloaded derive_more-impl v2.1.1
+  Downloaded futures-util v0.3.34
+  Downloaded hashbrown v0.15.5
+  Downloaded hashbrown v0.17.1
+  Downloaded hkdf v0.12.4
+  Downloaded itertools v0.15.0
+  Downloaded aes-gcm v0.10.3
+  Downloaded aho-corasick v1.1.5
+  Downloaded syn v2.0.119
+  Downloaded hax-lib v0.3.7
+  Downloaded zerocopy v0.8.63
+  Downloaded rustix v1.1.6
+  Downloaded curve25519-dalek v5.0.0
+  Downloaded hax-lib v0.5.0
+  Downloaded regex-automata v0.4.18
+  Downloaded ring v0.17.14
+  Downloaded libc v0.2.191
+  Downloaded petgraph v0.8.3
+  Downloaded linux-raw-sys v0.12.1
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling wasm-bindgen-shared v0.2.130
+   Compiling rustversion v1.0.23
+   Compiling syn v3.0.10
+   Compiling syn v2.0.119
+   Compiling bumpalo v3.20.4
+   Compiling wasm-bindgen v0.2.130
+    Checking cfg-if v1.0.5
+   Compiling wasm-bindgen-macro-support v0.2.130
+    Checking typenum v1.20.1
+   Compiling zeroize_derive v1.5.0
+    Checking zeroize v1.9.2
+    Checking futures-sink v0.3.34
+    Checking memchr v2.8.3
+    Checking rand_core v0.10.1
+    Checking futures-core v0.3.34
+    Checking futures-channel v0.3.34
+   Compiling futures-macro v0.3.34
+    Checking slab v0.4.12
+    Checking pin-project-lite v0.2.17
+    Checking futures-task v0.3.34
+    Checking futures-io v0.3.34
+    Checking futures-util v0.3.34
+    Checking hybrid-array v0.4.15
+   Compiling getrandom v0.4.3
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+    Checking subtle v2.6.1
+   Compiling equivalent v1.0.3
+   Compiling anyhow v1.0.104
+   Compiling hashbrown v0.17.1
+   Compiling wasm-bindgen-macro v0.2.130
+   Compiling indexmap v2.14.2
+    Checking block-buffer v0.12.1
+    Checking cmov v0.5.4
+   Compiling either v1.19.0
+   Compiling itertools v0.15.0
+    Checking js-sys v0.3.107
+    Checking crypto-common v0.2.2
+    Checking ctutils v0.4.8
+   Compiling prost-derive v0.14.6
+   Compiling rustix v1.1.6
+   Compiling bitflags v2.13.2
+   Compiling regex-syntax v0.8.11
+   Compiling prettyplease v0.3.0
+   Compiling linux-raw-sys v0.12.1
+   Compiling bytes v1.12.2
+   Compiling foldhash v0.1.5
+   Compiling hashbrown v0.15.5
+   Compiling prost v0.14.6
+    Checking getrandom v0.2.17
+    Checking rand_core v0.6.4
+    Checking crypto-common v0.1.7
+   Compiling regex-automata v0.4.18
+   Compiling once_cell v1.21.4
+   Compiling fastrand v2.5.0
+   Compiling fixedbitset v0.5.9
+   Compiling hax-lib v0.3.7
+   Compiling petgraph v0.8.3
+   Compiling tempfile v3.27.0
+   Compiling regex v1.13.1
+   Compiling prost-types v0.14.6
+   Compiling hax-lib-macros v0.3.7
+   Compiling log v0.4.35
+   Compiling heck v0.5.0
+   Compiling zerocopy v0.8.63
+   Compiling multimap v0.10.1
+    Checking const-oid v0.10.3
+    Checking digest v0.11.3
+   Compiling prost-build v0.14.6
+   Compiling zerocopy-derive v0.8.63
+    Checking block-padding v0.4.2
+    Checking rand v0.10.4
+   Compiling getrandom v0.3.4
+    Checking inout v0.2.6
+    Checking libcrux-secrets v0.0.6
+   Compiling thiserror v2.0.21
+   Compiling semver v1.0.28
+   Compiling libc v0.2.191
+   Compiling rustc_version v0.4.1
+    Checking libcrux-traits v0.0.8
+   Compiling thiserror-impl v2.0.21
+   Compiling find-msvc-tools v0.1.15
+   Compiling libcrux-intrinsics v0.0.8
+   Compiling shlex v2.0.1
+   Compiling cc v1.11.2
+    Checking ppv-lite86 v0.2.21
+    Checking rand_core v0.9.5
+   Compiling curve25519-dalek v5.0.0
+    Checking cipher v0.5.2
+    Checking block-buffer v0.10.4
+   Compiling libcrux-sha3 v0.0.10
+    Checking cpubits v0.1.1
+   Compiling crossbeam-utils v0.8.23
+   Compiling winnow v1.0.5
+   Compiling ring v0.17.14
+   Compiling toml_parser v1.1.5+spec-1.1.0
+    Checking digest v0.10.7
+    Checking libcrux-platform v0.0.3
+    Checking rand_chacha v0.9.0
+   Compiling crossbeam-epoch v0.9.21
+   Compiling toml_datetime v1.1.3+spec-1.1.0
+   Compiling serde_core v1.0.229
+   Compiling toml_edit v0.25.19+spec-1.1.0
+    Checking rand v0.9.5
+    Checking sha2 v0.11.1
+    Checking hmac v0.13.0
+    Checking universal-hash v0.6.1
+   Compiling libcrux-macros v0.0.3
+   Compiling derive_more-impl v2.1.1
+   Compiling crossbeam-deque v0.8.8
+    Checking derive_more v2.1.1
+    Checking libcrux-hacl-rs v0.0.5
+    Checking polyval v0.7.3
+    Checking hkdf v0.13.0
+    Checking x25519-dalek v3.0.0
+   Compiling proc-macro-crate v3.5.0
+    Checking aes v0.9.4
+    Checking web-time v1.1.0
+    Checking inout v0.1.4
+    Checking libsignal-debug v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+   Compiling displaydoc v0.2.7
+   Compiling libcrux-ml-kem v0.0.10
+    Checking uuid v1.29.3
+   Compiling serde v1.0.229
+   Compiling rayon-core v1.13.0
+   Compiling hax-lib v0.5.0
+    Checking libsignal-core v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+    Checking cipher v0.4.4
+    Checking rustls-pki-types v1.16.0
+    Checking libcrux-sha2 v0.0.8
+   Compiling num_enum_derive v0.7.6
+    Checking cbc v0.2.1
+    Checking ctr v0.10.1
+    Checking hpke-rs-crypto v0.7.0
+   Compiling spqr v1.7.0 (https://github.com/signalapp/SparsePostQuantumRatchet.git?tag=v1.7.0#3a69df8f)
+    Checking universal-hash v0.5.1
+   Compiling serde_derive v1.0.229
+   Compiling hax-lib-macros v0.5.0
+   Compiling zmij v1.0.23
+   Compiling data-encoding v2.11.1
+    Checking untrusted v0.9.0
+    Checking opaque-debug v0.3.1
+    Checking polyval v0.6.2
+   Compiling data-encoding-macro-internal v0.1.19
+    Checking num_enum v0.7.6
+    Checking hpke-rs v0.7.0
+    Checking libcrux-hmac v0.0.8
+    Checking ghash v0.6.0
+    Checking aead v0.6.1
+   Compiling libsignal-provisioning v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+   Compiling libsignal-protocol v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+    Checking sha1 v0.11.0
+    Checking base64ct v1.8.3
+   Compiling serde_json v1.0.154
+    Checking sorted-vec v0.8.11
+   Compiling rustls v0.23.46
+    Checking data-encoding-macro v0.1.21
+    Checking password-hash v0.5.0
+    Checking signal-crypto v0.1.0 (https://github.com/signalapp/libsignal?tag=v0.108.1#8bb22ec0)
+    Checking aes-gcm-siv v0.12.1
+    Checking rayon v1.12.0
+    Checking rustls-webpki v0.103.17
+    Checking ghash v0.5.1
+    Checking aes v0.8.4
+    Checking ctr v0.9.2
+    Checking hmac v0.12.1
+    Checking blake2 v0.10.6
+    Checking cobs v0.3.0
+    Checking rand_chacha v0.3.1
+   Compiling signal-web-core v0.1.0 (/home/runner/work/signal-web/signal-web/core)
+    Checking aead v0.5.2
+   Compiling derive-where v1.7.0
+   Compiling async-trait v0.1.92
+    Checking assert_matches v1.5.0
+    Checking itoa v1.0.19
+    Checking const-str v1.1.0
+    Checking hex v0.4.3
+    Checking aes-gcm v0.10.3
+    Checking rand v0.8.8
+    Checking postcard v1.1.3
+    Checking argon2 v0.5.3
+    Checking hkdf v0.12.4
+    Checking webpki-roots v1.0.12
+    Checking sha2 v0.10.9
+    Checking sha1 v0.10.7
+    Checking futures v0.3.34
+    Checking percent-encoding v2.3.2
+    Checking base64 v0.22.1
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 28s
++ '[' '!' -d core/src/wasm ']'
++ echo 'NOTICE: core/src/wasm does not exist yet; skipping wasm-pack build'
+NOTICE: core/src/wasm does not exist yet; skipping wasm-pack build
++ exit 0
