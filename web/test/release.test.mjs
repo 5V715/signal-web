@@ -153,9 +153,9 @@ test("responses_carry_signed_headers_only", async () => {
   assert.deepEqual(got, want);
   assert.equal(res.status, 200);
   assert.equal(await res.text(), "js");
-  // A signed Content-Type wins over the table; nothing else is ever added.
-  const m2 = { ...m, headers: { ...m.headers, "Content-Type": "text/plain" } };
-  assert.equal(buildResponse("app.js", rel.bodies["app.js"], m2).headers.get("content-type"), "text/plain");
+  // Even a (rejected-by-parse) signed Content-Type can't override the table.
+  const m2 = { ...m, headers: { ...m.headers, "Content-Type": "text/html" } };
+  assert.equal(buildResponse("app.js", rel.bodies["app.js"], m2).headers.get("content-type"), "text/javascript; charset=utf-8");
   // Server-supplied headers (none in API) can't leak: unknown ext gets octet-stream
   assert.equal(contentTypeFor("foo.unknown"), "application/octet-stream");
   assert.equal(contentTypeFor("a.wasm"), "application/wasm");
@@ -167,15 +167,13 @@ async function serving() {
   const caches = new FakeCaches(), meta = memoryMeta();
   await installRelease({ fetchFn: server(rel), caches, meta, publicKeyB64: pubB64 });
   const release = await loadRelease({ caches, meta, publicKeyB64: pubB64 });
-  const net = [];
-  const fetchFn = async (u, i) => { net.push([String(u), i]); return new Response("net"); };
-  const req = (path, method = "GET", origin = ORIGIN) => ({ url: origin + path, method });
-  const h = (path, method, origin) => handleRequest(req(path, method, origin), { release, origin: ORIGIN, fetchFn });
-  return { h, net, release };
+  const h = (path, method = "GET", origin = ORIGIN, extra = {}) =>
+    handleRequest({ url: origin + path, method, ...extra }, { release, origin: ORIGIN });
+  return { h, rel };
 }
 
 test("fetch_routing", async () => {
-  const { h, net } = await serving();
+  const { h, rel } = await serving();
   let r = await h("/");
   assert.equal(await r.text(), "<app>");
   assert.equal(r.headers.get("cross-origin-embedder-policy"), "require-corp");
@@ -184,24 +182,84 @@ test("fetch_routing", async () => {
   assert.equal(r.headers.get("content-type"), "text/css; charset=utf-8");
   r = await h("/app.js", "HEAD"); assert.equal(r.status, 200); assert.equal(await r.text(), "");
 
-  for (const [p, m] of [["/missing", "GET"], ["/app.js", "POST"], ["/index-app.html/../x", "GET"], ["/%61pp.js", "GET"], ["/manifest.json.bak", "GET"]]) {
+  for (const [p, m] of [["/missing", "GET"], ["/app.js", "POST"], ["/index-app.html/../x", "GET"], ["/%61pp.js", "GET"], ["/manifest.json.bak", "GET"], ["/manifest.json", "POST"]]) {
     r = await h(p, m);
     assert.equal(r.status, 404, p + m);
     assert.equal(r.headers.get("content-security-policy"), HEADERS["Content-Security-Policy"]);
   }
-  assert.equal(net.length, 0);
-
-  r = await h("/manifest.json");
-  assert.equal(await r.text(), "net");
-  assert.equal(net[0][0], ORIGIN + "/manifest.json");
-  assert.equal(net[0][1].cache, "no-store");
-  await h("/manifest.sig");
-  assert.equal(net.length, 2);
-
-  assert.equal(await h("/tunnel?host=chat.signal.org&port=443"), null);
-  assert.equal(net.length, 2);
-
   r = await h("/app.js", "GET", "https://evil.test");
   assert.equal(r.type, "error");
-  assert.equal(net.length, 2);
+});
+
+test("tunnel_is_404_in_sw", async () => {
+  const { h } = await serving();
+  const r = await h("/tunnel?host=chat.signal.org&port=443");
+  assert.equal(r.status, 404);
+  assert.equal(r.headers.get("content-type"), "text/plain; charset=utf-8");
+});
+
+test("manifest_served_from_verified_cache_never_navigation", async () => {
+  const { h, rel } = await serving();
+  let r = await h("/manifest.json", "GET", ORIGIN, { mode: "cors", destination: "" });
+  assert.equal(r.status, 200);
+  assert.deepEqual(new Uint8Array(await r.arrayBuffer()), rel.manifestBytes);
+  assert.equal(r.headers.get("content-type"), "application/json");
+  assert.equal(r.headers.get("content-security-policy"), HEADERS["Content-Security-Policy"]);
+  r = await h("/manifest.sig", "GET", ORIGIN, { mode: "cors" });
+  assert.deepEqual(new Uint8Array(await r.arrayBuffer()), rel.sig);
+  for (const p of ["/manifest.json", "/manifest.sig"]) {
+    assert.equal((await h(p, "GET", ORIGIN, { mode: "navigate" })).status, 404);
+    assert.equal((await h(p, "GET", ORIGIN, { destination: "iframe" })).status, 404);
+  }
+});
+
+function fakeLocks() {
+  let tail = Promise.resolve();
+  const l = { calls: 0, request(name, cb) { l.calls++; const p = tail.then(() => cb()); tail = p.catch(() => {}); return p; } };
+  return l;
+}
+
+test("installs_serialised_through_lock", async () => {
+  const { rel, pubB64 } = await setup(1);
+  const caches = new FakeCaches(), meta = memoryMeta(), locks = fakeLocks();
+  const fetchFn = server(rel);
+  const rs = await Promise.all([1, 2, 3].map(() => installRelease({ fetchFn, caches, meta, publicKeyB64: pubB64, locks })));
+  assert.deepEqual(rs.map((r) => r.status).sort(), ["installed", "not-upgrade", "not-upgrade"]);
+  assert.equal(locks.calls, 3);
+  await activateStaged({ caches, meta, hasClients: false, locks });
+  assert.equal(locks.calls, 4);
+});
+
+test("pinned_version_reinstalled_when_cache_damaged", async () => {
+  const { rel, pubB64 } = await setup(2);
+  const caches = new FakeCaches(), meta = memoryMeta();
+  await installRelease({ fetchFn: server(rel), caches, meta, publicKeyB64: pubB64 });
+  const c = await caches.open(RELEASE_CACHE_PREFIX + "2");
+  c.m.delete("/app.js"); // half-evicted
+  const r = await installRelease({ fetchFn: server(rel), caches, meta, publicKeyB64: pubB64 });
+  assert.equal(r.status, "repaired");
+  assert.equal(new TextDecoder().decode(c.m.get("/app.js")), "js");
+  assert.equal((await installRelease({ fetchFn: server(rel), caches, meta, publicKeyB64: pubB64 })).status, "not-upgrade");
+  // wholly evicted cache too
+  await caches.delete(RELEASE_CACHE_PREFIX + "2");
+  assert.equal((await installRelease({ fetchFn: server(rel), caches, meta, publicKeyB64: pubB64 })).status, "repaired");
+});
+
+test("same_version_different_manifest_refused", async () => {
+  const { priv, pubB64, rel } = await setup(2);
+  const caches = new FakeCaches(), meta = memoryMeta();
+  await installRelease({ fetchFn: server(rel), caches, meta, publicKeyB64: pubB64 });
+  const alt = await makeRelease(priv, { ...CONTENT, "app.js": "evil" }, 2);
+  await assert.rejects(installRelease({ fetchFn: server(alt), caches, meta, publicKeyB64: pubB64 }), /differs/);
+});
+
+test("prune_only_older_than_current", async () => {
+  const { priv, pubB64, rel } = await setup(1);
+  const caches = new FakeCaches(), meta = memoryMeta();
+  await installRelease({ fetchFn: server(rel), caches, meta, publicKeyB64: pubB64 });
+  await installRelease({ fetchFn: server(await makeRelease(priv, CONTENT, 2)), caches, meta, publicKeyB64: pubB64 });
+  await caches.open(RELEASE_CACHE_PREFIX + "9"); // newer than current (e.g. someone else's)
+  await caches.open("unrelated");
+  await activateStaged({ caches, meta, hasClients: false });
+  assert.deepEqual((await caches.keys()).sort(), ["release-2", "release-9", "unrelated"]);
 });

@@ -32,12 +32,12 @@ export function contentTypeFor(path) {
 
 /**
  * Build a response whose headers are exactly the signed manifest headers plus
- * a Content-Type (from the fixed table, unless the manifest signs its own).
+ * a Content-Type from the fixed table.
  */
 export function buildResponse(path, bytes, manifest, { status = 200, head = false } = {}) {
   const headers = new Headers();
   for (const [k, v] of Object.entries(manifest.headers)) headers.set(k, v);
-  if (!headers.has("content-type")) headers.set("Content-Type", contentTypeFor(path));
+  headers.set("Content-Type", contentTypeFor(path)); // fixed table; manifests may not sign one
   return new Response(head ? null : bytes, { status, headers });
 }
 
@@ -81,116 +81,174 @@ export function idbMeta(idb = globalThis.indexedDB) {
 
 // ---- install / activate -------------------------------------------------
 
+export const INSTALL_LOCK = "signal-web-sw-install";
+let fallbackChain = Promise.resolve();
+
+/** Serialise install/activate across SW instances (Web Lock), else in-process. */
+export function withLock(locks, fn) {
+  if (locks && typeof locks.request === "function") return locks.request(INSTALL_LOCK, fn);
+  const p = fallbackChain.then(fn, fn);
+  fallbackChain = p.catch(() => {});
+  return p;
+}
+
+const versionOf = (name) => (name.startsWith(RELEASE_CACHE_PREFIX) && /^\d+$/.test(name.slice(RELEASE_CACHE_PREFIX.length))
+  ? Number(name.slice(RELEASE_CACHE_PREFIX.length)) : null);
+
 async function fetchOk(fetchFn, url) {
   const res = await fetchFn(url, { cache: "no-store" });
   if (!res.ok) throw new Error(`fetch ${url} failed: ${res.status}`);
   return new Uint8Array(await res.arrayBuffer());
 }
 
+async function cacheHealthy(cache, manifest, manifestBytes) {
+  try {
+    const m = await cache.match(MANIFEST_PATH);
+    if (!m || (await sha256Hex(new Uint8Array(await m.arrayBuffer()))) !== (await sha256Hex(manifestBytes))) return false;
+    if (!(await cache.match(SIG_PATH))) return false;
+    for (const path of Object.keys(manifest.files)) {
+      const hit = await cache.match("/" + path);
+      if (!hit || !(await checkFile(path, new Uint8Array(await hit.arrayBuffer()), manifest))) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function fill(cache, fetchFn, manifest, manifestBytes, sig) {
+  await Promise.all(
+    Object.keys(manifest.files).map(async (path) => {
+      const bytes = await fetchOk(fetchFn, "/" + path);
+      if (!(await checkFile(path, bytes, manifest))) throw new Error(`hash mismatch for ${path}`);
+      await cache.put("/" + path, new Response(bytes));
+    }),
+  );
+  await cache.put(MANIFEST_PATH, new Response(manifestBytes));
+  await cache.put(SIG_PATH, new Response(sig));
+}
+
 /**
  * Fetch + verify the manifest and every file, and store them as release-<v>.
- * Returns {status: "installed" | "staged" | "not-upgrade", version}.
- * Throws (and leaves no partial cache) on any verification failure.
+ * Returns {status: "installed" | "staged" | "repaired" | "not-upgrade", version}.
+ * Throws (and leaves no partial cache of a NEW version) on verification failure.
+ * Re-installing an already pinned version is allowed only when the signed
+ * manifest hashes to the pinned manifestSha256 and the cache is damaged.
  */
-export async function installRelease({ fetchFn, caches, meta, publicKeyB64 }) {
+export async function installRelease({ fetchFn, caches, meta, publicKeyB64, locks }) {
   const pubKey = decodePublicKey(publicKeyB64); // throws first: no network on placeholder
-  const [manifestBytes, sig] = await Promise.all([
-    fetchOk(fetchFn, MANIFEST_PATH),
-    fetchOk(fetchFn, SIG_PATH),
-  ]);
-  if (!(await verifyManifest(manifestBytes, sig, pubKey))) {
-    throw new Error("manifest signature invalid");
-  }
-  const manifest = parseManifest(manifestBytes);
-  const state = await meta.get();
-  const known = Math.max(state.current?.version ?? -1, state.staged?.version ?? -1);
-  if (!isUpgrade(known < 0 ? null : known, manifest.version)) {
-    return { status: "not-upgrade", version: manifest.version };
-  }
-  const name = RELEASE_CACHE_PREFIX + manifest.version;
-  await caches.delete(name);
-  try {
-    const cache = await caches.open(name);
-    await Promise.all(
-      Object.keys(manifest.files).map(async (path) => {
-        const bytes = await fetchOk(fetchFn, "/" + path);
-        if (!(await checkFile(path, bytes, manifest))) throw new Error(`hash mismatch for ${path}`);
-        await cache.put("/" + path, new Response(bytes));
-      }),
-    );
-    await cache.put(MANIFEST_PATH, new Response(manifestBytes));
-    await cache.put(SIG_PATH, new Response(sig));
-  } catch (e) {
+  return withLock(locks, async () => {
+    const [manifestBytes, sig] = await Promise.all([
+      fetchOk(fetchFn, MANIFEST_PATH),
+      fetchOk(fetchFn, SIG_PATH),
+    ]);
+    if (!(await verifyManifest(manifestBytes, sig, pubKey))) {
+      throw new Error("manifest signature invalid");
+    }
+    const manifest = parseManifest(manifestBytes);
+    const pin = { version: manifest.version, manifestSha256: await sha256Hex(manifestBytes) };
+    const state = await meta.get();
+    const name = RELEASE_CACHE_PREFIX + manifest.version;
+    const same = [state.current, state.staged].find((p) => p && p.version === manifest.version);
+    if (same) {
+      if (same.manifestSha256 !== pin.manifestSha256) {
+        throw new Error("manifest differs from the pinned release of the same version");
+      }
+      const cache = await caches.open(name);
+      if (await cacheHealthy(cache, manifest, manifestBytes)) return { status: "not-upgrade", version: manifest.version };
+      await fill(cache, fetchFn, manifest, manifestBytes, sig); // repair in place
+      return { status: "repaired", version: manifest.version };
+    }
+    const known = Math.max(state.current?.version ?? -1, state.staged?.version ?? -1);
+    if (!isUpgrade(known < 0 ? null : known, manifest.version)) {
+      return { status: "not-upgrade", version: manifest.version };
+    }
     await caches.delete(name);
-    throw e;
-  }
-  const pin = { version: manifest.version, manifestSha256: await sha256Hex(manifestBytes) };
-  if (state.current) {
-    await meta.set({ ...state, staged: pin });
-    return { status: "staged", version: manifest.version };
-  }
-  await meta.set({ ...state, current: pin, staged: null });
-  return { status: "installed", version: manifest.version };
+    try {
+      await fill(await caches.open(name), fetchFn, manifest, manifestBytes, sig);
+    } catch (e) {
+      await caches.delete(name);
+      throw e;
+    }
+    if (state.current) {
+      await meta.set({ ...state, staged: pin });
+      return { status: "staged", version: manifest.version };
+    }
+    await meta.set({ ...state, current: pin, staged: null });
+    return { status: "installed", version: manifest.version };
+  });
 }
 
 /**
  * Promote the staged release to current, but only when no client is open
- * (never swap code under a running app). Also prunes superseded caches.
+ * (never swap code under a running app). Prunes caches older than current.
  */
-export async function activateStaged({ caches, meta, hasClients }) {
-  if (hasClients) return false;
-  const state = await meta.get();
-  let promoted = false;
-  if (state.staged) {
-    state.current = state.staged;
-    state.staged = null;
-    await meta.set(state);
-    promoted = true;
-  }
-  if (state.current) {
-    const keep = RELEASE_CACHE_PREFIX + state.current.version;
-    const stagedName = state.staged ? RELEASE_CACHE_PREFIX + state.staged.version : null;
-    for (const k of await caches.keys()) {
-      if (k.startsWith(RELEASE_CACHE_PREFIX) && k !== keep && k !== stagedName) await caches.delete(k);
+export async function activateStaged({ caches, meta, hasClients, locks }) {
+  return withLock(locks, async () => {
+    if (hasClients) return false;
+    const state = await meta.get();
+    let promoted = false;
+    if (state.staged) {
+      state.current = state.staged;
+      state.staged = null;
+      await meta.set(state);
+      promoted = true;
     }
-  }
-  return promoted;
+    if (state.current) {
+      for (const k of await caches.keys()) {
+        const v = versionOf(k);
+        if (v !== null && v < state.current.version) await caches.delete(k);
+      }
+    }
+    return promoted;
+  });
 }
 
-/** Load the pinned current release, re-verifying its cached manifest. */
-export async function loadRelease({ caches, meta, publicKeyB64 }) {
+/**
+ * Load a pinned release (default: current; which="staged" for the staged one,
+ * null if none), re-verifying its cached manifest signature and pin.
+ */
+export async function loadRelease({ caches, meta, publicKeyB64, which = "current" }) {
   const pubKey = decodePublicKey(publicKeyB64);
-  const { current } = await meta.get();
-  if (!current) throw new Error("no release installed");
-  const cache = await caches.open(RELEASE_CACHE_PREFIX + current.version);
+  const pin = (await meta.get())[which];
+  if (!pin) {
+    if (which === "current") throw new Error("no release installed");
+    return null;
+  }
+  const cache = await caches.open(RELEASE_CACHE_PREFIX + pin.version);
   const [m, s] = await Promise.all([cache.match(MANIFEST_PATH), cache.match(SIG_PATH)]);
   if (!m || !s) throw new Error("cached release is incomplete");
   const manifestBytes = new Uint8Array(await m.arrayBuffer());
   const sig = new Uint8Array(await s.arrayBuffer());
   if (!(await verifyManifest(manifestBytes, sig, pubKey))) throw new Error("cached manifest signature invalid");
-  if ((await sha256Hex(manifestBytes)) !== current.manifestSha256) throw new Error("cached manifest does not match pin");
+  if ((await sha256Hex(manifestBytes)) !== pin.manifestSha256) throw new Error("cached manifest does not match pin");
   const manifest = parseManifest(manifestBytes);
-  if (manifest.version !== current.version) throw new Error("cached manifest version mismatch");
-  return { manifest, cache };
+  if (manifest.version !== pin.version) throw new Error("cached manifest version mismatch");
+  return { manifest, cache, manifestBytes, sig };
 }
 
 // ---- request handling ---------------------------------------------------
 
+const DOCUMENT_DESTINATIONS = ["document", "iframe", "frame", "embed", "object"];
+
 /**
- * Returns a Response to serve, or null to let the browser handle the request
- * natively (only /tunnel). Everything else is answered here.
+ * Always returns a Response; the network is never consulted. /tunnel (a
+ * WebSocket upgrade never reaches the SW) and everything unlisted is 404;
+ * manifest.json / manifest.sig are served from the verified pinned release,
+ * but never as a navigation target.
  */
-export async function handleRequest(request, { release, origin, fetchFn }) {
+export async function handleRequest(request, { release, origin }) {
   const url = new URL(request.url);
   if (url.origin !== origin) return Response.error(); // app code never fetches cross-origin
   const { manifest, cache } = release;
   const head = request.method === "HEAD";
   const get = request.method === "GET" || head;
+  const isDoc = request.mode === "navigate" || DOCUMENT_DESTINATIONS.includes(request.destination);
 
-  if (url.pathname === "/tunnel") return null;
   if (url.pathname === MANIFEST_PATH || url.pathname === SIG_PATH) {
-    if (!get) return notFound(manifest, head);
-    return fetchFn(origin + url.pathname, { cache: "no-store" });
+    if (!get || isDoc) return notFound(manifest, head);
+    const bytes = url.pathname === MANIFEST_PATH ? release.manifestBytes : release.sig;
+    return buildResponse(url.pathname.slice(1), bytes, manifest, { head });
   }
   const path = url.pathname === "/" ? APP_ENTRY : url.pathname.slice(1);
   if (!get || !Object.hasOwn(manifest.files, path)) return notFound(manifest, head);

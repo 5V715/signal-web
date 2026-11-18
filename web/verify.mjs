@@ -52,13 +52,25 @@ export async function verifyManifest(bytes, sig, pubKey, opts = {}) {
   }
   try {
     if (key) return await crypto.subtle.verify({ name: "Ed25519" }, key, sig, bytes);
-    return await noble.verifyAsync(sig, bytes, pubKey);
+    return await noble.verifyAsync(sig, bytes, pubKey, { zip215: false });
   } catch {
     return false;
   }
 }
 
+const PATH_CHARS = /^[A-Za-z0-9._/-]+$/;
+const HEADER_NAME = /^[A-Za-z0-9-]+$/;
+const HEADER_VALUE = /^[\x20-\x7e]*$/;
+// Headers the service worker must set itself or that would change body framing.
+const FORBIDDEN_HEADERS = new Set([
+  "content-type", "content-length", "content-encoding", "transfer-encoding", "set-cookie", "set-cookie2",
+]);
+export const REQUIRED_HEADERS = [
+  "content-security-policy", "cross-origin-opener-policy", "cross-origin-embedder-policy",
+];
+
 function validPath(p) {
+  if (!PATH_CHARS.test(p)) return false;
   if (p === "" || p.startsWith("/") || p.includes("\\") || p.includes("?") || p.includes("#")) return false;
   return p.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
 }
@@ -80,8 +92,14 @@ export function parseManifest(bytes) {
   }
   const headers = {};
   for (const [k, v] of Object.entries(j.headers)) {
-    if (typeof v !== "string") throw new Error("malformed manifest: bad header");
+    if (typeof v !== "string" || !HEADER_VALUE.test(v)) throw new Error("malformed manifest: bad header value");
+    if (!HEADER_NAME.test(k)) throw new Error("malformed manifest: bad header name");
+    if (FORBIDDEN_HEADERS.has(k.toLowerCase())) throw new Error(`malformed manifest: header ${k} not allowed`);
     headers[k] = v;
+  }
+  const have = new Set(Object.keys(headers).map((k) => k.toLowerCase()));
+  for (const r of REQUIRED_HEADERS) {
+    if (!have.has(r)) throw new Error(`malformed manifest: missing required header ${r}`);
   }
   return { version, files, headers };
 }
@@ -99,26 +117,65 @@ export function isUpgrade(current, next) {
 }
 
 /**
- * App-shell integrity watcher: when the browser finds a new service worker
- * script, hash it (no-store) and compare to the signed manifest entry.
- * Any mismatch or fetch failure -> onAlert({type:"integrity-alert"}).
- * Limit: the browser's own update fetch can differ from ours (a server that
- * serves different bytes to different requests); see docs.
+ * Ask the service worker for its verified manifests (it verified the signature
+ * against the pinned key; the page never trusts the network copy).
+ * Resolves to {current, staged} (parsed manifests; staged may be null).
+ */
+export function requestManifests(worker, { timeoutMs = 5000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const ch = new MessageChannel();
+    const t = setTimeout(() => { ch.port1.close(); reject(new Error("service worker did not answer")); }, timeoutMs);
+    ch.port1.onmessage = (e) => {
+      clearTimeout(t);
+      ch.port1.close();
+      try {
+        const d = e.data;
+        resolve({
+          current: parseManifest(new Uint8Array(d.current)),
+          staged: d.staged ? parseManifest(new Uint8Array(d.staged)) : null,
+        });
+      } catch (err) {
+        reject(err);
+      }
+    };
+    worker.postMessage({ type: "get-manifests" }, [ch.port2]);
+  });
+}
+
+/**
+ * App-shell integrity watcher. Call contract (Task 15):
+ *   const { current } = await requestManifests(navigator.serviceWorker.controller);
+ *   watchServiceWorker(reg, current, (alert) => refuseUnlock(alert),
+ *     { extraManifests: async () => { const { staged } = await requestManifests(reg.active);
+ *                                     return staged ? [staged] : []; } });
+ * Manifests must come from the SW (verified), never from the network.
+ * Checks any installing/waiting worker present at attach time and on every
+ * `updatefound`: hashes the script bytes (no-store) and accepts the sw.js hash
+ * of the current manifest or of a verified staged/newer one (extraManifests).
+ * Mismatch, fetch failure or no worker -> onAlert({type:"integrity-alert"}).
+ * Limit: the browser's own update fetch can differ from ours.
  */
 export function watchServiceWorker(registration, manifest, onAlert, opts = {}) {
   const fetchFn = opts.fetchFn ?? ((u, i) => fetch(u, i));
-  const expected = manifest.files["sw.js"];
-  registration.addEventListener("updatefound", async () => {
+  const check = async (worker) => {
     let ok = false;
     try {
-      const worker = registration.installing ?? registration.waiting ?? registration.active;
+      const extra = opts.extraManifests ? await opts.extraManifests() : [];
+      const accepted = new Set([manifest, ...extra].map((m) => m.files["sw.js"]).filter(Boolean));
       const res = await fetchFn(worker.scriptURL, { cache: "no-store" });
       if (!res.ok) throw new Error("bad status");
-      ok = (await sha256Hex(new Uint8Array(await res.arrayBuffer()))) === expected;
+      ok = accepted.has(await sha256Hex(new Uint8Array(await res.arrayBuffer())));
     } catch {
       ok = false;
     }
     if (!ok) onAlert({ type: "integrity-alert" });
     opts.onChecked?.(ok);
+  };
+  registration.addEventListener("updatefound", () => {
+    const worker = registration.installing ?? registration.waiting;
+    if (worker) check(worker);
+    else { onAlert({ type: "integrity-alert" }); opts.onChecked?.(false); }
   });
+  const pending = registration.installing ?? registration.waiting;
+  if (pending) check(pending);
 }

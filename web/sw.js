@@ -8,12 +8,14 @@ import { installRelease, activateStaged, loadRelease, handleRequest, idbMeta } f
 const RELEASE_PUBLIC_KEY_B64 = "__RELEASE_PUBLIC_KEY__";
 
 const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
-const meta = idbMeta();
+// __SW_TEST_META__ is a test seam (only the SW itself can define globals here).
+const meta = globalThis.__SW_TEST_META__ ?? idbMeta();
 const deps = () => ({
   fetchFn: (u, i) => fetch(u, i),
   caches,
   meta,
   publicKeyB64: RELEASE_PUBLIC_KEY_B64,
+  locks: globalThis.navigator?.locks,
 });
 
 let releasePromise = null; // memoised loaded release (pinned for this SW lifetime)
@@ -61,7 +63,6 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(Response.error());
     return;
   }
-  if (url.pathname === "/tunnel") return; // WebSocket upgrades bypass the SW anyway
   if (Date.now() - lastCheck > UPDATE_INTERVAL_MS) event.waitUntil(checkForUpdate());
   event.respondWith((async () => {
     let release;
@@ -73,7 +74,24 @@ self.addEventListener("fetch", (event) => {
         headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
       });
     }
-    return handleRequest(request, { release, origin: self.location.origin, fetchFn: (u, i) => fetch(u, i) });
+    return handleRequest(request, { release, origin: self.location.origin });
+  })());
+});
+
+// The app shell asks for the SW-verified manifests (current + staged) so the
+// integrity watcher never has to trust a network copy.
+self.addEventListener("message", (event) => {
+  if (event.data?.type !== "get-manifests" || !event.ports?.[0]) return;
+  const port = event.ports[0];
+  event.waitUntil((async () => {
+    try {
+      const cur = await ready();
+      const staged = await loadRelease({ ...deps(), which: "staged" }).catch(() => null);
+      const buf = (u8) => u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+      port.postMessage({ current: buf(cur.manifestBytes), staged: staged ? buf(staged.manifestBytes) : null });
+    } catch {
+      port.postMessage({ current: null, staged: null });
+    }
   })());
 });
 

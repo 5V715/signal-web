@@ -8,7 +8,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   verifyManifest, parseManifest, checkFile, isUpgrade, decodePublicKey,
-  watchServiceWorker, PLACEHOLDER_KEY,
+  watchServiceWorker, requestManifests, PLACEHOLDER_KEY,
 } from "../verify.mjs";
 import { newKeypair, makeRelease, sha256Hex, b64, HEADERS } from "./helpers.mjs";
 
@@ -67,13 +67,21 @@ test("parseManifest_rejects_malformed", () => {
   const bad = (o) => assert.throws(() => parseManifest(enc.encode(typeof o === "string" ? o : JSON.stringify(o))));
   bad("not json");
   bad({ files: {}, headers: {} });
-  bad({ files: {}, headers: {}, version: -1 });
-  bad({ files: {}, headers: {}, version: 1.5 });
-  bad({ files: {}, headers: {}, version: 2 ** 53 });
-  bad({ files: { "a": "zz" }, headers: {}, version: 1 });
-  bad({ files: { "../a": "0".repeat(64) }, headers: {}, version: 1 });
-  bad({ files: { "/a": "0".repeat(64) }, headers: {}, version: 1 });
-  bad({ files: {}, headers: { x: 1 }, version: 1 });
+  bad({ files: {}, headers: HEADERS, version: -1 });
+  bad({ files: {}, headers: HEADERS, version: 1.5 });
+  bad({ files: {}, headers: HEADERS, version: 2 ** 53 });
+  bad({ files: { "a": "zz" }, headers: HEADERS, version: 1 });
+  bad({ files: { "../a": "0".repeat(64) }, headers: HEADERS, version: 1 });
+  bad({ files: { "/a": "0".repeat(64) }, headers: HEADERS, version: 1 });
+  bad({ files: {}, headers: { ...HEADERS, x: 1 }, version: 1 });
+  bad({ files: {}, headers: {}, version: 1 }); // required headers missing
+  bad({ files: {}, headers: { ...HEADERS, "Content-Type": "text/html" }, version: 1 });
+  bad({ files: {}, headers: { ...HEADERS, "content-length": "1" }, version: 1 });
+  bad({ files: {}, headers: { ...HEADERS, "Bad Name": "x" }, version: 1 });
+  bad({ files: {}, headers: { ...HEADERS, "X-A": "a\r\nSet-Cookie: x" }, version: 1 });
+  bad({ files: { "a b.js": "0".repeat(64) }, headers: HEADERS, version: 1 });
+  bad({ files: { "a%2e.js": "0".repeat(64) }, headers: HEADERS, version: 1 });
+  bad({ files: { "é.js": "0".repeat(64) }, headers: HEADERS, version: 1 });
   bad([]);
 });
 
@@ -83,45 +91,67 @@ test("decodePublicKey_refuses_placeholder", () => {
   assert.equal(decodePublicKey(b64(new Uint8Array(32).fill(7))).length, 32);
 });
 
+async function watch({ served, manifest, extra, installing = null, attach = true }) {
+  const alerts = [];
+  const reg = new EventTarget();
+  if (installing) reg.installing = installing;
+  const calls = [];
+  const fetchFn = async (url, init) => {
+    calls.push([url, init]);
+    if (served instanceof Error) throw served;
+    return { ok: true, arrayBuffer: async () => served.buffer.slice(served.byteOffset, served.byteOffset + served.byteLength) };
+  };
+  const done = new Promise((res) => {
+    watchServiceWorker(reg, manifest, (a) => alerts.push(a), { fetchFn, extraManifests: extra, onChecked: res });
+  });
+  if (attach) {
+    reg.installing = { scriptURL: "https://x.test/sw.js" };
+    reg.dispatchEvent(new Event("updatefound"));
+  }
+  await done;
+  return { alerts, calls };
+}
+const mf = async (bytes) => ({ files: { "sw.js": await sha256Hex(bytes) }, headers: {}, version: 1 });
+
 test("sw_script_hash_mismatch_alerts", async () => {
   const good = enc.encode("sw code");
-  const manifest = { files: { "sw.js": await sha256Hex(good) }, headers: {}, version: 1 };
-  const run = async (served) => {
-    const alerts = [];
-    const reg = new EventTarget();
-    reg.installing = { scriptURL: "https://x.test/sw.js" };
-    const calls = [];
-    const fetchFn = async (url, init) => {
-      calls.push([url, init]);
-      return { ok: true, arrayBuffer: async () => served.buffer.slice(served.byteOffset, served.byteOffset + served.byteLength) };
-    };
-    const done = new Promise((res) => {
-      watchServiceWorker(reg, manifest, (a) => { alerts.push(a); res(); }, { fetchFn, onChecked: res });
-    });
-    reg.dispatchEvent(new Event("updatefound"));
-    await done;
-    return { alerts, calls };
-  };
-  const bad = await run(enc.encode("evil sw code"));
+  const manifest = await mf(good);
+  const bad = await watch({ served: enc.encode("evil sw code"), manifest });
   assert.deepEqual(bad.alerts, [{ type: "integrity-alert" }]);
   assert.equal(bad.calls[0][0], "https://x.test/sw.js");
   assert.equal(bad.calls[0][1].cache, "no-store");
-  const ok = await run(good);
-  assert.deepEqual(ok.alerts, []);
+  assert.deepEqual((await watch({ served: good, manifest })).alerts, []);
+});
+
+test("sw_watch_accepts_staged_manifest_hash", async () => {
+  const cur = enc.encode("old sw"), next = enc.encode("new sw");
+  const manifest = await mf(cur);
+  const r = await watch({ served: next, manifest, extra: async () => [await mf(next)] });
+  assert.deepEqual(r.alerts, []);
+  const r2 = await watch({ served: enc.encode("evil"), manifest, extra: async () => [await mf(next)] });
+  assert.equal(r2.alerts.length, 1);
+});
+
+test("sw_watch_checks_worker_present_at_attach", async () => {
+  const manifest = await mf(enc.encode("good"));
+  const r = await watch({ served: enc.encode("evil"), manifest, attach: false, installing: { scriptURL: "https://x.test/sw.js" } });
+  assert.equal(r.alerts.length, 1);
 });
 
 test("sw_watch_fetch_failure_alerts", async () => {
-  const manifest = { files: { "sw.js": "0".repeat(64) }, headers: {}, version: 1 };
-  const reg = new EventTarget();
-  reg.installing = { scriptURL: "https://x.test/sw.js" };
-  const alerts = [];
-  const done = new Promise((res) =>
-    watchServiceWorker(reg, manifest, (a) => { alerts.push(a); res(); }, {
-      fetchFn: async () => { throw new Error("offline"); },
-    }));
-  reg.dispatchEvent(new Event("updatefound"));
-  await done;
-  assert.equal(alerts[0].type, "integrity-alert");
+  const r = await watch({ served: new Error("offline"), manifest: await mf(enc.encode("x")) });
+  assert.equal(r.alerts[0].type, "integrity-alert");
+});
+
+test("requestManifests_returns_parsed_sw_manifests", async () => {
+  const { priv } = await newKeypair();
+  const a = await makeRelease(priv, { "sw.js": "1" }, 1);
+  const b = await makeRelease(priv, { "sw.js": "2" }, 2);
+  const buf = (u) => u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength);
+  const worker = { postMessage(msg, [port]) { assert.equal(msg.type, "get-manifests"); port.postMessage({ current: buf(a.manifestBytes), staged: buf(b.manifestBytes) }); } };
+  const r = await requestManifests(worker);
+  assert.equal(r.current.version, 1);
+  assert.equal(r.staged.version, 2);
 });
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
