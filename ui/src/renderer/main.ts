@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Renderer app: runs in the sandboxed srcdoc iframe (opaque origin, CSP
+// connect-src 'none'). Receives ViewUpdates over the MessagePort the shell
+// transfers once at boot and sends RendererActions back. It holds no keys
+// and cannot reach the network; everything it shows is untrusted text.
+// No side effects at import: build.mjs appends `startRenderer(window, document)`.
+
+import {
+  parseViewUpdate,
+  type Conversation, type Message, type RendererAction, type Screen, type ViewUpdate,
+} from "../protocol.js";
+import { el, renderConversationRow, renderMessage, renderQr } from "./render.js";
+import { safeText } from "./text.js";
+
+const MAX_MESSAGES = 2000;
+const MIN_NEW_PASSPHRASE = 8;
+
+interface RendererState {
+  screen: Screen | null;
+  convs: Map<string, Conversation>;
+  current: string | null;
+  msgs: Map<string, Message>;
+  safety: Set<string>;
+  release: number | null;
+  connection: "connecting" | "online" | "offline";
+  linkStatus: "idle" | "waiting" | "error";
+  qr: boolean[][] | null;
+  search: string;
+}
+
+/** What the renderer needs from its window: the message event and its parent. */
+export interface RendererWindow {
+  parent: unknown;
+  addEventListener(type: "message", fn: (e: MessageEvent) => void): void;
+}
+
+export interface RendererHandle {
+  /** For tests: apply an update as if it came from the port. */
+  apply(u: ViewUpdate): void;
+}
+
+const SIGNED_NOTE = "Unlocking derives the key with Argon2id (64 MiB) — this takes about a second.";
+
+export function startRenderer(win: RendererWindow, doc: Document): RendererHandle {
+  let port: MessagePort | null = null;
+  const st: RendererState = {
+    screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
+    release: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
+  };
+  const root = el("div", "app", "", doc);
+  doc.body.appendChild(root);
+
+  const send = (a: RendererAction): void => { port?.postMessage(a); };
+  const openLink = (url: string): void => send({ t: "openLink", url });
+
+  // Live elements of the current screen (null when not shown).
+  let ui: {
+    error?: HTMLElement; submit?: HTMLButtonElement; footer?: HTMLElement;
+    qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
+    list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
+  } = {};
+
+  function footerText(): string {
+    return st.release === null ? "Signed release · verified" : `Signed release v${st.release} · verified`;
+  }
+
+  function lockIcon(): HTMLElement {
+    const s = el("span", "lock-icon", "", doc);
+    s.setAttribute("aria-hidden", "true");
+    return s;
+  }
+
+  // ---- passphrase (create / unlock) --------------------------------------
+  function passScreen(create: boolean): HTMLElement {
+    const form = el("form", "card narrow", "", doc);
+    form.setAttribute("novalidate", "");
+    const head = el("div", "stack", "", doc);
+    head.append(lockIcon(),
+      el("h1", "", create ? "Create a passphrase" : "Unlock", doc),
+      el("p", "muted", create
+        ? "Everything this browser stores — keys, sessions, messages — is encrypted with it. It never leaves this device and cannot be recovered."
+        : "Enter your passphrase to decrypt your local data.", doc));
+    form.appendChild(head);
+    const field = (id: string, label: string, auto: string): HTMLInputElement => {
+      const wrap = el("div", "field", "", doc);
+      const l = el("label", "", label, doc);
+      l.setAttribute("for", id);
+      const i = el("input", "", "", doc);
+      i.id = id;
+      i.type = "password";
+      i.setAttribute("autocomplete", auto);
+      wrap.append(l, i);
+      form.appendChild(wrap);
+      return i;
+    };
+    const pass = field("pass", "Passphrase", create ? "new-password" : "current-password");
+    const pass2 = create ? field("pass2", "Repeat passphrase", "new-password") : null;
+    const error = el("p", "error", "", doc);
+    error.setAttribute("role", "alert");
+    form.appendChild(error);
+    const submit = el("button", "primary", create ? "Create and continue" : "Unlock", doc);
+    submit.setAttribute("type", "submit");
+    form.appendChild(submit);
+    const foot = el("div", "foot", "", doc);
+    const footer = el("span", "", footerText(), doc);
+    foot.append(footer, el("span", "", SIGNED_NOTE, doc));
+    form.appendChild(foot);
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const value = pass.value;
+      const again = pass2?.value;
+      // The passphrase leaves the inputs exactly once.
+      pass.value = "";
+      if (pass2) pass2.value = "";
+      if (!value) { error.textContent = "Enter a passphrase."; return; }
+      if (create && value.length < MIN_NEW_PASSPHRASE) {
+        error.textContent = `Use at least ${MIN_NEW_PASSPHRASE} characters.`;
+        return;
+      }
+      if (create && value !== again) { error.textContent = "The passphrases do not match."; return; }
+      error.textContent = "";
+      submit.disabled = true;
+      submit.textContent = create ? "Creating…" : "Unlocking…";
+      send({ t: "submitPassphrase", value });
+    });
+    ui = { error, submit, footer };
+    return form;
+  }
+
+  // ---- link ----------------------------------------------------------------
+  function linkScreen(): HTMLElement {
+    const sec = el("section", "card wide", "", doc);
+    const left = el("div", "stack grow", "", doc);
+    left.appendChild(el("h1", "", "Link this browser to your phone", doc));
+    const ol = el("ol", "steps", "", doc);
+    for (const s of ["Open Signal on your phone.", "Go to Settings → Linked devices.",
+      "Tap “Link new device” and scan this code."]) ol.appendChild(el("li", "", s, doc));
+    left.appendChild(ol);
+    const field = el("div", "field", "", doc);
+    const l = el("label", "", "Device name shown on your phone", doc);
+    l.setAttribute("for", "devname");
+    const name = el("input", "", "", doc);
+    name.id = "devname";
+    name.type = "text";
+    name.maxLength = 64;
+    name.value = "signal-web";
+    field.append(l, name);
+    left.append(field, el("div", "note ok",
+      "Your keys are sent from your phone end-to-end encrypted to this browser. The relay and server only see ciphertext.", doc));
+    const status = el("p", "muted", "", doc);
+    left.appendChild(status);
+    const right = el("div", "stack center", "", doc);
+    const qrBox = el("div", "qrbox", "", doc);
+    const btn = el("button", "secondary", "", doc);
+    btn.setAttribute("type", "button");
+    btn.addEventListener("click", () => {
+      const deviceName = name.value.trim().slice(0, 64);
+      st.linkStatus = "waiting";
+      st.qr = null;
+      refreshLink();
+      send(deviceName ? { t: "startLinking", deviceName } : { t: "startLinking" });
+    });
+    right.append(qrBox, el("span", "muted small", "The code is generated locally and never leaves this device unencrypted.", doc), btn);
+    sec.append(left, right);
+    ui = { qrBox, linkStatus: status, linkBtn: btn };
+    refreshLink();
+    return sec;
+  }
+
+  function refreshLink(): void {
+    if (st.screen !== "link" || !ui.qrBox || !ui.linkStatus || !ui.linkBtn) return;
+    ui.qrBox.replaceChildren(st.qr ? renderQr(st.qr, doc) : el("div", "qr-empty", "", doc));
+    ui.linkStatus.textContent =
+      st.linkStatus === "error" ? "Linking failed. Get a new code and try again."
+        : st.linkStatus === "waiting"
+          ? (st.qr ? "Waiting for your phone to scan the code…" : "Generating code…")
+          : "Choose a name, then show the code.";
+    ui.linkBtn.textContent = st.linkStatus === "idle" ? "Show code" : "New code";
+    ui.linkBtn.disabled = st.linkStatus === "waiting";
+  }
+
+  // ---- chats ---------------------------------------------------------------
+  function chatsScreen(): HTMLElement {
+    const shell = el("div", "chats", "", doc);
+    const aside = el("aside", "side", "", doc);
+    const head = el("div", "side-head", "", doc);
+    const lock = el("button", "ghost", "", doc);
+    lock.setAttribute("type", "button");
+    lock.append(lockIcon(), doc.createTextNode("Lock"));
+    lock.addEventListener("click", () => send({ t: "lock" }));
+    head.append(el("h1", "", "Chats", doc), lock);
+    const search = el("input", "search", "", doc);
+    search.type = "search";
+    search.placeholder = "Search";
+    search.setAttribute("aria-label", "Search chats");
+    search.value = st.search;
+    search.addEventListener("input", () => { st.search = search.value; refreshList(); });
+    const searchWrap = el("div", "pad", "", doc);
+    searchWrap.appendChild(search);
+    const pill = el("div", "pill", "", doc);
+    pill.setAttribute("role", "status");
+    const list = el("nav", "list", "", doc);
+    list.setAttribute("aria-label", "Conversations");
+    const foot = el("div", "side-foot", footerText(), doc);
+    aside.append(head, searchWrap, pill, list, foot);
+    const pane = el("main", "pane", "", doc);
+    shell.append(aside, pane);
+    ui = { list, pill, pane, footer: foot };
+    refreshPill();
+    refreshList();
+    refreshPane();
+    return shell;
+  }
+
+  function refreshPill(): void {
+    if (!ui.pill) return;
+    const text = { connecting: "Connecting via relay…",
+      online: "Connected via relay · relay sees ciphertext only",
+      offline: "Offline · reconnecting" }[st.connection];
+    ui.pill.textContent = text;
+    ui.pill.className = "pill " + st.connection;
+  }
+
+  function sortedConvs(): Conversation[] {
+    const q = st.search.trim().toLocaleLowerCase();
+    return [...st.convs.values()]
+      .filter((c) => !q || c.title.toLocaleLowerCase().includes(q))
+      .sort((a, b) => b.lastTs - a.lastTs || (a.id < b.id ? -1 : 1));
+  }
+
+  function openConversation(id: string): void {
+    if (st.current === id) return;
+    st.current = id;
+    st.msgs.clear();
+    const c = st.convs.get(id);
+    if (c) st.convs.set(id, { ...c, unread: 0 });
+    send({ t: "openConversation", id });
+    refreshList();
+    refreshPane();
+  }
+
+  function refreshList(): void {
+    if (!ui.list) return;
+    const rows: HTMLElement[] = sortedConvs().map((c) => renderConversationRow(c, c.id === st.current, openConversation, doc));
+    if (rows.length === 0) rows.push(el("p", "muted pad", st.convs.size ? "No matches." : "No chats yet.", doc));
+    ui.list.replaceChildren(...rows);
+  }
+
+  function sortedMsgs(): Message[] {
+    return [...st.msgs.values()].sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : 1));
+  }
+
+  let msgSection: HTMLElement | null = null;
+
+  function refreshPane(): void {
+    if (!ui.pane) return;
+    msgSection = null;
+    const c = st.current ? st.convs.get(st.current) : undefined;
+    if (!st.current) {
+      ui.pane.replaceChildren(el("div", "empty", "Select a chat to start messaging.", doc));
+      return;
+    }
+    const convId = st.current;
+    const header = el("header", "pane-head", "", doc);
+    const title = c?.title ?? "";
+    const titleEl = safeText(title || "Unknown", doc);
+    titleEl.className = "title";
+    titleEl.setAttribute("dir", "auto");
+    const col = el("div", "col", "", doc);
+    col.append(titleEl, el("span", "muted small", c?.kind === "group" ? "Group" : "Direct chat", doc));
+    header.appendChild(col);
+    const parts: HTMLElement[] = [header];
+    if (st.safety.has(convId)) {
+      const banner = el("div", "banner", "", doc);
+      banner.setAttribute("role", "status");
+      const text = el("span", "grow", "", doc);
+      text.append(doc.createTextNode("Your safety number with "), safeText(title || "this contact", doc),
+        doc.createTextNode(" changed. This can mean they reinstalled Signal or got a new phone. Compare safety numbers in Signal on your phone."));
+      const dismiss = el("button", "secondary small", "Dismiss", doc);
+      dismiss.setAttribute("type", "button");
+      dismiss.addEventListener("click", () => { st.safety.delete(convId); refreshPane(); });
+      banner.append(text, dismiss);
+      parts.push(banner);
+    }
+    msgSection = el("section", "messages", "", doc);
+    msgSection.setAttribute("aria-label", "Messages");
+    msgSection.setAttribute("aria-live", "polite");
+    parts.push(msgSection);
+    const form = el("form", "composer", "", doc);
+    const ta = el("textarea", "", "", doc);
+    ta.rows = 1;
+    ta.placeholder = "Message";
+    ta.setAttribute("aria-label", "Message");
+    ta.maxLength = 64 * 1024;
+    const sendBtn = el("button", "send", "", doc);
+    sendBtn.setAttribute("type", "submit");
+    sendBtn.setAttribute("aria-label", "Send");
+    const submit = (): void => {
+      const text = ta.value;
+      if (!text.trim()) return;
+      ta.value = "";
+      send({ t: "sendText", convId, text });
+    };
+    form.addEventListener("submit", (e) => { e.preventDefault(); submit(); });
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+    });
+    form.append(ta, sendBtn);
+    parts.push(form);
+    ui.pane.replaceChildren(...parts);
+    refreshMessages(true);
+  }
+
+  function refreshMessages(scrollToEnd: boolean): void {
+    if (!msgSection || !st.current) return;
+    const convId = st.current;
+    const msgs = sortedMsgs();
+    const nodes: HTMLElement[] = [];
+    const first = msgs[0];
+    if (first) {
+      const more = el("button", "more", "Load older messages", doc);
+      more.setAttribute("type", "button");
+      more.addEventListener("click", () => send({ t: "loadMore", convId, before: first.ts }));
+      nodes.push(more);
+    }
+    for (const m of msgs) nodes.push(renderMessage(m, openLink, doc));
+    msgSection.replaceChildren(...nodes);
+    if (scrollToEnd) msgSection.scrollTop = msgSection.scrollHeight;
+  }
+
+  // ---- static screens ------------------------------------------------------
+  function staticScreen(title: string, text: string, cls: string): HTMLElement {
+    const card = el("section", "card narrow " + cls, "", doc);
+    card.setAttribute("role", "alert");
+    card.append(el("h1", "", title, doc), el("p", "", text, doc));
+    return card;
+  }
+
+  function show(screen: Screen): void {
+    st.screen = screen;
+    ui = {};
+    msgSection = null;
+    let view: HTMLElement;
+    switch (screen) {
+      case "create": view = passScreen(true); break;
+      case "unlock": view = passScreen(false); break;
+      case "link": st.linkStatus = "idle"; st.qr = null; view = linkScreen(); break;
+      case "chats": view = chatsScreen(); break;
+      case "otherTab":
+        view = staticScreen("signal-web is open in another tab",
+          "Only one tab can be connected at a time. Close this tab and use the other one.", "warn");
+        break;
+      case "integrityAlert":
+        view = staticScreen("App code could not be verified",
+          "A service worker update did not match the signed release. Do not enter your passphrase. Close all signal-web tabs and report this.", "danger");
+        break;
+    }
+    root.replaceChildren(view);
+  }
+
+  function apply(u: ViewUpdate): void {
+    switch (u.t) {
+      case "screen":
+        // integrityAlert is final: nothing can leave it.
+        if (st.screen === "integrityAlert") return;
+        show(u.screen);
+        return;
+      case "release":
+        st.release = u.version;
+        if (ui.footer) ui.footer.textContent = footerText();
+        return;
+      case "qr":
+        st.qr = u.modules;
+        st.linkStatus = "waiting";
+        refreshLink();
+        return;
+      case "linkStatus":
+        st.linkStatus = u.status;
+        refreshLink();
+        return;
+      case "conversations":
+        for (const c of u.items) {
+          const prev = st.convs.get(c.id);
+          st.convs.set(c.id, c.id === st.current ? { ...c, unread: 0 } : c);
+          if (prev && c.id === st.current && prev.title !== c.title) refreshPane();
+        }
+        refreshList();
+        return;
+      case "messages":
+        if (u.convId !== st.current) return;
+        for (const m of u.items) st.msgs.set(m.id, m);
+        if (st.msgs.size > MAX_MESSAGES) {
+          const drop = sortedMsgs().slice(0, st.msgs.size - MAX_MESSAGES);
+          for (const m of drop) st.msgs.delete(m.id);
+        }
+        refreshMessages(u.append);
+        return;
+      case "identityChanged":
+        st.safety.add(u.convId);
+        if (u.convId === st.current) refreshPane();
+        return;
+      case "connection":
+        st.connection = u.state;
+        refreshPill();
+        return;
+      case "error":
+        if (u.where === "unlock" && ui.error && ui.submit) {
+          ui.error.textContent = u.code === "badPassphrase"
+            ? "Wrong passphrase. Nothing was changed."
+            : "Could not open the local data: " + u.message;
+          ui.submit.disabled = false;
+          ui.submit.textContent = st.screen === "create" ? "Create and continue" : "Unlock";
+        } else if (u.where === "link") {
+          st.linkStatus = "error";
+          refreshLink();
+        } else if (msgSection) {
+          const note = el("div", "note err", "", doc);
+          note.setAttribute("role", "alert");
+          note.append(doc.createTextNode(u.where === "send" ? "Message not sent: " : "Error: "), safeText(u.message, doc));
+          msgSection.appendChild(note);
+        }
+        return;
+    }
+  }
+
+  win.addEventListener("message", (e: MessageEvent) => {
+    // Accept exactly one port, from the parent (the shell), then ignore the window channel.
+    if (port || e.source !== win.parent) return;
+    const p = e.ports?.[0];
+    if (!p || e.ports.length !== 1) return;
+    port = p;
+    port.onmessage = (ev: MessageEvent) => {
+      const u = parseViewUpdate(ev.data);
+      if (u) apply(u);
+    };
+  });
+
+  return { apply };
+}

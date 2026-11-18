@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, LIMITS,
+} from "../build/protocol.js";
+
+const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2 };
+const msg = { id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received" };
+
+test("valid_actions_are_accepted_and_stripped", () => {
+  assert.deepEqual(parseRendererAction({ t: "openConversation", id: "c", extra: 1 }), { t: "openConversation", id: "c" });
+  assert.deepEqual(parseRendererAction({ t: "sendText", convId: "c", text: "x" }), { t: "sendText", convId: "c", text: "x" });
+  assert.deepEqual(parseRendererAction({ t: "loadMore", convId: "c", before: 10 }), { t: "loadMore", convId: "c", before: 10 });
+  assert.deepEqual(parseRendererAction({ t: "openLink", url: "https://a.b/" }), { t: "openLink", url: "https://a.b/" });
+  assert.deepEqual(parseRendererAction({ t: "submitPassphrase", value: "pw" }), { t: "submitPassphrase", value: "pw" });
+  assert.deepEqual(parseRendererAction({ t: "startLinking" }), { t: "startLinking" });
+  assert.deepEqual(parseRendererAction({ t: "startLinking", deviceName: "My PC" }), { t: "startLinking", deviceName: "My PC" });
+  assert.deepEqual(parseRendererAction({ t: "lock" }), { t: "lock" });
+});
+
+test("invalid_actions_are_dropped", () => {
+  const bad = [
+    null, undefined, 0, "openConversation", [], [{ t: "lock" }], {}, { t: "nope" }, { t: "__proto__" },
+    { t: "toString" }, { t: "constructor" },
+    { t: "openConversation" }, { t: "openConversation", id: 5 }, { t: "openConversation", id: "" },
+    { t: "openConversation", id: "x".repeat(LIMITS.id + 1) },
+    { t: "sendText", convId: "c" }, { t: "sendText", convId: "c", text: "" }, { t: "sendText", convId: "c", text: 1 },
+    { t: "sendText", convId: "c", text: "x".repeat(LIMITS.sendText + 1) },
+    { t: "loadMore", convId: "c", before: -1 }, { t: "loadMore", convId: "c", before: 1.5 },
+    { t: "loadMore", convId: "c", before: Number.NaN }, { t: "loadMore", convId: "c", before: "1" },
+    { t: "loadMore", convId: "c", before: 2 ** 60 },
+    { t: "openLink" }, { t: "openLink", url: "" }, { t: "openLink", url: "x".repeat(LIMITS.url + 1) },
+    { t: "submitPassphrase" }, { t: "submitPassphrase", value: "" }, { t: "submitPassphrase", value: ["pw"] },
+    { t: "submitPassphrase", value: "x".repeat(LIMITS.passphrase + 1) },
+    { t: "startLinking", deviceName: 3 }, { t: "startLinking", deviceName: "x".repeat(LIMITS.deviceName + 1) },
+    Object.create({ t: "lock" }), // inherited discriminant
+  ];
+  for (const b of bad) assert.equal(parseRendererAction(b), null, JSON.stringify(b));
+});
+
+test("worker_events_validate", () => {
+  assert.deepEqual(parseWorkerEvent({ t: "state", state: "chats" }), { t: "state", state: "chats" });
+  assert.deepEqual(parseWorkerEvent({ t: "conversations", items: [conv] }), { t: "conversations", items: [conv] });
+  assert.deepEqual(parseWorkerEvent({ t: "messages", convId: "aci:1", items: [msg], append: true }),
+    { t: "messages", convId: "aci:1", items: [msg], append: true });
+  const qr = { t: "qr", size: 21, modules: Array.from({ length: 21 }, () => Array(21).fill(false)) };
+  assert.deepEqual(parseWorkerEvent(qr), qr);
+  assert.deepEqual(parseWorkerEvent({ t: "unlinked" }), { t: "unlinked" });
+  assert.deepEqual(parseWorkerEvent({ t: "error", where: "unlock", code: "badPassphrase", message: "bad passphrase" }),
+    { t: "error", where: "unlock", code: "badPassphrase", message: "bad passphrase" });
+
+  const bad = [
+    { t: "state", state: "otherTab" }, { t: "state", state: "integrityAlert" }, { t: "screen", screen: "chats" },
+    { t: "conversations", items: [{ ...conv, kind: "evil" }] }, { t: "conversations", items: "x" },
+    { t: "conversations", items: [{ ...conv, lastTs: -1 }] },
+    { t: "messages", convId: "aci:1", items: [{ ...msg, status: "x" }], append: true },
+    { t: "messages", convId: "aci:1", items: [msg] },
+    { t: "messages", convId: "aci:1", items: [{ ...msg, convId: "other" }], append: true },
+    { t: "qr", size: 21, modules: [[true]] },
+    { t: "qr", size: 21, modules: Array.from({ length: 21 }, () => Array(21).fill(1)) },
+    { t: "qr", size: 400, modules: [] },
+    { t: "error", where: "x", code: "failed", message: "m" },
+  ];
+  for (const b of bad) assert.equal(parseWorkerEvent(b), null, JSON.stringify(b).slice(0, 80));
+});
+
+test("view_updates_validate", () => {
+  assert.deepEqual(parseViewUpdate({ t: "screen", screen: "integrityAlert" }), { t: "screen", screen: "integrityAlert" });
+  assert.deepEqual(parseViewUpdate({ t: "release", version: 3 }), { t: "release", version: 3 });
+  assert.equal(parseViewUpdate({ t: "screen", screen: "evil" }), null);
+  assert.equal(parseViewUpdate({ t: "state", state: "chats" }), null);
+  assert.equal(parseViewUpdate({ t: "unlinked" }), null);
+});
+
+test("shell_commands_validate", () => {
+  assert.deepEqual(parseShellCommand({ t: "unlock", passphrase: "p", create: false }), { t: "unlock", passphrase: "p", create: false });
+  assert.deepEqual(parseShellCommand({ t: "startLinking", deviceName: "d" }), { t: "startLinking", deviceName: "d" });
+  assert.equal(parseShellCommand({ t: "unlock", passphrase: "p" }), null);
+  assert.equal(parseShellCommand({ t: "openLink", url: "https://x/" }), null);
+});

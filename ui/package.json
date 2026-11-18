@@ -1,0 +1,14 @@
+{
+  "name": "signal-web-ui",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node build.mjs",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "devDependencies": {
+    "linkedom": "0.18.15",
+    "typescript": "5.9.3"
+  }
+}
