@@ -14,9 +14,11 @@
 //! when opening; a manifest with a lower `seq`, or the same `seq` with a different
 //! hash, is refused with [`Error::Rollback`].
 //!
-//! Objects: `header` = `version(1) || postcard(HeaderBody)` holding the random
-//! container id and the recovery-wrapped CRK (the same bytes are inside every
-//! manifest); written once with `put_if_absent`.
+//! Objects: `header` = `version(1) || postcard(HeaderBody)` holding only the
+//! recovery-wrapped CRK (the same bytes are inside every manifest; no plaintext
+//! identifiers); written once with `put_if_absent`. A header without a manifest is
+//! an interrupted `create` ([`Error::IncompleteCreate`]) unless the caller holds a
+//! high-water mark, in which case the manifest was removed ([`Error::Rollback`]).
 //!
 //! The engine is single-writer per instance (`&mut self`); writers on other devices
 //! are detected by the manifest compare-and-swap and get [`Error::Conflict`].
@@ -58,7 +60,6 @@ pub struct HighWater {
 
 #[derive(Serialize, Deserialize)]
 struct HeaderBody {
-    container_id: [u8; 16],
     recovery_wrapped_crk: Vec<u8>,
 }
 
@@ -110,12 +111,21 @@ fn check_size(key: &[u8], value: &[u8]) -> Result<()> {
     }
 }
 
-fn check_high_water(seq: u64, hash: &[u8; 32], hw: Option<HighWater>) -> Result<()> {
-    match hw {
-        Some(hw) if seq < hw.seq => Err(Error::Rollback),
-        Some(hw) if seq == hw.seq && !bool::from(hash.ct_eq(&hw.hash)) => Err(Error::Rollback),
-        _ => Ok(()),
-    }
+/// Refuses a manifest older than the mark, a different manifest at the mark's
+/// `seq`, and a direct successor that does not chain to the mark's hash. Manifests
+/// further ahead cannot be link-checked without the intermediate ones.
+fn check_high_water(m: &Manifest, hash: &[u8; 32], hw: Option<HighWater>) -> Result<()> {
+    let Some(hw) = hw else { return Ok(()) };
+    let fork = if m.seq < hw.seq {
+        true
+    } else if m.seq == hw.seq {
+        !bool::from(hash.ct_eq(&hw.hash))
+    } else if m.seq == hw.seq + 1 {
+        !bool::from(m.prev.ct_eq(&hw.hash))
+    } else {
+        false
+    };
+    if fork { Err(Error::Rollback) } else { Ok(()) }
 }
 
 /// Committed state: logical key -> value, plus key MAC -> logical key for deletes.
@@ -188,7 +198,6 @@ pub struct Container<B> {
     backend: B,
     crk: Crk,
     subkeys: Subkeys,
-    container_id: [u8; 16],
     recovery_wrapped_crk: Vec<u8>,
     etag: Etag,
     hash: [u8; 32],
@@ -230,14 +239,11 @@ impl<B: ContainerBackend> Container<B> {
         let crk = Crk::generate_with(rng);
         let rk = RecoveryKey::generate_with(rng);
         let wrapped = wrap_crk(&crk, &rk, rng);
-        let mut container_id = [0u8; 16];
-        rng.fill_bytes(&mut container_id);
         let header = encode_header(&HeaderBody {
-            container_id,
             recovery_wrapped_crk: wrapped.clone(),
         })?;
         // The header is the creation lock; a crash before the manifest below leaves an
-        // incomplete container that `open_*` reports as a format error.
+        // incomplete container that `open_*` reports as `Error::IncompleteCreate`.
         if backend.put_if_absent(HEADER, &header).await? == PutOutcome::Conflict {
             return Err(Error::Conflict);
         }
@@ -250,7 +256,6 @@ impl<B: ContainerBackend> Container<B> {
             backend,
             crk,
             subkeys,
-            container_id,
             recovery_wrapped_crk: wrapped,
             etag,
             hash: manifest::hash(&sealed),
@@ -300,7 +305,6 @@ impl<B: ContainerBackend> Container<B> {
             backend,
             crk,
             subkeys,
-            container_id: header.container_id,
             recovery_wrapped_crk: header.recovery_wrapped_crk,
             etag: l.etag,
             hash: l.hash,
@@ -395,16 +399,21 @@ impl<B: ContainerBackend> Container<B> {
     /// (e.g. the manifest write timed out after succeeding); the batch is kept and
     /// a later commit either succeeds or conflicts.
     pub async fn commit(&mut self) -> Result<u64> {
-        let records = self.pending_records();
-        if records.is_empty() {
+        if self.pending_records().next().is_none() {
             self.discard_pending();
             return Ok(self.seq);
         }
         let next = self.seq.checked_add(1).ok_or(Error::Conflict)?;
-        let new_ids = self.write_segments(&records).await?;
+        let new_ids = self.write_segments(self.pending_records()).await?;
         let mut segments = self.segments.clone();
         segments.extend_from_slice(&new_ids);
         self.publish(next, segments, &new_ids).await?;
+        self.apply_pending();
+        Ok(next)
+    }
+
+    /// Moves the pending batch into the committed index.
+    fn apply_pending(&mut self) {
         for (key, value) in std::mem::take(&mut self.pending) {
             let mac = key_mac(&self.subkeys.mac, &key);
             match value {
@@ -416,7 +425,6 @@ impl<B: ContainerBackend> Container<B> {
                 }
             }
         }
-        Ok(next)
     }
 
     /// Rewrites the whole live state (including pending changes) into fresh segments,
@@ -424,27 +432,20 @@ impl<B: ContainerBackend> Container<B> {
     /// (best effort; leftovers are removed by [`Container::gc_orphans`]).
     pub async fn compact(&mut self) -> Result<u64> {
         let next = self.seq.checked_add(1).ok_or(Error::Conflict)?;
-        let mut state = Index::default();
-        for (key, value) in self.scan_prefix(b"") {
-            state.insert(key_mac(&self.subkeys.mac, &key), key, value);
-        }
-        let records: Vec<Record> = state
-            .by_key
-            .iter()
-            .map(|(k, v)| Record::Put {
-                key_mac: key_mac(&self.subkeys.mac, k),
-                key: k.clone(),
-                value: v.clone(),
-            })
-            .collect();
-        let new_ids = self.write_segments(&records).await?;
+        // Records are produced from the live view one segment at a time.
+        let mac_key = &self.subkeys.mac;
+        let records = self.live_entries().map(|(k, v)| Record::Put {
+            key_mac: key_mac(mac_key, k),
+            key: k.to_vec(),
+            value: v.to_vec(),
+        });
+        let new_ids = self.write_segments(records).await?;
         let old = std::mem::take(&mut self.segments);
         if let Err(e) = self.publish(next, new_ids.clone(), &new_ids).await {
             self.segments = old;
             return Err(e);
         }
-        self.index = state;
-        self.discard_pending();
+        self.apply_pending();
         for id in old.iter().filter(|id| !new_ids.contains(id)) {
             let _ = self.backend.delete(&seg_name(id)).await;
         }
@@ -514,11 +515,6 @@ impl<B: ContainerBackend> Container<B> {
         &self.segments
     }
 
-    /// Random id of this container (from the header).
-    pub fn container_id(&self) -> [u8; 16] {
-        self.container_id
-    }
-
     /// The container root key.
     pub fn crk(&self) -> &Crk {
         &self.crk
@@ -531,30 +527,60 @@ impl<B: ContainerBackend> Container<B> {
 
     /// Pending changes as records; deletes of keys absent from the committed state
     /// are dropped.
-    fn pending_records(&self) -> Vec<Record> {
-        self.pending
-            .iter()
-            .filter_map(|(k, v)| {
-                let mac = key_mac(&self.subkeys.mac, k);
-                match v {
-                    Some(v) => Some(Record::Put {
-                        key_mac: mac,
-                        key: k.clone(),
-                        value: v.clone(),
-                    }),
-                    None => self
-                        .index
-                        .by_key
-                        .contains_key(k)
-                        .then_some(Record::Delete { key_mac: mac }),
+    fn pending_records(&self) -> impl Iterator<Item = Record> + Send + '_ {
+        self.pending.iter().filter_map(|(k, v)| {
+            let mac = key_mac(&self.subkeys.mac, k);
+            match v {
+                Some(v) => Some(Record::Put {
+                    key_mac: mac,
+                    key: k.clone(),
+                    value: v.clone(),
+                }),
+                None => self
+                    .index
+                    .by_key
+                    .contains_key(k)
+                    .then_some(Record::Delete { key_mac: mac }),
+            }
+        })
+    }
+
+    /// The committed index merged with pending changes, in key order, without copying.
+    fn live_entries(&self) -> impl Iterator<Item = (&[u8], &[u8])> + Send + '_ {
+        let mut committed = self.index.by_key.iter().peekable();
+        let mut pending = self.pending.iter().peekable();
+        std::iter::from_fn(move || {
+            loop {
+                let take_committed = match (committed.peek(), pending.peek()) {
+                    (None, None) => return None,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (Some((c, _)), Some((p, _))) => {
+                        if c == p {
+                            committed.next(); // shadowed by the pending change
+                            false
+                        } else {
+                            c < p
+                        }
+                    }
+                };
+                if take_committed {
+                    let (k, v) = committed.next().expect("peeked");
+                    return Some((k.as_slice(), v.as_slice()));
                 }
-            })
-            .collect()
+                if let (k, Some(v)) = pending.next().expect("peeked") {
+                    return Some((k.as_slice(), v.as_slice()));
+                }
+            }
+        })
     }
 
     /// Writes `records` as one or more new segments. On error every segment this
     /// call attempted is deleted again (best effort): none is referenced yet.
-    async fn write_segments(&self, records: &[Record]) -> Result<Vec<[u8; 16]>> {
+    async fn write_segments(
+        &self,
+        records: impl Iterator<Item = Record> + Send,
+    ) -> Result<Vec<[u8; 16]>> {
         let mut attempted = Vec::new();
         let result = self.write_segments_inner(records, &mut attempted).await;
         if result.is_err() {
@@ -565,29 +591,29 @@ impl<B: ContainerBackend> Container<B> {
         result
     }
 
+    /// Only one segment's worth of records is materialized at a time.
     async fn write_segments_inner(
         &self,
-        records: &[Record],
+        records: impl Iterator<Item = Record> + Send,
         attempted: &mut Vec<[u8; 16]>,
     ) -> Result<Vec<[u8; 16]>> {
         let mut ids = Vec::new();
-        let mut start = 0;
-        while start < records.len() {
-            let mut end = start;
+        let mut records = records.peekable();
+        while records.peek().is_some() {
+            let mut batch = Vec::new();
             let mut size = 0;
-            while end < records.len() {
-                let s = match &records[end] {
+            while let Some(r) = records.peek() {
+                let s = match r {
                     Record::Put { key, value, .. } => record_size(key, value),
                     Record::Delete { .. } => RECORD_OVERHEAD,
                 };
-                if end > start && size + s > self.segment_target {
+                if !batch.is_empty() && size + s > self.segment_target {
                     break;
                 }
                 size += s;
-                end += 1;
+                batch.push(records.next().expect("peeked"));
             }
-            ids.push(self.write_segment(&records[start..end], attempted).await?);
-            start = end;
+            ids.push(self.write_segment(&batch, attempted).await?);
         }
         Ok(ids)
     }
@@ -618,7 +644,7 @@ impl<B: ContainerBackend> Container<B> {
                 }
             }
         }
-        Err(Error::Conflict)
+        Err(Error::SegmentIdCollision)
     }
 
     /// Seals and swaps in the manifest `seq`/`segments`. On a CAS conflict the
@@ -676,13 +702,16 @@ async fn load<B: ContainerBackend>(
 ) -> Result<Loaded> {
     'attempt: for attempt in 0..LOAD_ATTEMPTS {
         let Some((bytes, etag)) = backend.get(MANIFEST).await? else {
-            return Err(Error::Format(
-                "incomplete container: header without manifest".into(),
-            ));
+            // Having held a mark proves a manifest existed: it was removed.
+            return Err(if high_water.is_some() {
+                Error::Rollback
+            } else {
+                Error::IncompleteCreate
+            });
         };
         let m = manifest::open(&bytes, &subkeys.manifest)?;
         let hash = manifest::hash(&bytes);
-        check_high_water(m.seq, &hash, high_water)?;
+        check_high_water(&m, &hash, high_water)?;
         if m.recovery_wrapped_crk != recovery_wrapped_crk {
             return Err(Error::Format("manifest does not match header".into()));
         }
@@ -756,12 +785,10 @@ mod tests {
     #[test]
     fn header_roundtrip_and_hostile_input() {
         let h = HeaderBody {
-            container_id: [7; 16],
             recovery_wrapped_crk: vec![1, 2, 3],
         };
         let bytes = encode_header(&h).unwrap();
         let back = decode_header(&bytes).unwrap();
-        assert_eq!(back.container_id, [7; 16]);
         assert_eq!(back.recovery_wrapped_crk, vec![1, 2, 3]);
         assert!(matches!(decode_header(&[]), Err(Error::Format(_))));
         assert!(matches!(decode_header(&[2]), Err(Error::Unsupported(_))));
@@ -773,7 +800,6 @@ mod tests {
             Err(Error::Format(_))
         ));
         let big = encode_header(&HeaderBody {
-            container_id: [0; 16],
             recovery_wrapped_crk: vec![0; MAX_WRAPPED_CRK + 1],
         })
         .unwrap();
@@ -783,33 +809,32 @@ mod tests {
     #[test]
     fn high_water_checks() {
         let h = [1u8; 32];
-        assert!(check_high_water(5, &h, None).is_ok());
-        assert!(
-            check_high_water(
-                5,
-                &h,
-                Some(HighWater {
-                    seq: 4,
-                    hash: [0; 32]
-                })
-            )
-            .is_ok()
-        );
-        assert!(check_high_water(5, &h, Some(HighWater { seq: 5, hash: h })).is_ok());
+        let m = |seq, prev| Manifest {
+            seq,
+            prev,
+            segments: Vec::new(),
+            recovery_wrapped_crk: Vec::new(),
+        };
+        let hw = |seq, hash| Some(HighWater { seq, hash });
+        assert!(check_high_water(&m(5, [2; 32]), &h, None).is_ok());
+        // direct successor must chain to the mark
+        assert!(check_high_water(&m(5, [2; 32]), &h, hw(4, [2; 32])).is_ok());
         assert!(matches!(
-            check_high_water(
-                5,
-                &h,
-                Some(HighWater {
-                    seq: 5,
-                    hash: [0; 32]
-                })
-            ),
+            check_high_water(&m(5, [2; 32]), &h, hw(4, [3; 32])),
+            Err(Error::Rollback)
+        ));
+        // further ahead: accepted
+        assert!(check_high_water(&m(5, [2; 32]), &h, hw(3, [3; 32])).is_ok());
+        assert!(check_high_water(&m(5, [2; 32]), &h, hw(5, h)).is_ok());
+        assert!(matches!(
+            check_high_water(&m(5, [2; 32]), &h, hw(5, [0; 32])),
             Err(Error::Rollback)
         ));
         assert!(matches!(
-            check_high_water(4, &h, Some(HighWater { seq: 5, hash: h })),
+            check_high_water(&m(4, [2; 32]), &h, hw(5, h)),
             Err(Error::Rollback)
         ));
+        // u64::MAX mark: nothing can follow, no overflow
+        assert!(check_high_water(&m(u64::MAX, [2; 32]), &h, hw(u64::MAX, h)).is_ok());
     }
 }

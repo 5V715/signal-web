@@ -196,13 +196,11 @@ async fn reopen_replays_to_same_state() {
         .unwrap();
     assert_eq!(c1.scan_prefix(b""), state);
     assert_eq!(c1.high_water(), hw);
-    let id = c1.container_id();
     drop(c1);
     let c2 = Container::open_with_crk(backend, crk, Some(hw))
         .await
         .unwrap();
     assert_eq!(c2.scan_prefix(b""), state);
-    assert_eq!(c2.container_id(), id);
 }
 
 #[tokio::test]
@@ -567,7 +565,7 @@ async fn segment_id_collision_retries_once() {
 
     f.seg_conflicts.store(2, Ordering::SeqCst);
     c.put(b"k", b"w").unwrap();
-    assert!(matches!(c.commit().await, Err(Error::Conflict)));
+    assert!(matches!(c.commit().await, Err(Error::SegmentIdCollision)));
     assert_eq!(c.pending_len(), 1);
     assert_eq!(c.commit().await.unwrap(), 2);
     assert_eq!(c.get(b"k").as_deref(), Some(&b"w"[..]));
@@ -603,4 +601,88 @@ async fn oversized_record_rejected_without_side_effects() {
     ));
     assert_eq!(c.pending_len(), 0);
     assert_eq!(c.get(b"k"), None);
+}
+
+#[tokio::test]
+async fn missing_manifest_is_rollback_or_incomplete_create() {
+    let backend = MemoryBackend::new();
+    let (mut c, rk) = Container::create(backend.clone(), &mut rng(22))
+        .await
+        .unwrap();
+    c.put(b"k", b"v").unwrap();
+    c.commit().await.unwrap();
+    let hw = c.high_water();
+    drop(c);
+    backend.delete("manifest").await.unwrap();
+    // we held a mark: the manifest was there before, so its loss is a rollback
+    assert!(matches!(
+        Container::open_with_recovery(backend.clone(), &rk, Some(hw)).await,
+        Err(Error::Rollback)
+    ));
+    // never held a mark: indistinguishable from a create that crashed midway
+    assert!(matches!(
+        Container::open_with_recovery(backend, &rk, None).await,
+        Err(Error::IncompleteCreate)
+    ));
+}
+
+#[tokio::test]
+async fn reload_with_missing_manifest_is_rollback() {
+    let backend = MemoryBackend::new();
+    let (mut c, _) = Container::create(backend.clone(), &mut rng(23))
+        .await
+        .unwrap();
+    backend.delete("manifest").await.unwrap();
+    assert!(matches!(c.reload().await, Err(Error::Rollback)));
+}
+
+#[tokio::test]
+async fn successor_not_chained_to_high_water_is_rollback() {
+    let backend = MemoryBackend::new();
+    let (mut c, rk) = Container::create(backend.clone(), &mut rng(24))
+        .await
+        .unwrap();
+    c.put(b"k", b"v").unwrap();
+    c.commit().await.unwrap();
+    let hw1 = c.high_water();
+    drop(c);
+    let (c, crk) = Container::open_with_recovery(backend.clone(), &rk, Some(hw1))
+        .await
+        .unwrap();
+    let key = crk.subkeys().manifest;
+    let (cur, etag) = backend.get("manifest").await.unwrap().unwrap();
+    let m = container::manifest::open(&cur, &key).unwrap();
+    // A validly sealed seq+1 manifest from a fork that did not build on hw1.
+    let forked = container::manifest::Manifest {
+        seq: hw1.seq + 1,
+        prev: [9; 32],
+        segments: m.segments.clone(),
+        recovery_wrapped_crk: m.recovery_wrapped_crk.clone(),
+    };
+    let sealed = container::manifest::seal(&forked, &key).unwrap();
+    drop(c);
+    backend
+        .put_if_match("manifest", &sealed, &etag)
+        .await
+        .unwrap();
+    assert!(matches!(
+        Container::open_with_recovery(backend.clone(), &rk, Some(hw1)).await,
+        Err(Error::Rollback)
+    ));
+    // a further-ahead manifest cannot be link-checked and is accepted
+    let (_, etag) = backend.get("manifest").await.unwrap().unwrap();
+    let ahead = container::manifest::Manifest {
+        seq: hw1.seq + 2,
+        ..forked
+    };
+    let sealed = container::manifest::seal(&ahead, &key).unwrap();
+    backend
+        .put_if_match("manifest", &sealed, &etag)
+        .await
+        .unwrap();
+    assert!(
+        Container::open_with_recovery(backend, &rk, Some(hw1))
+            .await
+            .is_ok()
+    );
 }

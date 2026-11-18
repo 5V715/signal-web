@@ -25,6 +25,14 @@ pub enum Error {
     /// The stored manifest is older than, or forks from, the caller's high-water mark.
     #[error("manifest rollback or fork detected")]
     Rollback,
+    /// A header exists but no manifest: `create` was interrupted. The caller may wipe
+    /// the backend and create again only if it never held a high-water mark for it
+    /// (otherwise the manifest was deleted and opening reports [`Error::Rollback`]).
+    #[error("incomplete container creation (header without manifest)")]
+    IncompleteCreate,
+    /// A fresh random segment id collided twice: broken RNG or a hostile backend.
+    #[error("segment id collided twice")]
+    SegmentIdCollision,
     /// The data uses an unsupported format version or feature.
     #[error("unsupported: {0}")]
     Unsupported(String),
