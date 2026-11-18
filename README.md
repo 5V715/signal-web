@@ -62,11 +62,12 @@ audited.
 | `relay/` | WebSocket-to-TCP relay and static file server |
 | `tools/signer/` | Offline release signer: `keygen`, `manifest`, `sign`, `verify` |
 | `scripts/bundle.sh` | Assembles `dist/` and its manifest |
-| `Dockerfile` | Multi-arch image: static relay + signed bundle, `FROM scratch` |
+| `Dockerfile` | Multi-arch image (7 platforms): static relay + signed bundle, `FROM scratch` |
 
 ## Run it
 
-On a Raspberry Pi (arm64 or armv7) or any Linux host with Docker:
+On a Raspberry Pi or any Linux host with Docker. Images are built for amd64, arm64, arm/v7, arm/v6
+(Pi Zero/1), 386, ppc64le and riscv64; s390x is not supported:
 
 ```sh
 docker run -d -p 127.0.0.1:8080:8080 --restart unless-stopped ghcr.io/5v715/signal-web

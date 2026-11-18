@@ -6,7 +6,8 @@
 #    sources plus dist/ to branch `release-dist/<tag>`.
 # 2. The owner signs dist/manifest.json offline and pushes dist/manifest.sig
 #    to that branch. That push (or a manual dispatch with the tag) runs job
-#    `image`: verify, then build and push the multi-arch image.
+#    `image`: verify, then build and push the multi-arch image (`:latest` only
+#    for the highest release tag). A manual dispatch for an unsigned branch fails.
 #    (Pushes made with GITHUB_TOKEN by job `dist` do not trigger workflows.)
 name: release
 
@@ -51,14 +52,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          # vN -> N; vX.Y.Z -> X*1000000 + Y*1000 + Z (Y, Z < 1000). Must exceed every earlier release.
-          if [[ $TAG =~ ^v(0|[1-9][0-9]{0,8})$ ]]; then
-            version=${BASH_REMATCH[1]}
-          elif [[ $TAG =~ ^v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]; then
-            version=$(( BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 1000 + BASH_REMATCH[3] ))
-          else
-            echo "tag $TAG is not vN or vX.Y.Z"; exit 1
-          fi
+          version=$(scripts/tag-version.sh "$TAG")
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag $TAG -> manifest version $version"
       - name: build dist
@@ -126,8 +120,12 @@ jobs:
       - name: signed?
         id: s
         shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
           if [ -f dist/manifest.sig ]; then echo "signed=true" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT" = workflow_dispatch ]; then
+            echo "::error::dist/manifest.sig is missing on release-dist branch; sign it first (docs/RELEASE.md)"; exit 1
           else echo "::notice::dist/manifest.sig not present yet; nothing to build"; echo "signed=false" >> "$GITHUB_OUTPUT"; fi
       - name: check branch = tag + dist only
         if: steps.s.outputs.signed == 'true'
@@ -139,6 +137,30 @@ jobs:
           git fetch -q origin "refs/tags/$TAG:refs/tags/$TAG"
           # Everything outside dist/ (relay sources, Dockerfile, keys/release.pub) must be the tagged tree.
           git diff --stat --exit-code "refs/tags/$TAG" HEAD -- . ':(exclude)dist'
+      - name: image tags
+        id: tags
+        if: steps.s.outputs.signed == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.t.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mine=$(scripts/tag-version.sh "$TAG")
+          test "$(node -p 'JSON.parse(require("fs").readFileSync("dist/manifest.json")).version')" = "$mine" \
+            || { echo "dist/manifest.json version does not match tag $TAG ($mine)"; exit 1; }
+          # :latest only if this is the highest release tag (by manifest version).
+          highest=$mine
+          for t in $(git tag -l 'v*'); do
+            v=$(scripts/tag-version.sh "$t" 2>/dev/null) || continue
+            if [ "$v" -gt "$highest" ]; then highest=$v; fi
+          done
+          {
+            echo "list<<EOF"
+            echo "$IMAGE:$TAG"
+            if [ "$highest" = "$mine" ]; then echo "$IMAGE:latest"; fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$highest" = "$mine" ]; then echo "tagging :latest"; else echo "not the highest release tag: no :latest"; fi
       - name: signer verify
         if: steps.s.outputs.signed == 'true'
         shell: bash
@@ -161,9 +183,8 @@ jobs:
         if: steps.s.outputs.signed == 'true'
         with:
           context: .
-          platforms: linux/arm64,linux/arm/v7,linux/amd64
+          # linux/s390x is not supported (see Dockerfile header).
+          platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/arm/v6,linux/386,linux/ppc64le,linux/riscv64
           push: true
           build-args: VERSION=${{ steps.t.outputs.tag }}
-          tags: |
-            ${{ env.IMAGE }}:${{ steps.t.outputs.tag }}
-            ${{ env.IMAGE }}:latest
+          tags: ${{ steps.tags.outputs.list }}

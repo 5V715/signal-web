@@ -57,12 +57,15 @@ Make the package public if the Pi pulls it without logging in.
    differ, find out why before you sign.
 4. Your push runs workflow **release / image**. It checks:
    - the branch equals the tag plus `dist/` only;
-   - `signer verify dist keys/release.pub` passes.
-   It then builds `linux/arm64,linux/arm/v7,linux/amd64` with buildx and pushes
-   `ghcr.io/5v715/signal-web:v1` and `:latest`. The Dockerfile repeats
-   `signer verify` in its own build stage, so an image never contains an
-   unverified bundle. If the image build fails, rerun it with *Run workflow* and
-   tag `v1` (manual dispatch).
+   - `signer verify dist keys/release.pub` passes;
+   - the manifest version matches the tag.
+   It then builds every supported platform (table below) with buildx and pushes
+   `ghcr.io/5v715/signal-web:v1`. It also pushes `:latest`, but only if `v1` is
+   the highest release tag, so rebuilding an old release does not move
+   `:latest` back. The Dockerfile repeats `signer verify` in its own build
+   stage, so an image never contains an unverified bundle. If the image build
+   fails, rerun it with *Run workflow* and tag `v1` (manual dispatch). A manual
+   dispatch for a branch without `dist/manifest.sig` fails.
 
 To rebuild a tag's dist, delete the `release-dist/<tag>` branch and re-run the
 `dist` job.
@@ -81,10 +84,27 @@ on the build host, so no QEMU is needed. It copies the already-signed `dist/` an
 fails unless `signer verify dist keys/release.pub` passes. The final image is
 `FROM scratch`: `/relay`, `/srv/signal-web`, user `65532:65532`, port 8080.
 
-## 3. Run on a Raspberry Pi
+| Docker platform | Rust target | Typical hosts |
+|---|---|---|
+| `linux/amd64` | `x86_64-unknown-linux-musl` | PCs, servers, most VPS |
+| `linux/arm64` | `aarch64-unknown-linux-musl` | Raspberry Pi 3/4/5 (64-bit OS), ARM servers |
+| `linux/arm/v7` | `armv7-unknown-linux-musleabihf` | Raspberry Pi 2/3/4 (32-bit OS) |
+| `linux/arm/v6` | `arm-unknown-linux-musleabihf` | Raspberry Pi Zero / Zero W / 1 |
+| `linux/386` | `i686-unknown-linux-musl` | 32-bit x86 |
+| `linux/ppc64le` | `powerpc64le-unknown-linux-musl` | POWER8+ |
+| `linux/riscv64` | `riscv64gc-unknown-linux-musl` | RISC-V boards |
 
-Use 64-bit Raspberry Pi OS (`linux/arm64`) or 32-bit (`linux/arm/v7`). Docker
-picks the right image automatically.
+`linux/s390x` is **not supported**. `s390x-unknown-linux-musl` is a Rust tier 3
+target, so rustup ships no std for it. A static glibc build would need NSS for
+DNS resolution, which a `scratch` image does not have. CI (`image-smoke`, on
+every push) builds and runs `linux/amd64` and cross-compiles `linux/arm/v6` and
+`linux/riscv64`. The other platforms are first built by the release workflow.
+
+## 3. Run on a Raspberry Pi (or any Docker host)
+
+Docker picks the right image for the host automatically (see the platform table
+above). That covers 64-bit Raspberry Pi OS (`linux/arm64`), 32-bit (`linux/arm/v7`)
+and Pi Zero/1 (`linux/arm/v6`).
 
 ```sh
 docker run -d --name signal-web -p 127.0.0.1:8080:8080 --restart unless-stopped \

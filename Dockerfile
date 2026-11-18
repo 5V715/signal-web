@@ -1,9 +1,12 @@
 # syntax=docker/dockerfile:1
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# signal-web relay + signed bundle, multi-arch (linux/arm64, linux/arm/v7, linux/amd64).
+# signal-web relay + signed bundle, multi-arch:
+#   linux/amd64, linux/arm64, linux/arm/v7, linux/arm/v6, linux/386, linux/ppc64le, linux/riscv64
+# (linux/s390x is unsupported: s390x-unknown-linux-musl is a Rust tier 3 target
+# without a rustup std, and a static glibc build cannot resolve DNS in `scratch`.)
 #
-#   docker buildx build --platform linux/arm64,linux/arm/v7,linux/amd64 -t IMAGE .
+#   docker buildx build --platform linux/arm64,linux/arm/v7 -t IMAGE .
 #
 # The bundle is NOT built here: dist/ must already hold a bundle from
 # scripts/bundle.sh plus the owner's manifest.sig. The `verified` stage runs
@@ -29,8 +32,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends python3-venv file \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/zig \
- && /opt/zig/bin/pip install --no-cache-dir "cargo-zigbuild==${CARGO_ZIGBUILD_VERSION}" "ziglang==${ZIGLANG_VERSION}" \
- && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
+ && /opt/zig/bin/pip install --no-cache-dir "cargo-zigbuild==${CARGO_ZIGBUILD_VERSION}" "ziglang==${ZIGLANG_VERSION}"
 ENV PATH="/opt/zig/bin:${PATH}" \
     CARGO_TERM_COLOR=never \
     CARGO_PROFILE_RELEASE_STRIP=true \
@@ -45,13 +47,16 @@ COPY tools/signer tools/signer
 # here, so drop it from the members; cargo then only prunes unused lock entries
 # (versions of everything else stay as locked).
 RUN sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml \
- && grep -q '^members = \["tools/signer", "relay"\]$' Cargo.toml
+ && grep -q '^members = \["tools/signer", "relay"\]$' Cargo.toml \
+ && cargo fetch
+# Dependencies are fetched once here, into this shared layer. The per-platform
+# builds below run --offline in parallel. They share no registry cache mount
+# (parallel unpacking into one mount failed with ".cargo-ok File exists").
 
 # ---- signer for the build host (used only to verify dist/)
 FROM toolchain AS signer
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=signal-web-target-host \
-    cargo build --release -p signer \
+RUN --mount=type=cache,target=/src/target,id=signal-web-target-host,sharing=locked \
+    cargo build --offline --release -p signer \
  && install -m 0755 target/release/signer /usr/local/bin/signer
 
 # ---- refuse a bundle that does not verify against the committed public key
@@ -66,16 +71,20 @@ RUN signer verify /dist /release.pub \
 # ---- relay, cross-compiled for $TARGETPLATFORM
 FROM toolchain AS relay
 ARG TARGETPLATFORM
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=signal-web-target-${TARGETPLATFORM} \
+RUN --mount=type=cache,target=/src/target,id=signal-web-target-${TARGETPLATFORM},sharing=locked \
     set -eu; \
     case "${TARGETPLATFORM}" in \
       linux/amd64)  target=x86_64-unknown-linux-musl ;; \
       linux/arm64)  target=aarch64-unknown-linux-musl ;; \
       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;; \
-      *) echo "unsupported TARGETPLATFORM ${TARGETPLATFORM}" >&2; exit 1 ;; \
+      linux/arm/v6) target=arm-unknown-linux-musleabihf ;; \
+      linux/386)    target=i686-unknown-linux-musl ;; \
+      linux/ppc64le) target=powerpc64le-unknown-linux-musl ;; \
+      linux/riscv64) target=riscv64gc-unknown-linux-musl ;; \
+      *) echo "unsupported TARGETPLATFORM ${TARGETPLATFORM} (see the header of this Dockerfile)" >&2; exit 1 ;; \
     esac; \
-    cargo zigbuild --release -p relay --target "$target"; \
+    rustup target add "$target"; \
+    cargo zigbuild --offline --release -p relay --target "$target"; \
     install -m 0755 "target/$target/release/relay" /relay; \
     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
 

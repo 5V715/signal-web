@@ -103,10 +103,10 @@ jobs:
           path: logs/web.log
 
   # Builds the real Dockerfile (relay cross-compiled with cargo-zigbuild) for
-  # amd64 (loaded and smoke-tested) and arm64 + arm/v7 (build only), using a
+  # amd64 (loaded and smoke-tested) and arm/v6 + riscv64 (cross-compile only;
+  # no QEMU: every RUN runs on the host, the final stage is scratch), using a
   # throwaway key and a stub signed dist. Nothing is pushed.
   image-smoke:
-    if: github.ref == 'refs/heads/m1-plan'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -139,18 +139,22 @@ jobs:
             curl -fsS -o /dev/null http://127.0.0.1:8080/manifest.sig
             test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/tunnel)" = 400
             docker rm -f smoke
-            # A dist that fails verification must fail the build.
+            # A dist that fails verification must fail the build, at the signer gate.
             echo tampered >> dist/index.html
-            if docker buildx build --platform linux/amd64 -t signal-web:bad . ; then echo "tampered dist was accepted"; exit 1; fi
+            if docker buildx build --progress=plain --platform linux/amd64 -t signal-web:bad . > tamper.log 2>&1; then
+              cat tamper.log; echo "tampered dist was accepted"; exit 1
+            fi
+            tail -n 30 tamper.log
+            grep -q 'verification failed: hash mismatch: index.html' tamper.log
           } 2>&1 | tee logs/image-smoke.log
-      - name: cross-build arm64 and arm/v7
+      - name: cross-build arm/v6 and riscv64
         shell: bash
         run: |
           set -eo pipefail
           {
             set -ex
             echo '<!doctype html><title>smoke</title>' > dist/index.html # undo the tampering: signature matches again
-            docker buildx build --platform linux/arm64,linux/arm/v7 --output type=cacheonly .
+            docker buildx build --progress=plain --platform linux/arm/v6,linux/riscv64 --output type=cacheonly .
           } 2>&1 | tee -a logs/image-smoke.log
       - uses: actions/upload-artifact@v4
         if: always()
