@@ -1,0 +1,168 @@
+# Vault protocol v1
+
+Wire protocol between the signal-web browser client and a vault (the Android app
+later, a dev vault now), carried through a relay mailbox. The browser keeps no
+user data; it reads and writes all state in the vault's encrypted container
+through request/response messages. Reference implementation of the message
+types, QR offer and chunking: the `vault-proto` crate. Design context:
+`docs/superpowers/specs/2026-11-18-vault-design.md` ("Pairing and sessions").
+
+## Roles and transport
+
+- Browser: Noise initiator, fresh static key pair per session, discarded at
+  session end.
+- Vault: Noise responder, long-term static key.
+- Relay: `GET /mailbox/<32 hex chars>` upgrades to WebSocket (binary frames
+  only) and pairs the first two connections on that mailbox id (128-bit random,
+  chosen by the browser). A mailbox expires 60 s after creation if unpaired.
+  Other limits and timeouts as for `/tunnel`. The relay forwards bytes and
+  does not parse them.
+- One Noise transport message per WebSocket binary frame.
+
+## QR pair offer
+
+```
+signal-web-pair:v1:<base64url-no-pad( postcard{ relay_url, mailbox_id[16], browser_eph_pub[32] } )>
+```
+
+- `relay_url`: string, at most 512 bytes. `https://` or `wss://`; `http://` or
+  `ws://` only when the host is loopback (`localhost`, `127.0.0.1`, `[::1]`).
+  No userinfo. Validated on encode and on decode.
+- `browser_eph_pub`: the browser's ephemeral X25519 public key for this session
+  (its Noise static `s` in XX).
+- Any other prefix (including a different version) is rejected.
+
+## Handshake
+
+Pattern `Noise_XX_25519_ChaChaPoly_SHA256`.
+Prologue (both sides, byte concatenation):
+
+```
+"signal-web/vault/v1" || mailbox_id (16 bytes) || browser_eph_pub (32 bytes)
+```
+
+The vault builds the prologue from the scanned QR; the browser from its own
+values. If the QR was altered in transit (different mailbox or key), the
+prologues differ and the handshake fails.
+
+### Short authentication string (SAS)
+
+After the handshake both sides compute:
+
+```
+okm = HKDF-SHA256(ikm = handshake_hash, salt = none, info = "signal-web/vault/v1/sas", L = 4)
+sas = (u32_be(okm) mod 1_000_000), zero-padded to 6 decimal digits
+```
+
+Both show it; the user confirms they match on the phone. A mismatch means the
+user aborts and nothing is stored.
+
+## Session states
+
+```
+Offer -> Handshake -> AwaitApproval -> Active -> Closed
+```
+
+| State | Meaning | Leaves on |
+|---|---|---|
+| Offer | Browser shows the QR and waits on its mailbox | vault connects (-> Handshake); 60 s expiry (-> Closed) |
+| Handshake | Noise XX messages 1-3 as raw WS frames | success (-> AwaitApproval); any failure (-> Closed) |
+| AwaitApproval | SAS shown on both sides; the browser sent `OpenSession`; the vault shows "Allow <device>?" and asks for biometrics | `Approved` (-> Active); `Denied` or timeout (-> Closed) |
+| Active | Store requests are served | `Close`, disconnect, lock, timeout (default 12 h), revocation, replacement by a newer session (-> Closed) |
+| Closed | Keys discarded | terminal |
+
+Requests other than `OpenSession` outside Active are answered with
+`Error{NotApproved}`. Exactly one session is active per vault; a new session
+ends the old one, which receives `Notice::SessionTerminated`.
+
+## Framing and chunking
+
+- Each Noise transport message carries one frame; frame plaintext is at most
+  60 KiB (61440 bytes).
+- Frame plaintext = `postcard{ msg_id: u64, index: u32, last: bool }` (at most
+  16 bytes) followed by payload; payload at most 61440 - 16 = 61424 bytes.
+- An application message (postcard-encoded `Request`, `VaultMessage`) is split
+  into chunks with a per-direction increasing `msg_id`, `index` 0, 1, 2, ...,
+  and `last = true` on the final chunk. An empty message is one empty last
+  chunk.
+- Receiver: one message in flight per direction. A chunk with another `msg_id`
+  before `last`, an `index` that is not the next expected, a first chunk with
+  `index != 0`, more than 600 chunks, or more than 32 MiB reassembled is a
+  protocol error: close the session.
+
+## Messages
+
+Browser to vault, after reassembly: `Request{ id: u64, body }`. `id` is chosen
+by the browser and echoed in the response; requests are answered in order.
+
+| RequestBody | Fields | Success response | Notes |
+|---|---|---|---|
+| OpenSession | device_name | Approved / Denied | first message; requires user approval on the vault |
+| Get | key | Value(Option<bytes>) | |
+| Put | key, value | Ok | staged until Commit |
+| PutIfAbsent | key, value | Bool | true if written |
+| Delete | key | Ok | staged until Commit |
+| ScanPrefix | prefix | Entries(Vec<(key, value)>) | sorted by key |
+| Commit | - | Committed{ seq } | returns after `Container::commit` finished |
+| Clear | - | Ok | removes all entries, staged until Commit |
+| Close | - | Ok | vault then ends the session |
+
+These mirror `KvBackend`. Reads see the session's staged writes.
+
+Vault to browser: `VaultMessage::Response(Response{ id, body })` or
+`VaultMessage::Notice(..)`.
+
+| ResponseBody | Meaning |
+|---|---|
+| Ok | done, no value |
+| Value(Option<bytes>) | result of Get |
+| Bool(bool) | result of PutIfAbsent |
+| Entries(Vec<(bytes, bytes)>) | result of ScanPrefix |
+| Committed{ seq } | state durable in the container at sequence `seq` |
+| Approved / Denied | answer to OpenSession |
+| Error{ code, msg } | request failed; `msg` is for logs only |
+
+| Notice | Meaning |
+|---|---|
+| SessionTerminated{ reason } | vault ended the session (replaced, revoked, timeout) |
+| Locked | vault locked; session is over |
+
+### Error codes
+
+| Code | Use |
+|---|---|
+| NotApproved | request outside an approved session |
+| Conflict | write conflict or precondition failure |
+| Storage | container or replica I/O failure |
+| TooLarge | key/value/response beyond limits |
+| BadRequest | malformed or unexpected message |
+| Locked | vault is locked |
+| Internal | anything else |
+
+## Limits
+
+| Limit | Value |
+|---|---|
+| Frame plaintext | 60 KiB |
+| Chunk payload | 61424 bytes |
+| Message | 32 MiB, 600 chunks |
+| relay_url | 512 bytes |
+| Mailbox unpaired lifetime | 60 s |
+| Session timeout (default) | 12 h |
+| Active sessions per vault | 1 |
+
+## Threat notes
+
+- The relay sees connection timing, frame sizes and counts only; all content is
+  inside Noise. It can drop or delay traffic (denial of service) but not read or
+  alter it undetected.
+- QR tampering (swapped mailbox or `browser_eph_pub`) breaks the prologue and
+  fails the handshake; an attacker who instead substitutes the whole offer with
+  their own is caught by the SAS comparison, which the user must perform.
+- The SAS is 6 digits (about 20 bits): it protects against an online
+  man-in-the-middle in a single pairing attempt, not against offline guessing,
+  because each attempt needs a fresh session and a user confirmation.
+- The browser static key is per session and forgotten at session end; the
+  vault's long-term static key identifies it across sessions.
+- A compromised active browser sees what it reads while the session lasts and
+  loses access on revocation or session end.

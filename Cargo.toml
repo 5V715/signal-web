@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "tools/signer", "relay", "container"]
+members = ["core", "tools/signer", "relay", "container", "vault-proto"]
 
 [workspace.package]
 edition = "2024"
