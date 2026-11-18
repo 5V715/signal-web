@@ -1,0 +1,771 @@
++ sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml
++ mkdir -p keys dist
++ test '!' -e keys/release.pub
++ cargo run --quiet -p signer -- keygen keys/release
+/c8cSEzuqLa1Y7gBAEbl7VYo9mI44BR/yl4xAsiOIXE=
++ echo '<!doctype html><title>smoke</title>'
++ printf %s '{"Content-Security-Policy":"default-src '\''none'\''","Cross-Origin-Embedder-Policy":"require-corp","Cross-Origin-Opener-Policy":"same-origin"}'
++ cargo run --quiet -p signer -- manifest dist --version 1
++ cargo run --quiet -p signer -- sign dist keys/release.key
+/c8cSEzuqLa1Y7gBAEbl7VYo9mI44BR/yl4xAsiOIXE=
++ git checkout Cargo.toml Cargo.lock
+Updated 2 paths from the index
++ docker buildx build --platform linux/amd64 --load -t signal-web:smoke .
+#0 building with "builder-f0e9a614-da6c-4430-8448-8b5027b65a71" instance using docker-container driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 4.98kB done
+#1 DONE 0.0s
+
+#2 [auth] docker/dockerfile:pull token for registry-1.docker.io
+#2 DONE 0.0s
+
+#3 resolve image config for docker-image://docker.io/docker/dockerfile:1
+#3 DONE 0.4s
+
+#4 docker-image://docker.io/docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
+#4 resolve docker.io/docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e done
+#4 sha256:9d2b4f57f9e20f33279375ce25c6ff14f30f64270ed5c7b613b2b30256754f62 14.28MB / 14.28MB 0.1s done
+#4 extracting sha256:9d2b4f57f9e20f33279375ce25c6ff14f30f64270ed5c7b613b2b30256754f62
+#4 extracting sha256:9d2b4f57f9e20f33279375ce25c6ff14f30f64270ed5c7b613b2b30256754f62 0.2s done
+#4 DONE 0.2s
+
+#5 [auth] library/debian:pull token for registry-1.docker.io
+#5 DONE 0.0s
+
+#6 [auth] library/rust:pull token for registry-1.docker.io
+#6 DONE 0.0s
+
+#7 [internal] load metadata for docker.io/library/rust:1-bookworm
+#7 ...
+
+#8 [internal] load metadata for docker.io/library/debian:bookworm-slim
+#8 DONE 0.3s
+
+#7 [internal] load metadata for docker.io/library/rust:1-bookworm
+#7 DONE 0.4s
+
+#9 [internal] load .dockerignore
+#9 transferring context: 348B done
+#9 DONE 0.0s
+
+#10 [internal] load build context
+#10 transferring context: 148.36kB 0.0s done
+#10 DONE 0.0s
+
+#11 [verified 1/5] FROM docker.io/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+#11 resolve docker.io/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc done
+#11 sha256:dd051e1b8c92ff101fa3071ab97ea4924885942f15644e01c3dc095764e863e3 27.26MB / 28.25MB 0.2s
+#11 sha256:dd051e1b8c92ff101fa3071ab97ea4924885942f15644e01c3dc095764e863e3 28.25MB / 28.25MB 0.2s done
+#11 extracting sha256:dd051e1b8c92ff101fa3071ab97ea4924885942f15644e01c3dc095764e863e3
+#11 extracting sha256:dd051e1b8c92ff101fa3071ab97ea4924885942f15644e01c3dc095764e863e3 3.6s done
+#11 DONE 3.8s
+
+#12 [toolchain 1/8] FROM docker.io/library/rust:1-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+#12 resolve docker.io/library/rust:1-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea done
+#12 sha256:1cc1b20d00abaa2e97efa9dcb6849af13f01418e76a37c0718b1233c50144eee 224.06MB / 224.06MB 3.0s done
+#12 sha256:d6c30932f8d3f5798b438cce12cdf6cebb1717b52f51e22ff010b4d86667031d 64.43MB / 64.43MB 0.6s done
+#12 sha256:9bab93d346cda15207e5a5000093cee7256ec1092fb689ec3d2997faf31b9a16 211.83MB / 211.83MB 3.0s done
+#12 sha256:338554e9113fa6731ba588cb8f45e85b3e3fe7ada531ee7d7b0bc9291d616727 23.87MB / 23.87MB 0.2s done
+#12 sha256:69245854ad5855991d16224f6abf55855d2d73922785206adea9c5c5988434a0 48.53MB / 48.53MB 0.3s done
+#12 extracting sha256:69245854ad5855991d16224f6abf55855d2d73922785206adea9c5c5988434a0
+#12 extracting sha256:69245854ad5855991d16224f6abf55855d2d73922785206adea9c5c5988434a0 3.7s done
+#12 DONE 4.5s
+
+#12 [toolchain 1/8] FROM docker.io/library/rust:1-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+#12 extracting sha256:338554e9113fa6731ba588cb8f45e85b3e3fe7ada531ee7d7b0bc9291d616727
+#12 extracting sha256:338554e9113fa6731ba588cb8f45e85b3e3fe7ada531ee7d7b0bc9291d616727 0.5s done
+#12 DONE 4.9s
+
+#12 [toolchain 1/8] FROM docker.io/library/rust:1-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+#12 extracting sha256:d6c30932f8d3f5798b438cce12cdf6cebb1717b52f51e22ff010b4d86667031d
+#12 extracting sha256:d6c30932f8d3f5798b438cce12cdf6cebb1717b52f51e22ff010b4d86667031d 1.7s done
+#12 DONE 6.6s
+
+#12 [toolchain 1/8] FROM docker.io/library/rust:1-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+#12 extracting sha256:9bab93d346cda15207e5a5000093cee7256ec1092fb689ec3d2997faf31b9a16
+#12 extracting sha256:9bab93d346cda15207e5a5000093cee7256ec1092fb689ec3d2997faf31b9a16 5.4s done
+#12 DONE 12.0s
+
+#12 [toolchain 1/8] FROM docker.io/library/rust:1-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+#12 extracting sha256:1cc1b20d00abaa2e97efa9dcb6849af13f01418e76a37c0718b1233c50144eee
+#12 extracting sha256:1cc1b20d00abaa2e97efa9dcb6849af13f01418e76a37c0718b1233c50144eee 4.6s done
+#12 DONE 16.6s
+
+#13 [toolchain 2/8] RUN apt-get update  && apt-get install -y --no-install-recommends python3-venv file  && rm -rf /var/lib/apt/lists/*  && python3 -m venv /opt/zig  && /opt/zig/bin/pip install --no-cache-dir "cargo-zigbuild==0.24.1" "ziglang==0.16.0"
+#13 0.093 Get:1 http://deb.debian.org/debian bookworm InRelease [151 kB]
+#13 0.106 Get:2 http://deb.debian.org/debian bookworm-updates InRelease [55.4 kB]
+#13 0.106 Get:3 http://deb.debian.org/debian-security bookworm-security InRelease [34.8 kB]
+#13 0.176 Get:4 http://deb.debian.org/debian bookworm/main amd64 Packages [8790 kB]
+#13 0.255 Get:5 http://deb.debian.org/debian bookworm-updates/main amd64 Packages [6924 B]
+#13 0.329 Get:6 http://deb.debian.org/debian-security bookworm-security/main amd64 Packages [376 kB]
+#13 1.114 Fetched 9415 kB in 1s (9063 kB/s)
+#13 1.114 Reading package lists...
+#13 1.600 Reading package lists...
+#13 2.082 Building dependency tree...
+#13 2.190 Reading state information...
+#13 2.294 file is already the newest version (1:5.44-3).
+#13 2.294 The following additional packages will be installed:
+#13 2.295   python3-pip-whl python3-setuptools-whl python3.11-venv
+#13 2.347 The following NEW packages will be installed:
+#13 2.347   python3-pip-whl python3-setuptools-whl python3-venv python3.11-venv
+#13 2.385 0 upgraded, 4 newly installed, 0 to remove and 3 not upgraded.
+#13 2.385 Need to get 2836 kB of archives.
+#13 2.385 After this operation, 3171 kB of additional disk space will be used.
+#13 2.385 Get:1 http://deb.debian.org/debian bookworm/main amd64 python3-pip-whl all 23.0.1+dfsg-1 [1717 kB]
+#13 2.399 Get:2 http://deb.debian.org/debian bookworm/main amd64 python3-setuptools-whl all 66.1.1-1+deb12u2 [1112 kB]
+#13 2.406 Get:3 http://deb.debian.org/debian-security bookworm-security/main amd64 python3.11-venv amd64 3.11.2-6+deb12u9 [5896 B]
+#13 2.406 Get:4 http://deb.debian.org/debian bookworm/main amd64 python3-venv amd64 3.11.2-1+b1 [1200 B]
+#13 2.535 debconf: delaying package configuration, since apt-utils is not installed
+#13 2.566 Fetched 2836 kB in 0s (52.7 MB/s)
+#13 2.582 Selecting previously unselected package python3-pip-whl.
+#13 2.582 (Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 23259 files and directories currently installed.)
+#13 2.607 Preparing to unpack .../python3-pip-whl_23.0.1+dfsg-1_all.deb ...
+#13 2.608 Unpacking python3-pip-whl (23.0.1+dfsg-1) ...
+#13 2.707 Selecting previously unselected package python3-setuptools-whl.
+#13 2.711 Preparing to unpack .../python3-setuptools-whl_66.1.1-1+deb12u2_all.deb ...
+#13 2.712 Unpacking python3-setuptools-whl (66.1.1-1+deb12u2) ...
+#13 2.775 Selecting previously unselected package python3.11-venv.
+#13 2.778 Preparing to unpack .../python3.11-venv_3.11.2-6+deb12u9_amd64.deb ...
+#13 2.779 Unpacking python3.11-venv (3.11.2-6+deb12u9) ...
+#13 2.794 Selecting previously unselected package python3-venv.
+#13 2.796 Preparing to unpack .../python3-venv_3.11.2-1+b1_amd64.deb ...
+#13 2.797 Unpacking python3-venv (3.11.2-1+b1) ...
+#13 2.818 Setting up python3-setuptools-whl (66.1.1-1+deb12u2) ...
+#13 2.821 Setting up python3-pip-whl (23.0.1+dfsg-1) ...
+#13 2.823 Setting up python3.11-venv (3.11.2-6+deb12u9) ...
+#13 2.865 Setting up python3-venv (3.11.2-1+b1) ...
+#13 6.118 Collecting cargo-zigbuild==0.24.1
+#13 6.161   Downloading cargo_zigbuild-0.24.1-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl (1.7 MB)
+#13 6.198      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 1.7/1.7 MB 48.1 MB/s eta 0:00:00
+#13 6.233 Collecting ziglang==0.16.0
+#13 6.241   Downloading ziglang-0.16.0-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl (97.9 MB)
+#13 6.688      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 97.9/97.9 MB 304.5 MB/s eta 0:00:00
+#13 7.006 Installing collected packages: ziglang, cargo-zigbuild
+#13 11.19 Successfully installed cargo-zigbuild-0.24.1 ziglang-0.16.0
+#13 DONE 14.1s
+
+#14 [toolchain 3/8] WORKDIR /src
+#14 DONE 0.2s
+
+#15 [toolchain 4/8] COPY Cargo.toml Cargo.lock ./
+#15 DONE 0.0s
+
+#16 [toolchain 5/8] COPY .cargo .cargo
+#16 DONE 0.0s
+
+#17 [toolchain 6/8] COPY relay relay
+#17 DONE 0.0s
+
+#18 [toolchain 7/8] COPY tools/signer tools/signer
+#18 DONE 0.0s
+
+#19 [toolchain 8/8] RUN sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml  && grep -q '^members = \["tools/signer", "relay"\]$' Cargo.toml  && cargo fetch
+#19 0.080     Updating crates.io index
+#19 0.288  Downloading crates ...
+#19 0.349   Downloaded once_cell v1.21.4
+#19 0.356   Downloaded tracing-attributes v0.1.31
+#19 0.363   Downloaded mio v1.2.5
+#19 0.376   Downloaded tracing-subscriber v0.3.23
+#19 0.399   Downloaded tracing-core v0.1.36
+#19 0.411   Downloaded tracing v0.1.44
+#19 0.432   Downloaded pin-project-lite v0.2.17
+#19 0.442   Downloaded thread_local v1.1.10
+#19 0.443   Downloaded sharded-slab v0.1.7
+#19 0.448   Downloaded regex-syntax v0.8.11
+#19 0.457   Downloaded nu-ansi-term v0.50.3
+#19 0.461   Downloaded windows-link v0.2.1
+#19 0.463   Downloaded matchers v0.2.0
+#19 0.465   Downloaded tokio-tungstenite v0.30.0
+#19 0.468   Downloaded thiserror-impl v2.0.21
+#19 0.470   Downloaded httparse v1.10.1
+#19 0.474   Downloaded itoa v1.0.19
+#19 0.476   Downloaded bytes v1.12.2
+#19 0.481   Downloaded lazy_static v1.5.1
+#19 0.484   Downloaded sha1 v0.11.0
+#19 0.487   Downloaded const-oid v0.10.3
+#19 0.491   Downloaded cpufeatures v0.3.1
+#19 0.493   Downloaded getrandom v0.4.3
+#19 0.499   Downloaded chacha20 v0.10.2
+#19 0.502   Downloaded data-encoding v2.11.1
+#19 0.504   Downloaded tokio-macros v2.7.2
+#19 0.506   Downloaded signal-hook-registry v1.4.8
+#19 0.508   Downloaded errno v0.3.15
+#19 0.511   Downloaded slab v0.4.12
+#19 0.513   Downloaded futures-task v0.3.34
+#19 0.515   Downloaded syn v2.0.119
+#19 0.530   Downloaded quote v1.0.47
+#19 0.534   Downloaded cfg-if v1.0.5
+#19 0.536   Downloaded crypto-common v0.2.2
+#19 0.538   Downloaded rand_core v0.10.1
+#19 0.541   Downloaded wasi v0.11.1+wasi-snapshot-preview1
+#19 0.543   Downloaded sha2 v0.10.9
+#19 0.547   Downloaded ed25519 v2.2.3
+#19 0.549   Downloaded base64 v0.22.1
+#19 0.555   Downloaded rustc_version v0.4.1
+#19 0.557   Downloaded curve25519-dalek-derive v0.1.1
+#19 0.559   Downloaded futures-core v0.3.34
+#19 0.562   Downloaded generic-array v0.14.7
+#19 0.564   Downloaded version_check v0.9.5
+#19 0.566   Downloaded block-buffer v0.12.1
+#19 0.568   Downloaded futures-sink v0.3.34
+#19 0.570   Downloaded httpdate v1.0.3
+#19 0.572   Downloaded http-body v1.1.0
+#19 0.574   Downloaded atomic-waker v1.1.2
+#19 0.576   Downloaded crypto-common v0.1.7
+#19 0.577   Downloaded block-buffer v0.10.4
+#19 0.579   Downloaded cpufeatures v0.2.17
+#19 0.581   Downloaded rand_chacha v0.3.1
+#19 0.583   Downloaded hex v0.4.3
+#19 0.585   Downloaded subtle v2.6.1
+#19 0.587   Downloaded signature v2.2.0
+#19 0.589   Downloaded base64ct v1.8.3
+#19 0.593   Downloaded digest v0.11.3
+#19 0.597   Downloaded fastrand v2.5.0
+#19 0.599   Downloaded rand_core v0.6.4
+#19 0.602   Downloaded pkcs8 v0.10.2
+#19 0.606   Downloaded spki v0.7.3
+#19 0.609   Downloaded semver v1.0.28
+#19 0.613   Downloaded unicode-ident v1.0.27
+#19 0.617   Downloaded thiserror v2.0.21
+#19 0.626   Downloaded zeroize v1.9.2
+#19 0.629   Downloaded log v0.4.35
+#19 0.633   Downloaded zmij v1.0.23
+#19 0.636   Downloaded http-body-util v0.1.5
+#19 0.639   Downloaded digest v0.10.7
+#19 0.642   Downloaded proc-macro2 v1.0.107
+#19 0.646   Downloaded tempfile v3.27.0
+#19 0.649   Downloaded smallvec v1.16.6
+#19 0.652   Downloaded getrandom v0.2.17
+#19 0.656   Downloaded ppv-lite86 v0.2.21
+#19 0.658   Downloaded const-oid v0.9.6
+#19 0.661   Downloaded aho-corasick v1.1.5
+#19 0.668   Downloaded hybrid-array v0.4.15
+#19 0.672   Downloaded r-efi v6.0.0
+#19 0.680   Downloaded socket2 v0.6.5
+#19 0.682   Downloaded bitflags v2.13.2
+#19 0.689   Downloaded serde_core v1.0.229
+#19 0.692   Downloaded tungstenite v0.30.0
+#19 0.698   Downloaded serde_derive v1.0.229
+#19 0.702   Downloaded ed25519-dalek v2.2.0
+#19 0.707   Downloaded der v0.7.10
+#19 0.716   Downloaded memchr v2.8.3
+#19 0.724   Downloaded serde v1.0.229
+#19 0.729   Downloaded rand v0.8.8
+#19 0.734   Downloaded http v1.5.0
+#19 0.739   Downloaded typenum v1.20.1
+#19 0.744   Downloaded rand v0.10.4
+#19 0.749   Downloaded hyper-util v0.1.21
+#19 0.759   Downloaded zerocopy-derive v0.8.63
+#19 0.778   Downloaded serde_json v1.0.154
+#19 0.789   Downloaded hyper v1.12.0
+#19 0.799   Downloaded futures-util v0.3.34
+#19 0.818   Downloaded curve25519-dalek v4.1.3
+#19 0.830   Downloaded zerocopy v0.8.63
+#19 0.868   Downloaded syn v3.0.10
+#19 0.883   Downloaded rustix v1.1.6
+#19 0.922   Downloaded fiat-crypto v0.2.9
+#19 0.934   Downloaded regex-automata v0.4.18
+#19 0.953   Downloaded libc v0.2.191
+#19 1.021   Downloaded tokio v1.54.1
+#19 1.087   Downloaded windows-sys v0.61.2
+#19 1.170   Downloaded linux-raw-sys v0.12.1
+#19 DONE 1.7s
+
+#20 [signer 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-host,sharing=locked     cargo build --offline --release -p signer  && install -m 0755 target/release/signer /usr/local/bin/signer
+#20 0.275    Compiling proc-macro2 v1.0.107
+#20 0.277    Compiling quote v1.0.47
+#20 0.445    Compiling version_check v0.9.5
+#20 0.654    Compiling unicode-ident v1.0.27
+#20 0.793    Compiling generic-array v0.14.7
+#20 1.035    Compiling typenum v1.20.1
+#20 2.101    Compiling libc v0.2.191
+#20 2.190    Compiling cfg-if v1.0.5
+#20 2.988    Compiling zerocopy v0.8.63
+#20 3.370    Compiling semver v1.0.28
+#20 3.806    Compiling rustc_version v0.4.1
+#20 4.299    Compiling block-buffer v0.10.4
+#20 4.433    Compiling getrandom v0.2.17
+#20 4.465    Compiling crypto-common v0.1.7
+#20 4.576    Compiling digest v0.10.7
+#20 4.756    Compiling rand_core v0.6.4
+#20 4.987    Compiling curve25519-dalek v4.1.3
+#20 5.183    Compiling syn v2.0.119
+#20 ...
+
+#21 [relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/amd64,sharing=locked     set -eu;     case "linux/amd64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/amd64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#21 0.233 info: downloading component rust-std
+#21 5.595    Compiling proc-macro2 v1.0.107
+#21 5.596    Compiling unicode-ident v1.0.27
+#21 5.729    Compiling quote v1.0.47
+#21 6.057    Compiling libc v0.2.191
+#21 7.789    Compiling syn v3.0.10
+#21 9.165    Compiling cfg-if v1.0.5
+#21 9.243    Compiling pin-project-lite v0.2.17
+#21 9.338    Compiling itoa v1.0.19
+#21 9.645    Compiling bytes v1.12.2
+#21 11.10    Compiling typenum v1.20.1
+#21 ...
+
+#20 [signer 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-host,sharing=locked     cargo build --offline --release -p signer  && install -m 0755 target/release/signer /usr/local/bin/signer
+#20 12.24    Compiling cpufeatures v0.2.17
+#20 12.34    Compiling serde_core v1.0.229
+#20 12.78    Compiling zmij v1.0.23
+#20 13.12    Compiling curve25519-dalek-derive v0.1.1
+#20 13.50    Compiling ppv-lite86 v0.2.21
+#20 13.98    Compiling syn v3.0.10
+#20 14.22    Compiling zeroize v1.9.2
+#20 14.49    Compiling signature v2.2.0
+#20 14.65    Compiling subtle v2.6.1
+#20 14.90    Compiling serde_json v1.0.154
+#20 15.10    Compiling thiserror v2.0.21
+#20 18.49    Compiling thiserror-impl v2.0.21
+#20 19.59    Compiling ed25519 v2.2.3
+#20 19.82    Compiling rand_chacha v0.3.1
+#20 ...
+
+#21 [relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/amd64,sharing=locked     set -eu;     case "linux/amd64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/amd64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#21 12.81    Compiling hybrid-array v0.4.15
+#21 13.77    Compiling http v1.5.0
+#21 15.37    Compiling httparse v1.10.1
+#21 15.80    Compiling errno v0.3.15
+#21 15.97    Compiling rand_core v0.10.1
+#21 16.17    Compiling getrandom v0.4.3
+#21 16.44    Compiling futures-core v0.3.34
+#21 16.61    Compiling cpufeatures v0.3.1
+#21 16.69    Compiling signal-hook-registry v1.4.8
+#21 17.19    Compiling tokio-macros v2.7.2
+#21 17.46    Compiling block-buffer v0.12.1
+#21 17.70    Compiling crypto-common v0.2.2
+#21 18.12    Compiling mio v1.2.5
+#21 18.97    Compiling socket2 v0.6.5
+#21 20.23    Compiling const-oid v0.10.3
+#21 20.35    Compiling thiserror v2.0.21
+#21 20.67    Compiling digest v0.11.3
+#21 20.85    Compiling tokio v1.54.1
+#21 ...
+
+#20 [signer 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-host,sharing=locked     cargo build --offline --release -p signer  && install -m 0755 target/release/signer /usr/local/bin/signer
+#20 21.32    Compiling sha2 v0.10.9
+#20 22.98    Compiling memchr v2.8.3
+#20 24.88    Compiling itoa v1.0.19
+#20 25.16    Compiling ed25519-dalek v2.2.0
+#20 25.88    Compiling rand v0.8.8
+#20 27.52    Compiling hex v0.4.3
+#20 28.07    Compiling base64 v0.22.1
+#20 28.84    Compiling signer v0.1.0 (/src/tools/signer)
+#20 ...
+
+#21 [relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/amd64,sharing=locked     set -eu;     case "linux/amd64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/amd64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#21 21.34    Compiling chacha20 v0.10.2
+#21 21.83    Compiling http-body v1.1.0
+#21 21.97    Compiling thiserror-impl v2.0.21
+#21 24.26    Compiling syn v2.0.119
+#21 32.65    Compiling serde_core v1.0.229
+#21 33.06    Compiling regex-syntax v0.8.11
+#21 38.68    Compiling zmij v1.0.23
+#21 38.86    Compiling
+#21 ...
+
+#20 [signer 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-host,sharing=locked     cargo build --offline --release -p signer  && install -m 0755 target/release/signer /usr/local/bin/signer
+#20 38.72     Finished `release` profile [optimized] target(s) in 38.54s
+#20 DONE 39.2s
+
+#21 [relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/amd64,sharing=locked     set -eu;     case "linux/amd64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/amd64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#21 38.86    Compiling once_cell v1.21.4
+#21 39.09    Compiling tracing-core v0.1.36
+#21 ...
+
+#22 [verified 2/5] COPY --from=signer /usr/local/bin/signer /usr/local/bin/signer
+#22 DONE 0.0s
+
+#23 [verified 3/5] COPY keys/release.pub /release.pub
+#23 DONE 0.0s
+
+#24 [verified 4/5] COPY dist /dist
+#24 DONE 0.0s
+
+#25 [verified 5/5] RUN signer verify /dist /release.pub  && test -f /dist/manifest.sig  && chmod -R a+rX,go-w /dist
+#25 0.138 OK
+#25 DONE 0.2s
+
+#21 [relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/amd64,sharing=locked     set -eu;     case "linux/amd64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/amd64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#21 39.77    Compiling regex-automata v0.4.18
+#21 39.92    Compiling tracing-attributes v0.1.31
+#21 40.97    Compiling rand v0.10.4
+#21 41.66    Compiling sha1 v0.11.0
+#21 41.92    Compiling atomic-waker v1.1.2
+#21 41.98    Compiling httpdate v1.0.3
+#21 42.19    Compiling lazy_static v1.5.1
+#21 42.23    Compiling log v0.4.35
+#21 42.36    Compiling data-encoding v2.11.1
+#21 43.93    Compiling serde_json v1.0.154
+#21 44.03    Compiling smallvec v1.16.6
+#21 44.22    Compiling futures-task v0.3.34
+#21 44.32    Compiling slab v0.4.12
+#21 44.45    Compiling futures-sink v0.3.34
+#21 44.50    Compiling futures-util v0.3.34
+#21 45.65    Compiling hyper v1.12.0
+#21 46.96    Compiling tungstenite v0.30.0
+#21 47.54    Compiling sharded-slab v0.1.7
+#21 48.11    Compiling matchers v0.2.0
+#21 48.19    Compiling tracing v0.1.44
+#21 48.85    Compiling thread_local v1.1.10
+#21 49.05    Compiling nu-ansi-term v0.50.3
+#21 49.37    Compiling memchr v2.8.3
+#21 50.20    Compiling tracing-subscriber v0.3.23
+#21 52.69    Compiling tokio-tungstenite v0.30.0
+#21 52.88    Compiling hyper-util v0.1.21
+#21 53.03    Compiling http-body-util v0.1.5
+#21 53.28    Compiling relay v0.1.0 (/src/relay)
+#21 112.5     Finished `release` profile [optimized] target(s) in 1m 47s
+#21 112.5 /relay: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped
+#21 DONE 112.6s
+
+#26 [stage-4 1/2] COPY --from=relay /relay /relay
+#26 DONE 0.0s
+
+#27 [stage-4 2/2] COPY --from=verified /dist /srv/signal-web
+#27 DONE 0.0s
+
+#28 exporting to oci image format
+#28 exporting layers 0.1s done
+#28 exporting manifest sha256:3b98825809929a568dc3a2619ca2b16ed75a8dd5976da4680b6352c7168d1868 done
+#28 exporting config sha256:87fd2de186076fa66c9a66eb2dd91a99b05b047f88c3937f4d4f7662cefed850 done
+#28 sending tarball 0.1s done
+#28 DONE 0.2s
+
+#29 importing to docker
+#29 DONE 0.0s
++ docker image inspect signal-web:smoke --format '{{.Config.User}} {{.Config.Entrypoint}} {{json .Config.Labels}}'
+65532:65532 [/relay] {"org.opencontainers.image.description":"Browser Signal client: signed web bundle and WebSocket-to-TCP relay","org.opencontainers.image.licenses":"AGPL-3.0-only","org.opencontainers.image.source":"https://github.com/5V715/signal-web","org.opencontainers.image.title":"signal-web","org.opencontainers.image.url":"https://github.com/5V715/signal-web","org.opencontainers.image.version":"dev"}
++ docker run -d --name smoke -p 8080:8080 signal-web:smoke
+a0481698a3764215631697d204c6f470881d42fdbabc28237269f010459731aa
++ sleep 2
++ docker logs smoke
+[2m2026-11-18T17:40:40.114943Z[0m [32m INFO[0m [2mrelay[0m[2m:[0m relay listening [3maddr[0m[2m=[0m0.0.0.0:8080
++ curl -fsS -D - -o /dev/null http://127.0.0.1:8080/
++ tee headers.txt
+HTTP/1.1 200 OK
+content-type: text/html; charset=utf-8
+content-length: 36
+cache-control: no-cache
+x-content-type-options: nosniff
+referrer-policy: no-referrer
+content-security-policy: default-src 'none'
+cross-origin-embedder-policy: require-corp
+cross-origin-opener-policy: same-origin
+date: Wed, 18 Nov 2026 17:40:42 GMT
+
++ grep -qi '^cross-origin-opener-policy: same-origin' headers.txt
++ curl -fsS -o /dev/null http://127.0.0.1:8080/manifest.sig
+++ curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/tunnel
++ test 400 = 400
++ docker rm -f smoke
+smoke
++ echo tampered
++ docker buildx build --progress=plain --platform linux/amd64 -t signal-web:bad .
++ tail -n 30 tamper.log
+
+#17 [signer 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-host,sharing=locked     cargo build --offline --release -p signer  && install -m 0755 target/release/signer /usr/local/bin/signer
+#17 CACHED
+
+#18 [verified 2/5] COPY --from=signer /usr/local/bin/signer /usr/local/bin/signer
+#18 CACHED
+
+#19 [verified 3/5] COPY keys/release.pub /release.pub
+#19 CACHED
+
+#20 [verified 4/5] COPY dist /dist
+#20 DONE 0.0s
+
+#21 [verified 5/5] RUN signer verify /dist /release.pub  && test -f /dist/manifest.sig  && chmod -R a+rX,go-w /dist
+#21 0.058 error: verification failed: hash mismatch: index.html
+#21 ERROR: process "/bin/sh -c signer verify /dist /release.pub  && test -f /dist/manifest.sig  && chmod -R a+rX,go-w /dist" did not complete successfully: exit code: 1
+------
+ > [verified 5/5] RUN signer verify /dist /release.pub  && test -f /dist/manifest.sig  && chmod -R a+rX,go-w /dist:
+0.058 error: verification failed: hash mismatch: index.html
+------
+WARNING: No output specified with docker-container driver. Build result will only remain in the build cache. To push result image into registry use --push or to load image into docker use --load
+Dockerfile:67
+--------------------
+  66 |     COPY dist /dist
+  67 | >>> RUN signer verify /dist /release.pub \
+  68 | >>>  && test -f /dist/manifest.sig \
+  69 | >>>  && chmod -R a+rX,go-w /dist
+  70 |     
+--------------------
+ERROR: failed to build: failed to solve: process "/bin/sh -c signer verify /dist /release.pub  && test -f /dist/manifest.sig  && chmod -R a+rX,go-w /dist" did not complete successfully: exit code: 1
++ grep -q 'verification failed: hash mismatch: index.html' tamper.log
++ echo '<!doctype html><title>smoke</title>'
++ docker buildx build --progress=plain --platform linux/arm/v6,linux/riscv64 --output type=cacheonly .
+#0 building with "builder-f0e9a614-da6c-4430-8448-8b5027b65a71" instance using docker-container driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 4.98kB done
+#1 DONE 0.0s
+
+#2 resolve image config for docker-image://docker.io/docker/dockerfile:1
+#2 DONE 0.1s
+
+#3 docker-image://docker.io/docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
+#3 resolve docker.io/docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e done
+#3 CACHED
+
+#4 [linux/amd64 internal] load metadata for docker.io/library/rust:1-bookworm
+#4 DONE 0.1s
+
+#5 [linux/amd64 internal] load metadata for docker.io/library/debian:bookworm-slim
+#5 DONE 0.1s
+
+#6 [internal] load .dockerignore
+#6 transferring context: 348B done
+#6 DONE 0.0s
+
+#7 [linux/amd64 toolchain 1/8] FROM docker.io/library/rust:1-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+#7 resolve docker.io/library/rust:1-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea done
+#7 DONE 0.0s
+
+#8 [linux/amd64 verified 1/5] FROM docker.io/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+#8 resolve docker.io/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc done
+#8 DONE 0.0s
+
+#9 [internal] load build context
+#9 transferring context: 952B done
+#9 DONE 0.0s
+
+#10 [linux/amd64 toolchain 5/8] COPY .cargo .cargo
+#10 CACHED
+
+#11 [linux/amd64 toolchain 3/8] WORKDIR /src
+#11 CACHED
+
+#12 [linux/amd64 toolchain 7/8] COPY tools/signer tools/signer
+#12 CACHED
+
+#13 [linux/amd64 toolchain 6/8] COPY relay relay
+#13 CACHED
+
+#14 [linux/amd64 toolchain 2/8] RUN apt-get update  && apt-get install -y --no-install-recommends python3-venv file  && rm -rf /var/lib/apt/lists/*  && python3 -m venv /opt/zig  && /opt/zig/bin/pip install --no-cache-dir "cargo-zigbuild==0.24.1" "ziglang==0.16.0"
+#14 CACHED
+
+#15 [linux/amd64 toolchain 4/8] COPY Cargo.toml Cargo.lock ./
+#15 CACHED
+
+#16 [linux/amd64 toolchain 8/8] RUN sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml  && grep -q '^members = \["tools/signer", "relay"\]$' Cargo.toml  && cargo fetch
+#16 CACHED
+
+#17 [linux/amd64->arm/v6 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v6,sharing=locked     set -eu;     case "linux/arm/v6" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v6 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#17 0.172 info: downloading component rust-std
+#17 3.741    Compiling proc-macro2 v1.0.107
+#17 3.742    Compiling unicode-ident v1.0.27
+#17 3.819    Compiling quote v1.0.47
+#17 4.059    Compiling libc v0.2.191
+#17 6.042    Compiling syn v3.0.10
+#17 7.109    Compiling pin-project-lite v0.2.17
+#17 7.225    Compiling itoa v1.0.19
+#17 7.570    Compiling cfg-if v1.0.5
+#17 7.600    Compiling bytes v1.12.2
+#17 8.789    Compiling typenum v1.20.1
+#17 ...
+
+#18 [linux/amd64->riscv64 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/riscv64,sharing=locked     set -eu;     case "linux/riscv64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/riscv64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#18 0.162 info: downloading component rust-std
+#18 3.436    Compiling proc-macro2 v1.0.107
+#18 3.438    Compiling unicode-ident v1.0.27
+#18 3.525    Compiling quote v1.0.47
+#18 3.735    Compiling libc v0.2.191
+#18 5.300    Compiling syn v3.0.10
+#18 6.649    Compiling bytes v1.12.2
+#18 7.944    Compiling cfg-if v1.0.5
+#18 8.029    Compiling pin-project-lite v0.2.17
+#18 8.146    Compiling itoa v1.0.19
+#18 8.556    Compiling typenum v1.20.1
+#18 10.47    Compiling hybrid-array v0.4.15
+#18 ...
+
+#17 [linux/amd64->arm/v6 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v6,sharing=locked     set -eu;     case "linux/arm/v6" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v6 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#17 10.84    Compiling hybrid-array v0.4.15
+#17 12.00    Compiling http v1.5.0
+#17 14.10    Compiling httparse v1.10.1
+#17 14.49    Compiling errno v0.3.15
+#17 14.66    Compiling futures-core v0.3.34
+#17 14.68    Compiling rand_core v0.10.1
+#17 14.84    Compiling getrandom v0.4.3
+#17 14.94    Compiling signal-hook-registry v1.4.8
+#17 15.45    Compiling tokio-macros v2.7.2
+#17 15.74    Compiling crypto-common v0.2.2
+#17 16.46    Compiling block-buffer v0.12.1
+#17 16.69    Compiling mio v1.2.5
+#17 17.59    Compiling socket2 v0.6.5
+#17 17.97    Compiling const-oid v0.10.3
+#17 18.29    Compiling thiserror v2.0.21
+#17 18.76    Compiling tokio v1.54.1
+#17 18.78    Compiling digest v0.11.3
+#17 19.39    Compiling chacha20 v0.10.2
+#17 19.73    Compiling thiserror-impl v2.0.21
+#17 ...
+
+#18 [linux/amd64->riscv64 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/riscv64,sharing=locked     set -eu;     case "linux/riscv64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/riscv64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#18 11.65    Compiling http v1.5.0
+#18 12.79    Compiling httparse v1.10.1
+#18 13.18    Compiling errno v0.3.15
+#18 13.38    Compiling getrandom v0.4.3
+#18 13.65    Compiling futures-core v0.3.34
+#18 13.85    Compiling rand_core v0.10.1
+#18 14.14    Compiling signal-hook-registry v1.4.8
+#18 14.68    Compiling tokio-macros v2.7.2
+#18 15.03    Compiling crypto-common v0.2.2
+#18 15.57    Compiling block-buffer v0.12.1
+#18 15.80    Compiling socket2 v0.6.5
+#18 17.02    Compiling mio v1.2.5
+#18 17.24    Compiling thiserror v2.0.21
+#18 17.64    Compiling const-oid v0.10.3
+#18 18.06    Compiling digest v0.11.3
+#18 18.08    Compiling tokio v1.54.1
+#18 18.69    Compiling chacha20 v0.10.2
+#18 19.00    Compiling http-body v1.1.0
+#18 19.17    Compiling thiserror-impl v2.0.21
+#18 21.68    Compiling syn v2.0.119
+#18 ...
+
+#17 [linux/amd64->arm/v6 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v6,sharing=locked     set -eu;     case "linux/arm/v6" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v6 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#17 21.74    Compiling http-body v1.1.0
+#17 21.93    Compiling syn v2.0.119
+#17 ...
+
+#18 [linux/amd64->riscv64 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/riscv64,sharing=locked     set -eu;     case "linux/riscv64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/riscv64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#18 30.94    Compiling zmij v1.0.23
+#18 31.30    Compiling once_cell v1.21.4
+#18 31.69    Compiling serde_core v1.0.229
+#18 32.04    Compiling regex-syntax v0.8.11
+#18 36.91    Compiling regex-automata v0.4.18
+#18 39.71    Compiling tracing-core v0.1.36
+#18 ...
+
+#17 [linux/amd64->arm/v6 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v6,sharing=locked     set -eu;     case "linux/arm/v6" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v6 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#17 31.88    Compiling once_cell v1.21.4
+#17 32.25    Compiling serde_core v1.0.229
+#17 32.69    Compiling regex-syntax v0.8.11
+#17 37.50    Compiling zmij v1.0.23
+#17 37.97    Compiling regex-automata v0.4.18
+#17 40.60    Compiling tracing-core v0.1.36
+#17 ...
+
+#18 [linux/amd64->riscv64 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/riscv64,sharing=locked     set -eu;     case "linux/riscv64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/riscv64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#18 41.32    Compiling tracing-attributes v0.1.31
+#18 43.82    Compiling rand v0.10.4
+#18 45.29    Compiling sha1 v0.11.0
+#18 45.74    Compiling lazy_static v1.5.1
+#18 45.87    Compiling atomic-waker v1.1.2
+#18 46.01    Compiling futures-task v0.3.34
+#18 46.23    Compiling slab v0.4.12
+#18 46.61    Compiling log v0.4.35
+#18 46.93    Compiling httpdate v1.0.3
+#18 47.47    Compiling data-encoding v2.11.1
+#18 50.10    Compiling futures-sink v0.3.34
+#18 50.19    Compiling serde_json v1.0.154
+#18 50.44    Compiling smallvec v1.16.6
+#18 50.90    Compiling hyper v1.12.0
+#18 ...
+
+#17 [linux/amd64->arm/v6 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v6,sharing=locked     set -eu;     case "linux/arm/v6" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v6 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#17 41.94    Compiling tracing-attributes v0.1.31
+#17 43.91    Compiling rand v0.10.4
+#17 45.31    Compiling sha1 v0.11.0
+#17 45.74    Compiling smallvec v1.16.6
+#17 46.20    Compiling data-encoding v2.11.1
+#17 49.67    Compiling serde_json v1.0.154
+#17 49.91    Compiling atomic-waker v1.1.2
+#17 49.98    Compiling futures-task v0.3.34
+#17 50.08    Compiling slab v0.4.12
+#17 50.39    Compiling httpdate v1.0.3
+#17 50.83    Compiling lazy_static v1.5.1
+#17 50.92    Compiling futures-sink v0.3.34
+#17 51.00    Compiling log v0.4.35
+#17 ...
+
+#18 [linux/amd64->riscv64 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/riscv64,sharing=locked     set -eu;     case "linux/riscv64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/riscv64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#18 51.03    Compiling futures-util v0.3.34
+#18 54.89    Compiling tungstenite v0.30.0
+#18 56.32    Compiling sharded-slab v0.1.7
+#18 ...
+
+#17 [linux/amd64->arm/v6 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v6,sharing=locked     set -eu;     case "linux/arm/v6" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v6 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#17 51.29    Compiling tungstenite v0.30.0
+#17 51.53    Compiling futures-util v0.3.34
+#17 54.90    Compiling sharded-slab v0.1.7
+#17 56.13    Compiling hyper v1.12.0
+#17 57.22    Compiling tracing v0.1.44
+#17 ...
+
+#18 [linux/amd64->riscv64 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/riscv64,sharing=locked     set -eu;     case "linux/riscv64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/riscv64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#18 57.55    Compiling tracing v0.1.44
+#18 58.07    Compiling matchers v0.2.0
+#18 58.86    Compiling thread_local v1.1.10
+#18 59.37    Compiling memchr v2.8.3
+#18 60.49    Compiling nu-ansi-term v0.50.3
+#18 61.12    Compiling tracing-subscriber v0.3.23
+#18 ...
+
+#17 [linux/amd64->arm/v6 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v6,sharing=locked     set -eu;     case "linux/arm/v6" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v6 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#17 57.74    Compiling matchers v0.2.0
+#17 60.32    Compiling thread_local v1.1.10
+#17 60.69    Compiling memchr v2.8.3
+#17 61.46    Compiling nu-ansi-term v0.50.3
+#17 62.15    Compiling tracing-subscriber v0.3.23
+#17 66.78    Compiling hyper-util v0.1.21
+#17 67.11    Compiling tokio-tungstenite v0.30.0
+#17 67.56    Compiling http-body-util v0.1.5
+#17 ...
+
+#18 [linux/amd64->riscv64 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/riscv64,sharing=locked     set -eu;     case "linux/riscv64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/riscv64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#18 67.75    Compiling tokio-tungstenite v0.30.0
+#18 68.14    Compiling hyper-util v0.1.21
+#18 68.44    Compiling http-body-util v0.1.5
+#18 68.96    Compiling relay v0.1.0 (/src/relay)
+#18 ...
+
+#17 [linux/amd64->arm/v6 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v6,sharing=locked     set -eu;     case "linux/arm/v6" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v6 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#17 68.13    Compiling relay v0.1.0 (/src/relay)
+#17 ...
+
+#18 [linux/amd64->riscv64 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/riscv64,sharing=locked     set -eu;     case "linux/riscv64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/riscv64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#18 154.9     Finished `release` profile [optimized] target(s) in 2m 31s
+#18 154.9 /relay: ELF 64-bit LSB pie executable, UCB RISC-V, RVC, double-float ABI, version 1 (SYSV), static-pie linked, stripped
+#18 DONE 155.0s
+
+#17 [linux/amd64->arm/v6 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v6,sharing=locked     set -eu;     case "linux/arm/v6" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v6 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#17 ...
+
+#19 [linux/amd64 verified 4/5] COPY dist /dist
+#19 CACHED
+
+#20 [linux/amd64 signer 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-host,sharing=locked     cargo build --offline --release -p signer  && install -m 0755 target/release/signer /usr/local/bin/signer
+#20 CACHED
+
+#21 [linux/amd64 verified 2/5] COPY --from=signer /usr/local/bin/signer /usr/local/bin/signer
+#21 CACHED
+
+#22 [linux/amd64 verified 3/5] COPY keys/release.pub /release.pub
+#22 CACHED
+
+#23 [linux/amd64 verified 5/5] RUN signer verify /dist /release.pub  && test -f /dist/manifest.sig  && chmod -R a+rX,go-w /dist
+#23 CACHED
+
+#24 [linux/riscv64 stage-4 1/2] COPY --from=relay /relay /relay
+#24 DONE 0.0s
+
+#25 [linux/riscv64 stage-4 2/2] COPY --from=verified /dist /srv/signal-web
+#25 DONE 0.0s
+
+#17 [linux/amd64->arm/v6 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v6,sharing=locked     set -eu;     case "linux/arm/v6" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       linux/arm/v6) target=arm-unknown-linux-musleabihf ;;       linux/386)    target=i686-unknown-linux-musl ;;       linux/ppc64le) target=powerpc64le-unknown-linux-musl ;;       linux/riscv64) target=riscv64gc-unknown-linux-musl ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v6 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#17 163.8     Finished `release` profile [optimized] target(s) in 2m 40s
+#17 163.8 /relay: ELF 32-bit LSB executable, ARM, EABI5 version 1 (SYSV), statically linked, stripped
+#17 DONE 163.8s
+
+#26 [linux/arm/v6 stage-4 1/2] COPY --from=relay /relay /relay
+#26 DONE 0.0s
+
+#27 [linux/arm/v6 stage-4 2/2] COPY --from=verified /dist /srv/signal-web
+#27 DONE 0.0s

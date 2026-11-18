@@ -1,0 +1,650 @@
++ node --test 'web/test/**/*.test.mjs' 'scripts/test/*.test.mjs'
+TAP version 13
+# Subtest: bundle_sh_refuses_bad_inputs_before_building
+ok 1 - bundle_sh_refuses_bad_inputs_before_building # SKIP set BUNDLE_E2E=1 (needs npm, cargo; slow)
+  ---
+  duration_ms: 0.46412
+  type: 'test'
+  ...
+# Subtest: bundle_sh_builds_a_signable_dist
+ok 2 - bundle_sh_builds_a_signable_dist # SKIP set BUNDLE_E2E=1 (needs npm, cargo; slow)
+  ---
+  duration_ms: 0.133291
+  type: 'test'
+  ...
+# Subtest: generated_headers_pass_manifest_rules_and_are_served
+ok 3 - generated_headers_pass_manifest_rules_and_are_served
+  ---
+  duration_ms: 50.58173
+  type: 'test'
+  ...
+# Subtest: headers_reject_bad_renderer_hashes
+ok 4 - headers_reject_bad_renderer_hashes
+  ---
+  duration_ms: 0.419223
+  type: 'test'
+  ...
+# Subtest: trusted_types_policies_match_the_code_that_creates_them
+ok 5 - trusted_types_policies_match_the_code_that_creates_them
+  ---
+  duration_ms: 0.242676
+  type: 'test'
+  ...
+# Subtest: inject_key_replaces_only_the_key_line
+ok 6 - inject_key_replaces_only_the_key_line
+  ---
+  duration_ms: 36.000617
+  type: 'test'
+  ...
+# Subtest: check_imports_flags_missing_bare_and_escaping_imports
+ok 7 - check_imports_flags_missing_bare_and_escaping_imports
+  ---
+  duration_ms: 1.581064
+  type: 'test'
+  ...
+# Subtest: controlled_index_html_goes_to_app_without_reload_loop
+ok 8 - controlled_index_html_goes_to_app_without_reload_loop
+  ---
+  duration_ms: 4.484778
+  type: 'test'
+  ...
+# Subtest: controlled_root_showing_bootstrap_does_not_loop
+ok 9 - controlled_root_showing_bootstrap_does_not_loop
+  ---
+  duration_ms: 2.806712
+  type: 'test'
+  ...
+# Subtest: shift_reload_with_active_worker_navigates_to_app
+ok 10 - shift_reload_with_active_worker_navigates_to_app
+  ---
+  duration_ms: 2.247789
+  type: 'test'
+  ...
+# Subtest: first_install_waits_for_controller_then_enters_app_once
+ok 11 - first_install_waits_for_controller_then_enters_app_once
+  ---
+  duration_ms: 2.389633
+  type: 'test'
+  ...
+# Subtest: built_sw_is_one_self_contained_script
+ok 12 - built_sw_is_one_self_contained_script
+  ---
+  duration_ms: 2.373639
+  type: 'test'
+  ...
+# Subtest: committed_web_sw_js_is_fresh_build_output
+ok 13 - committed_web_sw_js_is_fresh_build_output
+  ---
+  duration_ms: 0.440234
+  type: 'test'
+  ...
+# Subtest: built_sw_installs_and_serves_signed_headers_only
+ok 14 - built_sw_installs_and_serves_signed_headers_only
+  ---
+  duration_ms: 36.680435
+  type: 'test'
+  ...
+# Subtest: built_sw_placeholder_key_refuses_install
+ok 15 - built_sw_placeholder_key_refuses_install
+  ---
+  duration_ms: 2.869426
+  type: 'test'
+  ...
+# Subtest: built_sw_answers_get_manifests
+ok 16 - built_sw_answers_get_manifests
+  ---
+  duration_ms: 12.719224
+  type: 'test'
+  ...
+# Subtest: second_tab_does_not_get_lock
+ok 17 - second_tab_does_not_get_lock
+  ---
+  duration_ms: 1.48566
+  type: 'test'
+  ...
+# Subtest: lock_unsupported_returns_false
+ok 18 - lock_unsupported_returns_false
+  ---
+  duration_ms: 0.250999
+  type: 'test'
+  ...
+# Subtest: onLost_called_if_lock_request_settles
+ok 19 - onLost_called_if_lock_request_settles
+  ---
+  duration_ms: 4.653977
+  type: 'test'
+  ...
+# Subtest: placeholder_key_refuses_install
+ok 20 - placeholder_key_refuses_install
+  ---
+  duration_ms: 15.080973
+  type: 'test'
+  ...
+# Subtest: install_first_release_fetches_no_store_and_pins
+ok 21 - install_first_release_fetches_no_store_and_pins
+  ---
+  duration_ms: 25.531085
+  type: 'test'
+  ...
+# Subtest: install_rejects_bad_signature_and_bad_file_hash_and_cleans_up
+ok 22 - install_rejects_bad_signature_and_bad_file_hash_and_cleans_up
+  ---
+  duration_ms: 10.095568
+  type: 'test'
+  ...
+# Subtest: update_is_staged_then_activated_only_when_no_clients
+ok 23 - update_is_staged_then_activated_only_when_no_clients
+  ---
+  duration_ms: 15.708865
+  type: 'test'
+  ...
+# Subtest: install_refuses_downgrade_replay_and_older_than_staged
+ok 24 - install_refuses_downgrade_replay_and_older_than_staged
+  ---
+  duration_ms: 23.068072
+  type: 'test'
+  ...
+# Subtest: loadRelease_rejects_tampered_cached_manifest
+ok 25 - loadRelease_rejects_tampered_cached_manifest
+  ---
+  duration_ms: 6.161771
+  type: 'test'
+  ...
+# Subtest: responses_carry_signed_headers_only
+ok 26 - responses_carry_signed_headers_only
+  ---
+  duration_ms: 6.118685
+  type: 'test'
+  ...
+# Subtest: fetch_routing
+ok 27 - fetch_routing
+  ---
+  duration_ms: 6.362613
+  type: 'test'
+  ...
+# Subtest: tunnel_is_404_in_sw
+ok 28 - tunnel_is_404_in_sw
+  ---
+  duration_ms: 3.378478
+  type: 'test'
+  ...
+# Subtest: manifest_served_from_verified_cache_never_navigation
+ok 29 - manifest_served_from_verified_cache_never_navigation
+  ---
+  duration_ms: 4.310279
+  type: 'test'
+  ...
+# Subtest: installs_serialised_through_lock
+ok 30 - installs_serialised_through_lock
+  ---
+  duration_ms: 4.632594
+  type: 'test'
+  ...
+# Subtest: pinned_version_reinstalled_when_cache_damaged
+ok 31 - pinned_version_reinstalled_when_cache_damaged
+  ---
+  duration_ms: 5.360272
+  type: 'test'
+  ...
+# Subtest: same_version_different_manifest_refused
+ok 32 - same_version_different_manifest_refused
+  ---
+  duration_ms: 2.782896
+  type: 'test'
+  ...
+# Subtest: prune_only_older_than_current
+ok 33 - prune_only_older_than_current
+  ---
+  duration_ms: 3.695462
+  type: 'test'
+  ...
+# Subtest: verify_accepts_signed_manifest
+ok 34 - verify_accepts_signed_manifest
+  ---
+  duration_ms: 29.302662
+  type: 'test'
+  ...
+# Subtest: verify_rejects_wrong_key
+ok 35 - verify_rejects_wrong_key
+  ---
+  duration_ms: 3.709653
+  type: 'test'
+  ...
+# Subtest: verify_rejects_tampered_manifest_and_bad_lengths
+ok 36 - verify_rejects_tampered_manifest_and_bad_lengths
+  ---
+  duration_ms: 1.431608
+  type: 'test'
+  ...
+# Subtest: checkFile_rejects_modified_bytes
+ok 37 - checkFile_rejects_modified_bytes
+  ---
+  duration_ms: 1.244396
+  type: 'test'
+  ...
+# Subtest: downgrade_rejected
+ok 38 - downgrade_rejected
+  ---
+  duration_ms: 0.196596
+  type: 'test'
+  ...
+# Subtest: parseManifest_rejects_malformed
+ok 39 - parseManifest_rejects_malformed
+  ---
+  duration_ms: 0.611102
+  type: 'test'
+  ...
+# Subtest: decodePublicKey_refuses_placeholder
+ok 40 - decodePublicKey_refuses_placeholder
+  ---
+  duration_ms: 0.281294
+  type: 'test'
+  ...
+# Subtest: sw_script_hash_mismatch_alerts
+ok 41 - sw_script_hash_mismatch_alerts
+  ---
+  duration_ms: 4.095134
+  type: 'test'
+  ...
+# Subtest: sw_watch_accepts_staged_manifest_hash
+ok 42 - sw_watch_accepts_staged_manifest_hash
+  ---
+  duration_ms: 1.27635
+  type: 'test'
+  ...
+# Subtest: sw_watch_waits_for_install_before_judging
+ok 43 - sw_watch_waits_for_install_before_judging
+  ---
+  duration_ms: 10.396005
+  type: 'test'
+  ...
+# Subtest: sw_watch_redundant_worker_no_alert
+ok 44 - sw_watch_redundant_worker_no_alert
+  ---
+  duration_ms: 9.629749
+  type: 'test'
+  ...
+# Subtest: sw_watch_still_alerts_after_install_on_mismatch
+ok 45 - sw_watch_still_alerts_after_install_on_mismatch
+  ---
+  duration_ms: 0.584101
+  type: 'test'
+  ...
+# Subtest: sw_watch_checks_worker_present_at_attach
+ok 46 - sw_watch_checks_worker_present_at_attach
+  ---
+  duration_ms: 0.616079
+  type: 'test'
+  ...
+# Subtest: sw_watch_fetch_failure_alerts
+ok 47 - sw_watch_fetch_failure_alerts
+  ---
+  duration_ms: 1.586146
+  type: 'test'
+  ...
+# Subtest: requestManifests_returns_parsed_sw_manifests
+ok 48 - requestManifests_returns_parsed_sw_manifests
+  ---
+  duration_ms: 13.693506
+  type: 'test'
+  ...
+# Subtest: manifest_signed_by_cargo_signer_verifies
+ok 49 - manifest_signed_by_cargo_signer_verifies
+  ---
+  duration_ms: 23134.449499
+  type: 'test'
+  ...
+1..49
+# tests 49
+# suites 0
+# pass 47
+# fail 0
+# cancelled 0
+# skipped 2
+# todo 0
+# duration_ms 24533.256531
++ npm ci --prefix ui
+
+added 21 packages, and audited 22 packages in 2s
+
+16 packages are looking for funding
+  run `npm fund` for details
+
+found 0 vulnerabilities
++ npm run --prefix ui build
+
+> build
+> tsc -p tsconfig.json && node build.mjs
+
+renderer: script 37380 B 'sha256-jksDb1/N1vCs9Rd/yV1kuGbZdSz7p/XpD+FZHNgC/KA=', style 8561 B 'sha256-ez40Nz1zNIfZ+5DRd7w+BIPAtpZNnvqcdMKznknE+q4='
++ node --test 'ui/test/*.test.mjs'
+TAP version 13
+# Subtest: index_app_has_no_inline_script
+ok 1 - index_app_has_no_inline_script
+  ---
+  duration_ms: 1.023584
+  type: 'test'
+  ...
+# Subtest: import_graph_is_local_and_complete
+ok 2 - import_graph_is_local_and_complete
+  ---
+  duration_ms: 1.973106
+  type: 'test'
+  ...
+# Subtest: renderer_srcdoc_runs_and_renders_payloads_as_text
+ok 3 - renderer_srcdoc_runs_and_renders_payloads_as_text
+  ---
+  duration_ms: 72.750878
+  type: 'test'
+  ...
+# Subtest: renderer_passphrase_leaves_input_once
+ok 4 - renderer_passphrase_leaves_input_once
+  ---
+  duration_ms: 28.220755
+  type: 'test'
+  ...
+# Subtest: renderer_draws_qr
+ok 5 - renderer_draws_qr
+  ---
+  duration_ms: 22.044032
+  type: 'test'
+  ...
+# Subtest: renderer_creates_no_forms
+ok 6 - renderer_creates_no_forms
+  ---
+  duration_ms: 39.338082
+  type: 'test'
+  ...
+# Subtest: valid_actions_are_accepted_and_stripped
+ok 7 - valid_actions_are_accepted_and_stripped
+  ---
+  duration_ms: 0.996342
+  type: 'test'
+  ...
+# Subtest: invalid_actions_are_dropped
+ok 8 - invalid_actions_are_dropped
+  ---
+  duration_ms: 1.078536
+  type: 'test'
+  ...
+# Subtest: worker_events_validate
+ok 9 - worker_events_validate
+  ---
+  duration_ms: 0.777052
+  type: 'test'
+  ...
+# Subtest: view_updates_validate
+ok 10 - view_updates_validate
+  ---
+  duration_ms: 0.199701
+  type: 'test'
+  ...
+# Subtest: shell_commands_validate
+ok 11 - shell_commands_validate
+  ---
+  duration_ms: 0.13884
+  type: 'test'
+  ...
+# Subtest: script_payloads_render_as_text
+ok 12 - script_payloads_render_as_text
+  ---
+  duration_ms: 11.432022
+  type: 'test'
+  ...
+# Subtest: message_is_isolated_with_dir_auto
+ok 13 - message_is_isolated_with_dir_auto
+  ---
+  duration_ms: 0.571021
+  type: 'test'
+  ...
+# Subtest: conversation_titles_are_text
+ok 14 - conversation_titles_are_text
+  ---
+  duration_ms: 1.940377
+  type: 'test'
+  ...
+# Subtest: qr_is_drawn_with_divs
+ok 15 - qr_is_drawn_with_divs
+  ---
+  duration_ms: 3.528212
+  type: 'test'
+  ...
+# Subtest: renderer_csp_has_connect_none
+ok 16 - renderer_csp_has_connect_none
+  ---
+  duration_ms: 0.923964
+  type: 'test'
+  ...
+# Subtest: unlinked_notice_is_shown_on_the_create_screen
+ok 17 - unlinked_notice_is_shown_on_the_create_screen
+  ---
+  duration_ms: 1.127661
+  type: 'test'
+  ...
+# Subtest: group_conversation_has_no_composer_in_m1
+ok 18 - group_conversation_has_no_composer_in_m1
+  ---
+  duration_ms: 2.169753
+  type: 'test'
+  ...
+# Subtest: second_tab_gets_other_tab_screen
+ok 19 - second_tab_gets_other_tab_screen
+  ---
+  duration_ms: 1.981699
+  type: 'test'
+  ...
+# Subtest: integrity_failure_at_boot_refuses_to_start
+ok 20 - integrity_failure_at_boot_refuses_to_start
+  ---
+  duration_ms: 0.611062
+  type: 'test'
+  ...
+# Subtest: integrity_alert_locks_and_refuses_unlock
+ok 21 - integrity_alert_locks_and_refuses_unlock
+  ---
+  duration_ms: 1.171677
+  type: 'test'
+  ...
+# Subtest: lost_lock_stops_the_client
+ok 22 - lost_lock_stops_the_client
+  ---
+  duration_ms: 0.323178
+  type: 'test'
+  ...
+# Subtest: passphrase_is_forwarded_once
+ok 23 - passphrase_is_forwarded_once
+  ---
+  duration_ms: 0.529979
+  type: 'test'
+  ...
+# Subtest: invalid_actions_are_dropped_by_the_shell
+ok 24 - invalid_actions_are_dropped_by_the_shell
+  ---
+  duration_ms: 0.569759
+  type: 'test'
+  ...
+# Subtest: invalid_worker_events_are_dropped
+ok 25 - invalid_worker_events_are_dropped
+  ---
+  duration_ms: 0.301004
+  type: 'test'
+  ...
+# Subtest: lock_remounts_a_fresh_renderer
+ok 26 - lock_remounts_a_fresh_renderer
+  ---
+  duration_ms: 0.463539
+  type: 'test'
+  ...
+# Subtest: open_link_is_confirmed_with_punycode
+ok 27 - open_link_is_confirmed_with_punycode
+  ---
+  duration_ms: 554.867371
+  type: 'test'
+  ...
+# Subtest: non_http_links_are_refused
+ok 28 - non_http_links_are_refused
+  ---
+  duration_ms: 0.911545
+  type: 'test'
+  ...
+# Subtest: actions_for_unknown_conversations_are_dropped
+ok 29 - actions_for_unknown_conversations_are_dropped
+  ---
+  duration_ms: 0.377259
+  type: 'test'
+  ...
+# Subtest: send_text_is_rate_limited
+ok 30 - send_text_is_rate_limited
+  ---
+  duration_ms: 0.315535
+  type: 'test'
+  ...
+# Subtest: rate_limited_send_is_reported_to_the_renderer
+ok 31 - rate_limited_send_is_reported_to_the_renderer
+  ---
+  duration_ms: 0.268465
+  type: 'test'
+  ...
+# Subtest: unlinked_shows_notice_on_the_fresh_create_screen
+ok 32 - unlinked_shows_notice_on_the_fresh_create_screen
+  ---
+  duration_ms: 0.203376
+  type: 'test'
+  ...
+# Subtest: send_to_a_group_is_dropped_in_m1
+ok 33 - send_to_a_group_is_dropped_in_m1
+  ---
+  duration_ms: 0.167573
+  type: 'test'
+  ...
+# Subtest: ui_sources_have_no_html_sinks
+ok 34 - ui_sources_have_no_html_sinks
+  ---
+  duration_ms: 9.327678
+  type: 'test'
+  ...
+# Subtest: check_sinks_catches_each_sink
+ok 35 - check_sinks_catches_each_sink
+  ---
+  duration_ms: 62.168798
+  type: 'test'
+  ...
+# Subtest: bidi_override_is_made_visible
+ok 36 - bidi_override_is_made_visible
+  ---
+  duration_ms: 2.374812
+  type: 'test'
+  ...
+# Subtest: zalgo_is_clamped
+ok 37 - zalgo_is_clamped
+  ---
+  duration_ms: 0.133251
+  type: 'test'
+  ...
+# Subtest: long_text_is_capped_at_64_kib
+ok 38 - long_text_is_capped_at_64_kib
+  ---
+  duration_ms: 8.517227
+  type: 'test'
+  ...
+# Subtest: links_are_buttons_not_anchors
+ok 39 - links_are_buttons_not_anchors
+  ---
+  duration_ms: 1.688968
+  type: 'test'
+  ...
+# Subtest: non_http_schemes_are_not_linkified
+ok 40 - non_http_schemes_are_not_linkified
+  ---
+  duration_ms: 0.310719
+  type: 'test'
+  ...
+# Subtest: bidi_controls_split_links
+ok 41 - bidi_controls_split_links
+  ---
+  duration_ms: 0.373293
+  type: 'test'
+  ...
+# Subtest: reports_initial_state
+ok 42 - reports_initial_state
+  ---
+  duration_ms: 5.858006
+  type: 'test'
+  ...
+# Subtest: bad_passphrase_is_reported
+ok 43 - bad_passphrase_is_reported
+  ---
+  duration_ms: 2.330385
+  type: 'test'
+  ...
+# Subtest: unlock_connects_and_lists
+ok 44 - unlock_connects_and_lists
+  ---
+  duration_ms: 2.104224
+  type: 'test'
+  ...
+# Subtest: invalid_commands_are_dropped
+ok 45 - invalid_commands_are_dropped
+  ---
+  duration_ms: 1.599112
+  type: 'test'
+  ...
+# Subtest: messages_and_send
+ok 46 - messages_and_send
+  ---
+  duration_ms: 1.90997
+  type: 'test'
+  ...
+# Subtest: oversized_body_is_truncated_not_dropped
+ok 47 - oversized_body_is_truncated_not_dropped
+  ---
+  duration_ms: 5.810393
+  type: 'test'
+  ...
+# Subtest: linking_shows_qr_then_chats
+ok 48 - linking_shows_qr_then_chats
+  ---
+  duration_ms: 4.763815
+  type: 'test'
+  ...
+# Subtest: linking_failure_is_reported
+ok 49 - linking_failure_is_reported
+  ---
+  duration_ms: 2.727254
+  type: 'test'
+  ...
+# Subtest: lock_and_unlinked
+ok 50 - lock_and_unlinked
+  ---
+  duration_ms: 1.065227
+  type: 'test'
+  ...
+# Subtest: qr_rows_shape
+ok 51 - qr_rows_shape
+  ---
+  duration_ms: 0.528107
+  type: 'test'
+  ...
+# Subtest: lock_requested_while_unlocking_locks_after_unlock
+ok 52 - lock_requested_while_unlocking_locks_after_unlock
+  ---
+  duration_ms: 1.96261
+  type: 'test'
+  ...
+# Subtest: lock_during_linking_then_unlock_can_link_again
+ok 53 - lock_during_linking_then_unlock_can_link_again
+  ---
+  duration_ms: 4.956686
+  type: 'test'
+  ...
+1..53
+# tests 53
+# suites 0
+# pass 53
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 2927.565089
++ scripts/check-sinks.sh
+check-sinks: OK (ui/src)
