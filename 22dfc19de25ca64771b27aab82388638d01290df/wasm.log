@@ -1,0 +1,4 @@
++ '[' '!' -d core/src/wasm ']'
++ echo 'NOTICE: core/src/wasm does not exist yet; skipping wasm build'
+NOTICE: core/src/wasm does not exist yet; skipping wasm build
++ exit 0
