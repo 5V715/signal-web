@@ -15,6 +15,8 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7 }) } = {})
   const env = {
     doc: document,
     deviceName: "signal-web (Test)",
+    clock: 0,
+    now: () => env.clock,
     workers: [], renderers: [], opened: [], lostCb: null, alertCb: null,
     acquireLock: async (onLost) => { env.lostCb = onLost; return lock; },
     checkIntegrity: async (onAlert) => { env.alertCb = onAlert; return integrity(); },
@@ -105,6 +107,7 @@ test("invalid_actions_are_dropped_by_the_shell", async () => {
   for (const bad of [null, "lock", { t: "lock", x: { toString: 1 } }.x, { t: "unlock", passphrase: "p", create: false },
     { t: "sendText", convId: "c" }, { t: "openConversation", id: 1 }, { t: "eval", code: "1" }]) r.act(bad);
   assert.deepEqual(w.sent, []);
+  w.emit({ t: "conversations", items: [{ id: "c1", kind: "direct", title: "A", lastTs: 1, unread: 0 }] });
   r.act({ t: "openConversation", id: "c1" });
   r.act({ t: "sendText", convId: "c1", text: "hi" });
   r.act({ t: "loadMore", convId: "c1", before: 5 });
@@ -161,6 +164,18 @@ test("open_link_is_confirmed_with_punycode", async () => {
   assert.ok(dialog);
   assert.match(dialog.textContent, /xn--pple-43d\.com/);
   assert.ok(!dialog.textContent.includes("аpple"), "unicode host not shown");
+  // a second openLink while the dialog is open is ignored (no swapping under the cursor)
+  r.act({ t: "openLink", url: "https://evil.example/" });
+  assert.equal(env.doc.querySelectorAll("[role=dialog]").length, 1);
+  assert.ok(!env.doc.querySelector("[role=dialog]").textContent.includes("evil.example"));
+  // "Open" is disabled for the first LINK_OPEN_DELAY_MS (no click-through)
+  const open = dialog.querySelector("button.open");
+  assert.equal(S.LINK_OPEN_DELAY_MS, 500);
+  assert.equal(open.disabled, true);
+  open.dispatchEvent(new env.doc.defaultView.Event("click"));
+  assert.deepEqual(env.opened, [], "early click ignored");
+  await new Promise((res) => setTimeout(res, S.LINK_OPEN_DELAY_MS + 50));
+  assert.equal(open.disabled, false);
   dialog.querySelector("button.open").dispatchEvent(new env.doc.defaultView.Event("click"));
   assert.deepEqual(env.opened, ["https://xn--pple-43d.com/login"]);
   assert.equal(env.doc.querySelector("[role=dialog]"), null);
@@ -180,4 +195,69 @@ test("non_http_links_are_refused", async () => {
     assert.equal(env.doc.querySelector("[role=dialog] button.open"), null, url);
   }
   assert.deepEqual(env.opened, []);
+});
+
+const convs = (...ids) => ({ t: "conversations", items: ids.map((id) => ({ id, kind: "direct", title: id, lastTs: 1, unread: 0 })) });
+
+test("actions_for_unknown_conversations_are_dropped", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("known"));
+  // a compromised renderer naming arbitrary service ids gets nowhere
+  r.act({ t: "openConversation", id: "attacker-aci" });
+  r.act({ t: "sendText", convId: "attacker-aci", text: "exfil" });
+  r.act({ t: "loadMore", convId: "attacker-aci", before: 1 });
+  assert.deepEqual(w.sent, []);
+  // known, but not the open conversation: sendText / loadMore dropped
+  r.act({ t: "sendText", convId: "known", text: "x" });
+  r.act({ t: "loadMore", convId: "known", before: 1 });
+  assert.deepEqual(w.sent, []);
+  r.act({ t: "openConversation", id: "known" });
+  r.act({ t: "sendText", convId: "known", text: "x" });
+  assert.deepEqual(w.sent, [{ t: "openConversation", convId: "known" }, { t: "sendText", convId: "known", text: "x" }]);
+  // conversations announced later become known
+  w.emit(convs("later"));
+  r.act({ t: "openConversation", id: "later" });
+  assert.deepEqual(w.sent.at(-1), { t: "openConversation", convId: "later" });
+  // after lock, nothing is known any more
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "unlock" });
+  w.emit({ t: "state", state: "chats" });
+  const n = w.sent.length;
+  env.renderers.at(-1).act({ t: "openConversation", id: "known" });
+  assert.equal(w.sent.length, n);
+});
+
+test("send_text_is_rate_limited", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  r.act({ t: "openConversation", id: "c" });
+  const sends = () => w.sent.filter((c) => c.t === "sendText").length;
+  for (let i = 0; i < 20; i++) r.act({ t: "sendText", convId: "c", text: "m" + i });
+  assert.equal(sends(), 5, "burst of 5");
+  env.clock += 200; // +1 token at 5/s
+  for (let i = 0; i < 5; i++) r.act({ t: "sendText", convId: "c", text: "n" + i });
+  assert.equal(sends(), 6);
+  env.clock += 10_000; // refill caps at the burst size
+  for (let i = 0; i < 20; i++) r.act({ t: "sendText", convId: "c", text: "o" + i });
+  assert.equal(sends(), 11);
+});
+
+test("rate_limited_send_is_reported_to_the_renderer", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  r.act({ t: "openConversation", id: "c" });
+  for (let i = 0; i < 6; i++) r.act({ t: "sendText", convId: "c", text: "m" });
+  assert.deepEqual(r.got.at(-1), { t: "error", where: "send", code: "failed", message: "sending too fast, message dropped" });
 });

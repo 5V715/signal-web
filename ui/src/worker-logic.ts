@@ -86,6 +86,7 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
 
   let client: CoreClient | null = null;
   let unlocking = false;
+  let lockRequested = false; // lock arrived while unlocking: honour it once unlock resolves
   let linking = false;
   let generation = 0; // bumps on lock/unlink: late results of an old client are dropped
 
@@ -167,6 +168,7 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
       case "unlock": {
         if (client || unlocking) return;
         unlocking = true;
+        lockRequested = false;
         let c: CoreClient;
         try {
           c = cmd.create ? await core.create(relayUrl, cmd.passphrase) : await core.unlock(relayUrl, cmd.passphrase);
@@ -175,6 +177,13 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
           return;
         } finally {
           unlocking = false;
+        }
+        if (lockRequested) {
+          lockRequested = false;
+          await c.lock().catch(() => {});
+          c.free?.();
+          post({ t: "state", state: "unlock" });
+          return;
         }
         client = c;
         const gen = ++generation;
@@ -240,6 +249,7 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
         return;
       }
       case "lock": {
+        if (unlocking) lockRequested = true;
         const c = client;
         if (!c) return;
         client = null;

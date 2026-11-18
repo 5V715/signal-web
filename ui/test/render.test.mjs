@@ -92,6 +92,8 @@ test("renderer_csp_has_connect_none", () => {
   assert.equal(csp["base-uri"], "'none'");
   assert.equal(csp["require-trusted-types-for"], "'script'");
   assert.equal(csp["trusted-types"], "'none'");
+  assert.equal(csp["webrtc"], "'block'");
+  assert.ok(doc.includes('<meta http-equiv="x-dns-prefetch-control" content="off">'), "dns prefetch off");
   // hashes match the inlined code exactly, and are the only sources
   const script = doc.match(/<script>([\s\S]*)<\/script>/)[1];
   const style = doc.match(/<style>([\s\S]*)<\/style>/)[1];

@@ -33,6 +33,8 @@ export interface ShellEnv {
   /** Must open with noopener,noreferrer. Only called with http(s) URLs. */
   openWindow(url: string): void;
   deviceName: string;
+  /** Clock for the sendText rate limit (default Date.now). */
+  now?: () => number;
 }
 
 export interface ShellHandle {
@@ -41,6 +43,11 @@ export interface ShellHandle {
 
 /** How long to wait for the worker to confirm a lock before terminating it. */
 export const LOCK_GRACE_MS = 2000;
+/** The link dialog's "Open" button is disabled this long (no click-through). */
+export const LINK_OPEN_DELAY_MS = 500;
+/** sendText token bucket: a compromised renderer cannot flood the network. */
+export const SEND_RATE_PER_S = 5;
+export const SEND_BURST = 5;
 
 /** http(s) URL in serialized (punycode host) form, or null. */
 export function confirmableUrl(raw: string): URL | null {
@@ -63,6 +70,22 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let unlockPending = false;
   let shownContent = false; // the current renderer has shown chats/messages
   let dialog: HTMLElement | null = null;
+  // Conversation ids the worker announced, and the one the renderer opened.
+  // Renderer actions naming any other id are dropped, so a compromised
+  // renderer cannot send to (or read) an arbitrary service id.
+  const known = new Set<string>();
+  let openConv: string | null = null;
+  const now = env.now ?? (() => Date.now());
+  let tokens = SEND_BURST;
+  let refilledAt = now();
+  const takeSendToken = (): boolean => {
+    const t = now();
+    tokens = Math.min(SEND_BURST, tokens + ((t - refilledAt) / 1000) * SEND_RATE_PER_S);
+    refilledAt = t;
+    if (tokens < 1) return false;
+    tokens -= 1;
+    return true;
+  };
 
   const handle: ShellHandle = { get screen() { return screen; } };
 
@@ -112,9 +135,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   }
 
   function confirmLink(raw: string): void {
+    if (dialog) return; // never swap the URL under the user's cursor
     const u = confirmableUrl(raw);
     if (!u) return;
-    closeDialog();
     const href = u.href; // serialized: punycode host, percent-encoded path
     const overlay = doc.createElement("div");
     overlay.className = "overlay";
@@ -144,8 +167,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     open.setAttribute("type", "button");
     open.className = "open";
     open.textContent = "Open in new tab";
+    open.disabled = true;
+    setTimeout(() => { open.disabled = false; }, LINK_OPEN_DELAY_MS);
     cancel.addEventListener("click", closeDialog);
     open.addEventListener("click", () => {
+      if (open.disabled || dialog !== overlay) return;
       closeDialog();
       env.openWindow(href);
     });
@@ -181,13 +207,20 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (screen === "link") toWorker({ t: "startLinking", deviceName: a.deviceName ?? env.deviceName });
         return;
       case "openConversation":
-        if (screen === "chats") toWorker({ t: "openConversation", convId: a.id });
+        if (screen !== "chats" || !known.has(a.id)) return;
+        openConv = a.id;
+        toWorker({ t: "openConversation", convId: a.id });
         return;
       case "loadMore":
-        if (screen === "chats") toWorker({ t: "loadMore", convId: a.convId, before: a.before });
+        if (screen === "chats" && a.convId === openConv) toWorker({ t: "loadMore", convId: a.convId, before: a.before });
         return;
       case "sendText":
-        if (screen === "chats") toWorker({ t: "sendText", convId: a.convId, text: a.text });
+        if (screen !== "chats" || a.convId !== openConv) return;
+        if (!takeSendToken()) {
+          renderer?.post({ t: "error", where: "send", code: "failed", message: "sending too fast, message dropped" });
+          return;
+        }
+        toWorker({ t: "sendText", convId: a.convId, text: a.text });
         return;
       case "lock":
         if (screen === "chats" || screen === "link") toWorker({ t: "lock" });
@@ -210,7 +243,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     // passphrase field: start from a fresh srcdoc document.
     if ((state === "unlock" || state === "create") && shownContent) mount();
     if (state === "chats" || state === "link") shownContent = true;
-    if (state !== "chats") closeDialog();
+    if (state !== "chats") {
+      closeDialog();
+      known.clear();
+      openConv = null;
+    }
     screen = state;
     renderer?.post({ t: "screen", screen: state });
   }
@@ -222,6 +259,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       case "unlinked":
         shownContent = true; // force a fresh renderer for the next screen
+        known.clear();
+        openConv = null;
+        return;
+      case "conversations":
+        for (const c of e.items) known.add(c.id);
+        renderer?.post(e);
         return;
       case "error":
         if (e.where === "unlock") unlockPending = false;

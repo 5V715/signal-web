@@ -4,6 +4,9 @@
 // transfers once at boot and sends RendererActions back. It holds no keys
 // and cannot reach the network; everything it shows is untrusted text.
 // No side effects at import: build.mjs appends `startRenderer(window, document)`.
+// No <form> elements: the iframe is sandboxed without allow-forms, which
+// blocks form submission before the submit event fires. Buttons are
+// type="button" with click handlers; Enter is handled by keydown.
 
 import {
   parseViewUpdate,
@@ -72,8 +75,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
 
   // ---- passphrase (create / unlock) --------------------------------------
   function passScreen(create: boolean): HTMLElement {
-    const form = el("form", "card narrow", "", doc);
-    form.setAttribute("novalidate", "");
+    const form = el("div", "card narrow", "", doc);
     const head = el("div", "stack", "", doc);
     head.append(lockIcon(),
       el("h1", "", create ? "Create a passphrase" : "Unlock", doc),
@@ -99,14 +101,14 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     error.setAttribute("role", "alert");
     form.appendChild(error);
     const submit = el("button", "primary", create ? "Create and continue" : "Unlock", doc);
-    submit.setAttribute("type", "submit");
+    submit.setAttribute("type", "button");
     form.appendChild(submit);
     const foot = el("div", "foot", "", doc);
     const footer = el("span", "", footerText(), doc);
     foot.append(footer, el("span", "", SIGNED_NOTE, doc));
     form.appendChild(foot);
-    form.addEventListener("submit", (e) => {
-      e.preventDefault();
+    const onSubmit = (): void => {
+      if (submit.disabled) return;
       const value = pass.value;
       const again = pass2?.value;
       // The passphrase leaves the inputs exactly once.
@@ -122,7 +124,13 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       submit.disabled = true;
       submit.textContent = create ? "Creating…" : "Unlocking…";
       send({ t: "submitPassphrase", value });
-    });
+    };
+    submit.addEventListener("click", onSubmit);
+    for (const i of pass2 ? [pass, pass2] : [pass]) {
+      i.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); onSubmit(); }
+      });
+    }
     ui = { error, submit, footer };
     return form;
   }
@@ -286,14 +294,14 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     msgSection.setAttribute("aria-label", "Messages");
     msgSection.setAttribute("aria-live", "polite");
     parts.push(msgSection);
-    const form = el("form", "composer", "", doc);
+    const form = el("div", "composer", "", doc);
     const ta = el("textarea", "", "", doc);
     ta.rows = 1;
     ta.placeholder = "Message";
     ta.setAttribute("aria-label", "Message");
     ta.maxLength = 64 * 1024;
     const sendBtn = el("button", "send", "", doc);
-    sendBtn.setAttribute("type", "submit");
+    sendBtn.setAttribute("type", "button");
     sendBtn.setAttribute("aria-label", "Send");
     const submit = (): void => {
       const text = ta.value;
@@ -301,7 +309,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       ta.value = "";
       send({ t: "sendText", convId, text });
     };
-    form.addEventListener("submit", (e) => { e.preventDefault(); submit(); });
+    sendBtn.addEventListener("click", submit);
     ta.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
     });

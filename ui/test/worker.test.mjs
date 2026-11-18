@@ -158,3 +158,23 @@ test("qr_rows_shape", () => {
   assert.deepEqual(qrRows(2, Uint8Array.of(1, 0, 0, 1)), [[true, false], [false, true]]);
   assert.throws(() => qrRows(3, Uint8Array.of(1)));
 });
+
+test("lock_requested_while_unlocking_locks_after_unlock", async () => {
+  const core = fakeCore();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const unlock = core.unlock;
+  core.unlock = async (relay, p) => { await gate; return unlock(relay, p); };
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", (e) => out.push(e));
+  await tick();
+  const pending = h({ t: "unlock", passphrase: "pw", create: false });
+  await tick();
+  await h({ t: "lock" }); // arrives while the core is still unlocking
+  release();
+  await pending;
+  assert.ok(core.calls.some((c) => c[0] === "lock"), "client locked once unlock resolved");
+  assert.ok(!core.calls.some((c) => c[0] === "connect"), "never connected");
+  assert.deepEqual(out.at(-1), { t: "state", state: "unlock" });
+  assert.ok(!out.some((e) => e.t === "state" && e.state === "chats"));
+});

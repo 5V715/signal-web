@@ -116,7 +116,7 @@ test("renderer_passphrase_leaves_input_once", async () => {
     const [p1, p2] = r.document.querySelectorAll("input[type=password]");
     p1.value = "correct horse";
     p2.value = "correct horse";
-    r.document.querySelector("form").dispatchEvent(new r.window.Event("submit"));
+    r.document.querySelector("button.primary").dispatchEvent(new r.window.Event("click"));
     await tick();
     assert.deepEqual(r.actions, [{ t: "submitPassphrase", value: "correct horse" }]);
     assert.equal(p1.value, "");
@@ -127,9 +127,18 @@ test("renderer_passphrase_leaves_input_once", async () => {
     // mismatch never leaves the renderer
     p1.value = "correct horse";
     p2.value = "correct horsf";
-    r.document.querySelector("form").dispatchEvent(new r.window.Event("submit"));
+    r.document.querySelector("button.primary").dispatchEvent(new r.window.Event("click"));
     await tick();
     assert.equal(r.actions.length, 1);
+    // Enter in the field submits too (re-enabled after the error above)
+    p1.value = "correct horse";
+    p2.value = "correct horse";
+    const enter = new r.window.Event("keydown");
+    enter.key = "Enter";
+    p2.dispatchEvent(enter);
+    await tick();
+    assert.deepEqual(r.actions.at(-1), { t: "submitPassphrase", value: "correct horse" });
+    assert.equal(r.actions.length, 2);
   } finally {
     r.close();
   }
@@ -149,6 +158,41 @@ test("renderer_draws_qr", async () => {
     await tick();
     assert.equal(r.document.querySelectorAll(".qr > div").length, 625);
     assert.equal(r.document.querySelectorAll(".qr > .q1").length, 25);
+  } finally {
+    r.close();
+  }
+});
+
+// A sandboxed iframe without allow-forms blocks form submission before the
+// submit event fires: the renderer must not depend on <form>.
+test("renderer_creates_no_forms", async () => {
+  const r = bootRenderer();
+  try {
+    r.deliver(r.parent, [r.ch.port2]);
+    const send = (u) => r.ch.port1.postMessage(u);
+    for (const screen of ["create", "unlock", "link", "chats"]) {
+      send({ t: "screen", screen });
+      if (screen === "chats") {
+        send({ t: "conversations", items: [{ id: "c1", kind: "direct", title: "A", lastTs: 1, unread: 0 }] });
+        await tick();
+        r.document.querySelector("button.conv").dispatchEvent(new r.window.Event("click"));
+      }
+      await tick();
+      assert.equal(r.document.querySelectorAll("form").length, 0, `${screen}: <form> present`);
+    }
+    // Send works by button click and by Enter
+    const ta = r.document.querySelector(".composer textarea");
+    ta.value = "hello";
+    r.document.querySelector(".composer button.send").dispatchEvent(new r.window.Event("click"));
+    await tick();
+    assert.deepEqual(r.actions.at(-1), { t: "sendText", convId: "c1", text: "hello" });
+    assert.equal(ta.value, "");
+    ta.value = "again";
+    const enter = new r.window.Event("keydown");
+    enter.key = "Enter";
+    ta.dispatchEvent(enter);
+    await tick();
+    assert.deepEqual(r.actions.at(-1), { t: "sendText", convId: "c1", text: "again" });
   } finally {
     r.close();
   }

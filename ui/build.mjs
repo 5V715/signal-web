@@ -96,9 +96,11 @@ export function rendererDocument(script, style) {
     "base-uri 'none'",
     "require-trusted-types-for 'script'",
     "trusted-types 'none'",
+    "webrtc 'block'",
   ].join("; ");
   const doc = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
     `<meta http-equiv="Content-Security-Policy" content="${csp}">` +
+    "<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">" +
     "<meta name=\"referrer\" content=\"no-referrer\">" +
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
     `<style>${style}</style></head><body><script>${script}</script></body></html>`;
