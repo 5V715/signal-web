@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use crate::CoreError;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+/// Raw byte key/value backend (IndexedDB on wasm, memory in tests).
+/// `?Send`: wasm has no threads and libsignal's store traits are `?Send`.
+#[async_trait::async_trait(?Send)]
+pub trait KvBackend {
+    async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError>;
+    async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError>;
+    async fn delete(&self, k: &[u8]) -> Result<(), CoreError>;
+    async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError>;
+    async fn clear(&self) -> Result<(), CoreError>;
+}
+
+/// In-memory backend for tests.
+#[derive(Default)]
+pub struct MemoryBackend {
+    map: RefCell<BTreeMap<Vec<u8>, Vec<u8>>>,
+}
+
+impl MemoryBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Test-only: every raw (key, value) pair currently stored.
+    #[cfg(test)]
+    pub(crate) fn raw_entries(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.map
+            .borrow()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl KvBackend for MemoryBackend {
+    async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        Ok(self.map.borrow().get(k).cloned())
+    }
+    async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
+        self.map.borrow_mut().insert(k.to_vec(), v.to_vec());
+        Ok(())
+    }
+    async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
+        self.map.borrow_mut().remove(k);
+        Ok(())
+    }
+    async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+        Ok(self
+            .map
+            .borrow()
+            .range(p.to_vec()..)
+            .take_while(|(k, _)| k.starts_with(p))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
+    }
+    async fn clear(&self) -> Result<(), CoreError> {
+        self.map.borrow_mut().clear();
+        Ok(())
+    }
+}

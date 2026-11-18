@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod store;
+
 /// Errors surfaced by the core library.
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {

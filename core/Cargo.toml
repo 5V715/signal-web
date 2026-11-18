@@ -10,3 +10,21 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 thiserror.workspace = true
+async-trait = "0.1"
+argon2 = "0.5"
+aes-gcm = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+hkdf = "0.12"
+rand = "0.8"
+zeroize = "1"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+
+# rand 0.8 / aes-gcm / argon2 all use rand_core 0.6 -> getrandom 0.2, which needs
+# the `js` feature to build for wasm32-unknown-unknown (browser crypto.getRandomValues).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+futures = "0.3"
