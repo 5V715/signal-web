@@ -460,13 +460,7 @@ impl<B: ContainerBackend> Container<B> {
     pub async fn compact(&mut self) -> Result<u64> {
         let next = self.seq.checked_add(1).ok_or(Error::Conflict)?;
         // Records are produced from the live view one segment at a time.
-        let mac_key = &self.subkeys.mac;
-        let records = self.live_entries().map(|(k, v)| Record::Put {
-            key_mac: key_mac(mac_key, k),
-            key: k.to_vec(),
-            value: v.to_vec(),
-        });
-        let new_ids = self.write_segments(records).await?;
+        let new_ids = self.write_segments(self.live_records()).await?;
         let old = std::mem::take(&mut self.segments);
         if let Err(e) = self.publish(next, new_ids.clone(), &new_ids).await {
             self.segments = old;
@@ -569,6 +563,17 @@ impl<B: ContainerBackend> Container<B> {
                     .contains_key(k)
                     .then_some(Record::Delete { key_mac: mac }),
             }
+        })
+    }
+
+    /// The live view as `Put` records. A plain (non-async) fn so that the closure's
+    /// lifetimes are inferred here, keeping `compact`'s future `Send`.
+    fn live_records(&self) -> impl Iterator<Item = Record> + Send + '_ {
+        let mac_key = &self.subkeys.mac;
+        self.live_entries().map(move |(k, v)| Record::Put {
+            key_mac: key_mac(mac_key, k),
+            key: k.to_vec(),
+            value: v.to_vec(),
         })
     }
 

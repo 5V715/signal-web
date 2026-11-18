@@ -51,3 +51,38 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Compile-time check that the futures the vault spawns on a multi-threaded runtime
+/// are `Send`, for any backend (never called).
+#[allow(dead_code, clippy::too_many_arguments)]
+fn _futures_are_send<B: backend::ContainerBackend + 'static>(
+    b1: B,
+    b2: B,
+    b3: B,
+    c: &mut engine::Container<B>,
+    crk: Crk,
+    rk: &RecoveryKey,
+    set: &mut replicate::ReplicaSet,
+    replicas: &[(
+        replicate::ReplicaId,
+        std::sync::Arc<dyn backend::ContainerBackend>,
+    )],
+) {
+    fn send<T: Send>(_: T) {}
+    send(engine::Container::create(b1));
+    send(engine::Container::open_with_crk(b2, crk, None));
+    send(engine::Container::open_with_recovery(b3, rk, None));
+    send(c.commit());
+    send(c.compact());
+    send(c.gc_orphans());
+    send(c.reload());
+    send(set.replicate_once(&[0u8; 32], |_: &replicate::ReplicaState| Ok(())));
+    let target = backend::MemoryBackend::new();
+    send(replicate::restore(
+        replicas,
+        rk,
+        &replicate::ReplicaId(String::new()),
+        &target,
+        None,
+    ));
+}

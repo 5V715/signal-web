@@ -48,6 +48,27 @@ pub trait ContainerBackend: Send + Sync {
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
 }
 
+/// A shared backend is a backend (e.g. `Container<Arc<dyn ContainerBackend>>` next to
+/// a `ReplicaSet` using the same primary).
+#[async_trait::async_trait]
+impl<T: ContainerBackend + ?Sized> ContainerBackend for std::sync::Arc<T> {
+    async fn get(&self, name: &str) -> Result<Option<(Vec<u8>, Etag)>> {
+        (**self).get(name).await
+    }
+    async fn put_if_absent(&self, name: &str, data: &[u8]) -> Result<PutOutcome> {
+        (**self).put_if_absent(name, data).await
+    }
+    async fn put_if_match(&self, name: &str, data: &[u8], etag: &Etag) -> Result<PutOutcome> {
+        (**self).put_if_match(name, data, etag).await
+    }
+    async fn delete(&self, name: &str) -> Result<()> {
+        (**self).delete(name).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        (**self).list(prefix).await
+    }
+}
+
 const SEG_PREFIX: &str = "seg/";
 
 fn is_lower_hex(s: &str) -> bool {
