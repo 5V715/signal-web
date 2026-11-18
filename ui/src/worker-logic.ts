@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Core worker logic, independent of the wasm module so it can be tested with
-// a fake core. This compartment alone holds keys, the encrypted store and
+// a fake core. This compartment alone holds keys, the vault session and
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
@@ -8,7 +8,7 @@ import {
   type Conversation, type Message, type ShellCommand, type WorkerEvent,
 } from "./protocol.js";
 
-/** The JS API of core/src/wasm/mod.rs `Client` (an unlocked handle). */
+/** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
 export interface CoreClient {
   isLinked(): Promise<boolean>;
   startLinking(deviceName: string, onUrl: (url: string) => void): Promise<void>;
@@ -20,13 +20,28 @@ export interface CoreClient {
   free?(): void;
 }
 
-/** Static side of the core module (`Client.*` and `qrMatrix`). */
+/** Vault session states reported by `Client.pair`. */
+export type PairState = "pairing" | "awaitingApproval" | "active" | "closed";
+
+/** Static side of the core module (`Client.pair` and `qrMatrix`). */
 export interface CoreModule {
-  isInitialized(): Promise<boolean>;
-  create(relayUrl: string, passphrase: string): Promise<CoreClient>;
-  unlock(relayUrl: string, passphrase: string): Promise<CoreClient>;
+  /**
+   * Pair with a vault through the relay. Resolves at once with the handle; the
+   * session runs in the background and reports through the callbacks (`reason`
+   * accompanies "closed"). Nothing is persisted in the browser.
+   */
+  pair(
+    relayOrigin: string,
+    deviceName: string,
+    onOffer: (qrText: string) => void,
+    onSas: (sas: string) => void,
+    onState: (state: PairState, reason?: string) => void,
+  ): Promise<CoreClient>;
   qrMatrix(text: string): Promise<{ size: number; modules: Uint8Array }>;
 }
+
+/** Device name shown on the phone until the screens (task 6) let the user pick one. */
+const DEVICE_NAME = "signal-web (browser)";
 
 export const PAGE_SIZE = 50;
 
@@ -81,12 +96,12 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
   };
   const fail = (where: "unlock" | "link" | "send" | "core", e: unknown): void => {
     const message = errMessage(e);
-    post({ t: "error", where, code: message === "bad passphrase" ? "badPassphrase" : "failed", message });
+    post({ t: "error", where, code: "failed", message });
   };
 
   let client: CoreClient | null = null;
   let unlocking = false;
-  let lockRequested = false; // lock arrived while unlocking: honour it once unlock resolves
+  let lockRequested = false; // lock arrived while pairing was starting: honour it once the handle exists
   let generation = 0; // bumps on lock/unlink: late results of an old client are dropped
   // Generation whose client is linking (null: none). A link abandoned by
   // lock/unlink belongs to an old generation and never blocks a new one.
@@ -169,12 +184,49 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
   async function handle(cmd: ShellCommand): Promise<void> {
     switch (cmd.t) {
       case "unlock": {
+        // M2 interim: the old "unlock" command starts a vault pairing (the
+        // passphrase is ignored: there is none any more); task 6 replaces the
+        // screens. The QR text goes out as the existing `qr` event.
         if (client || unlocking) return;
         unlocking = true;
         lockRequested = false;
+        let ready!: { res: () => void; rej: (e: Error) => void };
+        const active = new Promise<void>((res, rej) => { ready = { res, rej }; });
+        active.catch(() => {}); // settled before anyone awaits it (lock during start): not unhandled
         let c: CoreClient;
+        let gen = 0;
+        let activated = false;
         try {
-          c = cmd.create ? await core.create(relayUrl, cmd.passphrase) : await core.unlock(relayUrl, cmd.passphrase);
+          c = await core.pair(
+            relayUrl,
+            DEVICE_NAME,
+            (text) => {
+              core.qrMatrix(text).then(
+                (q) => { if (gen === generation) post({ t: "qr", size: q.size, modules: qrRows(q.size, q.modules) }); },
+                (e) => { if (gen === generation) fail("unlock", e); },
+              );
+            },
+            () => {}, // the SAS is shown by the pairing screens (task 6)
+            (state, reason) => {
+              if (state === "active") {
+                activated = true;
+                ready.res();
+              }
+              else if (state === "closed") {
+                ready.rej(new Error(reason ?? "closed"));
+                if (client === c) {
+                  // The vault session ended while in use: cache and keys are gone.
+                  client = null;
+                  generation++;
+                  linkingGen = null;
+                  c.free?.();
+                  post({ t: "state", state: "unlock" });
+                  if (activated) fail("core", "vault session closed: " + (reason ?? "closed"));
+                  else fail("unlock", reason ?? "closed"); // denied / failed before approval
+                }
+              }
+            },
+          );
         } catch (e) {
           fail("unlock", e);
           return;
@@ -189,7 +241,21 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
           return;
         }
         client = c;
-        const gen = ++generation;
+        gen = ++generation;
+        try {
+          await active;
+        } catch (e) {
+          if (gen === generation) {
+            // Denied, cancelled or failed before the vault approved.
+            client = null;
+            generation++;
+            c.free?.();
+            post({ t: "state", state: "unlock" });
+            fail("unlock", e);
+          }
+          return;
+        }
+        if (gen !== generation) return;
         if (await c.isLinked()) await goOnline(c, gen);
         else if (gen === generation) post({ t: "state", state: "link" });
         return;
@@ -266,10 +332,8 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
     }
   }
 
-  void core.isInitialized().then(
-    (init) => post({ t: "state", state: init ? "unlock" : "create" }),
-    (e) => fail("core", e),
-  );
+  // Nothing is stored in the browser: always start at the unlock screen.
+  post({ t: "state", state: "unlock" });
 
   return async (data: unknown) => {
     const cmd = parseShellCommand(data);

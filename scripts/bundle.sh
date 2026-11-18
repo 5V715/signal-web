@@ -55,7 +55,7 @@ fi
 [ -f "$PKG/signal_web_core_bg.wasm" ] || die "$PKG/signal_web_core_bg.wasm missing"
 mkdir -p "$OUT/core"
 # JS glue + wasm only (no package.json, .d.ts, README); snippets/ holds the
-# #[wasm_bindgen(module = ...)] imports (core/js/idb.js).
+# #[wasm_bindgen(module = ...)] imports (none at present).
 find "$PKG" -maxdepth 1 -type f \( -name '*.js' -o -name '*_bg.wasm' \) -exec cp {} "$OUT/core/" \;
 if [ -d "$PKG/snippets" ]; then cp -R "$PKG/snippets" "$OUT/core/snippets"; fi
 

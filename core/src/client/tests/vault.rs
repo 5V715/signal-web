@@ -128,15 +128,14 @@ async fn link_vault(e: &Env, client: &VC) -> Phone {
     phone
 }
 
-/// Connect the Signal loop with a push channel; returns (push sender, events, done).
-fn connect_vault(
-    v: &mut V,
-    client: &VC,
-) -> (
+type Connected = (
     mpsc::UnboundedSender<WebSocketRequestMessage>,
     Rc<RefCell<Vec<Value>>>,
     Rc<Cell<bool>>,
-) {
+);
+
+/// Connect the Signal loop with a push channel; returns (push sender, events, done).
+fn connect_vault(v: &mut V, client: &VC) -> Connected {
     let (push_tx, push_rx) = mpsc::unbounded();
     *v.e.world.pushes.borrow_mut() = Some(push_rx);
     let (sink, events) = events_sink();

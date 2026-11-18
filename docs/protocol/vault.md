@@ -102,6 +102,34 @@ ends the old one, which receives `Notice::SessionTerminated`.
   `index != 0`, more than 600 chunks, or more than 32 MiB reassembled is a
   protocol error: close the session.
 
+## Browser client behaviour
+
+Implemented by `core/src/remote` (`RemoteBackend`) and `Client::pair` in
+`signal-web-core`; the browser connects to `{relay origin}/mailbox/<hex>` with
+its own WebSocket.
+
+- Before `Approved` the browser sends only `OpenSession` and `Ping`; the state
+  is reported to the UI as `pairing`, `awaitingApproval`, `active`, then
+  `closed(reason)`.
+- It sends `Ping` every 30 s from the end of the handshake on.
+- Store requests go through a RAM write-back cache: reads hit the cache, then
+  the vault (`Get`, `ScanPrefix`; scans merge the unsent writes);
+  `put_if_absent` is answered locally when the cache knows the key, otherwise
+  by the vault's `PutIfAbsent`. Writes are buffered and sent at `flush`: first
+  `Clear` (if any), then each key's latest `Put`/`Delete`, and only when all were
+  answered `Ok`, `Commit`; the flush resolves on `Committed`.
+- Incoming Signal envelopes are handled in batches (the already queued ones,
+  up to 64 within 200 ms), then one flush, then they are acked and their events
+  shown. If the commit fails nothing is acked (the server redelivers). Linking,
+  pre-key uploads and sends are committed before they are reported as done.
+- On disconnect, `SessionTerminated`, `Locked`, a failed commit or a user lock,
+  the cache and all unsent writes are discarded, the Signal connection is
+  closed and `closed(reason)` is reported. Nothing is written to browser
+  storage at any point.
+- Keys are stored as `namespace ‖ 0x00 ‖ key` with postcard values (the
+  vault encrypts at rest); the browser holds no storage key and has no
+  passphrase.
+
 ## Messages
 
 Browser to vault, after reassembly: `Request{ id: u64, body }`. `id` is chosen

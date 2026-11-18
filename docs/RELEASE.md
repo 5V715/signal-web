@@ -180,7 +180,7 @@ If one fails, do not ship: fix it, or document the gap here and in the README.
    the newer one.
 7. The worker's own requests are served by the service worker too: in the
    Network panel (or the worker's DevTools), `worker.js`, `protocol.js`,
-   `worker-logic.js`, `core/signal_web_core.js`, `core/snippets/**/idb.js`
+   `worker-logic.js`, `core/signal_web_core.js`
    and `core/signal_web_core_bg.wasm` all show "from ServiceWorker".
 8. Legitimate update N → N+1 with the app open: publish a correctly signed
    N+1. No integrity alert appears; the open tabs keep running N and switch

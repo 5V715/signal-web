@@ -3,8 +3,10 @@
 //! Target-independent client orchestration: the encrypted store, device
 //! linking, the authenticated connection loop and sending, composed from the
 //! protocol modules. The wasm layer (`crate::wasm`, wasm32 only) adds a browser
-//! [`TransportFactory`] (WebSocket to the relay), an IndexedDB [`KvBackend`]
-//! and a `setTimeout` [`Clock`].
+//! [`TransportFactory`] (WebSockets to the relay: tunnels and the vault
+//! mailbox) and a `setTimeout` [`Clock`]. All state lives in the vault: the
+//! browser store is a transparent [`EncryptedStore`] over [`RemoteBackend`]
+//! ([`Client::pair`]); there is no local persistence and no passphrase.
 //!
 //! # Linking ([`Client::start_linking`])
 //!

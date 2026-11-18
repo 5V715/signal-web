@@ -8,7 +8,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2 };
 const msg = (over = {}) => ({ id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received", ...over });
 
-function fakeCore({ initialized = true, linked = true, password = "pw" } = {}) {
+function fakeCore({ linked = true, approve = true } = {}) {
   const calls = [];
   let onEvent = null;
   let onUrl = null;
@@ -24,15 +24,28 @@ function fakeCore({ initialized = true, linked = true, password = "pw" } = {}) {
     lock: async () => { calls.push(["lock"]); },
     free: () => calls.push(["free"]),
   };
+  let onState = null;
   const core = {
     calls, client, links,
     emit: (e) => onEvent(JSON.stringify(e)),
     scan: (url) => onUrl(url),
     finishLink: () => finishLink.res(),
     failLink: (m) => finishLink.rej(new Error(m)),
-    isInitialized: async () => initialized,
-    create: async (relay, p) => { calls.push(["create", relay]); return client; },
-    unlock: async (relay, p) => { calls.push(["unlock", relay]); if (p !== password) throw new Error("bad passphrase"); return client; },
+    sessionState: (s, r) => onState(s, r),
+    // Resolves at once; the session then reports through the callbacks.
+    pair: async (relay, name, onOffer, onSas, st) => {
+      calls.push(["pair", relay, name]);
+      onState = st;
+      setTimeout(() => {
+        st("pairing");
+        onOffer("signal-web-pair:v1:abc");
+        onSas("123456");
+        st("awaitingApproval");
+        if (approve) st("active");
+        else st("closed", "denied");
+      }, 0);
+      return client;
+    },
     qrMatrix: async (text) => ({ size: 21, modules: Uint8Array.from({ length: 441 }, (_, i) => i % 2) }),
   };
   return core;
@@ -47,21 +60,38 @@ async function boot(opts) {
 }
 
 test("reports_initial_state", async () => {
+  // Nothing is stored in the browser: always the unlock screen.
   assert.deepEqual((await boot()).out, [{ t: "state", state: "unlock" }]);
-  assert.deepEqual((await boot({ initialized: false })).out, [{ t: "state", state: "create" }]);
 });
 
-test("bad_passphrase_is_reported", async () => {
+test("denied_pairing_is_reported", async () => {
+  const { core, out, h } = await boot({ approve: false });
+  await h({ t: "unlock", passphrase: "pw", create: false });
+  assert.deepEqual(out.slice(-2), [
+    { t: "state", state: "unlock" },
+    { t: "error", where: "unlock", code: "failed", message: "denied" },
+  ]);
+  assert.deepEqual(core.calls[0], ["pair", "wss://relay.example", "signal-web (browser)"]);
+  assert.ok(!core.calls.some((c) => c[0] === "connect"));
+});
+
+test("vault_session_closing_locks_the_ui", async () => {
   const { core, out, h } = await boot();
-  await h({ t: "unlock", passphrase: "nope", create: false });
-  assert.deepEqual(out.at(-1), { t: "error", where: "unlock", code: "badPassphrase", message: "bad passphrase" });
-  assert.deepEqual(core.calls, [["unlock", "wss://relay.example"]]);
+  await h({ t: "unlock", passphrase: "pw", create: false });
+  core.sessionState("closed", "terminated: replaced");
+  assert.deepEqual(out.slice(-2), [
+    { t: "state", state: "unlock" },
+    { t: "error", where: "core", code: "failed", message: "vault session closed: terminated: replaced" },
+  ]);
+  await h({ t: "sendText", convId: "aci:1", text: "x" });
+  assert.ok(!core.calls.some((c) => c[0] === "sendText"), "session gone: nothing sent");
 });
 
 test("unlock_connects_and_lists", async () => {
   const { core, out, h } = await boot();
   await h({ t: "unlock", passphrase: "pw", create: false });
-  assert.deepEqual(out.slice(1), [
+  assert.ok(out.some((e) => e.t === "qr"), "the pairing offer is shown as a QR");
+  assert.deepEqual(out.filter((e) => e.t !== "qr").slice(1), [
     { t: "state", state: "chats" },
     { t: "connection", state: "connecting" },
     { t: "connection", state: "online" },
@@ -160,21 +190,18 @@ test("qr_rows_shape", () => {
   assert.throws(() => qrRows(3, Uint8Array.of(1)));
 });
 
-test("lock_requested_while_unlocking_locks_after_unlock", async () => {
+test("lock_during_pairing_cancels_it", async () => {
   const core = fakeCore();
-  let release;
-  const gate = new Promise((r) => { release = r; });
-  const unlock = core.unlock;
-  core.unlock = async (relay, p) => { await gate; return unlock(relay, p); };
+  const pair = core.pair;
+  core.pair = async (...a) => { const c = await pair(...a); return c; };
   const out = [];
   const h = startWorker(core, "wss://relay.example", (e) => out.push(e));
   await tick();
   const pending = h({ t: "unlock", passphrase: "pw", create: false });
-  await tick();
-  await h({ t: "lock" }); // arrives while the core is still unlocking
-  release();
+  await h({ t: "lock" }); // arrives while the vault has not approved yet
+  core.sessionState("closed", "locked");
   await pending;
-  assert.ok(core.calls.some((c) => c[0] === "lock"), "client locked once unlock resolved");
+  assert.ok(core.calls.some((c) => c[0] === "lock"), "client locked");
   assert.ok(!core.calls.some((c) => c[0] === "connect"), "never connected");
   assert.deepEqual(out.at(-1), { t: "state", state: "unlock" });
   assert.ok(!out.some((e) => e.t === "state" && e.state === "chats"));

@@ -6,21 +6,20 @@
 //! carrying the [`CoreError`] message (which never contains key material).
 //! Data crosses as JSON strings (see [`crate::client::Client`]).
 
-mod idb;
 mod transport;
 
-pub use idb::IdbBackend;
 pub use transport::{WebClock, WsFactory, WsTransport};
 
 use crate::CoreError;
-use crate::client::{Client, EventSink};
+use crate::client::{Client, EventSink, PairCallbacks, PairState};
+use crate::remote::RemoteBackend;
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
-use zeroize::Zeroizing;
 
-type Core = Client<IdbBackend, WsFactory, WebClock>;
+/// The only store of the browser build: the vault, over the relay mailbox.
+type Core = Client<RemoteBackend, WsFactory, WebClock>;
 
 fn js_err(e: CoreError) -> JsValue {
     js_sys::Error::new(&e.to_string()).into()
@@ -33,10 +32,16 @@ fn callback(f: Function) -> EventSink {
     })
 }
 
-/// The worker's handle to the account: `Client.create` / `Client.unlock`.
+fn text_callback(f: Function) -> Rc<dyn Fn(&str)> {
+    Rc::new(move |s: &str| {
+        let _ = f.call1(&JsValue::NULL, &JsValue::from_str(s));
+    })
+}
+
+/// The worker's handle to a vault session: `Client.pair`.
 ///
 /// Call `lock()` before dropping (`free()`) the handle: dropping only signals
-/// the connection loop to stop.
+/// the session to stop.
 #[wasm_bindgen(js_name = Client)]
 pub struct JsClient {
     core: Core,
@@ -44,46 +49,47 @@ pub struct JsClient {
 
 #[wasm_bindgen(js_class = Client)]
 impl JsClient {
-    /// Create a new encrypted store (fails if one exists).
-    pub fn create(relay_url: String, passphrase: String) -> Promise {
-        let passphrase = Zeroizing::new(passphrase);
+    /// Pair with a vault through the relay at `relayOrigin` (an origin such as
+    /// `https://relay.example`; the mailbox is `{origin}/mailbox/<id>`).
+    /// Resolves at once with the handle; the session runs in the background:
+    /// - `onOffer(qrText)`: the text to show as a QR code for the phone,
+    /// - `onSas(sas)`: the 6-digit code to compare with the phone,
+    /// - `onState(state, reason?)`: `"pairing"`, `"awaitingApproval"`,
+    ///   `"active"` (the store is open), then finally `"closed"` with a reason
+    ///   (the cache and all buffered writes are gone).
+    ///
+    /// Nothing is ever persisted in the browser.
+    pub fn pair(
+        relay_origin: String,
+        device_name: String,
+        on_offer: Function,
+        on_sas: Function,
+        on_state: Function,
+    ) -> Promise {
         future_to_promise(async move {
-            let core = Core::create(
-                IdbBackend,
-                WsFactory::new(&relay_url),
+            let callbacks = PairCallbacks {
+                on_offer: text_callback(on_offer),
+                on_sas: text_callback(on_sas),
+                on_state: Rc::new(move |st: PairState| {
+                    let (name, reason) = match st {
+                        PairState::Pairing => ("pairing", JsValue::UNDEFINED),
+                        PairState::AwaitingApproval => ("awaitingApproval", JsValue::UNDEFINED),
+                        PairState::Active => ("active", JsValue::UNDEFINED),
+                        PairState::Closed(r) => ("closed", JsValue::from_str(&r)),
+                    };
+                    let _ = on_state.call2(&JsValue::NULL, &JsValue::from_str(name), &reason);
+                }),
+            };
+            let (core, run) = Core::pair(
+                WsFactory::new(&relay_origin),
                 WebClock,
-                &passphrase,
+                &relay_origin,
+                &device_name,
+                callbacks,
             )
-            .await
             .map_err(js_err)?;
+            wasm_bindgen_futures::spawn_local(run);
             Ok(JsClient { core }.into())
-        })
-    }
-
-    /// Unlock the existing store; rejects with "bad passphrase" on a wrong one.
-    pub fn unlock(relay_url: String, passphrase: String) -> Promise {
-        let passphrase = Zeroizing::new(passphrase);
-        future_to_promise(async move {
-            let core = Core::unlock(
-                IdbBackend,
-                WsFactory::new(&relay_url),
-                WebClock,
-                &passphrase,
-            )
-            .await
-            .map_err(js_err)?;
-            Ok(JsClient { core }.into())
-        })
-    }
-
-    /// Whether a store exists in IndexedDB.
-    #[wasm_bindgen(js_name = isInitialized)]
-    pub fn is_initialized() -> Promise {
-        future_to_promise(async {
-            Core::is_initialized(&IdbBackend)
-                .await
-                .map(JsValue::from_bool)
-                .map_err(js_err)
         })
     }
 
@@ -157,7 +163,8 @@ impl JsClient {
         })
     }
 
-    /// Disconnect and forget all keys; unlock again to continue.
+    /// End the vault session, disconnect, and drop every key and the cache;
+    /// pair again to continue.
     pub fn lock(&self) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {

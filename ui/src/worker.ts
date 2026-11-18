@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Dedicated module Worker: the only place the Rust core (keys, encrypted
-// store, relay WebSocket) is loaded. Spawned by the shell; talks only to it.
+// Dedicated module Worker: the only place the Rust core (keys, vault
+// session, relay WebSocket) is loaded. Spawned by the shell; talks only to it.
 
 import init, { Client, qrMatrix } from "./core/signal_web_core.js";
 import { LIMITS, type WorkerEvent } from "./protocol.js";
@@ -17,9 +17,7 @@ const scope = self as unknown as WorkerScope;
 const relayUrl = scope.location.origin.replace(/^http/, "ws");
 
 const handler = init().then(() => startWorker({
-  isInitialized: () => Client.isInitialized(),
-  create: (r, p) => Client.create(r, p),
-  unlock: (r, p) => Client.unlock(r, p),
+  pair: (r, name, onOffer, onSas, onState) => Client.pair(r, name, onOffer, onSas, onState),
   qrMatrix,
 }, relayUrl, (e) => scope.postMessage(e)));
 

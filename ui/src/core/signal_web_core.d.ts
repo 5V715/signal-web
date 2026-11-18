@@ -8,9 +8,20 @@ export default function init(moduleOrPath?: unknown): Promise<unknown>;
 
 export class Client {
   private constructor();
-  static create(relayUrl: string, passphrase: string): Promise<Client>;
-  static unlock(relayUrl: string, passphrase: string): Promise<Client>;
-  static isInitialized(): Promise<boolean>;
+  /**
+   * Pair with a vault through the relay (`relayOrigin`: the relay's origin, ws(s):// or
+   * http(s)://). Resolves at once with the handle; the session runs in the background:
+   * onOffer gets the QR text for the phone, onSas the 6-digit code to compare, onState
+   * "pairing" | "awaitingApproval" | "active" and finally "closed" with a reason (cache
+   * and buffered writes are gone). Nothing is persisted in the browser.
+   */
+  static pair(
+    relayOrigin: string,
+    deviceName: string,
+    onOffer: (qrText: string) => void,
+    onSas: (sas: string) => void,
+    onState: (state: "pairing" | "awaitingApproval" | "active" | "closed", reason?: string) => void,
+  ): Promise<Client>;
   isLinked(): Promise<boolean>;
   startLinking(deviceName: string, onUrl: (url: string) => void): Promise<void>;
   connect(onEvent: (json: string) => void): Promise<void>;

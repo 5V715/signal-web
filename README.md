@@ -46,7 +46,7 @@ audited.
  │                                                                ├ rustls (pinned CA)
  │                                                                ├ HTTP/1.1 + WebSocket
  │                                                                ├ Signal chat protocol
- │                                                                └ encrypted store → IndexedDB
+ │                                                                └ vault session (no local storage)
  │                       WebSocket (binary frames = raw TLS records)    │
  └───────────────────────────────┬───────────────────────────────────────┘
                                  ▼
