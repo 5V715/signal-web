@@ -40,6 +40,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: arduino/setup-protoc@v3
         with:
           version: "30.x"
@@ -55,12 +58,17 @@ jobs:
             sudo apt-get install -y clang
             rustup target add wasm32-unknown-unknown
             cargo check -p signal-web-core --target wasm32-unknown-unknown
-            if [ ! -d core/src/wasm ]; then
-              echo "NOTICE: core/src/wasm does not exist yet; skipping wasm-pack build"
-              exit 0
-            fi
             cargo install wasm-pack --locked
             wasm-pack build core --target web --release
+            # Real release bundle with a throwaway key: layout, import graph
+            # (incl. wasm-bindgen snippets/), signed headers, sign + verify.
+            mkdir -p "$RUNNER_TEMP/k"
+            cargo run --quiet --locked -p signer -- keygen "$RUNNER_TEMP/k/release"
+            RELEASE_PUB="$RUNNER_TEMP/k/release.pub" scripts/bundle.sh "$RUNNER_TEMP/dist" 1
+            cargo run --quiet --locked -p signer -- sign "$RUNNER_TEMP/dist" "$RUNNER_TEMP/k/release.key"
+            cargo run --quiet --locked -p signer -- verify "$RUNNER_TEMP/dist" "$RUNNER_TEMP/k/release.pub"
+            find "$RUNNER_TEMP/dist" -type f | sort
+            BUNDLE_E2E=1 node --test 'scripts/test/*.test.mjs'
           } 2>&1 | tee logs/wasm.log
       - uses: actions/upload-artifact@v4
         if: always()
@@ -82,7 +90,7 @@ jobs:
           mkdir -p logs
           {
             set -ex
-            node --test 'web/test/**/*.test.mjs'
+            node --test 'web/test/**/*.test.mjs' 'scripts/test/*.test.mjs'
             npm ci --prefix ui
             npm run --prefix ui build
             node --test 'ui/test/*.test.mjs'
@@ -94,8 +102,64 @@ jobs:
           name: log-web
           path: logs/web.log
 
+  # Builds the real Dockerfile (relay cross-compiled with cargo-zigbuild) for
+  # amd64 (loaded and smoke-tested) and arm64 + arm/v7 (build only), using a
+  # throwaway key and a stub signed dist. Nothing is pushed.
+  image-smoke:
+    if: github.ref == 'refs/heads/m1-plan'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: build and run image
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir -p logs
+          {
+            set -ex
+            # Same workspace trim as the Dockerfile: no core/ (libsignal git) needed for the signer.
+            sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml
+            mkdir -p keys dist
+            test ! -e keys/release.pub
+            cargo run --quiet -p signer -- keygen keys/release
+            echo '<!doctype html><title>smoke</title>' > dist/index.html
+            printf '%s' '{"Content-Security-Policy":"default-src '"'"'none'"'"'","Cross-Origin-Embedder-Policy":"require-corp","Cross-Origin-Opener-Policy":"same-origin"}' > dist/.headers.json
+            cargo run --quiet -p signer -- manifest dist --version 1
+            cargo run --quiet -p signer -- sign dist keys/release.key
+            git checkout Cargo.toml Cargo.lock
+            docker buildx build --platform linux/amd64 --load -t signal-web:smoke .
+            docker image inspect signal-web:smoke --format '{{.Config.User}} {{.Config.Entrypoint}} {{json .Config.Labels}}'
+            docker run -d --name smoke -p 8080:8080 signal-web:smoke
+            sleep 2
+            docker logs smoke
+            curl -fsS -D - -o /dev/null http://127.0.0.1:8080/ | tee headers.txt
+            grep -qi '^cross-origin-opener-policy: same-origin' headers.txt
+            curl -fsS -o /dev/null http://127.0.0.1:8080/manifest.sig
+            test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/tunnel)" = 400
+            docker rm -f smoke
+            # A dist that fails verification must fail the build.
+            echo tampered >> dist/index.html
+            if docker buildx build --platform linux/amd64 -t signal-web:bad . ; then echo "tampered dist was accepted"; exit 1; fi
+          } 2>&1 | tee logs/image-smoke.log
+      - name: cross-build arm64 and arm/v7
+        shell: bash
+        run: |
+          set -eo pipefail
+          {
+            set -ex
+            echo '<!doctype html><title>smoke</title>' > dist/index.html # undo the tampering: signature matches again
+            docker buildx build --platform linux/arm64,linux/arm/v7 --output type=cacheonly .
+          } 2>&1 | tee -a logs/image-smoke.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-image-smoke
+          path: logs/image-smoke.log
+
   logs:
-    needs: [rust, wasm, web]
+    needs: [rust, wasm, web, image-smoke]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -117,17 +181,19 @@ jobs:
           RESULT_RUST: ${{ needs.rust.result }}
           RESULT_WASM: ${{ needs.wasm.result }}
           RESULT_WEB: ${{ needs.web.result }}
+          RESULT_IMAGE: ${{ needs.image-smoke.result }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/out/$SHA"
           mkdir -p "$out"
-          for j in rust wasm web; do
+          for j in rust wasm web image-smoke; do
             if [ -f "artifacts/$j.log" ]; then cp "artifacts/$j.log" "$out/$j.log"; else echo "no log produced" > "$out/$j.log"; fi
           done
           {
             echo "rust: $RESULT_RUST"
             echo "wasm: $RESULT_WASM"
             echo "web: $RESULT_WEB"
+            echo "image-smoke: $RESULT_IMAGE"
           } > "$out/summary.txt"
           cat "$out/summary.txt"
 

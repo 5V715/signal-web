@@ -1,0 +1,13 @@
+# Whitelist: the image needs the relay + signer sources, the committed public
+# key and the pre-built, signed dist/. Never send private keys to a builder.
+*
+!Cargo.toml
+!Cargo.lock
+!.cargo/config.toml
+!relay/Cargo.toml
+!relay/src
+!tools/signer/Cargo.toml
+!tools/signer/src
+!keys/release.pub
+!dist
+**/*.key

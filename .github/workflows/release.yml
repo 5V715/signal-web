@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Release pipeline (see docs/RELEASE.md). The signing key never appears here.
+#
+# 1. Tag push `vN` (or `vX.Y.Z`): job `dist` builds the bundle + unsigned
+#    manifest.json with the committed keys/release.pub and pushes the tagged
+#    sources plus dist/ to branch `release-dist/<tag>`.
+# 2. The owner signs dist/manifest.json offline and pushes dist/manifest.sig
+#    to that branch. That push (or a manual dispatch with the tag) runs job
+#    `image`: verify, then build and push the multi-arch image.
+#    (Pushes made with GITHUB_TOKEN by job `dist` do not trigger workflows.)
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["release-dist/**"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag whose release-dist/<tag> branch holds the signed dist (e.g. v3)"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  IMAGE: ghcr.io/5v715/signal-web
+
+jobs:
+  dist:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: "30.x"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: version from tag
+        id: v
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # vN -> N; vX.Y.Z -> X*1000000 + Y*1000 + Z (Y, Z < 1000). Must exceed every earlier release.
+          if [[ $TAG =~ ^v(0|[1-9][0-9]{0,8})$ ]]; then
+            version=${BASH_REMATCH[1]}
+          elif [[ $TAG =~ ^v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]; then
+            version=$(( BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 1000 + BASH_REMATCH[3] ))
+          else
+            echo "tag $TAG is not vN or vX.Y.Z"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag $TAG -> manifest version $version"
+      - name: build dist
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test -f keys/release.pub || { echo "keys/release.pub is not committed (docs/RELEASE.md, one-time setup)"; exit 1; }
+          sudo apt-get update
+          sudo apt-get install -y clang
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-pack --locked
+          scripts/bundle.sh dist "${{ steps.v.outputs.version }}"
+          sha256sum dist/manifest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ github.ref_name }}
+          path: dist
+          include-hidden-files: true # .headers.json
+      - name: push release-dist branch
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          branch="release-dist/$TAG"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "$branch already exists; delete it to rebuild"; exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -q -b "$branch"
+          git add -f dist
+          git commit -q -m "release $TAG: unsigned dist (manifest.json sha256 $(sha256sum dist/manifest.json | cut -d' ' -f1))"
+          git push origin "HEAD:refs/heads/$branch"
+          {
+            echo "### $TAG: unsigned dist pushed to \`$branch\`"
+            echo
+            echo "manifest.json sha256: \`$(sha256sum dist/manifest.json | cut -d' ' -f1)\`"
+            echo
+            echo "Sign offline and push dist/manifest.sig to that branch (docs/RELEASE.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  image:
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-dist/')) || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: resolve tag
+        id: t
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG:-}" ]; then tag=$INPUT_TAG; else tag=${REF_NAME#release-dist/}; fi
+          [[ $tag =~ ^v[0-9]+(\.[0-9]+\.[0-9]+)?$ ]] || { echo "bad tag '$tag'"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: release-dist/${{ steps.t.outputs.tag }}
+          fetch-depth: 0
+      - name: signed?
+        id: s
+        shell: bash
+        run: |
+          if [ -f dist/manifest.sig ]; then echo "signed=true" >> "$GITHUB_OUTPUT"
+          else echo "::notice::dist/manifest.sig not present yet; nothing to build"; echo "signed=false" >> "$GITHUB_OUTPUT"; fi
+      - name: check branch = tag + dist only
+        if: steps.s.outputs.signed == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.t.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch -q origin "refs/tags/$TAG:refs/tags/$TAG"
+          # Everything outside dist/ (relay sources, Dockerfile, keys/release.pub) must be the tagged tree.
+          git diff --stat --exit-code "refs/tags/$TAG" HEAD -- . ':(exclude)dist'
+      - name: signer verify
+        if: steps.s.outputs.signed == 'true'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # Same workspace trim as the Dockerfile (core/ pulls libsignal via git; not needed here).
+          sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml
+          cargo run --quiet -p signer -- verify dist keys/release.pub
+          git checkout Cargo.toml Cargo.lock
+      - uses: docker/setup-buildx-action@v3
+        if: steps.s.outputs.signed == 'true'
+      # No QEMU: every RUN stage runs on the build host and cross-compiles; the final stage is scratch.
+      - uses: docker/login-action@v3
+        if: steps.s.outputs.signed == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        if: steps.s.outputs.signed == 'true'
+        with:
+          context: .
+          platforms: linux/arm64,linux/arm/v7,linux/amd64
+          push: true
+          build-args: VERSION=${{ steps.t.outputs.tag }}
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.t.outputs.tag }}
+            ${{ env.IMAGE }}:latest
