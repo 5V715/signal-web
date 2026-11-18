@@ -16,7 +16,8 @@ use container::backend::{
 };
 use container::engine::{Container, HighWater};
 use container::replicate::{
-    ObservedMark, ReplicaId, ReplicaOutcome, ReplicaSet, ReplicaState, ReplicaStatus, restore,
+    ObservedMark, ReplicaId, ReplicaOutcome, ReplicaRecord, ReplicaSet, ReplicaState,
+    ReplicaStatus, restore,
 };
 use container::{Error, RecoveryKey, Result};
 use rand::SeedableRng;
@@ -916,8 +917,8 @@ async fn adopt_diverged_overwrites_after_confirmation() {
         state,
     );
     assert!(
-        !set.state().replicas.contains_key(&id("gone")),
-        "unconfigured entry pruned"
+        set.state().replicas.contains_key(&id("gone")),
+        "unconfigured entry kept"
     );
     let st = set.replicate_once(&mkey(&c), ok).await;
     let observed = |r: &str| match outcome(&st, r) {
@@ -1325,4 +1326,25 @@ async fn restore_resumes_after_header_written_without_manifest() {
     let only_broken: Vec<(ReplicaId, Dyn)> = vec![(id("broken"), Arc::new(broken))];
     assert!(restore(&only_broken, &rk, &tid(), &t2, None).await.is_err());
     assert_eq!(snapshot(&t2).await, before);
+}
+
+/// State of replicas not passed to `ReplicaSet::new` is kept (e.g. one that is
+/// temporarily not configured); only `forget_replica` drops it.
+#[tokio::test]
+async fn replica_set_keeps_state_of_absent_replicas() {
+    let (pb, c, _) = primary(37).await;
+    let mut state = ReplicaState::default();
+    let gone = ReplicaRecord {
+        last_seen: Some(c.high_water()),
+        ..ReplicaRecord::default()
+    };
+    state.replicas.insert(id("gone"), gone.clone());
+    let rep = MemoryBackend::new();
+    let mut set = ReplicaSet::new(Arc::new(pb), vec![(id("r"), Arc::new(rep))], state);
+    assert_synced(&set.replicate_once(&mkey(&c), ok).await, "r", 1);
+    assert_eq!(set.state().replicas.get(&id("gone")), Some(&gone));
+    assert!(set.forget_replica(&id("gone")));
+    assert!(!set.state().replicas.contains_key(&id("gone")));
+    assert!(!set.forget_replica(&id("gone")));
+    assert!(set.state().replicas.contains_key(&id("r")));
 }

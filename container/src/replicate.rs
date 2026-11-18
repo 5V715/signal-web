@@ -185,19 +185,25 @@ struct Ready {
 }
 
 impl ReplicaSet {
-    /// State entries of replicas not in `replicas` are dropped.
+    /// State entries of replicas not in `replicas` are kept unchanged (a replica may
+    /// be left out of one run); drop them explicitly with [`ReplicaSet::forget_replica`].
     pub fn new(
         primary: Arc<dyn ContainerBackend>,
         replicas: Vec<(ReplicaId, Arc<dyn ContainerBackend>)>,
-        mut state: ReplicaState,
+        state: ReplicaState,
     ) -> Self {
-        let ids: HashSet<&ReplicaId> = replicas.iter().map(|(id, _)| id).collect();
-        state.replicas.retain(|id, _| ids.contains(id));
         Self {
             primary,
             replicas,
             state,
         }
+    }
+
+    /// Drops everything remembered about replica `id` (its anti-rollback marks
+    /// included), e.g. after the user removed it from the configuration. Returns
+    /// whether there was any state. Persist the state afterwards.
+    pub fn forget_replica(&mut self, id: &ReplicaId) -> bool {
+        self.state.replicas.remove(id).is_some()
     }
 
     /// The state to persist after each call.

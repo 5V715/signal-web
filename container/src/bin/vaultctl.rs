@@ -756,19 +756,10 @@ async fn cmd_replica(dir: &Path, cmd: ReplicaCmd) -> R<u8> {
                 .expect("checked")
                 .cfg;
             let backend = connect(cfg, false).await?;
-            // `ReplicaSet::new` drops state of replicas it is not given, so pass all.
-            let mut replicas = Vec::new();
-            for e in &o.secrets.replicas {
-                let b = if e.id == id {
-                    Arc::clone(&backend)
-                } else {
-                    connect(&e.cfg, false).await?
-                };
-                replicas.push((ReplicaId(e.id.clone()), b));
-            }
+            // `ReplicaSet::new` keeps the state of replicas it is not given.
             let mut set = ReplicaSet::new(
                 Arc::new(o.c.backend().clone()),
-                replicas,
+                vec![(rid.clone(), backend)],
                 std::mem::take(&mut o.secrets.state),
             );
             set.adopt_diverged(&rid, observed)?;
