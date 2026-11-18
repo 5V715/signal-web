@@ -114,7 +114,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const nodes: HTMLElement[] = [lockIcon()];
     if (p.stage === "closed") {
       nodes.push(el("h1", "", "Vault disconnected", doc));
-      const why = el("div", "note " + (p.reason === "terminated" ? "warn" : "ok"), CLOSED_TEXT[p.reason], doc);
+      const why = el("div", "note " + (p.reason === "denied" || p.reason === "failed" ? "err" : "warn"), CLOSED_TEXT[p.reason], doc);
       why.setAttribute("role", "status");
       nodes.push(why, el("p", "muted", "Nothing is stored in this browser.", doc));
       const retry = el("button", "primary", "Connect again", doc);
@@ -135,16 +135,20 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       nodes.push(box);
     } else {
       const waiting = p.stage === "waiting";
-      nodes.push(el("h1", "", waiting ? "Waiting for approval" : "Compare code", doc));
+      // With a code, the compare instruction stays up while waiting: the code
+      // check is what protects against a man in the middle.
+      nodes.push(el("h1", "", p.sas !== null ? "Compare code" : "Waiting for approval", doc));
       if (p.sas !== null) {
         // Text only: six validated ASCII digits, set through textContent.
-        const sas = el("p", "sas", p.sas, doc);
-        sas.setAttribute("aria-label", "Pairing code");
-        nodes.push(sas);
+        nodes.push(el("p", "sas", p.sas, doc),
+          el("p", "muted", "Confirm on your phone", doc),
+          el("p", "muted", "Check that your phone shows the same code before you approve.", doc));
       }
-      nodes.push(el("p", "muted", waiting
-        ? "Approve this browser in Signal Vault on your phone."
-        : "Confirm on your phone", doc));
+      if (waiting) {
+        const w = el("p", "muted waiting", "Waiting for approval", doc);
+        w.setAttribute("role", "status");
+        nodes.push(w);
+      }
     }
     body.replaceChildren(...nodes);
   }

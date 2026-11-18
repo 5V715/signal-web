@@ -116,6 +116,7 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
 
+  let rejectPair: ((e: Error) => void) | null = null;
   let abortReason: CloseReason = "locked"; // reported when a start-up abort (lock / bad SAS) wins
 
   /** Back to the pair screen: the UI drops everything it showed, then explains why. */
@@ -129,9 +130,12 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
     if (client === c) client = null;
     generation++;
     linkingGen = null;
+    // Clear the screen first: the lock can take seconds (goodbye, loop teardown).
+    postClosed(reason);
+    rejectPair?.(new Error(reason)); // settle a pending pair handler
+    rejectPair = null;
     await c.lock().catch(() => {}); // dropping the handle below stops the loop anyway
     c.free?.();
-    postClosed(reason);
   }
 
   /** Protocol error while pairing: close the session (the handle may not exist yet). */
@@ -221,6 +225,7 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
         const gen = ++generation;
         let ready!: { res: () => void; rej: (e: Error) => void };
         const active = new Promise<void>((res, rej) => { ready = { res, rej }; });
+        rejectPair = ready.rej;
         active.catch(() => {}); // settled before anyone awaits it (lock during start): not unhandled
         let c: CoreClient | undefined;
         try {

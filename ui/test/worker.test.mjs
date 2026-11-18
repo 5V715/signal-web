@@ -44,9 +44,10 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
       if (script) setTimeout(() => {
         st("pairing");
         onOffer("signal-web-pair:v1:abc");
+        // As in the real core: the SAS and awaitingApproval arrive back-to-back.
         onSas(sas);
-        setTimeout(() => { // the offer's QR matrix resolves first, as in the real core
-          st("awaitingApproval");
+        st("awaitingApproval");
+        setTimeout(() => {
           if (approve) st("active");
           else st("closed", "denied");
         }, 0);
@@ -82,12 +83,25 @@ test("pair_flow_events_in_order", async () => {
   const at = (k) => kinds.indexOf(k);
   assert.deepEqual(kinds.slice(0, 2), ["state:pair", "pairState:pairing"]);
   assert.ok(at("pairOffer") > 1 && at("pairSas") > 1, "offer and code follow the pairing state");
-  assert.ok(Math.max(at("pairOffer"), at("pairSas")) < at("pairState:awaitingApproval"));
+  assert.ok(at("pairSas") < at("pairState:awaitingApproval"));
   assert.ok(at("pairState:awaitingApproval") < at("state:chats"));
   assert.deepEqual(out.find((e) => e.t === "pairSas"), { t: "pairSas", sas: "123456" });
   const offer = out.find((e) => e.t === "pairOffer");
   assert.equal(offer.size, 21);
   assert.ok(!JSON.stringify(out).includes("signal-web-pair"), "offer text stays in the worker");
+});
+
+test("unlinked_clears_screen_before_lock_completes", async () => {
+  const { core, out } = await boot();
+  core.client.lock = () => { core.calls.push(["lock"]); return new Promise(() => {}); }; // never resolves
+  core.emit({ type: "unlinked" });
+  await tick();
+  assert.deepEqual(out.slice(-3), [
+    { t: "unlinked" },
+    { t: "state", state: "pair" },
+    { t: "pairState", state: "closed", reason: "locked" },
+  ]);
+  assert.ok(core.calls.some((c) => c[0] === "lock"), "lock still requested");
 });
 
 test("denied_pairing_is_reported", async () => {

@@ -148,14 +148,14 @@ test("pair_flow_screens_in_order", () => {
   h.apply(QR);
   assert.equal(document.querySelectorAll(".qr > div").length, 441);
   assert.equal(document.querySelectorAll(".qr > .q1").length, 21);
+  // The real core sends the SAS and awaitingApproval back-to-back: nothing is painted in between.
   h.apply({ t: "pairSas", sas: "012345" });
+  h.apply({ t: "pairState", state: "awaitingApproval" });
   assert.match(text(document), /Compare code/);
   assert.match(text(document), /Confirm on your phone/);
-  assert.ok(text(document).includes("012345"));
-  assert.equal(document.querySelectorAll(".qr").length, 0, "QR gone once the code is compared");
-  h.apply({ t: "pairState", state: "awaitingApproval" });
   assert.match(text(document), /Waiting for approval/);
   assert.ok(text(document).includes("012345"), "SAS stays visible while waiting");
+  assert.equal(document.querySelectorAll(".qr").length, 0, "QR gone once the code is compared");
   h.apply({ t: "screen", screen: "chats" });
   assert.ok(!text(document).includes("Waiting for approval"));
   assert.ok(!text(document).includes("012345"));
@@ -166,11 +166,13 @@ test("awaiting_approval_before_the_sas_keeps_waiting_text", () => {
   h.apply({ t: "screen", screen: "pair" });
   h.apply({ t: "pairState", state: "awaitingApproval" });
   assert.match(text(document), /Waiting for approval/);
+  assert.ok(!/Compare code|Confirm on your phone/.test(text(document)), "no code yet: waiting only");
   assert.equal(document.querySelectorAll(".sas").length, 0);
   h.apply({ t: "pairSas", sas: "999000" });
+  assert.match(text(document), /Compare code/);
+  assert.match(text(document), /Confirm on your phone/);
   assert.match(text(document), /Waiting for approval/);
   assert.ok(text(document).includes("999000"));
-  assert.ok(!/Compare code/.test(text(document)));
 });
 
 test("sas_rendered_as_text_only", () => {
@@ -224,6 +226,19 @@ test("session_terminated_shows_the_notice", () => {
   h.apply({ t: "pairState", state: "closed", reason: "denied" });
   assert.match(text(document), /did not approve/);
   assert.ok(!/The vault ended this session/.test(text(document)));
+});
+
+test("closed_reasons_are_not_styled_as_success", () => {
+  const { h, document } = renderer();
+  const cls = (reason) => {
+    h.apply({ t: "screen", screen: "pair" });
+    h.apply({ t: "pairState", state: "closed", reason });
+    return elements(document.body).find((e) => e.getAttribute("role") === "status" && /Vault|vault|phone|browser/.test(e.textContent) && e.tagName === "DIV").className;
+  };
+  assert.equal(cls("denied"), "note err");
+  assert.equal(cls("failed"), "note err");
+  assert.equal(cls("locked"), "note warn");
+  assert.equal(cls("terminated"), "note warn");
 });
 
 test("no_passphrase_screen_exists", () => {
