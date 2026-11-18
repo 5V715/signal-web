@@ -274,3 +274,47 @@ fn errors_are_sticky() {
     assert!(p.push(b"BOGUS\r\n\r\n").is_err());
     assert!(p.push(b"HTTP/1.1 204 No Content\r\n\r\n").is_err());
 }
+
+#[test]
+fn many_small_chunks_in_one_push_are_linear() {
+    let mut p = ResponseParser::new();
+    p.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .unwrap();
+    let mut raw = Vec::new();
+    for _ in 0..200_000 {
+        raw.extend_from_slice(b"1\r\nA\r\n");
+    }
+    raw.extend_from_slice(b"0\r\n\r\n");
+    let start = std::time::Instant::now();
+    let r = p.push(&raw).unwrap().unwrap();
+    assert_eq!(r.body, vec![b'A'; 200_000]);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn push_after_complete_is_an_error_but_surplus_survives() {
+    let mut p = ResponseParser::new();
+    assert!(
+        p.push(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nAxy")
+            .unwrap()
+            .is_some()
+    );
+    assert!(p.push(b"more").is_err());
+    assert!(p.push(b"more").is_err());
+    assert_eq!(p.take_remaining(), b"xy");
+}
+
+#[test]
+fn content_length_body_with_surplus_split_correctly() {
+    let mut p = ResponseParser::new();
+    let r = p
+        .push(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcdef")
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.body, b"abc");
+    assert_eq!(p.take_remaining(), b"def");
+}

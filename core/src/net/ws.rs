@@ -13,6 +13,8 @@ use sha1::{Digest, Sha1};
 pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024 * 1024;
 /// Maximum size of a reassembled (fragmented) message.
 pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+/// Largest buffered-but-undecoded input: one max frame, its header, and slack.
+const MAX_BUFFERED: usize = MAX_FRAME_PAYLOAD + 14 + 64 * 1024;
 const MAX_CONTROL_PAYLOAD: usize = 125;
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -117,6 +119,8 @@ pub enum Frame {
 #[derive(Default)]
 pub struct Codec {
     buf: Vec<u8>,
+    /// Read cursor into `buf`; consumed bytes are compacted on the next `push`.
+    pos: usize,
     /// In-progress fragmented message: (is_text, data).
     partial: Option<(bool, Vec<u8>)>,
     failed: bool,
@@ -167,8 +171,21 @@ impl Codec {
     }
 
     /// Append received bytes. Call [`next`](Self::next) until it returns `None`.
-    pub fn push(&mut self, data: &[u8]) {
+    /// Fails (stickily) if more than one maximal frame plus slack would be buffered.
+    pub fn push(&mut self, data: &[u8]) -> Result<(), CoreError> {
+        if self.failed {
+            return Err(err("codec failed earlier"));
+        }
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        if self.buf.len().saturating_add(data.len()) > MAX_BUFFERED {
+            self.fail();
+            return Err(err("too much buffered data"));
+        }
         self.buf.extend_from_slice(data);
+        Ok(())
     }
 
     /// Next complete message or control frame, if any. Control frames that arrive
@@ -180,16 +197,24 @@ impl Codec {
         }
         let r = self.next_inner();
         if r.is_err() {
-            self.failed = true;
+            self.fail();
+        } else if self.pos == self.buf.len() {
             self.buf.clear();
-            self.partial = None;
+            self.pos = 0;
         }
         r
     }
 
+    fn fail(&mut self) {
+        self.failed = true;
+        self.buf = Vec::new();
+        self.pos = 0;
+        self.partial = None;
+    }
+
     fn next_inner(&mut self) -> Result<Option<Frame>, CoreError> {
         loop {
-            let b = &self.buf;
+            let b = &self.buf[self.pos..];
             if b.len() < 2 {
                 return Ok(None);
             }
@@ -246,10 +271,11 @@ impl Codec {
                     return Err(err("message too large"));
                 }
             }
-            if self.buf.len() < hdr + len {
+            if b.len() < hdr + len {
                 return Ok(None);
             }
-            let payload: Vec<u8> = self.buf.drain(..hdr + len).skip(hdr).collect();
+            let payload = b[hdr..hdr + len].to_vec();
+            self.pos += hdr + len;
             match op {
                 8 => {
                     return match payload.len() {
@@ -259,9 +285,12 @@ impl Codec {
                             if std::str::from_utf8(&payload[2..]).is_err() {
                                 return Err(err("close reason is not UTF-8"));
                             }
-                            Ok(Some(Frame::Close(Some(u16::from_be_bytes([
-                                payload[0], payload[1],
-                            ])))))
+                            let code = u16::from_be_bytes([payload[0], payload[1]]);
+                            // RFC 6455 section 7.4: reserved/unassigned ranges are invalid on the wire
+                            if !matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999) {
+                                return Err(err("invalid close code"));
+                            }
+                            Ok(Some(Frame::Close(Some(code))))
                         }
                     };
                 }

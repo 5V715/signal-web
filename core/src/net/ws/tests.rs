@@ -27,7 +27,7 @@ fn sframe(fin: bool, op: u8, payload: &[u8]) -> Vec<u8> {
 
 fn decode_one(bytes: &[u8]) -> Result<Option<Frame>, CoreError> {
     let mut c = Codec::new();
-    c.push(bytes);
+    c.push(bytes).unwrap();
     c.next()
 }
 
@@ -232,7 +232,7 @@ fn decodes_simple_and_split_frames() {
     let mut c = Codec::new();
     let mut out = vec![];
     for b in &raw {
-        c.push(&[*b]);
+        c.push(&[*b]).unwrap();
         while let Some(f) = c.next().unwrap() {
             out.push(f);
         }
@@ -251,11 +251,11 @@ fn decodes_simple_and_split_frames() {
 #[test]
 fn reassembles_fragmented_binary() {
     let mut c = Codec::new();
-    c.push(&sframe(false, 2, b"ab"));
+    c.push(&sframe(false, 2, b"ab")).unwrap();
     assert_eq!(c.next().unwrap(), None);
-    c.push(&sframe(false, 0, b"cd"));
+    c.push(&sframe(false, 0, b"cd")).unwrap();
     assert_eq!(c.next().unwrap(), None);
-    c.push(&sframe(true, 0, b"ef"));
+    c.push(&sframe(true, 0, b"ef")).unwrap();
     assert_eq!(c.next().unwrap(), Some(Frame::Binary(b"abcdef".to_vec())));
     assert_eq!(c.next().unwrap(), None);
 }
@@ -263,11 +263,11 @@ fn reassembles_fragmented_binary() {
 #[test]
 fn delivers_interleaved_control_frames() {
     let mut c = Codec::new();
-    c.push(&sframe(false, 2, b"ab"));
-    c.push(&sframe(true, 9, b"p"));
-    c.push(&sframe(false, 0, b"cd"));
-    c.push(&sframe(true, 10, b"q"));
-    c.push(&sframe(true, 0, b"e"));
+    c.push(&sframe(false, 2, b"ab")).unwrap();
+    c.push(&sframe(true, 9, b"p")).unwrap();
+    c.push(&sframe(false, 0, b"cd")).unwrap();
+    c.push(&sframe(true, 10, b"q")).unwrap();
+    c.push(&sframe(true, 0, b"e")).unwrap();
     assert_eq!(c.next().unwrap(), Some(Frame::Ping(b"p".to_vec())));
     assert_eq!(c.next().unwrap(), Some(Frame::Pong(b"q".to_vec())));
     assert_eq!(c.next().unwrap(), Some(Frame::Binary(b"abcde".to_vec())));
@@ -278,8 +278,8 @@ fn text_utf8_is_validated_on_whole_message() {
     // a multi-byte char split across fragments is fine
     let e = "é".as_bytes();
     let mut c = Codec::new();
-    c.push(&sframe(false, 1, &e[..1]));
-    c.push(&sframe(true, 0, &e[1..]));
+    c.push(&sframe(false, 1, &e[..1])).unwrap();
+    c.push(&sframe(true, 0, &e[1..])).unwrap();
     assert_eq!(c.next().unwrap(), Some(Frame::Text("é".into())));
     assert!(decode_one(&sframe(true, 1, &[0xFF, 0xFE])).is_err());
     assert!(decode_one(&sframe(true, 1, &e[..1])).is_err());
@@ -331,8 +331,8 @@ fn rejects_protocol_violations() {
     assert!(decode_one(&sframe(true, 0, b"x")).is_err());
     // new data frame mid-message
     let mut c = Codec::new();
-    c.push(&sframe(false, 2, b"a"));
-    c.push(&sframe(true, 2, b"b"));
+    c.push(&sframe(false, 2, b"a")).unwrap();
+    c.push(&sframe(true, 2, b"b")).unwrap();
     assert!(c.next().is_err());
     // non-minimal and top-bit-set lengths
     let mut f = vec![0x82, 126, 0, 5];
@@ -350,9 +350,9 @@ fn rejects_protocol_violations() {
 #[test]
 fn errors_are_sticky() {
     let mut c = Codec::new();
-    c.push(&[0xC2, 0x00]);
+    c.push(&[0xC2, 0x00]).unwrap();
     assert!(c.next().is_err());
-    c.push(&sframe(true, 2, b"ok"));
+    assert!(c.push(&sframe(true, 2, b"ok")).is_err());
     assert!(c.next().is_err());
 }
 
@@ -381,14 +381,63 @@ fn frame_at_limit_decodes() {
 fn rejects_reassembled_message_over_16mib() {
     let half = vec![1u8; MAX_MESSAGE / 2 + 1];
     let mut c = Codec::new();
-    c.push(&sframe(false, 2, &half));
+    c.push(&sframe(false, 2, &half)).unwrap();
     assert_eq!(c.next().unwrap(), None);
-    c.push(&sframe(true, 0, &half));
+    c.push(&sframe(true, 0, &half)).unwrap();
     assert!(c.next().is_err());
     // exactly at the limit across two fragments is fine
     let h = vec![1u8; MAX_MESSAGE / 2];
     let mut c = Codec::new();
-    c.push(&sframe(false, 2, &h));
-    c.push(&sframe(true, 0, &h));
+    c.push(&sframe(false, 2, &h)).unwrap();
+    c.push(&sframe(true, 0, &h)).unwrap();
     assert!(matches!(c.next().unwrap(), Some(Frame::Binary(v)) if v.len() == MAX_MESSAGE));
+}
+
+#[test]
+fn close_codes_are_validated() {
+    let code = |c: u16| decode_one(&sframe(true, 8, &c.to_be_bytes()));
+    let valid = [
+        1000u16, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 3000, 4000, 4999,
+    ];
+    for c in valid {
+        assert_eq!(code(c).unwrap(), Some(Frame::Close(Some(c))), "{c}");
+    }
+    for c in [
+        0u16, 1, 999, 1004, 1005, 1006, 1015, 1016, 2000, 2999, 5000, 65535,
+    ] {
+        assert!(code(c).is_err(), "{c}");
+    }
+}
+
+#[test]
+fn push_rejects_unbounded_buffering() {
+    let limit = MAX_FRAME_PAYLOAD + 14 + 64 * 1024;
+    let mut c = Codec::new();
+    assert!(c.push(&vec![0x82; limit]).is_ok());
+    assert!(c.push(&[0]).is_err());
+    assert!(c.next().is_err());
+    let mut c = Codec::new();
+    assert!(c.push(&vec![0x82; limit + 1]).is_err());
+}
+
+#[test]
+fn many_small_frames_in_one_push_are_linear() {
+    let mut raw = Vec::new();
+    for _ in 0..300_000 {
+        raw.extend_from_slice(&sframe(true, 9, &[]));
+    }
+    let start = std::time::Instant::now();
+    let mut c = Codec::new();
+    c.push(&raw).unwrap();
+    let mut n = 0;
+    while let Some(f) = c.next().unwrap() {
+        assert_eq!(f, Frame::Ping(vec![]));
+        n += 1;
+    }
+    assert_eq!(n, 300_000);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
 }

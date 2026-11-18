@@ -122,6 +122,8 @@ enum State {
 /// response completes, bytes past its end are kept for [`take_remaining`](Self::take_remaining).
 pub struct ResponseParser {
     buf: Vec<u8>,
+    /// Read cursor into `buf`; consumed bytes are compacted once per `push`.
+    pos: usize,
     state: State,
 }
 
@@ -244,6 +246,7 @@ impl ResponseParser {
     pub fn new() -> Self {
         Self {
             buf: Vec::new(),
+            pos: 0,
             state: State::Head,
         }
     }
@@ -251,11 +254,19 @@ impl ResponseParser {
     /// Feed received bytes. Returns the response once complete. Any error is
     /// sticky: the connection must be dropped.
     pub fn push(&mut self, data: &[u8]) -> Result<Option<Response>, CoreError> {
-        if matches!(self.state, State::Failed) {
-            return Err(err("parser failed earlier"));
+        match self.state {
+            State::Failed => return Err(err("parser failed earlier")),
+            // Surplus goes via take_remaining() to the next layer (e.g. the WS codec).
+            State::Done => return Err(err("push after complete response")),
+            _ => {}
         }
         self.buf.extend_from_slice(data);
-        match self.advance() {
+        let r = self.advance();
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        match r {
             Ok(r) => Ok(r),
             Err(e) => {
                 self.state = State::Failed;
@@ -312,7 +323,8 @@ impl ResponseParser {
                         self.state = State::Body { resp, len };
                         return Ok(None);
                     }
-                    resp.body = self.buf.drain(..len).collect();
+                    let rest = self.buf.split_off(len);
+                    resp.body = std::mem::replace(&mut self.buf, rest);
                     self.state = State::Done;
                     return Ok(Some(resp));
                 }
@@ -368,8 +380,8 @@ impl ResponseParser {
         loop {
             match *phase {
                 Chunk::Size => {
-                    let Some(i) = find_crlf(&self.buf) else {
-                        if self.buf.len() > MAX_CHUNK_LINE {
+                    let Some(i) = find_crlf(&self.buf[self.pos..]) else {
+                        if self.buf.len() - self.pos > MAX_CHUNK_LINE {
                             return Err(err("chunk size line too long"));
                         }
                         return Ok(false);
@@ -377,7 +389,8 @@ impl ResponseParser {
                     if i > MAX_CHUNK_LINE {
                         return Err(err("chunk size line too long"));
                     }
-                    let line: Vec<u8> = self.buf.drain(..i + 2).take(i).collect();
+                    let line = self.buf[self.pos..self.pos + i].to_vec();
+                    self.pos += i + 2;
                     let (digits, ext) = match line.iter().position(|b| *b == b';') {
                         Some(p) => (&line[..p], &line[p..]),
                         None => (&line[..], &[][..]),
@@ -407,8 +420,10 @@ impl ResponseParser {
                     };
                 }
                 Chunk::Data(n) => {
-                    let take = n.min(self.buf.len());
-                    resp.body.extend(self.buf.drain(..take));
+                    let take = n.min(self.buf.len() - self.pos);
+                    resp.body
+                        .extend_from_slice(&self.buf[self.pos..self.pos + take]);
+                    self.pos += take;
                     if take < n {
                         *phase = Chunk::Data(n - take);
                         return Ok(false);
@@ -416,30 +431,31 @@ impl ResponseParser {
                     *phase = Chunk::DataCrlf;
                 }
                 Chunk::DataCrlf => {
-                    if self.buf.len() < 2 {
+                    if self.buf.len() - self.pos < 2 {
                         return Ok(false);
                     }
-                    if &self.buf[..2] != b"\r\n" {
+                    if &self.buf[self.pos..self.pos + 2] != b"\r\n" {
                         return Err(err("missing CRLF after chunk data"));
                     }
-                    self.buf.drain(..2);
+                    self.pos += 2;
                     *phase = Chunk::Size;
                 }
                 Chunk::Trailers { lines, bytes } => {
-                    let Some(i) = find_crlf(&self.buf) else {
-                        if bytes + self.buf.len() > MAX_HEAD_BYTES {
+                    let Some(i) = find_crlf(&self.buf[self.pos..]) else {
+                        if bytes + (self.buf.len() - self.pos) > MAX_HEAD_BYTES {
                             return Err(err("trailers too large"));
                         }
                         return Ok(false);
                     };
                     if i == 0 {
-                        self.buf.drain(..2);
+                        self.pos += 2;
                         return Ok(true);
                     }
                     if lines >= MAX_HEADERS || bytes + i + 2 > MAX_HEAD_BYTES {
                         return Err(err("trailers too large"));
                     }
-                    let line: Vec<u8> = self.buf.drain(..i + 2).take(i).collect();
+                    let line = self.buf[self.pos..self.pos + i].to_vec();
+                    self.pos += i + 2;
                     parse_field(&line)?; // validated, then discarded
                     *phase = Chunk::Trailers {
                         lines: lines + 1,
