@@ -13,7 +13,7 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use vault_proto::frame::MAX_PLAINTEXT;
 use vault_proto::msg::validate_relay_url;
 use vault_proto::noise::Session;
-use vault_proto::{Chunk, Chunker, PairOffer, Reassembler};
+use vault_proto::{Chunk, Chunker, ErrorCode, PairOffer, ProtoError, Reassembler};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::ServerError;
@@ -133,8 +133,17 @@ pub(crate) async fn send_raw(ws: &mut Ws, frame: Vec<u8>) -> Result<(), ServerEr
 pub(crate) enum ChannelError {
     /// The peer or relay closed the connection, or it failed / timed out.
     Disconnected,
-    /// Undecryptable frame, bad chunk sequence, oversize message or non-binary frame.
-    Protocol,
+    /// Undecryptable frame, bad chunk sequence, oversize message or non-binary
+    /// frame. Carries the error code to report (with request id 0) when the
+    /// Noise session is still usable, `None` when it is not.
+    Protocol(Option<ErrorCode>),
+}
+
+fn code_of(e: ProtoError) -> ErrorCode {
+    match e {
+        ProtoError::TooLarge | ProtoError::TooManyChunks => ErrorCode::TooLarge,
+        _ => ErrorCode::BadRequest,
+    }
 }
 
 /// Noise transport over the mailbox WebSocket, one application message at a time.
@@ -162,7 +171,7 @@ impl Channel {
         let chunks = self
             .chunker
             .split(msg)
-            .map_err(|_| ChannelError::Protocol)?;
+            .map_err(|_| ChannelError::Protocol(None))?;
         let fut = async {
             for mut c in chunks {
                 let pt = Zeroizing::new(c.encode());
@@ -170,7 +179,7 @@ impl Channel {
                 let ct = self
                     .noise
                     .encrypt(&pt)
-                    .map_err(|_| ChannelError::Protocol)?;
+                    .map_err(|_| ChannelError::Protocol(None))?;
                 self.ws
                     .feed(Message::Binary(ct.into()))
                     .await
@@ -194,20 +203,30 @@ impl Channel {
         loop {
             match self.ws.next().await {
                 Some(Ok(Message::Binary(b))) => {
-                    let pt =
-                        Zeroizing::new(self.noise.decrypt(&b).map_err(|_| ChannelError::Protocol)?);
-                    let chunk = Chunk::decode(&pt).map_err(|_| ChannelError::Protocol)?;
-                    if let Some(m) = self.reasm.push(chunk).map_err(|_| ChannelError::Protocol)? {
+                    let pt = Zeroizing::new(
+                        self.noise
+                            .decrypt(&b)
+                            .map_err(|_| ChannelError::Protocol(None))?,
+                    );
+                    let chunk =
+                        Chunk::decode(&pt).map_err(|e| ChannelError::Protocol(Some(code_of(e))))?;
+                    if let Some(m) = self
+                        .reasm
+                        .push(chunk)
+                        .map_err(|e| ChannelError::Protocol(Some(code_of(e))))?
+                    {
                         return Ok(Zeroizing::new(m));
                     }
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
-                Some(Ok(Message::Text(_))) => return Err(ChannelError::Protocol),
+                Some(Ok(Message::Text(_))) => {
+                    return Err(ChannelError::Protocol(Some(ErrorCode::BadRequest)));
+                }
                 Some(Ok(Message::Close(_))) | None => return Err(ChannelError::Disconnected),
                 Some(Err(e)) => {
                     use tokio_tungstenite::tungstenite::Error as E;
                     return Err(match e {
-                        E::Capacity(_) | E::Protocol(_) => ChannelError::Protocol,
+                        E::Capacity(_) | E::Protocol(_) => ChannelError::Protocol(None),
                         _ => ChannelError::Disconnected,
                     });
                 }

@@ -2,27 +2,110 @@
 //! One session after the Noise handshake: AwaitApproval -> Active -> Closed.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::sync::{SemaphorePermit, mpsc, oneshot};
+use tokio::time::{Instant, sleep_until, timeout};
 use vault_proto::frame::MAX_MESSAGE;
 use vault_proto::msg::{MAX_ENTRIES_TOTAL, MAX_VALUE, VaultMessage};
-use vault_proto::{ErrorCode, Notice, Request, RequestBody, Response, ResponseBody};
-use zeroize::Zeroize;
+use vault_proto::{ErrorCode, Notice, ProtoError, Request, RequestBody, Response, ResponseBody};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::transport::{Channel, ChannelError};
-use crate::{EndReason, Inner, SessionRecord, Terminate, VaultContainer, now_ms};
+use crate::{
+    EndReason, Inner, MAX_AWAITING_APPROVAL, SessionRecord, Terminate, VaultContainer, now_ms,
+};
 
 /// How long a newly approved session waits for the replaced one to send its notice.
 const REPLACE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
-impl From<ChannelError> for EndReason {
-    fn from(e: ChannelError) -> Self {
-        match e {
-            ChannelError::Disconnected => EndReason::Disconnected,
-            ChannelError::Protocol => EndReason::ProtocolError,
+/// Clears the active slot (discarding uncommitted writes) and writes the log
+/// record. The normal path calls [`Cleanup::release_active`] and
+/// [`Cleanup::record`]; if the session task panics, `Drop` does both.
+struct Cleanup {
+    inner: Arc<Inner>,
+    id: u64,
+    started_at_ms: u64,
+    device_name: String,
+    armed: bool,
+}
+
+fn release(inner: &Inner, id: u64, c: Option<&mut VaultContainer>) {
+    let mut st = inner.state();
+    if st.active == Some(id) {
+        st.active = None;
+        if let Some(c) = c {
+            c.discard_pending();
         }
+    }
+}
+
+impl Cleanup {
+    async fn release_active(&self) {
+        let mut c = self.inner.container.lock().await;
+        release(&self.inner, self.id, c.as_mut());
+    }
+
+    fn record(&mut self, reason: EndReason) {
+        self.armed = false;
+        let mut st = self.inner.state();
+        st.sessions.remove(&self.id);
+        st.log.push(SessionRecord {
+            id: self.id,
+            device_name: std::mem::take(&mut self.device_name),
+            started_at_ms: self.started_at_ms,
+            ended_at_ms: now_ms(),
+            reason,
+        });
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        tracing::warn!(session = self.id, "vault session task failed");
+        // Unwinding has released any container guard this task held.
+        match self.inner.container.try_lock() {
+            Ok(mut c) => release(&self.inner, self.id, c.as_mut()),
+            Err(_) => {
+                // Stay active until the container can be taken, so nobody else
+                // inherits our batch (a new activation discards it anyway).
+                if let Ok(h) = tokio::runtime::Handle::try_current() {
+                    let (inner, id) = (self.inner.clone(), self.id);
+                    h.spawn(async move {
+                        let mut c = inner.container.lock().await;
+                        release(&inner, id, c.as_mut());
+                    });
+                } else {
+                    release(&self.inner, self.id, None);
+                }
+            }
+        }
+        self.record(EndReason::Internal);
+    }
+}
+
+/// A slot among the sessions waiting for approval.
+struct AwaitSlot<'a>(&'a Inner);
+
+impl<'a> AwaitSlot<'a> {
+    fn acquire(inner: &'a Inner) -> Option<Self> {
+        inner
+            .awaiting
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < MAX_AWAITING_APPROVAL).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(inner))
+    }
+}
+
+impl Drop for AwaitSlot<'_> {
+    fn drop(&mut self) {
+        self.0.awaiting.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -33,8 +116,13 @@ pub(crate) async fn run(
     sas: String,
     mut ctl: mpsc::UnboundedReceiver<Terminate>,
 ) -> EndReason {
-    let started_at_ms = now_ms();
-    let mut device_name = String::new();
+    let mut cleanup = Cleanup {
+        inner: inner.clone(),
+        id,
+        started_at_ms: now_ms(),
+        device_name: String::new(),
+        armed: true,
+    };
     let mut ack = None;
     let reason = drive(
         &inner,
@@ -42,37 +130,16 @@ pub(crate) async fn run(
         &mut ch,
         &sas,
         &mut ctl,
-        &mut device_name,
+        &mut cleanup.device_name,
         &mut ack,
     )
     .await;
-    // Drop our uncommitted writes if we are still the active session.
-    {
-        let mut c = inner.container.lock().await;
-        let mut st = inner.state();
-        if st.active == Some(id) {
-            st.active = None;
-            if let Some(c) = c.as_mut() {
-                c.discard_pending();
-            }
-        }
-    }
+    cleanup.release_active().await;
     ch.close().await;
     if let Some(ack) = ack {
         let _ = ack.send(());
     }
-    {
-        let mut st = inner.state();
-        st.sessions.remove(&id);
-        st.log.push(SessionRecord {
-            id,
-            device_name,
-            sas,
-            started_at_ms,
-            ended_at_ms: now_ms(),
-            reason,
-        });
-    }
+    cleanup.record(reason);
     tracing::info!(
         session = id,
         reason = reason.as_str(),
@@ -81,12 +148,60 @@ pub(crate) async fn run(
     reason
 }
 
-enum Ev {
+enum Ev<'a> {
     Ctl(Option<Terminate>),
-    Msg(Result<zeroize::Zeroizing<Vec<u8>>, ChannelError>),
+    Msg(Result<Zeroizing<Vec<u8>>, ChannelError>),
+    Permit(SemaphorePermit<'a>),
     Approval(Option<bool>),
     Timeout,
     Idle,
+}
+
+/// Outcome of a message received before approval.
+enum Pre {
+    /// `Ping`, answered.
+    Continue,
+    Open(u64, String),
+    End(EndReason),
+}
+
+async fn pre_approval(ch: &mut Channel, m: Result<Zeroizing<Vec<u8>>, ChannelError>) -> Pre {
+    let bytes = match m {
+        Ok(b) => b,
+        Err(e) => return Pre::End(fail(ch, e).await),
+    };
+    let req = match decode(ch, &bytes).await {
+        Ok(r) => r,
+        Err(r) => return Pre::End(r),
+    };
+    match req.body {
+        RequestBody::Ping => match respond(ch, req.id, ResponseBody::Ok).await {
+            Ok(()) => Pre::Continue,
+            Err(e) => Pre::End(e.into()),
+        },
+        RequestBody::OpenSession { device_name } => Pre::Open(req.id, device_name),
+        other => {
+            let _ = respond(
+                ch,
+                req.id,
+                error(ErrorCode::NotApproved, "session not approved"),
+            )
+            .await;
+            wipe_request(other);
+            Pre::End(EndReason::NotApproved)
+        }
+    }
+}
+
+/// A second `OpenSession` while one is pending approval.
+async fn duplicate_open(ch: &mut Channel, id: u64) -> EndReason {
+    let _ = respond(
+        ch,
+        id,
+        error(ErrorCode::BadRequest, "duplicate OpenSession"),
+    )
+    .await;
+    EndReason::ProtocolError
 }
 
 /// Runs the session until it ends; sends the final response or notice itself.
@@ -102,66 +217,103 @@ async fn drive(
 ) -> EndReason {
     let cfg = &inner.config;
 
-    // AwaitApproval: the first message must be OpenSession.
-    let ev = tokio::select! {
-        biased;
-        c = ctl.recv() => Ev::Ctl(c),
-        m = timeout(cfg.approval_timeout, ch.recv()) => match m {
-            Ok(m) => Ev::Msg(m),
-            Err(_) => Ev::Timeout,
-        },
-    };
-    let req = match ev {
-        Ev::Ctl(c) => return terminated(ch, c, ack).await,
-        Ev::Timeout => return EndReason::ApprovalTimeout,
-        Ev::Msg(Err(e)) => return e.into(),
-        Ev::Msg(Ok(bytes)) => match Request::decode(&bytes) {
-            Ok(r) => r,
-            Err(_) => return EndReason::ProtocolError,
-        },
-        Ev::Approval(_) | Ev::Idle => unreachable!(),
-    };
-    let open_id = req.id;
-    let RequestBody::OpenSession { device_name: name } = req.body else {
-        refuse_unapproved(ch, req.id).await;
-        wipe_request(req.body);
-        return EndReason::NotApproved;
-    };
-    *device_name = name;
-    tracing::info!(session = id, "vault session: awaiting user approval");
-
-    let ev = tokio::select! {
-        biased;
-        c = ctl.recv() => Ev::Ctl(c),
-        a = timeout(cfg.approval_timeout, inner.approver.approve(device_name, sas)) => {
-            Ev::Approval(a.ok())
-        }
-        m = ch.recv() => Ev::Msg(m),
-    };
-    match ev {
-        Ev::Ctl(c) => return terminated(ch, c, ack).await,
-        Ev::Msg(Err(e)) => return e.into(),
-        Ev::Msg(Ok(bytes)) => {
-            // Anything before the user's answer is refused and ends the session.
-            match Request::decode(&bytes) {
-                Ok(r) => {
-                    refuse_unapproved(ch, r.id).await;
-                    wipe_request(r.body);
+    // AwaitApproval 1: wait for OpenSession (Pings are answered).
+    let deadline = Instant::now() + cfg.approval_timeout;
+    let open_id = loop {
+        let ev = tokio::select! {
+            biased;
+            c = ctl.recv() => Ev::Ctl(c),
+            _ = sleep_until(deadline) => Ev::Timeout,
+            m = ch.recv() => Ev::Msg(m),
+        };
+        match ev {
+            Ev::Ctl(c) => return terminated(ch, c, ack).await,
+            Ev::Timeout => return EndReason::ApprovalTimeout,
+            Ev::Msg(m) => match pre_approval(ch, m).await {
+                Pre::Continue => {}
+                Pre::Open(i, name) => {
+                    *device_name = name;
+                    break i;
                 }
-                Err(_) => return EndReason::ProtocolError,
-            }
-            return EndReason::NotApproved;
+                Pre::End(r) => return r,
+            },
+            _ => unreachable!(),
         }
-        Ev::Approval(None) => {
+    };
+
+    let Some(slot) = AwaitSlot::acquire(inner) else {
+        let _ = respond(ch, open_id, ResponseBody::Denied).await;
+        return EndReason::Busy;
+    };
+
+    // AwaitApproval 2: wait for the (server-wide, one at a time) approval prompt.
+    let deadline = Instant::now() + cfg.approval_timeout;
+    let acquire = inner.approval.acquire();
+    tokio::pin!(acquire);
+    let permit = loop {
+        let ev = tokio::select! {
+            biased;
+            c = ctl.recv() => Ev::Ctl(c),
+            _ = sleep_until(deadline) => Ev::Timeout,
+            p = &mut acquire => match p {
+                Ok(p) => Ev::Permit(p),
+                Err(_) => Ev::Timeout,
+            },
+            m = ch.recv() => Ev::Msg(m),
+        };
+        match ev {
+            Ev::Ctl(c) => return terminated(ch, c, ack).await,
+            Ev::Timeout => {
+                let _ = respond(ch, open_id, ResponseBody::Denied).await;
+                return EndReason::ApprovalTimeout;
+            }
+            Ev::Permit(p) => break p,
+            Ev::Msg(m) => match pre_approval(ch, m).await {
+                Pre::Continue => {}
+                Pre::Open(i, _) => return duplicate_open(ch, i).await,
+                Pre::End(r) => return r,
+            },
+            _ => unreachable!(),
+        }
+    };
+
+    // AwaitApproval 3: the prompt is shown; its timeout starts now.
+    tracing::info!(session = id, "vault session: awaiting user approval");
+    let approve = timeout(
+        cfg.approval_timeout,
+        inner.approver.approve(device_name, sas),
+    );
+    tokio::pin!(approve);
+    let approved = loop {
+        let ev = tokio::select! {
+            biased;
+            c = ctl.recv() => Ev::Ctl(c),
+            a = &mut approve => Ev::Approval(a.ok()),
+            m = ch.recv() => Ev::Msg(m),
+        };
+        match ev {
+            Ev::Ctl(c) => return terminated(ch, c, ack).await,
+            Ev::Approval(a) => break a,
+            Ev::Msg(m) => match pre_approval(ch, m).await {
+                Pre::Continue => {}
+                Pre::Open(i, _) => return duplicate_open(ch, i).await,
+                Pre::End(r) => return r,
+            },
+            _ => unreachable!(),
+        }
+    };
+    drop(permit);
+    drop(slot);
+    match approved {
+        None => {
             let _ = respond(ch, open_id, ResponseBody::Denied).await;
             return EndReason::ApprovalTimeout;
         }
-        Ev::Approval(Some(false)) => {
+        Some(false) => {
             let _ = respond(ch, open_id, ResponseBody::Denied).await;
             return EndReason::Denied;
         }
-        Ev::Approval(Some(true)) => {}
-        Ev::Timeout | Ev::Idle => unreachable!(),
+        Some(true) => {}
     }
 
     // Become the active session: atomically (under the container lock) take over
@@ -194,10 +346,11 @@ async fn drive(
 
     // Active.
     let deadline = Instant::now() + cfg.session_timeout;
+    let mut idle_at = cfg.idle_timeout.map(|d| Instant::now() + d);
     loop {
         let idle = async {
-            match cfg.idle_timeout {
-                Some(d) => sleep(d).await,
+            match idle_at {
+                Some(t) => sleep_until(t).await,
                 None => std::future::pending().await,
             }
         };
@@ -218,13 +371,21 @@ async fn drive(
                 let _ = send_notice(ch, terminated_notice("idle")).await;
                 return EndReason::IdleTimeout;
             }
-            Ev::Msg(Err(e)) => return e.into(),
-            Ev::Msg(Ok(bytes)) => match Request::decode(&bytes) {
+            Ev::Msg(Err(e)) => return fail(ch, e).await,
+            Ev::Msg(Ok(bytes)) => match decode(ch, &bytes).await {
                 Ok(r) => r,
-                Err(_) => return EndReason::ProtocolError,
+                Err(r) => return r,
             },
-            Ev::Approval(_) => unreachable!(),
+            _ => unreachable!(),
         };
+        if matches!(req.body, RequestBody::Ping) {
+            // Keepalive: answered, but not activity for the idle timeout.
+            if let Err(e) = respond(ch, req.id, ResponseBody::Ok).await {
+                return e.into();
+            }
+            continue;
+        }
+        idle_at = cfg.idle_timeout.map(|d| Instant::now() + d);
         let close = matches!(req.body, RequestBody::Close);
         let body = handle(inner, id, req.body).await;
         if let Err(e) = respond(ch, req.id, body).await {
@@ -232,6 +393,40 @@ async fn drive(
         }
         if close {
             return EndReason::Closed;
+        }
+    }
+}
+
+/// Decode a request; on failure answer `Error` with id 0 (the real id is
+/// unknown) and end the session.
+async fn decode(ch: &mut Channel, bytes: &[u8]) -> Result<Request, EndReason> {
+    match Request::decode(bytes) {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            let code = match e {
+                ProtoError::TooLarge => ErrorCode::TooLarge,
+                _ => ErrorCode::BadRequest,
+            };
+            let _ = respond(ch, 0, error(code, "malformed request")).await;
+            Err(EndReason::ProtocolError)
+        }
+    }
+}
+
+/// Map a channel failure to an end reason, answering `Error` (id 0) first when
+/// the Noise session can still carry it.
+async fn fail(ch: &mut Channel, e: ChannelError) -> EndReason {
+    if let ChannelError::Protocol(Some(code)) = e {
+        let _ = respond(ch, 0, error(code, "malformed message")).await;
+    }
+    e.into()
+}
+
+impl From<ChannelError> for EndReason {
+    fn from(e: ChannelError) -> Self {
+        match e {
+            ChannelError::Disconnected => EndReason::Disconnected,
+            ChannelError::Protocol(_) => EndReason::ProtocolError,
         }
     }
 }
@@ -259,22 +454,13 @@ async fn terminated(
     reason
 }
 
-async fn refuse_unapproved(ch: &mut Channel, id: u64) {
-    let _ = respond(
-        ch,
-        id,
-        error(ErrorCode::NotApproved, "session not approved"),
-    )
-    .await;
-}
-
 async fn send_notice(ch: &mut Channel, n: Notice) -> Result<(), ChannelError> {
     ch.send(&VaultMessage::Notice(n).encode()).await
 }
 
 async fn respond(ch: &mut Channel, id: u64, body: ResponseBody) -> Result<(), ChannelError> {
     let msg = VaultMessage::Response(Response { id, body });
-    let mut bytes = zeroize::Zeroizing::new(msg.encode());
+    let mut bytes = Zeroizing::new(msg.encode());
     wipe_message(msg);
     if bytes.len() > MAX_MESSAGE {
         bytes.zeroize();
@@ -297,10 +483,12 @@ fn error(code: ErrorCode, msg: &str) -> ResponseBody {
 fn storage_error(e: &container::Error) -> ResponseBody {
     use container::Error as E;
     match e {
-        E::Conflict | E::Rollback | E::DivergedReplicas(_) => {
-            error(ErrorCode::Conflict, "write conflict")
-        }
+        E::Conflict => error(ErrorCode::Conflict, "write conflict"),
         E::Unsupported(_) => error(ErrorCode::TooLarge, "record too large"),
+        E::Rollback | E::DivergedReplicas(_) => {
+            tracing::warn!("vault storage integrity failure (rollback or diverged replicas)");
+            error(ErrorCode::Storage, "storage integrity failure")
+        }
         _ => error(ErrorCode::Storage, "storage failure"),
     }
 }
@@ -326,8 +514,7 @@ async fn apply(c: &mut VaultContainer, body: &RequestBody) -> ResponseBody {
     match body {
         RequestBody::OpenSession { .. } => error(ErrorCode::BadRequest, "session already open"),
         RequestBody::Get { key } => match c.get(key) {
-            Some(v) if v.len() > MAX_VALUE => {
-                let mut v = v;
+            Some(mut v) if v.len() > MAX_VALUE => {
                 v.zeroize();
                 error(ErrorCode::TooLarge, "value too large")
             }
@@ -374,7 +561,7 @@ async fn apply(c: &mut VaultContainer, body: &RequestBody) -> ResponseBody {
             wipe_entries(all);
             ResponseBody::Ok
         }
-        RequestBody::Close => ResponseBody::Ok,
+        RequestBody::Close | RequestBody::Ping => ResponseBody::Ok,
     }
 }
 
@@ -397,7 +584,8 @@ fn wipe_request(body: RequestBody) {
         RequestBody::OpenSession { .. }
         | RequestBody::Commit
         | RequestBody::Clear
-        | RequestBody::Close => {}
+        | RequestBody::Close
+        | RequestBody::Ping => {}
     }
 }
 

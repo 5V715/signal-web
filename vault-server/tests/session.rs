@@ -3,7 +3,7 @@
 //! and a browser-side test client built from `vault-proto`.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use container::backend::{ContainerBackend, Etag, MemoryBackend, PutOutcome};
 use container::engine::Container;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use vault_proto::msg::VaultMessage;
 use vault_proto::noise::{PairKeys, Session};
@@ -84,6 +84,69 @@ impl Approver for Auto {
     }
 }
 
+/// Records prompts and their concurrency; each prompt waits for one answer from `tx`.
+struct Gate {
+    prompts: Mutex<Vec<(String, String)>>,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+    answers: tokio::sync::Mutex<mpsc::UnboundedReceiver<bool>>,
+    tx: mpsc::UnboundedSender<bool>,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Arc::new(Self {
+            prompts: Mutex::default(),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            answers: tokio::sync::Mutex::new(rx),
+            tx,
+        })
+    }
+    fn prompts(&self) -> Vec<(String, String)> {
+        self.prompts.lock().unwrap().clone()
+    }
+    async fn wait_prompts(&self, n: usize) -> Vec<(String, String)> {
+        tokio::time::timeout(T, async {
+            loop {
+                let p = self.prompts();
+                if p.len() >= n {
+                    return p;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("prompt did not appear")
+    }
+    fn answer(&self, yes: bool) {
+        self.tx.send(yes).unwrap();
+    }
+}
+
+struct InFlight<'a>(&'a AtomicUsize);
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl Approver for Gate {
+    async fn approve(&self, device_name: &str, sas: &str) -> bool {
+        let n = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let _g = InFlight(&self.in_flight);
+        self.max_in_flight.fetch_max(n, Ordering::SeqCst);
+        self.prompts
+            .lock()
+            .unwrap()
+            .push((device_name.into(), sas.into()));
+        let mut rx = self.answers.lock().await;
+        rx.recv().await.unwrap_or(false)
+    }
+}
+
 /// Never answers.
 struct Never;
 
@@ -96,7 +159,8 @@ impl Approver for Never {
 
 // ---------- backends ----------
 
-/// Memory backend whose writes can be made to fail (1 = I/O error) or conflict (2).
+/// Memory backend whose writes can be made to fail (1 = I/O error), conflict (2),
+/// report a rollback (3) or panic (4).
 #[derive(Default)]
 struct Failing {
     inner: MemoryBackend,
@@ -109,15 +173,17 @@ impl ContainerBackend for Failing {
         self.inner.get(name).await
     }
     async fn put_if_absent(&self, name: &str, data: &[u8]) -> CResult<PutOutcome> {
-        if self.mode.load(Ordering::SeqCst) == 1 {
-            return Err(container::Error::Io("injected".into()));
+        match self.mode.load(Ordering::SeqCst) {
+            1 => Err(container::Error::Io("injected".into())),
+            4 => panic!("injected backend panic"),
+            _ => self.inner.put_if_absent(name, data).await,
         }
-        self.inner.put_if_absent(name, data).await
     }
     async fn put_if_match(&self, name: &str, data: &[u8], etag: &Etag) -> CResult<PutOutcome> {
         match self.mode.load(Ordering::SeqCst) {
             1 => Err(container::Error::Io("injected".into())),
             2 => Ok(PutOutcome::Conflict),
+            3 => Err(container::Error::Rollback),
             _ => self.inner.put_if_match(name, data, etag).await,
         }
     }
@@ -222,6 +288,12 @@ impl Browser {
         }
     }
 
+    /// Send a request and return whatever arrives next.
+    async fn call_any(&mut self, body: RequestBody) -> Option<VaultMessage> {
+        self.send(body).await;
+        self.recv().await
+    }
+
     async fn expect_closed(&mut self) {
         assert!(self.recv().await.is_none(), "expected the session to close");
     }
@@ -291,6 +363,16 @@ fn get(k: &[u8]) -> RequestBody {
     RequestBody::Get { key: k.to_vec() }
 }
 
+async fn expect_error0(b: &mut Browser, want: ErrorCode) {
+    match b.recv().await {
+        Some(VaultMessage::Response(r)) => {
+            assert_eq!(r.id, 0);
+            assert!(is_error(&r.body, want), "{r:?}");
+        }
+        other => panic!("expected error response, got {other:?}"),
+    }
+}
+
 fn is_error(r: &ResponseBody, want: ErrorCode) -> bool {
     matches!(r, ResponseBody::Error { code, .. } if *code == want)
 }
@@ -346,12 +428,11 @@ async fn denied_approval_closes() {
     assert_eq!(r, ResponseBody::Denied);
     b.expect_closed().await;
     assert_eq!(ended(h).await, EndReason::Denied);
-    assert_eq!(approver.calls(), vec![("Laptop".to_string(), sas.clone())]);
+    assert_eq!(approver.calls(), vec![("Laptop".to_string(), sas)]);
     let log = s.session_log();
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].device_name, "Laptop");
     assert_eq!(log[0].reason, EndReason::Denied);
-    assert_eq!(log[0].sas, sas);
     assert!(log[0].ended_at_ms >= log[0].started_at_ms);
 }
 
@@ -626,6 +707,11 @@ async fn commit_failure_reported_as_error() {
     let r = b.call(RequestBody::Commit).await;
     assert!(is_error(&r, ErrorCode::Conflict), "{r:?}");
 
+    // Rollback / diverged replicas are storage integrity failures, not conflicts.
+    backend.mode.store(3, Ordering::SeqCst);
+    let r = b.call(RequestBody::Commit).await;
+    assert!(is_error(&r, ErrorCode::Storage), "{r:?}");
+
     // The batch was kept; the session is still usable and a retry succeeds.
     backend.mode.store(0, Ordering::SeqCst);
     assert_eq!(
@@ -673,6 +759,7 @@ async fn malformed_message_closes_session() {
     let (mut b, h) = open(&s, &relay, "A").await;
     assert_eq!(b.call(put(b"k", b"v")).await, ResponseBody::Ok);
     b.send_message(&[0xff; 10]).await;
+    expect_error0(&mut b, ErrorCode::BadRequest).await;
     b.expect_closed().await;
     assert_eq!(ended(h).await, EndReason::ProtocolError);
 
@@ -698,6 +785,17 @@ async fn malformed_message_closes_session() {
     };
     let f = b.noise.encrypt(&c.encode()).unwrap();
     b.ws.send(Message::Binary(f.into())).await.unwrap();
+    expect_error0(&mut b, ErrorCode::BadRequest).await;
+    b.expect_closed().await;
+    assert_eq!(ended(h).await, EndReason::ProtocolError);
+
+    // Undecodable before approval too; an oversize field is reported as TooLarge.
+    let (mut b, h) = pair(&s, &relay).await;
+    b.send(RequestBody::OpenSession {
+        device_name: "x".repeat(65),
+    })
+    .await;
+    expect_error0(&mut b, ErrorCode::TooLarge).await;
     b.expect_closed().await;
     assert_eq!(ended(h).await, EndReason::ProtocolError);
 
@@ -738,4 +836,171 @@ async fn handshake_with_wrong_browser_key_fails() {
     let r = tokio::time::timeout(T, srv).await.unwrap().unwrap();
     assert!(matches!(r, Err(ServerError::Handshake)), "{r:?}");
     assert!(s.session_log().is_empty());
+}
+
+async fn open_request(b: &mut Browser, device: &str) -> u64 {
+    b.send(RequestBody::OpenSession {
+        device_name: device.into(),
+    })
+    .await
+}
+
+async fn expect_response(b: &mut Browser, id: u64) -> ResponseBody {
+    match b.recv().await {
+        Some(VaultMessage::Response(r)) => {
+            assert_eq!(r.id, id);
+            r.body
+        }
+        other => panic!("expected response {id}, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approvals_are_serialized_and_bound_to_the_shown_sas() {
+    let relay = relay().await;
+    let gate = Gate::new();
+    let s = server(gate.clone(), ServerConfig::default()).await;
+    let (mut a, ha) = pair(&s, &relay).await;
+    let (mut b, hb) = pair(&s, &relay).await;
+    let ia = open_request(&mut a, "A").await;
+    let ib = open_request(&mut b, "B").await;
+
+    // Only one prompt is shown while it is unanswered.
+    let first = gate.wait_prompts(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(gate.prompts().len(), 1);
+    assert_eq!(gate.max_in_flight.load(Ordering::SeqCst), 1);
+
+    // The answer applies to the session whose SAS was shown.
+    let (yes, yes_id, no, no_id, no_h) = if first[0].1 == ha.sas() {
+        assert_eq!(first[0].0, "A");
+        (&mut a, ia, &mut b, ib, hb)
+    } else {
+        assert_eq!(first[0], ("B".to_string(), hb.sas().to_string()));
+        (&mut b, ib, &mut a, ia, ha)
+    };
+    gate.answer(true);
+    assert_eq!(expect_response(yes, yes_id).await, ResponseBody::Approved);
+
+    // Then the other session is prompted, with its own SAS.
+    let second = gate.wait_prompts(2).await;
+    assert_eq!(second[1].1, no_h.sas());
+    assert_ne!(second[1].1, first[0].1);
+    gate.answer(false);
+    assert_eq!(expect_response(no, no_id).await, ResponseBody::Denied);
+    no.expect_closed().await;
+    assert_eq!(ended(no_h).await, EndReason::Denied);
+    assert_eq!(gate.max_in_flight.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_timeout_starts_when_prompt_is_shown() {
+    let relay = relay().await;
+    let gate = Gate::new();
+    let cfg = ServerConfig {
+        approval_timeout: Duration::from_millis(700),
+        ..ServerConfig::default()
+    };
+    let s = server(gate.clone(), cfg).await;
+    let (mut a, _ha) = pair(&s, &relay).await;
+    let (mut b, _hb) = pair(&s, &relay).await;
+    let ia = open_request(&mut a, "A").await;
+    let ib = open_request(&mut b, "B").await;
+    gate.wait_prompts(1).await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    gate.answer(true);
+    gate.wait_prompts(2).await;
+    // 900 ms after its OpenSession, but only 450 ms after its prompt.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    gate.answer(true);
+    let ra = expect_response(&mut a, ia).await;
+    let rb = expect_response(&mut b, ib).await;
+    assert_eq!((ra, rb), (ResponseBody::Approved, ResponseBody::Approved));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_most_two_sessions_await_approval() {
+    let relay = relay().await;
+    let gate = Gate::new();
+    let s = server(gate.clone(), ServerConfig::default()).await;
+    let (mut a, _ha) = pair(&s, &relay).await;
+    let (mut b, _hb) = pair(&s, &relay).await;
+    let (mut c, hc) = pair(&s, &relay).await;
+    open_request(&mut a, "A").await;
+    gate.wait_prompts(1).await;
+    open_request(&mut b, "B").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let ic = open_request(&mut c, "C").await;
+    assert_eq!(expect_response(&mut c, ic).await, ResponseBody::Denied);
+    c.expect_closed().await;
+    assert_eq!(ended(hc).await, EndReason::Busy);
+    assert_eq!(gate.prompts().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ping_is_answered_in_every_state() {
+    let relay = relay().await;
+    let gate = Gate::new();
+    let cfg = ServerConfig {
+        idle_timeout: Some(Duration::from_millis(600)),
+        ..ServerConfig::default()
+    };
+    let s = server(gate.clone(), cfg).await;
+    let (mut b, h) = pair(&s, &relay).await;
+    assert_eq!(b.call(RequestBody::Ping).await, ResponseBody::Ok);
+    let open = open_request(&mut b, "A").await;
+    gate.wait_prompts(1).await;
+    assert_eq!(b.call(RequestBody::Ping).await, ResponseBody::Ok);
+    gate.answer(true);
+    assert_eq!(expect_response(&mut b, open).await, ResponseBody::Approved);
+    assert_eq!(b.call(RequestBody::Ping).await, ResponseBody::Ok);
+    // Pings keep the connection alive but do not count as activity.
+    let ended_idle = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match b.call_any(RequestBody::Ping).await {
+                Some(VaultMessage::Response(r)) => assert_eq!(r.body, ResponseBody::Ok),
+                Some(VaultMessage::Notice(n)) => return n,
+                None => panic!("closed without notice"),
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("pings must not reset the idle timeout");
+    assert_eq!(
+        ended_idle,
+        Notice::SessionTerminated {
+            reason: "idle".into()
+        }
+    );
+    assert_eq!(ended(h).await, EndReason::IdleTimeout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn panic_in_request_still_cleans_up() {
+    let relay = relay().await;
+    let backend = Arc::new(Failing::default());
+    let (s, _) = server_on(backend.clone(), Auto::new(true), ServerConfig::default()).await;
+    let (mut b, h) = open(&s, &relay, "A").await;
+    assert_eq!(b.call(put(b"k", b"v")).await, ResponseBody::Ok);
+    backend.mode.store(4, Ordering::SeqCst);
+    b.send(RequestBody::Commit).await;
+    b.expect_closed().await;
+    assert_eq!(ended(h).await, EndReason::Internal);
+    assert_eq!(s.active_session(), None);
+    let log = s.session_log();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        (log[0].device_name.as_str(), log[0].reason),
+        ("A", EndReason::Internal)
+    );
+
+    backend.mode.store(0, Ordering::SeqCst);
+    let (mut b, _h) = open(&s, &relay, "B").await;
+    assert_eq!(b.call(get(b"k")).await, ResponseBody::Value(None));
+    assert_eq!(b.call(put(b"j", b"w")).await, ResponseBody::Ok);
+    assert_eq!(
+        b.call(RequestBody::Commit).await,
+        ResponseBody::Committed { seq: 1 }
+    );
 }

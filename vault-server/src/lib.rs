@@ -7,6 +7,9 @@
 //! `KvBackend`-style requests against the encrypted [`Container`].
 //!
 //! Invariants:
+//! - One approval prompt at a time (server-wide); at most
+//!   [`MAX_AWAITING_APPROVAL`] sessions wait for approval, further `OpenSession`s
+//!   are answered `Denied`. Each prompt's timeout starts when it is shown.
 //! - At most one approved (active) session. A newly approved session ends the
 //!   old one (`Notice::SessionTerminated{"replaced"}`) and discards its
 //!   uncommitted writes before it is answered `Approved`.
@@ -38,6 +41,9 @@ use zeroize::Zeroizing;
 
 pub use approver::{Approver, TerminalApprover};
 
+/// Sessions that may wait for (or be in) user approval at the same time.
+pub const MAX_AWAITING_APPROVAL: usize = 2;
+
 /// The backend type the vault's container is opened on.
 pub type SharedBackend = Arc<dyn ContainerBackend>;
 /// The container type served to browsers.
@@ -50,7 +56,9 @@ pub struct ServerConfig {
     pub session_timeout: Duration,
     /// An approved session ends after this long without a request; `None` disables.
     pub idle_timeout: Option<Duration>,
-    /// Limit for receiving `OpenSession` and, separately, for the user's answer.
+    /// Limit for receiving `OpenSession`, for waiting for the approval prompt
+    /// (prompts are shown one at a time), and for the user's answer; each
+    /// starts when the previous step finished.
     pub approval_timeout: Duration,
     /// Limit for connecting to the relay and completing the Noise handshake.
     pub handshake_timeout: Duration,
@@ -113,6 +121,10 @@ pub enum EndReason {
     IdleTimeout,
     /// Malformed, undecryptable or out-of-sequence traffic.
     ProtocolError,
+    /// Too many sessions were already waiting for approval.
+    Busy,
+    /// The session task failed (panicked); cleanup still ran.
+    Internal,
 }
 
 impl EndReason {
@@ -128,6 +140,8 @@ impl EndReason {
             Self::Timeout => "timeout",
             Self::IdleTimeout => "idle",
             Self::ProtocolError => "protocol error",
+            Self::Busy => "busy",
+            Self::Internal => "internal error",
         }
     }
 }
@@ -144,8 +158,6 @@ pub struct SessionRecord {
     pub id: u64,
     /// As sent in `OpenSession`; empty if the browser never sent one.
     pub device_name: String,
-    /// The SAS shown to the user.
-    pub sas: String,
     /// Handshake completion, milliseconds since the Unix epoch.
     pub started_at_ms: u64,
     pub ended_at_ms: u64,
@@ -179,7 +191,7 @@ impl SessionHandle {
 
     /// Wait for the session to end. Dropping the handle does not end the session.
     pub async fn finished(self) -> EndReason {
-        self.task.await.unwrap_or(EndReason::Disconnected)
+        self.task.await.unwrap_or(EndReason::Internal)
     }
 }
 
@@ -205,6 +217,10 @@ pub(crate) struct Inner {
     pub container: Mutex<Option<VaultContainer>>,
     static_secret: StdMutex<Option<Zeroizing<[u8; 32]>>>,
     pub approver: Arc<dyn Approver>,
+    /// One approval prompt at a time.
+    pub approval: tokio::sync::Semaphore,
+    /// Sessions between `OpenSession` and the user's answer.
+    pub awaiting: std::sync::atomic::AtomicUsize,
     pub config: ServerConfig,
     tls: Arc<rustls::ClientConfig>,
     state: StdMutex<State>,
@@ -253,6 +269,8 @@ impl VaultServer {
                 container: Mutex::new(Some(container)),
                 static_secret: StdMutex::new(Some(static_secret)),
                 approver,
+                approval: tokio::sync::Semaphore::new(1),
+                awaiting: std::sync::atomic::AtomicUsize::new(0),
                 config,
                 tls,
                 state: StdMutex::new(State::default()),
