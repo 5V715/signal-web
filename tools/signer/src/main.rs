@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use signer::{
-    Error, MANIFEST, SIGNATURE, build_manifest, generate_keypair, load_signing_key,
-    load_verifying_key, sign, verify_dist,
+    Error, MANIFEST, build_manifest, generate_keypair, load_signing_key, load_verifying_key,
+    parse_version, sign_dist, verify_dist,
 };
 
 const USAGE: &str = "usage:\n  signer keygen <out>\n  signer manifest <dist> --version N\n  signer sign <dist> <key>\n  signer verify <dist> <pub>";
@@ -30,7 +30,7 @@ fn run(args: &[String]) -> Result<(), Error> {
             println!("{}", STANDARD.encode(pk.to_bytes()));
         }
         ["manifest", dist, "--version", n] => {
-            let version: u64 = n.parse().map_err(|_| bad())?;
+            let version = parse_version(n)?;
             let dist = PathBuf::from(dist);
             let m = build_manifest(&dist, version)?;
             write(dist.join(MANIFEST), &m)?;
@@ -38,12 +38,8 @@ fn run(args: &[String]) -> Result<(), Error> {
         ["sign", dist, key] => {
             let dist = PathBuf::from(dist);
             let sk = load_signing_key(&PathBuf::from(key))?;
-            let mp = dist.join(MANIFEST);
-            let m = fs::read(&mp).map_err(|e| Error::Io {
-                path: mp.display().to_string(),
-                source: e,
-            })?;
-            write(dist.join(SIGNATURE), &sign(&m, &sk))?;
+            let pk = sign_dist(&dist, &sk)?;
+            println!("{}", STANDARD.encode(pk.to_bytes()));
         }
         ["verify", dist, pubkey] => {
             let pk = load_verifying_key(&PathBuf::from(pubkey))?;

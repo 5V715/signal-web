@@ -41,6 +41,16 @@ fn collect(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Resul
     for entry in fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
         let entry = entry.map_err(|e| io_err(dir, e))?;
         let path = entry.path();
+        // Excluded names are skipped by name, whatever they are (e.g. a stale
+        // manifest.sig symlink that sign_dist is about to unlink).
+        if dir == root
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| [MANIFEST, SIGNATURE, HEADERS].contains(&n))
+        {
+            continue;
+        }
         let ft = entry.file_type().map_err(|e| io_err(&path, e))?;
         if ft.is_dir() {
             collect(root, &path, out)?;
@@ -92,6 +102,11 @@ fn read_headers(dir: &Path) -> Result<BTreeMap<String, String>, Error> {
 
 /// Canonical manifest bytes: sorted keys, no whitespace.
 pub fn build_manifest(dir: &Path, version: u64) -> Result<Vec<u8>, Error> {
+    if version > MAX_VERSION {
+        return Err(Error::Invalid(format!(
+            "version {version} exceeds the maximum {MAX_VERSION} (2^53-1)"
+        )));
+    }
     let mut files = BTreeMap::new();
     collect(dir, dir, &mut files)?;
     let headers = read_headers(dir)?;
@@ -110,6 +125,55 @@ pub fn sign(manifest: &[u8], sk: &SigningKey) -> [u8; 64] {
 pub fn verify(manifest: &[u8], sig: &[u8; 64], pk: &VerifyingKey) -> bool {
     pk.verify_strict(manifest, &Signature::from_bytes(sig))
         .is_ok()
+}
+
+/// Largest version the service worker can parse exactly (JSON numbers are doubles).
+pub const MAX_VERSION: u64 = (1 << 53) - 1;
+
+/// Strict decimal parse: ASCII digits only (no sign, spaces, prefixes), <= MAX_VERSION.
+pub fn parse_version(s: &str) -> Result<u64, Error> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::Invalid(format!(
+            "version {s:?} must be a non-negative decimal integer (digits only)"
+        )));
+    }
+    match s.parse::<u64>() {
+        Ok(v) if v <= MAX_VERSION => Ok(v),
+        _ => Err(Error::Invalid(format!(
+            "version {s} exceeds the maximum {MAX_VERSION} (2^53-1)"
+        ))),
+    }
+}
+
+/// Sign `<dir>/manifest.json` into `<dir>/manifest.sig`, but only if the
+/// manifest still matches the directory contents. Returns the public key.
+pub fn sign_dist(dir: &Path, sk: &SigningKey) -> Result<VerifyingKey, Error> {
+    let mpath = dir.join(MANIFEST);
+    let manifest = fs::read(&mpath).map_err(|e| io_err(&mpath, e))?;
+    let version = serde_json::from_slice::<Value>(&manifest)
+        .ok()
+        .and_then(|v| v.get("version").and_then(Value::as_u64))
+        .ok_or_else(|| Error::Invalid("manifest.json has no numeric version".into()))?;
+    if build_manifest(dir, version)? != manifest {
+        return Err(Error::Invalid(
+            "manifest.json is stale or non-canonical; re-run `signer manifest`".into(),
+        ));
+    }
+    let spath = dir.join(SIGNATURE);
+    // remove_file unlinks a symlink itself rather than following it.
+    match fs::remove_file(&spath) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err(&spath, e)),
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&spath)
+        .map_err(|e| io_err(&spath, e))?;
+    f.write_all(&sign(&manifest, sk))
+        .map_err(|e| io_err(&spath, e))?;
+    Ok(sk.verifying_key())
 }
 
 fn fail<T>(msg: impl Into<String>) -> Result<T, Error> {
@@ -135,6 +199,9 @@ pub fn verify_dist(dir: &Path, pk: &VerifyingKey) -> Result<(), Error> {
     let Some(version) = parsed.get("version").and_then(Value::as_u64) else {
         return fail("manifest.json has no numeric version");
     };
+    if version > MAX_VERSION {
+        return fail(format!("version {version} exceeds {MAX_VERSION} (2^53-1)"));
+    }
     let listed = parsed
         .get("files")
         .and_then(Value::as_object)
@@ -182,7 +249,11 @@ pub fn generate_keypair(out: &Path) -> Result<VerifyingKey, Error> {
         o.open(path).map_err(|e| io_err(path, e))
     };
     let mut kf = create(&kp, 0o600)?;
-    kf.write_all(&sk.to_bytes()).map_err(|e| io_err(&kp, e))?;
+    if let Err(e) = kf.write_all(&sk.to_bytes()) {
+        drop(kf);
+        let _ = fs::remove_file(&kp);
+        return Err(io_err(&kp, e));
+    }
     let mut pf = match create(&pp, 0o644) {
         Ok(f) => f,
         Err(e) => {
@@ -340,5 +411,115 @@ mod tests {
         }
         assert_eq!(load_verifying_key(&d.path().join("rel.pub")).unwrap(), pk);
         assert!(generate_keypair(&out).is_err());
+    }
+
+    fn sign_raw(d: &Path, manifest: &[u8]) -> VerifyingKey {
+        let sk = key();
+        fs::write(d.join(MANIFEST), manifest).unwrap();
+        fs::write(d.join(SIGNATURE), sign(manifest, &sk)).unwrap();
+        sk.verifying_key()
+    }
+
+    #[test]
+    fn verify_dist_rejects_signed_manifest_with_whitespace() {
+        let d = sample_dist();
+        let m = String::from_utf8(build_manifest(d.path(), 1).unwrap()).unwrap();
+        let pk = sign_raw(d.path(), m.replacen('{', "{ ", 1).as_bytes());
+        assert!(verify_dist(d.path(), &pk).is_err());
+    }
+
+    #[test]
+    fn verify_dist_rejects_signed_manifest_with_duplicate_key() {
+        let d = sample_dist();
+        let m = String::from_utf8(build_manifest(d.path(), 1).unwrap()).unwrap();
+        let dup = m.replacen("\"version\":1", "\"version\":1,\"version\":1", 1);
+        assert_ne!(m, dup);
+        let pk = sign_raw(d.path(), dup.as_bytes());
+        assert!(verify_dist(d.path(), &pk).is_err());
+    }
+
+    #[test]
+    fn verify_dist_rejects_headers_changed_after_signing() {
+        let (d, pk) = signed_dist();
+        fs::write(d.path().join(HEADERS), r#"{"X-A":"1"}"#).unwrap();
+        assert!(verify_dist(d.path(), &pk).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_dist_rejects_symlink() {
+        let (d, pk) = signed_dist();
+        std::os::unix::fs::symlink("index.html", d.path().join("link.html")).unwrap();
+        assert!(verify_dist(d.path(), &pk).is_err());
+        assert!(build_manifest(d.path(), 1).is_err());
+    }
+
+    #[test]
+    fn non_ascii_and_quote_names_are_canonical() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("é.js"), "a").unwrap();
+        fs::write(d.path().join("q\"x.js"), "b").unwrap();
+        let m = String::from_utf8(build_manifest(d.path(), 1).unwrap()).unwrap();
+        let h = |b: &str| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b.as_bytes()));
+        let expected = format!(
+            r#"{{"files":{{"q\"x.js":"{}","é.js":"{}"}},"headers":{{}},"version":1}}"#,
+            h("b"),
+            h("a")
+        );
+        assert_eq!(m, expected);
+    }
+
+    #[test]
+    fn version_is_limited_to_2_pow_53_minus_1() {
+        let d = sample_dist();
+        assert!(build_manifest(d.path(), MAX_VERSION).is_ok());
+        assert!(build_manifest(d.path(), MAX_VERSION + 1).is_err());
+        assert_eq!(parse_version("9007199254740991").unwrap(), MAX_VERSION);
+        assert!(parse_version("9007199254740992").is_err());
+        for bad in ["+5", "-1", "", " 5", "5 ", "0x5", "1e3", "abc"] {
+            assert!(parse_version(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(parse_version("42").unwrap(), 42);
+        // verify rejects a validly signed manifest whose version is too large
+        let m = String::from_utf8(build_manifest(d.path(), 1).unwrap()).unwrap();
+        let big = m.replace("\"version\":1", "\"version\":9007199254740992");
+        let pk = sign_raw(d.path(), big.as_bytes());
+        assert!(verify_dist(d.path(), &pk).is_err());
+    }
+
+    #[test]
+    fn sign_dist_signs_matching_manifest_and_returns_pubkey() {
+        let d = sample_dist();
+        let m = build_manifest(d.path(), 4).unwrap();
+        fs::write(d.path().join(MANIFEST), &m).unwrap();
+        let sk = key();
+        let pk = sign_dist(d.path(), &sk).unwrap();
+        assert_eq!(pk, sk.verifying_key());
+        verify_dist(d.path(), &pk).unwrap();
+    }
+
+    #[test]
+    fn sign_dist_refuses_stale_manifest() {
+        let d = sample_dist();
+        let m = build_manifest(d.path(), 4).unwrap();
+        fs::write(d.path().join(MANIFEST), &m).unwrap();
+        fs::write(d.path().join("index.html"), "changed").unwrap();
+        assert!(sign_dist(d.path(), &key()).is_err());
+        assert!(!d.path().join(SIGNATURE).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sign_dist_does_not_follow_sig_symlink() {
+        let d = sample_dist();
+        let m = build_manifest(d.path(), 4).unwrap();
+        fs::write(d.path().join(MANIFEST), &m).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("victim");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, d.path().join(SIGNATURE)).unwrap();
+        let pk = sign_dist(d.path(), &key()).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        verify_dist(d.path(), &pk).unwrap();
     }
 }
