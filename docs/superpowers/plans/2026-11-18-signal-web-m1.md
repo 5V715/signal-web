@@ -4,9 +4,9 @@
 
 **Goal:** A signed, pinned browser app that links to a Signal account as a linked device, receives and sends text messages, and stores everything encrypted in IndexedDB, reaching Signal through a ciphertext-only relay.
 
-**Architecture:** Rust core (libsignal + rustls + sans-IO HTTP/WebSocket + Signal chat protocol + encrypted store) compiled to WASM; TypeScript + plain DOM UI split into a key-holding core Worker, a thin shell, and a sandboxed no-network renderer iframe; Ktor relay that pipes TLS bytes over WebSocket to Signal and serves the signed bundle; a service worker that only serves files from a manifest signed with a pinned Ed25519 key.
+**Architecture:** Rust core (libsignal + rustls + sans-IO HTTP/WebSocket + Signal chat protocol + encrypted store) compiled to WASM; TypeScript + plain DOM UI split into a key-holding core Worker, a thin shell, and a sandboxed no-network renderer iframe; Rust relay that pipes TLS bytes over WebSocket to Signal and serves the signed bundle; a service worker that only serves files from a manifest signed with a pinned Ed25519 key.
 
-**Tech Stack:** Rust (stable ≥ 1.93), libsignal v0.108.1 (git), rustls 0.23 + ring, wasm-bindgen, prost 0.14, argon2, aes-gcm, hmac; TypeScript (tsc only, no bundler, no runtime npm deps); Kotlin 2.2 + Ktor 3 for the relay only; Node 22 for service-worker tests; GitHub Actions.
+**Tech Stack:** Rust (stable ≥ 1.93), libsignal v0.108.1 (git), rustls 0.23 + ring, wasm-bindgen, prost 0.14, argon2, aes-gcm, hmac; TypeScript (tsc only, no bundler, no runtime npm deps); relay in Rust (tokio, hyper 1, tokio-tungstenite); multi-arch OCI image via docker buildx; Node 22 for service-worker tests; GitHub Actions.
 
 **Spec:** `docs/superpowers/specs/2026-11-18-signal-web-design.md`
 
@@ -35,7 +35,7 @@
 ## File Structure
 
 ```
-Cargo.toml                       workspace: core, tools/signer
+Cargo.toml                       workspace: core, tools/signer, relay
 core/Cargo.toml
 core/build.rs                    prost-build for vendored protos
 core/proto/                      SignalService.proto, DeviceName.proto (from Signal-Desktop), chat_websocket.proto (from libsignal)
@@ -52,7 +52,7 @@ core/src/send.rs                 text sending + sync transcript
 core/src/model.rs                Conversation, Message, Event (serde JSON)
 core/src/wasm/{mod,transport,idb}.rs + core/js/idb.js   wasm-only drivers & bindings
 tools/signer/src/main.rs         keygen | manifest | sign | verify
-relay/                           Ktor server (Gradle, JVM)
+relay/                           Rust relay binary (tunnel + static files)
 ui/src/{shell,worker,protocol}.ts   shell + core worker + typed message set
 ui/src/renderer/{main,render,text}.ts sandboxed renderer (inlined into srcdoc at build)
 ui/test/*.test.mjs               renderer/text-safety tests (node --test + linkedom)
@@ -65,11 +65,11 @@ Dockerfile                       relay + signed bundle
 
 ### Task 1: Scaffold + CI with readable logs
 
-**Files:** Create `Cargo.toml`, `core/Cargo.toml`, `core/src/lib.rs`, `settings.gradle.kts`, `build.gradle.kts`, `gradle/libs.versions.toml`, `.github/workflows/ci.yml`, `LICENSE`, `README.md`, `.gitignore`.
+**Files:** Create `Cargo.toml`, `core/Cargo.toml`, `core/src/lib.rs`, ``.github/workflows/ci.yml`, `LICENSE`, `README.md`, `.gitignore`.
 
 **Interfaces:** Produces the `ci-logs` branch layout: `ci-logs/<sha>/{summary.txt,<job>.log}`.
 
-- [ ] Workflow jobs: `rust` (fmt, clippy, `cargo test --workspace`), `wasm` (`rustup target add wasm32-unknown-unknown`, `wasm-pack build core --target web`), `gradle` (`./gradlew build`), `web` (`node --test web/test`). Each job tees output to a log; a final `logs` job (always runs) commits logs to `ci-logs` with `GITHUB_TOKEN` (`contents: write`).
+- [ ] Workflow jobs: `rust` (fmt, clippy, `cargo test --workspace`), `wasm` (`rustup target add wasm32-unknown-unknown`, `wasm-pack build core --target web`), `web` (`node --test web/test`). Each job tees output to a log; a final `logs` job (always runs) commits logs to `ci-logs` with `GITHUB_TOKEN` (`contents: write`).
 - [ ] Verify: push; `git fetch origin ci-logs` shows `summary.txt` with all jobs `success`.
 - [ ] Commit.
 
@@ -190,12 +190,12 @@ Async wrapper `Chat<T: Transport>` used by later tasks: `async fn request(&self,
 
 ### Task 14: Relay
 
-**Files:** `relay/build.gradle.kts`, `relay/src/main/kotlin/signalweb/relay/{Main,Tunnel,Config}.kt`, `relay/src/test/kotlin/signalweb/relay/TunnelTest.kt`.
+**Files:** `relay/Cargo.toml`, `relay/src/{main,tunnel,config,static_files}.rs`, tests in `relay/tests/tunnel.rs`.
 
 **Interfaces:** `GET /tunnel?host&port` → WebSocket; static files from `RELAY_STATIC_DIR`; config env `RELAY_PORT` (8080), `RELAY_MAX_TUNNELS_PER_IP` (8), `RELAY_IDLE_TIMEOUT_S` (120), `RELAY_ALLOWED_ORIGINS` (optional, comma list). Security headers on static: `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss: ; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`, `Cache-Control: no-cache` for `sw.js`.
 
-- [ ] Tests (Ktor `testApplication`, local TCP echo server, allowlist overridden in test): `pipes_bytes_both_ways`, `rejects_host_not_in_allowlist`, `rejects_port_other_than_443`, `enforces_per_ip_limit`, `closes_idle_tunnel`.
-- [ ] Implement. `./gradlew :relay:test` passes in CI. Commit.
+- [ ] Tests (tokio, local TCP echo server, allowlist overridden via `Config`): `pipes_bytes_both_ways`, `rejects_host_not_in_allowlist`, `rejects_port_other_than_443`, `enforces_per_ip_limit`, `closes_idle_tunnel`.
+- [ ] Implement. `cargo test -p relay` passes. Commit.
 
 ### Task 15: TypeScript UI (shell, worker, sandboxed renderer)
 
@@ -215,11 +215,11 @@ QR is encoded in the worker (Rust `qrcode` crate) and sent as a module matrix; r
 
 ### Task 16: Release bundle + Docker + docs
 
-**Files:** `scripts/bundle.sh`, `Dockerfile`, `README.md`, `docs/RELEASE.md`, `.github/workflows/release.yml`.
+**Files:** `scripts/bundle.sh`, `Dockerfile` (multi-stage; final `FROM scratch`, static musl binary, uid 65532), `README.md`, `docs/RELEASE.md`, `.github/workflows/release.yml`.
 
 - [ ] `bundle.sh` assembles `dist/` (index.html, sw.js with pubkey injected from `keys/release.pub`, ui build output, core wasm/js) and runs `signer manifest`.
-- [ ] Release workflow on tag `v*`: builds `dist` + `manifest.json`, pushes to branch `release-dist/<tag>`. Owner runs `signer sign` locally, commits `manifest.sig`; Docker image build accepts only a `dist` that passes `signer verify`.
-- [ ] README: deploy (Docker), first link, security model and its limits. Commit.
+- [ ] Release workflow on tag `v*`: builds `dist` + `manifest.json`, pushes to branch `release-dist/<tag>`. Owner runs `signer sign` locally, commits `manifest.sig`; the `image` workflow builds `linux/arm64,linux/arm/v7,linux/amd64` with buildx and pushes `ghcr.io/5v715/signal-web:<tag>`, refusing a `dist` that fails `signer verify`.
+- [ ] README: deploy on a Raspberry Pi (`docker run -p 8080:8080 ghcr.io/5v715/signal-web`), first link, security model and its limits. Commit.
 
 ---
 

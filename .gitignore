@@ -1,0 +1,8 @@
+.superpowers/
+target/
+node_modules/
+dist/
+core/pkg/
+ui/build/
+*.key
+keys/*.key

@@ -72,7 +72,7 @@ the pinned key.
  │            WebSocket (binary frames = raw TLS records)              │
  └──────────────────────────────┬──────────────────────────────────────┘
                                 ▼
-              relay (Ktor, JVM)  /tunnel?host=…  ── TCP ──►  chat.signal.org:443
+              relay (Rust)       /tunnel?host=…  ── TCP ──►  chat.signal.org:443
               also serves the static signed bundle          cdn*.signal.org:443
 ```
 
@@ -141,7 +141,11 @@ Skia rendering attacker text, runtime font downloads), Kotlin/JS and htmx
   `same-origin`, COEP `require-corp`, `Referrer-Policy: no-referrer`,
   `Permissions-Policy` denying everything), so the server cannot weaken them.
 
-### `relay/` — Kotlin/JVM (Ktor)
+### `relay/` — Rust (tokio + hyper)
+
+Decided 2026-11-18: the deliverable is an OCI image that runs on a Raspberry
+Pi, so the relay is a small static Rust binary instead of a JVM service
+(low RAM, ~10 MB image, testable in the build sandbox).
 
 - `GET /tunnel?host=H&port=443` upgrades to WebSocket and pipes binary frames
   to a TCP connection. Host allowlist: `chat.signal.org`, `cdn.signal.org`,
@@ -149,7 +153,9 @@ Skia rendering attacker text, runtime font downloads), Kotlin/JS and htmx
 - Limits: max concurrent tunnels per IP, idle timeout, max frame size; no
   logging of payloads.
 - Serves the signed static bundle from a directory (same origin, so no CORS).
-- Ships as a Docker image.
+- Ships as a multi-arch OCI image (`linux/arm64`, `linux/arm/v7`,
+  `linux/amd64`) on `ghcr.io/5v715/signal-web`, `FROM scratch` with the
+  static binary and the signed bundle; runs as non-root.
 
 ### Code signing and pinning
 
