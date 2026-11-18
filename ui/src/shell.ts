@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Shell entry (loaded by index-app.html, the page the service worker maps
+// "/" to). Browser implementation of ShellEnv; logic lives in shell-app.ts.
+
+import { acquireConnectionLock } from "./lock.mjs";
+import { requestManifests, watchServiceWorker } from "./verify.mjs";
+import { RENDERER_SRCDOC } from "./renderer-bundle.js";
+import type { ShellCommand, ViewUpdate } from "./protocol.js";
+import { startShell, type RendererPort, type ShellEnv, type WorkerPort } from "./shell-app.js";
+
+interface TrustedHtmlPolicy { createHTML(s: string): unknown }
+interface TrustedTypesFactory {
+  createPolicy(name: string, rules: { createHTML(s: string): string }): TrustedHtmlPolicy;
+}
+
+/** Trusted Types policy name the shell's CSP must allow (`trusted-types signal-web-srcdoc`). */
+export const SRCDOC_POLICY = "signal-web-srcdoc";
+let srcdocPolicy: TrustedHtmlPolicy | null = null;
+
+/** The renderer document, as TrustedHTML where Trusted Types are enforced. */
+function rendererSrcdoc(): string {
+  const tt = (globalThis as { trustedTypes?: TrustedTypesFactory }).trustedTypes;
+  if (!tt) return RENDERER_SRCDOC;
+  srcdocPolicy ??= tt.createPolicy(SRCDOC_POLICY, {
+    // Only the build-time constant may ever become a srcdoc.
+    createHTML: (s: string) => {
+      if (s !== RENDERER_SRCDOC) throw new TypeError("refusing unexpected renderer document");
+      return s;
+    },
+  });
+  return srcdocPolicy.createHTML(RENDERER_SRCDOC) as string;
+}
+
+function mountRenderer(onAction: (data: unknown) => void): RendererPort {
+  const iframe = document.createElement("iframe");
+  // allow-scripts only: opaque origin (no storage, no cookies, no access to the shell).
+  iframe.setAttribute("sandbox", "allow-scripts");
+  iframe.setAttribute("referrerpolicy", "no-referrer");
+  iframe.setAttribute("title", "signal-web");
+  iframe.className = "renderer";
+  const ch = new MessageChannel();
+  ch.port1.onmessage = (e: MessageEvent) => onAction(e.data);
+  iframe.addEventListener("load", () => {
+    // The only window-level message: hand over the port. "*" is required
+    // because the sandboxed document has an opaque origin.
+    iframe.contentWindow?.postMessage({ t: "port" }, "*", [ch.port2]);
+  }, { once: true });
+  iframe.srcdoc = rendererSrcdoc();
+  document.body.appendChild(iframe);
+  return {
+    post: (u: ViewUpdate) => ch.port1.postMessage(u), // queued until the port is handed over
+    destroy: () => {
+      ch.port1.close();
+      iframe.remove();
+    },
+  };
+}
+
+function spawnWorker(onEvent: (data: unknown) => void): WorkerPort {
+  const w = new Worker(new URL("./worker.js", import.meta.url), { type: "module", name: "signal-web-core" });
+  w.onmessage = (e: MessageEvent) => onEvent(e.data);
+  return {
+    post: (cmd: ShellCommand) => w.postMessage(cmd),
+    terminate: () => w.terminate(),
+  };
+}
+
+async function checkIntegrity(onAlert: () => void): Promise<{ version: number }> {
+  const sw = navigator.serviceWorker;
+  // Not controlled (e.g. Shift+Reload, or SW unsupported): code is unverified.
+  if (!sw?.controller) throw new Error("page is not controlled by the verifying service worker");
+  const { current } = await requestManifests(sw.controller);
+  const reg = await sw.getRegistration();
+  if (!reg) throw new Error("no service worker registration");
+  watchServiceWorker(reg, current, () => onAlert(), {
+    extraManifests: async () => {
+      if (!reg.active) return [];
+      const { staged } = await requestManifests(reg.active);
+      return staged ? [staged] : [];
+    },
+  });
+  return { version: current.version };
+}
+
+function browserName(ua: string): string {
+  if (/Firefox\//.test(ua)) return "Firefox";
+  if (/Edg\//.test(ua)) return "Edge";
+  if (/Chrome\//.test(ua)) return "Chrome";
+  if (/Safari\//.test(ua)) return "Safari";
+  return "Browser";
+}
+
+const env: ShellEnv = {
+  doc: document,
+  acquireLock: (onLost) => acquireConnectionLock(() => onLost()),
+  checkIntegrity,
+  spawnWorker,
+  mountRenderer,
+  openWindow: (url) => { window.open(url, "_blank", "noopener,noreferrer"); },
+  deviceName: `signal-web (${browserName(navigator.userAgent)})`,
+};
+
+void startShell(env);

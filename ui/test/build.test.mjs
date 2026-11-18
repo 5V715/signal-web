@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Checks on the build output as shipped: entry page, import graph, and the
+// renderer srcdoc document actually running (linkedom) behind its port.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+import { parseHTML } from "linkedom";
+import { RENDERER_SRCDOC } from "../build/renderer-bundle.js";
+import { XSS_PAYLOADS } from "./xss-corpus.mjs";
+
+const BUILD = join(dirname(fileURLToPath(import.meta.url)), "..", "build");
+const tick = () => new Promise((r) => setTimeout(r, 5));
+
+test("index_app_has_no_inline_script", () => {
+  const html = readFileSync(join(BUILD, "index-app.html"), "utf8");
+  const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)];
+  assert.equal(scripts.length, 1);
+  assert.match(scripts[0][1], /type="module"/);
+  assert.match(scripts[0][1], /src="\.\/shell\.js"/);
+  assert.equal(scripts[0][2].trim(), "");
+  assert.ok(!/\son[a-z]+=/i.test(html), "no inline handlers");
+  assert.ok(!/https?:\/\//.test(html), "no external resources");
+});
+
+test("import_graph_is_local_and_complete", () => {
+  const files = [];
+  const walk = (d) => { for (const f of readdirSync(d)) { const p = join(d, f); if (statSync(p).isDirectory()) walk(p); else if (/\.m?js$/.test(f)) files.push(p); } };
+  walk(BUILD);
+  // vendor/ is web/'s audited copy of noble-ed25519 (its header comment shows npm usage).
+  files.splice(0, files.length, ...files.filter((f) => !f.includes("/vendor/")));
+  const missing = [];
+  for (const f of files) {
+    const src = readFileSync(f, "utf8");
+    for (const m of src.matchAll(/^\s*(?:import|export)\b[^"'\n]*?from\s*["']([^"']+)["']|^\s*import\s*["']([^"']+)["']/gm)) {
+      const spec = m[1] ?? m[2];
+      assert.ok(spec.startsWith("./") || spec.startsWith("../"), `${f}: non-relative import ${spec}`);
+      const target = resolve(dirname(f), spec);
+      if (!existsSync(target)) missing.push(target.slice(BUILD.length + 1));
+    }
+    assert.ok(!/https?:\/\/[^\s"'`]*\.(js|mjs|css|woff2?)\b/.test(src), `${f}: remote resource`);
+  }
+  // The wasm core is placed by the bundle step (Task 16) from core/pkg.
+  assert.deepEqual([...new Set(missing)], ["core/signal_web_core.js"]);
+});
+
+function bootRenderer() {
+  const { document, window } = parseHTML(RENDERER_SRCDOC);
+  const script = document.querySelector("script").textContent;
+  const parent = {};
+  const listeners = [];
+  const win = { parent, addEventListener: (t, fn) => { if (t === "message") listeners.push(fn); } };
+  const run = vm.runInThisContext(`(function (window, document) {\n${script}\n})`);
+  run(win, document);
+  const ch = new MessageChannel();
+  const actions = [];
+  ch.port1.onmessage = (e) => actions.push(e.data);
+  const deliver = (source, ports) => listeners.forEach((fn) => fn({ source, ports, data: { t: "port" } }));
+  return { document, window, ch, actions, deliver, parent, close: () => { ch.port1.close(); ch.port2.close(); } };
+}
+
+test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
+  const r = bootRenderer();
+  try {
+    const stray = new MessageChannel();
+    r.deliver({}, [stray.port2]); // not from the parent: ignored
+    stray.port1.postMessage({ t: "screen", screen: "chats" });
+    await tick();
+    assert.equal(r.document.querySelector(".chats"), null);
+    stray.port1.close();
+
+    r.deliver(r.parent, [r.ch.port2]);
+    const send = (u) => r.ch.port1.postMessage(u);
+    send({ t: "screen", screen: "chats" });
+    send({ t: "screen", screen: "nope" });
+    send({ t: "conversations", items: XSS_PAYLOADS.map((p, i) => ({ id: `c${i}`, kind: "direct", title: p, lastTs: i, unread: 1 })) });
+    await tick();
+    assert.ok(r.document.querySelector(".chats"), "chats screen shown");
+    const rows = r.document.querySelectorAll("button.conv");
+    assert.equal(rows.length, 30);
+    rows[0].dispatchEvent(new r.window.Event("click")); // newest first: c29
+    await tick();
+    assert.deepEqual(r.actions.at(-1), { t: "openConversation", id: "c29" });
+    send({ t: "messages", convId: "c29", append: true,
+      items: XSS_PAYLOADS.map((p, i) => ({ id: `m${i}`, convId: "c29", sender: "a", ts: i, body: p, outgoing: i % 2 === 0, status: "sent" })) });
+    send({ t: "messages", convId: "c29", append: true, items: [{ id: "bad", convId: "c29" }] }); // invalid: dropped
+    await tick();
+    const bodies = r.document.querySelectorAll(".msg .body");
+    assert.equal(bodies.length, 30);
+    for (const [i, b] of [...bodies].entries()) assert.equal(b.textContent, XSS_PAYLOADS[i]);
+    const tags = new Set([...r.document.querySelectorAll("*")].map((e) => e.tagName));
+    for (const t of ["IMG", "SVG", "IFRAME", "A", "OBJECT", "EMBED", "VIDEO", "AUDIO", "DETAILS", "BASE", "LINK", "TEMPLATE", "MATH"]) {
+      assert.ok(!tags.has(t), `no ${t} element`);
+    }
+    assert.equal(r.document.querySelectorAll("script").length, 1, "only the renderer's own script");
+    for (const e of r.document.querySelectorAll("*")) {
+      assert.ok(!e.getAttributeNames().some((a) => /^on/i.test(a)), `${e.tagName} has an inline handler`);
+    }
+    const link = r.document.querySelector(".msg .body button.link");
+    link.dispatchEvent(new r.window.Event("click"));
+    await tick();
+    assert.equal(r.actions.at(-1).t, "openLink");
+  } finally {
+    r.close();
+  }
+});
+
+test("renderer_passphrase_leaves_input_once", async () => {
+  const r = bootRenderer();
+  try {
+    r.deliver(r.parent, [r.ch.port2]);
+    r.ch.port1.postMessage({ t: "screen", screen: "create" });
+    await tick();
+    const [p1, p2] = r.document.querySelectorAll("input[type=password]");
+    p1.value = "correct horse";
+    p2.value = "correct horse";
+    r.document.querySelector("form").dispatchEvent(new r.window.Event("submit"));
+    await tick();
+    assert.deepEqual(r.actions, [{ t: "submitPassphrase", value: "correct horse" }]);
+    assert.equal(p1.value, "");
+    assert.equal(p2.value, "");
+    r.ch.port1.postMessage({ t: "error", where: "unlock", code: "badPassphrase", message: "bad passphrase" });
+    await tick();
+    assert.match(r.document.querySelector("[role=alert]").textContent, /Wrong passphrase/);
+    // mismatch never leaves the renderer
+    p1.value = "correct horse";
+    p2.value = "correct horsf";
+    r.document.querySelector("form").dispatchEvent(new r.window.Event("submit"));
+    await tick();
+    assert.equal(r.actions.length, 1);
+  } finally {
+    r.close();
+  }
+});
+
+test("renderer_draws_qr", async () => {
+  const r = bootRenderer();
+  try {
+    r.deliver(r.parent, [r.ch.port2]);
+    r.ch.port1.postMessage({ t: "screen", screen: "link" });
+    await tick();
+    r.document.querySelector(".card button.secondary").dispatchEvent(new r.window.Event("click"));
+    await tick();
+    assert.deepEqual(r.actions.at(-1), { t: "startLinking", deviceName: "signal-web" });
+    const modules = Array.from({ length: 25 }, (_, y) => Array.from({ length: 25 }, (_, x) => x === y));
+    r.ch.port1.postMessage({ t: "qr", size: 25, modules });
+    await tick();
+    assert.equal(r.document.querySelectorAll(".qr > div").length, 625);
+    assert.equal(r.document.querySelectorAll(".qr > .q1").length, 25);
+  } finally {
+    r.close();
+  }
+});

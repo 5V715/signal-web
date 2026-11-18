@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Shell logic (top page). Boots the core worker and the sandboxed renderer,
+// routes the typed message set between them and enforces: one connected tab
+// (Web Lock), app-code integrity (service worker watcher), confirmation of
+// links. It never renders message content; the only untrusted string it
+// shows is a link's URL in the confirmation dialog, as text, in punycode.
+// Environment access is injected (ShellEnv) so this is testable; shell.ts
+// provides the browser implementation.
+
+import {
+  parseRendererAction, parseWorkerEvent,
+  type CoreState, type RendererAction, type Screen, type ShellCommand, type ViewUpdate, type WorkerEvent,
+} from "./protocol.js";
+
+export interface WorkerPort {
+  post(cmd: ShellCommand): void;
+  terminate(): void;
+}
+
+export interface RendererPort {
+  post(u: ViewUpdate): void;
+  destroy(): void;
+}
+
+export interface ShellEnv {
+  doc: Document;
+  /** Resolves false if another tab holds the connection lock. */
+  acquireLock(onLost: () => void): Promise<boolean>;
+  /** Verified release info; rejects if the app is not served by the verifying SW. */
+  checkIntegrity(onAlert: () => void): Promise<{ version: number }>;
+  spawnWorker(onEvent: (data: unknown) => void): WorkerPort;
+  mountRenderer(onAction: (data: unknown) => void): RendererPort;
+  /** Must open with noopener,noreferrer. Only called with http(s) URLs. */
+  openWindow(url: string): void;
+  deviceName: string;
+}
+
+export interface ShellHandle {
+  readonly screen: Screen | null;
+}
+
+/** How long to wait for the worker to confirm a lock before terminating it. */
+export const LOCK_GRACE_MS = 2000;
+
+/** http(s) URL in serialized (punycode host) form, or null. */
+export function confirmableUrl(raw: string): URL | null {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  return u.protocol === "https:" || u.protocol === "http:" ? u : null;
+}
+
+export async function startShell(env: ShellEnv): Promise<ShellHandle> {
+  const { doc } = env;
+  let screen: Screen | null = null;
+  let stopped = false; // otherTab / integrityAlert: final
+  let worker: WorkerPort | null = null;
+  let renderer: RendererPort | null = null;
+  let release = 0;
+  let unlockPending = false;
+  let shownContent = false; // the current renderer has shown chats/messages
+  let dialog: HTMLElement | null = null;
+
+  const handle: ShellHandle = { get screen() { return screen; } };
+
+  // ---- shell-owned screens (trusted, static text) --------------------------
+  function ownScreen(s: "otherTab" | "integrityAlert"): void {
+    screen = s;
+    const [title, text] = s === "otherTab"
+      ? ["signal-web is open in another tab",
+        "Only one tab can be connected at a time. Close this tab and use the other one."]
+      : ["App code could not be verified",
+        "The app was not served by the verifying service worker, or a service worker update did not match the signed release. Do not enter your passphrase. Close all signal-web tabs and report this."];
+    const card = doc.createElement("section");
+    card.className = "shell-card " + (s === "otherTab" ? "warn" : "danger");
+    card.setAttribute("role", "alert");
+    const h = doc.createElement("h1");
+    h.textContent = title;
+    const p = doc.createElement("p");
+    p.textContent = text;
+    card.append(h, p);
+    closeDialog();
+    doc.body.replaceChildren(card);
+  }
+
+  function stop(s: "otherTab" | "integrityAlert"): void {
+    if (stopped) {
+      if (s === "integrityAlert") ownScreen(s); // an alert always wins
+      return;
+    }
+    stopped = true;
+    unlockPending = false;
+    renderer?.destroy();
+    renderer = null;
+    const w = worker;
+    if (w) {
+      w.post({ t: "lock" });
+      const t = setTimeout(() => w.terminate(), LOCK_GRACE_MS);
+      terminateOnLocked = () => { clearTimeout(t); w.terminate(); };
+    }
+    ownScreen(s);
+  }
+  let terminateOnLocked: (() => void) | null = null;
+
+  // ---- link confirmation ---------------------------------------------------
+  function closeDialog(): void {
+    dialog?.remove();
+    dialog = null;
+  }
+
+  function confirmLink(raw: string): void {
+    const u = confirmableUrl(raw);
+    if (!u) return;
+    closeDialog();
+    const href = u.href; // serialized: punycode host, percent-encoded path
+    const overlay = doc.createElement("div");
+    overlay.className = "overlay";
+    const box = doc.createElement("div");
+    box.className = "dialog";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-labelledby", "link-title");
+    const h = doc.createElement("h2");
+    h.id = "link-title";
+    h.textContent = "Open this link?";
+    const note = doc.createElement("p");
+    note.textContent = "It was sent in a message. Check where it really goes before opening it.";
+    const hostLabel = doc.createElement("p");
+    hostLabel.className = "host";
+    hostLabel.textContent = "Website: " + u.hostname;
+    const full = doc.createElement("p");
+    full.className = "url";
+    full.textContent = href;
+    const row = doc.createElement("div");
+    row.className = "actions";
+    const cancel = doc.createElement("button");
+    cancel.setAttribute("type", "button");
+    cancel.className = "cancel";
+    cancel.textContent = "Cancel";
+    const open = doc.createElement("button");
+    open.setAttribute("type", "button");
+    open.className = "open";
+    open.textContent = "Open in new tab";
+    cancel.addEventListener("click", closeDialog);
+    open.addEventListener("click", () => {
+      closeDialog();
+      env.openWindow(href);
+    });
+    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
+    row.append(cancel, open);
+    box.append(h, note, hostLabel, full, row);
+    overlay.appendChild(box);
+    doc.body.appendChild(overlay);
+    dialog = overlay;
+    cancel.focus?.();
+  }
+
+  // ---- routing ---------------------------------------------------------------
+  function mount(): void {
+    renderer?.destroy();
+    renderer = env.mountRenderer(onRendererData);
+    shownContent = false;
+    renderer.post({ t: "release", version: release });
+  }
+
+  function toWorker(cmd: ShellCommand): void {
+    worker?.post(cmd);
+  }
+
+  function onAction(a: RendererAction): void {
+    switch (a.t) {
+      case "submitPassphrase":
+        if ((screen !== "create" && screen !== "unlock") || unlockPending) return;
+        unlockPending = true;
+        toWorker({ t: "unlock", passphrase: a.value, create: screen === "create" });
+        return;
+      case "startLinking":
+        if (screen === "link") toWorker({ t: "startLinking", deviceName: a.deviceName ?? env.deviceName });
+        return;
+      case "openConversation":
+        if (screen === "chats") toWorker({ t: "openConversation", convId: a.id });
+        return;
+      case "loadMore":
+        if (screen === "chats") toWorker({ t: "loadMore", convId: a.convId, before: a.before });
+        return;
+      case "sendText":
+        if (screen === "chats") toWorker({ t: "sendText", convId: a.convId, text: a.text });
+        return;
+      case "lock":
+        if (screen === "chats" || screen === "link") toWorker({ t: "lock" });
+        return;
+      case "openLink":
+        if (screen === "chats") confirmLink(a.url);
+        return;
+    }
+  }
+
+  function onRendererData(data: unknown): void {
+    if (stopped) return;
+    const a = parseRendererAction(data);
+    if (a) onAction(a);
+  }
+
+  function showState(state: CoreState): void {
+    unlockPending = false;
+    // A renderer that displayed message content never gets to show the
+    // passphrase field: start from a fresh srcdoc document.
+    if ((state === "unlock" || state === "create") && shownContent) mount();
+    if (state === "chats" || state === "link") shownContent = true;
+    if (state !== "chats") closeDialog();
+    screen = state;
+    renderer?.post({ t: "screen", screen: state });
+  }
+
+  function onWorker(e: WorkerEvent): void {
+    switch (e.t) {
+      case "state":
+        showState(e.state);
+        return;
+      case "unlinked":
+        shownContent = true; // force a fresh renderer for the next screen
+        return;
+      case "error":
+        if (e.where === "unlock") unlockPending = false;
+        renderer?.post(e);
+        return;
+      default:
+        renderer?.post(e);
+    }
+  }
+
+  function onWorkerData(data: unknown): void {
+    const e = parseWorkerEvent(data);
+    if (!e) return;
+    if (stopped) {
+      if (e.t === "state" && e.state !== "chats" && e.state !== "link") terminateOnLocked?.();
+      return;
+    }
+    onWorker(e);
+  }
+
+  // ---- boot --------------------------------------------------------------------
+  let haveLock: boolean;
+  try {
+    haveLock = await env.acquireLock(() => stop("otherTab"));
+  } catch {
+    haveLock = false;
+  }
+  if (!haveLock) {
+    stopped = true;
+    ownScreen("otherTab");
+    return handle;
+  }
+  try {
+    release = (await env.checkIntegrity(() => stop("integrityAlert"))).version;
+  } catch {
+    stopped = true;
+    ownScreen("integrityAlert");
+    return handle;
+  }
+  if (stopped) return handle;
+  doc.body.replaceChildren();
+  mount();
+  worker = env.spawnWorker(onWorkerData);
+  return handle;
+}
