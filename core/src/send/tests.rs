@@ -773,3 +773,56 @@ fn timestamps_are_strictly_increasing() {
         assert_eq!(puts[1].body["timestamp"], T0 + 1);
     });
 }
+
+#[test]
+fn sync_request_goes_to_own_devices() {
+    use sp::sync_message::request::Type;
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let me = us.aci_str();
+        us.sender.request_sync(Type::Contacts, T0).await.unwrap();
+        let puts = us.server.accepted();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].sid, me);
+        assert_eq!(devices_of(&puts[0]), vec![1]);
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&me], 1, &puts[0]).await;
+        let Some(sp::content::Content::SyncMessage(sm)) = &c.content else {
+            panic!("not a sync message: {c:?}")
+        };
+        let Some(sp::sync_message::Content::Request(r)) = &sm.content else {
+            panic!("not a request: {sm:?}")
+        };
+        assert_eq!(r.r#type, Some(Type::Contacts as i32));
+        assert!(sm.padding.as_ref().is_some_and(|p| !p.is_empty()));
+        // Nothing is stored for a sync request.
+        assert!(
+            us.store
+                .list::<Conversation>("conv")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn sync_request_without_other_devices_is_ok() {
+    block_on(async {
+        let us = us().await;
+        // Our account has no other device registered: nothing to send.
+        us.server.add(
+            &us.aci_str(),
+            Remote {
+                identity: us.identity,
+                devs: vec![],
+            },
+        );
+        us.sender
+            .request_sync(sp::sync_message::request::Type::Keys, T0)
+            .await
+            .unwrap();
+        assert!(us.server.accepted().is_empty());
+    });
+}

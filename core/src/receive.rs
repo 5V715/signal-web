@@ -85,14 +85,14 @@ const DEDUPE_PRUNE_INTERVAL_MS: u64 = 60 * 60 * 1000;
 /// (`isBodyTooLong`); long text arrives as an attachment.
 const MAX_BODY_BYTES: usize = 2048;
 
-const NS_CONV: &str = "conv";
+pub(crate) const NS_CONV: &str = "conv";
 const NS_MSGIDX: &str = "msgidx";
 const NS_DEDUPE: &str = "dedupe";
 const NS_PENDING: &str = "pending";
 const NS_UNPROCESSED: &str = "unprocessed";
 const NS_CONTACT: &str = "contact";
 
-fn msg_ns(conv_id: &str) -> String {
+pub(crate) fn msg_ns(conv_id: &str) -> String {
     format!("msg/{conv_id}")
 }
 
@@ -365,6 +365,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// network + persist so sends and receives never interleave on the stores.
     pub(crate) fn aci_lock(&self) -> &Mutex<()> {
         &self.aci_lock
+    }
+
+    /// The PNI identity lock (pre-key maintenance writes the PNI stores).
+    pub(crate) fn pni_lock(&self) -> &Mutex<()> {
+        &self.pni_lock
     }
 
     /// Whether the store was wiped (unlinked); senders must stop writing.

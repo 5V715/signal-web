@@ -1,0 +1,835 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Client tests against a fake Signal server: every connection the client
+//! opens is a real TLS 1.3 + WebSocket session (test roots) to an in-process
+//! server that plays the provisioning, link, key and message endpoints.
+
+// The fake server's state is shared through RefCells that are never borrowed
+// across awaits by more than one task at a time (single-threaded executor).
+#![allow(clippy::await_holding_refcell_ref)]
+
+use super::*;
+use crate::chat::proto::{WebSocketMessage, WebSocketRequestMessage, WebSocketResponseMessage};
+use crate::net::tls::Roots;
+use crate::store::MemoryBackend;
+use crate::store::crypto::TEST_PARAMS;
+use crate::testutil::{FakeClock, FakeServer, Pipe, Pki, header, make_pki, pipe};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use futures::StreamExt;
+use futures::channel::mpsc;
+use futures::executor::{LocalPool, LocalSpawner};
+use futures::task::LocalSpawnExt;
+use libsignal_core::Aci;
+use libsignal_protocol::IdentityKeyPair;
+use prost::Message as _;
+use rand_core09::RngCore;
+use serde_json::{Value, json};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+const T0: u64 = 1_800_000_000_000;
+const OUR_DEVICE: u32 = 2;
+const PASS: &str = "correct horse";
+
+fn random_aci() -> Aci {
+    let mut b = [0u8; 16];
+    SystemRng.fill_bytes(&mut b);
+    Aci::from_uuid_bytes(b)
+}
+
+/// A request the client made: (verb, path, headers, body).
+type Seen = (String, String, Vec<String>, Vec<u8>);
+
+/// What the fake server saw and how it should behave.
+#[derive(Default)]
+struct World {
+    /// (host, clock time) of every transport the client opened.
+    opens: RefCell<Vec<(String, u64)>>,
+    /// Fail this many upcoming opens.
+    fail_opens: Cell<usize>,
+    /// Answer authenticated upgrades with this status instead of 101.
+    reject_auth: Cell<Option<u16>>,
+    /// Close accepted authenticated sockets right after the upgrade.
+    drop_auth: Cell<bool>,
+    /// Upgrade heads per path.
+    heads: RefCell<Vec<String>>,
+    /// Provision envelopes queued by the test's onUrl.
+    envelopes: RefCell<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
+    /// Server pushes for the next authenticated socket.
+    pushes: RefCell<Option<mpsc::UnboundedReceiver<WebSocketRequestMessage>>>,
+    /// Requests the client made: (verb, path, headers, body).
+    requests: RefCell<Vec<Seen>>,
+    /// Acks the client sent for pushed requests: (id, status).
+    acks: RefCell<Vec<(u64, u32)>>,
+    /// `GET /v2/keys?identity=…` answers: identity -> (count, pqCount).
+    counts: RefCell<HashMap<String, (u64, u64)>>,
+    /// Answer for `PUT /v1/devices/link` (status, body).
+    link_answer: RefCell<Option<(u16, Value)>>,
+    /// Our ACI identity public key (for the own-device key answer).
+    our_identity: RefCell<Option<String>>,
+}
+
+impl World {
+    fn requests_to(&self, verb: &str, path: &str) -> Vec<(Vec<String>, Vec<u8>)> {
+        self.requests
+            .borrow()
+            .iter()
+            .filter(|r| r.0 == verb && r.1 == path)
+            .map(|r| (r.2.clone(), r.3.clone()))
+            .collect()
+    }
+}
+
+fn response(id: u64, status: u16, body: Vec<u8>) -> WebSocketMessage {
+    WebSocketMessage {
+        r#type: Some(2),
+        request: None,
+        response: Some(WebSocketResponseMessage {
+            id: Some(id),
+            status: Some(status.into()),
+            message: Some("OK".into()),
+            headers: vec![],
+            body: Some(body),
+        }),
+    }
+}
+
+fn request(
+    id: u64,
+    verb: &str,
+    path: &str,
+    headers: Vec<String>,
+    body: Vec<u8>,
+) -> WebSocketMessage {
+    WebSocketMessage {
+        r#type: Some(1),
+        request: Some(WebSocketRequestMessage {
+            verb: Some(verb.into()),
+            path: Some(path.into()),
+            body: Some(body),
+            headers,
+            id: Some(id),
+        }),
+        response: None,
+    }
+}
+
+fn upgrade_ok(s: &mut FakeServer, head: &str) {
+    let key = header(head, "sec-websocket-key").unwrap();
+    let accept = crate::net::ws::accept_key(&key);
+    s.write_plain(
+        format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+}
+
+/// Every connection: dispatch on the upgrade path.
+async fn server(w: Rc<World>, mut s: FakeServer) {
+    let head = s.read_http_head().await;
+    w.heads.borrow_mut().push(head.clone());
+    if head.starts_with("GET /v1/websocket/provisioning/ HTTP/1.1") {
+        upgrade_ok(&mut s, &head);
+        provisioning(w, s).await;
+    } else {
+        assert!(head.starts_with("GET /v1/websocket/ HTTP/1.1"), "{head}");
+        chat_socket(w, s, head).await;
+    }
+}
+
+async fn provisioning(w: Rc<World>, mut s: FakeServer) {
+    s.send_msg(request(
+        1,
+        "PUT",
+        "/v1/address",
+        vec![],
+        crate::provision::proto::ProvisioningAddress {
+            address: Some("prov-addr".into()),
+        }
+        .encode_to_vec(),
+    ));
+    let ack = s.read_msg().await.unwrap().response.unwrap();
+    assert_eq!((ack.id, ack.status), (Some(1), Some(200)));
+    let mut rx = w.envelopes.borrow_mut().take().expect("envelope channel");
+    let env = rx.next().await.unwrap();
+    s.send_msg(request(2, "PUT", "/v1/message", vec![], env));
+    let ack = s.read_msg().await.unwrap().response.unwrap();
+    assert_eq!((ack.id, ack.status), (Some(2), Some(200)));
+    assert!(s.read_ws().await.is_none(), "client closes");
+}
+
+/// Answer one client request on an authenticated or link socket.
+fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
+    let (verb, path) = (r.verb.clone().unwrap(), r.path.clone().unwrap());
+    let body = r.body.clone().unwrap_or_default();
+    w.requests
+        .borrow_mut()
+        .push((verb.clone(), path.clone(), r.headers.clone(), body));
+    let id = r.id.unwrap();
+    let (status, out): (u16, Value) = match (verb.as_str(), path.as_str()) {
+        ("PUT", "/v1/devices/link") => w.link_answer.borrow().clone().unwrap_or((500, json!({}))),
+        ("GET", p) if p.starts_with("/v2/keys?identity=") => {
+            let which = &p["/v2/keys?identity=".len()..];
+            let (c, pq) = w.counts.borrow().get(which).copied().unwrap_or((100, 100));
+            (200, json!({"count": c, "pqCount": pq}))
+        }
+        ("PUT", p) if p.starts_with("/v2/keys?identity=") => (200, json!({})),
+        // Our own account: no other device registered.
+        ("GET", p) if p.starts_with("/v2/keys/") => (
+            200,
+            json!({"identityKey": w.our_identity.borrow().clone().unwrap(), "devices": []}),
+        ),
+        _ => (404, json!({})),
+    };
+    s.send_msg(response(id, status, out.to_string().into_bytes()));
+}
+
+async fn chat_socket(w: Rc<World>, mut s: FakeServer, head: String) {
+    let authed = header(&head, "authorization").is_some();
+    if authed && let Some(status) = w.reject_auth.get() {
+        s.write_plain(format!("HTTP/1.1 {status} No\r\nContent-Length: 0\r\n\r\n").as_bytes());
+        let _ = s.fill().await;
+        return;
+    }
+    upgrade_ok(&mut s, &head);
+    if authed && w.drop_auth.get() {
+        s.flush();
+        return; // vanish without close_notify
+    }
+    let mut pushes = if authed {
+        w.pushes.borrow_mut().take()
+    } else {
+        None
+    };
+    loop {
+        let next = {
+            let read = s.read_msg();
+            futures::pin_mut!(read);
+            match pushes.as_mut() {
+                Some(p) => {
+                    let push = p.next();
+                    match futures::future::select(read, push).await {
+                        futures::future::Either::Left((m, _)) => Ok(m),
+                        futures::future::Either::Right((p, _)) => Err(p),
+                    }
+                }
+                None => Ok(read.await),
+            }
+        };
+        match next {
+            Ok(None) => return,
+            Ok(Some(m)) => {
+                if let Some(r) = m.request {
+                    answer(&w, &mut s, r);
+                } else if let Some(r) = m.response {
+                    w.acks.borrow_mut().push((r.id.unwrap(), r.status.unwrap()));
+                }
+            }
+            Err(Some(p)) => s.send_msg(WebSocketMessage {
+                r#type: Some(1),
+                request: Some(p),
+                response: None,
+            }),
+            Err(None) => pushes = None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Factory {
+    world: Rc<World>,
+    clock: FakeClock,
+    pki: Rc<Pki>,
+    spawner: LocalSpawner,
+}
+
+#[async_trait(?Send)]
+impl TransportFactory for Factory {
+    type Transport = Pipe;
+    async fn open(&self, host: &str) -> Result<Pipe, CoreError> {
+        self.world
+            .opens
+            .borrow_mut()
+            .push((host.to_owned(), self.clock.now_ms()));
+        if self.world.fail_opens.get() > 0 {
+            self.world.fail_opens.set(self.world.fail_opens.get() - 1);
+            return Err(CoreError::Network("relay refused".into()));
+        }
+        let (c, s) = pipe();
+        let srv = FakeServer::new(&self.pki, s);
+        self.spawner
+            .spawn_local(server(self.world.clone(), srv))
+            .unwrap();
+        Ok(c)
+    }
+}
+
+type C = Client<MemoryBackend, Factory, FakeClock>;
+
+struct Env {
+    world: Rc<World>,
+    clock: FakeClock,
+    factory: Factory,
+    backend: MemoryBackend,
+}
+
+fn env() -> (LocalPool, Env) {
+    let pool = LocalPool::new();
+    let world = Rc::new(World::default());
+    let clock = FakeClock::default();
+    clock.advance(T0);
+    let factory = Factory {
+        world: world.clone(),
+        clock: clock.clone(),
+        pki: Rc::new(make_pki(CHAT_HOST)),
+        spawner: pool.spawner(),
+    };
+    let e = Env {
+        world,
+        clock,
+        factory,
+        backend: MemoryBackend::new(),
+    };
+    (pool, e)
+}
+
+impl Env {
+    fn roots(&self) -> Roots {
+        Roots::Custom(vec![self.factory.pki.ca_der.clone()])
+    }
+
+    async fn create(&self) -> C {
+        let c = Client::create_with_params(
+            self.backend.clone(),
+            self.factory.clone(),
+            self.clock.clone(),
+            PASS,
+            TEST_PARAMS,
+        )
+        .await
+        .unwrap();
+        c.set_test_roots(self.roots());
+        c
+    }
+}
+
+/// The primary device's side of linking.
+struct Phone {
+    aci: Aci,
+    aci_bytes: [u8; 16],
+    pni_bytes: [u8; 16],
+    aci_identity: IdentityKeyPair,
+    pni_identity: IdentityKeyPair,
+}
+
+impl Phone {
+    fn new() -> Self {
+        let mut a = [0u8; 16];
+        let mut b = [0u8; 16];
+        SystemRng.fill_bytes(&mut a);
+        SystemRng.fill_bytes(&mut b);
+        Self {
+            aci: Aci::from_uuid_bytes(a),
+            aci_bytes: a,
+            pni_bytes: b,
+            aci_identity: IdentityKeyPair::generate(&mut SystemRng),
+            pni_identity: IdentityKeyPair::generate(&mut SystemRng),
+        }
+    }
+
+    /// Encrypt the ProvisionMessage to the public key in the link URL.
+    fn envelope_for(&self, url: &str) -> Vec<u8> {
+        let q = url.split_once('?').unwrap().1;
+        let pub_key = q
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("pub_key="))
+            .unwrap();
+        let pub_key = percent_encoding::percent_decode_str(pub_key)
+            .decode_utf8()
+            .unwrap()
+            .replace(' ', "+");
+        let key: [u8; 33] = STANDARD.decode(pub_key).unwrap().try_into().unwrap();
+        let msg = crate::provision::proto::ProvisionMessage {
+            aci_identity_key_public: Some(self.aci_identity.public_key().serialize().to_vec()),
+            aci_identity_key_private: Some(self.aci_identity.private_key().serialize()),
+            pni_identity_key_public: Some(self.pni_identity.public_key().serialize().to_vec()),
+            pni_identity_key_private: Some(self.pni_identity.private_key().serialize()),
+            aci_binary: Some(self.aci_bytes.to_vec()),
+            pni_binary: Some(self.pni_bytes.to_vec()),
+            number: Some("+4915112345678".into()),
+            provisioning_code: Some("code-123".into()),
+            user_agent: Some("OWA".into()),
+            profile_key: Some(vec![7; 32]),
+            read_receipts: Some(true),
+            master_key: Some(vec![9; 32]),
+            account_entropy_pool: Some("a".repeat(64)),
+            ..Default::default()
+        };
+        libsignal_provisioning::encrypt_provision_message(
+            &mut SystemRng,
+            &key,
+            &msg.encode_to_vec(),
+        )
+        .unwrap()
+    }
+}
+
+/// Run the whole link flow; returns the client and the phone.
+async fn link(e: &Env) -> (C, Phone) {
+    let phone = Phone::new();
+    *e.world.our_identity.borrow_mut() =
+        Some(STANDARD_NO_PAD.encode(phone.aci_identity.identity_key().serialize()));
+    *e.world.link_answer.borrow_mut() = Some((
+        200,
+        json!({"uuid": phone.aci.service_id_string(),
+               "pni": uuid::Uuid::from_bytes(phone.pni_bytes).to_string(),
+               "deviceId": OUR_DEVICE}),
+    ));
+    let (tx, rx) = mpsc::unbounded();
+    *e.world.envelopes.borrow_mut() = Some(rx);
+    let client = e.create().await;
+    assert!(!client.is_linked());
+    let urls = RefCell::new(vec![]);
+    let on_url = |u: &str| {
+        urls.borrow_mut().push(u.to_owned());
+        tx.unbounded_send(phone.envelope_for(u)).unwrap();
+    };
+    client.start_linking("My Browser", &on_url).await.unwrap();
+    // provisioning, link (unauthenticated), key upload (authenticated)
+    assert_eq!(e.world.opens.borrow().len(), 3);
+    let urls = urls.into_inner();
+    assert_eq!(urls.len(), 1);
+    assert!(urls[0].starts_with("sgnl://linkdevice?uuid=prov-addr&pub_key="));
+    (client, phone)
+}
+
+fn auth_head(w: &World) -> Option<String> {
+    w.heads
+        .borrow()
+        .iter()
+        .rev()
+        .find(|h| header(h, "authorization").is_some())
+        .cloned()
+}
+
+fn events_sink() -> (EventSink, Rc<RefCell<Vec<Value>>>) {
+    let got: Rc<RefCell<Vec<Value>>> = Rc::default();
+    let g = got.clone();
+    let sink: EventSink = Rc::new(move |s: String| {
+        g.borrow_mut().push(serde_json::from_str(&s).unwrap());
+    });
+    (sink, got)
+}
+
+/// A contact that sends us a real encrypted message, using our uploaded keys.
+struct Alice {
+    aci: Aci,
+    sender: crate::send::Sender<MemoryBackend, AliceNet>,
+    net: Rc<RefCell<AliceState>>,
+}
+
+#[derive(Default)]
+struct AliceState {
+    keys_json: Value,
+    put: Option<Value>,
+}
+
+struct AliceNet(Rc<RefCell<AliceState>>);
+
+#[async_trait(?Send)]
+impl Requester for AliceNet {
+    async fn request(
+        &self,
+        verb: &str,
+        path: &str,
+        _headers: Vec<String>,
+        body: Option<Vec<u8>>,
+    ) -> Result<crate::chat::Response, CoreError> {
+        let r = |status: u16, body: Vec<u8>| {
+            Ok(crate::chat::Response {
+                status,
+                headers: vec![],
+                body,
+            })
+        };
+        let mut st = self.0.borrow_mut();
+        match verb {
+            "GET" if path.ends_with("/*") && !st.keys_json.is_null() => {
+                let j = std::mem::take(&mut st.keys_json);
+                r(200, j.to_string().into_bytes())
+            }
+            "GET" => r(404, vec![]),
+            _ => {
+                st.put = Some(serde_json::from_slice(&body.unwrap()).unwrap());
+                r(200, b"{}".to_vec())
+            }
+        }
+    }
+}
+
+impl Alice {
+    async fn new() -> Self {
+        let store = Rc::new(
+            EncryptedStore::create_with(MemoryBackend::new(), "x", TEST_PARAMS)
+                .await
+                .unwrap(),
+        );
+        let identity = IdentityKeyPair::generate(&mut SystemRng);
+        let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, 4321);
+        let aci = random_aci();
+        let receiver = Rc::new(Receiver::new(store, aci, 1, stores.clone(), None).unwrap());
+        let net = Rc::new(RefCell::new(AliceState::default()));
+        let sender =
+            crate::send::Sender::new(receiver, stores, aci, 1, [3; 32], AliceNet(net.clone()))
+                .unwrap();
+        Self { aci, sender, net }
+    }
+
+    /// Encrypt `text` to our device with the keys the client uploaded and
+    /// return the server push (`PUT /api/v1/message`).
+    async fn message_to(&self, w: &World, phone: &Phone, text: &str, ts: u64) -> Vec<u8> {
+        let link: Value =
+            serde_json::from_slice(&w.requests_to("PUT", "/v1/devices/link")[0].1).unwrap();
+        let upload: Value =
+            serde_json::from_slice(&w.requests_to("PUT", "/v2/keys?identity=aci")[0].1).unwrap();
+        self.net.borrow_mut().keys_json = json!({
+            "identityKey": STANDARD.encode(phone.aci_identity.identity_key().serialize()),
+            "devices": [{
+                "deviceId": OUR_DEVICE,
+                "registrationId": link["accountAttributes"]["registrationId"],
+                "preKey": upload["preKeys"][0],
+                "signedPreKey": link["aciSignedPreKey"],
+                "pqPreKey": upload["pqPreKeys"][0],
+            }],
+        });
+        let to = phone.aci.service_id_string();
+        self.sender.send_text(&to, text, ts).await.unwrap();
+        let put = self.net.borrow_mut().put.take().unwrap();
+        let m = &put["messages"][0];
+        assert_eq!(m["destinationDeviceId"], OUR_DEVICE);
+        sp::Envelope {
+            r#type: Some(m["type"].as_i64().unwrap() as i32),
+            source_service_id: Some(self.aci.service_id_string()),
+            source_device_id: Some(1),
+            destination_service_id: Some(to),
+            client_timestamp: Some(ts),
+            content: Some(STANDARD.decode(m["content"].as_str().unwrap()).unwrap()),
+            server_timestamp: Some(ts + 5),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+}
+
+fn spawn_run(
+    pool: &LocalPool,
+    run: futures::future::LocalBoxFuture<'static, ()>,
+) -> Rc<Cell<bool>> {
+    let done = Rc::new(Cell::new(false));
+    let d = done.clone();
+    pool.spawner()
+        .spawn_local(async move {
+            run.await;
+            d.set(true);
+        })
+        .unwrap();
+    done
+}
+
+#[test]
+fn link_flow_end_to_end_with_fake_server() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    assert!(client.is_linked());
+
+    // Link request: unauthenticated socket, link credentials in the request.
+    let heads = w.heads.borrow().clone();
+    assert!(heads[0].starts_with("GET /v1/websocket/provisioning/ HTTP/1.1"));
+    let link_head = &heads[1];
+    assert!(
+        link_head.starts_with("GET /v1/websocket/ HTTP/1.1"),
+        "{link_head}"
+    );
+    assert!(header(link_head, "authorization").is_none());
+    for h in &heads {
+        assert_eq!(header(h, "user-agent").as_deref(), Some(USER_AGENT));
+    }
+    let (lh, lb) = w.requests_to("PUT", "/v1/devices/link").remove(0);
+    let auth = lh
+        .iter()
+        .find_map(|h| h.strip_prefix("authorization:"))
+        .expect("link auth header");
+    let raw = STANDARD
+        .decode(auth.trim().strip_prefix("Basic ").unwrap())
+        .unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    let (user, password) = raw.split_once(':').unwrap();
+    assert_eq!(user, phone.aci.service_id_string());
+    assert_eq!(password.len(), 22);
+    let lb: Value = serde_json::from_slice(&lb).unwrap();
+    assert_eq!(lb["verificationCode"], "code-123");
+    assert!(lb["accountAttributes"]["name"].is_string());
+    assert!(lb["pniSignedPreKey"].is_object());
+
+    // One-time keys uploaded for both identities over an authenticated socket.
+    for id in ["aci", "pni"] {
+        let ups = w.requests_to("PUT", &format!("/v2/keys?identity={id}"));
+        assert_eq!(ups.len(), 1, "{id}");
+        let b: Value = serde_json::from_slice(&ups[0].1).unwrap();
+        assert_eq!(b["preKeys"].as_array().unwrap().len(), 100);
+        assert_eq!(b["pqPreKeys"].as_array().unwrap().len(), 100);
+    }
+    let head = auth_head(&w).expect("authenticated socket");
+    let expected = format!(
+        "Basic {}",
+        STANDARD.encode(format!(
+            "{}.{OUR_DEVICE}:{password}",
+            phone.aci.service_id_string()
+        ))
+    );
+    assert_eq!(header(&head, "authorization"), Some(expected));
+    assert_eq!(
+        header(&head, "x-signal-receive-stories").as_deref(),
+        Some("false")
+    );
+
+    // Connect, receive one message from Alice.
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // Sync requests (contacts, configuration, blocked) went to our own
+    // account; the AEP is present so there is no keys request.
+    let own = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    assert_eq!(w.requests_to("GET", &own).len(), 3);
+    assert_eq!(w.requests_to("GET", "/v2/keys?identity=aci").len(), 1);
+
+    let alice = pool.run_until(Alice::new());
+    let env_bytes = pool.run_until(alice.message_to(&w, &phone, "hello from alice", T0 + 10));
+    let push = |id: u64, path: &str, body: Option<Vec<u8>>, headers: Vec<String>| {
+        push_tx
+            .unbounded_send(WebSocketRequestMessage {
+                verb: Some("PUT".into()),
+                path: Some(path.into()),
+                body,
+                headers,
+                id: Some(id),
+            })
+            .unwrap();
+    };
+    push(
+        4242,
+        "/api/v1/message",
+        Some(env_bytes),
+        vec![format!("X-Signal-Timestamp:{}", T0 + 20)],
+    );
+    push(4243, "/api/v1/queue/empty", None, vec![]);
+    pool.run_until_stalled();
+    assert_eq!(*w.acks.borrow(), vec![(4242, 200), (4243, 200)]);
+    let ev = events.borrow().clone();
+    let added: Vec<&Value> = ev.iter().filter(|e| e["type"] == "messageAdded").collect();
+    assert_eq!(added.len(), 1, "{ev:?}");
+    assert_eq!(added[0]["message"]["body"], "hello from alice");
+    assert_eq!(ev.last().unwrap(), &json!({"type": "queueEmpty"}));
+    let alice_id = alice.aci.service_id_string();
+    let convs: Value =
+        serde_json::from_str(&pool.run_until(client.conversations()).unwrap()).unwrap();
+    assert_eq!(convs[0]["id"], alice_id);
+    let msgs: Value = serde_json::from_str(
+        &pool
+            .run_until(client.messages(&alice_id, u64::MAX, 10))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(msgs[0]["body"], "hello from alice");
+    let none: Value = serde_json::from_str(
+        &pool
+            .run_until(client.messages(&alice_id, T0 + 10, 10))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(none, json!([]));
+
+    // A note to self: delivered (no other devices), events emitted.
+    let before = events.borrow().len();
+    let me = phone.aci.service_id_string();
+    let sent: Value =
+        serde_json::from_str(&pool.run_until(client.send_text(&me, "note")).unwrap()).unwrap();
+    assert_eq!(sent["message"]["body"], "note");
+    assert_eq!(sent["message"]["status"], "sent");
+    assert_eq!(sent["syncOk"], true);
+    assert!(
+        events.borrow()[before..]
+            .iter()
+            .any(|e| e["type"] == "messageAdded" && e["message"]["body"] == "note")
+    );
+
+    pool.run_until(client.lock());
+    pool.run_until_stalled();
+    assert!(done.get(), "connection loop ended on lock");
+    assert!(pool.run_until(client.conversations()).is_err());
+
+    // The account survives a restart.
+    let again = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    assert!(again.is_linked());
+}
+
+#[test]
+fn reconnects_with_backoff_after_drop() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone) = pool.run_until(link(&e));
+    let start = e.clock.now_ms();
+    let base = w.opens.borrow().len();
+    w.fail_opens.set(2);
+    w.drop_auth.set(true);
+    let (sink, _events) = events_sink();
+    let done = spawn_run(&pool, client.connect(sink).unwrap());
+    let times = |w: &World| -> Vec<u64> {
+        w.opens.borrow()[base..]
+            .iter()
+            .map(|(_, t)| t - start)
+            .collect()
+    };
+    pool.run_until_stalled();
+    assert_eq!(times(&w), vec![0]); // refused
+    e.clock.advance(999);
+    pool.run_until_stalled();
+    assert_eq!(times(&w), vec![0]);
+    e.clock.advance(1);
+    pool.run_until_stalled();
+    assert_eq!(times(&w), vec![0, 1000]); // refused again: 2 s next
+    e.clock.advance(1999);
+    pool.run_until_stalled();
+    assert_eq!(times(&w), vec![0, 1000]);
+    e.clock.advance(1);
+    pool.run_until_stalled();
+    // Connected, then dropped by the server: back to 1 s.
+    assert_eq!(times(&w), vec![0, 1000, 3000]);
+    e.clock.advance(1000);
+    pool.run_until_stalled();
+    assert_eq!(times(&w), vec![0, 1000, 3000, 4000]);
+    assert!(!done.get());
+    pool.run_until(client.lock());
+    pool.run_until_stalled();
+    assert!(done.get());
+    e.clock.advance(120_000);
+    pool.run_until_stalled();
+    assert_eq!(times(&w).len(), 4, "no reconnect after lock");
+}
+
+#[test]
+fn auth_401_emits_unlinked_and_stops() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone) = pool.run_until(link(&e));
+    w.reject_auth.set(Some(401));
+    let base = w.opens.borrow().len();
+    let (sink, events) = events_sink();
+    let done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(*events.borrow(), vec![json!({"type": "unlinked"})]);
+    assert!(done.get(), "loop stopped");
+    assert!(!client.is_linked());
+    e.clock.advance(300_000);
+    pool.run_until_stalled();
+    assert_eq!(w.opens.borrow().len(), base + 1, "no reconnect");
+    // Store wiped; the client refuses work.
+    assert!(!pool.run_until(C::is_initialized(&e.backend)).unwrap());
+    assert!(pool.run_until(client.conversations()).is_err());
+    assert!(pool.run_until(client.send_text("x", "y")).is_err());
+    let (sink, _) = events_sink();
+    assert!(client.connect(sink).is_err());
+}
+
+#[test]
+fn prekeys_refilled_when_low() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone) = pool.run_until(link(&e));
+    let first: Value =
+        serde_json::from_slice(&w.requests_to("PUT", "/v2/keys?identity=aci")[0].1).unwrap();
+    w.counts.borrow_mut().insert("aci".into(), (9, 10));
+    w.counts.borrow_mut().insert("pni".into(), (10, 3));
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    assert_eq!(w.requests_to("GET", "/v2/keys?identity=aci").len(), 1);
+    assert_eq!(w.requests_to("GET", "/v2/keys?identity=pni").len(), 1);
+    // ACI: EC low only -> 100 EC keys continuing the id sequence, no Kyber.
+    let ups = w.requests_to("PUT", "/v2/keys?identity=aci");
+    assert_eq!(ups.len(), 2);
+    let b: Value = serde_json::from_slice(&ups[1].1).unwrap();
+    let ec = b["preKeys"].as_array().unwrap();
+    assert_eq!(ec.len(), 100);
+    assert!(b.get("pqPreKeys").is_none(), "{b}");
+    let last_first = first["preKeys"][99]["keyId"].as_u64().unwrap();
+    assert_eq!(
+        ec[0]["keyId"].as_u64().unwrap(),
+        (last_first + 1) & 0xff_ffff
+    );
+    // PNI: Kyber low only.
+    let ups = w.requests_to("PUT", "/v2/keys?identity=pni");
+    assert_eq!(ups.len(), 2);
+    let b: Value = serde_json::from_slice(&ups[1].1).unwrap();
+    assert!(b.get("preKeys").is_none(), "{b}");
+    assert_eq!(b["pqPreKeys"].as_array().unwrap().len(), 100);
+    // Nothing more once the counts are fine again.
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn tunnel_url_encodes_host() {
+    assert_eq!(
+        tunnel_url("wss://relay.example/", "chat.signal.org"),
+        "wss://relay.example/tunnel?host=chat.signal.org&port=443"
+    );
+    assert_eq!(
+        tunnel_url("wss://r", "a b&c"),
+        "wss://r/tunnel?host=a+b%26c&port=443"
+    );
+}
+
+#[test]
+fn qr_matrix_is_square_and_binary() {
+    let (size, modules) = qr_matrix("sgnl://linkdevice?uuid=x&pub_key=y").unwrap();
+    assert!(size >= 21);
+    assert_eq!(modules.len(), size * size);
+    assert!(modules.iter().all(|m| *m <= 1));
+    // Finder pattern: top-left corner module is dark.
+    assert_eq!(modules[0], 1);
+}
+
+#[test]
+fn locked_client_refuses_work() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    assert!(pool.run_until(C::is_initialized(&e.backend)).unwrap());
+    // Not linked yet: nothing to connect.
+    let (sink, _) = events_sink();
+    assert!(client.connect(sink).is_err());
+    assert_eq!(pool.run_until(client.conversations()).unwrap(), "[]");
+    pool.run_until(client.lock());
+    assert!(pool.run_until(client.conversations()).is_err());
+    // Wrong passphrase.
+    let r = pool.run_until(Client::unlock(
+        e.backend.clone(),
+        e.factory.clone(),
+        e.clock.clone(),
+        "wrong",
+    ));
+    assert!(matches!(r.err(), Some(CoreError::BadPassphrase)));
+}

@@ -38,12 +38,17 @@ percent-encoding = "2"
 uuid = "1.5"
 # Backs SystemRng (rand_core 0.9 CryptoRng) on every target.
 getrandom03 = { package = "getrandom", version = "0.3" }
+# QR matrix for the link URL (rendered by the UI; no image features).
+qrcode = { version = "0.14", default-features = false }
 
 # rand 0.8 / aes-gcm / argon2 all use rand_core 0.6 -> getrandom 0.2, which needs
 # the `js` feature to build for wasm32-unknown-unknown (browser crypto.getRandomValues).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
 js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["BinaryType", "CloseEvent", "Event", "MessageEvent", "WebSocket"] }
 # libsignal pulls getrandom 0.3 (via rand_core/rand 0.9) and 0.4 (via RustCrypto
 # crypto-common 0.2); on wasm32-unknown-unknown both need their `wasm_js` feature.
 # 0.3.4: the feature alone selects the backend (the --cfg getrandom_backend flag is
@@ -60,6 +65,12 @@ futures = { version = "0.3", features = ["executor"] }
 rcgen = "0.14"
 rand09 = { package = "rand", version = "0.9" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+# Rust >= 1.87 emits bulk-memory/sign-ext/nontrapping-fptoint/reference-types by
+# default; wasm-pack's bundled wasm-opt may predate some of them, so it is not
+# run (size optimisation is a later concern; the build must be reproducible).
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
 
 [build-dependencies]
 prost-build = "0.14"

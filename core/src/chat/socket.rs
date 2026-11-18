@@ -167,7 +167,8 @@ async fn flush<T: Transport>(tls: &mut TlsStream, transport: &T) -> Result<(), C
 /// Handshake over `transport` and return the handle plus the driver future.
 ///
 /// There is no handshake timeout here: the caller should race this future
-/// against a [`Clock`] timer and drop it on expiry.
+/// against a [`Clock`] timer and drop it on expiry. A 401/403 answer to the
+/// upgrade is [`CoreError::AuthFailed`].
 pub async fn connect<T: Transport, C: Clock + 'static>(
     transport: T,
     clock: C,
@@ -222,6 +223,9 @@ async fn connect_inner<T: Transport, C: Clock + 'static>(
         }
     };
     flush(&mut tls, &transport).await?;
+    if matches!(resp.status, 401 | 403) {
+        return Err(CoreError::AuthFailed(resp.status));
+    }
     ws::verify_accept(&resp, &key)?;
     let mut codec = Codec::new();
     let surplus = parser.take_remaining();

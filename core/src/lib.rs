@@ -2,6 +2,7 @@
 
 pub mod account;
 pub mod chat;
+pub mod client;
 pub mod model;
 pub mod net;
 pub mod provision;
@@ -9,6 +10,8 @@ pub mod receive;
 pub mod send;
 pub mod store;
 pub mod stores;
+#[cfg(test)]
+mod testutil;
 
 /// Errors surfaced by the core library.
 #[derive(Debug, thiserror::Error)]
@@ -21,6 +24,10 @@ pub enum CoreError {
     Protocol(String),
     #[error("network error: {0}")]
     Network(String),
+    /// The server rejected our credentials (HTTP 401/403 on the WebSocket
+    /// upgrade): the device was unlinked or its password is wrong.
+    #[error("authentication rejected (HTTP {0})")]
+    AuthFailed(u16),
 }
 
 #[cfg(test)]

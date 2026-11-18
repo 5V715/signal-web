@@ -386,8 +386,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             }
         }
 
-        let mut padding = vec![0u8; 1 + (SystemRng.next_u32() & 0x1ff) as usize];
-        SystemRng.fill_bytes(&mut padding);
+        let padding = sync_padding();
         let sync = sp::Content {
             content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
                 content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
@@ -420,6 +419,36 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             events,
             persist_error,
         })
+    }
+
+    /// Ask our other devices (the primary) for a sync of `kind` (Desktop
+    /// `getRequest*SyncMessage`: a padded `SyncMessage.Request` sent to our
+    /// own ACI). Having no other device is not an error. Nothing is stored.
+    pub async fn request_sync(
+        &self,
+        kind: sp::sync_message::request::Type,
+        now_ms: u64,
+    ) -> Result<(), CoreError> {
+        let content = sp::Content {
+            content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+                content: Some(sp::sync_message::Content::Request(
+                    sp::sync_message::Request {
+                        r#type: Some(kind as i32),
+                    },
+                )),
+                padding: Some(sync_padding()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let _guard = self.receiver.aci_lock().lock().await;
+        if self.receiver.is_wiped() {
+            return Err(CoreError::Storage("store wiped (unlinked)".into()));
+        }
+        let ts = now_ms.max(self.last_ts.get() + 1);
+        self.last_ts.set(ts);
+        let own = self.our_name();
+        self.send_to(&own, &content, ts, now_ms, true).await
     }
 
     /// Encrypt `content` for every device of `sid` and deliver it, handling
@@ -620,6 +649,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             )
             .await
     }
+}
+
+/// Desktop `padSyncMessage`: 1..=512 random bytes.
+fn sync_padding() -> Vec<u8> {
+    let mut padding = vec![0u8; 1 + (SystemRng.next_u32() & 0x1ff) as usize];
+    SystemRng.fill_bytes(&mut padding);
+    padding
 }
 
 fn is_identity_changed(e: &CoreError) -> bool {
