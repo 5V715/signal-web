@@ -7,10 +7,19 @@
 //! Every step consumes its state, so a failed handshake cannot be resumed.
 
 use crate::{NOISE_PATTERN, PROLOGUE_LABEL, PairOffer, SAS_INFO, frame::MAX_PLAINTEXT};
+use chacha20poly1305::{
+    ChaCha20Poly1305, KeyInit,
+    aead::{AeadInPlace, generic_array::GenericArray},
+};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use hkdf::Hkdf;
 use sha2::Sha256;
-use snow::{Builder, HandshakeState, TransportState};
+use snow::{
+    Builder, Error as SnowError, HandshakeState, TransportState,
+    params::{CipherChoice, DHChoice, HashChoice},
+    resolvers::{BoxedCryptoResolver, CryptoResolver, DefaultResolver},
+    types::{Cipher, Dh, Hash, Random},
+};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -40,8 +49,153 @@ pub enum NoiseError {
 
 type Result<T> = core::result::Result<T, NoiseError>;
 
+/// Derive the X25519 public key. `mul_base_clamped` takes the secret by value,
+/// so one copy of it lives on the stack for the call and is not wiped; this is
+/// a short-lived, unavoidable copy (the caller's `Zeroizing` owns the real one).
 fn public_of(secret: &[u8; 32]) -> [u8; 32] {
     MontgomeryPoint::mul_base_clamped(*secret).to_bytes()
+}
+
+/// Resolver that keeps snow's default primitives but wipes DH private keys and
+/// ChaChaPoly keys on drop (snow 0.9 does not).
+struct ZeroizingResolver;
+
+impl CryptoResolver for ZeroizingResolver {
+    fn resolve_rng(&self) -> Option<Box<dyn Random>> {
+        DefaultResolver.resolve_rng()
+    }
+    fn resolve_dh(&self, choice: &DHChoice) -> Option<Box<dyn Dh>> {
+        match choice {
+            DHChoice::Curve25519 => Some(Box::new(ZDh25519 {
+                privkey: Zeroizing::new([0; 32]),
+                pubkey: [0; 32],
+            })),
+            _ => None,
+        }
+    }
+    fn resolve_hash(&self, choice: &HashChoice) -> Option<Box<dyn Hash>> {
+        DefaultResolver.resolve_hash(choice)
+    }
+    fn resolve_cipher(&self, choice: &CipherChoice) -> Option<Box<dyn Cipher>> {
+        match choice {
+            CipherChoice::ChaChaPoly => Some(Box::new(ZChaChaPoly {
+                key: Zeroizing::new([0; 32]),
+            })),
+            _ => None,
+        }
+    }
+}
+
+struct ZDh25519 {
+    privkey: Zeroizing<[u8; 32]>,
+    pubkey: [u8; 32],
+}
+
+impl ZDh25519 {
+    fn set_priv(&mut self, bytes: [u8; 32]) {
+        *self.privkey = bytes;
+        self.pubkey = public_of(&self.privkey);
+    }
+}
+
+impl Dh for ZDh25519 {
+    fn name(&self) -> &'static str {
+        "25519"
+    }
+    fn pub_len(&self) -> usize {
+        32
+    }
+    fn priv_len(&self) -> usize {
+        32
+    }
+    fn set(&mut self, privkey: &[u8]) {
+        let mut b = Zeroizing::new([0u8; 32]);
+        let n = privkey.len().min(32);
+        b[..n].copy_from_slice(&privkey[..n]);
+        self.set_priv(*b);
+    }
+    fn generate(&mut self, rng: &mut dyn Random) {
+        let mut b = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(&mut *b);
+        self.set_priv(*b);
+    }
+    fn pubkey(&self) -> &[u8] {
+        &self.pubkey
+    }
+    fn privkey(&self) -> &[u8] {
+        &*self.privkey
+    }
+    fn dh(&self, pubkey: &[u8], out: &mut [u8]) -> core::result::Result<(), SnowError> {
+        let pk: [u8; 32] = pubkey
+            .get(..32)
+            .and_then(|p| p.try_into().ok())
+            .ok_or(SnowError::Dh)?;
+        let shared = Zeroizing::new(MontgomeryPoint(pk).mul_clamped(*self.privkey).to_bytes());
+        out.get_mut(..32)
+            .ok_or(SnowError::Dh)?
+            .copy_from_slice(&*shared);
+        Ok(())
+    }
+}
+
+struct ZChaChaPoly {
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl ZChaChaPoly {
+    /// `ChaCha20Poly1305` zeroizes its key copy on drop (ZeroizeOnDrop), so this temporary is wiped.
+    fn aead(&self) -> ChaCha20Poly1305 {
+        ChaCha20Poly1305::new(GenericArray::from_slice(&*self.key))
+    }
+    fn nonce(n: u64) -> [u8; 12] {
+        let mut b = [0u8; 12];
+        b[4..].copy_from_slice(&n.to_le_bytes());
+        b
+    }
+}
+
+impl Cipher for ZChaChaPoly {
+    fn name(&self) -> &'static str {
+        "ChaChaPoly"
+    }
+    fn set(&mut self, key: &[u8]) {
+        let n = key.len().min(32);
+        self.key[..n].copy_from_slice(&key[..n]);
+    }
+    fn encrypt(&self, nonce: u64, authtext: &[u8], plaintext: &[u8], out: &mut [u8]) -> usize {
+        let n = plaintext.len();
+        out[..n].copy_from_slice(plaintext);
+        let tag = self
+            .aead()
+            .encrypt_in_place_detached(&Self::nonce(nonce).into(), authtext, &mut out[..n])
+            .expect("ChaCha20-Poly1305 encryption cannot fail for in-bounds buffers");
+        out[n..n + TAG_LEN].copy_from_slice(&tag);
+        n + TAG_LEN
+    }
+    fn decrypt(
+        &self,
+        nonce: u64,
+        authtext: &[u8],
+        ciphertext: &[u8],
+        out: &mut [u8],
+    ) -> core::result::Result<usize, SnowError> {
+        let n = ciphertext
+            .len()
+            .checked_sub(TAG_LEN)
+            .ok_or(SnowError::Decrypt)?;
+        out.get_mut(..n)
+            .ok_or(SnowError::Decrypt)?
+            .copy_from_slice(&ciphertext[..n]);
+        self.aead()
+            .decrypt_in_place_detached(
+                &Self::nonce(nonce).into(),
+                authtext,
+                &mut out[..n],
+                ciphertext[n..].into(),
+            )
+            .map_err(|_| SnowError::Decrypt)?;
+        Ok(n)
+    }
 }
 
 fn prologue(offer: &PairOffer) -> Vec<u8> {
@@ -53,9 +207,18 @@ fn prologue(offer: &PairOffer) -> Vec<u8> {
 }
 
 fn state(secret: &[u8; 32], offer: &PairOffer, initiator: bool) -> Result<HandshakeState> {
+    state_with(Box::new(ZeroizingResolver), secret, offer, initiator)
+}
+
+fn state_with(
+    resolver: BoxedCryptoResolver,
+    secret: &[u8; 32],
+    offer: &PairOffer,
+    initiator: bool,
+) -> Result<HandshakeState> {
     let params = NOISE_PATTERN.parse().map_err(|_| NoiseError::Handshake)?;
     let prologue = prologue(offer);
-    let b = Builder::new(params)
+    let b = Builder::with_resolver(params, resolver)
         .prologue(&prologue)
         .local_private_key(secret);
     if initiator {
@@ -110,6 +273,49 @@ fn into_session(hs: HandshakeState) -> Result<Session> {
         sas,
         remote_static: remote,
     })
+}
+
+/// A fresh browser keypair together with the offer that advertises it.
+///
+/// The browser key MUST be generated fresh for every offer (every QR) and never
+/// persisted: it is the browser's Noise static and its public half is what the
+/// vault pins. Reuse would let an old QR or leaked key impersonate the browser.
+pub struct PairKeys {
+    offer: PairOffer,
+    secret: Zeroizing<[u8; 32]>,
+}
+
+impl core::fmt::Debug for PairKeys {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PairKeys")
+            .field("offer", &self.offer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PairKeys {
+    /// Generate a fresh X25519 keypair from the OS RNG and build the offer for it.
+    pub fn generate(relay_url: String, mailbox_id: [u8; 16]) -> Result<Self> {
+        let mut rng = DefaultResolver.resolve_rng().ok_or(NoiseError::Handshake)?;
+        let mut secret = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(&mut *secret);
+        let offer = PairOffer {
+            relay_url,
+            mailbox_id,
+            browser_eph_pub: public_of(&secret),
+        };
+        Ok(Self { offer, secret })
+    }
+
+    /// The offer to encode as the QR.
+    pub fn offer(&self) -> &PairOffer {
+        &self.offer
+    }
+
+    /// Begin the handshake with these keys; returns the initiator and Noise message 1.
+    pub fn into_initiator(self) -> Result<(Initiator, Vec<u8>)> {
+        Initiator::new(&self.offer, *self.secret)
+    }
 }
 
 /// Browser side. The static key is the per-session key whose public half is in the QR.
@@ -214,6 +420,10 @@ impl ResponderAwaitingMsg3 {
 }
 
 /// Established transport. Any error poisons it permanently.
+///
+/// Browser side: until the vault reports `Approved`, the only request that may
+/// be sent is `OpenSession`; the layer above this one enforces that. A `Session`
+/// proves only that the peer holds the pinned key, not that the user approved.
 pub struct Session {
     transport: Option<TransportState>,
     sas: String,
@@ -343,7 +553,8 @@ mod tests {
 
     #[test]
     fn sas_format_is_zero_padded_and_pinned() {
-        // Pin the derivation against an independent HKDF computation.
+        // Known answer, computed independently (Python `cryptography` HKDF).
+        assert_eq!(sas_from_hash(&[0u8; 32]), "200882");
         let hash = [0u8; 32];
         let hk = Hkdf::<Sha256>::new(None, &hash);
         let mut okm = [0u8; 4];
@@ -351,6 +562,56 @@ mod tests {
         let want = format!("{:06}", u32::from_be_bytes(okm) % 1_000_000);
         assert_eq!(sas_from_hash(&hash), want);
         assert_eq!(sas_from_hash(&hash).len(), 6);
+    }
+
+    /// Run the handshake with the initiator and responder each on a chosen resolver.
+    fn handshake_with(init_zero: bool, resp_zero: bool) -> Result<(Session, Session)> {
+        let pick = |z: bool| -> BoxedCryptoResolver {
+            if z {
+                Box::new(ZeroizingResolver)
+            } else {
+                Box::new(DefaultResolver)
+            }
+        };
+        let (b, v) = (secret(1), secret(2));
+        let offer = offer_for(&b, 7);
+        let mut i = state_with(pick(init_zero), &b, &offer, true)?;
+        let mut r = state_with(pick(resp_zero), &v, &offer, false)?;
+        let m1 = write(&mut i)?;
+        read(&mut r, &m1)?;
+        let m2 = write(&mut r)?;
+        read(&mut i, &m2)?;
+        let m3 = write(&mut i)?;
+        read(&mut r, &m3)?;
+        Ok((into_session(i)?, into_session(r)?))
+    }
+
+    #[test]
+    fn zeroizing_resolver_interoperates_with_default() {
+        for (a, b) in [(true, false), (false, true), (true, true)] {
+            let (mut bs, mut vs) = handshake_with(a, b).unwrap();
+            assert_eq!(bs.sas(), vs.sas());
+            let f = bs.encrypt(b"ping").unwrap();
+            assert_eq!(vs.decrypt(&f).unwrap(), b"ping");
+            let f = vs.encrypt(b"pong").unwrap();
+            assert_eq!(bs.decrypt(&f).unwrap(), b"pong");
+        }
+    }
+
+    #[test]
+    fn pair_keys_are_fresh_and_consistent() {
+        let a = PairKeys::generate("wss://relay.example/".into(), [3; 16]).unwrap();
+        let b = PairKeys::generate("wss://relay.example/".into(), [3; 16]).unwrap();
+        assert_ne!(a.offer().browser_eph_pub, b.offer().browser_eph_pub);
+        let offer = a.offer().clone();
+        let (i, m1) = a.into_initiator().unwrap();
+        let (m2, r) = Responder::new(secret(2), &offer)
+            .unwrap()
+            .handle_msg1(&m1)
+            .unwrap();
+        let (m3, bs) = i.handle_msg2(&m2).unwrap();
+        assert_eq!(r.handle_msg3(&m3).unwrap().sas(), bs.sas());
+        assert!(!format!("{b:?}").contains("secret"));
     }
 
     #[test]

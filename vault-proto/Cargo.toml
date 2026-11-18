@@ -15,6 +15,7 @@ snow = { version = "0.9", default-features = false, features = ["default-resolve
 hkdf = "0.12"
 sha2 = "0.10"
 zeroize = "1.9.2"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 subtle = "2.6.1"
 curve25519-dalek = { version = "4", default-features = false, features = ["alloc"] }
 
