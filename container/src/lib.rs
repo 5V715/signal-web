@@ -3,6 +3,7 @@
 //! Encrypted, replicated container for all persistent user data.
 
 pub mod backend;
+pub mod engine;
 pub mod keys;
 pub mod manifest;
 pub mod segment;
@@ -21,6 +22,9 @@ pub enum Error {
     /// A concurrent modification conflicted with this operation.
     #[error("conflict")]
     Conflict,
+    /// The stored manifest is older than, or forks from, the caller's high-water mark.
+    #[error("manifest rollback or fork detected")]
+    Rollback,
     /// The data uses an unsupported format version or feature.
     #[error("unsupported: {0}")]
     Unsupported(String),

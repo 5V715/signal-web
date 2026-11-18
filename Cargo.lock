@@ -407,6 +407,7 @@ dependencies = [
  "async-trait",
  "data-encoding",
  "hkdf 0.12.4",
+ "hmac 0.12.1",
  "postcard",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
