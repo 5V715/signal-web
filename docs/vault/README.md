@@ -124,6 +124,64 @@ it prints `ADOPTED`, and exits 2 if the replaced manifest was older than the las
 written there (a rollback). To keep the replica's content instead,
 restore from it into a new directory.
 
+## Test vault on your laptop (vault-dev)
+
+`vault-dev` is a development stand-in for the Android vault: it serves your container
+to the web app over the relay, so you can pair, approve, link Signal, receive and send
+end to end before the Android app exists. It is part of the `vault-server` crate.
+
+```sh
+cargo build -p vault-server --release --bin vault-dev
+# binary: target/release/vault-dev
+
+vaultctl --dir ~/vault create                 # once; remember the passphrase
+vault-dev serve --dir ~/vault --pair "signal-web-pair:v1:..."
+```
+
+1. Open the web app. The "Connect to your vault" screen shows a QR code.
+2. Get the pairing text (`signal-web-pair:v1:...`) from it. **Gap:** the web app has no
+   "copy pairing text" button yet, only the QR. Scan the QR with a phone's camera or
+   QR reader app and copy the text it shows (a plain-text QR), then paste it between
+   the quotes. Do not paste it into untrusted apps; it is not secret (it holds a
+   one-time public key and a mailbox id) but it identifies your session.
+3. Run the command within about 60 seconds of the QR appearing: the relay drops an
+   unpaired mailbox after 60 s. Enter the passphrase when prompted (no echo).
+4. The terminal prints the device name, a 6-digit code and a prompt number, for example
+   `[#1] Code: 123456`. **Approve only if the code matches the one the browser shows**:
+   type `y 1` (the number is part of the answer) to allow, `n` to deny. End of input
+   denies. A mismatch means someone else may be in the middle: type `n`.
+5. The process exits (code 0) when the session ends (browser disconnect, denial,
+   replaced, timeout; it prints `session ended: <reason>`). Run it again with the new
+   QR text for the next session. Ctrl-C locks and exits.
+
+Options and behaviour:
+
+- `--passphrase-file PATH` or `--passphrase-fd N` read the passphrase for scripts and
+  tests (first line, no echo needed). It is never accepted on the command line or in an
+  environment variable. Without either, it is prompted for.
+- Errors (wrong passphrase, malformed pairing text, unreachable relay, not a
+  `vaultctl` directory) print one `vault-dev: ...` line and exit 1.
+- The relay URL comes from the pairing text. `https://`/`wss://` anywhere;
+  `http://`/`ws://` only for loopback hosts (`localhost`, `127.0.0.1`, `[::1]`), which
+  the web app's own offer encoding also enforces. There is therefore no
+  `--insecure-dev-relay` flag: a plain-`ws` offer for a non-loopback host cannot be
+  produced or parsed. To test against a relay with a private CA, that CA support exists in
+  `ServerConfig::extra_ca_pem` but is not yet exposed on this command line.
+- The vault's long-term Noise key is created on first use in `D/.vault-dev-identity`,
+  sealed under the same passphrase (Argon2id, AES-256-GCM, mode 0600). The
+  high-water mark is saved back into `D/.vaultctl` when a session ends.
+
+Security caveats (development only):
+
+- The container directory lives on your laptop's disk, protected by the passphrase and
+  by the operating system alone; there is no Keystore, no biometric prompt, and an
+  unlocked process's memory is readable by anything running as you.
+- The approval is a typed answer; the code comparison is the only protection against a
+  man in the middle at pairing time, so never approve without matching the code.
+- One session is served per run, and only while the process is running; stdin must be
+  a terminal you control (anything that can write to it can approve).
+- The printed prompt shows the browser-supplied device name escaped; treat it as untrusted.
+
 ## Recovery key handling
 
 - It is shown once at `create`, as 16 groups of 4 characters plus a QR code. It cannot be
