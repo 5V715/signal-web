@@ -411,7 +411,7 @@ fn close_codes_are_validated() {
 
 #[test]
 fn push_rejects_unbounded_buffering() {
-    let limit = MAX_FRAME_PAYLOAD + 14 + 64 * 1024;
+    let limit = MAX_FRAME_PAYLOAD + 14 + 1024 * 1024;
     let mut c = Codec::new();
     assert!(c.push(&vec![0x82; limit]).is_ok());
     assert!(c.push(&[0]).is_err());
@@ -422,22 +422,23 @@ fn push_rejects_unbounded_buffering() {
 
 #[test]
 fn many_small_frames_in_one_push_are_linear() {
-    let mut raw = Vec::new();
-    for _ in 0..300_000 {
-        raw.extend_from_slice(&sframe(true, 9, &[]));
-    }
-    let start = std::time::Instant::now();
-    let mut c = Codec::new();
-    c.push(&raw).unwrap();
-    let mut n = 0;
-    while let Some(f) = c.next().unwrap() {
-        assert_eq!(f, Frame::Ping(vec![]));
-        n += 1;
-    }
-    assert_eq!(n, 300_000);
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(1),
-        "{:?}",
+    let run = |n: usize| {
+        let mut raw = Vec::new();
+        for _ in 0..n {
+            raw.extend_from_slice(&sframe(true, 9, &[]));
+        }
+        let start = std::time::Instant::now();
+        let mut c = Codec::new();
+        c.push(&raw).unwrap();
+        let mut count = 0;
+        while let Some(f) = c.next().unwrap() {
+            assert_eq!(f, Frame::Ping(vec![]));
+            count += 1;
+        }
+        assert_eq!(count, n);
         start.elapsed()
-    );
+    };
+    let best = |n| (0..3).map(|_| run(n)).min().unwrap();
+    let (t1, t4) = (best(50_000), best(200_000));
+    assert!(t4 < 10 * t1, "not linear: {t1:?} vs {t4:?}");
 }

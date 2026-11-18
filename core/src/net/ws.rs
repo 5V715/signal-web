@@ -14,7 +14,7 @@ pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024 * 1024;
 /// Maximum size of a reassembled (fragmented) message.
 pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 /// Largest buffered-but-undecoded input: one max frame, its header, and slack.
-const MAX_BUFFERED: usize = MAX_FRAME_PAYLOAD + 14 + 64 * 1024;
+const MAX_BUFFERED: usize = MAX_FRAME_PAYLOAD + 14 + 1024 * 1024;
 const MAX_CONTROL_PAYLOAD: usize = 125;
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -171,7 +171,8 @@ impl Codec {
     }
 
     /// Append received bytes. Call [`next`](Self::next) until it returns `None`.
-    /// Fails (stickily) if more than one maximal frame plus slack would be buffered.
+    /// Callers must feed at most 1 MiB per call (TLS records are <= 16 KiB). Fails
+    /// (stickily) if more than one maximal frame plus 1 MiB of slack would be buffered.
     pub fn push(&mut self, data: &[u8]) -> Result<(), CoreError> {
         if self.failed {
             return Err(err("codec failed earlier"));

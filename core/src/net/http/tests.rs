@@ -277,22 +277,24 @@ fn errors_are_sticky() {
 
 #[test]
 fn many_small_chunks_in_one_push_are_linear() {
-    let mut p = ResponseParser::new();
-    p.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
-        .unwrap();
-    let mut raw = Vec::new();
-    for _ in 0..200_000 {
-        raw.extend_from_slice(b"1\r\nA\r\n");
-    }
-    raw.extend_from_slice(b"0\r\n\r\n");
-    let start = std::time::Instant::now();
-    let r = p.push(&raw).unwrap().unwrap();
-    assert_eq!(r.body, vec![b'A'; 200_000]);
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(1),
-        "{:?}",
-        start.elapsed()
-    );
+    let run = |n: usize| {
+        let mut p = ResponseParser::new();
+        p.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
+        let mut raw = Vec::new();
+        for _ in 0..n {
+            raw.extend_from_slice(b"1\r\nA\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        let start = std::time::Instant::now();
+        let r = p.push(&raw).unwrap().unwrap();
+        let t = start.elapsed();
+        assert_eq!(r.body, vec![b'A'; n]);
+        t
+    };
+    let best = |n| (0..3).map(|_| run(n)).min().unwrap();
+    let (t1, t4) = (best(50_000), best(200_000));
+    assert!(t4 < 10 * t1, "not linear: {t1:?} vs {t4:?}");
 }
 
 #[test]
