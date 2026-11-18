@@ -250,3 +250,85 @@ fn roots_for_host_mapping() {
         assert!(roots_for_host(h).is_none(), "{h}");
     }
 }
+
+fn established() -> (TlsStream, ServerConnection) {
+    let p = pki();
+    let mut c = client("chat.signal.org", &p);
+    let mut s = server(&p, &[&rustls::version::TLS13]);
+    handshake(&mut c, &mut s).unwrap();
+    (c, s)
+}
+
+#[test]
+fn large_record_burst() {
+    use std::io::Write;
+    let (mut c, mut s) = established();
+    let payload: Vec<u8> = (0..256 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let mut wire = Vec::new();
+    for chunk in payload.chunks(8192) {
+        s.writer().write_all(chunk).unwrap();
+        while s.wants_write() {
+            s.write_tls(&mut wire).unwrap();
+        }
+    }
+    assert!(wire.len() > payload.len());
+    c.feed_network(&wire).unwrap(); // one call
+    let mut got = Vec::new();
+    loop {
+        let part = c.read_app().unwrap();
+        if part.is_empty() {
+            break;
+        }
+        got.extend(part);
+    }
+    assert_eq!(got, payload);
+}
+
+#[test]
+fn data_after_close_notify_is_specific_error() {
+    let (mut c, mut s) = established();
+    s.send_close_notify();
+    s2c(&mut s, &mut c).unwrap();
+    let e = c.feed_network(&[0x17, 3, 3, 0, 1, 0]).unwrap_err();
+    assert!(e.to_string().contains("data after close_notify"), "{e}");
+}
+
+#[test]
+fn write_rejected_after_close_or_eof_and_sticky() {
+    // after peer close_notify
+    let (mut c, mut s) = established();
+    s.send_close_notify();
+    s2c(&mut s, &mut c).unwrap();
+    assert!(c.write_app(b"x").is_err());
+    // after eof
+    let (mut c, _s) = established();
+    c.feed_eof().unwrap();
+    assert!(c.write_app(b"x").is_err());
+    // after local close_notify
+    let (mut c, _s) = established();
+    c.send_close_notify();
+    assert!(c.write_app(b"x").is_err());
+}
+
+#[test]
+fn write_beyond_outgoing_limit_fails_closed() {
+    // Callers must take_network() after write_app; if they do not, the 1 MiB
+    // buffer limit makes write_app return an error and kills the stream.
+    let (mut c, _s) = established();
+    let chunk = vec![0u8; 256 * 1024];
+    let mut failed = false;
+    for _ in 0..16 {
+        if c.write_app(&chunk).is_err() {
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed);
+    assert!(c.write_app(b"x").is_err(), "sticky");
+    // draining between writes is fine
+    let (mut c, _s) = established();
+    for _ in 0..16 {
+        c.write_app(&chunk).unwrap();
+        let _ = c.take_network();
+    }
+}

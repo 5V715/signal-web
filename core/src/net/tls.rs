@@ -120,15 +120,25 @@ fn client_config(roots: Roots) -> Result<Arc<ClientConfig>> {
 /// A TLS client connection driven entirely by the caller's byte pushes/pulls.
 pub struct TlsStream {
     conn: ClientConnection,
-    /// Peer sent close_notify (clean end of stream).
-    closed: bool,
     /// Transport EOF seen (via `feed_eof`).
     eof: bool,
     /// Sticky failure; once set every operation errors.
     failed: Option<String>,
     /// Truncation (EOF without close_notify) to report after buffered data.
     truncated: bool,
+    /// Peer's close_notify has been processed (plaintext may still be pending).
+    peer_closed: bool,
+    /// We queued our own close_notify; no more writes.
+    local_closed: bool,
+    /// Decrypted plaintext drained from rustls (whose own received buffer is
+    /// a fixed ~16 KiB) but not yet handed out by `read_app`.
+    pending: Vec<u8>,
 }
+
+/// Cap on undelivered plaintext; callers must drain with `read_app`.
+const MAX_PENDING_PLAINTEXT: usize = 32 * 1024 * 1024;
+/// Cap on queued outgoing plaintext/records; callers must `take_network`.
+const MAX_OUTGOING: usize = 1024 * 1024;
 
 impl TlsStream {
     /// `host` must be a DNS name (it becomes SNI and the name the certificate
@@ -140,16 +150,16 @@ impl TlsStream {
         };
         let conn = ClientConnection::new(client_config(roots)?, name)
             .map_err(|e| net_err("connection setup", e))?;
-        // Never refuse input for plaintext backpressure (memory is bounded by
-        // what the caller feeds); refusing would silently drop ciphertext.
         let mut conn = conn;
-        conn.set_buffer_limit(None);
+        conn.set_buffer_limit(Some(MAX_OUTGOING));
         Ok(Self {
             conn,
-            closed: false,
             eof: false,
             failed: None,
             truncated: false,
+            peer_closed: false,
+            local_closed: false,
+            pending: Vec::new(),
         })
     }
 
@@ -166,13 +176,44 @@ impl TlsStream {
         CoreError::Network(m)
     }
 
-    /// Push ciphertext received from the tunnel.
+    /// Move everything rustls has decrypted into `pending`.
+    fn pump(&mut self) -> Result<()> {
+        let mut buf = [0u8; 8192];
+        loop {
+            match self.conn.reader().read(&mut buf) {
+                Ok(0) => {
+                    self.peer_closed = true;
+                    return Ok(());
+                }
+                Ok(n) => {
+                    if self.pending.len() + n > MAX_PENDING_PLAINTEXT {
+                        return Err(
+                            self.fail("undelivered plaintext limit exceeded; drain read_app")
+                        );
+                    }
+                    self.pending.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    self.truncated = true;
+                    return Ok(());
+                }
+                Err(e) => return Err(self.fail(e)),
+            }
+        }
+    }
+
+    /// Push ciphertext received from the tunnel. Plaintext is drained as we
+    /// go, so a single call may carry any amount of data.
     pub fn feed_network(&mut self, mut data: &[u8]) -> Result<()> {
         self.check()?;
         if self.eof {
             return Err(self.fail("data after EOF"));
         }
         while !data.is_empty() {
+            if self.peer_closed {
+                return Err(self.fail("data after close_notify"));
+            }
             let n = match self.conn.read_tls(&mut data) {
                 Ok(n) => n,
                 Err(e) => return Err(self.fail(e)),
@@ -181,8 +222,9 @@ impl TlsStream {
                 // rustls has queued the alert; take_network() still returns it.
                 return Err(self.fail(e));
             }
+            self.pump()?;
             if n == 0 {
-                // Unreachable with the buffer limit disabled; fail closed.
+                // rustls consumed nothing although its plaintext was drained.
                 return Err(self.fail("transport buffer refused input"));
             }
         }
@@ -197,14 +239,13 @@ impl TlsStream {
             return Ok(());
         }
         self.eof = true;
-        match self.conn.read_tls(&mut &[][..]) {
-            Ok(_) => {}
-            Err(e) => return Err(self.fail(e)),
+        if let Err(e) = self.conn.read_tls(&mut &[][..]) {
+            return Err(self.fail(e));
         }
         if let Err(e) = self.conn.process_new_packets() {
             return Err(self.fail(e));
         }
-        Ok(())
+        self.pump()
     }
 
     /// Ciphertext to write to the tunnel (handshake flights, records, alerts).
@@ -218,13 +259,19 @@ impl TlsStream {
         out
     }
 
-    /// Queue plaintext; buffered until the handshake completes.
+    /// Queue plaintext; buffered until the handshake completes. Callers must
+    /// `take_network()` after each write: queued data is capped at 1 MiB and
+    /// exceeding it is an error that kills the stream (all-or-error, never a
+    /// silent partial write). Rejected after EOF or either side's close_notify.
     pub fn write_app(&mut self, data: &[u8]) -> Result<()> {
         self.check()?;
-        self.conn
-            .writer()
-            .write_all(data)
-            .map_err(|e| net_err("write", e))
+        if self.eof || self.peer_closed || self.local_closed {
+            return Err(self.fail("write after close"));
+        }
+        match self.conn.writer().write_all(data) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.fail(format!("write: {e}"))),
+        }
     }
 
     /// Drain decrypted plaintext. Empty means "nothing yet" (or clean EOF, see
@@ -232,23 +279,7 @@ impl TlsStream {
     /// once buffered data has been returned.
     pub fn read_app(&mut self) -> Result<Vec<u8>> {
         self.check()?;
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            match self.conn.reader().read(&mut buf) {
-                Ok(0) => {
-                    self.closed = true;
-                    break;
-                }
-                Ok(n) => out.extend_from_slice(&buf[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    self.truncated = true;
-                    break;
-                }
-                Err(e) => return Err(self.fail(e)),
-            }
-        }
+        let out = std::mem::take(&mut self.pending);
         // With buffered data, return it now; the error is raised on the next call.
         if self.truncated && out.is_empty() {
             return Err(self.fail("connection closed without close_notify (truncation)"));
@@ -258,6 +289,7 @@ impl TlsStream {
 
     /// Queue a close_notify alert for the peer.
     pub fn send_close_notify(&mut self) {
+        self.local_closed = true;
         self.conn.send_close_notify();
     }
 
@@ -268,7 +300,7 @@ impl TlsStream {
     /// True once the peer cleanly closed (close_notify received and all
     /// plaintext consumed by `read_app`).
     pub fn is_closed(&self) -> bool {
-        self.closed
+        self.peer_closed && self.pending.is_empty()
     }
 }
 

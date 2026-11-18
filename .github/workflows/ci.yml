@@ -51,13 +51,14 @@ jobs:
           mkdir -p logs
           {
             set -ex
-            if [ ! -d core/src/wasm ]; then
-              echo "NOTICE: core/src/wasm does not exist yet; skipping wasm build"
-              exit 0
-            fi
             sudo apt-get update
             sudo apt-get install -y clang
             rustup target add wasm32-unknown-unknown
+            cargo check -p signal-web-core --target wasm32-unknown-unknown
+            if [ ! -d core/src/wasm ]; then
+              echo "NOTICE: core/src/wasm does not exist yet; skipping wasm-pack build"
+              exit 0
+            fi
             cargo install wasm-pack --locked
             wasm-pack build core --target web --release
           } 2>&1 | tee logs/wasm.log
