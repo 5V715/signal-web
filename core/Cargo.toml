@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 thiserror.workspace = true
 async-trait = "0.1"
+vault-proto = { path = "../vault-proto" }
 prost = "0.14"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 argon2 = { version = "0.5", features = ["zeroize"] }
@@ -65,6 +66,13 @@ futures = { version = "0.3", features = ["executor"] }
 rcgen = "0.14"
 rand09 = { package = "rand", version = "0.9" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Native vault-protocol tests: in-process relay and vault server, tokio mailbox client.
+relay = { path = "../relay" }
+vault-server = { path = "../vault-server" }
+container = { path = "../container", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 
 # Rust >= 1.87 emits bulk-memory/sign-ext/nontrapping-fptoint/reference-types by
 # default; wasm-pack's bundled wasm-opt may predate some of them, so it is not

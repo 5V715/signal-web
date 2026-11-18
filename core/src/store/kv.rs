@@ -17,6 +17,12 @@ pub trait KvBackend {
     async fn delete(&self, k: &[u8]) -> Result<(), CoreError>;
     async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError>;
     async fn clear(&self) -> Result<(), CoreError>;
+    /// Make every earlier write durable. Local backends write through, so the
+    /// default does nothing; the remote (vault) backend buffers writes and
+    /// commits them here, resolving only once the vault confirmed the commit.
+    async fn flush(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 /// In-memory backend for tests. Cloning yields another handle to the same data

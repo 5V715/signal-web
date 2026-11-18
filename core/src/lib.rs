@@ -7,6 +7,7 @@ pub mod model;
 pub mod net;
 pub mod provision;
 pub mod receive;
+pub mod remote;
 pub mod send;
 pub mod store;
 pub mod stores;
