@@ -5,6 +5,7 @@
 
 pub mod frame;
 pub mod msg;
+pub mod noise;
 
 pub use frame::{Chunk, Chunker, Reassembler};
 pub use msg::{ErrorCode, Notice, PairOffer, Request, RequestBody, Response, ResponseBody};
