@@ -29,6 +29,14 @@ pub enum Mode {
     Conflict409,
     /// Answers everything with this status.
     Fail(u16),
+    /// GET object returns 64 MiB + 1 bytes, list returns 16 MiB + 1 bytes.
+    Oversize,
+    /// List always answers an empty truncated page with the same token.
+    StuckList,
+    /// List alternates between tokens "A" and "B" with empty truncated pages.
+    AlternatingList,
+    /// List answers empty truncated pages with ever-new tokens.
+    EndlessList,
 }
 
 #[derive(Default)]
@@ -235,7 +243,39 @@ async fn handle(
     };
 
     match (req.method(), key) {
+        (&Method::GET, None) if mode == Mode::Oversize => resp(200, vec![b'x'; (16 << 20) + 1]),
+        (&Method::GET, None)
+            if matches!(
+                mode,
+                Mode::StuckList | Mode::AlternatingList | Mode::EndlessList
+            ) =>
+        {
+            let tok = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("continuation-token="))
+                .map(pct_decode);
+            let next = match mode {
+                Mode::StuckList => "same".to_string(),
+                Mode::AlternatingList => if tok.as_deref() == Some("A") {
+                    "B"
+                } else {
+                    "A"
+                }
+                .to_string(),
+                _ => tok
+                    .and_then(|t| t.parse::<u64>().ok())
+                    .map_or(1, |n| n + 1)
+                    .to_string(),
+            };
+            resp(
+                200,
+                format!(
+                    "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>{next}</NextContinuationToken></ListBucketResult>"
+                ),
+            )
+        }
         (&Method::GET, None) => list(&st, query, page_size),
+        (&Method::GET, Some(_)) if mode == Mode::Oversize => resp(200, vec![0u8; (64 << 20) + 1]),
         (&Method::GET, Some(k)) => {
             let g = st.lock().unwrap();
             match g.objects.get(&k) {

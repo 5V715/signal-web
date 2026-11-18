@@ -19,6 +19,8 @@ fn backend_for(mock: &MockS3, prefix: &str) -> S3Backend {
         access_key: "AKIAEXAMPLE".into(),
         secret_key: Zeroizing::new("secret".into()),
         path_style: true,
+        allow_insecure_http: false,
+        extra_root_ca_pem: None,
     })
     .unwrap()
 }
@@ -125,4 +127,27 @@ async fn mock_rejects_unsigned_requests() {
         .await
         .unwrap();
     assert_eq!(r.status(), 403);
+}
+
+#[tokio::test]
+async fn oversized_bodies_are_refused() {
+    let (_m, b) = fresh(Mode::Oversize, 10);
+    assert!(matches!(b.get("manifest").await, Err(Error::Io(_))));
+    assert!(matches!(b.list("seg/").await, Err(Error::Io(_))));
+}
+
+#[tokio::test]
+async fn list_rejects_stuck_alternating_and_endless_tokens() {
+    for mode in [Mode::StuckList, Mode::AlternatingList, Mode::EndlessList] {
+        let (m, b) = fresh(mode, 10);
+        assert!(
+            matches!(b.list("seg/").await, Err(Error::Io(_))),
+            "{mode:?}"
+        );
+        if mode == Mode::EndlessList {
+            assert!(m.request_count() <= 10_000, "page cap");
+        } else {
+            assert!(m.request_count() <= 4, "{mode:?}: repeated token must stop");
+        }
+    }
 }
