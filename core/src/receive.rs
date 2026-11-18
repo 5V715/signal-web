@@ -375,14 +375,14 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// Persist an outgoing direct message (conversation created on demand,
     /// `last_ts` bumped, id indexed). Caller holds [`Self::aci_lock`]; this
     /// takes the persist lock (always after the identity lock). A message that
-    /// is already stored is left as is.
-    pub(crate) async fn persist_outgoing(&self, message: Message) -> Result<(), CoreError> {
+    /// is already stored is left as is (no events). Returns the UI events.
+    pub(crate) async fn persist_outgoing(&self, message: Message) -> Result<Vec<Event>, CoreError> {
         let _p = self.persist_lock.lock().await;
         if self.wiped.get() {
             return Err(wiped_err());
         }
         let target = Target::direct(message.conv_id.clone(), None);
-        self.store_message(&target, message).await.map(|_| ())
+        self.store_message(&target, message).await
     }
 
     /// The server rejected our credentials (401/403 on the authenticated

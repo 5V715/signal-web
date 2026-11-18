@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::account::generate_prekeys;
-use crate::model::{Conversation, MessageStatus};
+use crate::model::{Conversation, Event, MessageStatus};
 use crate::provision::{SystemRng, proto as sp};
 use crate::store::{EncryptedStore, MemoryBackend, crypto::TEST_PARAMS};
 use crate::stores::IdentityScope;
@@ -29,6 +29,7 @@ use std::collections::{HashMap, VecDeque};
 type S = ProtocolStores<MemoryBackend>;
 
 const OUR_DEVICE: u32 = 2;
+const PROFILE_KEY: [u8; 32] = [9u8; 32];
 const T0: u64 = 1_800_000_000_000;
 
 fn random_aci() -> Aci {
@@ -261,6 +262,7 @@ async fn us() -> Us {
         stores.clone(),
         aci,
         OUR_DEVICE,
+        PROFILE_KEY,
         FakeChat(server.clone()),
     )
     .unwrap();
@@ -367,7 +369,12 @@ fn sends_to_recipient_and_sync_to_self() {
         let bob = bob_name();
         us.server.add(&bob, Remote::new(&[1]).await);
 
-        let m = us.sender.send_text(&bob, "hello bob", T0).await.unwrap();
+        let out = us.sender.send_text(&bob, "hello bob", T0).await.unwrap();
+        assert!(out.sync_ok);
+        assert!(out.persist_error.is_none());
+        assert!(matches!(out.events[0], Event::MessageAdded { .. }));
+        assert!(matches!(out.events[1], Event::ConversationUpdated { .. }));
+        let m = out.message;
         assert_eq!(m.id, format!("{}.{T0}", us.aci_str()));
         assert_eq!(
             (m.conv_id.as_str(), m.ts, m.outgoing),
@@ -401,6 +408,12 @@ fn sends_to_recipient_and_sync_to_self() {
         let (ty, c) = open(&us, &remotes[&bob], 1, to_bob).await;
         assert_eq!(ty, 3);
         assert_eq!(body_of(&c), ("hello bob".to_string(), T0));
+        match &c.content {
+            Some(sp::content::Content::DataMessage(d)) => {
+                assert_eq!(d.profile_key.as_deref(), Some(&PROFILE_KEY[..]));
+            }
+            _ => unreachable!(),
+        }
         let (_, c) = open(&us, &remotes[&us.aci_str()], 1, to_us).await;
         let sent = sent_of(&c);
         assert_eq!(sent.destination_service_id.as_deref(), Some(bob.as_str()));
@@ -660,5 +673,103 @@ fn note_to_self_sends_only_sync() {
             sent_of(&c).destination_service_id.as_deref(),
             Some(me.as_str())
         );
+    });
+}
+
+#[test]
+fn rejects_empty_text() {
+    block_on(async {
+        let us = us().await;
+        let e = us.sender.send_text(&bob_name(), "", T0).await.unwrap_err();
+        assert!(
+            matches!(&e, CoreError::Protocol(m) if m == "empty message"),
+            "{e:?}"
+        );
+        assert!(us.server.puts.borrow().is_empty());
+    });
+}
+
+#[test]
+fn oversized_device_lists_are_rejected() {
+    for body in [
+        json!({"missingDevices": (1..=1000).collect::<Vec<u32>>()}),
+        json!({"missingDevices": (1..=9).collect::<Vec<u32>>()}),
+        json!({"staleDevices": [0]}),
+        json!({"extraDevices": [128]}),
+        // 4 + 5 distinct ids across lists: over the total cap of 8.
+        json!({"missingDevices": [1,2,3,4], "extraDevices": [5,6,7,8,9]}),
+    ] {
+        block_on(async {
+            let us = us().await;
+            let bob = bob_name();
+            us.server.add(&bob, Remote::new(&[1]).await);
+            us.server.script(409, body.clone());
+            let gets_before = us.server.gets.borrow().len();
+            let e = us.sender.send_text(&bob, "x", T0).await.unwrap_err();
+            assert!(matches!(e, CoreError::Protocol(_)), "{body}: {e:?}");
+            // Only the initial `*` lookup: no per-device fetch storm.
+            assert_eq!(us.server.gets.borrow().len() - gets_before, 1, "{body}");
+            assert_eq!(us.server.puts.borrow().len(), 1);
+        });
+    }
+    // Duplicates collapse before counting.
+    block_on(async {
+        let us = us().await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1, 2]).await);
+        us.server.script(
+            409,
+            json!({"missingDevices": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2]}),
+        );
+        us.sender.send_text(&bob, "x", T0).await.unwrap();
+    });
+}
+
+#[test]
+fn sync_failure_is_reported() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        us.server.script(200, json!({}));
+        us.server.script(500, json!({}));
+        let out = us.sender.send_text(&bob, "hi", T0).await.unwrap();
+        assert!(!out.sync_ok);
+        assert_eq!(out.message.status, MessageStatus::Sent);
+        assert!(
+            us.store
+                .get::<Message>(&format!("msg/{bob}"), &out.message.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    });
+}
+
+#[test]
+fn timestamps_are_strictly_increasing() {
+    block_on(async {
+        let us = us().await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        let a = us.sender.send_text(&bob, "a", T0).await.unwrap().message;
+        let b = us.sender.send_text(&bob, "b", T0).await.unwrap().message;
+        let c = us
+            .sender
+            .send_text(&bob, "c", T0 - 5)
+            .await
+            .unwrap()
+            .message;
+        assert_eq!((a.ts, b.ts, c.ts), (T0, T0 + 1, T0 + 2));
+        assert_ne!(a.id, b.id);
+        let stored = us
+            .store
+            .list::<Message>(&format!("msg/{bob}"))
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 3);
+        let puts = us.server.accepted();
+        assert_eq!(puts[1].body["timestamp"], T0 + 1);
     });
 }

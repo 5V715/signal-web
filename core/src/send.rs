@@ -24,13 +24,16 @@
 //! - Any other recipient failure: the message is stored with
 //!   [`MessageStatus::Failed`] and the error returned.
 //! - A failing sync transcript does not fail the send (the recipient already
-//!   has the message); the phone just will not show it.
+//!   has the message): [`SendOutcome::sync_ok`] is false.
+//! - Delivered but not stored locally: `Ok` with [`SendOutcome::persist_error`]
+//!   set (an `Err` would invite a duplicate resend). If recording a `Failed`
+//!   status fails, the original send error is returned with a note.
 //!
 //! All time comes from the caller (`now_ms`): wasm32 has no `SystemTime::now`.
 
 use crate::CoreError;
 use crate::chat::{Chat, Response};
-use crate::model::{Message, MessageStatus};
+use crate::model::{Event, Message, MessageStatus};
 use crate::provision::{SystemRng, proto as sp};
 use crate::receive::Receiver;
 use crate::store::KvBackend;
@@ -48,6 +51,7 @@ use libsignal_protocol::{
 use prost::Message as _;
 use rand_core09::RngCore;
 use serde::Deserialize;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
@@ -160,6 +164,44 @@ struct Mismatch {
     stale_devices: Vec<u32>,
 }
 
+/// Server-controlled lists are untrusted: each id must be a valid device id
+/// (1..=127) and at most [`MAX_MISMATCH_DEVICES`] distinct ids in total, so a
+/// hostile or buggy server cannot make us fetch hundreds of bundles.
+const MAX_MISMATCH_DEVICES: usize = 8;
+
+impl Mismatch {
+    fn validated(mut self) -> Result<Self, CoreError> {
+        let mut total = 0;
+        for list in [
+            &mut self.missing_devices,
+            &mut self.extra_devices,
+            &mut self.stale_devices,
+        ] {
+            list.sort_unstable();
+            list.dedup();
+            // Check size before range so a huge list is cheap to reject.
+            total += list.len();
+            if total > MAX_MISMATCH_DEVICES {
+                return Err(perr("device mismatch lists too large"));
+            }
+            if list.iter().any(|d| !(1..=127).contains(d)) {
+                return Err(perr("device mismatch with invalid device id"));
+            }
+        }
+        Ok(self)
+    }
+}
+
+/// Append context to an error without changing its kind.
+fn with_note(e: CoreError, note: &str) -> CoreError {
+    match e {
+        CoreError::Protocol(m) => CoreError::Protocol(format!("{m}; {note}")),
+        CoreError::Network(m) => CoreError::Network(format!("{m}; {note}")),
+        CoreError::Storage(m) => CoreError::Storage(format!("{m}; {note}")),
+        e => e,
+    }
+}
+
 fn b64(s: &str) -> Result<Vec<u8>, CoreError> {
     LENIENT_B64
         .decode(s)
@@ -212,12 +254,33 @@ struct Outgoing {
     content: Vec<u8>,
 }
 
+/// Result of a delivered [`Sender::send_text`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendOutcome {
+    /// The outgoing message; `status` is `Sent` (delivery to the recipient
+    /// succeeded) even when `persist_error` is set.
+    pub message: Message,
+    /// False when the sync transcript to our other devices failed: the
+    /// recipient has the message but our phone will not show it.
+    pub sync_ok: bool,
+    /// `MessageAdded` / `ConversationUpdated` for the UI (empty if persisting
+    /// failed).
+    pub events: Vec<Event>,
+    /// Set when the message was delivered but storing it locally failed
+    /// (returned as `Ok` because resending would duplicate it).
+    pub persist_error: Option<String>,
+}
+
 pub struct Sender<B: KvBackend + Clone, R: Requester> {
     receiver: Rc<Receiver<B>>,
     stores: ProtocolStores<B>,
     chat: R,
     our_aci: Aci,
     device: DeviceId,
+    profile_key: [u8; 32],
+    /// Last sent timestamp; timestamps are strictly increasing (they are
+    /// message ids).
+    last_ts: Cell<u64>,
 }
 
 impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
@@ -228,6 +291,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         stores: ProtocolStores<B>,
         aci: Aci,
         device_id: u32,
+        profile_key: [u8; 32],
         chat: R,
     ) -> Result<Self, CoreError> {
         Ok(Self {
@@ -236,6 +300,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             chat,
             our_aci: aci,
             device: self::device_id(device_id)?,
+            profile_key,
+            last_ts: Cell::new(0),
         })
     }
 
@@ -255,7 +321,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         conv_id: &str,
         text: &str,
         now_ms: u64,
-    ) -> Result<Message, CoreError> {
+    ) -> Result<SendOutcome, CoreError> {
+        if text.is_empty() {
+            return Err(perr("empty message"));
+        }
         if conv_id.starts_with("g:") {
             return Err(perr("group send not supported in M1"));
         }
@@ -267,14 +336,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         let dest_str = dest.service_id_string();
         let data = sp::DataMessage {
             body: Some(text.to_owned()),
-            timestamp: Some(now_ms),
+            profile_key: Some(self.profile_key.to_vec()),
             ..Default::default()
         };
         let mut message = Message {
-            id: format!("{}.{now_ms}", self.our_name()),
+            id: String::new(),
             conv_id: dest_str.clone(),
             sender: self.our_name(),
-            ts: now_ms,
+            ts: 0,
             body: text.to_owned(),
             outgoing: true,
             status: MessageStatus::Sent,
@@ -285,6 +354,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Err(CoreError::Storage("store wiped (unlinked)".into()));
         }
 
+        // Strictly increasing sent timestamp (also the message id).
+        let ts = now_ms.max(self.last_ts.get() + 1);
+        self.last_ts.set(ts);
+        message.ts = ts;
+        message.id = format!("{}.{ts}", self.our_name());
+        let mut data = data;
+        data.timestamp = Some(ts);
+
         let note_to_self = dest_str == self.our_name();
         let delivered = if note_to_self {
             Ok(())
@@ -293,7 +370,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 content: Some(sp::content::Content::DataMessage(data.clone())),
                 ..Default::default()
             };
-            self.send_to(&dest_str, &content, now_ms, false).await
+            self.send_to(&dest_str, &content, ts, now_ms, false).await
         };
         match delivered {
             Ok(()) => {}
@@ -301,8 +378,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             Err(e) if is_identity_changed(&e) => return Err(e),
             Err(e) => {
                 message.status = MessageStatus::Failed;
-                self.receiver.persist_outgoing(message).await?;
-                return Err(e);
+                // Keep the original error if recording the failure fails too.
+                return Err(match self.receiver.persist_outgoing(message).await {
+                    Ok(_) => e,
+                    Err(pe) => with_note(e, &format!("also failed to record status: {pe}")),
+                });
             }
         }
 
@@ -326,12 +406,20 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             })),
             ..Default::default()
         };
-        // See module docs: a failed transcript does not fail the send.
+        // A failed transcript does not fail the send; it is reported.
         let own = self.our_name();
-        let _ = self.send_to(&own, &sync, now_ms, true).await;
+        let sync_ok = self.send_to(&own, &sync, ts, now_ms, true).await.is_ok();
 
-        self.receiver.persist_outgoing(message.clone()).await?;
-        Ok(message)
+        let (events, persist_error) = match self.receiver.persist_outgoing(message.clone()).await {
+            Ok(ev) => (ev, None),
+            Err(e) => (vec![], Some(e.to_string())),
+        };
+        Ok(SendOutcome {
+            message,
+            sync_ok,
+            events,
+            persist_error,
+        })
     }
 
     /// Encrypt `content` for every device of `sid` and deliver it, handling
@@ -341,6 +429,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         &self,
         sid: &str,
         content: &sp::Content,
+        ts: u64,
         now_ms: u64,
         own: bool,
     ) -> Result<(), CoreError> {
@@ -361,11 +450,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 return Err(perr("recipient has no devices"));
             }
             let msgs = self.encrypt_all(sid, &devices, &plaintext, now).await?;
-            let resp = self.put(sid, &msgs, now_ms).await?;
+            let resp = self.put(sid, &msgs, ts).await?;
             match resp.status {
                 200 | 204 => return Ok(()),
                 409 | 410 if attempt == 0 => {
-                    let m: Mismatch = serde_json::from_slice(&resp.body).unwrap_or_default();
+                    let m: Mismatch = serde_json::from_slice::<Mismatch>(&resp.body)
+                        .unwrap_or_default()
+                        .validated()?;
                     let conn = |d: &u32| skip.is_none_or(|s| u32::from(s) != *d);
                     if resp.status == 409 {
                         for d in m.extra_devices.iter().filter(|d| conn(d)) {
