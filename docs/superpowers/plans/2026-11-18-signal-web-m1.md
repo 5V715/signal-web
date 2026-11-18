@@ -4,9 +4,9 @@
 
 **Goal:** A signed, pinned browser app that links to a Signal account as a linked device, receives and sends text messages, and stores everything encrypted in IndexedDB, reaching Signal through a ciphertext-only relay.
 
-**Architecture:** Rust core (libsignal + rustls + sans-IO HTTP/WebSocket + Signal chat protocol + encrypted store) compiled to WASM; Kotlin/Wasm Compose UI on top via JSON-over-interop; Ktor relay that pipes TLS bytes over WebSocket to Signal and serves the signed bundle; a service worker that only serves files from a manifest signed with a pinned Ed25519 key.
+**Architecture:** Rust core (libsignal + rustls + sans-IO HTTP/WebSocket + Signal chat protocol + encrypted store) compiled to WASM; TypeScript + plain DOM UI split into a key-holding core Worker, a thin shell, and a sandboxed no-network renderer iframe; Ktor relay that pipes TLS bytes over WebSocket to Signal and serves the signed bundle; a service worker that only serves files from a manifest signed with a pinned Ed25519 key.
 
-**Tech Stack:** Rust (stable ≥ 1.93), libsignal v0.108.1 (git), rustls 0.23 + ring, wasm-bindgen, prost 0.14, argon2, aes-gcm, hmac; Kotlin 2.2.x, Compose Multiplatform (wasmJs), kotlinx.serialization, Ktor 3 (server); Node 22 for service-worker tests; GitHub Actions.
+**Tech Stack:** Rust (stable ≥ 1.93), libsignal v0.108.1 (git), rustls 0.23 + ring, wasm-bindgen, prost 0.14, argon2, aes-gcm, hmac; TypeScript (tsc only, no bundler, no runtime npm deps); Kotlin 2.2 + Ktor 3 for the relay only; Node 22 for service-worker tests; GitHub Actions.
 
 **Spec:** `docs/superpowers/specs/2026-11-18-signal-web-design.md`
 
@@ -53,7 +53,9 @@ core/src/model.rs                Conversation, Message, Event (serde JSON)
 core/src/wasm/{mod,transport,idb}.rs + core/js/idb.js   wasm-only drivers & bindings
 tools/signer/src/main.rs         keygen | manifest | sign | verify
 relay/                           Ktor server (Gradle, JVM)
-app/                             Kotlin/Wasm Compose app (Gradle)
+ui/src/{shell,worker,protocol}.ts   shell + core worker + typed message set
+ui/src/renderer/{main,render,text}.ts sandboxed renderer (inlined into srcdoc at build)
+ui/test/*.test.mjs               renderer/text-safety tests (node --test + linkedom)
 web/sw.js web/index.html web/verify.mjs web/test/*.test.mjs
 .github/workflows/ci.yml         build+test all, push logs to ci-logs
 Dockerfile                       relay + signed bundle
@@ -75,7 +77,7 @@ Dockerfile                       relay + signed bundle
 
 **Files:** `tools/signer/src/main.rs`, `tools/signer/src/lib.rs`, tests in `lib.rs`.
 
-**Interfaces:** Produces `manifest.json` = `{"version":u64,"files":{"<path>":"<sha256 hex>"}}` (keys sorted, no whitespace) and `manifest.sig` = raw 64-byte Ed25519 signature over the exact manifest bytes; public key file = 32 raw bytes, base64 in `sw.js`.
+**Interfaces:** Produces `manifest.json` = `{"files":{"<path>":"<sha256 hex>"},"headers":{"<header-name>":"<value>"},"version":u64}` (canonical JSON: keys sorted, no whitespace; `headers` read from `<dist>/.headers.json`, applied by the service worker to every response) and `manifest.sig` = raw 64-byte Ed25519 signature over the exact manifest bytes; public key file = 32 raw bytes, base64 in `sw.js`.
 
 - [ ] Tests: `manifest_is_canonical_and_sorted`, `sign_then_verify_roundtrip`, `verify_rejects_tampered_manifest`, `manifest_excludes_manifest_and_sig_files`.
 - [ ] Implement `build_manifest(dir:&Path, version:u64)->Vec<u8>`, `sign(manifest:&[u8], sk:&SigningKey)->[u8;64]`, `verify(manifest:&[u8], sig:&[u8;64], pk:&VerifyingKey)->bool`; CLI `signer keygen <out>`, `signer manifest <dist> --version N`, `signer sign <dist> <key>`, `signer verify <dist> <pub>`.
@@ -172,7 +174,7 @@ Async wrapper `Chat<T: Transport>` used by later tasks: `async fn request(&self,
 
 **Files:** `core/src/wasm/{mod,transport,idb}.rs`, `core/js/idb.js`, `core/src/client.rs` (target-independent orchestration: open/unlock/link/connect/send).
 
-**Interfaces:** JS API (all async → Promise): `Client.create(relayUrl, passphrase)`, `Client.unlock(relayUrl, passphrase)`, `Client.isInitialized()`, `client.isLinked()`, `client.startLinking(deviceName, onUrl:(string)=>void)`, `client.connect(onEvent:(json:string)=>void)`, `client.conversations()->json`, `client.messages(convId, beforeTs, limit)->json`, `client.sendText(convId, text)->json`, `client.lock()`. Transport: `WebSocket(relayUrl + "/tunnel?host=…&port=443")`, `binaryType="arraybuffer"`.
+**Interfaces:** Loaded only inside `ui/src/worker.ts` (a dedicated Worker). JS API (all async → Promise): `Client.create(relayUrl, passphrase)`, `Client.unlock(relayUrl, passphrase)`, `Client.isInitialized()`, `client.isLinked()`, `client.startLinking(deviceName, onUrl:(string)=>void)`, `client.connect(onEvent:(json:string)=>void)`, `client.conversations()->json`, `client.messages(convId, beforeTs, limit)->json`, `client.sendText(convId, text)->json`, `client.lock()`. Transport: `WebSocket(relayUrl + "/tunnel?host=…&port=443")`, `binaryType="arraybuffer"`.
 
 - [ ] Native tests for `client.rs` with `MemoryBackend` + fake transport: `link_flow_end_to_end_with_fake_server`.
 - [ ] CI `wasm` job builds `core/pkg`. Commit.
@@ -181,9 +183,9 @@ Async wrapper `Chat<T: Transport>` used by later tasks: `async fn request(&self,
 
 **Files:** `web/index.html`, `web/sw.js`, `web/verify.mjs` (pure functions, shared with tests), `web/vendor/noble-ed25519.js`, `web/test/{verify,lock}.test.mjs`.
 
-**Interfaces:** Consumes Task 2 formats. `verify.mjs` exports `verifyManifest(bytes, sig, pubKey)->Promise<boolean>`, `parseManifest(bytes)->{version, files}`, `checkFile(path, bytes, manifest)->Promise<boolean>`, `isUpgrade(current, next)->boolean`. `sw.js`: install verifies + caches release `release-<version>`; fetch serves only from it (404 otherwise, except `/tunnel`); update staged on next start. App-side integrity watcher: on `updatefound`, hash the new script, compare with `manifest.files["sw.js"]`, on mismatch post `{"type":"integrity-alert"}` and refuse unlock.
+**Interfaces:** Consumes Task 2 formats. `verify.mjs` exports `verifyManifest(bytes, sig, pubKey)->Promise<boolean>`, `parseManifest(bytes)->{version, files}`, `checkFile(path, bytes, manifest)->Promise<boolean>`, `isUpgrade(current, next)->boolean`. `sw.js`: install verifies + caches release `release-<version>`; fetch serves only from it, building each `Response` with exactly the signed `headers` (404 otherwise, except `/tunnel`); update staged on next start. App-side integrity watcher: on `updatefound`, hash the new script, compare with `manifest.files["sw.js"]`, on mismatch post `{"type":"integrity-alert"}` and refuse unlock.
 
-- [ ] Tests (`node --test`): `verify_accepts_signed_manifest`, `verify_rejects_wrong_key`, `checkFile_rejects_modified_bytes`, `downgrade_rejected`, `second_tab_does_not_get_lock`.
+- [ ] Tests (`node --test`): `responses_carry_signed_headers_only`, `verify_accepts_signed_manifest`, `verify_rejects_wrong_key`, `checkFile_rejects_modified_bytes`, `downgrade_rejected`, `second_tab_does_not_get_lock`.
 - [ ] Implement. Tests pass. Commit.
 
 ### Task 14: Relay
@@ -195,20 +197,27 @@ Async wrapper `Chat<T: Transport>` used by later tasks: `async fn request(&self,
 - [ ] Tests (Ktor `testApplication`, local TCP echo server, allowlist overridden in test): `pipes_bytes_both_ways`, `rejects_host_not_in_allowlist`, `rejects_port_other_than_443`, `enforces_per_ip_limit`, `closes_idle_tunnel`.
 - [ ] Implement. `./gradlew :relay:test` passes in CI. Commit.
 
-### Task 15: Kotlin/Wasm UI
+### Task 15: TypeScript UI (shell, worker, sandboxed renderer)
 
-**Files:** `app/build.gradle.kts`, `app/src/wasmJsMain/kotlin/signalweb/{Main,Core,ViewModel,Screens}.kt`, `app/src/wasmJsMain/resources/index-app.html`, `app/src/wasmJsTest/kotlin/signalweb/ViewModelTest.kt`.
+**Files:** `ui/package.json` (devDependencies only: `typescript`, `linkedom`), `ui/tsconfig.json`, `ui/src/protocol.ts`, `ui/src/worker.ts`, `ui/src/shell.ts`, `ui/src/renderer/{main,render,text}.ts`, `ui/test/{text,render,protocol}.test.mjs`, `scripts/check-sinks.sh`.
 
-**Interfaces:** Consumes Task 12 JS API via `@JsModule("signal-web-core") external class Client`. `AppState = Locked(firstRun) | Linking(url:String?) | Chats(list, selected, messages) | Error(msg) | IntegrityAlert | OtherTab`.
+**Interfaces:** Consumes Task 12 JS API (inside the worker only). `protocol.ts` defines discriminated unions, validated by `parseRendererAction(x:unknown):RendererAction|null` and `parseWorkerEvent(x:unknown):WorkerEvent|null`:
+`RendererAction = {t:"openConversation",id} | {t:"sendText",convId,text} | {t:"loadMore",convId,before} | {t:"openLink",url} | {t:"submitPassphrase",value} | {t:"startLinking"}`;
+`ViewUpdate = {t:"screen",screen:"unlock"|"create"|"link"|"chats"|"otherTab"|"integrityAlert"} | {t:"qr",modules:boolean[][]} | {t:"conversations",items} | {t:"messages",convId,items,append}`.
+QR is encoded in the worker (Rust `qrcode` crate) and sent as a module matrix; renderer draws `<div>` cells — no image decoding.
+`text.ts`: `safeText(s:string):Node` (bidi controls U+202A–202E, U+2066–2069, U+200E/F rendered as visible `⟨U+XXXX⟩` spans; combining-mark runs > 4 truncated; max 64 KiB), `linkify(s):Node[]` (link = `<button>` with text, never `<a href>`).
 
-- [ ] Tests (fake `CoreApi` interface): `first_run_shows_create_passphrase`, `link_url_shows_qr`, `incoming_event_updates_list_and_unread`, `unlinked_event_returns_to_link_screen`.
-- [ ] Implement screens: passphrase, QR (render with a small QR encoder — `io.github.g0dkar:qrcode-kotlin` if it supports wasmJs, else port a minimal encoder), conversation list, conversation + composer. CI builds `app` distribution. Commit.
+- [ ] Tests: `bidi_override_is_made_visible`, `zalgo_is_clamped`, `script_payloads_render_as_text` (corpus of 30 XSS payloads → zero elements other than text/span/button), `links_are_buttons_not_anchors`, `invalid_actions_are_dropped`, `renderer_csp_has_connect_none`.
+- [ ] `scripts/check-sinks.sh` fails CI on `innerHTML|outerHTML|insertAdjacentHTML|document.write|eval(|new Function|setAttribute("on` in `ui/src`.
+- [ ] Shell builds renderer iframe from `srcdoc` (renderer JS + CSS inlined, CSP hashes computed at build), confirms `openLink` with a native `confirm`-free shell dialog showing punycode URL.
+- [ ] Web Locks `signal-web-connection` in shell; second tab → `otherTab` screen.
+- [ ] `npm test` passes in CI. Commit.
 
 ### Task 16: Release bundle + Docker + docs
 
 **Files:** `scripts/bundle.sh`, `Dockerfile`, `README.md`, `docs/RELEASE.md`, `.github/workflows/release.yml`.
 
-- [ ] `bundle.sh` assembles `dist/` (index.html, sw.js with pubkey injected from `keys/release.pub`, app wasm/js, core wasm/js) and runs `signer manifest`.
+- [ ] `bundle.sh` assembles `dist/` (index.html, sw.js with pubkey injected from `keys/release.pub`, ui build output, core wasm/js) and runs `signer manifest`.
 - [ ] Release workflow on tag `v*`: builds `dist` + `manifest.json`, pushes to branch `release-dist/<tag>`. Owner runs `signer sign` locally, commits `manifest.sig`; Docker image build accepts only a `dist` that passes `signer verify`.
 - [ ] README: deploy (Docker), first link, security model and its limits. Commit.
 

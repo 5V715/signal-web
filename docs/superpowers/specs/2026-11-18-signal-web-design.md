@@ -54,13 +54,15 @@ the pinned key.
 | Code integrity | (a) **signed manifest + service worker** (TOFU on first visit); (b) browser extension; (c) both | **(a)**, extension may follow |
 | Crypto core | (a) **official libsignal Rust → WASM**; (b) Kotlin port | **(a)** |
 | Verification | (a) **GitHub Actions, logs pushed to a branch**; (b) local builds | **(a)** |
+| UI | (a) Kotlin/Wasm + Compose; (b) Kotlin/JS + DOM; (c) htmx; (d) **TypeScript + DOM in a sandboxed renderer** | **(d)** — smallest auditable surface |
 
 ## Architecture
 
 ```
  browser ─────────────────────────────────────────────────────────────┐
  │ sw.js  (pinned Ed25519 key; serves only verified files from Cache)  │
- │ Kotlin/Wasm Compose UI  ──JS interop──►  core.wasm (Rust)           │
+ │ renderer iframe (sandboxed, no network) ◄─postMessage─► shell (TS)  │
+ │ shell ◄─postMessage─► Worker: core.wasm (Rust)                      │
  │                                           ├ libsignal-protocol      │
  │                                           ├ libsignal-provisioning  │
  │                                           ├ rustls (pinned CAs)     │
@@ -107,12 +109,37 @@ the pinned key.
   `unlock`, `startLinking(name, onUrl)`, `connect(onEvent)`, `conversations()`,
   `messages(convId, before, limit)`, `sendText(convId, text)`, `lock()`.
 
-### `app/` — Kotlin/Wasm (Compose Multiplatform)
+### `ui/` — TypeScript + plain DOM, three compartments
 
-- Pure presentation and view state. Screens: unlock/create passphrase, link
-  (QR + status), conversation list, conversation view with composer.
-- Talks to `core` through `external` declarations over the wasm-bindgen ES
-  module; data crosses as JSON strings (kotlinx.serialization).
+Decided 2026-11-18 after comparing Compose for web (Beta, ~4 MB extra, C++
+Skia rendering attacker text, runtime font downloads), Kotlin/JS and htmx
+(needs a server that sees plaintext). Goal: smallest auditable attack surface.
+
+- **Core worker** (`worker.ts` + `core.wasm`): the only compartment with keys,
+  the encrypted store and network (relay WebSocket). Never renders anything.
+- **Shell** (`shell.ts`, top page): boots worker and renderer, routes a small
+  typed message set between them, shows no message content.
+- **Renderer** (`renderer.ts`): iframe `sandbox="allow-scripts"` (no
+  `allow-same-origin`) created from `srcdoc` by the shell, so its code comes
+  from the verified shell and it has an opaque origin: no storage, no cookies.
+  CSP inside: `default-src 'none'; script-src 'sha256-…'; style-src
+  'sha256-…'; img-src blob:; connect-src 'none'; form-action 'none'`.
+  A compromised renderer cannot read keys or exfiltrate data. It can only send
+  validated UI actions (`openConversation`, `sendText`, `loadMore`,
+  `openLink` → confirmed by the shell).
+- **Content rules**: text only via `textContent`/`createTextNode`; HTML sinks
+  banned by a CI check and blocked by Trusted Types
+  (`require-trusted-types-for 'script'; trusted-types 'none'`); bidi control
+  characters made visible and each message isolated with `dir="auto"`;
+  combining-mark runs clamped; links inert until clicked, then shown in full
+  (punycode) for confirmation and opened `noopener noreferrer`; no link
+  previews; message length capped.
+- **No runtime npm dependencies.** Build with `tsc` only (ES modules, no
+  bundler); dev dependencies pinned with lockfile hashes.
+- **Headers are signed too**: the service worker builds every response itself
+  with the headers listed in the signed manifest (CSP, COOP
+  `same-origin`, COEP `require-corp`, `Referrer-Policy: no-referrer`,
+  `Permissions-Policy` denying everything), so the server cannot weaken them.
 
 ### `relay/` — Kotlin/JVM (Ktor)
 
@@ -149,5 +176,4 @@ the only way to close these gaps fully.
 ## Decisions left to the builder
 
 - Exact libsignal tag (latest at build time; currently v0.108.1).
-- Kotlin / Compose Multiplatform versions (latest stable in CI).
 - UI look; keep it simple and Signal-like.
