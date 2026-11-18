@@ -11,6 +11,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 thiserror.workspace = true
 async-trait = "0.1"
+prost = "0.14"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 argon2 = { version = "0.5", features = ["zeroize"] }
 aes-gcm = "0.10"
 hmac = "0.12"
@@ -36,6 +38,9 @@ ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
 rustls-pki-types = { version = "1", features = ["web"] }
 
 [dev-dependencies]
-futures = "0.3"
+futures = { version = "0.3", features = ["executor"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[build-dependencies]
+prost-build = "0.14"
