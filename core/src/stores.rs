@@ -140,6 +140,30 @@ impl<B: KvBackend + Clone> ProtocolStores<B> {
         Ok(())
     }
 
+    /// Archive the current session of every *other* device of `address`'s
+    /// name (Desktop `archiveSiblingSessions`, run when an identity key is
+    /// replaced). The session for `address` itself is left alone.
+    pub async fn archive_sibling_sessions(&self, address: &ProtocolAddress) -> Result<()> {
+        let ns = self.ns("session");
+        let own = address.to_string();
+        for (k, bytes) in self.store.list::<Vec<u8>>(&ns).await.map_err(st)? {
+            // Keys are `<name>.<device>`; the device part has no dots.
+            let Some((name, device)) = k.rsplit_once('.') else {
+                continue;
+            };
+            if k == own || name != address.name() || device.is_empty() {
+                continue;
+            }
+            let mut record = SessionRecord::deserialize(&bytes).map_err(|_| bad("session"))?;
+            record.archive_current_state()?;
+            self.store
+                .put(&ns, &k, &record.serialize()?)
+                .await
+                .map_err(st)?;
+        }
+        Ok(())
+    }
+
     /// Save a last-resort Kyber pre-key: it is never deleted on use; replays
     /// are detected instead.
     pub async fn save_last_resort_kyber_pre_key(
@@ -794,6 +818,68 @@ mod tests {
             let m = encrypt(&alice, &bob.addr, b"once").await;
             assert_eq!(decrypt(&bob, &alice.addr, &m).await.unwrap(), b"once");
             assert!(decrypt(&bob, &alice.addr, &m).await.is_err());
+        });
+    }
+
+    #[test]
+    fn archive_sibling_sessions_archives_other_devices_only() {
+        block_on(async {
+            let alice = party("alice").await;
+            let bob1 = party("bob").await;
+            let bob2 = party_with("bob", IdentityScope::Aci, MemoryBackend::new()).await;
+            let bob2_addr = ProtocolAddress::new("bob".into(), DeviceId::try_from(2u32).unwrap());
+            let carol = party("carol").await;
+            establish(&alice, &bob1).await;
+            let mut b2 = bundle(&bob2);
+            b2 = PreKeyBundle::new(
+                42,
+                bob2_addr.device_id(),
+                Some((bob2.ec.id().unwrap(), bob2.ec.public_key().unwrap())),
+                b2.signed_pre_key_id().unwrap(),
+                b2.signed_pre_key_public().unwrap(),
+                b2.signed_pre_key_signature().unwrap().to_vec(),
+                b2.kyber_pre_key_id().unwrap(),
+                b2.kyber_pre_key_public().unwrap().clone(),
+                b2.kyber_pre_key_signature().unwrap().to_vec(),
+                *bob2.idk.identity_key(),
+            )
+            .unwrap();
+            process_prekey_bundle(
+                &bob2_addr,
+                &alice.addr,
+                &mut alice.stores.clone(),
+                &mut alice.stores.clone(),
+                &b2,
+                SystemTime::now(),
+                &mut SystemRng,
+            )
+            .await
+            .unwrap();
+            establish(&alice, &carol).await;
+
+            alice
+                .stores
+                .archive_sibling_sessions(&bob1.addr)
+                .await
+                .unwrap();
+
+            let count = |a: ProtocolAddress| {
+                let s = alice.stores.clone();
+                async move {
+                    s.load_session(&a)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .archived_session_count()
+                }
+            };
+            assert_eq!(
+                count(bob1.addr.clone()).await,
+                0,
+                "the named device is kept"
+            );
+            assert_eq!(count(bob2_addr.clone()).await, 1, "sibling archived");
+            assert_eq!(count(carol.addr.clone()).await, 0, "other names untouched");
         });
     }
 }

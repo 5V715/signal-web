@@ -29,6 +29,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::CoreError;
 use crate::chat::ChatEvent;
 
+/// `signalservice` protos (DeviceMessages, DeviceName, SignalService).
+#[allow(dead_code, clippy::all, clippy::pedantic)]
 pub(crate) mod proto {
     include!(concat!(env!("OUT_DIR"), "/signalservice.rs"));
 }

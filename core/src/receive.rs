@@ -1,0 +1,872 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Receive pipeline: decrypt envelopes pushed by the server
+//! (`PUT /api/v1/message` on the authenticated chat socket), parse `Content`,
+//! persist conversations/messages in the encrypted store and report [`Event`]s.
+//!
+//! Mirrors Signal-Desktop `MessageReceiver.preload.ts` (decrypt flow, sealed
+//! sender validation, sync messages, identity-change session archiving) and
+//! `processDataMessage.preload.ts` (timestamp check, body limit).
+//!
+//! # Ack contract
+//!
+//! [`Receiver::handle`] returns `Ok` once everything worth keeping is
+//! persisted; the caller then acks the request with 200. That includes
+//! envelopes that were dropped or failed to decrypt (Desktop acks those too and
+//! records an error): they come back as [`Event::DecryptionError`] or no events.
+//! `Err` means local storage failed (or the store was wiped): do not ack, the
+//! server will redeliver. Redelivered envelopes are recognised (libsignal's
+//! duplicate detection, plus the `dedupe` namespace) and yield no events.
+//!
+//! # Concurrency
+//!
+//! One envelope is decrypted and persisted at a time per identity (ACI, PNI):
+//! each holds its own lock across decrypt + persist, as `ProtocolStores`
+//! requires. A separate persist lock (always taken after the identity lock)
+//! serializes the read-modify-write updates of shared conversation records.
+//!
+//! # Storage (encrypted store namespaces)
+//!
+//! - `conv`: [`Conversation`] by conversation id.
+//! - `msg/<conv id>`: [`Message`] by message id (`<author>.<sent ts>`).
+//! - `msgidx`: message id -> conversation id (receipts and read syncs only
+//!   name the author and timestamp).
+//! - `dedupe`: `<sender service id>.<device>.<envelope timestamp>`, inserted
+//!   with `put_if_absent` before a message is persisted.
+//! - `pending`/`contacts`: the contact-sync `AttachmentPointer` (protobuf
+//!   bytes; carries the attachment key) for download in M2.
+//! - `contact`: ACI -> display name (written by contact sync in M2; read here
+//!   for titles).
+
+use crate::CoreError;
+use crate::account::Account;
+use crate::model::{Conversation, ConversationKind, Event, Message, MessageStatus};
+use crate::provision::{SystemRng, proto as sp};
+use crate::store::{EncryptedStore, KvBackend};
+use crate::stores::ProtocolStores;
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use futures::lock::Mutex;
+use libsignal_core::{Aci, Pni, ServiceId};
+use libsignal_protocol::{
+    CiphertextMessageType, DeviceId, Direction, IdentityChange, IdentityKey, IdentityKeyPair,
+    IdentityKeyStore, PlaintextContent, PreKeySignalMessage, ProtocolAddress, PublicKey,
+    SenderKeyDistributionMessage, SignalMessage, SignalProtocolError, Timestamp, group_decrypt,
+    message_decrypt_prekey, message_decrypt_signal, process_sender_key_distribution_message,
+    sealed_sender_decrypt_to_usmc,
+};
+use prost::Message as _;
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+/// Signal production sealed-sender trust roots (Signal-Desktop
+/// `config/production.json` `serverTrustRoots`; base64 33-byte DJB keys).
+pub const SERVER_TRUST_ROOTS: [&str; 2] = [
+    "BXu6QIKVz5MA8gstzfOgRQGqyLqOwNKHL6INkv3IHWMF",
+    "BUkY0I+9+oPgDCn4+Ac6Iu813yvqkDr/ga8DzLxFxuk6",
+];
+
+/// Desktop `MAX_MESSAGE_BODY_BYTE_LENGTH`: longer bodies are dropped
+/// (`isBodyTooLong`); long text arrives as an attachment.
+const MAX_BODY_BYTES: usize = 2048;
+
+const NS_CONV: &str = "conv";
+const NS_MSGIDX: &str = "msgidx";
+const NS_DEDUPE: &str = "dedupe";
+const NS_PENDING: &str = "pending";
+const NS_CONTACT: &str = "contact";
+
+fn msg_ns(conv_id: &str) -> String {
+    format!("msg/{conv_id}")
+}
+
+fn production_trust_roots() -> Result<Vec<PublicKey>, CoreError> {
+    SERVER_TRUST_ROOTS
+        .iter()
+        .map(|b| {
+            let raw = STANDARD
+                .decode(b)
+                .map_err(|e| CoreError::Protocol(format!("trust root: {e}")))?;
+            PublicKey::deserialize(&raw)
+                .map_err(|e| CoreError::Protocol(format!("trust root: {e}")))
+        })
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Prefer the binary form, fall back to the string (Desktop
+/// `fromServiceIdBinaryOrString`).
+fn parse_service_id(binary: Option<&[u8]>, string: Option<&str>) -> Option<ServiceId> {
+    binary
+        .filter(|b| !b.is_empty())
+        .and_then(ServiceId::parse_from_service_id_binary)
+        .or_else(|| string.and_then(ServiceId::parse_from_service_id_string))
+}
+
+/// Strip Signal message padding (Desktop `#unpad`): the last non-zero byte
+/// must be 0x80; no 0x80 at all means no padding.
+fn unpad(mut v: Vec<u8>) -> Option<Vec<u8>> {
+    for i in (0..v.len()).rev() {
+        match v[i] {
+            0x80 => {
+                v.truncate(i);
+                return Some(v);
+            }
+            0x00 => {}
+            _ => return None,
+        }
+    }
+    Some(v)
+}
+
+/// Identity store wrapper that reacts to replaced identities like Desktop's
+/// `saveIdentity`: archive the sibling sessions and remember the change so
+/// the pipeline can emit [`Event::IdentityChanged`]. libsignal drops the
+/// `IdentityChange` it gets back, so this is the only place to observe it.
+struct TrackingIdentity<B: KvBackend + Clone> {
+    inner: ProtocolStores<B>,
+    our_aci: String,
+    changed: RefCell<Vec<String>>,
+}
+
+#[async_trait(?Send)]
+impl<B: KvBackend + Clone> IdentityKeyStore for TrackingIdentity<B> {
+    async fn get_identity_key_pair(&self) -> Result<IdentityKeyPair, SignalProtocolError> {
+        self.inner.get_identity_key_pair().await
+    }
+
+    async fn get_local_registration_id(&self) -> Result<u32, SignalProtocolError> {
+        self.inner.get_local_registration_id().await
+    }
+
+    async fn save_identity(
+        &mut self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        let change = self.inner.save_identity(address, identity).await?;
+        // Desktop ignores identity changes for our own service id.
+        if change == IdentityChange::ReplacedExisting && address.name() != self.our_aci {
+            self.inner.archive_sibling_sessions(address).await?;
+            self.changed.borrow_mut().push(address.name().to_owned());
+        }
+        Ok(change)
+    }
+
+    async fn is_trusted_identity(
+        &self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+        direction: Direction,
+    ) -> Result<bool, SignalProtocolError> {
+        self.inner
+            .is_trusted_identity(address, identity, direction)
+            .await
+    }
+
+    async fn get_identity(
+        &self,
+        address: &ProtocolAddress,
+    ) -> Result<Option<IdentityKey>, SignalProtocolError> {
+        self.inner.get_identity(address).await
+    }
+
+    async fn record_received_identity(
+        &mut self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> Result<(), SignalProtocolError> {
+        self.inner.record_received_identity(address, identity).await
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Aci,
+    Pni,
+}
+
+/// A decrypted envelope.
+struct Decrypted {
+    /// Sender ACI service id string.
+    sender: String,
+    device: DeviceId,
+    plaintext: Vec<u8>,
+    /// False for `PlaintextContent` (decryption-error receipts only).
+    was_encrypted: bool,
+}
+
+enum Decrypt {
+    Ok(Decrypted),
+    /// Ack without events (Desktop drops these silently).
+    Drop,
+    /// Ack and report [`Event::DecryptionError`].
+    Failed(Option<String>),
+}
+
+/// Target conversation of a message.
+struct Target {
+    id: String,
+    kind: ConversationKind,
+    /// Phone number to use as title when no contact name is known.
+    e164: Option<String>,
+}
+
+impl Target {
+    fn direct(id: String, e164: Option<String>) -> Self {
+        Self {
+            id,
+            kind: ConversationKind::Direct,
+            e164: e164.filter(|s| !s.is_empty()),
+        }
+    }
+
+    /// M1: `g:` + hex(SHA-256(master key)) instead of the real (zkgroup)
+    /// group id; `None` for a malformed master key.
+    fn group(ctx: &sp::GroupContextV2) -> Option<Self> {
+        let mk = ctx.master_key.as_deref().filter(|k| k.len() == 32)?;
+        Some(Self {
+            id: format!("g:{}", hex(&Sha256::digest(mk))),
+            kind: ConversationKind::Group,
+            e164: None,
+        })
+    }
+}
+
+pub struct Receiver<B: KvBackend + Clone> {
+    store: Rc<EncryptedStore<B>>,
+    aci: ProtocolStores<B>,
+    pni: Option<(Pni, ProtocolStores<B>)>,
+    our_aci: Aci,
+    device: DeviceId,
+    trust_roots: Vec<PublicKey>,
+    aci_lock: Mutex<()>,
+    pni_lock: Mutex<()>,
+    persist_lock: Mutex<()>,
+    wiped: Cell<bool>,
+}
+
+fn wiped_err() -> CoreError {
+    CoreError::Storage("store wiped (unlinked)".into())
+}
+
+fn finish(
+    res: Result<(Vec<u8>, bool), SignalProtocolError>,
+    sender: String,
+    device: DeviceId,
+) -> Decrypt {
+    match res {
+        Ok((plaintext, was_encrypted)) => match unpad(plaintext) {
+            Some(plaintext) => Decrypt::Ok(Decrypted {
+                sender,
+                device,
+                plaintext,
+                was_encrypted,
+            }),
+            None => Decrypt::Failed(Some(sender)),
+        },
+        // A redelivered envelope whose keys are already used (Desktop acks
+        // these without an error).
+        Err(SignalProtocolError::DuplicatedMessage(..)) => Decrypt::Drop,
+        Err(_) => Decrypt::Failed(Some(sender)),
+    }
+}
+
+impl<B: KvBackend + Clone> Receiver<B> {
+    /// `pni` pairs our PNI with its protocol stores (absent for accounts
+    /// without a phone number). Sealed sender is validated against the
+    /// production trust roots, which cannot be replaced at runtime.
+    pub fn new(
+        store: Rc<EncryptedStore<B>>,
+        aci: Aci,
+        device_id: u32,
+        aci_stores: ProtocolStores<B>,
+        pni: Option<(Pni, ProtocolStores<B>)>,
+    ) -> Result<Self, CoreError> {
+        let device = DeviceId::try_from(device_id)
+            .map_err(|_| CoreError::Protocol(format!("bad device id {device_id}")))?;
+        Ok(Self {
+            store,
+            aci: aci_stores,
+            pni,
+            our_aci: aci,
+            device,
+            trust_roots: production_trust_roots()?,
+            aci_lock: Mutex::new(()),
+            pni_lock: Mutex::new(()),
+            persist_lock: Mutex::new(()),
+            wiped: Cell::new(false),
+        })
+    }
+
+    pub fn from_account(
+        store: Rc<EncryptedStore<B>>,
+        account: &Account,
+        aci_stores: ProtocolStores<B>,
+        pni_stores: Option<ProtocolStores<B>>,
+    ) -> Result<Self, CoreError> {
+        let pni = account.pni.zip(pni_stores);
+        Self::new(store, account.aci, account.device_id, aci_stores, pni)
+    }
+
+    /// Test-only: replace the sealed-sender trust roots.
+    #[cfg(test)]
+    fn with_trust_roots(mut self, roots: Vec<PublicKey>) -> Self {
+        self.trust_roots = roots;
+        self
+    }
+
+    fn our_aci_str(&self) -> String {
+        self.our_aci.service_id_string()
+    }
+
+    /// The server rejected our credentials (401/403 on the authenticated
+    /// socket): wipe the local store and report [`Event::Unlinked`]. Waits for
+    /// an in-flight [`handle`](Self::handle); every later call fails.
+    pub async fn on_auth_failure(&self) -> Result<Event, CoreError> {
+        let _a = self.aci_lock.lock().await;
+        let _p = self.pni_lock.lock().await;
+        let _s = self.persist_lock.lock().await;
+        self.wiped.set(true);
+        self.store.wipe_shared().await?;
+        Ok(Event::Unlinked)
+    }
+
+    /// Process one serialized `Envelope`. `server_timestamp_ms` (the request's
+    /// `X-Signal-Timestamp`) is the sealed-sender validation time when the
+    /// envelope carries no `serverTimestamp`. See the module docs for the ack
+    /// contract.
+    pub async fn handle(
+        &self,
+        envelope: &[u8],
+        server_timestamp_ms: u64,
+    ) -> Result<Vec<Event>, CoreError> {
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let Ok(env) = sp::Envelope::decode(envelope) else {
+            return Ok(vec![Event::DecryptionError { sender: None }]);
+        };
+        let source = parse_service_id(
+            env.source_service_id_binary.as_deref(),
+            env.source_service_id.as_deref(),
+        );
+        let source_str = source.map(|s| s.service_id_string());
+        let dest = parse_service_id(
+            env.destination_service_id_binary.as_deref(),
+            env.destination_service_id.as_deref(),
+        );
+        let (scope, stores, local_name) = match dest {
+            None => (Scope::Aci, &self.aci, self.our_aci_str()),
+            Some(d) if d == ServiceId::from(self.our_aci) => {
+                (Scope::Aci, &self.aci, self.our_aci_str())
+            }
+            Some(d) => match &self.pni {
+                Some((pni, s)) if d == ServiceId::from(*pni) => {
+                    (Scope::Pni, s, pni.service_id_string())
+                }
+                _ => return Ok(vec![Event::DecryptionError { sender: source_str }]),
+            },
+        };
+        let lock = match scope {
+            Scope::Aci => &self.aci_lock,
+            Scope::Pni => &self.pni_lock,
+        };
+        let _guard = lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+
+        use sp::envelope::Type;
+        let ty = env
+            .r#type
+            .and_then(|t| Type::try_from(t).ok())
+            .unwrap_or(Type::Unknown);
+        let client_ts = env.client_timestamp.unwrap_or(0);
+
+        if ty == Type::ServerDeliveryReceipt {
+            let Some(from) = source_str else {
+                return Ok(vec![]);
+            };
+            let _p = self.persist_lock.lock().await;
+            return self
+                .apply_receipts(&from, MessageStatus::Delivered, &[client_ts])
+                .await;
+        }
+
+        let mut identity = TrackingIdentity {
+            inner: stores.clone(),
+            our_aci: self.our_aci_str(),
+            changed: RefCell::new(vec![]),
+        };
+        let validation_ms = env
+            .server_timestamp
+            .filter(|t| *t > 0)
+            .unwrap_or(server_timestamp_ms);
+        let local = ProtocolAddress::new(local_name, self.device);
+        let outcome = self
+            .decrypt(
+                &env,
+                ty,
+                scope,
+                source,
+                stores,
+                &mut identity,
+                &local,
+                validation_ms,
+            )
+            .await;
+        let mut events: Vec<Event> = identity
+            .changed
+            .into_inner()
+            .into_iter()
+            .map(|conv_id| Event::IdentityChanged { conv_id })
+            .collect();
+        let d = match outcome {
+            Decrypt::Ok(d) => d,
+            Decrypt::Drop => return Ok(events),
+            Decrypt::Failed(sender) => {
+                events.push(Event::DecryptionError { sender });
+                return Ok(events);
+            }
+        };
+        let Ok(content) = sp::Content::decode(&d.plaintext[..]) else {
+            events.push(Event::DecryptionError {
+                sender: Some(d.sender),
+            });
+            return Ok(events);
+        };
+        if !d.was_encrypted {
+            // Only decryption-error receipts travel unencrypted; resend
+            // requests are not supported in M1, anything else is dropped.
+            return Ok(events);
+        }
+        if let Some(skdm) = content
+            .sender_key_distribution_message
+            .as_deref()
+            .filter(|b| !b.is_empty())
+        {
+            // Failure is logged-and-ignored in Desktop as well.
+            if let Ok(skdm) = SenderKeyDistributionMessage::try_from(skdm) {
+                let addr = ProtocolAddress::new(d.sender.clone(), d.device);
+                let _ = process_sender_key_distribution_message(&addr, &skdm, &mut stores.clone())
+                    .await;
+            }
+        }
+        let _p = self.persist_lock.lock().await;
+        events.extend(self.process_content(&d, client_ts, content).await?);
+        Ok(events)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn decrypt(
+        &self,
+        env: &sp::Envelope,
+        ty: sp::envelope::Type,
+        scope: Scope,
+        source: Option<ServiceId>,
+        stores: &ProtocolStores<B>,
+        identity: &mut TrackingIdentity<B>,
+        local: &ProtocolAddress,
+        validation_ms: u64,
+    ) -> Decrypt {
+        use sp::envelope::Type;
+        let content = env.content.as_deref().unwrap_or_default();
+        match ty {
+            Type::DoubleRatchet | Type::PrekeyMessage | Type::PlaintextContent => {
+                let Some(src) = source else {
+                    return Decrypt::Failed(None);
+                };
+                // Desktop drops non-receipt envelopes from a PNI.
+                if !matches!(src, ServiceId::Aci(_)) {
+                    return Decrypt::Drop;
+                }
+                // Only pre-key messages may be addressed to our PNI.
+                if scope == Scope::Pni && ty != Type::PrekeyMessage {
+                    return Decrypt::Drop;
+                }
+                let sender = src.service_id_string();
+                let Ok(device) = DeviceId::try_from(env.source_device_id.unwrap_or(1)) else {
+                    return Decrypt::Failed(Some(sender));
+                };
+                let remote = ProtocolAddress::new(sender.clone(), device);
+                let res = match ty {
+                    Type::PlaintextContent => {
+                        PlaintextContent::try_from(content).map(|p| (p.body().to_vec(), false))
+                    }
+                    Type::DoubleRatchet => {
+                        decrypt_whisper(content, &remote, local, stores, identity).await
+                    }
+                    _ => decrypt_prekey(content, &remote, local, stores, identity).await,
+                };
+                finish(res, sender, device)
+            }
+            Type::UnidentifiedSender => {
+                if scope == Scope::Pni {
+                    return Decrypt::Drop;
+                }
+                self.decrypt_sealed(content, stores, identity, local, validation_ms)
+                    .await
+            }
+            _ => Decrypt::Failed(source.map(|s| s.service_id_string())),
+        }
+    }
+
+    async fn decrypt_sealed(
+        &self,
+        content: &[u8],
+        stores: &ProtocolStores<B>,
+        identity: &mut TrackingIdentity<B>,
+        local: &ProtocolAddress,
+        validation_ms: u64,
+    ) -> Decrypt {
+        let Ok(usmc) = sealed_sender_decrypt_to_usmc(content, identity).await else {
+            return Decrypt::Failed(None);
+        };
+        let Ok(cert) = usmc.sender() else {
+            return Decrypt::Failed(None);
+        };
+        // Desktop `#validateUnsealedEnvelope`: the server timestamp is "now".
+        let valid = validation_ms > 0
+            && cert
+                .validate_with_trust_roots(
+                    &self.trust_roots,
+                    Timestamp::from_epoch_millis(validation_ms),
+                )
+                .unwrap_or(false);
+        if !valid {
+            return Decrypt::Failed(None);
+        }
+        let (Ok(uuid), Ok(device), Ok(msg_type), Ok(inner)) = (
+            cert.sender_uuid(),
+            cert.sender_device_id(),
+            usmc.msg_type(),
+            usmc.contents(),
+        ) else {
+            return Decrypt::Failed(None);
+        };
+        let Some(ServiceId::Aci(sender_aci)) = ServiceId::parse_from_service_id_string(uuid) else {
+            return Decrypt::Failed(None);
+        };
+        let sender = sender_aci.service_id_string();
+        if sender_aci == self.our_aci && device == self.device {
+            // Sealed sender message sent by this very device.
+            return Decrypt::Failed(Some(sender));
+        }
+        let remote = ProtocolAddress::new(sender.clone(), device);
+        let res = match msg_type {
+            CiphertextMessageType::Whisper => {
+                decrypt_whisper(inner, &remote, local, stores, identity).await
+            }
+            CiphertextMessageType::PreKey => {
+                decrypt_prekey(inner, &remote, local, stores, identity).await
+            }
+            CiphertextMessageType::SenderKey => group_decrypt(inner, &mut stores.clone(), &remote)
+                .await
+                .map(|p| (p, true)),
+            CiphertextMessageType::Plaintext => {
+                PlaintextContent::try_from(inner).map(|p| (p.body().to_vec(), false))
+            }
+        };
+        finish(res, sender, device)
+    }
+
+    async fn process_content(
+        &self,
+        d: &Decrypted,
+        client_ts: u64,
+        content: sp::Content,
+    ) -> Result<Vec<Event>, CoreError> {
+        use sp::content::Content as C;
+        match content.content {
+            Some(C::DataMessage(dm)) => self.on_data_message(d, client_ts, dm).await,
+            Some(C::SyncMessage(sm)) => self.on_sync_message(d, client_ts, sm).await,
+            Some(C::ReceiptMessage(r)) => {
+                use sp::receipt_message::Type;
+                let status = match r.r#type.and_then(|t| Type::try_from(t).ok()) {
+                    Some(Type::Delivery) => MessageStatus::Delivered,
+                    Some(Type::Read) => MessageStatus::Read,
+                    // Viewed (media) receipts carry nothing we show in M1.
+                    _ => return Ok(vec![]),
+                };
+                self.apply_receipts(&d.sender, status, &r.timestamp).await
+            }
+            // Typing, calls, null, stories, edits, decryption-error receipts:
+            // ignored in M1 (acked, no events).
+            _ => Ok(vec![]),
+        }
+    }
+
+    /// Validate a DataMessage the way Desktop's `processDataMessage` does and
+    /// return its body, or `None` if it carries nothing to store in M1.
+    fn text_body(dm: &sp::DataMessage, expected_ts: u64) -> Option<String> {
+        if expected_ts == 0 || dm.timestamp != Some(expected_ts) {
+            return None;
+        }
+        let body = dm.body.as_ref().filter(|b| !b.is_empty())?;
+        if body.len() > MAX_BODY_BYTES {
+            return None;
+        }
+        Some(body.clone())
+    }
+
+    /// Record `<sender>.<device>.<ts>`; `false` if it was already seen.
+    async fn first_delivery(&self, d: &Decrypted, client_ts: u64) -> Result<bool, CoreError> {
+        let key = format!("{}.{}.{client_ts}", d.sender, d.device);
+        self.store.put_if_absent(NS_DEDUPE, &key, &1u8).await
+    }
+
+    async fn on_data_message(
+        &self,
+        d: &Decrypted,
+        client_ts: u64,
+        dm: sp::DataMessage,
+    ) -> Result<Vec<Event>, CoreError> {
+        let Some(body) = Self::text_body(&dm, client_ts) else {
+            return Ok(vec![]);
+        };
+        let target = match &dm.group_v2 {
+            Some(g) => match Target::group(g) {
+                Some(t) => t,
+                None => return Ok(vec![]),
+            },
+            None => Target::direct(d.sender.clone(), None),
+        };
+        if !self.first_delivery(d, client_ts).await? {
+            return Ok(vec![]);
+        }
+        let message = Message {
+            id: format!("{}.{client_ts}", d.sender),
+            conv_id: target.id.clone(),
+            sender: d.sender.clone(),
+            ts: client_ts,
+            body,
+            outgoing: false,
+            status: MessageStatus::Received,
+        };
+        self.store_message(&target, message).await
+    }
+
+    async fn on_sync_message(
+        &self,
+        d: &Decrypted,
+        client_ts: u64,
+        sm: sp::SyncMessage,
+    ) -> Result<Vec<Event>, CoreError> {
+        // Desktop: sync messages only from our own account, never this device.
+        if d.sender != self.our_aci_str() || d.device == self.device {
+            return Ok(vec![]);
+        }
+        let mut events = vec![];
+        match sm.content {
+            Some(sp::sync_message::Content::Sent(sent)) => {
+                events.extend(self.on_sent(d, client_ts, sent).await?);
+            }
+            Some(sp::sync_message::Content::Contacts(c)) => {
+                if let Some(blob) = c.blob {
+                    self.store
+                        .put(NS_PENDING, "contacts", &blob.encode_to_vec())
+                        .await?;
+                }
+            }
+            _ => {}
+        }
+        for r in sm.read {
+            let author = parse_service_id(r.sender_aci_binary.as_deref(), r.sender_aci.as_deref());
+            if let (Some(ServiceId::Aci(a)), Some(ts)) = (author, r.timestamp) {
+                events.extend(self.mark_read(&a.service_id_string(), ts).await?);
+            }
+        }
+        Ok(events)
+    }
+
+    async fn on_sent(
+        &self,
+        d: &Decrypted,
+        client_ts: u64,
+        sent: sp::sync_message::Sent,
+    ) -> Result<Vec<Event>, CoreError> {
+        let (Some(dm), Some(ts)) = (sent.message.as_ref(), sent.timestamp) else {
+            return Ok(vec![]);
+        };
+        let Some(body) = Self::text_body(dm, ts) else {
+            return Ok(vec![]);
+        };
+        let target = match &dm.group_v2 {
+            Some(g) => match Target::group(g) {
+                Some(t) => t,
+                None => return Ok(vec![]),
+            },
+            None => match parse_service_id(
+                sent.destination_service_id_binary.as_deref(),
+                sent.destination_service_id.as_deref(),
+            ) {
+                Some(dest) => Target::direct(dest.service_id_string(), sent.destination_e164),
+                None => return Ok(vec![]),
+            },
+        };
+        if !self.first_delivery(d, client_ts).await? {
+            return Ok(vec![]);
+        }
+        let me = self.our_aci_str();
+        let message = Message {
+            id: format!("{me}.{ts}"),
+            conv_id: target.id.clone(),
+            sender: me,
+            ts,
+            body,
+            outgoing: true,
+            status: MessageStatus::Sent,
+        };
+        self.store_message(&target, message).await
+    }
+
+    async fn title(&self, target: &Target) -> Result<String, CoreError> {
+        Ok(match target.kind {
+            ConversationKind::Group => format!("Group {}", &target.id[2..10]),
+            ConversationKind::Direct => {
+                match self.store.get::<String>(NS_CONTACT, &target.id).await? {
+                    Some(name) if !name.is_empty() => name,
+                    _ => target.e164.clone().unwrap_or_else(|| target.id.clone()),
+                }
+            }
+        })
+    }
+
+    async fn store_message(
+        &self,
+        target: &Target,
+        message: Message,
+    ) -> Result<Vec<Event>, CoreError> {
+        let ns = msg_ns(&target.id);
+        if self.store.get::<Message>(&ns, &message.id).await?.is_some() {
+            return Ok(vec![]);
+        }
+        let mut conv = match self.store.get::<Conversation>(NS_CONV, &target.id).await? {
+            Some(c) => c,
+            None => Conversation {
+                id: target.id.clone(),
+                kind: target.kind,
+                title: self.title(target).await?,
+                last_ts: 0,
+                unread: 0,
+            },
+        };
+        self.store.put(&ns, &message.id, &message).await?;
+        self.store.put(NS_MSGIDX, &message.id, &target.id).await?;
+        conv.last_ts = conv.last_ts.max(message.ts);
+        if !message.outgoing {
+            conv.unread = conv.unread.saturating_add(1);
+        }
+        self.store.put(NS_CONV, &conv.id, &conv).await?;
+        Ok(vec![
+            Event::MessageAdded { message },
+            Event::ConversationUpdated { conversation: conv },
+        ])
+    }
+
+    async fn load(&self, id: &str) -> Result<Option<(Conversation, Message)>, CoreError> {
+        let Some(conv_id) = self.store.get::<String>(NS_MSGIDX, id).await? else {
+            return Ok(None);
+        };
+        let conv = self.store.get::<Conversation>(NS_CONV, &conv_id).await?;
+        let msg = self.store.get::<Message>(&msg_ns(&conv_id), id).await?;
+        Ok(conv.zip(msg))
+    }
+
+    /// Delivery/read receipts from `from` for our outgoing messages sent at
+    /// `timestamps`. In a direct conversation only the peer may send them.
+    async fn apply_receipts(
+        &self,
+        from: &str,
+        status: MessageStatus,
+        timestamps: &[u64],
+    ) -> Result<Vec<Event>, CoreError> {
+        let me = self.our_aci_str();
+        let mut events = vec![];
+        for ts in timestamps {
+            let Some((conv, mut msg)) = self.load(&format!("{me}.{ts}")).await? else {
+                continue;
+            };
+            if !msg.outgoing
+                || (conv.kind == ConversationKind::Direct && conv.id != from)
+                || !msg.status.is_upgrade(status)
+            {
+                continue;
+            }
+            msg.status = status;
+            self.store.put(&msg_ns(&conv.id), &msg.id, &msg).await?;
+            events.push(Event::MessageUpdated { message: msg });
+        }
+        Ok(events)
+    }
+
+    /// Read sync from our phone: incoming message `<author>.<ts>` was read.
+    async fn mark_read(&self, author: &str, ts: u64) -> Result<Vec<Event>, CoreError> {
+        let Some((mut conv, mut msg)) = self.load(&format!("{author}.{ts}")).await? else {
+            return Ok(vec![]);
+        };
+        if msg.outgoing || !msg.status.is_upgrade(MessageStatus::Read) {
+            return Ok(vec![]);
+        }
+        msg.status = MessageStatus::Read;
+        conv.unread = conv.unread.saturating_sub(1);
+        self.store.put(&msg_ns(&conv.id), &msg.id, &msg).await?;
+        self.store.put(NS_CONV, &conv.id, &conv).await?;
+        Ok(vec![
+            Event::MessageUpdated { message: msg },
+            Event::ConversationUpdated { conversation: conv },
+        ])
+    }
+}
+
+async fn decrypt_whisper<B: KvBackend + Clone>(
+    bytes: &[u8],
+    remote: &ProtocolAddress,
+    local: &ProtocolAddress,
+    stores: &ProtocolStores<B>,
+    identity: &mut TrackingIdentity<B>,
+) -> Result<(Vec<u8>, bool), SignalProtocolError> {
+    let m = SignalMessage::try_from(bytes)?;
+    message_decrypt_signal(
+        &m,
+        remote,
+        local,
+        &mut stores.clone(),
+        identity,
+        &mut SystemRng,
+    )
+    .await
+    .map(|p| (p, true))
+}
+
+async fn decrypt_prekey<B: KvBackend + Clone>(
+    bytes: &[u8],
+    remote: &ProtocolAddress,
+    local: &ProtocolAddress,
+    stores: &ProtocolStores<B>,
+    identity: &mut TrackingIdentity<B>,
+) -> Result<(Vec<u8>, bool), SignalProtocolError> {
+    let m = PreKeySignalMessage::try_from(bytes)?;
+    message_decrypt_prekey(
+        &m,
+        remote,
+        local,
+        &mut stores.clone(),
+        identity,
+        &mut stores.clone(),
+        &stores.clone(),
+        &mut stores.clone(),
+        &mut SystemRng,
+    )
+    .await
+    .map(|r| (r.plaintext, true))
+}
+
+#[cfg(test)]
+mod tests;

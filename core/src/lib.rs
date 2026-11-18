@@ -2,8 +2,10 @@
 
 pub mod account;
 pub mod chat;
+pub mod model;
 pub mod net;
 pub mod provision;
+pub mod receive;
 pub mod store;
 pub mod stores;
 

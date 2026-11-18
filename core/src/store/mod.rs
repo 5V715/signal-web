@@ -220,6 +220,15 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         self.backend.clear().await
         // `self.keys` zeroizes on drop.
     }
+
+    /// Clear the backend (header included) through a shared handle, for when
+    /// other `Rc` clones exist (e.g. held by [`crate::stores::ProtocolStores`]).
+    /// In-memory keys are zeroized only when the last handle drops; the caller
+    /// must stop writing through any handle afterwards (writes would create
+    /// orphan records that can never be read without the header).
+    pub async fn wipe_shared(&self) -> Result<(), CoreError> {
+        self.backend.clear().await
+    }
 }
 
 #[cfg(test)]
@@ -409,6 +418,17 @@ mod tests {
         block_on(s.put("ns", "k", &1u8)).unwrap();
         assert!(block_on(EncryptedStore::is_initialized(&b)).unwrap());
         block_on(s.wipe()).unwrap();
+        assert!(b.raw_entries().is_empty());
+        assert!(!block_on(EncryptedStore::is_initialized(&b)).unwrap());
+    }
+
+    #[test]
+    fn wipe_shared_clears_backend_through_shared_handle() {
+        let s = std::rc::Rc::new(new_store());
+        let b = s.backend.clone();
+        let other = s.clone();
+        block_on(s.put("ns", "k", &1u8)).unwrap();
+        block_on(other.wipe_shared()).unwrap();
         assert!(b.raw_entries().is_empty());
         assert!(!block_on(EncryptedStore::is_initialized(&b)).unwrap());
     }

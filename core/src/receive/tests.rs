@@ -1,0 +1,943 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Receive pipeline tests: a fake "Alice" (and our own phone) with in-memory
+//! [`ProtocolStores`] build real libsignal sessions against the receiver's
+//! stores, so every envelope here is real ciphertext.
+
+use super::*;
+use crate::account::generate_prekeys;
+use crate::model::{Conversation, ConversationKind, Message, MessageStatus};
+use crate::provision::{SystemRng, proto as sp};
+use crate::store::{MemoryBackend, crypto::TEST_PARAMS};
+use crate::stores::IdentityScope;
+use futures::executor::block_on;
+use libsignal_protocol::{
+    CiphertextMessage, DeviceId, GenericSignedPreKey, IdentityKeyPair, IdentityKeyStore, KeyPair,
+    KyberPreKeyRecord, PreKeyBundle, PreKeyRecord, PreKeyStore, ProtocolAddress, SenderCertificate,
+    ServerCertificate, SessionStore, SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
+    Timestamp, message_decrypt, message_encrypt, process_prekey_bundle, sealed_sender_encrypt,
+};
+use rand_core09::RngCore;
+use sha2::{Digest, Sha256};
+use std::time::SystemTime;
+
+type S = ProtocolStores<MemoryBackend>;
+
+const OUR_DEVICE: u32 = 2;
+/// Message timestamps used by the tests (ms).
+const T0: u64 = 1_800_000_000_000;
+
+fn random_aci() -> Aci {
+    let mut b = [0u8; 16];
+    SystemRng.fill_bytes(&mut b);
+    Aci::from_uuid_bytes(b)
+}
+
+async fn new_store(backend: MemoryBackend) -> Rc<EncryptedStore<MemoryBackend>> {
+    Rc::new(
+        EncryptedStore::create_with(backend, "pw", TEST_PARAMS)
+            .await
+            .unwrap(),
+    )
+}
+
+/// The linked device under test (our receiver's side).
+struct Us {
+    backend: MemoryBackend,
+    store: Rc<EncryptedStore<MemoryBackend>>,
+    stores: S,
+    aci: Aci,
+    identity: IdentityKeyPair,
+    signed: SignedPreKeyRecord,
+    kyber: KyberPreKeyRecord,
+    ecs: Vec<PreKeyRecord>,
+    root: KeyPair,
+}
+
+impl Us {
+    fn aci_str(&self) -> String {
+        self.aci.service_id_string()
+    }
+
+    fn addr(&self) -> ProtocolAddress {
+        ProtocolAddress::new(self.aci_str(), DeviceId::try_from(OUR_DEVICE).unwrap())
+    }
+
+    fn receiver(&self) -> Receiver<MemoryBackend> {
+        Receiver::new(
+            self.store.clone(),
+            self.aci,
+            OUR_DEVICE,
+            self.stores.clone(),
+            None,
+        )
+        .unwrap()
+        .with_trust_roots(vec![self.root.public_key])
+    }
+
+    /// Bundle using one-time EC pre-key `i` and the last-resort Kyber key.
+    fn bundle(&self, i: usize) -> PreKeyBundle {
+        let ec = &self.ecs[i];
+        PreKeyBundle::new(
+            1234,
+            DeviceId::try_from(OUR_DEVICE).unwrap(),
+            Some((ec.id().unwrap(), ec.public_key().unwrap())),
+            self.signed.id().unwrap(),
+            self.signed.public_key().unwrap(),
+            self.signed.signature().unwrap(),
+            self.kyber.id().unwrap(),
+            self.kyber.public_key().unwrap(),
+            self.kyber.signature().unwrap(),
+            *self.identity.identity_key(),
+        )
+        .unwrap()
+    }
+
+    async fn messages(&self, conv: &str) -> Vec<Message> {
+        self.store
+            .list::<Message>(&format!("msg/{conv}"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect()
+    }
+
+    async fn conversation(&self, id: &str) -> Option<Conversation> {
+        self.store.get::<Conversation>("conv", id).await.unwrap()
+    }
+
+    async fn conversations(&self) -> Vec<Conversation> {
+        self.store
+            .list::<Conversation>("conv")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect()
+    }
+}
+
+async fn us() -> Us {
+    let mut rng = SystemRng;
+    let backend = MemoryBackend::new();
+    let store = new_store(backend.clone()).await;
+    let identity = IdentityKeyPair::generate(&mut rng);
+    let mut stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, 1234);
+    let kp = KeyPair::generate(&mut rng);
+    let sig = identity
+        .private_key()
+        .calculate_signature(&kp.public_key.serialize(), &mut rng)
+        .unwrap();
+    let signed = SignedPreKeyRecord::new(
+        SignedPreKeyId::from(7),
+        Timestamp::from_epoch_millis(1),
+        &kp,
+        &sig,
+    );
+    stores
+        .save_signed_pre_key(signed.id().unwrap(), &signed)
+        .await
+        .unwrap();
+    let (ecs, kys) = generate_prekeys(&identity, 100, 200, 6, &mut rng).unwrap();
+    for ec in &ecs {
+        stores.save_pre_key(ec.id().unwrap(), ec).await.unwrap();
+    }
+    let kyber = kys[0].clone();
+    stores
+        .save_last_resort_kyber_pre_key(kyber.id().unwrap(), &kyber)
+        .await
+        .unwrap();
+    Us {
+        backend,
+        store,
+        stores,
+        aci: random_aci(),
+        identity,
+        signed,
+        kyber,
+        ecs,
+        root: KeyPair::generate(&mut rng),
+    }
+}
+
+/// A remote device (a contact, or our own phone).
+struct Peer {
+    stores: S,
+    addr: ProtocolAddress,
+    identity: IdentityKeyPair,
+}
+
+impl Peer {
+    fn aci(&self) -> String {
+        self.addr.name().to_owned()
+    }
+}
+
+async fn peer_with(aci: String, device: u32, identity: IdentityKeyPair) -> Peer {
+    let store = new_store(MemoryBackend::new()).await;
+    Peer {
+        stores: ProtocolStores::new(store, IdentityScope::Aci, identity, 77),
+        addr: ProtocolAddress::new(aci, DeviceId::try_from(device).unwrap()),
+        identity,
+    }
+}
+
+async fn alice() -> Peer {
+    peer_with(
+        random_aci().service_id_string(),
+        1,
+        IdentityKeyPair::generate(&mut SystemRng),
+    )
+    .await
+}
+
+/// Our own primary phone: same ACI and identity key, device 1.
+async fn phone(us: &Us) -> Peer {
+    peer_with(us.aci_str(), 1, us.identity).await
+}
+
+async fn establish(p: &Peer, us: &Us, prekey: usize) {
+    process_prekey_bundle(
+        &us.addr(),
+        &p.addr,
+        &mut p.stores.clone(),
+        &mut p.stores.clone(),
+        &us.bundle(prekey),
+        SystemTime::now(),
+        &mut SystemRng,
+    )
+    .await
+    .unwrap();
+}
+
+/// Desktop/Android padding: 0x80 then zeros up to a multiple of 80 bytes.
+fn pad(mut v: Vec<u8>) -> Vec<u8> {
+    v.push(0x80);
+    while !v.len().is_multiple_of(80) {
+        v.push(0);
+    }
+    v
+}
+
+/// Encrypt `content` from `p` to us: (envelope type, ciphertext bytes).
+async fn encrypt(p: &Peer, us: &Us, content: &sp::Content) -> (i32, Vec<u8>) {
+    let m = message_encrypt(
+        &pad(content.encode_to_vec()),
+        &us.addr(),
+        &p.addr,
+        &mut p.stores.clone(),
+        &mut p.stores.clone(),
+        SystemTime::now(),
+        &mut SystemRng,
+    )
+    .await
+    .unwrap();
+    let ty = match m {
+        CiphertextMessage::PreKeySignalMessage(_) => sp::envelope::Type::PrekeyMessage,
+        CiphertextMessage::SignalMessage(_) => sp::envelope::Type::DoubleRatchet,
+        _ => unreachable!(),
+    };
+    (ty as i32, m.serialize().to_vec())
+}
+
+fn envelope(from: Option<&Peer>, us: &Us, ty: i32, content: Vec<u8>, ts: u64) -> Vec<u8> {
+    sp::Envelope {
+        r#type: Some(ty),
+        source_service_id: from.map(Peer::aci),
+        source_device_id: from.map(|p| p.addr.device_id().into()),
+        destination_service_id: Some(us.aci_str()),
+        client_timestamp: Some(ts),
+        content: Some(content),
+        server_timestamp: Some(ts + 5),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+fn text(body: &str, ts: u64) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            body: Some(body.into()),
+            timestamp: Some(ts),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+fn sync(c: sp::SyncMessage) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::SyncMessage(c)),
+        ..Default::default()
+    }
+}
+
+fn receipt(ty: sp::receipt_message::Type, ts: &[u64]) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::ReceiptMessage(sp::ReceiptMessage {
+            r#type: Some(ty as i32),
+            timestamp: ts.to_vec(),
+        })),
+        ..Default::default()
+    }
+}
+
+/// Encrypt and wrap in an envelope in one go.
+async fn send(p: &Peer, us: &Us, content: &sp::Content, ts: u64) -> Vec<u8> {
+    let (ty, ct) = encrypt(p, us, content).await;
+    envelope(Some(p), us, ty, ct, ts)
+}
+
+fn added(events: &[Event]) -> Vec<Message> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::MessageAdded { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn updated(events: &[Event]) -> Vec<Message> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::MessageUpdated { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn conv_updates(events: &[Event]) -> Vec<Conversation> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ConversationUpdated { conversation } => Some(conversation.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn text_message_creates_conversation_and_message() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+
+        let env = send(&a, &us, &text("hello", T0), T0).await;
+        let ev = rx.handle(&env, T0 + 10).await.unwrap();
+
+        let m = added(&ev);
+        assert_eq!(m.len(), 1, "{ev:?}");
+        let expected = Message {
+            id: format!("{}.{T0}", a.aci()),
+            conv_id: a.aci(),
+            sender: a.aci(),
+            ts: T0,
+            body: "hello".into(),
+            outgoing: false,
+            status: MessageStatus::Received,
+        };
+        assert_eq!(m[0], expected);
+        let conv = Conversation {
+            id: a.aci(),
+            kind: ConversationKind::Direct,
+            title: a.aci(),
+            last_ts: T0,
+            unread: 1,
+        };
+        assert_eq!(conv_updates(&ev), vec![conv.clone()]);
+        assert_eq!(us.conversation(&a.aci()).await, Some(conv));
+        assert_eq!(us.messages(&a.aci()).await, vec![expected]);
+
+        // Reply from us so Alice's next message is a plain DOUBLE_RATCHET one.
+        let reply = message_encrypt(
+            b"ack",
+            &a.addr,
+            &us.addr(),
+            &mut us.stores.clone(),
+            &mut us.stores.clone(),
+            SystemTime::now(),
+            &mut SystemRng,
+        )
+        .await
+        .unwrap();
+        message_decrypt(
+            &reply,
+            &us.addr(),
+            &a.addr,
+            &mut a.stores.clone(),
+            &mut a.stores.clone(),
+            &mut a.stores.clone(),
+            &a.stores.clone(),
+            &mut a.stores.clone(),
+            &mut SystemRng,
+        )
+        .await
+        .unwrap();
+        let (ty, ct) = encrypt(&a, &us, &text("second", T0 + 1)).await;
+        assert_eq!(ty, sp::envelope::Type::DoubleRatchet as i32);
+        let ev = rx
+            .handle(&envelope(Some(&a), &us, ty, ct, T0 + 1), T0 + 10)
+            .await
+            .unwrap();
+        assert_eq!(added(&ev)[0].body, "second");
+        assert_eq!(us.conversation(&a.aci()).await.unwrap().unread, 2);
+        assert_eq!(us.conversation(&a.aci()).await.unwrap().last_ts, T0 + 1);
+        assert_eq!(us.messages(&a.aci()).await.len(), 2);
+    });
+}
+
+#[test]
+fn group_message_goes_to_group_conversation() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mk = [9u8; 32];
+        let mut c = text("hi group", T0);
+        if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+            dm.group_v2 = Some(sp::GroupContextV2 {
+                master_key: Some(mk.to_vec()),
+                revision: Some(1),
+                group_change: None,
+            });
+        }
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let gid: String = Sha256::digest(mk)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let conv_id = format!("g:{gid}");
+        let m = added(&ev);
+        assert_eq!(m[0].conv_id, conv_id);
+        assert_eq!(m[0].sender, a.aci());
+        let conv = us.conversation(&conv_id).await.unwrap();
+        assert_eq!(conv.kind, ConversationKind::Group);
+        assert_eq!(conv.unread, 1);
+        assert!(us.conversation(&a.aci()).await.is_none());
+    });
+}
+
+#[test]
+fn sync_sent_is_stored_outgoing() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(bob.clone()),
+                destination_e164: Some("+4930123456".into()),
+                timestamp: Some(T0),
+                message: Some(sp::DataMessage {
+                    body: Some("from my phone".into()),
+                    timestamp: Some(T0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let ev = rx.handle(&send(&ph, &us, &c, T0).await, T0).await.unwrap();
+        let expected = Message {
+            id: format!("{}.{T0}", us.aci_str()),
+            conv_id: bob.clone(),
+            sender: us.aci_str(),
+            ts: T0,
+            body: "from my phone".into(),
+            outgoing: true,
+            status: MessageStatus::Sent,
+        };
+        assert_eq!(added(&ev), vec![expected.clone()]);
+        let conv = us.conversation(&bob).await.unwrap();
+        assert_eq!(conv.unread, 0);
+        assert_eq!(conv.last_ts, T0);
+        assert_eq!(conv.kind, ConversationKind::Direct);
+        assert_eq!(
+            conv.title, "+4930123456",
+            "phone number when no contact name"
+        );
+        assert_eq!(us.messages(&bob).await, vec![expected]);
+    });
+}
+
+#[test]
+fn receipts_upgrade_outgoing_status_only_from_the_recipient() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let b = alice().await; // "Bob", the recipient of our phone's message
+        establish(&b, &us, 1).await;
+        let mallory = alice().await;
+        establish(&mallory, &us, 2).await;
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(b.aci()),
+                timestamp: Some(T0),
+                message: Some(sp::DataMessage {
+                    body: Some("hi bob".into()),
+                    timestamp: Some(T0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        rx.handle(&send(&ph, &us, &c, T0).await, T0).await.unwrap();
+        let status = || async { us.messages(&b.aci()).await[0].status };
+
+        use sp::receipt_message::Type as R;
+        // A third party cannot mark our message to Bob as read.
+        let ev = rx
+            .handle(
+                &send(&mallory, &us, &receipt(R::Read, &[T0]), T0 + 1).await,
+                T0,
+            )
+            .await
+            .unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(status().await, MessageStatus::Sent);
+
+        // Server delivery receipt (unencrypted, type 5) from Bob.
+        let env = envelope(
+            Some(&b),
+            &us,
+            sp::envelope::Type::ServerDeliveryReceipt as i32,
+            vec![],
+            T0,
+        );
+        let ev = rx.handle(&env, T0).await.unwrap();
+        assert_eq!(updated(&ev)[0].status, MessageStatus::Delivered);
+        assert_eq!(status().await, MessageStatus::Delivered);
+
+        let ev = rx
+            .handle(&send(&b, &us, &receipt(R::Read, &[T0]), T0 + 2).await, T0)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev)[0].status, MessageStatus::Read);
+        // A late delivery receipt never downgrades.
+        let ev = rx
+            .handle(
+                &send(&b, &us, &receipt(R::Delivery, &[T0]), T0 + 3).await,
+                T0,
+            )
+            .await
+            .unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(status().await, MessageStatus::Read);
+    });
+}
+
+#[test]
+fn sync_from_another_account_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(a.aci()),
+                timestamp: Some(T0),
+                message: Some(sp::DataMessage {
+                    body: Some("forged".into()),
+                    timestamp: Some(T0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        assert!(us.conversations().await.is_empty());
+    });
+}
+
+#[test]
+fn read_sync_marks_incoming_read() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        rx.handle(&send(&a, &us, &text("unread", T0), T0).await, T0)
+            .await
+            .unwrap();
+        assert_eq!(us.conversation(&a.aci()).await.unwrap().unread, 1);
+        let c = sync(sp::SyncMessage {
+            read: vec![sp::sync_message::Read {
+                sender_aci: Some(a.aci()),
+                timestamp: Some(T0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let ev = rx
+            .handle(&send(&ph, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev)[0].status, MessageStatus::Read);
+        assert_eq!(conv_updates(&ev)[0].unread, 0);
+        assert_eq!(us.conversation(&a.aci()).await.unwrap().unread, 0);
+        assert_eq!(us.messages(&a.aci()).await[0].status, MessageStatus::Read);
+    });
+}
+
+#[test]
+fn contacts_sync_pointer_is_kept_for_later_download() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let blob = sp::AttachmentPointer {
+            attachment_identifier: Some(sp::attachment_pointer::AttachmentIdentifier::CdnKey(
+                "abc".into(),
+            )),
+            key: Some(vec![1; 64]),
+            size: Some(10),
+            ..Default::default()
+        };
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Contacts(
+                sp::sync_message::Contacts {
+                    blob: Some(blob.clone()),
+                    complete: Some(true),
+                },
+            )),
+            ..Default::default()
+        });
+        let ev = rx.handle(&send(&ph, &us, &c, T0).await, T0).await.unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        let stored = us
+            .store
+            .get::<Vec<u8>>("pending", "contacts")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sp::AttachmentPointer::decode(&stored[..]).unwrap(), blob);
+    });
+}
+
+#[test]
+fn typing_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let c = sp::Content {
+            content: Some(sp::content::Content::TypingMessage(sp::TypingMessage {
+                timestamp: Some(T0),
+                action: Some(0),
+                group_id: None,
+            })),
+            ..Default::default()
+        };
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        assert!(us.conversations().await.is_empty());
+    });
+}
+
+fn certs(signing_root: &KeyPair, sender: &Peer, expires: u64) -> SenderCertificate {
+    let mut rng = SystemRng;
+    let server = KeyPair::generate(&mut rng);
+    let server_cert =
+        ServerCertificate::new(1, server.public_key, &signing_root.private_key, &mut rng).unwrap();
+    SenderCertificate::new(
+        sender.aci(),
+        None,
+        *sender.identity.public_key(),
+        sender.addr.device_id(),
+        Timestamp::from_epoch_millis(expires),
+        server_cert,
+        &server.private_key,
+        &mut rng,
+    )
+    .unwrap()
+}
+
+async fn sealed(p: &Peer, us: &Us, cert: &SenderCertificate, content: &sp::Content) -> Vec<u8> {
+    sealed_sender_encrypt(
+        &us.addr(),
+        cert,
+        &pad(content.encode_to_vec()),
+        &mut p.stores.clone(),
+        &mut p.stores.clone(),
+        SystemTime::now(),
+        &mut SystemRng,
+    )
+    .await
+    .unwrap()
+}
+
+#[test]
+fn sealed_sender_decrypts() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let cert = certs(&us.root, &a, T0 + 86_400_000);
+        let ct = sealed(&a, &us, &cert, &text("sealed hi", T0)).await;
+        let env = envelope(
+            None,
+            &us,
+            sp::envelope::Type::UnidentifiedSender as i32,
+            ct,
+            T0,
+        );
+        let ev = rx.handle(&env, T0).await.unwrap();
+        let m = added(&ev);
+        assert_eq!(m.len(), 1, "{ev:?}");
+        assert_eq!(m[0].sender, a.aci());
+        assert_eq!(m[0].conv_id, a.aci());
+        assert_eq!(m[0].body, "sealed hi");
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+    });
+}
+
+#[test]
+fn sealed_sender_with_untrusted_or_expired_certificate_is_rejected() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let rogue = KeyPair::generate(&mut SystemRng);
+        let bad_root = certs(&rogue, &a, T0 + 86_400_000);
+        let expired = certs(&us.root, &a, T0 - 1);
+        for (i, cert) in [bad_root, expired].iter().enumerate() {
+            let ct = sealed(&a, &us, cert, &text("x", T0 + i as u64)).await;
+            let env = envelope(
+                None,
+                &us,
+                sp::envelope::Type::UnidentifiedSender as i32,
+                ct,
+                T0,
+            );
+            let ev = rx.handle(&env, T0).await.unwrap();
+            assert_eq!(
+                ev,
+                vec![Event::DecryptionError { sender: None }],
+                "case {i}"
+            );
+        }
+        assert!(us.conversations().await.is_empty());
+    });
+}
+
+#[test]
+fn duplicate_envelope_stored_once() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // Same message (sender, device, timestamp) encrypted twice: two distinct
+        // ciphertexts that both decrypt; the second is a duplicate.
+        let first = send(&a, &us, &text("once", T0), T0).await;
+        let second = send(&a, &us, &text("once", T0), T0).await;
+        assert_ne!(first, second);
+        assert_eq!(added(&rx.handle(&first, T0).await.unwrap()).len(), 1);
+        let ev = rx.handle(&second, T0).await.unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+        assert_eq!(us.conversation(&a.aci()).await.unwrap().unread, 1);
+    });
+}
+
+#[test]
+fn reconnect_redelivers_unacked() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let env = send(&a, &us, &text("redelivered", T0), T0).await;
+        assert_eq!(added(&rx.handle(&env, T0).await.unwrap()).len(), 1);
+        // The ack was lost; after reconnecting the server sends the same bytes.
+        let ev = rx.handle(&env, T0).await.unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+        assert_eq!(us.conversation(&a.aci()).await.unwrap().unread, 1);
+    });
+}
+
+#[test]
+fn auth_failure_emits_unlinked_and_wipes() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        rx.handle(&send(&a, &us, &text("hi", T0), T0).await, T0)
+            .await
+            .unwrap();
+        assert!(!us.backend.raw_entries().is_empty());
+        assert_eq!(rx.on_auth_failure().await.unwrap(), Event::Unlinked);
+        assert!(us.backend.raw_entries().is_empty());
+        assert!(!EncryptedStore::is_initialized(&us.backend).await.unwrap());
+        // The pipeline refuses to write anything after the wipe.
+        let env = send(&a, &us, &text("late", T0 + 1), T0 + 1).await;
+        assert!(rx.handle(&env, T0).await.is_err());
+        assert!(us.backend.raw_entries().is_empty());
+    });
+}
+
+#[test]
+fn undecryptable_envelopes_emit_decryption_error_and_store_nothing() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        // No session: garbage ciphertext of each encrypted type.
+        for ty in [
+            sp::envelope::Type::DoubleRatchet,
+            sp::envelope::Type::PrekeyMessage,
+        ] {
+            let env = envelope(Some(&a), &us, ty as i32, vec![3, 1, 2, 3], T0);
+            assert_eq!(
+                rx.handle(&env, T0).await.unwrap(),
+                vec![Event::DecryptionError {
+                    sender: Some(a.aci())
+                }]
+            );
+        }
+        // Unknown envelope type.
+        let env = envelope(Some(&a), &us, 7, vec![1], T0);
+        assert_eq!(
+            rx.handle(&env, T0).await.unwrap(),
+            vec![Event::DecryptionError {
+                sender: Some(a.aci())
+            }]
+        );
+        // Not an envelope at all.
+        assert_eq!(
+            rx.handle(&[0xff, 0xff, 0xff], T0).await.unwrap(),
+            vec![Event::DecryptionError { sender: None }]
+        );
+        assert!(us.conversations().await.is_empty());
+    });
+}
+
+#[test]
+fn plaintext_content_cannot_carry_messages() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        // PLAINTEXT_CONTENT is only for decryption-error receipts: a data
+        // message smuggled in it must not be stored.
+        let mut body = vec![0xC0u8]; // PlaintextContent marker byte
+        body.extend(pad(text("unencrypted", T0).encode_to_vec()));
+        let env = envelope(
+            Some(&a),
+            &us,
+            sp::envelope::Type::PlaintextContent as i32,
+            body,
+            T0,
+        );
+        let ev = rx.handle(&env, T0).await.unwrap();
+        assert!(added(&ev).is_empty(), "{ev:?}");
+        assert!(us.conversations().await.is_empty());
+    });
+}
+
+#[test]
+fn identity_change_emits_event_and_archives_sibling_sessions() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a1 = alice().await;
+        let a2 = peer_with(a1.aci(), 2, a1.identity).await;
+        establish(&a1, &us, 0).await;
+        establish(&a2, &us, 1).await;
+        rx.handle(&send(&a1, &us, &text("1", T0), T0).await, T0)
+            .await
+            .unwrap();
+        rx.handle(&send(&a2, &us, &text("2", T0 + 1), T0 + 1).await, T0)
+            .await
+            .unwrap();
+        let archived = |addr: ProtocolAddress| {
+            let s = us.stores.clone();
+            async move {
+                s.load_session(&addr)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .archived_session_count()
+            }
+        };
+        assert_eq!(archived(a2.addr.clone()).await, 0);
+
+        // Alice reinstalls: same ACI and device 1, new identity key.
+        let a1new = peer_with(a1.aci(), 1, IdentityKeyPair::generate(&mut SystemRng)).await;
+        establish(&a1new, &us, 2).await;
+        let ev = rx
+            .handle(&send(&a1new, &us, &text("new", T0 + 2), T0 + 2).await, T0)
+            .await
+            .unwrap();
+        assert_eq!(
+            ev.first(),
+            Some(&Event::IdentityChanged { conv_id: a1.aci() }),
+            "{ev:?}"
+        );
+        assert_eq!(added(&ev)[0].body, "new");
+        assert_eq!(
+            archived(a2.addr.clone()).await,
+            1,
+            "sibling session archived"
+        );
+        assert_eq!(
+            us.stores.get_identity(&a1.addr).await.unwrap(),
+            Some(*a1new.identity.identity_key())
+        );
+    });
+}
+
+#[test]
+fn production_trust_roots_decode() {
+    let roots = production_trust_roots().unwrap();
+    assert_eq!(roots.len(), 2);
+    for r in roots {
+        assert_eq!(r.serialize().len(), 33);
+    }
+}
+
+#[test]
+fn events_json_carries_no_key_material() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ev = rx
+            .handle(&send(&a, &us, &text("hello", T0), T0).await, T0)
+            .await
+            .unwrap();
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("\"type\":\"messageAdded\""), "{json}");
+        let id_pub: String = a
+            .identity
+            .public_key()
+            .serialize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(!json.contains(&id_pub));
+    });
+}
