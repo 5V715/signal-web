@@ -48,6 +48,19 @@ impl Clock for TokioClock {
     }
 }
 
+thread_local! {
+    static OPEN: RefCell<Vec<mpsc::UnboundedSender<()>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Simulate a network drop: close every mailbox socket this test opened.
+pub(crate) fn sever_all() {
+    OPEN.with(|o| {
+        for tx in o.borrow().iter() {
+            let _ = tx.unbounded_send(());
+        }
+    });
+}
+
 /// Mailbox socket over tokio-tungstenite.
 pub(crate) struct TokioMailbox {
     sink: Mutex<Option<futures::stream::SplitSink<Ws, Message>>>,
@@ -65,6 +78,7 @@ impl TokioMailbox {
             .map_err(|e| CoreError::Network(format!("mailbox: {e}")))?;
         let (sink, stream) = ws.split();
         let (shutdown_tx, shutdown_rx) = mpsc::unbounded();
+        OPEN.with(|o| o.borrow_mut().push(shutdown_tx.clone()));
         Ok(Self {
             sink: Mutex::new(Some(sink)),
             stream: Mutex::new(Some(stream)),

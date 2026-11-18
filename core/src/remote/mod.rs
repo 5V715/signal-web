@@ -19,12 +19,13 @@ pub(crate) mod rpc;
 #[cfg(test)]
 pub(crate) mod testkit;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::CoreError;
 use async_trait::async_trait;
 
 pub use backend::RemoteBackend;
+pub(crate) use rpc::handshake;
 pub use rpc::mailbox_url;
 
 /// A relay mailbox WebSocket: one binary frame per Noise message.
@@ -42,6 +43,9 @@ pub const PING_INTERVAL_MS: u64 = 30_000;
 
 /// Send `OpenSession` and wait for the user's decision on the vault. On
 /// `Approved` the channel opens for store requests.
+/// Error message of a denied `OpenSession`.
+pub(crate) const DENIED: &str = "pairing denied on the vault";
+
 pub(crate) async fn open_session(rpc: &rpc::Rpc, device_name: &str) -> Result<(), CoreError> {
     use vault_proto::{RequestBody, ResponseBody};
     match rpc
@@ -54,7 +58,7 @@ pub(crate) async fn open_session(rpc: &rpc::Rpc, device_name: &str) -> Result<()
             rpc.set_approved();
             Ok(())
         }
-        ResponseBody::Denied => Err(CoreError::Protocol("pairing denied on the vault".into())),
+        ResponseBody::Denied => Err(CoreError::Protocol(DENIED.into())),
         _ => Err(CoreError::Protocol(
             "unexpected answer to OpenSession".into(),
         )),

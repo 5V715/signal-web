@@ -156,13 +156,6 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         })
     }
 
-    fn sealed(&self) -> Result<&SubKeys, CoreError> {
-        match &self.mode {
-            Mode::Sealed(k) => Ok(k),
-            Mode::Transparent => Err(CoreError::Storage("store is transparent".into())),
-        }
-    }
-
     fn ns_tag(&self, mac: &Key, ns: &str) -> [u8; NS_TAG_LEN] {
         let full = crypto::hmac(mac, &[ns.as_bytes()]);
         full[..NS_TAG_LEN].try_into().expect("16 <= 32")

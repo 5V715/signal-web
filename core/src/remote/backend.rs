@@ -276,6 +276,9 @@ impl KvBackend for RemoteBackend {
         }
         .await;
         if result.is_err() {
+            // The writes are not durable: end the session (the vault drops what
+            // it staged) so nothing can be acked or reported as saved.
+            self.inner.rpc.fail("commit failed");
             self.discard();
         }
         result

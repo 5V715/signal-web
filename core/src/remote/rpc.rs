@@ -185,7 +185,12 @@ impl Rpc {
         let reason = loop {
             match self.transport.recv().await {
                 Ok(Some(frame)) => match self.on_frame(&frame) {
-                    Ok(None) => {}
+                    Ok(None) => {
+                        // Let the waiter that just got its answer run before we
+                        // look at the next frame (an answer followed by a close
+                        // must be seen as the answer).
+                        yield_once().await;
+                    }
                     Ok(Some(reason)) | Err(reason) => break reason,
                 },
                 Ok(None) | Err(_) => break "disconnected".to_string(),
@@ -225,11 +230,43 @@ impl Rpc {
         }
     }
 
-    /// Best effort `Close`, then drop the socket.
+    /// Best effort goodbye: send `Close` without waiting for the answer
+    /// (nobody is reading any more), then drop the socket.
     pub(crate) async fn close(&self) {
         if self.close_reason().is_none() && self.approved.get() {
-            let _ = self.call(RequestBody::Close).await;
+            let mut chunker = self.chunker.lock().await;
+            let id = self.next_id.get();
+            self.next_id.set(id + 1);
+            let msg = Request {
+                id,
+                body: RequestBody::Close,
+            }
+            .encode();
+            if let Ok(chunks) = chunker.split(&msg) {
+                for c in chunks {
+                    let frame = self.noise.borrow_mut().encrypt(&c.encode());
+                    match frame {
+                        Ok(f) if self.transport.send(&f).await.is_ok() => {}
+                        _ => break,
+                    }
+                }
+            }
         }
         self.fail("closed");
     }
+}
+
+/// Return `Pending` once (waking immediately), giving other tasks a turn.
+async fn yield_once() {
+    let mut yielded = false;
+    futures::future::poll_fn(|cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }

@@ -33,6 +33,8 @@ const T0: u64 = 1_800_000_000_000;
 const OUR_DEVICE: u32 = 2;
 const PASS: &str = "correct horse";
 
+mod vault;
+
 fn random_aci() -> Aci {
     let mut b = [0u8; 16];
     SystemRng.fill_bytes(&mut b);
@@ -256,6 +258,10 @@ struct Factory {
 #[async_trait(?Send)]
 impl TransportFactory for Factory {
     type Transport = Pipe;
+    type Mailbox = crate::remote::testkit::TokioMailbox;
+    async fn open_mailbox(&self, url: &str) -> Result<Self::Mailbox, CoreError> {
+        crate::remote::testkit::TokioMailbox::open(url).await
+    }
     async fn open(&self, host: &str) -> Result<Pipe, CoreError> {
         self.world
             .opens
