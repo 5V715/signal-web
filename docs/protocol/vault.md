@@ -27,7 +27,8 @@ signal-web-pair:v1:<base64url-no-pad( postcard{ relay_url, mailbox_id[16], brows
 
 - `relay_url`: string, at most 512 bytes. `https://` or `wss://`; `http://` or
   `ws://` only when the host is loopback (`localhost`, `127.0.0.1`, `[::1]`).
-  No userinfo. Validated on encode and on decode.
+  No userinfo; an explicit port must be numeric, 1-65535; no backslash, control
+  or non-ASCII bytes. Validated on encode and on decode.
 - `browser_eph_pub`: the browser's ephemeral X25519 public key for this session
   (its Noise static `s` in XX).
 - Any other prefix (including a different version) is rejected.
@@ -44,6 +45,12 @@ Prologue (both sides, byte concatenation):
 The vault builds the prologue from the scanned QR; the browser from its own
 values. If the QR was altered in transit (different mailbox or key), the
 prologues differ and the handshake fails.
+
+**The vault MUST check that the Noise remote static key received in the
+handshake equals `browser_eph_pub` from the scanned QR, and abort otherwise.**
+The prologue only hashes `browser_eph_pub`; it does not bind the key the
+initiator actually authenticates with, so without this check a party that
+copies the QR values could handshake with a different static key.
 
 ### Short authentication string (SAS)
 
@@ -78,14 +85,18 @@ ends the old one, which receives `Notice::SessionTerminated`.
 ## Framing and chunking
 
 - Each Noise transport message carries one frame; frame plaintext is at most
-  60 KiB (61440 bytes).
+  60 KiB (61440 bytes). The 16-byte ChaChaPoly AEAD tag is added on top, so the
+  WebSocket frame is at most 61456 bytes; the relay's frame limit must allow
+  this.
 - Frame plaintext = `postcard{ msg_id: u64, index: u32, last: bool }` (at most
   16 bytes) followed by payload; payload at most 61440 - 16 = 61424 bytes.
 - An application message (postcard-encoded `Request`, `VaultMessage`) is split
-  into chunks with a per-direction increasing `msg_id`, `index` 0, 1, 2, ...,
+  into chunks with a per-direction strictly increasing `msg_id` (starting at 0), `index` 0, 1, 2, ...,
   and `last = true` on the final chunk. An empty message is one empty last
   chunk.
-- Receiver: one message in flight per direction. A chunk with another `msg_id`
+- Receiver: one message in flight per direction, and a new message must have a
+  `msg_id` greater than that of every earlier message in the same direction
+  (replayed or reordered messages are rejected). A chunk with another `msg_id`
   before `last`, an `index` that is not the next expected, a first chunk with
   `index != 0`, more than 600 chunks, or more than 32 MiB reassembled is a
   protocol error: close the session.
@@ -107,7 +118,14 @@ by the browser and echoed in the response; requests are answered in order.
 | Clear | - | Ok | removes all entries, staged until Commit |
 | Close | - | Ok | vault then ends the session |
 
-These mirror `KvBackend`. Reads see the session's staged writes.
+These mirror `KvBackend`. Reads see the session's staged writes. `Clear` has no
+dedicated storage primitive: the vault implements it as a scan of all keys
+followed by deletes.
+
+Decoding is strict: after the postcard value there must be no trailing bytes
+(also for the QR payload), and the field caps below are enforced on decode.
+Size violations are reported as `TooLarge`, bad field content (control
+characters in `device_name`) as `BadRequest`.
 
 Vault to browser: `VaultMessage::Response(Response{ id, body })` or
 `VaultMessage::Notice(..)`.
@@ -146,7 +164,11 @@ Vault to browser: `VaultMessage::Response(Response{ id, body })` or
 | Frame plaintext | 60 KiB |
 | Chunk payload | 61424 bytes |
 | Message | 32 MiB, 600 chunks |
-| relay_url | 512 bytes |
+| relay_url | 512 bytes (no `\\`, controls or non-ASCII; port 1-65535) |
+| device_name | 64 bytes UTF-8, no control characters |
+| key / prefix | 1 KiB |
+| Single value | 16 MiB |
+| Entries response | 32 MiB total of keys + values |
 | Mailbox unpaired lifetime | 60 s |
 | Session timeout (default) | 12 h |
 | Active sessions per vault | 1 |

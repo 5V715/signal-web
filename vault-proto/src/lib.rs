@@ -29,8 +29,10 @@ pub enum ProtoError {
     BadRelayUrl(&'static str),
     #[error("malformed message")]
     Malformed,
-    #[error("message too large")]
+    #[error("message or field too large")]
     TooLarge,
+    #[error("invalid field value")]
+    BadRequest,
     #[error("chunks interleaved: another message is in flight")]
     Interleaved,
     #[error("chunk out of sequence")]

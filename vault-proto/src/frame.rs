@@ -79,7 +79,7 @@ impl Chunker {
             return Err(ProtoError::TooLarge);
         }
         let msg_id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
+        self.next_id = self.next_id.saturating_add(1);
         if msg.is_empty() {
             return Ok(alloc::vec![Chunk {
                 msg_id,
@@ -102,11 +102,13 @@ impl Chunker {
     }
 }
 
-/// Reassembles one message at a time; any violation is an error and resets state
+/// Reassembles one message at a time; `msg_id` must be strictly increasing per
+/// direction. Any violation is an error and resets the in-flight message
 /// (callers should then close the session).
 #[derive(Debug, Default)]
 pub struct Reassembler {
     current: Option<(u64, u32, Vec<u8>)>, // msg_id, next index, buffer
+    last_id: Option<u64>,                 // id of the most recently started message
 }
 
 impl Reassembler {
@@ -128,9 +130,10 @@ impl Reassembler {
         }
         let (id, next, mut buf) = match self.current.take() {
             None => {
-                if c.index != 0 {
+                if c.index != 0 || self.last_id.is_some_and(|l| c.msg_id <= l) {
                     return Err(ProtoError::OutOfSequence);
                 }
+                self.last_id = Some(c.msg_id);
                 (c.msg_id, 0, Vec::new())
             }
             Some((id, next, buf)) => {
@@ -261,5 +264,20 @@ mod tests {
             }
         }
         assert_eq!(res, Err(ProtoError::TooManyChunks));
+    }
+
+    #[test]
+    fn reassembler_requires_increasing_msg_id() {
+        let mut ck = Chunker::new();
+        let a = ck.split(b"one").unwrap();
+        let b = ck.split(b"two").unwrap();
+        let mut r = Reassembler::new();
+        assert_eq!(r.push(b[0].clone()), Ok(Some(b"two".to_vec())));
+        // replay of the same message and of an older one
+        assert!(r.push(b[0].clone()).is_err());
+        assert!(r.push(a[0].clone()).is_err());
+        // a newer id is accepted again
+        let c = ck.split(b"three").unwrap();
+        assert_eq!(r.push(c[0].clone()), Ok(Some(b"three".to_vec())));
     }
 }
