@@ -6,10 +6,22 @@
 //! with AAD `b"manifest" || version`. The total object size is always a padding bucket
 //! (4 KiB, then powers of two up to 16 MiB). Everything read back is attacker-controlled,
 //! so [`open`] checks size, authenticity, structure and padding before returning.
+//!
+//! Two authenticators: the AEAD under the `manifest` subkey (which the vault keeps
+//! without user authentication for background replication), and inside the sealed body
+//! [`Manifest::auth_tag`] = HMAC-SHA256(`manifest_auth` subkey, canonical bytes of
+//! `{seq, prev, segments, recovery_wrapped_crk}`). The `manifest_auth` subkey is derived
+//! from the CRK and never stored with the manifest key, so a holder of the manifest key
+//! alone can read `seq`/segment ids and copy sealed manifests but cannot forge one.
+//! [`open`] checks only the AEAD (enough for replication); readers that hold the CRK
+//! (engine open, restore) also call [`Manifest::verify_auth`] (or use [`open_verified`]).
+
+use std::collections::HashSet;
 
 use crate::{Error, Result};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
+use hmac::{Hmac, Mac};
 use rand::{CryptoRng, TryRngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +29,7 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const VERSION: u8 = 1;
+const AUTH_DOMAIN: &[u8] = b"signal-web/vault/v1/manifest-auth-tag";
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const OVERHEAD: usize = 1 + NONCE_LEN + TAG_LEN;
@@ -38,17 +51,74 @@ pub struct Manifest {
     pub segments: Vec<[u8; 16]>,
     /// The CRK wrapped under the recovery key (see `keys::wrap_crk`).
     pub recovery_wrapped_crk: Vec<u8>,
+    /// HMAC-SHA256 under the `manifest_auth` subkey over the fields above (see
+    /// [`Manifest::compute_auth_tag`]); all zero until [`Manifest::authenticate`].
+    pub auth_tag: [u8; 32],
 }
 
 impl Manifest {
-    /// The first manifest of a container: seq 0, no predecessor, no segments.
+    /// The first manifest of a container: seq 0, no predecessor, no segments. Not
+    /// yet authenticated: call [`Manifest::authenticate`] before sealing.
     pub fn genesis(recovery_wrapped_crk: Vec<u8>) -> Self {
         Self {
             seq: 0,
             prev: [0u8; 32],
             segments: Vec::new(),
             recovery_wrapped_crk,
+            auth_tag: [0u8; 32],
         }
+    }
+
+    /// Canonical bytes covered by the tag: domain label || version ||
+    /// postcard((seq, prev, segments, recovery_wrapped_crk)).
+    fn auth_input(&self) -> Result<Vec<u8>> {
+        let body = postcard::to_allocvec(&(
+            self.seq,
+            &self.prev,
+            &self.segments,
+            &self.recovery_wrapped_crk,
+        ))
+        .map_err(|_| Error::Format("manifest encoding failed".into()))?;
+        let mut out = Vec::with_capacity(AUTH_DOMAIN.len() + 1 + body.len());
+        out.extend_from_slice(AUTH_DOMAIN);
+        out.push(VERSION);
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// HMAC-SHA256(`auth_key`, canonical bytes of `{seq, prev, segments,
+    /// recovery_wrapped_crk}`).
+    pub fn compute_auth_tag(&self, auth_key: &[u8; 32]) -> Result<[u8; 32]> {
+        let mut mac =
+            <Hmac<Sha256> as Mac>::new_from_slice(auth_key).expect("HMAC accepts any key size");
+        mac.update(&self.auth_input()?);
+        Ok(mac.finalize().into_bytes().into())
+    }
+
+    /// Sets [`Manifest::auth_tag`] for the current contents.
+    pub fn authenticate(&mut self, auth_key: &[u8; 32]) -> Result<()> {
+        self.auth_tag = self.compute_auth_tag(auth_key)?;
+        Ok(())
+    }
+
+    /// Checks [`Manifest::auth_tag`] in constant time; [`Error::Crypto`] if it does
+    /// not match (e.g. a manifest sealed by a holder of only the manifest key).
+    pub fn verify_auth(&self, auth_key: &[u8; 32]) -> Result<()> {
+        let expect = self.compute_auth_tag(auth_key)?;
+        if bool::from(expect.ct_eq(&self.auth_tag)) {
+            Ok(())
+        } else {
+            Err(Error::Crypto)
+        }
+    }
+}
+
+fn check_unique(segments: &[[u8; 16]]) -> Result<()> {
+    let mut seen = HashSet::with_capacity(segments.len());
+    if segments.iter().all(|id| seen.insert(id)) {
+        Ok(())
+    } else {
+        Err(Error::Format("duplicate segment id in manifest".into()))
     }
 }
 
@@ -80,6 +150,7 @@ pub(crate) fn seal_with(
     if m.recovery_wrapped_crk.len() > MAX_WRAPPED_CRK {
         return Err(Error::Format("wrapped CRK too large".into()));
     }
+    check_unique(&m.segments)?;
     let body = Zeroizing::new(
         postcard::to_allocvec(m).map_err(|_| Error::Format("manifest encoding failed".into()))?,
     );
@@ -113,7 +184,9 @@ fn seal_body(body: &[u8], key: &[u8; 32], rng: &mut impl CryptoRng) -> Result<Ve
     Ok(out)
 }
 
-/// Authenticates and decodes a sealed manifest.
+/// Authenticates (AEAD only) and decodes a sealed manifest. This proves it was sealed
+/// with the manifest key, not that its [`Manifest::auth_tag`] is valid; readers that
+/// hold the `manifest_auth` subkey use [`open_verified`].
 ///
 /// Authenticity only proves the manifest was sealed with the key; it does not
 /// prove freshness. Anti-rollback is the caller's job: keep a high-water mark
@@ -151,9 +224,21 @@ pub fn open(bytes: &[u8], manifest_key: &[u8; 32]) -> Result<Manifest> {
     if (m.seq == 0) != (m.prev == [0u8; 32]) {
         return Err(Error::Format("inconsistent seq/prev chain link".into()));
     }
+    check_unique(&m.segments)?;
     if rest.iter().any(|&b| b != 0) {
         return Err(Error::Format("non-zero manifest padding".into()));
     }
+    Ok(m)
+}
+
+/// [`open`] plus [`Manifest::verify_auth`] under the `manifest_auth` subkey.
+pub fn open_verified(
+    bytes: &[u8],
+    manifest_key: &[u8; 32],
+    auth_key: &[u8; 32],
+) -> Result<Manifest> {
+    let m = open(bytes, manifest_key)?;
+    m.verify_auth(auth_key)?;
     Ok(m)
 }
 
@@ -211,6 +296,7 @@ mod tests {
                 })
                 .collect(),
             recovery_wrapped_crk: vec![9u8; 61],
+            auth_tag: [5u8; 32],
         }
     }
 
@@ -338,6 +424,63 @@ mod tests {
         let body = postcard::to_allocvec(&big).unwrap();
         let sealed = seal_body(&body, &KEY, &mut rng(15)).unwrap();
         assert!(matches!(open(&sealed, &KEY), Err(Error::Format(_))));
+    }
+
+    #[test]
+    fn auth_tag_binds_every_field() {
+        const AUTH: [u8; 32] = [11u8; 32];
+        let mut m = sample(3, 4);
+        m.authenticate(&AUTH).unwrap();
+        m.verify_auth(&AUTH).unwrap();
+        let sealed = seal_with(&m, &KEY, &mut rng(18)).unwrap();
+        assert_eq!(open_verified(&sealed, &KEY, &AUTH).unwrap(), m);
+        assert!(matches!(m.verify_auth(&[12u8; 32]), Err(Error::Crypto)));
+        let variants = [
+            Manifest {
+                seq: 5,
+                ..m.clone()
+            },
+            Manifest {
+                prev: [4u8; 32],
+                ..m.clone()
+            },
+            Manifest {
+                segments: m.segments[..2].to_vec(),
+                ..m.clone()
+            },
+            Manifest {
+                segments: vec![m.segments[1], m.segments[0], m.segments[2]],
+                ..m.clone()
+            },
+            Manifest {
+                recovery_wrapped_crk: vec![8u8; 61],
+                ..m.clone()
+            },
+            Manifest {
+                auth_tag: [0u8; 32],
+                ..m.clone()
+            },
+        ];
+        for v in variants {
+            assert!(matches!(v.verify_auth(&AUTH), Err(Error::Crypto)));
+            // AEAD-valid under the manifest key alone, but not authentic.
+            let sealed = seal_with(&v, &KEY, &mut rng(19)).unwrap();
+            assert!(open(&sealed, &KEY).is_ok());
+            assert!(matches!(
+                open_verified(&sealed, &KEY, &AUTH),
+                Err(Error::Crypto)
+            ));
+        }
+    }
+
+    #[test]
+    fn duplicate_segment_ids_rejected() {
+        let mut m = sample(3, 4);
+        m.segments.push(m.segments[1]);
+        let body = postcard::to_allocvec(&m).unwrap();
+        let sealed = seal_body(&body, &KEY, &mut rng(17)).unwrap();
+        assert!(matches!(open(&sealed, &KEY), Err(Error::Format(_))));
+        assert!(matches!(seal(&m, &KEY), Err(Error::Format(_))));
     }
 
     #[test]

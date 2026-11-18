@@ -643,7 +643,9 @@ async fn read_candidate(
         Err(e) => return Err((id, fail(e))),
     };
     let subkeys = crk.subkeys();
-    let manifest = match manifest::open(&sealed, &subkeys.manifest) {
+    // AEAD and inner auth tag: a manifest resealed with only the manifest key is broken.
+    let manifest = match manifest::open_verified(&sealed, &subkeys.manifest, &subkeys.manifest_auth)
+    {
         Ok(m) if m.recovery_wrapped_crk == body.recovery_wrapped_crk => m,
         _ => return Err((id, ReadFail::Broken)),
     };

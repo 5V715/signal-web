@@ -1169,3 +1169,40 @@ async fn restore_never_wipes_a_replica_or_unverified_leftovers() {
     assert_eq!(rep.chosen, id("stale"));
     assert_eq!(snapshot(&target).await, snapshot(&stale).await);
 }
+
+/// A replica whose manifest was resealed by a holder of only the manifest subkey
+/// (higher `seq`, a segment dropped) is broken, not the newest history.
+#[tokio::test]
+async fn restore_rejects_manifest_forged_with_only_manifest_key() {
+    use container::manifest::{self, Manifest};
+    let (c, rk, _stale, current) = staged().await;
+    let forged_b = MemoryBackend::new();
+    copy_all(&current, &forged_b).await;
+    let key = mkey(&c);
+    let (cur, _) = forged_b.get("manifest").await.unwrap().unwrap();
+    let m = manifest::open(&cur, &key).unwrap();
+    let forged = Manifest {
+        seq: m.seq + 5,
+        prev: manifest::hash(&cur),
+        segments: m.segments[..1].to_vec(),
+        ..m.clone()
+    };
+    overwrite(
+        &forged_b,
+        "manifest",
+        &manifest::seal(&forged, &key).unwrap(),
+    )
+    .await;
+
+    let replicas: Vec<(ReplicaId, Dyn)> = vec![
+        (id("forged"), Arc::new(forged_b)),
+        (id("current"), Arc::new(current.clone())),
+    ];
+    let target = MemoryBackend::new();
+    let rep = restore(&replicas, &rk, &tid(), &target, None)
+        .await
+        .unwrap();
+    assert_eq!((rep.chosen.clone(), rep.seq), (id("current"), 2));
+    assert_eq!(rep.broken, vec![id("forged")]);
+    assert_eq!(snapshot(&target).await, snapshot(&current).await);
+}

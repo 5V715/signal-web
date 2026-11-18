@@ -666,13 +666,17 @@ async fn successor_not_chained_to_high_water_is_rollback() {
     let key = crk.subkeys().manifest;
     let (cur, etag) = backend.get("manifest").await.unwrap().unwrap();
     let m = container::manifest::open(&cur, &key).unwrap();
-    // A validly sealed seq+1 manifest from a fork that did not build on hw1.
-    let forked = container::manifest::Manifest {
+    // A validly sealed and authenticated seq+1 manifest from a fork (another holder of
+    // the CRK) that did not build on hw1.
+    let auth = crk.subkeys().manifest_auth;
+    let mut forked = container::manifest::Manifest {
         seq: hw1.seq + 1,
         prev: [9; 32],
         segments: m.segments.clone(),
         recovery_wrapped_crk: m.recovery_wrapped_crk.clone(),
+        auth_tag: [0; 32],
     };
+    forked.authenticate(&auth).unwrap();
     let sealed = container::manifest::seal(&forked, &key).unwrap();
     drop(c);
     backend
@@ -685,10 +689,11 @@ async fn successor_not_chained_to_high_water_is_rollback() {
     ));
     // a further-ahead manifest cannot be link-checked and is accepted
     let (_, etag) = backend.get("manifest").await.unwrap().unwrap();
-    let ahead = container::manifest::Manifest {
+    let mut ahead = container::manifest::Manifest {
         seq: hw1.seq + 2,
         ..forked
     };
+    ahead.authenticate(&auth).unwrap();
     let sealed = container::manifest::seal(&ahead, &key).unwrap();
     backend
         .put_if_match("manifest", &sealed, &etag)
@@ -699,4 +704,59 @@ async fn successor_not_chained_to_high_water_is_rollback() {
             .await
             .is_ok()
     );
+}
+
+/// A holder of only the manifest subkey (kept for background replication) seals a
+/// manifest that drops a segment and moves `seq` ahead: valid AEAD, no valid auth tag.
+#[tokio::test]
+async fn manifest_forged_with_only_manifest_key_is_rejected() {
+    use container::manifest::{self, Manifest};
+    let backend = MemoryBackend::new();
+    let (mut c, rk) = Container::create(backend.clone(), &mut rng(25))
+        .await
+        .unwrap();
+    c.put(b"a", b"1").unwrap();
+    c.commit().await.unwrap();
+    c.put(b"b", b"2").unwrap();
+    c.commit().await.unwrap();
+    let hw = c.high_water();
+    let mkey = c.crk().subkeys().manifest;
+    drop(c);
+
+    let (cur, etag) = backend.get("manifest").await.unwrap().unwrap();
+    let m = manifest::open(&cur, &mkey).unwrap();
+    let forged = Manifest {
+        seq: m.seq + 1,
+        prev: manifest::hash(&cur),
+        segments: m.segments[..1].to_vec(),
+        ..m.clone()
+    };
+    let sealed = manifest::seal(&forged, &mkey).unwrap();
+    backend
+        .put_if_match("manifest", &sealed, &etag)
+        .await
+        .unwrap();
+    assert!(matches!(
+        Container::open_with_recovery(backend.clone(), &rk, Some(hw)).await,
+        Err(Error::Crypto)
+    ));
+    assert!(matches!(
+        Container::open_with_recovery(backend.clone(), &rk, None).await,
+        Err(Error::Crypto)
+    ));
+    // Missing (all-zero) tag on otherwise unchanged contents is rejected too.
+    let (_, etag) = backend.get("manifest").await.unwrap().unwrap();
+    let untagged = Manifest {
+        auth_tag: [0; 32],
+        ..m
+    };
+    let sealed = manifest::seal(&untagged, &mkey).unwrap();
+    backend
+        .put_if_match("manifest", &sealed, &etag)
+        .await
+        .unwrap();
+    assert!(matches!(
+        Container::open_with_recovery(backend, &rk, None).await,
+        Err(Error::Crypto)
+    ));
 }

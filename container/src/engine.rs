@@ -248,7 +248,9 @@ impl<B: ContainerBackend> Container<B> {
             return Err(Error::Conflict);
         }
         let subkeys = crk.subkeys();
-        let sealed = manifest::seal(&Manifest::genesis(wrapped.clone()), &subkeys.manifest)?;
+        let mut genesis = Manifest::genesis(wrapped.clone());
+        genesis.authenticate(&subkeys.manifest_auth)?;
+        let sealed = manifest::seal(&genesis, &subkeys.manifest)?;
         let PutOutcome::Written(etag) = backend.put_if_absent(MANIFEST, &sealed).await? else {
             return Err(Error::Conflict);
         };
@@ -656,12 +658,14 @@ impl<B: ContainerBackend> Container<B> {
         segments: Vec<[u8; 16]>,
         new_ids: &[[u8; 16]],
     ) -> Result<()> {
-        let m = Manifest {
+        let mut m = Manifest {
             seq,
             prev: self.hash,
             segments,
             recovery_wrapped_crk: self.recovery_wrapped_crk.clone(),
+            auth_tag: [0u8; 32],
         };
+        m.authenticate(&self.subkeys.manifest_auth)?;
         let sealed = manifest::seal(&m, &self.subkeys.manifest)?;
         match self
             .backend
@@ -709,7 +713,8 @@ async fn load<B: ContainerBackend>(
                 Error::IncompleteCreate
             });
         };
-        let m = manifest::open(&bytes, &subkeys.manifest)?;
+        // AEAD and the inner auth tag: the manifest key alone cannot forge a manifest.
+        let m = manifest::open_verified(&bytes, &subkeys.manifest, &subkeys.manifest_auth)?;
         let hash = manifest::hash(&bytes);
         check_high_water(&m, &hash, high_water)?;
         if m.recovery_wrapped_crk != recovery_wrapped_crk {
@@ -814,6 +819,7 @@ mod tests {
             prev,
             segments: Vec::new(),
             recovery_wrapped_crk: Vec::new(),
+            auth_tag: [0; 32],
         };
         let hw = |seq, hash| Some(HighWater { seq, hash });
         assert!(check_high_water(&m(5, [2; 32]), &h, None).is_ok());

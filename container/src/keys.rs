@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 const INFO_ENC: &[u8] = b"signal-web/vault/v1/enc";
 const INFO_MAC: &[u8] = b"signal-web/vault/v1/mac";
 const INFO_MANIFEST: &[u8] = b"signal-web/vault/v1/manifest";
+const INFO_MANIFEST_AUTH: &[u8] = b"signal-web/vault/v1/manifest-auth";
 const INFO_REPLICA_ID: &[u8] = b"signal-web/vault/v1/replica-id";
 const INFO_RECOVERY: &[u8] = b"signal-web/vault/v1/recovery";
 const RECOVERY_CHECK_DOMAIN: &[u8] = b"signal-web/vault/v1/recovery-check";
@@ -61,7 +62,13 @@ pub struct Crk(Zeroizing<[u8; KEY_LEN]>);
 pub struct Subkeys {
     pub enc: Zeroizing<[u8; KEY_LEN]>,
     pub mac: Zeroizing<[u8; KEY_LEN]>,
+    /// Seals manifests (AEAD). The vault may keep it without user authentication so
+    /// replication runs in the background: with it alone a holder can read `seq` and
+    /// segment ids and copy sealed manifests, but not forge one (see `manifest_auth`).
     pub manifest: Zeroizing<[u8; KEY_LEN]>,
+    /// HMAC key of the manifest's inner `auth_tag`; only held with the CRK, never
+    /// stored alongside `manifest`.
+    pub manifest_auth: Zeroizing<[u8; KEY_LEN]>,
     pub replica_id: Zeroizing<[u8; KEY_LEN]>,
 }
 
@@ -76,12 +83,13 @@ impl Crk {
         Self(random_key(rng))
     }
 
-    /// Derives the four subkeys via HKDF-SHA256.
+    /// Derives the subkeys via HKDF-SHA256.
     pub fn subkeys(&self) -> Subkeys {
         Subkeys {
             enc: hkdf_expand(&*self.0, INFO_ENC),
             mac: hkdf_expand(&*self.0, INFO_MAC),
             manifest: hkdf_expand(&*self.0, INFO_MANIFEST),
+            manifest_auth: hkdf_expand(&*self.0, INFO_MANIFEST_AUTH),
             replica_id: hkdf_expand(&*self.0, INFO_REPLICA_ID),
         }
     }
@@ -276,10 +284,17 @@ mod tests {
         assert_eq!(a.enc[..], b.enc[..]);
         assert_eq!(a.mac[..], b.mac[..]);
         assert_eq!(a.manifest[..], b.manifest[..]);
+        assert_eq!(a.manifest_auth[..], b.manifest_auth[..]);
         assert_eq!(a.replica_id[..], b.replica_id[..]);
-        let all = [&a.enc[..], &a.mac[..], &a.manifest[..], &a.replica_id[..]];
-        for i in 0..4 {
-            for j in (i + 1)..4 {
+        let all = [
+            &a.enc[..],
+            &a.mac[..],
+            &a.manifest[..],
+            &a.manifest_auth[..],
+            &a.replica_id[..],
+        ];
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
                 assert_ne!(all[i], all[j]);
             }
         }
@@ -363,6 +378,10 @@ mod tests {
         assert_eq!(
             hex(&*s.manifest),
             "bf232dd83c1bf20004dd4ee86be46609292609353240e071e302e49b07c68d35"
+        );
+        assert_eq!(
+            hex(&*s.manifest_auth),
+            "d3bb9b841c6126f379ba72683a99fcac2e887c4e7642605e993146fa63942491"
         );
         assert_eq!(
             hex(&*s.replica_id),

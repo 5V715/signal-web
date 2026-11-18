@@ -13,11 +13,11 @@
 ## Global Constraints
 
 - License AGPL-3.0-only; SPDX headers.
-- CRK = 32 random bytes; subkeys via HKDF-SHA256 with info `signal-web/vault/v1/enc`, `signal-web/vault/v1/mac`, `signal-web/vault/v1/manifest`, `signal-web/vault/v1/replica-id`.
+- CRK = 32 random bytes; subkeys via HKDF-SHA256 with info `signal-web/vault/v1/enc`, `signal-web/vault/v1/mac`, `signal-web/vault/v1/manifest`, `signal-web/vault/v1/manifest-auth`, `signal-web/vault/v1/replica-id`.
 - Recovery key = 32 random bytes, displayed as 64 base32 characters (RFC 4648 alphabet, no padding, upper case) in 16 groups of 4 separated by `-`; recovery wrap key = HKDF-SHA256(recovery key, info `signal-web/vault/v1/recovery`).
 - AEAD everywhere: AES-256-GCM, 12-byte random nonces; AAD binds object kind + object id + format version.
 - Segments: immutable, random 128-bit ids, 64 KiB framed chunks, total size padded up to the next bucket (powers of 2 from 64 KiB).
-- Manifest: `seq` (u64, strictly increasing), `prev` = SHA-256 of the previous sealed manifest, live segment ids; padded to buckets; sealed with the manifest key.
+- Manifest: `seq` (u64, strictly increasing), `prev` = SHA-256 of the previous sealed manifest, live segment ids (duplicates rejected), recovery-wrapped CRK, and `auth_tag` = HMAC-SHA256(manifest-auth key, canonical bytes of `{seq, prev, segments, recovery_wrapped_crk}`); padded to buckets; sealed with the manifest key. The manifest key alone (kept without user auth for background replication) lets a holder read `seq`/segment ids and copy sealed manifests, not forge one; engine open and restore verify `auth_tag`, replication copies sealed manifests unchanged.
 - No plaintext identifiers in any object name or unencrypted field (object names derived via HMAC with the replica-id key or random).
 - Replica providers must support conditional writes (S3 `If-None-Match: *` / `If-Match: <etag>`, WebDAV `If-None-Match`/`If-Match` ETags); refuse at setup otherwise.
 - Commits never wait for replication; restore takes the highest valid manifest chain across reachable replicas; a replica serving `seq` lower than last seen is reported as rollback and not used.

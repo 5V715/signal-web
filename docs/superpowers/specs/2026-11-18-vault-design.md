@@ -87,7 +87,8 @@ nothing; sessions are approved and revoked on the phone.
   "signal-web/vault/v1/recovery"). Shown again only after biometric
   confirmation; can be rotated (re-wraps CRK).
 - From CRK via HKDF: `enc` (segment AEAD), `mac` (record-key HMAC, as in M1),
-  `manifest` (manifest sealing), `replica-id` (opaque object names).
+  `manifest` (manifest sealing), `manifest-auth` (HMAC of the manifest's inner
+  `auth_tag`), `replica-id` (opaque object names).
 
 ### Container format (V1)
 
@@ -97,8 +98,16 @@ nothing; sessions are approved and revoked on the phone.
 - `segments/<random 128-bit id>`: immutable, AES-256-GCM framed chunks
   (64 KiB) of record changes (put/delete with HMAC'd keys, as M1's
   EncryptedStore); padded to size buckets to blur record sizes.
-- `manifest`: list of live segment ids + monotonically increasing `seq` +
-  previous manifest hash, AEAD-sealed with the `manifest` key. The vault keeps
+- `manifest`: list of live segment ids (no duplicates) + monotonically
+  increasing `seq` + previous manifest hash + recovery-wrapped CRK, plus
+  `auth_tag` = HMAC-SHA256(`manifest-auth` key, canonical bytes of
+  `{seq, prev, segments, recovery_wrapped_crk}`), the whole AEAD-sealed with the
+  `manifest` key. The `manifest-auth` key is derived from the CRK and is not
+  kept with the `manifest` key: whoever holds only the `manifest` key (the
+  vault's background replication) can read `seq`/segment ids and copy sealed
+  manifests, but cannot forge one (e.g. reseal a subset of segments at a
+  higher `seq`). Opening the container and restore verify both; replication
+  copies sealed manifests unchanged and never needs `manifest-auth`. The vault keeps
   the highest `seq` it has seen per replica; a lower one is reported as
   rollback and refused.
 - Compaction rewrites live records into new segments and drops old ones.
@@ -171,9 +180,11 @@ credentials) → enter or scan recovery key → unwrap CRK → verify manifest c
 - **CRK in RAM** only while a session is approved or the vault is unlocked in
   the foreground service; wiped on lock/session end. Uploading sealed segments
   and manifests needs no data key: replication uses only the manifest subkey
-  (reveals segment ids and seq, never data), which the vault keeps under the
-  no-auth Keystore key so replication runs while locked; compaction runs only
-  while unlocked.
+  (lets a holder read segment ids and seq and copy sealed manifests, never
+  data, and not forge a manifest: that needs the CRK-derived `manifest-auth`
+  key, which is not kept with it), which the vault keeps under the no-auth
+  Keystore key so replication runs while locked; commits and compaction run
+  only while unlocked.
 - **Local container** lives in app-private storage (`noBackupFilesDir`, no
   Android auto-backup). Replica credentials are wrapped by a separate Keystore
   key without per-use auth (requires an unlocked device) so retries can run in
