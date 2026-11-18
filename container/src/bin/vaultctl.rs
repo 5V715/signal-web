@@ -17,29 +17,19 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
 use clap::{Args, Parser, Subcommand};
 use container::backend::{
     ContainerBackend, LocalBackend, S3Backend, S3Config, WebDavBackend, WebDavConfig,
 };
-use container::engine::{Container, HighWater};
+use container::engine::Container;
 use container::replicate::{
     ObservedMark, ReplicaId, ReplicaOutcome, ReplicaSet, ReplicaState, restore,
 };
+use container::secrets::{ReplicaCfg, ReplicaEntry, Secrets, load_secrets, save_secrets};
 use container::{Error, RecoveryKey};
 use data_encoding::BASE64;
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
-
-const SECRETS_FILE: &str = ".vaultctl";
-const MAGIC: &[u8] = b"vaultctl-secrets-v1";
-const ARGON_M_KIB: u32 = 65536;
-const ARGON_T: u32 = 3;
-const ARGON_P: u32 = 1;
-const SALT_LEN: usize = 16;
-const NONCE_LEN: usize = 12;
+use zeroize::Zeroizing;
 
 const ENV_PASSPHRASE: &str = "VAULTCTL_PASSPHRASE";
 const ENV_RECOVERY_KEY: &str = "VAULTCTL_RECOVERY_KEY";
@@ -210,161 +200,6 @@ impl From<std::io::Error> for CliError {
             msg: format!("i/o error: {e}"),
         }
     }
-}
-
-// ---------------------------------------------------------------------------------
-// Secrets file
-// ---------------------------------------------------------------------------------
-
-#[derive(Serialize, Deserialize)]
-enum ReplicaCfg {
-    S3 {
-        endpoint: String,
-        region: String,
-        bucket: String,
-        prefix: String,
-        access_key: String,
-        secret_key: String,
-        path_style: bool,
-        allow_insecure_http: bool,
-        ca_pem: Option<String>,
-    },
-    WebDav {
-        url: String,
-        username: String,
-        password: String,
-        allow_insecure_http: bool,
-        ca_pem: Option<String>,
-    },
-}
-
-#[derive(Serialize, Deserialize)]
-struct ReplicaEntry {
-    id: String,
-    cfg: ReplicaCfg,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Secrets {
-    /// The recovery key text; it unwraps the CRK stored in the container header.
-    recovery_key: String,
-    high_water: Option<HighWater>,
-    state: ReplicaState,
-    replicas: Vec<ReplicaEntry>,
-    /// Mark each diverged replica held when `replicate` last reported it; `replica
-    /// adopt` confirms exactly this.
-    last_observed: std::collections::BTreeMap<String, ObservedMark>,
-}
-
-impl Drop for Secrets {
-    fn drop(&mut self) {
-        self.recovery_key.zeroize();
-        for r in &mut self.replicas {
-            match &mut r.cfg {
-                ReplicaCfg::S3 { secret_key, .. } => secret_key.zeroize(),
-                ReplicaCfg::WebDav { password, .. } => password.zeroize(),
-            }
-        }
-    }
-}
-
-fn derive_key(pass: &str, salt: &[u8]) -> R<Zeroizing<[u8; 32]>> {
-    let params =
-        argon2::Params::new(ARGON_M_KIB, ARGON_T, ARGON_P, Some(32)).map_err(|e| CliError {
-            code: 1,
-            msg: e.to_string(),
-        })?;
-    let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let mut key = Zeroizing::new([0u8; 32]);
-    a.hash_password_into(pass.as_bytes(), salt, &mut *key)
-        .map_err(|e| CliError {
-            code: 1,
-            msg: e.to_string(),
-        })?;
-    Ok(key)
-}
-
-fn seal_secrets(s: &Secrets, pass: &str) -> R<Vec<u8>> {
-    let plain = Zeroizing::new(postcard::to_allocvec(s).map_err(|e| CliError {
-        code: 1,
-        msg: e.to_string(),
-    })?);
-    let mut salt = [0u8; SALT_LEN];
-    let mut nonce = [0u8; NONCE_LEN];
-    let mut rng = rand::rng();
-    rng.fill_bytes(&mut salt);
-    rng.fill_bytes(&mut nonce);
-    let key = derive_key(pass, &salt)?;
-    let ct = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*key))
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: &plain,
-                aad: MAGIC,
-            },
-        )
-        .map_err(|_| CliError {
-            code: 1,
-            msg: "encryption failed".into(),
-        })?;
-    let mut out = MAGIC.to_vec();
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    Ok(out)
-}
-
-fn open_secrets(blob: &[u8], pass: &str) -> R<Secrets> {
-    let bad = || CliError {
-        code: 1,
-        msg: "wrong passphrase or corrupted secrets file".into(),
-    };
-    let rest = blob.strip_prefix(MAGIC).ok_or_else(bad)?;
-    if rest.len() < SALT_LEN + NONCE_LEN + 16 {
-        return Err(bad());
-    }
-    let (salt, rest) = rest.split_at(SALT_LEN);
-    let (nonce, ct) = rest.split_at(NONCE_LEN);
-    let key = derive_key(pass, salt)?;
-    let plain = Zeroizing::new(
-        Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*key))
-            .decrypt(
-                Nonce::from_slice(nonce),
-                Payload {
-                    msg: ct,
-                    aad: MAGIC,
-                },
-            )
-            .map_err(|_| bad())?,
-    );
-    postcard::from_bytes(&plain).map_err(|_| bad())
-}
-
-fn save_secrets(dir: &Path, s: &Secrets, pass: &str) -> R<()> {
-    let blob = seal_secrets(s, pass)?;
-    let tmp = dir.join(format!("{SECRETS_FILE}.tmp"));
-    // A stale temp file is from an interrupted earlier save; it never holds the only copy.
-    match std::fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let write = || -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let mut f = opts.open(&tmp)?;
-        f.write_all(&blob)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, dir.join(SECRETS_FILE))?;
-        std::fs::File::open(dir)?.sync_all()
-    };
-    write().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        CliError::from(e)
-    })
 }
 
 // ---------------------------------------------------------------------------------
@@ -587,15 +422,8 @@ struct Opened {
 }
 
 async fn open(dir: &Path) -> R<Opened> {
-    let blob = std::fs::read(dir.join(SECRETS_FILE)).map_err(|e| CliError {
-        code: 1,
-        msg: format!(
-            "cannot read {}/{SECRETS_FILE}: {e} (run `vaultctl create`?)",
-            dir.display()
-        ),
-    })?;
     let pass = passphrase(false)?;
-    let secrets = open_secrets(&blob, &pass)?;
+    let secrets = load_secrets(dir, &pass)?;
     let rk = RecoveryKey::parse(&secrets.recovery_key)?;
     let backend = LocalBackend::open(dir).await?;
     let (c, _crk) = Container::open_with_recovery(backend, &rk, secrets.high_water).await?;
@@ -610,7 +438,7 @@ async fn open(dir: &Path) -> R<Opened> {
 impl Opened {
     fn save(&mut self) -> R<()> {
         self.secrets.high_water = Some(self.c.high_water());
-        save_secrets(&self.dir, &self.secrets, &self.pass)
+        Ok(save_secrets(&self.dir, &self.secrets, &self.pass)?)
     }
 }
 
@@ -642,7 +470,7 @@ async fn cmd_create(dir: &Path) -> R<u8> {
         cleanup_dir(dir, existed);
         return fail(format!(
             "could not write the secrets file ({}); nothing was created",
-            e.msg
+            e
         ));
     }
 
@@ -791,7 +619,7 @@ async fn cmd_replicate(dir: &Path) -> R<u8> {
     let mut persist_secrets = |state: &ReplicaState| -> container::Result<()> {
         o.secrets.state = state.clone();
         o.secrets.high_water = Some(hw);
-        save_secrets(&dir_p, &o.secrets, &pass).map_err(|e| Error::Io(e.msg))
+        save_secrets(&dir_p, &o.secrets, &pass)
     };
     let statuses = set
         .replicate_once(&manifest_key, &mut persist_secrets)
@@ -973,7 +801,7 @@ async fn restore_into(
         replicas: vec![entry],
         last_observed: Default::default(),
     };
-    save_secrets(staging, &secrets, pass)
+    Ok(save_secrets(staging, &secrets, pass)?)
 }
 
 async fn cmd_data(dir: &Path, cmd: Cmd) -> R<u8> {

@@ -7,6 +7,8 @@ pub mod engine;
 pub mod keys;
 pub mod manifest;
 pub mod replicate;
+#[cfg(feature = "cli")]
+pub mod secrets;
 pub mod segment;
 
 pub use keys::{Crk, RecoveryKey, Subkeys, unwrap_crk, wrap_crk};
@@ -48,6 +50,9 @@ pub enum Error {
     /// Malformed data.
     #[error("format error: {0}")]
     Format(String),
+    /// A passphrase-sealed secrets file did not open (wrong passphrase, corruption or tampering).
+    #[error("wrong passphrase or corrupted secrets file")]
+    BadSecrets,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
