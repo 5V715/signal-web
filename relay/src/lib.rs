@@ -181,6 +181,7 @@ pub async fn serve(listener: TcpListener, cfg: Arc<Config>, shutdown: impl Futur
         while tasks.try_join_next().is_some() {}
         let state = state.clone();
         let mut stop = stop_rx.clone();
+        let static_timeout = state.cfg.static_timeout;
         tasks.spawn(async move {
             let _slot = slot;
             let svc = service_fn({
@@ -194,7 +195,8 @@ pub async fn serve(listener: TcpListener, cfg: Arc<Config>, shutdown: impl Futur
                 .with_upgrades();
             tokio::pin!(conn);
             tokio::select! {
-                _ = &mut conn => {}
+                // Bounds slow readers/writers: a plain HTTP connection lives at most static_timeout.
+                _ = tokio::time::timeout(static_timeout, &mut conn) => {}
                 _ = stopped(&mut stop) => {
                     conn.as_mut().graceful_shutdown();
                     let _ = tokio::time::timeout(Duration::from_secs(5), conn).await;

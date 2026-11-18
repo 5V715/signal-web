@@ -36,6 +36,8 @@ pub struct Config {
     pub max_frame_bytes: usize,
     /// Maximum concurrent HTTP connections (tunnels count separately).
     pub max_connections: usize,
+    /// Maximum lifetime of a plain HTTP connection (bounds slow static readers).
+    pub static_timeout: Duration,
 }
 
 impl Default for Config {
@@ -57,6 +59,7 @@ impl Default for Config {
             allow_private_ips: false,
             max_frame_bytes: 1024 * 1024,
             max_connections: 256,
+            static_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -86,6 +89,7 @@ impl Config {
         c.max_tunnels_per_ip = num(&get, "RELAY_MAX_TUNNELS_PER_IP", c.max_tunnels_per_ip)?;
         c.max_tunnels_total = num(&get, "RELAY_MAX_TUNNELS_TOTAL", c.max_tunnels_total)?;
         c.max_connections = num(&get, "RELAY_MAX_CONNECTIONS", c.max_connections)?;
+        c.static_timeout = Duration::from_secs(num(&get, "RELAY_STATIC_TIMEOUT_S", 60u64)?);
         c.idle_timeout = Duration::from_secs(num(&get, "RELAY_IDLE_TIMEOUT_S", 120u64)?);
         if let Some(v) = get("RELAY_ALLOWED_ORIGINS") {
             let list: Vec<String> = v

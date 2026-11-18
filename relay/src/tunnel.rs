@@ -198,9 +198,11 @@ pub async fn run(
     // Client -> TCP
     let up = async {
         while let Some(msg) = stream.next().await {
-            touch();
+            // Only binary payload progress counts as activity; pings/pongs must not
+            // keep a stalled tunnel alive.
             match msg {
                 Ok(Message::Binary(b)) => {
+                    touch();
                     if tcp_w.write_all(&b).await.is_err() {
                         return None;
                     }

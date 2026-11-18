@@ -437,3 +437,77 @@ async fn shutdown_closes_tunnels_with_1001() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn pings_do_not_keep_stalled_tunnel_alive() {
+    let port = flood_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        max_tunnels_per_ip: 1,
+        idle_timeout: Duration::from_secs(1),
+        ..test_config(port, dir.path())
+    };
+    let r = start(cfg).await;
+    let mut ws = connect(&r, "127.0.0.1", port).await.unwrap(); // never reads
+    let pinger = tokio::spawn(async move {
+        loop {
+            if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    let mut ok = false;
+    for _ in 0..100 {
+        if connect(&r, "127.0.0.1", port).await.is_ok() {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    pinger.abort();
+    assert!(ok, "pinging must not defeat the idle timeout");
+}
+
+#[tokio::test]
+async fn slow_static_reader_is_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("big.bin"), vec![0u8; 64 * 1024 * 1024]).unwrap();
+    let cfg = Config {
+        max_connections: 1,
+        static_timeout: Duration::from_secs(1),
+        ..test_config(1, dir.path())
+    };
+    let r = start(cfg).await;
+    let mut slow = TcpStream::connect(r.addr).await.unwrap();
+    slow.write_all(b"GET /big.bin HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap(); // never read
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (status, _, _) =
+        tokio::time::timeout(Duration::from_secs(6), raw_get(r.addr, "/healthz", ""))
+            .await
+            .unwrap();
+    assert_eq!(status, 200);
+    drop(slow);
+}
+
+#[tokio::test]
+async fn static_timeout_does_not_kill_tunnels() {
+    let port = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        static_timeout: Duration::from_secs(1),
+        ..test_config(port, dir.path())
+    };
+    let r = start(cfg).await;
+    let mut ws = connect(&r, "127.0.0.1", port).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    ws.send(Message::Binary(b"x".to_vec().into()))
+        .await
+        .unwrap();
+    match ws.next().await.unwrap().unwrap() {
+        Message::Binary(b) => assert_eq!(&b[..], b"x"),
+        other => panic!("unexpected {other:?}"),
+    }
+}
