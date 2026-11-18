@@ -60,15 +60,15 @@ test("integrity_alert_locks_and_refuses_unlock", async () => {
   const [w] = env.workers;
   const [r] = env.renderers;
   assert.deepEqual(r.got[0], { t: "release", version: 7 });
-  w.emit({ t: "state", state: "unlock" });
-  assert.deepEqual(screens(r), ["unlock"]);
+  w.emit({ t: "state", state: "pair" });
+  assert.deepEqual(screens(r), ["pair"]);
   env.alertCb({ type: "integrity-alert" });
   assert.equal(h.screen, "integrityAlert");
   assert.deepEqual(w.sent.at(-1), { t: "lock" });
-  assert.ok(r.destroyed, "renderer (and its passphrase field) removed");
-  r.act({ t: "submitPassphrase", value: "hunter22" });
-  assert.ok(!w.sent.some((c) => c.t === "unlock"), "unlock refused");
-  w.emit({ t: "state", state: "unlock" }); // lock acknowledged
+  assert.ok(r.destroyed, "renderer (and its pairing screen) removed");
+  r.act({ t: "retryPair" });
+  assert.ok(!w.sent.some((c) => c.t === "pair"), "pairing refused");
+  w.emit({ t: "state", state: "pair" }); // lock acknowledged
   assert.ok(w.terminated);
   w.emit({ t: "state", state: "chats" });
   assert.equal(h.screen, "integrityAlert", "cannot leave the alert");
@@ -84,18 +84,40 @@ test("lost_lock_stops_the_client", async () => {
   assert.ok(env.renderers[0].destroyed);
 });
 
-test("passphrase_is_forwarded_once", async () => {
+test("retry_pair_is_forwarded_once_after_a_close", async () => {
   const env = fakeEnv();
   await S.startShell(env);
   const [w] = env.workers;
   const [r] = env.renderers;
-  w.emit({ t: "state", state: "create" });
-  r.act({ t: "submitPassphrase", value: "correct horse" });
-  r.act({ t: "submitPassphrase", value: "correct horse" }); // double submit while pending
-  assert.deepEqual(w.sent, [{ t: "unlock", passphrase: "correct horse", create: true }]);
-  w.emit({ t: "error", where: "unlock", code: "failed", message: "x" });
-  r.act({ t: "submitPassphrase", value: "again" });
-  assert.equal(w.sent.length, 2);
+  w.emit({ t: "state", state: "pair" });
+  r.act({ t: "retryPair" }); // still pairing: nothing to retry
+  assert.deepEqual(w.sent, []);
+  w.emit({ t: "pairState", state: "closed", reason: "denied" });
+  r.act({ t: "retryPair" });
+  r.act({ t: "retryPair" }); // double click
+  assert.deepEqual(w.sent, [{ t: "pair" }]);
+});
+
+test("pair_events_reach_the_renderer_only_on_the_pair_screen", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  const modules = Array.from({ length: 21 }, () => Array(21).fill(false));
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "pairState", state: "pairing" });
+  w.emit({ t: "pairOffer", size: 21, modules });
+  w.emit({ t: "pairSas", sas: "123456" });
+  w.emit({ t: "pairSas", sas: "12345x" }); // invalid: dropped
+  w.emit({ t: "pairState", state: "awaitingApproval" });
+  assert.deepEqual(r.got.slice(1).map((u) => u.t === "screen" ? "screen:" + u.screen : u.t === "pairState" ? "pairState:" + u.state : u.t), [
+    "screen:pair", "pairState:pairing", "pairOffer", "pairSas", "pairState:awaitingApproval",
+  ]);
+  w.emit({ t: "state", state: "chats" });
+  const n = r.got.length;
+  w.emit({ t: "pairSas", sas: "654321" });
+  w.emit({ t: "pairState", state: "closed", reason: "locked" });
+  assert.equal(r.got.length, n, "late pairing events are not forwarded to the chats screen");
 });
 
 test("invalid_actions_are_dropped_by_the_shell", async () => {
@@ -105,7 +127,8 @@ test("invalid_actions_are_dropped_by_the_shell", async () => {
   const [r] = env.renderers;
   w.emit({ t: "state", state: "chats" });
   for (const bad of [null, "lock", { t: "lock", x: { toString: 1 } }.x, { t: "unlock", passphrase: "p", create: false },
-    { t: "sendText", convId: "c" }, { t: "openConversation", id: 1 }, { t: "eval", code: "1" }]) r.act(bad);
+    { t: "sendText", convId: "c" }, { t: "openConversation", id: 1 }, { t: "eval", code: "1" },
+    { t: "submitPassphrase", value: "pw" }]) r.act(bad);
   assert.deepEqual(w.sent, []);
   w.emit({ t: "conversations", items: [{ id: "c1", kind: "direct", title: "A", lastTs: 1, unread: 0 }] });
   r.act({ t: "openConversation", id: "c1" });
@@ -118,7 +141,7 @@ test("invalid_actions_are_dropped_by_the_shell", async () => {
   // actions for the wrong screen are dropped too
   w.emit({ t: "state", state: "link" });
   r.act({ t: "sendText", convId: "c1", text: "hi" });
-  r.act({ t: "submitPassphrase", value: "pw" });
+  r.act({ t: "retryPair" });
   assert.equal(w.sent.length, 3);
   r.act({ t: "startLinking" });
   assert.deepEqual(w.sent.at(-1), { t: "startLinking", deviceName: "signal-web (Test)" });
@@ -145,10 +168,10 @@ test("lock_remounts_a_fresh_renderer", async () => {
   const first = env.renderers[0];
   first.act({ t: "lock" });
   assert.deepEqual(w.sent.at(-1), { t: "lock" });
-  w.emit({ t: "state", state: "unlock" });
-  assert.ok(first.destroyed, "renderer that showed messages is discarded before the passphrase screen");
+  w.emit({ t: "state", state: "pair" });
+  assert.ok(first.destroyed, "renderer that showed messages is discarded before the pair screen");
   const second = env.renderers[1];
-  assert.deepEqual(screens(second), ["unlock"]);
+  assert.deepEqual(screens(second), ["pair"]);
   assert.deepEqual(second.got[0], { t: "release", version: 7 });
 });
 
@@ -224,7 +247,7 @@ test("actions_for_unknown_conversations_are_dropped", async () => {
   assert.deepEqual(w.sent.at(-1), { t: "openConversation", convId: "later" });
   // after lock, nothing is known any more
   r.act({ t: "lock" });
-  w.emit({ t: "state", state: "unlock" });
+  w.emit({ t: "state", state: "pair" });
   w.emit({ t: "state", state: "chats" });
   const n = w.sent.length;
   env.renderers.at(-1).act({ t: "openConversation", id: "known" });
@@ -262,22 +285,22 @@ test("rate_limited_send_is_reported_to_the_renderer", async () => {
   assert.deepEqual(r.got.at(-1), { t: "error", where: "send", code: "failed", message: "sending too fast, message dropped" });
 });
 
-test("unlinked_shows_notice_on_the_fresh_create_screen", async () => {
+test("unlinked_shows_notice_on_the_fresh_pair_screen", async () => {
   const env = fakeEnv();
   await S.startShell(env);
   const [w] = env.workers;
   w.emit({ t: "state", state: "chats" });
   w.emit({ t: "unlinked" });
-  w.emit({ t: "state", state: "create" });
+  w.emit({ t: "state", state: "pair" });
   assert.ok(env.renderers[0].destroyed);
   const fresh = env.renderers[1];
   assert.deepEqual(fresh.got, [
     { t: "release", version: 7 },
-    { t: "screen", screen: "create" },
+    { t: "screen", screen: "pair" },
     { t: "notice", notice: "unlinked" },
   ]);
-  // Only once: a later create screen (e.g. after reload) has no notice.
-  w.emit({ t: "state", state: "create" });
+  // Only once: a later pair screen has no notice.
+  w.emit({ t: "state", state: "pair" });
   assert.equal(env.renderers.at(-1).got.filter((u) => u.t === "notice").length, 1);
 });
 
@@ -291,4 +314,26 @@ test("send_to_a_group_is_dropped_in_m1", async () => {
   r.act({ t: "openConversation", id: "g:abc" });
   r.act({ t: "sendText", convId: "g:abc", text: "hi" });
   assert.deepEqual(w.sent, [{ t: "openConversation", convId: "g:abc" }]);
+});
+
+test("disconnect_returns_to_pair_screen_and_clears_state_in_the_shell", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  env.renderers[0].act({ t: "openConversation", id: "c" });
+  // the vault ends the session while chats are showing
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "pairState", state: "closed", reason: "terminated" });
+  assert.ok(env.renderers[0].destroyed, "the renderer that held the chats is discarded");
+  const fresh = env.renderers.at(-1);
+  assert.deepEqual(fresh.got.slice(1), [
+    { t: "screen", screen: "pair" }, { t: "pairState", state: "closed", reason: "terminated" },
+  ]);
+  // nothing from the old session is addressable any more
+  const n = w.sent.length;
+  fresh.act({ t: "openConversation", id: "c" });
+  fresh.act({ t: "sendText", convId: "c", text: "x" });
+  assert.equal(w.sent.length, n);
 });

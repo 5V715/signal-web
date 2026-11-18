@@ -83,10 +83,10 @@ export function renderConversationRow(
 }
 
 /** QR module matrix as a grid of <div> cells (no image decoding). */
-export function renderQr(modules: boolean[][], doc: Document = document): HTMLDivElement {
+export function renderQr(modules: boolean[][], doc: Document = document, label = "Linking QR code"): HTMLDivElement {
   const grid = el("div", "qr", "", doc);
   grid.setAttribute("role", "img");
-  grid.setAttribute("aria-label", "Linking QR code");
+  grid.setAttribute("aria-label", label);
   grid.style.setProperty("--n", String(modules.length));
   for (const row of modules) {
     for (const on of row) grid.appendChild(el("div", on ? "q1" : "q0", "", doc));

@@ -10,13 +10,12 @@
 
 import {
   parseViewUpdate,
-  type Conversation, type Message, type Notice, type RendererAction, type Screen, type ViewUpdate,
+  type CloseReason, type Conversation, type Message, type Notice, type RendererAction, type Screen, type ViewUpdate,
 } from "../protocol.js";
 import { el, renderConversationRow, renderMessage, renderQr } from "./render.js";
 import { safeText } from "./text.js";
 
 const MAX_MESSAGES = 2000;
-const MIN_NEW_PASSPHRASE = 8;
 
 interface RendererState {
   screen: Screen | null;
@@ -29,6 +28,14 @@ interface RendererState {
   linkStatus: "idle" | "waiting" | "error";
   qr: boolean[][] | null;
   search: string;
+  pair: PairView;
+}
+
+/** Where the pair screen is: QR, code comparison, waiting, or ended. */
+interface PairView {
+  stage: "connect" | "compare" | "waiting" | "closed";
+  sas: string | null;
+  reason: CloseReason;
 }
 
 /** What the renderer needs from its window: the message event and its parent. */
@@ -43,16 +50,23 @@ export interface RendererHandle {
 }
 
 const NOTICES: Record<Notice, string> = {
-  unlinked: "This device was removed from your Signal account; local data was wiped. Create a new passphrase to link it again.",
+  unlinked: "This device was removed from your Signal account. The vault session was closed. Connect again to link it.",
 };
 
-const SIGNED_NOTE = "Unlocking derives the key with Argon2id (64 MiB) — this takes about a second.";
+/** Fixed text per close reason (the core's reason string is never shown). */
+const CLOSED_TEXT: Record<CloseReason, string> = {
+  terminated: "The vault ended this session. It may have been replaced by a new connection or revoked on your phone.",
+  denied: "Your phone did not approve this browser.",
+  locked: "This browser was disconnected from your vault.",
+  failed: "The connection to your vault was lost or could not be completed.",
+};
 
 export function startRenderer(win: RendererWindow, doc: Document): RendererHandle {
   let port: MessagePort | null = null;
   const st: RendererState = {
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
     release: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
+    pair: { stage: "connect", sas: null, reason: "failed" },
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
@@ -62,7 +76,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
 
   // Live elements of the current screen (null when not shown).
   let ui: {
-    error?: HTMLElement; submit?: HTMLButtonElement; footer?: HTMLElement; notice?: HTMLElement;
+    footer?: HTMLElement; notice?: HTMLElement; pairBody?: HTMLElement;
     qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
     list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
   } = {};
@@ -77,70 +91,62 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     return s;
   }
 
-  // ---- passphrase (create / unlock) --------------------------------------
-  function passScreen(create: boolean): HTMLElement {
-    const form = el("div", "card narrow", "", doc);
-    const head = el("div", "stack", "", doc);
-    head.append(lockIcon(),
-      el("h1", "", create ? "Create a passphrase" : "Unlock", doc),
-      el("p", "muted", create
-        ? "Everything this browser stores — keys, sessions, messages — is encrypted with it. It never leaves this device and cannot be recovered."
-        : "Enter your passphrase to decrypt your local data.", doc));
-    form.appendChild(head);
+  // ---- pair (connect to the vault) -----------------------------------------
+  function pairScreen(): HTMLElement {
+    const card = el("section", "card narrow pair", "", doc);
     const notice = el("div", "note warn", "", doc);
     notice.setAttribute("role", "status");
     notice.hidden = true;
-    form.appendChild(notice);
-    const field = (id: string, label: string, auto: string): HTMLInputElement => {
-      const wrap = el("div", "field", "", doc);
-      const l = el("label", "", label, doc);
-      l.setAttribute("for", id);
-      const i = el("input", "", "", doc);
-      i.id = id;
-      i.type = "password";
-      i.setAttribute("autocomplete", auto);
-      wrap.append(l, i);
-      form.appendChild(wrap);
-      return i;
-    };
-    const pass = field("pass", "Passphrase", create ? "new-password" : "current-password");
-    const pass2 = create ? field("pass2", "Repeat passphrase", "new-password") : null;
-    const error = el("p", "error", "", doc);
-    error.setAttribute("role", "alert");
-    form.appendChild(error);
-    const submit = el("button", "primary", create ? "Create and continue" : "Unlock", doc);
-    submit.setAttribute("type", "button");
-    form.appendChild(submit);
+    const body = el("div", "stack center", "", doc);
     const foot = el("div", "foot", "", doc);
     const footer = el("span", "", footerText(), doc);
-    foot.append(footer, el("span", "", SIGNED_NOTE, doc));
-    form.appendChild(foot);
-    const onSubmit = (): void => {
-      if (submit.disabled) return;
-      const value = pass.value;
-      const again = pass2?.value;
-      // The passphrase leaves the inputs exactly once.
-      pass.value = "";
-      if (pass2) pass2.value = "";
-      if (!value) { error.textContent = "Enter a passphrase."; return; }
-      if (create && value.length < MIN_NEW_PASSPHRASE) {
-        error.textContent = `Use at least ${MIN_NEW_PASSPHRASE} characters.`;
-        return;
-      }
-      if (create && value !== again) { error.textContent = "The passphrases do not match."; return; }
-      error.textContent = "";
-      submit.disabled = true;
-      submit.textContent = create ? "Creating…" : "Unlocking…";
-      send({ t: "submitPassphrase", value });
-    };
-    submit.addEventListener("click", onSubmit);
-    for (const i of pass2 ? [pass, pass2] : [pass]) {
-      i.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); onSubmit(); }
+    foot.appendChild(footer);
+    card.append(notice, body, foot);
+    ui = { notice, pairBody: body, footer };
+    refreshPair();
+    return card;
+  }
+
+  function refreshPair(): void {
+    const body = ui.pairBody;
+    if (st.screen !== "pair" || !body) return;
+    const p = st.pair;
+    const nodes: HTMLElement[] = [lockIcon()];
+    if (p.stage === "closed") {
+      nodes.push(el("h1", "", "Vault disconnected", doc));
+      const why = el("div", "note " + (p.reason === "terminated" ? "warn" : "ok"), CLOSED_TEXT[p.reason], doc);
+      why.setAttribute("role", "status");
+      nodes.push(why, el("p", "muted", "Nothing is stored in this browser.", doc));
+      const retry = el("button", "primary", "Connect again", doc);
+      retry.setAttribute("type", "button");
+      retry.addEventListener("click", () => {
+        if (st.pair.stage !== "closed") return;
+        st.pair = { stage: "connect", sas: null, reason: "failed" };
+        st.qr = null;
+        refreshPair();
+        send({ t: "retryPair" });
       });
+      nodes.push(retry);
+    } else if (p.stage === "connect") {
+      nodes.push(el("h1", "", "Connect to your vault", doc),
+        el("p", "muted", "Open Signal Vault on your phone and scan", doc));
+      const box = el("div", "qrbox", "", doc);
+      box.appendChild(st.qr ? renderQr(st.qr, doc, "Vault pairing QR code") : el("div", "qr-empty", "", doc));
+      nodes.push(box);
+    } else {
+      const waiting = p.stage === "waiting";
+      nodes.push(el("h1", "", waiting ? "Waiting for approval" : "Compare code", doc));
+      if (p.sas !== null) {
+        // Text only: six validated ASCII digits, set through textContent.
+        const sas = el("p", "sas", p.sas, doc);
+        sas.setAttribute("aria-label", "Pairing code");
+        nodes.push(sas);
+      }
+      nodes.push(el("p", "muted", waiting
+        ? "Approve this browser in Signal Vault on your phone."
+        : "Confirm on your phone", doc));
     }
-    ui = { error, submit, footer, notice };
-    return form;
+    body.replaceChildren(...nodes);
   }
 
   // ---- link ----------------------------------------------------------------
@@ -361,14 +367,27 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     return card;
   }
 
+  /** Back to the start: nothing of a previous session (chats, messages, drafts) survives. */
+  function resetSession(): void {
+    st.convs.clear();
+    st.msgs.clear();
+    st.safety.clear();
+    st.current = null;
+    st.search = "";
+    st.qr = null;
+    st.linkStatus = "idle";
+    st.connection = "connecting";
+    st.pair = { stage: "connect", sas: null, reason: "failed" };
+    msgSection = null;
+  }
+
   function show(screen: Screen): void {
     st.screen = screen;
     ui = {};
     msgSection = null;
     let view: HTMLElement;
     switch (screen) {
-      case "create": view = passScreen(true); break;
-      case "unlock": view = passScreen(false); break;
+      case "pair": resetSession(); view = pairScreen(); break;
       case "link": st.linkStatus = "idle"; st.qr = null; view = linkScreen(); break;
       case "chats": view = chatsScreen(); break;
       case "otherTab":
@@ -377,7 +396,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         break;
       case "integrityAlert":
         view = staticScreen("App code could not be verified",
-          "A service worker update did not match the signed release. Do not enter your passphrase. Close all signal-web tabs and report this.", "danger");
+          "A service worker update did not match the signed release. Do not pair with your vault. Close all signal-web tabs and report this.", "danger");
         break;
     }
     root.replaceChildren(view);
@@ -404,6 +423,27 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         st.qr = u.modules;
         st.linkStatus = "waiting";
         refreshLink();
+        return;
+      case "pairOffer":
+        if (st.screen !== "pair" || st.pair.stage === "closed") return;
+        st.qr = u.modules;
+        refreshPair();
+        return;
+      case "pairSas":
+        if (st.screen !== "pair" || st.pair.stage === "closed") return;
+        st.pair = { ...st.pair, stage: st.pair.stage === "waiting" ? "waiting" : "compare", sas: u.sas };
+        refreshPair();
+        return;
+      case "pairState":
+        if (st.screen !== "pair") return;
+        if (u.state === "closed") st.pair = { stage: "closed", sas: null, reason: u.reason };
+        else if (u.state === "awaitingApproval") {
+          if (st.pair.stage !== "closed") st.pair = { ...st.pair, stage: "waiting" };
+        } else {
+          st.qr = null;
+          st.pair = { stage: "connect", sas: null, reason: "failed" };
+        }
+        refreshPair();
         return;
       case "linkStatus":
         st.linkStatus = u.status;
@@ -435,13 +475,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         refreshPill();
         return;
       case "error":
-        if (u.where === "unlock" && ui.error && ui.submit) {
-          ui.error.textContent = u.code === "badPassphrase"
-            ? "Wrong passphrase. Nothing was changed."
-            : "Could not open the local data: " + u.message;
-          ui.submit.disabled = false;
-          ui.submit.textContent = st.screen === "create" ? "Create and continue" : "Unlock";
-        } else if (u.where === "link") {
+        if (u.where === "link") {
           st.linkStatus = "error";
           refreshLink();
         } else if (msgSection) {

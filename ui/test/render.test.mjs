@@ -5,13 +5,14 @@ import { createHash } from "node:crypto";
 import { installDom, elements } from "./dom.mjs";
 import { XSS_PAYLOADS } from "./xss-corpus.mjs";
 
-let T, R, B, M;
+let T, R, B, M, P;
 before(async () => {
   installDom();
   M = await import("../build/renderer/main.js");
   T = await import("../build/renderer/text.js");
   R = await import("../build/renderer/render.js");
   B = await import("../build/renderer-bundle.js");
+  P = await import("../build/protocol.js");
 });
 
 const ALLOWED = new Set(["SPAN", "BUTTON"]);
@@ -111,23 +112,136 @@ test("renderer_csp_has_connect_none", () => {
   assert.ok(!/<\/script/i.test(script) && !/<\/style/i.test(style));
 });
 
+const B_SRCDOC = () => B.RENDERER_SRCDOC;
+
 function renderer() {
   const { document, window } = installDom();
   const h = M.startRenderer({ parent: {}, addEventListener() {} }, document);
   return { h, document, click: (e) => e.dispatchEvent(new window.Event("click")) };
 }
 
-const UNLINKED = "This device was removed from your Signal account; local data was wiped.";
+const UNLINKED = "This device was removed from your Signal account.";
 
-test("unlinked_notice_is_shown_on_the_create_screen", () => {
+const QR = { t: "pairOffer", size: 21, modules: Array.from({ length: 21 }, (_, y) => Array.from({ length: 21 }, (_, x) => x === y)) };
+const text = (document) => document.body.textContent;
+
+test("unlinked_notice_is_shown_on_the_pair_screen", () => {
   const { h, document } = renderer();
-  h.apply({ t: "screen", screen: "create" });
-  assert.ok(!document.body.textContent.includes(UNLINKED));
+  h.apply({ t: "screen", screen: "pair" });
+  assert.ok(!text(document).includes(UNLINKED));
   h.apply({ t: "notice", notice: "unlinked" });
-  assert.ok(document.body.textContent.includes(UNLINKED));
-  assert.ok(document.body.textContent.includes("Create a passphrase"), "create form still there");
-  h.apply({ t: "screen", screen: "unlock" });
-  assert.ok(!document.body.textContent.includes(UNLINKED), "notice belongs to that screen only");
+  assert.ok(text(document).includes(UNLINKED));
+  h.apply({ t: "pairState", state: "closed", reason: "locked" });
+  assert.ok(text(document).includes(UNLINKED), "notice survives the stage change");
+  assert.ok(text(document).includes("Vault disconnected"));
+  h.apply({ t: "screen", screen: "link" });
+  assert.ok(!text(document).includes(UNLINKED), "notice belongs to that screen only");
+});
+
+test("pair_flow_screens_in_order", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "screen", screen: "pair" });
+  assert.match(text(document), /Connect to your vault/);
+  assert.match(text(document), /Open Signal Vault on your phone and scan/);
+  assert.equal(elements(document.body).filter((e) => e.className === "qr-empty").length, 1, "placeholder until the offer arrives");
+  h.apply({ t: "pairState", state: "pairing" });
+  h.apply(QR);
+  assert.equal(document.querySelectorAll(".qr > div").length, 441);
+  assert.equal(document.querySelectorAll(".qr > .q1").length, 21);
+  h.apply({ t: "pairSas", sas: "012345" });
+  assert.match(text(document), /Compare code/);
+  assert.match(text(document), /Confirm on your phone/);
+  assert.ok(text(document).includes("012345"));
+  assert.equal(document.querySelectorAll(".qr").length, 0, "QR gone once the code is compared");
+  h.apply({ t: "pairState", state: "awaitingApproval" });
+  assert.match(text(document), /Waiting for approval/);
+  assert.ok(text(document).includes("012345"), "SAS stays visible while waiting");
+  h.apply({ t: "screen", screen: "chats" });
+  assert.ok(!text(document).includes("Waiting for approval"));
+  assert.ok(!text(document).includes("012345"));
+});
+
+test("awaiting_approval_before_the_sas_keeps_waiting_text", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "screen", screen: "pair" });
+  h.apply({ t: "pairState", state: "awaitingApproval" });
+  assert.match(text(document), /Waiting for approval/);
+  assert.equal(document.querySelectorAll(".sas").length, 0);
+  h.apply({ t: "pairSas", sas: "999000" });
+  assert.match(text(document), /Waiting for approval/);
+  assert.ok(text(document).includes("999000"));
+  assert.ok(!/Compare code/.test(text(document)));
+});
+
+test("sas_rendered_as_text_only", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "screen", screen: "pair" });
+  h.apply({ t: "pairSas", sas: "123456" });
+  const sas = document.querySelector(".sas");
+  assert.equal(sas.textContent, "123456");
+  assert.equal(sas.children.length, 0, "a text node only, no elements");
+  assert.equal(sas.childNodes.length, 1);
+  // Anything that is not exactly six ASCII digits never reaches the renderer's state.
+  for (const bad of ["<img src=x onerror=1>", "12345", "1234567", "12345a", "１２３４５６", "123456\n"]) {
+    assert.equal(P.parseViewUpdate({ t: "pairSas", sas: bad }), null, JSON.stringify(bad));
+  }
+  assert.ok(!/<(?:img|script)/i.test(document.body.innerHTML.replace(/<style[\s\S]*?<\/style>/g, "")));
+});
+
+test("disconnect_returns_to_pair_screen_and_clears_state", () => {
+  const { h, document, click } = renderer();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [{ id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0 }] });
+  click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+  h.apply({ t: "messages", convId: "aci:1", append: true, items: [
+    { id: "m1", convId: "aci:1", sender: "a", ts: 1, body: "secret message", outgoing: false, status: "received" }] });
+  const ta = document.querySelector(".composer textarea");
+  ta.value = "unsent draft";
+  assert.ok(text(document).includes("secret message"));
+  // the vault ends the session
+  h.apply({ t: "screen", screen: "pair" });
+  h.apply({ t: "pairState", state: "closed", reason: "failed" });
+  assert.match(text(document), /Vault disconnected/);
+  for (const gone of ["secret message", "Lena", "unsent draft"]) assert.ok(!text(document).includes(gone), gone);
+  assert.equal(document.querySelectorAll("textarea").length, 0);
+  // retry asks the shell for a new pairing and shows the connect screen again
+  click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent === "Connect again"));
+  assert.match(text(document), /Connect to your vault/);
+  h.apply(QR);
+  assert.equal(document.querySelectorAll(".qr").length, 1, "new QR");
+  // and nothing of the old chats comes back when a later session starts
+  h.apply({ t: "screen", screen: "chats" });
+  assert.ok(!text(document).includes("Lena"));
+  assert.ok(!text(document).includes("secret message"));
+});
+
+test("session_terminated_shows_the_notice", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "screen", screen: "pair" });
+  h.apply({ t: "pairState", state: "closed", reason: "terminated" });
+  assert.match(text(document), /Vault disconnected/);
+  assert.match(text(document), /The vault ended this session/);
+  h.apply({ t: "pairState", state: "closed", reason: "denied" });
+  assert.match(text(document), /did not approve/);
+  assert.ok(!/The vault ended this session/.test(text(document)));
+});
+
+test("no_passphrase_screen_exists", () => {
+  const { h, document } = renderer();
+  for (const screen of ["pair", "link", "chats"]) {
+    h.apply({ t: "screen", screen });
+    assert.equal(document.querySelectorAll("input[type=password]").length, 0, screen);
+    assert.ok(!/passphrase|unlock/i.test(text(document)), screen);
+  }
+  for (const screen of ["unlock", "create"]) {
+    assert.equal(P.parseViewUpdate({ t: "screen", screen }), null, screen);
+  }
+  for (const reason of ["terminated", "denied", "locked", "failed"]) {
+    h.apply({ t: "screen", screen: "pair" });
+    h.apply({ t: "pairState", state: "closed", reason });
+    assert.ok(!/passphrase|unlock/i.test(text(document)), reason);
+  }
+  assert.ok(!/passphrase|type="password"|submitPassphrase/i.test(B_SRCDOC()), "no passphrase code in the shipped renderer");
 });
 
 test("group_conversation_has_no_composer_in_m1", () => {

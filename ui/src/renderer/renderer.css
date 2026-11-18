@@ -21,7 +21,7 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
   background: #fff4e5; color: #6b3d00; border-radius: 4px; padding: 0 2px;
 }
 
-/* cards (unlock / create / link / alerts) */
+/* cards (pair / link / alerts) */
 .card {
   margin: auto; width: 100%; background: #fff; border: 1px solid #e3e5e9; border-radius: 16px;
   box-sizing: border-box; display: flex;
@@ -168,3 +168,10 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
   content: ""; position: absolute; left: 15px; top: 14px; border-style: solid;
   border-width: 8px 0 8px 14px; border-color: transparent transparent transparent #fff;
 }
+
+/* pair: code comparison */
+.sas {
+  margin: 0; font-size: 44px; font-weight: 600; letter-spacing: 0.18em; text-indent: 0.18em;
+  font-variant-numeric: tabular-nums; color: #1b1d22;
+}
+.card.pair .stack.center { align-items: center; text-align: center; }

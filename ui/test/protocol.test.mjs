@@ -13,7 +13,7 @@ test("valid_actions_are_accepted_and_stripped", () => {
   assert.deepEqual(parseRendererAction({ t: "sendText", convId: "c", text: "x" }), { t: "sendText", convId: "c", text: "x" });
   assert.deepEqual(parseRendererAction({ t: "loadMore", convId: "c", before: 10 }), { t: "loadMore", convId: "c", before: 10 });
   assert.deepEqual(parseRendererAction({ t: "openLink", url: "https://a.b/" }), { t: "openLink", url: "https://a.b/" });
-  assert.deepEqual(parseRendererAction({ t: "submitPassphrase", value: "pw" }), { t: "submitPassphrase", value: "pw" });
+  assert.deepEqual(parseRendererAction({ t: "retryPair", x: 1 }), { t: "retryPair" });
   assert.deepEqual(parseRendererAction({ t: "startLinking" }), { t: "startLinking" });
   assert.deepEqual(parseRendererAction({ t: "startLinking", deviceName: "My PC" }), { t: "startLinking", deviceName: "My PC" });
   assert.deepEqual(parseRendererAction({ t: "lock" }), { t: "lock" });
@@ -31,8 +31,7 @@ test("invalid_actions_are_dropped", () => {
     { t: "loadMore", convId: "c", before: Number.NaN }, { t: "loadMore", convId: "c", before: "1" },
     { t: "loadMore", convId: "c", before: 2 ** 60 },
     { t: "openLink" }, { t: "openLink", url: "" }, { t: "openLink", url: "x".repeat(LIMITS.url + 1) },
-    { t: "submitPassphrase" }, { t: "submitPassphrase", value: "" }, { t: "submitPassphrase", value: ["pw"] },
-    { t: "submitPassphrase", value: "x".repeat(LIMITS.passphrase + 1) },
+    { t: "submitPassphrase", value: "pw" }, // no passphrase flow any more
     { t: "startLinking", deviceName: 3 }, { t: "startLinking", deviceName: "x".repeat(LIMITS.deviceName + 1) },
     Object.create({ t: "lock" }), // inherited discriminant
   ];
@@ -47,8 +46,15 @@ test("worker_events_validate", () => {
   const qr = { t: "qr", size: 21, modules: Array.from({ length: 21 }, () => Array(21).fill(false)) };
   assert.deepEqual(parseWorkerEvent(qr), qr);
   assert.deepEqual(parseWorkerEvent({ t: "unlinked" }), { t: "unlinked" });
-  assert.deepEqual(parseWorkerEvent({ t: "error", where: "unlock", code: "badPassphrase", message: "bad passphrase" }),
-    { t: "error", where: "unlock", code: "badPassphrase", message: "bad passphrase" });
+  assert.deepEqual(parseWorkerEvent({ t: "state", state: "pair" }), { t: "state", state: "pair" });
+  assert.deepEqual(parseWorkerEvent({ ...qr, t: "pairOffer" }), { ...qr, t: "pairOffer" });
+  assert.deepEqual(parseWorkerEvent({ t: "pairSas", sas: "012345", x: 1 }), { t: "pairSas", sas: "012345" });
+  assert.deepEqual(parseWorkerEvent({ t: "pairState", state: "pairing" }), { t: "pairState", state: "pairing" });
+  assert.deepEqual(parseWorkerEvent({ t: "pairState", state: "awaitingApproval", reason: "x" }),
+    { t: "pairState", state: "awaitingApproval" });
+  for (const reason of ["terminated", "denied", "locked", "failed"]) {
+    assert.deepEqual(parseWorkerEvent({ t: "pairState", state: "closed", reason }), { t: "pairState", state: "closed", reason });
+  }
 
   const bad = [
     { t: "state", state: "otherTab" }, { t: "state", state: "integrityAlert" }, { t: "screen", screen: "chats" },
@@ -61,6 +67,12 @@ test("worker_events_validate", () => {
     { t: "qr", size: 21, modules: Array.from({ length: 21 }, () => Array(21).fill(1)) },
     { t: "qr", size: 400, modules: [] },
     { t: "error", where: "x", code: "failed", message: "m" },
+    { t: "error", where: "unlock", code: "failed", message: "m" }, { t: "error", where: "link", code: "badPassphrase", message: "m" },
+    { t: "state", state: "unlock" }, { t: "state", state: "create" },
+    { t: "pairOffer", size: 21, modules: [[true]] },
+    ...["", "12345", "1234567", "12345a", "１２３４５６", " 12345", "12345\n", 123456, null].map((sas) => ({ t: "pairSas", sas })),
+    { t: "pairState", state: "active" }, { t: "pairState", state: "closed" }, { t: "pairState", state: "closed", reason: "<b>x</b>" },
+    { t: "pairState", state: "evil" },
   ];
   for (const b of bad) assert.equal(parseWorkerEvent(b), null, JSON.stringify(b).slice(0, 80));
 });
@@ -68,7 +80,12 @@ test("worker_events_validate", () => {
 test("view_updates_validate", () => {
   assert.deepEqual(parseViewUpdate({ t: "screen", screen: "integrityAlert" }), { t: "screen", screen: "integrityAlert" });
   assert.deepEqual(parseViewUpdate({ t: "release", version: 3 }), { t: "release", version: 3 });
+  assert.deepEqual(parseViewUpdate({ t: "screen", screen: "pair" }), { t: "screen", screen: "pair" });
   assert.equal(parseViewUpdate({ t: "screen", screen: "evil" }), null);
+  assert.equal(parseViewUpdate({ t: "screen", screen: "unlock" }), null);
+  assert.equal(parseViewUpdate({ t: "screen", screen: "create" }), null);
+  assert.deepEqual(parseViewUpdate({ t: "pairSas", sas: "654321" }), { t: "pairSas", sas: "654321" });
+  assert.equal(parseViewUpdate({ t: "pairSas", sas: "65432a" }), null);
   assert.equal(parseViewUpdate({ t: "state", state: "chats" }), null);
   assert.equal(parseViewUpdate({ t: "unlinked" }), null);
   assert.deepEqual(parseViewUpdate({ t: "notice", notice: "unlinked", x: 1 }), { t: "notice", notice: "unlinked" });
@@ -77,7 +94,8 @@ test("view_updates_validate", () => {
 });
 
 test("shell_commands_validate", () => {
-  assert.deepEqual(parseShellCommand({ t: "unlock", passphrase: "p", create: false }), { t: "unlock", passphrase: "p", create: false });
+  assert.deepEqual(parseShellCommand({ t: "pair", x: 1 }), { t: "pair" });
+  assert.equal(parseShellCommand({ t: "unlock", passphrase: "p", create: false }), null);
   assert.deepEqual(parseShellCommand({ t: "startLinking", deviceName: "d" }), { t: "startLinking", deviceName: "d" });
   assert.equal(parseShellCommand({ t: "unlock", passphrase: "p" }), null);
   assert.equal(parseShellCommand({ t: "openLink", url: "https://x/" }), null);

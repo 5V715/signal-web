@@ -4,8 +4,8 @@
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  LIMITS, parseConversation, parseMessage, parseShellCommand, parseWorkerEvent,
-  type Conversation, type Message, type ShellCommand, type WorkerEvent,
+  LIMITS, isSas, parseConversation, parseMessage, parseShellCommand, parseWorkerEvent,
+  type CloseReason, type Conversation, type Message, type ShellCommand, type WorkerEvent,
 } from "./protocol.js";
 
 /** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
@@ -40,10 +40,19 @@ export interface CoreModule {
   qrMatrix(text: string): Promise<{ size: number; modules: Uint8Array }>;
 }
 
-/** Device name shown on the phone until the screens (task 6) let the user pick one. */
+/** Device name shown on the phone for the pairing. */
 const DEVICE_NAME = "signal-web (browser)";
 
 export const PAGE_SIZE = 50;
+
+/** Core close reason text -> the fixed set the UI has text for. */
+export function closeReason(reason: string | undefined): CloseReason {
+  if (reason === undefined) return "failed";
+  if (reason === "locked") return "locked";
+  if (reason === "denied") return "denied";
+  if (reason.startsWith("terminated")) return "terminated";
+  return "failed";
+}
 
 function errMessage(e: unknown): string {
   const m = e instanceof Error ? e.message : String(e);
@@ -94,18 +103,43 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
     const ok = parseWorkerEvent(e);
     if (ok) postRaw(ok);
   };
-  const fail = (where: "unlock" | "link" | "send" | "core", e: unknown): void => {
+  const fail = (where: "link" | "send" | "core", e: unknown): void => {
     const message = errMessage(e);
     post({ t: "error", where, code: "failed", message });
   };
 
   let client: CoreClient | null = null;
-  let unlocking = false;
+  let starting = false;
   let lockRequested = false; // lock arrived while pairing was starting: honour it once the handle exists
   let generation = 0; // bumps on lock/unlink: late results of an old client are dropped
   // Generation whose client is linking (null: none). A link abandoned by
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
+
+  let abortReason: CloseReason = "locked"; // reported when a start-up abort (lock / bad SAS) wins
+
+  /** Back to the pair screen: the UI drops everything it showed, then explains why. */
+  const postClosed = (reason: CloseReason): void => {
+    post({ t: "state", state: "pair" });
+    post({ t: "pairState", state: "closed", reason });
+  };
+
+  /** End the vault session of `c` from our side (lock, unlinked) and report it. */
+  async function dropClient(c: CoreClient, reason: CloseReason): Promise<void> {
+    if (client === c) client = null;
+    generation++;
+    linkingGen = null;
+    await c.lock().catch(() => {}); // dropping the handle below stops the loop anyway
+    c.free?.();
+    postClosed(reason);
+  }
+
+  /** Protocol error while pairing: close the session (the handle may not exist yet). */
+  const closeBy = (c: CoreClient | undefined, gen: number, reason: CloseReason): void => {
+    if (gen !== generation) return;
+    if (c && client === c) void dropClient(c, reason);
+    else { lockRequested = true; abortReason = reason; }
+  };
 
   const postMessages = (convId: string, raw: unknown, append: boolean): void => {
     if (!Array.isArray(raw)) return;
@@ -141,12 +175,8 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
       case "unlinked": {
         // The core wiped the local store.
         const c = client;
-        client = null;
-        generation++;
-        linkingGen = null;
-        void c?.lock().catch(() => {}).finally(() => c.free?.());
         post({ t: "unlinked" });
-        post({ t: "state", state: "create" });
+        if (c) void dropClient(c, "locked"); // closes the vault session
         return;
       }
       default:
@@ -183,65 +213,64 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
 
   async function handle(cmd: ShellCommand): Promise<void> {
     switch (cmd.t) {
-      case "unlock": {
-        // M2 interim: the old "unlock" command starts a vault pairing (the
-        // passphrase is ignored: there is none any more); task 6 replaces the
-        // screens. The QR text goes out as the existing `qr` event.
-        if (client || unlocking) return;
-        unlocking = true;
+      case "pair": {
+        if (client || starting) return;
+        starting = true;
         lockRequested = false;
+        abortReason = "locked";
+        const gen = ++generation;
         let ready!: { res: () => void; rej: (e: Error) => void };
         const active = new Promise<void>((res, rej) => { ready = { res, rej }; });
         active.catch(() => {}); // settled before anyone awaits it (lock during start): not unhandled
-        let c: CoreClient;
-        let gen = 0;
-        let activated = false;
+        let c: CoreClient | undefined;
         try {
           c = await core.pair(
             relayUrl,
             DEVICE_NAME,
             (text) => {
               core.qrMatrix(text).then(
-                (q) => { if (gen === generation) post({ t: "qr", size: q.size, modules: qrRows(q.size, q.modules) }); },
-                (e) => { if (gen === generation) fail("unlock", e); },
+                (q) => { if (gen === generation) post({ t: "pairOffer", size: q.size, modules: qrRows(q.size, q.modules) }); },
+                () => { if (gen === generation) closeBy(c, gen, "failed"); },
               );
             },
-            () => {}, // the SAS is shown by the pairing screens (task 6)
+            (sas) => {
+              if (gen !== generation) return;
+              if (typeof sas === "string" && isSas(sas)) post({ t: "pairSas", sas });
+              else closeBy(c, gen, "failed"); // malformed code: protocol error
+            },
             (state, reason) => {
-              if (state === "active") {
-                activated = true;
-                ready.res();
-              }
+              if (gen !== generation) return;
+              if (state === "pairing" || state === "awaitingApproval") post({ t: "pairState", state });
+              else if (state === "active") ready.res();
               else if (state === "closed") {
                 ready.rej(new Error(reason ?? "closed"));
-                if (client === c) {
-                  // The vault session ended while in use: cache and keys are gone.
+                if (client === c && c) {
+                  // The vault session ended: cache and keys are gone.
                   client = null;
                   generation++;
                   linkingGen = null;
                   c.free?.();
-                  post({ t: "state", state: "unlock" });
-                  if (activated) fail("core", "vault session closed: " + (reason ?? "closed"));
-                  else fail("unlock", reason ?? "closed"); // denied / failed before approval
+                  postClosed(closeReason(reason));
                 }
               }
             },
           );
-        } catch (e) {
-          fail("unlock", e);
+        } catch {
+          if (gen === generation) postClosed("failed");
           return;
         } finally {
-          unlocking = false;
+          starting = false;
         }
+        if (gen !== generation) return;
         if (lockRequested) {
           lockRequested = false;
+          generation++;
           await c.lock().catch(() => {});
           c.free?.();
-          post({ t: "state", state: "unlock" });
+          postClosed(abortReason);
           return;
         }
         client = c;
-        gen = ++generation;
         try {
           await active;
         } catch (e) {
@@ -250,8 +279,7 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
             client = null;
             generation++;
             c.free?.();
-            post({ t: "state", state: "unlock" });
-            fail("unlock", e);
+            postClosed(closeReason(e instanceof Error ? e.message : undefined));
           }
           return;
         }
@@ -318,22 +346,18 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
         return;
       }
       case "lock": {
-        if (unlocking) lockRequested = true;
+        if (starting) lockRequested = true;
         const c = client;
         if (!c) return;
-        client = null;
-        generation++;
-        linkingGen = null;
-        await c.lock().catch(() => {}); // dropping the handle below stops the loop anyway
-        c.free?.();
-        post({ t: "state", state: "unlock" });
+        await dropClient(c, "locked");
         return;
       }
     }
   }
 
-  // Nothing is stored in the browser: always start at the unlock screen.
-  post({ t: "state", state: "unlock" });
+  // Nothing is stored in the browser: start at the pair screen and pair at once.
+  post({ t: "state", state: "pair" });
+  void handle({ t: "pair" });
 
   return async (data: unknown) => {
     const cmd = parseShellCommand(data);
