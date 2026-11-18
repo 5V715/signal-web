@@ -161,7 +161,8 @@ vault-dev serve --dir ~/vault --pair "signal-web-pair:v1:..."
    match; press Cancel, close the tab and start over.
 6. The process exits (code 0) when the session ends (browser disconnect, denial,
    replaced, timeout; it prints `session ended: <reason>`). Run it again with the new
-   QR text for the next session. Ctrl-C locks and exits.
+   QR text for the next session. Ctrl-C locks and exits (the high-water mark of the
+   last commit is saved; staged, uncommitted writes are dropped).
 
 Options and behaviour:
 
@@ -179,6 +180,17 @@ Options and behaviour:
 - The vault's long-term Noise key is created on first use in `D/.vault-dev-identity`,
   sealed under the same passphrase (Argon2id, AES-256-GCM, mode 0600). The
   high-water mark is saved back into `D/.vaultctl` when a session ends.
+- Growth and compaction: every commit adds at least one segment file of 64 KiB or
+  more under `D/seg/` (the browser commits once per received batch and up to three
+  times per sent message), and every session start decrypts all of them. The vault
+  therefore compacts automatically after a session ends, and `vault-dev` again at
+  clean exit, when either threshold is crossed: **64 segments**, or **at least 50 %
+  dead record bytes** (overwritten or deleted) once there are at least 8 segments
+  (`vault_server::CompactionPolicy`, constants `COMPACT_*`). Compaction rewrites the
+  live state into fresh segments, publishes a new, later manifest (the high-water
+  mark moves forward, so anti-rollback is unaffected) and deletes the old segment
+  files; replicas drop them on the next `replicate`. It never runs while a session
+  is active. So the directory stays within roughly 64 segments plus the live data.
 
 Security caveats (development only):
 

@@ -15,6 +15,10 @@
 //! long-term Noise key is kept in `D/.vault-dev-identity`, sealed under the same
 //! passphrase. Development only; see `docs/vault/README.md`.
 //!
+//! When the session ends the container is compacted if the server's
+//! [`vault_server::CompactionPolicy`] thresholds are crossed, and the high-water
+//! mark is saved (also on Ctrl-C).
+//!
 //! Exit codes: 0 session ended (approved, denied or closed), 1 error.
 
 use std::fmt::Display;
@@ -148,6 +152,19 @@ fn server_error(e: ServerError) -> String {
     }
 }
 
+fn save_high_water(
+    dir: &Path,
+    secrets: &mut container::secrets::Secrets,
+    pass: &str,
+    hw: Option<container::engine::HighWater>,
+) -> R<()> {
+    if let Some(hw) = hw {
+        secrets.high_water = Some(hw);
+        save_secrets(dir, secrets, pass).map_err(|e| format!("cannot save state: {e}"))?;
+    }
+    Ok(())
+}
+
 async fn serve(a: ServeArgs) -> R<()> {
     let offer = PairOffer::from_qr(a.pair.trim()).map_err(|e| format!("bad pairing text: {e}"))?;
     let pass = read_passphrase(&a)?;
@@ -182,15 +199,21 @@ async fn serve(a: ServeArgs) -> R<()> {
     let reason = tokio::select! {
         r = handle.finished() => r,
         _ = tokio::signal::ctrl_c() => {
+            // Committed state stays; only staged writes are dropped by the lock.
+            let hw = server.high_water().await;
             server.lock().await;
+            save_high_water(&a.dir, &mut secrets, &pass, hw)?;
             println!("session ended: interrupted");
             return Ok(());
         }
     };
-    if let Some(hw) = server.high_water().await {
-        secrets.high_water = Some(hw);
-        save_secrets(&a.dir, &secrets, &pass).map_err(|e| format!("cannot save state: {e}"))?;
+    // Clean exit: compact if the policy says so (the server also checks after
+    // every session), then persist the high-water mark of the final manifest.
+    if let Err(e) = server.compact_if_needed().await {
+        eprintln!("vault-dev: compaction failed (data unchanged): {e}");
     }
+    let hw = server.high_water().await;
+    save_high_water(&a.dir, &mut secrets, &pass, hw)?;
     println!("session ended: {reason}");
     Ok(())
 }

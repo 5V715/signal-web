@@ -227,6 +227,14 @@ vault and `RemoteBackend` must respect:
   after which replication to that replica fails. The vault must compact
   (while unlocked) at a segment-count threshold well below that (e.g. a few
   hundred to a few thousand live segments), and also when dead bytes dominate.
+  *As built (V2a):* `VaultServer` checks `CompactionPolicy` after every
+  session ends, under the container lock and only while no session is active
+  and nothing is staged (never on a commit path): it runs `Container::compact`
+  at 64 listed segments, or at a dead-record-bytes ratio of at least 50 % once
+  8 or more segments exist (`Container::stats`). `vault-dev` also runs the
+  check at clean exit before saving the high-water mark. Compaction publishes a
+  later manifest seq, so the high-water mark only moves forward; replication
+  deletes the superseded segments on replicas on its next pass.
 
 ## Left to the builder
 

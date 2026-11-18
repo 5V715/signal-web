@@ -150,6 +150,11 @@ pub(crate) async fn run(
         reason = reason.as_str(),
         "vault session ended"
     );
+    // Between sessions: compact if the policy says so (skipped if another
+    // session is already active). A failure leaves the container as it was.
+    if let Err(e) = crate::compact_if_needed(&inner).await {
+        tracing::warn!(error = %e, "vault compaction failed");
+    }
     reason
 }
 

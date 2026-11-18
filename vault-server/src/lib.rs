@@ -22,6 +22,9 @@
 //! - [`VaultServer::lock`] ends all sessions (`Notice::Locked`), discards pending
 //!   writes and drops the container and the static key; [`VaultServer::unlock`]
 //!   installs a re-opened container.
+//! - After a session ends the container is compacted when
+//!   [`CompactionPolicy`] says so, and only while no session is active and
+//!   nothing is staged; never on a commit path.
 //! - Nothing here logs keys, values or the SAS.
 
 mod approver;
@@ -49,6 +52,54 @@ pub type SharedBackend = Arc<dyn ContainerBackend>;
 /// The container type served to browsers.
 pub type VaultContainer = Container<SharedBackend>;
 
+/// Default [`CompactionPolicy::max_segments`]: compact once the manifest lists
+/// this many segments (each commit adds at least one 64 KiB segment, and every
+/// session start decrypts all of them).
+pub const COMPACT_MAX_SEGMENTS: usize = 64;
+/// Default [`CompactionPolicy::max_dead_ratio`]: compact once at least half of
+/// the stored record bytes are overwritten or deleted.
+pub const COMPACT_MAX_DEAD_RATIO: f64 = 0.5;
+/// Default [`CompactionPolicy::min_segments_for_ratio`]: the dead-bytes rule
+/// applies from this many segments on (a fresh container is not rewritten
+/// after every session).
+pub const COMPACT_MIN_SEGMENTS_FOR_RATIO: usize = 8;
+
+/// When the vault compacts its container. Checked after every session ends
+/// (and by [`VaultServer::compact_if_needed`]), only while no session is active
+/// and nothing is staged; never on a session's commit path.
+#[derive(Clone, Debug)]
+pub struct CompactionPolicy {
+    /// Compact when the manifest lists at least this many segments.
+    pub max_segments: usize,
+    /// Compact when [`container::engine::Stats::dead_ratio`] is at least this
+    /// (and at least `min_segments_for_ratio` segments exist).
+    pub max_dead_ratio: f64,
+    pub min_segments_for_ratio: usize,
+}
+
+impl Default for CompactionPolicy {
+    fn default() -> Self {
+        Self {
+            max_segments: COMPACT_MAX_SEGMENTS,
+            max_dead_ratio: COMPACT_MAX_DEAD_RATIO,
+            min_segments_for_ratio: COMPACT_MIN_SEGMENTS_FOR_RATIO,
+        }
+    }
+}
+
+impl CompactionPolicy {
+    /// Whether a container with these stats should be compacted.
+    pub fn due(&self, st: &container::engine::Stats) -> bool {
+        // One segment (or none) is already as compact as it gets.
+        if st.segments <= 1 {
+            return false;
+        }
+        st.segments >= self.max_segments
+            || (st.segments >= self.min_segments_for_ratio
+                && st.dead_ratio() >= self.max_dead_ratio)
+    }
+}
+
 /// Server settings.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -66,6 +117,8 @@ pub struct ServerConfig {
     pub send_timeout: Duration,
     /// Extra trusted CA certificates (PEM) for the relay's TLS, besides the webpki roots.
     pub extra_ca_pem: Option<Vec<u8>>,
+    /// When to compact the container between sessions.
+    pub compaction: CompactionPolicy,
 }
 
 impl Default for ServerConfig {
@@ -77,6 +130,7 @@ impl Default for ServerConfig {
             handshake_timeout: Duration::from_secs(30),
             send_timeout: Duration::from_secs(60),
             extra_ca_pem: None,
+            compaction: CompactionPolicy::default(),
         }
     }
 }
@@ -240,6 +294,31 @@ impl Inner {
     }
 }
 
+/// Compact the container if the policy says so, no session is active and no
+/// write is staged (compaction folds staged writes in, so it must never run
+/// under a session). Holds the container lock throughout, so no request runs
+/// meanwhile. Returns the new manifest seq if it compacted.
+pub(crate) async fn compact_if_needed(inner: &Inner) -> Result<Option<u64>, container::Error> {
+    let mut guard = inner.container.lock().await;
+    let Some(c) = guard.as_mut() else {
+        return Ok(None);
+    };
+    if inner.state().active.is_some() || c.pending_len() > 0 {
+        return Ok(None);
+    }
+    let st = c.stats();
+    if !inner.config.compaction.due(&st) {
+        return Ok(None);
+    }
+    let seq = c.compact().await?;
+    tracing::info!(
+        segments_before = st.segments,
+        seq,
+        "vault container compacted"
+    );
+    Ok(Some(seq))
+}
+
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -376,6 +455,23 @@ impl VaultServer {
             .await
             .as_ref()
             .map(|c| c.high_water())
+    }
+
+    /// Size accounting of the container, if unlocked.
+    pub async fn container_stats(&self) -> Option<container::engine::Stats> {
+        self.inner
+            .container
+            .lock()
+            .await
+            .as_ref()
+            .map(|c| c.stats())
+    }
+
+    /// Run the compaction policy now (it also runs after every session).
+    /// Does nothing while a session is active or the vault is locked.
+    /// Returns the new manifest seq if it compacted.
+    pub async fn compact_if_needed(&self) -> Result<Option<u64>, container::Error> {
+        compact_if_needed(&self.inner).await
     }
 
     pub fn is_locked(&self) -> bool {

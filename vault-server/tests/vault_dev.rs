@@ -393,3 +393,89 @@ async fn mailbox_taken_warns_not_to_confirm_the_browser() {
     assert!(err.contains("already used by another device"), "{err}");
     assert!(err.contains("Do NOT press \"Codes match\""), "{err}");
 }
+
+async fn approved_session(relay: &Relay, dir: &Path, tmp: &Path, tag: u8) -> (Vault, Browser) {
+    let o = offer(relay, tag);
+    let mut v = spawn_vault(dir, PASS, &o.text, &tmp.join("pw"));
+    let mut b = handshake(relay, o).await;
+    b.send(RequestBody::OpenSession {
+        device_name: "Laptop".into(),
+    })
+    .await;
+    v.wait_err("Type 'y ").await;
+    let n = prompt_number(&v.err.lock().unwrap().clone());
+    v.say(&format!("y {n}\n"));
+    match b.recv().await {
+        Some(VaultMessage::Response(r)) => assert_eq!(r.body, ResponseBody::Approved),
+        other => panic!("{other:?}"),
+    }
+    (v, b)
+}
+
+fn segment_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir.join("seg")).map_or(0, |d| d.count())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_commits_are_compacted_at_exit_and_high_water_saved() {
+    let relay = relay().await;
+    let dir = make_dir(PASS).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut v, mut b) = approved_session(&relay, dir.path(), tmp.path(), 6).await;
+    let n = vault_server::COMPACT_MAX_SEGMENTS as u32;
+    for i in 0..n {
+        assert_eq!(
+            b.call(RequestBody::Put {
+                key: format!("k{i:03}").into_bytes(),
+                value: vec![1; 10]
+            })
+            .await,
+            ResponseBody::Ok
+        );
+        assert!(matches!(
+            b.call(RequestBody::Commit).await,
+            ResponseBody::Committed { .. }
+        ));
+    }
+    assert_eq!(segment_files(dir.path()), n as usize);
+    let _ = b.send(RequestBody::Close).await;
+    assert!(v.exit().await.success());
+    assert_eq!(segment_files(dir.path()), 1, "compacted");
+    let hw = load_secrets(dir.path(), PASS).unwrap().high_water.unwrap();
+    assert_eq!(hw.seq, n as u64 + 1, "high-water of the compacted manifest");
+    assert_eq!(
+        read_back(dir.path(), format!("k{:03}", n - 1).as_bytes())
+            .await
+            .as_deref(),
+        Some(&[1u8; 10][..])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_saves_high_water() {
+    let relay = relay().await;
+    let dir = make_dir(PASS).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut v, mut b) = approved_session(&relay, dir.path(), tmp.path(), 7).await;
+    assert_eq!(
+        b.call(RequestBody::Put {
+            key: b"k".to_vec(),
+            value: b"v".to_vec()
+        })
+        .await,
+        ResponseBody::Ok
+    );
+    assert!(matches!(
+        b.call(RequestBody::Commit).await,
+        ResponseBody::Committed { seq: 1 }
+    ));
+    let st = Command::new("kill")
+        .args(["-INT", &v.child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(v.exit().await.success());
+    assert!(v.settled_out().await.contains("session ended: interrupted"));
+    let hw = load_secrets(dir.path(), PASS).unwrap().high_water.unwrap();
+    assert_eq!(hw.seq, 1);
+}

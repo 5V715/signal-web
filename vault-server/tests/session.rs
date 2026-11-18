@@ -20,7 +20,8 @@ use vault_proto::{
     Chunk, Chunker, ErrorCode, Notice, PairOffer, Reassembler, Request, RequestBody, ResponseBody,
 };
 use vault_server::{
-    Approver, EndReason, ServerConfig, ServerError, SessionHandle, SharedBackend, VaultServer,
+    Approver, CompactionPolicy, EndReason, ServerConfig, ServerError, SessionHandle, SharedBackend,
+    VaultServer,
 };
 use zeroize::Zeroizing;
 
@@ -1002,5 +1003,141 @@ async fn panic_in_request_still_cleans_up() {
     assert_eq!(
         b.call(RequestBody::Commit).await,
         ResponseBody::Committed { seq: 1 }
+    );
+}
+
+// ---------- compaction policy ----------
+
+fn policy(max_segments: usize, max_dead_ratio: f64, min_segments_for_ratio: usize) -> ServerConfig {
+    ServerConfig {
+        compaction: CompactionPolicy {
+            max_segments,
+            max_dead_ratio,
+            min_segments_for_ratio,
+        },
+        ..ServerConfig::default()
+    }
+}
+
+async fn commit_keys(b: &mut Browser, keys: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) {
+    for (k, v) in keys {
+        assert_eq!(b.call(put(&k, &v)).await, ResponseBody::Ok);
+        assert!(matches!(
+            b.call(RequestBody::Commit).await,
+            ResponseBody::Committed { .. }
+        ));
+    }
+}
+
+async fn close(b: &mut Browser, h: SessionHandle) {
+    assert_eq!(b.call(RequestBody::Close).await, ResponseBody::Ok);
+    assert_eq!(ended(h).await, EndReason::Closed);
+}
+
+fn distinct(n: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+    (0..n).map(|i| (vec![b'k', i], vec![i; 100])).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_runs_after_session_when_threshold_crossed() {
+    let relay = relay().await;
+    let backend: SharedBackend = Arc::new(MemoryBackend::new());
+    let (s, rk) = server_on(backend.clone(), Auto::new(true), policy(4, 1.0, usize::MAX)).await;
+    let (mut b, h) = open(&s, &relay, "A").await;
+    commit_keys(&mut b, distinct(5)).await;
+    // Still in the session: never compacted on the commit path.
+    assert_eq!(s.container_stats().await.unwrap().segments, 5);
+    let before = s.high_water().await.unwrap();
+    close(&mut b, h).await;
+    let st = s.container_stats().await.unwrap();
+    assert_eq!(st.segments, 1, "compacted at session end");
+    assert_eq!(
+        backend.list("seg/").await.unwrap().len(),
+        1,
+        "old segments deleted"
+    );
+    let hw = s.high_water().await.unwrap();
+    assert_eq!(
+        hw.seq,
+        before.seq + 1,
+        "compaction is a new, later manifest"
+    );
+
+    // Everything is still readable, over the protocol and after a reopen with
+    // the new high-water mark (anti-rollback keeps working).
+    let (mut b, _h) = open(&s, &relay, "B").await;
+    let want: Vec<_> = distinct(5);
+    assert_eq!(
+        b.call(RequestBody::ScanPrefix { prefix: vec![] }).await,
+        ResponseBody::Entries(want.clone())
+    );
+    let (c, _) = Container::open_with_recovery(backend.clone(), &rk, Some(hw))
+        .await
+        .unwrap();
+    assert_eq!(c.scan_prefix(b""), want);
+    // The pre-compaction mark is older: still accepted (a forward move).
+    assert!(
+        Container::open_with_recovery(backend, &rk, Some(before))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_runs_when_dead_bytes_dominate() {
+    let relay = relay().await;
+    let s = server(Auto::new(true), policy(1000, 0.5, 2)).await;
+    let (mut b, h) = open(&s, &relay, "A").await;
+    commit_keys(&mut b, (0..3u8).map(|i| (b"same".to_vec(), vec![i; 200]))).await;
+    let st = s.container_stats().await.unwrap();
+    assert!(st.dead_ratio() > 0.5, "{st:?}");
+    close(&mut b, h).await;
+    let st = s.container_stats().await.unwrap();
+    assert_eq!(st.segments, 1);
+    assert_eq!(st.dead_ratio(), 0.0);
+    let (mut b, _h) = open(&s, &relay, "B").await;
+    assert_eq!(
+        b.call(get(b"same")).await,
+        ResponseBody::Value(Some(vec![2; 200]))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_compaction_below_threshold() {
+    let relay = relay().await;
+    let s = server(Auto::new(true), ServerConfig::default()).await;
+    let (mut b, h) = open(&s, &relay, "A").await;
+    commit_keys(&mut b, distinct(3)).await;
+    let before = s.high_water().await.unwrap();
+    close(&mut b, h).await;
+    assert_eq!(s.container_stats().await.unwrap().segments, 3);
+    assert_eq!(s.high_water().await.unwrap(), before, "no new manifest");
+    // Default thresholds as documented.
+    let d = CompactionPolicy::default();
+    assert_eq!(d.max_segments, vault_server::COMPACT_MAX_SEGMENTS);
+    assert_eq!(vault_server::COMPACT_MAX_SEGMENTS, 64);
+    assert_eq!(d.max_dead_ratio, 0.5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_never_folds_another_sessions_pending_writes() {
+    let relay = relay().await;
+    let s = server(Auto::new(true), policy(2, 1.0, usize::MAX)).await;
+    let (mut a, ha) = open(&s, &relay, "A").await;
+    commit_keys(&mut a, distinct(3)).await;
+    // B replaces A and stages a write: A's end must not compact (B is active).
+    let (mut b, hb) = open(&s, &relay, "B").await;
+    assert_eq!(ended(ha).await, EndReason::Replaced);
+    assert_eq!(b.call(put(b"staged", b"x")).await, ResponseBody::Ok);
+    assert_eq!(s.container_stats().await.unwrap().segments, 3);
+    // B goes away without committing: its write is discarded, then compaction runs.
+    drop(b);
+    assert_eq!(ended(hb).await, EndReason::Disconnected);
+    assert_eq!(s.container_stats().await.unwrap().segments, 1);
+    let (mut c, _h) = open(&s, &relay, "C").await;
+    assert_eq!(c.call(get(b"staged")).await, ResponseBody::Value(None));
+    assert_eq!(
+        c.call(get(&[b'k', 2])).await,
+        ResponseBody::Value(Some(vec![2; 100]))
     );
 }
