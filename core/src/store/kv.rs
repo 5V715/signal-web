@@ -3,6 +3,7 @@
 use crate::CoreError;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 /// Raw byte key/value backend (IndexedDB on wasm, memory in tests).
 /// `?Send`: wasm has no threads and libsignal's store traits are `?Send`.
@@ -10,15 +11,19 @@ use std::collections::BTreeMap;
 pub trait KvBackend {
     async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError>;
     async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError>;
+    /// Atomically store `v` at `k` only if `k` is absent; returns whether it was
+    /// stored. (IndexedDB: `add`, which fails on an existing key.)
+    async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError>;
     async fn delete(&self, k: &[u8]) -> Result<(), CoreError>;
     async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError>;
     async fn clear(&self) -> Result<(), CoreError>;
 }
 
-/// In-memory backend for tests.
-#[derive(Default)]
+/// In-memory backend for tests. Cloning yields another handle to the same data
+/// (like a cheap IndexedDB connection), so tests can keep inspecting it.
+#[derive(Clone, Default)]
 pub struct MemoryBackend {
-    map: RefCell<BTreeMap<Vec<u8>, Vec<u8>>>,
+    map: Rc<RefCell<BTreeMap<Vec<u8>, Vec<u8>>>>,
 }
 
 impl MemoryBackend {
@@ -45,6 +50,14 @@ impl KvBackend for MemoryBackend {
     async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
         self.map.borrow_mut().insert(k.to_vec(), v.to_vec());
         Ok(())
+    }
+    async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
+        let mut m = self.map.borrow_mut();
+        if m.contains_key(k) {
+            return Ok(false);
+        }
+        m.insert(k.to_vec(), v.to_vec());
+        Ok(true)
     }
     async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
         self.map.borrow_mut().remove(k);

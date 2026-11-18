@@ -2,6 +2,22 @@
 //! Encrypted-at-rest key/value store. Logical (namespace, key) pairs are hashed
 //! into opaque physical keys; values are AES-256-GCM sealed and carry their
 //! logical key so `list` can recover it.
+//!
+//! # Threat model
+//!
+//! Protects secrets at rest against someone who can read the browser profile's
+//! IndexedDB (stolen disk/profile copy, backup leak): without the passphrase
+//! they see only random-looking keys and AES-256-GCM ciphertext. Values are
+//! bound to their physical key via AAD, so records cannot be swapped between
+//! keys, and the header (KDF params, salt) is bound into the DEK-wrap AAD.
+//!
+//! Out of scope: an attacker with *write* access to the profile's IndexedDB
+//! can delete records or roll individual records, or the whole database, back
+//! to an older valid snapshot, and this is not detectable: doing so would need
+//! external monotonic state, and such an attacker could equally replace the
+//! service-worker cache (i.e. the application code itself). Also out of scope:
+//! a compromised running page/process (keys live in memory while unlocked),
+//! and leakage of record count, namespace membership and value sizes.
 
 pub mod crypto;
 pub mod kv;
@@ -21,8 +37,15 @@ struct Header {
     v: u8,
     salt: [u8; crypto::SALT_LEN],
     params: KdfParams,
-    /// nonce || AES-GCM(KEK, DEK), AAD = HDR_AAD
+    /// nonce || AES-GCM(KEK, DEK), AAD = `header_aad(v, salt, params)`
     wrapped_dek: Vec<u8>,
+}
+
+/// AAD for the DEK wrap: binds the plaintext header fields to the ciphertext.
+fn header_aad(v: u8, salt: &[u8; crypto::SALT_LEN], params: KdfParams) -> Vec<u8> {
+    let mut aad = HDR_AAD.to_vec();
+    aad.extend(postcard::to_allocvec(&(v, salt, params)).expect("header fields serialize"));
+    aad
 }
 
 pub struct EncryptedStore<B: KvBackend> {
@@ -34,7 +57,9 @@ fn storage<E: std::fmt::Display>(e: E) -> CoreError {
     CoreError::Storage(e.to_string())
 }
 
-impl<B: KvBackend> EncryptedStore<B> {
+/// `B: Clone` (backends are cheap handles) lets callers retry `unlock` after a
+/// failure by passing `backend.clone()`.
+impl<B: KvBackend + Clone> EncryptedStore<B> {
     pub async fn is_initialized(backend: &B) -> Result<bool, CoreError> {
         Ok(backend.get(HDR_KEY).await?.is_some())
     }
@@ -58,7 +83,12 @@ impl<B: KvBackend> EncryptedStore<B> {
         }
         hdr.params.validate()?;
         let kek = crypto::derive_kek(passphrase, &hdr.salt, hdr.params)?;
-        let dek = crypto::open(&kek, HDR_AAD, &hdr.wrapped_dek).ok_or(CoreError::BadPassphrase)?;
+        let dek = crypto::open(
+            &kek,
+            &header_aad(hdr.v, &hdr.salt, hdr.params),
+            &hdr.wrapped_dek,
+        )
+        .ok_or(CoreError::BadPassphrase)?;
         let dek: Key = Zeroizing::new(
             <[u8; crypto::KEY_LEN]>::try_from(dek.as_slice())
                 .map_err(|_| CoreError::Storage("bad DEK length".into()))?,
@@ -85,10 +115,13 @@ impl<B: KvBackend> EncryptedStore<B> {
             v: 1,
             salt,
             params,
-            wrapped_dek: crypto::seal(&kek, HDR_AAD, &*dek)?,
+            wrapped_dek: crypto::seal(&kek, &header_aad(1, &salt, params), &*dek)?,
         };
         let bytes = postcard::to_allocvec(&hdr).map_err(storage)?;
-        backend.put(HDR_KEY, &bytes).await?;
+        // Atomic: a concurrent create can never overwrite an existing header.
+        if !backend.put_if_absent(HDR_KEY, &bytes).await? {
+            return Err(CoreError::Storage("store already exists".into()));
+        }
         Ok(Self {
             backend,
             keys: crypto::derive_subkeys(&dek),
@@ -129,7 +162,10 @@ impl<B: KvBackend> EncryptedStore<B> {
 
     pub async fn put<T: Serialize>(&self, ns: &str, key: &str, value: &T) -> Result<(), CoreError> {
         let pk = self.physical_key(ns, key);
-        let plain = Zeroizing::new(postcard::to_allocvec(&(key, value)).map_err(storage)?);
+        // Exact-size buffer: no reallocation, so no stale plaintext copies are left behind.
+        let n = postcard::experimental::serialized_size(&(key, value)).map_err(storage)?;
+        let mut plain = Zeroizing::new(vec![0u8; n]);
+        postcard::to_slice(&(key, value), &mut plain).map_err(storage)?;
         let blob = crypto::seal(&self.keys.enc, &pk, &plain)?;
         self.backend.put(&pk, &blob).await
     }
@@ -170,13 +206,19 @@ mod tests {
     use crypto::TEST_PARAMS;
     use futures::executor::block_on;
 
+    const PASSPHRASE: &str = "correct-horse-PASSPHRASE-xyz";
+
     fn new_store() -> EncryptedStore<MemoryBackend> {
         block_on(EncryptedStore::create_with(
             MemoryBackend::new(),
-            "pw",
+            PASSPHRASE,
             TEST_PARAMS,
         ))
         .unwrap()
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
     }
 
     #[test]
@@ -194,10 +236,6 @@ mod tests {
         });
     }
 
-    fn contains(hay: &[u8], needle: &[u8]) -> bool {
-        hay.windows(needle.len()).any(|w| w == needle)
-    }
-
     #[test]
     fn keys_are_opaque_in_backend() {
         let s = new_store();
@@ -209,18 +247,16 @@ mod tests {
         .unwrap();
         let raw = s.backend.raw_entries();
         assert!(raw.len() >= 2);
+        let needles: [&[u8]; 4] = [
+            b"identity-keys",
+            b"alice@example",
+            b"SECRET-VALUE-123",
+            PASSPHRASE.as_bytes(),
+        ];
         for (k, v) in raw {
-            for needle in [
-                &b"identity-keys"[..],
-                b"alice@example",
-                b"SECRET-VALUE-123",
-                b"pw",
-            ] {
-                if k != HDR_KEY {
-                    assert!(!contains(&k, needle) && !contains(&v, needle));
-                } else {
-                    assert!(!contains(&v, b"SECRET-VALUE-123"));
-                }
+            for n in needles {
+                assert!(!contains(&k, n), "plaintext in key");
+                assert!(!contains(&v, n), "plaintext in value/header");
             }
         }
     }
@@ -229,22 +265,17 @@ mod tests {
     fn wrong_passphrase_is_rejected_and_store_unchanged() {
         let s = new_store();
         block_on(s.put("ns", "k", &7u8)).unwrap();
-        let before = s.backend.raw_entries();
-        let backend = s.backend;
-        let err = block_on(EncryptedStore::unlock(backend, "nope"))
+        let backend = s.backend.clone();
+        let before = backend.raw_entries();
+        let err = block_on(EncryptedStore::unlock(backend.clone(), "nope"))
             .err()
             .unwrap();
         assert!(matches!(err, CoreError::BadPassphrase));
-        // unlock consumed the backend; rebuild from the snapshot to prove nothing changed
-        let b2 = MemoryBackend::new();
-        block_on(async {
-            for (k, v) in &before {
-                b2.put(k, v).await.unwrap();
-            }
-        });
-        let s2 = block_on(EncryptedStore::unlock(b2, "pw")).unwrap();
+        // The very backend handed to unlock is untouched.
+        assert_eq!(backend.raw_entries(), before);
+        // And a retry with the right passphrase on the same backend succeeds.
+        let s2 = block_on(EncryptedStore::unlock(backend, PASSPHRASE)).unwrap();
         assert_eq!(block_on(s2.get::<u8>("ns", "k")).unwrap(), Some(7));
-        assert_eq!(s2.backend.raw_entries(), before);
     }
 
     #[test]
@@ -279,17 +310,44 @@ mod tests {
         });
     }
 
-    /// Shared handle so tests can keep inspecting the backend after the store takes it.
-    #[derive(Clone, Default)]
-    struct Shared(std::rc::Rc<MemoryBackend>);
+    #[test]
+    fn create_refuses_existing_store() {
+        let s = new_store();
+        block_on(s.put("ns", "k", &9u8)).unwrap();
+        let b = s.backend.clone();
+        let before = b.raw_entries();
+        let err = block_on(EncryptedStore::create_with(b.clone(), "other", TEST_PARAMS)).err();
+        assert!(matches!(err, Some(CoreError::Storage(_))));
+        assert_eq!(b.raw_entries(), before);
+        let s = block_on(EncryptedStore::unlock(b, PASSPHRASE)).unwrap();
+        assert_eq!(block_on(s.get::<u8>("ns", "k")).unwrap(), Some(9));
+    }
+
+    #[test]
+    fn put_if_absent_is_atomic_and_never_overwrites() {
+        let b = MemoryBackend::new();
+        block_on(async {
+            assert!(b.put_if_absent(b"k", b"first").await.unwrap());
+            assert!(!b.put_if_absent(b"k", b"second").await.unwrap());
+            assert_eq!(b.get(b"k").await.unwrap(), Some(b"first".to_vec()));
+        });
+    }
+
+    /// Backend whose `get` always reports "no header" (stale read, as in a race
+    /// between two concurrent creates) so only `put_if_absent` can stop the overwrite.
+    #[derive(Clone)]
+    struct StaleGet(MemoryBackend);
 
     #[async_trait::async_trait(?Send)]
-    impl KvBackend for Shared {
-        async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
-            self.0.get(k).await
+    impl KvBackend for StaleGet {
+        async fn get(&self, _k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+            Ok(None)
         }
         async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
             self.0.put(k, v).await
+        }
+        async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
+            self.0.put_if_absent(k, v).await
         }
         async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
             self.0.delete(k).await
@@ -303,33 +361,39 @@ mod tests {
     }
 
     #[test]
-    fn create_refuses_existing_store() {
-        let b = Shared::default();
-        let s = block_on(EncryptedStore::create_with(b.clone(), "pw", TEST_PARAMS)).unwrap();
-        block_on(s.put("ns", "k", &9u8)).unwrap();
-        let before = b.0.raw_entries();
-        let err = block_on(EncryptedStore::create_with(b.clone(), "other", TEST_PARAMS)).err();
+    fn concurrent_create_cannot_overwrite_header() {
+        let mem = MemoryBackend::new();
+        block_on(EncryptedStore::create_with(
+            StaleGet(mem.clone()),
+            "first",
+            TEST_PARAMS,
+        ))
+        .unwrap();
+        let before = mem.raw_entries();
+        let err = block_on(EncryptedStore::create_with(
+            StaleGet(mem.clone()),
+            "second",
+            TEST_PARAMS,
+        ))
+        .err();
         assert!(matches!(err, Some(CoreError::Storage(_))));
-        assert_eq!(b.0.raw_entries(), before);
-        // original passphrase still opens it
-        let s = block_on(EncryptedStore::unlock(b, "pw")).unwrap();
-        assert_eq!(block_on(s.get::<u8>("ns", "k")).unwrap(), Some(9));
+        assert_eq!(mem.raw_entries(), before);
     }
 
     #[test]
     fn wipe_clears_backend_including_header() {
-        let b = Shared::default();
-        let s = block_on(EncryptedStore::create_with(b.clone(), "pw", TEST_PARAMS)).unwrap();
+        let s = new_store();
+        let b = s.backend.clone();
         block_on(s.put("ns", "k", &1u8)).unwrap();
         assert!(block_on(EncryptedStore::is_initialized(&b)).unwrap());
         block_on(s.wipe()).unwrap();
-        assert!(b.0.raw_entries().is_empty());
+        assert!(b.raw_entries().is_empty());
         assert!(!block_on(EncryptedStore::is_initialized(&b)).unwrap());
     }
 
     #[test]
     fn production_params_roundtrip_via_public_api() {
-        let b = Shared::default();
+        let b = MemoryBackend::new();
         let s = block_on(EncryptedStore::create(b.clone(), "pw")).unwrap();
         block_on(s.put("ns", "k", &1u8)).unwrap();
         let hdr: Header =
@@ -337,5 +401,47 @@ mod tests {
         assert_eq!(hdr.params, crypto::PRODUCTION_PARAMS);
         let s = block_on(EncryptedStore::unlock(b, "pw")).unwrap();
         assert_eq!(block_on(s.get::<u8>("ns", "k")).unwrap(), Some(1));
+    }
+
+    fn rewrite_header(b: &MemoryBackend, f: impl FnOnce(&mut Header)) {
+        let raw = block_on(b.get(HDR_KEY)).unwrap().unwrap();
+        let mut h: Header = postcard::from_bytes(&raw).unwrap();
+        f(&mut h);
+        block_on(b.put(HDR_KEY, &postcard::to_allocvec(&h).unwrap())).unwrap();
+    }
+
+    #[test]
+    fn header_param_bounds_enforced_on_all_targets() {
+        for (m, t) in [(262_145, 1), (8, 11)] {
+            let b = MemoryBackend::new();
+            block_on(EncryptedStore::create_with(b.clone(), "pw", TEST_PARAMS)).unwrap();
+            rewrite_header(&b, |h| {
+                h.params.m = m;
+                h.params.t = t;
+            });
+            let err = block_on(EncryptedStore::unlock(b, "pw")).err();
+            assert!(matches!(err, Some(CoreError::Storage(_))), "m={m} t={t}");
+        }
+    }
+
+    #[test]
+    fn tampered_header_params_fail_unlock() {
+        let b = MemoryBackend::new();
+        block_on(EncryptedStore::create_with(b.clone(), "pw", TEST_PARAMS)).unwrap();
+        rewrite_header(&b, |h| h.params.t += 1);
+        let err = block_on(EncryptedStore::unlock(b, "pw")).err();
+        assert!(matches!(err, Some(CoreError::BadPassphrase)));
+    }
+
+    #[test]
+    fn header_aad_binds_version_salt_and_params() {
+        let salt = [1u8; crypto::SALT_LEN];
+        let base = header_aad(1, &salt, TEST_PARAMS);
+        assert!(base.starts_with(HDR_AAD) && base.len() > HDR_AAD.len());
+        let mut p2 = TEST_PARAMS;
+        p2.t += 1;
+        assert_ne!(base, header_aad(1, &salt, p2));
+        assert_ne!(base, header_aad(2, &salt, TEST_PARAMS));
+        assert_ne!(base, header_aad(1, &[2u8; crypto::SALT_LEN], TEST_PARAMS));
     }
 }

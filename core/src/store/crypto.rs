@@ -42,12 +42,16 @@ impl KdfParams {
         if self.m < PRODUCTION_PARAMS.m || self.t < PRODUCTION_PARAMS.t || self.p < 1 {
             return Err(CoreError::Storage("kdf parameters too weak".into()));
         }
-        if self.m > 1 << 20 || self.t > 16 || self.p > 16 {
+        if self.m > MAX_M_KIB || self.t > MAX_T || self.p > MAX_P {
             return Err(CoreError::Storage("kdf parameters out of range".into()));
         }
         Ok(())
     }
 }
+
+pub const MAX_M_KIB: u32 = 262_144;
+pub const MAX_T: u32 = 10;
+pub const MAX_P: u32 = 16;
 
 pub type Key = Zeroizing<[u8; KEY_LEN]>;
 
@@ -79,6 +83,9 @@ pub struct SubKeys {
 }
 
 pub fn derive_subkeys(dek: &Key) -> SubKeys {
+    // Note: hkdf 0.12 offers no zeroize support, so its internal PRK/HMAC state
+    // is not wiped on drop. The PRK is derived from the DEK and lives only for
+    // the duration of this function.
     let hk = Hkdf::<Sha256>::new(None, &**dek);
     let mut enc = Zeroizing::new([0u8; KEY_LEN]);
     let mut mac = Zeroizing::new([0u8; KEY_LEN]);
