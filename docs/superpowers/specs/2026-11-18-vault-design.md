@@ -170,7 +170,10 @@ credentials) → enter or scan recovery key → unwrap CRK → verify manifest c
   reset/retry behaviour. Documented limit.
 - **CRK in RAM** only while a session is approved or the vault is unlocked in
   the foreground service; wiped on lock/session end. Uploading sealed segments
-  and manifests needs no CRK; compaction runs only while unlocked.
+  and manifests needs no data key: replication uses only the manifest subkey
+  (reveals segment ids and seq, never data), which the vault keeps under the
+  no-auth Keystore key so replication runs while locked; compaction runs only
+  while unlocked.
 - **Local container** lives in app-private storage (`noBackupFilesDir`, no
   Android auto-backup). Replica credentials are wrapped by a separate Keystore
   key without per-use auth (requires an unlocked device) so retries can run in
