@@ -1,15 +1,105 @@
 # signal-web
 
-A browser-based Signal client in the spirit of web.whatsapp.com: it links to an
-existing Signal account as a *linked device* (like Signal Desktop), and
-everything secret — identity keys, sessions, messages, media — is decrypted and
-stored only on the client, encrypted at rest. The code that runs in the browser
-is signed by the owner, and the browser refuses builds that are not signed by
-the pinned key.
+A browser-based Signal client in the spirit of web.whatsapp.com. It links to an
+existing Signal account as a *linked device*, like Signal Desktop. Everything
+secret (identity keys, sessions, messages) is decrypted and stored only in the
+browser, encrypted at rest under your passphrase. The code the browser runs is
+signed offline by the owner, and installed clients refuse builds that are not
+signed by the pinned key.
 
-Rust/libsignal core compiled to WASM, TypeScript UI, and a Rust relay shipped as
-a multi-arch OCI image (Raspberry Pi).
+**Status: M1.** Link a device, receive messages, and send 1:1 text. M2 adds
+media, group titles and sealed sender. M3 adds history import. Nothing has been
+audited.
 
-**Status: under construction.**
+## Security model, briefly
 
-License: AGPL-3.0-only.
+- **TLS to Signal terminates in the browser.** The Rust core (official
+  libsignal, compiled to WebAssembly) speaks TLS 1.3 with Signal's pinned CA. The
+  relay only pipes ciphertext bytes between a WebSocket and
+  `chat.signal.org:443` (and Signal's CDN/storage hosts). It never sees
+  credentials or messages.
+- **Signed code.** `sw.js` pins an Ed25519 public key. It installs a release only
+  if `manifest.json` verifies and every file matches its hash. It then serves
+  every app response from that verified cache, with the response headers (CSP,
+  COOP/COEP, Permissions-Policy) taken from the signed manifest. Updates must be
+  signed and carry a higher version.
+- **Compartments.** The keys, store and network live in a dedicated Worker
+  (wasm). Untrusted message text is rendered only in a sandboxed `srcdoc` iframe
+  with an opaque origin, `connect-src 'none'` and `textContent`-only rendering.
+  The shell in between routes a small validated message set and confirms links.
+- **Limits.** The first visit is trust-on-first-use. The browser re-fetches
+  `sw.js` and a malicious server can replace it: this is detected and the app
+  refuses to unlock, but it cannot be prevented. Shift+Reload bypasses the
+  service worker. The relay sees metadata (IPs, timing, volume). M1 sends are
+  not sealed-sender. Details: [docs/RELEASE.md](docs/RELEASE.md#5-known-limits).
+
+## Architecture
+
+```
+ browser ──────────────────────────────────────────────────────────────┐
+ │ sw.js  pinned Ed25519 key; verifies manifest.json/.sig; serves only   │
+ │        verified files from Cache, with the signed headers             │
+ │                                                                       │
+ │ renderer iframe ◄─ MessagePort ─► shell (TS) ◄─ postMessage ─► Worker │
+ │ (sandbox, srcdoc,                  Web Lock,                   core.wasm (Rust)
+ │  no network)                       integrity watcher           ├ libsignal
+ │                                                                ├ rustls (pinned CA)
+ │                                                                ├ HTTP/1.1 + WebSocket
+ │                                                                ├ Signal chat protocol
+ │                                                                └ encrypted store → IndexedDB
+ │                       WebSocket (binary frames = raw TLS records)    │
+ └───────────────────────────────┬───────────────────────────────────────┘
+                                 ▼
+   relay (Rust, static binary)   /tunnel?host=…&port=443 ── TCP ──► chat.signal.org:443
+   also serves the signed bundle (same origin)                     cdn*.signal.org, storage.signal.org
+```
+
+| Path | What |
+|---|---|
+| `core/` | Rust crate `signal-web-core` (libsignal, TLS, chat protocol, store), wasm-bindgen API |
+| `ui/` | TypeScript shell, worker and sandboxed renderer (`ui/README.md`) |
+| `web/` | Bootstrap page, verifying service worker (`sw-src.mjs` → generated `sw.js`), verify/lock helpers |
+| `relay/` | WebSocket-to-TCP relay and static file server |
+| `tools/signer/` | Offline release signer: `keygen`, `manifest`, `sign`, `verify` |
+| `scripts/bundle.sh` | Assembles `dist/` and its manifest |
+| `Dockerfile` | Multi-arch image: static relay + signed bundle, `FROM scratch` |
+
+## Run it
+
+On a Raspberry Pi (arm64 or armv7) or any Linux host with Docker:
+
+```sh
+docker run -d -p 127.0.0.1:8080:8080 --restart unless-stopped ghcr.io/5v715/signal-web
+```
+
+Put an HTTPS reverse proxy (e.g. Caddy) in front of it: browsers allow service
+workers only on HTTPS origins and `localhost`. Then open the origin, choose a
+passphrase and scan the QR code with Signal on your phone (*Settings → Linked
+devices*). See [docs/RELEASE.md](docs/RELEASE.md#3-run-on-a-raspberry-pi) for the
+proxy setup and the relay's environment variables.
+
+## Build locally
+
+Requirements: Rust (stable, with the `wasm32-unknown-unknown` target), `wasm-pack`,
+`protoc`, clang, node 22.
+
+```sh
+cargo test --workspace                       # core, relay, signer
+node --test 'web/test/**/*.test.mjs' 'scripts/test/*.test.mjs'
+npm ci --prefix ui && npm run --prefix ui build && npm test --prefix ui
+scripts/check-sinks.sh
+
+cargo run -p signer -- keygen keys/release   # once; never commit keys/release.key
+scripts/bundle.sh dist 1                     # build dist/ + manifest.json
+cargo run -p signer -- sign dist keys/release.key
+RELAY_STATIC_DIR=dist cargo run -p relay     # http://localhost:8080
+```
+
+Releases (tag → CI-built dist → offline signature → image) are described in
+[docs/RELEASE.md](docs/RELEASE.md), including the browser checks that must pass
+before a release.
+
+## License
+
+AGPL-3.0-only (see `LICENSE`). libsignal and Signal-Desktop, on which this
+builds, are AGPL as well. Not affiliated with Signal Messenger LLC.
