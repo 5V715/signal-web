@@ -1,0 +1,248 @@
++ dirs=()
++ for d in web/test ui/test
++ '[' -d web/test ']'
++ dirs+=("$d/**/*.test.mjs")
++ for d in web/test ui/test
++ '[' -d ui/test ']'
++ echo 'NOTICE: ui/test does not exist; skipping'
+NOTICE: ui/test does not exist; skipping
++ '[' 1 -eq 0 ']'
++ node --test 'web/test/**/*.test.mjs'
+TAP version 13
+# Subtest: built_sw_is_one_self_contained_script
+ok 1 - built_sw_is_one_self_contained_script
+  ---
+  duration_ms: 2.76152
+  type: 'test'
+  ...
+# Subtest: committed_web_sw_js_is_fresh_build_output
+ok 2 - committed_web_sw_js_is_fresh_build_output
+  ---
+  duration_ms: 0.485288
+  type: 'test'
+  ...
+# Subtest: built_sw_installs_and_serves_signed_headers_only
+ok 3 - built_sw_installs_and_serves_signed_headers_only
+  ---
+  duration_ms: 47.859616
+  type: 'test'
+  ...
+# Subtest: built_sw_placeholder_key_refuses_install
+ok 4 - built_sw_placeholder_key_refuses_install
+  ---
+  duration_ms: 4.357752
+  type: 'test'
+  ...
+# Subtest: built_sw_answers_get_manifests
+ok 5 - built_sw_answers_get_manifests
+  ---
+  duration_ms: 10.584127
+  type: 'test'
+  ...
+# Subtest: second_tab_does_not_get_lock
+ok 6 - second_tab_does_not_get_lock
+  ---
+  duration_ms: 1.153439
+  type: 'test'
+  ...
+# Subtest: lock_unsupported_returns_false
+ok 7 - lock_unsupported_returns_false
+  ---
+  duration_ms: 0.191116
+  type: 'test'
+  ...
+# Subtest: onLost_called_if_lock_request_settles
+ok 8 - onLost_called_if_lock_request_settles
+  ---
+  duration_ms: 5.023801
+  type: 'test'
+  ...
+# Subtest: placeholder_key_refuses_install
+ok 9 - placeholder_key_refuses_install
+  ---
+  duration_ms: 9.700552
+  type: 'test'
+  ...
+# Subtest: install_first_release_fetches_no_store_and_pins
+ok 10 - install_first_release_fetches_no_store_and_pins
+  ---
+  duration_ms: 29.877689
+  type: 'test'
+  ...
+# Subtest: install_rejects_bad_signature_and_bad_file_hash_and_cleans_up
+ok 11 - install_rejects_bad_signature_and_bad_file_hash_and_cleans_up
+  ---
+  duration_ms: 8.84558
+  type: 'test'
+  ...
+# Subtest: update_is_staged_then_activated_only_when_no_clients
+ok 12 - update_is_staged_then_activated_only_when_no_clients
+  ---
+  duration_ms: 30.461224
+  type: 'test'
+  ...
+# Subtest: install_refuses_downgrade_replay_and_older_than_staged
+ok 13 - install_refuses_downgrade_replay_and_older_than_staged
+  ---
+  duration_ms: 19.111911
+  type: 'test'
+  ...
+# Subtest: loadRelease_rejects_tampered_cached_manifest
+ok 14 - loadRelease_rejects_tampered_cached_manifest
+  ---
+  duration_ms: 8.73856
+  type: 'test'
+  ...
+# Subtest: responses_carry_signed_headers_only
+ok 15 - responses_carry_signed_headers_only
+  ---
+  duration_ms: 5.601598
+  type: 'test'
+  ...
+# Subtest: fetch_routing
+ok 16 - fetch_routing
+  ---
+  duration_ms: 7.650999
+  type: 'test'
+  ...
+# Subtest: tunnel_is_404_in_sw
+ok 17 - tunnel_is_404_in_sw
+  ---
+  duration_ms: 3.127648
+  type: 'test'
+  ...
+# Subtest: manifest_served_from_verified_cache_never_navigation
+ok 18 - manifest_served_from_verified_cache_never_navigation
+  ---
+  duration_ms: 4.500126
+  type: 'test'
+  ...
+# Subtest: installs_serialised_through_lock
+ok 19 - installs_serialised_through_lock
+  ---
+  duration_ms: 6.321957
+  type: 'test'
+  ...
+# Subtest: pinned_version_reinstalled_when_cache_damaged
+ok 20 - pinned_version_reinstalled_when_cache_damaged
+  ---
+  duration_ms: 6.771601
+  type: 'test'
+  ...
+# Subtest: same_version_different_manifest_refused
+ok 21 - same_version_different_manifest_refused
+  ---
+  duration_ms: 2.984714
+  type: 'test'
+  ...
+# Subtest: prune_only_older_than_current
+ok 22 - prune_only_older_than_current
+  ---
+  duration_ms: 4.718103
+  type: 'test'
+  ...
+# Subtest: verify_accepts_signed_manifest
+ok 23 - verify_accepts_signed_manifest
+  ---
+  duration_ms: 35.747177
+  type: 'test'
+  ...
+# Subtest: verify_rejects_wrong_key
+ok 24 - verify_rejects_wrong_key
+  ---
+  duration_ms: 4.384493
+  type: 'test'
+  ...
+# Subtest: verify_rejects_tampered_manifest_and_bad_lengths
+ok 25 - verify_rejects_tampered_manifest_and_bad_lengths
+  ---
+  duration_ms: 1.492989
+  type: 'test'
+  ...
+# Subtest: checkFile_rejects_modified_bytes
+ok 26 - checkFile_rejects_modified_bytes
+  ---
+  duration_ms: 2.617654
+  type: 'test'
+  ...
+# Subtest: downgrade_rejected
+ok 27 - downgrade_rejected
+  ---
+  duration_ms: 0.22637
+  type: 'test'
+  ...
+# Subtest: parseManifest_rejects_malformed
+ok 28 - parseManifest_rejects_malformed
+  ---
+  duration_ms: 0.738717
+  type: 'test'
+  ...
+# Subtest: decodePublicKey_refuses_placeholder
+ok 29 - decodePublicKey_refuses_placeholder
+  ---
+  duration_ms: 0.337756
+  type: 'test'
+  ...
+# Subtest: sw_script_hash_mismatch_alerts
+ok 30 - sw_script_hash_mismatch_alerts
+  ---
+  duration_ms: 3.675239
+  type: 'test'
+  ...
+# Subtest: sw_watch_accepts_staged_manifest_hash
+ok 31 - sw_watch_accepts_staged_manifest_hash
+  ---
+  duration_ms: 5.696189
+  type: 'test'
+  ...
+# Subtest: sw_watch_waits_for_install_before_judging
+ok 32 - sw_watch_waits_for_install_before_judging
+  ---
+  duration_ms: 12.046258
+  type: 'test'
+  ...
+# Subtest: sw_watch_redundant_worker_no_alert
+ok 33 - sw_watch_redundant_worker_no_alert
+  ---
+  duration_ms: 10.955654
+  type: 'test'
+  ...
+# Subtest: sw_watch_still_alerts_after_install_on_mismatch
+ok 34 - sw_watch_still_alerts_after_install_on_mismatch
+  ---
+  duration_ms: 0.797896
+  type: 'test'
+  ...
+# Subtest: sw_watch_checks_worker_present_at_attach
+ok 35 - sw_watch_checks_worker_present_at_attach
+  ---
+  duration_ms: 0.906274
+  type: 'test'
+  ...
+# Subtest: sw_watch_fetch_failure_alerts
+ok 36 - sw_watch_fetch_failure_alerts
+  ---
+  duration_ms: 1.141761
+  type: 'test'
+  ...
+# Subtest: requestManifests_returns_parsed_sw_manifests
+ok 37 - requestManifests_returns_parsed_sw_manifests
+  ---
+  duration_ms: 18.108286
+  type: 'test'
+  ...
+# Subtest: manifest_signed_by_cargo_signer_verifies
+ok 38 - manifest_signed_by_cargo_signer_verifies
+  ---
+  duration_ms: 32803.628915
+  type: 'test'
+  ...
+1..38
+# tests 38
+# suites 0
+# pass 38
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 34638.426105
