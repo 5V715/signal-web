@@ -289,7 +289,7 @@ impl Iterator for SegmentReader {
         let start = self.pos + LEN_PREFIX;
         self.pos = start + len; // bounds validated in open
         match postcard::take_from_bytes::<Record>(&self.stream[start..self.pos]) {
-            Ok((r, rest)) if rest.is_empty() => Some(Ok(r)),
+            Ok((r, [])) => Some(Ok(r)),
             Ok(_) => {
                 self.done = true;
                 Some(Err(Error::Format("trailing bytes in record".into())))
