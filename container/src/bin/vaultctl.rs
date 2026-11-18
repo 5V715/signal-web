@@ -24,7 +24,9 @@ use container::backend::{
     ContainerBackend, LocalBackend, S3Backend, S3Config, WebDavBackend, WebDavConfig,
 };
 use container::engine::{Container, HighWater};
-use container::replicate::{ReplicaId, ReplicaOutcome, ReplicaSet, ReplicaState, restore};
+use container::replicate::{
+    ObservedMark, ReplicaId, ReplicaOutcome, ReplicaSet, ReplicaState, restore,
+};
 use container::{Error, RecoveryKey};
 use data_encoding::BASE64;
 use rand::RngCore;
@@ -246,6 +248,9 @@ struct Secrets {
     high_water: Option<HighWater>,
     state: ReplicaState,
     replicas: Vec<ReplicaEntry>,
+    /// Mark each diverged replica held when `replicate` last reported it; `replica
+    /// adopt` confirms exactly this.
+    last_observed: std::collections::BTreeMap<String, ObservedMark>,
 }
 
 impl Drop for Secrets {
@@ -559,6 +564,7 @@ async fn cmd_create(dir: &Path) -> R<u8> {
         high_water: Some(c.high_water()),
         state: ReplicaState::default(),
         replicas: Vec::new(),
+        last_observed: Default::default(),
     };
     save_secrets(dir, &secrets, &pass)?;
 
@@ -582,6 +588,18 @@ async fn cmd_create(dir: &Path) -> R<u8> {
          without it (and without this directory's passphrase file) your data cannot be recovered."
     )?;
     Ok(0)
+}
+
+fn show_mark(m: &ObservedMark) -> String {
+    let short = |h: &[u8; 32]| data_encoding::HEXLOWER.encode(&h[..6]);
+    match m {
+        ObservedMark::Manifest { seq, hash } => format!(
+            "manifest seq {} hash {}",
+            seq.map_or("unreadable".to_string(), |s| s.to_string()),
+            short(hash)
+        ),
+        ObservedMark::Header { hash } => format!("foreign container header hash {}", short(hash)),
+    }
 }
 
 async fn cmd_replica(dir: &Path, cmd: ReplicaCmd) -> R<u8> {
@@ -632,9 +650,16 @@ async fn cmd_replica(dir: &Path, cmd: ReplicaCmd) -> R<u8> {
             if !o.secrets.replicas.iter().any(|e| e.id == id) {
                 return fail(format!("unknown replica {id:?}"));
             }
+            let Some(observed) = o.secrets.last_observed.get(&id).copied() else {
+                return fail(format!(
+                    "replica {id:?} was not reported as diverged by the last `vaultctl replicate`"
+                ));
+            };
             println!(
                 "This allows the next `vaultctl replicate` to OVERWRITE replica {id:?} with \
-                 this container. Its current content may be lost."
+                 this container, but only while it still holds: {}. Its current content may \
+                 be lost.",
+                show_mark(&observed)
             );
             print!("Type the replica id again to confirm: ");
             std::io::stdout().flush()?;
@@ -667,7 +692,7 @@ async fn cmd_replica(dir: &Path, cmd: ReplicaCmd) -> R<u8> {
                 replicas,
                 std::mem::take(&mut o.secrets.state),
             );
-            set.adopt_diverged(&rid)?;
+            set.adopt_diverged(&rid, observed)?;
             o.secrets.state = set.state().clone();
             o.save()?;
             println!("Confirmed. Run `vaultctl replicate` to overwrite {id:?}.");
@@ -702,6 +727,16 @@ async fn cmd_replicate(dir: &Path) -> R<u8> {
         .replicate_once(&manifest_key, &mut persist_secrets)
         .await;
     o.secrets.state = set.state().clone();
+    for s in &statuses {
+        match &s.outcome {
+            ReplicaOutcome::Diverged { observed, .. } => {
+                o.secrets.last_observed.insert(s.id.0.clone(), *observed);
+            }
+            _ => {
+                o.secrets.last_observed.remove(&s.id.0);
+            }
+        }
+    }
     o.save()?;
 
     let mut code = 0;
@@ -730,15 +765,34 @@ async fn cmd_replicate(dir: &Path) -> R<u8> {
             ReplicaOutcome::Diverged {
                 replica_seq,
                 primary_seq,
+                observed,
             } => {
                 let rs = replica_seq.map_or("unreadable".to_string(), |s| format!("seq {s}"));
                 println!(
-                    "{id}: DIVERGED: replica holds {rs}, this container is at seq {primary_seq}; \
+                    "{id}: DIVERGED: replica holds {rs} [{}], this container is at seq {primary_seq}; \
                      nothing was overwritten. If this container is the one to keep, run \
                      `vaultctl replica adopt {id}` (you must type the id to confirm) and \
-                     replicate again; otherwise restore from that replica."
+                     replicate again; otherwise restore from that replica.",
+                    show_mark(observed)
                 );
                 code = code.max(2);
+            }
+            ReplicaOutcome::Adopted {
+                seq,
+                replaced,
+                rollback,
+            } => {
+                println!(
+                    "{id}: ADOPTED: overwrote [{}] with seq {seq}.",
+                    show_mark(replaced)
+                );
+                if *rollback {
+                    println!(
+                        "{id}: ROLLBACK detected: the replaced manifest was older than the \
+                         one last written there."
+                    );
+                    code = code.max(2);
+                }
             }
             ReplicaOutcome::Failed { error } => {
                 println!("{id}: FAILED: {error}");
@@ -762,7 +816,14 @@ async fn cmd_restore(dir: &Path, recovery_key: Option<String>, from: Kind) -> R<
     let rid = ReplicaId(entry.id.clone());
 
     let target = LocalBackend::open(dir).await?;
-    let report = restore(&[(rid, source)], &rk, &target, None).await?;
+    let report = restore(
+        &[(rid, source)],
+        &rk,
+        &ReplicaId("local-target".into()),
+        &target,
+        None,
+    )
+    .await?;
     let ids = |v: &[ReplicaId]| {
         v.iter()
             .map(|i| i.0.as_str())
@@ -784,6 +845,7 @@ async fn cmd_restore(dir: &Path, recovery_key: Option<String>, from: Kind) -> R<
         high_water: Some(c.high_water()),
         state: report.state,
         replicas: vec![entry],
+        last_observed: Default::default(),
     };
     save_secrets(dir, &secrets, &pass)?;
     println!("Secrets file written; the source is kept as a replica.");
