@@ -1206,3 +1206,32 @@ async fn restore_rejects_manifest_forged_with_only_manifest_key() {
     assert_eq!(rep.broken, vec![id("forged")]);
     assert_eq!(snapshot(&target).await, snapshot(&current).await);
 }
+
+/// A known mark at `u64::MAX` must not overflow while checking a candidate at it.
+#[tokio::test]
+async fn restore_with_max_seq_mark_does_not_overflow() {
+    use container::manifest::{self, Manifest};
+    let (pb, c, rk) = primary(31).await;
+    let rep_b = MemoryBackend::new();
+    copy_all(&pb, &rep_b).await;
+    let sub = c.crk().subkeys();
+    let (cur, _) = rep_b.get("manifest").await.unwrap().unwrap();
+    let m = manifest::open(&cur, &sub.manifest).unwrap();
+    let mut max = Manifest {
+        seq: u64::MAX,
+        prev: manifest::hash(&cur),
+        ..m
+    };
+    max.authenticate(&sub.manifest_auth).unwrap();
+    let sealed = manifest::seal(&max, &sub.manifest).unwrap();
+    overwrite(&rep_b, "manifest", &sealed).await;
+    let hw = HighWater {
+        seq: u64::MAX,
+        hash: manifest::hash(&sealed),
+    };
+    let replicas: Vec<(ReplicaId, Dyn)> = vec![(id("r"), Arc::new(rep_b))];
+    let rep = restore(&replicas, &rk, &tid(), &MemoryBackend::new(), Some(hw))
+        .await
+        .unwrap();
+    assert_eq!(rep.seq, u64::MAX);
+}

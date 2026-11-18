@@ -668,7 +668,7 @@ fn passes_mark(c: &Candidate, hw: Option<HighWater>) -> std::result::Result<(), 
     if m.seq < hw.seq {
         Err(true) // rollback
     } else if (m.seq == hw.seq && !bool::from(c.hash.ct_eq(&hw.hash)))
-        || (m.seq == hw.seq + 1 && !bool::from(m.prev.ct_eq(&hw.hash)))
+        || (hw.seq.checked_add(1) == Some(m.seq) && !bool::from(m.prev.ct_eq(&hw.hash)))
     {
         Err(false) // fork
     } else {
