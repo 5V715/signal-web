@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use relay::Config;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite::{self, Message};
+
+async fn echo_server() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    match s.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            if s.write_all(&buf[..n]).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+fn test_config(echo_port: u16, static_dir: &Path) -> Config {
+    Config {
+        allowed_hosts: vec!["127.0.0.1".into()],
+        allowed_port: echo_port,
+        allow_private_ips: true,
+        static_dir: static_dir.to_path_buf(),
+        ..Config::default()
+    }
+}
+
+struct Relay {
+    addr: SocketAddr,
+    _shutdown: oneshot::Sender<()>,
+}
+
+async fn start(cfg: Config) -> Relay {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(relay::serve(l, Arc::new(cfg), async move {
+        let _ = rx.await;
+    }));
+    Relay {
+        addr,
+        _shutdown: tx,
+    }
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn connect(r: &Relay, host: &str, port: u16) -> Result<Ws, tungstenite::Error> {
+    let url = format!("ws://{}/tunnel?host={host}&port={port}", r.addr);
+    tokio_tungstenite::connect_async(url)
+        .await
+        .map(|(ws, _)| ws)
+}
+
+fn http_status(e: tungstenite::Error) -> u16 {
+    match e {
+        tungstenite::Error::Http(resp) => resp.status().as_u16(),
+        other => panic!("expected http error, got {other:?}"),
+    }
+}
+
+/// Raw HTTP/1.1 request; returns (status, lowercase header block, body).
+async fn raw_get(addr: SocketAddr, path: &str, extra: &str) -> (u16, String, Vec<u8>) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{extra}\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.unwrap();
+    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&buf[..split]).to_lowercase();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, head, buf[split + 4..].to_vec())
+}
+
+#[tokio::test]
+async fn pipes_bytes_both_ways() {
+    let port = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(test_config(port, dir.path())).await;
+    let mut ws = connect(&r, "127.0.0.1", port).await.unwrap();
+    ws.send(Message::Binary(b"hello".to_vec().into()))
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    while got.len() < 5 {
+        match ws.next().await.unwrap().unwrap() {
+            Message::Binary(b) => got.extend_from_slice(&b),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(got, b"hello");
+
+    // Large payload: reads are chunked to <= 64 KiB frames.
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let (mut tx, mut rx) = ws.split();
+    let send = big.clone();
+    let writer = tokio::spawn(async move {
+        for c in send.chunks(32 * 1024) {
+            tx.send(Message::Binary(c.to_vec().into())).await.unwrap();
+        }
+        tx
+    });
+    let mut got = Vec::new();
+    while got.len() < big.len() {
+        match rx.next().await.unwrap().unwrap() {
+            Message::Binary(b) => {
+                assert!(b.len() <= 64 * 1024);
+                got.extend_from_slice(&b);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(got, big);
+    drop(writer.await.unwrap());
+}
+
+#[tokio::test]
+async fn rejects_host_not_in_allowlist() {
+    let port = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(test_config(port, dir.path())).await;
+    let e = connect(&r, "example.com", port).await.err().unwrap();
+    assert_eq!(http_status(e), 403);
+}
+
+#[tokio::test]
+async fn rejects_port_other_than_443() {
+    let port = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(test_config(port, dir.path())).await;
+    let e = connect(&r, "127.0.0.1", port.wrapping_add(1))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(http_status(e), 403);
+}
+
+#[tokio::test]
+async fn enforces_per_ip_limit() {
+    let port = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        max_tunnels_per_ip: 2,
+        ..test_config(port, dir.path())
+    };
+    let r = start(cfg).await;
+    let a = connect(&r, "127.0.0.1", port).await.unwrap();
+    let b = connect(&r, "127.0.0.1", port).await.unwrap();
+    let e = connect(&r, "127.0.0.1", port).await.err().unwrap();
+    assert_eq!(http_status(e), 429);
+    drop(a);
+    // Slot is released once the tunnel task notices the close.
+    let mut ok = false;
+    for _ in 0..50 {
+        if connect(&r, "127.0.0.1", port).await.is_ok() {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ok, "slot should be released after close");
+    drop(b);
+}
+
+#[tokio::test]
+async fn closes_idle_tunnel() {
+    let port = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        idle_timeout: Duration::from_millis(500),
+        ..test_config(port, dir.path())
+    };
+    let r = start(cfg).await;
+    let mut ws = connect(&r, "127.0.0.1", port).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(res.is_ok(), "idle tunnel should be closed");
+}
+
+#[tokio::test]
+async fn rejects_text_frames() {
+    let port = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(test_config(port, dir.path())).await;
+    let mut ws = connect(&r, "127.0.0.1", port).await.unwrap();
+    ws.send(Message::Text("hi".into())).await.unwrap();
+    let mut code = None;
+    while let Some(m) = ws.next().await {
+        if let Ok(Message::Close(Some(f))) = m {
+            code = Some(u16::from(f.code));
+            break;
+        }
+    }
+    assert_eq!(code, Some(1003));
+}
+
+#[tokio::test]
+async fn ssrf_private_ip_rejected() {
+    let port = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        allow_private_ips: false,
+        ..test_config(port, dir.path())
+    };
+    let r = start(cfg).await;
+    let e = connect(&r, "127.0.0.1", port).await.err().unwrap();
+    assert_eq!(http_status(e), 403);
+}
+
+#[tokio::test]
+async fn origin_allowlist_enforced() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let port = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        allowed_origins: Some(vec!["https://good.example".into()]),
+        ..test_config(port, dir.path())
+    };
+    let r = start(cfg).await;
+    let url = format!("ws://{}/tunnel?host=127.0.0.1&port={port}", r.addr);
+    let mk = |origin: Option<&str>| {
+        let mut req = url.clone().into_client_request().unwrap();
+        if let Some(o) = origin {
+            req.headers_mut().insert("Origin", o.parse().unwrap());
+        }
+        req
+    };
+    let e = tokio_tungstenite::connect_async(mk(Some("https://evil.example")))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(http_status(e), 403);
+    let e = tokio_tungstenite::connect_async(mk(None))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(http_status(e), 403);
+    assert!(
+        tokio_tungstenite::connect_async(mk(Some("https://good.example")))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn static_traversal_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("site");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("index.html"), "<h1>hi</h1>").unwrap();
+    std::fs::write(dir.path().join("secret.txt"), "secret").unwrap();
+    std::fs::write(root.join(".headers.json"), "{}").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.path().join("secret.txt"), root.join("link.js")).unwrap();
+    let r = start(test_config(1, &root)).await;
+    for p in [
+        "/../secret.txt",
+        "/%2e%2e/secret.txt",
+        "/%2E%2E%2Fsecret.txt",
+        "/a/../../secret.txt",
+        "/..%5Csecret.txt",
+        "/a%5Cb",
+        "/%00",
+        "/index.html%00.js",
+    ] {
+        let (status, _, body) = raw_get(r.addr, p, "").await;
+        assert!(status == 400 || status == 404, "{p} -> {status}");
+        assert!(!String::from_utf8_lossy(&body).contains("secret"), "{p}");
+    }
+    let (status, _, _) = raw_get(r.addr, "/.headers.json", "").await;
+    assert_eq!(status, 404);
+    #[cfg(unix)]
+    {
+        let (status, _, body) = raw_get(r.addr, "/link.js", "").await;
+        assert_eq!(status, 404);
+        assert!(!String::from_utf8_lossy(&body).contains("secret"));
+    }
+    let (status, _, body) = raw_get(r.addr, "/", "").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"<h1>hi</h1>");
+    let (status, head, _) = raw_get(r.addr, "/healthz", "").await;
+    assert_eq!(status, 200);
+    assert!(head.contains("200"));
+}
+
+#[tokio::test]
+async fn static_headers_from_headers_json() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "x").unwrap();
+    std::fs::write(dir.path().join("app.wasm"), [0, 97, 115, 109]).unwrap();
+    std::fs::write(
+        dir.path().join(".headers.json"),
+        r#"{"Content-Security-Policy":"default-src 'self'","Cross-Origin-Opener-Policy":"same-origin","Cross-Origin-Embedder-Policy":"require-corp","Permissions-Policy":"camera=()"}"#,
+    )
+    .unwrap();
+    let r = start(test_config(1, dir.path())).await;
+    let (status, head, _) = raw_get(r.addr, "/app.wasm", "").await;
+    assert_eq!(status, 200);
+    for h in [
+        "content-type: application/wasm",
+        "cache-control: no-cache",
+        "x-content-type-options: nosniff",
+        "referrer-policy: no-referrer",
+        "content-security-policy: default-src 'self'",
+        "cross-origin-opener-policy: same-origin",
+        "cross-origin-embedder-policy: require-corp",
+        "permissions-policy: camera=()",
+    ] {
+        assert!(head.contains(h), "missing {h} in {head}");
+    }
+    let (_, head, _) = raw_get(r.addr, "/", "").await;
+    assert!(head.contains("content-type: text/html"));
+    assert!(head.contains("content-security-policy"));
+}
