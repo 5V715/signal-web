@@ -23,6 +23,13 @@ const INFO_REPLICA_ID: &[u8] = b"signal-web/vault/v1/replica-id";
 const INFO_RECOVERY: &[u8] = b"signal-web/vault/v1/recovery";
 const RECOVERY_CHECK_DOMAIN: &[u8] = b"signal-web/vault/v1/recovery-check";
 const CRK_WRAP_AAD: &[u8] = b"signal-web/vault/v1/crk-wrap";
+
+/// AAD = label || version byte.
+fn wrap_aad() -> Vec<u8> {
+    let mut aad = CRK_WRAP_AAD.to_vec();
+    aad.push(WRAP_VERSION);
+    aad
+}
 const QR_PREFIX: &str = "signal-web-recovery:v1:";
 const WRAP_VERSION: u8 = 1;
 const NONCE_LEN: usize = 12;
@@ -125,19 +132,19 @@ impl RecoveryKey {
     }
 
     /// 64 base32 characters in 16 groups of 4 separated by `-`.
-    pub fn to_display(&self) -> String {
+    pub fn to_display(&self) -> Zeroizing<String> {
         let enc = self.encoded();
         let groups: Vec<&str> = enc
             .as_bytes()
             .chunks(4)
             .map(|c| std::str::from_utf8(c).expect("base32 is ASCII"))
             .collect();
-        groups.join("-")
+        Zeroizing::new(groups.join("-"))
     }
 
     /// Payload for a QR code: `signal-web-recovery:v1:<64 chars>`.
-    pub fn qr_payload(&self) -> String {
-        format!("{QR_PREFIX}{}", &**self.encoded())
+    pub fn qr_payload(&self) -> Zeroizing<String> {
+        Zeroizing::new(format!("{QR_PREFIX}{}", &**self.encoded()))
     }
 
     /// Parses a QR payload produced by [`RecoveryKey::qr_payload`].
@@ -155,7 +162,8 @@ impl RecoveryKey {
         let mut clean = Zeroizing::new(String::with_capacity(64));
         for c in text.chars() {
             match c {
-                ' ' | '-' => {}
+                '-' => {}
+                c if c.is_whitespace() => {}
                 '0' => clean.push('O'),
                 '1' => clean.push('I'),
                 '8' => clean.push('B'),
@@ -194,8 +202,9 @@ impl fmt::Debug for RecoveryKey {
     }
 }
 
-/// Wraps the CRK: `version(1) || nonce(12) || GCM(ct || tag)`, AAD `signal-web/vault/v1/crk-wrap`.
+/// Wraps the CRK: `version(1) || nonce(12) || GCM(ct || tag)`, AAD `signal-web/vault/v1/crk-wrap || version`.
 pub fn wrap_crk(crk: &Crk, rk: &RecoveryKey, rng: &mut impl CryptoRng) -> Vec<u8> {
+    let aad = wrap_aad();
     let key = rk.wrap_key();
     let cipher = Aes256Gcm::new_from_slice(&*key).expect("32-byte key");
     let mut nonce = [0u8; NONCE_LEN];
@@ -205,7 +214,7 @@ pub fn wrap_crk(crk: &Crk, rk: &RecoveryKey, rng: &mut impl CryptoRng) -> Vec<u8
             Nonce::from_slice(&nonce),
             Payload {
                 msg: &*crk.0,
-                aad: CRK_WRAP_AAD,
+                aad: &aad,
             },
         )
         .expect("AES-GCM encryption of a short message cannot fail");
@@ -227,6 +236,7 @@ pub fn unwrap_crk(blob: &[u8], rk: &RecoveryKey) -> Result<Crk> {
             blob[0]
         )));
     }
+    let aad = wrap_aad();
     let key = rk.wrap_key();
     let cipher = Aes256Gcm::new_from_slice(&*key).expect("32-byte key");
     let pt = Zeroizing::new(
@@ -235,7 +245,7 @@ pub fn unwrap_crk(blob: &[u8], rk: &RecoveryKey) -> Result<Crk> {
                 Nonce::from_slice(&blob[1..1 + NONCE_LEN]),
                 Payload {
                     msg: &blob[1 + NONCE_LEN..],
-                    aad: CRK_WRAP_AAD,
+                    aad: &aad,
                 },
             )
             .map_err(|_| Error::Crypto)?,
@@ -302,17 +312,106 @@ mod tests {
 
     #[test]
     fn digit_aliases_map_to_letters() {
-        // Find a key whose display contains O, I or B and check the digit form parses to the same key.
-        for seed in 0..50 {
-            let rk = RecoveryKey::generate_with(&mut rng(seed));
-            let shown = rk.to_display();
-            let aliased = shown.replace('O', "0").replace('I', "1").replace('B', "8");
-            if aliased != shown {
+        for (digit, letter) in [('0', 'O'), ('1', 'I'), ('8', 'B')] {
+            let mut found = false;
+            for seed in 0..200 {
+                let rk = RecoveryKey::generate_with(&mut rng(seed));
+                let shown = rk.to_display();
+                if !shown.contains(letter) {
+                    continue;
+                }
+                let aliased = shown.replace(letter, &digit.to_string());
                 assert_eq!(RecoveryKey::parse(&aliased).unwrap().to_display(), shown);
-                return;
+                found = true;
+                break;
             }
+            assert!(found, "no sample contained {letter}");
         }
-        panic!("no sample contained O/I/B");
+    }
+
+    #[test]
+    fn parse_ignores_any_whitespace() {
+        let rk = RecoveryKey::generate_with(&mut rng(20));
+        let shown = rk.to_display();
+        let messy = format!("\t{}\n", shown.replace('-', "\u{a0}"));
+        assert_eq!(RecoveryKey::parse(&messy).unwrap().to_display(), shown);
+    }
+
+    fn kat_crk() -> Crk {
+        Crk(Zeroizing::new(std::array::from_fn(|i| i as u8 + 1)))
+    }
+
+    fn kat_rk() -> RecoveryKey {
+        RecoveryKey(Zeroizing::new(std::array::from_fn(|i| 0xA0 + i as u8)))
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn known_answers() {
+        let s = kat_crk().subkeys();
+        assert_eq!(
+            hex(&*s.enc),
+            "9a83852dfded7de416ca3d5ffd268dead59fe694792b266d038ecf37def1ec3a"
+        );
+        assert_eq!(
+            hex(&*s.mac),
+            "276f22570088ce7dbc0d65099bae770f1d7066dc37c64532d5b2142a0b2c484a"
+        );
+        assert_eq!(
+            hex(&*s.manifest),
+            "bf232dd83c1bf20004dd4ee86be46609292609353240e071e302e49b07c68d35"
+        );
+        assert_eq!(
+            hex(&*s.replica_id),
+            "442db32b203b8826d1ef2509844475cec84f1951246deb1a363a1a76a560eda8"
+        );
+        let rk = kat_rk();
+        let display =
+            "UCQ2-FI5E-UWTK-PKFJ-VKV2-ZLNO-V6YL-DMVT-WS23-NN5Y-XG5L-XPF5-X277-7SOE-ZZVD-L262";
+        assert_eq!(&*rk.to_display(), display);
+        assert_eq!(
+            &*rk.qr_payload(),
+            &format!("signal-web-recovery:v1:{}", display.replace('-', ""))
+        );
+        assert_eq!(
+            hex(&*rk.wrap_key()),
+            "a39b2fa65f6f1d8f36021c31db71c625308f6f1959b8b514d17d1d4674407871"
+        );
+    }
+
+    #[test]
+    fn known_answer_wrap_blob_and_aad() {
+        let blob = (0..61)
+            .map(|i| {
+                let h = "01a0ce4a8df256558162747d72f92bedf9d54d5be26354ee6fad887e8bb62407f976ece06cc6bf7ae127d80c5db6d9938c468ad27cc69dfc46be4a8c98";
+                u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()
+            })
+            .collect::<Vec<u8>>();
+        let crk = unwrap_crk(&blob, &kat_rk()).unwrap();
+        assert_eq!(crk.0[..], kat_crk().0[..]);
+        // Pinned wrap output for a seeded RNG.
+        assert_eq!(wrap_crk(&kat_crk(), &kat_rk(), &mut rng(99)), blob);
+        // AAD is exactly label || version byte.
+        let key = kat_rk().wrap_key();
+        let cipher = Aes256Gcm::new_from_slice(&*key).unwrap();
+        let nonce = Nonce::from_slice(&blob[1..13]);
+        let ok = |aad: &[u8]| {
+            cipher
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: &blob[13..],
+                        aad,
+                    },
+                )
+                .is_ok()
+        };
+        assert!(ok(b"signal-web/vault/v1/crk-wrap\x01"));
+        assert!(!ok(b"signal-web/vault/v1/crk-wrap"));
+        assert!(!ok(b"signal-web/vault/v1/crk-wrap\x02"));
     }
 
     #[test]
@@ -332,7 +431,7 @@ mod tests {
             Err(Error::Format(_))
         ));
         assert!(matches!(
-            RecoveryKey::parse(&format!("{}!", shown)),
+            RecoveryKey::parse(&format!("{}!", *shown)),
             Err(Error::Format(_))
         ));
     }
