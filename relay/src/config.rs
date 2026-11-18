@@ -40,6 +40,8 @@ pub struct Config {
     /// write progress (bounds stalled static readers; slow ones that keep
     /// reading are not cut).
     pub static_timeout: Duration,
+    /// An unpaired mailbox is closed (4408) after this long.
+    pub mailbox_timeout: Duration,
 }
 
 impl Default for Config {
@@ -62,6 +64,7 @@ impl Default for Config {
             max_frame_bytes: 1024 * 1024,
             max_connections: 256,
             static_timeout: Duration::from_secs(60),
+            mailbox_timeout: Duration::from_secs(60),
         }
     }
 }

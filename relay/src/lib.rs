@@ -6,6 +6,7 @@
 //! `RELAY_TRUST_PROXY=true` behind it) or serve on a trusted LAN.
 
 pub mod config;
+mod mailbox;
 mod progress;
 mod static_files;
 mod tunnel;
@@ -32,6 +33,7 @@ use static_files::{Resp, full};
 struct State {
     cfg: Arc<Config>,
     limits: Arc<Limits>,
+    mailboxes: Arc<mailbox::Registry>,
     stop: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -61,9 +63,9 @@ fn client_ip(cfg: &Config, req: &Request<Incoming>, peer: SocketAddr) -> IpAddr 
     peer.ip()
 }
 
-async fn tunnel_route(state: &State, mut req: Request<Incoming>, peer: SocketAddr) -> Resp {
-    let cfg = &state.cfg;
-    let h = req.headers();
+/// Validate WebSocket upgrade headers and the Origin allowlist; returns the
+/// `Sec-WebSocket-Accept` value.
+fn ws_handshake(cfg: &Config, h: &hyper::HeaderMap) -> Result<String, (StatusCode, &'static str)> {
     let is_ws = h
         .get(UPGRADE)
         .and_then(|v| v.to_str().ok())
@@ -76,10 +78,10 @@ async fn tunnel_route(state: &State, mut req: Request<Incoming>, peer: SocketAdd
         .get("sec-websocket-key")
         .map(|k| derive_accept_key(k.as_bytes()))
     else {
-        return text(StatusCode::BAD_REQUEST, "websocket upgrade required");
+        return Err((StatusCode::BAD_REQUEST, "websocket upgrade required"));
     };
     if !is_ws {
-        return text(StatusCode::BAD_REQUEST, "websocket upgrade required");
+        return Err((StatusCode::BAD_REQUEST, "websocket upgrade required"));
     }
     if let Some(allowed) = &cfg.allowed_origins {
         let ok = h
@@ -87,9 +89,64 @@ async fn tunnel_route(state: &State, mut req: Request<Incoming>, peer: SocketAdd
             .and_then(|v| v.to_str().ok())
             .is_some_and(|o| allowed.iter().any(|a| a == o));
         if !ok {
-            return text(StatusCode::FORBIDDEN, "origin not allowed");
+            return Err((StatusCode::FORBIDDEN, "origin not allowed"));
         }
     }
+    Ok(key)
+}
+
+fn switching_protocols(key: &str) -> Resp {
+    let mut r = Response::new(full(Bytes::new()));
+    *r.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let hh = r.headers_mut();
+    hh.insert(UPGRADE, HeaderValue::from_static("websocket"));
+    hh.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    hh.insert(SEC_WEBSOCKET_ACCEPT, HeaderValue::from_str(key).unwrap());
+    r
+}
+
+async fn mailbox_route(
+    state: &State,
+    mut req: Request<Incoming>,
+    peer: SocketAddr,
+    id: &str,
+) -> Resp {
+    let Some(id) = mailbox::parse_id(id) else {
+        return text(StatusCode::BAD_REQUEST, "invalid mailbox id");
+    };
+    let key = match ws_handshake(&state.cfg, req.headers()) {
+        Ok(k) => k,
+        Err((st, m)) => return text(st, m),
+    };
+    let ip = client_ip(&state.cfg, &req, peer);
+    let Some(permit) = state.limits.acquire(ip, &state.cfg) else {
+        tracing::info!("mailbox refused: limit");
+        return text(StatusCode::TOO_MANY_REQUESTS, "too many connections");
+    };
+    let Some((join, slot)) = state.mailboxes.join(id) else {
+        tracing::info!("mailbox refused: full");
+        return text(StatusCode::CONFLICT, "mailbox full");
+    };
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    tracing::info!("mailbox open");
+    tokio::spawn(mailbox::run(
+        on_upgrade,
+        join,
+        id.to_string(),
+        slot,
+        state.cfg.clone(),
+        permit,
+        state.stop.clone(),
+    ));
+    switching_protocols(&key)
+}
+
+async fn tunnel_route(state: &State, mut req: Request<Incoming>, peer: SocketAddr) -> Resp {
+    let cfg = &state.cfg;
+    let key = match ws_handshake(cfg, req.headers()) {
+        Ok(k) => k,
+        Err((st, m)) => return text(st, m),
+    };
     let Some((host, port)) = tunnel::parse_target(req.uri().query()) else {
         return text(StatusCode::BAD_REQUEST, "host and port required");
     };
@@ -118,13 +175,7 @@ async fn tunnel_route(state: &State, mut req: Request<Incoming>, peer: SocketAdd
         permit,
         state.stop.clone(),
     ));
-    let mut r = Response::new(full(Bytes::new()));
-    *r.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-    let hh = r.headers_mut();
-    hh.insert(UPGRADE, HeaderValue::from_static("websocket"));
-    hh.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
-    hh.insert(SEC_WEBSOCKET_ACCEPT, HeaderValue::from_str(&key).unwrap());
-    r
+    switching_protocols(&key)
 }
 
 async fn route(
@@ -137,6 +188,12 @@ async fn route(
         (&Method::GET, "/healthz") => text(StatusCode::OK, "ok"),
         (&Method::GET, "/tunnel") => tunnel_route(&state, req, peer).await,
         (_, "/tunnel") => text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        (&Method::GET, p) if p.starts_with("/mailbox/") => {
+            mailbox_route(&state, req, peer, &p["/mailbox/".len()..]).await
+        }
+        (_, p) if p.starts_with("/mailbox/") => {
+            text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        }
         (m, p) => static_files::serve(&state.cfg.static_dir, m, p).await,
     })
 }
@@ -159,6 +216,7 @@ pub async fn serve(listener: TcpListener, cfg: Arc<Config>, shutdown: impl Futur
     let state = Arc::new(State {
         cfg,
         limits: Arc::new(Limits::default()),
+        mailboxes: Arc::new(mailbox::Registry::default()),
         stop: stop_rx.clone(),
     });
     let mut tasks = tokio::task::JoinSet::new();
