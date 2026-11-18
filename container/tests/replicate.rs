@@ -29,6 +29,10 @@ fn rng(seed: u64) -> ChaCha20Rng {
     ChaCha20Rng::seed_from_u64(seed)
 }
 
+fn ok(_: &ReplicaState) -> Result<()> {
+    Ok(())
+}
+
 fn id(s: &str) -> ReplicaId {
     ReplicaId(s.into())
 }
@@ -211,7 +215,7 @@ async fn replication_converges() {
         ReplicaState::default(),
     );
 
-    let st = set.replicate_once(&mkey(&c)).await;
+    let st = set.replicate_once(&mkey(&c), ok).await;
     for r in ["mem", "s3", "dav"] {
         assert_synced(&st, r, 1);
     }
@@ -224,7 +228,7 @@ async fn replication_converges() {
     c.commit().await.unwrap();
     c.delete(b"alpha");
     c.compact().await.unwrap();
-    let st = set.replicate_once(&mkey(&c)).await;
+    let st = set.replicate_once(&mkey(&c), ok).await;
     for r in ["mem", "s3", "dav"] {
         match outcome(&st, r) {
             ReplicaOutcome::Synced { seq, deleted, .. } => {
@@ -273,7 +277,7 @@ async fn replica_failure_retries_and_reports() {
         vec![(id("nas"), Arc::new(flaky.clone()))],
         ReplicaState::default(),
     );
-    let st = set.replicate_once(&mkey(&c)).await;
+    let st = set.replicate_once(&mkey(&c), ok).await;
     match outcome(&st, "nas") {
         ReplicaOutcome::Failed { error } => assert!(error.contains("unreachable"), "{error}"),
         other => panic!("expected Failed, got {other:?}"),
@@ -285,7 +289,7 @@ async fn replica_failure_retries_and_reports() {
 
     // The caller retries later (backoff is its job); the replica recovered.
     flaky.down.store(false, Ordering::SeqCst);
-    let st = set.replicate_once(&mkey(&c)).await;
+    let st = set.replicate_once(&mkey(&c), ok).await;
     assert_synced(&st, "nas", 1);
     let rec = &set.state().replicas[&id("nas")];
     assert_eq!(rec.last_error, None);
@@ -309,7 +313,7 @@ async fn one_replica_failure_does_not_block_others() {
         ],
         ReplicaState::default(),
     );
-    let st = set.replicate_once(&mkey(&c)).await;
+    let st = set.replicate_once(&mkey(&c), ok).await;
     assert_eq!(st.len(), 3);
     assert!(matches!(outcome(&st, "s3"), ReplicaOutcome::Failed { .. }));
     assert_synced(&st, "mem", 1);
@@ -328,7 +332,7 @@ async fn replicate_is_idempotent() {
         vec![(id("mem"), Arc::new(mem.clone()))],
         ReplicaState::default(),
     );
-    let st = set.replicate_once(&mkey(&c)).await;
+    let st = set.replicate_once(&mkey(&c), ok).await;
     assert!(matches!(
         outcome(&st, "mem"),
         ReplicaOutcome::Synced {
@@ -341,7 +345,7 @@ async fn replicate_is_idempotent() {
     let etag = mem.get("manifest").await.unwrap().unwrap().1;
     let state = set.state().clone();
     for _ in 0..2 {
-        let st = set.replicate_once(&mkey(&c)).await;
+        let st = set.replicate_once(&mkey(&c), ok).await;
         assert!(matches!(
             outcome(&st, "mem"),
             ReplicaOutcome::Synced {
@@ -364,7 +368,7 @@ async fn replicate_is_idempotent() {
         vec![(id("mem"), Arc::new(mem.clone()))],
         ReplicaState::default(),
     );
-    assert_synced(&again.replicate_once(&mkey(&c)).await, "mem", 1);
+    assert_synced(&again.replicate_once(&mkey(&c), ok).await, "mem", 1);
     assert_eq!(snapshot(&mem).await, before);
 }
 
@@ -411,7 +415,7 @@ async fn diverged_replica_not_overwritten() {
         ],
         ReplicaState::default(),
     );
-    let st = set.replicate_once(&mkey(&c)).await;
+    let st = set.replicate_once(&mkey(&c), ok).await;
     for r in ["ahead", "same", "foreign"] {
         assert!(
             matches!(outcome(&st, r), ReplicaOutcome::Diverged { .. }),
@@ -447,7 +451,7 @@ async fn diverged_replica_not_overwritten() {
         vec![(id("mem"), Arc::new(mem.clone()))],
         ReplicaState::default(),
     );
-    assert_synced(&set.replicate_once(&mkey(&c)).await, "mem", 2);
+    assert_synced(&set.replicate_once(&mkey(&c), ok).await, "mem", 2);
     let (mut h, _) = Container::open_with_recovery(mem.clone(), &rk, None)
         .await
         .unwrap();
@@ -458,7 +462,7 @@ async fn diverged_replica_not_overwritten() {
     c.put(b"mine3", b"m").unwrap();
     c.commit().await.unwrap(); // primary seq 4
     let man = mem.get("manifest").await.unwrap().unwrap().0;
-    let st = set.replicate_once(&mkey(&c)).await;
+    let st = set.replicate_once(&mkey(&c), ok).await;
     assert!(
         matches!(outcome(&st, "mem"), ReplicaOutcome::Diverged { .. }),
         "{st:?}"
@@ -475,14 +479,14 @@ async fn replica_rollback_is_flagged_and_repaired() {
         vec![(id("mem"), Arc::new(mem.clone()))],
         ReplicaState::default(),
     );
-    set.replicate_once(&mkey(&c)).await;
+    set.replicate_once(&mkey(&c), ok).await;
     let old = mem.get("manifest").await.unwrap().unwrap().0;
     c.put(b"x", b"1").unwrap();
     c.commit().await.unwrap();
-    assert_synced(&set.replicate_once(&mkey(&c)).await, "mem", 2);
+    assert_synced(&set.replicate_once(&mkey(&c), ok).await, "mem", 2);
     // The replica serves an old manifest again.
     overwrite(&mem, "manifest", &old).await;
-    let st = set.replicate_once(&mkey(&c)).await;
+    let st = set.replicate_once(&mkey(&c), ok).await;
     match outcome(&st, "mem") {
         ReplicaOutcome::Rollback {
             found_seq,
@@ -496,7 +500,7 @@ async fn replica_rollback_is_flagged_and_repaired() {
     assert_mirrors(&c, &mem).await;
     // A deleted manifest is a rollback too, repaired the same way.
     mem.delete("manifest").await.unwrap();
-    let st = set.replicate_once(&mkey(&c)).await;
+    let st = set.replicate_once(&mkey(&c), ok).await;
     assert!(matches!(
         outcome(&st, "mem"),
         ReplicaOutcome::Rollback {
@@ -523,7 +527,7 @@ async fn staged() -> (
         vec![(id("stale"), Arc::new(stale.clone()))],
         ReplicaState::default(),
     );
-    set.replicate_once(&mkey(&c)).await;
+    set.replicate_once(&mkey(&c), ok).await;
     c.put(b"gamma", b"3").unwrap();
     c.commit().await.unwrap();
     let mut set = ReplicaSet::new(
@@ -531,7 +535,7 @@ async fn staged() -> (
         vec![(id("current"), Arc::new(current.clone()))],
         ReplicaState::default(),
     );
-    assert_synced(&set.replicate_once(&mkey(&c)).await, "current", 2);
+    assert_synced(&set.replicate_once(&mkey(&c), ok).await, "current", 2);
     (c, rk, stale, current)
 }
 
@@ -684,14 +688,299 @@ async fn restore_same_seq_fork_needs_user_choice() {
     let rep = restore(&replicas[1..], &rk, &target, None).await.unwrap();
     assert_eq!((rep.chosen, rep.seq), (id("b"), 2));
 
-    // When one side of the fork is broken, the verifiable one wins and the other is
-    // reported as diverged.
+    // When one side of the fork does not verify, the user still has to choose:
+    // silently taking the other branch could drop the newer history.
     let seg = b.list("seg/").await.unwrap();
     for n in seg {
         b.delete(&n).await.unwrap();
     }
     let target = MemoryBackend::new();
-    let rep = restore(&replicas, &rk, &target, None).await.unwrap();
+    assert!(matches!(
+        restore(&replicas, &rk, &target, None).await,
+        Err(Error::DivergedReplicas(_))
+    ));
+    assert!(snapshot(&target).await.is_empty());
+    let rep = restore(&replicas[..1], &rk, &target, None).await.unwrap();
     assert_eq!(rep.chosen, id("a"));
-    assert_eq!(rep.diverged, vec![id("b")]);
+}
+
+#[tokio::test]
+async fn restore_then_newer_unreachable_replica_is_not_overwritten() {
+    let (_c, rk, stale, current) = staged().await;
+    let newer = Flaky::new(current.clone());
+    let replicas: Vec<(ReplicaId, Dyn)> = vec![
+        (id("stale"), Arc::new(stale.clone())),
+        (id("newer"), Arc::new(newer.clone())),
+    ];
+    let target = MemoryBackend::new();
+    let rep = restore(&replicas, &rk, &target, None).await.unwrap();
+    assert_eq!((rep.chosen.clone(), rep.seq), (id("stale"), 1));
+    assert_eq!(rep.unreachable, vec![id("newer")]);
+    let mark = rep.state.restored_floor.unwrap();
+    assert_eq!(mark.seq, 1);
+    assert_eq!(rep.state.replicas[&id("stale")].last_seen, Some(mark));
+
+    // The user carries on with the restored container; the newer replica returns.
+    let mut r = Container::open_with_crk(target.clone(), rep.crk, Some(mark))
+        .await
+        .unwrap();
+    r.put(b"after", b"1").unwrap();
+    r.commit().await.unwrap();
+    r.put(b"after", b"2").unwrap();
+    r.commit().await.unwrap(); // seq 3, past the unreachable replica's seq 2
+    newer.down.store(false, Ordering::SeqCst);
+    let before = snapshot(&current).await;
+    let mut set = ReplicaSet::new(Arc::new(target), replicas, rep.state);
+    let st = set.replicate_once(&mkey(&r), ok).await;
+    assert_synced(&st, "stale", 3);
+    assert!(
+        matches!(
+            outcome(&st, "newer"),
+            ReplicaOutcome::Diverged {
+                replica_seq: Some(2),
+                ..
+            }
+        ),
+        "{st:?}"
+    );
+    let now = snapshot(&current).await;
+    for obj in &before {
+        assert!(now.contains(obj), "{} changed", obj.0);
+    }
+    assert_eq!(
+        current.get("manifest").await.unwrap().unwrap().0,
+        before.iter().find(|o| o.0 == "manifest").unwrap().1
+    );
+}
+
+/// An object another writer stores at the next `list`.
+type PendingWrite = Arc<std::sync::Mutex<Option<(String, Vec<u8>)>>>;
+
+/// Memory backend that, on its next `list`, lets "another writer" replace an object.
+#[derive(Clone)]
+struct Racy {
+    inner: MemoryBackend,
+    on_list: PendingWrite,
+}
+
+#[async_trait::async_trait]
+impl ContainerBackend for Racy {
+    async fn get(&self, name: &str) -> Result<Option<(Vec<u8>, Etag)>> {
+        self.inner.get(name).await
+    }
+    async fn put_if_absent(&self, name: &str, data: &[u8]) -> Result<PutOutcome> {
+        self.inner.put_if_absent(name, data).await
+    }
+    async fn put_if_match(&self, name: &str, data: &[u8], etag: &Etag) -> Result<PutOutcome> {
+        self.inner.put_if_match(name, data, etag).await
+    }
+    async fn delete(&self, name: &str) -> Result<()> {
+        self.inner.delete(name).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        let out = self.inner.list(prefix).await;
+        let pending = self.on_list.lock().unwrap().take();
+        if let Some((name, data)) = pending {
+            overwrite(&self.inner, &name, &data).await;
+        }
+        out
+    }
+}
+
+#[tokio::test]
+async fn deletes_recheck_the_replica_manifest() {
+    let (pb, c, rk) = primary(9).await;
+    let mem = MemoryBackend::new();
+    copy_all(&pb, &mem).await; // replica in sync with the primary
+    // Another writer prepares seq 2 with a new segment on a copy.
+    let other = MemoryBackend::new();
+    copy_all(&pb, &other).await;
+    let (mut o, _) = Container::open_with_recovery(other.clone(), &rk, None)
+        .await
+        .unwrap();
+    o.put(b"theirs", b"t").unwrap();
+    o.commit().await.unwrap();
+    let theirs = format!(
+        "seg/{}",
+        data_encoding::HEXLOWER.encode(o.segment_ids().last().unwrap())
+    );
+    let seg = other.get(&theirs).await.unwrap().unwrap().0;
+    mem.put_if_absent(&theirs, &seg).await.unwrap();
+    let their_manifest = other.get("manifest").await.unwrap().unwrap().0;
+
+    let racy = Racy {
+        inner: mem.clone(),
+        on_list: Arc::new(std::sync::Mutex::new(Some((
+            "manifest".into(),
+            their_manifest,
+        )))),
+    };
+    let mut set = ReplicaSet::new(
+        Arc::new(pb),
+        vec![(id("r"), Arc::new(racy))],
+        ReplicaState::default(),
+    );
+    let st = set.replicate_once(&mkey(&c), ok).await;
+    assert!(
+        matches!(outcome(&st, "r"), ReplicaOutcome::Failed { .. }),
+        "{st:?}"
+    );
+    assert!(
+        mem.get(&theirs).await.unwrap().is_some(),
+        "referenced segment deleted"
+    );
+}
+
+#[tokio::test]
+async fn crash_after_manifest_write_is_recognised() {
+    let (pb, mut c, _) = primary(10).await;
+    let mem = MemoryBackend::new();
+    let replicas: Vec<(ReplicaId, Dyn)> = vec![(id("mem"), Arc::new(mem.clone()))];
+    let mut set = ReplicaSet::new(
+        Arc::new(pb.clone()),
+        replicas.clone(),
+        ReplicaState::default(),
+    );
+    set.replicate_once(&mkey(&c), ok).await;
+    c.put(b"x", b"1").unwrap();
+    c.commit().await.unwrap(); // seq 2
+    // The last state persisted before the crash is what the hook saw.
+    let mut persisted = None;
+    let st = set
+        .replicate_once(&mkey(&c), |s: &ReplicaState| {
+            persisted = Some(s.clone());
+            Ok(())
+        })
+        .await;
+    assert_synced(&st, "mem", 2);
+    let persisted = persisted.expect("state persisted before the manifest write");
+    assert_eq!(persisted.replicas[&id("mem")].last_seen.unwrap().seq, 1);
+    assert_eq!(
+        persisted.replicas[&id("mem")].in_flight,
+        Some(c.high_water())
+    );
+    // Crash: the final state is lost. The primary moves on.
+    c.put(b"x", b"2").unwrap();
+    c.commit().await.unwrap(); // seq 3
+    let mut set = ReplicaSet::new(Arc::new(pb.clone()), replicas.clone(), persisted);
+    assert_synced(&set.replicate_once(&mkey(&c), ok).await, "mem", 3);
+    assert_mirrors(&c, &mem).await;
+
+    // A failing persist hook stops the manifest write.
+    c.put(b"x", b"3").unwrap();
+    c.commit().await.unwrap();
+    let man = mem.get("manifest").await.unwrap().unwrap().0;
+    let st = set
+        .replicate_once(&mkey(&c), |_: &ReplicaState| {
+            Err(Error::Io("disk full".into()))
+        })
+        .await;
+    assert!(matches!(outcome(&st, "mem"), ReplicaOutcome::Failed { .. }));
+    assert_eq!(mem.get("manifest").await.unwrap().unwrap().0, man);
+}
+
+#[tokio::test]
+async fn adopt_diverged_overwrites_after_confirmation() {
+    let (pb, c, rk) = primary(11).await;
+    let ahead = MemoryBackend::new();
+    copy_all(&pb, &ahead).await;
+    let (mut f, _) = Container::open_with_recovery(ahead.clone(), &rk, None)
+        .await
+        .unwrap();
+    f.put(b"fork", b"x").unwrap();
+    f.commit().await.unwrap();
+    let foreign = MemoryBackend::new();
+    Container::create(foreign.clone(), &mut rng(77))
+        .await
+        .unwrap();
+    let mut state = ReplicaState::default();
+    state.replicas.insert(id("gone"), Default::default());
+    let mut set = ReplicaSet::new(
+        Arc::new(pb),
+        vec![
+            (id("ahead"), Arc::new(ahead.clone())),
+            (id("foreign"), Arc::new(foreign.clone())),
+        ],
+        state,
+    );
+    assert!(
+        !set.state().replicas.contains_key(&id("gone")),
+        "unconfigured entry pruned"
+    );
+    let st = set.replicate_once(&mkey(&c), ok).await;
+    assert!(matches!(
+        outcome(&st, "ahead"),
+        ReplicaOutcome::Diverged { .. }
+    ));
+    assert!(matches!(
+        outcome(&st, "foreign"),
+        ReplicaOutcome::Diverged { .. }
+    ));
+    set.adopt_diverged(&id("ahead")).unwrap();
+    set.adopt_diverged(&id("foreign")).unwrap();
+    assert!(set.adopt_diverged(&id("nope")).is_err());
+    let st = set.replicate_once(&mkey(&c), ok).await;
+    assert_synced(&st, "ahead", 1);
+    assert_synced(&st, "foreign", 1);
+    assert_mirrors(&c, &ahead).await;
+    assert_mirrors(&c, &foreign).await;
+    assert!(!set.state().replicas[&id("ahead")].adopt);
+}
+
+/// Target whose header writes and deletes fail while `broken` is set.
+#[derive(Clone)]
+struct BadTarget {
+    inner: MemoryBackend,
+    broken: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ContainerBackend for BadTarget {
+    async fn get(&self, name: &str) -> Result<Option<(Vec<u8>, Etag)>> {
+        self.inner.get(name).await
+    }
+    async fn put_if_absent(&self, name: &str, data: &[u8]) -> Result<PutOutcome> {
+        if name == "header" && self.broken.load(Ordering::SeqCst) {
+            return Err(Error::Io("disk error".into()));
+        }
+        self.inner.put_if_absent(name, data).await
+    }
+    async fn put_if_match(&self, name: &str, data: &[u8], etag: &Etag) -> Result<PutOutcome> {
+        self.inner.put_if_match(name, data, etag).await
+    }
+    async fn delete(&self, name: &str) -> Result<()> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(Error::Io("disk error".into()));
+        }
+        self.inner.delete(name).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+}
+
+#[tokio::test]
+async fn restore_retries_after_interrupted_target() {
+    let (c, rk, _stale, current) = staged().await;
+    let replicas: Vec<(ReplicaId, Dyn)> = vec![(id("current"), Arc::new(current.clone()))];
+    let target = BadTarget {
+        inner: MemoryBackend::new(),
+        broken: Arc::new(AtomicBool::new(true)),
+    };
+    assert!(matches!(
+        restore(&replicas, &rk, &target, None).await,
+        Err(Error::Io(_))
+    ));
+    assert!(
+        !target.inner.list("seg/").await.unwrap().is_empty(),
+        "leftovers expected"
+    );
+    target.broken.store(false, Ordering::SeqCst);
+    let rep = restore(&replicas, &rk, &target, None).await.unwrap();
+    assert_eq!(rep.seq, 2);
+    assert_eq!(snapshot(&target.inner).await, snapshot(&current).await);
+    let r = Container::open_with_crk(target.inner.clone(), rep.crk, Some(c.high_water()))
+        .await
+        .unwrap();
+    assert_eq!(r.scan_prefix(b""), c.scan_prefix(b""));
 }
