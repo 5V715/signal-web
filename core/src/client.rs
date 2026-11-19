@@ -1392,6 +1392,10 @@ const BATCH_MAX: usize = 64;
 /// Handling more queued envelopes into one batch stops after this long.
 const BATCH_WINDOW_MS: u64 = 200;
 
+/// The app id signal-web pairs with (`vaultctl init --app signal-web`); a
+/// vault created for another app refuses the session (`wrong app`).
+pub const APP_ID: &str = "signal-web";
+
 /// State of the vault session, reported to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairState {
@@ -1408,7 +1412,7 @@ pub enum PairState {
 /// Callbacks of [`Client::pair`].
 #[derive(Clone)]
 pub struct PairCallbacks {
-    /// The QR text (`signal-web-pair:v1:...`) to show.
+    /// The QR text (`vault-pair:v1:...`) to show.
     pub on_offer: Rc<dyn Fn(&str)>,
     /// The 6-digit code to compare with the phone's.
     pub on_sas: Rc<dyn Fn(&str)>,
@@ -1445,7 +1449,10 @@ where
     C: Clock + Clone + 'static,
 {
     /// Pair this browser session with a vault through the relay at
-    /// `relay_origin`, opening the mailbox socket with `mailboxes`. Returns the
+    /// `relay_origin`, opening the mailbox socket with `mailboxes`. `origin`
+    /// is the page's origin (`location.origin`); together with [`APP_ID`] it
+    /// must match what the vault was created for, or the session closes with
+    /// `wrong app` before anyone is asked. Returns the
     /// (not yet usable) client and the future that runs the whole session
     /// (spawn it): it reports the QR text, the SAS and the states
     /// [`PairState`]; once `Active`, the client works like an unlocked one
@@ -1459,6 +1466,7 @@ where
         mailboxes: M,
         clock: C,
         relay_origin: &str,
+        origin: &str,
         device_name: &str,
         callbacks: PairCallbacks,
     ) -> Result<(Self, LocalBoxFuture<'static, ()>), CoreError> {
@@ -1467,6 +1475,7 @@ where
             mailboxes,
             clock,
             relay_origin,
+            origin,
             device_name,
             callbacks,
             vault_client::PING_INTERVAL_MS,
@@ -1474,11 +1483,13 @@ where
     }
 
     /// [`Self::pair`] with a custom ping interval (tests; protocol maximum 30 s).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn pair_with<M: MailboxFactory + 'static>(
         factory: F,
         mailboxes: M,
         clock: C,
         relay_origin: &str,
+        origin: &str,
         device_name: &str,
         callbacks: PairCallbacks,
         ping_interval_ms: u64,
@@ -1486,7 +1497,8 @@ where
         let client = Self::with_store(factory, clock.clone(), None);
         let on_state = callbacks.on_state.clone();
         // Between both approvals and `Active`: open the store and load the
-        // account (`Active` is reported only once that worked).
+        // account (`Active` is reported only once that worked). Read-only: a
+        // cancel can still win here, so nothing may be written or committed.
         let activate = {
             let inner = client.inner.clone();
             Rc::new(move |backend: RemoteBackend| {
@@ -1515,6 +1527,8 @@ where
             VaultClock(clock),
             &vault_client::SystemRng,
             relay_origin,
+            APP_ID,
+            origin,
             device_name,
             cb,
             SessionOptions { ping_interval_ms },
@@ -1537,11 +1551,14 @@ where
     }
 
     /// The user cancelled the code comparison (or closed the dialog): the
-    /// session ends with reason `denied` unless it is already `Active` (use
-    /// [`Self::lock`] then). Idempotent.
-    pub fn cancel_pairing(&self) {
-        if let Some(s) = self.inner.pair.borrow().as_ref() {
-            s.cancel_pairing();
+    /// session ends with reason `denied`. Cancel wins at any point before
+    /// `Active`, also after "Codes match" and while the account is being
+    /// loaded. Idempotent while pending; refused (an error, nothing changes)
+    /// once the session is `Active` (use [`Self::lock`]) or closed.
+    pub fn cancel_pairing(&self) -> Result<(), CoreError> {
+        match self.inner.pair.borrow().as_ref() {
+            None => Err(perr("no pairing in progress")),
+            Some(s) => s.cancel_pairing().map_err(vault_err),
         }
     }
 
@@ -1559,6 +1576,11 @@ where
 {
     /// Both sides approved: the vault is the store; load the account if one
     /// is linked. `Err` ends the session with that reason.
+    ///
+    /// Read-only (only `get`; `Session::new` only builds handles): a cancel
+    /// can still end the session after this ran, so it must leave no data
+    /// behind. Anything that writes (pre-key refresh, ...) runs after
+    /// `Active`, from `connect`/`start_linking`.
     async fn activate(&self, backend: RemoteBackend) -> Result<(), String> {
         let store = Rc::new(EncryptedStore::transparent(VaultKv(backend)));
         *self.store.borrow_mut() = Some(store.clone());
@@ -1570,6 +1592,8 @@ where
             Ok(None) => {}
             Err(e) => return Err(format!("vault read failed: {e}")),
         }
+        #[cfg(test)]
+        tests::vaultkit::activation_probe(&self.clock).await;
         Ok(())
     }
 

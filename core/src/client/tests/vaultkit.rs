@@ -24,8 +24,32 @@ use vault_client::{ClientError, MailboxFactory, MailboxTransport};
 use vault_container::Result as CResult;
 use vault_container::backend::{ContainerBackend, Etag, MemoryBackend, PutOutcome};
 use vault_container::engine::Container;
-use vault_server::{Approver, ServerConfig, SharedBackend, VaultServer};
+use vault_server::{ApprovalRequest, Approver, ServerConfig, SharedBackend, VaultServer};
 use zeroize::Zeroizing;
+
+/// The page origin the native tests pair from (the browser passes
+/// `self.location.origin`).
+pub(crate) const TEST_ORIGIN: &str = "https://signal-web.test";
+
+/// Probe in the client's activation hook (`Inner::activate`, test builds):
+/// `entered` once the account was loaded, and it waits there while `hold`.
+#[derive(Default)]
+pub(crate) struct ActivationProbe {
+    pub entered: std::cell::Cell<bool>,
+    pub hold: std::cell::Cell<bool>,
+}
+
+thread_local! {
+    pub(crate) static ACTIVATION: ActivationProbe = ActivationProbe::default();
+}
+
+/// Called at the end of `Inner::activate`.
+pub(crate) async fn activation_probe(clock: &impl Clock) {
+    ACTIVATION.with(|a| a.entered.set(true));
+    while ACTIVATION.with(|a| a.hold.get()) {
+        clock.sleep_ms(5).await;
+    }
+}
 
 /// Run `f` on `pool` with the stack's tokio runtime entered.
 pub(crate) fn run<F: Future>(pool: &mut LocalPool, st: &Stack, f: F) -> F::Output {
@@ -100,6 +124,15 @@ pub(crate) struct Knobs {
     pub hold: AtomicBool,
     pub fail: AtomicBool,
     pub writes_started: std::sync::atomic::AtomicUsize,
+    /// Object deletes (garbage collection after commits and compaction).
+    pub deletes: std::sync::atomic::AtomicUsize,
+}
+
+impl Knobs {
+    /// Every write and delete that reached the storage so far.
+    pub(crate) fn mutations(&self) -> usize {
+        self.writes_started.load(Ordering::SeqCst) + self.deletes.load(Ordering::SeqCst)
+    }
 }
 
 impl Knobs {
@@ -129,6 +162,7 @@ impl ContainerBackend for Knobs {
         self.inner.put_if_match(name, data, etag).await
     }
     async fn delete(&self, name: &str) -> CResult<()> {
+        self.deletes.fetch_add(1, Ordering::SeqCst);
         self.inner.delete(name).await
     }
     async fn list(&self, prefix: &str) -> CResult<Vec<String>> {
@@ -140,7 +174,10 @@ impl ContainerBackend for Knobs {
 pub(crate) struct TestApprover {
     pub answer: AtomicBool,
     pub hold: AtomicBool,
+    /// (device name, SAS) per prompt.
     pub calls: StdMutex<Vec<(String, String)>>,
+    /// (app id, origin) the vault showed per prompt.
+    pub bindings: StdMutex<Vec<(String, String)>>,
 }
 
 impl TestApprover {
@@ -149,17 +186,22 @@ impl TestApprover {
             answer: AtomicBool::new(answer),
             hold: AtomicBool::new(false),
             calls: StdMutex::default(),
+            bindings: StdMutex::default(),
         }
     }
 }
 
 #[async_trait::async_trait]
 impl Approver for TestApprover {
-    async fn approve(&self, device_name: &str, sas: &str) -> bool {
+    async fn approve(&self, req: &ApprovalRequest<'_>) -> bool {
         self.calls
             .lock()
             .unwrap()
-            .push((device_name.into(), sas.into()));
+            .push((req.device_name.into(), req.sas.into()));
+        self.bindings
+            .lock()
+            .unwrap()
+            .push((req.app_id.into(), req.origin.into()));
         while self.hold.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -178,13 +220,23 @@ pub(crate) struct Stack {
 }
 
 impl Stack {
+    /// A vault bound to signal-web at [`TEST_ORIGIN`].
     pub(crate) fn new() -> Self {
         Self::with_idle(Duration::from_secs(120))
+    }
+
+    /// A vault created for another app id or origin.
+    pub(crate) fn bound_to(app_id: &str, origin: &str) -> Self {
+        Self::build(Duration::from_secs(120), app_id, origin)
     }
 
     /// `relay_idle`: the relay closes mailboxes (and tunnels) idle for longer
     /// than this.
     pub(crate) fn with_idle(relay_idle: Duration) -> Self {
+        Self::build(relay_idle, crate::client::APP_ID, TEST_ORIGIN)
+    }
+
+    fn build(relay_idle: Duration, app_id: &str, origin: &str) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -210,7 +262,7 @@ impl Stack {
             let backend: SharedBackend = knobs.clone();
             let appr = approver.clone();
             rt.block_on(async move {
-                let (c, _rk) = Container::create(backend).await.unwrap();
+                let (c, _rk) = Container::create(backend, app_id, origin).await.unwrap();
                 VaultServer::new(c, Zeroizing::new([42u8; 32]), appr, ServerConfig::default())
                     .unwrap()
             })

@@ -3244,7 +3244,7 @@ dependencies = [
 [[package]]
 name = "vault-client"
 version = "0.1.0"
-source = "git+https://github.com/5V715/vault?rev=d327499b858625ec3051b9abeb0e42f2abc4d803#d327499b858625ec3051b9abeb0e42f2abc4d803"
+source = "git+https://github.com/5V715/vault?rev=d668f373938f834db964b3f260ca74100b5ba2d9#d668f373938f834db964b3f260ca74100b5ba2d9"
 dependencies = [
  "async-trait",
  "futures",
@@ -3264,7 +3264,7 @@ dependencies = [
 [[package]]
 name = "vault-container"
 version = "0.1.0"
-source = "git+https://github.com/5V715/vault?rev=d327499b858625ec3051b9abeb0e42f2abc4d803#d327499b858625ec3051b9abeb0e42f2abc4d803"
+source = "git+https://github.com/5V715/vault?rev=d668f373938f834db964b3f260ca74100b5ba2d9#d668f373938f834db964b3f260ca74100b5ba2d9"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -3281,13 +3281,14 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "vault-proto",
  "zeroize",
 ]
 
 [[package]]
 name = "vault-mailbox"
 version = "0.1.0"
-source = "git+https://github.com/5V715/vault?rev=d327499b858625ec3051b9abeb0e42f2abc4d803#d327499b858625ec3051b9abeb0e42f2abc4d803"
+source = "git+https://github.com/5V715/vault?rev=d668f373938f834db964b3f260ca74100b5ba2d9#d668f373938f834db964b3f260ca74100b5ba2d9"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3302,7 +3303,7 @@ dependencies = [
 [[package]]
 name = "vault-proto"
 version = "0.1.0"
-source = "git+https://github.com/5V715/vault?rev=d327499b858625ec3051b9abeb0e42f2abc4d803#d327499b858625ec3051b9abeb0e42f2abc4d803"
+source = "git+https://github.com/5V715/vault?rev=d668f373938f834db964b3f260ca74100b5ba2d9#d668f373938f834db964b3f260ca74100b5ba2d9"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -3321,7 +3322,7 @@ dependencies = [
 [[package]]
 name = "vault-server"
 version = "0.1.0"
-source = "git+https://github.com/5V715/vault?rev=d327499b858625ec3051b9abeb0e42f2abc4d803#d327499b858625ec3051b9abeb0e42f2abc4d803"
+source = "git+https://github.com/5V715/vault?rev=d668f373938f834db964b3f260ca74100b5ba2d9#d668f373938f834db964b3f260ca74100b5ba2d9"
 dependencies = [
  "async-trait",
  "futures-util",

@@ -51,6 +51,9 @@ pub struct JsClient {
 impl JsClient {
     /// Pair with a vault through the relay at `relayOrigin` (an origin such as
     /// `https://relay.example`; the mailbox is `{origin}/mailbox/<id>`).
+    /// `pageOrigin` is the page's `location.origin`: the vault must have been
+    /// created for app `signal-web` at this origin, otherwise the session ends
+    /// with `"closed"`, reason `"wrong app"`, before the phone asks anything.
     /// Resolves at once with the handle; the session runs in the background:
     /// - `onOffer(qrText)`: the text to show as a QR code for the phone,
     /// - `onSas(sas)`: the 6-digit code to compare with the phone; the user
@@ -62,6 +65,7 @@ impl JsClient {
     /// Nothing is ever persisted in the browser.
     pub fn pair(
         relay_origin: String,
+        page_origin: String,
         device_name: String,
         on_offer: Function,
         on_sas: Function,
@@ -86,6 +90,7 @@ impl JsClient {
                 vault_client::wasm::WsFactory,
                 WebClock,
                 &relay_origin,
+                &page_origin,
                 &device_name,
                 callbacks,
             )
@@ -108,12 +113,16 @@ impl JsClient {
         })
     }
 
-    /// The user cancelled the code comparison: unless already `"active"`, the
-    /// session ends (`"closed"`, reason `"denied"`).
+    /// The user cancelled the code comparison: the session ends (`"closed"`,
+    /// reason `"denied"`); cancel wins until `"active"`. Rejects (and changes
+    /// nothing) once the session is `"active"` (use `lock`) or closed.
     #[wasm_bindgen(js_name = cancelPairing)]
     pub fn cancel_pairing(&self) -> Promise {
-        self.core.cancel_pairing();
-        future_to_promise(async move { Ok(JsValue::UNDEFINED) })
+        let r = self.core.cancel_pairing();
+        future_to_promise(async move {
+            r.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
     }
 
     #[wasm_bindgen(js_name = isLinked)]

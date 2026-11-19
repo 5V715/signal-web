@@ -34,7 +34,7 @@ const OUR_DEVICE: u32 = 2;
 const PASS: &str = "correct horse";
 
 mod vault;
-mod vaultkit;
+pub(crate) mod vaultkit;
 
 fn random_aci() -> Aci {
     let mut b = [0u8; 16];

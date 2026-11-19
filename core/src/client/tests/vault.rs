@@ -9,9 +9,13 @@
 //! the commit gate). The Signal-free pairing tests live in `vault-client`
 //! (`tests/session.rs` in 5V715/vault).
 
-use super::vaultkit::{Stack, TestMailboxes, TokioClock, eventually, run, sever_all};
+use super::vaultkit::{
+    ACTIVATION, Stack, TEST_ORIGIN, TestMailboxes, TokioClock, eventually, run, sever_all,
+};
 use super::*;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex as StdMutex};
+use vault_server::EndReason;
 
 type VC = Client<VaultKv, Factory, TokioClock>;
 
@@ -36,11 +40,17 @@ struct Seen {
     states: Rc<RefCell<Vec<PairState>>>,
     sas: Rc<RefCell<Vec<String>>>,
     offers: Rc<RefCell<Vec<String>>>,
+    /// How the vault's side of this session ended (set once it finished,
+    /// including the compaction that may follow).
+    vault_ended: Arc<StdMutex<Option<EndReason>>>,
 }
 
 impl Seen {
     fn has(&self, s: &PairState) -> bool {
         self.states.borrow().contains(s)
+    }
+    fn vault_end(&self) -> Option<EndReason> {
+        *self.vault_ended.lock().unwrap()
     }
     fn closed(&self) -> Option<String> {
         self.states.borrow().iter().find_map(|s| match s {
@@ -57,13 +67,17 @@ impl V {
         let scan = {
             let rt = self.st.rt.handle().clone();
             let server = self.st.server.clone();
+            let ended = seen.vault_ended.clone();
             move |qr: &str| {
                 let offer = vault_proto::PairOffer::from_qr(qr).unwrap();
                 let server = server.clone();
+                let ended = ended.clone();
                 rt.spawn(async move {
-                    if let Ok(h) = server.serve_offer(offer).await {
-                        let _ = h.finished().await;
-                    }
+                    let reason = match server.serve_offer(offer).await {
+                        Ok(h) => h.finished().await,
+                        Err(_) => EndReason::Internal,
+                    };
+                    *ended.lock().unwrap() = Some(reason);
                 });
             }
         };
@@ -89,6 +103,7 @@ impl V {
             TestMailboxes,
             TokioClock,
             &st_url,
+            TEST_ORIGIN,
             "My Browser",
             cb,
             ping_ms,
@@ -197,7 +212,12 @@ fn link_and_receive_through_vault() {
         calls,
         vec![("My Browser".to_string(), seen.sas.borrow()[0].clone())]
     );
-    assert!(seen.offers.borrow()[0].starts_with("signal-web-pair:v1:"));
+    assert_eq!(
+        *v.st.approver.bindings.lock().unwrap(),
+        vec![(APP_ID.to_string(), TEST_ORIGIN.to_string())],
+        "the vault was asked for signal-web at the page origin"
+    );
+    assert!(seen.offers.borrow()[0].starts_with("vault-pair:v1:"));
 
     let phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
     assert!(c1.is_linked());
@@ -509,4 +529,144 @@ fn concurrent_send_during_receive_does_not_commit_partial_envelope() {
     assert!(matches!(&*sent.borrow(), Some(Ok(_))));
     assert!(e.backend.flushes.get() > flushes_before);
     assert_eq!(*w.acks.borrow(), vec![(55, 200)]);
+}
+
+impl V {
+    /// Wait until the vault's side of `seen`'s session ended (after any
+    /// compaction), and return how.
+    fn wait_vault_end(&mut self, seen: &Seen) -> EndReason {
+        let s = seen.clone();
+        run(
+            &mut self.pool,
+            &self.st,
+            eventually("vault session ended", move || s.vault_end().is_some()),
+        );
+        seen.vault_end().unwrap()
+    }
+
+    /// A linked account in the vault, its session ended on both sides.
+    fn linked_vault(&mut self) {
+        let (c1, s1) = self.pair();
+        let _phone = run(&mut self.pool, &self.st, link_vault(&self.e, &c1));
+        run(&mut self.pool, &self.st, c1.lock());
+        assert_eq!(s1.closed().as_deref(), Some("locked"));
+        self.wait_vault_end(&s1);
+    }
+
+    /// (storage writes and deletes so far, high-water mark of the vault).
+    fn vault_snapshot(&mut self) -> (usize, Option<vault_container::engine::HighWater>) {
+        let server = self.st.server.clone();
+        let hw = self
+            .st
+            .rt
+            .block_on(async move { server.high_water().await });
+        (self.st.knobs.mutations(), hw)
+    }
+}
+
+#[test]
+fn wrong_app_maps_to_closed_reason() {
+    assert_eq!(
+        pair_state(SessionState::Closed(vault_client::CloseReason::WrongApp)),
+        PairState::Closed("wrong app".into()),
+        "the text the worker maps to `wrongApp`"
+    );
+    // A vault created for another app, and one for signal-web at another origin.
+    for st in [
+        Stack::bound_to("other-app", TEST_ORIGIN),
+        Stack::bound_to(APP_ID, "https://other.example"),
+    ] {
+        let (pool, e) = env();
+        let mut v = V { pool, e, st };
+        let before = v.vault_snapshot();
+        let (c, seen) = v.new_client(vault_client::PING_INTERVAL_MS);
+        let s = seen.clone();
+        run(
+            &mut v.pool,
+            &v.st,
+            eventually("closed", move || s.closed().is_some()),
+        );
+        assert_eq!(seen.closed().as_deref(), Some("wrong app"));
+        assert!(!seen.has(&PairState::Active));
+        assert_eq!(v.wait_vault_end(&seen), EndReason::WrongApp);
+        assert!(
+            v.st.approver.calls.lock().unwrap().is_empty(),
+            "nobody was asked"
+        );
+        assert!(c.remote_backend().is_none());
+        assert!(!c.is_linked());
+        assert!(c.cancel_pairing().is_err(), "nothing left to cancel");
+        assert_eq!(v.vault_snapshot(), before, "the vault did no work");
+    }
+}
+
+#[test]
+fn on_activate_is_read_only() {
+    let mut v = venv();
+    v.linked_vault();
+    let before = v.vault_snapshot();
+    let (c2, s2) = v.new_client(vault_client::PING_INTERVAL_MS);
+    v.confirm_and_wait_active(&c2, &s2);
+    assert!(c2.is_linked(), "the account was loaded during activation");
+    assert_eq!(
+        c2.remote_backend().unwrap().sizes().1,
+        0,
+        "activation buffered no write"
+    );
+    assert_eq!(
+        v.vault_snapshot(),
+        before,
+        "activation wrote or committed nothing"
+    );
+}
+
+#[test]
+fn cancel_during_activation_leaves_no_new_data() {
+    let mut v = venv();
+    v.linked_vault();
+    let before = v.vault_snapshot();
+    ACTIVATION.with(|a| {
+        a.entered.set(false);
+        a.hold.set(true);
+    });
+    let (c2, s2) = v.new_client(vault_client::PING_INTERVAL_MS);
+    let s = s2.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("sas shown", move || !s.sas.borrow().is_empty()),
+    );
+    c2.confirm_sas().unwrap();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("activation running", || {
+            ACTIVATION.with(|a| a.entered.get())
+        }),
+    );
+    // Both sides approved, the account is loaded, Active is not reported yet.
+    assert!(!s2.has(&PairState::Active));
+    c2.cancel_pairing().unwrap();
+    ACTIVATION.with(|a| a.hold.set(false));
+    let s = s2.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("closed", move || s.closed().is_some()),
+    );
+    assert_eq!(s2.closed().as_deref(), Some("denied"));
+    assert!(!s2.has(&PairState::Active), "cancel won");
+    v.wait_vault_end(&s2);
+    assert!(!c2.is_linked(), "the loaded account was dropped");
+    assert!(c2.remote_backend().is_none());
+    // A repeated cancel (vault-client treats it as idempotent) changes nothing.
+    let _ = c2.cancel_pairing();
+    assert_eq!(
+        s2.states.borrow().last(),
+        Some(&PairState::Closed("denied".into()))
+    );
+    assert_eq!(v.vault_snapshot(), before, "no new data in the vault");
+    // The vault still serves the account.
+    let (c3, _s3) = v.pair();
+    assert!(c3.is_linked());
 }
