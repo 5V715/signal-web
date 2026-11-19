@@ -12,6 +12,16 @@
 # scripts/bundle.sh plus the owner's manifest.sig. The `verified` stage runs
 # `signer verify dist keys/release.pub` and the build fails if it does not pass.
 #
+# The relay depends on the private vault crates (git, 5V715/vault). The build
+# never fetches them and never sees a credential: CI (or you) vendors every
+# dependency first, with the deploy key in an ssh-agent on the host only:
+#
+#   sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml
+#   cargo fetch && cargo vendor --locked vendor/ > .cargo/config.vendor.toml
+#   git checkout Cargo.toml Cargo.lock
+#
+# and the build runs --offline from vendor/ (docs/RELEASE.md).
+#
 # Every RUN stage executes on the build host ($BUILDPLATFORM); the relay is
 # cross-compiled to a static musl binary with cargo-zigbuild (zig as the
 # cross linker; no per-target C toolchains, no QEMU). The final stage is
@@ -41,22 +51,24 @@ ENV PATH="/opt/zig/bin:${PATH}" \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo .cargo
+COPY vendor vendor
 COPY relay relay
 COPY tools/signer tools/signer
 # The workspace also lists core/ (libsignal via git, wasm). It is not needed
 # here, so drop it from the members; cargo then only prunes unused lock entries
-# (versions of everything else stay as locked).
+# (versions of everything else stay as locked). No network: every crate comes
+# from vendor/ (.cargo/config.vendor.toml from `cargo vendor`, see above).
 RUN sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml \
  && grep -q '^members = \["tools/signer", "relay"\]$' Cargo.toml \
- && cargo fetch
-# Dependencies are fetched once here, into this shared layer. The per-platform
-# builds below run --offline in parallel. They share no registry cache mount
-# (parallel unpacking into one mount failed with ".cargo-ok File exists").
+ && test -f .cargo/config.vendor.toml \
+ && cargo fetch --offline --config .cargo/config.vendor.toml
+# Dependencies are resolved once here, into this shared layer. The per-platform
+# builds below run --offline from vendor/ in parallel.
 
 # ---- signer for the build host (used only to verify dist/)
 FROM toolchain AS signer
 RUN --mount=type=cache,target=/src/target,id=signal-web-target-host,sharing=locked \
-    cargo build --offline --release -p signer \
+    cargo build --offline --config .cargo/config.vendor.toml --release -p signer \
  && install -m 0755 target/release/signer /usr/local/bin/signer
 
 # ---- refuse a bundle that does not verify against the committed public key
@@ -84,7 +96,7 @@ RUN --mount=type=cache,target=/src/target,id=signal-web-target-${TARGETPLATFORM}
       *) echo "unsupported TARGETPLATFORM ${TARGETPLATFORM} (see the header of this Dockerfile)" >&2; exit 1 ;; \
     esac; \
     rustup target add "$target"; \
-    cargo zigbuild --offline --release -p relay --target "$target"; \
+    cargo zigbuild --offline --config .cargo/config.vendor.toml --release -p relay --target "$target"; \
     install -m 0755 "target/$target/release/relay" /relay; \
     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
 
@@ -92,7 +104,7 @@ RUN --mount=type=cache,target=/src/target,id=signal-web-target-${TARGETPLATFORM}
 FROM scratch
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="signal-web" \
-      org.opencontainers.image.description="Browser Signal client: signed web bundle and WebSocket-to-TCP relay" \
+      org.opencontainers.image.description="Browser Signal client: signed web bundle, WebSocket-to-TCP relay and vault mailbox" \
       org.opencontainers.image.source="https://github.com/5V715/signal-web" \
       org.opencontainers.image.url="https://github.com/5V715/signal-web" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \

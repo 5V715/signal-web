@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Lets cargo fetch the private vault crates (git deps on 5V715/vault, pinned by
+# rev in Cargo.toml) with the read-only deploy key in secret VAULT_DEPLOY_KEY
+# (docs/RELEASE.md, "Vault dependency").
+#
+# - The key goes from the secret into an ssh-agent over stdin: it is never
+#   written to disk, into the repository or the environment of later steps.
+# - GitHub's published SSH host keys are pinned (no StrictHostKeyChecking=no).
+#   Source: https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+#   (SHA256 ed25519 +DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU,
+#    ecdsa p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM,
+#    rsa uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s).
+# - Only https://github.com/5V715/vault is rewritten to SSH; every other git
+#   dependency (libsignal) is fetched over https as before.
+# Run the `cleanup` mode (kills the agent, removes the rewrite) before any step
+# that does not need the key, in particular before `docker build`.
+name: vault-key
+description: Load VAULT_DEPLOY_KEY into an ssh-agent for cargo's git fetch (or clean up)
+inputs:
+  key:
+    description: The private deploy key (secrets.VAULT_DEPLOY_KEY); unused with cleanup
+    required: false
+    default: ""
+  cleanup:
+    description: "true: kill the agent and remove the git rewrite"
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: load vault deploy key
+      if: inputs.cleanup != 'true'
+      shell: bash
+      env:
+        VAULT_DEPLOY_KEY: ${{ inputs.key }}
+      run: |
+        set -euo pipefail
+        if [ -z "${VAULT_DEPLOY_KEY:-}" ]; then
+          echo "::error::secret VAULT_DEPLOY_KEY is not set: cargo cannot fetch the private vault crates (docs/RELEASE.md, \"Vault dependency\")"
+          exit 1
+        fi
+        install -d -m 0700 ~/.ssh
+        cat >> ~/.ssh/known_hosts <<'HOSTS'
+        github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+        github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+        github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=
+        HOSTS
+        chmod 0600 ~/.ssh/known_hosts
+        sock="$RUNNER_TEMP/vault-ssh-agent.sock"
+        eval "$(ssh-agent -s -a "$sock")" > /dev/null
+        # From stdin: no key file is ever written.
+        printf '%s\n' "$VAULT_DEPLOY_KEY" | ssh-add -q -
+        {
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID"
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true"
+        } >> "$GITHUB_ENV"
+        git config --global url."ssh://git@github.com/5V715/vault".insteadOf "https://github.com/5V715/vault"
+        # Fail early (and clearly) if the key cannot read the repository.
+        git ls-remote https://github.com/5V715/vault HEAD > /dev/null
+    - name: drop vault deploy key
+      if: inputs.cleanup == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -n "${SSH_AGENT_PID:-}" ]; then
+          ssh-agent -k > /dev/null || true
+        fi
+        git config --global --unset-all url."ssh://git@github.com/5V715/vault".insteadOf || true
+        for _ in $(seq 50); do
+          if [ -z "${SSH_AUTH_SOCK:-}" ] || [ ! -e "$SSH_AUTH_SOCK" ]; then break; fi
+          sleep 0.1
+        done
+        if [ -n "${SSH_AUTH_SOCK:-}" ] && [ -e "$SSH_AUTH_SOCK" ]; then
+          echo "::error::ssh-agent socket still present"; exit 1
+        fi
+        if git config --global --get-regexp '^url\..*5V715/vault' > /dev/null; then
+          echo "::error::git rewrite for 5V715/vault still configured"; exit 1
+        fi
+        {
+          echo "SSH_AUTH_SOCK="
+          echo "SSH_AGENT_PID="
+        } >> "$GITHUB_ENV"

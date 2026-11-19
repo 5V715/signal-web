@@ -10,11 +10,18 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
 
+# Cargo fetches the private vault crates (git deps on 5V715/vault) with the
+# read-only deploy key in secret VAULT_DEPLOY_KEY, loaded into an ssh-agent by
+# .github/actions/vault-key (docs/RELEASE.md, "Vault dependency").
+
 jobs:
   rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/vault-key
+        with:
+          key: ${{ secrets.VAULT_DEPLOY_KEY }}
       - uses: arduino/setup-protoc@v3
         with:
           version: "30.x"
@@ -27,8 +34,8 @@ jobs:
           {
             set -ex
             cargo fmt --check
-            cargo clippy --workspace --all-targets -- -D warnings
-            cargo test --workspace
+            cargo clippy --workspace --all-targets --locked -- -D warnings
+            cargo test --workspace --locked
           } 2>&1 | tee logs/rust.log
       - uses: actions/upload-artifact@v4
         if: always()
@@ -40,6 +47,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/vault-key
+        with:
+          key: ${{ secrets.VAULT_DEPLOY_KEY }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -57,8 +67,8 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y clang
             rustup target add wasm32-unknown-unknown
-            cargo check -p signal-web-core --target wasm32-unknown-unknown
-            cargo check -p vault-proto --target wasm32-unknown-unknown
+            # Includes vault-client (feature wasm) and vault-proto from the pinned rev.
+            cargo check --locked -p signal-web-core --target wasm32-unknown-unknown
             cargo install wasm-pack --locked
             wasm-pack build core --target web --release
             # Real release bundle with a throwaway key: layout, import graph
@@ -107,20 +117,26 @@ jobs:
   # amd64 (loaded and smoke-tested) and arm/v6 + riscv64 (cross-compile only;
   # no QEMU: every RUN runs on the host, the final stage is scratch), using a
   # throwaway key and a stub signed dist. Nothing is pushed.
+  # The relay's dependencies (incl. the private vault crates) are vendored on
+  # the runner with the deploy key; the agent is gone and the git rewrite
+  # removed before `docker build`, which runs offline from vendor/.
   image-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
-      - name: build and run image
+      - uses: ./.github/actions/vault-key
+        with:
+          key: ${{ secrets.VAULT_DEPLOY_KEY }}
+      - name: stub dist and vendor dependencies (with the deploy key)
         shell: bash
         run: |
           set -eo pipefail
           mkdir -p logs
           {
             set -ex
-            # Same workspace trim as the Dockerfile: no core/ (libsignal git) needed for the signer.
+            # Same workspace trim as the Dockerfile: no core/ (libsignal git) needed for the signer and relay.
             sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml
             mkdir -p keys dist
             test ! -e keys/release.pub
@@ -129,7 +145,23 @@ jobs:
             printf '%s' '{"Content-Security-Policy":"default-src '"'"'none'"'"'","Cross-Origin-Embedder-Policy":"require-corp","Cross-Origin-Opener-Policy":"same-origin"}' > dist/.headers.json
             cargo run --quiet -p signer -- manifest dist --version 1
             cargo run --quiet -p signer -- sign dist keys/release.key
+            # Every crate the image build needs, from the trimmed lock (pruned by the runs above).
+            mkdir -p .cargo
+            cargo vendor --locked vendor/ > .cargo/config.vendor.toml
+            cat .cargo/config.vendor.toml
             git checkout Cargo.toml Cargo.lock
+          } 2>&1 | tee logs/image-smoke.log
+      - uses: ./.github/actions/vault-key
+        if: always()
+        with:
+          cleanup: "true"
+      - name: build and run image
+        shell: bash
+        run: |
+          set -eo pipefail
+          {
+            set -ex
+            test -z "${SSH_AUTH_SOCK:-}"
             docker buildx build --platform linux/amd64 --load -t signal-web:smoke .
             docker image inspect signal-web:smoke --format '{{.Config.User}} {{.Config.Entrypoint}} {{json .Config.Labels}}'
             docker run -d --name smoke -p 8080:8080 signal-web:smoke
@@ -139,7 +171,16 @@ jobs:
             grep -qi '^cross-origin-opener-policy: same-origin' headers.txt
             curl -fsS -o /dev/null http://127.0.0.1:8080/manifest.sig
             test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/tunnel)" = 400
+            # The mounted vault mailbox answers (400: not a WebSocket upgrade).
+            test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/mailbox/0123456789abcdef0123456789abcdef)" = 400
             docker rm -f smoke
+          } 2>&1 | tee -a logs/image-smoke.log
+      - name: tampered dist is refused
+        shell: bash
+        run: |
+          set -eo pipefail
+          {
+            set -ex
             # A dist that fails verification must fail the build, at the signer gate.
             echo tampered >> dist/index.html
             if docker buildx build --progress=plain --platform linux/amd64 -t signal-web:bad . > tamper.log 2>&1; then
@@ -147,7 +188,7 @@ jobs:
             fi
             tail -n 30 tamper.log
             grep -q 'verification failed: hash mismatch: index.html' tamper.log
-          } 2>&1 | tee logs/image-smoke.log
+          } 2>&1 | tee -a logs/image-smoke.log
       - name: cross-build arm/v6 and riscv64
         shell: bash
         run: |
@@ -157,6 +198,14 @@ jobs:
             echo '<!doctype html><title>smoke</title>' > dist/index.html # undo the tampering: signature matches again
             docker buildx build --progress=plain --platform linux/arm/v6,linux/riscv64 --output type=cacheonly .
           } 2>&1 | tee -a logs/image-smoke.log
+      # No deploy key in the image layers, the image filesystem, the vendored
+      # tree or the build logs: neither the OpenSSH private key marker nor any
+      # line of the key itself. Runs last, so the log covers every build.
+      - name: image_has_no_vault_key
+        shell: bash
+        env:
+          VAULT_DEPLOY_KEY: ${{ secrets.VAULT_DEPLOY_KEY }}
+        run: scripts/check-no-vault-key.sh --image signal-web:smoke vendor logs/image-smoke.log tamper.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

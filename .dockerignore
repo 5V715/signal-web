@@ -1,9 +1,12 @@
-# Whitelist: the image needs the relay + signer sources, the committed public
-# key and the pre-built, signed dist/. Never send private keys to a builder.
+# Whitelist: the image needs the relay + signer sources, the vendored
+# dependencies (`cargo vendor`, see Dockerfile), the committed public key and
+# the pre-built, signed dist/. Never send private keys to a builder.
 *
 !Cargo.toml
 !Cargo.lock
 !.cargo/config.toml
+!.cargo/config.vendor.toml
+!vendor
 !relay/Cargo.toml
 !relay/src
 !tools/signer/Cargo.toml

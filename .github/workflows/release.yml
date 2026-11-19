@@ -9,6 +9,9 @@
 #    `image`: verify, then build and push the multi-arch image (`:latest` only
 #    for the highest release tag). A manual dispatch for an unsigned branch fails.
 #    (Pushes made with GITHUB_TOKEN by job `dist` do not trigger workflows.)
+# Cargo fetches the private vault crates with the read-only deploy key in
+# secret VAULT_DEPLOY_KEY (.github/actions/vault-key). The image job vendors the
+# relay's dependencies on the runner, drops the key, and builds offline.
 name: release
 
 on:
@@ -38,6 +41,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: ./.github/actions/vault-key
+        with:
+          key: ${{ secrets.VAULT_DEPLOY_KEY }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -161,7 +167,11 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
           if [ "$highest" = "$mine" ]; then echo "tagging :latest"; else echo "not the highest release tag: no :latest"; fi
-      - name: signer verify
+      - uses: ./.github/actions/vault-key
+        if: steps.s.outputs.signed == 'true'
+        with:
+          key: ${{ secrets.VAULT_DEPLOY_KEY }}
+      - name: signer verify, vendor dependencies
         if: steps.s.outputs.signed == 'true'
         shell: bash
         run: |
@@ -169,7 +179,23 @@ jobs:
           # Same workspace trim as the Dockerfile (core/ pulls libsignal via git; not needed here).
           sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml
           cargo run --quiet -p signer -- verify dist keys/release.pub
+          # The Dockerfile builds offline from vendor/ (incl. the private vault crates).
+          mkdir -p .cargo
+          cargo vendor --locked vendor/ > .cargo/config.vendor.toml
           git checkout Cargo.toml Cargo.lock
+      - uses: ./.github/actions/vault-key
+        if: always()
+        with:
+          cleanup: "true"
+      - name: vendor_has_no_vault_key
+        if: steps.s.outputs.signed == 'true'
+        shell: bash
+        env:
+          VAULT_DEPLOY_KEY: ${{ secrets.VAULT_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          test -z "${SSH_AUTH_SOCK:-}"
+          scripts/check-no-vault-key.sh vendor
       - uses: docker/setup-buildx-action@v3
         if: steps.s.outputs.signed == 'true'
       # No QEMU: every RUN stage runs on the build host and cross-compiles; the final stage is scratch.
@@ -188,3 +214,15 @@ jobs:
           push: true
           build-args: VERSION=${{ steps.t.outputs.tag }}
           tags: ${{ steps.tags.outputs.list }}
+      - name: image_has_no_vault_key
+        if: steps.s.outputs.signed == 'true'
+        shell: bash
+        env:
+          VAULT_DEPLOY_KEY: ${{ secrets.VAULT_DEPLOY_KEY }}
+          TAG: ${{ steps.t.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Every platform is built from the same vendored tree (checked above);
+          # scan the layers and filesystem of the amd64 image as pushed.
+          docker pull -q --platform linux/amd64 "$IMAGE:$TAG"
+          scripts/check-no-vault-key.sh --image "$IMAGE:$TAG"
