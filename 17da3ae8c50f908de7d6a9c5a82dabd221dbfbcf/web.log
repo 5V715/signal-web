@@ -1,0 +1,349 @@
++ node --test 'web/test/**/*.test.mjs' 'scripts/test/*.test.mjs'
+TAP version 13
+# Subtest: bundle_sh_refuses_bad_inputs_before_building
+ok 1 - bundle_sh_refuses_bad_inputs_before_building # SKIP set BUNDLE_E2E=1 (needs npm, cargo; slow)
+  ---
+  duration_ms: 0.68804
+  type: 'test'
+  ...
+# Subtest: bundle_sh_builds_a_signable_dist
+ok 2 - bundle_sh_builds_a_signable_dist # SKIP set BUNDLE_E2E=1 (needs npm, cargo; slow)
+  ---
+  duration_ms: 0.197723
+  type: 'test'
+  ...
+# Subtest: generated_headers_pass_manifest_rules_and_are_served
+ok 3 - generated_headers_pass_manifest_rules_and_are_served
+  ---
+  duration_ms: 72.668311
+  type: 'test'
+  ...
+# Subtest: headers_reject_bad_renderer_hashes
+ok 4 - headers_reject_bad_renderer_hashes
+  ---
+  duration_ms: 0.64735
+  type: 'test'
+  ...
+# Subtest: trusted_types_policies_match_the_code_that_creates_them
+ok 5 - trusted_types_policies_match_the_code_that_creates_them
+  ---
+  duration_ms: 0.406321
+  type: 'test'
+  ...
+# Subtest: inject_key_replaces_only_the_key_line
+ok 6 - inject_key_replaces_only_the_key_line
+  ---
+  duration_ms: 67.543425
+  type: 'test'
+  ...
+# Subtest: check_imports_flags_missing_bare_and_escaping_imports
+ok 7 - check_imports_flags_missing_bare_and_escaping_imports
+  ---
+  duration_ms: 3.169364
+  type: 'test'
+  ...
+# Subtest: controlled_index_html_goes_to_app_without_reload_loop
+ok 8 - controlled_index_html_goes_to_app_without_reload_loop
+  ---
+  duration_ms: 9.348973
+  type: 'test'
+  ...
+# Subtest: controlled_root_showing_bootstrap_does_not_loop
+ok 9 - controlled_root_showing_bootstrap_does_not_loop
+  ---
+  duration_ms: 2.491442
+  type: 'test'
+  ...
+# Subtest: shift_reload_with_active_worker_navigates_to_app
+ok 10 - shift_reload_with_active_worker_navigates_to_app
+  ---
+  duration_ms: 3.269987
+  type: 'test'
+  ...
+# Subtest: first_install_waits_for_controller_then_enters_app_once
+ok 11 - first_install_waits_for_controller_then_enters_app_once
+  ---
+  duration_ms: 2.438973
+  type: 'test'
+  ...
+# Subtest: built_sw_is_one_self_contained_script
+ok 12 - built_sw_is_one_self_contained_script
+  ---
+  duration_ms: 3.546561
+  type: 'test'
+  ...
+# Subtest: committed_web_sw_js_is_fresh_build_output
+ok 13 - committed_web_sw_js_is_fresh_build_output
+  ---
+  duration_ms: 0.733258
+  type: 'test'
+  ...
+# Subtest: built_sw_installs_and_serves_signed_headers_only
+ok 14 - built_sw_installs_and_serves_signed_headers_only
+  ---
+  duration_ms: 58.261378
+  type: 'test'
+  ...
+# Subtest: built_sw_placeholder_key_refuses_install
+ok 15 - built_sw_placeholder_key_refuses_install
+  ---
+  duration_ms: 8.505107
+  type: 'test'
+  ...
+# Subtest: built_sw_answers_get_manifests
+ok 16 - built_sw_answers_get_manifests
+  ---
+  duration_ms: 25.662083
+  type: 'test'
+  ...
+# Subtest: second_tab_does_not_get_lock
+ok 17 - second_tab_does_not_get_lock
+  ---
+  duration_ms: 2.088481
+  type: 'test'
+  ...
+# Subtest: lock_unsupported_returns_false
+ok 18 - lock_unsupported_returns_false
+  ---
+  duration_ms: 0.386194
+  type: 'test'
+  ...
+# Subtest: onLost_called_if_lock_request_settles
+ok 19 - onLost_called_if_lock_request_settles
+  ---
+  duration_ms: 8.792052
+  type: 'test'
+  ...
+# Subtest: placeholder_key_refuses_install
+ok 20 - placeholder_key_refuses_install
+  ---
+  duration_ms: 17.104439
+  type: 'test'
+  ...
+# Subtest: install_first_release_fetches_no_store_and_pins
+ok 21 - install_first_release_fetches_no_store_and_pins
+  ---
+  duration_ms: 58.956392
+  type: 'test'
+  ...
+# Subtest: install_rejects_bad_signature_and_bad_file_hash_and_cleans_up
+ok 22 - install_rejects_bad_signature_and_bad_file_hash_and_cleans_up
+  ---
+  duration_ms: 10.938642
+  type: 'test'
+  ...
+# Subtest: update_is_staged_then_activated_only_when_no_clients
+ok 23 - update_is_staged_then_activated_only_when_no_clients
+  ---
+  duration_ms: 14.284691
+  type: 'test'
+  ...
+# Subtest: install_refuses_downgrade_replay_and_older_than_staged
+ok 24 - install_refuses_downgrade_replay_and_older_than_staged
+  ---
+  duration_ms: 33.940684
+  type: 'test'
+  ...
+# Subtest: loadRelease_rejects_tampered_cached_manifest
+ok 25 - loadRelease_rejects_tampered_cached_manifest
+  ---
+  duration_ms: 8.005277
+  type: 'test'
+  ...
+# Subtest: responses_carry_signed_headers_only
+ok 26 - responses_carry_signed_headers_only
+  ---
+  duration_ms: 14.903221
+  type: 'test'
+  ...
+# Subtest: fetch_routing
+ok 27 - fetch_routing
+  ---
+  duration_ms: 11.038982
+  type: 'test'
+  ...
+# Subtest: tunnel_is_404_in_sw
+ok 28 - tunnel_is_404_in_sw
+  ---
+  duration_ms: 5.913484
+  type: 'test'
+  ...
+# Subtest: manifest_served_from_verified_cache_never_navigation
+ok 29 - manifest_served_from_verified_cache_never_navigation
+  ---
+  duration_ms: 7.942541
+  type: 'test'
+  ...
+# Subtest: installs_serialised_through_lock
+ok 30 - installs_serialised_through_lock
+  ---
+  duration_ms: 9.184964
+  type: 'test'
+  ...
+# Subtest: pinned_version_reinstalled_when_cache_damaged
+ok 31 - pinned_version_reinstalled_when_cache_damaged
+  ---
+  duration_ms: 12.738002
+  type: 'test'
+  ...
+# Subtest: same_version_different_manifest_refused
+ok 32 - same_version_different_manifest_refused
+  ---
+  duration_ms: 5.389786
+  type: 'test'
+  ...
+# Subtest: prune_only_older_than_current
+ok 33 - prune_only_older_than_current
+  ---
+  duration_ms: 7.845531
+  type: 'test'
+  ...
+# Subtest: verify_accepts_signed_manifest
+ok 34 - verify_accepts_signed_manifest
+  ---
+  duration_ms: 44.695808
+  type: 'test'
+  ...
+# Subtest: verify_rejects_wrong_key
+ok 35 - verify_rejects_wrong_key
+  ---
+  duration_ms: 6.326691
+  type: 'test'
+  ...
+# Subtest: verify_rejects_tampered_manifest_and_bad_lengths
+ok 36 - verify_rejects_tampered_manifest_and_bad_lengths
+  ---
+  duration_ms: 1.883827
+  type: 'test'
+  ...
+# Subtest: checkFile_rejects_modified_bytes
+ok 37 - checkFile_rejects_modified_bytes
+  ---
+  duration_ms: 2.680702
+  type: 'test'
+  ...
+# Subtest: downgrade_rejected
+ok 38 - downgrade_rejected
+  ---
+  duration_ms: 0.383079
+  type: 'test'
+  ...
+# Subtest: parseManifest_rejects_malformed
+ok 39 - parseManifest_rejects_malformed
+  ---
+  duration_ms: 1.011206
+  type: 'test'
+  ...
+# Subtest: decodePublicKey_refuses_placeholder
+ok 40 - decodePublicKey_refuses_placeholder
+  ---
+  duration_ms: 0.476274
+  type: 'test'
+  ...
+# Subtest: sw_script_hash_mismatch_alerts
+ok 41 - sw_script_hash_mismatch_alerts
+  ---
+  duration_ms: 4.241478
+  type: 'test'
+  ...
+# Subtest: sw_watch_accepts_staged_manifest_hash
+ok 42 - sw_watch_accepts_staged_manifest_hash
+  ---
+  duration_ms: 2.753174
+  type: 'test'
+  ...
+# Subtest: sw_watch_waits_for_install_before_judging
+ok 43 - sw_watch_waits_for_install_before_judging
+  ---
+  duration_ms: 12.200359
+  type: 'test'
+  ...
+# Subtest: sw_watch_redundant_worker_no_alert
+ok 44 - sw_watch_redundant_worker_no_alert
+  ---
+  duration_ms: 10.977697
+  type: 'test'
+  ...
+# Subtest: sw_watch_still_alerts_after_install_on_mismatch
+ok 45 - sw_watch_still_alerts_after_install_on_mismatch
+  ---
+  duration_ms: 1.021316
+  type: 'test'
+  ...
+# Subtest: sw_watch_checks_worker_present_at_attach
+ok 46 - sw_watch_checks_worker_present_at_attach
+  ---
+  duration_ms: 0.991791
+  type: 'test'
+  ...
+# Subtest: sw_watch_fetch_failure_alerts
+ok 47 - sw_watch_fetch_failure_alerts
+  ---
+  duration_ms: 0.882034
+  type: 'test'
+  ...
+# Subtest: requestManifests_returns_parsed_sw_manifests
+ok 48 - requestManifests_returns_parsed_sw_manifests
+  ---
+  duration_ms: 22.338202
+  type: 'test'
+  ...
+# Subtest: manifest_signed_by_cargo_signer_verifies
+not ok 49 - manifest_signed_by_cargo_signer_verifies
+  ---
+  duration_ms: 18323.763333
+  type: 'test'
+  location: '/home/runner/work/signal-web/signal-web/web/test/verify.test.mjs:204:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    fatal: could not read Username for 'https://github.com': No such device or address
+    fatal: could not read Username for 'https://github.com': No such device or address
+    fatal: could not read Username for 'https://github.com': No such device or address
+    fatal: could not read Username for 'https://github.com': No such device or address
+    error: failed to get `vault-client` as a dependency of package `signal-web-core v0.1.0 (/home/runner/work/signal-web/signal-web/core)`
+    
+    Caused by:
+      failed to load source for dependency `vault-client`
+    
+    Caused by:
+      unable to update https://github.com/5V715/vault?rev=d327499b858625ec3051b9abeb0e42f2abc4d803#d327499b
+    
+    Caused by:
+      failed to clone into: /home/runner/.cargo/git/db/vault-c4cd802fe8e79cd5
+    
+    Caused by:
+      revision d327499b858625ec3051b9abeb0e42f2abc4d803 not found
+    
+    Caused by:
+      process didn't exit successfully: `git -c core.fsmonitor=false fetch --no-tags --quiet --force --update-head-ok 'https://github.com/5V715/vault' '+d327499b858625ec3051b9abeb0e42f2abc4d803:refs/commit/d327499b858625ec3051b9abeb0e42f2abc4d803'` (exit status: 128)
+    
+      help: re-try with `net.git-fetch-with-cli = false` to see if it resolves the problem
+      https://doc.rust-lang.org/cargo/reference/config.html#netgit-fetch-with-cli
+    
+    
+    101 !== 0
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 0
+  actual: 101
+  operator: 'strictEqual'
+  stack: |-
+    sg (file:///home/runner/work/signal-web/signal-web/web/test/verify.test.mjs:213:12)
+    TestContext.<anonymous> (file:///home/runner/work/signal-web/signal-web/web/test/verify.test.mjs:216:3)
+    Test.runInAsyncScope (node:async_hooks:214:14)
+    Test.run (node:internal/test_runner/test:1047:25)
+    Test.processPendingSubtests (node:internal/test_runner/test:744:18)
+    Test.postRun (node:internal/test_runner/test:1173:19)
+    Test.run (node:internal/test_runner/test:1101:12)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+1..49
+# tests 49
+# suites 0
+# pass 46
+# fail 1
+# cancelled 0
+# skipped 2
+# todo 0
+# duration_ms 20051.031949
