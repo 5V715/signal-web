@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "tools/signer", "relay", "container", "vault-proto", "vault-server"]
+members = ["core", "tools/signer", "relay"]
 
 [workspace.package]
 edition = "2024"
@@ -9,8 +9,16 @@ rust-version = "1.93"
 
 [workspace.dependencies]
 thiserror = "2"
+# The vault crates (MIT, private repo 5V715/vault), pinned to one exact commit.
+# Bump all of them together: change `rev` here, then `cargo update -p vault-client`
+# (docs/RELEASE.md, "Vault dependency").
+vault-proto = { git = "https://github.com/5V715/vault", rev = "d327499b858625ec3051b9abeb0e42f2abc4d803" }
+vault-client = { git = "https://github.com/5V715/vault", rev = "d327499b858625ec3051b9abeb0e42f2abc4d803" }
+vault-mailbox = { git = "https://github.com/5V715/vault", rev = "d327499b858625ec3051b9abeb0e42f2abc4d803", default-features = false }
+vault-server = { git = "https://github.com/5V715/vault", rev = "d327499b858625ec3051b9abeb0e42f2abc4d803", default-features = false }
+vault-container = { git = "https://github.com/5V715/vault", rev = "d327499b858625ec3051b9abeb0e42f2abc4d803", default-features = false }
 
-# vaultctl derives its secrets-file key with Argon2id (64 MiB, t=3); keep that fast in debug builds/tests.
+# The passphrase store (native tests) derives its key with Argon2id; keep that fast in debug builds/tests.
 [profile.dev.package.argon2]
 opt-level = 3
 [profile.test.package.argon2]

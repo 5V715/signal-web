@@ -11,7 +11,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 thiserror.workspace = true
 async-trait = "0.1"
-vault-proto = { path = "../vault-proto" }
+vault-proto.workspace = true
+vault-client.workspace = true
 prost = "0.14"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 argon2 = { version = "0.5", features = ["zeroize"] }
@@ -50,6 +51,8 @@ js-sys = "0.3.107"
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["BinaryType", "CloseEvent", "Event", "MessageEvent", "WebSocket"] }
+# The browser's vault mailbox socket and `setTimeout` clock.
+vault-client = { workspace = true, features = ["wasm"] }
 # libsignal pulls getrandom 0.3 (via rand_core/rand 0.9) and 0.4 (via RustCrypto
 # crypto-common 0.2); on wasm32-unknown-unknown both need their `wasm_js` feature.
 # 0.3.4: the feature alone selects the backend (the --cfg getrandom_backend flag is
@@ -66,10 +69,13 @@ futures = { version = "0.3", features = ["executor"] }
 rcgen = "0.14"
 rand09 = { package = "rand", version = "0.9" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-# Native vault-protocol tests: in-process relay and vault server, tokio mailbox client.
+# Native vault-protocol tests: in-process relay (mounting vault-mailbox) and vault
+# server, tokio mailbox client.
 relay = { path = "../relay" }
-vault-server = { path = "../vault-server", default-features = false }
-container = { path = "../container", default-features = false }
+vault-client = { workspace = true, features = ["native"] }
+vault-server.workspace = true
+vault-mailbox.workspace = true
+vault-container.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
