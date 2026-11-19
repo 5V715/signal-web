@@ -42,6 +42,8 @@ pub struct Config {
     pub static_timeout: Duration,
     /// An unpaired mailbox is closed (4408) after this long.
     pub mailbox_timeout: Duration,
+    // Mailboxes also use `idle_timeout`, `allowed_origins`, `trust_proxy` and
+    // the tunnel caps (as a separate pool), see [`Config::mailbox_config`].
     /// Maximum simultaneously waiting (unpaired) mailboxes.
     pub max_mailboxes_waiting: usize,
     /// Mailbox frame cap (Noise messages are at most 65535 bytes), bounding
@@ -77,6 +79,31 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The mounted `vault-mailbox`'s settings, derived from this config (no
+    /// extra environment variables). Its connection limits are a pool of their
+    /// own with the tunnel caps: `max_tunnels_per_ip` mailboxes per client
+    /// address and `max_tunnels_total` in total, on top of the tunnels.
+    /// `allowed_origins` applies as for tunnels, except that a request
+    /// without `Origin` (the native vault) is always allowed.
+    pub fn mailbox_config(&self) -> vault_mailbox::MailboxConfig {
+        vault_mailbox::MailboxConfig {
+            // `None` = any origin; vault-mailbox spells that as an empty list.
+            // `from_lookup` never yields `Some(empty)`.
+            allowed_origins: self.allowed_origins.clone().unwrap_or_default(),
+            max_mailboxes_waiting: self.max_mailboxes_waiting,
+            mailbox_timeout: self.mailbox_timeout,
+            idle_timeout: self.idle_timeout,
+            mailbox_max_frame_bytes: self.mailbox_max_frame_bytes,
+            max_per_ip: self.max_tunnels_per_ip,
+            max_total: self.max_tunnels_total,
+            trust_proxy: self.trust_proxy,
+            // `serve`-only fields: this relay's accept loop applies its own
+            // `max_connections` and `static_timeout`.
+            max_connections: self.max_connections,
+            static_timeout: self.static_timeout,
+        }
+    }
+
     pub fn from_env() -> Result<Self, String> {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
@@ -148,5 +175,38 @@ mod tests {
         assert_eq!(c.allowed_origins.unwrap(), ["https://a", "https://b"]);
         assert!(c.trust_proxy);
         assert!(Config::from_lookup(|_| Some("x".into())).is_err());
+    }
+
+    #[test]
+    fn mailbox_config_follows_relay_config() {
+        let c = Config::from_lookup(|k| match k {
+            "RELAY_ALLOWED_ORIGINS" => Some("https://a".into()),
+            "RELAY_TRUST_PROXY" => Some("1".into()),
+            "RELAY_MAX_TUNNELS_PER_IP" => Some("3".into()),
+            "RELAY_MAX_TUNNELS_TOTAL" => Some("9".into()),
+            "RELAY_IDLE_TIMEOUT_S" => Some("7".into()),
+            _ => None,
+        })
+        .unwrap();
+        let m = c.mailbox_config();
+        assert_eq!(m.allowed_origins, ["https://a"]);
+        assert!(m.trust_proxy);
+        assert_eq!((m.max_per_ip, m.max_total), (3, 9));
+        assert_eq!(m.idle_timeout, Duration::from_secs(7));
+        assert_eq!(m.mailbox_timeout, Duration::from_secs(60));
+        assert_eq!(m.max_mailboxes_waiting, 32);
+        assert_eq!(m.mailbox_max_frame_bytes, 64 * 1024);
+        // Same defaults as before the split.
+        let d = Config::default().mailbox_config();
+        let v = vault_mailbox::MailboxConfig::default();
+        assert!(d.allowed_origins.is_empty() && !d.trust_proxy);
+        assert_eq!(
+            (d.max_per_ip, d.max_total, d.idle_timeout, d.mailbox_timeout),
+            (v.max_per_ip, v.max_total, v.idle_timeout, v.mailbox_timeout)
+        );
+        assert_eq!(
+            (d.max_mailboxes_waiting, d.mailbox_max_frame_bytes),
+            (v.max_mailboxes_waiting, v.mailbox_max_frame_bytes)
+        );
     }
 }

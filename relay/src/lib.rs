@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! signal-web relay: a dumb WebSocket-to-TCP byte pipe to an allowlisted set of
-//! Signal hosts, plus a static file server for the signed bundle.
+//! Signal hosts, the vault protocol's `/mailbox/<id>` (the `vault-mailbox`
+//! crate, mounted here), plus a static file server for the signed bundle.
+//!
+//! Connection limits: tunnels and mailboxes have **separate** pools with the
+//! same caps (`RELAY_MAX_TUNNELS_PER_IP` / `RELAY_MAX_TUNNELS_TOTAL` each), so a
+//! client address can hold up to twice the per-IP cap in total.
 //!
 //! The relay speaks plain HTTP; terminate TLS in a reverse proxy (set
 //! `RELAY_TRUST_PROXY=true` behind it) or serve on a trusted LAN.
 
 pub mod config;
-mod mailbox;
 mod progress;
 mod static_files;
 mod tunnel;
@@ -17,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::header::{CONNECTION, HeaderValue, SEC_WEBSOCKET_ACCEPT, UPGRADE};
 use hyper::service::service_fn;
@@ -33,7 +38,7 @@ use static_files::{Resp, full};
 struct State {
     cfg: Arc<Config>,
     limits: Arc<Limits>,
-    mailboxes: Arc<mailbox::Registry>,
+    mailboxes: vault_mailbox::Mailboxes,
     stop: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -63,13 +68,9 @@ fn client_ip(cfg: &Config, req: &Request<Incoming>, peer: SocketAddr) -> IpAddr 
     peer.ip()
 }
 
-/// Validate WebSocket upgrade headers and the Origin allowlist; returns the
-/// `Sec-WebSocket-Accept` value.
-fn ws_handshake(
-    cfg: &Config,
-    h: &hyper::HeaderMap,
-    origin_optional: bool,
-) -> Result<String, (StatusCode, &'static str)> {
+/// Validate WebSocket upgrade headers and the Origin allowlist (`/tunnel`; the
+/// mailbox checks its own); returns the `Sec-WebSocket-Accept` value.
+fn ws_handshake(cfg: &Config, h: &hyper::HeaderMap) -> Result<String, (StatusCode, &'static str)> {
     let is_ws = h
         .get(UPGRADE)
         .and_then(|v| v.to_str().ok())
@@ -88,15 +89,10 @@ fn ws_handshake(
         return Err((StatusCode::BAD_REQUEST, "websocket upgrade required"));
     }
     if let Some(allowed) = &cfg.allowed_origins {
-        let origin = h.get("origin");
-        // Native clients (the vault) send no Origin; a browser one must match.
-        let ok = if origin.is_none() && origin_optional {
-            true
-        } else {
-            origin
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|o| allowed.iter().any(|a| a == o))
-        };
+        let ok = h
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|o| allowed.iter().any(|a| a == o));
         if !ok {
             return Err((StatusCode::FORBIDDEN, "origin not allowed"));
         }
@@ -114,52 +110,21 @@ fn switching_protocols(key: &str) -> Resp {
     r
 }
 
-async fn mailbox_route(
-    state: &State,
-    mut req: Request<Incoming>,
-    peer: SocketAddr,
-    id: &str,
-) -> Resp {
-    let Some(id) = mailbox::parse_id(id) else {
-        return text(StatusCode::BAD_REQUEST, "invalid mailbox id");
-    };
-    let key = match ws_handshake(&state.cfg, req.headers(), true) {
-        Ok(k) => k,
-        Err((st, m)) => return text(st, m),
-    };
-    let ip = client_ip(&state.cfg, &req, peer);
-    let Some(permit) = state.limits.acquire(ip, &state.cfg) else {
-        tracing::info!("mailbox refused: limit");
-        return text(StatusCode::TOO_MANY_REQUESTS, "too many connections");
-    };
-    let (join, slot) = match state.mailboxes.join(id, state.cfg.max_mailboxes_waiting) {
-        Ok(v) => v,
-        Err(mailbox::Refuse::Full) => {
-            tracing::info!("mailbox refused: full");
-            return text(StatusCode::CONFLICT, "mailbox full");
-        }
-        Err(mailbox::Refuse::TooManyWaiting) => {
-            tracing::info!("mailbox refused: too many waiting");
-            return text(StatusCode::TOO_MANY_REQUESTS, "too many waiting mailboxes");
-        }
-    };
-    let on_upgrade = hyper::upgrade::on(&mut req);
-    tracing::info!("mailbox open");
-    tokio::spawn(mailbox::run(
-        on_upgrade,
-        join,
-        id.to_string(),
-        slot,
-        state.cfg.clone(),
-        permit,
-        state.stop.clone(),
-    ));
-    switching_protocols(&key)
+/// `GET /mailbox/<id>`: `vault-mailbox` does the Origin check (a missing Origin,
+/// a native vault, is allowed), the upgrade, its own connection limits and the
+/// pairing. It sees the TCP peer address (or the first `X-Forwarded-For` hop
+/// with `RELAY_TRUST_PROXY`) for its per-IP limit.
+async fn mailbox_route(state: &State, req: Request<Incoming>, peer: SocketAddr, id: &str) -> Resp {
+    state
+        .mailboxes
+        .handle_from(id, req, Some(peer.ip()))
+        .await
+        .map(|b| b.map_err(|never| match never {}).boxed_unsync())
 }
 
 async fn tunnel_route(state: &State, mut req: Request<Incoming>, peer: SocketAddr) -> Resp {
     let cfg = &state.cfg;
-    let key = match ws_handshake(cfg, req.headers(), false) {
+    let key = match ws_handshake(cfg, req.headers()) {
         Ok(k) => k,
         Err((st, m)) => return text(st, m),
     };
@@ -214,8 +179,9 @@ async fn route(
     })
 }
 
-/// Serve until `shutdown` resolves, then stop accepting, close tunnels with 1001
-/// and wait up to 5 s for connections and tunnels to drain.
+/// Serve until `shutdown` resolves, then stop accepting, close tunnels and
+/// mailboxes with 1001 and wait up to 5 s for connections, tunnels and
+/// mailboxes to drain.
 pub async fn serve(listener: TcpListener, cfg: Arc<Config>, shutdown: impl Future<Output = ()>) {
     if tokio::fs::metadata(cfg.static_dir.join(static_files::HEADERS_FILE))
         .await
@@ -230,9 +196,9 @@ pub async fn serve(listener: TcpListener, cfg: Arc<Config>, shutdown: impl Futur
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let slots = Arc::new(tokio::sync::Semaphore::new(cfg.max_connections));
     let state = Arc::new(State {
-        cfg,
+        cfg: cfg.clone(),
         limits: Arc::new(Limits::default()),
-        mailboxes: Arc::new(mailbox::Registry::default()),
+        mailboxes: vault_mailbox::Mailboxes::new(cfg.mailbox_config()),
         stop: stop_rx.clone(),
     });
     let mut tasks = tokio::task::JoinSet::new();
@@ -287,9 +253,10 @@ pub async fn serve(listener: TcpListener, cfg: Arc<Config>, shutdown: impl Futur
         });
     }
     let _ = stop_tx.send(true);
+    state.mailboxes.shutdown();
     let drain = async {
         while tasks.join_next().await.is_some() {}
-        while state.limits.total() > 0 {
+        while state.limits.total() > 0 || state.mailboxes.open_connections() > 0 {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     };
