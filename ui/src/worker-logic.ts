@@ -19,7 +19,10 @@ export interface CoreClient {
   lock(): Promise<void>;
   /** The user saw the same code on the phone; rejects before the code was shown. */
   confirmSas(): Promise<void>;
-  /** The user cancelled the code comparison; the session closes with "denied". */
+  /**
+   * The user cancelled the code comparison; the session closes with "denied" (cancel wins
+   * until "active"). Rejects once the session is active or closed (nothing changes).
+   */
   cancelPairing(): Promise<void>;
   free?(): void;
 }
@@ -30,12 +33,15 @@ export type PairState = "pairing" | "awaitingApproval" | "active" | "closed";
 /** Static side of the core module (`Client.pair` and `qrMatrix`). */
 export interface CoreModule {
   /**
-   * Pair with a vault through the relay. Resolves at once with the handle; the
-   * session runs in the background and reports through the callbacks (`reason`
-   * accompanies "closed"). Nothing is persisted in the browser.
+   * Pair with a vault through the relay. `pageOrigin` is this page's
+   * `location.origin`: the vault must have been created for app "signal-web"
+   * at it (else "closed" with reason "wrong app"). Resolves at once with the
+   * handle; the session runs in the background and reports through the
+   * callbacks (`reason` accompanies "closed"). Nothing is persisted in the browser.
    */
   pair(
     relayOrigin: string,
+    pageOrigin: string,
     deviceName: string,
     onOffer: (qrText: string) => void,
     onSas: (sas: string) => void,
@@ -54,6 +60,7 @@ export function closeReason(reason: string | undefined): CloseReason {
   if (reason === undefined) return "failed";
   if (reason === "locked") return "locked";
   if (reason === "denied") return "denied";
+  if (reason === "wrong app") return "wrongApp"; // vault-client CloseReason::WrongApp
   if (reason.startsWith("terminated")) return "terminated";
   return "failed";
 }
@@ -100,7 +107,8 @@ export function qrRows(size: number, modules: Uint8Array): boolean[][] {
  * Start the worker state machine. Returns the handler for raw incoming
  * messages (validated with parseShellCommand; invalid ones are dropped).
  */
-export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: WorkerEvent) => void):
+export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: string,
+  postRaw: (e: WorkerEvent) => void):
   (data: unknown) => Promise<void> {
   // Validate our own output too: the shell would drop it anyway.
   const post = (e: WorkerEvent): void => {
@@ -238,6 +246,7 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
         try {
           c = await core.pair(
             relayUrl,
+            pageOrigin,
             DEVICE_NAME,
             (text) => {
               core.qrMatrix(text).then(
@@ -311,7 +320,8 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
         try {
           await (cmd.t === "confirmSas" ? c.confirmSas() : c.cancelPairing());
         } catch {
-          // Refused (no code yet, already cancelled): the session reports its state.
+          // Refused (no code yet, already cancelled, already active or closed): the
+          // session reports its state; nothing to do here.
         }
         return;
       }

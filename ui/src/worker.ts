@@ -15,11 +15,13 @@ interface WorkerScope {
 const scope = self as unknown as WorkerScope;
 // The relay serves this bundle and the /tunnel endpoint on the same origin.
 const relayUrl = scope.location.origin.replace(/^http/, "ws");
+// The page origin the vault is bound to (`vaultctl init --app signal-web --origin ...`).
+const pageOrigin = scope.location.origin;
 
 const handler = init().then(() => startWorker({
-  pair: (r, name, onOffer, onSas, onState) => Client.pair(r, name, onOffer, onSas, onState),
+  pair: (r, o, name, onOffer, onSas, onState) => Client.pair(r, o, name, onOffer, onSas, onState),
   qrMatrix,
-}, relayUrl, (e) => scope.postMessage(e)));
+}, relayUrl, pageOrigin, (e) => scope.postMessage(e)));
 
 handler.catch((e: unknown) => {
   const message = ("could not load the core: " + (e instanceof Error ? e.message : String(e))).slice(0, LIMITS.message);

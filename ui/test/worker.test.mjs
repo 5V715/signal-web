@@ -38,14 +38,14 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     sessionState: (s, r) => onState(s, r),
     sasNow: (v) => onSasCb(v),
     // Resolves at once; the session then reports through the callbacks.
-    pair: async (relay, name, onOffer, onSas, st) => {
-      calls.push(["pair", relay, name]);
+    pair: async (relay, origin, name, onOffer, onSas, st) => {
+      calls.push(["pair", relay, origin, name]);
       onState = st;
       offer = onOffer;
       onSasCb = onSas;
       if (script) setTimeout(() => {
         st("pairing");
-        onOffer("signal-web-pair:v1:abc");
+        onOffer("vault-pair:v1:abc");
         // As in the real core: the SAS and awaitingApproval arrive back-to-back.
         onSas(sas);
         st("awaitingApproval");
@@ -64,7 +64,7 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
 async function boot(opts) {
   const core = fakeCore(opts);
   const out = [];
-  const h = startWorker(core, "wss://relay.example", (e) => out.push(e));
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
   for (let i = 0; i < 4; i++) await tick();
   return { core, out, h };
 }
@@ -73,10 +73,10 @@ test("reports_initial_state_and_starts_pairing", async () => {
   // Nothing is stored in the browser: always the pair screen, pairing starts by itself.
   const core = fakeCore({ script: false });
   const out = [];
-  startWorker(core, "wss://relay.example", (e) => out.push(e));
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
   await tick();
   assert.deepEqual(out, [{ t: "state", state: "pair" }]);
-  assert.deepEqual(core.calls[0], ["pair", "wss://relay.example", "signal-web (browser)"]);
+  assert.deepEqual(core.calls[0], ["pair", "wss://relay.example", "https://app.example", "signal-web (browser)"]);
 });
 
 test("pair_flow_events_in_order", async () => {
@@ -90,7 +90,7 @@ test("pair_flow_events_in_order", async () => {
   assert.deepEqual(out.find((e) => e.t === "pairSas"), { t: "pairSas", sas: "123456" });
   const offer = out.find((e) => e.t === "pairOffer");
   assert.equal(offer.size, 21);
-  assert.ok(!JSON.stringify(out).includes("signal-web-pair"), "offer text stays in the worker");
+  assert.ok(!JSON.stringify(out).includes("vault-pair"), "offer text stays in the worker");
 });
 
 test("unlinked_clears_screen_before_lock_completes", async () => {
@@ -126,6 +126,38 @@ test("vault_session_closing_returns_to_pair", async () => {
   await h({ t: "sendText", convId: "aci:1", text: "x" });
   assert.ok(!core.calls.some((c) => c[0] === "sendText"), "session gone: nothing sent");
   assert.ok(core.calls.some((c) => c[0] === "free"));
+});
+
+test("wrong_app_close_reason_is_mapped", async () => {
+  const { core, out } = await boot({ script: false });
+  core.sessionState("pairing");
+  core.sessionState("closed", "wrong app");
+  assert.deepEqual(out.slice(-2), [
+    { t: "state", state: "pair" },
+    { t: "pairState", state: "closed", reason: "wrongApp" },
+  ]);
+  assert.ok(!core.calls.some((c) => c[0] === "connect"));
+  // Only the exact core text maps to it.
+  for (const r of ["wrong app ", "Wrong app", "wrongApp", "wrong application"]) {
+    const b = await boot({ script: false });
+    b.core.sessionState("closed", r);
+    assert.deepEqual(b.out.at(-1), { t: "pairState", state: "closed", reason: "failed" }, r);
+  }
+});
+
+test("cancel_rejected_by_the_core_is_ignored", async () => {
+  // After Active or Closed the core refuses a cancel; the worker carries on.
+  const { core, out, h } = await boot({ script: false });
+  core.sessionState("pairing");
+  core.sasNow("123456");
+  core.sessionState("awaitingApproval");
+  core.client.cancelPairing = async () => { core.calls.push(["cancelPairing"]); throw new Error("session is active; use lock"); };
+  await h({ t: "cancelPairing" });
+  assert.ok(core.calls.some((c) => c[0] === "cancelPairing"));
+  assert.ok(!out.some((e) => e.t === "error"), "no error surfaced");
+  core.sessionState("active");
+  for (let i = 0; i < 4; i++) await tick();
+  assert.ok(out.some((e) => e.t === "state" && e.state === "chats"), "the session state decides");
 });
 
 test("unknown_close_reasons_are_failed", async () => {
@@ -286,7 +318,7 @@ test("qr_rows_shape", () => {
 test("lock_during_pairing_cancels_it", async () => {
   const core = fakeCore();
   const out = [];
-  const h = startWorker(core, "wss://relay.example", (e) => out.push(e));
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
   await h({ t: "lock" }); // arrives while the vault has not approved yet
   await tick();
   assert.ok(core.calls.some((c) => c[0] === "lock"), "client locked");

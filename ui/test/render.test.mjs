@@ -192,7 +192,7 @@ test("pair_flow_screens_in_order", () => {
   const { h, document } = renderer();
   h.apply({ t: "screen", screen: "pair" });
   assert.match(text(document), /Connect to your vault/);
-  assert.match(text(document), /Open Signal Vault on your phone and scan/);
+  assert.match(text(document), /Open your vault app on your phone and scan/);
   assert.equal(elements(document.body).filter((e) => e.className === "qr-empty").length, 1, "placeholder until the offer arrives");
   h.apply({ t: "pairState", state: "pairing" });
   h.apply(QR);
@@ -278,6 +278,38 @@ test("session_terminated_shows_the_notice", () => {
   assert.ok(!/The vault ended this session/.test(text(document)));
 });
 
+test("pair_screen_copy_mentions_vault_app", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "screen", screen: "pair" });
+  assert.ok(text(document).includes("Open your vault app on your phone and scan"));
+  for (const reason of ["terminated", "denied", "locked", "failed", "wrongApp"]) {
+    h.apply({ t: "pairState", state: "closed", reason });
+    assert.ok(!/Signal Vault/i.test(text(document)), reason);
+  }
+  assert.ok(!/Signal Vault/i.test(B_SRCDOC()), "no product name for the vault in the shipped renderer");
+});
+
+const WRONG_APP = "This vault belongs to a different app or address.";
+
+test("wrong_app_notice_rendered_as_text", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "screen", screen: "pair" });
+  h.apply({ t: "pairSas", sas: "123456" });
+  h.apply({ t: "pairState", state: "closed", reason: "wrongApp" });
+  assert.match(text(document), /Vault disconnected/);
+  const note = elements(document.body).find((e) => e.getAttribute("role") === "status" && e.tagName === "DIV" &&
+    e.textContent === WRONG_APP);
+  assert.ok(note, "fixed notice text");
+  assert.equal(note.className, "note err");
+  assert.equal(note.children.length, 0, "a text node only, no elements");
+  assert.equal(note.childNodes.length, 1);
+  assert.equal(button(document, "Codes match"), undefined);
+  assert.ok(!text(document).includes("123456"), "the code is gone");
+  // Only the validated reason reaches the renderer; core text never does.
+  assert.equal(P.parseViewUpdate({ t: "pairState", state: "closed", reason: "wrong app" }), null);
+  assert.equal(P.parseViewUpdate({ t: "pairState", state: "closed", reason: "<b>wrongApp</b>" }), null);
+});
+
 test("closed_reasons_are_not_styled_as_success", () => {
   const { h, document } = renderer();
   const cls = (reason) => {
@@ -287,6 +319,7 @@ test("closed_reasons_are_not_styled_as_success", () => {
   };
   assert.equal(cls("denied"), "note err");
   assert.equal(cls("failed"), "note err");
+  assert.equal(cls("wrongApp"), "note err");
   assert.equal(cls("locked"), "note warn");
   assert.equal(cls("terminated"), "note warn");
 });
@@ -301,7 +334,7 @@ test("no_passphrase_screen_exists", () => {
   for (const screen of ["unlock", "create"]) {
     assert.equal(P.parseViewUpdate({ t: "screen", screen }), null, screen);
   }
-  for (const reason of ["terminated", "denied", "locked", "failed"]) {
+  for (const reason of ["terminated", "denied", "locked", "failed", "wrongApp"]) {
     h.apply({ t: "screen", screen: "pair" });
     h.apply({ t: "pairState", state: "closed", reason });
     assert.ok(!/passphrase|unlock/i.test(text(document)), reason);

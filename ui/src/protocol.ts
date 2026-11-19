@@ -12,8 +12,11 @@
 
 export type Screen = "pair" | "link" | "chats" | "otherTab" | "integrityAlert";
 export type CoreState = "pair" | "link" | "chats";
-/** Why a vault session ended; the renderer shows fixed text per reason (core text is never forwarded). */
-export type CloseReason = "terminated" | "denied" | "locked" | "failed";
+/**
+ * Why a vault session ended; the renderer shows fixed text per reason (core text is never forwarded).
+ * "wrongApp": the vault was created for another app or page origin and refused the session.
+ */
+export type CloseReason = "terminated" | "denied" | "locked" | "failed" | "wrongApp";
 /** Pairing progress reported by the worker ("active" is `state: chats|link`). */
 export type PairProgress = "pairing" | "awaitingApproval";
 export type MessageStatus = "received" | "sent" | "delivered" | "read" | "failed";
@@ -168,7 +171,7 @@ function list<T>(o: Rec, k: string, max: number, item: (x: unknown) => T | null)
 
 const SCREENS = ["pair", "link", "chats", "otherTab", "integrityAlert"] as const;
 const CORE_STATES = ["pair", "link", "chats"] as const;
-const CLOSE_REASONS = ["terminated", "denied", "locked", "failed"] as const;
+const CLOSE_REASONS = ["terminated", "denied", "locked", "failed", "wrongApp"] as const;
 const PAIR_PROGRESS = ["pairing", "awaitingApproval"] as const;
 const STATUSES = ["received", "sent", "delivered", "read", "failed"] as const;
 const WHERES = ["link", "send", "core"] as const;

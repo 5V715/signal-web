@@ -63,7 +63,11 @@ const CLOSED_TEXT: Record<CloseReason, string> = {
   denied: "The pairing was cancelled in this browser or not approved on your phone.",
   locked: "This browser was disconnected from your vault.",
   failed: "The connection to your vault was lost or could not be completed.",
+  wrongApp: "This vault belongs to a different app or address.",
 };
+
+/** Close reasons shown as errors (the rest as warnings). */
+const ERR_REASONS: ReadonlySet<CloseReason> = new Set<CloseReason>(["denied", "failed", "wrongApp"]);
 
 export function startRenderer(win: RendererWindow, doc: Document): RendererHandle {
   let port: MessagePort | null = null;
@@ -118,7 +122,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const nodes: HTMLElement[] = [lockIcon()];
     if (p.stage === "closed") {
       nodes.push(el("h1", "", "Vault disconnected", doc));
-      const why = el("div", "note " + (p.reason === "denied" || p.reason === "failed" ? "err" : "warn"), CLOSED_TEXT[p.reason], doc);
+      const why = el("div", "note " + (ERR_REASONS.has(p.reason) ? "err" : "warn"), CLOSED_TEXT[p.reason], doc);
       why.setAttribute("role", "status");
       nodes.push(why, el("p", "muted", "Nothing is stored in this browser.", doc));
       const retry = el("button", "primary", "Connect again", doc);
@@ -133,7 +137,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       nodes.push(retry);
     } else if (p.stage === "connect") {
       nodes.push(el("h1", "", "Connect to your vault", doc),
-        el("p", "muted", "Open Signal Vault on your phone and scan", doc));
+        el("p", "muted", "Open your vault app on your phone and scan", doc));
       const box = el("div", "qrbox", "", doc);
       box.appendChild(st.qr ? renderQr(st.qr, doc, "Vault pairing QR code") : el("div", "qr-empty", "", doc));
       nodes.push(box);

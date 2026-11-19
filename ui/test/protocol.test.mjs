@@ -68,7 +68,7 @@ test("worker_events_validate", () => {
   assert.deepEqual(parseWorkerEvent({ t: "pairState", state: "pairing" }), { t: "pairState", state: "pairing" });
   assert.deepEqual(parseWorkerEvent({ t: "pairState", state: "awaitingApproval", reason: "x" }),
     { t: "pairState", state: "awaitingApproval" });
-  for (const reason of ["terminated", "denied", "locked", "failed"]) {
+  for (const reason of ["terminated", "denied", "locked", "failed", "wrongApp"]) {
     assert.deepEqual(parseWorkerEvent({ t: "pairState", state: "closed", reason }), { t: "pairState", state: "closed", reason });
   }
 
@@ -89,6 +89,7 @@ test("worker_events_validate", () => {
     ...["", "12345", "1234567", "12345a", "１２３４５６", " 12345", "12345\n", 123456, null].map((sas) => ({ t: "pairSas", sas })),
     { t: "pairState", state: "active" }, { t: "pairState", state: "closed" }, { t: "pairState", state: "closed", reason: "<b>x</b>" },
     { t: "pairState", state: "evil" },
+    ...["wrong app", "WrongApp", "wrongapp", "wrongApp ", ["wrongApp"]].map((reason) => ({ t: "pairState", state: "closed", reason })),
   ];
   for (const b of bad) assert.equal(parseWorkerEvent(b), null, JSON.stringify(b).slice(0, 80));
 });

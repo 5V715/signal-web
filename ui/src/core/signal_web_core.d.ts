@@ -10,7 +10,9 @@ export class Client {
   private constructor();
   /**
    * Pair with a vault through the relay (`relayOrigin`: the relay's origin, ws(s):// or
-   * http(s)://). Resolves at once with the handle; the session runs in the background:
+   * http(s)://). `pageOrigin`: the page's `location.origin`; the vault must have been
+   * created for app "signal-web" at it, else "closed" with reason "wrong app" before the
+   * phone asks anything. Resolves at once with the handle; the session runs in the background:
    * onOffer gets the QR text for the phone, onSas the 6-digit code to compare, onState
    * "pairing" | "awaitingApproval" | "active" and finally "closed" with a reason (cache
    * and buffered writes are gone). "active" needs both the vault's approval and the
@@ -19,6 +21,7 @@ export class Client {
    */
   static pair(
     relayOrigin: string,
+    pageOrigin: string,
     deviceName: string,
     onOffer: (qrText: string) => void,
     onSas: (sas: string) => void,
@@ -26,7 +29,10 @@ export class Client {
   ): Promise<Client>;
   /** The user saw the same code on the phone ("Codes match"). Rejects before onSas. */
   confirmSas(): Promise<void>;
-  /** The user cancelled the code comparison; the session closes with "denied". */
+  /**
+   * The user cancelled the code comparison; the session closes with "denied" (cancel wins
+   * until "active"). Rejects once the session is active or closed.
+   */
   cancelPairing(): Promise<void>;
   isLinked(): Promise<boolean>;
   startLinking(deviceName: string, onUrl: (url: string) => void): Promise<void>;
