@@ -21,6 +21,62 @@ Allow GitHub Actions to publish packages: in the repository settings, set
 workflow requests it explicitly. The first push creates `ghcr.io/5v715/signal-web`.
 Make the package public if the Pi pulls it without logging in.
 
+### Vault dependency (private repository)
+
+signal-web uses the vault crates (`vault-proto`, `vault-client`,
+`vault-mailbox`, and in tests `vault-server`, `vault-container`) from the
+private repository `5V715/vault` as git dependencies pinned to one exact
+commit: `[workspace.dependencies]` in `Cargo.toml` (`rev = "<full hash>"`,
+never a branch or tag) and `Cargo.lock`. CI fetches them with a **read-only
+deploy key**:
+
+- `VAULT_DEPLOY_KEY` (secret in `5V715/signal-web`, *Settings → Secrets and
+  variables → Actions*) holds the private half of an ed25519 key that is a
+  read-only deploy key of `5V715/vault` (*Settings → Deploy keys*, "Allow write
+  access" off). It is already set up. To create it again:
+  ```sh
+  ssh-keygen -t ed25519 -N '' -C 'signal-web CI (read-only)' -f /tmp/vault_deploy
+  # vault repo: Settings → Deploy keys → Add: /tmp/vault_deploy.pub, read-only
+  gh secret set VAULT_DEPLOY_KEY -R 5V715/signal-web < /tmp/vault_deploy
+  shred -u /tmp/vault_deploy /tmp/vault_deploy.pub
+  ```
+- Each job loads it with `.github/actions/vault-key`: into an `ssh-agent`
+  from stdin (no file), with GitHub's published SSH host keys pinned in
+  `~/.ssh/known_hosts`, a git rewrite of `https://github.com/5V715/vault` to
+  SSH, and `CARGO_NET_GIT_FETCH_WITH_CLI=true`. A missing secret fails the job
+  with a message pointing here.
+- **The image never sees the key.** The image jobs run `cargo vendor` on the
+  runner (trimmed workspace: relay + signer), then kill the agent and remove the
+  git rewrite, and only then run `docker build`. The Dockerfile builds
+  `--offline` from `vendor/`. Step `image_has_no_vault_key`
+  (`scripts/check-no-vault-key.sh`) fails CI if `docker history --no-trunc`,
+  the image filesystem, `vendor/` or the build logs contain
+  `BEGIN OPENSSH PRIVATE KEY` or any line of the key. The release workflow
+  checks `vendor/` before the build and the pushed amd64 image after it.
+- **Rotate** (yearly, or at once if it may have leaked): create a new key as
+  above, add it to `5V715/vault` as a read-only deploy key, replace the
+  `VAULT_DEPLOY_KEY` secret, re-run CI on `main` to confirm it is green, then
+  delete the old deploy key from `5V715/vault`. A leaked key gives read access
+  to the vault sources only (never write, never other repositories).
+- **Bump the rev:** push the new commit to `5V715/vault` and wait for its CI.
+  Then, in signal-web, replace the `rev` of all five vault crates in
+  `Cargo.toml` (one value, the full 40-character hash), run
+  `cargo update -p vault-client -p vault-proto -p vault-mailbox -p vault-server -p vault-container`,
+  and check that `Cargo.lock` now names the new hash and nothing else changed
+  unexpectedly (`git diff Cargo.lock`). Run the gates (`cargo fmt --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`, the UI build and tests) and push; CI must be green
+  including `wasm` and `image-smoke`.
+- **Build the image locally:** with access to `5V715/vault` (your SSH key or the
+  deploy key in your agent),
+  ```sh
+  sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml
+  cargo fetch && mkdir -p .cargo && cargo vendor --locked vendor/ > .cargo/config.vendor.toml
+  git checkout Cargo.toml Cargo.lock
+  docker buildx build --platform linux/arm64 -t signal-web:local --load .
+  ```
+  `vendor/` and `.cargo/config.vendor.toml` are git-ignored.
+
 ## 2. Cut a release
 
 1. Tag and push. The tag sets the manifest version, which must be higher than
@@ -75,6 +131,7 @@ To rebuild a tag's dist, delete the `release-dist/<tag>` branch and re-run the
 ```sh
 scripts/bundle.sh dist 1                                  # needs wasm-pack, node 22, cargo
 cargo run -p signer -- sign dist keys/release.key
+# vendor the relay's dependencies first: "Vault dependency" above
 docker buildx build --platform linux/arm64 -t signal-web:local --load .
 ```
 
@@ -141,14 +198,24 @@ so is the browser's encrypted store.
 | `RELAY_PORT` | `8080` | Listen port |
 | `RELAY_BIND` | `0.0.0.0` | Listen address |
 | `RELAY_STATIC_DIR` | `/srv/signal-web` | Signed bundle directory |
-| `RELAY_ALLOWED_ORIGINS` | unset (any) | Comma-separated `Origin`s allowed to open `/tunnel`. Set it to your public origin. |
+| `RELAY_ALLOWED_ORIGINS` | unset (any) | Comma-separated `Origin`s allowed to open `/tunnel` and `/mailbox/<id>`. Set it to your public origin. A mailbox request without `Origin` (the native vault) is always allowed. |
 | `RELAY_TRUST_PROXY` | `false` | Use the first `X-Forwarded-For` hop for per-IP limits. Only behind a proxy that overwrites the header. |
-| `RELAY_MAX_TUNNELS_PER_IP` | `8` | Concurrent tunnels per client IP |
-| `RELAY_MAX_TUNNELS_TOTAL` | `64` | Concurrent tunnels in total |
+| `RELAY_MAX_TUNNELS_PER_IP` | `8` | Concurrent tunnels per client IP; separately, concurrent vault mailboxes per client IP |
+| `RELAY_MAX_TUNNELS_TOTAL` | `64` | Concurrent tunnels in total; separately, concurrent vault mailboxes in total |
 | `RELAY_MAX_CONNECTIONS` | `256` | Concurrent HTTP connections (tunnels counted separately) |
-| `RELAY_IDLE_TIMEOUT_S` | `120` | Close a tunnel after this many seconds without payload |
+| `RELAY_IDLE_TIMEOUT_S` | `120` | Close a tunnel (or a paired vault mailbox) after this many seconds without payload |
 | `RELAY_STATIC_TIMEOUT_S` | `60` | A plain HTTP connection is cut after this many seconds without read or write progress (stalled readers); slow clients that keep reading and reused keep-alive connections are not cut |
 | `RUST_LOG` | `info` | Log filter (payloads are never logged) |
+
+**Tunnels and vault mailboxes have separate connection pools.** The relay
+mounts the `vault-mailbox` crate at `/mailbox/<id>`, and that crate keeps its
+own limits. Both pools use the caps above, so one client IP can hold up to
+`RELAY_MAX_TUNNELS_PER_IP` tunnels *plus* as many mailboxes (16 with the
+defaults), and the relay up to twice `RELAY_MAX_TUNNELS_TOTAL` upgraded
+connections. (Before the vault code moved to its own repository the two
+shared one pool.) Mailbox-only settings keep their built-in values: an
+unpaired mailbox expires after 60 s, at most 32 wait unpaired, frames are
+capped at 64 KiB.
 
 Tunnel destinations are fixed: `chat.signal.org`, `cdn.signal.org`,
 `cdn2.signal.org`, `cdn3.signal.org`, `storage.signal.org`, port 443. Private IP
