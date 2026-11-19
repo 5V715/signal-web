@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Browser drivers: a WebSocket [`Transport`] to the relay's `/tunnel`
-//! (binary frames carry raw TLS records; also the `/mailbox` socket) and a `setTimeout` [`Clock`].
+//! (binary frames carry raw TLS records) and a `setTimeout` [`Clock`]. The
+//! vault's `/mailbox` socket is `vault_client::wasm::WsTransport`.
 
 use crate::CoreError;
 use crate::chat::{Clock, Transport};
 use crate::client::{TransportFactory, tunnel_url};
-use crate::remote::MailboxTransport;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
@@ -127,22 +127,6 @@ impl Transport for WsTransport {
     }
 }
 
-/// The relay's `/mailbox/<id>` socket is the same kind of binary WebSocket.
-#[async_trait(?Send)]
-impl MailboxTransport for WsTransport {
-    async fn send(&self, frame: &[u8]) -> Result<(), CoreError> {
-        Transport::send(self, frame).await
-    }
-
-    async fn recv(&self) -> Result<Option<Vec<u8>>, CoreError> {
-        Transport::recv(self).await
-    }
-
-    fn close(&self) {
-        let _ = self.ws.close();
-    }
-}
-
 /// Opens tunnels through one relay.
 #[derive(Clone)]
 pub struct WsFactory {
@@ -160,12 +144,8 @@ impl WsFactory {
 #[async_trait(?Send)]
 impl TransportFactory for WsFactory {
     type Transport = WsTransport;
-    type Mailbox = WsTransport;
     async fn open(&self, host: &str) -> Result<WsTransport, CoreError> {
         WsTransport::open(&tunnel_url(&self.relay_url, host)).await
-    }
-    async fn open_mailbox(&self, url: &str) -> Result<WsTransport, CoreError> {
-        WsTransport::open(url).await
     }
 }
 

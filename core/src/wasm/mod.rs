@@ -12,14 +12,14 @@ pub use transport::{WebClock, WsFactory, WsTransport};
 
 use crate::CoreError;
 use crate::client::{Client, EventSink, PairCallbacks, PairState};
-use crate::remote::RemoteBackend;
+use crate::store::VaultKv;
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
 /// The only store of the browser build: the vault, over the relay mailbox.
-type Core = Client<RemoteBackend, WsFactory, WebClock>;
+type Core = Client<VaultKv, WsFactory, WebClock>;
 
 fn js_err(e: CoreError) -> JsValue {
     js_sys::Error::new(&e.to_string()).into()
@@ -83,6 +83,7 @@ impl JsClient {
             };
             let (core, run) = Core::pair(
                 WsFactory::new(&relay_origin),
+                vault_client::wasm::WsFactory,
                 WebClock,
                 &relay_origin,
                 &device_name,

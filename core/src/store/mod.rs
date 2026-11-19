@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Typed key/value store over a [`KvBackend`], in one of two modes.
 //!
-//! **Transparent** (the browser, over `RemoteBackend`): physical key
+//! **Transparent** (the browser, over [`VaultKv`], the vault session's backend): physical key
 //! `ns ‖ 0x00 ‖ key`, value = postcard. The browser holds no storage key: the
 //! vault encrypts at rest, and sees logical key names (it is the user's own
 //! trusted device). The rest of this comment describes the **sealed** mode
@@ -29,11 +29,13 @@
 
 pub mod crypto;
 pub mod kv;
+pub mod vault;
 
 use crate::CoreError;
 use crypto::{KdfParams, Key, SubKeys};
 pub use kv::{KvBackend, MemoryBackend};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+pub use vault::{VaultKv, vault_err};
 use zeroize::Zeroizing;
 
 const HDR_KEY: &[u8] = b"hdr";
