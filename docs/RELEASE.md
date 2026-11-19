@@ -33,7 +33,9 @@ deploy key**:
 - `VAULT_DEPLOY_KEY` (secret in `5V715/signal-web`, *Settings → Secrets and
   variables → Actions*) holds the private half of an ed25519 key that is a
   read-only deploy key of `5V715/vault` (*Settings → Deploy keys*, "Allow write
-  access" off). It is already set up. To create it again:
+  access" off). It must be an OpenSSH private key (what `ssh-keygen` writes)
+  or a PKCS#8 PEM private key; the `vault-key` action refuses other formats.
+  It is already set up. To create it again:
   ```sh
   ssh-keygen -t ed25519 -N '' -C 'signal-web CI (read-only)' -f /tmp/vault_deploy
   # vault repo: Settings → Deploy keys → Add: /tmp/vault_deploy.pub, read-only
@@ -50,9 +52,14 @@ deploy key**:
   git rewrite, and only then run `docker build`. The Dockerfile builds
   `--offline` from `vendor/`. Step `image_has_no_vault_key`
   (`scripts/check-no-vault-key.sh`) fails CI if `docker history --no-trunc`,
-  the image filesystem, `vendor/` or the build logs contain
-  `BEGIN OPENSSH PRIVATE KEY` or any line of the key. The release workflow
-  checks `vendor/` before the build and the pushed amd64 image after it.
+  the image filesystem, `vendor/` or the build logs contain a key-specific
+  line of the key (its lines minus the `-----BEGIN/END` armor and minus the
+  lines a fresh throwaway key of the same type has too, such as the OpenSSH
+  header line). The image and the logs must also contain no
+  `BEGIN OPENSSH PRIVATE KEY` / `BEGIN PRIVATE KEY` marker at all; `vendor/`
+  is exempt from the markers because crates ship test fixture keys. A match
+  prints only file paths. The release workflow builds amd64 locally and scans
+  it, `vendor/` and `dist/` before anything is pushed.
 - **Rotate** (yearly, or at once if it may have leaked): create a new key as
   above, add it to `5V715/vault` as a read-only deploy key, replace the
   `VAULT_DEPLOY_KEY` secret, re-run CI on `main` to confirm it is green, then
@@ -66,7 +73,10 @@ deploy key**:
   unexpectedly (`git diff Cargo.lock`). Run the gates (`cargo fmt --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, the UI build and tests) and push; CI must be green
-  including `wasm` and `image-smoke`.
+  including `wasm` and `image-smoke`. If the image build then fails with a
+  vendored checksum error, a new dependency ships a `*.key` file, which
+  `.dockerignore` drops (`**/*.key`): allow that crate's file explicitly
+  there.
 - **Build the image locally:** with access to `5V715/vault` (your SSH key or the
   deploy key in your agent),
   ```sh
