@@ -96,6 +96,24 @@ cargo run -p signer -- sign dist keys/release.key
 RELAY_STATIC_DIR=dist cargo run -p relay     # http://localhost:8080
 ```
 
+### Test vault
+
+The browser stores nothing; it pairs with a vault (repository `5V715/vault`).
+For a test vault on your laptop, create a container bound to signal-web at the
+origin you open the app from, then serve it with `vault-dev` and paste the
+pairing text from the QR code:
+
+```sh
+vaultctl --dir ~/vault init --app signal-web --origin http://localhost:8080
+vault-dev serve --dir ~/vault --pair "vault-pair:v1:..."
+```
+
+The origin must be exactly the page's origin (`https://host[:port]`;
+`http://` only for `localhost`, `127.0.0.1`, `[::1]`), otherwise the browser
+reports "This vault belongs to a different app or address." Vaults created
+before vault v1 (with any signal-web before vault `d668f37` was pinned) cannot
+be opened any more: create a new one. Details: [docs/vault/README.md](docs/vault/README.md).
+
 Releases (tag → CI-built dist → offline signature → image) are described in
 [docs/RELEASE.md](docs/RELEASE.md), including the browser checks that must pass
 before a release.
