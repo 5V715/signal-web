@@ -19,13 +19,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/vault-key
-        with:
-          key: ${{ secrets.VAULT_DEPLOY_KEY }}
       - uses: arduino/setup-protoc@v3
         with:
           version: "30.x"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      # After the third-party setup actions, so they never see the agent.
+      - uses: ./.github/actions/vault-key
+        with:
+          key: ${{ secrets.VAULT_DEPLOY_KEY }}
       - name: fmt, clippy, test
         shell: bash
         run: |
@@ -47,9 +48,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/vault-key
-        with:
-          key: ${{ secrets.VAULT_DEPLOY_KEY }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -57,6 +55,9 @@ jobs:
         with:
           version: "30.x"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/vault-key
+        with:
+          key: ${{ secrets.VAULT_DEPLOY_KEY }}
       - name: build wasm
         shell: bash
         run: |
@@ -94,6 +95,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # web/test/verify.test.mjs runs `cargo run -p signer` in the full
+      # workspace, which resolves core's vault crates.
+      - uses: ./.github/actions/vault-key
+        with:
+          key: ${{ secrets.VAULT_DEPLOY_KEY }}
       - name: node tests
         shell: bash
         run: |
@@ -199,13 +205,14 @@ jobs:
             docker buildx build --progress=plain --platform linux/arm/v6,linux/riscv64 --output type=cacheonly .
           } 2>&1 | tee -a logs/image-smoke.log
       # No deploy key in the image layers, the image filesystem, the vendored
-      # tree or the build logs: neither the OpenSSH private key marker nor any
-      # line of the key itself. Runs last, so the log covers every build.
+      # tree or the build logs: no key-specific line of the key anywhere, no
+      # private key marker outside vendor/ (crates ship fixture keys). Runs
+      # last, so the log covers every build.
       - name: image_has_no_vault_key
         shell: bash
         env:
           VAULT_DEPLOY_KEY: ${{ secrets.VAULT_DEPLOY_KEY }}
-        run: scripts/check-no-vault-key.sh --image signal-web:smoke vendor logs/image-smoke.log tamper.log
+        run: scripts/check-no-vault-key.sh --image signal-web:smoke --vendor vendor logs/image-smoke.log tamper.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

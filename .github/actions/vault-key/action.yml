@@ -11,7 +11,11 @@
 #    ecdsa p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM,
 #    rsa uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s).
 # - Only https://github.com/5V715/vault is rewritten to SSH; every other git
-#   dependency (libsignal) is fetched over https as before.
+#   dependency (libsignal) is fetched over https as before. (git's insteadOf
+#   is a prefix match, so https://github.com/5V715/vault-<anything> would be
+#   rewritten too; no such dependency exists.)
+# - The key must be an OpenSSH (ssh-keygen's default) or PKCS#8 PEM private
+#   key: scripts/check-no-vault-key.sh derives its key-specific lines from it.
 # Run the `cleanup` mode (kills the agent, removes the rewrite) before any step
 # that does not need the key, in particular before `docker build`.
 name: vault-key
@@ -39,6 +43,10 @@ runs:
           echo "::error::secret VAULT_DEPLOY_KEY is not set: cargo cannot fetch the private vault crates (docs/RELEASE.md, \"Vault dependency\")"
           exit 1
         fi
+        case "$(printf '%s\n' "$VAULT_DEPLOY_KEY" | tr -d '\r' | sed -n '/[^[:space:]]/{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q}')" in
+          '-----BEGIN OPENSSH PRIVATE KEY-----' | '-----BEGIN PRIVATE KEY-----') ;;
+          *) echo "::error::VAULT_DEPLOY_KEY is not an OpenSSH or PKCS#8 PEM private key (docs/RELEASE.md, \"Vault dependency\")"; exit 1 ;;
+        esac
         install -d -m 0700 ~/.ssh
         cat >> ~/.ssh/known_hosts <<'HOSTS'
         github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
