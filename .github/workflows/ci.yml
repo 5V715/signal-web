@@ -170,15 +170,29 @@ jobs:
             test -z "${SSH_AUTH_SOCK:-}"
             docker buildx build --platform linux/amd64 --load -t signal-web:smoke .
             docker image inspect signal-web:smoke --format '{{.Config.User}} {{.Config.Entrypoint}} {{json .Config.Labels}}'
-            docker run -d --name smoke -p 8080:8080 signal-web:smoke
+            # Without RELAY_ALLOWED_ORIGINS the relay refuses to start (exit 2, names the variable).
+            set +e
+            docker run --name unconfigured signal-web:smoke > unconfigured.log 2>&1
+            rc=$?
+            set -e
+            cat unconfigured.log
+            docker rm -f unconfigured
+            test "$rc" = 2
+            grep -q 'RELAY_ALLOWED_ORIGINS is required' unconfigured.log
+            docker run -d --name smoke -p 8080:8080 -e RELAY_ALLOWED_ORIGINS=https://smoke.example signal-web:smoke
             sleep 2
             docker logs smoke
+            docker logs smoke 2>&1 | grep -qF '["https://smoke.example"]'
             curl -fsS -D - -o /dev/null http://127.0.0.1:8080/ | tee headers.txt
             grep -qi '^cross-origin-opener-policy: same-origin' headers.txt
             curl -fsS -o /dev/null http://127.0.0.1:8080/manifest.sig
             test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/tunnel)" = 400
             # The mounted vault mailbox answers (400: not a WebSocket upgrade).
             test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/mailbox/0123456789abcdef0123456789abcdef)" = 400
+            # A WebSocket upgrade from an unlisted Origin is refused on both routes.
+            ws=(-H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H 'Origin: https://evil.example')
+            test "$(curl -s -o /dev/null -w '%{http_code}' "${ws[@]}" 'http://127.0.0.1:8080/tunnel?host=chat.signal.org&port=443')" = 403
+            test "$(curl -s -o /dev/null -w '%{http_code}' "${ws[@]}" http://127.0.0.1:8080/mailbox/0123456789abcdef0123456789abcdef)" = 403
             docker rm -f smoke
           } 2>&1 | tee -a logs/image-smoke.log
       - name: tampered dist is refused

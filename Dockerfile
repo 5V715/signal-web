@@ -113,4 +113,8 @@ COPY --from=relay /relay /relay
 COPY --from=verified /dist /srv/signal-web
 USER 65532:65532
 EXPOSE 8080
+# RELAY_ALLOWED_ORIGINS is required and deliberately has no default: run with
+#   -e RELAY_ALLOWED_ORIGINS=https://signal.example.org
+# (the page origin(s), comma-separated). Without it, or with an invalid entry,
+# /relay exits with status 2 and an error naming the variable (docs/RELEASE.md).
 ENTRYPOINT ["/relay"]
