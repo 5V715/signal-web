@@ -195,8 +195,14 @@ no `trusted_proxies` set, it replaces any client-sent `X-Forwarded-For`, so
 `RELAY_TRUST_PROXY=true` is safe behind it. Publish the container on
 `127.0.0.1` only, as above, so nobody can bypass the proxy and forge the header.
 On a trusted LAN without a proxy, `docker run -d -p 8080:8080 --restart
-unless-stopped ghcr.io/5v715/signal-web:v1` works only from `localhost` on that
-machine. Other devices on the LAN need HTTPS.
+unless-stopped -e RELAY_ALLOWED_ORIGINS=http://localhost:8080
+ghcr.io/5v715/signal-web:v1` works only from `localhost` on that machine. Other
+devices on the LAN need HTTPS.
+
+`RELAY_ALLOWED_ORIGINS` is required. Without it (or with an entry that breaks
+the origin rules) the relay exits at once with status 2 and names the problem
+in `docker logs`; there is no allow-any mode. List the exact page origin the
+browser shows, comma-separated if there are several (e.g. a staging host).
 
 Use one origin per deployment and keep it. Installs are bound to the origin, and
 so is the browser's encrypted store.
@@ -208,7 +214,7 @@ so is the browser's encrypted store.
 | `RELAY_PORT` | `8080` | Listen port |
 | `RELAY_BIND` | `0.0.0.0` | Listen address |
 | `RELAY_STATIC_DIR` | `/srv/signal-web` | Signed bundle directory |
-| `RELAY_ALLOWED_ORIGINS` | unset (any) | Comma-separated `Origin`s allowed to open `/tunnel` and `/mailbox/<id>`. Set it to your public origin. A mailbox request without `Origin` (the native vault) is always allowed. |
+| `RELAY_ALLOWED_ORIGINS` | **required** | Comma-separated page origins allowed to open `/tunnel` and `/mailbox/<id>`, e.g. `https://signal.example.org`. Each must be `https://host[:port]`, or `http://` only for `localhost`, `127.0.0.1` and `[::1]`; no path, query, fragment or trailing `/` (the vault's app-binding origin rules). They are normalized (lower case, default port dropped) and compared exactly with the browser's `Origin`. A tunnel needs a listed `Origin`; a mailbox request without `Origin` (the native vault) is always allowed. Missing, empty or invalid: the relay does not start. |
 | `RELAY_TRUST_PROXY` | `false` | Use the first `X-Forwarded-For` hop for per-IP limits. Only behind a proxy that overwrites the header. |
 | `RELAY_MAX_TUNNELS_PER_IP` | `8` | Concurrent tunnels per client IP; separately, concurrent vault mailboxes per client IP |
 | `RELAY_MAX_TUNNELS_TOTAL` | `64` | Concurrent tunnels in total; separately, concurrent vault mailboxes in total |

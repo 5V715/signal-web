@@ -70,10 +70,15 @@ On a Raspberry Pi or any Linux host with Docker. Images are built for amd64, arm
 (Pi Zero/1), 386, ppc64le and riscv64; s390x is not supported:
 
 ```sh
-docker run -d -p 127.0.0.1:8080:8080 --restart unless-stopped ghcr.io/5v715/signal-web
+docker run -d -p 127.0.0.1:8080:8080 --restart unless-stopped \
+  -e RELAY_ALLOWED_ORIGINS=https://signal.example.org ghcr.io/5v715/signal-web
 ```
 
-Put an HTTPS reverse proxy (e.g. Caddy) in front of it: browsers allow service
+`RELAY_ALLOWED_ORIGINS` is required: the page origin(s) you serve the app from
+(comma-separated; `https://`, or `http://` only for `localhost`, `127.0.0.1`,
+`[::1]`). Without it, or with an invalid entry, the relay refuses to start and
+says why; browsers from any other origin cannot open a tunnel or a vault
+mailbox. Put an HTTPS reverse proxy (e.g. Caddy) in front of it: browsers allow service
 workers only on HTTPS origins and `localhost`. Then open the origin, choose a
 passphrase and scan the QR code with Signal on your phone (*Settings → Linked
 devices*). See [docs/RELEASE.md](docs/RELEASE.md#3-run-on-a-raspberry-pi) for the
@@ -93,8 +98,12 @@ scripts/check-sinks.sh
 cargo run -p signer -- keygen keys/release   # once; never commit keys/release.key
 scripts/bundle.sh dist 1                     # build dist/ + manifest.json
 cargo run -p signer -- sign dist keys/release.key
-RELAY_STATIC_DIR=dist cargo run -p relay     # http://localhost:8080
+RELAY_STATIC_DIR=dist RELAY_ALLOWED_ORIGINS=http://localhost:8080 \
+  cargo run -p relay                         # http://localhost:8080
 ```
+
+Open exactly the origin you allowed: `http://127.0.0.1:8080` is a different
+origin and the relay refuses its tunnels (list both if you use both).
 
 ### Test vault
 
