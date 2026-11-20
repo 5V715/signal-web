@@ -27,6 +27,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 # `/mailbox/<id>` for the vault protocol, mounted into this server.
 vault-mailbox.workspace = true
+# Validates and normalizes RELAY_ALLOWED_ORIGINS with the vault app-binding origin rules.
+vault-proto.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

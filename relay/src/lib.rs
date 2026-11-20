@@ -88,14 +88,14 @@ fn ws_handshake(cfg: &Config, h: &hyper::HeaderMap) -> Result<String, (StatusCod
     if !is_ws {
         return Err((StatusCode::BAD_REQUEST, "websocket upgrade required"));
     }
-    if let Some(allowed) = &cfg.allowed_origins {
-        let ok = h
-            .get("origin")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|o| allowed.iter().any(|a| a == o));
-        if !ok {
-            return Err((StatusCode::FORBIDDEN, "origin not allowed"));
-        }
+    // A tunnel is for browsers only: the Origin must be listed (canonical form,
+    // byte for byte); a missing one and an empty list admit nothing.
+    let ok = h
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|o| cfg.allowed_origins.iter().any(|a| a == o));
+    if !ok {
+        return Err((StatusCode::FORBIDDEN, "origin not allowed"));
     }
     Ok(key)
 }

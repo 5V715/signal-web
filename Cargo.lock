@@ -2346,6 +2346,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vault-mailbox",
+ "vault-proto",
 ]
 
 [[package]]

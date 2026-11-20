@@ -13,6 +13,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::{self, Message};
 
+/// The page origin every test relay allows.
+const APP_ORIGIN: &str = "https://app.example";
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const ID1: &str = "11111111111111111111111111111111";
 const ID2: &str = "22222222222222222222222222222222";
@@ -42,6 +44,7 @@ fn cfg() -> Config {
         static_dir: std::env::temp_dir(),
         allowed_hosts: vec!["127.0.0.1".into()],
         allow_private_ips: true,
+        allowed_origins: vec![APP_ORIGIN.into()],
         ..Config::default()
     }
 }
@@ -115,9 +118,13 @@ async fn sink_target() -> u16 {
 }
 
 async fn tunnel(r: &Relay, port: u16) -> Result<Ws, tungstenite::Error> {
-    tokio_tungstenite::connect_async(format!("ws://{}/tunnel?host=127.0.0.1&port={port}", r.addr))
-        .await
-        .map(|(w, _)| w)
+    use tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://{}/tunnel?host=127.0.0.1&port={port}", r.addr)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("origin", APP_ORIGIN.parse().unwrap());
+    tokio_tungstenite::connect_async(req).await.map(|(w, _)| w)
 }
 
 #[tokio::test]
@@ -153,7 +160,7 @@ async fn mounted_mailbox_pairs_and_pipes() {
 #[tokio::test]
 async fn mailbox_uses_the_relay_origin_allowlist() {
     let r = start(Config {
-        allowed_origins: Some(vec!["https://ok.example".into()]),
+        allowed_origins: vec!["https://ok.example".into()],
         ..cfg()
     })
     .await;
@@ -167,9 +174,37 @@ async fn mailbox_uses_the_relay_origin_allowlist() {
         .err()
         .unwrap();
     assert_eq!(http_status(e), 403);
-    // A tunnel still needs a listed Origin.
+    // The same list gates tunnels (tunnel() sends the unlisted APP_ORIGIN).
     let port = sink_target().await;
     assert_eq!(http_status(tunnel(&r, port).await.err().unwrap()), 403);
+}
+
+/// A browser must come from a listed page origin to open a mailbox (an
+/// unlisted one or a non-canonical spelling is refused); a native vault sends
+/// no Origin and is always admitted.
+#[tokio::test]
+async fn mailbox_refuses_unlisted_origin() {
+    let r = start(cfg()).await;
+    for o in [
+        "https://evil.example",
+        "http://app.example",
+        "https://app.example:8443",
+        "https://APP.example",
+        "null",
+    ] {
+        let e = join_with(&r, ID1, &[("origin", o)])
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{o} was admitted"));
+        assert_eq!(http_status(e), 403, "{o}");
+    }
+    let mut browser = join_with(&r, ID, &[("origin", APP_ORIGIN)]).await.unwrap();
+    let mut vault = join(&r, ID).await.unwrap();
+    browser
+        .send(Message::Binary(b"x".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(next_bin(&mut vault).await, b"x");
 }
 
 /// The per-IP cap applies to mailboxes (the relay passes the peer address), as
