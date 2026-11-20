@@ -25,7 +25,9 @@ target/release/vault-dev serve --dir ~/vault --pair "vault-pair:v1:..."
 
 `--origin` is `https://host[:port]` (`http://` only for `localhost`,
 `127.0.0.1`, `[::1]`), with no path, and must be exactly the origin in the
-browser's address bar (a different port is a different origin). Open the app,
+browser's address bar (a different port is a different origin). The relay's
+`RELAY_ALLOWED_ORIGINS` must list the same origin, or it refuses the page's
+tunnels and its vault mailbox (403). Open the app,
 read the pairing text from its QR code, run `vault-dev serve` within 60 s,
 compare the code in the terminal with the one in the browser, approve with
 `y <n>` there and press **Codes match** in the browser. `vaultctl --dir ~/vault
