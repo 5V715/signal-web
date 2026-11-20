@@ -659,8 +659,9 @@ fn cancel_during_activation_leaves_no_new_data() {
     v.wait_vault_end(&s2);
     assert!(!c2.is_linked(), "the loaded account was dropped");
     assert!(c2.remote_backend().is_none());
-    // A repeated cancel (vault-client treats it as idempotent) changes nothing.
-    let _ = c2.cancel_pairing();
+    // A cancel after the close is refused (vault-client: Err once Closed) and
+    // changes nothing.
+    assert!(c2.cancel_pairing().is_err(), "nothing left to cancel");
     assert_eq!(
         s2.states.borrow().last(),
         Some(&PairState::Closed("denied".into()))
