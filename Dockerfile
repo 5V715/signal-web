@@ -12,7 +12,7 @@
 # that signed it (and that is pinned in dist/sw.js). The `verified` stage runs
 # `signer verify dist keys/release.pub` and the build fails if it does not pass.
 # Release images carry the owner's key; the CI images of `main` a throwaway key
-# (see BUNDLE_KEY below and docs/RELEASE.md, "Images from main").
+# (see BUNDLE_SIGNER below and docs/RELEASE.md, "Images from main").
 #
 # The relay depends on the public vault crates (git, 5V715/vault, pinned by rev
 # in Cargo.toml). `cargo fetch` gets them, and everything else, over plain https
@@ -106,14 +106,14 @@ ARG VERSION=dev
 # Whose key signed the bundle: `owner` (a release: the offline release key) or
 # `ci-ephemeral` (an image CI built from main: a key generated for that build
 # and discarded). A deployment that keeps its users' installs across updates needs `owner`.
-ARG BUNDLE_KEY=unspecified
+ARG BUNDLE_SIGNER=unspecified
 LABEL org.opencontainers.image.title="signal-web" \
       org.opencontainers.image.description="Browser Signal client: signed web bundle, WebSocket-to-TCP relay and vault mailbox" \
       org.opencontainers.image.source="https://github.com/5V715/signal-web" \
       org.opencontainers.image.url="https://github.com/5V715/signal-web" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
       org.opencontainers.image.version="${VERSION}" \
-      dev.silas.signal-web.bundle-key="${BUNDLE_KEY}"
+      dev.silas.signal-web.bundle-signer="${BUNDLE_SIGNER}"
 COPY --from=relay /relay /relay
 COPY --from=verified /dist /srv/signal-web
 USER 65532:65532

@@ -25,7 +25,7 @@ follow. Cutting a release is in [RELEASE.md](RELEASE.md).
 | `sha-<commit>` | `ci` workflow, every push to `main` whose run passed | a throwaway key made for that build and discarded | trying out a commit |
 | `main` | the same: the last `sha-` image that was still the tip of `main` | a throwaway key, as above | trying out `main` |
 
-The label `dev.silas.signal-web.bundle-key` says which it is: `owner` or
+The label `dev.silas.signal-web.bundle-signer` says which it is: `owner` or
 `ci-ephemeral`.
 
 **Images from `main` are not owner-signed.** The owner's release key never

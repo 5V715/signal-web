@@ -15,7 +15,7 @@ trap 'docker rm -f "$c" > /dev/null' EXIT
 # `docker create` adds the runtime's own mount points and files to the export.
 got=$(docker export "$c" | tar -t \
   | grep -v '/$' \
-  | grep -vxE '\.dockerenv|etc/hostname|etc/hosts|etc/mtab|etc/resolv\.conf' \
+  | grep -vxE '\.dockerenv|dev/console|etc/hostname|etc/hosts|etc/mtab|etc/resolv\.conf' \
   | sort)
 want=$({ echo relay; (cd "$dist" && find . -type f | sed 's#^\./#srv/signal-web/#'); } | sort)
 

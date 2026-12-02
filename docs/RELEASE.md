@@ -71,7 +71,7 @@ signs it, and uploads only `dist/` and the public key as the artifact `bundle`
 (two days); the private key stays in that job's temp directory and is never
 uploaded. The owner's release key never enters CI, so these images are
 **not** owner-signed releases and must not be mistaken for them: the package
-name is the same, but the label `dev.silas.signal-web.bundle-key` is
+name is the same, but the label `dev.silas.signal-web.bundle-signer` is
 `ci-ephemeral` (releases: `owner`), and a browser that installed one build
 cannot update to the next. Releases are built by `release.yml` from the
 owner-signed `dist/`, not retagged from the `main` image.
@@ -138,7 +138,7 @@ docker buildx build --platform linux/arm64 -t signal-web:local --load .
 `keys/release.pub` must be the public key that signed `dist/` (the key pinned in
 `dist/sw.js`). The Dockerfile fetches the relay's crates itself, over plain
 https, and checks that trimming the workspace changed nothing in `Cargo.lock`
-but the removal of unused entries. Pass `--build-arg BUNDLE_KEY=owner` for the
+but the removal of unused entries. Pass `--build-arg BUNDLE_SIGNER=owner` for the
 image label.
 
 The Dockerfile builds only the relay. It cross-compiles a static musl binary with

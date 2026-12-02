@@ -200,7 +200,7 @@ jobs:
           push: false
           build-args: |
             VERSION=${{ steps.t.outputs.tag }}
-            BUNDLE_KEY=owner
+            BUNDLE_SIGNER=owner
           tags: signal-web:release-check
       - name: smoke test the release image
         if: steps.s.outputs.signed == 'true'
@@ -234,7 +234,7 @@ jobs:
           push: true
           build-args: |
             VERSION=${{ steps.t.outputs.tag }}
-            BUNDLE_KEY=owner
+            BUNDLE_SIGNER=owner
           # Records the exact base-image digests and build arguments.
           provenance: mode=max
           tags: ${{ steps.tags.outputs.list }}

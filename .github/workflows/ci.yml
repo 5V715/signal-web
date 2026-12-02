@@ -220,10 +220,10 @@ jobs:
           {
             set -ex
             docker buildx build --progress=plain --platform linux/amd64 --load \
-              --build-arg VERSION="$GITHUB_SHA" --build-arg BUNDLE_KEY=ci-ephemeral -t signal-web:smoke .
+              --build-arg VERSION="$GITHUB_SHA" --build-arg BUNDLE_SIGNER=ci-ephemeral -t signal-web:smoke .
             test "$(docker image inspect signal-web:smoke --format '{{.Config.User}}')" = 65532:65532
             test "$(docker image inspect signal-web:smoke --format '{{json .Config.Entrypoint}}')" = '["/relay"]'
-            test "$(docker image inspect signal-web:smoke --format '{{index .Config.Labels "dev.silas.signal-web.bundle-key"}}')" = ci-ephemeral
+            test "$(docker image inspect signal-web:smoke --format '{{index .Config.Labels "dev.silas.signal-web.bundle-signer"}}')" = ci-ephemeral
             docker image inspect signal-web:smoke --format '{{json .Config.Labels}}'
             # Without RELAY_ALLOWED_ORIGINS (or with an invalid entry) the relay
             # refuses to start: exit 2, and the message names the variable.
@@ -278,7 +278,7 @@ jobs:
           {
             set -ex
             docker buildx build --progress=plain --platform linux/arm64,linux/arm/v7 \
-              --build-arg BUNDLE_KEY=ci-ephemeral --output type=cacheonly .
+              --build-arg BUNDLE_SIGNER=ci-ephemeral --output type=cacheonly .
           } 2>&1 | tee -a logs/image-smoke.log
       - name: tampered dist is refused
         shell: bash
@@ -433,7 +433,7 @@ jobs:
           tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
           build-args: |
             VERSION=${{ github.sha }}
-            BUNDLE_KEY=ci-ephemeral
+            BUNDLE_SIGNER=ci-ephemeral
           # Records the exact base-image digests and build arguments.
           provenance: mode=max
           labels: |
