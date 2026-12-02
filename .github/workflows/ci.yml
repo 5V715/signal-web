@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
-          version: "30.x"
+          version: "30.2"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: fmt, clippy, test
         shell: bash
@@ -53,7 +53,7 @@ jobs:
   # signed bundle to the image jobs (artifact `bundle`: dist/ and the PUBLIC key
   # only; the private key stays in this job's temp dir and is never uploaded).
   wasm:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -63,7 +63,7 @@ jobs:
           node-version: 22
       - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
-          version: "30.x"
+          version: "30.2"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: build wasm
         shell: bash
@@ -74,10 +74,9 @@ jobs:
             set -ex
             sudo apt-get update
             sudo apt-get install -y clang
-            rustup target add wasm32-unknown-unknown
+            scripts/install-build-tools.sh # pinned rustc, wasm-pack, wasm-bindgen-cli
             # Includes vault-client (feature wasm) and vault-proto from the pinned rev.
             cargo check --locked -p signal-web-core --target wasm32-unknown-unknown
-            cargo install wasm-pack --locked
             wasm-pack build core --target web --release
             # Real release bundle with a throwaway key: layout, import graph
             # (incl. wasm-bindgen snippets/), signed headers, sign + verify.
