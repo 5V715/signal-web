@@ -56,3 +56,9 @@ test("the_release_build_runs_on_a_pinned_runner_image", () => {
 test("the_wasm_build_does_not_download_a_wasm_opt", () => {
   assert.match(read("core/Cargo.toml"), /wasm-opt = false/);
 });
+
+test("manual_release_image_runs_only_on_the_release_dist_branch", () => {
+  const t = read(".github/workflows/release.yml");
+  assert.match(t, /\[ "\$\{GITHUB_REF\}" = "refs\/heads\/release-dist\/\$tag" \]/);
+  assert.match(t, /scripts\/check-image-tag-free\.sh/);
+});

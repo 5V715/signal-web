@@ -146,6 +146,11 @@ jobs:
           set -euo pipefail
           if [ -n "${INPUT_TAG:-}" ]; then tag=$INPUT_TAG; else tag=${REF_NAME#release-dist/}; fi
           [[ $tag =~ ^v[0-9]+(\.[0-9]+\.[0-9]+)?$ ]] || { echo "bad tag '$tag'"; exit 1; }
+          # The image's attestation identity is release.yml@<the ref this run uses>. Only the
+          # signed release-dist/<tag> branch is accepted, so the one documented recipe
+          # (DEPLOY.md) verifies every release image, a manual re-run included.
+          [ "${GITHUB_REF}" = "refs/heads/release-dist/$tag" ] \
+            || { echo "run this workflow on branch release-dist/$tag (it is on $GITHUB_REF)"; exit 1; }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -252,22 +257,15 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       # A release tag is written once: the image is a rebuild (not reproducible),
       # so a re-run would put different bytes under a tag users may have pinned.
+      # The first release works before the package exists; anything unclear fails.
       - name: refuse to overwrite an existing release tag
         if: steps.s.outputs.signed == 'true'
         shell: bash
         env:
           TAG: ${{ steps.t.outputs.tag }}
-        run: |
-          set -uo pipefail
-          if out=$(docker buildx imagetools inspect "$IMAGE:$TAG" 2>&1); then
-            echo "$IMAGE:$TAG already exists; refusing to overwrite it. To rebuild on purpose, delete that tag in the package settings first."
-            exit 1
-          elif grep -qiE 'not found|manifest unknown|name unknown' <<< "$out"; then
-            echo "$IMAGE:$TAG does not exist yet"
-          else
-            echo "could not tell whether $IMAGE:$TAG exists: $out"
-            exit 1
-          fi
+          OWNER: ${{ github.repository_owner }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/check-image-tag-free.sh "$OWNER" signal-web "$TAG"
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: push
         if: steps.s.outputs.signed == 'true'
