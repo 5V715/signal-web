@@ -3245,7 +3245,7 @@ dependencies = [
 [[package]]
 name = "vault-client"
 version = "0.1.0"
-source = "git+https://github.com/5V715/vault?rev=29dc80be786a317f07cc1adbf5ff7da6696c03bc#29dc80be786a317f07cc1adbf5ff7da6696c03bc"
+source = "git+https://github.com/5V715/vault?rev=ca5b51c1611d3692ce9e7b3e51b52929260ecb37#ca5b51c1611d3692ce9e7b3e51b52929260ecb37"
 dependencies = [
  "async-trait",
  "futures",
@@ -3265,7 +3265,7 @@ dependencies = [
 [[package]]
 name = "vault-container"
 version = "0.1.0"
-source = "git+https://github.com/5V715/vault?rev=29dc80be786a317f07cc1adbf5ff7da6696c03bc#29dc80be786a317f07cc1adbf5ff7da6696c03bc"
+source = "git+https://github.com/5V715/vault?rev=ca5b51c1611d3692ce9e7b3e51b52929260ecb37#ca5b51c1611d3692ce9e7b3e51b52929260ecb37"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -3290,7 +3290,7 @@ dependencies = [
 [[package]]
 name = "vault-mailbox"
 version = "0.1.0"
-source = "git+https://github.com/5V715/vault?rev=29dc80be786a317f07cc1adbf5ff7da6696c03bc#29dc80be786a317f07cc1adbf5ff7da6696c03bc"
+source = "git+https://github.com/5V715/vault?rev=ca5b51c1611d3692ce9e7b3e51b52929260ecb37#ca5b51c1611d3692ce9e7b3e51b52929260ecb37"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3305,7 +3305,7 @@ dependencies = [
 [[package]]
 name = "vault-proto"
 version = "0.1.0"
-source = "git+https://github.com/5V715/vault?rev=29dc80be786a317f07cc1adbf5ff7da6696c03bc#29dc80be786a317f07cc1adbf5ff7da6696c03bc"
+source = "git+https://github.com/5V715/vault?rev=ca5b51c1611d3692ce9e7b3e51b52929260ecb37#ca5b51c1611d3692ce9e7b3e51b52929260ecb37"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -3324,7 +3324,7 @@ dependencies = [
 [[package]]
 name = "vault-server"
 version = "0.1.0"
-source = "git+https://github.com/5V715/vault?rev=29dc80be786a317f07cc1adbf5ff7da6696c03bc#29dc80be786a317f07cc1adbf5ff7da6696c03bc"
+source = "git+https://github.com/5V715/vault?rev=ca5b51c1611d3692ce9e7b3e51b52929260ecb37#ca5b51c1611d3692ce9e7b3e51b52929260ecb37"
 dependencies = [
  "async-trait",
  "futures-util",
