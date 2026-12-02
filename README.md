@@ -2,8 +2,9 @@
 
 A browser-based Signal client in the spirit of web.whatsapp.com. It links to an
 existing Signal account as a *linked device*, like Signal Desktop. Everything
-secret (identity keys, sessions, messages) is decrypted and stored only in the
-browser, encrypted at rest under your passphrase. The code the browser runs is
+secret (identity keys, sessions, messages) is decrypted only in the browser;
+nothing is stored there: the state lives in a vault on your phone (the vault app)
+that the browser pairs with. The code the browser runs is
 signed offline by the owner, and installed clients refuse builds that are not
 signed by the pinned key.
 
@@ -22,7 +23,11 @@ audited.
   if `manifest.json` verifies and every file matches its hash. It then serves
   every app response from that verified cache, with the response headers (CSP,
   COOP/COEP, Permissions-Policy) taken from the signed manifest. Updates must be
-  signed and carry a higher version.
+  signed by the same key and carry a higher version. Images CI builds from `main`
+  are signed with a throwaway key and say so in the signed manifest (channel
+  `ci-ephemeral`, version 0): the page shows an "UNRELEASED CI BUILD" banner,
+  and a browser never switches between such a build, another one, or an owner
+  release without clearing the site's data.
 - **Compartments.** The keys, store and network live in a dedicated Worker
   (wasm). Untrusted message text is rendered only in a sandboxed `srcdoc` iframe
   with an opaque origin, `connect-src 'none'` and `textContent`-only rendering.

@@ -19,13 +19,37 @@ bundles signed by this key.
 
 Allow GitHub Actions to publish packages: in the repository settings, set
 *Actions → General → Workflow permissions* to allow `packages: write`. The
-workflow requests it explicitly. The first push creates `ghcr.io/5v715/signal-web`,
-**private**. Make the package public if the Pi pulls it without logging in
+workflow requests it explicitly. The package `ghcr.io/5v715/signal-web` does not
+exist yet: the first image push creates it, **private**. Make the package public if the Pi pulls it without logging in
 ([DEPLOY.md, "Package visibility"](DEPLOY.md#package-visibility)).
 
 The image CI publishes for every push to `main` needs no setup beyond that, but
 a branch named `main` must exist: its `publish-image` job runs only for pushes
 to `refs/heads/main` of `5V715/signal-web`.
+
+### Protect release tags and `main` (once, in the repository settings)
+
+The release key signs whatever commit a `v*` tag names, so the tag is the trust
+anchor. These settings are yours to make; nothing in the repository changes
+them.
+
+- **Ruleset for `refs/tags/v*`** (*Settings → Rules → Rulesets → New tag
+  ruleset*, enforcement *Active*): restrict creations, restrict updates and
+  restrict deletions. Bypass: only you. Without it, a collaborator or a stolen
+  token can move `v3` to their own commit and CI will build, attest and offer
+  that for signing.
+- **Signed tags.** Create release tags with `git tag -s v1` (an SSH signing key
+  works too; set `gpg.ssh.allowedSignersFile` to your own key so `git tag -v`
+  can verify it). `scripts/sign-release.sh` runs `git tag -v` on a signed tag
+  and says so when the tag is not signed.
+- **Ruleset or branch protection for `main`**: pull request required, status
+  checks required (`rust`, `web`, `ui`, `wasm`, `image-smoke`), no force pushes,
+  no deletion. Every push to `main` publishes an image once this is live.
+- **Default branch**: set it to `main` (it was `m1-plan`), so the README and
+  DEPLOY.md links and the `--source-ref refs/heads/main` recipe match what
+  visitors see.
+- The **first push to `main`** exercises the image retag and the attestation
+  for the first time. Watch that run.
 
 ### Vault dependency
 
@@ -61,7 +85,11 @@ started read-only as non-root with `--cap-drop ALL`, then
 byte for byte with the manifest signature verified by the service worker's own
 code against the key pinned in `sw.js`, the origin check on `/tunnel` and
 `/mailbox`, and a real two-party mailbox exchange; arm64 and arm/v7 are
-cross-built). A push to `main` whose run passed in every job then publishes
+cross-built). Its limits: the mailbox exchange is a byte-level relay test, not
+a Noise pairing with app and origin binding (that is covered by the in-process
+Rust tests, `core/src/client/tests/vaultkit.rs`); `RELAY_TRUST_PROXY` is
+not exercised in the container; the arm images are never started; and no
+successful `/tunnel` upgrade is tested (it would need the network). A push to `main` whose run passed in every job then publishes
 `ghcr.io/5v715/signal-web:sha-<commit>` and moves `:main` to it if that commit
 is still the tip (`publish-image`), and attests it (`attest-image`).
 
@@ -69,47 +97,77 @@ The bundle in those images is signed with a **throwaway key**: the `wasm` job
 generates a key pair, builds the bundle with the public half pinned in `sw.js`,
 signs it, and uploads only `dist/` and the public key as the artifact `bundle`
 (two days); the private key stays in that job's temp directory and is never
-uploaded. The owner's release key never enters CI, so these images are
-**not** owner-signed releases and must not be mistaken for them: the package
-name is the same, but the label `dev.silas.signal-web.bundle-signer` is
-`ci-ephemeral` (releases: `owner`), and a browser that installed one build
-cannot update to the next. Releases are built by `release.yml` from the
-owner-signed `dist/`, not retagged from the `main` image.
+uploaded. The key file is deleted (`shred -u`) as soon as the bundle is
+verified, and the job asserts it is gone before anything is uploaded; the
+`stage` step asserts it again. The owner's release key never enters CI, so these
+images are **not** owner-signed releases, and the signed manifest says so
+itself: `"channel": "ci-ephemeral"`, `"version": 0` (owner releases are
+`"channel": "release"`, version >= 1, so the two can never collide) and
+`"signer"`, the SHA-256 fingerprint of the key that signed it. `bundle.sh`
+refuses a release bundle of version 0 and a CI bundle of any other version, and
+`signer sign` refuses a key that is not the one the manifest names, so the
+owner key cannot produce a CI-channel bundle either. The service worker binds an
+install to its (channel, signer) and installs nothing from another signer or
+channel, whatever the version: a `main` build never replaces another `main`
+build or an owner release, and an owner release never replaces a `main` build.
+The page shows "UNRELEASED CI BUILD v0 · throwaway key, not an owner release"
+in a banner, never "Signed release ... verified"; a refused offer shows "Another
+build of this site was offered and not installed". Switching needs "Clear site
+data" (see [DEPLOY.md](DEPLOY.md#get-the-image)). The label
+`dev.silas.signal-web.bundle-signer` (`ci-ephemeral`; releases `owner`) is
+informational only. Releases are built by `release.yml` from the owner-signed
+`dist/`, not retagged from the `main` image.
 
 ## 2. Cut a release
 
-1. Tag and push. The tag sets the manifest version, which must be higher than
+1. Tag (signed, see above) and push. The tag sets the manifest version, which must be higher than
    every earlier release. Clients refuse lower or equal versions.
    - `vN` gives version `N`, for example `v3` → `3`.
    - `vX.Y.Z` gives `X*1000000 + Y*1000 + Z` (Y and Z < 1000), for example
      `v1.2.3` → `1002003`.
    Do not mix the two schemes: `v4` after `v1.0.0` (= 1000000) would be refused.
    ```sh
-   git tag v1 && git push origin v1
+   git tag -s v1 -m v1 && git push origin v1
    ```
 2. Wait for workflow **release / dist**. It runs `scripts/bundle.sh dist <version>`
    with the committed `keys/release.pub`. It uploads `dist/` as an artifact and
    pushes the tagged sources plus `dist/` to branch `release-dist/v1`. The job
-   summary shows the sha256 of `dist/manifest.json`.
-3. Sign offline, on the machine that holds the key:
+   summary shows the sha256 of `dist/manifest.json`. Job **attest-dist** attests
+   that `manifest.json` (build provenance, bound to the tag and its commit).
+3. Sign offline, on the machine that holds the key, from **your own clone**
+   that has **your** tag (the commit you reviewed). Install and log in the
+   GitHub CLI (`gh`) first:
    ```sh
-   git fetch origin release-dist/v1
-   git switch release-dist/v1
-   sha256sum dist/manifest.json                 # compare with the job summary
-   cargo run -p signer -- sign dist /path/to/release.key
-   cargo run -p signer -- verify dist keys/release.pub   # prints OK
-   git add -f dist/manifest.sig
-   git commit -m "release v1: signature"
-   git push origin release-dist/v1
+   scripts/sign-release.sh v1 /path/to/release.key           # checks, signs, commits locally
+   git push origin <signed commit>:refs/heads/release-dist/v1   # the command it prints (or use --push)
    ```
-   `signer sign` refuses a `manifest.json` that does not match the directory
-   contents.
-   **What you are signing:** the bundle CI built from the tag. Read
-   `dist/manifest.json` before you sign it: the file list, the headers and the
-   version. Builds are not guaranteed to be bit-for-bit reproducible
-   (wasm-pack/rustc output), so to check CI's output, rebuild locally with
-   `scripts/bundle.sh /tmp/dist <version>` and diff the two manifests. If they
-   differ, find out why before you sign.
+   Before it signs anything the script:
+   - takes the commit from your **local** tag (`git tag -v` must pass for a
+     signed tag; for an unsigned tag it says that only your clone vouches);
+   - requires the **remote** tag to name the same commit (a moved tag is
+     refused);
+   - requires `release-dist/v1` to equal that commit outside `dist/`, and not to
+     be signed yet;
+   - verifies the **attestation** of `dist/manifest.json` with
+     `gh attestation verify --cert-identity https://github.com/5V715/signal-web/.github/workflows/release.yml@refs/tags/v1 --source-ref refs/tags/v1 --source-digest <your tag's commit> --deny-self-hosted-runners`.
+     That binds the manifest to the commit you reviewed and to the exact
+     workflow; `--signer-workflow` is a prefix match that would also accept a
+     look-alike such as `release.yml.yml`, so it is not used;
+   - requires `"channel": "release"` and the version the tag stands for, and
+     prints the version, signer fingerprint, file count and sha256, so you can
+     read them against the job summary.
+   Attestations exist only while the repository is public; for a private
+   repository `attest-dist` is skipped and the script refuses to sign (make it
+   public first, or do not release).
+   It then signs, verifies against `keys/release.pub` of the tagged commit, and
+   commits `dist/manifest.sig` on the branch in a temporary worktree. It pushes
+   only with `--push`, never with force.
+   **What you are signing:** the bundle CI built from the tag you reviewed. Read
+   `dist/manifest.json` too: the file list, the headers and the version. Builds
+   are not guaranteed to be bit-for-bit reproducible (wasm-pack/rustc output),
+   so to compare, rebuild locally with `scripts/bundle.sh /tmp/dist <version>`
+   and diff the two manifests; a difference is worth understanding before you
+   sign. The attestation, not the diff, is what proves where the file came from.
 4. Your push runs workflow **release / image**. It checks:
    - the branch equals the tag plus `dist/` only;
    - `signer verify dist keys/release.pub` passes;
@@ -117,7 +175,10 @@ owner-signed `dist/`, not retagged from the `main` image.
    It builds amd64 locally and runs the same smoke test as `ci` against it
    (with your key), then builds every supported platform (table below) with
    buildx and pushes `ghcr.io/5v715/signal-web:v1` with BuildKit provenance and
-   a GitHub attestation. It also pushes `:latest`, but only if `v1` is
+   a GitHub attestation (identity `release.yml@refs/heads/release-dist/v1`,
+   recipe in [DEPLOY.md](DEPLOY.md#pin-the-digest)). It refuses to push when
+   `:v1` already exists (the image is a rebuild and not reproducible; to rebuild
+   on purpose, delete that tag in the package settings first). It also pushes `:latest`, but only if `v1` is
    the highest release tag, so rebuilding an old release does not move
    `:latest` back. The Dockerfile repeats `signer verify` in its own build
    stage, so an image never contains an unverified bundle. If the image build
@@ -212,6 +273,16 @@ If one fails, do not ship: fix it, or document the gap here and in the README.
     completes (the large `signal_web_core_bg.wasm` is not cut off), and the
     app loads.
 
+10a. **Release or CI build.** The release you ship shows "Signed release vN ·
+    verified" and **no** red banner. An image from `main` shows the red banner
+    "UNRELEASED CI BUILD v0 · throwaway key, not an owner release" and never
+    "Signed release ... verified". Test with a throwaway main image: after it is
+    installed, serve a second main image (another throwaway key) or the release:
+    the page keeps the first build and shows "Another build of this site was
+    offered and not installed". The reverse (installed release, then a `main`
+    image) is refused the same way. Clear the site's data and the other build
+    installs.
+
 **B. CSP, Trusted Types, isolation**
 11. The console shows no CSP violations during install, create/unlock, linking,
     receiving and sending. Warnings about unknown Permissions-Policy features or
@@ -245,31 +316,66 @@ If one fails, do not ship: fix it, or document the gap here and in the README.
     (`docker logs`) show hosts, ports and open/close events, never payload
     bytes or message content.
 
-**C. Functional**
-18. Create a passphrase, link from the phone by QR code, and receive a message.
-    Send a message by button and by Enter. Open a link: the confirm dialog shows
-    the full URL, and it opens with `noopener`. The renderer uses no `<form>`,
-    because the sandbox lacks `allow-forms`.
+**C. Vault pairing and functional**
+Use a real phone with the vault app, [DEPLOY.md, "Use it with the vault phone
+app"](DEPLOY.md#use-it-with-the-vault-phone-app) is the step-by-step. Use a
+vault created in the app for app id `signal-web` and **exactly this origin**
+(create it from "No vault for this app" after scanning, or in advance).
+18. Happy path: open the page ("Connect to your vault" with a QR code), scan it
+    in the app. The phone shows app id `signal-web`, this origin, your relay
+    host, the browser's device name and a 6-digit code; the page shows the same
+    code. Press *Codes match - approve* and confirm with fingerprint/screen
+    lock, then **Codes match** in the browser. The page continues with "Link this
+    browser to your phone"; link from Signal's *Settings → Linked devices* and
+    receive a message. Send a message by button and by Enter. Open a link: the
+    confirm dialog shows the full URL, and it opens with `noopener`. The
+    renderer uses no `<form>`, because the sandbox lacks `allow-forms`.
 19. A second tab shows "open in another tab" and does not connect.
-20. Lock, reload, unlock: history is still there, and a wrong passphrase is
-    rejected.
-21. Lock while the QR code is shown, then unlock again: a new, working QR
-    code appears. Scanning the *old* code on the phone links nothing (the
-    phone reports an error or times out, no new linked device remains).
-22. Unlink this browser from the phone (Settings → Linked devices): the app
-    shows "This device was removed from your Signal account; local data was
-    wiped." above "Create a passphrase", and DevTools → Application →
-    IndexedDB holds no signal-web data.
-23. Drop the network for 2 minutes (DevTools offline, or Wi-Fi off) while
+20. **Code mismatch is refused.** Start a pairing and do not approve: deny on the
+    phone (or press Cancel in the browser). The page shows "The pairing was
+    cancelled in this browser or not approved on your phone." and no vault
+    session exists (the phone's notification is gone, no chats are shown). A
+    new attempt with a fresh QR code works. If a code ever differs between the
+    phone and the page, that is a failure of this release.
+21. **Mailbox taken.** Before the app scans, connect another client to the same
+    `/mailbox/<id>` (a second vault app scanning the same QR code first, or
+    `vault-dev`). The app must warn that the pairing mailbox was taken and
+    pairing must not complete after you deny.
+22. **Wrong app or origin.** Scan with a vault created for another app id, and
+    again with one created for another origin (for example `http://localhost`
+    or a different host). Each time the page shows "This vault belongs to a
+    different app or address." and no session starts.
+23. **Lock and re-pair.** Press *Lock* in the page: the vault locks and the page
+    shows "Vault disconnected" ("This browser was disconnected from your
+    vault.") with *Connect again*; a new pairing (steps of check 18) works
+    and the chats are back. Do the same after each of: *Stop* in the phone
+    app's notification ("The vault ended this session..."), the phone's screen
+    turning off, and the vault's idle timeout. Closing the tab ends the session
+    too.
+24. **Process death.** Force-stop the vault app (or kill the browser tab or the
+    browser) during a session. The page shows the vault as disconnected
+    ("This browser was disconnected from your vault." or "The connection to
+    your vault was lost..."), shows no stale chat contents, and *Connect again*
+    pairs normally after reopening the app.
+25. Lock while the QR code is shown, then reconnect: a new, working QR code
+    appears. Scanning the *old* code on the phone pairs nothing (the phone
+    reports an error or times out, no session starts).
+26. Unlink this browser from the phone (Signal → Settings → Linked devices):
+    the page shows "This device was removed from your Signal account. The vault
+    session was closed. Connect again to link it.", and DevTools → Application →
+    IndexedDB holds no signal-web data (the app keeps nothing on this device;
+    the vault holds the state).
+27. Drop the network for 2 minutes (DevTools offline, or Wi-Fi off) while
     messages are sent to this account: the pill shows offline, then recovers
     by itself, and each message appears exactly once.
-24. Leave the QR code open for more than 3 minutes, then scan: it links, or
-    the screen clearly offers a new code and the retry works.
-25. A message from a contact never seen before opens a new chat; reply works.
+28. Leave the linking QR code open for more than 3 minutes, then scan: it links,
+    or the screen clearly offers a new code and the retry works.
+29. A message from a contact never seen before opens a new chat; reply works.
     A group chat shows no working composer ("Sending to groups arrives in a
     later version.").
-26. Argon2id (64 MiB) create and unlock complete on a low-memory phone, in
-    both Safari (iOS) and Chrome (Android), without the tab being killed.
+
+(The old passphrase and Argon2id checks are gone: there is no passphrase and
+no local store.)
 
 ### What `frame-src 'none'` does and does not cover
 

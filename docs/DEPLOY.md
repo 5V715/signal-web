@@ -25,18 +25,38 @@ follow. Cutting a release is in [RELEASE.md](RELEASE.md).
 | `sha-<commit>` | `ci` workflow, every push to `main` whose run passed | a throwaway key made for that build and discarded | trying out a commit |
 | `main` | the same: the last `sha-` image that was still the tip of `main` | a throwaway key, as above | trying out `main` |
 
-The label `dev.silas.signal-web.bundle-signer` says which it is: `owner` or
-`ci-ephemeral`.
+The label `dev.silas.signal-web.bundle-signer` (`owner` or `ci-ephemeral`) is
+**informational only**: it is a build argument, so any local build can claim
+`owner`. What a build really is, is the bundle it serves. Compare
+`RELEASE_PUBLIC_KEY_B64` in the served `/sw.js` with the owner's key
+(`base64 -w0 keys/release.pub` at the release tag), and open the page: a
+release shows "Signed release vN · verified", a CI build shows a red
+"UNRELEASED CI BUILD v0" banner.
 
 **Images from `main` are not owner-signed.** The owner's release key never
 enters CI, so CI signs the bundle it tested with a key it generates for that
-run and throws away. The image is still what CI tested (the published image
-contains the bundle the `wasm` job built and `image-smoke` served, verified
-again by the Dockerfile), and it is tied to the commit by provenance and an
-attestation (below). But `sw.js` pins that run's key: a browser that installed
-one `main` build treats the next one as an unverified update and refuses to
-unlock until you clear the site's data and pair again. Do not run `main` for
-users you want to keep; run a release tag.
+run, uses once and deletes. The image is still what CI tested (it contains the
+bundle the `wasm` job built and `image-smoke` served, verified again by the
+Dockerfile), and it is tied to the commit by provenance and an attestation
+(below). Every such bundle says so in its signed manifest: channel
+`ci-ephemeral`, version `0`, and the fingerprint of the throwaway key. The
+page shows "UNRELEASED CI BUILD v0 · throwaway key, not an owner release",
+never "Signed release ... verified".
+
+What a browser does with a second build of the same site (the install is bound
+to the pair channel and signer, whatever the version):
+
+| Installed | Served later | Result |
+|---|---|---|
+| a `main` build | another `main` build (other throwaway key) | **refused.** The tab keeps the build it installed and shows "Another build of this site was offered and not installed". Clear the site's data to switch |
+| a `main` build | an owner release | refused, the same way |
+| an owner release | a `main` build | refused: a throwaway key never replaces an owner release |
+| an owner release | a newer release of the same owner key | installed (version must be higher) |
+
+So a `main` deployment is a place to try a commit, not one to keep users on:
+moving to the next `main` image, or from `main` to a release, needs "Clear site
+data" for the origin (and pairing the vault again). Use a release tag for
+anything you keep.
 
 ### Pin the digest
 
@@ -55,31 +75,39 @@ and build arguments):
 `docker buildx imagetools inspect ghcr.io/5v715/signal-web:v1 --format '{{ json .Provenance }}'`.
 Since the repository is public, each published image also has a GitHub
 artifact attestation (SLSA build provenance), pushed to the registry next to
-the image. Check it with the GitHub CLI (any logged-in account):
+the image. Check it with the GitHub CLI (any logged-in account). Use the exact
+workflow identity and the commit; `--signer-workflow` is a prefix match and
+would also accept look-alikes such as `release.yml.yml`:
 
 ```sh
-# a main image
+# a main image: <commit> is the commit you reviewed (the sha- tag)
 gh attestation verify oci://ghcr.io/5v715/signal-web@sha256:... -R 5V715/signal-web \
-  --signer-workflow 5V715/signal-web/.github/workflows/ci.yml --source-ref refs/heads/main
-# a release image (built from the release-dist/<tag> branch)
+  --cert-identity https://github.com/5V715/signal-web/.github/workflows/ci.yml@refs/heads/main \
+  --source-ref refs/heads/main --source-digest <commit> --deny-self-hosted-runners
+# a release image: built by release.yml from the signed release-dist/<tag> branch;
+# <commit> is that branch's tip (the owner's signature commit), shown in the run
 gh attestation verify oci://ghcr.io/5v715/signal-web@sha256:... -R 5V715/signal-web \
-  --signer-workflow 5V715/signal-web/.github/workflows/release.yml
+  --cert-identity https://github.com/5V715/signal-web/.github/workflows/release.yml@refs/heads/release-dist/<tag> \
+  --source-ref refs/heads/release-dist/<tag> --source-digest <commit> --deny-self-hosted-runners
 ```
 
-What this does and does not protect against: only a push to `main` runs the
-publish job, but GitHub takes the job's workflow from the pushed branch, so
-anyone with write access to the repository could push a branch whose workflow
-publishes an image. The attestation check with `--source-ref refs/heads/main`
-and a digest you checked tie a deployment to a reviewed commit. For release
-images the owner's signature on the bundle is the stronger guarantee: it is
-what browsers verify.
+What this does and does not protect against: GitHub takes a job's workflow from
+the pushed ref, so anyone with write access could push a branch whose workflow
+publishes an image. The exact `--cert-identity` plus `--source-ref` and a
+`--source-digest` you checked tie a deployment to a reviewed commit. For
+release images the owner's signature on the bundle is the stronger guarantee:
+it is what browsers verify, and the owner signs only a bundle whose
+`manifest.json` is attested as built by `release.yml` from the release tag's
+commit (`scripts/sign-release.sh`, [RELEASE.md](RELEASE.md)). This relies on
+the `v*` tag ruleset described there.
 
 ### Package visibility
 
-The repository is public, but the package `ghcr.io/5v715/signal-web` was
-created **private** and stays private until the owner changes its visibility
+The repository is public, but the package `ghcr.io/5v715/signal-web` does not
+exist until the first image is pushed. GitHub **creates it private** on that
+first push, and it stays private until the owner changes its visibility
 (GitHub → the package → *Package settings* → *Change visibility*); making the
-repository public did not change it.
+repository public does not change it.
 
 - **Public package:** no login: `docker pull ghcr.io/5v715/signal-web:v1`.
 - **While it is private:** log in once on the host with a personal access token
@@ -202,6 +230,18 @@ rightmost `X-Forwarded-For` entry instead. Therefore:
 - How the proxies treat a client's own `X-Forwarded-For` depends on their
   version and settings; the relay does not depend on it: it uses only the entry
   the last proxy added. Without a proxy (a trusted LAN), leave the variable off.
+- **Rootless Docker/Podman, and IPv6 clients reaching an IPv4-only container**,
+  often arrive through the userland proxy, so the relay sees a private gateway
+  address and then takes the `X-Forwarded-For` the client sent. Then the limit
+  can be dodged by a header the client chooses. Publish only to the proxy as
+  above, and test with `curl -H 'X-Forwarded-For: 1.2.3.4'` against the
+  published port that nothing but your proxy can reach it.
+- **Proxies in 100.64.0.0/10 (Tailscale, carrier-grade NAT) or link-local
+  addresses** do not count as proxy peers: the relay then ignores the header,
+  and every user behind that proxy shares one per-IP limit of 8.
+
+All of this concerns the per-IP limits only (availability); it never exposes
+data.
 
 The `Origin` check does not depend on any of this: the browser sets `Origin` and
 the proxy passes it through unchanged.
@@ -332,4 +372,4 @@ or origin: create a new vault for the right one.
 On a laptop instead of a phone, the vault repository's `vaultctl` and
 `vault-dev` stand in for the app; see [vault/README.md](vault/README.md).
 
-[android]: https://github.com/5V715/vault/blob/29dc80be786a317f07cc1adbf5ff7da6696c03bc/docs/android.md
+[android]: https://github.com/5V715/vault/blob/ca5b51c1611d3692ce9e7b3e51b52929260ecb37/docs/android.md
