@@ -3,7 +3,8 @@
 This guide is for the owner. A release has three parts: a **bundle** (`dist/`,
 the code browsers run), a **signature** over its manifest (made offline, by you),
 and an **OCI image** (relay + signed bundle) for a Raspberry Pi or any Linux host.
-CI never holds the signing key.
+CI never holds the signing key. Running the image, its reverse proxy and pairing
+it with the vault phone app: [DEPLOY.md](DEPLOY.md).
 
 ## 1. One-time setup
 
@@ -18,53 +19,25 @@ bundles signed by this key.
 
 Allow GitHub Actions to publish packages: in the repository settings, set
 *Actions → General → Workflow permissions* to allow `packages: write`. The
-workflow requests it explicitly. The first push creates `ghcr.io/5v715/signal-web`.
-Make the package public if the Pi pulls it without logging in.
+workflow requests it explicitly. The first push creates `ghcr.io/5v715/signal-web`,
+**private**. Make the package public if the Pi pulls it without logging in
+([DEPLOY.md, "Package visibility"](DEPLOY.md#package-visibility)).
 
-### Vault dependency (private repository)
+The image CI publishes for every push to `main` needs no setup beyond that, but
+a branch named `main` must exist: its `publish-image` job runs only for pushes
+to `refs/heads/main` of `5V715/signal-web`.
+
+### Vault dependency
 
 signal-web uses the vault crates (`vault-proto`, `vault-client`,
 `vault-mailbox`, and in tests `vault-server`, `vault-container`) from the
-private repository `5V715/vault` as git dependencies pinned to one exact
+public repository `5V715/vault` as git dependencies pinned to one exact
 commit: `[workspace.dependencies]` in `Cargo.toml` (`rev = "<full hash>"`,
-never a branch or tag) and `Cargo.lock`. CI fetches them with a **read-only
-deploy key**:
+never a branch or tag) and `Cargo.lock`. Cargo fetches them over plain https:
+no credential is involved in CI, in the image build or on your machine. Job
+`rust` fails unless all five crates name the same 40-character commit in
+`Cargo.toml` and `Cargo.lock`.
 
-- `VAULT_DEPLOY_KEY` (secret in `5V715/signal-web`, *Settings → Secrets and
-  variables → Actions*) holds the private half of an ed25519 key that is a
-  read-only deploy key of `5V715/vault` (*Settings → Deploy keys*, "Allow write
-  access" off). It must be an OpenSSH private key (what `ssh-keygen` writes)
-  or a PKCS#8 PEM private key; the `vault-key` action refuses other formats.
-  It is already set up. To create it again:
-  ```sh
-  ssh-keygen -t ed25519 -N '' -C 'signal-web CI (read-only)' -f /tmp/vault_deploy
-  # vault repo: Settings → Deploy keys → Add: /tmp/vault_deploy.pub, read-only
-  gh secret set VAULT_DEPLOY_KEY -R 5V715/signal-web < /tmp/vault_deploy
-  shred -u /tmp/vault_deploy /tmp/vault_deploy.pub
-  ```
-- Each job loads it with `.github/actions/vault-key`: into an `ssh-agent`
-  from stdin (no file), with GitHub's published SSH host keys pinned in
-  `~/.ssh/known_hosts`, a git rewrite of `https://github.com/5V715/vault` to
-  SSH, and `CARGO_NET_GIT_FETCH_WITH_CLI=true`. A missing secret fails the job
-  with a message pointing here.
-- **The image never sees the key.** The image jobs run `cargo vendor` on the
-  runner (trimmed workspace: relay + signer), then kill the agent and remove the
-  git rewrite, and only then run `docker build`. The Dockerfile builds
-  `--offline` from `vendor/`. Step `image_has_no_vault_key`
-  (`scripts/check-no-vault-key.sh`) fails CI if `docker history --no-trunc`,
-  the image filesystem, `vendor/` or the build logs contain a key-specific
-  line of the key (its lines minus the `-----BEGIN/END` armor and minus the
-  lines a fresh throwaway key of the same type has too, such as the OpenSSH
-  header line). The image and the logs must also contain no
-  `BEGIN OPENSSH PRIVATE KEY` / `BEGIN PRIVATE KEY` marker at all; `vendor/`
-  is exempt from the markers because crates ship test fixture keys. A match
-  prints only file paths. The release workflow builds amd64 locally and scans
-  it, `vendor/` and `dist/` before anything is pushed.
-- **Rotate** (yearly, or at once if it may have leaked): create a new key as
-  above, add it to `5V715/vault` as a read-only deploy key, replace the
-  `VAULT_DEPLOY_KEY` secret, re-run CI on `main` to confirm it is green, then
-  delete the old deploy key from `5V715/vault`. A leaked key gives read access
-  to the vault sources only (never write, never other repositories).
 - **Bump the rev:** push the new commit to `5V715/vault` and wait for its CI.
   Then, in signal-web, replace the `rev` of all five vault crates in
   `Cargo.toml` (one value, the full 40-character hash), run
@@ -73,19 +46,35 @@ deploy key**:
   unexpectedly (`git diff Cargo.lock`). Run the gates (`cargo fmt --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, the UI build and tests) and push; CI must be green
-  including `wasm` and `image-smoke`. If the image build then fails with a
-  vendored checksum error, a new dependency ships a `*.key` file, which
-  `.dockerignore` drops (`**/*.key`): allow that crate's file explicitly
-  there.
-- **Build the image locally:** with access to `5V715/vault` (your SSH key or the
-  deploy key in your agent),
-  ```sh
-  sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml
-  cargo fetch && mkdir -p .cargo && cargo vendor --locked vendor/ > .cargo/config.vendor.toml
-  git checkout Cargo.toml Cargo.lock
-  docker buildx build --platform linux/arm64 -t signal-web:local --load .
-  ```
-  `vendor/` and `.cargo/config.vendor.toml` are git-ignored.
+  including `wasm` and `image-smoke`.
+- **The old deploy key.** While `5V715/vault` was private, CI fetched it with a
+  read-only deploy key held in the secret `VAULT_DEPLOY_KEY`. Nothing uses it
+  any more: delete the secret (*Settings → Secrets and variables → Actions* in
+  `5V715/signal-web`) and the deploy key (*Settings → Deploy keys* in
+  `5V715/vault`).
+
+### Images from main
+
+`ci` builds the image on every push and smoke-tests it (`image-smoke`: amd64,
+started read-only as non-root with `--cap-drop ALL`, then
+`scripts/image-smoke.mjs`: the page and its signed headers, every manifest file
+byte for byte with the manifest signature verified by the service worker's own
+code against the key pinned in `sw.js`, the origin check on `/tunnel` and
+`/mailbox`, and a real two-party mailbox exchange; arm64 and arm/v7 are
+cross-built). A push to `main` whose run passed in every job then publishes
+`ghcr.io/5v715/signal-web:sha-<commit>` and moves `:main` to it if that commit
+is still the tip (`publish-image`), and attests it (`attest-image`).
+
+The bundle in those images is signed with a **throwaway key**: the `wasm` job
+generates a key pair, builds the bundle with the public half pinned in `sw.js`,
+signs it, and uploads only `dist/` and the public key as the artifact `bundle`
+(two days); the private key stays in that job's temp directory and is never
+uploaded. The owner's release key never enters CI, so these images are
+**not** owner-signed releases and must not be mistaken for them: the package
+name is the same, but the label `dev.silas.signal-web.bundle-key` is
+`ci-ephemeral` (releases: `owner`), and a browser that installed one build
+cannot update to the next. Releases are built by `release.yml` from the
+owner-signed `dist/`, not retagged from the `main` image.
 
 ## 2. Cut a release
 
@@ -125,8 +114,10 @@ deploy key**:
    - the branch equals the tag plus `dist/` only;
    - `signer verify dist keys/release.pub` passes;
    - the manifest version matches the tag.
-   It then builds every supported platform (table below) with buildx and pushes
-   `ghcr.io/5v715/signal-web:v1`. It also pushes `:latest`, but only if `v1` is
+   It builds amd64 locally and runs the same smoke test as `ci` against it
+   (with your key), then builds every supported platform (table below) with
+   buildx and pushes `ghcr.io/5v715/signal-web:v1` with BuildKit provenance and
+   a GitHub attestation. It also pushes `:latest`, but only if `v1` is
    the highest release tag, so rebuilding an old release does not move
    `:latest` back. The Dockerfile repeats `signer verify` in its own build
    stage, so an image never contains an unverified bundle. If the image build
@@ -141,101 +132,46 @@ To rebuild a tag's dist, delete the `release-dist/<tag>` branch and re-run the
 ```sh
 scripts/bundle.sh dist 1                                  # needs wasm-pack, node 22, cargo
 cargo run -p signer -- sign dist keys/release.key
-# vendor the relay's dependencies first: "Vault dependency" above
 docker buildx build --platform linux/arm64 -t signal-web:local --load .
 ```
 
+`keys/release.pub` must be the public key that signed `dist/` (the key pinned in
+`dist/sw.js`). The Dockerfile fetches the relay's crates itself, over plain
+https, and checks that trimming the workspace changed nothing in `Cargo.lock`
+but the removal of unused entries. Pass `--build-arg BUNDLE_KEY=owner` for the
+image label.
+
 The Dockerfile builds only the relay. It cross-compiles a static musl binary with
-**cargo-zigbuild** (zig as the linker, pinned via PyPI). All `RUN` steps execute
-on the build host, so no QEMU is needed. It copies the already-signed `dist/` and
-fails unless `signer verify dist keys/release.pub` passes. The final image is
-`FROM scratch`: `/relay`, `/srv/signal-web`, user `65532:65532`, port 8080.
+**cargo-zigbuild** (zig as the linker; both pinned by version and sha256 in
+`tools/release-requirements.txt`). All `RUN` steps execute on the build host, so
+no QEMU is needed. The base image (`rust:1-bookworm`) and the Dockerfile
+frontend are pinned by digest; CI posts a notice when upstream moved
+(`image-smoke`), and the pins are updated on purpose, in a commit. The Dockerfile
+copies the already-signed `dist/` and fails unless
+`signer verify dist keys/release.pub` passes. The final image is `FROM scratch`:
+`/relay`, `/srv/signal-web`, user `65532:65532`, port 8080.
 
 | Docker platform | Rust target | Typical hosts |
 |---|---|---|
 | `linux/amd64` | `x86_64-unknown-linux-musl` | PCs, servers, most VPS |
-| `linux/arm64` | `aarch64-unknown-linux-musl` | Raspberry Pi 3/4/5 (64-bit OS), ARM servers |
-| `linux/arm/v7` | `armv7-unknown-linux-musleabihf` | Raspberry Pi 2/3/4 (32-bit OS) |
-| `linux/arm/v6` | `arm-unknown-linux-musleabihf` | Raspberry Pi Zero / Zero W / 1 |
-| `linux/386` | `i686-unknown-linux-musl` | 32-bit x86 |
-| `linux/ppc64le` | `powerpc64le-unknown-linux-musl` | POWER8+ |
-| `linux/riscv64` | `riscv64gc-unknown-linux-musl` | RISC-V boards |
+| `linux/arm64` | `aarch64-unknown-linux-musl` | Raspberry Pi 3/4/5 and Zero 2 W (64-bit OS), ARM servers |
+| `linux/arm/v7` | `armv7-unknown-linux-musleabihf` | Raspberry Pi 2/3/4/5 and Zero 2 W (32-bit OS) |
 
-`linux/s390x` is **not supported**. `s390x-unknown-linux-musl` is a Rust tier 3
-target, so rustup ships no std for it. A static glibc build would need NSS for
-DNS resolution, which a `scratch` image does not have. CI (`image-smoke`, on
-every push) builds and runs `linux/amd64` and cross-compiles `linux/arm/v6` and
-`linux/riscv64`. The other platforms are first built by the release workflow.
+Not built: `linux/arm/v6` (Pi 1, Zero), `linux/386`, `linux/ppc64le`,
+`linux/riscv64` and `linux/s390x`. A smaller matrix is what CI can build, test
+and publish on every push (`arm/v6` and `riscv64` did cross-build cleanly in CI
+before they were dropped; `386` and `ppc64le` were only ever built by a release).
+One `case` line per platform in the Dockerfile and the platform lists in
+`ci.yml` and `release.yml` bring one back. CI (`image-smoke`, on every
+push) starts the `linux/amd64` image and cross-compiles `linux/arm64` and
+`linux/arm/v7`; there is no QEMU, so the arm images are never run in CI.
 
-## 3. Run on a Raspberry Pi (or any Docker host)
+## 3. Run the image
 
-Docker picks the right image for the host automatically (see the platform table
-above). That covers 64-bit Raspberry Pi OS (`linux/arm64`), 32-bit (`linux/arm/v7`)
-and Pi Zero/1 (`linux/arm/v6`).
-
-```sh
-docker run -d --name signal-web -p 127.0.0.1:8080:8080 --restart unless-stopped \
-  -e RELAY_TRUST_PROXY=true -e RELAY_ALLOWED_ORIGINS=https://signal.example.org \
-  ghcr.io/5v715/signal-web:v1
-```
-
-Browsers register service workers only on **HTTPS** origins (and on
-`http://localhost`), so put a TLS reverse proxy in front. With Caddy, which gets
-certificates automatically:
-
-```
-# /etc/caddy/Caddyfile
-signal.example.org {
-	reverse_proxy 127.0.0.1:8080
-}
-```
-
-Caddy proxies WebSocket upgrades (`/tunnel`) without extra configuration. With
-no `trusted_proxies` set, it replaces any client-sent `X-Forwarded-For`, so
-`RELAY_TRUST_PROXY=true` is safe behind it. Publish the container on
-`127.0.0.1` only, as above, so nobody can bypass the proxy and forge the header.
-On a trusted LAN without a proxy, `docker run -d -p 8080:8080 --restart
-unless-stopped -e RELAY_ALLOWED_ORIGINS=http://localhost:8080
-ghcr.io/5v715/signal-web:v1` works only from `localhost` on that machine. Other
-devices on the LAN need HTTPS.
-
-`RELAY_ALLOWED_ORIGINS` is required. Without it (or with an entry that breaks
-the origin rules) the relay exits at once with status 2 and names the problem
-in `docker logs`; there is no allow-any mode. List the exact page origin the
-browser shows, comma-separated if there are several (e.g. a staging host).
-
-Use one origin per deployment and keep it. Installs are bound to the origin, and
-so is the browser's encrypted store.
-
-### Relay environment variables
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `RELAY_PORT` | `8080` | Listen port |
-| `RELAY_BIND` | `0.0.0.0` | Listen address |
-| `RELAY_STATIC_DIR` | `/srv/signal-web` | Signed bundle directory |
-| `RELAY_ALLOWED_ORIGINS` | **required** | Comma-separated page origins allowed to open `/tunnel` and `/mailbox/<id>`, e.g. `https://signal.example.org`. Each must be `https://host[:port]`, or `http://` only for `localhost`, `127.0.0.1` and `[::1]`; no path, query, fragment or trailing `/` (the vault's app-binding origin rules). They are normalized (lower case, default port dropped) and compared exactly with the browser's `Origin`. A tunnel needs a listed `Origin`; a mailbox request without `Origin` (the native vault) is always allowed. Missing, empty or invalid: the relay does not start. |
-| `RELAY_TRUST_PROXY` | `false` | Use the first `X-Forwarded-For` hop for per-IP limits. Only behind a proxy that overwrites the header. |
-| `RELAY_MAX_TUNNELS_PER_IP` | `8` | Concurrent tunnels per client IP; separately, concurrent vault mailboxes per client IP |
-| `RELAY_MAX_TUNNELS_TOTAL` | `64` | Concurrent tunnels in total; separately, concurrent vault mailboxes in total |
-| `RELAY_MAX_CONNECTIONS` | `256` | Concurrent HTTP connections (tunnels counted separately) |
-| `RELAY_IDLE_TIMEOUT_S` | `120` | Close a tunnel (or a paired vault mailbox) after this many seconds without payload |
-| `RELAY_STATIC_TIMEOUT_S` | `60` | A plain HTTP connection is cut after this many seconds without read or write progress (stalled readers); slow clients that keep reading and reused keep-alive connections are not cut |
-| `RUST_LOG` | `info` | Log filter (payloads are never logged) |
-
-**Tunnels and vault mailboxes have separate connection pools.** The relay
-mounts the `vault-mailbox` crate at `/mailbox/<id>`, and that crate keeps its
-own limits. Both pools use the caps above, so one client IP can hold up to
-`RELAY_MAX_TUNNELS_PER_IP` tunnels *plus* as many mailboxes (16 with the
-defaults), and the relay up to twice `RELAY_MAX_TUNNELS_TOTAL` upgraded
-connections. (Before the vault code moved to its own repository the two
-shared one pool.) Mailbox-only settings keep their built-in values: an
-unpaired mailbox expires after 60 s, at most 32 wait unpaired, frames are
-capped at 64 KiB.
-
-Tunnel destinations are fixed: `chat.signal.org`, `cdn.signal.org`,
-`cdn2.signal.org`, `cdn3.signal.org`, `storage.signal.org`, port 443. Private IP
-addresses are refused.
+Moved to [DEPLOY.md](DEPLOY.md): getting and pinning the image, the reverse
+proxy (Caddy, Traefik), the public origin and `RELAY_ALLOWED_ORIGINS`, every
+relay environment variable, Raspberry Pi platforms, and using the deployment
+with the vault phone app.
 
 ## 4. Release-blocking browser checks
 

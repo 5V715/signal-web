@@ -45,6 +45,7 @@ recovery keys no longer parse. There was no release with real data; create a
 new vault with `vaultctl init --app signal-web --origin ...` and link the
 browser again.
 
-signal-web depends on the vault as pinned git dependencies; see
-`docs/RELEASE.md`, "Vault dependency", for access (deploy key) and how to bump
-the pinned commit.
+signal-web depends on the vault as pinned git dependencies on the public
+repository; see `docs/RELEASE.md`, "Vault dependency", for how to bump the
+pinned commit. To use a deployed signal-web with the vault phone app instead of
+this laptop stand-in, see `docs/DEPLOY.md`.

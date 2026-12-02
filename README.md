@@ -62,27 +62,31 @@ audited.
 | `relay/` | WebSocket-to-TCP relay and static file server |
 | `tools/signer/` | Offline release signer: `keygen`, `manifest`, `sign`, `verify` |
 | `scripts/bundle.sh` | Assembles `dist/` and its manifest |
-| `Dockerfile` | Multi-arch image (7 platforms): static relay + signed bundle, `FROM scratch` |
+| `Dockerfile` | Multi-arch image (amd64, arm64, arm/v7): static relay + signed bundle, `FROM scratch` |
 
 ## Run it
 
-On a Raspberry Pi or any Linux host with Docker. Images are built for amd64, arm64, arm/v7, arm/v6
-(Pi Zero/1), 386, ppc64le and riscv64; s390x is not supported:
+On a Raspberry Pi or any Linux host with Docker. Images are built for amd64,
+arm64 and arm/v7 (Raspberry Pi 2 to 5):
 
 ```sh
 docker run -d -p 127.0.0.1:8080:8080 --restart unless-stopped \
-  -e RELAY_ALLOWED_ORIGINS=https://signal.example.org ghcr.io/5v715/signal-web
+  -e RELAY_TRUST_PROXY=true -e RELAY_ALLOWED_ORIGINS=https://signal.example.org \
+  ghcr.io/5v715/signal-web:v1
 ```
 
 `RELAY_ALLOWED_ORIGINS` is required: the page origin(s) you serve the app from
 (comma-separated; `https://`, or `http://` only for `localhost`, `127.0.0.1`,
 `[::1]`). Without it, or with an invalid entry, the relay refuses to start and
 says why; browsers from any other origin cannot open a tunnel or a vault
-mailbox. Put an HTTPS reverse proxy (e.g. Caddy) in front of it: browsers allow service
-workers only on HTTPS origins and `localhost`. Then open the origin, choose a
-passphrase and scan the QR code with Signal on your phone (*Settings → Linked
-devices*). See [docs/RELEASE.md](docs/RELEASE.md#3-run-on-a-raspberry-pi) for the
-proxy setup and the relay's environment variables.
+mailbox. Put an HTTPS reverse proxy (e.g. Caddy) in front of it: browsers allow
+service workers only on HTTPS origins and `localhost`. Then open the origin,
+pair the page with your vault (the vault phone app), and scan the QR code with
+Signal on your phone (*Settings → Linked devices*).
+[docs/DEPLOY.md](docs/DEPLOY.md) has the image tags (release tags are
+owner-signed; `main` builds are not), digest pinning, the reverse proxy
+examples, every environment variable and the step-by-step pairing with the
+vault app.
 
 ## Build locally
 
@@ -107,7 +111,8 @@ origin and the relay refuses its tunnels (list both if you use both).
 
 ### Test vault
 
-The browser stores nothing; it pairs with a vault (repository `5V715/vault`).
+The browser stores nothing; it pairs with a vault (repository `5V715/vault`:
+the phone app, see [docs/DEPLOY.md](docs/DEPLOY.md#use-it-with-the-vault-phone-app)).
 For a test vault on your laptop, create a container bound to signal-web at the
 origin you open the app from, then serve it with `vault-dev` and paste the
 pairing text from the QR code:
