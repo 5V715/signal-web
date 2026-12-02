@@ -6,6 +6,3 @@ core/pkg/
 ui/build/
 *.key
 keys/*.key
-# `cargo vendor` output for the image build (Dockerfile, docs/RELEASE.md)
-/vendor/
-/.cargo/config.vendor.toml

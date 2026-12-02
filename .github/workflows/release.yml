@@ -9,9 +9,10 @@
 #    `image`: verify, then build and push the multi-arch image (`:latest` only
 #    for the highest release tag). A manual dispatch for an unsigned branch fails.
 #    (Pushes made with GITHUB_TOKEN by job `dist` do not trigger workflows.)
-# Cargo fetches the private vault crates with the read-only deploy key in
-# secret VAULT_DEPLOY_KEY (.github/actions/vault-key). The image job vendors the
-# relay's dependencies on the runner, drops the key, and builds offline.
+# The release image is built here from the owner-signed dist, not retagged from
+# the image CI published for main: that one carries a bundle signed with a
+# throwaway CI key (docs/RELEASE.md, "Images from main"). Every action is pinned
+# by commit SHA; the vault crates (public 5V715/vault) come over plain https.
 name: release
 
 on:
@@ -38,20 +39,17 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-      - uses: arduino/setup-protoc@v3
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
           version: "30.x"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      # After the third-party setup actions, so they never see the agent.
-      - uses: ./.github/actions/vault-key
-        with:
-          key: ${{ secrets.VAULT_DEPLOY_KEY }}
       - name: version from tag
         id: v
         shell: bash
@@ -73,7 +71,7 @@ jobs:
           cargo install wasm-pack --locked
           scripts/bundle.sh dist "${{ steps.v.outputs.version }}"
           sha256sum dist/manifest.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-${{ github.ref_name }}
           path: dist
@@ -82,6 +80,7 @@ jobs:
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           branch="release-dist/$TAG"
@@ -93,7 +92,8 @@ jobs:
           git checkout -q -b "$branch"
           git add -f dist
           git commit -q -m "release $TAG: unsigned dist (manifest.json sha256 $(sha256sum dist/manifest.json | cut -d' ' -f1))"
-          git push origin "HEAD:refs/heads/$branch"
+          # The checkout keeps no credential (persist-credentials: false): push with the job token.
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$branch"
           {
             echo "### $TAG: unsigned dist pushed to \`$branch\`"
             echo
@@ -105,9 +105,12 @@ jobs:
   image:
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-dist/')) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: resolve tag
         id: t
@@ -120,10 +123,11 @@ jobs:
           if [ -n "${INPUT_TAG:-}" ]; then tag=$INPUT_TAG; else tag=${REF_NAME#release-dist/}; fi
           [[ $tag =~ ^v[0-9]+(\.[0-9]+\.[0-9]+)?$ ]] || { echo "bad tag '$tag'"; exit 1; }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: release-dist/${{ steps.t.outputs.tag }}
           fetch-depth: 0
+          persist-credentials: false
       - name: signed?
         id: s
         shell: bash
@@ -168,11 +172,7 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
           if [ "$highest" = "$mine" ]; then echo "tagging :latest"; else echo "not the highest release tag: no :latest"; fi
-      - uses: ./.github/actions/vault-key
-        if: steps.s.outputs.signed == 'true'
-        with:
-          key: ${{ secrets.VAULT_DEPLOY_KEY }}
-      - name: signer verify, vendor dependencies
+      - name: signer verify (trimmed workspace, relay and signer only)
         if: steps.s.outputs.signed == 'true'
         shell: bash
         run: |
@@ -180,49 +180,85 @@ jobs:
           # Same workspace trim as the Dockerfile (core/ pulls libsignal via git; not needed here).
           sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml
           cargo run --quiet -p signer -- verify dist keys/release.pub
-          # The Dockerfile builds offline from vendor/ (incl. the private vault crates).
-          mkdir -p .cargo
-          cargo vendor --locked vendor/ > .cargo/config.vendor.toml
           git checkout Cargo.toml Cargo.lock
-      - uses: ./.github/actions/vault-key
-        if: always()
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.s.outputs.signed == 'true'
         with:
-          cleanup: "true"
-      - uses: docker/setup-buildx-action@v3
+          node-version: 22
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         if: steps.s.outputs.signed == 'true'
       # No QEMU: every RUN stage runs on the build host and cross-compiles; the final stage is scratch.
-      # Before anything is pushed: build amd64 locally and scan it, the vendored
-      # tree and dist/ (the rest of the context is the tagged tree).
-      - uses: docker/build-push-action@v6
+      # Before anything is pushed: build amd64 locally, start it in the published
+      # configuration (read-only, non-root) and run the same smoke test as ci
+      # against the owner-signed bundle.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         if: steps.s.outputs.signed == 'true'
         with:
           context: .
           platforms: linux/amd64
           load: true
           push: false
-          build-args: VERSION=${{ steps.t.outputs.tag }}
+          build-args: |
+            VERSION=${{ steps.t.outputs.tag }}
+            BUNDLE_KEY=owner
           tags: signal-web:release-check
-      - name: image_has_no_vault_key
+      - name: smoke test the release image
         if: steps.s.outputs.signed == 'true'
         shell: bash
-        env:
-          VAULT_DEPLOY_KEY: ${{ secrets.VAULT_DEPLOY_KEY }}
         run: |
-          set -euo pipefail
-          test -z "${SSH_AUTH_SOCK:-}"
-          scripts/check-no-vault-key.sh --image signal-web:release-check --vendor vendor dist
-      - uses: docker/login-action@v3
+          set -euxo pipefail
+          test "$(docker image inspect signal-web:release-check --format '{{.Config.User}}')" = 65532:65532
+          docker run -d --name smoke --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -p 127.0.0.1:8080:8080 -e RELAY_ALLOWED_ORIGINS=https://signal.example -e RELAY_TRUST_PROXY=true signal-web:release-check
+          for _ in $(seq 1 50); do
+            curl -fsS -o /dev/null http://127.0.0.1:8080/healthz && break
+            sleep 0.2
+          done
+          node scripts/image-smoke.mjs --base http://127.0.0.1:8080 --dist dist --pub keys/release.pub --origin https://signal.example
+          docker rm -f smoke
+          scripts/check-image-files.sh signal-web:release-check dist
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: steps.s.outputs.signed == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: push
         if: steps.s.outputs.signed == 'true'
         with:
           context: .
-          # linux/s390x is not supported (see Dockerfile header).
-          platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/arm/v6,linux/386,linux/ppc64le,linux/riscv64
+          # The same platforms as the image CI publishes for main. Not built:
+          # 386, ppc64le, riscv64, arm/v6 (Pi 1, Zero) and s390x (docs/RELEASE.md).
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
           push: true
-          build-args: VERSION=${{ steps.t.outputs.tag }}
+          build-args: |
+            VERSION=${{ steps.t.outputs.tag }}
+            BUNDLE_KEY=owner
+          # Records the exact base-image digests and build arguments.
+          provenance: mode=max
           tags: ${{ steps.tags.outputs.list }}
+
+  # GitHub artifact attestation for the released image; its permissions live
+  # here, not in the job that pushes.
+  attest-image:
+    needs: image
+    if: ${{ needs.image.outputs.digest != '' && !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/5v715/signal-web
+          subject-digest: ${{ needs.image.outputs.digest }}
+          push-to-registry: true

@@ -10,23 +10,21 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
 
-# Cargo fetches the private vault crates (git deps on 5V715/vault) with the
-# read-only deploy key in secret VAULT_DEPLOY_KEY, loaded into an ssh-agent by
-# .github/actions/vault-key (docs/RELEASE.md, "Vault dependency").
+# Every action is pinned by commit SHA (the version is in the comment); no job
+# keeps the checkout token (persist-credentials: false). The vault crates
+# (git dependencies on the public 5V715/vault) are fetched over plain https.
 
 jobs:
   rust:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: arduino/setup-protoc@v3
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
           version: "30.x"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      # After the third-party setup actions, so they never see the agent.
-      - uses: ./.github/actions/vault-key
-        with:
-          key: ${{ secrets.VAULT_DEPLOY_KEY }}
       - name: fmt, clippy, test
         shell: bash
         run: |
@@ -34,30 +32,39 @@ jobs:
           mkdir -p logs
           {
             set -ex
+            # The five vault crates share one full commit hash, in Cargo.toml and in Cargo.lock.
+            rev=$(grep -oE 'github\.com/5V715/vault", rev = "[0-9a-f]{40}"' Cargo.toml | grep -oE '[0-9a-f]{40}' | sort -u)
+            test "$(printf '%s\n' "$rev" | grep -c .)" = 1
+            test "$(grep -c 'github\.com/5V715/vault", rev = ' Cargo.toml)" = 5
+            test "$(grep -c "^source = \"git+https://github.com/5V715/vault?rev=$rev#$rev\"$" Cargo.lock)" = 5
+            if grep '^source = "git+https://github.com/5V715/vault' Cargo.lock | grep -vF "rev=$rev#$rev"; then exit 1; fi
             cargo fmt --check
             cargo clippy --workspace --all-targets --locked -- -D warnings
             cargo test --workspace --locked
           } 2>&1 | tee logs/rust.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: log-rust
           path: logs/rust.log
 
+  # Builds the real release bundle (wasm-pack, ui, service worker) with a
+  # throwaway key, signs and verifies it, runs the bundle tests, and hands the
+  # signed bundle to the image jobs (artifact `bundle`: dist/ and the PUBLIC key
+  # only; the private key stays in this job's temp dir and is never uploaded).
   wasm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-      - uses: arduino/setup-protoc@v3
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
           version: "30.x"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: ./.github/actions/vault-key
-        with:
-          key: ${{ secrets.VAULT_DEPLOY_KEY }}
       - name: build wasm
         shell: bash
         run: |
@@ -82,7 +89,24 @@ jobs:
             find "$RUNNER_TEMP/dist" -type f | sort
             BUNDLE_E2E=1 node --test 'scripts/test/*.test.mjs'
           } 2>&1 | tee logs/wasm.log
-      - uses: actions/upload-artifact@v4
+      - name: stage the signed bundle and its public key (never the private key)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bundle"
+          cp -a "$RUNNER_TEMP/dist" "$RUNNER_TEMP/bundle/dist"
+          cp "$RUNNER_TEMP/k/release.pub" "$RUNNER_TEMP/bundle/release.pub"
+          test "$(wc -c < "$RUNNER_TEMP/bundle/release.pub")" = 32
+          test -f "$RUNNER_TEMP/bundle/dist/manifest.sig"
+          test -z "$(find "$RUNNER_TEMP/bundle" -name '*.key')"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bundle
+          path: ${{ runner.temp }}/bundle
+          include-hidden-files: true # dist/.headers.json
+          if-no-files-found: error
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: log-wasm
@@ -91,15 +115,14 @@ jobs:
   web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       # web/test/verify.test.mjs runs `cargo run -p signer` in the full
-      # workspace, which resolves core's vault crates.
-      - uses: ./.github/actions/vault-key
-        with:
-          key: ${{ secrets.VAULT_DEPLOY_KEY }}
+      # workspace, which resolves core's dependencies (the vault crates over https).
       - name: node tests
         shell: bash
         run: |
@@ -113,87 +136,149 @@ jobs:
             node --test 'ui/test/*.test.mjs'
             scripts/check-sinks.sh
           } 2>&1 | tee logs/web.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: log-web
           path: logs/web.log
 
-  # Builds the real Dockerfile (relay cross-compiled with cargo-zigbuild) for
-  # amd64 (loaded and smoke-tested) and arm/v6 + riscv64 (cross-compile only;
-  # no QEMU: every RUN runs on the host, the final stage is scratch), using a
-  # throwaway key and a stub signed dist. Nothing is pushed.
-  # The relay's dependencies (incl. the private vault crates) are vendored on
-  # the runner with the deploy key; the agent is gone and the git rewrite
-  # removed before `docker build`, which runs offline from vendor/.
+  # Builds the real Dockerfile (relay cross-compiled with cargo-zigbuild) around
+  # the bundle the `wasm` job signed with its throwaway key: amd64 is loaded and
+  # smoke-tested in the published configuration (read-only, as non-root, all
+  # capabilities dropped, RELAY_ALLOWED_ORIGINS=https://signal.example,
+  # RELAY_TRUST_PROXY=true) by scripts/image-smoke.mjs; arm64 and arm/v7 are
+  # cross-built (no QEMU: every RUN runs on the host, the final stage is
+  # scratch). Nothing is pushed and no registry is logged in to.
   image-smoke:
+    needs: wasm
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: ./.github/actions/vault-key
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          key: ${{ secrets.VAULT_DEPLOY_KEY }}
-      - name: stub dist and vendor dependencies (with the deploy key)
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: pinned base images still current? (notice only)
+        # A Docker Hub hiccup or rate limit must not block the image tests.
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The Dockerfile pins the base image and the frontend by digest. This
+          # only reports when upstream moved, so the pins get updated on purpose
+          # (CI never follows a floating tag on its own).
+          while read -r pinned; do
+            ref=${pinned%@*}
+            now="sha256:$(docker buildx imagetools inspect --raw "$ref" | sha256sum | cut -d' ' -f1)"
+            if [ "$now" != "${pinned#*@}" ]; then
+              echo "::notice::newer base image: $ref is now $now (pinned ${pinned#*@})"
+            fi
+          done < <(grep -hoE '(docker/dockerfile|rust):[^@ ]+@sha256:[0-9a-f]{64}' Dockerfile | sort -u)
+      - name: publish-image needs every other job
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A job missing from publish-image's `needs` would not block publishing.
+          # Any key at two spaces under `jobs:` is a job (quotes and comments
+          # stripped); the needs list must be a block list of the same names.
+          f=.github/workflows/ci.yml
+          jobs=$(awk '/^jobs:/{j=1; next} j && /^[^ #]/{exit} j && /^  [^ #]/{l=$0; sub(/^  /,"",l); sub(/[ \t]*:.*/,"",l); gsub(/["\047]/,"",l); print l}' "$f" | grep -vxE 'publish-image|attest-image' | sort)
+          needs=$(awk '/^  publish-image:/{p=1; next} p && /^    needs:/{n=1; next} n && /^      - /{l=$0; sub(/^      - /,"",l); sub(/[ \t]*#.*/,"",l); gsub(/["\047 \t]/,"",l); print l; next} n{exit}' "$f" | sort)
+          count=$(printf '%s\n' "$jobs" | grep -c .)
+          if [ "$count" -lt 5 ]; then
+            echo "::error::found only $count jobs in $f; the job parser is out of date"
+            exit 1
+          fi
+          if [ "$jobs" != "$needs" ]; then
+            echo "::error::publish-image needs must list exactly the other jobs"
+            diff <(echo "$jobs") <(echo "$needs") || true
+            exit 1
+          fi
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bundle
+          path: bundle
+      - name: place the signed bundle and its public key in the build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(find bundle -name '*.key')"
+          test ! -e dist
+          mv bundle/dist dist
+          mkdir -p keys
+          mv -f bundle/release.pub keys/release.pub
+          test "$(wc -c < keys/release.pub)" = 32
+          test -f dist/manifest.sig -a -f dist/.headers.json
+      - name: build (amd64) and start in the published configuration
         shell: bash
         run: |
           set -eo pipefail
           mkdir -p logs
           {
             set -ex
-            # Same workspace trim as the Dockerfile: no core/ (libsignal git) needed for the signer and relay.
-            sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml
-            mkdir -p keys dist
-            test ! -e keys/release.pub
-            cargo run --quiet -p signer -- keygen keys/release
-            echo '<!doctype html><title>smoke</title>' > dist/index.html
-            printf '%s' '{"Content-Security-Policy":"default-src '"'"'none'"'"'","Cross-Origin-Embedder-Policy":"require-corp","Cross-Origin-Opener-Policy":"same-origin"}' > dist/.headers.json
-            cargo run --quiet -p signer -- manifest dist --version 1
-            cargo run --quiet -p signer -- sign dist keys/release.key
-            # Every crate the image build needs, from the trimmed lock (pruned by the runs above).
-            mkdir -p .cargo
-            cargo vendor --locked vendor/ > .cargo/config.vendor.toml
-            cat .cargo/config.vendor.toml
-            git checkout Cargo.toml Cargo.lock
+            docker buildx build --progress=plain --platform linux/amd64 --load \
+              --build-arg VERSION="$GITHUB_SHA" --build-arg BUNDLE_KEY=ci-ephemeral -t signal-web:smoke .
+            test "$(docker image inspect signal-web:smoke --format '{{.Config.User}}')" = 65532:65532
+            test "$(docker image inspect signal-web:smoke --format '{{json .Config.Entrypoint}}')" = '["/relay"]'
+            test "$(docker image inspect signal-web:smoke --format '{{index .Config.Labels "dev.silas.signal-web.bundle-key"}}')" = ci-ephemeral
+            docker image inspect signal-web:smoke --format '{{json .Config.Labels}}'
+            # Without RELAY_ALLOWED_ORIGINS (or with an invalid entry) the relay
+            # refuses to start: exit 2, and the message names the variable.
+            set +e
+            docker run --rm --read-only signal-web:smoke > logs/no-origin.txt 2>&1
+            code=$?
+            docker run --rm --read-only -e RELAY_ALLOWED_ORIGINS=http://signal.example signal-web:smoke > logs/bad-origin.txt 2>&1
+            bad=$?
+            set -e
+            cat logs/no-origin.txt logs/bad-origin.txt
+            test "$code" = 2
+            grep -q 'RELAY_ALLOWED_ORIGINS is required' logs/no-origin.txt
+            test "$bad" = 2
+            grep -q 'invalid RELAY_ALLOWED_ORIGINS entry' logs/bad-origin.txt
+            docker run -d --name smoke --read-only --cap-drop ALL --security-opt no-new-privileges \
+              -p 127.0.0.1:8080:8080 -e RELAY_ALLOWED_ORIGINS=https://signal.example -e RELAY_TRUST_PROXY=true signal-web:smoke
+            for _ in $(seq 1 50); do
+              curl -fsS -o /dev/null http://127.0.0.1:8080/healthz && break
+              sleep 0.2
+            done
+            docker logs smoke
+            docker logs smoke 2>&1 | grep -qF '["https://signal.example"]'
+            test "$(docker inspect smoke --format '{{.HostConfig.ReadonlyRootfs}}')" = true
+            # The process runs as 65532, not root: every process must be uid 65532.
+            docker top smoke -o pid,uid,comm
+            test "$(docker top smoke -o pid,uid | tail -n +2 | awk '{ print $2 }' | sort -u)" = 65532
           } 2>&1 | tee logs/image-smoke.log
-      - uses: ./.github/actions/vault-key
-        if: always()
-        with:
-          cleanup: "true"
-      - name: build and run image
+      - name: image_smoke (page, signed headers, bundle, relay, origin check)
         shell: bash
         run: |
           set -eo pipefail
           {
             set -ex
-            test -z "${SSH_AUTH_SOCK:-}"
-            docker buildx build --platform linux/amd64 --load -t signal-web:smoke .
-            docker image inspect signal-web:smoke --format '{{.Config.User}} {{.Config.Entrypoint}} {{json .Config.Labels}}'
-            # Without RELAY_ALLOWED_ORIGINS the relay refuses to start (exit 2, names the variable).
-            set +e
-            docker run --name unconfigured signal-web:smoke > unconfigured.log 2>&1
-            rc=$?
-            set -e
-            cat unconfigured.log
-            docker rm -f unconfigured
-            test "$rc" = 2
-            grep -q 'RELAY_ALLOWED_ORIGINS is required' unconfigured.log
-            docker run -d --name smoke -p 8080:8080 -e RELAY_ALLOWED_ORIGINS=https://smoke.example signal-web:smoke
-            sleep 2
+            node scripts/image-smoke.mjs --base http://127.0.0.1:8080 --dist dist --pub keys/release.pub --origin https://signal.example
+            # Still up, still read-only, nothing dialled out of the allowlist.
+            test "$(docker inspect smoke --format '{{.State.Running}}')" = true
             docker logs smoke
-            docker logs smoke 2>&1 | grep -qF '["https://smoke.example"]'
-            curl -fsS -D - -o /dev/null http://127.0.0.1:8080/ | tee headers.txt
-            grep -qi '^cross-origin-opener-policy: same-origin' headers.txt
-            curl -fsS -o /dev/null http://127.0.0.1:8080/manifest.sig
-            test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/tunnel)" = 400
-            # The mounted vault mailbox answers (400: not a WebSocket upgrade).
-            test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/mailbox/0123456789abcdef0123456789abcdef)" = 400
-            # A WebSocket upgrade from an unlisted Origin is refused on both routes.
-            ws=(-H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H 'Origin: https://evil.example')
-            test "$(curl -s -o /dev/null -w '%{http_code}' "${ws[@]}" 'http://127.0.0.1:8080/tunnel?host=chat.signal.org&port=443')" = 403
-            test "$(curl -s -o /dev/null -w '%{http_code}' "${ws[@]}" http://127.0.0.1:8080/mailbox/0123456789abcdef0123456789abcdef)" = 403
             docker rm -f smoke
+          } 2>&1 | tee -a logs/image-smoke.log
+      - name: image_has_only_the_bundle (no key, nothing else in the image)
+        shell: bash
+        run: |
+          set -eo pipefail
+          {
+            set -ex
+            scripts/check-image-files.sh signal-web:smoke dist
+          } 2>&1 | tee -a logs/image-smoke.log
+      - name: cross-build arm64 and arm/v7
+        shell: bash
+        run: |
+          set -eo pipefail
+          {
+            set -ex
+            docker buildx build --progress=plain --platform linux/arm64,linux/arm/v7 \
+              --build-arg BUNDLE_KEY=ci-ephemeral --output type=cacheonly .
           } 2>&1 | tee -a logs/image-smoke.log
       - name: tampered dist is refused
         shell: bash
@@ -209,30 +294,13 @@ jobs:
             tail -n 30 tamper.log
             grep -q 'verification failed: hash mismatch: index.html' tamper.log
           } 2>&1 | tee -a logs/image-smoke.log
-      - name: cross-build arm/v6 and riscv64
-        shell: bash
-        run: |
-          set -eo pipefail
-          {
-            set -ex
-            echo '<!doctype html><title>smoke</title>' > dist/index.html # undo the tampering: signature matches again
-            docker buildx build --progress=plain --platform linux/arm/v6,linux/riscv64 --output type=cacheonly .
-          } 2>&1 | tee -a logs/image-smoke.log
-      # No deploy key in the image layers, the image filesystem, the vendored
-      # tree or the build logs: no key-specific line of the key anywhere, no
-      # private key marker outside vendor/ (crates ship fixture keys). Runs
-      # last, so the log covers every build.
-      - name: image_has_no_vault_key
-        shell: bash
-        env:
-          VAULT_DEPLOY_KEY: ${{ secrets.VAULT_DEPLOY_KEY }}
-        run: scripts/check-no-vault-key.sh --image signal-web:smoke --vendor vendor logs/image-smoke.log tamper.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: log-image-smoke
           path: logs/image-smoke.log
 
+  # Commits the job logs to the ci-logs branch (readable without a login).
   logs:
     needs: [rust, wasm, web, image-smoke]
     if: always()
@@ -240,10 +308,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 1
-      - uses: actions/download-artifact@v4
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: log-*
           path: artifacts
@@ -299,3 +368,134 @@ jobs:
           done
           echo "failed to push ci-logs after 5 attempts"
           exit 1
+
+  # Publishes the signal-web image (docs/RELEASE.md, "Images from main") for
+  # amd64, arm64 and arm/v7 from a push to main, after every other job of this
+  # run passed (image-smoke checks that `needs` lists them all). Pull requests,
+  # other branches and tags never reach it. The image is the Dockerfile around
+  # the bundle the `wasm` job built, tested and signed with a throwaway key,
+  # downloaded from this run's artifact `bundle` (the same bytes image-smoke
+  # ran; the Dockerfile verifies the signature again). Pushes sha-<commit>;
+  # then moves `main` to it only if this commit is still the tip of main at
+  # that moment. No concurrency lock: a lock lets GitHub cancel a newer pending
+  # publish. Not signed by the owner: the owner's release key never enters CI
+  # (release images come from release.yml).
+  publish-image:
+    needs:
+      - rust
+      - wasm
+      - web
+      - image-smoke
+      - logs
+    if: github.repository == '5V715/signal-web' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      # ghcr.io names must be lower case.
+      IMAGE: ghcr.io/5v715/signal-web
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bundle
+          path: bundle
+      - name: place the signed bundle and its public key in the build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(find bundle -name '*.key')"
+          test ! -e dist
+          mv bundle/dist dist
+          mkdir -p keys
+          mv -f bundle/release.pub keys/release.pub
+          test "$(wc -c < keys/release.pub)" = 32
+          test -f dist/manifest.sig -a -f dist/.headers.json
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: build and push (amd64, arm64, arm/v7)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
+          build-args: |
+            VERSION=${{ github.sha }}
+            BUNDLE_KEY=ci-ephemeral
+          # Records the exact base-image digests and build arguments.
+          provenance: mode=max
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=signal-web
+            org.opencontainers.image.description=signal-web relay and bundle signed with a CI throwaway key (main build; releases are owner-signed)
+            org.opencontainers.image.licenses=AGPL-3.0-only
+      - name: move main to this image if still the tip of main
+        id: main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # Checked right before retagging, after the (long) build: an older
+          # commit finishing late never moves `main` backwards.
+          tip=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)
+          [ -n "$tip" ] || { echo "::error::cannot read the tip of main"; exit 1; }
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            docker buildx imagetools create -t "${IMAGE}:main" "${IMAGE}@${DIGEST}"
+            echo "moved=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::${GITHUB_SHA} is no longer the tip of main (${tip}); :main not moved"
+            echo "moved=no" >> "$GITHUB_OUTPUT"
+          fi
+      - name: summary
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          MOVED: ${{ steps.main.outputs.moved }}
+        run: |
+          {
+            echo "### signal-web (main build)"
+            echo
+            echo "- digest: \`${IMAGE}@${DIGEST}\`"
+            echo "- tags: \`${IMAGE}:sha-${GITHUB_SHA}\`; \`:main\` moved: ${MOVED}"
+            echo "- platforms: linux/amd64, linux/arm64, linux/arm/v7 (only amd64 is smoke-tested; the arm images are the same cross-build)"
+            echo "- bundle signed with a throwaway CI key (public key, base64: \`$(base64 -w0 keys/release.pub)\`); the private key was discarded with the runner. Not an owner-signed release: browsers that installed an earlier build refuse this one's updates (docs/RELEASE.md, \"Images from main\")."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # GitHub artifact attestation for the published image. Its permissions live
+  # here, not in the publishing job.
+  attest-image:
+    needs: publish-image
+    if: ${{ !github.event.repository.private && github.repository == '5V715/signal-web' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/5v715/signal-web
+          subject-digest: ${{ needs.publish-image.outputs.digest }}
+          push-to-registry: true
