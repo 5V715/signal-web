@@ -140,7 +140,38 @@ async function fill(cache, fetchFn, manifest, manifestBytes, sig) {
  * Re-installing an already pinned version is allowed only when the signed
  * manifest hashes to the pinned manifestSha256 and the cache is damaged.
  */
-export async function installRelease({ fetchFn, caches, meta, publicKeyB64, locks }) {
+export async function installRelease(deps) {
+  const { meta } = deps;
+  // Remember why an install was refused, so the page can tell a build from
+  // another signer or channel (a warning) from an ordinary failure (network,
+  // storage, a bad signature). Recording is best effort: it never hides the error.
+  const record = async (refusal) => {
+    try {
+      const state = await meta.get();
+      if ((state.refusal ?? null) === null && refusal === null) return;
+      await meta.set({ ...state, refusal });
+    } catch { /* storage trouble: the install error is what matters */ }
+  };
+  try {
+    const r = await installReleaseInner(deps);
+    await record(null);
+    return r;
+  } catch (e) {
+    await record(e instanceof SignerMismatch ? { channel: e.channel, signer: e.signer } : null);
+    throw e;
+  }
+}
+
+/** A validly signed build from another signer or channel than the installed one. */
+class SignerMismatch extends Error {
+  constructor(message, channel, signer) {
+    super(message);
+    this.channel = channel;
+    this.signer = signer;
+  }
+}
+
+async function installReleaseInner({ fetchFn, caches, meta, publicKeyB64, locks }) {
   const pubKey = decodePublicKey(publicKeyB64); // throws first: no network on placeholder
   return withLock(locks, async () => {
     const [manifestBytes, sig] = await Promise.all([
@@ -165,8 +196,10 @@ export async function installRelease({ fetchFn, caches, meta, publicKeyB64, lock
     // version; the page keeps running what the user installed and says so.
     for (const p of [state.current, state.staged]) {
       if (p && (p.channel !== pin.channel || p.signer !== pin.signer)) {
-        throw new Error(
+        throw new SignerMismatch(
           `this site now serves a ${pin.channel} build from another signer than the installed ${p.channel ?? "?"} build; not installed`,
+          pin.channel,
+          pin.signer,
         );
       }
     }

@@ -14,11 +14,15 @@ export interface Manifest {
 export function requestManifests(
   worker: ServiceWorker,
   opts?: { timeoutMs?: number },
-): Promise<{ current: Manifest; staged: Manifest | null }>;
+): Promise<{ current: Manifest; staged: Manifest | null; refusal: { channel: "release" | "ci-ephemeral"; signer: string } | null }>;
 
 export function watchServiceWorker(
   registration: ServiceWorkerRegistration,
   manifest: Manifest,
   onAlert: (alert: { type: "integrity-alert" }) => void,
-  opts?: { extraManifests?: () => Promise<Manifest[]>; onRefused?: () => void },
+  opts?: {
+    extraManifests?: () => Promise<Manifest[]>;
+    refusalInfo?: () => Promise<{ channel: "release" | "ci-ephemeral"; signer: string } | null>;
+    onRefused?: (why: { kind: "failed" } | { kind: "mismatch"; channel: "release" | "ci-ephemeral"; signer: string }) => void;
+  },
 ): void;

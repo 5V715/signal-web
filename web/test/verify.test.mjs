@@ -178,6 +178,49 @@ test("sw_watch_refused_install_calls_onRefused", async () => {
   assert.equal(refused, 1);
 });
 
+function refusedWatcher(refusalInfo) {
+  const worker = Object.assign(new EventTarget(), { scriptURL: "https://x.test/sw.js", state: "installing" });
+  const reg = new EventTarget(); reg.installing = worker;
+  const got = [];
+  const done = new Promise((res) => watchServiceWorker(reg, { files: { "sw.js": "0".repeat(64) } }, () => assert.fail("no alert"), {
+    fetchFn: async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(1) }),
+    onRefused: (why) => got.push(why), refusalInfo, onChecked: res,
+  }));
+  return { worker, done, got };
+}
+
+test("sw_watch_refusal_with_a_recorded_mismatch_is_reported_as_a_mismatch", async () => {
+  const offered = { channel: "release", signer: "ab".repeat(32) };
+  const w = refusedWatcher(async () => offered);
+  await new Promise((r) => setTimeout(r, 10));
+  w.worker.state = "redundant"; w.worker.dispatchEvent(new Event("statechange"));
+  await w.done;
+  assert.deepEqual(w.got, [{ kind: "mismatch", ...offered }]);
+});
+
+test("sw_watch_refusal_without_a_recorded_mismatch_is_a_plain_failure", async () => {
+  for (const info of [async () => null, async () => { throw new Error("sw gone"); }, undefined]) {
+    const w = refusedWatcher(info);
+    await new Promise((r) => setTimeout(r, 10));
+    w.worker.state = "redundant"; w.worker.dispatchEvent(new Event("statechange"));
+    await w.done;
+    assert.deepEqual(w.got, [{ kind: "failed" }]);
+  }
+});
+
+test("requestManifests_passes_the_recorded_refusal_through_and_validates_it", async () => {
+  const { priv } = await newKeypair();
+  const a = await makeRelease(priv, { "sw.js": "1" }, 1);
+  const buf = (u) => u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength);
+  const ask = (refusal) => requestManifests({ postMessage(_m, [port]) { port.postMessage({ current: buf(a.manifestBytes), staged: null, refusal }); } });
+  const ok = { channel: "ci-ephemeral", signer: "ab".repeat(32) };
+  assert.deepEqual((await ask(ok)).refusal, ok);
+  assert.equal((await ask(undefined)).refusal, null);
+  for (const bad of [{ channel: "x", signer: ok.signer }, { channel: "release", signer: "nothex" }, "boom", 5]) {
+    assert.equal((await ask(bad)).refusal, null, JSON.stringify(bad));
+  }
+});
+
 test("parseManifest_requires_a_known_channel_and_a_signer_digest", async () => {
   const { priv } = await newKeypair();
   const r = await makeRelease(priv, { "a": "x" }, 1);

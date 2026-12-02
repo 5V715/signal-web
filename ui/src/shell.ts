@@ -5,7 +5,7 @@
 import { acquireConnectionLock } from "./lock.mjs";
 import { requestManifests, watchServiceWorker } from "./verify.mjs";
 import { RENDERER_SRCDOC } from "./renderer-bundle.js";
-import type { Channel, ShellCommand, ViewUpdate } from "./protocol.js";
+import type { BuildRefusal, Channel, ShellCommand, ViewUpdate } from "./protocol.js";
 import { startShell, type RendererPort, type ShellEnv, type WorkerPort } from "./shell-app.js";
 
 interface TrustedHtmlPolicy { createHTML(s: string): unknown }
@@ -90,22 +90,29 @@ function spawnWorker(onEvent: (data: unknown) => void): WorkerPort {
   };
 }
 
-async function checkIntegrity(onAlert: () => void, onRefused: () => void): Promise<{ version: number; channel: Channel }> {
+async function checkIntegrity(
+  onAlert: () => void,
+  onRefused: (why: BuildRefusal) => void,
+): Promise<{ version: number; channel: Channel; signer: string; refused?: BuildRefusal }> {
   const sw = navigator.serviceWorker;
   // Not controlled (e.g. Shift+Reload, or SW unsupported): code is unverified.
   if (!sw?.controller) throw new Error("page is not controlled by the verifying service worker");
-  const { current } = await requestManifests(sw.controller);
+  const { current, refusal } = await requestManifests(sw.controller);
   const reg = await sw.getRegistration();
   if (!reg) throw new Error("no service worker registration");
   watchServiceWorker(reg, current, () => onAlert(), {
     onRefused,
+    // Only the service worker knows whether an install was refused for another signer/channel.
+    refusalInfo: async () => (await requestManifests(reg.active ?? sw.controller!)).refusal,
     extraManifests: async () => {
       if (!reg.active) return [];
       const { staged } = await requestManifests(reg.active);
       return staged ? [staged] : [];
     },
   });
-  return { version: current.version, channel: current.channel };
+  // A mismatch recorded before this page loaded (a periodic update check) is shown too.
+  const refused: BuildRefusal | undefined = refusal ? { kind: "mismatch", ...refusal } : undefined;
+  return { version: current.version, channel: current.channel, signer: current.signer, ...(refused ? { refused } : {}) };
 }
 
 function browserName(ua: string): string {

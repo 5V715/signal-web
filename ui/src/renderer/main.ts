@@ -10,7 +10,7 @@
 
 import {
   parseViewUpdate,
-  type Channel, type CloseReason, type Conversation, type Message, type Notice, type RendererAction, type Screen, type ViewUpdate,
+  type BuildRefusal, type Channel, type CloseReason, type Conversation, type Message, type Notice, type RendererAction, type Screen, type ViewUpdate,
 } from "../protocol.js";
 import { el, renderConversationRow, renderMessage, renderQr } from "./render.js";
 import { safeText } from "./text.js";
@@ -25,7 +25,8 @@ interface RendererState {
   safety: Set<string>;
   release: number | null;
   channel: Channel | null;
-  refused: boolean;
+  signer: string | null;
+  refused: BuildRefusal | null;
   connection: "connecting" | "online" | "offline";
   linkStatus: "idle" | "waiting" | "error";
   qr: boolean[][] | null;
@@ -71,11 +72,29 @@ const CLOSED_TEXT: Record<CloseReason, string> = {
 /** Close reasons shown as errors (the rest as warnings). */
 const ERR_REASONS: ReadonlySet<CloseReason> = new Set<CloseReason>(["denied", "failed", "wrongApp"]);
 
+const short = (fp: string | null): string => (fp ? fp.slice(0, 12) : "unknown");
+
+/**
+ * What the page says about a refused update. On an owner-release install a
+ * signer/channel mismatch is a WARNING: clearing the site's data would install
+ * whatever this server offers, so it is never suggested. Only a CI-build install
+ * (a throwaway key, nothing to protect) is told how to switch.
+ */
+function refusalText(r: BuildRefusal, channel: Channel | null, installed: string | null): string {
+  if (r.kind === "failed") {
+    return "An update could not be installed (network, storage or verification problem). Your installed version keeps running. This message is no reason to clear this site's data.";
+  }
+  if (channel === "ci-ephemeral") {
+    return "Another build of this site was offered and not installed; this tab keeps the build you installed. Clear this site's data to switch.";
+  }
+  return `WARNING: this server is offering code signed by a different key (${r.channel} build, signer ${short(r.signer)}) than the one this app was installed with (signer ${short(installed)}). Your installed version keeps running. Do not clear this site's data unless you trust that signer: clearing it would install whatever this server serves. Compare the signer above with the fingerprint the owner published (docs/DEPLOY.md).`;
+}
+
 export function startRenderer(win: RendererWindow, doc: Document): RendererHandle {
   let port: MessagePort | null = null;
   const st: RendererState = {
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
-    release: null, channel: null, refused: false, connection: "connecting", linkStatus: "idle", qr: null, search: "",
+    release: null, channel: null, signer: null, refused: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
     pair: { ...PAIR_START },
   };
   const root = el("div", "app", "", doc);
@@ -99,8 +118,9 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   function footerText(): string {
     const v = st.release === null ? "" : ` v${st.release}`;
     // Never "Signed release ... verified" for a CI build: its key is thrown away.
-    if (st.channel === "ci-ephemeral") return `UNRELEASED CI BUILD${v} · throwaway key, not an owner release`;
-    return `Signed release${v} · verified`;
+    const sig = st.signer ? ` · signer ${short(st.signer)}` : "";
+    if (st.channel === "ci-ephemeral") return `UNRELEASED CI BUILD${v} · throwaway key, not an owner release${sig}`;
+    return `Signed release${v} · verified${sig}`;
   }
 
   function refreshBuild(): void {
@@ -108,9 +128,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     if (st.channel === "ci-ephemeral") {
       parts.push("Unreleased CI build: signed with a throwaway key, not by the owner. Do not use it for real accounts.");
     }
-    if (st.refused) {
-      parts.push("Another build of this site was offered and not installed; this tab keeps the build you installed. Clear this site's data to switch.");
-    }
+    if (st.refused) parts.push(refusalText(st.refused, st.channel, st.signer));
     banner.textContent = parts.join(" ");
     banner.hidden = parts.length === 0;
     if (ui.footer) ui.footer.textContent = footerText();
@@ -490,10 +508,11 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       case "release":
         st.release = u.version;
         st.channel = u.channel;
+        st.signer = u.signer;
         refreshBuild();
         return;
       case "buildRefused":
-        st.refused = true;
+        st.refused = u.kind === "mismatch" ? { kind: "mismatch", channel: u.channel, signer: u.signer } : { kind: "failed" };
         refreshBuild();
         return;
       case "qr":

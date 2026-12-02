@@ -73,9 +73,14 @@ export type ViewUpdate =
   | { t: "error"; where: ErrorWhere; code: ErrorCode; message: string }
   | { t: "identityChanged"; convId: string }
   | { t: "connection"; state: "connecting" | "online" | "offline" }
-  | { t: "release"; version: number; channel: Channel }
-  /** The browser was offered a build from another signer or channel and refused it; this tab keeps the installed one. */
-  | { t: "buildRefused" }
+  | { t: "release"; version: number; channel: Channel; signer: string }
+  /**
+   * An update was refused and this tab keeps the installed build. "mismatch": the
+   * service worker recorded a validly signed build from another signer/channel
+   * (`channel`/`signer` are the offered build's); "failed": any other install
+   * failure (network, storage, verification).
+   */
+  | ({ t: "buildRefused" } & BuildRefusal)
   /** Shell-issued, fixed-text notice for the current screen (never worker data). */
   | { t: "notice"; notice: Notice };
 
@@ -83,6 +88,8 @@ export type ViewUpdate =
 export type Notice = "unlinked";
 
 /** Who signed the running bundle: the owner (`release`) or CI with a throwaway key (`ci-ephemeral`). */
+/** Why an update was refused; see ViewUpdate "buildRefused". */
+export type BuildRefusal = { kind: "failed" } | { kind: "mismatch"; channel: Channel; signer: string };
 export type Channel = "release" | "ci-ephemeral";
 
 type Forwarded = Extract<ViewUpdate, {
@@ -183,6 +190,12 @@ const WHERES = ["link", "send", "core"] as const;
 const CODES = ["failed"] as const;
 const NOTICES = ["unlinked"] as const;
 const CHANNELS = ["release", "ci-ephemeral"] as const;
+
+/** A signer fingerprint: 64 lowercase hex characters (SHA-256 of the release key). */
+function hex64(o: Rec, k: string): string | null {
+  const v = o[k];
+  return typeof v === "string" && /^[0-9a-f]{64}$/.test(v) ? v : null;
+}
 
 export function parseConversation(x: unknown): Conversation | null {
   const o = rec(x);
@@ -356,9 +369,15 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
   if (t === "release") {
     const version = ts(o, "version");
     const channel = oneOf(o, "channel", CHANNELS);
-    return version !== null && channel ? { t, version, channel } : null;
+    const signer = hex64(o, "signer");
+    return version !== null && channel && signer ? { t, version, channel, signer } : null;
   }
-  if (t === "buildRefused") return { t };
+  if (t === "buildRefused") {
+    if (o.kind === "failed") return { t, kind: "failed" };
+    const channel = oneOf(o, "channel", CHANNELS);
+    const signer = hex64(o, "signer");
+    return o.kind === "mismatch" && channel && signer ? { t, kind: "mismatch", channel, signer } : null;
+  }
   if (t === "notice") {
     const notice = oneOf(o, "notice", NOTICES);
     return notice ? { t, notice } : null;

@@ -191,13 +191,13 @@ test("unlinked_notice_is_shown_on_the_pair_screen", () => {
 test("ci_build_is_labelled_unmistakably_and_never_called_a_signed_release", () => {
   const rel = renderer();
   rel.h.apply({ t: "screen", screen: "pair" });
-  rel.h.apply({ t: "release", version: 3, channel: "release" });
+  rel.h.apply({ t: "release", version: 3, channel: "release", signer: SIG });
   assert.match(text(rel.document), /Signed release v3 · verified/);
   assert.doesNotMatch(text(rel.document), /CI build|throwaway/);
 
   const ci = renderer();
   ci.h.apply({ t: "screen", screen: "pair" });
-  ci.h.apply({ t: "release", version: 0, channel: "ci-ephemeral" });
+  ci.h.apply({ t: "release", version: 0, channel: "ci-ephemeral", signer: SIG });
   const t = text(ci.document);
   assert.match(t, /UNRELEASED CI BUILD v0 · throwaway key, not an owner release/);
   assert.match(t, /Unreleased CI build: signed with a throwaway key, not by the owner/);
@@ -211,16 +211,58 @@ test("ci_build_is_labelled_unmistakably_and_never_called_a_signed_release", () =
   assert.doesNotMatch(text(ci.document), /Signed release/);
 });
 
-test("refused_build_notice_is_shown_for_both_channels", () => {
+const SIG = "ab12cd34ef56" + "0".repeat(52);
+const OTHER = "99aa88bb77cc" + "1".repeat(52);
+const bannerOf = (document) => elements(document.body).find((e) => e.className === "build-banner");
+
+test("footer_shows_the_installed_signer_and_channel", () => {
+  const rel = renderer();
+  rel.h.apply({ t: "screen", screen: "pair" });
+  rel.h.apply({ t: "release", version: 3, channel: "release", signer: SIG });
+  assert.match(text(rel.document), /Signed release v3 · verified · signer ab12cd34ef56/);
+  const ci = renderer();
+  ci.h.apply({ t: "screen", screen: "pair" });
+  ci.h.apply({ t: "release", version: 0, channel: "ci-ephemeral", signer: SIG });
+  assert.match(text(ci.document), /UNRELEASED CI BUILD v0 · throwaway key, not an owner release · signer ab12cd34ef56/);
+});
+
+test("release_install_signer_mismatch_warns_and_never_invites_clearing_site_data", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "release", version: 1, channel: "release", signer: SIG });
+  h.apply({ t: "screen", screen: "pair" });
+  assert.equal(bannerOf(document).hidden, true);
+  h.apply({ t: "buildRefused", kind: "mismatch", channel: "release", signer: OTHER });
+  const b = bannerOf(document);
+  assert.equal(b.hidden, false);
+  assert.match(b.textContent, /signed by a different key/i);
+  assert.match(b.textContent, /99aa88bb77cc/, "the offered signer is shown");
+  assert.match(b.textContent, /ab12cd34ef56/, "the installed (expected) signer is shown");
+  assert.match(b.textContent, /Do not clear this site's data unless you trust that signer/);
+  assert.match(b.textContent, /DEPLOY\.md|published/, "says how to check the expected fingerprint");
+  assert.doesNotMatch(b.textContent, /to switch/i);
+  assert.doesNotMatch(b.textContent, /Clear this site's data to/);
+});
+
+test("ci_install_mismatch_keeps_the_clear_site_data_advice", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "release", version: 0, channel: "ci-ephemeral", signer: SIG });
+  h.apply({ t: "screen", screen: "pair" });
+  h.apply({ t: "buildRefused", kind: "mismatch", channel: "ci-ephemeral", signer: OTHER });
+  assert.match(bannerOf(document).textContent, /Another build of this site was offered and not installed; this tab keeps the build you installed\. Clear this site's data to switch\./);
+});
+
+test("a_plain_install_failure_is_not_called_a_mismatch_and_gives_no_clearing_advice", () => {
   for (const channel of ["release", "ci-ephemeral"]) {
     const { h, document } = renderer();
-    h.apply({ t: "release", version: 1, channel });
+    h.apply({ t: "release", version: 1, channel, signer: SIG });
     h.apply({ t: "screen", screen: "pair" });
-    const banner = () => elements(document.body).find((e) => e.className === "build-banner");
-    assert.equal(channel === "release" ? banner().hidden : false, channel === "release");
-    h.apply({ t: "buildRefused" });
-    assert.equal(banner().hidden, false);
-    assert.match(text(document), /Another build of this site was offered and not installed; this tab keeps the build you installed\. Clear this site's data to switch\./);
+    h.apply({ t: "buildRefused", kind: "failed" });
+    const t = bannerOf(document).textContent;
+    assert.match(t, /could not be installed/);
+    assert.match(t, /installed version keeps running/);
+    assert.doesNotMatch(t, /another build|different key|offered/i);
+    assert.doesNotMatch(t, /Clear this site's data to/);
+    assert.equal(channel === "release" ? bannerOf(document).hidden : false, false);
   }
 });
 

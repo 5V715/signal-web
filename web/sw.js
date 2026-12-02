@@ -716,10 +716,19 @@ function isUpgrade(current, next) {
   return Number.isSafeInteger(current) && next > current;
 }
 
+function validRefusal(r) {
+  if (r === null || typeof r !== "object") return null;
+  if (r.channel !== CHANNEL_RELEASE && r.channel !== CHANNEL_CI) return null;
+  if (typeof r.signer !== "string" || !/^[0-9a-f]{64}$/.test(r.signer)) return null;
+  return { channel: r.channel, signer: r.signer };
+}
+
 /**
  * Ask the service worker for its verified manifests (it verified the signature
  * against the pinned key; the page never trusts the network copy).
- * Resolves to {current, staged} (parsed manifests; staged may be null).
+ * Resolves to {current, staged, refusal} (parsed manifests; staged may be null;
+ * refusal is the recorded signer/channel mismatch of the last refused install,
+ * {channel, signer}, or null).
  */
 function requestManifests(worker, { timeoutMs = 5000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -733,6 +742,7 @@ function requestManifests(worker, { timeoutMs = 5000 } = {}) {
         resolve({
           current: parseManifest(new Uint8Array(d.current)),
           staged: d.staged ? parseManifest(new Uint8Array(d.staged)) : null,
+          refusal: validRefusal(d.refusal),
         });
       } catch (err) {
         reject(err);
@@ -751,8 +761,10 @@ function requestManifests(worker, { timeoutMs = 5000 } = {}) {
  * Manifests must come from the SW (verified), never from the network.
  * Checks any installing/waiting worker present at attach time and on every
  * `updatefound`: hashes the script bytes (no-store), waits for the worker to be
- * installed (redundant = install refused: no alert, `opts.onRefused` is called
- * so the page can tell the user), then re-queries
+ * installed (redundant = install refused: no alert; `opts.onRefused` is called
+ * with {kind: "mismatch", channel, signer} when the service worker recorded a
+ * signer/channel mismatch (`opts.refusalInfo()` returns it), else {kind: "failed"}),
+ * then re-queries
  * extraManifests and accepts the sw.js hash of the current or a staged manifest.
  * Mismatch, fetch failure or no worker -> onAlert({type:"integrity-alert"}).
  * Limit: the browser's own update fetch can differ from ours.
@@ -783,7 +795,9 @@ function watchServiceWorker(registration, manifest, onAlert, opts = {}) {
       if (!res.ok) throw new Error("bad status");
       const hash = await sha256Hex(new Uint8Array(await res.arrayBuffer()));
       if ((await settle(worker)) === "redundant") { // install refused: no alert (it never takes control), but say so
-        opts.onRefused?.();
+        let info = null;
+        try { info = (await opts.refusalInfo?.()) ?? null; } catch { /* unknown: report a plain failure */ }
+        opts.onRefused?.(info ? { kind: "mismatch", channel: info.channel, signer: info.signer } : { kind: "failed" });
         opts.onChecked?.(null);
         return;
       }
@@ -943,7 +957,38 @@ async function fill(cache, fetchFn, manifest, manifestBytes, sig) {
  * Re-installing an already pinned version is allowed only when the signed
  * manifest hashes to the pinned manifestSha256 and the cache is damaged.
  */
-async function installRelease({ fetchFn, caches, meta, publicKeyB64, locks }) {
+async function installRelease(deps) {
+  const { meta } = deps;
+  // Remember why an install was refused, so the page can tell a build from
+  // another signer or channel (a warning) from an ordinary failure (network,
+  // storage, a bad signature). Recording is best effort: it never hides the error.
+  const record = async (refusal) => {
+    try {
+      const state = await meta.get();
+      if ((state.refusal ?? null) === null && refusal === null) return;
+      await meta.set({ ...state, refusal });
+    } catch { /* storage trouble: the install error is what matters */ }
+  };
+  try {
+    const r = await installReleaseInner(deps);
+    await record(null);
+    return r;
+  } catch (e) {
+    await record(e instanceof SignerMismatch ? { channel: e.channel, signer: e.signer } : null);
+    throw e;
+  }
+}
+
+/** A validly signed build from another signer or channel than the installed one. */
+class SignerMismatch extends Error {
+  constructor(message, channel, signer) {
+    super(message);
+    this.channel = channel;
+    this.signer = signer;
+  }
+}
+
+async function installReleaseInner({ fetchFn, caches, meta, publicKeyB64, locks }) {
   const pubKey = decodePublicKey(publicKeyB64); // throws first: no network on placeholder
   return withLock(locks, async () => {
     const [manifestBytes, sig] = await Promise.all([
@@ -968,8 +1013,10 @@ async function installRelease({ fetchFn, caches, meta, publicKeyB64, locks }) {
     // version; the page keeps running what the user installed and says so.
     for (const p of [state.current, state.staged]) {
       if (p && (p.channel !== pin.channel || p.signer !== pin.signer)) {
-        throw new Error(
+        throw new SignerMismatch(
           `this site now serves a ${pin.channel} build from another signer than the installed ${p.channel ?? "?"} build; not installed`,
+          pin.channel,
+          pin.signer,
         );
       }
     }
@@ -1176,9 +1223,10 @@ self.addEventListener("message", (event) => {
       const cur = await ready();
       const staged = await loadRelease({ ...deps(), which: "staged" }).catch(() => null);
       const buf = (u8) => u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
-      port.postMessage({ current: buf(cur.manifestBytes), staged: staged ? buf(staged.manifestBytes) : null });
+      const refusal = (await meta.get()).refusal ?? null;
+      port.postMessage({ current: buf(cur.manifestBytes), staged: staged ? buf(staged.manifestBytes) : null, refusal });
     } catch {
-      port.postMessage({ current: null, staged: null });
+      port.postMessage({ current: null, staged: null, refusal: null });
     }
   })());
 });

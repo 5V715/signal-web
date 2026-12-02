@@ -347,3 +347,51 @@ test("owner_release_to_a_higher_owner_release_still_upgrades", async () => {
   const r = await installRelease({ fetchFn: server(await makeRelease(owner.priv, { ...CONTENT, "app.js": "v2" }, 2)), caches, meta, publicKeyB64: b64(owner.pub) });
   assert.equal(r.status, "staged");
 });
+
+// ---- why an install was refused (what the page may tell the user) -----------
+
+test("signer_mismatch_records_the_refusal_with_the_offered_build", async () => {
+  const { k1, caches, meta } = await onCiBuild();
+  const k2 = await newKeypair();
+  const next = await makeRelease(k2.priv, CONTENT, 0, HEADERS, { channel: "ci-ephemeral" });
+  assert.equal((await meta.get()).refusal ?? null, null);
+  await assert.rejects(installRelease({ fetchFn: server(next), caches, meta, publicKeyB64: b64(k2.pub) }), /not installed/);
+  assert.deepEqual((await meta.get()).refusal, { channel: "ci-ephemeral", signer: await sha256Hex(k2.pub) });
+  // The pins are untouched by recording it.
+  assert.equal((await meta.get()).current.signer, await sha256Hex(k1.pub));
+});
+
+test("a_later_install_failure_that_is_not_a_mismatch_clears_the_refusal", async () => {
+  const { caches, meta } = await onCiBuild();
+  const k2 = await newKeypair();
+  const next = await makeRelease(k2.priv, CONTENT, 0, HEADERS, { channel: "ci-ephemeral" });
+  await assert.rejects(installRelease({ fetchFn: server(next), caches, meta, publicKeyB64: b64(k2.pub) }));
+  assert.ok((await meta.get()).refusal);
+  // Now the network fails: this refusal is not a signer mismatch and must not be reported as one.
+  const down = async () => { throw new Error("network down"); };
+  await assert.rejects(installRelease({ fetchFn: down, caches, meta, publicKeyB64: b64(k2.pub) }), /network down/);
+  assert.equal((await meta.get()).refusal ?? null, null);
+});
+
+test("a_quota_error_while_filling_the_cache_is_not_a_mismatch", async () => {
+  const k = await newKeypair();
+  const meta = memoryMeta();
+  const rel = await makeRelease(k.priv, CONTENT, 1);
+  const caches = new FakeCaches();
+  const realOpen = caches.open.bind(caches);
+  caches.open = async (n) => {
+    const c = await realOpen(n);
+    c.put = async () => { throw new DOMException("quota", "QuotaExceededError"); };
+    return c;
+  };
+  await assert.rejects(installRelease({ fetchFn: server(rel), caches, meta, publicKeyB64: b64(k.pub) }), /quota/);
+  assert.equal((await meta.get()).refusal ?? null, null);
+});
+
+test("a_matching_install_clears_an_old_refusal", async () => {
+  const { k1, caches, meta } = await onCiBuild();
+  await meta.set({ ...(await meta.get()), refusal: { channel: "release", signer: "cd".repeat(32) } });
+  const same = await makeRelease(k1.priv, CONTENT, 0, HEADERS, { channel: "ci-ephemeral" });
+  await installRelease({ fetchFn: server(same), caches, meta, publicKeyB64: b64(k1.pub) });
+  assert.equal((await meta.get()).refusal ?? null, null);
+});

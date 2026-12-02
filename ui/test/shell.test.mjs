@@ -3,6 +3,8 @@ import { test, before } from "node:test";
 import assert from "node:assert/strict";
 import { installDom } from "./dom.mjs";
 
+const SIG = "ab12cd34ef56" + "0".repeat(52);
+const OTHER = "99aa88bb77cc" + "1".repeat(52);
 let S;
 before(async () => {
   installDom();
@@ -10,7 +12,7 @@ before(async () => {
 });
 
 
-function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: "release" }) } = {}) {
+function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: "release", signer: SIG }) } = {}) {
   const { document } = installDom();
   const env = {
     doc: document,
@@ -59,7 +61,7 @@ test("integrity_alert_locks_and_refuses_unlock", async () => {
   const h = await S.startShell(env);
   const [w] = env.workers;
   const [r] = env.renderers;
-  assert.deepEqual(r.got[0], { t: "release", version: 7, channel: "release" });
+  assert.deepEqual(r.got[0], { t: "release", version: 7, channel: "release", signer: SIG });
   w.emit({ t: "state", state: "pair" });
   assert.deepEqual(screens(r), ["pair"]);
   env.alertCb({ type: "integrity-alert" });
@@ -207,7 +209,7 @@ test("lock_remounts_a_fresh_renderer", async () => {
   assert.ok(first.destroyed, "renderer that showed messages is discarded before the pair screen");
   const second = env.renderers[1];
   assert.deepEqual(screens(second), ["pair"]);
-  assert.deepEqual(second.got[0], { t: "release", version: 7, channel: "release" });
+  assert.deepEqual(second.got[0], { t: "release", version: 7, channel: "release", signer: SIG });
 });
 
 test("open_link_is_confirmed_with_punycode", async () => {
@@ -330,7 +332,7 @@ test("unlinked_shows_notice_on_the_fresh_pair_screen", async () => {
   assert.ok(env.renderers[0].destroyed);
   const fresh = env.renderers[1];
   assert.deepEqual(fresh.got, [
-    { t: "release", version: 7, channel: "release" },
+    { t: "release", version: 7, channel: "release", signer: SIG },
     { t: "screen", screen: "pair" },
     { t: "notice", notice: "unlinked" },
   ]);
@@ -373,18 +375,34 @@ test("disconnect_returns_to_pair_screen_and_clears_state_in_the_shell", async ()
   assert.equal(w.sent.length, n);
 });
 
-test("channel_and_refused_build_reach_the_renderer_and_survive_a_remount", async () => {
-  const env = fakeEnv({ integrity: async () => ({ version: 0, channel: "ci-ephemeral" }) });
+test("channel_signer_and_refusal_reach_the_renderer_and_survive_a_remount", async () => {
+  const env = fakeEnv({ integrity: async () => ({ version: 0, channel: "ci-ephemeral", signer: SIG }) });
   await S.startShell(env);
   const [w] = env.workers;
-  assert.deepEqual(env.renderers[0].got[0], { t: "release", version: 0, channel: "ci-ephemeral" });
-  env.refusedCb();
-  assert.deepEqual(env.renderers[0].got.at(-1), { t: "buildRefused" });
+  const rel = { t: "release", version: 0, channel: "ci-ephemeral", signer: SIG };
+  assert.deepEqual(env.renderers[0].got[0], rel);
+  const why = { kind: "mismatch", channel: "ci-ephemeral", signer: OTHER };
+  env.refusedCb(why);
+  assert.deepEqual(env.renderers[0].got.at(-1), { t: "buildRefused", ...why });
   // A later renderer (new screen) is told again: the notice does not vanish.
   w.emit({ t: "state", state: "chats" });
   w.emit({ t: "conversations", items: [] });
   w.emit({ t: "unlinked" });
   w.emit({ t: "state", state: "pair" });
   const last = env.renderers.at(-1);
-  assert.deepEqual(last.got.slice(0, 2), [{ t: "release", version: 0, channel: "ci-ephemeral" }, { t: "buildRefused" }]);
+  assert.deepEqual(last.got.slice(0, 2), [rel, { t: "buildRefused", ...why }]);
+});
+
+test("a_plain_install_failure_reaches_the_renderer_as_failed_not_as_a_mismatch", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  env.refusedCb({ kind: "failed" });
+  assert.deepEqual(env.renderers[0].got.at(-1), { t: "buildRefused", kind: "failed" });
+});
+
+test("a_refusal_recorded_before_this_page_loaded_is_shown_on_the_first_mount", async () => {
+  const why = { kind: "mismatch", channel: "release", signer: OTHER };
+  const env = fakeEnv({ integrity: async () => ({ version: 7, channel: "release", signer: SIG, refused: why }) });
+  await S.startShell(env);
+  assert.deepEqual(env.renderers[0].got.slice(0, 2), [{ t: "release", version: 7, channel: "release", signer: SIG }, { t: "buildRefused", ...why }]);
 });

@@ -36,7 +36,7 @@ class FakeCaches {
   async delete(n) { return this.c.delete(n); }
 }
 
-async function boot(keyB64) {
+async function boot(keyB64, meta = memoryMeta()) {
   const { priv, pub } = await newKeypair();
   const rel = await makeRelease(priv, CONTENT, 1);
   const handlers = {};
@@ -57,7 +57,7 @@ async function boot(keyB64) {
   const ctx = vm.createContext({
     self, caches: new FakeCaches(), fetch: fetchFn, crypto: webcrypto, console,
     TextEncoder, TextDecoder, Response, Headers, URL, atob, structuredClone,
-    Uint8Array, ArrayBuffer, Promise, setInterval: () => 0, __SW_TEST_META__: memoryMeta(),
+    Uint8Array, ArrayBuffer, Promise, setInterval: () => 0, __SW_TEST_META__: meta,
   });
   const code = buildSw().replace(
     'const RELEASE_PUBLIC_KEY_B64 = "__RELEASE_PUBLIC_KEY__";',
@@ -104,4 +104,19 @@ test("built_sw_answers_get_manifests", async () => {
   await run("message", { data: { type: "get-manifests" }, ports: [{ postMessage: (m) => { msg = m; } }] });
   assert.deepEqual(new Uint8Array(msg.current), rel.manifestBytes);
   assert.equal(msg.staged, null);
+});
+
+test("built_sw_reports_the_recorded_refusal_with_the_manifests", async () => {
+  const meta = memoryMeta();
+  const { run } = await boot(undefined, meta);
+  await run("install", {});
+  const ask = async () => {
+    let msg;
+    await run("message", { data: { type: "get-manifests" }, ports: [{ postMessage: (m) => { msg = m; } }] });
+    return msg;
+  };
+  assert.equal((await ask()).refusal, null);
+  const refusal = { channel: "release", signer: "ab".repeat(32) };
+  await meta.set({ ...(await meta.get()), refusal });
+  assert.deepEqual((await ask()).refusal, refusal);
 });

@@ -122,10 +122,19 @@ export function isUpgrade(current, next) {
   return Number.isSafeInteger(current) && next > current;
 }
 
+function validRefusal(r) {
+  if (r === null || typeof r !== "object") return null;
+  if (r.channel !== CHANNEL_RELEASE && r.channel !== CHANNEL_CI) return null;
+  if (typeof r.signer !== "string" || !/^[0-9a-f]{64}$/.test(r.signer)) return null;
+  return { channel: r.channel, signer: r.signer };
+}
+
 /**
  * Ask the service worker for its verified manifests (it verified the signature
  * against the pinned key; the page never trusts the network copy).
- * Resolves to {current, staged} (parsed manifests; staged may be null).
+ * Resolves to {current, staged, refusal} (parsed manifests; staged may be null;
+ * refusal is the recorded signer/channel mismatch of the last refused install,
+ * {channel, signer}, or null).
  */
 export function requestManifests(worker, { timeoutMs = 5000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -139,6 +148,7 @@ export function requestManifests(worker, { timeoutMs = 5000 } = {}) {
         resolve({
           current: parseManifest(new Uint8Array(d.current)),
           staged: d.staged ? parseManifest(new Uint8Array(d.staged)) : null,
+          refusal: validRefusal(d.refusal),
         });
       } catch (err) {
         reject(err);
@@ -157,8 +167,10 @@ export function requestManifests(worker, { timeoutMs = 5000 } = {}) {
  * Manifests must come from the SW (verified), never from the network.
  * Checks any installing/waiting worker present at attach time and on every
  * `updatefound`: hashes the script bytes (no-store), waits for the worker to be
- * installed (redundant = install refused: no alert, `opts.onRefused` is called
- * so the page can tell the user), then re-queries
+ * installed (redundant = install refused: no alert; `opts.onRefused` is called
+ * with {kind: "mismatch", channel, signer} when the service worker recorded a
+ * signer/channel mismatch (`opts.refusalInfo()` returns it), else {kind: "failed"}),
+ * then re-queries
  * extraManifests and accepts the sw.js hash of the current or a staged manifest.
  * Mismatch, fetch failure or no worker -> onAlert({type:"integrity-alert"}).
  * Limit: the browser's own update fetch can differ from ours.
@@ -189,7 +201,9 @@ export function watchServiceWorker(registration, manifest, onAlert, opts = {}) {
       if (!res.ok) throw new Error("bad status");
       const hash = await sha256Hex(new Uint8Array(await res.arrayBuffer()));
       if ((await settle(worker)) === "redundant") { // install refused: no alert (it never takes control), but say so
-        opts.onRefused?.();
+        let info = null;
+        try { info = (await opts.refusalInfo?.()) ?? null; } catch { /* unknown: report a plain failure */ }
+        opts.onRefused?.(info ? { kind: "mismatch", channel: info.channel, signer: info.signer } : { kind: "failed" });
         opts.onChecked?.(null);
         return;
       }

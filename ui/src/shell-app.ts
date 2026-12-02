@@ -9,7 +9,7 @@
 
 import {
   parseRendererAction, parseWorkerEvent,
-  type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ViewUpdate, type WorkerEvent,
+  type BuildRefusal, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 
 export interface WorkerPort {
@@ -27,7 +27,7 @@ export interface ShellEnv {
   /** Resolves false if another tab holds the connection lock. */
   acquireLock(onLost: () => void): Promise<boolean>;
   /** Verified release info; rejects if the app is not served by the verifying SW. */
-  checkIntegrity(onAlert: () => void, onRefused: () => void): Promise<{ version: number; channel: Channel }>;
+  checkIntegrity(onAlert: () => void, onRefused: (why: BuildRefusal) => void): Promise<{ version: number; channel: Channel; signer: string; refused?: BuildRefusal }>;
   spawnWorker(onEvent: (data: unknown) => void): WorkerPort;
   mountRenderer(onAction: (data: unknown) => void): RendererPort;
   /** Must open with noopener,noreferrer. Only called with http(s) URLs. */
@@ -68,7 +68,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let renderer: RendererPort | null = null;
   let release = 0;
   let channel: Channel = "release";
-  let refused = false; // a build from another signer/channel was offered and refused
+  let refused: BuildRefusal | null = null; // an update was refused (and why)
+  let signer = ""; // fingerprint of the installed build's signer
   let pairClosed = false; // the vault session ended: a retry is allowed
   // A code is on the pair screen and the session is still open: the "Codes
   // match" / "Cancel" decision may be forwarded (the compare screen).
@@ -195,8 +196,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     renderer?.destroy();
     renderer = env.mountRenderer(onRendererData);
     shownContent = false;
-    renderer.post({ t: "release", version: release, channel });
-    if (refused) renderer.post({ t: "buildRefused" });
+    renderer.post({ t: "release", version: release, channel, signer });
+    if (refused) renderer.post({ t: "buildRefused", ...refused });
   }
 
   function toWorker(cmd: ShellCommand): void {
@@ -336,12 +337,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     return handle;
   }
   try {
-    const info = await env.checkIntegrity(() => stop("integrityAlert"), () => {
-      refused = true;
-      renderer?.post({ t: "buildRefused" });
+    const info = await env.checkIntegrity(() => stop("integrityAlert"), (why) => {
+      refused = why;
+      renderer?.post({ t: "buildRefused", ...why });
     });
     release = info.version;
     channel = info.channel;
+    signer = info.signer;
+    if (info.refused && !refused) refused = info.refused;
   } catch {
     stopped = true;
     ownScreen("integrityAlert");
