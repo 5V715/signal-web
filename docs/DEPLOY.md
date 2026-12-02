@@ -50,13 +50,24 @@ to the pair channel and signer, whatever the version):
 |---|---|---|
 | a `main` build | another `main` build (other throwaway key) | **refused.** The tab keeps the build it installed and shows "Another build of this site was offered and not installed". Clear the site's data to switch |
 | a `main` build | an owner release | refused, the same way |
-| an owner release | a `main` build | refused: a throwaway key never replaces an owner release |
+| an owner release | a `main` build, or any build signed by another key | **refused, with a warning**: "this server is offering code signed by a different key ... Do not clear this site's data unless you trust that signer". The page never suggests clearing data |
 | an owner release | a newer release of the same owner key | installed (version must be higher) |
 
 So a `main` deployment is a place to try a commit, not one to keep users on:
 moving to the next `main` image, or from `main` to a release, needs "Clear site
 data" for the origin (and pairing the vault again). Use a release tag for
 anything you keep.
+
+**Owner-release installs: do not clear site data on a signer warning.** Clearing
+removes the pin, and the next visit trusts whatever the server then serves
+(trust on first use), so clearing is exactly what an attacker who controls the
+server wants. Clear it only for a key change the owner announced outside the
+site. The page footer shows the installed channel and the first 12 hex digits of
+the signer fingerprint; the owner's is the SHA-256 of the 32-byte public key:
+`sha256sum keys/release.pub` at the release tag (or `base64 -d` of
+`RELEASE_PUBLIC_KEY_B64` from `/sw.js`, piped to `sha256sum`). Only an update
+that failed for another reason (network, storage) shows a different message,
+"An update could not be installed", which never calls for clearing data.
 
 ### Pin the digest
 
@@ -85,7 +96,9 @@ gh attestation verify oci://ghcr.io/5v715/signal-web@sha256:... -R 5V715/signal-
   --cert-identity https://github.com/5V715/signal-web/.github/workflows/ci.yml@refs/heads/main \
   --source-ref refs/heads/main --source-digest <commit> --deny-self-hosted-runners
 # a release image: built by release.yml from the signed release-dist/<tag> branch;
-# <commit> is that branch's tip (the owner's signature commit), shown in the run
+# <commit> is the tip of the signed branch:
+#   git ls-remote https://github.com/5V715/signal-web refs/heads/release-dist/<tag>
+# (a re-run uses the same branch, so the identity below holds for every release image)
 gh attestation verify oci://ghcr.io/5v715/signal-web@sha256:... -R 5V715/signal-web \
   --cert-identity https://github.com/5V715/signal-web/.github/workflows/release.yml@refs/heads/release-dist/<tag> \
   --source-ref refs/heads/release-dist/<tag> --source-digest <commit> --deny-self-hosted-runners

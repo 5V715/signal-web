@@ -30,10 +30,12 @@ to `refs/heads/main` of `5V715/signal-web`.
 ### Protect release tags and `main` (once, in the repository settings)
 
 The release key signs whatever commit a `v*` tag names, so the tag is the trust
-anchor. These settings are yours to make; nothing in the repository changes
-them.
+anchor. These are repository settings (nothing in the repository changes them).
+**Status for `5V715/signal-web`:** `main` is the default branch and is protected,
+and the `v*` tag ruleset is in place. The list is kept as the recommendation for
+any other fork or deployment of this repository.
 
-- **Ruleset for `refs/tags/v*`** (*Settings → Rules → Rulesets → New tag
+- **Ruleset for `refs/tags/v*`** (in place for 5V715/signal-web; *Settings → Rules → Rulesets → New tag
   ruleset*, enforcement *Active*): restrict creations, restrict updates and
   restrict deletions. Bypass: only you. Without it, a collaborator or a stolen
   token can move `v3` to their own commit and CI will build, attest and offer
@@ -42,12 +44,11 @@ them.
   works too; set `gpg.ssh.allowedSignersFile` to your own key so `git tag -v`
   can verify it). `scripts/sign-release.sh` runs `git tag -v` on a signed tag
   and says so when the tag is not signed.
-- **Ruleset or branch protection for `main`**: pull request required, status
+- **Ruleset or branch protection for `main`** (set up for 5V715/signal-web): pull request required, status
   checks required (`rust`, `web`, `ui`, `wasm`, `image-smoke`), no force pushes,
   no deletion. Every push to `main` publishes an image once this is live.
-- **Default branch**: set it to `main` (it was `m1-plan`), so the README and
-  DEPLOY.md links and the `--source-ref refs/heads/main` recipe match what
-  visitors see.
+- **Default branch**: `main`, so the README and DEPLOY.md links and the
+  `--source-ref refs/heads/main` recipe match what visitors see.
 - The **first push to `main`** exercises the image retag and the attestation
   for the first time. Watch that run.
 
@@ -76,6 +77,23 @@ no credential is involved in CI, in the image build or on your machine. Job
   any more: delete the secret (*Settings → Secrets and variables → Actions* in
   `5V715/signal-web`) and the deploy key (*Settings → Deploy keys* in
   `5V715/vault`).
+
+### Pinned build tools
+
+What the owner signs depends on the tools that built it, so they are pinned and
+installed by one script, `scripts/install-build-tools.sh`, for both `ci` (job
+`wasm`) and `release` (job `dist`): rustc (`RUST_VERSION`), wasm-pack
+(`WASM_PACK_VERSION`) and wasm-bindgen-cli (the `wasm-bindgen` version in
+`Cargo.lock`), each with `cargo install --locked --version`; protoc is the exact
+release in the `setup-protoc` steps; the jobs run on `ubuntu-24.04`, not
+`ubuntu-latest`. `scripts/test/pins.test.mjs` fails on an unpinned
+`cargo install`, a protoc range or `ubuntu-latest` in `release.yml`. To change a
+pin, edit it in a commit; CI must be green first. Ruling: `clang` comes from the
+`ubuntu-24.04` apt archive, not pinned to a package version (old package versions
+leave the archive, which would break releases); within one Ubuntu release it only
+changes by security updates, and the build still has the attested-provenance and
+owner-review checks. Docker image builds use the digest-pinned bases and hashed
+Python requirements (`tools/release-requirements.txt`).
 
 ### Images from main
 
@@ -112,8 +130,13 @@ channel, whatever the version: a `main` build never replaces another `main`
 build or an owner release, and an owner release never replaces a `main` build.
 The page shows "UNRELEASED CI BUILD v0 · throwaway key, not an owner release"
 in a banner, never "Signed release ... verified"; a refused offer shows "Another
-build of this site was offered and not installed". Switching needs "Clear site
-data" (see [DEPLOY.md](DEPLOY.md#get-the-image)). The label
+build of this site was offered and not installed" (only for a recorded
+signer/channel mismatch on a CI install; on an **owner-release install** the same
+situation is a WARNING that tells users not to clear site data unless they trust
+the other signer, and ordinary install failures such as network or storage
+errors get a separate message). The footer always shows the installed channel
+and the first 12 hex digits of the signer fingerprint. Switching a CI-build
+install needs "Clear site data" (see [DEPLOY.md](DEPLOY.md#get-the-image)). The label
 `dev.silas.signal-web.bundle-signer` (`ci-ephemeral`; releases `owner`) is
 informational only. Releases are built by `release.yml` from the owner-signed
 `dist/`, not retagged from the `main` image.
@@ -182,8 +205,13 @@ informational only. Releases are built by `release.yml` from the owner-signed
    the highest release tag, so rebuilding an old release does not move
    `:latest` back. The Dockerfile repeats `signer verify` in its own build
    stage, so an image never contains an unverified bundle. If the image build
-   fails, rerun it with *Run workflow* and tag `v1` (manual dispatch). A manual
-   dispatch for a branch without `dist/manifest.sig` fails.
+   fails, rerun it with *Run workflow*, **choosing branch `release-dist/v1`**
+   and tag `v1` (manual dispatch); any other branch is refused, so every release
+   image has the attestation identity `release.yml@refs/heads/release-dist/v1`.
+   A manual dispatch for a branch without `dist/manifest.sig` fails.
+   The first release works before the package exists (the check asks the GitHub
+   packages API, and "no such package" means the tag is free); an existing
+   `:v1`, or an answer the check cannot interpret, stops the job.
 
 To rebuild a tag's dist, delete the `release-dist/<tag>` branch and re-run the
 `dist` job.
@@ -276,15 +304,21 @@ If one fails, do not ship: fix it, or document the gap here and in the README.
 10a. **Release or CI build.** The release you ship shows "Signed release vN ·
     verified" and **no** red banner. An image from `main` shows the red banner
     "UNRELEASED CI BUILD v0 · throwaway key, not an owner release" and never
-    "Signed release ... verified". Test with a throwaway main image: after it is
-    installed, serve a second main image (another throwaway key) or the release:
-    the page keeps the first build and shows "Another build of this site was
-    offered and not installed". The reverse (installed release, then a `main`
-    image) is refused the same way. Clear the site's data and the other build
-    installs.
+    "Signed release ... verified". The footer shows the channel and the signer
+    fingerprint (first 12 hex digits): for the release, they equal
+    `sha256sum keys/release.pub` of the release tag. Test with a throwaway main
+    image: after it is installed, serve a second main image (another throwaway
+    key) or the release: the page keeps the first build and shows "Another build
+    of this site was offered and not installed"; clearing the site's data lets
+    the other build install. The reverse (installed **release**, then a `main`
+    image or any build from another key) must show the red WARNING ("signed by a
+    different key ... Do not clear this site's data unless you trust that
+    signer") and **no** clear-site-data invitation. Make the server fail an update
+    (offline or block `/manifest.json`): any install error then shows only
+    "An update could not be installed ...", never the signer warning.
 
 **B. CSP, Trusted Types, isolation**
-11. The console shows no CSP violations during install, create/unlock, linking,
+11. The console shows no CSP violations during install, vault pairing, linking,
     receiving and sending. Warnings about unknown Permissions-Policy features or
     the `webrtc` directive are expected.
 12. Trusted Types (Chrome): the renderer iframe mounts (policy
