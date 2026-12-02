@@ -226,8 +226,8 @@ async fn mailbox_and_tunnel_limits_are_separate_pools() {
     assert_eq!(http_status(tunnel(&r, port).await.err().unwrap()), 429);
 }
 
-/// With `RELAY_TRUST_PROXY` the mailbox's per-IP limit keys on the first
-/// `X-Forwarded-For` hop.
+/// With `RELAY_TRUST_PROXY` the mailbox's per-IP limit keys on the rightmost
+/// `X-Forwarded-For` entry (from a loopback peer, as in these tests).
 #[tokio::test]
 async fn mailbox_per_ip_limit_follows_trusted_proxy_header() {
     let r = start(Config {

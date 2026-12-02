@@ -29,9 +29,10 @@ pub struct Config {
     /// (`RELAY_ALLOWED_ORIGINS`); there is no allow-any mode.
     pub allowed_origins: Vec<String>,
     pub static_dir: PathBuf,
-    /// Use the first `X-Forwarded-For` hop as the client address for per-IP limits.
-    /// Only enable behind a reverse proxy that OVERWRITES (not appends to) the
-    /// `X-Forwarded-For` header; otherwise clients can spoof it to dodge limits.
+    /// Behind exactly one reverse proxy: count the per-IP limits on the
+    /// rightmost `X-Forwarded-For` entry (the one that proxy appended), read
+    /// only from loopback or private peers; entries to its left are the
+    /// client's and never used. Publish the relay's port only to that proxy.
     pub trust_proxy: bool,
     /// Destination host allowlist (lowercase, exact match).
     pub allowed_hosts: Vec<String>,

@@ -54,18 +54,41 @@ fn text(status: StatusCode, msg: &'static str) -> Resp {
     r
 }
 
-fn client_ip(cfg: &Config, req: &Request<Incoming>, peer: SocketAddr) -> IpAddr {
+/// The address the per-IP limits count. With `trust_proxy`, the RIGHTMOST
+/// `X-Forwarded-For` entry (the one the single reverse proxy in front appended;
+/// every entry to its left is whatever the client sent), and only when the TCP
+/// peer is a loopback or private address (that proxy, on the host or a container
+/// network). A public peer reached the relay directly, so its header is ignored;
+/// so is an unparseable rightmost entry. This is the rule `vault-mailbox` applies
+/// to the mailbox pool, so both pools count the same client address.
+fn client_ip(cfg: &Config, headers: &hyper::HeaderMap, peer: SocketAddr) -> IpAddr {
     if cfg.trust_proxy
-        && let Some(ip) = req
-            .headers()
-            .get("x-forwarded-for")
+        && is_proxy_peer(peer.ip())
+        && let Some(ip) = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.rsplit(',').next())
             .and_then(|v| v.trim().parse::<IpAddr>().ok())
     {
         return ip;
     }
     peer.ip()
+}
+
+/// Loopback, RFC 1918 or IPv6 unique-local (fc00::/7): where a reverse proxy on
+/// the same host or container network connects from.
+fn is_proxy_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || v4.is_private();
+            }
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
 }
 
 /// Validate WebSocket upgrade headers and the Origin allowlist (`/tunnel`; the
@@ -131,7 +154,7 @@ async fn tunnel_route(state: &State, mut req: Request<Incoming>, peer: SocketAdd
     let Some((host, port)) = tunnel::parse_target(req.uri().query()) else {
         return text(StatusCode::BAD_REQUEST, "host and port required");
     };
-    let ip = client_ip(cfg, &req, peer);
+    let ip = client_ip(cfg, req.headers(), peer);
     let Some(permit) = state.limits.acquire(ip, cfg) else {
         tracing::info!("tunnel refused: limit");
         return text(StatusCode::TOO_MANY_REQUESTS, "too many tunnels");
@@ -270,4 +293,71 @@ pub async fn serve(listener: TcpListener, cfg: Arc<Config>, shutdown: impl Futur
 
 async fn stopped(rx: &mut tokio::sync::watch::Receiver<bool>) {
     let _ = rx.wait_for(|v| *v).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(values: &[&str]) -> hyper::HeaderMap {
+        let mut h = hyper::HeaderMap::new();
+        for v in values {
+            h.append("x-forwarded-for", v.parse().unwrap());
+        }
+        h
+    }
+
+    fn trusting() -> Config {
+        Config {
+            trust_proxy: true,
+            ..Config::default()
+        }
+    }
+
+    fn peer(ip: &str) -> SocketAddr {
+        SocketAddr::new(ip.parse().unwrap(), 4000)
+    }
+
+    #[test]
+    fn rightmost_entry_from_a_private_peer() {
+        let ip = |hs: &[&str], p: &str| client_ip(&trusting(), &headers(hs), peer(p));
+        let a: IpAddr = "203.0.113.7".parse().unwrap();
+        // The client's own (spoofed) entries to the left are never used.
+        assert_eq!(ip(&["198.51.100.1, 203.0.113.7"], "127.0.0.1"), a);
+        assert_eq!(ip(&["198.51.100.1", "203.0.113.7"], "10.1.2.3"), a);
+        assert_eq!(ip(&["203.0.113.7"], "172.16.0.9"), a);
+        assert_eq!(ip(&["203.0.113.7"], "192.168.1.5"), a);
+        assert_eq!(ip(&["203.0.113.7"], "::1"), a);
+        assert_eq!(ip(&["203.0.113.7"], "fd00::1"), a);
+        assert_eq!(ip(&["203.0.113.7"], "::ffff:10.0.0.2"), a);
+    }
+
+    #[test]
+    fn header_ignored_unless_trusted_and_from_a_proxy_peer() {
+        let h = headers(&["203.0.113.7"]);
+        // A public peer reached the relay directly: its header is its own claim.
+        let direct: IpAddr = "8.8.8.8".parse().unwrap();
+        assert_eq!(client_ip(&trusting(), &h, peer("8.8.8.8")), direct);
+        assert_eq!(
+            client_ip(&trusting(), &h, peer("2001:db8::1")),
+            "2001:db8::1".parse::<IpAddr>().unwrap()
+        );
+        // Not trusting: always the peer.
+        let off = Config::default();
+        assert_eq!(
+            client_ip(&off, &h, peer("127.0.0.1")),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+        // No header, or an unparseable rightmost entry: the peer.
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(client_ip(&trusting(), &headers(&[]), peer("127.0.0.1")), lo);
+        assert_eq!(
+            client_ip(
+                &trusting(),
+                &headers(&["203.0.113.7, nonsense"]),
+                peer("127.0.0.1")
+            ),
+            lo
+        );
+    }
 }
