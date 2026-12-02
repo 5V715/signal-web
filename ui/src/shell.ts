@@ -5,7 +5,7 @@
 import { acquireConnectionLock } from "./lock.mjs";
 import { requestManifests, watchServiceWorker } from "./verify.mjs";
 import { RENDERER_SRCDOC } from "./renderer-bundle.js";
-import type { ShellCommand, ViewUpdate } from "./protocol.js";
+import type { Channel, ShellCommand, ViewUpdate } from "./protocol.js";
 import { startShell, type RendererPort, type ShellEnv, type WorkerPort } from "./shell-app.js";
 
 interface TrustedHtmlPolicy { createHTML(s: string): unknown }
@@ -90,7 +90,7 @@ function spawnWorker(onEvent: (data: unknown) => void): WorkerPort {
   };
 }
 
-async function checkIntegrity(onAlert: () => void): Promise<{ version: number }> {
+async function checkIntegrity(onAlert: () => void, onRefused: () => void): Promise<{ version: number; channel: Channel }> {
   const sw = navigator.serviceWorker;
   // Not controlled (e.g. Shift+Reload, or SW unsupported): code is unverified.
   if (!sw?.controller) throw new Error("page is not controlled by the verifying service worker");
@@ -98,13 +98,14 @@ async function checkIntegrity(onAlert: () => void): Promise<{ version: number }>
   const reg = await sw.getRegistration();
   if (!reg) throw new Error("no service worker registration");
   watchServiceWorker(reg, current, () => onAlert(), {
+    onRefused,
     extraManifests: async () => {
       if (!reg.active) return [];
       const { staged } = await requestManifests(reg.active);
       return staged ? [staged] : [];
     },
   });
-  return { version: current.version };
+  return { version: current.version, channel: current.channel };
 }
 
 function browserName(ua: string): string {

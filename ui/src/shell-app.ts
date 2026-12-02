@@ -9,7 +9,7 @@
 
 import {
   parseRendererAction, parseWorkerEvent,
-  type CoreState, type RendererAction, type Screen, type ShellCommand, type ViewUpdate, type WorkerEvent,
+  type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 
 export interface WorkerPort {
@@ -27,7 +27,7 @@ export interface ShellEnv {
   /** Resolves false if another tab holds the connection lock. */
   acquireLock(onLost: () => void): Promise<boolean>;
   /** Verified release info; rejects if the app is not served by the verifying SW. */
-  checkIntegrity(onAlert: () => void): Promise<{ version: number }>;
+  checkIntegrity(onAlert: () => void, onRefused: () => void): Promise<{ version: number; channel: Channel }>;
   spawnWorker(onEvent: (data: unknown) => void): WorkerPort;
   mountRenderer(onAction: (data: unknown) => void): RendererPort;
   /** Must open with noopener,noreferrer. Only called with http(s) URLs. */
@@ -67,6 +67,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let worker: WorkerPort | null = null;
   let renderer: RendererPort | null = null;
   let release = 0;
+  let channel: Channel = "release";
+  let refused = false; // a build from another signer/channel was offered and refused
   let pairClosed = false; // the vault session ended: a retry is allowed
   // A code is on the pair screen and the session is still open: the "Codes
   // match" / "Cancel" decision may be forwarded (the compare screen).
@@ -193,7 +195,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     renderer?.destroy();
     renderer = env.mountRenderer(onRendererData);
     shownContent = false;
-    renderer.post({ t: "release", version: release });
+    renderer.post({ t: "release", version: release, channel });
+    if (refused) renderer.post({ t: "buildRefused" });
   }
 
   function toWorker(cmd: ShellCommand): void {
@@ -333,7 +336,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     return handle;
   }
   try {
-    release = (await env.checkIntegrity(() => stop("integrityAlert"))).version;
+    const info = await env.checkIntegrity(() => stop("integrityAlert"), () => {
+      refused = true;
+      renderer?.post({ t: "buildRefused" });
+    });
+    release = info.version;
+    channel = info.channel;
   } catch {
     stopped = true;
     ownScreen("integrityAlert");

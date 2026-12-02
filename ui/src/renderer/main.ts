@@ -10,7 +10,7 @@
 
 import {
   parseViewUpdate,
-  type CloseReason, type Conversation, type Message, type Notice, type RendererAction, type Screen, type ViewUpdate,
+  type Channel, type CloseReason, type Conversation, type Message, type Notice, type RendererAction, type Screen, type ViewUpdate,
 } from "../protocol.js";
 import { el, renderConversationRow, renderMessage, renderQr } from "./render.js";
 import { safeText } from "./text.js";
@@ -24,6 +24,8 @@ interface RendererState {
   msgs: Map<string, Message>;
   safety: Set<string>;
   release: number | null;
+  channel: Channel | null;
+  refused: boolean;
   connection: "connecting" | "online" | "offline";
   linkStatus: "idle" | "waiting" | "error";
   qr: boolean[][] | null;
@@ -73,11 +75,16 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   let port: MessagePort | null = null;
   const st: RendererState = {
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
-    release: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
+    release: null, channel: null, refused: false, connection: "connecting", linkStatus: "idle", qr: null, search: "",
     pair: { ...PAIR_START },
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
+  // Always visible when the bundle is not an owner release, or another build was refused.
+  const banner = el("div", "build-banner", "", doc);
+  banner.setAttribute("role", "status");
+  banner.hidden = true;
+  doc.body.insertBefore(banner, root);
 
   const send = (a: RendererAction): void => { port?.postMessage(a); };
   const openLink = (url: string): void => send({ t: "openLink", url });
@@ -90,7 +97,23 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   } = {};
 
   function footerText(): string {
-    return st.release === null ? "Signed release · verified" : `Signed release v${st.release} · verified`;
+    const v = st.release === null ? "" : ` v${st.release}`;
+    // Never "Signed release ... verified" for a CI build: its key is thrown away.
+    if (st.channel === "ci-ephemeral") return `UNRELEASED CI BUILD${v} · throwaway key, not an owner release`;
+    return `Signed release${v} · verified`;
+  }
+
+  function refreshBuild(): void {
+    const parts: string[] = [];
+    if (st.channel === "ci-ephemeral") {
+      parts.push("Unreleased CI build: signed with a throwaway key, not by the owner. Do not use it for real accounts.");
+    }
+    if (st.refused) {
+      parts.push("Another build of this site was offered and not installed; this tab keeps the build you installed. Clear this site's data to switch.");
+    }
+    banner.textContent = parts.join(" ");
+    banner.hidden = parts.length === 0;
+    if (ui.footer) ui.footer.textContent = footerText();
   }
 
   function lockIcon(): HTMLElement {
@@ -466,7 +489,12 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         return;
       case "release":
         st.release = u.version;
-        if (ui.footer) ui.footer.textContent = footerText();
+        st.channel = u.channel;
+        refreshBuild();
+        return;
+      case "buildRefused":
+        st.refused = true;
+        refreshBuild();
         return;
       case "qr":
         st.qr = u.modules;

@@ -5,6 +5,11 @@ import {
   decodePublicKey, verifyManifest, parseManifest, checkFile, isUpgrade, sha256Hex,
 } from "./verify.mjs";
 
+/** The manifest must name the very key this service worker pins (signed fingerprint). */
+async function checkSigner(manifest, pubKey) {
+  if (manifest.signer !== (await sha256Hex(pubKey))) throw new Error("manifest names a different signer key");
+}
+
 export const RELEASE_CACHE_PREFIX = "release-";
 export const APP_ENTRY = "index-app.html";
 const MANIFEST_PATH = "/manifest.json";
@@ -146,8 +151,25 @@ export async function installRelease({ fetchFn, caches, meta, publicKeyB64, lock
       throw new Error("manifest signature invalid");
     }
     const manifest = parseManifest(manifestBytes);
-    const pin = { version: manifest.version, manifestSha256: await sha256Hex(manifestBytes) };
+    await checkSigner(manifest, pubKey);
+    const pin = {
+      version: manifest.version,
+      channel: manifest.channel,
+      signer: manifest.signer,
+      manifestSha256: await sha256Hex(manifestBytes),
+    };
     const state = await meta.get();
+    // An install is bound to the signer and channel it started from. A build
+    // from another signer (a new CI build's throwaway key, an owner release
+    // over a CI build or the reverse) is never installed over it, whatever its
+    // version; the page keeps running what the user installed and says so.
+    for (const p of [state.current, state.staged]) {
+      if (p && (p.channel !== pin.channel || p.signer !== pin.signer)) {
+        throw new Error(
+          `this site now serves a ${pin.channel} build from another signer than the installed ${p.channel ?? "?"} build; not installed`,
+        );
+      }
+    }
     const name = RELEASE_CACHE_PREFIX + manifest.version;
     const same = [state.current, state.staged].find((p) => p && p.version === manifest.version);
     if (same) {
@@ -223,7 +245,9 @@ export async function loadRelease({ caches, meta, publicKeyB64, which = "current
   if (!(await verifyManifest(manifestBytes, sig, pubKey))) throw new Error("cached manifest signature invalid");
   if ((await sha256Hex(manifestBytes)) !== pin.manifestSha256) throw new Error("cached manifest does not match pin");
   const manifest = parseManifest(manifestBytes);
+  await checkSigner(manifest, pubKey);
   if (manifest.version !== pin.version) throw new Error("cached manifest version mismatch");
+  if (manifest.channel !== pin.channel || manifest.signer !== pin.signer) throw new Error("cached manifest does not match pin");
   return { manifest, cache, manifestBytes, sig };
 }
 

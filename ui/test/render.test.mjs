@@ -188,6 +188,42 @@ test("unlinked_notice_is_shown_on_the_pair_screen", () => {
   assert.ok(!text(document).includes(UNLINKED), "notice belongs to that screen only");
 });
 
+test("ci_build_is_labelled_unmistakably_and_never_called_a_signed_release", () => {
+  const rel = renderer();
+  rel.h.apply({ t: "screen", screen: "pair" });
+  rel.h.apply({ t: "release", version: 3, channel: "release" });
+  assert.match(text(rel.document), /Signed release v3 · verified/);
+  assert.doesNotMatch(text(rel.document), /CI build|throwaway/);
+
+  const ci = renderer();
+  ci.h.apply({ t: "screen", screen: "pair" });
+  ci.h.apply({ t: "release", version: 0, channel: "ci-ephemeral" });
+  const t = text(ci.document);
+  assert.match(t, /UNRELEASED CI BUILD v0 · throwaway key, not an owner release/);
+  assert.match(t, /Unreleased CI build: signed with a throwaway key, not by the owner/);
+  assert.doesNotMatch(t, /Signed release/);
+  assert.doesNotMatch(t, /verified/);
+  const banner = elements(ci.document.body).find((e) => e.className === "build-banner");
+  assert.equal(banner.hidden, false);
+  // The same on the chat screen, and when the release message comes first.
+  ci.h.apply({ t: "screen", screen: "chats" });
+  assert.match(text(ci.document), /UNRELEASED CI BUILD v0/);
+  assert.doesNotMatch(text(ci.document), /Signed release/);
+});
+
+test("refused_build_notice_is_shown_for_both_channels", () => {
+  for (const channel of ["release", "ci-ephemeral"]) {
+    const { h, document } = renderer();
+    h.apply({ t: "release", version: 1, channel });
+    h.apply({ t: "screen", screen: "pair" });
+    const banner = () => elements(document.body).find((e) => e.className === "build-banner");
+    assert.equal(channel === "release" ? banner().hidden : false, channel === "release");
+    h.apply({ t: "buildRefused" });
+    assert.equal(banner().hidden, false);
+    assert.match(text(document), /Another build of this site was offered and not installed; this tab keeps the build you installed\. Clear this site's data to switch\./);
+  }
+});
+
 test("pair_flow_screens_in_order", () => {
   const { h, document } = renderer();
   h.apply({ t: "screen", screen: "pair" });

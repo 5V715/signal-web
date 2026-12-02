@@ -73,12 +73,17 @@ export type ViewUpdate =
   | { t: "error"; where: ErrorWhere; code: ErrorCode; message: string }
   | { t: "identityChanged"; convId: string }
   | { t: "connection"; state: "connecting" | "online" | "offline" }
-  | { t: "release"; version: number }
+  | { t: "release"; version: number; channel: Channel }
+  /** The browser was offered a build from another signer or channel and refused it; this tab keeps the installed one. */
+  | { t: "buildRefused" }
   /** Shell-issued, fixed-text notice for the current screen (never worker data). */
   | { t: "notice"; notice: Notice };
 
 /** "unlinked": the primary removed this device; the local store was wiped. */
 export type Notice = "unlinked";
+
+/** Who signed the running bundle: the owner (`release`) or CI with a throwaway key (`ci-ephemeral`). */
+export type Channel = "release" | "ci-ephemeral";
 
 type Forwarded = Extract<ViewUpdate, {
   t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection";
@@ -177,6 +182,7 @@ const STATUSES = ["received", "sent", "delivered", "read", "failed"] as const;
 const WHERES = ["link", "send", "core"] as const;
 const CODES = ["failed"] as const;
 const NOTICES = ["unlinked"] as const;
+const CHANNELS = ["release", "ci-ephemeral"] as const;
 
 export function parseConversation(x: unknown): Conversation | null {
   const o = rec(x);
@@ -349,8 +355,10 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
   }
   if (t === "release") {
     const version = ts(o, "version");
-    return version !== null ? { t, version } : null;
+    const channel = oneOf(o, "channel", CHANNELS);
+    return version !== null && channel ? { t, version, channel } : null;
   }
+  if (t === "buildRefused") return { t };
   if (t === "notice") {
     const notice = oneOf(o, "notice", NOTICES);
     return notice ? { t, notice } : null;

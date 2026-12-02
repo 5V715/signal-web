@@ -5,6 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -65,6 +66,16 @@ test("bundle_sh_refuses_bad_inputs_before_building", { skip }, () => {
   r = run(BUNDLE, [join(t, "o3"), "v1"], { ...env, RELEASE_PUB: join(t, "ok.pub") });
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /non-negative integer/);
+  // Channels: an owner release is >= 1, a CI build is exactly 0, nothing else.
+  r = run(BUNDLE, [join(t, "o5"), "0"], { ...env, RELEASE_PUB: join(t, "ok.pub") });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /owner release needs version >= 1/);
+  r = run(BUNDLE, [join(t, "o6"), "1"], { ...env, RELEASE_PUB: join(t, "ok.pub"), BUNDLE_CHANNEL: "ci-ephemeral" });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /ci-ephemeral bundle has version 0/);
+  r = run(BUNDLE, [join(t, "o7"), "0"], { ...env, RELEASE_PUB: join(t, "ok.pub"), BUNDLE_CHANNEL: "beta" });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /must be release or ci-ephemeral/);
   r = run(BUNDLE, [join(t, "o4"), "1"], { SKIP_WASM: "1", CORE_PKG: "", RELEASE_PUB: join(t, "ok.pub") });
   assert.notEqual(r.status, 0);
 });
@@ -97,6 +108,8 @@ test("bundle_sh_builds_a_signable_dist", { skip, timeout: 600_000 }, () => {
 
   const manifest = parseManifest(new Uint8Array(readFileSync(join(out, "manifest.json"))));
   assert.equal(manifest.version, 42);
+  assert.equal(manifest.channel, "release");
+  assert.equal(manifest.signer, createHash("sha256").update(readFileSync(join(t, "release.pub"))).digest("hex"));
   assert.deepEqual(Object.keys(manifest.files).sort(), files.filter((f) => f !== ".headers.json" && f !== "manifest.json"));
   const csp = JSON.parse(readFileSync(join(ROOT, "ui", "build", "renderer-csp.json"), "utf8"));
   assert.ok(manifest.headers["Content-Security-Policy"].includes(csp.scriptHash));

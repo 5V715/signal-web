@@ -176,3 +176,7 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 }
 .card.pair .stack.center { align-items: center; text-align: center; }
 .decide { display: flex; justify-content: center; gap: 12px; }
+
+/* Not an owner release (CI throwaway key), or another build was refused: always visible. */
+.build-banner { background: #8f1d14; color: #fff; padding: 8px 14px; font-size: 14px; font-weight: 600; text-align: center; }
+.build-banner[hidden] { display: none; }

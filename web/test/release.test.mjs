@@ -263,3 +263,87 @@ test("prune_only_older_than_current", async () => {
   await activateStaged({ caches, meta, hasClients: false });
   assert.deepEqual((await caches.keys()).sort(), ["release-2", "release-9", "unrelated"]);
 });
+
+// ---- signer and channel binding --------------------------------------------
+
+test("manifest_naming_another_signer_key_is_refused_even_if_validly_signed", async () => {
+  const { priv, pubB64 } = await setup();
+  const other = await newKeypair();
+  const forged = await makeRelease(priv, CONTENT, 1, HEADERS, { signer: await sha256Hex(other.pub) });
+  await assert.rejects(
+    installRelease({ fetchFn: server(forged), caches: new FakeCaches(), meta: memoryMeta(), publicKeyB64: pubB64 }),
+    /different signer key/,
+  );
+});
+
+test("pins_record_channel_and_signer", async () => {
+  const { priv, pub, pubB64 } = await newKeypair().then(async (k) => ({ ...k, pubB64: b64(k.pub) }));
+  const rel = await makeRelease(priv, CONTENT, 0, HEADERS, { channel: "ci-ephemeral" });
+  const meta = memoryMeta();
+  await installRelease({ fetchFn: server(rel), caches: new FakeCaches(), meta, publicKeyB64: pubB64 });
+  const cur = (await meta.get()).current;
+  assert.equal(cur.channel, "ci-ephemeral");
+  assert.equal(cur.signer, await sha256Hex(pub));
+});
+
+// A browser on a main build (throwaway key K1, version 0) meets...
+async function onCiBuild() {
+  const k1 = await newKeypair();
+  const caches = new FakeCaches(), meta = memoryMeta();
+  const rel = await makeRelease(k1.priv, CONTENT, 0, HEADERS, { channel: "ci-ephemeral" });
+  await installRelease({ fetchFn: server(rel), caches, meta, publicKeyB64: b64(k1.pub) });
+  return { k1, caches, meta };
+}
+
+test("main_build_meets_the_next_main_build_refuses_it_and_keeps_running_the_old_one", async () => {
+  const { k1, caches, meta } = await onCiBuild();
+  // The browser replaced sw.js: the new worker pins the new build's key K2.
+  const k2 = await newKeypair();
+  const next = await makeRelease(k2.priv, { ...CONTENT, "app.js": "js-next" }, 0, HEADERS, { channel: "ci-ephemeral" });
+  await assert.rejects(
+    installRelease({ fetchFn: server(next), caches, meta, publicKeyB64: b64(k2.pub) }),
+    /another signer than the installed ci-ephemeral build; not installed/,
+  );
+  // Nothing changed: the pin and the cached old build are intact and still load under K1.
+  assert.equal((await meta.get()).staged ?? null, null);
+  const old = await loadRelease({ caches, meta, publicKeyB64: b64(k1.pub) });
+  assert.equal(old.manifest.channel, "ci-ephemeral");
+  // The new worker's key cannot read the old build: a cold start under K2 serves nothing.
+  await assert.rejects(loadRelease({ caches, meta, publicKeyB64: b64(k2.pub) }), /signature invalid/);
+});
+
+test("main_build_meets_an_owner_release_with_the_same_version_number_refuses_it", async () => {
+  const { caches, meta } = await onCiBuild();
+  const owner = await newKeypair();
+  for (const version of [0, 1, 5]) {
+    const rel = await makeRelease(owner.priv, CONTENT, version);
+    await assert.rejects(
+      installRelease({ fetchFn: server(rel), caches, meta, publicKeyB64: b64(owner.pub) }),
+      /release build from another signer than the installed ci-ephemeral build/,
+    );
+  }
+  assert.equal((await meta.get()).current.channel, "ci-ephemeral");
+});
+
+test("owner_release_meets_a_main_build_refuses_it_whatever_its_version", async () => {
+  const owner = await newKeypair();
+  const caches = new FakeCaches(), meta = memoryMeta();
+  await installRelease({ fetchFn: server(await makeRelease(owner.priv, CONTENT, 1)), caches, meta, publicKeyB64: b64(owner.pub) });
+  const ci = await newKeypair();
+  for (const version of [0, 1, 2, 99]) {
+    const rel = await makeRelease(ci.priv, CONTENT, version, HEADERS, { channel: "ci-ephemeral" });
+    await assert.rejects(
+      installRelease({ fetchFn: server(rel), caches, meta, publicKeyB64: b64(ci.pub) }),
+      /ci-ephemeral build from another signer than the installed release build/,
+    );
+  }
+  assert.equal((await meta.get()).current.version, 1);
+});
+
+test("owner_release_to_a_higher_owner_release_still_upgrades", async () => {
+  const owner = await newKeypair();
+  const caches = new FakeCaches(), meta = memoryMeta();
+  await installRelease({ fetchFn: server(await makeRelease(owner.priv, CONTENT, 1)), caches, meta, publicKeyB64: b64(owner.pub) });
+  const r = await installRelease({ fetchFn: server(await makeRelease(owner.priv, { ...CONTENT, "app.js": "v2" }, 2)), caches, meta, publicKeyB64: b64(owner.pub) });
+  assert.equal(r.status, "staged");
+});

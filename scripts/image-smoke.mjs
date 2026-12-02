@@ -4,7 +4,7 @@
 // relay started with RELAY_ALLOWED_ORIGINS=<origin>):
 //
 //   node scripts/image-smoke.mjs --base http://127.0.0.1:8080 --dist dist \
-//        --pub keys/release.pub --origin https://signal.example
+//        --pub keys/release.pub --origin https://signal.example [--channel ci-ephemeral]
 //
 // It checks, over HTTP, what a browser and a vault app get:
 //  - the page and the signed headers (CSP, COOP/COEP, nosniff, ...),
@@ -17,6 +17,7 @@
 //    destination without dialling it) and a real two-party /mailbox exchange
 //    between a browser (listed Origin) and a native vault (no Origin).
 // Nothing is printed but check names and status codes; exit status 1 on failure.
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
@@ -30,6 +31,7 @@ const { values: a } = parseArgs({
     pub: { type: "string" },
     origin: { type: "string" },
     foreign: { type: "string", default: "https://evil.example" },
+    channel: { type: "string", default: "release" },
   },
 });
 for (const k of ["base", "dist", "pub", "origin"]) if (!a[k]) throw new Error(`--${k} is required`);
@@ -137,6 +139,9 @@ await check("manifest.sig verifies over manifest.json with the key pinned in sw.
   const sig = await bytes(await get("/manifest.sig"));
   eq(await verifyManifest(mj, sig, pub), true, "signature");
   manifest = parseManifest(mj);
+  eq(manifest.channel, a.channel, "manifest channel");
+  eq(manifest.signer, createHash("sha256").update(pub).digest("hex"), "manifest signer fingerprint");
+  eq(manifest.version === 0, a.channel === "ci-ephemeral", "version 0 only on the CI channel");
   const sw = new TextDecoder().decode(await bytes(await get("/sw.js")));
   const m = /^const RELEASE_PUBLIC_KEY_B64 = "([^"\n]*)";$/m.exec(sw);
   eq(m?.[1], Buffer.from(pub).toString("base64"), "sw.js pinned key");

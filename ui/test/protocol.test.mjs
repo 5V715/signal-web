@@ -96,7 +96,11 @@ test("worker_events_validate", () => {
 
 test("view_updates_validate", () => {
   assert.deepEqual(parseViewUpdate({ t: "screen", screen: "integrityAlert" }), { t: "screen", screen: "integrityAlert" });
-  assert.deepEqual(parseViewUpdate({ t: "release", version: 3 }), { t: "release", version: 3 });
+  assert.deepEqual(parseViewUpdate({ t: "release", version: 3, channel: "release" }), { t: "release", version: 3, channel: "release" });
+  assert.deepEqual(parseViewUpdate({ t: "release", version: 0, channel: "ci-ephemeral" }), { t: "release", version: 0, channel: "ci-ephemeral" });
+  assert.equal(parseViewUpdate({ t: "release", version: 3 }), null, "a release without a channel is dropped");
+  assert.equal(parseViewUpdate({ t: "release", version: 3, channel: "beta" }), null);
+  assert.deepEqual(parseViewUpdate({ t: "buildRefused" }), { t: "buildRefused" });
   assert.deepEqual(parseViewUpdate({ t: "screen", screen: "pair" }), { t: "screen", screen: "pair" });
   assert.equal(parseViewUpdate({ t: "screen", screen: "evil" }), null);
   assert.equal(parseViewUpdate({ t: "screen", screen: "unlock" }), null);

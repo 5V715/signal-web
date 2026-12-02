@@ -18,6 +18,8 @@
 #
 # Environment:
 #   RELEASE_PUB=<file>  pinned public key (default keys/release.pub, 32 raw bytes)
+#   BUNDLE_CHANNEL=<c>  release (default: owner release, version >= 1) or ci-ephemeral (CI main
+#                       build signed with a throwaway key, version 0); signed into manifest.json
 #   SKIP_WASM=1         tests only: do not run wasm-pack, copy core from CORE_PKG
 #   CORE_PKG=<dir>      wasm-pack output dir to copy (default core/pkg)
 set -euo pipefail
@@ -28,6 +30,13 @@ die() { echo "bundle.sh: $*" >&2; exit 1; }
 OUT_ARG=$1
 VERSION=$2
 [[ $VERSION =~ ^(0|[1-9][0-9]{0,15})$ ]] || die "version must be a non-negative integer, got '$VERSION'"
+
+CHANNEL=${BUNDLE_CHANNEL:-release}
+case "$CHANNEL" in
+  release) [ "$VERSION" != 0 ] || die "an owner release needs version >= 1 (0 is the CI channel's)" ;;
+  ci-ephemeral) [ "$VERSION" = 0 ] || die "a ci-ephemeral bundle has version 0, got '$VERSION'" ;;
+  *) die "BUNDLE_CHANNEL must be release or ci-ephemeral, got '$CHANNEL'" ;;
+esac
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PUB=${RELEASE_PUB:-$ROOT/keys/release.pub}
@@ -97,5 +106,5 @@ if find "$OUT" \( -type l -o -name '*.key' -o -name '*.ts' -o -name 'package*.js
   die "bundle contains a symlink, key, TypeScript or package file"
 fi
 node "$ROOT/scripts/bundle-tools.mjs" check-imports "$OUT"
-(cd "$ROOT" && cargo run --quiet --locked -p signer -- manifest "$OUT" --version "$VERSION")
-echo "bundle.sh: $OUT ready (version $VERSION). Sign offline: signer sign $OUT_ARG keys/release.key"
+(cd "$ROOT" && cargo run --quiet --locked -p signer -- manifest "$OUT" --version "$VERSION" --channel "$CHANNEL" --pub "$PUB")
+echo "bundle.sh: $OUT ready (version $VERSION, channel $CHANNEL). Sign offline: signer sign $OUT_ARG keys/release.key"

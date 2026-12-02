@@ -10,7 +10,7 @@ before(async () => {
 });
 
 
-function fakeEnv({ lock = true, integrity = async () => ({ version: 7 }) } = {}) {
+function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: "release" }) } = {}) {
   const { document } = installDom();
   const env = {
     doc: document,
@@ -19,7 +19,7 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7 }) } = {})
     now: () => env.clock,
     workers: [], renderers: [], opened: [], lostCb: null, alertCb: null,
     acquireLock: async (onLost) => { env.lostCb = onLost; return lock; },
-    checkIntegrity: async (onAlert) => { env.alertCb = onAlert; return integrity(); },
+    checkIntegrity: async (onAlert, onRefused) => { env.alertCb = onAlert; env.refusedCb = onRefused; return integrity(); },
     spawnWorker(onEvent) {
       const w = { sent: [], terminated: false, emit: (e) => onEvent(e), post: (c) => w.sent.push(c), terminate: () => { w.terminated = true; } };
       env.workers.push(w);
@@ -59,7 +59,7 @@ test("integrity_alert_locks_and_refuses_unlock", async () => {
   const h = await S.startShell(env);
   const [w] = env.workers;
   const [r] = env.renderers;
-  assert.deepEqual(r.got[0], { t: "release", version: 7 });
+  assert.deepEqual(r.got[0], { t: "release", version: 7, channel: "release" });
   w.emit({ t: "state", state: "pair" });
   assert.deepEqual(screens(r), ["pair"]);
   env.alertCb({ type: "integrity-alert" });
@@ -207,7 +207,7 @@ test("lock_remounts_a_fresh_renderer", async () => {
   assert.ok(first.destroyed, "renderer that showed messages is discarded before the pair screen");
   const second = env.renderers[1];
   assert.deepEqual(screens(second), ["pair"]);
-  assert.deepEqual(second.got[0], { t: "release", version: 7 });
+  assert.deepEqual(second.got[0], { t: "release", version: 7, channel: "release" });
 });
 
 test("open_link_is_confirmed_with_punycode", async () => {
@@ -330,7 +330,7 @@ test("unlinked_shows_notice_on_the_fresh_pair_screen", async () => {
   assert.ok(env.renderers[0].destroyed);
   const fresh = env.renderers[1];
   assert.deepEqual(fresh.got, [
-    { t: "release", version: 7 },
+    { t: "release", version: 7, channel: "release" },
     { t: "screen", screen: "pair" },
     { t: "notice", notice: "unlinked" },
   ]);
@@ -371,4 +371,20 @@ test("disconnect_returns_to_pair_screen_and_clears_state_in_the_shell", async ()
   fresh.act({ t: "openConversation", id: "c" });
   fresh.act({ t: "sendText", convId: "c", text: "x" });
   assert.equal(w.sent.length, n);
+});
+
+test("channel_and_refused_build_reach_the_renderer_and_survive_a_remount", async () => {
+  const env = fakeEnv({ integrity: async () => ({ version: 0, channel: "ci-ephemeral" }) });
+  await S.startShell(env);
+  const [w] = env.workers;
+  assert.deepEqual(env.renderers[0].got[0], { t: "release", version: 0, channel: "ci-ephemeral" });
+  env.refusedCb();
+  assert.deepEqual(env.renderers[0].got.at(-1), { t: "buildRefused" });
+  // A later renderer (new screen) is told again: the notice does not vanish.
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "conversations", items: [] });
+  w.emit({ t: "unlinked" });
+  w.emit({ t: "state", state: "pair" });
+  const last = env.renderers.at(-1);
+  assert.deepEqual(last.got.slice(0, 2), [{ t: "release", version: 0, channel: "ci-ephemeral" }, { t: "buildRefused" }]);
 });

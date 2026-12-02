@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Untrusted text -> DOM nodes. The ONLY way message content reaches the DOM:
+// text nodes (createTextNode / textContent) inside <span>s and link <button>s.
+// No HTML parsing, no attributes derived from content, no <a href>.
+import { LIMITS } from "../protocol.js";
+/** Rendered text is capped at 64 KiB (UTF-8). */
+export const MAX_TEXT_BYTES = 64 * 1024;
+/** Combining-mark runs longer than this are cut (Zalgo text). */
+export const MAX_COMBINING_RUN = 4;
+export const TRUNCATED_MARK = "… [truncated]";
+// Bidi embedding/override/isolate controls and LRM/RLM.
+const BIDI = /[‪-‮⁦-⁩‎‏]/u;
+const BIDI_ALL = /[‪-‮⁦-⁩‎‏]/gu;
+const MARK = /^\p{M}$/u;
+// A link: http(s) scheme, then anything but whitespace, quotes, angle
+// brackets and bidi controls (so a control always ends a link).
+const URL_RE = /https?:\/\/[^\s<>"‪-‮⁦-⁩‎‏]+/giu;
+const TRAILING = /[.,;:!?'\])}]+$/u;
+function utf8Len(cp) {
+    return cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+}
+/**
+ * Cap at MAX_TEXT_BYTES (never splitting a code point; TRUNCATED_MARK
+ * appended) and cut combining-mark runs to MAX_COMBINING_RUN.
+ */
+export function clampText(s) {
+    let out = "";
+    let bytes = 0;
+    let run = 0;
+    for (const ch of s) {
+        if (MARK.test(ch)) {
+            run += 1;
+            if (run > MAX_COMBINING_RUN)
+                continue;
+        }
+        else {
+            run = 0;
+        }
+        const n = utf8Len(ch.codePointAt(0) ?? 0);
+        if (bytes + n > MAX_TEXT_BYTES)
+            return out + TRUNCATED_MARK;
+        bytes += n;
+        out += ch;
+    }
+    return out;
+}
+function controlLabel(ch) {
+    const hex = (ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0");
+    return `⟨U+${hex}⟩`;
+}
+function appendVisible(parent, s, doc) {
+    let last = 0;
+    for (const m of s.matchAll(BIDI_ALL)) {
+        const i = m.index ?? 0;
+        if (i > last)
+            parent.appendChild(doc.createTextNode(s.slice(last, i)));
+        const span = doc.createElement("span");
+        span.className = "ctl";
+        span.textContent = controlLabel(m[0]);
+        parent.appendChild(span);
+        last = i + m[0].length;
+    }
+    if (last < s.length)
+        parent.appendChild(doc.createTextNode(s.slice(last)));
+}
+/**
+ * A <span> showing `s` as plain text: clamped (see clampText), bidi controls
+ * replaced by visible ⟨U+XXXX⟩ spans.
+ */
+export function safeText(s, doc = document) {
+    const span = doc.createElement("span");
+    const text = clampText(s);
+    if (BIDI.test(text))
+        appendVisible(span, text, doc);
+    else
+        span.textContent = text;
+    return span;
+}
+/**
+ * Split `s` into text spans and link buttons. A link is a <button
+ * type="button"> labelled with the URL; clicking calls `onOpen(url)` (the
+ * shell then asks for confirmation). Only http(s) URLs become buttons.
+ */
+export function linkify(s, onOpen, doc = document) {
+    const text = clampText(s);
+    const nodes = [];
+    let last = 0;
+    for (const m of text.matchAll(URL_RE)) {
+        const start = m.index ?? 0;
+        const url = m[0].replace(TRAILING, "");
+        if (url.length <= "https://".length || url.length > LIMITS.url)
+            continue;
+        if (start > last)
+            nodes.push(safeText(text.slice(last, start), doc));
+        const b = doc.createElement("button");
+        b.setAttribute("type", "button");
+        b.className = "link";
+        b.appendChild(safeText(url, doc));
+        b.addEventListener("click", () => onOpen(url));
+        nodes.push(b);
+        last = start + url.length;
+    }
+    if (last < text.length || nodes.length === 0)
+        nodes.push(safeText(text.slice(last), doc));
+    return nodes;
+}

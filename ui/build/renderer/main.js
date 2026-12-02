@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Renderer app: runs in the sandboxed srcdoc iframe (opaque origin, CSP
+// connect-src 'none'). Receives ViewUpdates over the MessagePort the shell
+// transfers once at boot and sends RendererActions back. It holds no keys
+// and cannot reach the network; everything it shows is untrusted text.
+// No side effects at import: build.mjs appends `startRenderer(window, document)`.
+// No <form> elements: the iframe is sandboxed without allow-forms, which
+// blocks form submission before the submit event fires. Buttons are
+// type="button" with click handlers; Enter is handled by keydown.
+import { parseViewUpdate, } from "../protocol.js";
+import { el, renderConversationRow, renderMessage, renderQr } from "./render.js";
+import { safeText } from "./text.js";
+const MAX_MESSAGES = 2000;
+const PAIR_START = Object.freeze({ stage: "connect", sas: null, reason: "failed", decision: "none" });
+const NOTICES = {
+    unlinked: "This device was removed from your Signal account. The vault session was closed. Connect again to link it.",
+};
+/** Fixed text per close reason (the core's reason string is never shown). */
+const CLOSED_TEXT = {
+    terminated: "The vault ended this session. It may have been replaced by a new connection or revoked on your phone.",
+    denied: "The pairing was cancelled in this browser or not approved on your phone.",
+    locked: "This browser was disconnected from your vault.",
+    failed: "The connection to your vault was lost or could not be completed.",
+    wrongApp: "This vault belongs to a different app or address.",
+};
+/** Close reasons shown as errors (the rest as warnings). */
+const ERR_REASONS = new Set(["denied", "failed", "wrongApp"]);
+export function startRenderer(win, doc) {
+    let port = null;
+    const st = {
+        screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
+        release: null, channel: null, refused: false, connection: "connecting", linkStatus: "idle", qr: null, search: "",
+        pair: { ...PAIR_START },
+    };
+    const root = el("div", "app", "", doc);
+    doc.body.appendChild(root);
+    // Always visible when the bundle is not an owner release, or another build was refused.
+    const banner = el("div", "build-banner", "", doc);
+    banner.setAttribute("role", "status");
+    banner.hidden = true;
+    doc.body.insertBefore(banner, root);
+    const send = (a) => { port?.postMessage(a); };
+    const openLink = (url) => send({ t: "openLink", url });
+    // Live elements of the current screen (null when not shown).
+    let ui = {};
+    function footerText() {
+        const v = st.release === null ? "" : ` v${st.release}`;
+        // Never "Signed release ... verified" for a CI build: its key is thrown away.
+        if (st.channel === "ci-ephemeral")
+            return `UNRELEASED CI BUILD${v} · throwaway key, not an owner release`;
+        return `Signed release${v} · verified`;
+    }
+    function refreshBuild() {
+        const parts = [];
+        if (st.channel === "ci-ephemeral") {
+            parts.push("Unreleased CI build: signed with a throwaway key, not by the owner. Do not use it for real accounts.");
+        }
+        if (st.refused) {
+            parts.push("Another build of this site was offered and not installed; this tab keeps the build you installed. Clear this site's data to switch.");
+        }
+        banner.textContent = parts.join(" ");
+        banner.hidden = parts.length === 0;
+        if (ui.footer)
+            ui.footer.textContent = footerText();
+    }
+    function lockIcon() {
+        const s = el("span", "lock-icon", "", doc);
+        s.setAttribute("aria-hidden", "true");
+        return s;
+    }
+    // ---- pair (connect to the vault) -----------------------------------------
+    function pairScreen() {
+        const card = el("section", "card narrow pair", "", doc);
+        const notice = el("div", "note warn", "", doc);
+        notice.setAttribute("role", "status");
+        notice.hidden = true;
+        const body = el("div", "stack center", "", doc);
+        const foot = el("div", "foot", "", doc);
+        const footer = el("span", "", footerText(), doc);
+        foot.appendChild(footer);
+        card.append(notice, body, foot);
+        ui = { notice, pairBody: body, footer };
+        refreshPair();
+        return card;
+    }
+    function refreshPair() {
+        const body = ui.pairBody;
+        if (st.screen !== "pair" || !body)
+            return;
+        const p = st.pair;
+        const nodes = [lockIcon()];
+        if (p.stage === "closed") {
+            nodes.push(el("h1", "", "Vault disconnected", doc));
+            const why = el("div", "note " + (ERR_REASONS.has(p.reason) ? "err" : "warn"), CLOSED_TEXT[p.reason], doc);
+            why.setAttribute("role", "status");
+            nodes.push(why, el("p", "muted", "Nothing is stored in this browser.", doc));
+            const retry = el("button", "primary", "Connect again", doc);
+            retry.setAttribute("type", "button");
+            retry.addEventListener("click", () => {
+                if (st.pair.stage !== "closed")
+                    return;
+                st.pair = { ...PAIR_START };
+                st.qr = null;
+                refreshPair();
+                send({ t: "retryPair" });
+            });
+            nodes.push(retry);
+        }
+        else if (p.stage === "connect") {
+            nodes.push(el("h1", "", "Connect to your vault", doc), el("p", "muted", "Open your vault app on your phone and scan", doc));
+            const box = el("div", "qrbox", "", doc);
+            box.appendChild(st.qr ? renderQr(st.qr, doc, "Vault pairing QR code") : el("div", "qr-empty", "", doc));
+            nodes.push(box);
+        }
+        else {
+            const waiting = p.stage === "waiting";
+            // With a code, the compare instruction stays up while waiting: the code
+            // check is what protects against a man in the middle.
+            nodes.push(el("h1", "", p.sas !== null ? "Compare code" : "Waiting for approval", doc));
+            if (p.sas !== null) {
+                // Text only: six validated ASCII digits, set through textContent.
+                nodes.push(el("p", "sas", p.sas, doc), el("p", "muted", "Confirm on your phone and here.", doc), el("p", "", "Only confirm if your phone shows exactly this code.", doc), el("p", "muted", "If your phone shows a different code or no code at all, press Cancel: someone else may have read your pairing code.", doc));
+                nodes.push(...decisionButtons(p));
+            }
+            if (waiting) {
+                const w = el("p", "muted waiting", "Waiting for approval", doc);
+                w.setAttribute("role", "status");
+                nodes.push(w);
+            }
+        }
+        body.replaceChildren(...nodes);
+    }
+    /** "Codes match" (until pressed) and "Cancel" (until pressed) on the compare screen. */
+    function decisionButtons(p) {
+        if (p.decision === "cancelled") {
+            const c = el("p", "muted", "Cancelling…", doc);
+            c.setAttribute("role", "status");
+            return [c];
+        }
+        const out = [];
+        const row = el("div", "decide", "", doc);
+        if (p.decision === "none") {
+            const ok = el("button", "primary", "Codes match", doc);
+            ok.setAttribute("type", "button");
+            ok.addEventListener("click", () => {
+                if (st.pair.sas === null || st.pair.decision !== "none" || st.pair.stage === "closed")
+                    return;
+                st.pair = { ...st.pair, decision: "confirmed" };
+                send({ t: "confirmSas" });
+                refreshPair();
+            });
+            row.appendChild(ok);
+        }
+        else {
+            out.push(el("p", "muted", "Confirmed in this browser.", doc));
+        }
+        const cancel = el("button", "secondary", "Cancel", doc);
+        cancel.setAttribute("type", "button");
+        cancel.addEventListener("click", () => {
+            if (st.pair.sas === null || st.pair.decision === "cancelled" || st.pair.stage === "closed")
+                return;
+            st.pair = { ...st.pair, decision: "cancelled" };
+            send({ t: "cancelPairing" });
+            refreshPair();
+        });
+        row.appendChild(cancel);
+        out.push(row);
+        return out;
+    }
+    // ---- link ----------------------------------------------------------------
+    function linkScreen() {
+        const sec = el("section", "card wide", "", doc);
+        const left = el("div", "stack grow", "", doc);
+        left.appendChild(el("h1", "", "Link this browser to your phone", doc));
+        const ol = el("ol", "steps", "", doc);
+        for (const s of ["Open Signal on your phone.", "Go to Settings → Linked devices.",
+            "Tap “Link new device” and scan this code."])
+            ol.appendChild(el("li", "", s, doc));
+        left.appendChild(ol);
+        const field = el("div", "field", "", doc);
+        const l = el("label", "", "Device name shown on your phone", doc);
+        l.setAttribute("for", "devname");
+        const name = el("input", "", "", doc);
+        name.id = "devname";
+        name.type = "text";
+        name.maxLength = 64;
+        name.value = "signal-web";
+        field.append(l, name);
+        left.append(field, el("div", "note ok", "Your keys are sent from your phone end-to-end encrypted to this browser. The relay and server only see ciphertext.", doc));
+        const status = el("p", "muted", "", doc);
+        left.appendChild(status);
+        const right = el("div", "stack center", "", doc);
+        const qrBox = el("div", "qrbox", "", doc);
+        const btn = el("button", "secondary", "", doc);
+        btn.setAttribute("type", "button");
+        btn.addEventListener("click", () => {
+            const deviceName = name.value.trim().slice(0, 64);
+            st.linkStatus = "waiting";
+            st.qr = null;
+            refreshLink();
+            send(deviceName ? { t: "startLinking", deviceName } : { t: "startLinking" });
+        });
+        right.append(qrBox, el("span", "muted small", "The code is generated locally and never leaves this device unencrypted.", doc), btn);
+        sec.append(left, right);
+        ui = { qrBox, linkStatus: status, linkBtn: btn };
+        refreshLink();
+        return sec;
+    }
+    function refreshLink() {
+        if (st.screen !== "link" || !ui.qrBox || !ui.linkStatus || !ui.linkBtn)
+            return;
+        ui.qrBox.replaceChildren(st.qr ? renderQr(st.qr, doc) : el("div", "qr-empty", "", doc));
+        ui.linkStatus.textContent =
+            st.linkStatus === "error" ? "Linking failed. Get a new code and try again."
+                : st.linkStatus === "waiting"
+                    ? (st.qr ? "Waiting for your phone to scan the code…" : "Generating code…")
+                    : "Choose a name, then show the code.";
+        ui.linkBtn.textContent = st.linkStatus === "idle" ? "Show code" : "New code";
+        ui.linkBtn.disabled = st.linkStatus === "waiting";
+    }
+    // ---- chats ---------------------------------------------------------------
+    function chatsScreen() {
+        const shell = el("div", "chats", "", doc);
+        const aside = el("aside", "side", "", doc);
+        const head = el("div", "side-head", "", doc);
+        const lock = el("button", "ghost", "", doc);
+        lock.setAttribute("type", "button");
+        lock.append(lockIcon(), doc.createTextNode("Lock"));
+        lock.addEventListener("click", () => send({ t: "lock" }));
+        head.append(el("h1", "", "Chats", doc), lock);
+        const search = el("input", "search", "", doc);
+        search.type = "search";
+        search.placeholder = "Search";
+        search.setAttribute("aria-label", "Search chats");
+        search.value = st.search;
+        search.addEventListener("input", () => { st.search = search.value; refreshList(); });
+        const searchWrap = el("div", "pad", "", doc);
+        searchWrap.appendChild(search);
+        const pill = el("div", "pill", "", doc);
+        pill.setAttribute("role", "status");
+        const list = el("nav", "list", "", doc);
+        list.setAttribute("aria-label", "Conversations");
+        const foot = el("div", "side-foot", footerText(), doc);
+        aside.append(head, searchWrap, pill, list, foot);
+        const pane = el("main", "pane", "", doc);
+        shell.append(aside, pane);
+        ui = { list, pill, pane, footer: foot };
+        refreshPill();
+        refreshList();
+        refreshPane();
+        return shell;
+    }
+    function refreshPill() {
+        if (!ui.pill)
+            return;
+        const text = { connecting: "Connecting via relay…",
+            online: "Connected via relay · relay sees ciphertext only",
+            offline: "Offline · reconnecting" }[st.connection];
+        ui.pill.textContent = text;
+        ui.pill.className = "pill " + st.connection;
+    }
+    function sortedConvs() {
+        const q = st.search.trim().toLocaleLowerCase();
+        return [...st.convs.values()]
+            .filter((c) => !q || c.title.toLocaleLowerCase().includes(q))
+            .sort((a, b) => b.lastTs - a.lastTs || (a.id < b.id ? -1 : 1));
+    }
+    function openConversation(id) {
+        if (st.current === id)
+            return;
+        st.current = id;
+        st.msgs.clear();
+        const c = st.convs.get(id);
+        if (c)
+            st.convs.set(id, { ...c, unread: 0 });
+        send({ t: "openConversation", id });
+        refreshList();
+        refreshPane();
+    }
+    function refreshList() {
+        if (!ui.list)
+            return;
+        const rows = sortedConvs().map((c) => renderConversationRow(c, c.id === st.current, openConversation, doc));
+        if (rows.length === 0)
+            rows.push(el("p", "muted pad", st.convs.size ? "No matches." : "No chats yet.", doc));
+        ui.list.replaceChildren(...rows);
+    }
+    function sortedMsgs() {
+        return [...st.msgs.values()].sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : 1));
+    }
+    let msgSection = null;
+    function refreshPane() {
+        if (!ui.pane)
+            return;
+        msgSection = null;
+        const c = st.current ? st.convs.get(st.current) : undefined;
+        if (!st.current) {
+            ui.pane.replaceChildren(el("div", "empty", "Select a chat to start messaging.", doc));
+            return;
+        }
+        const convId = st.current;
+        const header = el("header", "pane-head", "", doc);
+        const title = c?.title ?? "";
+        const titleEl = safeText(title || "Unknown", doc);
+        titleEl.className = "title";
+        titleEl.setAttribute("dir", "auto");
+        const col = el("div", "col", "", doc);
+        col.append(titleEl, el("span", "muted small", c?.kind === "group" ? "Group" : "Direct chat", doc));
+        header.appendChild(col);
+        const parts = [header];
+        if (st.safety.has(convId)) {
+            const banner = el("div", "banner", "", doc);
+            banner.setAttribute("role", "status");
+            const text = el("span", "grow", "", doc);
+            text.append(doc.createTextNode("Your safety number with "), safeText(title || "this contact", doc), doc.createTextNode(" changed. This can mean they reinstalled Signal or got a new phone. Compare safety numbers in Signal on your phone."));
+            const dismiss = el("button", "secondary small", "Dismiss", doc);
+            dismiss.setAttribute("type", "button");
+            dismiss.addEventListener("click", () => { st.safety.delete(convId); refreshPane(); });
+            banner.append(text, dismiss);
+            parts.push(banner);
+        }
+        msgSection = el("section", "messages", "", doc);
+        msgSection.setAttribute("aria-label", "Messages");
+        msgSection.setAttribute("aria-live", "polite");
+        parts.push(msgSection);
+        if (c?.kind === "group") {
+            // M1 cannot send to groups (the core rejects group ids): no composer.
+            const hint = el("div", "composer muted small", "Sending to groups arrives in a later version.", doc);
+            hint.setAttribute("role", "note");
+            parts.push(hint);
+            ui.pane.replaceChildren(...parts);
+            refreshMessages(true);
+            return;
+        }
+        const form = el("div", "composer", "", doc);
+        const ta = el("textarea", "", "", doc);
+        ta.rows = 1;
+        ta.placeholder = "Message";
+        ta.setAttribute("aria-label", "Message");
+        ta.maxLength = 64 * 1024;
+        const sendBtn = el("button", "send", "", doc);
+        sendBtn.setAttribute("type", "button");
+        sendBtn.setAttribute("aria-label", "Send");
+        const submit = () => {
+            const text = ta.value;
+            if (!text.trim())
+                return;
+            ta.value = "";
+            send({ t: "sendText", convId, text });
+        };
+        sendBtn.addEventListener("click", submit);
+        ta.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+                e.preventDefault();
+                submit();
+            }
+        });
+        form.append(ta, sendBtn);
+        parts.push(form);
+        ui.pane.replaceChildren(...parts);
+        refreshMessages(true);
+    }
+    function refreshMessages(scrollToEnd) {
+        if (!msgSection || !st.current)
+            return;
+        const convId = st.current;
+        const msgs = sortedMsgs();
+        const nodes = [];
+        const first = msgs[0];
+        if (first) {
+            const more = el("button", "more", "Load older messages", doc);
+            more.setAttribute("type", "button");
+            more.addEventListener("click", () => send({ t: "loadMore", convId, before: first.ts }));
+            nodes.push(more);
+        }
+        for (const m of msgs)
+            nodes.push(renderMessage(m, openLink, doc));
+        msgSection.replaceChildren(...nodes);
+        if (scrollToEnd)
+            msgSection.scrollTop = msgSection.scrollHeight;
+    }
+    // ---- static screens ------------------------------------------------------
+    function staticScreen(title, text, cls) {
+        const card = el("section", "card narrow " + cls, "", doc);
+        card.setAttribute("role", "alert");
+        card.append(el("h1", "", title, doc), el("p", "", text, doc));
+        return card;
+    }
+    /** Back to the start: nothing of a previous session (chats, messages, drafts) survives. */
+    function resetSession() {
+        st.convs.clear();
+        st.msgs.clear();
+        st.safety.clear();
+        st.current = null;
+        st.search = "";
+        st.qr = null;
+        st.linkStatus = "idle";
+        st.connection = "connecting";
+        st.pair = { ...PAIR_START };
+        msgSection = null;
+    }
+    function show(screen) {
+        st.screen = screen;
+        ui = {};
+        msgSection = null;
+        let view;
+        switch (screen) {
+            case "pair":
+                resetSession();
+                view = pairScreen();
+                break;
+            case "link":
+                st.linkStatus = "idle";
+                st.qr = null;
+                view = linkScreen();
+                break;
+            case "chats":
+                view = chatsScreen();
+                break;
+            case "otherTab":
+                view = staticScreen("signal-web is open in another tab", "Only one tab can be connected at a time. Close this tab and use the other one.", "warn");
+                break;
+            case "integrityAlert":
+                view = staticScreen("App code could not be verified", "A service worker update did not match the signed release. Do not pair with your vault. Close all signal-web tabs and report this.", "danger");
+                break;
+        }
+        root.replaceChildren(view);
+    }
+    function apply(u) {
+        switch (u.t) {
+            case "screen":
+                // integrityAlert is final: nothing can leave it.
+                if (st.screen === "integrityAlert")
+                    return;
+                show(u.screen);
+                return;
+            case "notice":
+                if (ui.notice) {
+                    ui.notice.textContent = NOTICES[u.notice];
+                    ui.notice.hidden = false;
+                }
+                return;
+            case "release":
+                st.release = u.version;
+                st.channel = u.channel;
+                refreshBuild();
+                return;
+            case "buildRefused":
+                st.refused = true;
+                refreshBuild();
+                return;
+            case "qr":
+                st.qr = u.modules;
+                st.linkStatus = "waiting";
+                refreshLink();
+                return;
+            case "pairOffer":
+                if (st.screen !== "pair" || st.pair.stage === "closed")
+                    return;
+                st.qr = u.modules;
+                refreshPair();
+                return;
+            case "pairSas":
+                if (st.screen !== "pair" || st.pair.stage === "closed")
+                    return;
+                st.pair = { ...st.pair, stage: st.pair.stage === "waiting" ? "waiting" : "compare", sas: u.sas };
+                refreshPair();
+                return;
+            case "pairState":
+                if (st.screen !== "pair")
+                    return;
+                if (u.state === "closed")
+                    st.pair = { ...PAIR_START, stage: "closed", reason: u.reason };
+                else if (u.state === "awaitingApproval") {
+                    if (st.pair.stage !== "closed")
+                        st.pair = { ...st.pair, stage: "waiting" };
+                }
+                else {
+                    st.qr = null;
+                    st.pair = { ...PAIR_START };
+                }
+                refreshPair();
+                return;
+            case "linkStatus":
+                st.linkStatus = u.status;
+                refreshLink();
+                return;
+            case "conversations":
+                for (const c of u.items) {
+                    const prev = st.convs.get(c.id);
+                    st.convs.set(c.id, c.id === st.current ? { ...c, unread: 0 } : c);
+                    if (prev && c.id === st.current && prev.title !== c.title)
+                        refreshPane();
+                }
+                refreshList();
+                return;
+            case "messages":
+                if (u.convId !== st.current)
+                    return;
+                for (const m of u.items)
+                    st.msgs.set(m.id, m);
+                if (st.msgs.size > MAX_MESSAGES) {
+                    const drop = sortedMsgs().slice(0, st.msgs.size - MAX_MESSAGES);
+                    for (const m of drop)
+                        st.msgs.delete(m.id);
+                }
+                refreshMessages(u.append);
+                return;
+            case "identityChanged":
+                st.safety.add(u.convId);
+                if (u.convId === st.current)
+                    refreshPane();
+                return;
+            case "connection":
+                st.connection = u.state;
+                refreshPill();
+                return;
+            case "error":
+                if (u.where === "link") {
+                    st.linkStatus = "error";
+                    refreshLink();
+                }
+                else if (msgSection) {
+                    const note = el("div", "note err", "", doc);
+                    note.setAttribute("role", "alert");
+                    note.append(doc.createTextNode(u.where === "send" ? "Message not sent: " : "Error: "), safeText(u.message, doc));
+                    msgSection.appendChild(note);
+                }
+                return;
+        }
+    }
+    win.addEventListener("message", (e) => {
+        // Accept exactly one port, from the parent (the shell), then ignore the window channel.
+        if (port || e.source !== win.parent)
+            return;
+        const p = e.ports?.[0];
+        if (!p || e.ports.length !== 1)
+            return;
+        port = p;
+        port.onmessage = (ev) => {
+            const u = parseViewUpdate(ev.data);
+            if (u)
+                apply(u);
+        };
+    });
+    return { apply };
+}

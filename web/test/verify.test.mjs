@@ -165,6 +165,31 @@ test("sw_watch_redundant_worker_no_alert", async () => {
   assert.deepEqual(alerts, []);
 });
 
+test("sw_watch_refused_install_calls_onRefused", async () => {
+  const worker = Object.assign(new EventTarget(), { scriptURL: "https://x.test/sw.js", state: "installing" });
+  const reg = new EventTarget(); reg.installing = worker;
+  let refused = 0;
+  const done = new Promise((res) => watchServiceWorker(reg, { files: { "sw.js": "0".repeat(64) } }, () => assert.fail("no alert"), {
+    fetchFn: async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(1) }), onRefused: () => { refused++; }, onChecked: res,
+  }));
+  await new Promise((r) => setTimeout(r, 10));
+  worker.state = "redundant"; worker.dispatchEvent(new Event("statechange"));
+  await done;
+  assert.equal(refused, 1);
+});
+
+test("parseManifest_requires_a_known_channel_and_a_signer_digest", async () => {
+  const { priv } = await newKeypair();
+  const r = await makeRelease(priv, { "a": "x" }, 1);
+  const j = JSON.parse(new TextDecoder().decode(r.manifestBytes));
+  const enc2 = (o) => new TextEncoder().encode(JSON.stringify(o));
+  assert.equal(parseManifest(r.manifestBytes).channel, "release");
+  assert.equal(parseManifest(enc2({ ...j, channel: "ci-ephemeral" })).channel, "ci-ephemeral");
+  for (const bad of [{ channel: "beta" }, { channel: undefined }, { signer: "abc" }, { signer: undefined }, { signer: "A".repeat(64) }]) {
+    assert.throws(() => parseManifest(enc2({ ...j, ...bad })), /malformed manifest/);
+  }
+});
+
 test("sw_watch_still_alerts_after_install_on_mismatch", async () => {
   const worker = Object.assign(new EventTarget(), { scriptURL: "https://x.test/sw.js", state: "installing" });
   const reg = new EventTarget(); reg.installing = worker;
@@ -214,7 +239,7 @@ test("manifest_signed_by_cargo_signer_verifies", { skip: haveCargo ? false : "ca
     return r.stdout.trim();
   };
   sg("keygen", join(dir, "k"));
-  sg("manifest", dist, "--version", "7");
+  sg("manifest", dist, "--version", "7", "--channel", "release", "--pub", join(dir, "k.pub"));
   const pubB64 = sg("sign", dist, join(dir, "k.key"));
   const manifestBytes = new Uint8Array(readFileSync(join(dist, "manifest.json")));
   const sig = new Uint8Array(readFileSync(join(dist, "manifest.sig")));
@@ -223,6 +248,8 @@ test("manifest_signed_by_cargo_signer_verifies", { skip: haveCargo ? false : "ca
   assert.equal(await verifyManifest(manifestBytes, sig, pub, { forceNoble: true }), true);
   const m = parseManifest(manifestBytes);
   assert.equal(m.version, 7);
+  assert.equal(m.channel, "release");
+  assert.equal(m.signer, await sha256Hex(pub)); // the signed fingerprint is the key's SHA-256
   assert.deepEqual(m.headers, HEADERS);
   assert.equal(await checkFile("sub/a.js", new Uint8Array(readFileSync(join(dist, "sub", "a.js"))), m), true);
 });

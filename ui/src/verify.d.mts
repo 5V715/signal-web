@@ -3,6 +3,10 @@
 
 export interface Manifest {
   version: number;
+  /** Who signed it: the owner (`release`) or CI with a throwaway key (`ci-ephemeral`). */
+  channel: "release" | "ci-ephemeral";
+  /** SHA-256 (hex) of the signing public key. */
+  signer: string;
   files: Record<string, string>;
   headers: Record<string, string>;
 }
@@ -16,5 +20,5 @@ export function watchServiceWorker(
   registration: ServiceWorkerRegistration,
   manifest: Manifest,
   onAlert: (alert: { type: "integrity-alert" }) => void,
-  opts?: { extraManifests?: () => Promise<Manifest[]> },
+  opts?: { extraManifests?: () => Promise<Manifest[]>; onRefused?: () => void },
 ): void;

@@ -599,6 +599,10 @@ return { verifyAsync };
 
 const PLACEHOLDER_KEY = "__RELEASE_PUBLIC_KEY__";
 const MAX_VERSION = Number.MAX_SAFE_INTEGER; // 2^53 - 1
+/** Bundle signed offline by the owner's release key. */
+const CHANNEL_RELEASE = "release";
+/** Bundle CI signed with a key made for that one build and thrown away: never an owner release. */
+const CHANNEL_CI = "ci-ephemeral";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -674,10 +678,12 @@ function parseManifest(bytes) {
   const j = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   const isObj = (o) => o !== null && typeof o === "object" && !Array.isArray(o);
   if (!isObj(j) || !isObj(j.files) || !isObj(j.headers)) throw new Error("malformed manifest");
-  const { version } = j;
+  const { version, channel, signer } = j;
   if (!Number.isSafeInteger(version) || version < 0 || version > MAX_VERSION) {
     throw new Error("malformed manifest: bad version");
   }
+  if (channel !== CHANNEL_RELEASE && channel !== CHANNEL_CI) throw new Error("malformed manifest: bad channel");
+  if (typeof signer !== "string" || !HEX64.test(signer)) throw new Error("malformed manifest: bad signer");
   const files = Object.create(null);
   for (const [p, h] of Object.entries(j.files)) {
     if (!validPath(p)) throw new Error(`malformed manifest: bad path ${JSON.stringify(p)}`);
@@ -695,7 +701,7 @@ function parseManifest(bytes) {
   for (const r of REQUIRED_HEADERS) {
     if (!have.has(r)) throw new Error(`malformed manifest: missing required header ${r}`);
   }
-  return { version, files, headers };
+  return { version, channel, signer, files, headers };
 }
 
 async function checkFile(path, bytes, manifest) {
@@ -745,7 +751,8 @@ function requestManifests(worker, { timeoutMs = 5000 } = {}) {
  * Manifests must come from the SW (verified), never from the network.
  * Checks any installing/waiting worker present at attach time and on every
  * `updatefound`: hashes the script bytes (no-store), waits for the worker to be
- * installed (redundant = install refused, no alert), then re-queries
+ * installed (redundant = install refused: no alert, `opts.onRefused` is called
+ * so the page can tell the user), then re-queries
  * extraManifests and accepts the sw.js hash of the current or a staged manifest.
  * Mismatch, fetch failure or no worker -> onAlert({type:"integrity-alert"}).
  * Limit: the browser's own update fetch can differ from ours.
@@ -775,7 +782,11 @@ function watchServiceWorker(registration, manifest, onAlert, opts = {}) {
       const res = await fetchFn(worker.scriptURL, { cache: "no-store" });
       if (!res.ok) throw new Error("bad status");
       const hash = await sha256Hex(new Uint8Array(await res.arrayBuffer()));
-      if ((await settle(worker)) === "redundant") { opts.onChecked?.(null); return; } // install refused: no alert
+      if ((await settle(worker)) === "redundant") { // install refused: no alert (it never takes control), but say so
+        opts.onRefused?.();
+        opts.onChecked?.(null);
+        return;
+      }
       const extra = opts.extraManifests ? await opts.extraManifests() : [];
       ok = [manifest, ...extra].some((m) => m.files["sw.js"] === hash);
     } catch {
@@ -796,6 +807,11 @@ function watchServiceWorker(registration, manifest, onAlert, opts = {}) {
 // SPDX-License-Identifier: AGPL-3.0-only
 // Release install / activation / request serving. Dependencies (fetch, caches,
 // meta store) are injected so everything is unit-testable without a browser.
+
+/** The manifest must name the very key this service worker pins (signed fingerprint). */
+async function checkSigner(manifest, pubKey) {
+  if (manifest.signer !== (await sha256Hex(pubKey))) throw new Error("manifest names a different signer key");
+}
 
 const RELEASE_CACHE_PREFIX = "release-";
 const APP_ENTRY = "index-app.html";
@@ -938,8 +954,25 @@ async function installRelease({ fetchFn, caches, meta, publicKeyB64, locks }) {
       throw new Error("manifest signature invalid");
     }
     const manifest = parseManifest(manifestBytes);
-    const pin = { version: manifest.version, manifestSha256: await sha256Hex(manifestBytes) };
+    await checkSigner(manifest, pubKey);
+    const pin = {
+      version: manifest.version,
+      channel: manifest.channel,
+      signer: manifest.signer,
+      manifestSha256: await sha256Hex(manifestBytes),
+    };
     const state = await meta.get();
+    // An install is bound to the signer and channel it started from. A build
+    // from another signer (a new CI build's throwaway key, an owner release
+    // over a CI build or the reverse) is never installed over it, whatever its
+    // version; the page keeps running what the user installed and says so.
+    for (const p of [state.current, state.staged]) {
+      if (p && (p.channel !== pin.channel || p.signer !== pin.signer)) {
+        throw new Error(
+          `this site now serves a ${pin.channel} build from another signer than the installed ${p.channel ?? "?"} build; not installed`,
+        );
+      }
+    }
     const name = RELEASE_CACHE_PREFIX + manifest.version;
     const same = [state.current, state.staged].find((p) => p && p.version === manifest.version);
     if (same) {
@@ -1015,7 +1048,9 @@ async function loadRelease({ caches, meta, publicKeyB64, which = "current" }) {
   if (!(await verifyManifest(manifestBytes, sig, pubKey))) throw new Error("cached manifest signature invalid");
   if ((await sha256Hex(manifestBytes)) !== pin.manifestSha256) throw new Error("cached manifest does not match pin");
   const manifest = parseManifest(manifestBytes);
+  await checkSigner(manifest, pubKey);
   if (manifest.version !== pin.version) throw new Error("cached manifest version mismatch");
+  if (manifest.channel !== pin.channel || manifest.signer !== pin.signer) throw new Error("cached manifest does not match pin");
   return { manifest, cache, manifestBytes, sig };
 }
 
