@@ -24,8 +24,9 @@ use vault_client::{ClientError, MailboxFactory, MailboxTransport};
 use vault_container::Result as CResult;
 use vault_container::backend::{ContainerBackend, Etag, MemoryBackend, PutOutcome};
 use vault_container::engine::Container;
-use vault_server::{ApprovalRequest, Approver, ServerConfig, SharedBackend, VaultServer};
-use zeroize::Zeroizing;
+use vault_server::{
+    ApprovalDecision, ApprovalRequest, Approver, ServerConfig, SharedBackend, VaultServer,
+};
 
 /// The page origin the native tests pair from (the browser passes
 /// `self.location.origin`).
@@ -193,7 +194,7 @@ impl TestApprover {
 
 #[async_trait::async_trait]
 impl Approver for TestApprover {
-    async fn approve(&self, req: &ApprovalRequest<'_>) -> bool {
+    async fn approve(&self, req: &ApprovalRequest<'_>) -> ApprovalDecision {
         self.calls
             .lock()
             .unwrap()
@@ -205,7 +206,8 @@ impl Approver for TestApprover {
         while self.hold.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        self.answer.load(Ordering::SeqCst)
+        // A vault that is already unlocked: `true` approves with nothing to unlock.
+        self.answer.load(Ordering::SeqCst).into()
     }
 }
 
@@ -263,8 +265,7 @@ impl Stack {
             let appr = approver.clone();
             rt.block_on(async move {
                 let (c, _rk) = Container::create(backend, app_id, origin).await.unwrap();
-                VaultServer::new(c, Zeroizing::new([42u8; 32]), appr, ServerConfig::default())
-                    .unwrap()
+                VaultServer::new(c, appr, ServerConfig::default()).unwrap()
             })
         };
         Self {
