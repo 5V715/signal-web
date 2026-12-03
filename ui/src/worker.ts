@@ -18,14 +18,10 @@ const relayUrl = scope.location.origin.replace(/^http/, "ws");
 // The page origin the vault is bound to (`vaultctl init --app signal-web --origin ...`).
 const pageOrigin = scope.location.origin;
 
-const handler = init().then((out) => {
-  const memory = (out as { memory?: WebAssembly.Memory } | undefined)?.memory;
-  return startWorker({
-    pair: (r, o, name, onOffer, onSas, onState) => Client.pair(r, o, name, onOffer, onSas, onState),
-    qrMatrix,
-    isWasmMemory: (b) => memory !== undefined && b === memory.buffer,
-  }, relayUrl, pageOrigin, (e, transfer) => scope.postMessage(e, transfer ?? []));
-});
+const handler = init().then(() => startWorker({
+  pair: (r, o, name, onOffer, onSas, onState) => Client.pair(r, o, name, onOffer, onSas, onState),
+  qrMatrix,
+}, relayUrl, pageOrigin, (e, transfer) => scope.postMessage(e, transfer ?? [])));
 
 handler.catch((e: unknown) => {
   const message = ("could not load the core: " + (e instanceof Error ? e.message : String(e))).slice(0, LIMITS.message);

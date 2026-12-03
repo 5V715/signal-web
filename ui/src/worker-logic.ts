@@ -57,8 +57,6 @@ export interface CoreModule {
     onState: (state: PairState, reason?: string) => void,
   ): Promise<CoreClient>;
   qrMatrix(text: string): Promise<{ size: number; modules: Uint8Array }>;
-  /** True if `b` is the wasm module's linear memory (never zeroed or transferred). */
-  isWasmMemory?(b: ArrayBufferLike): boolean;
 }
 
 /** Device name shown on the phone for the pairing. */
@@ -93,19 +91,19 @@ export function attachmentCode(e: unknown): AttachmentCode {
 }
 
 /**
- * The exact bytes of `u` in an ArrayBuffer of their own, safe to transfer: the
- * view's buffer itself if the view covers all of it (and is not wasm memory), else
- * a copy (a view into wasm memory or a larger buffer must never be transferred,
- * which would detach it). After a copy the source bytes are zeroed, unless they
- * are wasm memory (the core owns that).
+ * The exact bytes of `u` in an ArrayBuffer of their own, safe to transfer.
+ * Today the core hands over a JS-owned copy covering its whole buffer, which is
+ * transferred as is. Anything else (a view into a larger buffer, a
+ * SharedArrayBuffer, possibly wasm memory) is copied into a fresh ArrayBuffer, and
+ * the source is never written to: telling wasm memory apart cannot be done
+ * reliably, and transferring or zeroing a live slice of the core's heap would
+ * corrupt it.
  */
-export function ownBuffer(u: Uint8Array, isWasmMemory: (b: ArrayBufferLike) => boolean = () => false): ArrayBuffer {
+export function ownBuffer(u: Uint8Array): ArrayBuffer {
   const b = u.buffer;
-  const wasm = isWasmMemory(b);
-  if (!wasm && b instanceof ArrayBuffer && u.byteOffset === 0 && u.byteLength === b.byteLength) return b;
+  if (b instanceof ArrayBuffer && u.byteOffset === 0 && u.byteLength === b.byteLength) return b;
   const copy = new Uint8Array(u.byteLength);
   copy.set(u);
-  if (!wasm) u.fill(0);
   return copy.buffer;
 }
 
@@ -287,8 +285,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         code = "tooLarge";
       } else {
         const contentType = r.contentType.length <= MAX_CONTENT_TYPE ? r.contentType : "application/octet-stream";
-        const isWasm = core.isWasmMemory?.bind(core) ?? (() => false);
-        post({ t: "attachment", msgId, index, contentType, bytes: ownBuffer(r.bytes, isWasm), purpose });
+        post({ t: "attachment", msgId, index, contentType, bytes: ownBuffer(r.bytes), purpose });
         return;
       }
     } catch (e) {

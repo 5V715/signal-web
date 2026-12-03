@@ -32,6 +32,7 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: 
         got: [], transfers: [], destroyed: false, act: (a) => onAction(a),
         post: (u, transfer) => { r.got.push(u); r.transfers.push(transfer); },
         destroy: () => { r.destroyed = true; },
+        inert: false, setInert: (on) => { r.inert = on; },
       };
       env.renderers.push(r);
       return r;
@@ -739,4 +740,48 @@ test("attachment_actions_are_checked_by_the_shell", async () => {
   fresh.act({ t: "openAttachment", msgId: "m1", index: 0 });
   fresh.act({ t: "saveAttachment", msgId: "m1", index: 0 });
   assert.deepEqual(w.sent, []);
+});
+
+test("the renderer is inert while a shell dialog is open", async () => {
+  const { env, w, r } = await chatWithAttachments();
+  const esc = () => {
+    const ev = new env.doc.defaultView.Event("keydown");
+    ev.key = "Escape";
+    env.doc.querySelector(".overlay").dispatchEvent(ev);
+  };
+  // Link dialog: Cancel, Escape, Open.
+  for (const close of [() => click(env, env.doc.querySelector("button.cancel")), esc]) {
+    r.act({ t: "openLink", url: "https://example.org/" });
+    assert.equal(r.inert, true);
+    close();
+    assert.equal(r.inert, false);
+  }
+  r.act({ t: "openLink", url: "https://example.org/" });
+  assert.equal(r.inert, true);
+  await sleep(S.LINK_OPEN_DELAY_MS + 50);
+  click(env, env.doc.querySelector("button.open"));
+  assert.equal(r.inert, false);
+  // Save dialog: Save, Cancel, Escape.
+  for (const close of ["save", "cancel", "escape"]) {
+    r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+    w.emit(bytesEvent("save"));
+    assert.equal(r.inert, true, close);
+    if (close === "escape") esc();
+    else {
+      if (close === "save") await sleep(S.LINK_OPEN_DELAY_MS + 50);
+      click(env, saveDialog(env).querySelector("button." + close));
+    }
+    assert.equal(r.inert, false, close);
+    assert.equal(saveDialog(env), null);
+  }
+  // A lock closes the dialog with the renderer that showed it; the fresh one is not inert.
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  w.emit(bytesEvent("save"));
+  assert.equal(r.inert, true);
+  w.emit({ t: "state", state: "pair" });
+  assert.ok(r.destroyed);
+  const fresh = env.renderers.at(-1);
+  assert.notEqual(fresh, r);
+  assert.equal(fresh.inert, false);
+  assert.equal(saveDialog(env), null);
 });

@@ -20,6 +20,8 @@ export interface WorkerPort {
 export interface RendererPort {
   /** `transfer`: buffers to move, not copy (attachment bytes). */
   post(u: ViewUpdate, transfer?: Transferable[]): void;
+  /** Make the renderer frame inert (no focus, no clicks) while a shell dialog is open. */
+  setInert(on: boolean): void;
   destroy(): void;
 }
 
@@ -200,7 +202,16 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let terminateOnLocked: (() => void) | null = null;
 
   // ---- link confirmation ---------------------------------------------------
+  /** Show `overlay` as the one shell dialog; the renderer is inert until it closes. */
+  function openDialog(overlay: HTMLElement): void {
+    doc.body.appendChild(overlay);
+    dialog = overlay;
+    renderer?.setInert(true);
+  }
+
+  // Every close path (Cancel, Escape, Open/Save, a lock, a stop) comes through here.
   function closeDialog(): void {
+    if (dialog) renderer?.setInert(false);
     dialog?.remove();
     dialog = null;
     saveOffer = null; // Cancel, Escape, a lock or a stop: the bytes are dropped
@@ -252,8 +263,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     row.append(cancel, save);
     box.append(h, what, note, row);
     overlay.appendChild(box);
-    doc.body.appendChild(overlay);
-    dialog = overlay;
+    openDialog(overlay);
     saveOffer = bytes;
     cancel.focus?.();
   }
@@ -303,8 +313,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     row.append(cancel, open);
     box.append(h, note, hostLabel, full, row);
     overlay.appendChild(box);
-    doc.body.appendChild(overlay);
-    dialog = overlay;
+    openDialog(overlay);
     cancel.focus?.();
   }
 

@@ -75,6 +75,7 @@ function mountRenderer(onAction: (data: unknown) => void): RendererPort {
   return {
     // Queued until the port is handed over; `transfer` moves attachment bytes (no copy).
     post: (u: ViewUpdate, transfer?: Transferable[]) => ch.port1.postMessage(u, transfer ?? []),
+    setInert: (on: boolean) => { iframe.inert = on; },
     destroy: () => {
       ch.port1.close();
       iframe.remove();
