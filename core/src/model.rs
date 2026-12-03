@@ -104,6 +104,10 @@ mod key64 {
     }
 }
 
+/// At most this many attachment pointers are kept per message (the first
+/// ones; the rest are ignored on receive) and listed in a [`MessageView`].
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 32;
+
 /// A received attachment pointer: where the encrypted blob lives on the CDN
 /// and how to decrypt and verify it, plus the preview metadata the UI shows.
 /// Persisted only; the UI sees an [`AttachmentView`].
@@ -237,6 +241,7 @@ impl From<&Message> for MessageView {
             attachments: m
                 .attachments
                 .iter()
+                .take(MAX_ATTACHMENTS_PER_MESSAGE)
                 .zip(0u32..)
                 .map(|(a, index)| AttachmentView {
                     index,

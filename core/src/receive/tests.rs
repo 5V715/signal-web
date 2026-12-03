@@ -6,7 +6,10 @@
 
 use super::*;
 use crate::account::generate_prekeys;
-use crate::model::{Conversation, ConversationKind, Message, MessageStatus, MessageView};
+use crate::model::{
+    AttachmentRef, Conversation, ConversationKind, MAX_ATTACHMENTS_PER_MESSAGE, Message,
+    MessageStatus, MessageView,
+};
 use crate::provision::{SystemRng, proto as sp};
 use crate::store::{MemoryBackend, crypto::TEST_PARAMS};
 use crate::stores::IdentityScope;
@@ -1224,5 +1227,382 @@ fn old_dedupe_entries_are_pruned_at_most_hourly() {
             .unwrap();
         assert!(!keys().await.contains(&"stale".to_string()));
         assert_eq!(keys().await.len(), 3);
+    });
+}
+
+// --- Attachment pointers (M2a Task 6) ---
+
+/// A valid pointer on CDN 3; `seed` varies key, digest, cdn key and upload ts.
+fn pointer(seed: u8) -> sp::AttachmentPointer {
+    sp::AttachmentPointer {
+        attachment_identifier: Some(sp::attachment_pointer::AttachmentIdentifier::CdnKey(
+            format!("key_{seed}-x"),
+        )),
+        content_type: Some("image/jpeg".into()),
+        key: Some(vec![seed | 1; 64]),
+        size: Some(1000 + u32::from(seed)),
+        digest: Some(vec![seed ^ 0x5a; 32]),
+        file_name: Some(format!("p{seed}.jpg")),
+        flags: Some(8),
+        width: Some(640),
+        height: Some(480),
+        caption: Some("cap".into()),
+        blur_hash: Some("LEHV6nWB2yk8".into()),
+        upload_timestamp: Some(T0 - 1000 + u64::from(seed)),
+        cdn_number: Some(3),
+        ..Default::default()
+    }
+}
+
+/// What [`pointer`] becomes once stored.
+fn stored_ref(seed: u8) -> AttachmentRef {
+    AttachmentRef {
+        cdn_number: 3,
+        cdn_id: None,
+        cdn_key: Some(format!("key_{seed}-x")),
+        key: [seed | 1; 64],
+        digest: vec![seed ^ 0x5a; 32],
+        size: 1000 + u32::from(seed),
+        content_type: "image/jpeg".into(),
+        file_name: Some(format!("p{seed}.jpg")),
+        width: 640,
+        height: 480,
+        blur_hash: Some("LEHV6nWB2yk8".into()),
+        caption: Some("cap".into()),
+        upload_ts: T0 - 1000 + u64::from(seed),
+        flags: 8,
+    }
+}
+
+fn data(body: Option<&str>, ts: u64, attachments: Vec<sp::AttachmentPointer>) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            body: body.map(Into::into),
+            timestamp: Some(ts),
+            attachments,
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn attachment_only_message_is_stored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+
+        // The timestamp check still applies: a mismatched DataMessage
+        // timestamp drops the message even with a valid attachment.
+        let bad = data(None, T0 + 7, vec![pointer(9)]);
+        let ev = rx.handle(&send(&a, &us, &bad, T0).await, T0).await.unwrap();
+        assert!(added(&ev).is_empty(), "{ev:?}");
+
+        let c = data(None, T0 + 1, vec![pointer(1)]);
+        let ev = rx
+            .handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        let expected = Message {
+            id: format!("{}.{}", a.aci(), T0 + 1),
+            conv_id: a.aci(),
+            sender: a.aci(),
+            ts: T0 + 1,
+            body: String::new(),
+            outgoing: false,
+            status: MessageStatus::Received,
+            received_ts: T0 + 6,
+            attachments: vec![stored_ref(1)],
+        };
+        assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
+        assert_eq!(us.messages(&a.aci()).await, vec![expected]);
+        assert_eq!(us.conversation(&a.aci()).await.unwrap().unread, 1);
+    });
+}
+
+#[test]
+fn body_and_attachments_are_both_kept() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // CDN 0 (numeric id, cdnNumber absent = 0) and CDN 2.
+        let mut p0 = pointer(2);
+        p0.attachment_identifier = Some(sp::attachment_pointer::AttachmentIdentifier::CdnId(77));
+        p0.cdn_number = None;
+        let mut p2 = pointer(3);
+        p2.cdn_number = Some(2);
+        let c = data(Some("look"), T0, vec![p0, p2]);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+
+        let mut r0 = stored_ref(2);
+        r0.cdn_number = 0;
+        r0.cdn_id = Some(77);
+        r0.cdn_key = None;
+        let mut r2 = stored_ref(3);
+        r2.cdn_number = 2;
+        let stored = us.messages(&a.aci()).await;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].body, "look");
+        assert_eq!(stored[0].attachments, vec![r0, r2]);
+        let view = &added(&ev)[0];
+        assert_eq!(view.body, "look");
+        assert_eq!(view.attachments.len(), 2);
+        assert_eq!(view.attachments[1].index, 1);
+    });
+}
+
+#[test]
+fn attachments_over_32_are_truncated() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let pointers: Vec<_> = (0..40u8).map(pointer).collect();
+        let c = data(None, T0, pointers);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let stored = us.messages(&a.aci()).await;
+        let expected: Vec<_> = (0..32u8).map(stored_ref).collect();
+        assert_eq!(MAX_ATTACHMENTS_PER_MESSAGE, 32);
+        assert_eq!(stored[0].attachments, expected, "the first 32, in order");
+        assert_eq!(added(&ev)[0].attachments.len(), 32);
+
+        // Views never list more than the cap, whatever the record holds.
+        let mut m = stored[0].clone();
+        m.attachments.extend((32..40u8).map(stored_ref));
+        assert_eq!(MessageView::from(&m).attachments.len(), 32);
+    });
+}
+
+#[test]
+fn pointer_without_key_or_digest_is_dropped() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        use sp::attachment_pointer::AttachmentIdentifier as Id;
+        let bad: Vec<sp::AttachmentPointer> = vec![
+            sp::AttachmentPointer {
+                key: None,
+                ..pointer(10)
+            },
+            sp::AttachmentPointer {
+                key: Some(vec![1; 32]),
+                ..pointer(11)
+            },
+            sp::AttachmentPointer {
+                key: Some(vec![1; 65]),
+                ..pointer(12)
+            },
+            sp::AttachmentPointer {
+                digest: None,
+                ..pointer(13)
+            },
+            sp::AttachmentPointer {
+                digest: Some(vec![]),
+                ..pointer(14)
+            },
+            sp::AttachmentPointer {
+                digest: Some(vec![1; 31]),
+                ..pointer(15)
+            },
+            // Invalid locations.
+            sp::AttachmentPointer {
+                attachment_identifier: None,
+                ..pointer(16)
+            },
+            sp::AttachmentPointer {
+                attachment_identifier: Some(Id::CdnId(0)),
+                cdn_number: Some(0),
+                ..pointer(17)
+            },
+            sp::AttachmentPointer {
+                attachment_identifier: Some(Id::CdnKey("../etc".into())),
+                ..pointer(18)
+            },
+            sp::AttachmentPointer {
+                cdn_number: Some(1),
+                ..pointer(19)
+            },
+            // content type over 255 bytes
+            sp::AttachmentPointer {
+                content_type: Some("a".repeat(256)),
+                ..pointer(20)
+            },
+        ];
+
+        // Only invalid pointers and no body: nothing is stored.
+        let c = data(None, T0, bad.clone());
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        assert!(added(&ev).is_empty(), "{ev:?}");
+        assert!(us.messages(&a.aci()).await.is_empty());
+
+        // Mixed in with a valid one: only that one is kept, the message too.
+        let mut mixed = bad;
+        mixed.insert(3, pointer(5));
+        let c = data(None, T0 + 1, mixed);
+        rx.handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        let stored = us.messages(&a.aci()).await;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].attachments, vec![stored_ref(5)]);
+    });
+}
+
+#[test]
+fn pointer_strings_are_bounded() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let edge = sp::AttachmentPointer {
+            content_type: Some("a".repeat(255)),
+            file_name: Some("f".repeat(MAX_BODY_BYTES)),
+            caption: Some("c".repeat(MAX_BODY_BYTES)),
+            blur_hash: Some("b".repeat(64)),
+            ..pointer(1)
+        };
+        let over = sp::AttachmentPointer {
+            content_type: None,
+            file_name: Some("f".repeat(MAX_BODY_BYTES + 1)),
+            caption: Some("c".repeat(MAX_BODY_BYTES + 1)),
+            blur_hash: Some("b".repeat(65)),
+            // Oversized blobs are kept (shown as "too large" when opened).
+            size: Some(crate::attachment::MAX_ATTACHMENT_BYTES + 1),
+            ..pointer(2)
+        };
+        let empty = sp::AttachmentPointer {
+            content_type: Some(String::new()),
+            file_name: Some(String::new()),
+            caption: Some(String::new()),
+            blur_hash: Some(String::new()),
+            ..pointer(3)
+        };
+        let c = data(None, T0, vec![edge, over, empty]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let s = &us.messages(&a.aci()).await[0].attachments;
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0].content_type.len(), 255);
+        assert_eq!(
+            s[0].file_name.as_deref().map(str::len),
+            Some(MAX_BODY_BYTES)
+        );
+        assert_eq!(s[0].caption.as_deref().map(str::len), Some(MAX_BODY_BYTES));
+        assert_eq!(s[0].blur_hash.as_deref().map(str::len), Some(64));
+        assert_eq!(s[1].content_type, "application/octet-stream");
+        assert_eq!(s[1].file_name, None);
+        assert_eq!(s[1].caption, None);
+        assert_eq!(s[1].blur_hash, None);
+        assert_eq!(s[1].size, crate::attachment::MAX_ATTACHMENT_BYTES + 1);
+        assert_eq!(s[2].content_type, "application/octet-stream");
+        assert_eq!(s[2].file_name, None);
+        assert_eq!(s[2].caption, None);
+        assert_eq!(s[2].blur_hash, None);
+    });
+}
+
+#[test]
+fn sent_sync_keeps_attachments() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(bob.clone()),
+                timestamp: Some(T0),
+                message: Some(sp::DataMessage {
+                    timestamp: Some(T0),
+                    attachments: vec![pointer(4)],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let ev = rx
+            .handle(&send(&ph, &us, &c, T0 + 50).await, T0 + 50)
+            .await
+            .unwrap();
+        let expected = Message {
+            id: format!("{}.{T0}", us.aci_str()),
+            conv_id: bob.clone(),
+            sender: us.aci_str(),
+            ts: T0,
+            body: String::new(),
+            outgoing: true,
+            status: MessageStatus::Sent,
+            // Sent-sync transcript: the send time, not the envelope's.
+            received_ts: T0,
+            attachments: vec![stored_ref(4)],
+        };
+        assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
+        assert_eq!(us.messages(&bob).await, vec![expected]);
+    });
+}
+
+#[test]
+fn message_view_lists_attachment_metadata_only() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut p = pointer(6);
+        p.key = Some((0..64u8).collect());
+        p.digest = Some((100..132u8).collect());
+        p.attachment_identifier = Some(sp::attachment_pointer::AttachmentIdentifier::CdnKey(
+            "SecretCdnKey_123".into(),
+        ));
+        let c = data(Some("hi"), T0, vec![p]);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let json = serde_json::to_value(&ev).unwrap();
+        let added = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["type"] == "messageAdded")
+            .unwrap();
+        assert_eq!(
+            added["message"]["attachments"],
+            serde_json::json!([{
+                "index": 0,
+                "contentType": "image/jpeg",
+                "fileName": "p6.jpg",
+                "size": 1006,
+                "width": 640,
+                "height": 480,
+                "blurHash": "LEHV6nWB2yk8",
+                "caption": "cap",
+                "kept": false,
+            }])
+        );
+        let text = json.to_string();
+        let hexs = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        for needle in [
+            "SecretCdnKey_123".to_string(),
+            hexs(&(0..64u8).collect::<Vec<_>>()),
+            hexs(&(100..132u8).collect::<Vec<_>>()),
+            STANDARD.encode((0..64u8).collect::<Vec<_>>()),
+            STANDARD.encode((100..132u8).collect::<Vec<_>>()),
+            "cdnNumber".into(),
+            "cdnKey".into(),
+            "digest".into(),
+            "uploadTs".into(),
+            "\"key\"".into(),
+        ] {
+            assert!(!text.contains(&needle), "{needle} in {text}");
+        }
+        // Byte arrays as JSON number lists: the key's first bytes must not appear.
+        assert!(!text.contains("[0,1,2,3,4,5"), "{text}");
     });
 }

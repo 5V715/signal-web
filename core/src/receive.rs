@@ -51,9 +51,11 @@
 
 use crate::CoreError;
 use crate::account::Account;
+use crate::cdn::cdn_location;
 use crate::model::{
-    Conversation, ConversationKind, Event, Message, MessageStatus, MessageView,
-    decode_conversation, decode_message, encode_conversation, encode_message,
+    AttachmentRef, Conversation, ConversationKind, Event, MAX_ATTACHMENTS_PER_MESSAGE, Message,
+    MessageStatus, MessageView, decode_conversation, decode_message, encode_conversation,
+    encode_message,
 };
 #[cfg(doc)]
 use crate::model::{ConversationRecord, MessageRecord};
@@ -76,6 +78,7 @@ use prost::Message as _;
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use zeroize::Zeroize;
 
 /// Signal production sealed-sender trust roots (Signal-Desktop
 /// `config/production.json` `serverTrustRoots`; base64 33-byte DJB keys).
@@ -92,6 +95,17 @@ const DEDUPE_PRUNE_INTERVAL_MS: u64 = 60 * 60 * 1000;
 /// Desktop `MAX_MESSAGE_BODY_BYTE_LENGTH`: longer bodies are dropped
 /// (`isBodyTooLong`); long text arrives as an attachment.
 const MAX_BODY_BYTES: usize = 2048;
+
+/// Attachment pointer strings: a longer content type drops the pointer; a
+/// longer blur hash is ignored. File name and caption share the body limit
+/// ([`MAX_BODY_BYTES`]) and, like the body, are dropped (not truncated)
+/// when longer.
+const MAX_CONTENT_TYPE_BYTES: usize = 255;
+const MAX_BLUR_HASH_CHARS: usize = 64;
+/// Content type of a pointer without one (Desktop `processAttachment`).
+const APPLICATION_OCTET_STREAM: &str = "application/octet-stream";
+/// SHA-256 of the encrypted blob (signal-facts §1.3).
+const DIGEST_LEN: usize = 32;
 
 pub(crate) const NS_CONV: &str = "conv";
 const NS_MSGIDX: &str = "msgidx";
@@ -805,11 +819,37 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// Validate a DataMessage the way Desktop's `processDataMessage` does and
-    /// return its body, or `None` if it carries nothing to store in M1.
-    fn text_body(dm: &sp::DataMessage, expected_ts: u64) -> Option<String> {
+    /// return its body and attachment pointers, or `None` if it carries
+    /// nothing to store. The timestamp must match; then the body counts if
+    /// it passes [`Self::text_body`] (else it is left empty) and the
+    /// attachments are the valid ones among the first
+    /// [`MAX_ATTACHMENTS_PER_MESSAGE`] pointers. At least one of the two must
+    /// be present. Key bytes are wiped from `dm` as they are copied.
+    fn payload(dm: &mut sp::DataMessage, expected_ts: u64) -> Option<(String, Vec<AttachmentRef>)> {
         if expected_ts == 0 || dm.timestamp != Some(expected_ts) {
             return None;
         }
+        let body = Self::text_body(dm).unwrap_or_default();
+        let attachments: Vec<AttachmentRef> = dm
+            .attachments
+            .iter()
+            .take(MAX_ATTACHMENTS_PER_MESSAGE)
+            .filter_map(attachment_ref)
+            .collect();
+        for p in &mut dm.attachments {
+            if let Some(k) = p.key.as_mut() {
+                k.zeroize();
+            }
+        }
+        if body.is_empty() && attachments.is_empty() {
+            return None;
+        }
+        Some((body, attachments))
+    }
+
+    /// The body if present and within [`MAX_BODY_BYTES`] (Desktop
+    /// `isBodyTooLong`).
+    fn text_body(dm: &sp::DataMessage) -> Option<String> {
         let body = dm.body.as_ref().filter(|b| !b.is_empty())?;
         if body.len() > MAX_BODY_BYTES {
             return None;
@@ -832,9 +872,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         &self,
         d: &Decrypted,
         client_ts: u64,
-        dm: sp::DataMessage,
+        mut dm: sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
-        let Some(body) = Self::text_body(&dm, client_ts) else {
+        let Some((body, attachments)) = Self::payload(&mut dm, client_ts) else {
             return Ok(vec![]);
         };
         let target = match &dm.group_v2 {
@@ -856,8 +896,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             outgoing: false,
             status: MessageStatus::Received,
             received_ts: d.received_ms,
-            // Attachment pointers are converted in M2a Task 6.
-            attachments: vec![],
+            attachments,
         };
         self.store_message(&target, message).await
     }
@@ -899,12 +938,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         &self,
         d: &Decrypted,
         client_ts: u64,
-        sent: sp::sync_message::Sent,
+        mut sent: sp::sync_message::Sent,
     ) -> Result<Vec<Event>, CoreError> {
-        let (Some(dm), Some(ts)) = (sent.message.as_ref(), sent.timestamp) else {
+        let (Some(dm), Some(ts)) = (sent.message.as_mut(), sent.timestamp) else {
             return Ok(vec![]);
         };
-        let Some(body) = Self::text_body(dm, ts) else {
+        let Some((body, attachments)) = Self::payload(dm, ts) else {
             return Ok(vec![]);
         };
         let target = match &dm.group_v2 {
@@ -934,7 +973,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             status: MessageStatus::Sent,
             // Sent-sync transcript: the send time.
             received_ts: ts,
-            attachments: vec![],
+            attachments,
         };
         self.store_message(&target, message).await
     }
@@ -1049,6 +1088,57 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Event::ConversationUpdated { conversation: conv },
         ])
     }
+}
+
+/// Convert a received `AttachmentPointer`, or `None` if it is unusable: no
+/// 64-byte key, no 32-byte digest, no valid CDN location
+/// ([`cdn_location`]), or a content type over [`MAX_CONTENT_TYPE_BYTES`].
+/// Oversized blobs are kept (shown as "too large" when opened). Empty
+/// strings count as absent.
+fn attachment_ref(p: &sp::AttachmentPointer) -> Option<AttachmentRef> {
+    use sp::attachment_pointer::AttachmentIdentifier as Id;
+    let key: [u8; 64] = p.key.as_deref()?.try_into().ok()?;
+    let mut r = AttachmentRef {
+        cdn_number: p.cdn_number.unwrap_or(0),
+        cdn_id: None,
+        cdn_key: None,
+        key,
+        digest: vec![],
+        size: p.size.unwrap_or(0),
+        content_type: String::new(),
+        file_name: None,
+        width: p.width.unwrap_or(0),
+        height: p.height.unwrap_or(0),
+        blur_hash: None,
+        caption: None,
+        upload_ts: p.upload_timestamp.unwrap_or(0),
+        flags: p.flags.unwrap_or(0),
+    };
+    match &p.attachment_identifier {
+        Some(Id::CdnId(id)) => r.cdn_id = Some(*id),
+        Some(Id::CdnKey(k)) => r.cdn_key = Some(k.clone()),
+        None => {}
+    }
+    cdn_location(&r).ok()?;
+    r.digest = p.digest.as_ref().filter(|d| d.len() == DIGEST_LEN)?.clone();
+    r.content_type = match p.content_type.as_deref() {
+        None | Some("") => APPLICATION_OCTET_STREAM.into(),
+        Some(t) if t.len() > MAX_CONTENT_TYPE_BYTES => return None,
+        Some(t) => t.into(),
+    };
+    let bounded = |s: &Option<String>| {
+        s.as_ref()
+            .filter(|s| !s.is_empty() && s.len() <= MAX_BODY_BYTES)
+            .cloned()
+    };
+    r.file_name = bounded(&p.file_name);
+    r.caption = bounded(&p.caption);
+    r.blur_hash = p
+        .blur_hash
+        .as_ref()
+        .filter(|s| !s.is_empty() && s.chars().count() <= MAX_BLUR_HASH_CHARS)
+        .cloned();
+    Some(r)
 }
 
 async fn decrypt_whisper<B: KvBackend + Clone>(
