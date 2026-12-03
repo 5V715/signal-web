@@ -101,6 +101,9 @@ const MAX_BODY_BYTES: usize = 2048;
 /// Appended to a body over [`MAX_BODY_BYTES`] that arrives with a valid
 /// attachment; the shortened body including it stays within the limit.
 const TRUNCATED_MARKER: &str = "… [text shortened]";
+/// Body of a view-once message (after any real body, on its own line): its
+/// media is never stored, so it can only be opened on the phone.
+const VIEW_ONCE_MARKER: &str = "View-once media — open it on your phone";
 
 /// Attachment pointer strings: a longer content type drops the pointer; a
 /// longer blur hash is ignored. File name and caption share the body limit
@@ -889,7 +892,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// pointers, and the body counts if it passes [`Self::text_body`]. A body
     /// over [`MAX_BODY_BYTES`] is dropped (with the message, if that leaves
     /// nothing), except next to a valid attachment: then it is shortened and
-    /// ends in [`TRUNCATED_MARKER`]. Pointer key bytes in `dm` are wiped on
+    /// ends in [`TRUNCATED_MARKER`]. A view-once message keeps no pointers
+    /// ([`Self::view_once_body`]). Pointer key bytes in `dm` are wiped on
     /// every exit.
     fn payload(dm: &mut sp::DataMessage, expected_ts: u64) -> Option<(String, Vec<AttachmentRef>)> {
         let out = Self::payload_inner(dm, expected_ts);
@@ -907,6 +911,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
     ) -> Option<(String, Vec<AttachmentRef>)> {
         if expected_ts == 0 || dm.timestamp != Some(expected_ts) {
             return None;
+        }
+        if dm.is_view_once == Some(true) {
+            return Self::view_once_body(dm).map(|body| (body, vec![]));
         }
         let attachments: Vec<AttachmentRef> = dm
             .attachments
@@ -927,6 +934,27 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return None;
         }
         Some((body, attachments))
+    }
+
+    /// A view-once message: no attachment pointers are kept (its media is
+    /// never stored, viewable, kept or saved here), only the real body, if
+    /// any, and [`VIEW_ONCE_MARKER`] on its own line, shortened to fit
+    /// [`MAX_BODY_BYTES`]. `None` if it carries neither body nor pointers.
+    fn view_once_body(dm: &sp::DataMessage) -> Option<String> {
+        let real = dm.body.as_deref().unwrap_or_default();
+        if real.is_empty() && dm.attachments.is_empty() {
+            return None;
+        }
+        if real.is_empty() {
+            return Some(VIEW_ONCE_MARKER.to_string());
+        }
+        let room = MAX_BODY_BYTES - 1 - VIEW_ONCE_MARKER.len();
+        let real = if real.len() > room {
+            shorten_to(real, room)
+        } else {
+            real.to_string()
+        };
+        Some(format!("{real}\n{VIEW_ONCE_MARKER}"))
     }
 
     /// The body if present and within [`MAX_BODY_BYTES`] (Desktop
@@ -1186,7 +1214,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
 /// Cut `body` at a char boundary so that it plus [`TRUNCATED_MARKER`] fits
 /// in [`MAX_BODY_BYTES`], and append the marker.
 fn shorten(body: &str) -> String {
-    let mut cut = MAX_BODY_BYTES - TRUNCATED_MARKER.len();
+    shorten_to(body, MAX_BODY_BYTES)
+}
+
+/// Cut `body` at a char boundary so that it plus [`TRUNCATED_MARKER`] fits
+/// in `max` bytes, and append the marker.
+fn shorten_to(body: &str, max: usize) -> String {
+    let mut cut = max - TRUNCATED_MARKER.len();
     while !body.is_char_boundary(cut) {
         cut -= 1;
     }

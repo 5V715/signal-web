@@ -1770,3 +1770,136 @@ fn message_updated_carries_kept_flags() {
         assert_eq!(kept, vec![false, true]);
     });
 }
+
+fn view_once(body: Option<&str>, ts: u64, attachments: Vec<sp::AttachmentPointer>) -> sp::Content {
+    let mut c = data(body, ts, attachments);
+    if let Some(sp::content::Content::DataMessage(dm)) = c.content.as_mut() {
+        dm.is_view_once = Some(true);
+    }
+    c
+}
+
+#[test]
+fn view_once_media_stores_no_pointers() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let at = |s: &[Message], ts: u64| s.iter().find(|m| m.ts == ts).unwrap().body.clone();
+        // No body: the marker alone.
+        let c = view_once(None, T0, vec![pointer(1)]);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let views = added(&ev);
+        assert_eq!(views.len(), 1);
+        assert!(views[0].attachments.is_empty(), "{ev:?}");
+        assert_eq!(views[0].body, VIEW_ONCE_MARKER);
+        assert_eq!(VIEW_ONCE_MARKER, "View-once media — open it on your phone");
+        // A real body is kept, the marker on its own line.
+        let c = view_once(Some("look"), T0 + 1, vec![pointer(2)]);
+        rx.handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        let stored = us.messages(&a.aci()).await;
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().all(|m| m.attachments.is_empty()));
+        assert_eq!(at(&stored, T0), VIEW_ONCE_MARKER);
+        assert_eq!(at(&stored, T0 + 1), format!("look\n{VIEW_ONCE_MARKER}"));
+        // A long body still fits with the marker.
+        let long = "x".repeat(MAX_BODY_BYTES + 10);
+        let c = view_once(Some(&long), T0 + 2, vec![pointer(3)]);
+        rx.handle(&send(&a, &us, &c, T0 + 2).await, T0 + 2)
+            .await
+            .unwrap();
+        let stored = us.messages(&a.aci()).await;
+        assert_eq!(stored.len(), 3);
+        assert!(at(&stored, T0 + 2).len() <= MAX_BODY_BYTES);
+        assert!(at(&stored, T0 + 2).ends_with(&format!(
+            "{TRUNCATED_MARKER}
+{VIEW_ONCE_MARKER}"
+        )));
+        // The pointer key bytes are wiped as for any payload.
+        let mut dm = sp::DataMessage {
+            timestamp: Some(T0),
+            is_view_once: Some(true),
+            attachments: vec![pointer(1)],
+            ..Default::default()
+        };
+        let (_, refs) = Receiver::<MemoryBackend>::payload(&mut dm, T0).unwrap();
+        assert!(refs.is_empty());
+        assert!(
+            dm.attachments[0]
+                .key
+                .as_deref()
+                .unwrap()
+                .iter()
+                .all(|b| *b == 0)
+        );
+    });
+}
+
+#[test]
+fn view_once_is_never_kept() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // A first message creates the conversation; then auto-keep is on.
+        rx.handle(&send(&a, &us, &text("hi", T0), T0).await, T0)
+            .await
+            .unwrap();
+        rx.set_auto_keep(&a.aci(), true).await.unwrap().unwrap();
+        let c = view_once(None, T0 + 1, vec![pointer(1), pointer(2)]);
+        let ev = rx
+            .handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(added(&ev).len(), 1);
+        assert!(!rx.take_keep_enqueued());
+        assert!(
+            us.store
+                .list::<()>(crate::kept::NS_KEEPQ)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn view_once_sent_sync_stores_no_pointers() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(bob.clone()),
+                timestamp: Some(T0),
+                message: Some(sp::DataMessage {
+                    timestamp: Some(T0),
+                    is_view_once: Some(true),
+                    attachments: vec![pointer(4)],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let ev = rx
+            .handle(&send(&ph, &us, &c, T0 + 50).await, T0 + 50)
+            .await
+            .unwrap();
+        let views = added(&ev);
+        assert_eq!(views.len(), 1);
+        assert!(views[0].attachments.is_empty());
+        assert_eq!(views[0].body, VIEW_ONCE_MARKER);
+        let stored = us.messages(&bob).await;
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].attachments.is_empty());
+        assert!(stored[0].outgoing);
+    });
+}

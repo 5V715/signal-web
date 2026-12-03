@@ -133,6 +133,9 @@ control it).
   confirms); image types decoded in the browser's own image decoder from the
   decrypted blob (no new decoder for images); other types offered as "save to
   device" (download of the decrypted file, the user's explicit action).
+- View-once media: no attachment pointer is stored (so nothing to open, keep, save or
+  auto-keep); the message keeps its text, if any, and the line "View-once media —
+  open it on your phone".
 
 ### Contact sync (needs the attachment download above)
 
