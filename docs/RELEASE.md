@@ -455,6 +455,6 @@ no local store.)
   Signal terminates in the browser's wasm core.
 - **Identified sends in M1.** Messages are sent without sealed sender, so
   Signal's server sees the sender of each message. Sealed sender comes in M2.
-- **Media is on demand only** (M2a): images (jpeg, png, gif, webp, up to 50 MB) can be shown, everything else only saved; no voice playback, no sending of attachments, no group titles. Media past Signal's CDN window (about 45 days) is gone unless kept; re-requesting it from the phone is not implemented.
+- **Media is on demand only** (M2a): images (JPEG, PNG, GIF, WebP) are shown in the chat; any file, images included, can be saved (each save asks for confirmation); up to 50 MiB per attachment; no voice playback, no sending of attachments, no group titles. Media past Signal's CDN window (about 45 days) is gone unless kept; re-requesting it from the phone is not implemented.
 - `X-Content-Type-Options` in `.headers.json` is applied by the service worker.
   The relay always sets it itself and ignores the bundle's copy.

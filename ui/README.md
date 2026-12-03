@@ -16,10 +16,10 @@ npm test                  # node --test against build/
 
 ## Message set for attachments (`src/protocol.ts`)
 
-- Renderer to shell: `openAttachment`, `keepAttachment`, `unkeepAttachment`, `setAutoKeep` (per conversation), `saveAttachment`. Each names a message and an index; the renderer never sees keys, digests or CDN locations.
+- Renderer to shell: `openAttachment`, `keepAttachment`, `unkeepAttachment`, `setAutoKeep` (per conversation), `saveAttachment`. The shell turns a save into `openAttachment` with purpose `save` for the worker (`ShellCommand` has no `saveAttachment`). Each names a message and an index; the renderer never sees keys, digests or CDN locations.
 - Shell to worker: the same, with `openAttachment` carrying a purpose, `view` or `save`.
-- Updates to the renderer: `attachment` (decrypted bytes, transferred, never copied, only for the open conversation), `attachmentError` (`gone`, `network`, `damaged`, `tooLarge`, `notFound`, `capReached`) and `keepCapReached` (auto-keep stopped at the vault's 1 GB cap). `Conversation` has an `autoKeep` flag.
-- The renderer shows images (jpeg, png, gif, webp, up to 50 MB) from a blob URL and revokes it when the image closes, the conversation changes or the vault locks. Anything else is save-only: for `save` the shell, not the renderer, asks for confirmation in a dialog and sanitizes the file name.
+- Updates to the renderer: `attachment` (decrypted bytes, transferred, never copied, only for the open conversation), `attachmentError` (`gone`, `network`, `damaged`, `tooLarge`, `notFound`, `capReached`) and `keepCapReached` (auto-keep stopped at the vault's 1 GiB cap). `Conversation` has an `autoKeep` flag.
+- The renderer shows images (JPEG, PNG, GIF, WebP; 50 MiB is the limit for every attachment) from a blob URL and revokes it when the image closes, the conversation changes or the vault locks. Anything else can only be saved, and images can be saved too: for a save the shell, not the renderer, asks for confirmation in a dialog and sanitizes the file name.
 
 ## Theme (`src/palette.css`)
 

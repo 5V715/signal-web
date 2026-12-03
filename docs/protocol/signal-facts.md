@@ -349,7 +349,7 @@ Each entry lists the fact, what the design or plan assumed, and the impact.
 - **Per the brief: stop and ask the owner before Task 3.** The change is small (one match
   arm plus a test) but it contradicts a stated plan constraint.
 
-### D2. TLS 1.3 on cdn2/cdn3 is unverified. **May change M2a**
+### D2. TLS 1.3 on cdn2/cdn3 is unverified (resolved 2026-12-03). **May change M2a**
 
 - Fact: TLS 1.3 is confirmed only for cdn.signal.org (third-party scan, 2024), and that host
   is legacy-only. No live test was possible from the workspace.
