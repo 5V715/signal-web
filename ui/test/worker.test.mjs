@@ -381,6 +381,17 @@ test("worker forwards openAttachment and transfers the buffer", async () => {
   assert.equal(e.bytes.byteLength, 3);
   assert.deepEqual(transfers.at(-1), [e.bytes], "the buffer is in the transfer list");
   assert.ok(e.bytes !== backing.buffer, "the backing buffer (wasm memory) is never transferred");
+  assert.deepEqual([...backing], [9, 9, 0, 0, 0, 9], "the copied source bytes are zeroed");
+
+  // Wasm memory is copied even when the view covers it, and never zeroed.
+  const wasm = Uint8Array.from([7, 8]);
+  core.isWasmMemory = (b) => b === wasm.buffer;
+  core.client.openAttachment = async () => ({ bytes: wasm, contentType: "image/png" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+  assert.notEqual(out.at(-1).bytes, wasm.buffer);
+  assert.deepEqual([...new Uint8Array(out.at(-1).bytes)], [7, 8]);
+  assert.deepEqual([...wasm], [7, 8], "wasm memory untouched");
+  delete core.isWasmMemory;
 
   // A view covering its whole buffer is transferred as is (no copy).
   const whole = Uint8Array.from([4, 5]);
@@ -390,7 +401,10 @@ test("worker forwards openAttachment and transfers the buffer", async () => {
   assert.equal(out.at(-1).purpose, "view");
   assert.deepEqual(transfers.at(-1), [whole.buffer]);
   // Events without bytes carry no transfer list.
-  assert.ok(transfers.slice(0, -2).every((t) => t === undefined || t.length === 0));
+  out.forEach((ev, i) => {
+    if (ev.t === "attachment") assert.deepEqual(transfers[i], [ev.bytes]);
+    else assert.equal(transfers[i], undefined, ev.t);
+  });
 });
 
 test("attachment_errors_are_mapped_to_codes", async () => {
@@ -452,6 +466,10 @@ test("attachment_results_after_lock_are_dropped", async () => {
   finish({ bytes: new Uint8Array(2), contentType: "image/png" });
   await p;
   assert.equal(out.length, n, "bytes of a closed session are not posted");
-  await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view" });
-  assert.equal(out.length, n, "no session: nothing to open");
+  // No session: the request is answered, so the shell frees its slot.
+  for (const t of ["openAttachment", "keepAttachment", "unkeepAttachment"]) {
+    await h({ t, msgId: "a.1", index: 0, purpose: "view" });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "network" }, t);
+  }
+  assert.equal(out.length, n + 3);
 });

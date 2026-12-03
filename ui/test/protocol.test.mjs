@@ -262,5 +262,16 @@ test("attachment_events_validate", () => {
   const inherited = Object.create({ bytes });
   Object.assign(inherited, { t: "attachment", msgId: "a.1", index: 0, contentType: "image/png" });
   assert.equal(parseViewUpdate(inherited), null, "an inherited buffer is not an own field");
+  const fields = { t: "attachment", msgId: "a.1", index: 0, contentType: "image/png", purpose: "view" };
+  const getter = Object.defineProperty({ ...fields }, "bytes", { get: () => bytes, enumerable: true });
+  assert.equal(parseViewUpdate(getter), null, "a buffer behind a getter is not read");
+  assert.equal(parseWorkerEvent(getter), null);
+  const inheritedW = Object.assign(Object.create({ bytes }), fields);
+  assert.equal(parseWorkerEvent(inheritedW), null, "an inherited buffer is not an own field");
+  const proxied = new Proxy(new ArrayBuffer(4), {});
+  assert.equal(parseViewUpdate({ ...fields, bytes: proxied }), null, "a Proxy is not an ArrayBuffer");
+  assert.equal(parseWorkerEvent({ ...fields, bytes: proxied }), null);
+  const fake = Object.create(ArrayBuffer.prototype);
+  assert.equal(parseViewUpdate({ ...fields, bytes: fake }), null, "an ArrayBuffer-shaped object is not one");
   assert.ok(MAX_ATTACHMENT_BYTES === 50 * 1024 * 1024);
 });

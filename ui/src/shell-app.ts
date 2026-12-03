@@ -63,6 +63,18 @@ export function confirmableUrl(raw: string): URL | null {
   return u.protocol === "https:" || u.protocol === "http:" ? u : null;
 }
 
+/** Attachment opens (views plus saves) the shell lets be in flight at once. */
+export const MAX_ATTACHMENTS_IN_FLIGHT = 4;
+/** How long a save's blob URL lives after the click (Firefox and Safari need a moment). */
+export const SAVE_REVOKE_MS = 1000;
+
+/** A byte count as short text for the save dialog. */
+export function formatSize(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 /** Longest saved file name (code points). */
 export const MAX_FILE_NAME = 120;
 
@@ -78,11 +90,13 @@ const UNSAFE_NAME = /[/\\:*?"<>|\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
  * alphanumeric extension. Empty: "attachment".
  */
 export function saveFileName(raw: string | null): string {
-  const name = (raw ?? "").replace(UNSAFE_NAME, "").trim();
+  // Leading and trailing dots and whitespace go too (no hidden ".bashrc", no "x.exe.").
+  const ends = (v: string): string => v.replace(/^[\s.]+|[\s.]+$/gu, "");
+  const name = ends((raw ?? "").replace(UNSAFE_NAME, ""));
   const chars = Array.from(name);
   if (chars.length <= MAX_FILE_NAME) return name || "attachment";
   const ext = /\.[A-Za-z0-9]{1,10}$/.exec(name)?.[0] ?? "";
-  return (chars.slice(0, MAX_FILE_NAME - ext.length).join("").trimEnd() + ext) || "attachment";
+  return ends(chars.slice(0, MAX_FILE_NAME - ext.length).join("") + ext) || "attachment";
 }
 
 export async function startShell(env: ShellEnv): Promise<ShellHandle> {
@@ -111,8 +125,15 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // Messages of the open conversation the renderer was given: id -> file name per
   // attachment index. Attachment actions may only name these.
   const shownMsgs = new Map<string, Map<number, string | null>>();
-  // Saves asked for and not yet answered: key(msgId, index) -> file name.
+  // Saves asked for and not yet answered: key(msgId, index) -> file name. A save
+  // started in one conversation may still finish after another was opened
+  // (deliberate: the user asked for it); a lock or unlink forgets it.
   const pendingSaves = new Map<string, string | null>();
+  // Displays asked for and not yet answered: key(msgId, index).
+  const pendingViews = new Set<string>();
+  const inFlight = (): number => pendingSaves.size + pendingViews.size;
+  // Bytes waiting in the save dialog for the user's click (dropped with the dialog).
+  let saveOffer: ArrayBuffer | null = null;
   const attKey = (msgId: string, index: number): string => JSON.stringify([msgId, index]);
   const objectUrls = env.objectUrls ?? {
     create: (b: Blob) => URL.createObjectURL(b),
@@ -124,6 +145,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     openConv = null;
     shownMsgs.clear();
     pendingSaves.clear();
+    pendingViews.clear();
   };
   const now = env.now ?? (() => Date.now());
   let tokens = SEND_BURST;
@@ -181,6 +203,59 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   function closeDialog(): void {
     dialog?.remove();
     dialog = null;
+    saveOffer = null; // Cancel, Escape, a lock or a stop: the bytes are dropped
+  }
+
+  /**
+   * Ask before saving: the download starts only from a click on this shell-owned
+   * dialog (outside the renderer iframe, so a compromised renderer cannot click
+   * it), and so with user activation.
+   */
+  function confirmSave(bytes: ArrayBuffer, rawName: string | null): void {
+    if (dialog) return; // never swap a dialog under the user's cursor: the bytes are dropped
+    const name = saveFileName(rawName);
+    const overlay = doc.createElement("div");
+    overlay.className = "overlay";
+    const box = doc.createElement("div");
+    box.className = "dialog";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-labelledby", "save-title");
+    const h = doc.createElement("h2");
+    h.id = "save-title";
+    h.textContent = "Save this file?";
+    const what = doc.createElement("p");
+    what.className = "file";
+    what.textContent = `Save \u201C${name}\u201D (${formatSize(bytes.byteLength)})?`;
+    const note = doc.createElement("p");
+    note.textContent = "It was sent in a message. Only open files you expect.";
+    const row = doc.createElement("div");
+    row.className = "actions";
+    const cancel = doc.createElement("button");
+    cancel.setAttribute("type", "button");
+    cancel.className = "cancel";
+    cancel.textContent = "Cancel";
+    const save = doc.createElement("button");
+    save.setAttribute("type", "button");
+    save.className = "save";
+    save.textContent = "Save";
+    save.disabled = true;
+    setTimeout(() => { save.disabled = false; }, LINK_OPEN_DELAY_MS);
+    cancel.addEventListener("click", closeDialog);
+    save.addEventListener("click", () => {
+      if (save.disabled || dialog !== overlay) return;
+      const b = saveOffer;
+      closeDialog();
+      if (b) saveBytes(b, name);
+    });
+    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
+    row.append(cancel, save);
+    box.append(h, what, note, row);
+    overlay.appendChild(box);
+    doc.body.appendChild(overlay);
+    dialog = overlay;
+    saveOffer = bytes;
+    cancel.focus?.();
   }
 
   function confirmLink(raw: string): void {
@@ -253,16 +328,28 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     return atts && atts.has(index) ? atts.get(index) : undefined;
   }
 
-  /** Save `bytes` as a file from this (top) page; they never reach the renderer. */
-  function saveBytes(bytes: ArrayBuffer, fileName: string | null): void {
+  /**
+   * Save `bytes` as a file named `name` (already sanitized) from this (top) page, in
+   * the save dialog's click handler; the bytes and the URL never reach the renderer.
+   */
+  function saveBytes(bytes: ArrayBuffer, name: string): void {
     const url = objectUrls.create(new Blob([bytes], { type: "application/octet-stream" }));
-    const a = doc.createElement("a");
-    a.setAttribute("href", url);
-    a.setAttribute("download", saveFileName(fileName));
-    a.setAttribute("rel", "noopener");
-    a.click(); // detached: never part of the page
-    // The download has started from the click; revoke once this task is done.
-    setTimeout(() => objectUrls.revoke(url), 0);
+    try {
+      const a = doc.createElement("a");
+      a.setAttribute("href", url);
+      a.setAttribute("download", name);
+      a.setAttribute("rel", "noopener");
+      a.click(); // detached: never part of the page
+    } finally {
+      setTimeout(() => objectUrls.revoke(url), SAVE_REVOKE_MS);
+    }
+  }
+
+  /** Room for another open? If not, tell the renderer (it may retry later). */
+  function takeSlot(msgId: string, index: number): boolean {
+    if (inFlight() < MAX_ATTACHMENTS_IN_FLIGHT) return true;
+    renderer?.post({ t: "attachmentError", msgId, index, code: "network" });
+    return false;
   }
 
   function onAction(a: RendererAction): void {
@@ -306,19 +393,25 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "openLink":
         if (screen === "chats") confirmLink(a.url);
         return;
-      case "openAttachment":
+      case "openAttachment": {
+        const key = attKey(a.msgId, a.index);
+        if (shownAttachment(a.msgId, a.index) === undefined || pendingViews.has(key)) return;
+        if (!takeSlot(a.msgId, a.index)) return;
+        pendingViews.add(key);
+        toWorker({ t: a.t, msgId: a.msgId, index: a.index, purpose: "view" });
+        return;
+      }
       case "keepAttachment":
       case "unkeepAttachment":
         if (shownAttachment(a.msgId, a.index) === undefined) return;
-        toWorker(a.t === "openAttachment"
-          ? { t: a.t, msgId: a.msgId, index: a.index, purpose: "view" }
-          : { t: a.t, msgId: a.msgId, index: a.index });
+        toWorker({ t: a.t, msgId: a.msgId, index: a.index });
         return;
       case "saveAttachment": {
+        // One save at a time: none while one is in flight or its dialog is open.
         const name = shownAttachment(a.msgId, a.index);
-        const key = attKey(a.msgId, a.index);
-        if (name === undefined || pendingSaves.has(key)) return;
-        pendingSaves.set(key, name);
+        if (name === undefined || pendingSaves.size > 0 || saveOffer !== null) return;
+        if (!takeSlot(a.msgId, a.index)) return;
+        pendingSaves.set(attKey(a.msgId, a.index), name);
         toWorker({ t: "openAttachment", msgId: a.msgId, index: a.index, purpose: "save" });
         return;
       }
@@ -388,24 +481,28 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       case "attachment": {
         const { purpose, ...u } = e;
+        const key = attKey(e.msgId, e.index);
         if (purpose === "save") {
-          const key = attKey(e.msgId, e.index);
           if (!pendingSaves.has(key)) return;
           const name = pendingSaves.get(key) ?? null;
           pendingSaves.delete(key);
-          saveBytes(e.bytes, name);
+          confirmSave(e.bytes, name);
           return;
         }
+        if (!pendingViews.delete(key)) return; // not asked for
         // Display: only for a message of the conversation the renderer shows (it
         // cannot make a URL for a closed view); anything else is dropped.
         if (shownAttachment(e.msgId, e.index) === undefined) return;
         renderer?.post(u, [u.bytes]);
         return;
       }
-      case "attachmentError":
-        pendingSaves.delete(attKey(e.msgId, e.index));
-        renderer?.post(e);
+      case "attachmentError": {
+        const key = attKey(e.msgId, e.index);
+        pendingSaves.delete(key);
+        pendingViews.delete(key);
+        if (shownAttachment(e.msgId, e.index) !== undefined) renderer?.post(e);
         return;
+      }
       case "pairState":
         if (screen !== "pair") return;
         if (e.state === "closed") pairClosed = true;

@@ -57,6 +57,8 @@ export interface CoreModule {
     onState: (state: PairState, reason?: string) => void,
   ): Promise<CoreClient>;
   qrMatrix(text: string): Promise<{ size: number; modules: Uint8Array }>;
+  /** True if `b` is the wasm module's linear memory (never zeroed or transferred). */
+  isWasmMemory?(b: ArrayBufferLike): boolean;
 }
 
 /** Device name shown on the phone for the pairing. */
@@ -92,14 +94,18 @@ export function attachmentCode(e: unknown): AttachmentCode {
 
 /**
  * The exact bytes of `u` in an ArrayBuffer of their own, safe to transfer: the
- * view's buffer itself if the view covers all of it, else a copy (a view into
- * wasm memory or a larger buffer must never be transferred, which would detach it).
+ * view's buffer itself if the view covers all of it (and is not wasm memory), else
+ * a copy (a view into wasm memory or a larger buffer must never be transferred,
+ * which would detach it). After a copy the source bytes are zeroed, unless they
+ * are wasm memory (the core owns that).
  */
-export function ownBuffer(u: Uint8Array): ArrayBuffer {
+export function ownBuffer(u: Uint8Array, isWasmMemory: (b: ArrayBufferLike) => boolean = () => false): ArrayBuffer {
   const b = u.buffer;
-  if (b instanceof ArrayBuffer && u.byteOffset === 0 && u.byteLength === b.byteLength) return b;
+  const wasm = isWasmMemory(b);
+  if (!wasm && b instanceof ArrayBuffer && u.byteOffset === 0 && u.byteLength === b.byteLength) return b;
   const copy = new Uint8Array(u.byteLength);
   copy.set(u);
+  if (!wasm) u.fill(0);
   return copy.buffer;
 }
 
@@ -281,7 +287,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         code = "tooLarge";
       } else {
         const contentType = r.contentType.length <= MAX_CONTENT_TYPE ? r.contentType : "application/octet-stream";
-        post({ t: "attachment", msgId, index, contentType, bytes: ownBuffer(r.bytes), purpose });
+        const isWasm = core.isWasmMemory?.bind(core) ?? (() => false);
+        post({ t: "attachment", msgId, index, contentType, bytes: ownBuffer(r.bytes, isWasm), purpose });
         return;
       }
     } catch (e) {
@@ -445,13 +452,18 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       }
       case "openAttachment": {
         const c = client;
-        if (c) await openAttachment(c, generation, cmd.msgId, cmd.index, cmd.purpose);
+        // No session: answer anyway, so the shell's in-flight slot is released.
+        if (!c) post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: "network" });
+        else await openAttachment(c, generation, cmd.msgId, cmd.index, cmd.purpose);
         return;
       }
       case "keepAttachment":
       case "unkeepAttachment": {
         const c = client;
-        if (!c) return;
+        if (!c) {
+          post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: "network" });
+          return;
+        }
         const gen = generation;
         try {
           await (cmd.t === "keepAttachment" ? c.keepAttachment(cmd.msgId, cmd.index) : c.unkeepAttachment(cmd.msgId, cmd.index));
