@@ -38,7 +38,7 @@ fn encrypt_with(plain: &[u8], padding_byte: u8) -> (Vec<u8>, [u8; 64], Vec<u8>) 
     (blob, key, digest)
 }
 
-fn encrypt(plain: &[u8]) -> (Vec<u8>, [u8; 64], Vec<u8>) {
+pub(crate) fn encrypt(plain: &[u8]) -> (Vec<u8>, [u8; 64], Vec<u8>) {
     encrypt_with(plain, 0)
 }
 

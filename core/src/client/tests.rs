@@ -33,6 +33,7 @@ use std::rc::Rc;
 const T0: u64 = 1_800_000_000_000;
 const OUR_DEVICE: u32 = 2;
 const PASS: &str = "correct horse";
+const CDN_HOST: &str = "cdn2.signal.org";
 
 mod vault;
 pub(crate) mod vaultkit;
@@ -77,6 +78,10 @@ struct World {
     our_identity: RefCell<Option<String>>,
     /// Pre-key bundles of other accounts: service id -> `GET /v2/keys/{sid}/*` body.
     recipients: RefCell<HashMap<String, Value>>,
+    /// CDN blobs by request path: (status, body). Unknown paths answer 404.
+    cdn: RefCell<HashMap<String, (u16, Vec<u8>)>>,
+    /// While set, CDN connections wait for this gate before answering.
+    cdn_gate: RefCell<Option<Rc<Gate>>>,
 }
 
 impl World {
@@ -261,11 +266,39 @@ async fn chat_socket(w: Rc<World>, mut s: FakeServer, head: String) {
     }
 }
 
+/// One CDN request: `GET <path>`, answered from [`World::cdn`].
+async fn cdn_server(w: Rc<World>, mut s: FakeServer) {
+    let head = s.read_http_head().await;
+    let gate = w.cdn_gate.borrow().clone();
+    if let Some(g) = gate {
+        futures::future::poll_fn(|cx| {
+            if g.open.get() {
+                std::task::Poll::Ready(())
+            } else {
+                g.wakers.borrow_mut().push(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+    let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+    let (status, body) = w.cdn.borrow().get(&path).cloned().unwrap_or((404, vec![]));
+    let mut resp = format!(
+        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    resp.extend_from_slice(&body);
+    s.write_plain(&resp);
+}
+
 #[derive(Clone)]
 struct Factory {
     world: Rc<World>,
     clock: FakeClock,
     pki: Rc<Pki>,
+    /// Certificate for [`CDN_HOST`].
+    cdn_pki: Rc<Pki>,
     spawner: LocalSpawner,
 }
 
@@ -282,6 +315,13 @@ impl TransportFactory for Factory {
             return Err(CoreError::Network("relay refused".into()));
         }
         let (c, s) = pipe();
+        if host == CDN_HOST {
+            let srv = FakeServer::new(&self.cdn_pki, s);
+            self.spawner
+                .spawn_local(cdn_server(self.world.clone(), srv))
+                .unwrap();
+            return Ok(c);
+        }
         let srv = FakeServer::new(&self.pki, s);
         self.spawner
             .spawn_local(server(self.world.clone(), srv))
@@ -414,6 +454,7 @@ fn env() -> (LocalPool, Env) {
         world: world.clone(),
         clock: clock.clone(),
         pki: Rc::new(make_pki(CHAT_HOST)),
+        cdn_pki: Rc::new(make_pki(CDN_HOST)),
         spawner: pool.spawner(),
     };
     let e = Env {
@@ -427,7 +468,10 @@ fn env() -> (LocalPool, Env) {
 
 impl Env {
     fn roots(&self) -> Roots {
-        Roots::Custom(vec![self.factory.pki.ca_der.clone()])
+        Roots::Custom(vec![
+            self.factory.pki.ca_der.clone(),
+            self.factory.cdn_pki.ca_der.clone(),
+        ])
     }
 
     async fn create(&self) -> C {
@@ -1230,4 +1274,335 @@ fn storage_failure_is_not_acked_and_redelivery_is_persisted_once() {
         assert_eq!(convs[0]["unread"], unread, "{which}");
         pool.run_until(client.lock());
     }
+}
+
+// ---- Opening attachments ----
+
+/// Stores a message (id `<sender>.<ts>`) with one attachment per plaintext and
+/// serves each attachment's blob on the fake CDN. Returns the message id and
+/// the pointers (blob path is `/attachments/k<ts>_<i>`).
+async fn store_with_attachments(
+    e: &Env,
+    client: &C,
+    ts: u64,
+    plains: &[&[u8]],
+) -> (String, Vec<crate::model::AttachmentRef>) {
+    let sender = random_aci().service_id_string();
+    let id = format!("{sender}.{ts}");
+    let mut refs = vec![];
+    for (i, plain) in plains.iter().enumerate() {
+        let (blob, key, digest) = crate::attachment::tests::encrypt(plain);
+        let cdn_key = format!("k{ts}_{i}");
+        e.world
+            .cdn
+            .borrow_mut()
+            .insert(format!("/attachments/{cdn_key}"), (200, blob));
+        refs.push(crate::model::AttachmentRef {
+            cdn_number: 2,
+            cdn_id: None,
+            cdn_key: Some(cdn_key),
+            key,
+            digest,
+            size: plain.len() as u32,
+            content_type: format!("image/test{i}"),
+            file_name: None,
+            width: 1,
+            height: 1,
+            blur_hash: None,
+            caption: None,
+            upload_ts: ts,
+            flags: 0,
+        });
+    }
+    put_attachment_message(client, &id, &sender, ts, refs.clone()).await;
+    (id, refs)
+}
+
+async fn put_attachment_message(
+    client: &C,
+    id: &str,
+    conv: &str,
+    ts: u64,
+    attachments: Vec<crate::model::AttachmentRef>,
+) {
+    let store = client.store().unwrap();
+    let m = Message {
+        id: id.to_owned(),
+        conv_id: conv.to_owned(),
+        sender: conv.to_owned(),
+        ts,
+        body: String::new(),
+        outgoing: false,
+        status: crate::model::MessageStatus::Delivered,
+        received_ts: ts,
+        attachments,
+    };
+    store.put("msgidx", id, &conv.to_owned()).await.unwrap();
+    crate::receive::put_message(&store, &m).await.unwrap();
+}
+
+fn cdn_opens(w: &World) -> usize {
+    w.opens.borrow().iter().filter(|o| o.0 == CDN_HOST).count()
+}
+
+fn sample(n: usize, seed: u8) -> Vec<u8> {
+    (0..n).map(|i| (i as u8).wrapping_mul(31) ^ seed).collect()
+}
+
+#[test]
+fn open_downloads_decrypts_and_caches() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let plain = sample(1000, 1);
+    let other = sample(700, 2);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&plain, &other]));
+
+    let first = pool.run_until(client.open_attachment(&id, 1)).unwrap();
+    assert_eq!(&**first.bytes, &other[..]);
+    assert_eq!(first.content_type, "image/test1");
+    assert_eq!(cdn_opens(&e.world), 1);
+    // Second open: from the cache, no network.
+    let again = pool.run_until(client.open_attachment(&id, 1)).unwrap();
+    assert!(Rc::ptr_eq(&first.bytes, &again.bytes));
+    assert_eq!(again.content_type, "image/test1");
+    assert_eq!(cdn_opens(&e.world), 1);
+    // The other attachment is a separate entry.
+    let zero = pool.run_until(client.open_attachment(&id, 0)).unwrap();
+    assert_eq!(&**zero.bytes, &plain[..]);
+    assert_eq!(cdn_opens(&e.world), 2);
+
+    // No such index / message: NotFound, nothing downloaded.
+    for (m, i) in [(id.as_str(), 2), (id.as_str(), u32::MAX), ("nope.1", 0)] {
+        assert_eq!(
+            pool.run_until(client.open_attachment(m, i)).unwrap_err(),
+            AttachmentFailure::NotFound,
+            "{m} {i}"
+        );
+    }
+    assert_eq!(cdn_opens(&e.world), 2);
+}
+
+#[test]
+fn open_index_past_the_view_limit_is_not_found() {
+    // The UI only ever sees MAX_ATTACHMENTS_PER_MESSAGE indices.
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let max = crate::model::MAX_ATTACHMENTS_PER_MESSAGE;
+    let (_, refs) = pool.run_until(store_with_attachments(&e, &client, 6, &[b"x"]));
+    let many = vec![refs[0].clone(); max + 1];
+    pool.run_until(put_attachment_message(&client, "m.7", "m", 7, many));
+    assert!(
+        pool.run_until(client.open_attachment("m.7", max as u32 - 1))
+            .is_ok()
+    );
+    assert_eq!(
+        pool.run_until(client.open_attachment("m.7", max as u32))
+            .unwrap_err(),
+        AttachmentFailure::NotFound
+    );
+}
+
+#[test]
+fn open_gone_maps_to_gone() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"hello"]));
+    e.world.cdn.borrow_mut().clear(); // 404
+    assert_eq!(
+        pool.run_until(client.open_attachment(&id, 0)).unwrap_err(),
+        AttachmentFailure::Gone
+    );
+    assert_eq!(cdn_opens(&e.world), 1);
+}
+
+#[test]
+fn open_network_failure_maps_to_network_and_is_retried() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"hello"]));
+    e.world.fail_opens.set(1);
+    assert_eq!(
+        pool.run_until(client.open_attachment(&id, 0)).unwrap_err(),
+        AttachmentFailure::Network
+    );
+    // A 500 is a network error too.
+    let path = "/attachments/k5_0".to_owned();
+    let blob = e.world.cdn.borrow_mut().insert(path.clone(), (500, vec![]));
+    assert_eq!(
+        pool.run_until(client.open_attachment(&id, 0)).unwrap_err(),
+        AttachmentFailure::Network
+    );
+    // Failures are not cached: the next open downloads again.
+    e.world.cdn.borrow_mut().insert(path, blob.unwrap());
+    let ok = pool.run_until(client.open_attachment(&id, 0)).unwrap();
+    assert_eq!(&**ok.bytes, b"hello");
+    assert_eq!(cdn_opens(&e.world), 3);
+}
+
+#[test]
+fn open_damaged_never_returns_bytes() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"secret"]));
+    {
+        let mut cdn = e.world.cdn.borrow_mut();
+        let blob = &mut cdn.get_mut("/attachments/k5_0").unwrap().1;
+        let mid = blob.len() / 2;
+        blob[mid] ^= 1;
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            pool.run_until(client.open_attachment(&id, 0)).unwrap_err(),
+            AttachmentFailure::Damaged
+        );
+    }
+    // Not cached: each open tried the CDN.
+    assert_eq!(cdn_opens(&e.world), 2);
+    assert_eq!(client.open_cache_bytes(), 0);
+
+    // An unusable pointer (malformed cdnKey) is damaged too, without a download.
+    let (_, refs) = pool.run_until(store_with_attachments(&e, &client, 6, &[b"x"]));
+    let mut bad = refs[0].clone();
+    bad.cdn_key = Some("../etc".into());
+    pool.run_until(put_attachment_message(&client, "b.8", "b", 8, vec![bad]));
+    assert_eq!(
+        pool.run_until(client.open_attachment("b.8", 0))
+            .unwrap_err(),
+        AttachmentFailure::Damaged
+    );
+    assert_eq!(cdn_opens(&e.world), 2);
+}
+
+#[test]
+fn open_too_large_does_not_download() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let (_, refs) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"x"]));
+    let mut big = refs[0].clone();
+    big.size = crate::attachment::MAX_ATTACHMENT_BYTES + 1;
+    pool.run_until(put_attachment_message(&client, "t.9", "t", 9, vec![big]));
+    assert_eq!(
+        pool.run_until(client.open_attachment("t.9", 0))
+            .unwrap_err(),
+        AttachmentFailure::TooLarge
+    );
+    assert_eq!(cdn_opens(&e.world), 0);
+}
+
+#[test]
+fn cache_evicts_by_bytes() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    client.set_open_cache_cap(2500);
+    let (a, b, c, d) = (
+        sample(1000, 1),
+        sample(1000, 2),
+        sample(1000, 3),
+        sample(3000, 4),
+    );
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&a, &b, &c, &d]));
+    let open = |pool: &mut LocalPool, i: u32| {
+        pool.run_until(client.open_attachment(&id, i)).unwrap();
+        cdn_opens(&e.world)
+    };
+    assert_eq!(open(&mut pool, 0), 1); // a
+    assert_eq!(open(&mut pool, 1), 2); // a b
+    assert_eq!(open(&mut pool, 0), 2); // b a (hit)
+    assert_eq!(open(&mut pool, 2), 3); // a c: b (least recent) evicted
+    assert_eq!(client.open_cache_bytes(), 2000);
+    assert_eq!(open(&mut pool, 0), 3); // c a (hit)
+    assert_eq!(open(&mut pool, 1), 4); // a b: c evicted
+    assert_eq!(open(&mut pool, 0), 4); // hit
+    // Larger than the whole cache: never cached, evicts nothing.
+    assert_eq!(open(&mut pool, 3), 5);
+    assert_eq!(open(&mut pool, 3), 6);
+    assert_eq!(client.open_cache_bytes(), 2000);
+    assert_eq!(open(&mut pool, 0), 6);
+    assert_eq!(open(&mut pool, 1), 6);
+}
+
+#[test]
+fn lock_clears_cache() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"one", b"two"]));
+    pool.run_until(client.open_attachment(&id, 0)).unwrap();
+    assert_eq!(client.open_cache_bytes(), 3);
+
+    // A download still running at lock time must not fill the cache later.
+    let gate = Rc::new(Gate::default());
+    *e.world.cdn_gate.borrow_mut() = Some(gate.clone());
+    let pending = Rc::new(RefCell::new(None));
+    let (c2, id2, p2) = (client.clone(), id.clone(), pending.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *p2.borrow_mut() = Some(c2.open_attachment(&id2, 1).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 2);
+    assert!(pending.borrow().is_none());
+
+    pool.run_until(client.lock());
+    assert_eq!(client.open_cache_bytes(), 0);
+    gate.release();
+    pool.run_until_stalled();
+    assert!(pending.borrow().is_some());
+    assert_eq!(client.open_cache_bytes(), 0);
+    // Locked: nothing to open.
+    assert_eq!(
+        pool.run_until(client.open_attachment(&id, 0)).unwrap_err(),
+        AttachmentFailure::NotFound
+    );
+    assert_eq!(cdn_opens(&e.world), 2);
+}
+
+#[test]
+fn concurrent_opens_share_one_download() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let plain = sample(5000, 9);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&plain]));
+    let (x, y, z) = pool.run_until(futures::future::join3(
+        client.open_attachment(&id, 0),
+        client.open_attachment(&id, 0),
+        client.open_attachment(&id, 0),
+    ));
+    let (x, y, z) = (x.unwrap(), y.unwrap(), z.unwrap());
+    assert_eq!(&**x.bytes, &plain[..]);
+    assert!(Rc::ptr_eq(&x.bytes, &y.bytes) && Rc::ptr_eq(&x.bytes, &z.bytes));
+    assert_eq!(cdn_opens(&e.world), 1);
+    // Failures are shared too, and the next open tries again.
+    e.world.cdn.borrow_mut().clear();
+    let (_, refs) = pool.run_until(store_with_attachments(&e, &client, 6, &[b"q"]));
+    e.world.cdn.borrow_mut().clear();
+    pool.run_until(put_attachment_message(&client, "g.1", "g", 1, refs));
+    let (x, y) = pool.run_until(futures::future::join(
+        client.open_attachment("g.1", 0),
+        client.open_attachment("g.1", 0),
+    ));
+    assert_eq!(
+        (x.unwrap_err(), y.unwrap_err()),
+        (AttachmentFailure::Gone, AttachmentFailure::Gone)
+    );
+    assert_eq!(cdn_opens(&e.world), 2);
+    assert_eq!(
+        pool.run_until(client.open_attachment("g.1", 0))
+            .unwrap_err(),
+        AttachmentFailure::Gone
+    );
+    assert_eq!(cdn_opens(&e.world), 3);
+}
+
+#[test]
+fn failure_codes_are_fixed_strings() {
+    use AttachmentFailure::*;
+    let codes: Vec<_> = [Gone, Network, Damaged, TooLarge, NotFound]
+        .iter()
+        .map(|f| f.code())
+        .collect();
+    assert_eq!(
+        codes,
+        ["gone", "network", "damaged", "tooLarge", "notFound"]
+    );
 }

@@ -54,23 +54,40 @@
 //! After each connect the pre-key counts are checked (`GET /v2/keys?identity=`)
 //! and a fresh batch of 100 uploaded for each kind below 10 (Desktop
 //! `maybeUpdateKeys`), with ids continuing from the stored counters.
+//!
+//! # Opening attachments ([`Client::open_attachment`])
+//!
+//! Attachments are fetched only when the UI asks for one, and decrypted in
+//! memory only. The path: the stored message (`index` checked against its
+//! attachments and [`MAX_ATTACHMENTS_PER_MESSAGE`]) → a kept copy (Task 8) →
+//! the in-memory LRU cache ([`OPEN_CACHE_BYTES`] of plaintext, keyed
+//! `<msg_id>.<index>`; an item larger than the cap is not cached) →
+//! [`cdn::download`] over a fresh tunnel from the client's
+//! [`TransportFactory`] (independent of the chat socket) →
+//! [`decrypt_attachment`]. Concurrent opens of one attachment share one
+//! download. Failures are not cached. Lock, unlink and the end of a vault
+//! session clear the cache (a download still running then does not refill it).
 
 use crate::CoreError;
 use crate::account::{
     self, Account, IdentityKind, LinkKeys, PRE_KEY_BATCH, basic_auth_header,
     link_basic_auth_header, link_request_body,
 };
+use crate::attachment::{
+    AttachmentError, MAX_ATTACHMENT_BYTES, decrypt_attachment, max_ciphertext_len,
+};
+use crate::cdn::{self, Download};
 use crate::chat::{
     Backoff, Chat, ChatDriver, ChatEvent, Clock, IncomingRequest, IncomingStream, Transport,
 };
-use crate::model::{Event, Message, MessageView};
+use crate::model::{AttachmentRef, Event, MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView};
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
-use crate::receive::{Receiver, list_conversations, list_messages};
+use crate::receive::{Receiver, find_message, list_conversations, list_messages};
 use crate::send::{Requester, Sender};
 use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
 use async_trait::async_trait;
-use futures::future::{Either, LocalBoxFuture, select};
+use futures::future::{Either, LocalBoxFuture, Shared, select};
 use futures::{FutureExt, StreamExt, pin_mut};
 use libsignal_core::{Aci, Pni};
 use libsignal_protocol::{
@@ -79,13 +96,14 @@ use libsignal_protocol::{
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 use vault_client::{
     MailboxFactory, RemoteBackend, SessionCallbacks, SessionOptions, SessionState, VaultSession,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The only host the client talks to in M1.
 pub const CHAT_HOST: &str = "chat.signal.org";
@@ -102,6 +120,113 @@ const QUEUE_EMPTY: &str = r#"{"type":"queueEmpty"}"#;
 const NS: &str = "client";
 const K_ACCOUNT: &str = "account";
 const K_SYNC_PENDING: &str = "sync-pending";
+
+/// Plaintext bytes the open-attachment cache holds at most.
+pub const OPEN_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// A decrypted attachment. The bytes are wiped when the last reference (the
+/// cache's or a caller's) goes away.
+#[derive(Clone)]
+pub struct Opened {
+    pub bytes: Rc<Zeroizing<Vec<u8>>>,
+    pub content_type: String,
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Opened")
+            .field("bytes", &format_args!("<{} bytes>", self.bytes.len()))
+            .field("content_type", &self.content_type)
+            .finish()
+    }
+}
+
+/// Why [`Client::open_attachment`] failed. Carries no detail on purpose:
+/// only [`Self::code`] reaches the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentFailure {
+    /// The CDN no longer has the blob (expired).
+    Gone,
+    /// Transport, TLS, HTTP or storage failure; trying again may work.
+    Network,
+    /// The blob or the pointer is invalid (digest, MAC, padding, size,
+    /// malformed locator). Never comes with bytes.
+    Damaged,
+    /// The declared size is over [`MAX_ATTACHMENT_BYTES`]; nothing was
+    /// downloaded.
+    TooLarge,
+    /// No such message or attachment index, or the client is locked.
+    NotFound,
+}
+
+impl AttachmentFailure {
+    /// The fixed string the UI sees.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Gone => "gone",
+            Self::Network => "network",
+            Self::Damaged => "damaged",
+            Self::TooLarge => "tooLarge",
+            Self::NotFound => "notFound",
+        }
+    }
+}
+
+type OpenResult = Result<Opened, AttachmentFailure>;
+
+/// Decrypted attachments by `<msg_id>.<index>`, least recently used first,
+/// bounded by plaintext bytes.
+struct OpenCache {
+    cap: usize,
+    bytes: usize,
+    entries: VecDeque<(String, Opened)>,
+}
+
+impl OpenCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            bytes: 0,
+            entries: VecDeque::new(),
+        }
+    }
+
+    /// The entry for `key`, now the most recently used.
+    fn get(&mut self, key: &str) -> Option<Opened> {
+        let i = self.entries.iter().position(|(k, _)| k == key)?;
+        let e = self.entries.remove(i)?;
+        let o = e.1.clone();
+        self.entries.push_back(e);
+        Some(o)
+    }
+
+    /// Add `o` as the most recently used entry, evicting the least recently
+    /// used ones until it fits. Items larger than the cap are not cached.
+    fn insert(&mut self, key: String, o: Opened) {
+        let n = o.bytes.len();
+        if n > self.cap {
+            return;
+        }
+        if let Some(i) = self.entries.iter().position(|(k, _)| *k == key)
+            && let Some((_, old)) = self.entries.remove(i)
+        {
+            self.bytes -= old.bytes.len();
+        }
+        while self.bytes + n > self.cap {
+            let Some((_, old)) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes -= old.bytes.len();
+        }
+        self.bytes += n;
+        self.entries.push_back((key, o));
+    }
+
+    fn take(&mut self) -> VecDeque<(String, Opened)> {
+        self.bytes = 0;
+        std::mem::take(&mut self.entries)
+    }
+}
 
 /// Receives JSON-serialized [`Event`]s (plus `{"type":"queueEmpty"}`).
 pub type EventSink = Rc<dyn Fn(String)>;
@@ -474,6 +599,13 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     /// The vault session (see [`Client::pair`]); `None` for clients not paired
     /// with a vault, and once [`Client::lock`] or the last handle released it.
     pair: RefCell<Option<VaultSession>>,
+    /// Decrypted attachments (see [`Client::open_attachment`]).
+    open_cache: RefCell<OpenCache>,
+    /// Downloads in flight by cache key, shared by concurrent opens.
+    pending: RefCell<HashMap<String, Shared<LocalBoxFuture<'static, OpenResult>>>>,
+    /// Bumped whenever the cache is cleared; a download that started under
+    /// an older value neither fills the cache nor touches `pending`.
+    open_gen: Cell<u64>,
     #[cfg(test)]
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
@@ -494,6 +626,66 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         *self.session.borrow_mut() = None;
         *self.store.borrow_mut() = None;
         *self.sink.borrow_mut() = None;
+        self.clear_open_cache();
+    }
+
+    /// Forget every decrypted attachment and in-flight download (callers
+    /// that still hold an [`Opened`] or await a download keep theirs).
+    fn clear_open_cache(&self) {
+        self.open_gen.set(self.open_gen.get().wrapping_add(1));
+        // Dropped outside the borrows.
+        let pending = std::mem::take(&mut *self.pending.borrow_mut());
+        let cached = self.open_cache.borrow_mut().take();
+        drop((pending, cached));
+    }
+
+    /// Download and decrypt `r`, then (unless the cache was cleared since
+    /// `generation`) cache the result under `key` and retire the pending
+    /// entry. Runs once per shared download.
+    async fn fetch_attachment(
+        self: Rc<Self>,
+        key: String,
+        r: AttachmentRef,
+        generation: u64,
+    ) -> OpenResult {
+        let result = self.download_attachment(&r).await;
+        if self.open_gen.get() == generation {
+            self.pending.borrow_mut().remove(&key);
+            if let Ok(o) = &result {
+                self.open_cache.borrow_mut().insert(key, o.clone());
+            }
+        }
+        result
+    }
+
+    async fn download_attachment(&self, r: &AttachmentRef) -> OpenResult {
+        // An unusable locator is the pointer's fault, not the network's.
+        cdn::cdn_location(r).map_err(|_| AttachmentFailure::Damaged)?;
+        let blob = match self.cdn_download(r, max_ciphertext_len(r.size)).await {
+            Ok(Download::Ok(blob)) => blob,
+            Ok(Download::Gone) => return Err(AttachmentFailure::Gone),
+            Err(_) => return Err(AttachmentFailure::Network),
+        };
+        let bytes = decrypt_attachment(&blob, &r.key, &r.digest, r.size).map_err(|e| match e {
+            AttachmentError::Damaged => AttachmentFailure::Damaged,
+            AttachmentError::TooLarge => AttachmentFailure::TooLarge,
+        })?;
+        Ok(Opened {
+            bytes: Rc::new(bytes),
+            content_type: r.content_type.clone(),
+        })
+    }
+
+    async fn cdn_download(&self, r: &AttachmentRef, max_bytes: u64) -> Result<Download, CoreError> {
+        #[cfg(test)]
+        {
+            let roots = self.roots.borrow().clone();
+            if let Some(roots) = roots {
+                return cdn::download_with_roots(&self.factory, &self.clock, r, max_bytes, roots)
+                    .await;
+            }
+        }
+        cdn::download(&self.factory, &self.clock, r, max_bytes).await
     }
 }
 
@@ -616,6 +808,9 @@ where
             running: RefCell::new(None),
             link_stop: RefCell::new(None),
             pair: RefCell::new(None),
+            open_cache: RefCell::new(OpenCache::new(OPEN_CACHE_BYTES)),
+            pending: RefCell::new(HashMap::new()),
+            open_gen: Cell::new(0),
             #[cfg(test)]
             roots: RefCell::new(None),
         });
@@ -659,6 +854,17 @@ where
     #[cfg(test)]
     pub(crate) fn set_test_roots(&self, roots: crate::net::tls::Roots) {
         *self.inner.roots.borrow_mut() = Some(roots);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_open_cache_cap(&self, cap: usize) {
+        self.inner.open_cache.borrow_mut().cap = cap;
+    }
+
+    /// Plaintext bytes currently in the open-attachment cache.
+    #[cfg(test)]
+    pub(crate) fn open_cache_bytes(&self) -> usize {
+        self.inner.open_cache.borrow().bytes
     }
 
     /// Unlock an existing sealed store; loads the account if one is linked
@@ -837,6 +1043,58 @@ where
         msgs.reverse();
         let views: Vec<MessageView> = msgs.iter().map(MessageView::from).collect();
         serde_json::to_string(&views).map_err(storage)
+    }
+
+    /// Attachment `index` of message `msg_id`, decrypted (see the module
+    /// docs, "Opening attachments").
+    pub async fn open_attachment(&self, msg_id: &str, index: u32) -> OpenResult {
+        let store = self.store().map_err(|_| AttachmentFailure::NotFound)?;
+        let msg = find_message(&store, msg_id)
+            .await
+            .map_err(|_| AttachmentFailure::Network)?
+            .ok_or(AttachmentFailure::NotFound)?;
+        drop(store);
+        // Only indices the UI was shown (`MessageView`) exist.
+        let i = usize::try_from(index).map_err(|_| AttachmentFailure::NotFound)?;
+        let mut attachments = msg.attachments;
+        if i >= attachments.len().min(MAX_ATTACHMENTS_PER_MESSAGE) {
+            return Err(AttachmentFailure::NotFound);
+        }
+        let r = attachments.swap_remove(i);
+        drop(attachments);
+
+        if let Some(o) = self.kept_attachment(msg_id, index).await {
+            return Ok(o);
+        }
+        let key = format!("{msg_id}.{index}");
+        let cached = self.inner.open_cache.borrow_mut().get(&key);
+        if let Some(o) = cached {
+            return Ok(o);
+        }
+        if r.size > MAX_ATTACHMENT_BYTES {
+            return Err(AttachmentFailure::TooLarge);
+        }
+        let download = self
+            .inner
+            .pending
+            .borrow_mut()
+            .entry(key.clone())
+            .or_insert_with(|| {
+                let generation = self.inner.open_gen.get();
+                self.inner
+                    .clone()
+                    .fetch_attachment(key, r, generation)
+                    .boxed_local()
+                    .shared()
+            })
+            .clone();
+        download.await
+    }
+
+    /// The copy of attachment `index` of `msg_id` kept in the vault, if any.
+    /// Task 8 fills this in; until then nothing is kept.
+    async fn kept_attachment(&self, _msg_id: &str, _index: u32) -> Option<Opened> {
+        None
     }
 
     /// Send a text; emits the resulting events to the `connect` sink and

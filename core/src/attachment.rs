@@ -89,4 +89,4 @@ pub fn decrypt_attachment(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

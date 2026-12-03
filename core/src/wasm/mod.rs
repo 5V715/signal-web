@@ -3,7 +3,8 @@
 //! JS API of the core, loaded only inside the dedicated core Web Worker.
 //!
 //! Every export returns a `Promise`; failures reject with a JS `Error`
-//! carrying the [`CoreError`] message (which never contains key material).
+//! carrying the [`CoreError`] message (which never contains key material),
+//! except `openAttachment`, whose `Error` message is only a fixed code.
 //! Data crosses as JSON strings (see [`crate::client::Client`]).
 
 mod transport;
@@ -11,7 +12,7 @@ mod transport;
 pub use transport::{WebClock, WsFactory, WsTransport};
 
 use crate::CoreError;
-use crate::client::{Client, EventSink, PairCallbacks, PairState};
+use crate::client::{AttachmentFailure, Client, EventSink, PairCallbacks, PairState};
 use crate::store::VaultKv;
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
 use std::rc::Rc;
@@ -192,6 +193,33 @@ impl JsClient {
         future_to_promise(async move {
             let json = core.send_text(&conv_id, &text).await.map_err(js_err)?;
             Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// Decrypt attachment `index` of message `msgId` (fetching it if needed):
+    /// resolves with `{ bytes: Uint8Array, contentType: string }`, a fresh
+    /// copy the caller owns. Rejects with an `Error` whose message is exactly
+    /// one of `gone`, `network`, `damaged`, `tooLarge`, `notFound`.
+    #[wasm_bindgen(js_name = openAttachment)]
+    pub fn open_attachment(&self, msg_id: String, index: u32) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let opened = core
+                .open_attachment(&msg_id, index)
+                .await
+                .map_err(|f: AttachmentFailure| JsValue::from(js_sys::Error::new(f.code())))?;
+            let o = Object::new();
+            Reflect::set(
+                &o,
+                &JsValue::from_str("bytes"),
+                &Uint8Array::from(&opened.bytes[..]),
+            )?;
+            Reflect::set(
+                &o,
+                &JsValue::from_str("contentType"),
+                &JsValue::from_str(&opened.content_type),
+            )?;
+            Ok(o.into())
         })
     }
 

@@ -40,6 +40,12 @@ export class Client {
   conversations(): Promise<string>;
   messages(convId: string, beforeTs: number, limit: number): Promise<string>;
   sendText(convId: string, text: string): Promise<string>;
+  /**
+   * Decrypt attachment `index` of message `msgId` (downloaded on demand, cached in memory).
+   * `bytes` is a fresh copy owned by the caller. Rejects with an Error whose message is
+   * exactly one of "gone" | "network" | "damaged" | "tooLarge" | "notFound".
+   */
+  openAttachment(msgId: string, index: number): Promise<{ bytes: Uint8Array; contentType: string }>;
   lock(): Promise<void>;
   free(): void;
 }

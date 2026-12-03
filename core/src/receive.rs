@@ -132,6 +132,17 @@ pub(crate) async fn get_message<B: KvBackend + Clone>(
     store.get_with(&msg_ns(conv_id), id, decode_message).await
 }
 
+/// The stored message `id`, wherever it is (through the message index).
+pub(crate) async fn find_message<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    id: &str,
+) -> Result<Option<Message>, CoreError> {
+    let Some(conv_id) = store.get::<String>(NS_MSGIDX, id).await? else {
+        return Ok(None);
+    };
+    get_message(store, &conv_id, id).await
+}
+
 /// Store `m` (as `MessageRecord::V1`) under its conversation and id.
 pub(crate) async fn put_message<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
