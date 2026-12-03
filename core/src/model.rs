@@ -104,8 +104,10 @@ mod key64 {
     }
 }
 
-/// At most this many attachment pointers are kept per message (the first
-/// ones; the rest are ignored on receive) and listed in a [`MessageView`].
+/// At most this many attachment pointers are kept per message and listed in
+/// a [`MessageView`]. On receive the cap is applied before validation: only
+/// the first 32 pointers are looked at, the rest are ignored, and invalid
+/// ones among those 32 are dropped without being replaced by later ones.
 pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 32;
 
 /// A received attachment pointer: where the encrypted blob lives on the CDN
@@ -156,10 +158,10 @@ impl fmt::Debug for AttachmentRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AttachmentRef")
             .field("cdn_number", &self.cdn_number)
-            .field("cdn_id", &self.cdn_id)
-            .field("cdn_key", &self.cdn_key)
+            .field("cdn_id", &"<redacted>")
+            .field("cdn_key", &"<redacted>")
             .field("key", &"<redacted>")
-            .field("digest", &self.digest)
+            .field("digest", &"<redacted>")
             .field("size", &self.size)
             .field("content_type", &self.content_type)
             .field("file_name", &self.file_name)
@@ -900,6 +902,9 @@ mod tests {
         let first: Vec<String> = a.key[..4].iter().map(|b| b.to_string()).collect();
         assert!(!dbg.contains(&first.join(", ")), "{dbg}");
         assert!(dbg.contains("key: \"<redacted>\""), "{dbg}");
+        for secret in ["cdnkeyvalue", "987654321", "digest: ["] {
+            assert!(!dbg.contains(secret), "{secret} in {dbg}");
+        }
     }
 
     #[test]

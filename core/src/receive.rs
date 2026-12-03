@@ -100,6 +100,10 @@ const MAX_BODY_BYTES: usize = 2048;
 /// longer blur hash is ignored. File name and caption share the body limit
 /// ([`MAX_BODY_BYTES`]) and, like the body, are dropped (not truncated)
 /// when longer.
+/// Appended to a body over [`MAX_BODY_BYTES`] that arrives with a valid
+/// attachment; the shortened body including it stays within the limit.
+const TRUNCATED_MARKER: &str = "… [text shortened]";
+
 const MAX_CONTENT_TYPE_BYTES: usize = 255;
 const MAX_BLUR_HASH_CHARS: usize = 64;
 /// Content type of a pointer without one (Desktop `processAttachment`).
@@ -820,27 +824,45 @@ impl<B: KvBackend + Clone> Receiver<B> {
 
     /// Validate a DataMessage the way Desktop's `processDataMessage` does and
     /// return its body and attachment pointers, or `None` if it carries
-    /// nothing to store. The timestamp must match; then the body counts if
-    /// it passes [`Self::text_body`] (else it is left empty) and the
-    /// attachments are the valid ones among the first
-    /// [`MAX_ATTACHMENTS_PER_MESSAGE`] pointers. At least one of the two must
-    /// be present. Key bytes are wiped from `dm` as they are copied.
+    /// nothing to store. The timestamp must match; then the attachments are
+    /// the valid ones among the first [`MAX_ATTACHMENTS_PER_MESSAGE`]
+    /// pointers, and the body counts if it passes [`Self::text_body`]. A body
+    /// over [`MAX_BODY_BYTES`] is dropped (with the message, if that leaves
+    /// nothing), except next to a valid attachment: then it is shortened and
+    /// ends in [`TRUNCATED_MARKER`]. Pointer key bytes in `dm` are wiped on
+    /// every exit.
     fn payload(dm: &mut sp::DataMessage, expected_ts: u64) -> Option<(String, Vec<AttachmentRef>)> {
+        let out = Self::payload_inner(dm, expected_ts);
+        for p in &mut dm.attachments {
+            if let Some(k) = p.key.as_mut() {
+                k.zeroize();
+            }
+        }
+        out
+    }
+
+    fn payload_inner(
+        dm: &sp::DataMessage,
+        expected_ts: u64,
+    ) -> Option<(String, Vec<AttachmentRef>)> {
         if expected_ts == 0 || dm.timestamp != Some(expected_ts) {
             return None;
         }
-        let body = Self::text_body(dm).unwrap_or_default();
         let attachments: Vec<AttachmentRef> = dm
             .attachments
             .iter()
             .take(MAX_ATTACHMENTS_PER_MESSAGE)
             .filter_map(attachment_ref)
             .collect();
-        for p in &mut dm.attachments {
-            if let Some(k) = p.key.as_mut() {
-                k.zeroize();
-            }
-        }
+        let body = match Self::text_body(dm) {
+            Some(b) => b,
+            None => match dm.body.as_deref() {
+                Some(long) if long.len() > MAX_BODY_BYTES && !attachments.is_empty() => {
+                    shorten(long)
+                }
+                _ => String::new(),
+            },
+        };
         if body.is_empty() && attachments.is_empty() {
             return None;
         }
@@ -1088,6 +1110,16 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Event::ConversationUpdated { conversation: conv },
         ])
     }
+}
+
+/// Cut `body` at a char boundary so that it plus [`TRUNCATED_MARKER`] fits
+/// in [`MAX_BODY_BYTES`], and append the marker.
+fn shorten(body: &str) -> String {
+    let mut cut = MAX_BODY_BYTES - TRUNCATED_MARKER.len();
+    while !body.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{TRUNCATED_MARKER}", &body[..cut])
 }
 
 /// Convert a received `AttachmentPointer`, or `None` if it is unusable: no

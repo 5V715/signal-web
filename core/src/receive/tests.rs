@@ -1606,3 +1606,70 @@ fn message_view_lists_attachment_metadata_only() {
         assert!(!text.contains("[0,1,2,3,4,5"), "{text}");
     });
 }
+
+#[test]
+fn long_body_with_attachment_is_truncated_with_marker() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // "a" + 3-byte chars: the byte limit for the prefix falls inside a char.
+        let long = format!("a{}", "€".repeat(700));
+        assert!(long.len() > MAX_BODY_BYTES);
+        let room = MAX_BODY_BYTES - TRUNCATED_MARKER.len();
+        assert!(!long.is_char_boundary(room), "cut point must split a char");
+
+        // Text only: still dropped.
+        let c = data(Some(&long), T0, vec![]);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        assert!(added(&ev).is_empty(), "{ev:?}");
+
+        // With a valid attachment: shortened at a char boundary + marker.
+        let c = data(Some(&long), T0 + 1, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        let stored = us.messages(&a.aci()).await;
+        assert_eq!(stored.len(), 1);
+        let body = &stored[0].body;
+        let expected = format!("a{}{TRUNCATED_MARKER}", "€".repeat((room - 1) / 3));
+        assert_eq!(body, &expected);
+        assert!(body.len() <= MAX_BODY_BYTES);
+        assert_eq!(TRUNCATED_MARKER, "… [text shortened]");
+        assert_eq!(stored[0].attachments, vec![stored_ref(1)]);
+    });
+}
+
+#[test]
+fn payload_wipes_pointer_keys_on_every_exit() {
+    let mut dm = sp::DataMessage {
+        timestamp: Some(T0 + 1),
+        attachments: vec![pointer(1)],
+        ..Default::default()
+    };
+    // Timestamp mismatch: early exit.
+    assert!(Receiver::<MemoryBackend>::payload(&mut dm, T0).is_none());
+    assert!(
+        dm.attachments[0]
+            .key
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .all(|b| *b == 0)
+    );
+    let mut dm = sp::DataMessage {
+        timestamp: Some(T0),
+        attachments: vec![pointer(1)],
+        ..Default::default()
+    };
+    assert!(Receiver::<MemoryBackend>::payload(&mut dm, T0).is_some());
+    assert!(
+        dm.attachments[0]
+            .key
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .all(|b| *b == 0)
+    );
+}
