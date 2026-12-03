@@ -11,6 +11,7 @@
 use super::*;
 use crate::chat::proto::{WebSocketMessage, WebSocketRequestMessage, WebSocketResponseMessage};
 use crate::net::tls::Roots;
+use crate::receive::{NS_CONV, msg_ns};
 use crate::store::MemoryBackend;
 use crate::store::crypto::TEST_PARAMS;
 use crate::testutil::{FakeClock, FakeServer, Pipe, Pki, header, make_pki, pipe};

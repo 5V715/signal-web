@@ -28,9 +28,29 @@ export interface Conversation {
   title: string;
   lastTs: number;
   unread: number;
+  /** Keep this conversation's media automatically. */
+  autoKeep: boolean;
 }
 
-/** Mirrors core/src/model.rs `Message` (JSON, camelCase). */
+/**
+ * Mirrors core/src/model.rs `AttachmentView` (JSON, camelCase): preview metadata
+ * only; the attachment key, digest and CDN location never leave the core.
+ */
+export interface AttachmentView {
+  /** Position in the message's attachment list. */
+  index: number;
+  contentType: string;
+  fileName: string | null;
+  size: number;
+  width: number;
+  height: number;
+  blurHash: string | null;
+  caption: string | null;
+  /** The decrypted bytes are kept in the vault. */
+  kept: boolean;
+}
+
+/** Mirrors core/src/model.rs `MessageView` (JSON, camelCase). */
 export interface Message {
   id: string;
   convId: string;
@@ -39,6 +59,7 @@ export interface Message {
   body: string;
   outgoing: boolean;
   status: MessageStatus;
+  attachments: AttachmentView[];
 }
 
 export type RendererAction =
@@ -123,6 +144,8 @@ export const LIMITS = Object.freeze({
   message: 2048,
   conversations: 10000,
   messages: 1000,
+  /** Attachments per message (the core keeps at most 32). */
+  attachments: 32,
   qrMin: 21,
   qrMax: 177,
 });
@@ -155,6 +178,13 @@ function ts(o: Rec, k: string): number | null {
 function bool(o: Rec, k: string): boolean | null {
   const v = own(o, k);
   return typeof v === "boolean" ? v : null;
+}
+
+/** A string up to `max` code units, or null (Rust `Option<String>`); undefined if invalid. */
+function strOrNull(o: Rec, k: string, max: number): string | null | undefined {
+  const v = own(o, k);
+  if (v === null) return null;
+  return typeof v === "string" && v.length <= max ? v : undefined;
 }
 
 function oneOf<T extends string>(o: Rec, k: string, allowed: readonly T[]): T | null {
@@ -205,8 +235,27 @@ export function parseConversation(x: unknown): Conversation | null {
   const title = str(o, "title", LIMITS.title, 0);
   const lastTs = ts(o, "lastTs");
   const unread = ts(o, "unread");
-  if (id === null || kind === null || title === null || lastTs === null || unread === null) return null;
-  return { id, kind, title, lastTs, unread };
+  const autoKeep = bool(o, "autoKeep");
+  if (id === null || kind === null || title === null || lastTs === null || unread === null ||
+    autoKeep === null) return null;
+  return { id, kind, title, lastTs, unread, autoKeep };
+}
+
+export function parseAttachmentView(x: unknown): AttachmentView | null {
+  const o = rec(x);
+  if (!o) return null;
+  const index = ts(o, "index");
+  const contentType = str(o, "contentType", LIMITS.title, 0);
+  const fileName = strOrNull(o, "fileName", LIMITS.title);
+  const size = ts(o, "size");
+  const width = ts(o, "width");
+  const height = ts(o, "height");
+  const blurHash = strOrNull(o, "blurHash", LIMITS.title);
+  const caption = strOrNull(o, "caption", LIMITS.title);
+  const kept = bool(o, "kept");
+  if (index === null || contentType === null || fileName === undefined || size === null || width === null ||
+    height === null || blurHash === undefined || caption === undefined || kept === null) return null;
+  return { index, contentType, fileName, size, width, height, blurHash, caption, kept };
 }
 
 export function parseMessage(x: unknown): Message | null {
@@ -219,9 +268,10 @@ export function parseMessage(x: unknown): Message | null {
   const body = str(o, "body", LIMITS.body, 0);
   const outgoing = bool(o, "outgoing");
   const status = oneOf(o, "status", STATUSES);
+  const attachments = list(o, "attachments", LIMITS.attachments, parseAttachmentView);
   if (id === null || convId === null || sender === null || t === null || body === null ||
-    outgoing === null || status === null) return null;
-  return { id, convId, sender, ts: t, body, outgoing, status };
+    outgoing === null || status === null || attachments === null) return null;
+  return { id, convId, sender, ts: t, body, outgoing, status, attachments };
 }
 
 /** Exactly 6 ASCII digits (no other digits, no whitespace, no trailing newline). */

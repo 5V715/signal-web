@@ -5,8 +5,13 @@ import {
   parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, LIMITS,
 } from "../build/protocol.js";
 
-const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2 };
-const msg = { id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received" };
+const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
+const msg = { id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received", attachments: [] };
+const att = {
+  index: 0, contentType: "image/jpeg", fileName: "a.jpg", size: 1234, width: 640, height: 480,
+  blurHash: "LEHV6nWB2yk8", caption: null, kept: false,
+};
+const messages = (items) => ({ t: "messages", convId: "aci:1", items, append: true });
 
 test("valid_actions_are_accepted_and_stripped", () => {
   assert.deepEqual(parseRendererAction({ t: "openConversation", id: "c", extra: 1 }), { t: "openConversation", id: "c" });
@@ -128,4 +133,46 @@ test("shell_commands_validate", () => {
   assert.deepEqual(parseShellCommand({ t: "startLinking", deviceName: "d" }), { t: "startLinking", deviceName: "d" });
   assert.equal(parseShellCommand({ t: "unlock", passphrase: "p" }), null);
   assert.equal(parseShellCommand({ t: "openLink", url: "https://x/" }), null);
+});
+
+test("attachments_validate", () => {
+  // Valid: metadata only, unknown fields (key material included) stripped.
+  const two = [att, { ...att, index: 1, fileName: null, blurHash: null, caption: "x", kept: true }];
+  const withAtt = { ...msg, attachments: two };
+  assert.deepEqual(parseWorkerEvent(messages([withAtt])), messages([withAtt]));
+  const leaky = { ...att, key: "AAAA", digest: "BBBB", cdnKey: "k", cdnId: 7, cdnNumber: 3 };
+  assert.deepEqual(parseWorkerEvent(messages([{ ...msg, attachments: [leaky] }])), messages([{ ...msg, attachments: [att] }]));
+  assert.deepEqual(parseViewUpdate(messages([withAtt])), messages([withAtt]));
+  const max = Array.from({ length: LIMITS.attachments }, (_, i) => ({ ...att, index: i }));
+  assert.equal(parseWorkerEvent(messages([{ ...msg, attachments: max }])).items[0].attachments.length, 32);
+  assert.deepEqual(parseWorkerEvent({ t: "conversations", items: [{ ...conv, autoKeep: true }] }),
+    { t: "conversations", items: [{ ...conv, autoKeep: true }] });
+
+  // Oversized.
+  const long = "x".repeat(LIMITS.title + 1);
+  const oversized = [
+    [...max, { ...att, index: 32 }],
+    [{ ...att, contentType: long }], [{ ...att, fileName: long }], [{ ...att, blurHash: long }],
+    [{ ...att, caption: long }], [{ ...att, size: 2 ** 53 }], [{ ...att, width: Number.MAX_VALUE }],
+  ];
+  // Junk.
+  const junk = [
+    "x", {}, { 0: att, length: 1 }, null, 3, [null], ["att"], [[att]], [{}],
+    [{ ...att, index: -1 }], [{ ...att, index: 1.5 }], [{ ...att, index: "0" }],
+    [{ ...att, size: -1 }], [{ ...att, width: Number.NaN }], [{ ...att, height: Infinity }],
+    [{ ...att, contentType: 5 }], [{ ...att, contentType: undefined }], [{ ...att, fileName: 5 }],
+    [{ ...att, blurHash: {} }], [{ ...att, caption: ["c"] }], [{ ...att, kept: "true" }], [{ ...att, kept: 1 }],
+    [Object.create(att)],
+  ];
+  for (const a of [...oversized, ...junk]) {
+    const m = { ...msg, attachments: a };
+    assert.equal(parseWorkerEvent(messages([m])), null, JSON.stringify(a).slice(0, 80));
+    assert.equal(parseViewUpdate(messages([m])), null, JSON.stringify(a).slice(0, 80));
+  }
+  const { attachments: _a, ...noAtt } = msg;
+  assert.equal(parseWorkerEvent(messages([noAtt])), null, "attachments are required");
+  const { autoKeep: _k, ...noKeep } = conv;
+  for (const c of [noKeep, { ...conv, autoKeep: "no" }, { ...conv, autoKeep: 0 }, { ...conv, autoKeep: null }]) {
+    assert.equal(parseWorkerEvent({ t: "conversations", items: [c] }), null, JSON.stringify(c));
+  }
 });

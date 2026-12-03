@@ -39,7 +39,7 @@ test("script_payloads_render_as_text", () => {
     assert.equal(T.safeText(p).textContent, p, "rendered verbatim as text");
     // full message bubble: only the renderer's own div/span/button scaffolding
     const bubble = R.renderMessage(
-      { id: "a.1", convId: "c", sender: "a", ts: 1, body: p, outgoing: false, status: "received" }, () => {});
+      { id: "a.1", convId: "c", sender: "a", ts: 1, body: p, outgoing: false, status: "received", attachments: [] }, () => {});
     const els = elements(bubble);
     assert.deepEqual(els.filter((e) => !["DIV", "SPAN", "BUTTON"].includes(e.tagName)).map((e) => e.tagName), [], p);
     assertInert(els, p);
@@ -49,7 +49,7 @@ test("script_payloads_render_as_text", () => {
 
 test("message_is_isolated_with_dir_auto", () => {
   const bubble = R.renderMessage(
-    { id: "a.1", convId: "c", sender: "a", ts: 1, body: "שלום", outgoing: true, status: "read" }, () => {});
+    { id: "a.1", convId: "c", sender: "a", ts: 1, body: "שלום", outgoing: true, status: "read", attachments: [] }, () => {});
   const body = elements(bubble).find((e) => e.getAttribute("dir") === "auto");
   assert.ok(body, "body element with dir=auto");
   assert.equal(body.textContent, "שלום");
@@ -57,7 +57,7 @@ test("message_is_isolated_with_dir_auto", () => {
 
 test("conversation_titles_are_text", () => {
   const p = "<img src=x onerror=alert(1)>‮abc";
-  const row = R.renderConversationRow({ id: "c", kind: "direct", title: p, lastTs: 1, unread: 3 }, false, () => {});
+  const row = R.renderConversationRow({ id: "c", kind: "direct", title: p, lastTs: 1, unread: 3, autoKeep: false }, false, () => {});
   const els = elements(row);
   assert.deepEqual(els.filter((e) => !["DIV", "SPAN", "BUTTON"].includes(e.tagName)).map((e) => e.tagName), []);
   assertInert(els, "row");
@@ -321,10 +321,10 @@ test("sas_rendered_as_text_only", () => {
 test("disconnect_returns_to_pair_screen_and_clears_state", () => {
   const { h, document, click } = renderer();
   h.apply({ t: "screen", screen: "chats" });
-  h.apply({ t: "conversations", items: [{ id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0 }] });
+  h.apply({ t: "conversations", items: [{ id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0, autoKeep: false }] });
   click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
   h.apply({ t: "messages", convId: "aci:1", append: true, items: [
-    { id: "m1", convId: "aci:1", sender: "a", ts: 1, body: "secret message", outgoing: false, status: "received" }] });
+    { id: "m1", convId: "aci:1", sender: "a", ts: 1, body: "secret message", outgoing: false, status: "received", attachments: [] }] });
   const ta = document.querySelector(".composer textarea");
   ta.value = "unsent draft";
   assert.ok(text(document).includes("secret message"));
@@ -424,8 +424,8 @@ test("group_conversation_has_no_composer_in_m1", () => {
   const { h, document, click } = renderer();
   h.apply({ t: "screen", screen: "chats" });
   h.apply({ t: "conversations", items: [
-    { id: "g:abc", kind: "group", title: "Team", lastTs: 2, unread: 0 },
-    { id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0 },
+    { id: "g:abc", kind: "group", title: "Team", lastTs: 2, unread: 0, autoKeep: false },
+    { id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0, autoKeep: false },
   ] });
   const rowFor = (title) => elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(title));
   click(rowFor("Team"));

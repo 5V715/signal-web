@@ -5,8 +5,8 @@ import { startWorker, qrRows, PAGE_SIZE } from "../build/worker-logic.js";
 import { LIMITS } from "../build/protocol.js";
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
-const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2 };
-const msg = (over = {}) => ({ id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received", ...over });
+const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
+const msg = (over = {}) => ({ id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received", attachments: [], ...over });
 
 function fakeCore({ linked = true, approve = true, sas = "123456", script = true } = {}) {
   const calls = [];

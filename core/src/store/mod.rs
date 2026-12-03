@@ -204,12 +204,25 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         ns: &str,
         key: &str,
     ) -> Result<Option<T>, CoreError> {
+        self.get_with(ns, key, |v| postcard::from_bytes(v).map_err(storage))
+            .await
+    }
+
+    /// Like [`get`](Self::get), with the value's postcard bytes decoded by
+    /// `decode` (for values with more than one layout, e.g. versioned
+    /// records with a legacy fallback).
+    pub async fn get_with<T>(
+        &self,
+        ns: &str,
+        key: &str,
+        decode: impl FnOnce(&[u8]) -> Result<T, CoreError>,
+    ) -> Result<Option<T>, CoreError> {
         let pk = self.physical_key(ns, key)?;
         match self.backend.get(&pk).await? {
             None => Ok(None),
             Some(blob) => {
                 let blob = Zeroizing::new(blob);
-                let (k, v) = self.decode::<T>(&pk, &blob)?;
+                let (k, v) = self.decode(&pk, &blob, decode)?;
                 if let Some(k) = k
                     && k != key
                 {
@@ -265,6 +278,17 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
     }
 
     pub async fn list<T: DeserializeOwned>(&self, ns: &str) -> Result<Vec<(String, T)>, CoreError> {
+        self.list_with(ns, |v| postcard::from_bytes(v).map_err(storage))
+            .await
+    }
+
+    /// Like [`list`](Self::list), with each value's postcard bytes decoded by
+    /// `decode` (see [`get_with`](Self::get_with)).
+    pub async fn list_with<T>(
+        &self,
+        ns: &str,
+        mut decode: impl FnMut(&[u8]) -> Result<T, CoreError>,
+    ) -> Result<Vec<(String, T)>, CoreError> {
         let prefix = match &self.mode {
             Mode::Sealed(keys) => self.ns_tag(&keys.mac, ns).to_vec(),
             Mode::Transparent => {
@@ -276,7 +300,7 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         let mut out = Vec::new();
         for (pk, blob) in self.backend.scan_prefix(&prefix).await? {
             let blob = Zeroizing::new(blob);
-            let (k, v) = self.decode::<T>(&pk, &blob)?;
+            let (k, v) = self.decode(&pk, &blob, &mut decode)?;
             let k = match k {
                 Some(k) => k,
                 None => String::from_utf8(pk[prefix.len()..].to_vec())
@@ -289,18 +313,22 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
 
     /// The logical key is recovered from the record itself in sealed mode
     /// (`Some`); in transparent mode it is part of the physical key (`None`).
-    fn decode<T: DeserializeOwned>(
+    /// `value` decodes the value's postcard bytes.
+    fn decode<T>(
         &self,
         pk: &[u8],
         blob: &[u8],
+        value: impl FnOnce(&[u8]) -> Result<T, CoreError>,
     ) -> Result<(Option<String>, T), CoreError> {
         match &self.mode {
-            Mode::Transparent => Ok((None, postcard::from_bytes(blob).map_err(storage)?)),
+            Mode::Transparent => Ok((None, value(blob)?)),
             Mode::Sealed(keys) => {
                 let plain = crypto::open(&keys.enc, pk, blob)
                     .ok_or_else(|| CoreError::Storage("record failed authentication".into()))?;
-                let (k, v): (String, T) = postcard::from_bytes(&plain).map_err(storage)?;
-                Ok((Some(k), v))
+                // The sealed plaintext is postcard `(key, value)`.
+                let (k, rest): (String, &[u8]) =
+                    postcard::take_from_bytes(&plain).map_err(storage)?;
+                Ok((Some(k), value(rest)?))
             }
         }
     }

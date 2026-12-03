@@ -167,7 +167,7 @@ test("invalid_actions_are_dropped_by_the_shell", async () => {
     { t: "sendText", convId: "c" }, { t: "openConversation", id: 1 }, { t: "eval", code: "1" },
     { t: "submitPassphrase", value: "pw" }]) r.act(bad);
   assert.deepEqual(w.sent, []);
-  w.emit({ t: "conversations", items: [{ id: "c1", kind: "direct", title: "A", lastTs: 1, unread: 0 }] });
+  w.emit({ t: "conversations", items: [{ id: "c1", kind: "direct", title: "A", lastTs: 1, unread: 0, autoKeep: false }] });
   r.act({ t: "openConversation", id: "c1" });
   r.act({ t: "sendText", convId: "c1", text: "hi" });
   r.act({ t: "loadMore", convId: "c1", before: 5 });
@@ -257,7 +257,7 @@ test("non_http_links_are_refused", async () => {
   assert.deepEqual(env.opened, []);
 });
 
-const convs = (...ids) => ({ t: "conversations", items: ids.map((id) => ({ id, kind: "direct", title: id, lastTs: 1, unread: 0 })) });
+const convs = (...ids) => ({ t: "conversations", items: ids.map((id) => ({ id, kind: "direct", title: id, lastTs: 1, unread: 0, autoKeep: false })) });
 
 test("actions_for_unknown_conversations_are_dropped", async () => {
   const env = fakeEnv();
@@ -347,7 +347,7 @@ test("send_to_a_group_is_dropped_in_m1", async () => {
   const [w] = env.workers;
   const [r] = env.renderers;
   w.emit({ t: "state", state: "chats" });
-  w.emit({ t: "conversations", items: [{ id: "g:abc", kind: "group", title: "Team", lastTs: 1, unread: 0 }] });
+  w.emit({ t: "conversations", items: [{ id: "g:abc", kind: "group", title: "Team", lastTs: 1, unread: 0, autoKeep: false }] });
   r.act({ t: "openConversation", id: "g:abc" });
   r.act({ t: "sendText", convId: "g:abc", text: "hi" });
   assert.deepEqual(w.sent, [{ t: "openConversation", convId: "g:abc" }]);

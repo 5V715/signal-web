@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::account::generate_prekeys;
-use crate::model::{Conversation, ConversationKind, Message, MessageStatus};
+use crate::model::{Conversation, ConversationKind, Message, MessageStatus, MessageView};
 use crate::provision::{SystemRng, proto as sp};
 use crate::store::{MemoryBackend, crypto::TEST_PARAMS};
 use crate::stores::IdentityScope;
@@ -95,17 +95,11 @@ impl Us {
     }
 
     async fn messages(&self, conv: &str) -> Vec<Message> {
-        self.store
-            .list::<Message>(&format!("msg/{conv}"))
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|(_, m)| m)
-            .collect()
+        list_messages(&self.store, conv).await.unwrap()
     }
 
     async fn conversation(&self, id: &str) -> Option<Conversation> {
-        self.store.get::<Conversation>("conv", id).await.unwrap()
+        get_conversation(&self.store, id).await.unwrap()
     }
 
     async fn conversations(&self) -> Vec<Conversation> {
@@ -290,7 +284,7 @@ async fn send(p: &Peer, us: &Us, content: &sp::Content, ts: u64) -> Vec<u8> {
     envelope(Some(p), us, ty, ct, ts)
 }
 
-fn added(events: &[Event]) -> Vec<Message> {
+fn added(events: &[Event]) -> Vec<MessageView> {
     events
         .iter()
         .filter_map(|e| match e {
@@ -300,7 +294,7 @@ fn added(events: &[Event]) -> Vec<Message> {
         .collect()
 }
 
-fn updated(events: &[Event]) -> Vec<Message> {
+fn updated(events: &[Event]) -> Vec<MessageView> {
     events
         .iter()
         .filter_map(|e| match e {
@@ -341,14 +335,18 @@ fn text_message_creates_conversation_and_message() {
             body: "hello".into(),
             outgoing: false,
             status: MessageStatus::Received,
+            // Server time of receipt (the envelope's serverTimestamp).
+            received_ts: T0 + 5,
+            attachments: vec![],
         };
-        assert_eq!(m[0], expected);
+        assert_eq!(m[0], MessageView::from(&expected));
         let conv = Conversation {
             id: a.aci(),
             kind: ConversationKind::Direct,
             title: a.aci(),
             last_ts: T0,
             unread: 1,
+            auto_keep: false,
         };
         assert_eq!(conv_updates(&ev), vec![conv.clone()]);
         assert_eq!(us.conversation(&a.aci()).await, Some(conv));
@@ -455,8 +453,11 @@ fn sync_sent_is_stored_outgoing() {
             body: "from my phone".into(),
             outgoing: true,
             status: MessageStatus::Sent,
+            // Sent-sync transcript: the send time.
+            received_ts: T0,
+            attachments: vec![],
         };
-        assert_eq!(added(&ev), vec![expected.clone()]);
+        assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         let conv = us.conversation(&bob).await.unwrap();
         assert_eq!(conv.unread, 0);
         assert_eq!(conv.last_ts, T0);
@@ -1077,6 +1078,66 @@ fn persist_failure_after_decrypt_loses_nothing_on_redelivery() {
 }
 
 #[test]
+fn legacy_m1_records_are_read_and_rewritten_as_v1() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let b = alice().await;
+        establish(&b, &us, 0).await;
+        let me = us.aci_str();
+        let id = format!("{me}.{T0}");
+        // M1 wrote the bare structs; postcard encodes a struct as the tuple
+        // of its fields: Conversation {id, kind, title, last_ts, unread},
+        // Message {id, conv_id, sender, ts, body, outgoing, status}.
+        let conv = (b.aci(), ConversationKind::Direct, "Bob", T0, 0u32);
+        us.store.put("conv", &b.aci(), &conv).await.unwrap();
+        let m1 = (&id, b.aci(), &me, T0, "old", true, MessageStatus::Sent);
+        us.store
+            .put(&format!("msg/{}", b.aci()), &id, &m1)
+            .await
+            .unwrap();
+        us.store.put("msgidx", &id, &b.aci()).await.unwrap();
+
+        let r = receipt(sp::receipt_message::Type::Delivery, &[T0]);
+        let ev = rx
+            .handle(&send(&b, &us, &r, T0 + 50).await, T0 + 50)
+            .await
+            .unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert_eq!(up[0].body, "old");
+        assert_eq!(up[0].status, MessageStatus::Delivered);
+        assert!(up[0].attachments.is_empty());
+
+        // Rewritten as MessageRecord::V1 (M1 fields kept, received_ts = ts).
+        let stored = us
+            .store
+            .get::<crate::model::MessageRecord>(&format!("msg/{}", b.aci()), &id)
+            .await
+            .unwrap();
+        let Some(crate::model::MessageRecord::V1(m)) = stored else {
+            panic!("not V1: {stored:?}");
+        };
+        assert_eq!(
+            (m.ts, m.received_ts, m.status, m.outgoing),
+            (T0, T0, MessageStatus::Delivered, true)
+        );
+        // The untouched M1 conversation still decodes.
+        assert_eq!(
+            us.conversation(&b.aci()).await,
+            Some(Conversation {
+                id: b.aci(),
+                kind: ConversationKind::Direct,
+                title: "Bob".into(),
+                last_ts: T0,
+                unread: 0,
+                auto_keep: false,
+            })
+        );
+    });
+}
+
+#[test]
 fn receipt_timestamps_are_capped_per_envelope() {
     block_on(async {
         let us = us().await;
@@ -1090,8 +1151,9 @@ fn receipt_timestamps_are_capped_per_envelope() {
             title: b.aci(),
             last_ts: T0,
             unread: 0,
+            auto_keep: false,
         };
-        us.store.put("conv", &conv.id, &conv).await.unwrap();
+        put_conversation(&us.store, &conv).await.unwrap();
         let ts: Vec<u64> = (0..150).map(|i| T0 + i).collect();
         for t in &ts {
             let m = Message {
@@ -1102,11 +1164,10 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 body: "x".into(),
                 outgoing: true,
                 status: MessageStatus::Sent,
+                received_ts: *t,
+                attachments: vec![],
             };
-            us.store
-                .put(&format!("msg/{}", b.aci()), &m.id, &m)
-                .await
-                .unwrap();
+            put_message(&us.store, &m).await.unwrap();
             us.store.put("msgidx", &m.id, &b.aci()).await.unwrap();
         }
         let r = receipt(sp::receipt_message::Type::Read, &ts);

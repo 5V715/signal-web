@@ -27,8 +27,11 @@
 //!
 //! # Storage (encrypted store namespaces)
 //!
-//! - `conv`: [`Conversation`] by conversation id.
-//! - `msg/<conv id>`: [`Message`] by message id (`<author>.<sent ts>`).
+//! - `conv`: [`ConversationRecord`] by conversation id.
+//! - `msg/<conv id>`: [`MessageRecord`] by message id (`<author>.<sent ts>`).
+//!   Both are written as `V1`; M1 records (bare structs) still decode, see
+//!   [`crate::model`]. Use the record helpers (`get_message`,
+//!   `put_message`, ...) rather than `get`/`put` on these namespaces.
 //! - `msgidx`: message id -> conversation id (receipts and read syncs only
 //!   name the author and timestamp).
 //! - `dedupe`: `<sender service id>.<device>.<envelope timestamp>` -> server
@@ -48,7 +51,12 @@
 
 use crate::CoreError;
 use crate::account::Account;
-use crate::model::{Conversation, ConversationKind, Event, Message, MessageStatus};
+use crate::model::{
+    Conversation, ConversationKind, Event, Message, MessageStatus, MessageView, RecordV1,
+    decode_conversation, decode_message,
+};
+#[cfg(doc)]
+use crate::model::{ConversationRecord, MessageRecord};
 use crate::provision::{SystemRng, proto as sp};
 use crate::store::{EncryptedStore, KvBackend};
 use crate::stores::ProtocolStores;
@@ -94,6 +102,73 @@ const NS_CONTACT: &str = "contact";
 
 pub(crate) fn msg_ns(conv_id: &str) -> String {
     format!("msg/{conv_id}")
+}
+
+fn record_err(e: postcard::Error) -> CoreError {
+    CoreError::Storage(format!("record: {e}"))
+}
+
+/// The stored message `id` of conversation `conv_id`.
+pub(crate) async fn get_message<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv_id: &str,
+    id: &str,
+) -> Result<Option<Message>, CoreError> {
+    store
+        .get_with(&msg_ns(conv_id), id, |b| {
+            decode_message(b).map_err(record_err)
+        })
+        .await
+}
+
+/// Store `m` (as `MessageRecord::V1`) under its conversation and id.
+pub(crate) async fn put_message<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+) -> Result<(), CoreError> {
+    store.put(&msg_ns(&m.conv_id), &m.id, &RecordV1(m)).await
+}
+
+/// All stored messages of `conv_id` (unordered).
+pub(crate) async fn list_messages<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv_id: &str,
+) -> Result<Vec<Message>, CoreError> {
+    Ok(store
+        .list_with(&msg_ns(conv_id), |b| decode_message(b).map_err(record_err))
+        .await?
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect())
+}
+
+pub(crate) async fn get_conversation<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    id: &str,
+) -> Result<Option<Conversation>, CoreError> {
+    store
+        .get_with(NS_CONV, id, |b| decode_conversation(b).map_err(record_err))
+        .await
+}
+
+/// Store `c` (as `ConversationRecord::V1`) under its id.
+pub(crate) async fn put_conversation<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    c: &Conversation,
+) -> Result<(), CoreError> {
+    store.put(NS_CONV, &c.id, &RecordV1(c)).await
+}
+
+/// All stored conversations (unordered).
+pub(crate) async fn list_conversations<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<Vec<Conversation>, CoreError> {
+    Ok(store
+        .list_with(NS_CONV, |b| decode_conversation(b).map_err(record_err))
+        .await?
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect())
 }
 
 fn production_trust_roots() -> Result<Vec<PublicKey>, CoreError> {
@@ -786,6 +861,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             body,
             outgoing: false,
             status: MessageStatus::Received,
+            received_ts: d.received_ms,
+            // Attachment pointers are converted in M2a Task 6.
+            attachments: vec![],
         };
         self.store_message(&target, message).await
     }
@@ -860,6 +938,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             body,
             outgoing: true,
             status: MessageStatus::Sent,
+            // Sent-sync transcript: the send time.
+            received_ts: ts,
+            attachments: vec![],
         };
         self.store_message(&target, message).await
     }
@@ -881,11 +962,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
         target: &Target,
         message: Message,
     ) -> Result<Vec<Event>, CoreError> {
-        let ns = msg_ns(&target.id);
-        if self.store.get::<Message>(&ns, &message.id).await?.is_some() {
+        if get_message(&self.store, &target.id, &message.id)
+            .await?
+            .is_some()
+        {
             return Ok(vec![]);
         }
-        let mut conv = match self.store.get::<Conversation>(NS_CONV, &target.id).await? {
+        let mut conv = match get_conversation(&self.store, &target.id).await? {
             Some(c) => c,
             None => Conversation {
                 id: target.id.clone(),
@@ -893,6 +976,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 title: self.title(target).await?,
                 last_ts: 0,
                 unread: 0,
+                auto_keep: false,
             },
         };
         // The message record goes last: its presence (checked above) means
@@ -904,10 +988,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if !message.outgoing {
             conv.unread = conv.unread.saturating_add(1);
         }
-        self.store.put(NS_CONV, &conv.id, &conv).await?;
-        self.store.put(&ns, &message.id, &message).await?;
+        put_conversation(&self.store, &conv).await?;
+        put_message(&self.store, &message).await?;
         Ok(vec![
-            Event::MessageAdded { message },
+            Event::MessageAdded {
+                message: MessageView::from(&message),
+            },
             Event::ConversationUpdated { conversation: conv },
         ])
     }
@@ -916,8 +1002,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some(conv_id) = self.store.get::<String>(NS_MSGIDX, id).await? else {
             return Ok(None);
         };
-        let conv = self.store.get::<Conversation>(NS_CONV, &conv_id).await?;
-        let msg = self.store.get::<Message>(&msg_ns(&conv_id), id).await?;
+        let conv = get_conversation(&self.store, &conv_id).await?;
+        let msg = get_message(&self.store, &conv_id, id).await?;
         Ok(conv.zip(msg))
     }
 
@@ -942,8 +1028,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 continue;
             }
             msg.status = status;
-            self.store.put(&msg_ns(&conv.id), &msg.id, &msg).await?;
-            events.push(Event::MessageUpdated { message: msg });
+            put_message(&self.store, &msg).await?;
+            events.push(Event::MessageUpdated {
+                message: MessageView::from(&msg),
+            });
         }
         Ok(events)
     }
@@ -958,10 +1046,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         msg.status = MessageStatus::Read;
         conv.unread = conv.unread.saturating_sub(1);
-        self.store.put(&msg_ns(&conv.id), &msg.id, &msg).await?;
-        self.store.put(NS_CONV, &conv.id, &conv).await?;
+        put_message(&self.store, &msg).await?;
+        put_conversation(&self.store, &conv).await?;
         Ok(vec![
-            Event::MessageUpdated { message: msg },
+            Event::MessageUpdated {
+                message: MessageView::from(&msg),
+            },
             Event::ConversationUpdated { conversation: conv },
         ])
     }

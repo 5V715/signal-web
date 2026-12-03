@@ -63,9 +63,9 @@ use crate::account::{
 use crate::chat::{
     Backoff, Chat, ChatDriver, ChatEvent, Clock, IncomingRequest, IncomingStream, Transport,
 };
-use crate::model::{Conversation, Event, Message};
+use crate::model::{Event, Message, MessageView};
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
-use crate::receive::{NS_CONV, Receiver, msg_ns};
+use crate::receive::{Receiver, list_conversations, list_messages};
 use crate::send::{Requester, Sender};
 use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
@@ -810,21 +810,16 @@ where
         .boxed_local())
     }
 
-    /// Conversations, newest first (JSON array of [`Conversation`]).
+    /// Conversations, newest first (JSON array of [`crate::model::Conversation`]).
     pub async fn conversations(&self) -> Result<String, CoreError> {
         let store = self.store()?;
-        let mut convs: Vec<Conversation> = store
-            .list::<Conversation>(NS_CONV)
-            .await?
-            .into_iter()
-            .map(|(_, c)| c)
-            .collect();
+        let mut convs = list_conversations(&store).await?;
         convs.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
         serde_json::to_string(&convs).map_err(storage)
     }
 
     /// Up to `limit` messages of `conv_id` sent before `before_ts`, oldest
-    /// first (JSON array of [`Message`]).
+    /// first (JSON array of [`MessageView`]).
     pub async fn messages(
         &self,
         conv_id: &str,
@@ -832,17 +827,16 @@ where
         limit: usize,
     ) -> Result<String, CoreError> {
         let store = self.store()?;
-        let mut msgs: Vec<Message> = store
-            .list::<Message>(&msg_ns(conv_id))
+        let mut msgs: Vec<Message> = list_messages(&store, conv_id)
             .await?
             .into_iter()
-            .map(|(_, m)| m)
             .filter(|m| m.ts < before_ts)
             .collect();
         msgs.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
         msgs.truncate(limit);
         msgs.reverse();
-        serde_json::to_string(&msgs).map_err(storage)
+        let views: Vec<MessageView> = msgs.iter().map(MessageView::from).collect();
+        serde_json::to_string(&views).map_err(storage)
     }
 
     /// Send a text; emits the resulting events to the `connect` sink and
@@ -867,7 +861,7 @@ where
             }
         }
         Ok(serde_json::json!({
-            "message": out.message,
+            "message": MessageView::from(&out.message),
             "syncOk": out.sync_ok,
             "persistError": out.persist_error,
         })
