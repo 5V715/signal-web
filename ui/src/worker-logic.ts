@@ -177,6 +177,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
 
   /** The stored theme setting of the open session, as last reported. */
   let themeSetting: ThemeSetting = "system";
+  /** Bumped by every setTheme: a read that started before one is stale. */
+  let themeWrites = 0;
 
   let rejectPair: ((e: Error) => void) | null = null;
   let abortReason: CloseReason = "locked"; // reported when a start-up abort (lock / bad SAS) wins
@@ -190,6 +192,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   /** End the vault session of `c` from our side (lock, unlinked) and report it. */
   async function dropClient(c: CoreClient, reason: CloseReason): Promise<void> {
     if (client === c) client = null;
+    themeSetting = "system";
     if (pairing === c) pairing = null;
     generation++;
     linkingGen = null;
@@ -264,7 +267,13 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   }
 
   /** Report the session's stored theme setting (unreadable: follow the system). */
-  async function loadTheme(c: CoreClient, gen: number): Promise<void> {
+  /**
+   * Read the session's stored theme setting (unreadable: "system") into `themeSetting`,
+   * unless a setTheme started meanwhile (its result wins). Before the screen is posted,
+   * so that the screen and its theme arrive back to back.
+   */
+  async function loadTheme(c: CoreClient): Promise<void> {
+    const writes = themeWrites;
     let setting: ThemeSetting = "system";
     try {
       const v = await c.getTheme();
@@ -272,15 +281,19 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     } catch {
       // A missing or unreadable record: "system".
     }
-    if (gen !== generation) return;
-    themeSetting = setting;
-    post({ t: "themeSetting", setting });
+    if (writes === themeWrites) themeSetting = setting;
   }
 
+  /** An unlocked screen and the setting in force, back to back. */
+  const postUnlocked = (state: "link" | "chats"): void => {
+    post({ t: "state", state });
+    post({ t: "themeSetting", setting: themeSetting });
+  };
+
   async function goOnline(c: CoreClient, gen: number): Promise<void> {
-    post({ t: "state", state: "chats" });
-    await loadTheme(c, gen);
+    await loadTheme(c);
     if (gen !== generation) return;
+    postUnlocked("chats");
     post({ t: "connection", state: "connecting" });
     try {
       await c.connect(onCoreEvent(gen));
@@ -357,6 +370,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                 if (client === c && c) {
                   // The vault session ended: cache and keys are gone.
                   client = null;
+                  themeSetting = "system";
                   generation++;
                   linkingGen = null;
                   c.free?.();
@@ -388,6 +402,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           if (gen === generation) {
             // Denied, cancelled or failed before the vault approved.
             client = null;
+            themeSetting = "system";
             generation++;
             c.free?.();
             postClosed(closeReason(e instanceof Error ? e.message : undefined));
@@ -399,8 +414,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (gen !== generation) return;
         if (await c.isLinked()) await goOnline(c, gen);
         else if (gen === generation) {
-          post({ t: "state", state: "link" });
-          await loadTheme(c, gen);
+          await loadTheme(c);
+          if (gen === generation) postUnlocked("link");
         }
         return;
       }
@@ -511,6 +526,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const c = client;
         if (!c) return;
         const gen = generation;
+        themeWrites++;
         try {
           await c.setTheme(cmd.mode);
           if (gen !== generation) return;

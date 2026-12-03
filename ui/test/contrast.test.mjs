@@ -46,6 +46,8 @@ const TEXT = [
 const UI = [
   ["accent", "surface", "lock icon, pressed toggle border"], ["accent", "bg", "lock icon on the page"],
   ["primary", "surface", "send button"], ["primary", "bg", "send button on the page"],
+  // Boundaries of inputs, the search field (on bg), toggles and the theme control.
+  ["border-strong", "surface", "input, textarea, toggle, theme control"], ["border-strong", "bg", "search field"],
 ];
 
 for (const [name, sel] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
@@ -89,6 +91,37 @@ test("avatar initials are readable in both themes (fixed colours)", () => {
   const avatars = [...css.matchAll(/\.c[0-5] \{ background: (#[0-9a-f]{6}); \}/g)].map((m) => m[1]);
   assert.equal(avatars.length, 6);
   for (const c of avatars) assert.ok(contrast("#ffffff", c) >= 4.5, `${c}: ${contrast("#ffffff", c).toFixed(2)}`);
+});
+
+test("every input, search and toggle boundary uses the checked border colour", () => {
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  for (const sel of [".field input", ".search", ".composer textarea", ".toggle", ".seg", ".secondary"]) {
+    const at = css.indexOf("\n" + sel + " {");
+    assert.ok(at >= 0, sel);
+    const body = css.slice(at, css.indexOf("}", at));
+    assert.match(body, /border: 1px solid var\(--border-strong\)/, sel);
+  }
+  const shell = readFileSync(new URL("../src/shell.css", import.meta.url), "utf8");
+  const at = shell.indexOf(".dialog button {");
+  assert.match(shell.slice(at, shell.indexOf("}", at)), /border: 1px solid var\(--border-strong\)/);
+});
+
+test("system dark applies before the first theme update (generated from the one dark block)", async () => {
+  const { servedPalette } = await import("../build.mjs");
+  const served = servedPalette(CSS);
+  assert.ok(served.startsWith(CSS), "the source palette, unchanged, first");
+  const media = /@media \(prefers-color-scheme: dark\) \{\s*:root:not\(\[data-theme="light"\]\) \{([^}]*)\}\s*\}/.exec(served);
+  assert.ok(media, "generated media block");
+  const decls = (body) => [...body.matchAll(/(--[a-z0-9-]+|color-scheme):\s*([^;]+);/g)].map((m) => m[1] + ":" + m[2].trim());
+  const darkBody = /:root\[data-theme="dark"\]\s*\{([^}]*)\}/.exec(CSS)[1];
+  assert.deepEqual(decls(media[1]), decls(darkBody), "identical to the dark block");
+  assert.ok(decls(media[1]).includes("color-scheme:dark"));
+  assert.throws(() => servedPalette(":root { --bg: #fff; }"), /no :root\[data-theme/);
+  // Both built documents carry it.
+  const shellCss = readFileSync(new URL("../build/shell.css", import.meta.url), "utf8");
+  assert.ok(shellCss.startsWith(served), "build/shell.css = served palette + shell.css");
+  const { RENDERER_SRCDOC } = await import("../build/renderer-bundle.js");
+  assert.ok(RENDERER_SRCDOC.includes(served), "renderer style starts with the served palette");
 });
 
 test("contrast formula matches known values", () => {

@@ -517,3 +517,45 @@ test("theme_setting_on_the_link_screen_and_unreadable_record", async () => {
   assert.ok(link >= 0);
   assert.deepEqual(out.slice(link + 1), [{ t: "themeSetting", setting: "system" }], "unreadable: follow the system");
 });
+
+test("stored theme is known before the unlocked screen is posted", async () => {
+  const core = fakeCore();
+  core.client.theme = "dark";
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  const chats = out.findIndex((e) => e.t === "state" && e.state === "chats");
+  assert.deepEqual(out.slice(chats, chats + 2), [{ t: "state", state: "chats" }, { t: "themeSetting", setting: "dark" }],
+    "back to back: no frame with the wrong theme");
+  assert.ok(core.calls.findIndex((c) => c[0] === "getTheme") < core.calls.findIndex((c) => c[0] === "connect"));
+});
+
+test("a late theme read never overwrites a completed setTheme; lock resets the setting", async () => {
+  const core = fakeCore();
+  let finishRead;
+  core.client.getTheme = () => new Promise((res) => { finishRead = res; });
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  assert.ok(finishRead, "the read is pending");
+  assert.ok(!out.some((e) => e.t === "state" && e.state === "chats"), "no screen before the setting is known");
+  await h({ t: "setTheme", mode: "light" });
+  assert.deepEqual(out.at(-1), { t: "themeSetting", setting: "light" });
+  finishRead("dark"); // read before the write landed
+  for (let i = 0; i < 4; i++) await tick();
+  const settings = out.filter((e) => e.t === "themeSetting").map((e) => e.setting);
+  assert.deepEqual(settings, ["light", "light"], "the stale read is ignored");
+
+  // Lock, pair again: the old session's setting is gone.
+  await h({ t: "lock" });
+  let finishRead2;
+  core.client.getTheme = () => new Promise((res) => { finishRead2 = res; });
+  core.client.setTheme = async () => { throw new Error("vault write failed"); };
+  const paired = h({ t: "pair" }); // settles once the session is online
+  for (let i = 0; i < 6; i++) await tick();
+  assert.ok(finishRead2, "second session reading");
+  await h({ t: "setTheme", mode: "dark" });
+  assert.deepEqual(out.at(-1), { t: "themeSetting", setting: "system" }, "not the previous session's light");
+  finishRead2("system");
+  await paired;
+});
