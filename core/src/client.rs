@@ -83,11 +83,12 @@
 //! presence = complete). A kept copy is read chunk by chunk, each evicted
 //! once copied, and checked against the index's size and SHA-256
 //! (`Damaged`, never the CDN). Keeps and unkeeps run one at a time. A lock
-//! stops them like opens: nothing is written after it (a partial keep has
-//! no index entry and is cleaned up by the next keep or unkeep of it).
+//! stops them like opens: no data is written after a lock; cleanup deletes
+//! of a cancelled keep may still run (a partial keep has no index entry and
+//! is cleaned up by the next keep or unkeep of it).
 //! Commits go through the receiver's commit gate when linked, so a keep
 //! never commits half of an envelope. Keep and unkeep emit
-//! `MessageUpdated`; every [`MessageView`] the UI gets has `kept` set from
+//! `MessageUpdated` for the message as stored at that point; every [`MessageView`] the UI gets has `kept` set from
 //! `kept-index`.
 //!
 //! Auto-keep: storing an incoming message in a conversation with

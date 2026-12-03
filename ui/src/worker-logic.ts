@@ -266,7 +266,6 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     }
   }
 
-  /** Report the session's stored theme setting (unreadable: follow the system). */
   /**
    * Read the session's stored theme setting (unreadable: "system") into `themeSetting`,
    * unless a setTheme started meanwhile (its result wins). Before the screen is posted,
