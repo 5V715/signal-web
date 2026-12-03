@@ -79,7 +79,7 @@ use prost::Message as _;
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Signal production sealed-sender trust roots (Signal-Desktop
 /// `config/production.json` `serverTrustRoots`; base64 33-byte DJB keys).
@@ -227,7 +227,7 @@ fn parse_service_id(binary: Option<&[u8]>, string: Option<&str>) -> Option<Servi
 
 /// Strip Signal message padding (Desktop `#unpad`): the last non-zero byte
 /// must be 0x80; no 0x80 at all means no padding.
-fn unpad(mut v: Vec<u8>) -> Option<Vec<u8>> {
+fn unpad(mut v: Zeroizing<Vec<u8>>) -> Option<Zeroizing<Vec<u8>>> {
     for i in (0..v.len()).rev() {
         match v[i] {
             0x80 => {
@@ -313,7 +313,8 @@ struct Decrypted {
     /// Sender ACI service id string.
     sender: String,
     device: DeviceId,
-    plaintext: Vec<u8>,
+    /// Wiped on drop: it carries attachment keys.
+    plaintext: Zeroizing<Vec<u8>>,
     /// False for `PlaintextContent` (decryption-error receipts only).
     was_encrypted: bool,
     /// Server time of receipt (ms), recorded with the dedupe entry.
@@ -404,7 +405,7 @@ fn finish(
     device: DeviceId,
 ) -> Decrypt {
     match res {
-        Ok((plaintext, was_encrypted)) => match unpad(plaintext) {
+        Ok((plaintext, was_encrypted)) => match unpad(Zeroizing::new(plaintext)) {
             Some(plaintext) => Decrypt::Ok(Decrypted {
                 sender,
                 device,
@@ -670,6 +671,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 let Some(plaintext) = self.store.get::<Vec<u8>>(NS_UNPROCESSED, &key).await? else {
                     return Ok(events);
                 };
+                let plaintext = Zeroizing::new(plaintext);
                 Decrypted {
                     sender,
                     device,
@@ -690,7 +692,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if d.was_encrypted && !d.replay {
             // Before anything else: the ratchet has advanced, so this is the
             // only copy of the plaintext if persisting fails below.
-            self.store.put(NS_UNPROCESSED, &key, &d.plaintext).await?;
+            self.store.put(NS_UNPROCESSED, &key, &*d.plaintext).await?;
         }
         let Ok(content) = sp::Content::decode(&d.plaintext[..]) else {
             self.store.delete(NS_UNPROCESSED, &key).await?;

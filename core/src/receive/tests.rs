@@ -1903,3 +1903,25 @@ fn view_once_sent_sync_stores_no_pointers() {
         assert!(stored[0].outgoing);
     });
 }
+
+#[test]
+fn decrypted_plaintext_is_zeroized_on_drop() {
+    // The plaintext carries attachment keys: it lives in `Zeroizing`,
+    // also through unpadding (a rejected padding drops it wiped too).
+    fn zeroizing(_: &zeroize::Zeroizing<Vec<u8>>) {}
+    let mut padded = b"key bytes".to_vec();
+    padded.extend_from_slice(&[0x80, 0, 0]);
+    let v = unpad(zeroize::Zeroizing::new(padded)).unwrap();
+    zeroizing(&v);
+    assert_eq!(&v[..], b"key bytes");
+    assert!(unpad(zeroize::Zeroizing::new(vec![1, 2, 3])).is_none());
+    let d = Decrypted {
+        sender: String::new(),
+        device: DeviceId::try_from(1u32).unwrap(),
+        plaintext: v,
+        was_encrypted: true,
+        received_ms: 0,
+        replay: false,
+    };
+    zeroizing(&d.plaintext);
+}
