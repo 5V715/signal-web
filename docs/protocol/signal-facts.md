@@ -1,0 +1,453 @@
+# Signal facts for M2 (media) and M3 (names, history)
+
+Verified 2026-12-03 against Signal's own source. Every fact names repo, revision and
+path (line numbers at that revision). Quotes are kept under 15 words; the rest is
+paraphrase.
+
+Status labels:
+
+- **CONFIRMED**: seen in Signal source (or, where marked, in Signal's official blog).
+- **INFERRED**: follows from source but is not stated directly; the reasoning is given.
+- **UNVERIFIED**: could not be checked; treat as an assumption.
+
+## Sources
+
+| Short name | Repo | Revision |
+|---|---|---|
+| `libsignal` | signalapp/libsignal | tag `v0.108.1` (`8bb22ec0`, 2026-11-17), the version signal-web pins |
+| `Desktop` | signalapp/Signal-Desktop | `main` @ `c1bd1e30` (2026-12-03), `8.40.0-alpha.1`, uses libsignal-client 0.108.8 |
+| `Android` | signalapp/Signal-Android | `main` @ `309a6c54` (2026-12-02), tag `v8.38.1`, uses libsignal-client 0.108.8 |
+| `Server` | signalapp/Signal-Server | `main` @ `82ca35c0` (2026-12-01), tag `v20261201.0.0` |
+| `Blog` | signal.org/blog/a-synchronized-start-for-linked-devices | (official post on link-and-sync) |
+
+Desktop and Android both use libsignal 0.108.8, the same minor line as our v0.108.1.
+
+---
+
+## 1. Attachments (M2a)
+
+### 1.1 CDN location per `cdnNumber`: CONFIRMED (as expected, with one note)
+
+- Hosts: `0 → https://cdn.signal.org`, `2 → https://cdn2.signal.org`,
+  `3 → https://cdn3.signal.org` (Desktop `config/production.json` L4-8; Android
+  `app/build.gradle.kts` L275-277). No cdn 1.
+- Path: `/attachments/<id>` for every CDN. For cdn 0 the id is the `cdnId` (fixed64)
+  printed in decimal; for cdn 2/3 it is the URL-encoded `cdnKey`.
+  - Android `lib/libsignal-service/.../internal/push/PushServiceSocket.java` L150-151
+    (`"attachments/%d"` for the id, `"attachments/%s"` for the key), L398-414.
+  - Desktop `ts/textsecure/WebAPI.preload.ts` L4338-4358 (`/attachments/${encodeURIComponent(cdnKey)}`,
+    `cdnNumber ?? 0`), L4377-4385 (unknown cdn number falls back to cdn 0 and the
+    origin is asserted); `ts/textsecure/downloadAttachment.preload.ts` L68-72
+    (`cdnId || cdnKey`); `ts/textsecure/processDataMessage.preload.ts` L125-138
+    (missing `cdnNumber` means 0; `cdnId == 0` is treated as absent).
+- Key format (CONFIRMED): the server generates `cdnKey` as URL-safe base64 of 15 random
+  bytes, so 20 chars from `[A-Za-z0-9_-]` (Server `.../attachments/AttachmentUtil.java`
+  L15-19). New uploads go only to cdn 2 or 3, picked by experiment
+  (`.../controllers/AttachmentControllerV4.java` L128-132). cdn 0 is legacy only.
+- Note for history import: a backup `FilePointer` has only a string `transitCdnKey`.
+  Android writes its stored `remoteLocation` there for every cdn number (Android
+  `app/.../backup/v2/util/ArchiveConverterExtensions.kt` L186-190). So a cdn-0
+  pointer from an archive arrives as a **decimal string key**, not as `cdnId`
+  (INFERRED from the shared `remoteLocation` column).
+
+### 1.2 Request headers: CONFIRMED (none needed)
+
+- Transit-tier downloads send no auth headers. Android passes an empty map
+  (`SignalServiceMessageReceiver.java` L110, `Collections.emptyMap()`). Desktop's
+  `getAttachment` passes no `headers` (WebAPI L4338-4358). Only backup-tier (paid
+  media) downloads carry credential headers (Android L152/L194; Desktop L4360-4375).
+- `Range` is used only to resume a download (Desktop L4434-4437).
+
+### 1.3 Encryption format: CONFIRMED (as expected)
+
+- Key = 64 bytes: AES-256 key (first 32) ‖ HMAC-SHA256 key (last 32). Desktop
+  `ts/AttachmentCrypto.node.ts` L624-636 (`splitKeys`); `ts/types/Crypto.std.ts`
+  L19-32 (`IV_LENGTH = 16`, `MAC_LENGTH = 32`, `KEY_SET_LENGTH = 64`).
+- Blob = IV(16) ‖ AES-256-CBC ciphertext (PKCS#7, Node default) ‖ HMAC(32).
+  - The IV is the first 16 bytes of the blob: Desktop `ts/util/decipherWithAesKey.node.ts`
+    L30-40 (`aes-256-cbc` with that IV).
+  - The MAC is HMAC-SHA256(mac key, **IV ‖ ciphertext**), i.e. over everything except
+    the last 32 bytes: `ts/util/getMacAndUpdateHmac.node.ts` L14-50 (holds back the
+    last `MAC_LENGTH` bytes); its place in the pipeline is AttachmentCrypto.node.ts L442-452.
+  - Android does the same: `AttachmentCipherInputStream.kt` L237-297 (MAC check over
+    `streamLength - macLength`, then CBC decrypt).
+- `digest` = SHA-256 of the **whole downloaded blob** (IV ‖ CT ‖ MAC). Desktop hashes
+  the stream before stripping the MAC (`peekAndUpdateHash(digest)` sits before
+  `getMacAndUpdateHmac`, L446-449), compared in constant time in `checkIntegrity`
+  (L680-700). Android `AttachmentCipherStreamUtil.kt` L36-50 says the digest
+  "includes the IV prefix and HMAC suffix".
+- Order: Android checks MAC and digest over the whole file before it decrypts
+  (`verifyMacAndMaybeEncryptedDigest`, L277-280). Desktop streams and rejects at the end
+  on a bad MAC, then a bad digest (L470-495), before it uses the output. Both truncate to
+  `size`. Desktop `ts/util/trimPadding.node.ts` L10-31 drops everything
+  after `size` bytes; Android `LimitedInputStream(decryptingStream, plaintextLength)`
+  (L287).
+- Plaintext padding is **zero bytes** up to the bucket size (Desktop
+  `ts/util/logPadding.node.ts` L14-27, "zero-filled"; Android
+  `internal/crypto/PaddingInputStream.java` L20-45, returns `0x00`). **Neither receiver
+  checks** that the padding is zero: both just cut it off. iOS: UNVERIFIED (not checked).
+- Alternative integrity check: a pointer can carry `plaintextHash` (SHA-256 of the
+  unpadded plaintext) instead of `digest`. Desktop accepts either
+  (downloadAttachment.preload.ts L139-145, L284-299). Live `AttachmentPointer`s carry
+  `digest`. Backup/link-and-sync `FilePointer`s carry **either** `encryptedDigest`
+  **or** `plaintextHash` (libsignal `rust/message-backup/src/proto/backup.proto`
+  L821-828; Android ArchiveConverterExtensions.kt L192-201: `plaintextHash` for
+  attachments archived to the paid media tier, `encryptedDigest` for transit-only ones).
+- Known-answer test vectors: none found. Desktop `ts/test-electron/Crypto_test.preload.ts`
+  L575+ and Android `AttachmentCipherTest.kt` only do round trips (random keys, a
+  fixture file). Task 4 needs a `#[cfg(test)]` encryptor written from this section.
+
+### 1.4 Padding bucket formula (bounds the download): CONFIRMED
+
+- `padded(size) = max(541, floor(1.05 ^ ceil(log(size) / log(1.05))))`.
+  - Desktop `ts/util/logPadSize.std.ts` L4-9; Android `PaddingInputStream.java` L58-60
+    (same formula, `Math.pow`/`Math.log` in doubles).
+- `ciphertext_len(p) = 16 + (floor(p / 16) + 1) * 16 + 32` (PKCS#7 always adds 1-16
+  bytes). Desktop `ts/util/AttachmentCrypto.std.ts` L9-24; Android
+  `AttachmentCipherStreamUtil.kt` L18-24.
+- Expected transit blob length = `ciphertext_len(padded(size))`
+  (`getAttachmentCiphertextSize`, AttachmentCrypto.std.ts L26-44).
+- Desktop allows **5 % slack** over that before failing, and only logs when the body is
+  between 100 % and 105 % (`checkSize`, downloadAttachment.preload.ts L384-390,
+  L421-448, "TODO ... remove size buffer").
+- `size == 0`: in JS/Java `log(0) = -inf`, which gives `padded = 541` (INFERRED from
+  the float semantics; empty attachments are legal, backup.proto L830-832).
+- Examples (computed with the formula): size 1000 → padded 1020 → blob 1072;
+  1 000 000 → 1 041 743 → 1 041 792; 100 MiB → 107 335 738 → 107 335 792.
+- Rust note (INFERRED): `f64::powf`/`ln` may differ from Java/JS in the last ulp, so an
+  exact-bucket check can be off by one bucket at boundaries. Use the formula plus
+  Desktop's 5 % slack as the **upper bound**, never as an exact-length check.
+
+### 1.5 `incrementalMac` / `chunkSize`: CONFIRMED (optional, safe to ignore)
+
+- Both are optional. Android: "If 0, incremental mac validation is disabled"
+  (`AttachmentCipherInputStream.kt` L49, L76, L254). Desktop validates only when both
+  are present (`AttachmentCrypto.node.ts` L428-440). The digest and the full MAC are
+  still checked either way, so a whole-file download that checks digest and MAC can
+  ignore them. They exist for streaming playback (verifying chunks before the end).
+
+### 1.6 CDN retention ("45 days"): CONFIRMED by the Blog; the source has no fixed number
+
+- Blog: attachments are deleted **45 days after upload**; link-and-sync carries "your
+  last 45 days of media"; older media "cannot synchronize".
+- Source (CONFIRMED): Desktop treats the transit tier as available for message-queue
+  time + 5 days. The queue time comes from remote config `global.messageQueueTimeInSeconds`,
+  with a floor of 30 days (`ts/util/mightStillBeOnTransitTier.std.ts` L11-37;
+  `ts/util/getMessageQueueTime.std.ts` L8-19; `MONTH = DAY * 30` in
+  `ts/util/durations/constants.std.ts` L9). Server code has no CDN lifecycle setting
+  (it is infra config; nothing in `service/src/main` sets it).
+- Expiry looks like this: **404** on cdn 2/3, **403** on cdn 0 ("CDN 0 can return 403
+  which means the same as 404", Desktop `ts/util/downloadAttachment.preload.ts`
+  L152-172). No 410 is seen in the source.
+- `uploadTimestamp` on the pointer lets a client guess "probably expired" before
+  downloading (Desktop mightStillBeOnTransitTier.std.ts L23-35).
+
+### 1.7 Re-upload / backfill for linked devices: CONFIRMED, **it exists** (differs from the design)
+
+- `SyncMessage.AttachmentBackfillRequest` (field 24) / `AttachmentBackfillResponse`
+  (field 25): Android `lib/libsignal-service/src/main/protowire/SignalService.proto`
+  L849-883, L909-910. Our `core/proto/SignalService.proto` already has them (L847-905).
+- A **linked** device sends the request (a sync message to its own ACI) naming the
+  message (`AddressableMessage`) and conversation (`ConversationIdentifier`). Desktop
+  `ts/textsecure/SendMessage.preload.ts` L2122-2152; Android linked-device side
+  `app/.../jobs/AttachmentBackfill.kt` L87+ ("if isPrimaryDevice return").
+- The **primary** (phone) handles it: it finds the message, re-uploads every attachment
+  it still has data for whose upload is older than 3 days, and answers with fresh
+  `AttachmentPointer`s, or `PENDING` / `TERMINAL_ERROR` / `MESSAGE_NOT_FOUND`
+  (Android `app/.../messages/SyncMessageProcessor.kt` L1747-1800;
+  `MultiDeviceAttachmentBackfillUpdateJob.kt` L26, L41).
+- Supported kinds: message attachments, long-text, stickers. Not supported: quotes,
+  link previews, contact avatars, stories (Desktop
+  `ts/jobs/helpers/attachmentBackfill.preload.ts` L360-398).
+- Gate: the account capability `attachmentBackfill`, which follows the **primary**
+  device (`PRIMARY_DEVICE`, visible to self). Server
+  `.../storage/DeviceCapability.java` L18; Desktop checks it on our own conversation
+  (attachmentBackfill.preload.ts L60-67). signal-web declaring `attachmentBackfill: false`
+  for itself (core/src/account.rs L377) does not affect this.
+- Desktop waits 10 s for a first response (attachmentBackfill.preload.ts L48).
+
+### 1.8 TLS for the CDN hosts: **differs from our code** (roots), TLS 1.3 partly verified
+
+- **Trust roots (CONFIRMED for Android direct, CONFIRMED for cdn.signal.org by a third
+  party, INFERRED for cdn2/cdn3):** Signal's clients verify all three CDN hosts against
+  **Signal's private root only**, not public roots.
+  - Android direct config: cdn 0/2/3 use `serviceTrustStore`
+    (`app/.../push/SignalServiceNetworkAccess.kt` L263-267), the same store as chat.
+    That store (`app/src/main/res/raw/whisper.store`, 1601 bytes, password
+    `whisper`) holds one certificate, `CN=Signal Messenger, O=Signal Messenger, LLC`,
+    valid 2022-01-26 to 2032-01-24 (read from the file). It is loaded as the **only**
+    trust anchors (`BlacklistingTrustManager.java` L92-99). If cdn2/cdn3 served public
+    certificates, Android direct downloads would fail; hence INFERRED for those two.
+  - Desktop passes `certificateAuthority` (the same Signal root, `config/default.json`
+    L23) on every CDN request (WebAPI L4396, L4440).
+  - Third party: an ImmuniWeb scan of cdn.signal.org (2024-09-24) lists the issuer as
+    Signal Messenger, an "untrusted" certificate for browsers.
+  - The Signal root in Desktop's config has SHA-256 `DD:B0:F9:2B:…:F6:5A`, the same as our
+    `core/res/signal.cer` (checked with openssl).
+- **TLS 1.3:** cdn.signal.org supported TLS 1.0-1.3 in the 2024 ImmuniWeb scan
+  (third-party, not Signal source). cdn2/cdn3: **UNVERIFIED**. The workspace proxy
+  refuses CONNECT to `*.signal.org` (HTTP 403), so no `curl --tlsv1.3` test was
+  possible. Android uses OkHttp `MODERN_TLS`/`RESTRICTED_TLS` (TLS 1.2 + 1.3), so the
+  Android source does not prove 1.3 support either.
+
+### 1.9 Size limits (input for the builder's size cap): CONFIRMED
+
+- Desktop: outgoing limit = remote config `global.attachments.maxBytes` (fallback
+  100 MiB); incoming limit `global.attachments.maxReceiveBytes` (fallback 1.25 ×
+  outgoing); auto-download fallback 200 MiB (`ts/types/AttachmentSize.std.ts` L38-79).
+
+---
+
+## 2. Facts for the later plans
+
+### 2.1 Contact-sync blob: CONFIRMED, **no profile keys**
+
+- The blob is an ordinary attachment (same encryption and padding). The phone uploads it
+  through the normal attachment upload (Android `app/.../jobs/MultiDeviceContactUpdateJob.kt`
+  L240).
+- Decrypted content is a stream of records: varint length, `ContactDetails` protobuf,
+  then `avatar.length` raw avatar bytes if an avatar is present (Desktop
+  `ts/textsecure/ContactsParser.preload.ts` L192-216 writer, L260-272 reader with
+  `getTrailerSize = avatar.length`).
+- `ContactDetails` fields: `number`(1), `name`(2), `avatar`(3), `expireTimer`(8),
+  `aci`(9), `inboxPosition`(10), `expireTimerVersion`(12), `aciBinary`(13, 16-byte
+  UUID). **`profileKey` (6) is reserved, so the phone no longer sends it**; the same goes for
+  blocked/verified/archived (Desktop `protos/SignalService.proto` L971-991; ours
+  matches, `core/proto/SignalService.proto` L969-989).
+
+### 2.2 Profile fetch and name decryption: CONFIRMED
+
+- Endpoint (chat service, over the existing chat connection): `GET /v1/profile/{aci}/{version}`,
+  where `version` = hex `ProfileKeyVersion` from zkgroup `ProfileKey::get_profile_key_version(aci)`.
+  An optional `/{credentialRequest}?credentialType=expiringProfileKey` asks for a profile-key
+  credential (needed for groups). Server `.../controllers/ProfileController.java` L107,
+  L228-244, L263-284; Desktop WebAPI L2413-2436 (`getProfileUrl`), L2438-2457
+  (authenticated), L2687-2722 (unidentified, with access key or group-send token).
+- Name: base64 `name` → IV(12) ‖ AES-256-GCM ciphertext+tag, key = the 32-byte profile
+  key; plaintext = given name, `0x00`, family name, zero padding (Desktop
+  `ts/Crypto.node.ts` L628-700, `decryptProfile`/`decryptProfileName`).
+- Profile keys come from: data messages (`DataMessage.profileKey`), storage-service
+  `ContactRecord.profileKey` (2.5), and the link-and-sync archive `Contact.profileKey`
+  (2.4). **Not from contact sync** (2.1).
+
+### 2.3 Groups v2: CONFIRMED
+
+- Auth credentials: `GET /v1/certificate/auth/group?redemptionStartSeconds=…&redemptionEndSeconds=…&zkcCredential=true`
+  on the chat service (Server `.../controllers/CertificateController.java` L46, L100-104;
+  Desktop WebAPI L835, L4760-4780; Desktop also sends `v101=true`).
+- Group state: `GET /v2/groups` on **storage.signal.org** (Desktop routes `groups` to
+  `storageService`, WebAPI L857, L5086-5103). Authorization: Basic
+  base64(`hex(groupPublicParams):hex(authCredentialPresentation)`) (WebAPI L4751-4758).
+  Response: protobuf `GroupResponse { Group group; bytes group_send_endorsements_response }`
+  (Desktop `protos/Groups.proto` L290-293).
+- Title: `Group.title` (bytes) → `GroupSecretParams` `decrypt_blob_with_padding` →
+  `GroupAttributeBlob { oneof content { string title = 1; … } }` (Desktop
+  `ts/groups.preload.ts` L7167-7180; Groups.proto L73-79, L93-100; libsignal
+  `rust/zkgroup/src/api/groups/group_params.rs` L200-215).
+- zkgroup crate: package `zkgroup` (crate version 0.9.0) in the libsignal workspace at
+  tag **v0.108.1** (`rust/zkgroup/Cargo.toml` L7-8); depend on it via the same git tag
+  as the other libsignal crates. Server public params (needed to verify credentials):
+  Desktop `config/production.json` `serverPublicParams`. WASM build of zkgroup:
+  UNVERIFIED.
+
+### 2.4 Link-and-sync history transfer: CONFIRMED
+
+1. **Opt-in by the linking device:** the QR/URL must list the capability `backup5`
+   (`sgnl://linkdevice?uuid=…&pub_key=…&capabilities=…`). Desktop
+   `ts/textsecure/Provisioner.preload.ts` L425-433, `ts/types/LinkedDevices.std.ts`
+   L54-57 (`backup5 = 'backup5', // link'n'sync support`); Android
+   `app/.../linkdevice/LinkDeviceViewModel.kt` L176-179, L433-436. signal-web currently
+   sends only `nopni,nopni2` (`core/src/provision.rs` L233, L478).
+2. **Key:** the phone puts a one-time 32-byte `ephemeralBackupKey` (a `BackupKey`) in the
+   `ProvisionMessage` (field 14; Desktop `ts/util/assembleProvisioningEnvelope.preload.ts`
+   L19-65; our `core/proto/DeviceMessages.proto` L43; Android `LinkDeviceRepository.kt`
+   L223-260). The linked device derives `MessageBackupKey(backupKey, backupId =
+   backupKey.deriveBackupId(ownAci))` (Desktop `ts/services/backups/crypto.preload.ts`
+   L65-73).
+3. **Who uploads what:** after the device is linked, the phone exports a backup-format
+   archive (`BackupMode.LINK_SYNC`, no message cutoff: Android
+   `app/.../backup/v2/BackupRepository.kt` L821-847), uploads it as a transit-tier
+   attachment blob, then calls `PUT /v1/devices/transfer_archive` with
+   `{destinationDeviceId, destinationDeviceRegistrationId, transferArchive: {cdn, key}}`
+   or `{error: RELINK_REQUESTED | CONTINUE_WITHOUT_UPLOAD}` (Android
+   `LinkDeviceRepository.kt` L351-434, L519-535; Desktop WebAPI L2570-2594).
+4. **Linked device:** long-polls `GET /v1/devices/transfer_archive?timeout=<1..3600 s>`
+   (200 = JSON `{cdn, key}` or `{error}`, 204 = poll again). Server
+   `.../controllers/DeviceController.java` L517-562 (`@Min(1) @Max(3600)`); Desktop
+   WebAPI L2596-2635 (5-minute polls up to 1 h). Then it downloads
+   `cdn{cdn}/attachments/<key>` with no auth (Desktop WebAPI L3437-3453
+   `getEphemeralBackupStream`; Android `SignalServiceMessageReceiver.java` L213-218).
+   Error handling: `RELINK_REQUESTED` → relink; `CONTINUE_WITHOUT_UPLOAD` → proceed
+   with no history; 404 → no history (Desktop `ts/services/backups/index.preload.ts`
+   L1373-1420).
+5. **Archive format:** this is **not** the attachment format. File = IV ‖ AES-256-CBC(gzip(
+   varint-delimited `Frame` protobufs)) ‖ HMAC-SHA256, with keys from the
+   `MessageBackupKey`. There is no padding bucket and no digest, and the HMAC covers
+   everything before it. Desktop index.preload.ts L710-778 (MAC pass, then decrypt → gunzip →
+   `DelimitedStream`); libsignal `rust/message-backup/src/frame.rs` (reader
+   `FramesReader`: optional `"SBACKUP\x01"` magic + forward-secrecy metadata, otherwise
+   the legacy layout). Link-and-sync uses the **legacy layout (no magic, no
+   forward-secrecy metadata)**: Android `lib/archive/.../stream/EncryptedBackupWriter.kt`
+   L94-118 (`createForLocalOrLinking`, `forwardSecrecyToken = null`). libsignal v0.108.1
+   ships this reader and validator in crate `libsignal-message-backup`; whether it builds
+   for wasm32 is UNVERIFIED.
+6. **Content:** it includes all expiring messages and view-once attachments (Desktop
+   `ts/services/backups/policy.std.ts` L63-70). Useful fields (libsignal backup.proto):
+   `Contact` (L246+) has `aci`, `profileKey`(9), `profileGivenName`(11),
+   `profileFamilyName`(12), `nickname`(16), `systemGivenName`(18); `Group` (L301+) has
+   `masterKey`(1) and a `snapshot` with the **plaintext** `title` (L322-326);
+   `ChatItem` (L484+) has `dateSent`, `expireStartDate`, `expiresInMs`, and
+   incoming/outgoing receive times.
+7. **Attachments in the archive:** `FilePointer.LocatorInfo` (backup.proto L813-870)
+   carries `key`, `size`, `transitCdnKey`/`transitCdnNumber`/`transitTierUploadTimestamp`,
+   and `encryptedDigest` or `plaintextHash`. Android fills the transit locator whenever
+   it has one (`ArchiveConverterExtensions.kt` L172-205). These are **transit-tier,
+   CDN-downloadable pointers, no auth**, valid until the 45-day transit expiry (Blog:
+   pointers are used "to fetch and decrypt attachments on demand"). Older ones 404/403
+   and can only come back through attachment backfill (1.7), or the paid backup tier
+   (out of scope).
+
+### 2.5 Storage service on linked devices: CONFIRMED (usable)
+
+- Desktop, itself a linked device, reads it. Credentials: `GET /v1/storage/auth` (chat)
+  → Basic auth for storage.signal.org; `GET /v1/storage/manifest`, `PUT /v1/storage/read`
+  (Desktop WebAPI L845, L860-862, L2134-2340).
+- Keys: master key = `AccountEntropyPool.deriveSvrKey(aep)` (ProvisionMessage
+  `accountEntropyPool`, field 15; the legacy `masterKey` field 13 also exists);
+  storage service key = HMAC-SHA256(master key, "Storage Service Encryption"); manifest
+  key = HMAC(storageKey, "Manifest_<version>"); item key = HKDF over `recordIkm` with
+  info `"20240801_SIGNAL_STORAGE_SERVICE_ITEM_" ‖ key`, or legacy HMAC "Item_<b64 id>"
+  (Desktop `ts/Crypto.node.ts` L224-272).
+- Records: `ContactRecord` (Desktop `protos/SignalStorage.proto` L113+) has `aci`,
+  `e164`, `profileKey`(3), `givenName`(6)/`familyName`(7) (profile name),
+  `systemGivenName`(17), `nickname`(22), `aciBinary`(25). `GroupV2Record` (L167+) has
+  `masterKey`(1).
+- signal-web declares `storage: false` (`core/src/account.rs` L381). The `storage`
+  capability is `ANY_DEVICE` / server-only (Server DeviceCapability.java L16), so the
+  phone's capability already covers the account (INFERRED: reading needs no capability
+  on our device; Desktop reads regardless).
+
+---
+
+## Design deltas
+
+Each entry lists the fact, what the design or plan assumed, and the impact.
+
+### D1. CDN TLS roots are Signal's private root, not public roots. **Changes M2a**
+
+- Fact (1.8): Signal's clients verify cdn/cdn2/cdn3 against the Signal Messenger root
+  only. cdn.signal.org serves a certificate that browsers do not trust.
+- Plan assumed: `core/src/net/tls.rs::roots_for_host` maps the CDN hosts to
+  `Roots::Public`, and that stays unchanged (plan "Global constraints", Architecture).
+- Impact: Task 5 downloads would fail the handshake with `Roots::Public`. Fix: map the
+  three CDN hosts to `Roots::Signal` (the root is already embedded as `core/res/signal.cer`),
+  update the tls.rs doc comment and the plan text. It also confirms the design's
+  tunnel approach: a direct browser `fetch()` to the CDN could never work, so the
+  CSP `connect-src` for CDN hosts in the design is moot (the renderer stays
+  `connect-src 'none'`; only the relay tunnel is used).
+- **Per the brief: stop and ask the owner before Task 3.** The change is small (one match
+  arm plus a test) but it contradicts a stated plan constraint.
+
+### D2. TLS 1.3 on cdn2/cdn3 is unverified. **May change M2a**
+
+- Fact: TLS 1.3 is confirmed only for cdn.signal.org (third-party scan, 2024), and that host
+  is legacy-only. No live test was possible from the workspace.
+- Impact: if cdn2/cdn3 refuse TLS 1.3, our 1.3-only TLS cannot download any current
+  attachment. Owner action: one test from the relay host (or any machine),
+  `curl -v --tlsv1.3 --tls-max 1.3 https://cdn2.signal.org/` and the same for cdn3. A
+  certificate error is expected there (Signal root); the point is the negotiated
+  version. Task 5's tests should give a clear error message for a handshake failure.
+
+### D3. Expiry status codes: 403 on cdn 0, 404 on cdn 2/3, no 410
+
+- Design said "404/410 → no longer available". The plan already maps 403/404/410 → `Gone`,
+  which is correct. No change, but treating 403 as gone is right only because of cdn 0. Keep
+  403 = gone for all CDNs, as the plan does (Desktop does it only for cdn 0; harmless).
+
+### D4. Re-upload/backfill exists for linked devices. **Design non-goal and the "lost" UX are outdated**
+
+- Fact (1.7): a linked device can ask the phone to re-upload a message's attachments
+  (`AttachmentBackfillRequest` sync message). The phone re-uploads anything it still
+  stores, at any age.
+- Design: "Non-goals: re-uploading or re-fetching media older than Signal's CDN
+  retention", and "media past the CDN window is lost unless kept (accepted)".
+- Impact on M2a: none required. `Gone` stays the outcome. A later plan can add a
+  "Request from phone" action on `Gone` tiles: send the sync request, handle the
+  response by replacing the pointer(s), and time out after ~10 s for the first answer.
+  Needs: sending a sync message to self (M1 can send), the `ConversationIdentifier` /
+  `AddressableMessage` of the original message (store author ACI + sent timestamp in
+  the record; Task 3's `AttachmentRef`/message record should keep the **author ACI and
+  sent timestamp**, which they likely already do), and the account's
+  `attachmentBackfill` capability. Owner decision: adopt it in a later plan or keep
+  the non-goal.
+
+### D5. Contact sync carries no profile keys
+
+- Design: "write `contact` (ACI → name, plus profile key and number where given)" and
+  "Profile keys arrive in contact sync".
+- Fact (2.1): `ContactDetails.profileKey` is reserved and no longer sent.
+- Impact (names plan): profile keys come from data messages, the storage service
+  (2.5), and the history archive (2.4). Without the storage service, a contact who
+  never messaged since linking has no profile name until they do.
+
+### D6. Storage service is usable and the richest source of names and keys
+
+- Fact (2.5): with `accountEntropyPool` from provisioning (already parsed), signal-web
+  can read `ContactRecord` (profile key, profile name, system name, nickname) and
+  `GroupV2Record` (group master keys). The design made this conditional ("if the
+  verification step shows that sync is usable; then it is the preferred source").
+- Impact (names plan): the condition is met, so the storage service becomes the
+  preferred source. Precedence to settle with the owner: nickname / system name
+  (address book) > profile name > number > short id, which matches the design
+  ("contact-sync name" = system name). Needs `storage.signal.org` (already in the
+  relay allowlist and Signal roots) and the storage auth call.
+
+### D7. Link-and-sync needs the `backup5` capability in our QR URL
+
+- Fact (2.4.1): the phone offers history transfer only if the URL lists `backup5`.
+  signal-web sends `nopni,nopni2`.
+- Impact (history plan): add `backup5` when the user picks "Transfer message history"
+  (and only if the import is implemented, otherwise the phone uploads for nothing),
+  then the `transfer_archive` long-poll and the error cases.
+
+### D8. History archive: own format, media references are transit pointers (not text-only)
+
+- Fact (2.4.5-7): the archive is a backup-format file (gzip + varint frames in
+  AES-CBC + HMAC with `MessageBackupKey` keys; legacy layout, no magic), not an
+  attachment blob. Its attachments are ordinary transit-tier pointers, downloadable
+  without auth for about 45 days, with `encryptedDigest` **or** `plaintextHash`.
+- Design's fallback ("if media only in backup tier → text-only") does not apply. Media
+  younger than ~45 days imports as working references; older ones are `Gone` (plus
+  backfill per D4).
+- Impact (history plan): (a) decryption needs a variant that verifies `plaintextHash`
+  (SHA-256 of the unpadded plaintext) when there is no digest, so Task 4's
+  `decrypt_attachment(…, digest, …)` will need an integrity-check enum later (M2a can
+  keep digest-only); (b) cdn-0 archive pointers arrive as a decimal string key (1.1),
+  so the later `cdn_location` must accept a digit string for cdn 0; (c) consider
+  `libsignal-message-backup` (v0.108.1) for parsing/validation if it builds for wasm32
+  (UNVERIFIED); (d) the archive also gives names, profile keys, group master keys and
+  plaintext group titles (2.4.6), so the import can fill `contact`/`profile`/`group`
+  directly; (e) `ChatItem.expireStartDate`/`expiresInMs` feed the retention watermark and
+  disappearing timers as the design wants.
+
+### D9. Padding: zero-padding check and exact-size bound
+
+- Fact (1.3, 1.4): Android and Desktop pad with zeros, but **no receiver checks** the
+  padding bytes, and iOS was not checked. Desktop allows 5 % over the computed ciphertext
+  size.
+- Plan Task 4 adds `nonzero_padding_is_damaged`. Recommendation: **drop the zero check**
+  (ledger it). A non-zero-padding sender (iOS unknown) would make valid images "damaged",
+  and the MAC and digest already authenticate the bytes.
+- Plan Task 5: `max_bytes` = `ciphertext_len(padded(size))`. Recommendation: use that
+  times 1.05 (rounded up), as Desktop does, so float differences or a sender's bucket
+  rounding never refuse a valid blob. It stays a tight bound (≤ ~10 % over plaintext for
+  sizes over 1 KiB).
+
+### D10. Confirmed as expected (no delta)
+
+- URL scheme per cdn number (1.1, with the cdn-0 string note for archives), no
+  headers (1.2), 64-byte key split, IV ‖ CBC ‖ HMAC(IV ‖ CT) layout, digest over the
+  whole blob, truncate to `size` (1.3), `incrementalMac`/`chunkSize` optional and
+  ignorable (1.5), 45-day retention (1.6, Blog; source uses remote config ≥ 30 + 5 days).
+- The `cdnKey` regex in Task 5 (`^[A-Za-z0-9_-]{1,256}$`) matches server-generated keys
+  (20 chars). Allowing longer is fine.
