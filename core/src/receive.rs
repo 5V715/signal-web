@@ -93,18 +93,19 @@ const DEDUPE_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const DEDUPE_PRUNE_INTERVAL_MS: u64 = 60 * 60 * 1000;
 
 /// Desktop `MAX_MESSAGE_BODY_BYTE_LENGTH`: longer bodies are dropped
-/// (`isBodyTooLong`); long text arrives as an attachment.
+/// (`isBodyTooLong`), or shortened when the message has a valid attachment
+/// (see [`TRUNCATED_MARKER`]); long text arrives as an attachment.
 const MAX_BODY_BYTES: usize = 2048;
 
-/// Attachment pointer strings: a longer content type drops the pointer; a
-/// longer blur hash is ignored. File name and caption share the body limit
-/// ([`MAX_BODY_BYTES`]) and, like the body, are dropped (not truncated)
-/// when longer.
 /// Appended to a body over [`MAX_BODY_BYTES`] that arrives with a valid
 /// attachment; the shortened body including it stays within the limit.
 const TRUNCATED_MARKER: &str = "… [text shortened]";
 
+/// Attachment pointer strings: a longer content type drops the pointer; a
+/// longer blur hash is ignored. File name and caption share the body limit
+/// ([`MAX_BODY_BYTES`]) and are dropped (not truncated) when longer.
 const MAX_CONTENT_TYPE_BYTES: usize = 255;
+/// See [`MAX_CONTENT_TYPE_BYTES`].
 const MAX_BLUR_HASH_CHARS: usize = 64;
 /// Content type of a pointer without one (Desktop `processAttachment`).
 const APPLICATION_OCTET_STREAM: &str = "application/octet-stream";
