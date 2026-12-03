@@ -597,6 +597,51 @@ test("second save request while a dialog is open is dropped", async () => {
   assert.equal(env.clicks.length, 0);
 });
 
+test("save bytes are wiped once saved, cancelled or dropped", async () => {
+  const zeroed = (b) => new Uint8Array(b).every((x) => x === 0);
+  // Saved: the Blob keeps its own copy, the shell's buffer is wiped.
+  {
+    const { env, w, r } = await chatWithAttachments();
+    r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+    const e = bytesEvent("save");
+    w.emit(e);
+    assert.equal(zeroed(e.bytes), false, "kept while the dialog is open");
+    await sleep(S.LINK_OPEN_DELAY_MS + 50);
+    click(env, saveDialog(env).querySelector("button.save"));
+    assert.deepEqual([...new Uint8Array(await env.blobs[0].arrayBuffer())], [1, 2, 3]);
+    assert.ok(zeroed(e.bytes), "saved");
+  }
+  // Cancel, Escape, a lock.
+  for (const how of ["cancel", "escape", "lock"]) {
+    const { env, w, r } = await chatWithAttachments();
+    r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+    const e = bytesEvent("save");
+    w.emit(e);
+    const dlg = saveDialog(env);
+    if (how === "cancel") click(env, dlg.querySelector("button.cancel"));
+    if (how === "escape") {
+      const ev = new env.doc.defaultView.Event("keydown");
+      ev.key = "Escape";
+      env.doc.querySelector(".overlay").dispatchEvent(ev);
+    }
+    if (how === "lock") w.emit({ t: "state", state: "pair" });
+    assert.ok(zeroed(e.bytes), how);
+  }
+  // Dropped: bytes arriving while another dialog is open, or not asked for.
+  {
+    const { env, w, r } = await chatWithAttachments();
+    r.act({ t: "saveAttachment", msgId: "m1", index: 1 });
+    r.act({ t: "openLink", url: "https://example.org/" });
+    const e = bytesEvent("save", { index: 1 });
+    w.emit(e);
+    assert.equal(saveDialog(env), null);
+    assert.ok(zeroed(e.bytes), "dropped under another dialog");
+    const u = bytesEvent("save", { index: 2 });
+    w.emit(u);
+    assert.ok(zeroed(u.bytes), "unrequested");
+  }
+});
+
 test("attachment for a save never reaches the renderer", async () => {
   const { env, w, r } = await chatWithAttachments();
   r.act({ t: "saveAttachment", msgId: "m1", index: 1 });

@@ -93,6 +93,11 @@ export const MAX_FILE_NAME = 120;
 // Path separators, characters Windows refuses, control (C0, DEL, C1) and format
 // characters (bidi overrides and isolates, ALM, LRM/RLM, zero-width), line and
 // paragraph separators.
+/** Zero shell-owned attachment bytes that are no longer needed. */
+function wipe(b: ArrayBuffer): void {
+  new Uint8Array(b).fill(0);
+}
+
 const UNSAFE_NAME = /[/\\:*?"<>|\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
 /**
@@ -252,7 +257,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (dialog) renderer?.setInert(false);
     dialog?.remove();
     dialog = null;
-    saveOffer = null; // Cancel, Escape, a lock or a stop: the bytes are dropped
+    // Cancel, Escape, a lock or a stop: the bytes are wiped and dropped (Save
+    // takes them first).
+    if (saveOffer) wipe(saveOffer);
+    saveOffer = null;
   }
 
   /**
@@ -261,7 +269,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * it), and so with user activation.
    */
   function confirmSave(bytes: ArrayBuffer, rawName: string | null): void {
-    if (dialog) return; // never swap a dialog under the user's cursor: the bytes are dropped
+    if (dialog) { wipe(bytes); return; } // never swap a dialog under the user's cursor: the bytes are dropped
     const name = saveFileName(rawName);
     const overlay = doc.createElement("div");
     overlay.className = "overlay";
@@ -294,6 +302,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     save.addEventListener("click", () => {
       if (save.disabled || dialog !== overlay) return;
       const b = saveOffer;
+      saveOffer = null; // taken: closeDialog must not wipe them before the save
       closeDialog();
       if (b) saveBytes(b, name);
     });
@@ -381,7 +390,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * the save dialog's click handler; the bytes and the URL never reach the renderer.
    */
   function saveBytes(bytes: ArrayBuffer, name: string): void {
-    const url = objectUrls.create(new Blob([bytes], { type: "application/octet-stream" }));
+    const blob = new Blob([bytes], { type: "application/octet-stream" });
+    wipe(bytes); // the Blob holds its own copy
+    const url = objectUrls.create(blob);
     try {
       const a = doc.createElement("a");
       a.setAttribute("href", url);
@@ -546,7 +557,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         const { purpose, ...u } = e;
         const key = attKey(e.msgId, e.index);
         if (purpose === "save") {
-          if (!pendingSaves.has(key)) return;
+          if (!pendingSaves.has(key)) { wipe(e.bytes); return; }
           const name = pendingSaves.get(key) ?? null;
           pendingSaves.delete(key);
           confirmSave(e.bytes, name);
