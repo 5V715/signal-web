@@ -4,8 +4,8 @@
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  LIMITS, isSas, parseConversation, parseMessage, parseShellCommand, parseWorkerEvent,
-  type CloseReason, type Conversation, type Message, type ShellCommand, type WorkerEvent,
+  LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, parseConversation, parseMessage, parseShellCommand, parseWorkerEvent,
+  type AttachmentCode, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type WorkerEvent,
 } from "./protocol.js";
 
 /** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
@@ -24,6 +24,15 @@ export interface CoreClient {
    * until "active"). Rejects once the session is active or closed (nothing changes).
    */
   cancelPairing(): Promise<void>;
+  /**
+   * Decrypted attachment `index` of message `msgId`. Rejects with an Error whose message is
+   * one of "gone" | "network" | "damaged" | "tooLarge" | "notFound".
+   */
+  openAttachment(msgId: string, index: number): Promise<{ bytes: Uint8Array; contentType: string }>;
+  /** Rejects like openAttachment, or with "capReached". */
+  keepAttachment(msgId: string, index: number): Promise<void>;
+  unkeepAttachment(msgId: string, index: number): Promise<void>;
+  setAutoKeep(convId: string, on: boolean): Promise<void>;
   free?(): void;
 }
 
@@ -70,6 +79,30 @@ function errMessage(e: unknown): string {
   return m.slice(0, LIMITS.message);
 }
 
+const ATTACHMENT_CODES: readonly string[] = ["gone", "network", "damaged", "tooLarge", "notFound", "capReached"];
+
+/**
+ * Core rejection -> attachment error code. Anything else (core text, a panic) never
+ * crosses; it is reported as "network", a code the user can retry.
+ */
+export function attachmentCode(e: unknown): AttachmentCode {
+  const m = e instanceof Error ? e.message : undefined;
+  return m !== undefined && ATTACHMENT_CODES.includes(m) ? (m as AttachmentCode) : "network";
+}
+
+/**
+ * The exact bytes of `u` in an ArrayBuffer of their own, safe to transfer: the
+ * view's buffer itself if the view covers all of it, else a copy (a view into
+ * wasm memory or a larger buffer must never be transferred, which would detach it).
+ */
+export function ownBuffer(u: Uint8Array): ArrayBuffer {
+  const b = u.buffer;
+  if (b instanceof ArrayBuffer && u.byteOffset === 0 && u.byteLength === b.byteLength) return b;
+  const copy = new Uint8Array(u.byteLength);
+  copy.set(u);
+  return copy.buffer;
+}
+
 /** Core JSON message -> protocol Message (body capped to the protocol limit). */
 export function toMessage(x: unknown): Message | null {
   if (typeof x === "object" && x !== null && typeof (x as { body?: unknown }).body === "string") {
@@ -108,12 +141,15 @@ export function qrRows(size: number, modules: Uint8Array): boolean[][] {
  * messages (validated with parseShellCommand; invalid ones are dropped).
  */
 export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: string,
-  postRaw: (e: WorkerEvent) => void):
+  postRaw: (e: WorkerEvent, transfer?: Transferable[]) => void):
   (data: unknown) => Promise<void> {
   // Validate our own output too: the shell would drop it anyway.
   const post = (e: WorkerEvent): void => {
     const ok = parseWorkerEvent(e);
-    if (ok) postRaw(ok);
+    if (!ok) return;
+    // Attachment bytes are moved, never copied (postMessage transfer list).
+    if (ok.t === "attachment") postRaw(ok, [ok.bytes]);
+    else postRaw(ok);
   };
   const fail = (where: "link" | "send" | "core", e: unknown): void => {
     const message = errMessage(e);
@@ -191,6 +227,9 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "identityChanged":
         if (typeof e.convId === "string") post({ t: "identityChanged", convId: e.convId });
         return;
+      case "keepCapReached":
+        post({ t: "keepCapReached" });
+        return;
       case "unlinked": {
         // The core wiped the local store.
         const c = client;
@@ -228,6 +267,28 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     } catch (e) {
       if (gen === generation) fail("core", e);
     }
+  }
+
+  async function openAttachment(c: CoreClient, gen: number, msgId: string, index: number,
+    purpose: AttachmentPurpose): Promise<void> {
+    let code: AttachmentCode;
+    try {
+      const r = await c.openAttachment(msgId, index) as unknown as { bytes?: unknown; contentType?: unknown } | null;
+      if (gen !== generation) return;
+      if (!r || !(r.bytes instanceof Uint8Array) || typeof r.contentType !== "string") {
+        code = "damaged";
+      } else if (r.bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+        code = "tooLarge";
+      } else {
+        const contentType = r.contentType.length <= MAX_CONTENT_TYPE ? r.contentType : "application/octet-stream";
+        post({ t: "attachment", msgId, index, contentType, bytes: ownBuffer(r.bytes), purpose });
+        return;
+      }
+    } catch (e) {
+      if (gen !== generation) return;
+      code = attachmentCode(e);
+    }
+    post({ t: "attachmentError", msgId, index, code });
   }
 
   async function handle(cmd: ShellCommand): Promise<void> {
@@ -379,6 +440,34 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           }
         } catch (e) {
           if (gen === generation) fail("send", e);
+        }
+        return;
+      }
+      case "openAttachment": {
+        const c = client;
+        if (c) await openAttachment(c, generation, cmd.msgId, cmd.index, cmd.purpose);
+        return;
+      }
+      case "keepAttachment":
+      case "unkeepAttachment": {
+        const c = client;
+        if (!c) return;
+        const gen = generation;
+        try {
+          await (cmd.t === "keepAttachment" ? c.keepAttachment(cmd.msgId, cmd.index) : c.unkeepAttachment(cmd.msgId, cmd.index));
+        } catch (e) {
+          if (gen === generation) post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: attachmentCode(e) });
+        }
+        return;
+      }
+      case "setAutoKeep": {
+        const c = client;
+        if (!c) return;
+        const gen = generation;
+        try {
+          await c.setAutoKeep(cmd.convId, cmd.on);
+        } catch (e) {
+          if (gen === generation) fail("core", e);
         }
         return;
       }

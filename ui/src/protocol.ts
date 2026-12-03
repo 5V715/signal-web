@@ -73,7 +73,36 @@ export type RendererAction =
   /** Compare screen: the codes differ or the phone shows none ("Cancel"). */
   | { t: "cancelPairing" }
   | { t: "startLinking"; deviceName?: string }
-  | { t: "lock" };
+  | { t: "lock" }
+  /** Show attachment `index` of message `msgId` (bytes come back as an "attachment" update). */
+  | { t: "openAttachment"; msgId: string; index: number }
+  | { t: "keepAttachment"; msgId: string; index: number }
+  | { t: "unkeepAttachment"; msgId: string; index: number }
+  | { t: "setAutoKeep"; convId: string; on: boolean }
+  /** Save attachment `index` to a file; the shell does the save, the bytes never reach the renderer. */
+  | { t: "saveAttachment"; msgId: string; index: number };
+
+/** Why an attachment could not be opened, kept or unkept (the core's error codes). */
+export type AttachmentCode = "gone" | "network" | "damaged" | "tooLarge" | "notFound" | "capReached";
+/** What the shell does with opened bytes: hand them to the renderer, or save them to a file itself. */
+export type AttachmentPurpose = "view" | "save";
+
+/** Largest attachment that crosses a compartment boundary (bytes). */
+export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+/** Longest content type (characters). */
+export const MAX_CONTENT_TYPE = 255;
+
+/**
+ * Decrypted attachment bytes. `bytes` is transferred (postMessage transfer list) at
+ * every hop, never structured-cloned.
+ */
+export interface AttachmentBytes {
+  t: "attachment";
+  msgId: string;
+  index: number;
+  contentType: string;
+  bytes: ArrayBuffer;
+}
 
 export type ErrorWhere = "link" | "send" | "core";
 export type ErrorCode = "failed";
@@ -103,7 +132,12 @@ export type ViewUpdate =
    */
   | ({ t: "buildRefused" } & BuildRefusal)
   /** Shell-issued, fixed-text notice for the current screen (never worker data). */
-  | { t: "notice"; notice: Notice };
+  | { t: "notice"; notice: Notice }
+  /** Bytes to display, only for a message of the conversation the renderer shows. */
+  | AttachmentBytes
+  | { t: "attachmentError"; msgId: string; index: number; code: AttachmentCode }
+  /** Automatic keeping stopped: the vault's media cap is reached. */
+  | { t: "keepCapReached" };
 
 /** "unlinked": the primary removed this device; the local store was wiped. */
 export type Notice = "unlinked";
@@ -114,12 +148,15 @@ export type BuildRefusal = { kind: "failed" } | { kind: "mismatch"; channel: Cha
 export type Channel = "release" | "ci-ephemeral";
 
 type Forwarded = Extract<ViewUpdate, {
-  t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection";
+  t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection" |
+    "attachmentError" | "keepCapReached";
 }>;
 
 export type WorkerEvent =
   | { t: "state"; state: CoreState }
   | { t: "unlinked" }
+  /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
+  | (AttachmentBytes & { purpose: AttachmentPurpose })
   | Forwarded;
 
 export type ShellCommand =
@@ -130,7 +167,11 @@ export type ShellCommand =
   | { t: "openConversation"; convId: string }
   | { t: "loadMore"; convId: string; before: number }
   | { t: "sendText"; convId: string; text: string }
-  | { t: "lock" };
+  | { t: "lock" }
+  | { t: "openAttachment"; msgId: string; index: number; purpose: AttachmentPurpose }
+  | { t: "keepAttachment"; msgId: string; index: number }
+  | { t: "unkeepAttachment"; msgId: string; index: number }
+  | { t: "setAutoKeep"; convId: string; on: boolean };
 
 /** Size limits in UTF-16 code units / items. */
 export const LIMITS = Object.freeze({
@@ -220,6 +261,41 @@ const WHERES = ["link", "send", "core"] as const;
 const CODES = ["failed"] as const;
 const NOTICES = ["unlinked"] as const;
 const CHANNELS = ["release", "ci-ephemeral"] as const;
+const ATTACHMENT_CODES = ["gone", "network", "damaged", "tooLarge", "notFound", "capReached"] as const;
+const PURPOSES = ["view", "save"] as const;
+
+/** `msgId` and `index` (an integer below LIMITS.attachments) of an attachment reference. */
+function attRef(o: Rec): { msgId: string; index: number } | null {
+  const msgId = str(o, "msgId", LIMITS.id);
+  const index = ts(o, "index");
+  if (msgId === null || index === null || index >= LIMITS.attachments) return null;
+  return { msgId, index };
+}
+
+// Brand check: throws unless the receiver is a real (non-shared) ArrayBuffer.
+const abByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")!.get!;
+
+/** Own `bytes` field: an ArrayBuffer of at most MAX_ATTACHMENT_BYTES, or null. */
+function buffer(o: Rec, k: string): ArrayBuffer | null {
+  const v = own(o, k);
+  if (typeof v !== "object" || v === null) return null;
+  let n: number;
+  try {
+    n = abByteLength.call(v) as number;
+  } catch {
+    return null;
+  }
+  return n <= MAX_ATTACHMENT_BYTES ? (v as ArrayBuffer) : null;
+}
+
+/** The attachment fields shared by the worker event and the view update. */
+function parseAttachmentBytes(o: Rec): AttachmentBytes | null {
+  const ref = attRef(o);
+  const contentType = str(o, "contentType", MAX_CONTENT_TYPE, 0);
+  const bytes = buffer(o, "bytes");
+  if (ref === null || contentType === null || bytes === null) return null;
+  return { t: "attachment", msgId: ref.msgId, index: ref.index, contentType, bytes };
+}
 
 /** A signer fingerprint: 64 lowercase hex characters (SHA-256 of the release key). */
 function hex64(o: Rec, k: string): string | null {
@@ -348,6 +424,13 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const state = oneOf(o, "state", ["connecting", "online", "offline"] as const);
       return state ? { t, state } : null;
     }
+    case "attachmentError": {
+      const ref = attRef(o);
+      const code = oneOf(o, "code", ATTACHMENT_CODES);
+      return ref && code ? { t, msgId: ref.msgId, index: ref.index, code } : null;
+    }
+    case "keepCapReached":
+      return { t };
     default:
       return null;
   }
@@ -389,6 +472,18 @@ export function parseRendererAction(x: unknown): RendererAction | null {
     }
     case "lock":
       return { t };
+    case "openAttachment":
+    case "keepAttachment":
+    case "unkeepAttachment":
+    case "saveAttachment": {
+      const ref = attRef(o);
+      return ref ? { t, msgId: ref.msgId, index: ref.index } : null;
+    }
+    case "setAutoKeep": {
+      const convId = str(o, "convId", LIMITS.id);
+      const on = bool(o, "on");
+      return convId && on !== null ? { t, convId, on } : null;
+    }
     default:
       return null;
   }
@@ -404,6 +499,11 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     return state ? { t, state } : null;
   }
   if (t === "unlinked") return { t };
+  if (t === "attachment") {
+    const a = parseAttachmentBytes(o);
+    const purpose = oneOf(o, "purpose", PURPOSES);
+    return a && purpose ? { ...a, purpose } : null;
+  }
   return parseForwarded(o, t);
 }
 
@@ -432,6 +532,7 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     const notice = oneOf(o, "notice", NOTICES);
     return notice ? { t, notice } : null;
   }
+  if (t === "attachment") return parseAttachmentBytes(o);
   return parseForwarded(o, t);
 }
 
@@ -465,6 +566,21 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
     }
     case "lock":
       return { t };
+    case "openAttachment": {
+      const ref = attRef(o);
+      const purpose = oneOf(o, "purpose", PURPOSES);
+      return ref && purpose ? { t, msgId: ref.msgId, index: ref.index, purpose } : null;
+    }
+    case "keepAttachment":
+    case "unkeepAttachment": {
+      const ref = attRef(o);
+      return ref ? { t, msgId: ref.msgId, index: ref.index } : null;
+    }
+    case "setAutoKeep": {
+      const convId = str(o, "convId", LIMITS.id);
+      const on = bool(o, "on");
+      return convId && on !== null ? { t, convId, on } : null;
+    }
     default:
       return null;
   }

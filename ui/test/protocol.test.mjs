@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, LIMITS,
+  parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, LIMITS, MAX_ATTACHMENT_BYTES,
 } from "../build/protocol.js";
 
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
@@ -175,4 +175,92 @@ test("attachments_validate", () => {
   for (const c of [noKeep, { ...conv, autoKeep: "no" }, { ...conv, autoKeep: 0 }, { ...conv, autoKeep: null }]) {
     assert.equal(parseWorkerEvent({ t: "conversations", items: [c] }), null, JSON.stringify(c));
   }
+});
+
+const CODES = ["gone", "network", "damaged", "tooLarge", "notFound", "capReached"];
+
+test("attachment_actions_and_commands_validate", () => {
+  for (const t of ["openAttachment", "keepAttachment", "unkeepAttachment", "saveAttachment"]) {
+    assert.deepEqual(parseRendererAction({ t, msgId: "a.1", index: 0, x: 1 }), { t, msgId: "a.1", index: 0 });
+    assert.deepEqual(parseRendererAction({ t, msgId: "a.1", index: 31 }), { t, msgId: "a.1", index: 31 });
+    for (const bad of [{ t }, { t, msgId: "a.1" }, { t, msgId: "", index: 0 }, { t, msgId: 1, index: 0 },
+      { t, msgId: "x".repeat(LIMITS.id + 1), index: 0 }, { t, msgId: "a.1", index: 32 }, { t, msgId: "a.1", index: -1 },
+      { t, msgId: "a.1", index: 1.5 }, { t, msgId: "a.1", index: "0" }, { t, msgId: "a.1", index: Number.NaN }]) {
+      assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+    }
+  }
+  assert.deepEqual(parseRendererAction({ t: "setAutoKeep", convId: "c", on: true }), { t: "setAutoKeep", convId: "c", on: true });
+  assert.deepEqual(parseRendererAction({ t: "setAutoKeep", convId: "c", on: false }), { t: "setAutoKeep", convId: "c", on: false });
+  for (const bad of [{ t: "setAutoKeep", convId: "c" }, { t: "setAutoKeep", convId: "c", on: 1 }, { t: "setAutoKeep", on: true },
+    { t: "setAutoKeep", convId: "x".repeat(LIMITS.id + 1), on: true }]) {
+    assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+  }
+
+  // Shell commands: no saveAttachment; a save is an open with purpose "save".
+  for (const purpose of ["view", "save"]) {
+    assert.deepEqual(parseShellCommand({ t: "openAttachment", msgId: "a.1", index: 2, purpose, x: 1 }),
+      { t: "openAttachment", msgId: "a.1", index: 2, purpose });
+  }
+  for (const t of ["keepAttachment", "unkeepAttachment"]) {
+    assert.deepEqual(parseShellCommand({ t, msgId: "a.1", index: 3 }), { t, msgId: "a.1", index: 3 });
+    assert.equal(parseShellCommand({ t, msgId: "a.1", index: 32 }), null);
+  }
+  assert.deepEqual(parseShellCommand({ t: "setAutoKeep", convId: "c", on: true }), { t: "setAutoKeep", convId: "c", on: true });
+  for (const bad of [{ t: "saveAttachment", msgId: "a.1", index: 0 }, { t: "openAttachment", msgId: "a.1", index: 0 },
+    { t: "openAttachment", msgId: "a.1", index: 0, purpose: "print" }, { t: "openAttachment", msgId: "a.1", index: 99, purpose: "view" },
+    { t: "setAutoKeep", convId: "c", on: "yes" }]) {
+    assert.equal(parseShellCommand(bad), null, JSON.stringify(bad));
+  }
+});
+
+test("attachment_events_validate", () => {
+  const bytes = new ArrayBuffer(4);
+  const view = { t: "attachment", msgId: "a.1", index: 1, contentType: "image/png", bytes };
+  // Worker -> shell carries the purpose; shell -> renderer does not.
+  for (const purpose of ["view", "save"]) {
+    const e = parseWorkerEvent({ ...view, purpose, x: 1 });
+    assert.deepEqual(e, { ...view, purpose });
+    assert.equal(e.bytes, bytes, "the buffer itself, not a copy");
+  }
+  assert.equal(parseWorkerEvent(view), null, "the worker names the purpose");
+  const u = parseViewUpdate({ ...view, purpose: "save" });
+  assert.deepEqual(u, view);
+  assert.equal(u.bytes, bytes);
+  assert.deepEqual(parseViewUpdate({ ...view, bytes: new ArrayBuffer(0) }), { ...view, bytes: new ArrayBuffer(0) });
+  assert.deepEqual(parseViewUpdate({ ...view, contentType: "x".repeat(255) }).contentType.length, 255);
+
+  for (const code of CODES) {
+    const e = { t: "attachmentError", msgId: "a.1", index: 0, code };
+    assert.deepEqual(parseWorkerEvent({ ...e, message: "m" }), e);
+    assert.deepEqual(parseViewUpdate(e), e);
+  }
+  assert.deepEqual(parseWorkerEvent({ t: "keepCapReached", x: 1 }), { t: "keepCapReached" });
+  assert.deepEqual(parseViewUpdate({ t: "keepCapReached" }), { t: "keepCapReached" });
+
+  const notBuffers = [new Uint8Array(4), new DataView(new ArrayBuffer(4)), [1, 2], "AAAA", null, undefined, {},
+    { byteLength: 4 }, Buffer.from("ab"), new SharedArrayBuffer(4), new Blob(["x"])];
+  const bad = [
+    // bytes not an ArrayBuffer
+    ...notBuffers.map((b) => ({ ...view, purpose: "view", bytes: b })),
+    // oversized
+    { ...view, purpose: "view", bytes: new ArrayBuffer(MAX_ATTACHMENT_BYTES + 1) },
+    { ...view, purpose: "view", contentType: "x".repeat(256) },
+    { ...view, purpose: "view", msgId: "x".repeat(LIMITS.id + 1) },
+    { ...view, purpose: "view", index: 32 },
+    // junk
+    { ...view, purpose: "view", msgId: "" }, { ...view, purpose: "view", contentType: 3 },
+    { ...view, purpose: "view", index: -1 }, { ...view, purpose: "view", index: "1" },
+    // unknown code
+    ...["", "failed", "Gone", "gone ", "<b>x</b>", 1, null, ["gone"]].map((code) => ({ t: "attachmentError", msgId: "a.1", index: 0, code })),
+    { t: "attachmentError", msgId: "a.1", code: "gone" }, { t: "attachmentError", index: 0, code: "gone" },
+  ];
+  for (const b of bad) {
+    assert.equal(parseWorkerEvent(b), null, String(b.code ?? b.bytes?.constructor?.name ?? b.bytes));
+    const { purpose: _p, ...v } = b;
+    assert.equal(parseViewUpdate(v), null, String(b.code ?? b.bytes?.constructor?.name ?? b.bytes));
+  }
+  const inherited = Object.create({ bytes });
+  Object.assign(inherited, { t: "attachment", msgId: "a.1", index: 0, contentType: "image/png" });
+  assert.equal(parseViewUpdate(inherited), null, "an inherited buffer is not an own field");
+  assert.ok(MAX_ATTACHMENT_BYTES === 50 * 1024 * 1024);
 });

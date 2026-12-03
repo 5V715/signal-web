@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { startWorker, qrRows, PAGE_SIZE } from "../build/worker-logic.js";
-import { LIMITS } from "../build/protocol.js";
+import { LIMITS, MAX_ATTACHMENT_BYTES } from "../build/protocol.js";
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
@@ -25,6 +25,13 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     confirmSas: async () => { calls.push(["confirmSas"]); },
     cancelPairing: async () => { calls.push(["cancelPairing"]); },
     free: () => calls.push(["free"]),
+    openAttachment: async (m, i) => {
+      calls.push(["openAttachment", m, i]);
+      return { bytes: Uint8Array.from([1, 2, 3]), contentType: "image/png" };
+    },
+    keepAttachment: async (m, i) => { calls.push(["keepAttachment", m, i]); },
+    unkeepAttachment: async (m, i) => { calls.push(["unkeepAttachment", m, i]); },
+    setAutoKeep: async (c, on) => { calls.push(["setAutoKeep", c, on]); },
   };
   let onState = null;
   let offer = null;
@@ -64,9 +71,13 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
 async function boot(opts) {
   const core = fakeCore(opts);
   const out = [];
-  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  const transfers = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e, transfer) => {
+    out.push(e);
+    transfers.push(transfer);
+  });
   for (let i = 0; i < 4; i++) await tick();
-  return { core, out, h };
+  return { core, out, h, transfers };
 }
 
 test("reports_initial_state_and_starts_pairing", async () => {
@@ -351,4 +362,96 @@ test("lock_during_linking_then_retry_can_link_again", async () => {
   core.links[1].res();
   await second;
   assert.ok(out.some((e) => e.t === "state" && e.state === "chats"));
+});
+
+test("worker forwards openAttachment and transfers the buffer", async () => {
+  const { core, out, h, transfers } = await boot();
+  // A view on part of a larger buffer: only its own bytes cross, in an exact-length buffer.
+  const backing = new Uint8Array([9, 9, 1, 2, 3, 9]);
+  core.client.openAttachment = async (m, i) => {
+    core.calls.push(["openAttachment", m, i]);
+    return { bytes: backing.subarray(2, 5), contentType: "image/jpeg" };
+  };
+  await h({ t: "openAttachment", msgId: "a.1", index: 2, purpose: "save" });
+  assert.deepEqual(core.calls.at(-1), ["openAttachment", "a.1", 2]);
+  const e = out.at(-1);
+  assert.deepEqual({ ...e, bytes: [...new Uint8Array(e.bytes)] },
+    { t: "attachment", msgId: "a.1", index: 2, contentType: "image/jpeg", purpose: "save", bytes: [1, 2, 3] });
+  assert.ok(e.bytes instanceof ArrayBuffer);
+  assert.equal(e.bytes.byteLength, 3);
+  assert.deepEqual(transfers.at(-1), [e.bytes], "the buffer is in the transfer list");
+  assert.ok(e.bytes !== backing.buffer, "the backing buffer (wasm memory) is never transferred");
+
+  // A view covering its whole buffer is transferred as is (no copy).
+  const whole = Uint8Array.from([4, 5]);
+  core.client.openAttachment = async () => ({ bytes: whole, contentType: "image/png" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view" });
+  assert.equal(out.at(-1).bytes, whole.buffer);
+  assert.equal(out.at(-1).purpose, "view");
+  assert.deepEqual(transfers.at(-1), [whole.buffer]);
+  // Events without bytes carry no transfer list.
+  assert.ok(transfers.slice(0, -2).every((t) => t === undefined || t.length === 0));
+});
+
+test("attachment_errors_are_mapped_to_codes", async () => {
+  const { core, out, h } = await boot();
+  for (const code of ["gone", "network", "damaged", "tooLarge", "notFound"]) {
+    core.client.openAttachment = async () => { throw new Error(code); };
+    await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code });
+  }
+  // Core text that is not a code never crosses: a generic, retryable code.
+  core.client.openAttachment = async () => { throw new Error("<b>panicked at src/x.rs</b>"); };
+  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "network" });
+  // Malformed results from the core.
+  for (const r of [null, { bytes: [1, 2], contentType: "image/png" }, { bytes: new Uint8Array(1) },
+    { bytes: new Uint8Array(1), contentType: 5 }]) {
+    core.client.openAttachment = async () => r;
+    await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "damaged" }, JSON.stringify(r));
+  }
+  core.client.openAttachment = async () => ({ bytes: new Uint8Array(MAX_ATTACHMENT_BYTES + 1), contentType: "image/png" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "tooLarge" });
+  // An overlong content type is not a reason to fail: it is replaced.
+  core.client.openAttachment = async () => ({ bytes: new Uint8Array(1), contentType: "x".repeat(300) });
+  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+  assert.equal(out.at(-1).contentType, "application/octet-stream");
+});
+
+test("keep_unkeep_and_auto_keep_are_forwarded", async () => {
+  const { core, out, h } = await boot();
+  const n = out.length;
+  await h({ t: "keepAttachment", msgId: "a.1", index: 0 });
+  await h({ t: "unkeepAttachment", msgId: "a.1", index: 3 });
+  await h({ t: "setAutoKeep", convId: "aci:1", on: true });
+  assert.deepEqual(core.calls.slice(-3), [["keepAttachment", "a.1", 0], ["unkeepAttachment", "a.1", 3], ["setAutoKeep", "aci:1", true]]);
+  assert.equal(out.length, n, "success is reported by the core's update events");
+  core.client.keepAttachment = async () => { throw new Error("capReached"); };
+  await h({ t: "keepAttachment", msgId: "a.1", index: 0 });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "capReached" });
+  core.client.unkeepAttachment = async () => { throw new Error("notFound"); };
+  await h({ t: "unkeepAttachment", msgId: "a.1", index: 0 });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "notFound" });
+  core.client.setAutoKeep = async () => { throw new Error("notFound"); };
+  await h({ t: "setAutoKeep", convId: "aci:1", on: false });
+  assert.equal(out.at(-1).t, "error");
+  assert.equal(out.at(-1).where, "core");
+  core.emit({ type: "keepCapReached", extra: 1 });
+  assert.deepEqual(out.at(-1), { t: "keepCapReached" });
+});
+
+test("attachment_results_after_lock_are_dropped", async () => {
+  const { core, out, h } = await boot();
+  let finish;
+  core.client.openAttachment = () => new Promise((res) => { finish = res; });
+  const p = h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view" });
+  await h({ t: "lock" });
+  const n = out.length;
+  finish({ bytes: new Uint8Array(2), contentType: "image/png" });
+  await p;
+  assert.equal(out.length, n, "bytes of a closed session are not posted");
+  await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view" });
+  assert.equal(out.length, n, "no session: nothing to open");
 });

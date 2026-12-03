@@ -73,7 +73,8 @@ function mountRenderer(onAction: (data: unknown) => void): RendererPort {
   iframe.srcdoc = rendererSrcdoc();
   document.body.appendChild(iframe);
   return {
-    post: (u: ViewUpdate) => ch.port1.postMessage(u), // queued until the port is handed over
+    // Queued until the port is handed over; `transfer` moves attachment bytes (no copy).
+    post: (u: ViewUpdate, transfer?: Transferable[]) => ch.port1.postMessage(u, transfer ?? []),
     destroy: () => {
       ch.port1.close();
       iframe.remove();

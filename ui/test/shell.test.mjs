@@ -28,11 +28,27 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: 
       return w;
     },
     mountRenderer(onAction) {
-      const r = { got: [], destroyed: false, act: (a) => onAction(a), post: (u) => r.got.push(u), destroy: () => { r.destroyed = true; } };
+      const r = {
+        got: [], transfers: [], destroyed: false, act: (a) => onAction(a),
+        post: (u, transfer) => { r.got.push(u); r.transfers.push(transfer); },
+        destroy: () => { r.destroyed = true; },
+      };
       env.renderers.push(r);
       return r;
     },
     openWindow: (u) => env.opened.push(u),
+    blobs: [], revoked: [], clicks: [],
+    objectUrls: {
+      create: (b) => { env.blobs.push(b); return "blob:shell/" + env.blobs.length; },
+      revoke: (u) => env.revoked.push(u),
+    },
+  };
+  // Record clicks on the download anchors the shell creates.
+  const create = document.createElement.bind(document);
+  document.createElement = (name) => {
+    const el = create(name);
+    if (name === "a") el.click = () => env.clicks.push({ href: el.getAttribute("href"), download: el.getAttribute("download"), attached: el.isConnected, revokedBefore: env.revoked.length });
+    return el;
   };
   return env;
 }
@@ -405,4 +421,155 @@ test("a_refusal_recorded_before_this_page_loaded_is_shown_on_the_first_mount", a
   const env = fakeEnv({ integrity: async () => ({ version: 7, channel: "release", signer: SIG, refused: why }) });
   await S.startShell(env);
   assert.deepEqual(env.renderers[0].got.slice(0, 2), [{ t: "release", version: 7, channel: "release", signer: SIG }, { t: "buildRefused", ...why }]);
+});
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const att = (index, fileName) => ({ index, contentType: "image/png", fileName, size: 3, width: 1, height: 1, blurHash: null, caption: null, kept: false });
+const msgWith = (id, convId, ...atts) => ({ id, convId, sender: "a", ts: 1, body: "", outgoing: false, status: "received", attachments: atts });
+
+/** Chats screen with conversations c and d known, c open, message m1 (two attachments) shown. */
+async function chatWithAttachments(...names) {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c", "d"));
+  r.act({ t: "openConversation", id: "c" });
+  const atts = (names.length ? names : ["photo.png", null]).map((n, i) => att(i, n));
+  w.emit({ t: "messages", convId: "c", items: [msgWith("m1", "c", ...atts)], append: false });
+  w.sent.length = 0;
+  return { env, w, r };
+}
+
+const bytesEvent = (purpose, over = {}) =>
+  ({ t: "attachment", msgId: "m1", index: 0, contentType: "image/png", bytes: Uint8Array.from([1, 2, 3]).buffer, purpose, ...over });
+
+test("shell save sanitizes file name and revokes the URL", async () => {
+  const cases = [
+    ["photo.png", "photo.png"],
+    // Right-to-left override (Task 6 review): shown as "invoiceexe.jpg", really an .exe.
+    ["invoice\u202Egpj.exe", "invoicegpj.exe"],
+    ["../../etc/passwd", "....etcpasswd"],
+    ["C:\\Windows\\evil.bat", "CWindowsevil.bat"],
+    ['a*b?c"d<e>f|g.txt', "abcdefg.txt"],
+    ["a\u0000b\u0007c\u001Fd\u007Fe\u0085f\u009Fg.txt", "abcdefg.txt"],
+    ["\u061Cx\u200Ey\u200Fz\u202A\u202B\u202C\u202D\u2066\u2067\u2068\u2069.pdf", "xyz.pdf"],
+    ["  spaced.txt \n", "spaced.txt"],
+    ["\u202E", "attachment"],
+    ["/", "attachment"],
+    ["   ", "attachment"],
+    [null, "attachment"],
+    ["x".repeat(300) + ".jpeg", "x".repeat(115) + ".jpeg"],
+    ["y".repeat(300), "y".repeat(120)],
+    ["z".repeat(300) + ".not-alnum!", ("z".repeat(300) + ".not-alnum!").slice(0, 120)],
+  ];
+  for (const [raw, want] of cases) {
+    assert.equal(S.saveFileName(raw), want, JSON.stringify(raw));
+  }
+  assert.equal(S.saveFileName("😀".repeat(200)).length, 240, "never cuts a surrogate pair");
+  assert.ok(Array.from(S.saveFileName("a" + "😀".repeat(200))).every((c) => c.length === 2 || c === "a"));
+
+  // End to end: the RTL name is sanitized, the bytes are saved by the shell, the URL revoked.
+  const { env, w, r } = await chatWithAttachments("invoice\u202Egpj.exe");
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  assert.deepEqual(w.sent, [{ t: "openAttachment", msgId: "m1", index: 0, purpose: "save" }]);
+  w.emit(bytesEvent("save"));
+  assert.equal(env.blobs.length, 1);
+  assert.deepEqual([...new Uint8Array(await env.blobs[0].arrayBuffer())], [1, 2, 3]);
+  assert.deepEqual(env.clicks, [{ href: "blob:shell/1", download: "invoicegpj.exe", attached: false, revokedBefore: 0 }],
+    "a detached anchor, clicked before the URL is revoked");
+  await tick();
+  assert.deepEqual(env.revoked, ["blob:shell/1"]);
+  assert.equal(env.doc.querySelector("a"), null, "nothing left in the page");
+  // An unrequested save (or a repeat) does nothing.
+  w.emit(bytesEvent("save"));
+  w.emit(bytesEvent("save", { index: 1 }));
+  assert.equal(env.clicks.length, 1);
+});
+
+test("attachment for a save never reaches the renderer", async () => {
+  const { env, w, r } = await chatWithAttachments();
+  r.act({ t: "saveAttachment", msgId: "m1", index: 1 });
+  const n = r.got.length;
+  w.emit(bytesEvent("save", { index: 1 }));
+  assert.equal(r.got.length, n, "no update at all for the save");
+  assert.ok(!r.got.some((u) => u.t === "attachment"));
+  assert.equal(env.clicks.length, 1);
+  assert.equal(env.clicks[0].download, "attachment", "no file name: the fallback");
+  // Save bytes the shell did not ask for are not displayed either.
+  w.emit(bytesEvent("save"));
+  assert.equal(r.got.length, n);
+  // Errors carry no bytes and reach the renderer.
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  w.emit({ t: "attachmentError", msgId: "m1", index: 0, code: "gone" });
+  assert.deepEqual(r.got.at(-1), { t: "attachmentError", msgId: "m1", index: 0, code: "gone" });
+  w.emit(bytesEvent("save"));
+  assert.equal(env.clicks.length, 1, "the failed save is no longer pending");
+});
+
+test("attachment_bytes_for_display_reach_only_the_open_conversation", async () => {
+  const { env, w, r } = await chatWithAttachments();
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  assert.deepEqual(w.sent, [{ t: "openAttachment", msgId: "m1", index: 0, purpose: "view" }]);
+  const e = bytesEvent("view");
+  const buf = e.bytes;
+  w.emit(e);
+  const u = r.got.at(-1);
+  assert.deepEqual(Object.keys(u).sort(), ["bytes", "contentType", "index", "msgId", "t"], "the purpose stays in the shell");
+  assert.equal(u.bytes, buf, "the same buffer, moved on");
+  assert.deepEqual(r.transfers.at(-1), [buf], "transferred to the renderer");
+  assert.equal(env.blobs.length, 0, "nothing saved");
+
+  // Another conversation opened: bytes for the old one are dropped.
+  r.act({ t: "openConversation", id: "d" });
+  const n = r.got.length;
+  w.emit(bytesEvent("view"));
+  // Unknown messages, too.
+  w.emit(bytesEvent("view", { msgId: "zz" }));
+  assert.equal(r.got.length, n);
+  // A message announced for a conversation that is not open is not addressable.
+  w.emit({ t: "messages", convId: "c", items: [msgWith("m2", "c", att(0, "x"))], append: true });
+  w.sent.length = 0;
+  r.act({ t: "openAttachment", msgId: "m2", index: 0 });
+  assert.deepEqual(w.sent, []);
+});
+
+test("attachment_actions_are_checked_by_the_shell", async () => {
+  const { env, w, r } = await chatWithAttachments();
+  // Unknown message, index past the message's attachments, invalid shapes: dropped.
+  for (const a of [
+    { t: "openAttachment", msgId: "nope", index: 0 }, { t: "keepAttachment", msgId: "m1", index: 2 },
+    { t: "unkeepAttachment", msgId: "m1", index: 31 }, { t: "saveAttachment", msgId: "m1", index: 5 },
+    { t: "openAttachment", msgId: "m1", index: 99 }, { t: "openAttachment", msgId: "m1", index: 0, purpose: "save" },
+    { t: "setAutoKeep", convId: "attacker", on: true }, { t: "setAutoKeep", convId: "c", on: "yes" },
+  ]) {
+    r.act(a);
+  }
+  assert.deepEqual(w.sent, [{ t: "openAttachment", msgId: "m1", index: 0, purpose: "view" }],
+    "a purpose from the renderer is ignored: an open is always for display");
+  w.sent.length = 0;
+  r.act({ t: "keepAttachment", msgId: "m1", index: 1 });
+  r.act({ t: "unkeepAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "setAutoKeep", convId: "c", on: true });
+  r.act({ t: "setAutoKeep", convId: "d", on: false });
+  assert.deepEqual(w.sent, [
+    { t: "keepAttachment", msgId: "m1", index: 1 }, { t: "unkeepAttachment", msgId: "m1", index: 0 },
+    { t: "setAutoKeep", convId: "c", on: true }, { t: "setAutoKeep", convId: "d", on: false },
+  ]);
+  w.emit({ t: "keepCapReached" });
+  assert.deepEqual(r.got.at(-1), { t: "keepCapReached" });
+  // After a lock nothing is addressable, and pending saves are forgotten.
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  w.emit(bytesEvent("save"));
+  assert.equal(env.clicks.length, 0, "a save requested before the lock is not completed after it");
+  const fresh = env.renderers.at(-1);
+  assert.notEqual(fresh, r);
+  w.sent.length = 0;
+  fresh.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  fresh.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  assert.deepEqual(w.sent, []);
 });

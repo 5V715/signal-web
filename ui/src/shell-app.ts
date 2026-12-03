@@ -18,7 +18,8 @@ export interface WorkerPort {
 }
 
 export interface RendererPort {
-  post(u: ViewUpdate): void;
+  /** `transfer`: buffers to move, not copy (attachment bytes). */
+  post(u: ViewUpdate, transfer?: Transferable[]): void;
   destroy(): void;
 }
 
@@ -35,6 +36,8 @@ export interface ShellEnv {
   deviceName: string;
   /** Clock for the sendText rate limit (default Date.now). */
   now?: () => number;
+  /** Blob URLs for saving attachments (default URL.createObjectURL / revokeObjectURL). */
+  objectUrls?: { create(b: Blob): string; revoke(url: string): void };
 }
 
 export interface ShellHandle {
@@ -60,6 +63,28 @@ export function confirmableUrl(raw: string): URL | null {
   return u.protocol === "https:" || u.protocol === "http:" ? u : null;
 }
 
+/** Longest saved file name (code points). */
+export const MAX_FILE_NAME = 120;
+
+// Path separators, characters Windows refuses, control (C0, DEL, C1) and format
+// characters (bidi overrides and isolates, ALM, LRM/RLM, zero-width), line and
+// paragraph separators.
+const UNSAFE_NAME = /[/\\:*?"<>|\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+
+/**
+ * The file name to save an attachment under: `raw` (sender-chosen, untrusted) without
+ * path separators, control and bidi/format characters (no "invoice\u202Egpj.exe" that
+ * reads as a .jpg), trimmed and at most MAX_FILE_NAME code points, keeping a short
+ * alphanumeric extension. Empty: "attachment".
+ */
+export function saveFileName(raw: string | null): string {
+  const name = (raw ?? "").replace(UNSAFE_NAME, "").trim();
+  const chars = Array.from(name);
+  if (chars.length <= MAX_FILE_NAME) return name || "attachment";
+  const ext = /\.[A-Za-z0-9]{1,10}$/.exec(name)?.[0] ?? "";
+  return (chars.slice(0, MAX_FILE_NAME - ext.length).join("").trimEnd() + ext) || "attachment";
+}
+
 export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   const { doc } = env;
   let screen: Screen | null = null;
@@ -83,6 +108,23 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   const known = new Set<string>();
   const groups = new Set<string>(); // M1 cannot send to these
   let openConv: string | null = null;
+  // Messages of the open conversation the renderer was given: id -> file name per
+  // attachment index. Attachment actions may only name these.
+  const shownMsgs = new Map<string, Map<number, string | null>>();
+  // Saves asked for and not yet answered: key(msgId, index) -> file name.
+  const pendingSaves = new Map<string, string | null>();
+  const attKey = (msgId: string, index: number): string => JSON.stringify([msgId, index]);
+  const objectUrls = env.objectUrls ?? {
+    create: (b: Blob) => URL.createObjectURL(b),
+    revoke: (u: string) => URL.revokeObjectURL(u),
+  };
+  const forgetSession = (): void => {
+    known.clear();
+    groups.clear();
+    openConv = null;
+    shownMsgs.clear();
+    pendingSaves.clear();
+  };
   const now = env.now ?? (() => Date.now());
   let tokens = SEND_BURST;
   let refilledAt = now();
@@ -204,6 +246,25 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     worker?.post(cmd);
   }
 
+  /** The file name of attachment `index` of a shown message (undefined: not addressable). */
+  function shownAttachment(msgId: string, index: number): string | null | undefined {
+    if (screen !== "chats") return undefined;
+    const atts = shownMsgs.get(msgId);
+    return atts && atts.has(index) ? atts.get(index) : undefined;
+  }
+
+  /** Save `bytes` as a file from this (top) page; they never reach the renderer. */
+  function saveBytes(bytes: ArrayBuffer, fileName: string | null): void {
+    const url = objectUrls.create(new Blob([bytes], { type: "application/octet-stream" }));
+    const a = doc.createElement("a");
+    a.setAttribute("href", url);
+    a.setAttribute("download", saveFileName(fileName));
+    a.setAttribute("rel", "noopener");
+    a.click(); // detached: never part of the page
+    // The download has started from the click; revoke once this task is done.
+    setTimeout(() => objectUrls.revoke(url), 0);
+  }
+
   function onAction(a: RendererAction): void {
     switch (a.t) {
       case "retryPair":
@@ -225,6 +286,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "openConversation":
         if (screen !== "chats" || !known.has(a.id)) return;
         openConv = a.id;
+        shownMsgs.clear(); // the renderer shows only this conversation's messages now
         toWorker({ t: "openConversation", convId: a.id });
         return;
       case "loadMore":
@@ -243,6 +305,25 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       case "openLink":
         if (screen === "chats") confirmLink(a.url);
+        return;
+      case "openAttachment":
+      case "keepAttachment":
+      case "unkeepAttachment":
+        if (shownAttachment(a.msgId, a.index) === undefined) return;
+        toWorker(a.t === "openAttachment"
+          ? { t: a.t, msgId: a.msgId, index: a.index, purpose: "view" }
+          : { t: a.t, msgId: a.msgId, index: a.index });
+        return;
+      case "saveAttachment": {
+        const name = shownAttachment(a.msgId, a.index);
+        const key = attKey(a.msgId, a.index);
+        if (name === undefined || pendingSaves.has(key)) return;
+        pendingSaves.set(key, name);
+        toWorker({ t: "openAttachment", msgId: a.msgId, index: a.index, purpose: "save" });
+        return;
+      }
+      case "setAutoKeep":
+        if (screen === "chats" && known.has(a.convId)) toWorker({ t: "setAutoKeep", convId: a.convId, on: a.on });
         return;
     }
   }
@@ -263,9 +344,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (state === "chats" || state === "link") shownContent = true;
     if (state !== "chats") {
       closeDialog();
-      known.clear();
-      groups.clear();
-      openConv = null;
+      forgetSession();
     }
     screen = state;
     renderer?.post({ t: "screen", screen: state });
@@ -283,9 +362,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "unlinked":
         shownContent = true; // force a fresh renderer for the next screen
         unlinkedNotice = true;
-        known.clear();
-        groups.clear();
-        openConv = null;
+        forgetSession();
         return;
       case "conversations":
         for (const c of e.items) {
@@ -301,6 +378,32 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "pairSas":
         if (screen !== "pair" || pairClosed) return;
         comparing = true;
+        renderer?.post(e);
+        return;
+      case "messages":
+        if (e.convId === openConv) {
+          for (const m of e.items) shownMsgs.set(m.id, new Map(m.attachments.map((x) => [x.index, x.fileName])));
+        }
+        renderer?.post(e);
+        return;
+      case "attachment": {
+        const { purpose, ...u } = e;
+        if (purpose === "save") {
+          const key = attKey(e.msgId, e.index);
+          if (!pendingSaves.has(key)) return;
+          const name = pendingSaves.get(key) ?? null;
+          pendingSaves.delete(key);
+          saveBytes(e.bytes, name);
+          return;
+        }
+        // Display: only for a message of the conversation the renderer shows (it
+        // cannot make a URL for a closed view); anything else is dropped.
+        if (shownAttachment(e.msgId, e.index) === undefined) return;
+        renderer?.post(u, [u.bytes]);
+        return;
+      }
+      case "attachmentError":
+        pendingSaves.delete(attKey(e.msgId, e.index));
         renderer?.post(e);
         return;
       case "pairState":
