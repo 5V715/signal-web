@@ -152,6 +152,31 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .body { white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
 .meta { margin-top: 2px; font-size: 11px; text-align: right; color: #5f6573; }
 .msg.out .meta { color: #dbe6fb; }
+/* attachments: a light card in either bubble colour (same palette as the rest) */
+.atts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 4px; }
+.tile {
+  background: #fff; color: #1b1d22; border: 1px solid #e3e5e9; border-radius: 12px; padding: 8px;
+  display: flex; flex-direction: column; gap: 6px; min-width: 200px;
+}
+.att-media { display: flex; }
+.att-preview, .att-box { width: 240px; max-width: 100%; aspect-ratio: 4 / 3; border-radius: 8px; background: #e9ebef; }
+.att-preview { height: auto; image-rendering: auto; }
+.att-img { display: block; max-width: 100%; max-height: 320px; border-radius: 8px; object-fit: contain; }
+.att-info { display: flex; flex-direction: column; gap: 2px; font-size: 13px; min-width: 0; }
+.att-name { font-weight: 600; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.att-meta { font-size: 12px; color: #5f6573; }
+.att-caption { white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.att-error { font-size: 12px; color: #a3261c; }
+.att-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.att-actions .secondary { height: 32px; padding: 0 12px; font-size: 13px; }
+.toggle {
+  margin-left: auto; flex: none; height: 32px; padding: 0 12px; border-radius: 10px; border: 1px solid #d6d9df;
+  background: #fff; color: #1b1d22; font-size: 13px;
+}
+.toggle.on { background: #e8effc; border-color: #1f5bd6; color: #16469f; font-weight: 600; }
+.toggle.on::before { content: "✓ " / ""; }
+.note.cap { margin: 12px 24px 0; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.note.cap[hidden] { display: none; }
 .link {
   border: 0; padding: 0; background: none; color: inherit; text-decoration: underline;
   font-size: inherit; overflow-wrap: anywhere; text-align: inherit;
