@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Attachment decryption (fact sheet section 1.3): blob = IV(16) || AES-256-CBC
+//! ciphertext (PKCS#7) || HMAC-SHA256(32) over IV || ciphertext; `digest` is the
+//! SHA-256 of the whole blob. Plaintext padding is not checked, only cut off.
+
+use aes::Aes256;
+use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+const IV_LEN: usize = 16;
+const MAC_LEN: usize = 32;
+
+/// Largest plaintext `size` we accept.
+pub const MAX_ATTACHMENT_BYTES: u32 = 50 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AttachmentError {
+    #[error("attachment is damaged")]
+    Damaged,
+    #[error("attachment is too large")]
+    TooLarge,
+}
+
+/// Verifies and decrypts a downloaded attachment blob, returning the first
+/// `size` plaintext bytes. Order: size cap, length sanity, digest, MAC, decrypt.
+pub fn decrypt_attachment(
+    blob: &[u8],
+    key: &[u8; 64],
+    digest: &[u8],
+    size: u32,
+) -> Result<Zeroizing<Vec<u8>>, AttachmentError> {
+    if size > MAX_ATTACHMENT_BYTES {
+        return Err(AttachmentError::TooLarge);
+    }
+    // IV + at least one cipher block + MAC; ciphertext is whole blocks.
+    if blob.len() < IV_LEN + 16 + MAC_LEN || !(blob.len() - IV_LEN - MAC_LEN).is_multiple_of(16) {
+        return Err(AttachmentError::Damaged);
+    }
+    if !bool::from(Sha256::digest(blob).as_slice().ct_eq(digest)) {
+        return Err(AttachmentError::Damaged);
+    }
+    let (signed, mac) = blob.split_at(blob.len() - MAC_LEN);
+    let mut hmac =
+        Hmac::<Sha256>::new_from_slice(&key[32..]).map_err(|_| AttachmentError::Damaged)?;
+    hmac.update(signed);
+    hmac.verify_slice(mac)
+        .map_err(|_| AttachmentError::Damaged)?;
+
+    let (iv, ct) = signed.split_at(IV_LEN);
+    let mut buf = Zeroizing::new(ct.to_vec());
+    let plain_len = cbc::Decryptor::<Aes256>::new((&key[..32]).into(), iv.into())
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|_| AttachmentError::Damaged)?
+        .len();
+    let size = size as usize;
+    if size > plain_len {
+        return Err(AttachmentError::Damaged);
+    }
+    buf.truncate(size);
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests;
