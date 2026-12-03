@@ -148,11 +148,20 @@ test("attachments_validate", () => {
   assert.deepEqual(parseWorkerEvent({ t: "conversations", items: [{ ...conv, autoKeep: true }] }),
     { t: "conversations", items: [{ ...conv, autoKeep: true }] });
 
+  // A blurHash over the core's 64 characters is dropped (null), not the message.
+  assert.equal(LIMITS.blurHash, 64);
+  const bh = (v) => parseWorkerEvent(messages([{ ...msg, attachments: [{ ...att, blurHash: v }] }])).items[0].attachments[0].blurHash;
+  assert.equal(bh("h".repeat(64)), "h".repeat(64));
+  assert.equal(bh("😀".repeat(64)), "😀".repeat(64), "counted in characters, as the core does");
+  assert.equal(bh("h".repeat(65)), null);
+  assert.equal(bh("x".repeat(LIMITS.title + 1)), null);
+  assert.equal(parseViewUpdate(messages([{ ...msg, attachments: [{ ...att, blurHash: "h".repeat(65) }] }])).items[0].attachments[0].blurHash, null);
+
   // Oversized.
   const long = "x".repeat(LIMITS.title + 1);
   const oversized = [
     [...max, { ...att, index: 32 }],
-    [{ ...att, contentType: long }], [{ ...att, fileName: long }], [{ ...att, blurHash: long }],
+    [{ ...att, contentType: long }], [{ ...att, fileName: long }],
     [{ ...att, caption: long }], [{ ...att, size: 2 ** 53 }], [{ ...att, width: Number.MAX_VALUE }],
   ];
   // Junk.

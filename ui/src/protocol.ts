@@ -199,6 +199,8 @@ export const LIMITS = Object.freeze({
   message: 2048,
   conversations: 10000,
   messages: 1000,
+  /** BlurHash characters (the core keeps at most 64; longer ones become null). */
+  blurHash: 64,
   /** Attachments per message (the core keeps at most 32). */
   attachments: 32,
   qrMin: 21,
@@ -240,6 +242,19 @@ function strOrNull(o: Rec, k: string, max: number): string | null | undefined {
   const v = own(o, k);
   if (v === null) return null;
   return typeof v === "string" && v.length <= max ? v : undefined;
+}
+
+/**
+ * `blurHash`: a string of at most LIMITS.blurHash characters (counted as the core
+ * counts them); a longer one becomes null (no preview); undefined if not a string or null.
+ */
+function blurHashOrNull(o: Rec): string | null | undefined {
+  const v = own(o, "blurHash");
+  if (v === null) return null;
+  if (typeof v !== "string") return undefined;
+  // Two UTF-16 units per character at most: a longer string cannot fit.
+  if (v.length > 2 * LIMITS.blurHash || Array.from(v).length > LIMITS.blurHash) return null;
+  return v;
 }
 
 function oneOf<T extends string>(o: Rec, k: string, allowed: readonly T[]): T | null {
@@ -342,7 +357,7 @@ export function parseAttachmentView(x: unknown): AttachmentView | null {
   const size = ts(o, "size");
   const width = ts(o, "width");
   const height = ts(o, "height");
-  const blurHash = strOrNull(o, "blurHash", LIMITS.title);
+  const blurHash = blurHashOrNull(o);
   const caption = strOrNull(o, "caption", LIMITS.title);
   const kept = bool(o, "kept");
   if (index === null || contentType === null || fileName === undefined || size === null || width === null ||
