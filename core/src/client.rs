@@ -1230,7 +1230,8 @@ where
     }
 
     /// Turn "keep media automatically" of conversation `conv_id` on or off
-    /// (emits `ConversationUpdated`). Fails with `NotFound` for an unknown
+    /// (emits `ConversationUpdated`); off also drops its pending queue
+    /// entries (a keep already running finishes). Fails with `NotFound` for an unknown
     /// conversation or a locked or unlinked client, `Network` if the vault
     /// write failed.
     pub async fn set_auto_keep(&self, conv_id: &str, on: bool) -> Result<(), KeepFailure> {

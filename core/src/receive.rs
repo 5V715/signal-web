@@ -516,7 +516,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// Set `auto_keep` of conversation `conv_id` (buffered; commit to make
-    /// it durable). `None` if there is no such conversation.
+    /// it durable). Turning it off also drops the conversation's pending
+    /// `keepq` entries (`keepq` is small and may be listed; each entry's
+    /// conversation comes from `msgidx`). `None` if there is no such
+    /// conversation.
     pub(crate) async fn set_auto_keep(
         &self,
         conv_id: &str,
@@ -532,6 +535,17 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if conv.auto_keep != on {
             conv.auto_keep = on;
             put_conversation(&self.store, &conv).await?;
+        }
+        if !on {
+            for (id, ()) in self.store.list::<()>(NS_KEEPQ).await? {
+                let Some((msg_id, _)) = crate::kept::parse_attachment_id(&id) else {
+                    continue;
+                };
+                let conv_of = self.store.get::<String>(NS_MSGIDX, msg_id).await?;
+                if conv_of.as_deref() == Some(conv_id) {
+                    self.store.delete(NS_KEEPQ, &id).await?;
+                }
+            }
         }
         Ok(Some(conv))
     }

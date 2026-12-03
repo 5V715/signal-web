@@ -1925,3 +1925,46 @@ fn decrypted_plaintext_is_zeroized_on_drop() {
     };
     zeroizing(&d.plaintext);
 }
+
+#[test]
+fn auto_keep_off_drops_the_conversations_queue_entries() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        rx.handle(&send(&a, &us, &text("hi", T0), T0).await, T0)
+            .await
+            .unwrap();
+        rx.set_auto_keep(&a.aci(), true).await.unwrap().unwrap();
+        let c = data(None, T0 + 1, vec![pointer(1), pointer(2)]);
+        rx.handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        // Another conversation's entry stays.
+        us.store
+            .put(NS_MSGIDX, "other.5", &"g:other".to_string())
+            .await
+            .unwrap();
+        us.store
+            .put(crate::kept::NS_KEEPQ, &attachment_id("other.5", 0), &())
+            .await
+            .unwrap();
+        let queued = || async {
+            let mut q: Vec<String> = us
+                .store
+                .list::<()>(crate::kept::NS_KEEPQ)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            q.sort();
+            q
+        };
+        assert_eq!(queued().await.len(), 3);
+        let conv = rx.set_auto_keep(&a.aci(), false).await.unwrap().unwrap();
+        assert!(!conv.auto_keep);
+        assert_eq!(queued().await, vec![attachment_id("other.5", 0)]);
+    });
+}
