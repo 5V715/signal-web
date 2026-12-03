@@ -2356,6 +2356,76 @@ fn connection_drop_stops_keep_queue_and_reconnects() {
     pool.run_until(client.lock());
 }
 
+#[test]
+fn keep_and_unkeep_emit_the_current_message() {
+    let (mut pool, e) = env();
+    let (client, _ids, _push, events) = auto_keep_setup(&mut pool, &e, KEPT_CAP_BYTES, &[]);
+    let (id, refs) = pool.run_until(store_with_attachments(&e, &client, 500, &[&sample(250, 5)]));
+    let conv = id.rsplit_once('.').unwrap().0.to_owned();
+    // A change to the stored message (a read sync) while the keep downloads.
+    let set_status = |pool: &mut LocalPool, status: crate::model::MessageStatus| {
+        let store = client.store().unwrap();
+        let mut m = pool
+            .run_until(crate::receive::get_message(&store, &conv, &id))
+            .unwrap()
+            .unwrap();
+        m.status = status;
+        pool.run_until(crate::receive::put_message(&store, &m))
+            .unwrap();
+    };
+    let last_update = |events: &Rc<RefCell<Vec<Value>>>| {
+        events
+            .borrow()
+            .iter()
+            .rev()
+            .find(|v| v["type"] == "messageUpdated")
+            .cloned()
+            .expect("messageUpdated")
+    };
+    let gate = Rc::new(Gate::default());
+    *e.world.cdn_gate.borrow_mut() = Some(gate.clone());
+    let result = Rc::new(RefCell::new(None));
+    let (c2, id2, r2) = (client.clone(), id.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.keep_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 1);
+    set_status(&mut pool, crate::model::MessageStatus::Read);
+    gate.release();
+    pool.run_until_stalled();
+    result.borrow_mut().take().unwrap().unwrap();
+    let up = last_update(&events);
+    assert_eq!(up["message"]["id"], id.as_str());
+    assert_eq!(up["message"]["status"], "read");
+    assert_eq!(up["message"]["attachments"][0]["kept"], true);
+
+    // Unkeep: the change lands while a chunk delete is held.
+    set_status(&mut pool, crate::model::MessageStatus::Delivered);
+    let aid = crate::kept::attachment_id(&id, 0);
+    let held = kept_key(&client, "kept", &crate::kept::chunk_key(&aid, 0));
+    *e.backend.gate.watch.borrow_mut() = Some((held, 0));
+    let (c2, id2, r2) = (client.clone(), id.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.unkeep_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get());
+    set_status(&mut pool, crate::model::MessageStatus::Read);
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    result.borrow_mut().take().unwrap().unwrap();
+    let up = last_update(&events);
+    assert_eq!(up["message"]["status"], "read");
+    assert_eq!(up["message"]["attachments"][0]["kept"], false);
+    drop(refs);
+    pool.run_until(client.lock());
+}
+
 // ---- Theme setting ----
 
 fn raw_theme(pool: &mut LocalPool, client: &C) -> Option<Vec<u8>> {

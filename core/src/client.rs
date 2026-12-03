@@ -1983,12 +1983,17 @@ where
         .map_err(|_| KeepFailure::Network)
     }
 
-    /// Emit `MessageUpdated` for `msg` with its current `kept` flags (when
-    /// connected).
+    /// Emit `MessageUpdated` for `msg` as stored now (re-read, so a receipt
+    /// or read sync stored during the keep is not overwritten in the UI),
+    /// with its current `kept` flags (when connected).
     async fn message_updated(&self, store: &EncryptedStore<B>, msg: &Message) {
         let sink = self.sink.borrow().clone();
         let Some(sink) = sink else { return };
-        if let Ok(view) = kept::message_view(store, msg).await {
+        let Ok(Some(current)) = crate::receive::get_message(store, &msg.conv_id, &msg.id).await
+        else {
+            return;
+        };
+        if let Ok(view) = kept::message_view(store, &current).await {
             emit(&sink, &Event::MessageUpdated { message: view });
         }
     }
