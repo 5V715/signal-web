@@ -96,7 +96,11 @@
 //! after each committed batch that queued something. `CapReached` drops the
 //! entry and emits `{"type":"keepCapReached"}` once per session; `Gone`,
 //! `Damaged`, `TooLarge` and a missing message drop it; `Network` keeps it
-//! for the next connection.
+//! for the next connection. When the connection ends, the keep in progress
+//! is abandoned (its download dropped, its chunks deleted, its entry kept),
+//! so the queue never holds up the reconnect. Every failed keep deletes
+//! what it may have written (see `Inner::keep_with`); after a lock that is
+//! left to the next keep or unkeep of the attachment.
 
 use crate::CoreError;
 use crate::account::{
@@ -1289,6 +1293,44 @@ where
     }
 }
 
+/// One open's share of a pending download. Dropped before the download
+/// finished (the open was abandoned) as its last waiter, it drops the
+/// download too, which closes its transport.
+struct Waiting<'a, B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
+    inner: &'a Inner<B, F, C>,
+    key: String,
+    download: Option<Shared<LocalBoxFuture<'static, OpenResult>>>,
+}
+
+impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Waiting<'_, B, F, C> {
+    async fn wait(&mut self) -> OpenResult {
+        let d = self.download.as_mut().expect("waited once");
+        let r = d.await;
+        self.download = None;
+        r
+    }
+}
+
+impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Drop for Waiting<'_, B, F, C> {
+    fn drop(&mut self) {
+        let Some(mine) = self.download.take() else {
+            return;
+        };
+        let mut pending = self.inner.pending.borrow_mut();
+        // Ours and the map's: nobody else waits for it.
+        let last = pending
+            .get(&self.key)
+            .is_some_and(|f| f.ptr_eq(&mine) && mine.strong_count() == Some(2));
+        let gone = if last {
+            pending.remove(&self.key)
+        } else {
+            None
+        };
+        drop(pending);
+        drop((mine, gone));
+    }
+}
+
 /// Wakes the auto-keep worker of a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeepWake {
@@ -1608,12 +1650,17 @@ where
             .entry(key.clone())
             .or_insert_with(|| {
                 self.clone()
-                    .fetch_attachment(key, r, stop.clone())
+                    .fetch_attachment(key.clone(), r, stop.clone())
                     .boxed_local()
                     .shared()
             })
             .clone();
-        let result = download.await;
+        let mut waiting = Waiting {
+            inner: self,
+            key,
+            download: Some(download),
+        };
+        let result = waiting.wait().await;
         if stale() {
             return Err(AttachmentFailure::NotFound);
         }
@@ -1623,8 +1670,9 @@ where
     /// The kept copy of attachment `index` of `msg_id`, if its index entry
     /// exists: read chunk by chunk by key (each evicted from the vault
     /// client's cache right after it was copied out), checked against the
-    /// index's size and SHA-256 (`Damaged` on any mismatch or missing
-    /// chunk). Never touches the CDN.
+    /// index's size, chunk count and SHA-256 (`Damaged` on any mismatch or
+    /// missing chunk). Never touches the CDN. A chunk missing because an
+    /// unkeep removed the index entry meanwhile means "not kept" (`None`).
     async fn kept_read(
         &self,
         msg_id: &str,
@@ -1649,6 +1697,9 @@ where
             .ok()
             .filter(|&n| n as u64 <= u64::from(MAX_ATTACHMENT_BYTES))
             .ok_or(AttachmentFailure::Damaged)?;
+        if chunks != chunk_count(size as u64, self.kept_chunk.get()) {
+            return Err(AttachmentFailure::Damaged);
+        }
         // Exact capacity: the buffer never reallocates, so no stray copies.
         let mut buf = Zeroizing::new(Vec::with_capacity(size));
         for n in 0..chunks {
@@ -1670,6 +1721,10 @@ where
             store.evict(NS_KEPT, &key);
             match got {
                 Ok(Some(())) if !overflow.get() => {}
+                // Unkept meanwhile (the index goes first): not kept.
+                Ok(None) if matches!(kept::get_index(&store, &id).await, Ok(None)) => {
+                    return Ok(None);
+                }
                 Ok(_) => return Err(AttachmentFailure::Damaged),
                 Err(_) => return Err(AttachmentFailure::Network),
             }
@@ -1685,8 +1740,30 @@ where
 
     /// See [`Client::keep_attachment`].
     async fn keep(self: &Rc<Self>, msg_id: &str, index: u32) -> Result<(), KeepFailure> {
+        self.keep_with(msg_id, index, &Signal::default()).await
+    }
+
+    /// [`Self::keep`], abandoned (`Network`) once `cancel` fires: a running
+    /// download is dropped at once (the auto-keep queue cancels at the end
+    /// of its connection).
+    ///
+    /// Cleanup: once the index entry is known to be absent, every failure
+    /// deletes this attachment's index entry and chunks (bounded by its
+    /// declared size) before returning. Not after a lock: nothing is written
+    /// then, and the leftover chunks (never an index entry) are overwritten
+    /// by the next keep or deleted by the next unkeep of that attachment.
+    /// An unreadable index entry is no cleanup case either (a complete copy
+    /// may exist).
+    async fn keep_with(
+        self: &Rc<Self>,
+        msg_id: &str,
+        index: u32,
+        cancel: &Signal,
+    ) -> Result<(), KeepFailure> {
         let stop = self.open_stop.borrow().clone();
-        let _keeping = self.keep_lock.lock().await;
+        let Some(_keeping) = unless_stopped(self.keep_lock.lock(), cancel).await else {
+            return Err(KeepFailure::Network);
+        };
         if stop.is_set() {
             return Err(KeepFailure::NotFound);
         }
@@ -1702,29 +1779,63 @@ where
             if existing.map_err(|_| KeepFailure::Network)?.is_some() {
                 return Ok(());
             }
-            if declared > u64::from(MAX_ATTACHMENT_BYTES) {
-                return Err(KeepFailure::TooLarge);
+        }
+        let result = self
+            .keep_absent(msg_id, index, &id, declared, &stop, cancel)
+            .await;
+        if result.is_err() && !stop.is_set() {
+            let cleaned = match self.store() {
+                Ok(store) => store.delete(NS_KEPT_INDEX, &id).await.is_ok(),
+                Err(_) => false,
+            };
+            if cleaned {
+                let _ = self.delete_chunks(&id, declared, 0, &stop).await;
             }
-            let total = kept::total_size(&store).await;
+        }
+        if result.is_ok()
+            && let Ok(store) = self.store()
+        {
+            self.message_updated(&store, &msg).await;
+        }
+        result
+    }
+
+    /// The keep of `id` whose index entry is absent: cap, download, chunks,
+    /// index entry.
+    async fn keep_absent(
+        self: &Rc<Self>,
+        msg_id: &str,
+        index: u32,
+        id: &str,
+        declared: u64,
+        stop: &Signal,
+        cancel: &Signal,
+    ) -> Result<(), KeepFailure> {
+        let check = || {
             if stop.is_set() {
-                return Err(KeepFailure::NotFound);
+                Err(KeepFailure::NotFound)
+            } else if cancel.is_set() {
+                Err(KeepFailure::Network)
+            } else {
+                Ok(())
             }
+        };
+        if declared > u64::from(MAX_ATTACHMENT_BYTES) {
+            return Err(KeepFailure::TooLarge);
+        }
+        {
+            let store = self.store().map_err(|_| KeepFailure::NotFound)?;
+            let total = kept::total_size(&store).await;
+            check()?;
             let total = total.map_err(|_| KeepFailure::Network)?;
             if total.saturating_add(declared) > self.kept_cap.get() {
                 return Err(KeepFailure::CapReached);
             }
         }
         // No store handle is held during the download.
-        let opened = match self.open(msg_id, index).await {
-            Ok(o) => o,
-            Err(f) => {
-                // Clean up what an earlier, interrupted keep may have left.
-                if !stop.is_set() {
-                    let _ = self.delete_chunks(&id, declared, 0, &stop).await;
-                }
-                return Err(f.into());
-            }
-        };
+        let opened = unless_stopped(self.open(msg_id, index), cancel).await;
+        check()?;
+        let opened = opened.ok_or(KeepFailure::Network)??;
         let store = self.store().map_err(|_| KeepFailure::NotFound)?;
         let bytes = &opened.bytes[..];
         let chunk = self.kept_chunk.get().max(1);
@@ -1733,10 +1844,8 @@ where
         for batch in bytes.chunks(chunk * KEPT_CHUNKS_PER_FLUSH) {
             let mut written = Vec::with_capacity(KEPT_CHUNKS_PER_FLUSH);
             for part in batch.chunks(chunk) {
-                if stop.is_set() {
-                    return Err(KeepFailure::NotFound);
-                }
-                let key = chunk_key(&id, n);
+                check()?;
+                let key = chunk_key(id, n);
                 store
                     .put_encoded(NS_KEPT, &key, part)
                     .await
@@ -1744,9 +1853,7 @@ where
                 written.push(key);
                 n += 1;
             }
-            if stop.is_set() {
-                return Err(KeepFailure::NotFound);
-            }
+            check()?;
             self.commit_then(&store, || {
                 for k in &written {
                     store.evict(NS_KEPT, k);
@@ -1762,14 +1869,13 @@ where
             content_type: opened.content_type.clone(),
         };
         drop(opened);
-        if stop.is_set() {
-            return Err(KeepFailure::NotFound);
-        }
+        check()?;
         let rec = rec.encode().map_err(|_| KeepFailure::Network)?;
         store
-            .put_encoded(NS_KEPT_INDEX, &id, &rec)
+            .put_encoded(NS_KEPT_INDEX, id, &rec)
             .await
             .map_err(|_| KeepFailure::Network)?;
+        // Past this point the keep completes: only a lock stops it.
         if stop.is_set() {
             return Err(KeepFailure::NotFound);
         }
@@ -1777,13 +1883,11 @@ where
         // evictions after each commit): none may stay cached.
         self.commit_then(&store, || {
             for n in 0..chunks {
-                store.evict(NS_KEPT, &chunk_key(&id, n));
+                store.evict(NS_KEPT, &chunk_key(id, n));
             }
         })
         .await
-        .map_err(|_| KeepFailure::Network)?;
-        self.message_updated(&store, &msg).await;
-        Ok(())
+        .map_err(|_| KeepFailure::Network)
     }
 
     /// See [`Client::unkeep_attachment`].
@@ -1816,7 +1920,8 @@ where
         Ok(())
     }
 
-    /// Delete chunks `0..max(had, chunks for declared size)` of `id`, commit
+    /// Delete chunks `0..max(had, chunks for declared size)` of `id` (at
+    /// most the chunks of [`MAX_ATTACHMENT_BYTES`]), commit
     /// (with any other buffered write) and evict them.
     async fn delete_chunks(
         &self,
@@ -1826,7 +1931,11 @@ where
         stop: &Signal,
     ) -> Result<(), KeepFailure> {
         let store = self.store().map_err(|_| KeepFailure::NotFound)?;
-        let n = had.max(chunk_count(declared, self.kept_chunk.get()));
+        let chunk = self.kept_chunk.get();
+        let max = u64::from(MAX_ATTACHMENT_BYTES);
+        let n = had
+            .max(chunk_count(declared.min(max), chunk))
+            .min(chunk_count(max, chunk));
         for k in 0..n {
             if stop.is_set() {
                 return Err(KeepFailure::NotFound);
@@ -1866,6 +1975,7 @@ where
         s: &Session<B>,
         mut wake: mpsc::UnboundedReceiver<KeepWake>,
         sink: &EventSink,
+        ended: &Signal,
     ) {
         let mut started = false;
         // `Network` failures of this connection: retried on the next one.
@@ -1875,23 +1985,25 @@ where
             while let Ok(w) = wake.try_recv() {
                 started |= w == KeepWake::QueueEmpty;
             }
-            if started && !self.work_keep_queue(s, &mut skip, sink).await {
+            if started && !self.work_keep_queue(s, &mut skip, sink, ended).await {
                 return;
             }
         }
     }
 
     /// Keep queued attachments one at a time until none is left to try.
-    /// `false` once locked or the vault failed (stop working).
+    /// `false` once locked, the vault failed or the connection `ended` (stop
+    /// working; a keep in progress is abandoned and its entry stays).
     async fn work_keep_queue(
         self: &Rc<Self>,
         s: &Session<B>,
         skip: &mut HashSet<String>,
         sink: &EventSink,
+        ended: &Signal,
     ) -> bool {
         let stop = self.open_stop.borrow().clone();
         loop {
-            if stop.is_set() {
+            if stop.is_set() || ended.is_set() {
                 return false;
             }
             let Ok(store) = self.store() else {
@@ -1912,7 +2024,8 @@ where
             };
             let drop_entry = match kept::parse_attachment_id(&id) {
                 None => true,
-                Some((msg_id, index)) => match self.keep(msg_id, index).await {
+                Some((msg_id, index)) => match self.keep_with(msg_id, index, ended).await {
+                    _ if ended.is_set() => return false,
                     Err(KeepFailure::Network) => {
                         skip.insert(id.clone());
                         false
@@ -2051,13 +2164,19 @@ where
         };
         self.chat.set(Some(chat.clone()));
         let finished = Signal::default();
-        // The keep worker ends once `serve` returned (its sender dropped).
+        // Fired when `serve` returned: the keep worker drops the keep in
+        // progress (and its download) and ends, so a long queue never holds
+        // up the reconnect.
+        let served = Signal::default();
         let (wake_tx, wake_rx) = mpsc::unbounded();
         let tasks = async {
             futures::future::join3(
                 self.after_connect(s, &chat),
-                self.serve(s, &chat, incoming, sink, wake_tx),
-                self.keep_worker(s, wake_rx, sink),
+                async {
+                    self.serve(s, &chat, incoming, sink, wake_tx).await;
+                    served.fire();
+                },
+                self.keep_worker(s, wake_rx, sink, &served),
             )
             .await;
             finished.fire();
