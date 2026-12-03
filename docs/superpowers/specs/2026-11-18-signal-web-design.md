@@ -84,7 +84,7 @@ the pinned key.
 - **Transport**: `tls::TlsStream` wraps `rustls::ClientConnection` in a sans-IO
   shape; on wasm a driver binds it to a browser `WebSocket` to the relay. Root
   of trust: Signal's CA (`signal.cer` from libsignal) for `chat.signal.org`,
-  and the public roots libsignal uses for the CDNs. TLS 1.3 only.
+  and the same pinned Signal root for the CDN hosts (resolved 2026-12-03, signal-facts D1). TLS 1.3 only.
 - **HTTP/WebSocket**: minimal HTTP/1.1 client (CDN downloads, upgrade
   handshake) and RFC 6455 framing — sans-IO, unit tested natively.
 - **Chat protocol**: `WebSocketMessage` request/response multiplexing

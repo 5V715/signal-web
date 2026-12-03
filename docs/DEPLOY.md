@@ -222,7 +222,9 @@ as many mailboxes. Mailbox-only settings keep their built-in values: an
 unpaired mailbox expires after 60 s, at most 32 wait unpaired, frames are
 capped at 64 KiB. Tunnel destinations are fixed: `chat.signal.org`,
 `cdn.signal.org`, `cdn2.signal.org`, `cdn3.signal.org`, `storage.signal.org`,
-port 443; private IP addresses are refused.
+port 443; private IP addresses are refused. Media on demand (M2a) needs
+nothing new to deploy: the allowlist already includes the three CDN hosts, and
+no new setting, port or header is involved.
 
 ### `RELAY_TRUST_PROXY` is for exactly one proxy hop
 

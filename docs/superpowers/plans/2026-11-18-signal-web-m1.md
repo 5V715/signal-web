@@ -109,7 +109,7 @@ Physical key = `ns_tag(16 bytes HMAC(ns)) || HMAC(ns||0x00||key)`; value = nonce
 
 **Files:** `core/src/net/tls.rs`, `core/res/signal.cer`.
 
-**Interfaces:** Produces `TlsStream::new(host:&str, roots:Roots)->Result<Self>`, `Roots::{Signal, Public}`, `feed_network(&mut self,&[u8])->Result<()>`, `take_network()->Vec<u8>`, `write_app(&[u8])`, `read_app()->Vec<u8>`, `is_handshaking()->bool`. `Roots::Public` uses `webpki-roots`.
+**Interfaces:** Produces `TlsStream::new(host:&str, roots:Roots)->Result<Self>`, `Roots::{Signal, Public}` (M2a later removed `Public`; the CDN hosts use `Signal`), `feed_network(&mut self,&[u8])->Result<()>`, `take_network()->Vec<u8>`, `write_app(&[u8])`, `read_app()->Vec<u8>`, `is_handshaking()->bool`. `Roots::Public` uses `webpki-roots`.
 
 - [ ] Tests (rustls test server with `rcgen` CA, in-memory pipe): `handshake_and_echo_with_trusted_ca`, `rejects_untrusted_ca`, `rejects_tls12_only_server`, `signal_root_parses`.
 - [ ] Implement with `rustls::ClientConnection` (ring provider, TLS 1.3 only). Tests pass. Commit.

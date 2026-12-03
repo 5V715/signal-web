@@ -28,11 +28,28 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: 
       return w;
     },
     mountRenderer(onAction) {
-      const r = { got: [], destroyed: false, act: (a) => onAction(a), post: (u) => r.got.push(u), destroy: () => { r.destroyed = true; } };
+      const r = {
+        got: [], transfers: [], destroyed: false, act: (a) => onAction(a),
+        post: (u, transfer) => { r.got.push(u); r.transfers.push(transfer); },
+        destroy: () => { r.destroyed = true; },
+        inert: false, setInert: (on) => { r.inert = on; },
+      };
       env.renderers.push(r);
       return r;
     },
     openWindow: (u) => env.opened.push(u),
+    blobs: [], revoked: [], clicks: [],
+    objectUrls: {
+      create: (b) => { env.blobs.push(b); return "blob:shell/" + env.blobs.length; },
+      revoke: (u) => env.revoked.push(u),
+    },
+  };
+  // Record clicks on the download anchors the shell creates.
+  const create = document.createElement.bind(document);
+  document.createElement = (name) => {
+    const el = create(name);
+    if (name === "a") el.click = () => env.clicks.push({ href: el.getAttribute("href"), download: el.getAttribute("download"), attached: el.isConnected, revokedBefore: env.revoked.length });
+    return el;
   };
   return env;
 }
@@ -147,7 +164,7 @@ test("pair_events_reach_the_renderer_only_on_the_pair_screen", async () => {
   w.emit({ t: "pairSas", sas: "123456" });
   w.emit({ t: "pairSas", sas: "12345x" }); // invalid: dropped
   w.emit({ t: "pairState", state: "awaitingApproval" });
-  assert.deepEqual(r.got.slice(1).map((u) => u.t === "screen" ? "screen:" + u.screen : u.t === "pairState" ? "pairState:" + u.state : u.t), [
+  assert.deepEqual(r.got.slice(1).filter((u) => u.t !== "theme").map((u) => u.t === "screen" ? "screen:" + u.screen : u.t === "pairState" ? "pairState:" + u.state : u.t), [
     "screen:pair", "pairState:pairing", "pairOffer", "pairSas", "pairState:awaitingApproval",
   ]);
   w.emit({ t: "state", state: "chats" });
@@ -167,7 +184,7 @@ test("invalid_actions_are_dropped_by_the_shell", async () => {
     { t: "sendText", convId: "c" }, { t: "openConversation", id: 1 }, { t: "eval", code: "1" },
     { t: "submitPassphrase", value: "pw" }]) r.act(bad);
   assert.deepEqual(w.sent, []);
-  w.emit({ t: "conversations", items: [{ id: "c1", kind: "direct", title: "A", lastTs: 1, unread: 0 }] });
+  w.emit({ t: "conversations", items: [{ id: "c1", kind: "direct", title: "A", lastTs: 1, unread: 0, autoKeep: false }] });
   r.act({ t: "openConversation", id: "c1" });
   r.act({ t: "sendText", convId: "c1", text: "hi" });
   r.act({ t: "loadMore", convId: "c1", before: 5 });
@@ -257,7 +274,7 @@ test("non_http_links_are_refused", async () => {
   assert.deepEqual(env.opened, []);
 });
 
-const convs = (...ids) => ({ t: "conversations", items: ids.map((id) => ({ id, kind: "direct", title: id, lastTs: 1, unread: 0 })) });
+const convs = (...ids) => ({ t: "conversations", items: ids.map((id) => ({ id, kind: "direct", title: id, lastTs: 1, unread: 0, autoKeep: false })) });
 
 test("actions_for_unknown_conversations_are_dropped", async () => {
   const env = fakeEnv();
@@ -333,6 +350,7 @@ test("unlinked_shows_notice_on_the_fresh_pair_screen", async () => {
   const fresh = env.renderers[1];
   assert.deepEqual(fresh.got, [
     { t: "release", version: 7, channel: "release", signer: SIG },
+    { t: "theme", mode: "light", setting: "system" },
     { t: "screen", screen: "pair" },
     { t: "notice", notice: "unlinked" },
   ]);
@@ -347,7 +365,7 @@ test("send_to_a_group_is_dropped_in_m1", async () => {
   const [w] = env.workers;
   const [r] = env.renderers;
   w.emit({ t: "state", state: "chats" });
-  w.emit({ t: "conversations", items: [{ id: "g:abc", kind: "group", title: "Team", lastTs: 1, unread: 0 }] });
+  w.emit({ t: "conversations", items: [{ id: "g:abc", kind: "group", title: "Team", lastTs: 1, unread: 0, autoKeep: false }] });
   r.act({ t: "openConversation", id: "g:abc" });
   r.act({ t: "sendText", convId: "g:abc", text: "hi" });
   assert.deepEqual(w.sent, [{ t: "openConversation", convId: "g:abc" }]);
@@ -365,7 +383,7 @@ test("disconnect_returns_to_pair_screen_and_clears_state_in_the_shell", async ()
   w.emit({ t: "pairState", state: "closed", reason: "terminated" });
   assert.ok(env.renderers[0].destroyed, "the renderer that held the chats is discarded");
   const fresh = env.renderers.at(-1);
-  assert.deepEqual(fresh.got.slice(1), [
+  assert.deepEqual(fresh.got.slice(2), [
     { t: "screen", screen: "pair" }, { t: "pairState", state: "closed", reason: "terminated" },
   ]);
   // nothing from the old session is addressable any more
@@ -405,4 +423,514 @@ test("a_refusal_recorded_before_this_page_loaded_is_shown_on_the_first_mount", a
   const env = fakeEnv({ integrity: async () => ({ version: 7, channel: "release", signer: SIG, refused: why }) });
   await S.startShell(env);
   assert.deepEqual(env.renderers[0].got.slice(0, 2), [{ t: "release", version: 7, channel: "release", signer: SIG }, { t: "buildRefused", ...why }]);
+});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const att = (index, fileName) => ({ index, contentType: "image/png", fileName, size: 3, width: 1, height: 1, blurHash: null, caption: null, kept: false });
+const msgWith = (id, convId, ...atts) => ({ id, convId, sender: "a", ts: 1, body: "", outgoing: false, status: "received", attachments: atts });
+
+/** Chats screen with conversations c and d known, c open, message m1 shown with one attachment per name. */
+async function chatWithAttachments(...names) {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c", "d"));
+  r.act({ t: "openConversation", id: "c" });
+  const atts = (names.length ? names : ["photo.png", null, "c.bin", "d.bin", "e.bin", "f.bin"]).map((n, i) => att(i, n));
+  w.emit({ t: "messages", convId: "c", items: [msgWith("m1", "c", ...atts)], append: false });
+  w.sent.length = 0;
+  return { env, w, r };
+}
+
+const bytesEvent = (purpose, over = {}) =>
+  ({ t: "attachment", msgId: "m1", index: 0, contentType: "image/png", bytes: Uint8Array.from([1, 2, 3]).buffer, purpose, ...over });
+const saveDialog = (env) => env.doc.querySelector("[role=dialog][aria-labelledby=save-title]");
+const click = (env, el) => el.dispatchEvent(new env.doc.defaultView.Event("click"));
+
+test("shell save sanitizes file name and revokes the URL", async () => {
+  const cases = [
+    ["photo.png", "photo.png"],
+    // Right-to-left override (Task 6 review): shown as "invoiceexe.jpg", really an .exe.
+    ["invoice\u202Egpj.exe", "invoicegpj.exe"],
+    ["../../etc/passwd", "etcpasswd"],
+    ["C:\\Windows\\evil.bat", "CWindowsevil.bat"],
+    ['a*b?c"d<e>f|g.txt', "abcdefg.txt"],
+    ["a\u0000b\u0007c\u001Fd\u007Fe\u0085f\u009Fg.txt", "abcdefg.txt"],
+    ["\u061Cx\u200Ey\u200Fz\u202A\u202B\u202C\u202D\u2066\u2067\u2068\u2069.pdf", "xyz.pdf"],
+    ["  spaced.txt \n", "spaced.txt"],
+    ["..", "attachment"],
+    [".bashrc", "bashrc"],
+    ["x.exe.", "x.exe"],
+    [" . x.exe . ", "x.exe"],
+    ["\u202E", "attachment"],
+    ["/", "attachment"],
+    ["   ", "attachment"],
+    [null, "attachment"],
+    ["x".repeat(300) + ".jpeg", "x".repeat(115) + ".jpeg"],
+    ["y".repeat(300), "y".repeat(120)],
+    ["z".repeat(300) + ".not-alnum!", ("z".repeat(300) + ".not-alnum!").slice(0, 120)],
+  ];
+  for (const [raw, want] of cases) {
+    assert.equal(S.saveFileName(raw), want, JSON.stringify(raw));
+  }
+  assert.equal(S.saveFileName("😀".repeat(200)).length, 240, "never cuts a surrogate pair");
+  assert.ok(Array.from(S.saveFileName("a" + "😀".repeat(200))).every((c) => c.length === 2 || c === "a"));
+
+  // End to end: the RTL name is sanitized, the bytes are saved by the shell, the URL revoked.
+  const { env, w, r } = await chatWithAttachments("invoice\u202Egpj.exe");
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  assert.deepEqual(w.sent, [{ t: "openAttachment", msgId: "m1", index: 0, purpose: "save" }]);
+  w.emit(bytesEvent("save"));
+  assert.equal(saveDialog(env).querySelector("p.file").textContent, "Save \u201Cinvoicegpj.exe\u201D (3 B)?");
+  await sleep(S.LINK_OPEN_DELAY_MS + 50);
+  click(env, saveDialog(env).querySelector("button.save"));
+  assert.equal(env.blobs.length, 1);
+  assert.deepEqual([...new Uint8Array(await env.blobs[0].arrayBuffer())], [1, 2, 3]);
+  assert.deepEqual(env.clicks, [{ href: "blob:shell/1", download: "invoicegpj.exe", attached: false, revokedBefore: 0 }],
+    "a detached anchor, clicked before the URL is revoked");
+  assert.equal(S.SAVE_REVOKE_MS, 1000);
+  await sleep(S.SAVE_REVOKE_MS / 2);
+  assert.deepEqual(env.revoked, [], "the URL lives on briefly for the download");
+  await sleep(S.SAVE_REVOKE_MS / 2 + 50);
+  assert.deepEqual(env.revoked, ["blob:shell/1"]);
+  assert.equal(env.doc.querySelector("a"), null, "nothing left in the page");
+  assert.equal(saveDialog(env), null);
+  // An unrequested save (or a repeat) does nothing.
+  w.emit(bytesEvent("save"));
+  w.emit(bytesEvent("save", { index: 1 }));
+  assert.equal(saveDialog(env), null);
+  assert.equal(env.clicks.length, 1);
+});
+
+test("save_url_is_revoked_even_if_the_click_throws", async () => {
+  const { env, w, r } = await chatWithAttachments();
+  const create = env.doc.createElement;
+  env.doc.createElement = (n) => {
+    const el = create(n);
+    if (n === "a") el.click = () => { throw new Error("blocked"); };
+    return el;
+  };
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  w.emit(bytesEvent("save"));
+  await sleep(S.LINK_OPEN_DELAY_MS + 50);
+  const save = saveDialog(env).querySelector("button.save");
+  // linkedom reports listener errors; call the handler path through dispatch and ignore the throw.
+  try { click(env, save); } catch { /* the click's error */ }
+  await sleep(S.SAVE_REVOKE_MS + 50);
+  assert.deepEqual(env.revoked, ["blob:shell/1"]);
+});
+
+test("save requires a shell confirmation click", async () => {
+  const { env, w, r } = await chatWithAttachments();
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  w.emit(bytesEvent("save"));
+  const dlg = saveDialog(env);
+  assert.ok(dlg, "the shell asks first");
+  assert.equal(env.blobs.length, 0, "nothing saved before the click");
+  assert.equal(env.clicks.length, 0);
+  const save = dlg.querySelector("button.save");
+  assert.equal(save.disabled, true, "no click-through");
+  click(env, save);
+  assert.equal(env.clicks.length, 0, "early click ignored");
+  await sleep(S.LINK_OPEN_DELAY_MS + 50);
+  // The renderer cannot press it: no action of its own saves.
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "confirmSas" });
+  assert.equal(env.clicks.length, 0);
+  click(env, save);
+  assert.equal(env.clicks.length, 1);
+  assert.equal(env.clicks[0].download, "photo.png");
+  assert.equal(saveDialog(env), null);
+  click(env, save); // a second click on the closed dialog
+  assert.equal(env.clicks.length, 1);
+});
+
+test("cancel discards the bytes", async () => {
+  for (const how of ["cancel", "escape", "lock"]) {
+    const { env, w, r } = await chatWithAttachments();
+    r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+    w.emit(bytesEvent("save"));
+    const dlg = saveDialog(env);
+    const save = dlg.querySelector("button.save");
+    if (how === "cancel") click(env, dlg.querySelector("button.cancel"));
+    if (how === "escape") {
+      const ev = new env.doc.defaultView.Event("keydown");
+      ev.key = "Escape";
+      env.doc.querySelector(".overlay").dispatchEvent(ev);
+    }
+    if (how === "lock") w.emit({ t: "state", state: "pair" });
+    assert.equal(saveDialog(env), null, how);
+    await sleep(S.LINK_OPEN_DELAY_MS + 50);
+    click(env, save); // a stale button from the closed dialog
+    assert.equal(env.blobs.length, 0, how);
+    assert.equal(env.clicks.length, 0, how);
+    if (how !== "lock") {
+      // The same file can be asked for again.
+      r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+      assert.deepEqual(w.sent.at(-1), { t: "openAttachment", msgId: "m1", index: 0, purpose: "save" }, how);
+    }
+  }
+});
+
+test("second save request while a dialog is open is dropped", async () => {
+  const { env, w, r } = await chatWithAttachments();
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "saveAttachment", msgId: "m1", index: 1 }); // first one still in flight
+  assert.equal(w.sent.length, 1);
+  w.emit(bytesEvent("save"));
+  r.act({ t: "saveAttachment", msgId: "m1", index: 1 });
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  assert.equal(w.sent.length, 1, "nothing asked while the dialog is open");
+  assert.equal(env.doc.querySelectorAll("[role=dialog]").length, 1);
+  // A link dialog cannot replace it either.
+  r.act({ t: "openLink", url: "https://example.org/" });
+  assert.equal(env.doc.querySelectorAll("[role=dialog]").length, 1);
+  assert.ok(saveDialog(env));
+  // Save bytes arriving while another dialog is open are dropped, not queued.
+  click(env, saveDialog(env).querySelector("button.cancel"));
+  r.act({ t: "openLink", url: "https://example.org/" });
+  r.act({ t: "saveAttachment", msgId: "m1", index: 1 });
+  w.emit(bytesEvent("save", { index: 1 }));
+  assert.equal(saveDialog(env), null);
+  assert.equal(env.clicks.length, 0);
+});
+
+test("save bytes are wiped once saved, cancelled or dropped", async () => {
+  const zeroed = (b) => new Uint8Array(b).every((x) => x === 0);
+  // Saved: the Blob keeps its own copy, the shell's buffer is wiped.
+  {
+    const { env, w, r } = await chatWithAttachments();
+    r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+    const e = bytesEvent("save");
+    w.emit(e);
+    assert.equal(zeroed(e.bytes), false, "kept while the dialog is open");
+    await sleep(S.LINK_OPEN_DELAY_MS + 50);
+    click(env, saveDialog(env).querySelector("button.save"));
+    assert.deepEqual([...new Uint8Array(await env.blobs[0].arrayBuffer())], [1, 2, 3]);
+    assert.ok(zeroed(e.bytes), "saved");
+  }
+  // Cancel, Escape, a lock.
+  for (const how of ["cancel", "escape", "lock"]) {
+    const { env, w, r } = await chatWithAttachments();
+    r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+    const e = bytesEvent("save");
+    w.emit(e);
+    const dlg = saveDialog(env);
+    if (how === "cancel") click(env, dlg.querySelector("button.cancel"));
+    if (how === "escape") {
+      const ev = new env.doc.defaultView.Event("keydown");
+      ev.key = "Escape";
+      env.doc.querySelector(".overlay").dispatchEvent(ev);
+    }
+    if (how === "lock") w.emit({ t: "state", state: "pair" });
+    assert.ok(zeroed(e.bytes), how);
+  }
+  // Dropped: bytes arriving while another dialog is open, or not asked for.
+  {
+    const { env, w, r } = await chatWithAttachments();
+    r.act({ t: "saveAttachment", msgId: "m1", index: 1 });
+    r.act({ t: "openLink", url: "https://example.org/" });
+    const e = bytesEvent("save", { index: 1 });
+    w.emit(e);
+    assert.equal(saveDialog(env), null);
+    assert.ok(zeroed(e.bytes), "dropped under another dialog");
+    const u = bytesEvent("save", { index: 2 });
+    w.emit(u);
+    assert.ok(zeroed(u.bytes), "unrequested");
+  }
+});
+
+test("attachment for a save never reaches the renderer", async () => {
+  const { env, w, r } = await chatWithAttachments();
+  r.act({ t: "saveAttachment", msgId: "m1", index: 1 });
+  const n = r.got.length;
+  w.emit(bytesEvent("save", { index: 1 }));
+  await sleep(S.LINK_OPEN_DELAY_MS + 50);
+  click(env, saveDialog(env).querySelector("button.save"));
+  assert.equal(r.got.length, n, "no update at all for the save");
+  assert.ok(!r.got.some((u) => u.t === "attachment"));
+  assert.equal(env.clicks.length, 1);
+  assert.equal(env.clicks[0].download, "attachment", "no file name: the fallback");
+  assert.ok(!JSON.stringify(r.got).includes("blob:"), "the URL stays in the shell");
+  // Save bytes the shell did not ask for are not displayed either.
+  w.emit(bytesEvent("save"));
+  assert.equal(r.got.length, n);
+  // Errors carry no bytes and reach the renderer.
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  w.emit({ t: "attachmentError", msgId: "m1", index: 0, code: "gone" });
+  assert.deepEqual(r.got.at(-1), { t: "attachmentError", msgId: "m1", index: 0, code: "gone" });
+  w.emit(bytesEvent("save"));
+  assert.equal(saveDialog(env), null, "the failed save is no longer pending");
+});
+
+test("late_save_after_lock_is_dropped", async () => {
+  const { env, w, r } = await chatWithAttachments();
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  w.emit(bytesEvent("save"));
+  assert.equal(saveDialog(env), null);
+  w.emit({ t: "state", state: "chats" });
+  w.emit(bytesEvent("save"));
+  assert.equal(saveDialog(env), null, "a save asked for before the lock never completes");
+  assert.equal(env.blobs.length, 0);
+});
+
+test("attachment_bytes_for_display_reach_only_the_open_conversation", async () => {
+  const { env, w, r } = await chatWithAttachments();
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  assert.deepEqual(w.sent, [{ t: "openAttachment", msgId: "m1", index: 0, purpose: "view" }]);
+  const e = bytesEvent("view");
+  const buf = e.bytes;
+  w.emit(e);
+  const u = r.got.at(-1);
+  assert.deepEqual(Object.keys(u).sort(), ["bytes", "contentType", "index", "msgId", "t"], "the purpose stays in the shell");
+  assert.equal(u.bytes, buf, "the same buffer, moved on");
+  assert.deepEqual(r.transfers.at(-1), [buf], "transferred to the renderer");
+  assert.equal(env.blobs.length, 0, "nothing saved");
+  assert.equal(saveDialog(env), null);
+  // Bytes nobody asked for (or a repeat) are dropped.
+  const n0 = r.got.length;
+  w.emit(bytesEvent("view"));
+  assert.equal(r.got.length, n0);
+
+  // Another conversation opened: bytes and errors for the old one are dropped.
+  r.act({ t: "openAttachment", msgId: "m1", index: 1 });
+  r.act({ t: "openAttachment", msgId: "m1", index: 2 });
+  r.act({ t: "openConversation", id: "d" });
+  const n = r.got.length;
+  w.emit(bytesEvent("view", { index: 1 }));
+  w.emit({ t: "attachmentError", msgId: "m1", index: 2, code: "network" });
+  w.emit(bytesEvent("view", { msgId: "zz" }));
+  assert.equal(r.got.length, n);
+  // A message announced for a conversation that is not open is not addressable.
+  w.emit({ t: "messages", convId: "c", items: [msgWith("m2", "c", att(0, "x"))], append: true });
+  w.sent.length = 0;
+  r.act({ t: "openAttachment", msgId: "m2", index: 0 });
+  assert.deepEqual(w.sent, []);
+});
+
+test("duplicate and excess openAttachment requests are not forwarded", async () => {
+  const { env, w, r } = await chatWithAttachments();
+  assert.equal(S.MAX_ATTACHMENTS_IN_FLIGHT, 4);
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 }); // duplicate in flight
+  assert.equal(w.sent.length, 1);
+  assert.ok(!r.got.some((u) => u.t === "attachmentError"), "a duplicate is dropped silently");
+  r.act({ t: "openAttachment", msgId: "m1", index: 1 });
+  r.act({ t: "saveAttachment", msgId: "m1", index: 2 }); // saves count too
+  r.act({ t: "openAttachment", msgId: "m1", index: 3 });
+  assert.equal(w.sent.length, 4);
+  r.act({ t: "openAttachment", msgId: "m1", index: 4 });
+  r.act({ t: "openAttachment", msgId: "m1", index: 5 });
+  assert.equal(w.sent.length, 4, "the cap holds");
+  assert.deepEqual(r.got.slice(-2), [
+    { t: "attachmentError", msgId: "m1", index: 4, code: "network" },
+    { t: "attachmentError", msgId: "m1", index: 5, code: "network" },
+  ], "the renderer may retry");
+  // An answer (bytes or error) frees the slot.
+  w.emit(bytesEvent("view"));
+  r.act({ t: "openAttachment", msgId: "m1", index: 4 });
+  assert.deepEqual(w.sent.at(-1), { t: "openAttachment", msgId: "m1", index: 4, purpose: "view" });
+  w.emit({ t: "attachmentError", msgId: "m1", index: 1, code: "gone" });
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  assert.equal(w.sent.length, 6);
+  r.act({ t: "openAttachment", msgId: "m1", index: 5 });
+  assert.equal(w.sent.length, 6);
+  // A lock frees every slot.
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  const fresh = env.renderers.at(-1);
+  fresh.act({ t: "openConversation", id: "c" });
+  w.emit({ t: "messages", convId: "c", items: [msgWith("m1", "c", ...[0, 1, 2, 3].map((i) => att(i, null)))], append: false });
+  w.sent.length = 0;
+  for (const index of [0, 1, 2, 3]) fresh.act({ t: "openAttachment", msgId: "m1", index });
+  assert.equal(w.sent.length, 4);
+});
+
+test("attachment_actions_are_checked_by_the_shell", async () => {
+  const { env, w, r } = await chatWithAttachments("photo.png", null);
+  // Unknown message, index past the message's attachments, invalid shapes: dropped.
+  for (const a of [
+    { t: "openAttachment", msgId: "nope", index: 0 }, { t: "keepAttachment", msgId: "m1", index: 2 },
+    { t: "unkeepAttachment", msgId: "m1", index: 31 }, { t: "saveAttachment", msgId: "m1", index: 5 },
+    { t: "openAttachment", msgId: "m1", index: 99 }, { t: "openAttachment", msgId: "m1", index: 0, purpose: "save" },
+    { t: "setAutoKeep", convId: "attacker", on: true }, { t: "setAutoKeep", convId: "c", on: "yes" },
+  ]) {
+    r.act(a);
+  }
+  assert.deepEqual(w.sent, [{ t: "openAttachment", msgId: "m1", index: 0, purpose: "view" }],
+    "a purpose from the renderer is ignored: an open is always for display");
+  w.sent.length = 0;
+  r.act({ t: "keepAttachment", msgId: "m1", index: 1 });
+  r.act({ t: "unkeepAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "setAutoKeep", convId: "c", on: true });
+  r.act({ t: "setAutoKeep", convId: "d", on: false });
+  assert.deepEqual(w.sent, [
+    { t: "keepAttachment", msgId: "m1", index: 1 }, { t: "unkeepAttachment", msgId: "m1", index: 0 },
+    { t: "setAutoKeep", convId: "c", on: true }, { t: "setAutoKeep", convId: "d", on: false },
+  ]);
+  w.emit({ t: "keepCapReached" });
+  assert.deepEqual(r.got.at(-1), { t: "keepCapReached" });
+  // After a lock nothing is addressable.
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  const fresh = env.renderers.at(-1);
+  assert.notEqual(fresh, r);
+  w.sent.length = 0;
+  fresh.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  fresh.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  assert.deepEqual(w.sent, []);
+});
+
+test("the renderer is inert while a shell dialog is open", async () => {
+  const { env, w, r } = await chatWithAttachments();
+  const esc = () => {
+    const ev = new env.doc.defaultView.Event("keydown");
+    ev.key = "Escape";
+    env.doc.querySelector(".overlay").dispatchEvent(ev);
+  };
+  // Link dialog: Cancel, Escape, Open.
+  for (const close of [() => click(env, env.doc.querySelector("button.cancel")), esc]) {
+    r.act({ t: "openLink", url: "https://example.org/" });
+    assert.equal(r.inert, true);
+    close();
+    assert.equal(r.inert, false);
+  }
+  r.act({ t: "openLink", url: "https://example.org/" });
+  assert.equal(r.inert, true);
+  await sleep(S.LINK_OPEN_DELAY_MS + 50);
+  click(env, env.doc.querySelector("button.open"));
+  assert.equal(r.inert, false);
+  // Save dialog: Save, Cancel, Escape.
+  for (const close of ["save", "cancel", "escape"]) {
+    r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+    w.emit(bytesEvent("save"));
+    assert.equal(r.inert, true, close);
+    if (close === "escape") esc();
+    else {
+      if (close === "save") await sleep(S.LINK_OPEN_DELAY_MS + 50);
+      click(env, saveDialog(env).querySelector("button." + close));
+    }
+    assert.equal(r.inert, false, close);
+    assert.equal(saveDialog(env), null);
+  }
+  // A lock closes the dialog with the renderer that showed it; the fresh one is not inert.
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  w.emit(bytesEvent("save"));
+  assert.equal(r.inert, true);
+  w.emit({ t: "state", state: "pair" });
+  assert.ok(r.destroyed);
+  const fresh = env.renderers.at(-1);
+  assert.notEqual(fresh, r);
+  assert.equal(fresh.inert, false);
+  assert.equal(saveDialog(env), null);
+});
+
+/** A fake `prefers-color-scheme: dark` media query. */
+function fakeScheme(dark = false) {
+  const fns = [];
+  return {
+    dark: () => dark,
+    onChange: (fn) => fns.push(fn),
+    set(v) { dark = v; for (const fn of fns) fn(); },
+    listeners: () => fns.length,
+  };
+}
+const themeOf = (env) => env.doc.documentElement.getAttribute("data-theme");
+const themes = (r) => r.got.filter((u) => u.t === "theme");
+
+test("system theme follows prefers-color-scheme changes", async () => {
+  const env = fakeEnv();
+  env.systemTheme = fakeScheme(false);
+  await S.startShell(env);
+  const [r] = env.renderers;
+  assert.equal(themeOf(env), "light");
+  assert.deepEqual(themes(r), [{ t: "theme", mode: "light", setting: "system" }], "sent on mount");
+  assert.equal(env.systemTheme.listeners(), 1);
+  env.systemTheme.set(true);
+  assert.equal(themeOf(env), "dark");
+  assert.deepEqual(themes(r).at(-1), { t: "theme", mode: "dark", setting: "system" });
+  env.systemTheme.set(true); // no change: nothing new
+  assert.equal(themes(r).length, 2);
+  env.systemTheme.set(false);
+  assert.equal(themeOf(env), "light");
+  assert.deepEqual(themes(r).at(-1), { t: "theme", mode: "light", setting: "system" });
+});
+
+test("theme applies before unlock, including the shell's own screens", async () => {
+  const env = fakeEnv({ lock: false });
+  env.systemTheme = fakeScheme(true);
+  await S.startShell(env);
+  assert.equal(themeOf(env), "dark", "the other-tab card follows the system");
+});
+
+test("stored dark overrides a light system", async () => {
+  const env = fakeEnv();
+  env.systemTheme = fakeScheme(false);
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "pair" });
+  // Before unlock the stored setting cannot apply (nor can a worker claim one).
+  w.emit({ t: "themeSetting", setting: "dark" });
+  assert.equal(themeOf(env), "light");
+  r.act({ t: "setTheme", mode: "dark" });
+  assert.ok(!w.sent.some((c) => c.t === "setTheme"), "no setting before unlock");
+
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "themeSetting", setting: "dark" });
+  assert.equal(themeOf(env), "dark");
+  assert.deepEqual(themes(r).at(-1), { t: "theme", mode: "dark", setting: "dark" });
+  const n = themes(r).length;
+  env.systemTheme.set(true);
+  env.systemTheme.set(false);
+  assert.equal(themeOf(env), "dark", "the stored choice wins over the system");
+  assert.equal(themes(r).length, n, "the effective theme did not change");
+
+  // The toggle: forwarded to the worker, applied once the worker reports it stored.
+  r.act({ t: "setTheme", mode: "system" });
+  r.act({ t: "setTheme", mode: "sepia" }); // invalid: dropped
+  assert.deepEqual(w.sent.filter((c) => c.t === "setTheme"), [{ t: "setTheme", mode: "system" }]);
+  assert.equal(themeOf(env), "dark");
+  w.emit({ t: "themeSetting", setting: "system" });
+  assert.equal(themeOf(env), "light");
+  assert.deepEqual(themes(r).at(-1), { t: "theme", mode: "light", setting: "system" });
+  w.emit({ t: "themeSetting", setting: "light" });
+  assert.deepEqual(themes(r).at(-1), { t: "theme", mode: "light", setting: "light" }, "a setting change alone is sent too");
+});
+
+test("lock falls back to system theme", async () => {
+  const env = fakeEnv();
+  env.systemTheme = fakeScheme(false);
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "themeSetting", setting: "dark" });
+  assert.equal(themeOf(env), "dark");
+  env.renderers[0].act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  assert.equal(themeOf(env), "light");
+  const fresh = env.renderers.at(-1);
+  assert.notEqual(fresh, env.renderers[0]);
+  assert.deepEqual(themes(fresh), [{ t: "theme", mode: "light", setting: "system" }]);
+  // The system setting applies again, live.
+  env.systemTheme.set(true);
+  assert.equal(themeOf(env), "dark");
+  // A late setting from the closed session is ignored.
+  env.systemTheme.set(false);
+  w.emit({ t: "themeSetting", setting: "dark" });
+  assert.equal(themeOf(env), "light");
+
+  // The link screen is unlocked too; an integrity stop locks.
+  w.emit({ t: "state", state: "link" });
+  w.emit({ t: "themeSetting", setting: "dark" });
+  assert.equal(themeOf(env), "dark");
+  env.alertCb();
+  assert.equal(themeOf(env), "light", "the alert screen follows the system");
 });

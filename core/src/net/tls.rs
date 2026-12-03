@@ -31,10 +31,9 @@ const SIGNAL_ROOT_DER: [&[u8]; 2] = [
 /// Which trust anchors to accept.
 #[derive(Clone)]
 pub enum Roots {
-    /// Signal's own roots only (chat and storage services).
+    /// Signal's own roots only (chat, storage and the CDN hosts). Public CAs are
+    /// never trusted for Signal hosts.
     Signal,
-    /// Mozilla's public roots via `webpki-roots` (CDN hosts).
-    Public,
     /// Test-only injected roots; does not exist outside `cfg(test)`.
     #[cfg(test)]
     Custom(Vec<CertificateDer<'static>>),
@@ -44,8 +43,8 @@ pub enum Roots {
 /// case-sensitive match; unknown hosts yield `None` and callers must refuse.
 pub fn roots_for_host(host: &str) -> Option<Roots> {
     match host {
-        "chat.signal.org" | "storage.signal.org" => Some(Roots::Signal),
-        "cdn.signal.org" | "cdn2.signal.org" | "cdn3.signal.org" => Some(Roots::Public),
+        "chat.signal.org" | "storage.signal.org" | "cdn.signal.org" | "cdn2.signal.org"
+        | "cdn3.signal.org" => Some(Roots::Signal),
         _ => None,
     }
 }
@@ -68,9 +67,6 @@ impl Roots {
     fn store(self) -> Result<RootCertStore> {
         match self {
             Roots::Signal => signal_root_store(),
-            Roots::Public => Ok(RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            }),
             #[cfg(test)]
             Roots::Custom(certs) => {
                 let mut store = RootCertStore::empty();

@@ -2,11 +2,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { startWorker, qrRows, PAGE_SIZE } from "../build/worker-logic.js";
-import { LIMITS } from "../build/protocol.js";
+import { LIMITS, MAX_ATTACHMENT_BYTES } from "../build/protocol.js";
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
-const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2 };
-const msg = (over = {}) => ({ id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received", ...over });
+const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
+const msg = (over = {}) => ({ id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received", attachments: [], ...over });
 
 function fakeCore({ linked = true, approve = true, sas = "123456", script = true } = {}) {
   const calls = [];
@@ -25,6 +25,16 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     confirmSas: async () => { calls.push(["confirmSas"]); },
     cancelPairing: async () => { calls.push(["cancelPairing"]); },
     free: () => calls.push(["free"]),
+    openAttachment: async (m, i) => {
+      calls.push(["openAttachment", m, i]);
+      return { bytes: Uint8Array.from([1, 2, 3]), contentType: "image/png" };
+    },
+    keepAttachment: async (m, i) => { calls.push(["keepAttachment", m, i]); },
+    unkeepAttachment: async (m, i) => { calls.push(["unkeepAttachment", m, i]); },
+    setAutoKeep: async (c, on) => { calls.push(["setAutoKeep", c, on]); },
+    theme: "system",
+    getTheme: async () => { calls.push(["getTheme"]); return client.theme; },
+    setTheme: async (m) => { calls.push(["setTheme", m]); client.theme = m; },
   };
   let onState = null;
   let offer = null;
@@ -64,9 +74,13 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
 async function boot(opts) {
   const core = fakeCore(opts);
   const out = [];
-  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  const transfers = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e, transfer) => {
+    out.push(e);
+    transfers.push(transfer);
+  });
   for (let i = 0; i < 4; i++) await tick();
-  return { core, out, h };
+  return { core, out, h, transfers };
 }
 
 test("reports_initial_state_and_starts_pairing", async () => {
@@ -194,6 +208,7 @@ test("connects_and_lists_after_approval", async () => {
   const { core, out } = await boot();
   assert.deepEqual(out.filter((e) => !e.t.startsWith("pair")).slice(1), [
     { t: "state", state: "chats" },
+    { t: "themeSetting", setting: "system" },
     { t: "connection", state: "connecting" },
     { t: "connection", state: "online" },
     { t: "conversations", items: [conv] },
@@ -237,7 +252,7 @@ test("oversized_body_is_truncated_not_dropped", async () => {
 
 test("linking_shows_qr_then_chats", async () => {
   const { core, out, h } = await boot({ linked: false });
-  assert.deepEqual(out.at(-1), { t: "state", state: "link" });
+  assert.deepEqual(out.slice(-2), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "system" }]);
   const p = h({ t: "startLinking", deviceName: "signal-web (Test)" });
   await tick();
   assert.deepEqual(core.calls.at(-1), ["startLinking", "signal-web (Test)"]);
@@ -337,7 +352,7 @@ test("lock_during_linking_then_retry_can_link_again", async () => {
   assert.deepEqual(out.at(-1), { t: "pairState", state: "closed", reason: "locked" });
   await h({ t: "pair" });
   for (let i = 0; i < 4; i++) await tick();
-  assert.deepEqual(out.at(-1), { t: "state", state: "link" });
+  assert.deepEqual(out.slice(-2), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "system" }]);
   const second = h({ t: "startLinking", deviceName: "d" });
   await tick();
   assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 2, "re-pair can link");
@@ -351,4 +366,196 @@ test("lock_during_linking_then_retry_can_link_again", async () => {
   core.links[1].res();
   await second;
   assert.ok(out.some((e) => e.t === "state" && e.state === "chats"));
+});
+
+test("worker forwards openAttachment and transfers the buffer", async () => {
+  const { core, out, h, transfers } = await boot();
+  // A view on part of a larger buffer: only its own bytes cross, in an exact-length buffer.
+  const backing = new Uint8Array([9, 9, 1, 2, 3, 9]);
+  core.client.openAttachment = async (m, i) => {
+    core.calls.push(["openAttachment", m, i]);
+    return { bytes: backing.subarray(2, 5), contentType: "image/jpeg" };
+  };
+  await h({ t: "openAttachment", msgId: "a.1", index: 2, purpose: "save" });
+  assert.deepEqual(core.calls.at(-1), ["openAttachment", "a.1", 2]);
+  const e = out.at(-1);
+  assert.deepEqual({ ...e, bytes: [...new Uint8Array(e.bytes)] },
+    { t: "attachment", msgId: "a.1", index: 2, contentType: "image/jpeg", purpose: "save", bytes: [1, 2, 3] });
+  assert.ok(e.bytes instanceof ArrayBuffer);
+  assert.equal(e.bytes.byteLength, 3);
+  assert.deepEqual(transfers.at(-1), [e.bytes], "the buffer is in the transfer list");
+  assert.ok(e.bytes !== backing.buffer, "the backing buffer (wasm memory) is never transferred");
+  assert.deepEqual([...backing], [9, 9, 1, 2, 3, 9], "the source is never written to");
+
+  // A SharedArrayBuffer is copied into a plain ArrayBuffer (and left alone).
+  const shared = new Uint8Array(new SharedArrayBuffer(2));
+  shared.set([7, 8]);
+  core.client.openAttachment = async () => ({ bytes: shared, contentType: "image/png" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+  assert.ok(out.at(-1).bytes instanceof ArrayBuffer);
+  assert.deepEqual([...new Uint8Array(out.at(-1).bytes)], [7, 8]);
+  assert.deepEqual([...shared], [7, 8]);
+
+  // A view covering its whole buffer is transferred as is (no copy).
+  const whole = Uint8Array.from([4, 5]);
+  core.client.openAttachment = async () => ({ bytes: whole, contentType: "image/png" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view" });
+  assert.equal(out.at(-1).bytes, whole.buffer);
+  assert.equal(out.at(-1).purpose, "view");
+  assert.deepEqual(transfers.at(-1), [whole.buffer]);
+  // Events without bytes carry no transfer list.
+  out.forEach((ev, i) => {
+    if (ev.t === "attachment") assert.deepEqual(transfers[i], [ev.bytes]);
+    else assert.equal(transfers[i], undefined, ev.t);
+  });
+});
+
+test("attachment_errors_are_mapped_to_codes", async () => {
+  const { core, out, h } = await boot();
+  for (const code of ["gone", "network", "damaged", "tooLarge", "notFound"]) {
+    core.client.openAttachment = async () => { throw new Error(code); };
+    await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code });
+  }
+  // Core text that is not a code never crosses: a generic, retryable code.
+  core.client.openAttachment = async () => { throw new Error("<b>panicked at src/x.rs</b>"); };
+  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "network" });
+  // Malformed results from the core.
+  for (const r of [null, { bytes: [1, 2], contentType: "image/png" }, { bytes: new Uint8Array(1) },
+    { bytes: new Uint8Array(1), contentType: 5 }]) {
+    core.client.openAttachment = async () => r;
+    await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "damaged" }, JSON.stringify(r));
+  }
+  core.client.openAttachment = async () => ({ bytes: new Uint8Array(MAX_ATTACHMENT_BYTES + 1), contentType: "image/png" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "tooLarge" });
+  // An overlong content type is not a reason to fail: it is replaced.
+  core.client.openAttachment = async () => ({ bytes: new Uint8Array(1), contentType: "x".repeat(300) });
+  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+  assert.equal(out.at(-1).contentType, "application/octet-stream");
+});
+
+test("keep_unkeep_and_auto_keep_are_forwarded", async () => {
+  const { core, out, h } = await boot();
+  const n = out.length;
+  await h({ t: "keepAttachment", msgId: "a.1", index: 0 });
+  await h({ t: "unkeepAttachment", msgId: "a.1", index: 3 });
+  await h({ t: "setAutoKeep", convId: "aci:1", on: true });
+  assert.deepEqual(core.calls.slice(-3), [["keepAttachment", "a.1", 0], ["unkeepAttachment", "a.1", 3], ["setAutoKeep", "aci:1", true]]);
+  assert.equal(out.length, n, "success is reported by the core's update events");
+  core.client.keepAttachment = async () => { throw new Error("capReached"); };
+  await h({ t: "keepAttachment", msgId: "a.1", index: 0 });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "capReached" });
+  core.client.unkeepAttachment = async () => { throw new Error("notFound"); };
+  await h({ t: "unkeepAttachment", msgId: "a.1", index: 0 });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "notFound" });
+  core.client.setAutoKeep = async () => { throw new Error("notFound"); };
+  await h({ t: "setAutoKeep", convId: "aci:1", on: false });
+  assert.equal(out.at(-1).t, "error");
+  assert.equal(out.at(-1).where, "core");
+  core.emit({ type: "keepCapReached", extra: 1 });
+  assert.deepEqual(out.at(-1), { t: "keepCapReached" });
+});
+
+test("attachment_results_after_lock_are_dropped", async () => {
+  const { core, out, h } = await boot();
+  let finish;
+  core.client.openAttachment = () => new Promise((res) => { finish = res; });
+  const p = h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view" });
+  await h({ t: "lock" });
+  const n = out.length;
+  finish({ bytes: new Uint8Array(2), contentType: "image/png" });
+  await p;
+  assert.equal(out.length, n, "bytes of a closed session are not posted");
+  // No session: the request is answered, so the shell frees its slot.
+  for (const t of ["openAttachment", "keepAttachment", "unkeepAttachment"]) {
+    await h({ t, msgId: "a.1", index: 0, purpose: "view" });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "network" }, t);
+  }
+  assert.equal(out.length, n + 3);
+});
+
+test("theme_setting_is_read_after_unlock_and_stored_on_request", async () => {
+  const core = fakeCore();
+  core.client.theme = "dark";
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  const chats = out.findIndex((e) => e.t === "state" && e.state === "chats");
+  const theme = out.findIndex((e) => e.t === "themeSetting");
+  assert.ok(chats >= 0 && theme > chats, "the setting follows the unlocked screen");
+  assert.deepEqual(out[theme], { t: "themeSetting", setting: "dark" });
+
+  await h({ t: "setTheme", mode: "light" });
+  assert.deepEqual(core.calls.at(-1), ["setTheme", "light"]);
+  assert.deepEqual(out.at(-1), { t: "themeSetting", setting: "light" });
+
+  // A failed write: an error, and the setting still in force is reported again.
+  core.client.setTheme = async () => { throw new Error("vault write failed"); };
+  await h({ t: "setTheme", mode: "dark" });
+  assert.equal(out.at(-2).t, "error");
+  assert.deepEqual(out.at(-1), { t: "themeSetting", setting: "light" });
+
+  // Locked: nothing to store.
+  await h({ t: "lock" });
+  const n = out.length;
+  const calls = core.calls.length;
+  await h({ t: "setTheme", mode: "dark" });
+  assert.equal(out.length, n);
+  assert.equal(core.calls.length, calls);
+});
+
+test("theme_setting_on_the_link_screen_and_unreadable_record", async () => {
+  const core = fakeCore({ linked: false });
+  core.client.getTheme = async () => { throw new Error("theme record: unknown record version 2"); };
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  const link = out.findIndex((e) => e.t === "state" && e.state === "link");
+  assert.ok(link >= 0);
+  assert.deepEqual(out.slice(link + 1), [{ t: "themeSetting", setting: "system" }], "unreadable: follow the system");
+});
+
+test("stored theme is known before the unlocked screen is posted", async () => {
+  const core = fakeCore();
+  core.client.theme = "dark";
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  const chats = out.findIndex((e) => e.t === "state" && e.state === "chats");
+  assert.deepEqual(out.slice(chats, chats + 2), [{ t: "state", state: "chats" }, { t: "themeSetting", setting: "dark" }],
+    "back to back: no frame with the wrong theme");
+  assert.ok(core.calls.findIndex((c) => c[0] === "getTheme") < core.calls.findIndex((c) => c[0] === "connect"));
+});
+
+test("a late theme read never overwrites a completed setTheme; lock resets the setting", async () => {
+  const core = fakeCore();
+  let finishRead;
+  core.client.getTheme = () => new Promise((res) => { finishRead = res; });
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  assert.ok(finishRead, "the read is pending");
+  assert.ok(!out.some((e) => e.t === "state" && e.state === "chats"), "no screen before the setting is known");
+  await h({ t: "setTheme", mode: "light" });
+  assert.deepEqual(out.at(-1), { t: "themeSetting", setting: "light" });
+  finishRead("dark"); // read before the write landed
+  for (let i = 0; i < 4; i++) await tick();
+  const settings = out.filter((e) => e.t === "themeSetting").map((e) => e.setting);
+  assert.deepEqual(settings, ["light", "light"], "the stale read is ignored");
+
+  // Lock, pair again: the old session's setting is gone.
+  await h({ t: "lock" });
+  let finishRead2;
+  core.client.getTheme = () => new Promise((res) => { finishRead2 = res; });
+  core.client.setTheme = async () => { throw new Error("vault write failed"); };
+  const paired = h({ t: "pair" }); // settles once the session is online
+  for (let i = 0; i < 6; i++) await tick();
+  assert.ok(finishRead2, "second session reading");
+  await h({ t: "setTheme", mode: "dark" });
+  assert.deepEqual(out.at(-1), { t: "themeSetting", setting: "system" }, "not the previous session's light");
+  finishRead2("system");
+  await paired;
 });

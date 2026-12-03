@@ -11,13 +11,13 @@ export const MAX_TEXT_BYTES = 64 * 1024;
 export const MAX_COMBINING_RUN = 4;
 export const TRUNCATED_MARK = "… [truncated]";
 
-// Bidi embedding/override/isolate controls and LRM/RLM.
-const BIDI = /[‪-‮⁦-⁩‎‏]/u;
-const BIDI_ALL = /[‪-‮⁦-⁩‎‏]/gu;
+// Bidi embedding/override/isolate controls, LRM/RLM and ALM (U+061C).
+const BIDI = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/u;
+const BIDI_ALL = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/gu;
 const MARK = /^\p{M}$/u;
 // A link: http(s) scheme, then anything but whitespace, quotes, angle
 // brackets and bidi controls (so a control always ends a link).
-const URL_RE = /https?:\/\/[^\s<>"‪-‮⁦-⁩‎‏]+/giu;
+const URL_RE = /https?:\/\/[^\s<>"\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]+/giu;
 const TRAILING = /[.,;:!?'\])}]+$/u;
 
 function utf8Len(cp: number): number {

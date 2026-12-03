@@ -6,7 +6,10 @@
 
 use super::*;
 use crate::account::generate_prekeys;
-use crate::model::{Conversation, ConversationKind, Message, MessageStatus};
+use crate::model::{
+    AttachmentRef, Conversation, ConversationKind, MAX_ATTACHMENTS_PER_MESSAGE, Message,
+    MessageStatus, MessageView,
+};
 use crate::provision::{SystemRng, proto as sp};
 use crate::store::{MemoryBackend, crypto::TEST_PARAMS};
 use crate::stores::IdentityScope;
@@ -95,17 +98,11 @@ impl Us {
     }
 
     async fn messages(&self, conv: &str) -> Vec<Message> {
-        self.store
-            .list::<Message>(&format!("msg/{conv}"))
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|(_, m)| m)
-            .collect()
+        list_messages(&self.store, conv).await.unwrap()
     }
 
     async fn conversation(&self, id: &str) -> Option<Conversation> {
-        self.store.get::<Conversation>("conv", id).await.unwrap()
+        get_conversation(&self.store, id).await.unwrap()
     }
 
     async fn conversations(&self) -> Vec<Conversation> {
@@ -290,7 +287,7 @@ async fn send(p: &Peer, us: &Us, content: &sp::Content, ts: u64) -> Vec<u8> {
     envelope(Some(p), us, ty, ct, ts)
 }
 
-fn added(events: &[Event]) -> Vec<Message> {
+fn added(events: &[Event]) -> Vec<MessageView> {
     events
         .iter()
         .filter_map(|e| match e {
@@ -300,7 +297,7 @@ fn added(events: &[Event]) -> Vec<Message> {
         .collect()
 }
 
-fn updated(events: &[Event]) -> Vec<Message> {
+fn updated(events: &[Event]) -> Vec<MessageView> {
     events
         .iter()
         .filter_map(|e| match e {
@@ -341,14 +338,18 @@ fn text_message_creates_conversation_and_message() {
             body: "hello".into(),
             outgoing: false,
             status: MessageStatus::Received,
+            // Server time of receipt (the envelope's serverTimestamp).
+            received_ts: T0 + 5,
+            attachments: vec![],
         };
-        assert_eq!(m[0], expected);
+        assert_eq!(m[0], MessageView::from(&expected));
         let conv = Conversation {
             id: a.aci(),
             kind: ConversationKind::Direct,
             title: a.aci(),
             last_ts: T0,
             unread: 1,
+            auto_keep: false,
         };
         assert_eq!(conv_updates(&ev), vec![conv.clone()]);
         assert_eq!(us.conversation(&a.aci()).await, Some(conv));
@@ -455,8 +456,11 @@ fn sync_sent_is_stored_outgoing() {
             body: "from my phone".into(),
             outgoing: true,
             status: MessageStatus::Sent,
+            // Sent-sync transcript: the send time.
+            received_ts: T0,
+            attachments: vec![],
         };
-        assert_eq!(added(&ev), vec![expected.clone()]);
+        assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         let conv = us.conversation(&bob).await.unwrap();
         assert_eq!(conv.unread, 0);
         assert_eq!(conv.last_ts, T0);
@@ -1077,6 +1081,66 @@ fn persist_failure_after_decrypt_loses_nothing_on_redelivery() {
 }
 
 #[test]
+fn legacy_m1_records_are_read_and_rewritten_as_v1() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let b = alice().await;
+        establish(&b, &us, 0).await;
+        let me = us.aci_str();
+        let id = format!("{me}.{T0}");
+        // M1 wrote the bare structs; postcard encodes a struct as the tuple
+        // of its fields: Conversation {id, kind, title, last_ts, unread},
+        // Message {id, conv_id, sender, ts, body, outgoing, status}.
+        let conv = (b.aci(), ConversationKind::Direct, "Bob", T0, 0u32);
+        us.store.put("conv", &b.aci(), &conv).await.unwrap();
+        let m1 = (&id, b.aci(), &me, T0, "old", true, MessageStatus::Sent);
+        us.store
+            .put(&format!("msg/{}", b.aci()), &id, &m1)
+            .await
+            .unwrap();
+        us.store.put("msgidx", &id, &b.aci()).await.unwrap();
+
+        let r = receipt(sp::receipt_message::Type::Delivery, &[T0]);
+        let ev = rx
+            .handle(&send(&b, &us, &r, T0 + 50).await, T0 + 50)
+            .await
+            .unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert_eq!(up[0].body, "old");
+        assert_eq!(up[0].status, MessageStatus::Delivered);
+        assert!(up[0].attachments.is_empty());
+
+        // Rewritten as MessageRecord::V1 (M1 fields kept, received_ts = ts).
+        let raw = us
+            .store
+            .get_with(&format!("msg/{}", b.aci()), &id, |v| Ok(v.to_vec()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw[0], 1, "V1 tag");
+        let crate::model::MessageRecord::V1(m) = crate::model::MessageRecord::decode(&raw).unwrap();
+        assert_eq!(
+            (m.ts, m.received_ts, m.status, m.outgoing),
+            (T0, T0, MessageStatus::Delivered, true)
+        );
+        // The untouched M1 conversation still decodes.
+        assert_eq!(
+            us.conversation(&b.aci()).await,
+            Some(Conversation {
+                id: b.aci(),
+                kind: ConversationKind::Direct,
+                title: "Bob".into(),
+                last_ts: T0,
+                unread: 0,
+                auto_keep: false,
+            })
+        );
+    });
+}
+
+#[test]
 fn receipt_timestamps_are_capped_per_envelope() {
     block_on(async {
         let us = us().await;
@@ -1090,8 +1154,9 @@ fn receipt_timestamps_are_capped_per_envelope() {
             title: b.aci(),
             last_ts: T0,
             unread: 0,
+            auto_keep: false,
         };
-        us.store.put("conv", &conv.id, &conv).await.unwrap();
+        put_conversation(&us.store, &conv).await.unwrap();
         let ts: Vec<u64> = (0..150).map(|i| T0 + i).collect();
         for t in &ts {
             let m = Message {
@@ -1102,11 +1167,10 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 body: "x".into(),
                 outgoing: true,
                 status: MessageStatus::Sent,
+                received_ts: *t,
+                attachments: vec![],
             };
-            us.store
-                .put(&format!("msg/{}", b.aci()), &m.id, &m)
-                .await
-                .unwrap();
+            put_message(&us.store, &m).await.unwrap();
             us.store.put("msgidx", &m.id, &b.aci()).await.unwrap();
         }
         let r = receipt(sp::receipt_message::Type::Read, &ts);
@@ -1163,5 +1227,744 @@ fn old_dedupe_entries_are_pruned_at_most_hourly() {
             .unwrap();
         assert!(!keys().await.contains(&"stale".to_string()));
         assert_eq!(keys().await.len(), 3);
+    });
+}
+
+// --- Attachment pointers (M2a Task 6) ---
+
+/// A valid pointer on CDN 3; `seed` varies key, digest, cdn key and upload ts.
+fn pointer(seed: u8) -> sp::AttachmentPointer {
+    sp::AttachmentPointer {
+        attachment_identifier: Some(sp::attachment_pointer::AttachmentIdentifier::CdnKey(
+            format!("key_{seed}-x"),
+        )),
+        content_type: Some("image/jpeg".into()),
+        key: Some(vec![seed | 1; 64]),
+        size: Some(1000 + u32::from(seed)),
+        digest: Some(vec![seed ^ 0x5a; 32]),
+        file_name: Some(format!("p{seed}.jpg")),
+        flags: Some(8),
+        width: Some(640),
+        height: Some(480),
+        caption: Some("cap".into()),
+        blur_hash: Some("LEHV6nWB2yk8".into()),
+        upload_timestamp: Some(T0 - 1000 + u64::from(seed)),
+        cdn_number: Some(3),
+        ..Default::default()
+    }
+}
+
+/// What [`pointer`] becomes once stored.
+fn stored_ref(seed: u8) -> AttachmentRef {
+    AttachmentRef {
+        cdn_number: 3,
+        cdn_id: None,
+        cdn_key: Some(format!("key_{seed}-x")),
+        key: [seed | 1; 64],
+        digest: vec![seed ^ 0x5a; 32],
+        size: 1000 + u32::from(seed),
+        content_type: "image/jpeg".into(),
+        file_name: Some(format!("p{seed}.jpg")),
+        width: 640,
+        height: 480,
+        blur_hash: Some("LEHV6nWB2yk8".into()),
+        caption: Some("cap".into()),
+        upload_ts: T0 - 1000 + u64::from(seed),
+        flags: 8,
+    }
+}
+
+fn data(body: Option<&str>, ts: u64, attachments: Vec<sp::AttachmentPointer>) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            body: body.map(Into::into),
+            timestamp: Some(ts),
+            attachments,
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn attachment_only_message_is_stored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+
+        // The timestamp check still applies: a mismatched DataMessage
+        // timestamp drops the message even with a valid attachment.
+        let bad = data(None, T0 + 7, vec![pointer(9)]);
+        let ev = rx.handle(&send(&a, &us, &bad, T0).await, T0).await.unwrap();
+        assert!(added(&ev).is_empty(), "{ev:?}");
+
+        let c = data(None, T0 + 1, vec![pointer(1)]);
+        let ev = rx
+            .handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        let expected = Message {
+            id: format!("{}.{}", a.aci(), T0 + 1),
+            conv_id: a.aci(),
+            sender: a.aci(),
+            ts: T0 + 1,
+            body: String::new(),
+            outgoing: false,
+            status: MessageStatus::Received,
+            received_ts: T0 + 6,
+            attachments: vec![stored_ref(1)],
+        };
+        assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
+        assert_eq!(us.messages(&a.aci()).await, vec![expected]);
+        assert_eq!(us.conversation(&a.aci()).await.unwrap().unread, 1);
+    });
+}
+
+#[test]
+fn body_and_attachments_are_both_kept() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // CDN 0 (numeric id, cdnNumber absent = 0) and CDN 2.
+        let mut p0 = pointer(2);
+        p0.attachment_identifier = Some(sp::attachment_pointer::AttachmentIdentifier::CdnId(77));
+        p0.cdn_number = None;
+        let mut p2 = pointer(3);
+        p2.cdn_number = Some(2);
+        let c = data(Some("look"), T0, vec![p0, p2]);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+
+        let mut r0 = stored_ref(2);
+        r0.cdn_number = 0;
+        r0.cdn_id = Some(77);
+        r0.cdn_key = None;
+        let mut r2 = stored_ref(3);
+        r2.cdn_number = 2;
+        let stored = us.messages(&a.aci()).await;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].body, "look");
+        assert_eq!(stored[0].attachments, vec![r0, r2]);
+        let view = &added(&ev)[0];
+        assert_eq!(view.body, "look");
+        assert_eq!(view.attachments.len(), 2);
+        assert_eq!(view.attachments[1].index, 1);
+    });
+}
+
+#[test]
+fn attachments_over_32_are_truncated() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let pointers: Vec<_> = (0..40u8).map(pointer).collect();
+        let c = data(None, T0, pointers);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let stored = us.messages(&a.aci()).await;
+        let expected: Vec<_> = (0..32u8).map(stored_ref).collect();
+        assert_eq!(MAX_ATTACHMENTS_PER_MESSAGE, 32);
+        assert_eq!(stored[0].attachments, expected, "the first 32, in order");
+        assert_eq!(added(&ev)[0].attachments.len(), 32);
+
+        // Views never list more than the cap, whatever the record holds.
+        let mut m = stored[0].clone();
+        m.attachments.extend((32..40u8).map(stored_ref));
+        assert_eq!(MessageView::from(&m).attachments.len(), 32);
+    });
+}
+
+#[test]
+fn pointer_without_key_or_digest_is_dropped() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        use sp::attachment_pointer::AttachmentIdentifier as Id;
+        let bad: Vec<sp::AttachmentPointer> = vec![
+            sp::AttachmentPointer {
+                key: None,
+                ..pointer(10)
+            },
+            sp::AttachmentPointer {
+                key: Some(vec![1; 32]),
+                ..pointer(11)
+            },
+            sp::AttachmentPointer {
+                key: Some(vec![1; 65]),
+                ..pointer(12)
+            },
+            sp::AttachmentPointer {
+                digest: None,
+                ..pointer(13)
+            },
+            sp::AttachmentPointer {
+                digest: Some(vec![]),
+                ..pointer(14)
+            },
+            sp::AttachmentPointer {
+                digest: Some(vec![1; 31]),
+                ..pointer(15)
+            },
+            // Invalid locations.
+            sp::AttachmentPointer {
+                attachment_identifier: None,
+                ..pointer(16)
+            },
+            sp::AttachmentPointer {
+                attachment_identifier: Some(Id::CdnId(0)),
+                cdn_number: Some(0),
+                ..pointer(17)
+            },
+            sp::AttachmentPointer {
+                attachment_identifier: Some(Id::CdnKey("../etc".into())),
+                ..pointer(18)
+            },
+            sp::AttachmentPointer {
+                cdn_number: Some(1),
+                ..pointer(19)
+            },
+            // content type over 255 bytes
+            sp::AttachmentPointer {
+                content_type: Some("a".repeat(256)),
+                ..pointer(20)
+            },
+        ];
+
+        // Only invalid pointers and no body: nothing is stored.
+        let c = data(None, T0, bad.clone());
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        assert!(added(&ev).is_empty(), "{ev:?}");
+        assert!(us.messages(&a.aci()).await.is_empty());
+
+        // Mixed in with a valid one: only that one is kept, the message too.
+        let mut mixed = bad;
+        mixed.insert(3, pointer(5));
+        let c = data(None, T0 + 1, mixed);
+        rx.handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        let stored = us.messages(&a.aci()).await;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].attachments, vec![stored_ref(5)]);
+    });
+}
+
+#[test]
+fn pointer_strings_are_bounded() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let edge = sp::AttachmentPointer {
+            content_type: Some("a".repeat(255)),
+            file_name: Some("f".repeat(MAX_BODY_BYTES)),
+            caption: Some("c".repeat(MAX_BODY_BYTES)),
+            blur_hash: Some("b".repeat(64)),
+            ..pointer(1)
+        };
+        let over = sp::AttachmentPointer {
+            content_type: None,
+            file_name: Some("f".repeat(MAX_BODY_BYTES + 1)),
+            caption: Some("c".repeat(MAX_BODY_BYTES + 1)),
+            blur_hash: Some("b".repeat(65)),
+            // Oversized blobs are kept (shown as "too large" when opened).
+            size: Some(crate::attachment::MAX_ATTACHMENT_BYTES + 1),
+            ..pointer(2)
+        };
+        let empty = sp::AttachmentPointer {
+            content_type: Some(String::new()),
+            file_name: Some(String::new()),
+            caption: Some(String::new()),
+            blur_hash: Some(String::new()),
+            ..pointer(3)
+        };
+        let c = data(None, T0, vec![edge, over, empty]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let s = &us.messages(&a.aci()).await[0].attachments;
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0].content_type.len(), 255);
+        assert_eq!(
+            s[0].file_name.as_deref().map(str::len),
+            Some(MAX_BODY_BYTES)
+        );
+        assert_eq!(s[0].caption.as_deref().map(str::len), Some(MAX_BODY_BYTES));
+        assert_eq!(s[0].blur_hash.as_deref().map(str::len), Some(64));
+        assert_eq!(s[1].content_type, "application/octet-stream");
+        assert_eq!(s[1].file_name, None);
+        assert_eq!(s[1].caption, None);
+        assert_eq!(s[1].blur_hash, None);
+        assert_eq!(s[1].size, crate::attachment::MAX_ATTACHMENT_BYTES + 1);
+        assert_eq!(s[2].content_type, "application/octet-stream");
+        assert_eq!(s[2].file_name, None);
+        assert_eq!(s[2].caption, None);
+        assert_eq!(s[2].blur_hash, None);
+    });
+}
+
+#[test]
+fn sent_sync_keeps_attachments() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(bob.clone()),
+                timestamp: Some(T0),
+                message: Some(sp::DataMessage {
+                    timestamp: Some(T0),
+                    attachments: vec![pointer(4)],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let ev = rx
+            .handle(&send(&ph, &us, &c, T0 + 50).await, T0 + 50)
+            .await
+            .unwrap();
+        let expected = Message {
+            id: format!("{}.{T0}", us.aci_str()),
+            conv_id: bob.clone(),
+            sender: us.aci_str(),
+            ts: T0,
+            body: String::new(),
+            outgoing: true,
+            status: MessageStatus::Sent,
+            // Sent-sync transcript: the send time, not the envelope's.
+            received_ts: T0,
+            attachments: vec![stored_ref(4)],
+        };
+        assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
+        assert_eq!(us.messages(&bob).await, vec![expected]);
+    });
+}
+
+#[test]
+fn message_view_lists_attachment_metadata_only() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut p = pointer(6);
+        p.key = Some((0..64u8).collect());
+        p.digest = Some((100..132u8).collect());
+        p.attachment_identifier = Some(sp::attachment_pointer::AttachmentIdentifier::CdnKey(
+            "SecretCdnKey_123".into(),
+        ));
+        let c = data(Some("hi"), T0, vec![p]);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let json = serde_json::to_value(&ev).unwrap();
+        let added = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["type"] == "messageAdded")
+            .unwrap();
+        assert_eq!(
+            added["message"]["attachments"],
+            serde_json::json!([{
+                "index": 0,
+                "contentType": "image/jpeg",
+                "fileName": "p6.jpg",
+                "size": 1006,
+                "width": 640,
+                "height": 480,
+                "blurHash": "LEHV6nWB2yk8",
+                "caption": "cap",
+                "kept": false,
+            }])
+        );
+        let text = json.to_string();
+        let hexs = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        for needle in [
+            "SecretCdnKey_123".to_string(),
+            hexs(&(0..64u8).collect::<Vec<_>>()),
+            hexs(&(100..132u8).collect::<Vec<_>>()),
+            STANDARD.encode((0..64u8).collect::<Vec<_>>()),
+            STANDARD.encode((100..132u8).collect::<Vec<_>>()),
+            "cdnNumber".into(),
+            "cdnKey".into(),
+            "digest".into(),
+            "uploadTs".into(),
+            "\"key\"".into(),
+        ] {
+            assert!(!text.contains(&needle), "{needle} in {text}");
+        }
+        // Byte arrays as JSON number lists: the key's first bytes must not appear.
+        assert!(!text.contains("[0,1,2,3,4,5"), "{text}");
+    });
+}
+
+#[test]
+fn long_body_with_attachment_is_truncated_with_marker() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // "a" + 3-byte chars: the byte limit for the prefix falls inside a char.
+        let long = format!("a{}", "€".repeat(700));
+        assert!(long.len() > MAX_BODY_BYTES);
+        let room = MAX_BODY_BYTES - TRUNCATED_MARKER.len();
+        assert!(!long.is_char_boundary(room), "cut point must split a char");
+
+        // Text only: still dropped.
+        let c = data(Some(&long), T0, vec![]);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        assert!(added(&ev).is_empty(), "{ev:?}");
+
+        // With a valid attachment: shortened at a char boundary + marker.
+        let c = data(Some(&long), T0 + 1, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        let stored = us.messages(&a.aci()).await;
+        assert_eq!(stored.len(), 1);
+        let body = &stored[0].body;
+        let expected = format!("a{}{TRUNCATED_MARKER}", "€".repeat((room - 1) / 3));
+        assert_eq!(body, &expected);
+        assert!(body.len() <= MAX_BODY_BYTES);
+        assert_eq!(TRUNCATED_MARKER, "… [text shortened]");
+        assert_eq!(stored[0].attachments, vec![stored_ref(1)]);
+    });
+}
+
+#[test]
+fn payload_wipes_pointer_keys_on_every_exit() {
+    let mut dm = sp::DataMessage {
+        timestamp: Some(T0 + 1),
+        attachments: vec![pointer(1)],
+        ..Default::default()
+    };
+    // Timestamp mismatch: early exit.
+    assert!(Receiver::<MemoryBackend>::payload(&mut dm, T0).is_none());
+    assert!(
+        dm.attachments[0]
+            .key
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .all(|b| *b == 0)
+    );
+    let mut dm = sp::DataMessage {
+        timestamp: Some(T0),
+        attachments: vec![pointer(1)],
+        ..Default::default()
+    };
+    assert!(Receiver::<MemoryBackend>::payload(&mut dm, T0).is_some());
+    assert!(
+        dm.attachments[0]
+            .key
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .all(|b| *b == 0)
+    );
+}
+
+#[test]
+fn auto_keep_enqueues_incoming_attachments() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let queued = || async {
+            let mut q: Vec<String> = us
+                .store
+                .list::<()>(crate::kept::NS_KEEPQ)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            q.sort();
+            q
+        };
+        // Off (the default): nothing is queued.
+        let c = data(None, T0, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        assert!(queued().await.is_empty());
+        assert!(!rx.take_keep_enqueued());
+
+        // On: every attachment of an incoming message is queued.
+        let conv = rx.set_auto_keep(&a.aci(), true).await.unwrap().unwrap();
+        assert!(conv.auto_keep);
+        assert!(us.conversation(&a.aci()).await.unwrap().auto_keep);
+        let c = data(Some("two"), T0 + 1, vec![pointer(2), pointer(3)]);
+        let ev = rx
+            .handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(added(&ev).len(), 1);
+        let id = format!("{}.{}", a.aci(), T0 + 1);
+        assert_eq!(queued().await, vec![format!("{id}.0"), format!("{id}.1")]);
+        assert!(rx.take_keep_enqueued());
+        assert!(!rx.take_keep_enqueued(), "taken once");
+        // A text-only message queues nothing.
+        let c = text("plain", T0 + 2);
+        rx.handle(&send(&a, &us, &c, T0 + 2).await, T0 + 2)
+            .await
+            .unwrap();
+        assert!(!rx.take_keep_enqueued());
+        // No such conversation.
+        assert_eq!(rx.set_auto_keep("nobody", true).await.unwrap(), None);
+    });
+}
+
+#[test]
+fn message_updated_carries_kept_flags() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let p = phone(&us).await;
+        establish(&p, &us, 1).await;
+        // An incoming message with two attachments, the second one kept.
+        let c = data(None, T0, vec![pointer(1), pointer(2)]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let id = format!("{}.{}", a.aci(), T0);
+        let rec = crate::kept::KeptRecord::V1 {
+            size: 1,
+            chunks: 1,
+            sha256: [0; 32],
+            content_type: "image/png".into(),
+        };
+        us.store
+            .put_encoded(
+                crate::kept::NS_KEPT_INDEX,
+                &crate::kept::attachment_id(&id, 1),
+                &rec.encode().unwrap(),
+            )
+            .await
+            .unwrap();
+        // Our phone read it: the update reports what is kept.
+        let read = sync(sp::SyncMessage {
+            read: vec![sp::sync_message::Read {
+                sender_aci: Some(a.aci()),
+                timestamp: Some(T0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let ev = rx
+            .handle(&send(&p, &us, &read, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        let kept: Vec<bool> = up[0].attachments.iter().map(|a| a.kept).collect();
+        assert_eq!(kept, vec![false, true]);
+    });
+}
+
+fn view_once(body: Option<&str>, ts: u64, attachments: Vec<sp::AttachmentPointer>) -> sp::Content {
+    let mut c = data(body, ts, attachments);
+    if let Some(sp::content::Content::DataMessage(dm)) = c.content.as_mut() {
+        dm.is_view_once = Some(true);
+    }
+    c
+}
+
+#[test]
+fn view_once_media_stores_no_pointers() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let at = |s: &[Message], ts: u64| s.iter().find(|m| m.ts == ts).unwrap().body.clone();
+        // No body: the marker alone.
+        let c = view_once(None, T0, vec![pointer(1)]);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let views = added(&ev);
+        assert_eq!(views.len(), 1);
+        assert!(views[0].attachments.is_empty(), "{ev:?}");
+        assert_eq!(views[0].body, VIEW_ONCE_MARKER);
+        assert_eq!(VIEW_ONCE_MARKER, "View-once media — open it on your phone");
+        // A real body is kept, the marker on its own line.
+        let c = view_once(Some("look"), T0 + 1, vec![pointer(2)]);
+        rx.handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        let stored = us.messages(&a.aci()).await;
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().all(|m| m.attachments.is_empty()));
+        assert_eq!(at(&stored, T0), VIEW_ONCE_MARKER);
+        assert_eq!(at(&stored, T0 + 1), format!("look\n{VIEW_ONCE_MARKER}"));
+        // A long body still fits with the marker.
+        let long = "x".repeat(MAX_BODY_BYTES + 10);
+        let c = view_once(Some(&long), T0 + 2, vec![pointer(3)]);
+        rx.handle(&send(&a, &us, &c, T0 + 2).await, T0 + 2)
+            .await
+            .unwrap();
+        let stored = us.messages(&a.aci()).await;
+        assert_eq!(stored.len(), 3);
+        assert!(at(&stored, T0 + 2).len() <= MAX_BODY_BYTES);
+        assert!(at(&stored, T0 + 2).ends_with(&format!(
+            "{TRUNCATED_MARKER}
+{VIEW_ONCE_MARKER}"
+        )));
+        // The pointer key bytes are wiped as for any payload.
+        let mut dm = sp::DataMessage {
+            timestamp: Some(T0),
+            is_view_once: Some(true),
+            attachments: vec![pointer(1)],
+            ..Default::default()
+        };
+        let (_, refs) = Receiver::<MemoryBackend>::payload(&mut dm, T0).unwrap();
+        assert!(refs.is_empty());
+        assert!(
+            dm.attachments[0]
+                .key
+                .as_deref()
+                .unwrap()
+                .iter()
+                .all(|b| *b == 0)
+        );
+    });
+}
+
+#[test]
+fn view_once_is_never_kept() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // A first message creates the conversation; then auto-keep is on.
+        rx.handle(&send(&a, &us, &text("hi", T0), T0).await, T0)
+            .await
+            .unwrap();
+        rx.set_auto_keep(&a.aci(), true).await.unwrap().unwrap();
+        let c = view_once(None, T0 + 1, vec![pointer(1), pointer(2)]);
+        let ev = rx
+            .handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(added(&ev).len(), 1);
+        assert!(!rx.take_keep_enqueued());
+        assert!(
+            us.store
+                .list::<()>(crate::kept::NS_KEEPQ)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn view_once_sent_sync_stores_no_pointers() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(bob.clone()),
+                timestamp: Some(T0),
+                message: Some(sp::DataMessage {
+                    timestamp: Some(T0),
+                    is_view_once: Some(true),
+                    attachments: vec![pointer(4)],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let ev = rx
+            .handle(&send(&ph, &us, &c, T0 + 50).await, T0 + 50)
+            .await
+            .unwrap();
+        let views = added(&ev);
+        assert_eq!(views.len(), 1);
+        assert!(views[0].attachments.is_empty());
+        assert_eq!(views[0].body, VIEW_ONCE_MARKER);
+        let stored = us.messages(&bob).await;
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].attachments.is_empty());
+        assert!(stored[0].outgoing);
+    });
+}
+
+#[test]
+fn decrypted_plaintext_is_zeroized_on_drop() {
+    // The plaintext carries attachment keys: it lives in `Zeroizing`,
+    // also through unpadding (a rejected padding drops it wiped too).
+    fn zeroizing(_: &zeroize::Zeroizing<Vec<u8>>) {}
+    let mut padded = b"key bytes".to_vec();
+    padded.extend_from_slice(&[0x80, 0, 0]);
+    let v = unpad(zeroize::Zeroizing::new(padded)).unwrap();
+    zeroizing(&v);
+    assert_eq!(&v[..], b"key bytes");
+    assert!(unpad(zeroize::Zeroizing::new(vec![1, 2, 3])).is_none());
+    let d = Decrypted {
+        sender: String::new(),
+        device: DeviceId::try_from(1u32).unwrap(),
+        plaintext: v,
+        was_encrypted: true,
+        received_ms: 0,
+        replay: false,
+    };
+    zeroizing(&d.plaintext);
+}
+
+#[test]
+fn auto_keep_off_drops_the_conversations_queue_entries() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        rx.handle(&send(&a, &us, &text("hi", T0), T0).await, T0)
+            .await
+            .unwrap();
+        rx.set_auto_keep(&a.aci(), true).await.unwrap().unwrap();
+        let c = data(None, T0 + 1, vec![pointer(1), pointer(2)]);
+        rx.handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        // Another conversation's entry stays.
+        us.store
+            .put(NS_MSGIDX, "other.5", &"g:other".to_string())
+            .await
+            .unwrap();
+        us.store
+            .put(crate::kept::NS_KEEPQ, &attachment_id("other.5", 0), &())
+            .await
+            .unwrap();
+        let queued = || async {
+            let mut q: Vec<String> = us
+                .store
+                .list::<()>(crate::kept::NS_KEEPQ)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            q.sort();
+            q
+        };
+        assert_eq!(queued().await.len(), 3);
+        let conv = rx.set_auto_keep(&a.aci(), false).await.unwrap().unwrap();
+        assert!(!conv.auto_keep);
+        assert_eq!(queued().await, vec![attachment_id("other.5", 0)]);
     });
 }

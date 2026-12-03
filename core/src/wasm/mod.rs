@@ -3,7 +3,9 @@
 //! JS API of the core, loaded only inside the dedicated core Web Worker.
 //!
 //! Every export returns a `Promise`; failures reject with a JS `Error`
-//! carrying the [`CoreError`] message (which never contains key material).
+//! carrying the [`CoreError`] message (which never contains key material),
+//! except `openAttachment`, `keepAttachment`, `unkeepAttachment` and
+//! `setAutoKeep`, whose `Error` message is only a fixed code.
 //! Data crosses as JSON strings (see [`crate::client::Client`]).
 
 mod transport;
@@ -11,7 +13,8 @@ mod transport;
 pub use transport::{WebClock, WsFactory, WsTransport};
 
 use crate::CoreError;
-use crate::client::{Client, EventSink, PairCallbacks, PairState};
+use crate::client::{AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState};
+use crate::model::ThemeMode;
 use crate::store::VaultKv;
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
 use std::rc::Rc;
@@ -23,6 +26,10 @@ type Core = Client<VaultKv, WsFactory, WebClock>;
 
 fn js_err(e: CoreError) -> JsValue {
     js_sys::Error::new(&e.to_string()).into()
+}
+
+fn keep_err(f: KeepFailure) -> JsValue {
+    js_sys::Error::new(f.code()).into()
 }
 
 fn callback(f: Function) -> EventSink {
@@ -192,6 +199,99 @@ impl JsClient {
         future_to_promise(async move {
             let json = core.send_text(&conv_id, &text).await.map_err(js_err)?;
             Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// Decrypt attachment `index` of message `msgId` (fetching it if needed):
+    /// resolves with `{ bytes: Uint8Array, contentType: string }`, a fresh
+    /// copy the caller owns. Rejects with an `Error` whose message is exactly
+    /// one of `gone`, `network`, `damaged`, `tooLarge`, `notFound`.
+    #[wasm_bindgen(js_name = openAttachment)]
+    pub fn open_attachment(&self, msg_id: String, index: u32) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let opened = core
+                .open_attachment(&msg_id, index)
+                .await
+                .map_err(|f: AttachmentFailure| JsValue::from(js_sys::Error::new(f.code())))?;
+            let o = Object::new();
+            Reflect::set(
+                &o,
+                &JsValue::from_str("bytes"),
+                &Uint8Array::from(&opened.bytes[..]),
+            )?;
+            Reflect::set(
+                &o,
+                &JsValue::from_str("contentType"),
+                &JsValue::from_str(&opened.content_type),
+            )?;
+            Ok(o.into())
+        })
+    }
+
+    /// Keep attachment `index` of message `msgId` in the vault (downloaded
+    /// first if needed). Resolves once the copy is complete, or if it already
+    /// was; emits `messageUpdated` with `kept: true`. Rejects with an `Error`
+    /// whose message is exactly one of `gone`, `network`, `damaged`,
+    /// `tooLarge`, `notFound`, `capReached`.
+    #[wasm_bindgen(js_name = keepAttachment)]
+    pub fn keep_attachment(&self, msg_id: String, index: u32) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.keep_attachment(&msg_id, index)
+                .await
+                .map_err(keep_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// Delete the kept copy of attachment `index` of message `msgId`; emits
+    /// `messageUpdated` with `kept: false`. Rejects like `keepAttachment`.
+    #[wasm_bindgen(js_name = unkeepAttachment)]
+    pub fn unkeep_attachment(&self, msg_id: String, index: u32) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.unkeep_attachment(&msg_id, index)
+                .await
+                .map_err(keep_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// Turn "keep media automatically" of conversation `convId` on or off;
+    /// emits `conversationUpdated`. Rejects like `keepAttachment` (`notFound`
+    /// for an unknown conversation, `network` if the vault write failed).
+    #[wasm_bindgen(js_name = setAutoKeep)]
+    pub fn set_auto_keep(&self, conv_id: String, on: bool) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.set_auto_keep(&conv_id, on).await.map_err(keep_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// The stored theme setting: resolves with `"system"`, `"light"` or
+    /// `"dark"` (`"system"` when none was set).
+    #[wasm_bindgen(js_name = getTheme)]
+    pub fn get_theme(&self) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let mode = core.theme().await.map_err(js_err)?;
+            Ok(JsValue::from_str(mode.as_str()))
+        })
+    }
+
+    /// Store the theme setting `mode` (`"system"`, `"light"` or `"dark"`) in
+    /// the vault. Rejects for any other string, when locked, or if the vault
+    /// write failed.
+    #[wasm_bindgen(js_name = setTheme)]
+    pub fn set_theme(&self, mode: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let mode = ThemeMode::parse(&mode)
+                .ok_or_else(|| JsValue::from(js_sys::Error::new("unknown theme")))?;
+            core.set_theme(mode).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
         })
     }
 

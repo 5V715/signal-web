@@ -320,3 +320,51 @@ fn content_length_body_with_surplus_split_correctly() {
     assert_eq!(r.body, b"abc");
     assert_eq!(p.take_remaining(), b"def");
 }
+
+#[test]
+fn body_limits_apply_per_status_class() {
+    // 2xx: the success limit, checked on the declared Content-Length.
+    let mut p = ResponseParser::with_body_limits(10, 100);
+    let e = p
+        .push(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n")
+        .unwrap_err();
+    assert!(e.to_string().contains("body too large"), "{e}");
+    assert_eq!(p.body_too_large(), Some(200));
+    let r = ResponseParser::with_body_limits(10, 100)
+        .push(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789")
+        .unwrap()
+        .expect("complete");
+    assert_eq!(r.body, b"0123456789");
+    // Non-2xx: the other limit.
+    let r = ResponseParser::with_body_limits(10, 100)
+        .push(b"HTTP/1.1 404 Not Found\r\nContent-Length: 50\r\n\r\n")
+        .unwrap();
+    assert!(r.is_none());
+    let mut p = ResponseParser::with_body_limits(10, 100);
+    assert!(
+        p.push(b"HTTP/1.1 404 Not Found\r\nContent-Length: 101\r\n\r\n")
+            .is_err()
+    );
+    assert_eq!(p.body_too_large(), Some(404));
+    // Other failures are not "too large".
+    let mut p = ResponseParser::with_body_limits(10, 100);
+    assert!(
+        p.push(b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n")
+            .is_err()
+    );
+    assert_eq!(p.body_too_large(), None);
+    // Chunked: refused at the chunk-size line, before the data arrives.
+    let mut p = ResponseParser::with_body_limits(10, 100);
+    p.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabcdef\r\n")
+        .unwrap();
+    assert!(p.push(b"5\r\n").is_err()); // 6 + 5 > 10
+    assert_eq!(p.body_too_large(), Some(200));
+    // Limits never exceed MAX_BODY_BYTES.
+    let over = MAX_BODY_BYTES + 1;
+    let raw = format!("HTTP/1.1 200 OK\r\nContent-Length: {over}\r\n\r\n");
+    assert!(
+        ResponseParser::with_body_limits(u64::MAX, u64::MAX)
+            .push(raw.as_bytes())
+            .is_err()
+    );
+}

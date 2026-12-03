@@ -39,7 +39,7 @@ test("script_payloads_render_as_text", () => {
     assert.equal(T.safeText(p).textContent, p, "rendered verbatim as text");
     // full message bubble: only the renderer's own div/span/button scaffolding
     const bubble = R.renderMessage(
-      { id: "a.1", convId: "c", sender: "a", ts: 1, body: p, outgoing: false, status: "received" }, () => {});
+      { id: "a.1", convId: "c", sender: "a", ts: 1, body: p, outgoing: false, status: "received", attachments: [] }, () => {});
     const els = elements(bubble);
     assert.deepEqual(els.filter((e) => !["DIV", "SPAN", "BUTTON"].includes(e.tagName)).map((e) => e.tagName), [], p);
     assertInert(els, p);
@@ -49,7 +49,7 @@ test("script_payloads_render_as_text", () => {
 
 test("message_is_isolated_with_dir_auto", () => {
   const bubble = R.renderMessage(
-    { id: "a.1", convId: "c", sender: "a", ts: 1, body: "שלום", outgoing: true, status: "read" }, () => {});
+    { id: "a.1", convId: "c", sender: "a", ts: 1, body: "שלום", outgoing: true, status: "read", attachments: [] }, () => {});
   const body = elements(bubble).find((e) => e.getAttribute("dir") === "auto");
   assert.ok(body, "body element with dir=auto");
   assert.equal(body.textContent, "שלום");
@@ -57,7 +57,7 @@ test("message_is_isolated_with_dir_auto", () => {
 
 test("conversation_titles_are_text", () => {
   const p = "<img src=x onerror=alert(1)>‮abc";
-  const row = R.renderConversationRow({ id: "c", kind: "direct", title: p, lastTs: 1, unread: 3 }, false, () => {});
+  const row = R.renderConversationRow({ id: "c", kind: "direct", title: p, lastTs: 1, unread: 3, autoKeep: false }, false, () => {});
   const els = elements(row);
   assert.deepEqual(els.filter((e) => !["DIV", "SPAN", "BUTTON"].includes(e.tagName)).map((e) => e.tagName), []);
   assertInert(els, "row");
@@ -321,10 +321,10 @@ test("sas_rendered_as_text_only", () => {
 test("disconnect_returns_to_pair_screen_and_clears_state", () => {
   const { h, document, click } = renderer();
   h.apply({ t: "screen", screen: "chats" });
-  h.apply({ t: "conversations", items: [{ id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0 }] });
+  h.apply({ t: "conversations", items: [{ id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0, autoKeep: false }] });
   click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
   h.apply({ t: "messages", convId: "aci:1", append: true, items: [
-    { id: "m1", convId: "aci:1", sender: "a", ts: 1, body: "secret message", outgoing: false, status: "received" }] });
+    { id: "m1", convId: "aci:1", sender: "a", ts: 1, body: "secret message", outgoing: false, status: "received", attachments: [] }] });
   const ta = document.querySelector(".composer textarea");
   ta.value = "unsent draft";
   assert.ok(text(document).includes("secret message"));
@@ -424,8 +424,8 @@ test("group_conversation_has_no_composer_in_m1", () => {
   const { h, document, click } = renderer();
   h.apply({ t: "screen", screen: "chats" });
   h.apply({ t: "conversations", items: [
-    { id: "g:abc", kind: "group", title: "Team", lastTs: 2, unread: 0 },
-    { id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0 },
+    { id: "g:abc", kind: "group", title: "Team", lastTs: 2, unread: 0, autoKeep: false },
+    { id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0, autoKeep: false },
   ] });
   const rowFor = (title) => elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(title));
   click(rowFor("Team"));
@@ -436,4 +436,405 @@ test("group_conversation_has_no_composer_in_m1", () => {
   click(rowFor("Lena"));
   assert.ok(els().some((e) => e.tagName === "TEXTAREA"), "direct chats keep the composer");
   assert.ok(!document.body.textContent.includes("Sending to groups arrives in a later version"));
+});
+
+// ---- attachments (Task 10) -------------------------------------------------
+
+const CONV = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0, autoKeep: false };
+const CONV2 = { id: "aci:2", kind: "direct", title: "Max", lastTs: 2, unread: 0, autoKeep: false };
+const HASH = "LEHV6nWB2yk8pyo0adR*.7kCMdnj";
+
+const att = (over = {}) => ({
+  index: 0, contentType: "image/jpeg", fileName: "photo.jpg", size: 123456, width: 640, height: 480,
+  blurHash: HASH, caption: null, kept: false, ...over,
+});
+const msgWith = (attachments, id = "m1", convId = CONV.id) =>
+  ({ id, convId, sender: "a", ts: 1, body: "", outgoing: false, status: "received", attachments });
+
+/** Count blob URLs made and revoked by the renderer (URL.createObjectURL is global). */
+function trackUrls() {
+  const made = [];
+  const revoked = [];
+  const orig = { c: URL.createObjectURL, r: URL.revokeObjectURL };
+  let n = 0;
+  URL.createObjectURL = (blob) => { const u = `blob:null/${++n}`; made.push({ url: u, blob }); return u; };
+  URL.revokeObjectURL = (u) => { revoked.push(u); };
+  return { made, revoked, restore: () => { URL.createObjectURL = orig.c; URL.revokeObjectURL = orig.r; } };
+}
+
+/** A renderer on the chat screen with CONV (and CONV2) listed and CONV open. */
+function chatWith(attachments, convs = [CONV, CONV2]) {
+  const r = rendererWithPort();
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: convs });
+  r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [msgWith(attachments)] });
+  return r;
+}
+
+const bytes = () => new Uint8Array([1, 2, 3]).buffer;
+const imgs = (document) => elements(document.body).filter((e) => e.tagName === "IMG");
+
+test("attachment tiles render names and captions as text", () => {
+  for (const p of [...XSS_PAYLOADS, "invoice‮gpj.exe"]) {
+    const { document } = chatWith([att({ fileName: p, caption: p, contentType: "application/pdf" })]);
+    const tile = document.querySelector(".tile");
+    assert.ok(tile, "a tile");
+    const els = elements(tile);
+    assert.deepEqual(els.filter((e) => !["DIV", "SPAN", "BUTTON", "CANVAS"].includes(e.tagName)).map((e) => e.tagName), [], p);
+    // The only style is the preview's computed aspect ratio (a number), never content.
+    for (const e of els.filter((x) => x.hasAttribute("style"))) {
+      assert.match(e.getAttribute("style"), /^--ar:\s*[0-9.]+;?$/, p);
+      e.removeAttribute("style");
+    }
+    assertInert(els, p);
+    const shown = p.replace("‮", "⟨U+202E⟩");
+    assert.equal(tile.querySelector(".att-name").textContent, shown, "file name verbatim as text");
+    assert.equal(tile.querySelector(".att-caption").textContent, shown, "caption verbatim as text");
+    assert.ok(!/[‪-‮⁦-⁩‎‏؜]/u.test(tile.textContent), "no raw bidi controls");
+  }
+  // U+061C (Arabic letter mark) is neutralised as well.
+  assert.equal(T.safeText("a؜b").textContent, "a⟨U+061C⟩b");
+  // Dimensions and the size are shown.
+  const { document } = chatWith([att({ size: 1536000, width: 640, height: 480 })]);
+  const t = document.querySelector(".tile").textContent;
+  assert.match(t, /640×480/);
+  assert.match(t, /1\.5 MB/);
+  assert.equal(R.formatSize(512), "512 B");
+  assert.equal(R.formatSize(2048), "2.0 KB");
+  assert.equal(R.formatSize(1024 ** 3), "1.0 GB");
+});
+
+test("show creates one blob URL and close revokes it", () => {
+  const u = trackUrls();
+  try {
+    const { h, document, sent, click } = chatWith([att({ contentType: "image/png" })]);
+    click(button(document, "Show"));
+    assert.deepEqual(sent.at(-1), { t: "openAttachment", msgId: "m1", index: 0 });
+    assert.equal(u.made.length, 0, "no URL before the bytes arrive");
+    // The blob type is the allowlisted type, not the raw content type string.
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "IMAGE/PNG; x=<script>", bytes: bytes() });
+    assert.equal(u.made.length, 1);
+    assert.equal(u.made[0].blob.type, "image/png");
+    const img = imgs(document);
+    assert.equal(img.length, 1);
+    assert.equal(img[0].getAttribute("src"), u.made[0].url);
+    assert.equal(img[0].getAttribute("alt"), "Image");
+    // A second copy of the same bytes is not waited for: dropped, no URL.
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/png", bytes: bytes() });
+    assert.equal(u.made.length, 1);
+    click(button(document, "Close"));
+    assert.deepEqual(u.revoked, [u.made[0].url]);
+    assert.equal(imgs(document).length, 0);
+    assert.ok(button(document, "Show"), "Show again after close");
+    // Bytes nobody asked for (never shown) are dropped.
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/png", bytes: bytes() });
+    assert.equal(u.made.length, 1);
+  } finally { u.restore(); }
+});
+
+test("attachment blob URLs are revoked on close/switch/lock", () => {
+  const u = trackUrls();
+  try {
+    const showBoth = () => {
+      const r = chatWith([att(), att({ index: 1, contentType: "image/webp" })]);
+      for (const b of elements(r.document.body).filter((e) => e.tagName === "BUTTON" && e.textContent === "Show")) r.click(b);
+      r.h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+      r.h.apply({ t: "attachment", msgId: "m1", index: 1, contentType: "image/webp", bytes: bytes() });
+      assert.equal(imgs(r.document).length, 2);
+      return r;
+    };
+    const allRevoked = (label) => {
+      for (const m of u.made) assert.ok(u.revoked.includes(m.url), `${label}: ${m.url} revoked`);
+    };
+    // switching conversation
+    let r = showBoth();
+    r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max")));
+    allRevoked("switch");
+    assert.equal(imgs(r.document).length, 0);
+    // lock
+    r = showBoth();
+    r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lock")));
+    allRevoked("lock");
+    // any screen change
+    r = showBoth();
+    r.h.apply({ t: "screen", screen: "pair" });
+    allRevoked("screen");
+    r = showBoth();
+    r.h.apply({ t: "screen", screen: "chats" });
+    allRevoked("screen chats");
+    // the message (or attachment) disappears from the view
+    r = showBoth();
+    r.h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([att()])] });
+    assert.ok(u.revoked.includes(u.made.at(-1).url), "attachment 1 gone: its URL is revoked");
+    assert.ok(!u.revoked.includes(u.made.at(-2).url), "attachment 0 still shown");
+    assert.equal(imgs(r.document).length, 1);
+    // no URL is ever left over
+    r.h.apply({ t: "screen", screen: "pair" });
+    allRevoked("end");
+  } finally { u.restore(); }
+});
+
+test("late attachment for another conversation is dropped", () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([att()]);
+    click(button(document, "Show"));
+    click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max")));
+    // The bytes for the old conversation arrive after the switch.
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+    // ... and for a message id that is not in the open conversation at all.
+    h.apply({ t: "attachment", msgId: "zz", index: 0, contentType: "image/jpeg", bytes: bytes() });
+    assert.equal(u.made.length, 0);
+    assert.equal(imgs(document).length, 0);
+    // Coming back does not resurrect the request either.
+    click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+    h.apply({ t: "messages", convId: CONV.id, append: true, items: [msgWith([att()])] });
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+    assert.equal(u.made.length, 0);
+  } finally { u.restore(); }
+});
+
+test("image tiles offer Show and Save", () => {
+  for (const contentType of ["image/jpeg", "image/png", "image/gif", "image/webp"]) {
+    const { document, sent, click } = chatWith([att({ contentType })]);
+    assert.ok(button(document, "Show"), contentType);
+    click(button(document, "Save"));
+    assert.deepEqual(sent.at(-1), { t: "saveAttachment", msgId: "m1", index: 0 }, contentType);
+  }
+});
+
+test("a broken image is revoked and shown as damaged", (t) => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([att()]);
+    click(button(document, "Show"));
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+    const [img] = imgs(document);
+    img.dispatchEvent(new document.defaultView.Event("error"));
+    assert.deepEqual(u.revoked, [u.made[0].url]);
+    assert.equal(imgs(document).length, 0);
+    assert.equal(document.querySelector(".att-error").textContent, "Damaged attachment");
+    assert.equal(button(document, "Show"), undefined, "damaged is final");
+    // A stale image of a closed view changes nothing.
+    img.dispatchEvent(new document.defaultView.Event("error"));
+    assert.equal(u.revoked.length, 1);
+  } finally { u.restore(); }
+});
+
+test("a shown attachment that stops being an image is revoked", () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([att({ contentType: "image/png" })]);
+    click(button(document, "Show"));
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/png", bytes: bytes() });
+    assert.equal(imgs(document).length, 1);
+    h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([att({ contentType: "application/pdf" })])] });
+    assert.deepEqual(u.revoked, [u.made[0].url]);
+    assert.equal(imgs(document).length, 0);
+    assert.equal(button(document, "Show"), undefined);
+    assert.ok(button(document, "Save"));
+  } finally { u.restore(); }
+});
+
+test("preview aspect ratio follows the attachment, clamped", () => {
+  assert.equal(R.previewRatio(640, 480), 640 / 480);
+  assert.equal(R.previewRatio(10000, 10), 4);
+  assert.equal(R.previewRatio(10, 10000), 0.25);
+  assert.equal(R.previewRatio(0, 480), null);
+  assert.equal(R.previewRatio(640, 0), null);
+  const ratioOf = (over) => {
+    const { document } = chatWith([att(over)]);
+    const p = document.querySelector(".tile .att-preview, .tile .att-box");
+    return p.style.getPropertyValue("--ar");
+  };
+  assert.equal(ratioOf({ width: 400, height: 800 }), "0.5000");
+  assert.equal(ratioOf({ width: 4000, height: 10, blurHash: null }), "4.0000");
+  assert.equal(ratioOf({ width: 0, height: 0 }), "", "unknown size: the CSS default (4/3)");
+});
+
+test("non-image types offer Save only", () => {
+  const u = trackUrls();
+  try {
+    const types = ["image/svg+xml", "image/heic", "image/heif", "application/pdf", "text/html", "video/mp4", "", "image/jpeg2"];
+    for (const contentType of types) {
+      const { h, document, sent, click } = chatWith([att({ contentType })]);
+      assert.equal(button(document, "Show"), undefined, contentType);
+      const save = button(document, "Save");
+      assert.ok(save, contentType);
+      assert.equal(save.getAttribute("type"), "button");
+      click(save);
+      click(save); // no acknowledgement awaited: the button stays usable
+      assert.deepEqual(sent.slice(-2), [{ t: "saveAttachment", msgId: "m1", index: 0 },
+        { t: "saveAttachment", msgId: "m1", index: 0 }], contentType);
+      // Even bytes delivered for it never become a URL.
+      h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/svg+xml", bytes: bytes() });
+    }
+    // An image tile whose bytes arrive with a non-image type: dropped.
+    const { h, document, click } = chatWith([att()]);
+    click(button(document, "Show"));
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/svg+xml", bytes: bytes() });
+    assert.equal(u.made.length, 0);
+    assert.equal(imgs(document).length, 0);
+  } finally { u.restore(); }
+});
+
+const CODE_TEXT = {
+  gone: "No longer available",
+  network: "Couldn't load, retry",
+  damaged: "Damaged attachment",
+  tooLarge: "Too large to open here",
+  capReached: "Kept media full (1 GB). Remove kept media to keep more.",
+};
+
+test("error codes show fixed text", () => {
+  for (const [code, msg] of Object.entries(CODE_TEXT)) {
+    const { h, document, click } = chatWith([att()]);
+    click(button(document, "Show"));
+    h.apply({ t: "attachmentError", msgId: "m1", index: 0, code });
+    const note = document.querySelector(".tile .att-error");
+    assert.ok(note, code);
+    assert.equal(note.textContent, msg);
+    assert.equal(note.getAttribute("role"), "status");
+  }
+  // Network errors can be retried.
+  const { h, document, sent, click } = chatWith([att()]);
+  click(button(document, "Show"));
+  h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "network" });
+  // Errors for other messages change nothing.
+  h.apply({ t: "attachmentError", msgId: "other", index: 0, code: "gone" });
+  assert.equal(document.querySelectorAll(".att-error").length, 1);
+  assert.equal(document.querySelector(".att-error").textContent, CODE_TEXT.network);
+  click(button(document, "Show"));
+  assert.equal(sent.filter((a) => a.t === "openAttachment").length, 2);
+  assert.equal(document.querySelectorAll(".att-error").length, 0, "retry clears the error");
+  // After a final error there is nothing to show.
+  h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "gone" });
+  assert.equal(button(document, "Show"), undefined);
+  assert.ok(button(document, "Keep"), "the tile and its preview stay");
+  assert.ok(document.querySelector(".tile canvas"), "preview kept");
+});
+
+test("keep, kept and keep media automatically", () => {
+  const { h, document, sent, click } = chatWith([att(), att({ index: 1, kept: true })]);
+  click(button(document, "Keep"));
+  assert.deepEqual(sent.at(-1), { t: "keepAttachment", msgId: "m1", index: 0 });
+  click(button(document, "Kept ✓ (remove)"));
+  assert.deepEqual(sent.at(-1), { t: "unkeepAttachment", msgId: "m1", index: 1 });
+  const toggle = button(document, "Keep media automatically");
+  assert.ok(toggle);
+  assert.equal(toggle.getAttribute("type"), "button");
+  assert.equal(toggle.getAttribute("aria-pressed"), "false");
+  click(toggle);
+  assert.deepEqual(sent.at(-1), { t: "setAutoKeep", convId: CONV.id, on: true });
+  h.apply({ t: "conversations", items: [{ ...CONV, autoKeep: true }] });
+  assert.equal(button(document, "Keep media automatically").getAttribute("aria-pressed"), "true");
+  click(button(document, "Keep media automatically"));
+  assert.deepEqual(sent.at(-1), { t: "setAutoKeep", convId: CONV.id, on: false });
+  // The cap notice is shown once, however often it comes.
+  h.apply({ t: "keepCapReached" });
+  h.apply({ t: "keepCapReached" });
+  const notes = () => elements(document.body).filter((e) => e.className.includes("note") && !e.hidden &&
+    e.textContent.includes(CODE_TEXT.capReached));
+  assert.equal(notes().length, 1);
+  assert.equal(notes()[0].getAttribute("role"), "status");
+  click(button(document, "Dismiss"));
+  h.apply({ t: "keepCapReached" });
+  assert.equal(notes().length, 0, "dismissed for the session");
+  // Every button has an accessible name.
+  for (const b of elements(document.body).filter((e) => e.tagName === "BUTTON")) {
+    assert.ok(b.textContent.trim() || b.getAttribute("aria-label"), "button has a name");
+    assert.equal(b.getAttribute("type"), "button");
+  }
+});
+
+test("blurhash decodes known hash", async () => {
+  const BH = await import("../build/renderer/blurhash.js");
+  // Reference: woltapp/blurhash TypeScript `decode` (npm blurhash@2.0.5), README hash.
+  const px = BH.decodeBlurhash(HASH, 32, 32);
+  const at = (p, w, x, y) => Array.from(p.slice((y * w + x) * 4, (y * w + x) * 4 + 4));
+  assert.equal(px.length, 32 * 32 * 4);
+  assert.deepEqual(at(px, 32, 0, 0), [135, 164, 177, 255]);
+  assert.deepEqual(at(px, 32, 31, 31), [133, 142, 147, 255]);
+  assert.deepEqual(at(px, 32, 16, 10), [166, 148, 138, 255]);
+  assert.deepEqual(at(px, 32, 5, 31), [144, 146, 143, 255]);
+  assert.deepEqual(at(px, 32, 31, 0), [137, 166, 181, 255]);
+  const px2 = BH.decodeBlurhash(HASH, 32, 20);
+  assert.deepEqual(at(px2, 32, 19, 10), [155, 130, 114, 255]);
+  assert.deepEqual(at(px2, 32, 31, 19), [132, 142, 147, 255]);
+  // Bounded output size.
+  assert.equal(BH.decodeBlurhash(HASH, 4096, 4096), null);
+  assert.equal(BH.decodeBlurhash(HASH, 33, 32), null);
+  assert.equal(BH.decodeBlurhash(HASH, 32, 33), null);
+  assert.equal(BH.decodeBlurhash(HASH, 0, 32), null);
+  // 9x9 components (size flag 80, the spec maximum) are accepted; worst case finishes with finite values.
+  const D = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~";
+  const max9 = D[80] + "~" + "~~~~" + "~~".repeat(80);
+  assert.equal(max9.length, 166);
+  const t0 = Date.now();
+  const big = BH.decodeBlurhash(max9, 32, 32);
+  assert.ok(Date.now() - t0 < 1000, "bounded work");
+  assert.equal(big.length, 32 * 32 * 4);
+  assert.ok(big.every((v) => Number.isFinite(v) && v >= 0 && v <= 255));
+  // A size flag over 80 (10 components on an axis) is rejected at any length.
+  for (const f of [81, 82]) {
+    for (const n of [100, 110, 166, 4 + 2 * 90]) assert.equal(BH.decodeBlurhash(D[f] + "0".repeat(n - 1), 32, 32), null, `${f}/${n}`);
+  }
+  assert.deepEqual(BH.previewSize(4000, 3000), [32, 24]);
+  assert.deepEqual(BH.previewSize(10, 4000), [1, 32]);
+  assert.deepEqual(BH.previewSize(0, 0), [32, 32]);
+  // A tile with a valid hash draws a canvas.
+  const { document } = chatWith([att()]);
+  const c = document.querySelector(".tile canvas");
+  assert.ok(c, "canvas preview");
+  assert.equal(c.getAttribute("width"), "32");
+  assert.equal(c.getAttribute("height"), "24");
+});
+
+test("invalid blurhash falls back", async () => {
+  const BH = await import("../build/renderer/blurhash.js");
+  for (const bad of ["", "L", "LEHV6nWB2yk8pyo0adR*.7kCMdn", HASH + "0", "LEHV6nWB2yk8pyo0adR*.7kCMd\"j",
+    "LEHV6nWB2yk8pyo0adR*.7kCMdé", "<script>", "0".repeat(10_000)]) {
+    assert.equal(BH.decodeBlurhash(bad, 32, 32), null, JSON.stringify(bad.slice(0, 40)));
+  }
+  for (const blurHash of [null, "not a hash", "<img src=x onerror=alert(1)>"]) {
+    const { document } = chatWith([att({ blurHash })]);
+    assert.equal(document.querySelectorAll(".tile canvas").length, 0, String(blurHash));
+    assert.equal(document.querySelectorAll(".tile .att-box").length, 1, String(blurHash));
+  }
+});
+
+test("renderer applies theme updates", () => {
+  const { h, document, sent, click } = rendererWithPort();
+  const root = document.documentElement;
+  assert.equal(root.getAttribute("data-theme"), null, "light until the shell says otherwise");
+  h.apply({ t: "theme", mode: "dark", setting: "system" });
+  assert.equal(root.getAttribute("data-theme"), "dark");
+  h.apply({ t: "screen", screen: "pair" });
+  assert.equal(root.getAttribute("data-theme"), "dark", "a screen change keeps the theme");
+  assert.equal(button(document, "Dark"), undefined, "the toggle is on the chats screen only");
+
+  h.apply({ t: "screen", screen: "chats" });
+  const group = elements(document.body).find((e) => e.getAttribute("role") === "group" && e.getAttribute("aria-label") === "Theme");
+  assert.ok(group, "one labelled control");
+  const pressed = () => ["System", "Light", "Dark"].filter((l) => button(document, l).getAttribute("aria-pressed") === "true");
+  for (const l of ["System", "Light", "Dark"]) {
+    assert.equal(button(document, l).getAttribute("type"), "button");
+    assert.ok(group.contains(button(document, l)));
+  }
+  assert.deepEqual(pressed(), ["System"]);
+  click(button(document, "Dark"));
+  assert.deepEqual(sent.at(-1), { t: "setTheme", mode: "dark" });
+  assert.deepEqual(pressed(), ["System"], "not optimistic: the shell confirms");
+  h.apply({ t: "theme", mode: "dark", setting: "dark" });
+  assert.deepEqual(pressed(), ["Dark"]);
+  click(button(document, "Dark")); // already the setting: nothing to do
+  assert.equal(sent.filter((a) => a.t === "setTheme").length, 1);
+  h.apply({ t: "theme", mode: "light", setting: "light" });
+  assert.equal(root.getAttribute("data-theme"), "light");
+  assert.deepEqual(pressed(), ["Light"]);
+  click(button(document, "System"));
+  assert.deepEqual(sent.at(-1), { t: "setTheme", mode: "system" });
+  // No inline styles for the theme: only the attribute.
+  assert.equal(root.getAttribute("style"), null);
 });

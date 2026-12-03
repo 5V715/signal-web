@@ -3,7 +3,8 @@
 // goes through safeText/linkify only; styling is by class names chosen here,
 // never derived from content.
 
-import type { Conversation, Message, MessageStatus } from "../protocol.js";
+import type { AttachmentCode, AttachmentView, Conversation, Message, MessageStatus } from "../protocol.js";
+import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { linkify, safeText } from "./text.js";
 
 /** Element with a class and optional trusted (static) text. */
@@ -29,16 +30,30 @@ export function formatTime(ts: number, now = Date.now()): string {
   return d.toLocaleDateString(undefined, { day: "numeric", month: "short" });
 }
 
-/** One message bubble; the body is isolated with dir="auto". */
-export function renderMessage(m: Message, onOpenLink: (url: string) => void, doc: Document = document): HTMLDivElement {
+/**
+ * One message bubble; the body is isolated with dir="auto". `tile` builds the
+ * element for each attachment (shown above the body; no body when it is empty).
+ */
+export function renderMessage(
+  m: Message, onOpenLink: (url: string) => void, doc: Document = document,
+  tile?: (a: AttachmentView) => HTMLElement,
+): HTMLDivElement {
   const wrap = el("div", m.outgoing ? "msg out" : "msg in", "", doc);
   const bubble = el("div", m.status === "failed" ? "bubble failed" : "bubble", "", doc);
-  const body = el("div", "body", "", doc);
-  body.setAttribute("dir", "auto");
-  for (const n of linkify(m.body, onOpenLink, doc)) body.appendChild(n);
+  if (tile && m.attachments.length > 0) {
+    const atts = el("div", "atts", "", doc);
+    for (const a of m.attachments) atts.appendChild(tile(a));
+    bubble.appendChild(atts);
+  }
+  if (m.body !== "" || !tile || m.attachments.length === 0) {
+    const body = el("div", "body", "", doc);
+    body.setAttribute("dir", "auto");
+    for (const n of linkify(m.body, onOpenLink, doc)) body.appendChild(n);
+    bubble.appendChild(body);
+  }
   const label = STATUS_LABEL[m.status];
   const meta = el("div", "meta", formatTime(m.ts) + (m.outgoing && label ? " · " + label : ""), doc);
-  bubble.append(body, meta);
+  bubble.appendChild(meta);
   wrap.appendChild(bubble);
   return wrap;
 }
@@ -92,4 +107,178 @@ export function renderQr(modules: boolean[][], doc: Document = document, label =
     for (const on of row) grid.appendChild(el("div", on ? "q1" : "q0", "", doc));
   }
   return grid;
+}
+
+// ---- attachments -------------------------------------------------------------
+
+/** The image types the renderer decodes; everything else (SVG, HEIC, ...) is Save only. */
+export type ImageType = "image/jpeg" | "image/png" | "image/gif" | "image/webp";
+const IMAGE_TYPES: ReadonlyMap<string, ImageType> = new Map<string, ImageType>([
+  ["image/jpeg", "image/jpeg"], ["image/png", "image/png"], ["image/gif", "image/gif"], ["image/webp", "image/webp"],
+]);
+
+/**
+ * The allowlisted type for an (untrusted) content type, or null. Parameters and
+ * case are ignored; the returned value is our own constant, never the input.
+ */
+export function imageType(contentType: string): ImageType | null {
+  const base = (contentType.split(";")[0] ?? "").trim().toLowerCase();
+  return IMAGE_TYPES.get(base) ?? null;
+}
+
+/** Fixed text per attachment error code (the core's text never reaches the UI). */
+export const ATTACHMENT_ERROR_TEXT: Readonly<Record<AttachmentCode, string>> = {
+  gone: "No longer available",
+  notFound: "No longer available",
+  network: "Couldn't load, retry",
+  damaged: "Damaged attachment",
+  tooLarge: "Too large to open here",
+  capReached: "Kept media full (1 GB). Remove kept media to keep more.",
+};
+
+/** Errors after which showing cannot succeed (no Show button). */
+const FINAL: ReadonlySet<AttachmentCode> = new Set<AttachmentCode>(["gone", "notFound", "damaged", "tooLarge"]);
+
+/** "512 B", "2.0 KB", "1.5 MB", "1.0 GB" (binary units). */
+export function formatSize(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = n / 1024;
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
+  return `${v.toFixed(1)} ${units[u]}`;
+}
+
+/** What the renderer knows about one attachment tile. */
+export interface TileView {
+  /** Blob URL of the shown image (null: not shown). */
+  url: string | null;
+  /** Show was pressed and the bytes have not arrived yet. */
+  loading: boolean;
+  error: AttachmentCode | null;
+}
+
+export interface TileHandlers {
+  show(): void;
+  /** The shown image (blob `url`) failed to decode. */
+  broken(url: string): void;
+  close(): void;
+  save(): void;
+  keep(): void;
+  unkeep(): void;
+}
+
+// Decoded previews by hash and size (bounded; a chat re-renders often).
+const previews = new Map<string, Uint8ClampedArray | null>();
+const MAX_PREVIEWS = 512;
+
+function previewPixels(hash: string, w: number, h: number): Uint8ClampedArray | null {
+  const key = `${w}x${h}:${hash}`;
+  const hit = previews.get(key);
+  if (hit !== undefined) return hit;
+  const px = decodeBlurhash(hash, w, h);
+  if (previews.size >= MAX_PREVIEWS) previews.clear();
+  previews.set(key, px);
+  return px;
+}
+
+/** Preview aspect ratio (width / height), clamped to 1:4 … 4:1; null when unknown. */
+export function previewRatio(w: number, h: number): number | null {
+  if (!(w > 0) || !(h > 0) || !Number.isFinite(w) || !Number.isFinite(h)) return null;
+  return Math.min(4, Math.max(0.25, w / h));
+}
+
+/** The sender's blurhash drawn to a <canvas>; a plain box without a (valid) hash. */
+function renderPreview(a: AttachmentView, doc: Document): HTMLElement {
+  const [w, h] = previewSize(a.width, a.height);
+  const px = a.blurHash === null ? null : previewPixels(a.blurHash, w, h);
+  // Only a number we computed reaches the style (a custom property, as renderQr does).
+  const ratio = previewRatio(a.width, a.height);
+  if (px === null) {
+    const box = el("div", "att-box", "", doc);
+    box.setAttribute("aria-hidden", "true");
+    if (ratio !== null) box.style.setProperty("--ar", ratio.toFixed(4));
+    return box;
+  }
+  const c = el("canvas", "att-preview", "", doc);
+  if (ratio !== null) c.style.setProperty("--ar", ratio.toFixed(4));
+  c.setAttribute("width", String(w));
+  c.setAttribute("height", String(h));
+  c.setAttribute("aria-hidden", "true");
+  try {
+    const ctx = typeof c.getContext === "function" ? c.getContext("2d") : null;
+    if (ctx) {
+      const img = ctx.createImageData(w, h);
+      img.data.set(px);
+      ctx.putImageData(img, 0, 0);
+    }
+  } catch {
+    // No 2D context: the canvas stays blank (the box style still shows).
+  }
+  return c;
+}
+
+function button(label: string, cls: string, onClick: () => void, doc: Document): HTMLButtonElement {
+  const b = el("button", cls, label, doc);
+  b.setAttribute("type", "button");
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+/**
+ * One attachment: preview (or the shown image), file name, dimensions, size and
+ * caption as text, an error line, and the actions. Images (the four decoded types)
+ * get Show/Close; every type gets Save.
+ */
+export function renderAttachmentTile(a: AttachmentView, v: TileView, h: TileHandlers, doc: Document = document): HTMLDivElement {
+  const tile = el("div", "tile", "", doc);
+  const media = el("div", "att-media", "", doc);
+  if (v.url !== null) {
+    const img = el("img", "att-img", "", doc);
+    img.setAttribute("alt", "Image");
+    const url = v.url;
+    img.addEventListener("error", () => h.broken(url));
+    img.src = url;
+    media.appendChild(img);
+  } else {
+    media.appendChild(renderPreview(a, doc));
+  }
+  const info = el("div", "att-info", "", doc);
+  if (a.fileName !== null) {
+    const name = safeText(a.fileName, doc);
+    name.className = "att-name";
+    name.setAttribute("dir", "auto");
+    info.appendChild(name);
+  }
+  const meta: string[] = [];
+  if (a.width > 0 && a.height > 0) meta.push(`${a.width}×${a.height}`);
+  meta.push(formatSize(a.size));
+  if (v.loading) meta.push("Loading…");
+  info.appendChild(el("span", "att-meta", meta.join(" · "), doc));
+  if (a.caption !== null) {
+    const cap = safeText(a.caption, doc);
+    cap.className = "att-caption";
+    cap.setAttribute("dir", "auto");
+    info.appendChild(cap);
+  }
+  if (v.error !== null) {
+    const err = el("div", "att-error", ATTACHMENT_ERROR_TEXT[v.error], doc);
+    err.setAttribute("role", "status");
+    info.appendChild(err);
+  }
+  const actions = el("div", "att-actions", "", doc);
+  if (imageType(a.contentType) !== null) {
+    if (v.url !== null) {
+      actions.appendChild(button("Close", "secondary", h.close, doc));
+    } else if (v.error === null || !FINAL.has(v.error)) {
+      // Stays enabled while loading: a dropped request can be asked for again.
+      actions.appendChild(button("Show", "secondary", h.show, doc));
+    }
+  }
+  // Every type can be saved (the shell confirms; no acknowledgement is awaited).
+  actions.appendChild(button("Save", "secondary", h.save, doc));
+  actions.appendChild(a.kept ? button("Kept ✓ (remove)", "secondary", h.unkeep, doc) : button("Keep", "secondary", h.keep, doc));
+  info.appendChild(actions);
+  tile.append(media, info);
+  return tile;
 }

@@ -4,10 +4,19 @@
 //! nothing is written locally). [`KvBackend::flush`] is the vault commit
 //! ([`vault_client::RemoteBackend::flush_commit`]): it resolves only once the
 //! vault answered `Committed`, and a failure ends the vault session.
+//!
+//! [`KvBackend::evict`] is [`RemoteBackend::evict`], which does nothing while
+//! a flush runs or `put_if_absent` writes are staged at the vault. So every
+//! evicted key is also remembered and evicted again after the next
+//! successful flush: a value read in such a window leaves the cache at the
+//! next commit at the latest.
 
 use super::KvBackend;
 use crate::CoreError;
 use async_trait::async_trait;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
 use vault_client::{ClientError, ErrorKind, RemoteBackend};
 
 /// Map a vault-client error onto [`CoreError`] with the same text
@@ -22,39 +31,62 @@ pub fn vault_err(e: ClientError) -> CoreError {
 }
 
 /// The browser's only backend: the vault session's [`RemoteBackend`].
+/// Clones share the backend and the keys to evict again.
 #[derive(Clone)]
-pub struct VaultKv(pub RemoteBackend);
+pub struct VaultKv {
+    remote: RemoteBackend,
+    /// Keys evicted since the last successful flush (see the module docs).
+    evicted: Rc<RefCell<BTreeSet<Vec<u8>>>>,
+}
 
 impl VaultKv {
+    pub fn new(remote: RemoteBackend) -> Self {
+        Self {
+            remote,
+            evicted: Rc::default(),
+        }
+    }
+
     /// The underlying vault-client backend.
     pub fn remote(&self) -> &RemoteBackend {
-        &self.0
+        &self.remote
     }
 }
 
 #[async_trait(?Send)]
 impl KvBackend for VaultKv {
     async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
-        self.0.get(k).await.map_err(vault_err)
+        self.remote.get(k).await.map_err(vault_err)
     }
     async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
-        self.0.put(k, v).await.map_err(vault_err)
+        self.remote.put(k, v).await.map_err(vault_err)
     }
     async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
-        self.0.put_if_absent(k, v).await.map_err(vault_err)
+        self.remote.put_if_absent(k, v).await.map_err(vault_err)
     }
     async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
-        self.0.delete(k).await.map_err(vault_err)
+        self.remote.delete(k).await.map_err(vault_err)
     }
     async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
-        self.0.scan_prefix(p).await.map_err(vault_err)
+        self.remote.scan_prefix(p).await.map_err(vault_err)
     }
     async fn clear(&self) -> Result<(), CoreError> {
-        self.0.clear().await.map_err(vault_err)
+        self.remote.clear().await.map_err(vault_err)
     }
     /// Send the buffered writes and `Commit`; durable once this returns `Ok`.
     async fn flush(&self) -> Result<(), CoreError> {
-        self.0.flush_commit().await.map_err(vault_err)
+        self.remote.flush_commit().await.map_err(vault_err)?;
+        // No await from here on: nothing can start a flush or stage a write
+        // before these evictions ran.
+        let keys = std::mem::take(&mut *self.evicted.borrow_mut());
+        for k in keys {
+            self.remote.evict(&k);
+        }
+        Ok(())
+    }
+    fn evict(&self, k: &[u8]) {
+        self.remote.evict(k);
+        self.evicted.borrow_mut().insert(k.to_vec());
     }
 }
 

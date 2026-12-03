@@ -10,9 +10,12 @@
 
 import {
   parseViewUpdate,
-  type BuildRefusal, type Channel, type CloseReason, type Conversation, type Message, type Notice, type RendererAction, type Screen, type ViewUpdate,
+  type AttachmentView, type BuildRefusal, type Channel, type CloseReason, type Conversation, type Message, type Notice,
+  type RendererAction, type Screen, type ThemeSetting, type ViewUpdate,
 } from "../protocol.js";
-import { el, renderConversationRow, renderMessage, renderQr } from "./render.js";
+import {
+  ATTACHMENT_ERROR_TEXT, el, imageType, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, type TileView,
+} from "./render.js";
 import { safeText } from "./text.js";
 
 const MAX_MESSAGES = 2000;
@@ -32,7 +35,17 @@ interface RendererState {
   qr: boolean[][] | null;
   search: string;
   pair: PairView;
+  /** Attachment tiles of the open conversation with state (shown, loading, error), by tileKey. */
+  tiles: Map<string, TileView>;
+  /** The kept-media cap notice: shown at most once per session. */
+  capNotice: "none" | "shown" | "dismissed";
+  /** The theme setting the shell reported (for the toggle; the shell resolves it). */
+  theme: ThemeSetting;
 }
+
+const THEME_CHOICES: readonly [ThemeSetting, string][] = [["system", "System"], ["light", "Light"], ["dark", "Dark"]];
+
+const tileKey = (msgId: string, index: number): string => `${index}:${msgId}`;
 
 /** Where the pair screen is: QR, code comparison, waiting, or ended. */
 interface PairView {
@@ -95,7 +108,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   const st: RendererState = {
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
     release: null, channel: null, signer: null, refused: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
-    pair: { ...PAIR_START },
+    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "system",
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
@@ -113,7 +126,47 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     footer?: HTMLElement; notice?: HTMLElement; pairBody?: HTMLElement;
     qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
     list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
+    autoKeep?: HTMLButtonElement; capNotice?: HTMLElement;
+    theme?: Map<ThemeSetting, HTMLButtonElement>;
   } = {};
+
+  // ---- attachment blob URLs --------------------------------------------------
+  // Every blob URL belongs to one tile in st.tiles; it is revoked when the image is
+  // closed, the conversation or screen changes, on lock, and when its message or
+  // attachment leaves the view. Nothing else creates URLs.
+
+  function dropTile(key: string): void {
+    const t = st.tiles.get(key);
+    if (t?.url) URL.revokeObjectURL(t.url);
+    st.tiles.delete(key);
+  }
+
+  function revokeAll(): void {
+    for (const key of [...st.tiles.keys()]) dropTile(key);
+  }
+
+  /** Forget tiles whose message or attachment is no longer in the open conversation. */
+  function pruneTiles(): void {
+    for (const key of [...st.tiles.keys()]) {
+      const i = key.indexOf(":");
+      const m = st.msgs.get(key.slice(i + 1));
+      const index = Number(key.slice(0, i));
+      const a = m?.attachments.find((x) => x.index === index);
+      const t = st.tiles.get(key);
+      // A shown or loading tile whose attachment is no longer an allowlisted image goes too.
+      const notImage = a !== undefined && imageType(a.contentType) === null && (t?.url != null || t?.loading === true);
+      if (!m || m.convId !== st.current || !a || notImage) dropTile(key);
+    }
+  }
+
+  /** The attachment `index` of message `msgId`, only if it is in the open conversation on screen. */
+  function shownAttachment(msgId: string, index: number): { m: Message; a: AttachmentView } | null {
+    if (st.screen !== "chats" || st.current === null) return null;
+    const m = st.msgs.get(msgId);
+    if (!m || m.convId !== st.current) return null;
+    const a = m.attachments.find((x) => x.index === index);
+    return a ? { m, a } : null;
+  }
 
   function footerText(): string {
     const v = st.release === null ? "" : ` v${st.release}`;
@@ -299,7 +352,11 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const lock = el("button", "ghost", "", doc);
     lock.setAttribute("type", "button");
     lock.append(lockIcon(), doc.createTextNode("Lock"));
-    lock.addEventListener("click", () => send({ t: "lock" }));
+    lock.addEventListener("click", () => {
+      revokeAll();
+      refreshMessages(false);
+      send({ t: "lock" });
+    });
     head.append(el("h1", "", "Chats", doc), lock);
     const search = el("input", "search", "", doc);
     search.type = "search";
@@ -314,14 +371,36 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
     const foot = el("div", "side-foot", footerText(), doc);
-    aside.append(head, searchWrap, pill, list, foot);
+    const themeRow = el("div", "side-theme", "", doc);
+    const themeGroup = el("div", "seg", "", doc);
+    themeGroup.setAttribute("role", "group");
+    themeGroup.setAttribute("aria-label", "Theme");
+    const themeBtns = new Map<ThemeSetting, HTMLButtonElement>();
+    for (const [mode, label] of THEME_CHOICES) {
+      const b = el("button", "", label, doc);
+      b.setAttribute("type", "button");
+      // Not optimistic: the pressed state follows the shell's "theme" update.
+      b.addEventListener("click", () => { if (st.theme !== mode) send({ t: "setTheme", mode }); });
+      themeBtns.set(mode, b);
+      themeGroup.appendChild(b);
+    }
+    const themeLabel = el("span", "", "Theme", doc);
+    themeLabel.setAttribute("aria-hidden", "true");
+    themeRow.append(themeLabel, themeGroup);
+    aside.append(head, searchWrap, pill, list, themeRow, foot);
     const pane = el("main", "pane", "", doc);
     shell.append(aside, pane);
-    ui = { list, pill, pane, footer: foot };
+    ui = { list, pill, pane, footer: foot, theme: themeBtns };
+    refreshTheme();
     refreshPill();
     refreshList();
     refreshPane();
     return shell;
+  }
+
+  function refreshTheme(): void {
+    if (!ui.theme) return;
+    for (const [mode, b] of ui.theme) b.setAttribute("aria-pressed", mode === st.theme ? "true" : "false");
   }
 
   function refreshPill(): void {
@@ -342,6 +421,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
 
   function openConversation(id: string): void {
     if (st.current === id) return;
+    revokeAll();
     st.current = id;
     st.msgs.clear();
     const c = st.convs.get(id);
@@ -380,8 +460,21 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     titleEl.setAttribute("dir", "auto");
     const col = el("div", "col", "", doc);
     col.append(titleEl, el("span", "muted small", c?.kind === "group" ? "Group" : "Direct chat", doc));
-    header.appendChild(col);
+    const autoKeep = el("button", "toggle", "Keep media automatically", doc);
+    autoKeep.setAttribute("type", "button");
+    autoKeep.addEventListener("click", () => {
+      const cur = st.convs.get(convId);
+      if (cur && st.current === convId) send({ t: "setAutoKeep", convId, on: !cur.autoKeep });
+    });
+    ui.autoKeep = autoKeep;
+    refreshAutoKeep();
+    header.append(col, autoKeep);
     const parts: HTMLElement[] = [header];
+    const capNotice = el("div", "note warn cap", "", doc);
+    capNotice.setAttribute("role", "status");
+    ui.capNotice = capNotice;
+    refreshCapNotice();
+    parts.push(capNotice);
     if (st.safety.has(convId)) {
       const banner = el("div", "banner", "", doc);
       banner.setAttribute("role", "status");
@@ -432,6 +525,75 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     refreshMessages(true);
   }
 
+  /** The header toggle shows the conversation's autoKeep (the core's word, never optimistic). */
+  function refreshAutoKeep(): void {
+    const c = st.current ? st.convs.get(st.current) : undefined;
+    if (!ui.autoKeep) return;
+    const on = c?.autoKeep === true;
+    ui.autoKeep.setAttribute("aria-pressed", on ? "true" : "false");
+    ui.autoKeep.className = on ? "toggle on" : "toggle";
+  }
+
+  function refreshCapNotice(): void {
+    const n = ui.capNotice;
+    if (!n) return;
+    if (st.capNotice !== "shown") {
+      n.hidden = true;
+      n.replaceChildren();
+      return;
+    }
+    const dismiss = el("button", "secondary small", "Dismiss", doc);
+    dismiss.setAttribute("type", "button");
+    dismiss.addEventListener("click", () => { st.capNotice = "dismissed"; refreshCapNotice(); });
+    n.replaceChildren(el("span", "grow", ATTACHMENT_ERROR_TEXT.capReached, doc), dismiss);
+    n.hidden = false;
+  }
+
+  // Live tile elements of the rendered messages, by tileKey.
+  const tileEls = new Map<string, HTMLElement>();
+
+  function tileFor(m: Message, a: AttachmentView): HTMLElement {
+    const key = tileKey(m.id, a.index);
+    const v: TileView = st.tiles.get(key) ?? { url: null, loading: false, error: null };
+    const msgId = m.id;
+    const index = a.index;
+    const node = renderAttachmentTile(a, v, {
+      show: () => {
+        if (!shownAttachment(msgId, index)) return;
+        const cur = st.tiles.get(key);
+        if (cur?.url) return;
+        st.tiles.set(key, { url: null, loading: true, error: null });
+        refreshTile(msgId, index);
+        send({ t: "openAttachment", msgId, index });
+      },
+      close: () => {
+        dropTile(key);
+        refreshTile(msgId, index);
+      },
+      broken: (url) => {
+        // Only the tile's current image: a stale <img> of a closed view changes nothing.
+        if (st.tiles.get(key)?.url !== url) return;
+        dropTile(key);
+        st.tiles.set(key, { url: null, loading: false, error: "damaged" });
+        refreshTile(msgId, index);
+      },
+      save: () => send({ t: "saveAttachment", msgId, index }),
+      keep: () => send({ t: "keepAttachment", msgId, index }),
+      unkeep: () => send({ t: "unkeepAttachment", msgId, index }),
+    }, doc);
+    tileEls.set(key, node);
+    return node;
+  }
+
+  /** Re-render one tile in place (no full message re-render, no scroll jump). */
+  function refreshTile(msgId: string, index: number): void {
+    const key = tileKey(msgId, index);
+    const old = tileEls.get(key);
+    const found = shownAttachment(msgId, index);
+    if (!old || !found || !old.parentNode) return;
+    old.parentNode.replaceChild(tileFor(found.m, found.a), old);
+  }
+
   function refreshMessages(scrollToEnd: boolean): void {
     if (!msgSection || !st.current) return;
     const convId = st.current;
@@ -444,7 +606,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       more.addEventListener("click", () => send({ t: "loadMore", convId, before: first.ts }));
       nodes.push(more);
     }
-    for (const m of msgs) nodes.push(renderMessage(m, openLink, doc));
+    tileEls.clear();
+    for (const m of msgs) nodes.push(renderMessage(m, openLink, doc, (a) => tileFor(m, a)));
     msgSection.replaceChildren(...nodes);
     if (scrollToEnd) msgSection.scrollTop = msgSection.scrollHeight;
   }
@@ -459,6 +622,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
 
   /** Back to the start: nothing of a previous session (chats, messages, drafts) survives. */
   function resetSession(): void {
+    revokeAll();
+    st.capNotice = "none";
     st.convs.clear();
     st.msgs.clear();
     st.safety.clear();
@@ -472,6 +637,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   }
 
   function show(screen: Screen): void {
+    revokeAll();
+    tileEls.clear();
     st.screen = screen;
     ui = {};
     msgSection = null;
@@ -551,6 +718,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
           st.convs.set(c.id, c.id === st.current ? { ...c, unread: 0 } : c);
           if (prev && c.id === st.current && prev.title !== c.title) refreshPane();
         }
+        refreshAutoKeep();
         refreshList();
         return;
       case "messages":
@@ -560,7 +728,40 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
           const drop = sortedMsgs().slice(0, st.msgs.size - MAX_MESSAGES);
           for (const m of drop) st.msgs.delete(m.id);
         }
+        pruneTiles();
         refreshMessages(u.append);
+        return;
+      case "attachment": {
+        // Only bytes a tile of the open conversation is waiting for, of an image type
+        // this renderer decodes; anything else is dropped without creating a URL.
+        const found = shownAttachment(u.msgId, u.index);
+        const key = tileKey(u.msgId, u.index);
+        const t = st.tiles.get(key);
+        const type = imageType(u.contentType);
+        if (!found || !t || !t.loading || t.url !== null || type === null || imageType(found.a.contentType) === null) return;
+        const url = URL.createObjectURL(new Blob([u.bytes], { type }));
+        st.tiles.set(key, { url, loading: false, error: null });
+        refreshTile(u.msgId, u.index);
+        return;
+      }
+      case "attachmentError": {
+        if (!shownAttachment(u.msgId, u.index)) return;
+        const key = tileKey(u.msgId, u.index);
+        const t = st.tiles.get(key);
+        st.tiles.set(key, { url: t?.url ?? null, loading: false, error: u.code });
+        refreshTile(u.msgId, u.index);
+        return;
+      }
+      case "theme":
+        // Only the attribute: the colours are in renderer.css (no inline style).
+        doc.documentElement.setAttribute("data-theme", u.mode);
+        st.theme = u.setting;
+        refreshTheme();
+        return;
+      case "keepCapReached":
+        if (st.capNotice !== "none") return;
+        st.capNotice = "shown";
+        refreshCapNotice();
         return;
       case "identityChanged":
         st.safety.add(u.convId);

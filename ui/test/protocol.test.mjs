@@ -2,11 +2,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, LIMITS,
+  parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, LIMITS, MAX_ATTACHMENT_BYTES,
 } from "../build/protocol.js";
 
-const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2 };
-const msg = { id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received" };
+const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
+const msg = { id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received", attachments: [] };
+const att = {
+  index: 0, contentType: "image/jpeg", fileName: "a.jpg", size: 1234, width: 640, height: 480,
+  blurHash: "LEHV6nWB2yk8", caption: null, kept: false,
+};
+const messages = (items) => ({ t: "messages", convId: "aci:1", items, append: true });
 
 test("valid_actions_are_accepted_and_stripped", () => {
   assert.deepEqual(parseRendererAction({ t: "openConversation", id: "c", extra: 1 }), { t: "openConversation", id: "c" });
@@ -128,4 +133,182 @@ test("shell_commands_validate", () => {
   assert.deepEqual(parseShellCommand({ t: "startLinking", deviceName: "d" }), { t: "startLinking", deviceName: "d" });
   assert.equal(parseShellCommand({ t: "unlock", passphrase: "p" }), null);
   assert.equal(parseShellCommand({ t: "openLink", url: "https://x/" }), null);
+});
+
+test("attachments_validate", () => {
+  // Valid: metadata only, unknown fields (key material included) stripped.
+  const two = [att, { ...att, index: 1, fileName: null, blurHash: null, caption: "x", kept: true }];
+  const withAtt = { ...msg, attachments: two };
+  assert.deepEqual(parseWorkerEvent(messages([withAtt])), messages([withAtt]));
+  const leaky = { ...att, key: "AAAA", digest: "BBBB", cdnKey: "k", cdnId: 7, cdnNumber: 3 };
+  assert.deepEqual(parseWorkerEvent(messages([{ ...msg, attachments: [leaky] }])), messages([{ ...msg, attachments: [att] }]));
+  assert.deepEqual(parseViewUpdate(messages([withAtt])), messages([withAtt]));
+  const max = Array.from({ length: LIMITS.attachments }, (_, i) => ({ ...att, index: i }));
+  assert.equal(parseWorkerEvent(messages([{ ...msg, attachments: max }])).items[0].attachments.length, 32);
+  assert.deepEqual(parseWorkerEvent({ t: "conversations", items: [{ ...conv, autoKeep: true }] }),
+    { t: "conversations", items: [{ ...conv, autoKeep: true }] });
+
+  // A blurHash over the core's 64 characters is dropped (null), not the message.
+  assert.equal(LIMITS.blurHash, 64);
+  const bh = (v) => parseWorkerEvent(messages([{ ...msg, attachments: [{ ...att, blurHash: v }] }])).items[0].attachments[0].blurHash;
+  assert.equal(bh("h".repeat(64)), "h".repeat(64));
+  assert.equal(bh("😀".repeat(64)), "😀".repeat(64), "counted in characters, as the core does");
+  assert.equal(bh("h".repeat(65)), null);
+  assert.equal(bh("x".repeat(LIMITS.title + 1)), null);
+  assert.equal(parseViewUpdate(messages([{ ...msg, attachments: [{ ...att, blurHash: "h".repeat(65) }] }])).items[0].attachments[0].blurHash, null);
+
+  // Oversized.
+  const long = "x".repeat(LIMITS.title + 1);
+  const oversized = [
+    [...max, { ...att, index: 32 }],
+    [{ ...att, contentType: long }], [{ ...att, fileName: long }],
+    [{ ...att, caption: long }], [{ ...att, size: 2 ** 53 }], [{ ...att, width: Number.MAX_VALUE }],
+  ];
+  // Junk.
+  const junk = [
+    "x", {}, { 0: att, length: 1 }, null, 3, [null], ["att"], [[att]], [{}],
+    [{ ...att, index: -1 }], [{ ...att, index: 1.5 }], [{ ...att, index: "0" }],
+    [{ ...att, size: -1 }], [{ ...att, width: Number.NaN }], [{ ...att, height: Infinity }],
+    [{ ...att, contentType: 5 }], [{ ...att, contentType: undefined }], [{ ...att, fileName: 5 }],
+    [{ ...att, blurHash: {} }], [{ ...att, caption: ["c"] }], [{ ...att, kept: "true" }], [{ ...att, kept: 1 }],
+    [Object.create(att)],
+  ];
+  for (const a of [...oversized, ...junk]) {
+    const m = { ...msg, attachments: a };
+    assert.equal(parseWorkerEvent(messages([m])), null, JSON.stringify(a).slice(0, 80));
+    assert.equal(parseViewUpdate(messages([m])), null, JSON.stringify(a).slice(0, 80));
+  }
+  const { attachments: _a, ...noAtt } = msg;
+  assert.equal(parseWorkerEvent(messages([noAtt])), null, "attachments are required");
+  const { autoKeep: _k, ...noKeep } = conv;
+  for (const c of [noKeep, { ...conv, autoKeep: "no" }, { ...conv, autoKeep: 0 }, { ...conv, autoKeep: null }]) {
+    assert.equal(parseWorkerEvent({ t: "conversations", items: [c] }), null, JSON.stringify(c));
+  }
+});
+
+const CODES = ["gone", "network", "damaged", "tooLarge", "notFound", "capReached"];
+
+test("attachment_actions_and_commands_validate", () => {
+  for (const t of ["openAttachment", "keepAttachment", "unkeepAttachment", "saveAttachment"]) {
+    assert.deepEqual(parseRendererAction({ t, msgId: "a.1", index: 0, x: 1 }), { t, msgId: "a.1", index: 0 });
+    assert.deepEqual(parseRendererAction({ t, msgId: "a.1", index: 31 }), { t, msgId: "a.1", index: 31 });
+    for (const bad of [{ t }, { t, msgId: "a.1" }, { t, msgId: "", index: 0 }, { t, msgId: 1, index: 0 },
+      { t, msgId: "x".repeat(LIMITS.id + 1), index: 0 }, { t, msgId: "a.1", index: 32 }, { t, msgId: "a.1", index: -1 },
+      { t, msgId: "a.1", index: 1.5 }, { t, msgId: "a.1", index: "0" }, { t, msgId: "a.1", index: Number.NaN }]) {
+      assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+    }
+  }
+  assert.deepEqual(parseRendererAction({ t: "setAutoKeep", convId: "c", on: true }), { t: "setAutoKeep", convId: "c", on: true });
+  assert.deepEqual(parseRendererAction({ t: "setAutoKeep", convId: "c", on: false }), { t: "setAutoKeep", convId: "c", on: false });
+  for (const bad of [{ t: "setAutoKeep", convId: "c" }, { t: "setAutoKeep", convId: "c", on: 1 }, { t: "setAutoKeep", on: true },
+    { t: "setAutoKeep", convId: "x".repeat(LIMITS.id + 1), on: true }]) {
+    assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+  }
+
+  // Shell commands: no saveAttachment; a save is an open with purpose "save".
+  for (const purpose of ["view", "save"]) {
+    assert.deepEqual(parseShellCommand({ t: "openAttachment", msgId: "a.1", index: 2, purpose, x: 1 }),
+      { t: "openAttachment", msgId: "a.1", index: 2, purpose });
+  }
+  for (const t of ["keepAttachment", "unkeepAttachment"]) {
+    assert.deepEqual(parseShellCommand({ t, msgId: "a.1", index: 3 }), { t, msgId: "a.1", index: 3 });
+    assert.equal(parseShellCommand({ t, msgId: "a.1", index: 32 }), null);
+  }
+  assert.deepEqual(parseShellCommand({ t: "setAutoKeep", convId: "c", on: true }), { t: "setAutoKeep", convId: "c", on: true });
+  for (const bad of [{ t: "saveAttachment", msgId: "a.1", index: 0 }, { t: "openAttachment", msgId: "a.1", index: 0 },
+    { t: "openAttachment", msgId: "a.1", index: 0, purpose: "print" }, { t: "openAttachment", msgId: "a.1", index: 99, purpose: "view" },
+    { t: "setAutoKeep", convId: "c", on: "yes" }]) {
+    assert.equal(parseShellCommand(bad), null, JSON.stringify(bad));
+  }
+});
+
+test("attachment_events_validate", () => {
+  const bytes = new ArrayBuffer(4);
+  const view = { t: "attachment", msgId: "a.1", index: 1, contentType: "image/png", bytes };
+  // Worker -> shell carries the purpose; shell -> renderer does not.
+  for (const purpose of ["view", "save"]) {
+    const e = parseWorkerEvent({ ...view, purpose, x: 1 });
+    assert.deepEqual(e, { ...view, purpose });
+    assert.equal(e.bytes, bytes, "the buffer itself, not a copy");
+  }
+  assert.equal(parseWorkerEvent(view), null, "the worker names the purpose");
+  const u = parseViewUpdate({ ...view, purpose: "save" });
+  assert.deepEqual(u, view);
+  assert.equal(u.bytes, bytes);
+  assert.deepEqual(parseViewUpdate({ ...view, bytes: new ArrayBuffer(0) }), { ...view, bytes: new ArrayBuffer(0) });
+  assert.deepEqual(parseViewUpdate({ ...view, contentType: "x".repeat(255) }).contentType.length, 255);
+
+  for (const code of CODES) {
+    const e = { t: "attachmentError", msgId: "a.1", index: 0, code };
+    assert.deepEqual(parseWorkerEvent({ ...e, message: "m" }), e);
+    assert.deepEqual(parseViewUpdate(e), e);
+  }
+  assert.deepEqual(parseWorkerEvent({ t: "keepCapReached", x: 1 }), { t: "keepCapReached" });
+  assert.deepEqual(parseViewUpdate({ t: "keepCapReached" }), { t: "keepCapReached" });
+
+  const notBuffers = [new Uint8Array(4), new DataView(new ArrayBuffer(4)), [1, 2], "AAAA", null, undefined, {},
+    { byteLength: 4 }, Buffer.from("ab"), new SharedArrayBuffer(4), new Blob(["x"])];
+  const bad = [
+    // bytes not an ArrayBuffer
+    ...notBuffers.map((b) => ({ ...view, purpose: "view", bytes: b })),
+    // oversized
+    { ...view, purpose: "view", bytes: new ArrayBuffer(MAX_ATTACHMENT_BYTES + 1) },
+    { ...view, purpose: "view", contentType: "x".repeat(256) },
+    { ...view, purpose: "view", msgId: "x".repeat(LIMITS.id + 1) },
+    { ...view, purpose: "view", index: 32 },
+    // junk
+    { ...view, purpose: "view", msgId: "" }, { ...view, purpose: "view", contentType: 3 },
+    { ...view, purpose: "view", index: -1 }, { ...view, purpose: "view", index: "1" },
+    // unknown code
+    ...["", "failed", "Gone", "gone ", "<b>x</b>", 1, null, ["gone"]].map((code) => ({ t: "attachmentError", msgId: "a.1", index: 0, code })),
+    { t: "attachmentError", msgId: "a.1", code: "gone" }, { t: "attachmentError", index: 0, code: "gone" },
+  ];
+  for (const b of bad) {
+    assert.equal(parseWorkerEvent(b), null, String(b.code ?? b.bytes?.constructor?.name ?? b.bytes));
+    const { purpose: _p, ...v } = b;
+    assert.equal(parseViewUpdate(v), null, String(b.code ?? b.bytes?.constructor?.name ?? b.bytes));
+  }
+  const inherited = Object.create({ bytes });
+  Object.assign(inherited, { t: "attachment", msgId: "a.1", index: 0, contentType: "image/png" });
+  assert.equal(parseViewUpdate(inherited), null, "an inherited buffer is not an own field");
+  const fields = { t: "attachment", msgId: "a.1", index: 0, contentType: "image/png", purpose: "view" };
+  const getter = Object.defineProperty({ ...fields }, "bytes", { get: () => bytes, enumerable: true });
+  assert.equal(parseViewUpdate(getter), null, "a buffer behind a getter is not read");
+  assert.equal(parseWorkerEvent(getter), null);
+  const inheritedW = Object.assign(Object.create({ bytes }), fields);
+  assert.equal(parseWorkerEvent(inheritedW), null, "an inherited buffer is not an own field");
+  const proxied = new Proxy(new ArrayBuffer(4), {});
+  assert.equal(parseViewUpdate({ ...fields, bytes: proxied }), null, "a Proxy is not an ArrayBuffer");
+  assert.equal(parseWorkerEvent({ ...fields, bytes: proxied }), null);
+  const fake = Object.create(ArrayBuffer.prototype);
+  assert.equal(parseViewUpdate({ ...fields, bytes: fake }), null, "an ArrayBuffer-shaped object is not one");
+  assert.ok(MAX_ATTACHMENT_BYTES === 50 * 1024 * 1024);
+});
+
+test("theme_messages_validate", () => {
+  const SETTINGS = ["system", "light", "dark"];
+  const junk = ["", "System", "DARK", "dark ", "auto", "<b>dark</b>", 1, null, undefined, ["dark"], { dark: true }];
+  for (const mode of SETTINGS) {
+    assert.deepEqual(parseRendererAction({ t: "setTheme", mode, x: 1 }), { t: "setTheme", mode });
+    assert.deepEqual(parseShellCommand({ t: "setTheme", mode, x: 1 }), { t: "setTheme", mode });
+    assert.deepEqual(parseWorkerEvent({ t: "themeSetting", setting: mode, x: 1 }), { t: "themeSetting", setting: mode });
+    for (const eff of ["light", "dark"]) {
+      assert.deepEqual(parseViewUpdate({ t: "theme", mode: eff, setting: mode, x: 1 }), { t: "theme", mode: eff, setting: mode });
+    }
+    assert.equal(parseViewUpdate({ t: "theme", mode: "system", setting: mode }), null, "the effective mode is light or dark");
+  }
+  for (const v of junk) {
+    assert.equal(parseRendererAction({ t: "setTheme", mode: v }), null, String(v));
+    assert.equal(parseShellCommand({ t: "setTheme", mode: v }), null, String(v));
+    assert.equal(parseWorkerEvent({ t: "themeSetting", setting: v }), null, String(v));
+    assert.equal(parseViewUpdate({ t: "theme", mode: v, setting: "system" }), null, String(v));
+    assert.equal(parseViewUpdate({ t: "theme", mode: "dark", setting: v }), null, String(v));
+  }
+  assert.equal(parseRendererAction({ t: "setTheme" }), null);
+  assert.equal(parseViewUpdate({ t: "theme", mode: "dark" }), null);
+  assert.equal(parseRendererAction(Object.assign(Object.create({ mode: "dark" }), { t: "setTheme" })), null, "inherited mode");
+  // The worker reports the stored setting only; the shell alone issues "theme" view updates.
+  assert.equal(parseWorkerEvent({ t: "theme", mode: "dark", setting: "dark" }), null);
+  assert.equal(parseViewUpdate({ t: "themeSetting", setting: "dark" }), null);
+  assert.equal(parseRendererAction({ t: "theme", mode: "dark" }), null);
 });

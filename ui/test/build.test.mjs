@@ -75,7 +75,7 @@ test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
     const send = (u) => r.ch.port1.postMessage(u);
     send({ t: "screen", screen: "chats" });
     send({ t: "screen", screen: "nope" });
-    send({ t: "conversations", items: XSS_PAYLOADS.map((p, i) => ({ id: `c${i}`, kind: "direct", title: p, lastTs: i, unread: 1 })) });
+    send({ t: "conversations", items: XSS_PAYLOADS.map((p, i) => ({ id: `c${i}`, kind: "direct", title: p, lastTs: i, unread: 1, autoKeep: false })) });
     await tick();
     assert.ok(r.document.querySelector(".chats"), "chats screen shown");
     const rows = r.document.querySelectorAll("button.conv");
@@ -84,7 +84,7 @@ test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
     await tick();
     assert.deepEqual(r.actions.at(-1), { t: "openConversation", id: "c29" });
     send({ t: "messages", convId: "c29", append: true,
-      items: XSS_PAYLOADS.map((p, i) => ({ id: `m${i}`, convId: "c29", sender: "a", ts: i, body: p, outgoing: i % 2 === 0, status: "sent" })) });
+      items: XSS_PAYLOADS.map((p, i) => ({ id: `m${i}`, convId: "c29", sender: "a", ts: i, body: p, outgoing: i % 2 === 0, status: "sent", attachments: [] })) });
     send({ t: "messages", convId: "c29", append: true, items: [{ id: "bad", convId: "c29" }] }); // invalid: dropped
     await tick();
     const bodies = r.document.querySelectorAll(".msg .body");
@@ -162,7 +162,7 @@ test("renderer_creates_no_forms", async () => {
     for (const screen of ["pair", "link", "chats"]) {
       send({ t: "screen", screen });
       if (screen === "chats") {
-        send({ t: "conversations", items: [{ id: "c1", kind: "direct", title: "A", lastTs: 1, unread: 0 }] });
+        send({ t: "conversations", items: [{ id: "c1", kind: "direct", title: "A", lastTs: 1, unread: 0, autoKeep: false }] });
         await tick();
         r.document.querySelector("button.conv").dispatchEvent(new r.window.Event("click"));
       }

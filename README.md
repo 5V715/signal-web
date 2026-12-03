@@ -8,9 +8,34 @@ that the browser pairs with. The code the browser runs is
 signed offline by the owner, and installed clients refuse builds that are not
 signed by the pinned key.
 
-**Status: M1.** Link a device, receive messages, and send 1:1 text. M2 adds
-media, group titles and sealed sender. M3 adds history import. Nothing has been
-audited.
+**Status: M2a.** Link a device, receive messages, send 1:1 text, and open
+received media (see "Media" below). M2 continues with group titles and sealed
+sender. M3 adds history import. Nothing has been audited.
+
+## Media (M2a)
+
+- **Stored as pointers.** A received attachment is stored as a pointer inside the
+  message record (versioned records). Its key, digest and CDN location stay in
+  the core worker and never reach the UI. A message that contains only
+  attachments is kept. A body over 2048 bytes that comes with an attachment is
+  shortened and ends in "… [text shortened]".
+- **Opened on demand.** Nothing is downloaded until you open it. The core
+  fetches it from Signal's CDN through the relay tunnel; digest, MAC and
+  decryption are checked in WASM. The CDN hosts are verified against Signal's own
+  root only. A download times out after 120 s overall or 30 s without data.
+- **Shown or saved.** Images (JPEG, PNG, GIF, WebP) are shown in the chat; any
+  file, images included, can be saved (each save asks for confirmation in the
+  page itself, a shell dialog, and the file name is sanitized). Up to 50 MiB per
+  attachment. At most 32 attachments per message are kept; more are dropped.
+- **Cache.** Opened media are cached in memory (32 MiB). Locking clears the cache
+  and cancels open downloads.
+- **Keep.** "Keep" stores the plaintext in the vault on your phone, up to 1 GiB.
+  Each conversation can also auto-keep incoming media (only while the client is
+  connected and processing it).
+- **CDN window.** Signal's CDN holds attachments for about 45 days. Past that,
+  media you did not keep show "No longer available". Keeping is the only way
+  past the window for now: asking the phone to re-upload (Signal's
+  `AttachmentBackfillRequest`) is not implemented yet.
 
 ## Security model, briefly
 
@@ -35,7 +60,7 @@ audited.
 - **Limits.** The first visit is trust-on-first-use. The browser re-fetches
   `sw.js` and a malicious server can replace it: this is detected and the app
   refuses to unlock, but it cannot be prevented. Shift+Reload bypasses the
-  service worker. The relay sees metadata (IPs, timing, volume). M1 sends are
+  service worker. The relay sees metadata (IPs, timing, volume). Sends are
   not sealed-sender. Details: [docs/RELEASE.md](docs/RELEASE.md#5-known-limits).
 
 ## Architecture

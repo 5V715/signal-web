@@ -17,7 +17,9 @@ prost = "0.14"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 argon2 = { version = "0.5", features = ["zeroize"] }
 aes-gcm = "0.10"
-aes = "0.8"
+aes = { version = "0.8", features = ["zeroize"] }
+cbc = { version = "0.1", features = ["alloc"] }
+subtle = "2"
 ctr = "0.9"
 serde_json = "1"
 hmac = "0.12"
@@ -30,7 +32,6 @@ zeroize = "1"
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-webpki-roots = "1"
 libsignal-provisioning = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.1" }
 libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.1" }
 libsignal-core = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.1" }

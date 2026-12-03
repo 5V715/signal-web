@@ -9,7 +9,8 @@
 
 import {
   parseRendererAction, parseWorkerEvent,
-  type BuildRefusal, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ViewUpdate, type WorkerEvent,
+  type BuildRefusal, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode, type ThemeSetting,
+  type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 
 export interface WorkerPort {
@@ -18,8 +19,18 @@ export interface WorkerPort {
 }
 
 export interface RendererPort {
-  post(u: ViewUpdate): void;
+  /** `transfer`: buffers to move, not copy (attachment bytes). */
+  post(u: ViewUpdate, transfer?: Transferable[]): void;
+  /** Make the renderer frame inert (no focus, no clicks) while a shell dialog is open. */
+  setInert(on: boolean): void;
   destroy(): void;
+}
+
+/** The operating system's light/dark preference (`prefers-color-scheme: dark`). */
+export interface SystemTheme {
+  dark(): boolean;
+  /** Called on every change of the preference. */
+  onChange(fn: () => void): void;
 }
 
 export interface ShellEnv {
@@ -35,6 +46,10 @@ export interface ShellEnv {
   deviceName: string;
   /** Clock for the sendText rate limit (default Date.now). */
   now?: () => number;
+  /** Blob URLs for saving attachments (default URL.createObjectURL / revokeObjectURL). */
+  objectUrls?: { create(b: Blob): string; revoke(url: string): void };
+  /** The system light/dark preference (default: always light). */
+  systemTheme?: SystemTheme;
 }
 
 export interface ShellHandle {
@@ -60,6 +75,47 @@ export function confirmableUrl(raw: string): URL | null {
   return u.protocol === "https:" || u.protocol === "http:" ? u : null;
 }
 
+/** Attachment opens (views plus saves) the shell lets be in flight at once. */
+export const MAX_ATTACHMENTS_IN_FLIGHT = 4;
+/** How long a save's blob URL lives after the click (Firefox and Safari need a moment). */
+export const SAVE_REVOKE_MS = 1000;
+
+/** A byte count as short text for the save dialog. */
+export function formatSize(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Longest saved file name (code points). */
+export const MAX_FILE_NAME = 120;
+
+// Path separators, characters Windows refuses, control (C0, DEL, C1) and format
+// characters (bidi overrides and isolates, ALM, LRM/RLM, zero-width), line and
+// paragraph separators.
+/** Zero shell-owned attachment bytes that are no longer needed. */
+function wipe(b: ArrayBuffer): void {
+  new Uint8Array(b).fill(0);
+}
+
+const UNSAFE_NAME = /[/\\:*?"<>|\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+
+/**
+ * The file name to save an attachment under: `raw` (sender-chosen, untrusted) without
+ * path separators, control and bidi/format characters (no "invoice\u202Egpj.exe" that
+ * reads as a .jpg), trimmed and at most MAX_FILE_NAME code points, keeping a short
+ * alphanumeric extension. Empty: "attachment".
+ */
+export function saveFileName(raw: string | null): string {
+  // Leading and trailing dots and whitespace go too (no hidden ".bashrc", no "x.exe.").
+  const ends = (v: string): string => v.replace(/^[\s.]+|[\s.]+$/gu, "");
+  const name = ends((raw ?? "").replace(UNSAFE_NAME, ""));
+  const chars = Array.from(name);
+  if (chars.length <= MAX_FILE_NAME) return name || "attachment";
+  const ext = /\.[A-Za-z0-9]{1,10}$/.exec(name)?.[0] ?? "";
+  return ends(chars.slice(0, MAX_FILE_NAME - ext.length).join("") + ext) || "attachment";
+}
+
 export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   const { doc } = env;
   let screen: Screen | null = null;
@@ -83,6 +139,31 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   const known = new Set<string>();
   const groups = new Set<string>(); // M1 cannot send to these
   let openConv: string | null = null;
+  // Messages of the open conversation the renderer was given: id -> file name per
+  // attachment index. Attachment actions may only name these.
+  const shownMsgs = new Map<string, Map<number, string | null>>();
+  // Saves asked for and not yet answered: key(msgId, index) -> file name. A save
+  // started in one conversation may still finish after another was opened
+  // (deliberate: the user asked for it); a lock or unlink forgets it.
+  const pendingSaves = new Map<string, string | null>();
+  // Displays asked for and not yet answered: key(msgId, index).
+  const pendingViews = new Set<string>();
+  const inFlight = (): number => pendingSaves.size + pendingViews.size;
+  // Bytes waiting in the save dialog for the user's click (dropped with the dialog).
+  let saveOffer: ArrayBuffer | null = null;
+  const attKey = (msgId: string, index: number): string => JSON.stringify([msgId, index]);
+  const objectUrls = env.objectUrls ?? {
+    create: (b: Blob) => URL.createObjectURL(b),
+    revoke: (u: string) => URL.revokeObjectURL(u),
+  };
+  const forgetSession = (): void => {
+    known.clear();
+    groups.clear();
+    openConv = null;
+    shownMsgs.clear();
+    pendingSaves.clear();
+    pendingViews.clear();
+  };
   const now = env.now ?? (() => Date.now());
   let tokens = SEND_BURST;
   let refilledAt = now();
@@ -96,6 +177,33 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   };
 
   const handle: ShellHandle = { get screen() { return screen; } };
+
+  // ---- theme ---------------------------------------------------------------------
+  // The shell is the one source of truth: it resolves the setting (the vault's,
+  // reported by the worker while a session is unlocked; "system" otherwise) against
+  // the system preference, themes its own document and tells the renderer.
+  const system = env.systemTheme ?? { dark: () => false, onChange: () => {} };
+  let themeSetting: ThemeSetting = "system";
+  let sentTheme = ""; // the last (mode, setting) sent to the current renderer
+  const effectiveTheme = (): ThemeMode =>
+    themeSetting === "system" ? (system.dark() ? "dark" : "light") : themeSetting;
+  /** Apply the effective theme; `force`: send it to the renderer even if unchanged (a new one). */
+  function applyTheme(force = false): void {
+    const mode = effectiveTheme();
+    // `color-scheme` follows from the attribute in shell.css (no inline style).
+    doc.documentElement.setAttribute("data-theme", mode);
+    const key = mode + "/" + themeSetting;
+    if (!renderer || (!force && key === sentTheme)) return;
+    sentTheme = key;
+    renderer.post({ t: "theme", mode, setting: themeSetting });
+  }
+  /** Locked (or never unlocked): the system preference applies. */
+  function themeToSystem(): void {
+    themeSetting = "system";
+    applyTheme();
+  }
+  system.onChange(() => applyTheme());
+  applyTheme();
 
   // ---- shell-owned screens (trusted, static text) --------------------------
   function ownScreen(s: "otherTab" | "integrityAlert"): void {
@@ -125,6 +233,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     stopped = true;
     renderer?.destroy();
     renderer = null;
+    themeToSystem();
     const w = worker;
     if (w) {
       w.post({ t: "lock" });
@@ -136,9 +245,74 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let terminateOnLocked: (() => void) | null = null;
 
   // ---- link confirmation ---------------------------------------------------
+  /** Show `overlay` as the one shell dialog; the renderer is inert until it closes. */
+  function openDialog(overlay: HTMLElement): void {
+    doc.body.appendChild(overlay);
+    dialog = overlay;
+    renderer?.setInert(true);
+  }
+
+  // Every close path (Cancel, Escape, Open/Save, a lock, a stop) comes through here.
   function closeDialog(): void {
+    if (dialog) renderer?.setInert(false);
     dialog?.remove();
     dialog = null;
+    // Cancel, Escape, a lock or a stop: the bytes are wiped and dropped (Save
+    // takes them first).
+    if (saveOffer) wipe(saveOffer);
+    saveOffer = null;
+  }
+
+  /**
+   * Ask before saving: the download starts only from a click on this shell-owned
+   * dialog (outside the renderer iframe, so a compromised renderer cannot click
+   * it), and so with user activation.
+   */
+  function confirmSave(bytes: ArrayBuffer, rawName: string | null): void {
+    if (dialog) { wipe(bytes); return; } // never swap a dialog under the user's cursor: the bytes are dropped
+    const name = saveFileName(rawName);
+    const overlay = doc.createElement("div");
+    overlay.className = "overlay";
+    const box = doc.createElement("div");
+    box.className = "dialog";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-labelledby", "save-title");
+    const h = doc.createElement("h2");
+    h.id = "save-title";
+    h.textContent = "Save this file?";
+    const what = doc.createElement("p");
+    what.className = "file";
+    what.textContent = `Save \u201C${name}\u201D (${formatSize(bytes.byteLength)})?`;
+    const note = doc.createElement("p");
+    note.textContent = "It was sent in a message. Only open files you expect.";
+    const row = doc.createElement("div");
+    row.className = "actions";
+    const cancel = doc.createElement("button");
+    cancel.setAttribute("type", "button");
+    cancel.className = "cancel";
+    cancel.textContent = "Cancel";
+    const save = doc.createElement("button");
+    save.setAttribute("type", "button");
+    save.className = "save";
+    save.textContent = "Save";
+    save.disabled = true;
+    setTimeout(() => { save.disabled = false; }, LINK_OPEN_DELAY_MS);
+    cancel.addEventListener("click", closeDialog);
+    save.addEventListener("click", () => {
+      if (save.disabled || dialog !== overlay) return;
+      const b = saveOffer;
+      saveOffer = null; // taken: closeDialog must not wipe them before the save
+      closeDialog();
+      if (b) saveBytes(b, name);
+    });
+    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
+    row.append(cancel, save);
+    box.append(h, what, note, row);
+    overlay.appendChild(box);
+    openDialog(overlay);
+    saveOffer = bytes;
+    cancel.focus?.();
   }
 
   function confirmLink(raw: string): void {
@@ -186,8 +360,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     row.append(cancel, open);
     box.append(h, note, hostLabel, full, row);
     overlay.appendChild(box);
-    doc.body.appendChild(overlay);
-    dialog = overlay;
+    openDialog(overlay);
     cancel.focus?.();
   }
 
@@ -198,10 +371,44 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     shownContent = false;
     renderer.post({ t: "release", version: release, channel, signer });
     if (refused) renderer.post({ t: "buildRefused", ...refused });
+    applyTheme(true);
   }
 
   function toWorker(cmd: ShellCommand): void {
     worker?.post(cmd);
+  }
+
+  /** The file name of attachment `index` of a shown message (undefined: not addressable). */
+  function shownAttachment(msgId: string, index: number): string | null | undefined {
+    if (screen !== "chats") return undefined;
+    const atts = shownMsgs.get(msgId);
+    return atts && atts.has(index) ? atts.get(index) : undefined;
+  }
+
+  /**
+   * Save `bytes` as a file named `name` (already sanitized) from this (top) page, in
+   * the save dialog's click handler; the bytes and the URL never reach the renderer.
+   */
+  function saveBytes(bytes: ArrayBuffer, name: string): void {
+    const blob = new Blob([bytes], { type: "application/octet-stream" });
+    wipe(bytes); // the Blob holds its own copy
+    const url = objectUrls.create(blob);
+    try {
+      const a = doc.createElement("a");
+      a.setAttribute("href", url);
+      a.setAttribute("download", name);
+      a.setAttribute("rel", "noopener");
+      a.click(); // detached: never part of the page
+    } finally {
+      setTimeout(() => objectUrls.revoke(url), SAVE_REVOKE_MS);
+    }
+  }
+
+  /** Room for another open? If not, tell the renderer (it may retry later). */
+  function takeSlot(msgId: string, index: number): boolean {
+    if (inFlight() < MAX_ATTACHMENTS_IN_FLIGHT) return true;
+    renderer?.post({ t: "attachmentError", msgId, index, code: "network" });
+    return false;
   }
 
   function onAction(a: RendererAction): void {
@@ -225,6 +432,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "openConversation":
         if (screen !== "chats" || !known.has(a.id)) return;
         openConv = a.id;
+        shownMsgs.clear(); // the renderer shows only this conversation's messages now
         toWorker({ t: "openConversation", convId: a.id });
         return;
       case "loadMore":
@@ -244,6 +452,35 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "openLink":
         if (screen === "chats") confirmLink(a.url);
         return;
+      case "openAttachment": {
+        const key = attKey(a.msgId, a.index);
+        if (shownAttachment(a.msgId, a.index) === undefined || pendingViews.has(key)) return;
+        if (!takeSlot(a.msgId, a.index)) return;
+        pendingViews.add(key);
+        toWorker({ t: a.t, msgId: a.msgId, index: a.index, purpose: "view" });
+        return;
+      }
+      case "keepAttachment":
+      case "unkeepAttachment":
+        if (shownAttachment(a.msgId, a.index) === undefined) return;
+        toWorker({ t: a.t, msgId: a.msgId, index: a.index });
+        return;
+      case "saveAttachment": {
+        // One save at a time: none while one is in flight or its dialog is open.
+        const name = shownAttachment(a.msgId, a.index);
+        if (name === undefined || pendingSaves.size > 0 || saveOffer !== null) return;
+        if (!takeSlot(a.msgId, a.index)) return;
+        pendingSaves.set(attKey(a.msgId, a.index), name);
+        toWorker({ t: "openAttachment", msgId: a.msgId, index: a.index, purpose: "save" });
+        return;
+      }
+      case "setAutoKeep":
+        if (screen === "chats" && known.has(a.convId)) toWorker({ t: "setAutoKeep", convId: a.convId, on: a.on });
+        return;
+      case "setTheme":
+        // Applied once the worker reports the setting stored ("themeSetting").
+        if (screen === "chats") toWorker({ t: "setTheme", mode: a.mode });
+        return;
     }
   }
 
@@ -257,15 +494,18 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     // A renderer that displayed message content never gets to show the pair
     // screen: start from a fresh srcdoc document (chat list, messages and
     // drafts are gone with the old one).
+    // Locked: the stored setting no longer applies (before a fresh renderer is told).
+    if (state === "pair") themeSetting = "system";
     if (state === "pair" && shownContent) mount();
-    if (state === "pair") pairClosed = false;
+    if (state === "pair") {
+      pairClosed = false;
+      applyTheme();
+    }
     comparing = false;
     if (state === "chats" || state === "link") shownContent = true;
     if (state !== "chats") {
       closeDialog();
-      known.clear();
-      groups.clear();
-      openConv = null;
+      forgetSession();
     }
     screen = state;
     renderer?.post({ t: "screen", screen: state });
@@ -280,12 +520,16 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "state":
         showState(e.state);
         return;
+      case "themeSetting":
+        // Only an unlocked session has a stored setting.
+        if (screen !== "chats" && screen !== "link") return;
+        themeSetting = e.setting;
+        applyTheme();
+        return;
       case "unlinked":
         shownContent = true; // force a fresh renderer for the next screen
         unlinkedNotice = true;
-        known.clear();
-        groups.clear();
-        openConv = null;
+        forgetSession();
         return;
       case "conversations":
         for (const c of e.items) {
@@ -303,6 +547,36 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         comparing = true;
         renderer?.post(e);
         return;
+      case "messages":
+        if (e.convId === openConv) {
+          for (const m of e.items) shownMsgs.set(m.id, new Map(m.attachments.map((x) => [x.index, x.fileName])));
+        }
+        renderer?.post(e);
+        return;
+      case "attachment": {
+        const { purpose, ...u } = e;
+        const key = attKey(e.msgId, e.index);
+        if (purpose === "save") {
+          if (!pendingSaves.has(key)) { wipe(e.bytes); return; }
+          const name = pendingSaves.get(key) ?? null;
+          pendingSaves.delete(key);
+          confirmSave(e.bytes, name);
+          return;
+        }
+        if (!pendingViews.delete(key)) return; // not asked for
+        // Display: only for a message of the conversation the renderer shows (it
+        // cannot make a URL for a closed view); anything else is dropped.
+        if (shownAttachment(e.msgId, e.index) === undefined) return;
+        renderer?.post(u, [u.bytes]);
+        return;
+      }
+      case "attachmentError": {
+        const key = attKey(e.msgId, e.index);
+        pendingSaves.delete(key);
+        pendingViews.delete(key);
+        if (shownAttachment(e.msgId, e.index) !== undefined) renderer?.post(e);
+        return;
+      }
       case "pairState":
         if (screen !== "pair") return;
         if (e.state === "closed") pairClosed = true;

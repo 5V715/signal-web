@@ -347,6 +347,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             body: text.to_owned(),
             outgoing: true,
             status: MessageStatus::Sent,
+            received_ts: 0,
+            attachments: vec![],
         };
 
         let _guard = self.receiver.aci_lock().lock().await;
@@ -358,6 +360,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         let ts = now_ms.max(self.last_ts.get() + 1);
         self.last_ts.set(ts);
         message.ts = ts;
+        // Outgoing: received when sent.
+        message.received_ts = ts;
         message.id = format!("{}.{ts}", self.our_name());
         let mut data = data;
         data.timestamp = Some(ts);

@@ -671,3 +671,60 @@ fn cancel_during_activation_leaves_no_new_data() {
     let (c3, _s3) = v.pair();
     assert!(c3.is_linked());
 }
+
+#[test]
+fn kept_read_evicts_chunks() {
+    let mut v = venv();
+    let (c, _seen) = v.pair();
+    c.set_kept_limits(KEPT_CAP_BYTES, 100);
+    c.set_open_cache_cap(0);
+    let plain = sample(950, 1); // 10 chunks, two commits
+    let (id, _) = run(
+        &mut v.pool,
+        &v.st,
+        store_with_attachments(&v.e, &c, 5, &[&plain]),
+    );
+    let backend = c.remote_backend().unwrap();
+    let before = backend.sizes().0;
+
+    run(&mut v.pool, &v.st, c.keep_attachment(&id, 0)).unwrap();
+    // Committed; of the keep only its index entry stays cached.
+    assert_eq!(backend.sizes(), (before + 1, 0));
+
+    // Reading it back asks the vault for each chunk and evicts it again.
+    v.e.world.cdn.borrow_mut().clear();
+    for _ in 0..2 {
+        let o = run(&mut v.pool, &v.st, c.open_attachment(&id, 0)).unwrap();
+        assert_eq!(&**o.bytes, &plain[..]);
+        assert_eq!(backend.sizes(), (before + 1, 0), "no kept/ key cached");
+    }
+    assert_eq!(cdn_opens(&v.e.world), 1);
+
+    // Unkeep: the deleted chunks do not stay cached either.
+    run(&mut v.pool, &v.st, c.unkeep_attachment(&id, 0)).unwrap();
+    assert_eq!(backend.sizes(), (before + 1, 0));
+}
+
+#[test]
+fn eviction_blocked_by_staged_writes_is_retried_after_the_commit() {
+    let mut v = venv();
+    let (c, _seen) = v.pair();
+    let backend = c.remote_backend().unwrap();
+    let kv = VaultKv::new(backend.clone());
+    run(&mut v.pool, &v.st, kv.put(b"t\0a", b"1")).unwrap();
+    run(&mut v.pool, &v.st, kv.flush()).unwrap();
+    let clean = backend.sizes().0;
+    // Unknown key: the vault decides and stages the write until the commit;
+    // meanwhile vault-client cannot evict anything.
+    assert!(run(&mut v.pool, &v.st, kv.put_if_absent(b"t\0b", b"2")).unwrap());
+    let staged = backend.sizes().0;
+    assert_eq!(staged, clean + 1);
+    kv.evict(b"t\0a");
+    assert_eq!(backend.sizes().0, staged, "no-op while staged");
+    run(&mut v.pool, &v.st, kv.flush()).unwrap();
+    assert_eq!(backend.sizes().0, staged - 1, "evicted after the commit");
+    assert_eq!(
+        run(&mut v.pool, &v.st, kv.get(b"t\0a")).unwrap().as_deref(),
+        Some(&b"1"[..])
+    );
+}

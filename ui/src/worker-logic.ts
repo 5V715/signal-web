@@ -4,8 +4,9 @@
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  LIMITS, isSas, parseConversation, parseMessage, parseShellCommand, parseWorkerEvent,
-  type CloseReason, type Conversation, type Message, type ShellCommand, type WorkerEvent,
+  LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, parseConversation, parseMessage, parseShellCommand, parseWorkerEvent,
+  type AttachmentCode, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeSetting,
+  type WorkerEvent,
 } from "./protocol.js";
 
 /** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
@@ -24,6 +25,19 @@ export interface CoreClient {
    * until "active"). Rejects once the session is active or closed (nothing changes).
    */
   cancelPairing(): Promise<void>;
+  /**
+   * Decrypted attachment `index` of message `msgId`. Rejects with an Error whose message is
+   * one of "gone" | "network" | "damaged" | "tooLarge" | "notFound".
+   */
+  openAttachment(msgId: string, index: number): Promise<{ bytes: Uint8Array; contentType: string }>;
+  /** Rejects like openAttachment, or with "capReached". */
+  keepAttachment(msgId: string, index: number): Promise<void>;
+  unkeepAttachment(msgId: string, index: number): Promise<void>;
+  setAutoKeep(convId: string, on: boolean): Promise<void>;
+  /** The stored theme setting ("system" when none was set). */
+  getTheme(): Promise<string>;
+  /** Store the theme setting in the vault. */
+  setTheme(mode: ThemeSetting): Promise<void>;
   free?(): void;
 }
 
@@ -70,6 +84,34 @@ function errMessage(e: unknown): string {
   return m.slice(0, LIMITS.message);
 }
 
+const ATTACHMENT_CODES: readonly string[] = ["gone", "network", "damaged", "tooLarge", "notFound", "capReached"];
+
+/**
+ * Core rejection -> attachment error code. Anything else (core text, a panic) never
+ * crosses; it is reported as "network", a code the user can retry.
+ */
+export function attachmentCode(e: unknown): AttachmentCode {
+  const m = e instanceof Error ? e.message : undefined;
+  return m !== undefined && ATTACHMENT_CODES.includes(m) ? (m as AttachmentCode) : "network";
+}
+
+/**
+ * The exact bytes of `u` in an ArrayBuffer of their own, safe to transfer.
+ * Today the core hands over a JS-owned copy covering its whole buffer, which is
+ * transferred as is. Anything else (a view into a larger buffer, a
+ * SharedArrayBuffer, possibly wasm memory) is copied into a fresh ArrayBuffer, and
+ * the source is never written to: telling wasm memory apart cannot be done
+ * reliably, and transferring or zeroing a live slice of the core's heap would
+ * corrupt it.
+ */
+export function ownBuffer(u: Uint8Array): ArrayBuffer {
+  const b = u.buffer;
+  if (b instanceof ArrayBuffer && u.byteOffset === 0 && u.byteLength === b.byteLength) return b;
+  const copy = new Uint8Array(u.byteLength);
+  copy.set(u);
+  return copy.buffer;
+}
+
 /** Core JSON message -> protocol Message (body capped to the protocol limit). */
 export function toMessage(x: unknown): Message | null {
   if (typeof x === "object" && x !== null && typeof (x as { body?: unknown }).body === "string") {
@@ -108,12 +150,15 @@ export function qrRows(size: number, modules: Uint8Array): boolean[][] {
  * messages (validated with parseShellCommand; invalid ones are dropped).
  */
 export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: string,
-  postRaw: (e: WorkerEvent) => void):
+  postRaw: (e: WorkerEvent, transfer?: Transferable[]) => void):
   (data: unknown) => Promise<void> {
   // Validate our own output too: the shell would drop it anyway.
   const post = (e: WorkerEvent): void => {
     const ok = parseWorkerEvent(e);
-    if (ok) postRaw(ok);
+    if (!ok) return;
+    // Attachment bytes are moved, never copied (postMessage transfer list).
+    if (ok.t === "attachment") postRaw(ok, [ok.bytes]);
+    else postRaw(ok);
   };
   const fail = (where: "link" | "send" | "core", e: unknown): void => {
     const message = errMessage(e);
@@ -130,6 +175,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
 
+  /** The stored theme setting of the open session, as last reported. */
+  let themeSetting: ThemeSetting = "system";
+  /** Bumped by every setTheme: a read that started before one is stale. */
+  let themeWrites = 0;
+
   let rejectPair: ((e: Error) => void) | null = null;
   let abortReason: CloseReason = "locked"; // reported when a start-up abort (lock / bad SAS) wins
 
@@ -142,6 +192,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   /** End the vault session of `c` from our side (lock, unlinked) and report it. */
   async function dropClient(c: CoreClient, reason: CloseReason): Promise<void> {
     if (client === c) client = null;
+    themeSetting = "system";
     if (pairing === c) pairing = null;
     generation++;
     linkingGen = null;
@@ -191,6 +242,9 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "identityChanged":
         if (typeof e.convId === "string") post({ t: "identityChanged", convId: e.convId });
         return;
+      case "keepCapReached":
+        post({ t: "keepCapReached" });
+        return;
       case "unlinked": {
         // The core wiped the local store.
         const c = client;
@@ -212,8 +266,33 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     }
   }
 
+  /**
+   * Read the session's stored theme setting (unreadable: "system") into `themeSetting`,
+   * unless a setTheme started meanwhile (its result wins). Before the screen is posted,
+   * so that the screen and its theme arrive back to back.
+   */
+  async function loadTheme(c: CoreClient): Promise<void> {
+    const writes = themeWrites;
+    let setting: ThemeSetting = "system";
+    try {
+      const v = await c.getTheme();
+      if (v === "light" || v === "dark") setting = v;
+    } catch {
+      // A missing or unreadable record: "system".
+    }
+    if (writes === themeWrites) themeSetting = setting;
+  }
+
+  /** An unlocked screen and the setting in force, back to back. */
+  const postUnlocked = (state: "link" | "chats"): void => {
+    post({ t: "state", state });
+    post({ t: "themeSetting", setting: themeSetting });
+  };
+
   async function goOnline(c: CoreClient, gen: number): Promise<void> {
-    post({ t: "state", state: "chats" });
+    await loadTheme(c);
+    if (gen !== generation) return;
+    postUnlocked("chats");
     post({ t: "connection", state: "connecting" });
     try {
       await c.connect(onCoreEvent(gen));
@@ -228,6 +307,28 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     } catch (e) {
       if (gen === generation) fail("core", e);
     }
+  }
+
+  async function openAttachment(c: CoreClient, gen: number, msgId: string, index: number,
+    purpose: AttachmentPurpose): Promise<void> {
+    let code: AttachmentCode;
+    try {
+      const r = await c.openAttachment(msgId, index) as unknown as { bytes?: unknown; contentType?: unknown } | null;
+      if (gen !== generation) return;
+      if (!r || !(r.bytes instanceof Uint8Array) || typeof r.contentType !== "string") {
+        code = "damaged";
+      } else if (r.bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+        code = "tooLarge";
+      } else {
+        const contentType = r.contentType.length <= MAX_CONTENT_TYPE ? r.contentType : "application/octet-stream";
+        post({ t: "attachment", msgId, index, contentType, bytes: ownBuffer(r.bytes), purpose });
+        return;
+      }
+    } catch (e) {
+      if (gen !== generation) return;
+      code = attachmentCode(e);
+    }
+    post({ t: "attachmentError", msgId, index, code });
   }
 
   async function handle(cmd: ShellCommand): Promise<void> {
@@ -268,6 +369,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                 if (client === c && c) {
                   // The vault session ended: cache and keys are gone.
                   client = null;
+                  themeSetting = "system";
                   generation++;
                   linkingGen = null;
                   c.free?.();
@@ -299,6 +401,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           if (gen === generation) {
             // Denied, cancelled or failed before the vault approved.
             client = null;
+            themeSetting = "system";
             generation++;
             c.free?.();
             postClosed(closeReason(e instanceof Error ? e.message : undefined));
@@ -309,7 +412,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         }
         if (gen !== generation) return;
         if (await c.isLinked()) await goOnline(c, gen);
-        else if (gen === generation) post({ t: "state", state: "link" });
+        else if (gen === generation) {
+          await loadTheme(c);
+          if (gen === generation) postUnlocked("link");
+        }
         return;
       }
       case "confirmSas":
@@ -380,6 +486,55 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         } catch (e) {
           if (gen === generation) fail("send", e);
         }
+        return;
+      }
+      case "openAttachment": {
+        const c = client;
+        // No session: answer anyway, so the shell's in-flight slot is released.
+        if (!c) post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: "network" });
+        else await openAttachment(c, generation, cmd.msgId, cmd.index, cmd.purpose);
+        return;
+      }
+      case "keepAttachment":
+      case "unkeepAttachment": {
+        const c = client;
+        if (!c) {
+          post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: "network" });
+          return;
+        }
+        const gen = generation;
+        try {
+          await (cmd.t === "keepAttachment" ? c.keepAttachment(cmd.msgId, cmd.index) : c.unkeepAttachment(cmd.msgId, cmd.index));
+        } catch (e) {
+          if (gen === generation) post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: attachmentCode(e) });
+        }
+        return;
+      }
+      case "setAutoKeep": {
+        const c = client;
+        if (!c) return;
+        const gen = generation;
+        try {
+          await c.setAutoKeep(cmd.convId, cmd.on);
+        } catch (e) {
+          if (gen === generation) fail("core", e);
+        }
+        return;
+      }
+      case "setTheme": {
+        const c = client;
+        if (!c) return;
+        const gen = generation;
+        themeWrites++;
+        try {
+          await c.setTheme(cmd.mode);
+          if (gen !== generation) return;
+          themeSetting = cmd.mode;
+        } catch (e) {
+          if (gen !== generation) return;
+          fail("core", e);
+        }
+        post({ t: "themeSetting", setting: themeSetting });
         return;
       }
       case "lock": {

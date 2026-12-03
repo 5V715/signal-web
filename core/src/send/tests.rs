@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::account::generate_prekeys;
-use crate::model::{Conversation, Event, MessageStatus};
+use crate::model::{Event, MessageStatus};
 use crate::provision::{SystemRng, proto as sp};
 use crate::store::{EncryptedStore, MemoryBackend, crypto::TEST_PARAMS};
 use crate::stores::IdentityScope;
@@ -439,15 +439,13 @@ fn sends_to_recipient_and_sync_to_self() {
         );
 
         // Persisted like the receiver does.
-        let stored = us
-            .store
-            .get::<Message>(&format!("msg/{bob}"), &m.id)
+        let stored = crate::receive::get_message(&us.store, &bob, &m.id)
             .await
             .unwrap();
         assert_eq!(stored, Some(m.clone()));
-        let conv = us
-            .store
-            .get::<Conversation>("conv", &bob)
+        // Outgoing: received when sent.
+        assert_eq!((m.received_ts, m.attachments.len()), (T0, 0));
+        let conv = crate::receive::get_conversation(&us.store, &bob)
             .await
             .unwrap()
             .unwrap();
@@ -587,13 +585,11 @@ fn second_409_fails_and_persists_failed() {
             .script(409, json!({"missingDevices": [], "extraDevices": []}));
         let e = us.sender.send_text(&bob, "x", T0).await.unwrap_err();
         assert!(matches!(e, CoreError::Protocol(_)), "{e:?}");
-        let stored = us
-            .store
-            .list::<Message>(&format!("msg/{bob}"))
+        let stored = crate::receive::list_messages(&us.store, &bob)
             .await
             .unwrap();
         assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].1.status, MessageStatus::Failed);
+        assert_eq!(stored[0].status, MessageStatus::Failed);
     });
 }
 
@@ -642,15 +638,13 @@ fn untrusted_identity_aborts_send() {
         );
         assert!(us.server.puts.borrow().is_empty());
         assert!(
-            us.store
-                .list::<Message>(&format!("msg/{bob}"))
+            crate::receive::list_messages(&us.store, &bob)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            us.store
-                .get::<Conversation>("conv", &bob)
+            crate::receive::get_conversation(&us.store, &bob)
                 .await
                 .unwrap()
                 .is_none()
@@ -752,8 +746,7 @@ fn sync_failure_is_reported() {
         assert!(!out.sync_ok);
         assert_eq!(out.message.status, MessageStatus::Sent);
         assert!(
-            us.store
-                .get::<Message>(&format!("msg/{bob}"), &out.message.id)
+            crate::receive::get_message(&us.store, &bob, &out.message.id)
                 .await
                 .unwrap()
                 .is_some()
@@ -777,9 +770,7 @@ fn timestamps_are_strictly_increasing() {
             .message;
         assert_eq!((a.ts, b.ts, c.ts), (T0, T0 + 1, T0 + 2));
         assert_ne!(a.id, b.id);
-        let stored = us
-            .store
-            .list::<Message>(&format!("msg/{bob}"))
+        let stored = crate::receive::list_messages(&us.store, &bob)
             .await
             .unwrap();
         assert_eq!(stored.len(), 3);
@@ -812,8 +803,7 @@ fn sync_request_goes_to_own_devices() {
         assert!(sm.padding.as_ref().is_some_and(|p| !p.is_empty()));
         // Nothing is stored for a sync request.
         assert!(
-            us.store
-                .list::<Conversation>("conv")
+            crate::receive::list_conversations(&us.store)
                 .await
                 .unwrap()
                 .is_empty()

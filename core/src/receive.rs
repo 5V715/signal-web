@@ -27,8 +27,11 @@
 //!
 //! # Storage (encrypted store namespaces)
 //!
-//! - `conv`: [`Conversation`] by conversation id.
-//! - `msg/<conv id>`: [`Message`] by message id (`<author>.<sent ts>`).
+//! - `conv`: [`ConversationRecord`] by conversation id.
+//! - `msg/<conv id>`: [`MessageRecord`] by message id (`<author>.<sent ts>`).
+//!   Both are written as `V1`; M1 records (bare structs) still decode, see
+//!   [`crate::model`]. Use the record helpers (`get_message`,
+//!   `put_message`, ...) rather than `get`/`put` on these namespaces.
 //! - `msgidx`: message id -> conversation id (receipts and read syncs only
 //!   name the author and timestamp).
 //! - `dedupe`: `<sender service id>.<device>.<envelope timestamp>` -> server
@@ -48,7 +51,15 @@
 
 use crate::CoreError;
 use crate::account::Account;
-use crate::model::{Conversation, ConversationKind, Event, Message, MessageStatus};
+use crate::cdn::cdn_location;
+use crate::kept::{NS_KEEPQ, attachment_id, message_view};
+use crate::model::{
+    AttachmentRef, Conversation, ConversationKind, Event, MAX_ATTACHMENTS_PER_MESSAGE, Message,
+    MessageStatus, MessageView, decode_conversation, decode_message, encode_conversation,
+    encode_message,
+};
+#[cfg(doc)]
+use crate::model::{ConversationRecord, MessageRecord};
 use crate::provision::{SystemRng, proto as sp};
 use crate::store::{EncryptedStore, KvBackend};
 use crate::stores::ProtocolStores;
@@ -68,6 +79,7 @@ use prost::Message as _;
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Signal production sealed-sender trust roots (Signal-Desktop
 /// `config/production.json` `serverTrustRoots`; base64 33-byte DJB keys).
@@ -82,8 +94,27 @@ const DEDUPE_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const DEDUPE_PRUNE_INTERVAL_MS: u64 = 60 * 60 * 1000;
 
 /// Desktop `MAX_MESSAGE_BODY_BYTE_LENGTH`: longer bodies are dropped
-/// (`isBodyTooLong`); long text arrives as an attachment.
+/// (`isBodyTooLong`), or shortened when the message has a valid attachment
+/// (see [`TRUNCATED_MARKER`]); long text arrives as an attachment.
 const MAX_BODY_BYTES: usize = 2048;
+
+/// Appended to a body over [`MAX_BODY_BYTES`] that arrives with a valid
+/// attachment; the shortened body including it stays within the limit.
+const TRUNCATED_MARKER: &str = "… [text shortened]";
+/// Body of a view-once message (after any real body, on its own line): its
+/// media is never stored, so it can only be opened on the phone.
+const VIEW_ONCE_MARKER: &str = "View-once media — open it on your phone";
+
+/// Attachment pointer strings: a longer content type drops the pointer; a
+/// longer blur hash is ignored. File name and caption share the body limit
+/// ([`MAX_BODY_BYTES`]) and are dropped (not truncated) when longer.
+const MAX_CONTENT_TYPE_BYTES: usize = 255;
+/// See [`MAX_CONTENT_TYPE_BYTES`].
+const MAX_BLUR_HASH_CHARS: usize = 64;
+/// Content type of a pointer without one (Desktop `processAttachment`).
+const APPLICATION_OCTET_STREAM: &str = "application/octet-stream";
+/// SHA-256 of the encrypted blob (signal-facts §1.3).
+const DIGEST_LEN: usize = 32;
 
 pub(crate) const NS_CONV: &str = "conv";
 const NS_MSGIDX: &str = "msgidx";
@@ -94,6 +125,78 @@ const NS_CONTACT: &str = "contact";
 
 pub(crate) fn msg_ns(conv_id: &str) -> String {
     format!("msg/{conv_id}")
+}
+
+/// The stored message `id` of conversation `conv_id`.
+pub(crate) async fn get_message<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv_id: &str,
+    id: &str,
+) -> Result<Option<Message>, CoreError> {
+    store.get_with(&msg_ns(conv_id), id, decode_message).await
+}
+
+/// The stored message `id`, wherever it is (through the message index).
+pub(crate) async fn find_message<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    id: &str,
+) -> Result<Option<Message>, CoreError> {
+    let Some(conv_id) = store.get::<String>(NS_MSGIDX, id).await? else {
+        return Ok(None);
+    };
+    get_message(store, &conv_id, id).await
+}
+
+/// Store `m` (as `MessageRecord::V1`) under its conversation and id.
+pub(crate) async fn put_message<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+) -> Result<(), CoreError> {
+    store
+        .put_encoded(&msg_ns(&m.conv_id), &m.id, &encode_message(m)?)
+        .await
+}
+
+/// All stored messages of `conv_id` (unordered).
+pub(crate) async fn list_messages<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv_id: &str,
+) -> Result<Vec<Message>, CoreError> {
+    Ok(store
+        .list_with(&msg_ns(conv_id), decode_message)
+        .await?
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect())
+}
+
+pub(crate) async fn get_conversation<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    id: &str,
+) -> Result<Option<Conversation>, CoreError> {
+    store.get_with(NS_CONV, id, decode_conversation).await
+}
+
+/// Store `c` (as `ConversationRecord::V1`) under its id.
+pub(crate) async fn put_conversation<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    c: &Conversation,
+) -> Result<(), CoreError> {
+    store
+        .put_encoded(NS_CONV, &c.id, &encode_conversation(c)?)
+        .await
+}
+
+/// All stored conversations (unordered).
+pub(crate) async fn list_conversations<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<Vec<Conversation>, CoreError> {
+    Ok(store
+        .list_with(NS_CONV, decode_conversation)
+        .await?
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect())
 }
 
 fn production_trust_roots() -> Result<Vec<PublicKey>, CoreError> {
@@ -124,7 +227,7 @@ fn parse_service_id(binary: Option<&[u8]>, string: Option<&str>) -> Option<Servi
 
 /// Strip Signal message padding (Desktop `#unpad`): the last non-zero byte
 /// must be 0x80; no 0x80 at all means no padding.
-fn unpad(mut v: Vec<u8>) -> Option<Vec<u8>> {
+fn unpad(mut v: Zeroizing<Vec<u8>>) -> Option<Zeroizing<Vec<u8>>> {
     for i in (0..v.len()).rev() {
         match v[i] {
             0x80 => {
@@ -210,7 +313,8 @@ struct Decrypted {
     /// Sender ACI service id string.
     sender: String,
     device: DeviceId,
-    plaintext: Vec<u8>,
+    /// Wiped on drop: it carries attachment keys.
+    plaintext: Zeroizing<Vec<u8>>,
     /// False for `PlaintextContent` (decryption-error receipts only).
     was_encrypted: bool,
     /// Server time of receipt (ms), recorded with the dedupe entry.
@@ -286,6 +390,9 @@ pub struct Receiver<B: KvBackend + Clone> {
     wiped: Cell<bool>,
     /// Server time of the last `dedupe` prune.
     last_prune_ms: Cell<Option<u64>>,
+    /// An attachment was queued for auto-keep since the last
+    /// [`Self::take_keep_enqueued`].
+    keep_enqueued: Cell<bool>,
 }
 
 fn wiped_err() -> CoreError {
@@ -298,7 +405,7 @@ fn finish(
     device: DeviceId,
 ) -> Decrypt {
     match res {
-        Ok((plaintext, was_encrypted)) => match unpad(plaintext) {
+        Ok((plaintext, was_encrypted)) => match unpad(Zeroizing::new(plaintext)) {
             Some(plaintext) => Decrypt::Ok(Decrypted {
                 sender,
                 device,
@@ -342,6 +449,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             commit_gate: Mutex::new(()),
             wiped: Cell::new(false),
             last_prune_ms: Cell::new(None),
+            keep_enqueued: Cell::new(false),
         })
     }
 
@@ -383,6 +491,63 @@ impl<B: KvBackend + Clone> Receiver<B> {
     pub(crate) async fn commit(&self) -> Result<(), CoreError> {
         let _gate = self.commit_gate.lock().await;
         self.store.flush().await
+    }
+
+    /// [`Self::commit`], then `after` while still holding the commit gate
+    /// (no other commit can start in between; used to evict what the commit
+    /// made durable from the vault client's cache).
+    pub(crate) async fn commit_then(&self, after: impl FnOnce()) -> Result<(), CoreError> {
+        let _gate = self.commit_gate.lock().await;
+        self.store.flush().await?;
+        after();
+        Ok(())
+    }
+
+    /// Whether an incoming message queued attachments for auto-keep since
+    /// the last call (the flag is cleared).
+    pub(crate) fn take_keep_enqueued(&self) -> bool {
+        self.keep_enqueued.replace(false)
+    }
+
+    /// Test hook: as if an incoming message had queued attachments.
+    #[cfg(test)]
+    pub(crate) fn mark_keep_enqueued(&self) {
+        self.keep_enqueued.set(true);
+    }
+
+    /// Set `auto_keep` of conversation `conv_id` (buffered; commit to make
+    /// it durable). Turning it off also drops the conversation's pending
+    /// `keepq` entries (`keepq` is small and may be listed; each entry's
+    /// conversation comes from `msgidx`). `None` if there is no such
+    /// conversation.
+    pub(crate) async fn set_auto_keep(
+        &self,
+        conv_id: &str,
+        on: bool,
+    ) -> Result<Option<Conversation>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let Some(mut conv) = get_conversation(&self.store, conv_id).await? else {
+            return Ok(None);
+        };
+        if conv.auto_keep != on {
+            conv.auto_keep = on;
+            put_conversation(&self.store, &conv).await?;
+        }
+        if !on {
+            for (id, ()) in self.store.list::<()>(NS_KEEPQ).await? {
+                let Some((msg_id, _)) = crate::kept::parse_attachment_id(&id) else {
+                    continue;
+                };
+                let conv_of = self.store.get::<String>(NS_MSGIDX, msg_id).await?;
+                if conv_of.as_deref() == Some(conv_id) {
+                    self.store.delete(NS_KEEPQ, &id).await?;
+                }
+            }
+        }
+        Ok(Some(conv))
     }
 
     /// Whether the store was wiped (unlinked); senders must stop writing.
@@ -520,6 +685,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 let Some(plaintext) = self.store.get::<Vec<u8>>(NS_UNPROCESSED, &key).await? else {
                     return Ok(events);
                 };
+                let plaintext = Zeroizing::new(plaintext);
                 Decrypted {
                     sender,
                     device,
@@ -540,7 +706,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if d.was_encrypted && !d.replay {
             // Before anything else: the ratchet has advanced, so this is the
             // only copy of the plaintext if persisting fails below.
-            self.store.put(NS_UNPROCESSED, &key, &d.plaintext).await?;
+            self.store.put(NS_UNPROCESSED, &key, &*d.plaintext).await?;
         }
         let Ok(content) = sp::Content::decode(&d.plaintext[..]) else {
             self.store.delete(NS_UNPROCESSED, &key).await?;
@@ -736,11 +902,80 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// Validate a DataMessage the way Desktop's `processDataMessage` does and
-    /// return its body, or `None` if it carries nothing to store in M1.
-    fn text_body(dm: &sp::DataMessage, expected_ts: u64) -> Option<String> {
+    /// return its body and attachment pointers, or `None` if it carries
+    /// nothing to store. The timestamp must match; then the attachments are
+    /// the valid ones among the first [`MAX_ATTACHMENTS_PER_MESSAGE`]
+    /// pointers, and the body counts if it passes [`Self::text_body`]. A body
+    /// over [`MAX_BODY_BYTES`] is dropped (with the message, if that leaves
+    /// nothing), except next to a valid attachment: then it is shortened and
+    /// ends in [`TRUNCATED_MARKER`]. A view-once message keeps no pointers
+    /// ([`Self::view_once_body`]). Pointer key bytes in `dm` are wiped on
+    /// every exit.
+    fn payload(dm: &mut sp::DataMessage, expected_ts: u64) -> Option<(String, Vec<AttachmentRef>)> {
+        let out = Self::payload_inner(dm, expected_ts);
+        for p in &mut dm.attachments {
+            if let Some(k) = p.key.as_mut() {
+                k.zeroize();
+            }
+        }
+        out
+    }
+
+    fn payload_inner(
+        dm: &sp::DataMessage,
+        expected_ts: u64,
+    ) -> Option<(String, Vec<AttachmentRef>)> {
         if expected_ts == 0 || dm.timestamp != Some(expected_ts) {
             return None;
         }
+        if dm.is_view_once == Some(true) {
+            return Self::view_once_body(dm).map(|body| (body, vec![]));
+        }
+        let attachments: Vec<AttachmentRef> = dm
+            .attachments
+            .iter()
+            .take(MAX_ATTACHMENTS_PER_MESSAGE)
+            .filter_map(attachment_ref)
+            .collect();
+        let body = match Self::text_body(dm) {
+            Some(b) => b,
+            None => match dm.body.as_deref() {
+                Some(long) if long.len() > MAX_BODY_BYTES && !attachments.is_empty() => {
+                    shorten(long)
+                }
+                _ => String::new(),
+            },
+        };
+        if body.is_empty() && attachments.is_empty() {
+            return None;
+        }
+        Some((body, attachments))
+    }
+
+    /// A view-once message: no attachment pointers are kept (its media is
+    /// never stored, viewable, kept or saved here), only the real body, if
+    /// any, and [`VIEW_ONCE_MARKER`] on its own line, shortened to fit
+    /// [`MAX_BODY_BYTES`]. `None` if it carries neither body nor pointers.
+    fn view_once_body(dm: &sp::DataMessage) -> Option<String> {
+        let real = dm.body.as_deref().unwrap_or_default();
+        if real.is_empty() && dm.attachments.is_empty() {
+            return None;
+        }
+        if real.is_empty() {
+            return Some(VIEW_ONCE_MARKER.to_string());
+        }
+        let room = MAX_BODY_BYTES - 1 - VIEW_ONCE_MARKER.len();
+        let real = if real.len() > room {
+            shorten_to(real, room)
+        } else {
+            real.to_string()
+        };
+        Some(format!("{real}\n{VIEW_ONCE_MARKER}"))
+    }
+
+    /// The body if present and within [`MAX_BODY_BYTES`] (Desktop
+    /// `isBodyTooLong`).
+    fn text_body(dm: &sp::DataMessage) -> Option<String> {
         let body = dm.body.as_ref().filter(|b| !b.is_empty())?;
         if body.len() > MAX_BODY_BYTES {
             return None;
@@ -763,9 +998,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         &self,
         d: &Decrypted,
         client_ts: u64,
-        dm: sp::DataMessage,
+        mut dm: sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
-        let Some(body) = Self::text_body(&dm, client_ts) else {
+        let Some((body, attachments)) = Self::payload(&mut dm, client_ts) else {
             return Ok(vec![]);
         };
         let target = match &dm.group_v2 {
@@ -786,6 +1021,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             body,
             outgoing: false,
             status: MessageStatus::Received,
+            received_ts: d.received_ms,
+            attachments,
         };
         self.store_message(&target, message).await
     }
@@ -827,12 +1064,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         &self,
         d: &Decrypted,
         client_ts: u64,
-        sent: sp::sync_message::Sent,
+        mut sent: sp::sync_message::Sent,
     ) -> Result<Vec<Event>, CoreError> {
-        let (Some(dm), Some(ts)) = (sent.message.as_ref(), sent.timestamp) else {
+        let (Some(dm), Some(ts)) = (sent.message.as_mut(), sent.timestamp) else {
             return Ok(vec![]);
         };
-        let Some(body) = Self::text_body(dm, ts) else {
+        let Some((body, attachments)) = Self::payload(dm, ts) else {
             return Ok(vec![]);
         };
         let target = match &dm.group_v2 {
@@ -860,6 +1097,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             body,
             outgoing: true,
             status: MessageStatus::Sent,
+            // Sent-sync transcript: the send time.
+            received_ts: ts,
+            attachments,
         };
         self.store_message(&target, message).await
     }
@@ -881,11 +1121,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
         target: &Target,
         message: Message,
     ) -> Result<Vec<Event>, CoreError> {
-        let ns = msg_ns(&target.id);
-        if self.store.get::<Message>(&ns, &message.id).await?.is_some() {
+        if get_message(&self.store, &target.id, &message.id)
+            .await?
+            .is_some()
+        {
             return Ok(vec![]);
         }
-        let mut conv = match self.store.get::<Conversation>(NS_CONV, &target.id).await? {
+        let mut conv = match get_conversation(&self.store, &target.id).await? {
             Some(c) => c,
             None => Conversation {
                 id: target.id.clone(),
@@ -893,6 +1135,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 title: self.title(target).await?,
                 last_ts: 0,
                 unread: 0,
+                auto_keep: false,
             },
         };
         // The message record goes last: its presence (checked above) means
@@ -904,10 +1147,23 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if !message.outgoing {
             conv.unread = conv.unread.saturating_add(1);
         }
-        self.store.put(NS_CONV, &conv.id, &conv).await?;
-        self.store.put(&ns, &message.id, &message).await?;
+        put_conversation(&self.store, &conv).await?;
+        // Auto-keep: the client works the queue while connected.
+        if conv.auto_keep && !message.outgoing && !message.attachments.is_empty() {
+            for index in (0u32..).take(message.attachments.len().min(MAX_ATTACHMENTS_PER_MESSAGE)) {
+                self.store
+                    .put(NS_KEEPQ, &attachment_id(&message.id, index), &())
+                    .await?;
+            }
+            self.keep_enqueued.set(true);
+        }
+        put_message(&self.store, &message).await?;
         Ok(vec![
-            Event::MessageAdded { message },
+            // A message stored only now has nothing kept: keeping needs
+            // the stored message, so `kept` is false for all attachments.
+            Event::MessageAdded {
+                message: MessageView::from(&message),
+            },
             Event::ConversationUpdated { conversation: conv },
         ])
     }
@@ -916,8 +1172,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some(conv_id) = self.store.get::<String>(NS_MSGIDX, id).await? else {
             return Ok(None);
         };
-        let conv = self.store.get::<Conversation>(NS_CONV, &conv_id).await?;
-        let msg = self.store.get::<Message>(&msg_ns(&conv_id), id).await?;
+        let conv = get_conversation(&self.store, &conv_id).await?;
+        let msg = get_message(&self.store, &conv_id, id).await?;
         Ok(conv.zip(msg))
     }
 
@@ -942,8 +1198,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 continue;
             }
             msg.status = status;
-            self.store.put(&msg_ns(&conv.id), &msg.id, &msg).await?;
-            events.push(Event::MessageUpdated { message: msg });
+            put_message(&self.store, &msg).await?;
+            events.push(Event::MessageUpdated {
+                message: message_view(&self.store, &msg).await?,
+            });
         }
         Ok(events)
     }
@@ -958,13 +1216,82 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         msg.status = MessageStatus::Read;
         conv.unread = conv.unread.saturating_sub(1);
-        self.store.put(&msg_ns(&conv.id), &msg.id, &msg).await?;
-        self.store.put(NS_CONV, &conv.id, &conv).await?;
+        put_message(&self.store, &msg).await?;
+        put_conversation(&self.store, &conv).await?;
         Ok(vec![
-            Event::MessageUpdated { message: msg },
+            Event::MessageUpdated {
+                message: message_view(&self.store, &msg).await?,
+            },
             Event::ConversationUpdated { conversation: conv },
         ])
     }
+}
+
+/// Cut `body` at a char boundary so that it plus [`TRUNCATED_MARKER`] fits
+/// in [`MAX_BODY_BYTES`], and append the marker.
+fn shorten(body: &str) -> String {
+    shorten_to(body, MAX_BODY_BYTES)
+}
+
+/// Cut `body` at a char boundary so that it plus [`TRUNCATED_MARKER`] fits
+/// in `max` bytes, and append the marker.
+fn shorten_to(body: &str, max: usize) -> String {
+    let mut cut = max - TRUNCATED_MARKER.len();
+    while !body.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{TRUNCATED_MARKER}", &body[..cut])
+}
+
+/// Convert a received `AttachmentPointer`, or `None` if it is unusable: no
+/// 64-byte key, no 32-byte digest, no valid CDN location
+/// ([`cdn_location`]), or a content type over [`MAX_CONTENT_TYPE_BYTES`].
+/// Oversized blobs are kept (shown as "too large" when opened). Empty
+/// strings count as absent.
+fn attachment_ref(p: &sp::AttachmentPointer) -> Option<AttachmentRef> {
+    use sp::attachment_pointer::AttachmentIdentifier as Id;
+    let key: [u8; 64] = p.key.as_deref()?.try_into().ok()?;
+    let mut r = AttachmentRef {
+        cdn_number: p.cdn_number.unwrap_or(0),
+        cdn_id: None,
+        cdn_key: None,
+        key,
+        digest: vec![],
+        size: p.size.unwrap_or(0),
+        content_type: String::new(),
+        file_name: None,
+        width: p.width.unwrap_or(0),
+        height: p.height.unwrap_or(0),
+        blur_hash: None,
+        caption: None,
+        upload_ts: p.upload_timestamp.unwrap_or(0),
+        flags: p.flags.unwrap_or(0),
+    };
+    match &p.attachment_identifier {
+        Some(Id::CdnId(id)) => r.cdn_id = Some(*id),
+        Some(Id::CdnKey(k)) => r.cdn_key = Some(k.clone()),
+        None => {}
+    }
+    cdn_location(&r).ok()?;
+    r.digest = p.digest.as_ref().filter(|d| d.len() == DIGEST_LEN)?.clone();
+    r.content_type = match p.content_type.as_deref() {
+        None | Some("") => APPLICATION_OCTET_STREAM.into(),
+        Some(t) if t.len() > MAX_CONTENT_TYPE_BYTES => return None,
+        Some(t) => t.into(),
+    };
+    let bounded = |s: &Option<String>| {
+        s.as_ref()
+            .filter(|s| !s.is_empty() && s.len() <= MAX_BODY_BYTES)
+            .cloned()
+    };
+    r.file_name = bounded(&p.file_name);
+    r.caption = bounded(&p.caption);
+    r.blur_hash = p
+        .blur_hash
+        .as_ref()
+        .filter(|s| !s.is_empty() && s.chars().count() <= MAX_BLUR_HASH_CHARS)
+        .cloned();
+    Some(r)
 }
 
 async fn decrypt_whisper<B: KvBackend + Clone>(

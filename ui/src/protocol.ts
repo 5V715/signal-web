@@ -20,6 +20,10 @@ export type CloseReason = "terminated" | "denied" | "locked" | "failed" | "wrong
 /** Pairing progress reported by the worker ("active" is `state: chats|link`). */
 export type PairProgress = "pairing" | "awaitingApproval";
 export type MessageStatus = "received" | "sent" | "delivered" | "read" | "failed";
+/** The stored theme setting ("system": follow `prefers-color-scheme`). */
+export type ThemeSetting = "system" | "light" | "dark";
+/** The theme in effect (the shell resolves "system"). */
+export type ThemeMode = "light" | "dark";
 
 /** Mirrors core/src/model.rs `Conversation` (JSON, camelCase). */
 export interface Conversation {
@@ -28,9 +32,29 @@ export interface Conversation {
   title: string;
   lastTs: number;
   unread: number;
+  /** Keep this conversation's media automatically. */
+  autoKeep: boolean;
 }
 
-/** Mirrors core/src/model.rs `Message` (JSON, camelCase). */
+/**
+ * Mirrors core/src/model.rs `AttachmentView` (JSON, camelCase): preview metadata
+ * only; the attachment key, digest and CDN location never leave the core.
+ */
+export interface AttachmentView {
+  /** Position in the message's attachment list. */
+  index: number;
+  contentType: string;
+  fileName: string | null;
+  size: number;
+  width: number;
+  height: number;
+  blurHash: string | null;
+  caption: string | null;
+  /** The decrypted bytes are kept in the vault. */
+  kept: boolean;
+}
+
+/** Mirrors core/src/model.rs `MessageView` (JSON, camelCase). */
 export interface Message {
   id: string;
   convId: string;
@@ -39,6 +63,7 @@ export interface Message {
   body: string;
   outgoing: boolean;
   status: MessageStatus;
+  attachments: AttachmentView[];
 }
 
 export type RendererAction =
@@ -52,7 +77,38 @@ export type RendererAction =
   /** Compare screen: the codes differ or the phone shows none ("Cancel"). */
   | { t: "cancelPairing" }
   | { t: "startLinking"; deviceName?: string }
-  | { t: "lock" };
+  | { t: "lock" }
+  /** Show attachment `index` of message `msgId` (bytes come back as an "attachment" update). */
+  | { t: "openAttachment"; msgId: string; index: number }
+  | { t: "keepAttachment"; msgId: string; index: number }
+  | { t: "unkeepAttachment"; msgId: string; index: number }
+  | { t: "setAutoKeep"; convId: string; on: boolean }
+  /** Save attachment `index` to a file; the shell does the save, the bytes never reach the renderer. */
+  | { t: "saveAttachment"; msgId: string; index: number }
+  /** Store a theme setting (chats screen); the shell answers with a "theme" update. */
+  | { t: "setTheme"; mode: ThemeSetting };
+
+/** Why an attachment could not be opened, kept or unkept (the core's error codes). */
+export type AttachmentCode = "gone" | "network" | "damaged" | "tooLarge" | "notFound" | "capReached";
+/** What the shell does with opened bytes: hand them to the renderer, or save them to a file itself. */
+export type AttachmentPurpose = "view" | "save";
+
+/** Largest attachment that crosses a compartment boundary (bytes). */
+export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+/** Longest content type (characters). */
+export const MAX_CONTENT_TYPE = 255;
+
+/**
+ * Decrypted attachment bytes. `bytes` is transferred (postMessage transfer list) at
+ * every hop, never structured-cloned.
+ */
+export interface AttachmentBytes {
+  t: "attachment";
+  msgId: string;
+  index: number;
+  contentType: string;
+  bytes: ArrayBuffer;
+}
 
 export type ErrorWhere = "link" | "send" | "core";
 export type ErrorCode = "failed";
@@ -82,7 +138,17 @@ export type ViewUpdate =
    */
   | ({ t: "buildRefused" } & BuildRefusal)
   /** Shell-issued, fixed-text notice for the current screen (never worker data). */
-  | { t: "notice"; notice: Notice };
+  | { t: "notice"; notice: Notice }
+  /** Bytes to display, only for a message of the conversation the renderer shows. */
+  | AttachmentBytes
+  | { t: "attachmentError"; msgId: string; index: number; code: AttachmentCode }
+  /** Automatic keeping stopped: the vault's media cap is reached. */
+  | { t: "keepCapReached" }
+  /**
+   * Shell-issued: the theme in effect (`mode`) and the setting behind it (for the
+   * toggle). Sent on mount and on every change; never worker data.
+   */
+  | { t: "theme"; mode: ThemeMode; setting: ThemeSetting };
 
 /** "unlinked": the primary removed this device; the local store was wiped. */
 export type Notice = "unlinked";
@@ -93,12 +159,17 @@ export type BuildRefusal = { kind: "failed" } | { kind: "mismatch"; channel: Cha
 export type Channel = "release" | "ci-ephemeral";
 
 type Forwarded = Extract<ViewUpdate, {
-  t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection";
+  t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection" |
+    "attachmentError" | "keepCapReached";
 }>;
 
 export type WorkerEvent =
   | { t: "state"; state: CoreState }
   | { t: "unlinked" }
+  /** The stored theme setting of the open vault session (after unlock and after each change). */
+  | { t: "themeSetting"; setting: ThemeSetting }
+  /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
+  | (AttachmentBytes & { purpose: AttachmentPurpose })
   | Forwarded;
 
 export type ShellCommand =
@@ -109,7 +180,12 @@ export type ShellCommand =
   | { t: "openConversation"; convId: string }
   | { t: "loadMore"; convId: string; before: number }
   | { t: "sendText"; convId: string; text: string }
-  | { t: "lock" };
+  | { t: "lock" }
+  | { t: "openAttachment"; msgId: string; index: number; purpose: AttachmentPurpose }
+  | { t: "keepAttachment"; msgId: string; index: number }
+  | { t: "unkeepAttachment"; msgId: string; index: number }
+  | { t: "setAutoKeep"; convId: string; on: boolean }
+  | { t: "setTheme"; mode: ThemeSetting };
 
 /** Size limits in UTF-16 code units / items. */
 export const LIMITS = Object.freeze({
@@ -123,6 +199,10 @@ export const LIMITS = Object.freeze({
   message: 2048,
   conversations: 10000,
   messages: 1000,
+  /** BlurHash characters (the core keeps at most 64; longer ones become null). */
+  blurHash: 64,
+  /** Attachments per message (the core keeps at most 32). */
+  attachments: 32,
   qrMin: 21,
   qrMax: 177,
 });
@@ -155,6 +235,26 @@ function ts(o: Rec, k: string): number | null {
 function bool(o: Rec, k: string): boolean | null {
   const v = own(o, k);
   return typeof v === "boolean" ? v : null;
+}
+
+/** A string up to `max` code units, or null (Rust `Option<String>`); undefined if invalid. */
+function strOrNull(o: Rec, k: string, max: number): string | null | undefined {
+  const v = own(o, k);
+  if (v === null) return null;
+  return typeof v === "string" && v.length <= max ? v : undefined;
+}
+
+/**
+ * `blurHash`: a string of at most LIMITS.blurHash characters (counted as the core
+ * counts them); a longer one becomes null (no preview); undefined if not a string or null.
+ */
+function blurHashOrNull(o: Rec): string | null | undefined {
+  const v = own(o, "blurHash");
+  if (v === null) return null;
+  if (typeof v !== "string") return undefined;
+  // Two UTF-16 units per character at most: a longer string cannot fit.
+  if (v.length > 2 * LIMITS.blurHash || Array.from(v).length > LIMITS.blurHash) return null;
+  return v;
 }
 
 function oneOf<T extends string>(o: Rec, k: string, allowed: readonly T[]): T | null {
@@ -190,6 +290,43 @@ const WHERES = ["link", "send", "core"] as const;
 const CODES = ["failed"] as const;
 const NOTICES = ["unlinked"] as const;
 const CHANNELS = ["release", "ci-ephemeral"] as const;
+const ATTACHMENT_CODES = ["gone", "network", "damaged", "tooLarge", "notFound", "capReached"] as const;
+const PURPOSES = ["view", "save"] as const;
+const THEME_SETTINGS = ["system", "light", "dark"] as const;
+const THEME_MODES = ["light", "dark"] as const;
+
+/** `msgId` and `index` (an integer below LIMITS.attachments) of an attachment reference. */
+function attRef(o: Rec): { msgId: string; index: number } | null {
+  const msgId = str(o, "msgId", LIMITS.id);
+  const index = ts(o, "index");
+  if (msgId === null || index === null || index >= LIMITS.attachments) return null;
+  return { msgId, index };
+}
+
+// Brand check: throws unless the receiver is a real (non-shared) ArrayBuffer.
+const abByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")!.get!;
+
+/** Own `bytes` field: an ArrayBuffer of at most MAX_ATTACHMENT_BYTES, or null. */
+function buffer(o: Rec, k: string): ArrayBuffer | null {
+  const v = own(o, k);
+  if (typeof v !== "object" || v === null) return null;
+  let n: number;
+  try {
+    n = abByteLength.call(v) as number;
+  } catch {
+    return null;
+  }
+  return n <= MAX_ATTACHMENT_BYTES ? (v as ArrayBuffer) : null;
+}
+
+/** The attachment fields shared by the worker event and the view update. */
+function parseAttachmentBytes(o: Rec): AttachmentBytes | null {
+  const ref = attRef(o);
+  const contentType = str(o, "contentType", MAX_CONTENT_TYPE, 0);
+  const bytes = buffer(o, "bytes");
+  if (ref === null || contentType === null || bytes === null) return null;
+  return { t: "attachment", msgId: ref.msgId, index: ref.index, contentType, bytes };
+}
 
 /** A signer fingerprint: 64 lowercase hex characters (SHA-256 of the release key). */
 function hex64(o: Rec, k: string): string | null {
@@ -205,8 +342,27 @@ export function parseConversation(x: unknown): Conversation | null {
   const title = str(o, "title", LIMITS.title, 0);
   const lastTs = ts(o, "lastTs");
   const unread = ts(o, "unread");
-  if (id === null || kind === null || title === null || lastTs === null || unread === null) return null;
-  return { id, kind, title, lastTs, unread };
+  const autoKeep = bool(o, "autoKeep");
+  if (id === null || kind === null || title === null || lastTs === null || unread === null ||
+    autoKeep === null) return null;
+  return { id, kind, title, lastTs, unread, autoKeep };
+}
+
+export function parseAttachmentView(x: unknown): AttachmentView | null {
+  const o = rec(x);
+  if (!o) return null;
+  const index = ts(o, "index");
+  const contentType = str(o, "contentType", LIMITS.title, 0);
+  const fileName = strOrNull(o, "fileName", LIMITS.title);
+  const size = ts(o, "size");
+  const width = ts(o, "width");
+  const height = ts(o, "height");
+  const blurHash = blurHashOrNull(o);
+  const caption = strOrNull(o, "caption", LIMITS.title);
+  const kept = bool(o, "kept");
+  if (index === null || contentType === null || fileName === undefined || size === null || width === null ||
+    height === null || blurHash === undefined || caption === undefined || kept === null) return null;
+  return { index, contentType, fileName, size, width, height, blurHash, caption, kept };
 }
 
 export function parseMessage(x: unknown): Message | null {
@@ -219,9 +375,10 @@ export function parseMessage(x: unknown): Message | null {
   const body = str(o, "body", LIMITS.body, 0);
   const outgoing = bool(o, "outgoing");
   const status = oneOf(o, "status", STATUSES);
+  const attachments = list(o, "attachments", LIMITS.attachments, parseAttachmentView);
   if (id === null || convId === null || sender === null || t === null || body === null ||
-    outgoing === null || status === null) return null;
-  return { id, convId, sender, ts: t, body, outgoing, status };
+    outgoing === null || status === null || attachments === null) return null;
+  return { id, convId, sender, ts: t, body, outgoing, status, attachments };
 }
 
 /** Exactly 6 ASCII digits (no other digits, no whitespace, no trailing newline). */
@@ -298,6 +455,13 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const state = oneOf(o, "state", ["connecting", "online", "offline"] as const);
       return state ? { t, state } : null;
     }
+    case "attachmentError": {
+      const ref = attRef(o);
+      const code = oneOf(o, "code", ATTACHMENT_CODES);
+      return ref && code ? { t, msgId: ref.msgId, index: ref.index, code } : null;
+    }
+    case "keepCapReached":
+      return { t };
     default:
       return null;
   }
@@ -339,6 +503,22 @@ export function parseRendererAction(x: unknown): RendererAction | null {
     }
     case "lock":
       return { t };
+    case "openAttachment":
+    case "keepAttachment":
+    case "unkeepAttachment":
+    case "saveAttachment": {
+      const ref = attRef(o);
+      return ref ? { t, msgId: ref.msgId, index: ref.index } : null;
+    }
+    case "setAutoKeep": {
+      const convId = str(o, "convId", LIMITS.id);
+      const on = bool(o, "on");
+      return convId && on !== null ? { t, convId, on } : null;
+    }
+    case "setTheme": {
+      const mode = oneOf(o, "mode", THEME_SETTINGS);
+      return mode ? { t, mode } : null;
+    }
     default:
       return null;
   }
@@ -354,6 +534,15 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     return state ? { t, state } : null;
   }
   if (t === "unlinked") return { t };
+  if (t === "themeSetting") {
+    const setting = oneOf(o, "setting", THEME_SETTINGS);
+    return setting ? { t, setting } : null;
+  }
+  if (t === "attachment") {
+    const a = parseAttachmentBytes(o);
+    const purpose = oneOf(o, "purpose", PURPOSES);
+    return a && purpose ? { ...a, purpose } : null;
+  }
   return parseForwarded(o, t);
 }
 
@@ -382,6 +571,12 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     const notice = oneOf(o, "notice", NOTICES);
     return notice ? { t, notice } : null;
   }
+  if (t === "theme") {
+    const mode = oneOf(o, "mode", THEME_MODES);
+    const setting = oneOf(o, "setting", THEME_SETTINGS);
+    return mode && setting ? { t, mode, setting } : null;
+  }
+  if (t === "attachment") return parseAttachmentBytes(o);
   return parseForwarded(o, t);
 }
 
@@ -415,6 +610,25 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
     }
     case "lock":
       return { t };
+    case "openAttachment": {
+      const ref = attRef(o);
+      const purpose = oneOf(o, "purpose", PURPOSES);
+      return ref && purpose ? { t, msgId: ref.msgId, index: ref.index, purpose } : null;
+    }
+    case "keepAttachment":
+    case "unkeepAttachment": {
+      const ref = attRef(o);
+      return ref ? { t, msgId: ref.msgId, index: ref.index } : null;
+    }
+    case "setAutoKeep": {
+      const convId = str(o, "convId", LIMITS.id);
+      const on = bool(o, "on");
+      return convId && on !== null ? { t, convId, on } : null;
+    }
+    case "setTheme": {
+      const mode = oneOf(o, "mode", THEME_SETTINGS);
+      return mode ? { t, mode } : null;
+    }
     default:
       return null;
   }

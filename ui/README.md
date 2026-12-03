@@ -14,6 +14,18 @@ npm test                  # node --test against build/
 
 `build/renderer-csp.json` holds the renderer's script and style hashes and the Trusted Types policy name. The srcdoc document inherits the shell's CSP, so the shell's signed headers must allow both hashes and `trusted-types signal-web-srcdoc`.
 
+## Message set for attachments (`src/protocol.ts`)
+
+- Renderer to shell: `openAttachment`, `keepAttachment`, `unkeepAttachment`, `setAutoKeep` (per conversation), `saveAttachment`. The shell turns a save into `openAttachment` with purpose `save` for the worker (`ShellCommand` has no `saveAttachment`). Each names a message and an index; the renderer never sees keys, digests or CDN locations.
+- Shell to worker: the same, with `openAttachment` carrying a purpose, `view` or `save`.
+- Updates to the renderer: `attachment` (decrypted bytes, transferred, never copied, only for the open conversation), `attachmentError` (`gone`, `network`, `damaged`, `tooLarge`, `notFound`, `capReached`) and `keepCapReached` (auto-keep stopped at the vault's 1 GiB cap). `Conversation` has an `autoKeep` flag.
+- The renderer shows images (JPEG, PNG, GIF, WebP; 50 MiB is the limit for every attachment) from a blob URL and revokes it when the image closes, the conversation changes or the vault locks. Anything else can only be saved, and images can be saved too: for a save the shell, not the renderer, asks for confirmation in a dialog and sanitizes the file name.
+
+## Theme (`src/palette.css`)
+
+- Colours are CSS custom properties in `src/palette.css`, light in `:root` and dark in `:root[data-theme="dark"]` (with `color-scheme`). `build.mjs` prepends the file to `shell.css` and to the renderer's inlined style, adding a generated copy of the dark block under `@media (prefers-color-scheme: dark)` for `:root:not([data-theme="light"])`, so a document without a theme yet (the renderer before its first `theme` update) follows a dark system from the first frame. `test/contrast.test.mjs` checks WCAG contrast of the main pairs (text 4.5:1, UI 3:1). The QR code and the avatars use fixed colours; the QR code stays dark-on-light in both themes.
+- The shell owns the effective theme. Before unlock and after a lock it follows `prefers-color-scheme` (live). While a vault session is open (link or chats screen), the worker reports the stored setting (`themeSetting`, from the core's `getTheme`; the record `settings/theme` lives in the vault only, never in browser storage). The shell sets `data-theme` on its own `<html>` and sends `theme` (`mode`: `light`/`dark`, `setting`: `system`/`light`/`dark`) to the renderer on mount and on every change. The renderer only sets the attribute and shows the System / Light / Dark control on the chats screen; `setTheme` goes renderer to shell to worker to core (`setTheme`), and the shell applies it once the worker reports it stored.
+
 ## Release-blocking browser checks (not covered by the node tests)
 
 The tests run in node with linkedom. Before a release, check the following in current Firefox, Chrome and Safari:

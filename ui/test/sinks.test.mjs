@@ -20,6 +20,7 @@ test("check_sinks_catches_each_sink", () => {
     "el.innerHTML = x;", "el.outerHTML = x;", "el.insertAdjacentHTML('beforeend', x);", "document.write(x);",
     "eval(x);", "new Function(x)();", 'el.setAttribute("onclick", x);', "el.setAttribute('onerror', x);",
     "range.createContextualFragment(x);", "new DOMParser().parseFromString(x, 'text/html');",
+    "el.setHTMLUnsafe(x);", "Document.parseHTMLUnsafe(x);", "img.setAttribute(`onload`, x);",
   ];
   for (const s of sinks) {
     const dir = mkdtempSync(join(tmpdir(), "sinks-"));

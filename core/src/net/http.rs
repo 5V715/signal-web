@@ -125,6 +125,14 @@ pub struct ResponseParser {
     /// Read cursor into `buf`; consumed bytes are compacted once per `push`.
     pos: usize,
     state: State,
+    /// Body cap for 2xx responses.
+    success_limit: u64,
+    /// Body cap for every other status.
+    other_limit: u64,
+    /// Cap for the response being parsed (set once the status is known).
+    limit: u64,
+    /// Status of a response whose declared body passed its cap.
+    too_large: Option<u16>,
 }
 
 impl Default for ResponseParser {
@@ -214,7 +222,8 @@ enum Framing {
     Chunked,
 }
 
-fn framing(resp: &Response) -> Result<Framing, CoreError> {
+/// `too_large` is set to the status when a Content-Length passes `limit`.
+fn framing(resp: &Response, limit: u64, too_large: &mut Option<u16>) -> Result<Framing, CoreError> {
     let cls: Vec<&str> = resp.headers_named("content-length").collect();
     let tes: Vec<&str> = resp.headers_named("transfer-encoding").collect();
     if !tes.is_empty() {
@@ -234,7 +243,8 @@ fn framing(resp: &Response) -> Result<Framing, CoreError> {
             return Err(err("non-numeric Content-Length"));
         }
         let n: u64 = v.parse().map_err(|_| err("Content-Length overflow"))?;
-        if n > MAX_BODY_BYTES {
+        if n > limit {
+            *too_large = Some(resp.status);
             return Err(err("body too large"));
         }
         return Ok(Framing::Length(n as usize));
@@ -244,11 +254,29 @@ fn framing(resp: &Response) -> Result<Framing, CoreError> {
 
 impl ResponseParser {
     pub fn new() -> Self {
+        Self::with_body_limits(MAX_BODY_BYTES, MAX_BODY_BYTES)
+    }
+
+    /// A parser with tighter body caps: `success` for 2xx responses, `other`
+    /// for the rest (each clamped to [`MAX_BODY_BYTES`]). A declared
+    /// Content-Length or chunk size over the cap fails as soon as it is
+    /// parsed, before the body arrives.
+    pub fn with_body_limits(success: u64, other: u64) -> Self {
         Self {
             buf: Vec::new(),
             pos: 0,
             state: State::Head,
+            success_limit: success.min(MAX_BODY_BYTES),
+            other_limit: other.min(MAX_BODY_BYTES),
+            limit: 0,
+            too_large: None,
         }
+    }
+
+    /// The status of the response if parsing failed because its body
+    /// (declared length or chunk sizes) passed the cap for that status.
+    pub fn body_too_large(&self) -> Option<u16> {
+        self.too_large
     }
 
     /// Feed received bytes. Returns the response once complete. Any error is
@@ -371,7 +399,12 @@ impl ResponseParser {
             headers,
             body: Vec::new(),
         };
-        let fr = framing(&resp)?;
+        self.limit = if (200..300).contains(&status) {
+            self.success_limit
+        } else {
+            self.other_limit
+        };
+        let fr = framing(&resp, self.limit, &mut self.too_large)?;
         Ok(Some((resp, fr)))
     }
 
@@ -410,7 +443,8 @@ impl ResponseParser {
                     let size = u64::from_str_radix(std::str::from_utf8(digits).unwrap_or(""), 16)
                         .map_err(|_| err("bad chunk size"))?;
                     let total = (resp.body.len() as u64).checked_add(size);
-                    if total.is_none_or(|t| t > MAX_BODY_BYTES) {
+                    if total.is_none_or(|t| t > self.limit) {
+                        self.too_large = Some(resp.status);
                         return Err(err("body too large"));
                     }
                     *phase = if size == 0 {

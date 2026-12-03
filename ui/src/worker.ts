@@ -8,7 +8,7 @@ import { startWorker } from "./worker-logic.js";
 
 interface WorkerScope {
   location: { origin: string };
-  postMessage(m: WorkerEvent): void;
+  postMessage(m: WorkerEvent, transfer?: Transferable[]): void;
   onmessage: ((e: MessageEvent) => void) | null;
 }
 
@@ -21,7 +21,7 @@ const pageOrigin = scope.location.origin;
 const handler = init().then(() => startWorker({
   pair: (r, o, name, onOffer, onSas, onState) => Client.pair(r, o, name, onOffer, onSas, onState),
   qrMatrix,
-}, relayUrl, pageOrigin, (e) => scope.postMessage(e)));
+}, relayUrl, pageOrigin, (e, transfer) => scope.postMessage(e, transfer ?? [])));
 
 handler.catch((e: unknown) => {
   const message = ("could not load the core: " + (e instanceof Error ? e.message : String(e))).slice(0, LIMITS.message);

@@ -23,6 +23,10 @@ pub trait KvBackend {
     async fn flush(&self) -> Result<(), CoreError> {
         Ok(())
     }
+    /// Forget the in-memory copy of `k`, if the backend keeps one (the
+    /// vault's RAM cache); the stored value is untouched. Local backends
+    /// keep no copy, so the default does nothing.
+    fn evict(&self, _k: &[u8]) {}
 }
 
 /// In-memory backend for tests. Cloning yields another handle to the same data
