@@ -190,7 +190,7 @@ fn size_equal_to_plaintext_len_decrypts() {
 #[test]
 fn oversized_blob_is_too_large() {
     let key = [0u8; 64];
-    let blob = vec![0u8; max_ciphertext_len(MAX_ATTACHMENT_BYTES) + 1];
+    let blob = vec![0u8; max_ciphertext_len(MAX_ATTACHMENT_BYTES) as usize + 1];
     assert_eq!(
         decrypt_attachment(&blob, &key, &[0; 32], 1000).unwrap_err(),
         AttachmentError::TooLarge
@@ -204,4 +204,20 @@ fn max_ciphertext_len_matches_fact_sheet_examples() {
     assert_eq!(max_ciphertext_len(1_000_000), 1_093_882); // 1_041_792
     assert_eq!(max_ciphertext_len(0), 622); // padded 541 -> 592
     assert_eq!(max_ciphertext_len(100 * 1024 * 1024), 112_702_582); // 107_335_792
+}
+
+#[test]
+fn max_ciphertext_len_never_wraps() {
+    let at_100_mib = max_ciphertext_len(100 * 1024 * 1024);
+    assert!(max_ciphertext_len(u32::MAX) >= at_100_mib);
+    let mut prev = 0;
+    let mut size = 0u32;
+    while size < u32::MAX / 2 {
+        let v = max_ciphertext_len(size);
+        assert!(v >= prev, "not monotonic at {size}");
+        prev = v;
+        size = size * 2 + 1;
+    }
+    // Guards against a wrapped (small) cap: must exceed the plaintext limit.
+    assert!(max_ciphertext_len(MAX_ATTACHMENT_BYTES) > u64::from(MAX_ATTACHMENT_BYTES));
 }

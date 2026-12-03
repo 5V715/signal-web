@@ -26,18 +26,24 @@ pub enum AttachmentError {
 }
 
 /// Signal's padding bucket for a plaintext of `size` bytes (fact sheet 1.4).
-fn padded_len(size: u32) -> usize {
+/// All arithmetic is u64 so results do not depend on the target's usize.
+fn padded_len(size: u32) -> u64 {
     let size = f64::from(size);
     let p = 1.05f64.powf((size.ln() / 1.05f64.ln()).ceil()).floor();
-    (p as usize).max(541)
+    // `as` saturates for floats; the value is below 2^33 for any u32 size.
+    (p as u64).max(541)
 }
 
 /// Upper bound for a blob holding `size` plaintext bytes: the padded bucket's
 /// ciphertext length (IV + PKCS#7 ciphertext + MAC) plus 5 % slack, rounded up
 /// (fact sheet 1.4, D9). A cap for the download, not an exact-length check.
-pub fn max_ciphertext_len(size: u32) -> usize {
-    let exact = IV_LEN + (padded_len(size) / 16 + 1) * 16 + MAC_LEN;
-    (exact * 105).div_ceil(100)
+/// Saturates instead of wrapping.
+pub fn max_ciphertext_len(size: u32) -> u64 {
+    let blocks = (padded_len(size) / 16).saturating_add(1);
+    let exact = blocks
+        .saturating_mul(16)
+        .saturating_add((IV_LEN + MAC_LEN) as u64);
+    exact.saturating_mul(105).div_ceil(100)
 }
 
 /// Verifies and decrypts a downloaded attachment blob, returning the first
@@ -51,7 +57,7 @@ pub fn decrypt_attachment(
     if size > MAX_ATTACHMENT_BYTES {
         return Err(AttachmentError::TooLarge);
     }
-    if blob.len() > max_ciphertext_len(MAX_ATTACHMENT_BYTES) {
+    if blob.len() as u64 > max_ciphertext_len(MAX_ATTACHMENT_BYTES) {
         return Err(AttachmentError::TooLarge);
     }
     // IV + at least one cipher block + MAC; ciphertext is whole blocks.
