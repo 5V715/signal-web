@@ -82,6 +82,8 @@ struct World {
     cdn: RefCell<HashMap<String, (u16, Vec<u8>)>>,
     /// While set, CDN connections wait for this gate before answering.
     cdn_gate: RefCell<Option<Rc<Gate>>>,
+    /// Gated CDN connections whose client side went away before the gate opened.
+    cdn_closed: Cell<usize>,
 }
 
 impl World {
@@ -271,15 +273,21 @@ async fn cdn_server(w: Rc<World>, mut s: FakeServer) {
     let head = s.read_http_head().await;
     let gate = w.cdn_gate.borrow().clone();
     if let Some(g) = gate {
-        futures::future::poll_fn(|cx| {
+        let opened = futures::future::poll_fn(|cx| {
             if g.open.get() {
                 std::task::Poll::Ready(())
             } else {
                 g.wakers.borrow_mut().push(cx.waker().clone());
                 std::task::Poll::Pending
             }
-        })
-        .await;
+        });
+        // `fill` returns false once the client dropped its transport.
+        let closed = async { while s.fill().await {} };
+        futures::pin_mut!(opened, closed);
+        if let futures::future::Either::Right(_) = futures::future::select(opened, closed).await {
+            w.cdn_closed.set(w.cdn_closed.get() + 1);
+            return;
+        }
     }
     let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
     let (status, body) = w.cdn.borrow().get(&path).cloned().unwrap_or((404, vec![]));
@@ -1529,7 +1537,8 @@ fn lock_clears_cache() {
     pool.run_until(client.open_attachment(&id, 0)).unwrap();
     assert_eq!(client.open_cache_bytes(), 3);
 
-    // A download still running at lock time must not fill the cache later.
+    // A download still running at lock time neither returns bytes nor
+    // fills the cache.
     let gate = Rc::new(Gate::default());
     *e.world.cdn_gate.borrow_mut() = Some(gate.clone());
     let pending = Rc::new(RefCell::new(None));
@@ -1547,7 +1556,10 @@ fn lock_clears_cache() {
     assert_eq!(client.open_cache_bytes(), 0);
     gate.release();
     pool.run_until_stalled();
-    assert!(pending.borrow().is_some());
+    assert_eq!(
+        pending.borrow_mut().take().unwrap().unwrap_err(),
+        AttachmentFailure::NotFound
+    );
     assert_eq!(client.open_cache_bytes(), 0);
     // Locked: nothing to open.
     assert_eq!(
@@ -1555,6 +1567,65 @@ fn lock_clears_cache() {
         AttachmentFailure::NotFound
     );
     assert_eq!(cdn_opens(&e.world), 2);
+}
+
+#[test]
+fn lock_cancels_in_flight_download() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"one"]));
+    // The CDN never answers (the gate stays shut).
+    *e.world.cdn_gate.borrow_mut() = Some(Rc::new(Gate::default()));
+    let result = Rc::new(RefCell::new(None));
+    let (c2, id2, r2) = (client.clone(), id.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.open_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 1);
+    assert!(result.borrow().is_none());
+
+    // No clock advance: the open ends and drops its transport at the lock,
+    // not at the download timeout.
+    pool.run_until(client.lock());
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap_err(),
+        AttachmentFailure::NotFound
+    );
+    assert_eq!(e.world.cdn_closed.get(), 1);
+    assert_eq!(client.open_cache_bytes(), 0);
+}
+
+#[test]
+fn lock_during_store_read_caches_nothing() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"one"]));
+    // Hold the first read of the message index entry.
+    let idx_key = client.store().unwrap().physical_key_for_test("msgidx", &id);
+    *e.backend.gate.watch.borrow_mut() = Some((idx_key, 0));
+    let result = Rc::new(RefCell::new(None));
+    let (c2, id2, r2) = (client.clone(), id.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.open_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get());
+
+    pool.run_until(client.lock());
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap_err(),
+        AttachmentFailure::NotFound
+    );
+    assert_eq!(client.open_cache_bytes(), 0);
+    assert_eq!(cdn_opens(&e.world), 0);
 }
 
 #[test]

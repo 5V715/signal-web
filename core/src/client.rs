@@ -66,7 +66,9 @@
 //! [`TransportFactory`] (independent of the chat socket) →
 //! [`decrypt_attachment`]. Concurrent opens of one attachment share one
 //! download. Failures are not cached. Lock, unlink and the end of a vault
-//! session clear the cache (a download still running then does not refill it).
+//! session clear the cache and end every open in progress: it fails with
+//! `NotFound` at its next step (a running download is dropped at once) and
+//! never returns bytes or refills the cache.
 
 use crate::CoreError;
 use crate::account::{
@@ -602,10 +604,17 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     /// Decrypted attachments (see [`Client::open_attachment`]).
     open_cache: RefCell<OpenCache>,
     /// Downloads in flight by cache key, shared by concurrent opens.
+    ///
+    /// A panic inside a shared download poisons its waiters (they panic
+    /// too). On wasm a panic aborts the whole instance anyway; natively the
+    /// entry stays until [`Inner::teardown`] clears it.
     pending: RefCell<HashMap<String, Shared<LocalBoxFuture<'static, OpenResult>>>>,
-    /// Bumped whenever the cache is cleared; a download that started under
-    /// an older value neither fills the cache nor touches `pending`.
-    open_gen: Cell<u64>,
+    /// The current open "epoch": every open captures it when it starts, and
+    /// [`Inner::teardown`] fires it and puts a fresh one in place. An open
+    /// whose signal fired stops at its next step (downloads are abandoned at
+    /// once, dropping their transport) and fails with `NotFound`; it never
+    /// returns bytes, fills the cache or touches `pending`.
+    open_stop: RefCell<Rc<Signal>>,
     #[cfg(test)]
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
@@ -632,30 +641,35 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
     /// Forget every decrypted attachment and in-flight download (callers
     /// that still hold an [`Opened`] or await a download keep theirs).
     fn clear_open_cache(&self) {
-        self.open_gen.set(self.open_gen.get().wrapping_add(1));
+        let old = std::mem::take(&mut *self.open_stop.borrow_mut());
+        old.fire();
         // Dropped outside the borrows.
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
         let cached = self.open_cache.borrow_mut().take();
         drop((pending, cached));
     }
 
-    /// Download and decrypt `r`, then (unless the cache was cleared since
-    /// `generation`) cache the result under `key` and retire the pending
-    /// entry. Runs once per shared download.
+    /// Download and decrypt `r`, then cache the result under `key` and
+    /// retire the pending entry. Runs once per shared download. Abandoned
+    /// (transport and `r` dropped, `NotFound`) as soon as `stop` fires.
     async fn fetch_attachment(
         self: Rc<Self>,
         key: String,
         r: AttachmentRef,
-        generation: u64,
+        stop: Rc<Signal>,
     ) -> OpenResult {
-        let result = self.download_attachment(&r).await;
-        if self.open_gen.get() == generation {
-            self.pending.borrow_mut().remove(&key);
-            if let Ok(o) = &result {
-                self.open_cache.borrow_mut().insert(key, o.clone());
+        let result = unless_stopped(self.download_attachment(&r), &stop).await;
+        drop(r);
+        match result {
+            Some(result) if !stop.is_set() => {
+                self.pending.borrow_mut().remove(&key);
+                if let Ok(o) = &result {
+                    self.open_cache.borrow_mut().insert(key, o.clone());
+                }
+                result
             }
+            _ => Err(AttachmentFailure::NotFound),
         }
-        result
     }
 
     async fn download_attachment(&self, r: &AttachmentRef) -> OpenResult {
@@ -664,6 +678,8 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         let blob = match self.cdn_download(r, max_ciphertext_len(r.size)).await {
             Ok(Download::Ok(blob)) => blob,
             Ok(Download::Gone) => return Err(AttachmentFailure::Gone),
+            // TODO: a typed CDN error, so that a body over the size cap (the
+            // blob cannot match the pointer) maps to `Damaged`, not `Network`.
             Err(_) => return Err(AttachmentFailure::Network),
         };
         let bytes = decrypt_attachment(&blob, &r.key, &r.digest, r.size).map_err(|e| match e {
@@ -810,7 +826,7 @@ where
             pair: RefCell::new(None),
             open_cache: RefCell::new(OpenCache::new(OPEN_CACHE_BYTES)),
             pending: RefCell::new(HashMap::new()),
-            open_gen: Cell::new(0),
+            open_stop: RefCell::default(),
             #[cfg(test)]
             roots: RefCell::new(None),
         });
@@ -1048,12 +1064,18 @@ where
     /// Attachment `index` of message `msg_id`, decrypted (see the module
     /// docs, "Opening attachments").
     pub async fn open_attachment(&self, msg_id: &str, index: u32) -> OpenResult {
+        // A lock at any await below makes this open fail with NotFound.
+        let stop = self.inner.open_stop.borrow().clone();
+        let stale = || stop.is_set();
         let store = self.store().map_err(|_| AttachmentFailure::NotFound)?;
-        let msg = find_message(&store, msg_id)
-            .await
+        let msg = find_message(&store, msg_id).await;
+        drop(store);
+        if stale() {
+            return Err(AttachmentFailure::NotFound);
+        }
+        let msg = msg
             .map_err(|_| AttachmentFailure::Network)?
             .ok_or(AttachmentFailure::NotFound)?;
-        drop(store);
         // Only indices the UI was shown (`MessageView`) exist.
         let i = usize::try_from(index).map_err(|_| AttachmentFailure::NotFound)?;
         let mut attachments = msg.attachments;
@@ -1063,7 +1085,11 @@ where
         let r = attachments.swap_remove(i);
         drop(attachments);
 
-        if let Some(o) = self.kept_attachment(msg_id, index).await {
+        let kept = self.kept_attachment(msg_id, index).await;
+        if stale() {
+            return Err(AttachmentFailure::NotFound);
+        }
+        if let Some(o) = kept {
             return Ok(o);
         }
         let key = format!("{msg_id}.{index}");
@@ -1080,15 +1106,18 @@ where
             .borrow_mut()
             .entry(key.clone())
             .or_insert_with(|| {
-                let generation = self.inner.open_gen.get();
                 self.inner
                     .clone()
-                    .fetch_attachment(key, r, generation)
+                    .fetch_attachment(key, r, stop.clone())
                     .boxed_local()
                     .shared()
             })
             .clone();
-        download.await
+        let result = download.await;
+        if stale() {
+            return Err(AttachmentFailure::NotFound);
+        }
+        result
     }
 
     /// The copy of attachment `index` of `msg_id` kept in the vault, if any.
