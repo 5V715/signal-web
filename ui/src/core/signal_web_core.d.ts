@@ -62,6 +62,10 @@ export class Client {
    * session. Rejects like keepAttachment ("notFound": no such conversation).
    */
   setAutoKeep(convId: string, on: boolean): Promise<void>;
+  /** The stored theme setting ("system" when none was set). */
+  getTheme(): Promise<"system" | "light" | "dark">;
+  /** Store the theme setting in the vault; rejects for any other string or when locked. */
+  setTheme(mode: "system" | "light" | "dark"): Promise<void>;
   lock(): Promise<void>;
   free(): void;
 }

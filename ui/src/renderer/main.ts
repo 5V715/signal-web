@@ -11,7 +11,7 @@
 import {
   parseViewUpdate,
   type AttachmentView, type BuildRefusal, type Channel, type CloseReason, type Conversation, type Message, type Notice,
-  type RendererAction, type Screen, type ViewUpdate,
+  type RendererAction, type Screen, type ThemeSetting, type ViewUpdate,
 } from "../protocol.js";
 import {
   ATTACHMENT_ERROR_TEXT, el, imageType, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, type TileView,
@@ -39,7 +39,11 @@ interface RendererState {
   tiles: Map<string, TileView>;
   /** The kept-media cap notice: shown at most once per session. */
   capNotice: "none" | "shown" | "dismissed";
+  /** The theme setting the shell reported (for the toggle; the shell resolves it). */
+  theme: ThemeSetting;
 }
+
+const THEME_CHOICES: readonly [ThemeSetting, string][] = [["system", "System"], ["light", "Light"], ["dark", "Dark"]];
 
 const tileKey = (msgId: string, index: number): string => `${index}:${msgId}`;
 
@@ -104,7 +108,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   const st: RendererState = {
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
     release: null, channel: null, signer: null, refused: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
-    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none",
+    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "system",
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
@@ -123,6 +127,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
     list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement;
+    theme?: Map<ThemeSetting, HTMLButtonElement>;
   } = {};
 
   // ---- attachment blob URLs --------------------------------------------------
@@ -366,14 +371,36 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
     const foot = el("div", "side-foot", footerText(), doc);
-    aside.append(head, searchWrap, pill, list, foot);
+    const themeRow = el("div", "side-theme", "", doc);
+    const themeGroup = el("div", "seg", "", doc);
+    themeGroup.setAttribute("role", "group");
+    themeGroup.setAttribute("aria-label", "Theme");
+    const themeBtns = new Map<ThemeSetting, HTMLButtonElement>();
+    for (const [mode, label] of THEME_CHOICES) {
+      const b = el("button", "", label, doc);
+      b.setAttribute("type", "button");
+      // Not optimistic: the pressed state follows the shell's "theme" update.
+      b.addEventListener("click", () => { if (st.theme !== mode) send({ t: "setTheme", mode }); });
+      themeBtns.set(mode, b);
+      themeGroup.appendChild(b);
+    }
+    const themeLabel = el("span", "", "Theme", doc);
+    themeLabel.setAttribute("aria-hidden", "true");
+    themeRow.append(themeLabel, themeGroup);
+    aside.append(head, searchWrap, pill, list, themeRow, foot);
     const pane = el("main", "pane", "", doc);
     shell.append(aside, pane);
-    ui = { list, pill, pane, footer: foot };
+    ui = { list, pill, pane, footer: foot, theme: themeBtns };
+    refreshTheme();
     refreshPill();
     refreshList();
     refreshPane();
     return shell;
+  }
+
+  function refreshTheme(): void {
+    if (!ui.theme) return;
+    for (const [mode, b] of ui.theme) b.setAttribute("aria-pressed", mode === st.theme ? "true" : "false");
   }
 
   function refreshPill(): void {
@@ -725,6 +752,12 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         refreshTile(u.msgId, u.index);
         return;
       }
+      case "theme":
+        // Only the attribute: the colours are in renderer.css (no inline style).
+        doc.documentElement.setAttribute("data-theme", u.mode);
+        st.theme = u.setting;
+        refreshTheme();
+        return;
       case "keepCapReached":
         if (st.capNotice !== "none") return;
         st.capNotice = "shown";

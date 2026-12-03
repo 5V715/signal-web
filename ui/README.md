@@ -21,6 +21,11 @@ npm test                  # node --test against build/
 - Updates to the renderer: `attachment` (decrypted bytes, transferred, never copied, only for the open conversation), `attachmentError` (`gone`, `network`, `damaged`, `tooLarge`, `notFound`, `capReached`) and `keepCapReached` (auto-keep stopped at the vault's 1 GB cap). `Conversation` has an `autoKeep` flag.
 - The renderer shows images (jpeg, png, gif, webp, up to 50 MB) from a blob URL and revokes it when the image closes, the conversation changes or the vault locks. Anything else is save-only: for `save` the shell, not the renderer, asks for confirmation in a dialog and sanitizes the file name.
 
+## Theme (`src/palette.css`)
+
+- Colours are CSS custom properties in `src/palette.css`, light in `:root` and dark in `:root[data-theme="dark"]` (with `color-scheme`). `build.mjs` prepends the file to `shell.css` and to the renderer's inlined style. `test/contrast.test.mjs` checks WCAG contrast of the main pairs (text 4.5:1, UI 3:1). The QR code and the avatars use fixed colours; the QR code stays dark-on-light in both themes.
+- The shell owns the effective theme. Before unlock and after a lock it follows `prefers-color-scheme` (live). While a vault session is open (link or chats screen), the worker reports the stored setting (`themeSetting`, from the core's `getTheme`; the record `settings/theme` lives in the vault only, never in browser storage). The shell sets `data-theme` on its own `<html>` and sends `theme` (`mode`: `light`/`dark`, `setting`: `system`/`light`/`dark`) to the renderer on mount and on every change. The renderer only sets the attribute and shows the System / Light / Dark control on the chats screen; `setTheme` goes renderer to shell to worker to core (`setTheme`), and the shell applies it once the worker reports it stored.
+
 ## Release-blocking browser checks (not covered by the node tests)
 
 The tests run in node with linkedom. Before a release, check the following in current Firefox, Chrome and Safari:

@@ -500,6 +500,69 @@ pub fn decode_conversation(bytes: &[u8]) -> Result<Conversation, CoreError> {
     }
 }
 
+/// The UI theme setting (`settings/theme`, [`ThemeRecord`]). Holds no
+/// secret, but like everything persisted it lives only in the vault.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeMode {
+    /// Follow the operating system (`prefers-color-scheme`).
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    /// The fixed string the UI sees.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// The mode named by [`Self::as_str`]; anything else is `None`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
+
+/// The stored theme setting (`settings/theme`). `V1` is postcard
+/// discriminant 1 followed by the [`ThemeMode`] discriminant (System 0,
+/// Light 1, Dark 2). There is no M1 layout: any first byte other than a
+/// known version tag, an unknown mode and trailing bytes are errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeRecord {
+    V1 { mode: ThemeMode },
+}
+
+impl ThemeRecord {
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        let Self::V1 { mode } = self;
+        encode_v1("theme", mode)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        match record_layout(bytes) {
+            Layout::Version(V1) => exact("theme", &bytes[1..]).map(|mode| Self::V1 { mode }),
+            Layout::Version(tag) => {
+                Err(record_err("theme", format!("unknown record version {tag}")))
+            }
+            Layout::M1 => Err(record_err("theme", "not a versioned record")),
+        }
+    }
+
+    pub fn mode(self) -> ThemeMode {
+        let Self::V1 { mode } = self;
+        mode
+    }
+}
+
 /// What the receive pipeline reports to the UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(

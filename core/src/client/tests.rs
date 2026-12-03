@@ -2355,3 +2355,92 @@ fn connection_drop_stops_keep_queue_and_reconnects() {
     assert_eq!(chats(&e.world), before + 1, "reconnected after 1 s");
     pool.run_until(client.lock());
 }
+
+// ---- Theme setting ----
+
+fn raw_theme(pool: &mut LocalPool, client: &C) -> Option<Vec<u8>> {
+    let store = client.store().unwrap();
+    pool.run_until(store.get_with(NS_SETTINGS, K_THEME, |b| Ok(b.to_vec())))
+        .unwrap()
+}
+
+#[test]
+fn theme_defaults_to_system() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    assert_eq!(pool.run_until(client.theme()).unwrap(), ThemeMode::System);
+    assert_eq!(
+        raw_theme(&mut pool, &client),
+        None,
+        "reading writes nothing"
+    );
+    assert_eq!(ThemeMode::System.as_str(), "system");
+    assert_eq!(ThemeMode::parse("dark"), Some(ThemeMode::Dark));
+    assert_eq!(ThemeMode::parse("light"), Some(ThemeMode::Light));
+    assert_eq!(ThemeMode::parse("system"), Some(ThemeMode::System));
+    assert_eq!(ThemeMode::parse("Dark"), None);
+    // Locked: no store, no setting.
+    pool.run_until(client.lock());
+    assert!(pool.run_until(client.theme()).is_err());
+    assert!(pool.run_until(client.set_theme(ThemeMode::Dark)).is_err());
+}
+
+#[test]
+fn set_theme_persists_versioned_record() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    e.backend.ops.borrow_mut().clear();
+    pool.run_until(client.set_theme(ThemeMode::Dark)).unwrap();
+    let key = kept_key(&client, NS_SETTINGS, K_THEME);
+    assert_eq!(
+        *e.backend.ops.borrow(),
+        vec![("put", key), ("flush", vec![])],
+        "written, then committed"
+    );
+    // V1 (postcard discriminant 1), then the mode (Dark = 2).
+    assert_eq!(raw_theme(&mut pool, &client), Some(vec![1, 2]));
+    assert_eq!(pool.run_until(client.theme()).unwrap(), ThemeMode::Dark);
+    pool.run_until(client.set_theme(ThemeMode::Light)).unwrap();
+    assert_eq!(raw_theme(&mut pool, &client), Some(vec![1, 1]));
+
+    // Survives a lock: it is in the store, not in memory.
+    pool.run_until(client.lock());
+    let again = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    assert_eq!(pool.run_until(again.theme()).unwrap(), ThemeMode::Light);
+    pool.run_until(again.set_theme(ThemeMode::System)).unwrap();
+    assert_eq!(raw_theme(&mut pool, &again), Some(vec![1, 0]));
+    assert_eq!(pool.run_until(again.theme()).unwrap(), ThemeMode::System);
+}
+
+#[test]
+fn theme_record_rejects_unknown_version() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let store = client.store().unwrap();
+    for bad in [
+        &[2u8, 2][..], // unknown version
+        &[31, 0],
+        &[0, 2],    // not a version tag
+        &[1, 3],    // unknown mode
+        &[1, 2, 0], // trailing bytes
+        &[1],
+        &[],
+    ] {
+        pool.run_until(store.put_encoded(NS_SETTINGS, K_THEME, bad))
+            .unwrap();
+        assert!(pool.run_until(client.theme()).is_err(), "{bad:?}");
+    }
+    let e2 = ThemeRecord::decode(&[2, 2]).unwrap_err().to_string();
+    assert!(e2.contains("unknown record version 2"), "{e2}");
+    for m in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+        let r = ThemeRecord::V1 { mode: m };
+        assert_eq!(ThemeRecord::decode(&r.encode().unwrap()).unwrap(), r);
+    }
+}

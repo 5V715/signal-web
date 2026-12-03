@@ -5,7 +5,8 @@
 
 import {
   LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, parseConversation, parseMessage, parseShellCommand, parseWorkerEvent,
-  type AttachmentCode, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type WorkerEvent,
+  type AttachmentCode, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeSetting,
+  type WorkerEvent,
 } from "./protocol.js";
 
 /** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
@@ -33,6 +34,10 @@ export interface CoreClient {
   keepAttachment(msgId: string, index: number): Promise<void>;
   unkeepAttachment(msgId: string, index: number): Promise<void>;
   setAutoKeep(convId: string, on: boolean): Promise<void>;
+  /** The stored theme setting ("system" when none was set). */
+  getTheme(): Promise<string>;
+  /** Store the theme setting in the vault. */
+  setTheme(mode: ThemeSetting): Promise<void>;
   free?(): void;
 }
 
@@ -170,6 +175,9 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
 
+  /** The stored theme setting of the open session, as last reported. */
+  let themeSetting: ThemeSetting = "system";
+
   let rejectPair: ((e: Error) => void) | null = null;
   let abortReason: CloseReason = "locked"; // reported when a start-up abort (lock / bad SAS) wins
 
@@ -255,8 +263,24 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     }
   }
 
+  /** Report the session's stored theme setting (unreadable: follow the system). */
+  async function loadTheme(c: CoreClient, gen: number): Promise<void> {
+    let setting: ThemeSetting = "system";
+    try {
+      const v = await c.getTheme();
+      if (v === "light" || v === "dark") setting = v;
+    } catch {
+      // A missing or unreadable record: "system".
+    }
+    if (gen !== generation) return;
+    themeSetting = setting;
+    post({ t: "themeSetting", setting });
+  }
+
   async function goOnline(c: CoreClient, gen: number): Promise<void> {
     post({ t: "state", state: "chats" });
+    await loadTheme(c, gen);
+    if (gen !== generation) return;
     post({ t: "connection", state: "connecting" });
     try {
       await c.connect(onCoreEvent(gen));
@@ -374,7 +398,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         }
         if (gen !== generation) return;
         if (await c.isLinked()) await goOnline(c, gen);
-        else if (gen === generation) post({ t: "state", state: "link" });
+        else if (gen === generation) {
+          post({ t: "state", state: "link" });
+          await loadTheme(c, gen);
+        }
         return;
       }
       case "confirmSas":
@@ -478,6 +505,21 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         } catch (e) {
           if (gen === generation) fail("core", e);
         }
+        return;
+      }
+      case "setTheme": {
+        const c = client;
+        if (!c) return;
+        const gen = generation;
+        try {
+          await c.setTheme(cmd.mode);
+          if (gen !== generation) return;
+          themeSetting = cmd.mode;
+        } catch (e) {
+          if (gen !== generation) return;
+          fail("core", e);
+        }
+        post({ t: "themeSetting", setting: themeSetting });
         return;
       }
       case "lock": {

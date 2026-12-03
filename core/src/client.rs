@@ -118,7 +118,9 @@ use crate::kept::{
     self, KEPT_CAP_BYTES, KEPT_CHUNK_BYTES, KEPT_CHUNKS_PER_FLUSH, KeptRecord, NS_KEEPQ, NS_KEPT,
     NS_KEPT_INDEX, attachment_id, chunk_count, chunk_key,
 };
-use crate::model::{AttachmentRef, Event, MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView};
+use crate::model::{
+    AttachmentRef, Event, MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView, ThemeMode, ThemeRecord,
+};
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
 use crate::receive::{Receiver, find_message, list_conversations, list_messages};
 use crate::send::{Requester, Sender};
@@ -160,6 +162,10 @@ const QUEUE_EMPTY: &str = r#"{"type":"queueEmpty"}"#;
 const NS: &str = "client";
 const K_ACCOUNT: &str = "account";
 const K_SYNC_PENDING: &str = "sync-pending";
+/// UI settings in the encrypted store (no secrets, but only ever in the vault).
+const NS_SETTINGS: &str = "settings";
+/// [`ThemeRecord`].
+const K_THEME: &str = "theme";
 
 /// Plaintext bytes the open-attachment cache holds at most.
 pub const OPEN_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -1244,6 +1250,26 @@ where
             emit(&sink, &Event::ConversationUpdated { conversation: conv });
         }
         Ok(())
+    }
+
+    /// The stored theme setting; [`ThemeMode::System`] when none was set.
+    /// Fails when locked or when the stored record cannot be decoded.
+    pub async fn theme(&self) -> Result<ThemeMode, CoreError> {
+        let store = self.store()?;
+        let rec = store
+            .get_with(NS_SETTINGS, K_THEME, ThemeRecord::decode)
+            .await?;
+        Ok(rec.map(ThemeRecord::mode).unwrap_or_default())
+    }
+
+    /// Store the theme setting as `settings/theme` ([`ThemeRecord::V1`]) and
+    /// commit it (through the receiver's commit gate when linked). Works once
+    /// the vault session is active, linked or not; fails when locked.
+    pub async fn set_theme(&self, mode: ThemeMode) -> Result<(), CoreError> {
+        let store = self.store()?;
+        let bytes = ThemeRecord::V1 { mode }.encode()?;
+        store.put_encoded(NS_SETTINGS, K_THEME, &bytes).await?;
+        self.inner.commit_then(&store, || {}).await
     }
 
     /// Send a text; emits the resulting events to the `connect` sink and

@@ -6,7 +6,7 @@ import { acquireConnectionLock } from "./lock.mjs";
 import { requestManifests, watchServiceWorker } from "./verify.mjs";
 import { RENDERER_SRCDOC } from "./renderer-bundle.js";
 import type { BuildRefusal, Channel, ShellCommand, ViewUpdate } from "./protocol.js";
-import { startShell, type RendererPort, type ShellEnv, type WorkerPort } from "./shell-app.js";
+import { startShell, type RendererPort, type ShellEnv, type SystemTheme, type WorkerPort } from "./shell-app.js";
 
 interface TrustedHtmlPolicy { createHTML(s: string): unknown }
 interface TrustedScriptUrlPolicy { createScriptURL(s: string): unknown }
@@ -125,6 +125,15 @@ function browserName(ua: string): string {
   return "Browser";
 }
 
+/** `prefers-color-scheme: dark`, live (no matchMedia: always light). */
+function systemTheme(): SystemTheme {
+  const mq = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  return {
+    dark: () => mq?.matches === true,
+    onChange: (fn) => mq?.addEventListener("change", () => fn()),
+  };
+}
+
 const env: ShellEnv = {
   doc: document,
   acquireLock: (onLost) => acquireConnectionLock(() => onLost()),
@@ -133,6 +142,7 @@ const env: ShellEnv = {
   mountRenderer,
   openWindow: (url) => { window.open(url, "_blank", "noopener,noreferrer"); },
   deviceName: `signal-web (${browserName(navigator.userAgent)})`,
+  systemTheme: systemTheme(),
 };
 
 void startShell(env);

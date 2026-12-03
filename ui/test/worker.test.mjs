@@ -32,6 +32,9 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     keepAttachment: async (m, i) => { calls.push(["keepAttachment", m, i]); },
     unkeepAttachment: async (m, i) => { calls.push(["unkeepAttachment", m, i]); },
     setAutoKeep: async (c, on) => { calls.push(["setAutoKeep", c, on]); },
+    theme: "system",
+    getTheme: async () => { calls.push(["getTheme"]); return client.theme; },
+    setTheme: async (m) => { calls.push(["setTheme", m]); client.theme = m; },
   };
   let onState = null;
   let offer = null;
@@ -205,6 +208,7 @@ test("connects_and_lists_after_approval", async () => {
   const { core, out } = await boot();
   assert.deepEqual(out.filter((e) => !e.t.startsWith("pair")).slice(1), [
     { t: "state", state: "chats" },
+    { t: "themeSetting", setting: "system" },
     { t: "connection", state: "connecting" },
     { t: "connection", state: "online" },
     { t: "conversations", items: [conv] },
@@ -248,7 +252,7 @@ test("oversized_body_is_truncated_not_dropped", async () => {
 
 test("linking_shows_qr_then_chats", async () => {
   const { core, out, h } = await boot({ linked: false });
-  assert.deepEqual(out.at(-1), { t: "state", state: "link" });
+  assert.deepEqual(out.slice(-2), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "system" }]);
   const p = h({ t: "startLinking", deviceName: "signal-web (Test)" });
   await tick();
   assert.deepEqual(core.calls.at(-1), ["startLinking", "signal-web (Test)"]);
@@ -348,7 +352,7 @@ test("lock_during_linking_then_retry_can_link_again", async () => {
   assert.deepEqual(out.at(-1), { t: "pairState", state: "closed", reason: "locked" });
   await h({ t: "pair" });
   for (let i = 0; i < 4; i++) await tick();
-  assert.deepEqual(out.at(-1), { t: "state", state: "link" });
+  assert.deepEqual(out.slice(-2), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "system" }]);
   const second = h({ t: "startLinking", deviceName: "d" });
   await tick();
   assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 2, "re-pair can link");
@@ -471,4 +475,45 @@ test("attachment_results_after_lock_are_dropped", async () => {
     assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "network" }, t);
   }
   assert.equal(out.length, n + 3);
+});
+
+test("theme_setting_is_read_after_unlock_and_stored_on_request", async () => {
+  const core = fakeCore();
+  core.client.theme = "dark";
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  const chats = out.findIndex((e) => e.t === "state" && e.state === "chats");
+  const theme = out.findIndex((e) => e.t === "themeSetting");
+  assert.ok(chats >= 0 && theme > chats, "the setting follows the unlocked screen");
+  assert.deepEqual(out[theme], { t: "themeSetting", setting: "dark" });
+
+  await h({ t: "setTheme", mode: "light" });
+  assert.deepEqual(core.calls.at(-1), ["setTheme", "light"]);
+  assert.deepEqual(out.at(-1), { t: "themeSetting", setting: "light" });
+
+  // A failed write: an error, and the setting still in force is reported again.
+  core.client.setTheme = async () => { throw new Error("vault write failed"); };
+  await h({ t: "setTheme", mode: "dark" });
+  assert.equal(out.at(-2).t, "error");
+  assert.deepEqual(out.at(-1), { t: "themeSetting", setting: "light" });
+
+  // Locked: nothing to store.
+  await h({ t: "lock" });
+  const n = out.length;
+  const calls = core.calls.length;
+  await h({ t: "setTheme", mode: "dark" });
+  assert.equal(out.length, n);
+  assert.equal(core.calls.length, calls);
+});
+
+test("theme_setting_on_the_link_screen_and_unreadable_record", async () => {
+  const core = fakeCore({ linked: false });
+  core.client.getTheme = async () => { throw new Error("theme record: unknown record version 2"); };
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  const link = out.findIndex((e) => e.t === "state" && e.state === "link");
+  assert.ok(link >= 0);
+  assert.deepEqual(out.slice(link + 1), [{ t: "themeSetting", setting: "system" }], "unreadable: follow the system");
 });

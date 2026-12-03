@@ -803,3 +803,38 @@ test("invalid blurhash falls back", async () => {
     assert.equal(document.querySelectorAll(".tile .att-box").length, 1, String(blurHash));
   }
 });
+
+test("renderer applies theme updates", () => {
+  const { h, document, sent, click } = rendererWithPort();
+  const root = document.documentElement;
+  assert.equal(root.getAttribute("data-theme"), null, "light until the shell says otherwise");
+  h.apply({ t: "theme", mode: "dark", setting: "system" });
+  assert.equal(root.getAttribute("data-theme"), "dark");
+  h.apply({ t: "screen", screen: "pair" });
+  assert.equal(root.getAttribute("data-theme"), "dark", "a screen change keeps the theme");
+  assert.equal(button(document, "Dark"), undefined, "the toggle is on the chats screen only");
+
+  h.apply({ t: "screen", screen: "chats" });
+  const group = elements(document.body).find((e) => e.getAttribute("role") === "group" && e.getAttribute("aria-label") === "Theme");
+  assert.ok(group, "one labelled control");
+  const pressed = () => ["System", "Light", "Dark"].filter((l) => button(document, l).getAttribute("aria-pressed") === "true");
+  for (const l of ["System", "Light", "Dark"]) {
+    assert.equal(button(document, l).getAttribute("type"), "button");
+    assert.ok(group.contains(button(document, l)));
+  }
+  assert.deepEqual(pressed(), ["System"]);
+  click(button(document, "Dark"));
+  assert.deepEqual(sent.at(-1), { t: "setTheme", mode: "dark" });
+  assert.deepEqual(pressed(), ["System"], "not optimistic: the shell confirms");
+  h.apply({ t: "theme", mode: "dark", setting: "dark" });
+  assert.deepEqual(pressed(), ["Dark"]);
+  click(button(document, "Dark")); // already the setting: nothing to do
+  assert.equal(sent.filter((a) => a.t === "setTheme").length, 1);
+  h.apply({ t: "theme", mode: "light", setting: "light" });
+  assert.equal(root.getAttribute("data-theme"), "light");
+  assert.deepEqual(pressed(), ["Light"]);
+  click(button(document, "System"));
+  assert.deepEqual(sent.at(-1), { t: "setTheme", mode: "system" });
+  // No inline styles for the theme: only the attribute.
+  assert.equal(root.getAttribute("style"), null);
+});
