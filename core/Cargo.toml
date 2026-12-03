@@ -17,7 +17,7 @@ prost = "0.14"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 argon2 = { version = "0.5", features = ["zeroize"] }
 aes-gcm = "0.10"
-aes = "0.8"
+aes = { version = "0.8", features = ["zeroize"] }
 cbc = { version = "0.1", features = ["alloc"] }
 subtle = "2"
 ctr = "0.9"

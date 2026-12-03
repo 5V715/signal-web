@@ -154,3 +154,54 @@ fn oversized_size_is_too_large() {
         AttachmentError::TooLarge
     );
 }
+
+#[test]
+fn invalid_pkcs7_is_damaged() {
+    // Valid MAC and digest over a ciphertext whose last block is not valid PKCS#7.
+    let mut key = [0u8; 64];
+    let mut iv = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut key);
+    rand::thread_rng().fill_bytes(&mut iv);
+    let ct = cbc::Encryptor::<aes::Aes256>::new((&key[..32]).into(), (&iv).into())
+        .encrypt_padded_vec_mut::<aes::cipher::block_padding::NoPadding>(&[0u8; 1024]);
+    let mut blob = iv.to_vec();
+    blob.extend_from_slice(&ct);
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key[32..]).unwrap();
+    mac.update(&blob);
+    blob.extend_from_slice(&mac.finalize().into_bytes());
+    let digest = Sha256::digest(&blob).to_vec();
+    assert_eq!(
+        decrypt_attachment(&blob, &key, &digest, 10).unwrap_err(),
+        AttachmentError::Damaged
+    );
+}
+
+#[test]
+fn size_equal_to_plaintext_len_decrypts() {
+    let plain = sample(1000);
+    let (blob, key, digest) = encrypt(&plain);
+    // Unpadded plaintext is the whole 1020-byte bucket.
+    let out = decrypt_attachment(&blob, &key, &digest, 1020).unwrap();
+    assert_eq!(out.len(), 1020);
+    assert_eq!(&out[..1000], &plain[..]);
+    assert!(out[1000..].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn oversized_blob_is_too_large() {
+    let key = [0u8; 64];
+    let blob = vec![0u8; max_ciphertext_len(MAX_ATTACHMENT_BYTES) + 1];
+    assert_eq!(
+        decrypt_attachment(&blob, &key, &[0; 32], 1000).unwrap_err(),
+        AttachmentError::TooLarge
+    );
+}
+
+#[test]
+fn max_ciphertext_len_matches_fact_sheet_examples() {
+    // Exact ciphertext lengths from 1.4, times 1.05 rounded up.
+    assert_eq!(max_ciphertext_len(1000), 1126); // 1072
+    assert_eq!(max_ciphertext_len(1_000_000), 1_093_882); // 1_041_792
+    assert_eq!(max_ciphertext_len(0), 622); // padded 541 -> 592
+    assert_eq!(max_ciphertext_len(100 * 1024 * 1024), 112_702_582); // 107_335_792
+}
