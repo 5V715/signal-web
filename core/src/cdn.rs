@@ -15,16 +15,26 @@
 //! `max_bytes` (see [`crate::attachment::max_ciphertext_len`]); a declared
 //! Content-Length or chunk size over the cap fails when its header or size
 //! line is parsed, before the data arrives.
+//!
+//! Callers cannot pick the host, path or cdn number: [`download`] derives all
+//! three from the pointer via [`cdn_location`]. A stalled CDN or relay cannot
+//! hang a download: no bytes for [`IDLE_TIMEOUT_MS`] or a total time over
+//! [`DOWNLOAD_TIMEOUT_MS`] is a [`CoreError::Network`].
 
 use crate::CoreError;
-use crate::chat::Transport;
+use crate::chat::{Clock, Transport};
 use crate::client::{TransportFactory, USER_AGENT};
 use crate::model::AttachmentRef;
 use crate::net::http::{Request, Response, ResponseParser};
 use crate::net::tls::{Roots, TlsStream, roots_for_host};
+use futures::FutureExt;
 
 /// The CDN hosts by cdn number 0, 2, 3 (there is no cdn 1).
 pub const CDN_HOSTS: [&str; 3] = ["cdn.signal.org", "cdn2.signal.org", "cdn3.signal.org"];
+/// Deadline for the whole download (connect, request and body).
+pub const DOWNLOAD_TIMEOUT_MS: u64 = 120_000;
+/// Longest wait for the next bytes from the tunnel.
+pub const IDLE_TIMEOUT_MS: u64 = 30_000;
 /// Largest `cdnKey` accepted (the server issues 20-character keys).
 const MAX_CDN_KEY_LEN: usize = 256;
 /// Body cap for non-2xx answers (their bodies are read, then discarded).
@@ -85,33 +95,51 @@ pub fn cdn_location(r: &AttachmentRef) -> Result<(&'static str, String), CoreErr
     }
 }
 
-/// Download `path` from `host` (one of [`CDN_HOSTS`]) through a fresh
-/// transport. `cdn_number` decides whether a 403 means "gone" (cdn 0 only);
-/// `max_bytes` caps the 200 body.
-pub async fn download<F: TransportFactory>(
+/// Download the blob `r` points to through a fresh transport. Host, path
+/// and cdn number (which decides whether a 403 means "gone": cdn 0 only)
+/// all come from [`cdn_location`]; `max_bytes` caps the 200 body (pass
+/// [`crate::attachment::max_ciphertext_len`] of `r.size`).
+pub async fn download<F: TransportFactory, C: Clock>(
     factory: &F,
-    host: &str,
-    path: &str,
-    cdn_number: u32,
+    clock: &C,
+    r: &AttachmentRef,
     max_bytes: u64,
 ) -> Result<Download, CoreError> {
-    if !CDN_HOSTS.contains(&host) {
-        return Err(net(format!("refusing non-CDN host {host}")));
-    }
+    let (host, path) = cdn_location(r)?;
     let roots = roots_for_host(host).ok_or_else(|| net(format!("refusing unknown host {host}")))?;
-    download_inner(factory, host, path, cdn_number, max_bytes, roots).await
+    download_timed(factory, clock, host, &path, r.cdn_number, max_bytes, roots).await
 }
 
+/// Like [`download`] with test roots. Location rules are the same.
 #[cfg(test)]
-pub(crate) async fn download_with_roots<F: TransportFactory>(
+pub(crate) async fn download_with_roots<F: TransportFactory, C: Clock>(
     factory: &F,
-    host: &str,
+    clock: &C,
+    r: &AttachmentRef,
+    max_bytes: u64,
+    roots: Roots,
+) -> Result<Download, CoreError> {
+    let (host, path) = cdn_location(r)?;
+    download_timed(factory, clock, host, &path, r.cdn_number, max_bytes, roots).await
+}
+
+/// Races the download against the overall deadline.
+async fn download_timed<F: TransportFactory, C: Clock>(
+    factory: &F,
+    clock: &C,
+    host: &'static str,
     path: &str,
     cdn_number: u32,
     max_bytes: u64,
     roots: Roots,
 ) -> Result<Download, CoreError> {
-    download_inner(factory, host, path, cdn_number, max_bytes, roots).await
+    let work = download_inner(factory, clock, host, path, cdn_number, max_bytes, roots).fuse();
+    let deadline = clock.sleep_ms(DOWNLOAD_TIMEOUT_MS).fuse();
+    futures::pin_mut!(work, deadline);
+    futures::select_biased! {
+        r = work => r,
+        _ = deadline => Err(net("download timed out")),
+    }
 }
 
 async fn flush<T: Transport>(tls: &mut TlsStream, transport: &T) -> Result<(), CoreError> {
@@ -122,8 +150,9 @@ async fn flush<T: Transport>(tls: &mut TlsStream, transport: &T) -> Result<(), C
     transport.send(&out).await
 }
 
-async fn download_inner<F: TransportFactory>(
+async fn download_inner<F: TransportFactory, C: Clock>(
     factory: &F,
+    clock: &C,
     host: &str,
     path: &str,
     cdn_number: u32,
@@ -145,21 +174,36 @@ async fn download_inner<F: TransportFactory>(
     tls.write_app(&request)?;
     let transport = factory.open(host).await?;
     let mut parser = ResponseParser::with_body_limits(max_bytes, ERROR_BODY_LIMIT);
-    let resp = read_response(&mut tls, &transport, &mut parser).await?;
+    let resp = read_response(&mut tls, &transport, clock, &mut parser).await?;
     // Best effort: the response is complete, a failed close changes nothing.
     tls.send_close_notify();
     let _ = flush(&mut tls, &transport).await;
     classify(resp, cdn_number)
 }
 
-async fn read_response<T: Transport>(
+/// `transport.recv()`, failing after [`IDLE_TIMEOUT_MS`] without bytes.
+async fn recv_idle<T: Transport, C: Clock>(
+    transport: &T,
+    clock: &C,
+) -> Result<Option<Vec<u8>>, CoreError> {
+    let recv = transport.recv().fuse();
+    let idle = clock.sleep_ms(IDLE_TIMEOUT_MS).fuse();
+    futures::pin_mut!(recv, idle);
+    futures::select_biased! {
+        r = recv => r,
+        _ = idle => Err(net("no data from the CDN (idle timeout)")),
+    }
+}
+
+async fn read_response<T: Transport, C: Clock>(
     tls: &mut TlsStream,
     transport: &T,
+    clock: &C,
     parser: &mut ResponseParser,
 ) -> Result<Response, CoreError> {
     loop {
         flush(tls, transport).await?;
-        let Some(data) = transport.recv().await? else {
+        let Some(data) = recv_idle(transport, clock).await? else {
             // Plaintext still buffered before the EOF may finish the
             // response; otherwise read_app reports truncation.
             tls.feed_eof()?;

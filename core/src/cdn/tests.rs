@@ -2,7 +2,7 @@
 use super::*;
 use crate::model::AttachmentRef;
 use crate::net::tls::Roots;
-use crate::testutil::{FakeServer, Pipe, Pki, header, make_pki, pipe};
+use crate::testutil::{FakeClock, FakeServer, Pipe, Pki, header, make_pki, pipe};
 use async_trait::async_trait;
 use futures::executor::LocalPool;
 use futures::task::LocalSpawnExt;
@@ -64,17 +64,28 @@ fn run_with(
         pipe: RefCell::new(Some(c)),
         opened: Rc::default(),
     };
+    let p = test_pointer(cdn_number);
+    assert_eq!(cdn_location(&p).unwrap().0, host);
     let roots = Roots::Custom(vec![pki.ca_der.clone()]);
     let r = pool.run_until(download_with_roots(
         &factory,
-        host,
-        "/attachments/abc_DEF-123",
-        cdn_number,
+        &FakeClock::default(),
+        &p,
         max_bytes,
         roots,
     ));
+    assert_eq!(*factory.opened.borrow(), [host]);
     let head = seen.borrow().clone();
     (r, head)
+}
+
+/// cdn 0: id 77; cdn 2/3: key `abc_DEF-123`.
+fn test_pointer(cdn_number: u32) -> AttachmentRef {
+    if cdn_number == 0 {
+        pointer(0, Some(77), None)
+    } else {
+        pointer(cdn_number, None, Some("abc_DEF-123"))
+    }
 }
 
 fn is_network(r: &Result<Download, CoreError>) -> bool {
@@ -210,33 +221,153 @@ fn wrong_certificate_is_refused() {
     };
     let r = pool.run_until(download_with_roots(
         &factory,
-        "cdn2.signal.org",
-        "/attachments/x",
-        2,
+        &FakeClock::default(),
+        &test_pointer(2),
         100,
         Roots::Custom(vec![pki.ca_der.clone()]),
     ));
     assert!(is_network(&r), "{r:?}");
 }
 
+/// Bad pointers never reach a transport: the host cannot be chosen freely.
 #[test]
 fn unknown_host_is_refused() {
-    for host in [
-        "evil.example",
-        "chat.signal.org",
-        "storage.signal.org",
-        "CDN2.signal.org",
-        "cdn1.signal.org",
+    for p in [
+        pointer(1, Some(5), Some("k")),
+        pointer(4, Some(5), Some("k")),
+        pointer(2, None, Some("../v1/accounts")),
+        pointer(3, None, Some("x?y")),
+        pointer(2, None, None),
+        pointer(0, None, Some("123")),
     ] {
         let opened: Rc<RefCell<Vec<String>>> = Rc::default();
         let factory = FakeFactory {
             pipe: RefCell::new(Some(pipe().0)),
             opened: opened.clone(),
         };
-        let r = futures::executor::block_on(download(&factory, host, "/attachments/x", 2, 100));
-        assert!(is_network(&r), "{host}: {r:?}");
-        assert!(opened.borrow().is_empty(), "{host} was opened");
+        let r = futures::executor::block_on(download(&factory, &FakeClock::default(), &p, 100));
+        assert!(r.is_err(), "{p:?}: {r:?}");
+        assert!(opened.borrow().is_empty(), "{p:?} was opened");
     }
+}
+
+#[test]
+fn download_derives_location_from_pointer() {
+    // cdn 0: decimal id on cdn.signal.org, and its 403 means gone.
+    let (r, head) = run(
+        "cdn.signal.org",
+        0,
+        100,
+        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    );
+    assert!(
+        head.starts_with("GET /attachments/77 HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert_eq!(header(&head, "host").as_deref(), Some("cdn.signal.org"));
+    assert_eq!(r.unwrap(), Download::Gone);
+    // cdn 3: key on cdn3.signal.org, and its 403 is an error.
+    let (r, head) = run(
+        "cdn3.signal.org",
+        3,
+        100,
+        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    );
+    assert!(
+        head.starts_with("GET /attachments/abc_DEF-123 HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert_eq!(header(&head, "host").as_deref(), Some("cdn3.signal.org"));
+    assert!(is_network(&r), "{r:?}");
+}
+
+/// Starts a download against a server that answers the head with `head`
+/// and then sends body bytes only when told to over the returned channel.
+/// Returns the pool, the clock and the shared result slot.
+#[allow(clippy::type_complexity)]
+fn stalling(
+    head: &'static [u8],
+) -> (
+    LocalPool,
+    FakeClock,
+    futures::channel::mpsc::UnboundedSender<Vec<u8>>,
+    Rc<RefCell<Option<Result<Download, CoreError>>>>,
+) {
+    let host = "cdn2.signal.org";
+    let pki = make_pki(host);
+    let pool = LocalPool::new();
+    let sp = pool.spawner();
+    let (c, s) = pipe();
+    let (feed_tx, mut feed_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+    let pki2 = pki.clone();
+    sp.spawn_local(async move {
+        use futures::StreamExt;
+        let mut s = FakeServer::new(&pki2, s);
+        s.read_http_head().await;
+        s.write_plain(head);
+        // Keep the tunnel open; send only what the test feeds.
+        while let Some(bytes) = feed_rx.next().await {
+            s.write_plain(&bytes);
+        }
+    })
+    .unwrap();
+    let clock = FakeClock::default();
+    let out: Rc<RefCell<Option<Result<Download, CoreError>>>> = Rc::default();
+    let (out2, clock2) = (out.clone(), clock.clone());
+    sp.spawn_local(async move {
+        let factory = FakeFactory {
+            pipe: RefCell::new(Some(c)),
+            opened: Rc::default(),
+        };
+        let r = download_with_roots(
+            &factory,
+            &clock2,
+            &test_pointer(2),
+            1000,
+            Roots::Custom(vec![pki.ca_der.clone()]),
+        )
+        .await;
+        *out2.borrow_mut() = Some(r);
+    })
+    .unwrap();
+    (pool, clock, feed_tx, out)
+}
+
+fn expect_timeout(out: &Rc<RefCell<Option<Result<Download, CoreError>>>>, what: &str) {
+    match out.borrow_mut().take() {
+        Some(Err(CoreError::Network(m))) => assert!(m.contains(what), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn stalled_download_times_out() {
+    let (mut pool, clock, _feed, out) =
+        stalling(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
+    pool.run_until_stalled();
+    assert!(out.borrow().is_none(), "finished early");
+    clock.advance(IDLE_TIMEOUT_MS - 1);
+    pool.run_until_stalled();
+    assert!(out.borrow().is_none(), "idle timer fired early");
+    clock.advance(1);
+    pool.run_until_stalled();
+    expect_timeout(&out, "idle timeout");
+}
+
+#[test]
+fn slow_download_hits_overall_deadline() {
+    let (mut pool, clock, feed, out) = stalling(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+    pool.run_until_stalled();
+    // One byte every 20 s: never idle, but over the overall deadline.
+    let mut elapsed = 0;
+    while elapsed < DOWNLOAD_TIMEOUT_MS {
+        assert!(out.borrow().is_none(), "ended at {elapsed} ms");
+        clock.advance(20_000);
+        elapsed += 20_000;
+        feed.unbounded_send(b"x".to_vec()).unwrap();
+        pool.run_until_stalled();
+    }
+    expect_timeout(&out, "download timed out");
 }
 
 fn pointer(cdn_number: u32, cdn_id: Option<u64>, cdn_key: Option<&str>) -> AttachmentRef {
