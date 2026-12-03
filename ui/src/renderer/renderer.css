@@ -159,7 +159,11 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
   display: flex; flex-direction: column; gap: 6px; min-width: 200px;
 }
 .att-media { display: flex; }
-.att-preview, .att-box { width: 240px; max-width: 100%; aspect-ratio: 4 / 3; border-radius: 8px; background: #e9ebef; }
+/* --ar: width / height from the attachment (clamped 1:4…4:1 in render.ts); at most 240 wide, 320 high */
+.att-preview, .att-box {
+  width: min(240px, 100%, calc(320px * var(--ar, 1.3333))); aspect-ratio: var(--ar, 1.3333);
+  border-radius: 8px; background: #e9ebef;
+}
 .att-preview { height: auto; image-rendering: auto; }
 .att-img { display: block; max-width: 100%; max-height: 320px; border-radius: 8px; object-fit: contain; }
 .att-info { display: flex; flex-direction: column; gap: 2px; font-size: 13px; min-width: 0; }

@@ -482,6 +482,11 @@ test("attachment tiles render names and captions as text", () => {
     assert.ok(tile, "a tile");
     const els = elements(tile);
     assert.deepEqual(els.filter((e) => !["DIV", "SPAN", "BUTTON", "CANVAS"].includes(e.tagName)).map((e) => e.tagName), [], p);
+    // The only style is the preview's computed aspect ratio (a number), never content.
+    for (const e of els.filter((x) => x.hasAttribute("style"))) {
+      assert.match(e.getAttribute("style"), /^--ar:\s*[0-9.]+;?$/, p);
+      e.removeAttribute("style");
+    }
     assertInert(els, p);
     const shown = p.replace("‮", "⟨U+202E⟩");
     assert.equal(tile.querySelector(".att-name").textContent, shown, "file name verbatim as text");
@@ -504,7 +509,6 @@ test("show creates one blob URL and close revokes it", () => {
   const u = trackUrls();
   try {
     const { h, document, sent, click } = chatWith([att({ contentType: "image/png" })]);
-    assert.equal(button(document, "Save"), undefined, "images: Show, not Save");
     click(button(document, "Show"));
     assert.deepEqual(sent.at(-1), { t: "openAttachment", msgId: "m1", index: 0 });
     assert.equal(u.made.length, 0, "no URL before the bytes arrive");
@@ -589,6 +593,64 @@ test("late attachment for another conversation is dropped", () => {
     h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
     assert.equal(u.made.length, 0);
   } finally { u.restore(); }
+});
+
+test("image tiles offer Show and Save", () => {
+  for (const contentType of ["image/jpeg", "image/png", "image/gif", "image/webp"]) {
+    const { document, sent, click } = chatWith([att({ contentType })]);
+    assert.ok(button(document, "Show"), contentType);
+    click(button(document, "Save"));
+    assert.deepEqual(sent.at(-1), { t: "saveAttachment", msgId: "m1", index: 0 }, contentType);
+  }
+});
+
+test("a broken image is revoked and shown as damaged", (t) => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([att()]);
+    click(button(document, "Show"));
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+    const [img] = imgs(document);
+    img.dispatchEvent(new document.defaultView.Event("error"));
+    assert.deepEqual(u.revoked, [u.made[0].url]);
+    assert.equal(imgs(document).length, 0);
+    assert.equal(document.querySelector(".att-error").textContent, "Damaged attachment");
+    assert.equal(button(document, "Show"), undefined, "damaged is final");
+    // A stale image of a closed view changes nothing.
+    img.dispatchEvent(new document.defaultView.Event("error"));
+    assert.equal(u.revoked.length, 1);
+  } finally { u.restore(); }
+});
+
+test("a shown attachment that stops being an image is revoked", () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([att({ contentType: "image/png" })]);
+    click(button(document, "Show"));
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/png", bytes: bytes() });
+    assert.equal(imgs(document).length, 1);
+    h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([att({ contentType: "application/pdf" })])] });
+    assert.deepEqual(u.revoked, [u.made[0].url]);
+    assert.equal(imgs(document).length, 0);
+    assert.equal(button(document, "Show"), undefined);
+    assert.ok(button(document, "Save"));
+  } finally { u.restore(); }
+});
+
+test("preview aspect ratio follows the attachment, clamped", () => {
+  assert.equal(R.previewRatio(640, 480), 640 / 480);
+  assert.equal(R.previewRatio(10000, 10), 4);
+  assert.equal(R.previewRatio(10, 10000), 0.25);
+  assert.equal(R.previewRatio(0, 480), null);
+  assert.equal(R.previewRatio(640, 0), null);
+  const ratioOf = (over) => {
+    const { document } = chatWith([att(over)]);
+    const p = document.querySelector(".tile .att-preview, .tile .att-box");
+    return p.style.getPropertyValue("--ar");
+  };
+  assert.equal(ratioOf({ width: 400, height: 800 }), "0.5000");
+  assert.equal(ratioOf({ width: 4000, height: 10, blurHash: null }), "4.0000");
+  assert.equal(ratioOf({ width: 0, height: 0 }), "", "unknown size: the CSS default (4/3)");
 });
 
 test("non-image types offer Save only", () => {
@@ -702,6 +764,22 @@ test("blurhash decodes known hash", async () => {
   assert.deepEqual(at(px2, 32, 31, 19), [132, 142, 147, 255]);
   // Bounded output size.
   assert.equal(BH.decodeBlurhash(HASH, 4096, 4096), null);
+  assert.equal(BH.decodeBlurhash(HASH, 33, 32), null);
+  assert.equal(BH.decodeBlurhash(HASH, 32, 33), null);
+  assert.equal(BH.decodeBlurhash(HASH, 0, 32), null);
+  // 9x9 components (size flag 80, the spec maximum) are accepted; worst case finishes with finite values.
+  const D = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~";
+  const max9 = D[80] + "~" + "~~~~" + "~~".repeat(80);
+  assert.equal(max9.length, 166);
+  const t0 = Date.now();
+  const big = BH.decodeBlurhash(max9, 32, 32);
+  assert.ok(Date.now() - t0 < 1000, "bounded work");
+  assert.equal(big.length, 32 * 32 * 4);
+  assert.ok(big.every((v) => Number.isFinite(v) && v >= 0 && v <= 255));
+  // A size flag over 80 (10 components on an axis) is rejected at any length.
+  for (const f of [81, 82]) {
+    for (const n of [100, 110, 166, 4 + 2 * 90]) assert.equal(BH.decodeBlurhash(D[f] + "0".repeat(n - 1), 32, 32), null, `${f}/${n}`);
+  }
   assert.deepEqual(BH.previewSize(4000, 3000), [32, 24]);
   assert.deepEqual(BH.previewSize(10, 4000), [1, 32]);
   assert.deepEqual(BH.previewSize(0, 0), [32, 32]);

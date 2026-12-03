@@ -160,6 +160,8 @@ export interface TileView {
 
 export interface TileHandlers {
   show(): void;
+  /** The shown image (blob `url`) failed to decode. */
+  broken(url: string): void;
   close(): void;
   save(): void;
   keep(): void;
@@ -180,16 +182,26 @@ function previewPixels(hash: string, w: number, h: number): Uint8ClampedArray | 
   return px;
 }
 
+/** Preview aspect ratio (width / height), clamped to 1:4 … 4:1; null when unknown. */
+export function previewRatio(w: number, h: number): number | null {
+  if (!(w > 0) || !(h > 0) || !Number.isFinite(w) || !Number.isFinite(h)) return null;
+  return Math.min(4, Math.max(0.25, w / h));
+}
+
 /** The sender's blurhash drawn to a <canvas>; a plain box without a (valid) hash. */
 function renderPreview(a: AttachmentView, doc: Document): HTMLElement {
   const [w, h] = previewSize(a.width, a.height);
   const px = a.blurHash === null ? null : previewPixels(a.blurHash, w, h);
+  // Only a number we computed reaches the style (a custom property, as renderQr does).
+  const ratio = previewRatio(a.width, a.height);
   if (px === null) {
     const box = el("div", "att-box", "", doc);
     box.setAttribute("aria-hidden", "true");
+    if (ratio !== null) box.style.setProperty("--ar", ratio.toFixed(4));
     return box;
   }
   const c = el("canvas", "att-preview", "", doc);
+  if (ratio !== null) c.style.setProperty("--ar", ratio.toFixed(4));
   c.setAttribute("width", String(w));
   c.setAttribute("height", String(h));
   c.setAttribute("aria-hidden", "true");
@@ -216,7 +228,7 @@ function button(label: string, cls: string, onClick: () => void, doc: Document):
 /**
  * One attachment: preview (or the shown image), file name, dimensions, size and
  * caption as text, an error line, and the actions. Images (the four decoded types)
- * get Show/Close; anything else gets Save.
+ * get Show/Close; every type gets Save.
  */
 export function renderAttachmentTile(a: AttachmentView, v: TileView, h: TileHandlers, doc: Document = document): HTMLDivElement {
   const tile = el("div", "tile", "", doc);
@@ -224,7 +236,9 @@ export function renderAttachmentTile(a: AttachmentView, v: TileView, h: TileHand
   if (v.url !== null) {
     const img = el("img", "att-img", "", doc);
     img.setAttribute("alt", "Image");
-    img.src = v.url;
+    const url = v.url;
+    img.addEventListener("error", () => h.broken(url));
+    img.src = url;
     media.appendChild(img);
   } else {
     media.appendChild(renderPreview(a, doc));
@@ -253,14 +267,16 @@ export function renderAttachmentTile(a: AttachmentView, v: TileView, h: TileHand
     info.appendChild(err);
   }
   const actions = el("div", "att-actions", "", doc);
-  if (imageType(a.contentType) === null) {
-    actions.appendChild(button("Save", "secondary", h.save, doc));
-  } else if (v.url !== null) {
-    actions.appendChild(button("Close", "secondary", h.close, doc));
-  } else if (v.error === null || !FINAL.has(v.error)) {
-    // Stays enabled while loading: a dropped request can be asked for again.
-    actions.appendChild(button("Show", "secondary", h.show, doc));
+  if (imageType(a.contentType) !== null) {
+    if (v.url !== null) {
+      actions.appendChild(button("Close", "secondary", h.close, doc));
+    } else if (v.error === null || !FINAL.has(v.error)) {
+      // Stays enabled while loading: a dropped request can be asked for again.
+      actions.appendChild(button("Show", "secondary", h.show, doc));
+    }
   }
+  // Every type can be saved (the shell confirms; no acknowledgement is awaited).
+  actions.appendChild(button("Save", "secondary", h.save, doc));
   actions.appendChild(a.kept ? button("Kept ✓ (remove)", "secondary", h.unkeep, doc) : button("Keep", "secondary", h.keep, doc));
   info.appendChild(actions);
   tile.append(media, info);

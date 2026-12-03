@@ -146,7 +146,11 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       const i = key.indexOf(":");
       const m = st.msgs.get(key.slice(i + 1));
       const index = Number(key.slice(0, i));
-      if (!m || m.convId !== st.current || !m.attachments.some((a) => a.index === index)) dropTile(key);
+      const a = m?.attachments.find((x) => x.index === index);
+      const t = st.tiles.get(key);
+      // A shown or loading tile whose attachment is no longer an allowlisted image goes too.
+      const notImage = a !== undefined && imageType(a.contentType) === null && (t?.url != null || t?.loading === true);
+      if (!m || m.convId !== st.current || !a || notImage) dropTile(key);
     }
   }
 
@@ -537,6 +541,13 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       },
       close: () => {
         dropTile(key);
+        refreshTile(msgId, index);
+      },
+      broken: (url) => {
+        // Only the tile's current image: a stale <img> of a closed view changes nothing.
+        if (st.tiles.get(key)?.url !== url) return;
+        dropTile(key);
+        st.tiles.set(key, { url: null, loading: false, error: "damaged" });
         refreshTile(msgId, index);
       },
       save: () => send({ t: "saveAttachment", msgId, index }),
