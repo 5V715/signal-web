@@ -2426,6 +2426,28 @@ fn keep_and_unkeep_emit_the_current_message() {
     pool.run_until(client.lock());
 }
 
+#[test]
+fn cdn_body_over_cap_is_damaged_and_leaves_the_queue() {
+    let (mut pool, e) = env();
+    let plain = sample(250, 3);
+    let (client, ids, push, _events) = auto_keep_setup(&mut pool, &e, KEPT_CAP_BYTES, &[&plain]);
+    // The CDN answers with far more than the pointer's size allows.
+    e.world
+        .cdn
+        .borrow_mut()
+        .insert("/attachments/k100_0".into(), (200, vec![0u8; 64 * 1024]));
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 1);
+    assert_eq!(queued(&mut pool, &client), 0, "never keepable: dropped");
+    assert_eq!(
+        pool.run_until(client.open_attachment(&ids[0], 0))
+            .unwrap_err(),
+        AttachmentFailure::Damaged
+    );
+    pool.run_until(client.lock());
+}
+
 // ---- Theme setting ----
 
 fn raw_theme(pool: &mut LocalPool, client: &C) -> Option<Vec<u8>> {

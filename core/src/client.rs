@@ -812,8 +812,8 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         let blob = match self.cdn_download(r, max_ciphertext_len(r.size)).await {
             Ok(Download::Ok(blob)) => blob,
             Ok(Download::Gone) => return Err(AttachmentFailure::Gone),
-            // TODO: a typed CDN error, so that a body over the size cap (the
-            // blob cannot match the pointer) maps to `Damaged`, not `Network`.
+            // The blob cannot match the pointer: never retried.
+            Ok(Download::TooLarge) => return Err(AttachmentFailure::Damaged),
             Err(_) => return Err(AttachmentFailure::Network),
         };
         let bytes = decrypt_attachment(&blob, &r.key, &r.digest, r.size).map_err(|e| match e {

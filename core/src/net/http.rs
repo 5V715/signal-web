@@ -131,6 +131,8 @@ pub struct ResponseParser {
     other_limit: u64,
     /// Cap for the response being parsed (set once the status is known).
     limit: u64,
+    /// Status of a response whose declared body passed its cap.
+    too_large: Option<u16>,
 }
 
 impl Default for ResponseParser {
@@ -220,7 +222,8 @@ enum Framing {
     Chunked,
 }
 
-fn framing(resp: &Response, limit: u64) -> Result<Framing, CoreError> {
+/// `too_large` is set to the status when a Content-Length passes `limit`.
+fn framing(resp: &Response, limit: u64, too_large: &mut Option<u16>) -> Result<Framing, CoreError> {
     let cls: Vec<&str> = resp.headers_named("content-length").collect();
     let tes: Vec<&str> = resp.headers_named("transfer-encoding").collect();
     if !tes.is_empty() {
@@ -241,6 +244,7 @@ fn framing(resp: &Response, limit: u64) -> Result<Framing, CoreError> {
         }
         let n: u64 = v.parse().map_err(|_| err("Content-Length overflow"))?;
         if n > limit {
+            *too_large = Some(resp.status);
             return Err(err("body too large"));
         }
         return Ok(Framing::Length(n as usize));
@@ -265,7 +269,14 @@ impl ResponseParser {
             success_limit: success.min(MAX_BODY_BYTES),
             other_limit: other.min(MAX_BODY_BYTES),
             limit: 0,
+            too_large: None,
         }
+    }
+
+    /// The status of the response if parsing failed because its body
+    /// (declared length or chunk sizes) passed the cap for that status.
+    pub fn body_too_large(&self) -> Option<u16> {
+        self.too_large
     }
 
     /// Feed received bytes. Returns the response once complete. Any error is
@@ -393,7 +404,7 @@ impl ResponseParser {
         } else {
             self.other_limit
         };
-        let fr = framing(&resp, self.limit)?;
+        let fr = framing(&resp, self.limit, &mut self.too_large)?;
         Ok(Some((resp, fr)))
     }
 
@@ -433,6 +444,7 @@ impl ResponseParser {
                         .map_err(|_| err("bad chunk size"))?;
                     let total = (resp.body.len() as u64).checked_add(size);
                     if total.is_none_or(|t| t > self.limit) {
+                        self.too_large = Some(resp.status);
                         return Err(err("body too large"));
                     }
                     *phase = if size == 0 {

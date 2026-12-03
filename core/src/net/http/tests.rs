@@ -329,6 +329,7 @@ fn body_limits_apply_per_status_class() {
         .push(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n")
         .unwrap_err();
     assert!(e.to_string().contains("body too large"), "{e}");
+    assert_eq!(p.body_too_large(), Some(200));
     let r = ResponseParser::with_body_limits(10, 100)
         .push(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789")
         .unwrap()
@@ -339,16 +340,25 @@ fn body_limits_apply_per_status_class() {
         .push(b"HTTP/1.1 404 Not Found\r\nContent-Length: 50\r\n\r\n")
         .unwrap();
     assert!(r.is_none());
+    let mut p = ResponseParser::with_body_limits(10, 100);
     assert!(
-        ResponseParser::with_body_limits(10, 100)
-            .push(b"HTTP/1.1 404 Not Found\r\nContent-Length: 101\r\n\r\n")
+        p.push(b"HTTP/1.1 404 Not Found\r\nContent-Length: 101\r\n\r\n")
             .is_err()
     );
+    assert_eq!(p.body_too_large(), Some(404));
+    // Other failures are not "too large".
+    let mut p = ResponseParser::with_body_limits(10, 100);
+    assert!(
+        p.push(b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n")
+            .is_err()
+    );
+    assert_eq!(p.body_too_large(), None);
     // Chunked: refused at the chunk-size line, before the data arrives.
     let mut p = ResponseParser::with_body_limits(10, 100);
     p.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabcdef\r\n")
         .unwrap();
     assert!(p.push(b"5\r\n").is_err()); // 6 + 5 > 10
+    assert_eq!(p.body_too_large(), Some(200));
     // Limits never exceed MAX_BODY_BYTES.
     let over = MAX_BODY_BYTES + 1;
     let raw = format!("HTTP/1.1 200 OK\r\nContent-Length: {over}\r\n\r\n");

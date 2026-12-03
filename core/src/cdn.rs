@@ -13,8 +13,9 @@
 //! seen, harmless) are [`Download::Gone`]; every other non-200 answer is a
 //! [`CoreError::Network`]. The body of a 200 is capped by the caller's
 //! `max_bytes` (see [`crate::attachment::max_ciphertext_len`]); a declared
-//! Content-Length or chunk size over the cap fails when its header or size
-//! line is parsed, before the data arrives.
+//! Content-Length or chunk size over the cap ends the download when its
+//! header or size line is parsed, before the data arrives, as
+//! [`Download::TooLarge`].
 //!
 //! Callers cannot pick the host, path or cdn number: [`download`] derives all
 //! three from the pointer via [`cdn_location`]. A stalled CDN or relay cannot
@@ -49,6 +50,8 @@ pub enum Download {
     Ok(Vec<u8>),
     /// The CDN no longer has the blob (expired or never existed).
     Gone,
+    /// HTTP 200 with a body over `max_bytes`: it cannot match the pointer.
+    TooLarge,
 }
 
 fn net(msg: impl std::fmt::Display) -> CoreError {
@@ -174,7 +177,12 @@ async fn download_inner<F: TransportFactory, C: Clock>(
     tls.write_app(&request)?;
     let transport = factory.open(host).await?;
     let mut parser = ResponseParser::with_body_limits(max_bytes, ERROR_BODY_LIMIT);
-    let resp = read_response(&mut tls, &transport, clock, &mut parser).await?;
+    let resp = match read_response(&mut tls, &transport, clock, &mut parser).await {
+        Ok(resp) => resp,
+        // A 200 over the cap is the blob's fault, not the network's.
+        Err(_) if parser.body_too_large() == Some(200) => return Ok(Download::TooLarge),
+        Err(e) => return Err(e),
+    };
     // Best effort: the response is complete, a failed close changes nothing.
     tls.send_close_notify();
     let _ = flush(&mut tls, &transport).await;

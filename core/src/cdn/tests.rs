@@ -171,12 +171,10 @@ fn body_over_limit_is_refused_early() {
     // Declared Content-Length over the cap: refused on the head alone. The
     // server sends no body, so a client that waited for it would see the
     // tunnel close instead (a different error).
+    // A typed outcome: the blob cannot match the pointer.
     let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 101\r\n\r\n".to_vec();
     let (r, _) = run("cdn2.signal.org", 2, 100, resp);
-    match r {
-        Err(CoreError::Network(m)) => assert!(m.contains("body too large"), "{m}"),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(r.unwrap(), Download::TooLarge);
     // Chunked: refused at the chunk-size line that crosses the cap, before
     // that chunk's data.
     let resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n".to_vec();
@@ -184,10 +182,11 @@ fn body_over_limit_is_refused_early() {
     resp.extend_from_slice(&[b'a'; 0x40]);
     resp.extend_from_slice(b"\r\n40\r\n");
     let (r, _) = run("cdn2.signal.org", 2, 100, resp);
-    match r {
-        Err(CoreError::Network(m)) => assert!(m.contains("body too large"), "{m}"),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(r.unwrap(), Download::TooLarge);
+    // An error answer over its own (error body) cap stays a network error.
+    let resp = b"HTTP/1.1 500 X\r\nContent-Length: 100000\r\n\r\n".to_vec();
+    let (r, _) = run("cdn2.signal.org", 2, 100, resp);
+    assert!(is_network(&r), "{r:?}");
     // Exactly at the cap is accepted.
     let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n".to_vec();
     resp.extend_from_slice(&[7u8; 100]);
