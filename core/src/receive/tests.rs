@@ -1673,3 +1673,100 @@ fn payload_wipes_pointer_keys_on_every_exit() {
             .all(|b| *b == 0)
     );
 }
+
+#[test]
+fn auto_keep_enqueues_incoming_attachments() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let queued = || async {
+            let mut q: Vec<String> = us
+                .store
+                .list::<()>(crate::kept::NS_KEEPQ)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            q.sort();
+            q
+        };
+        // Off (the default): nothing is queued.
+        let c = data(None, T0, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        assert!(queued().await.is_empty());
+        assert!(!rx.take_keep_enqueued());
+
+        // On: every attachment of an incoming message is queued.
+        let conv = rx.set_auto_keep(&a.aci(), true).await.unwrap().unwrap();
+        assert!(conv.auto_keep);
+        assert!(us.conversation(&a.aci()).await.unwrap().auto_keep);
+        let c = data(Some("two"), T0 + 1, vec![pointer(2), pointer(3)]);
+        let ev = rx
+            .handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(added(&ev).len(), 1);
+        let id = format!("{}.{}", a.aci(), T0 + 1);
+        assert_eq!(queued().await, vec![format!("{id}.0"), format!("{id}.1")]);
+        assert!(rx.take_keep_enqueued());
+        assert!(!rx.take_keep_enqueued(), "taken once");
+        // A text-only message queues nothing.
+        let c = text("plain", T0 + 2);
+        rx.handle(&send(&a, &us, &c, T0 + 2).await, T0 + 2)
+            .await
+            .unwrap();
+        assert!(!rx.take_keep_enqueued());
+        // No such conversation.
+        assert_eq!(rx.set_auto_keep("nobody", true).await.unwrap(), None);
+    });
+}
+
+#[test]
+fn message_updated_carries_kept_flags() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let p = phone(&us).await;
+        establish(&p, &us, 1).await;
+        // An incoming message with two attachments, the second one kept.
+        let c = data(None, T0, vec![pointer(1), pointer(2)]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let id = format!("{}.{}", a.aci(), T0);
+        let rec = crate::kept::KeptRecord::V1 {
+            size: 1,
+            chunks: 1,
+            sha256: [0; 32],
+            content_type: "image/png".into(),
+        };
+        us.store
+            .put_encoded(
+                crate::kept::NS_KEPT_INDEX,
+                &crate::kept::attachment_id(&id, 1),
+                &rec.encode().unwrap(),
+            )
+            .await
+            .unwrap();
+        // Our phone read it: the update reports what is kept.
+        let read = sync(sp::SyncMessage {
+            read: vec![sp::sync_message::Read {
+                sender_aci: Some(a.aci()),
+                timestamp: Some(T0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let ev = rx
+            .handle(&send(&p, &us, &read, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        let kept: Vec<bool> = up[0].attachments.iter().map(|a| a.kept).collect();
+        assert_eq!(kept, vec![false, true]);
+    });
+}

@@ -210,8 +210,9 @@ pub struct AttachmentView {
     pub height: u32,
     pub blur_hash: Option<String>,
     pub caption: Option<String>,
-    /// Whether the decrypted bytes are kept in the vault (Task 8; false
-    /// until then).
+    /// Whether the decrypted bytes are kept in the vault (its `kept-index`
+    /// entry exists, see [`crate::kept`]). [`MessageView::from`] leaves it
+    /// false; the views the UI gets set it.
     pub kept: bool,
 }
 
@@ -527,6 +528,9 @@ pub enum Event {
     },
     /// The server rejected our credentials; the local store was wiped.
     Unlinked,
+    /// The auto-keep queue dropped an attachment because the kept media
+    /// reached their cap (once per session).
+    KeepCapReached,
 }
 
 #[cfg(test)]
@@ -621,6 +625,7 @@ mod tests {
             json!({"type": "decryptionError", "sender": null})
         );
         assert_eq!(j(&Event::Unlinked), json!({"type": "unlinked"}));
+        assert_eq!(j(&Event::KeepCapReached), json!({"type": "keepCapReached"}));
     }
 
     #[test]

@@ -46,6 +46,22 @@ export class Client {
    * exactly one of "gone" | "network" | "damaged" | "tooLarge" | "notFound".
    */
   openAttachment(msgId: string, index: number): Promise<{ bytes: Uint8Array; contentType: string }>;
+  /**
+   * Keep attachment `index` of message `msgId` in the vault (decrypted, chunked; read back
+   * by openAttachment without the CDN). Resolves once complete (or if already kept); a
+   * "messageUpdated" event follows with `kept: true`. Rejects with an Error whose message is
+   * exactly one of "gone" | "network" | "damaged" | "tooLarge" | "notFound" | "capReached".
+   */
+  keepAttachment(msgId: string, index: number): Promise<void>;
+  /** Delete the kept copy ("messageUpdated" with `kept: false`). Rejects like keepAttachment. */
+  unkeepAttachment(msgId: string, index: number): Promise<void>;
+  /**
+   * "Keep media automatically" for conversation `convId` ("conversationUpdated" follows).
+   * Incoming attachments are then kept in the background while connected; when the kept
+   * media reach their cap, the event `{"type":"keepCapReached"}` is emitted once per
+   * session. Rejects like keepAttachment ("notFound": no such conversation).
+   */
+  setAutoKeep(convId: string, on: boolean): Promise<void>;
   lock(): Promise<void>;
   free(): void;
 }

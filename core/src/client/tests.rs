@@ -338,6 +338,9 @@ impl TransportFactory for Factory {
     }
 }
 
+/// A backend operation and its physical key (empty for `flush`).
+type Op = (&'static str, Vec<u8>);
+
 /// Memory backend whose operations can yield once (to interleave tasks) or
 /// be held at the n-th operation on one physical key.
 #[derive(Clone, Default)]
@@ -349,6 +352,11 @@ struct TestBackend {
     fail_put: Rc<RefCell<Option<Vec<u8>>>>,
     /// Completed `flush` calls (vault commits in production).
     flushes: Rc<Cell<usize>>,
+    /// `put`/`delete` (with the physical key) and `flush`, in order.
+    ops: Rc<RefCell<Vec<Op>>>,
+    /// A scan of a prefix overlapping this one fails (and is counted).
+    forbid_scan: Rc<RefCell<Option<Vec<u8>>>>,
+    forbidden_scans: Rc<Cell<usize>>,
 }
 
 #[derive(Default)]
@@ -421,6 +429,7 @@ impl KvBackend for TestBackend {
             self.fail_put.borrow_mut().take();
             return Err(CoreError::Storage("injected failure".into()));
         }
+        self.ops.borrow_mut().push(("put", k.to_vec()));
         self.inner.put(k, v).await
     }
     async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
@@ -429,10 +438,20 @@ impl KvBackend for TestBackend {
     }
     async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
         self.before(k).await;
+        self.ops.borrow_mut().push(("delete", k.to_vec()));
         self.inner.delete(k).await
     }
     async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
         self.before(p).await;
+        let forbidden = self
+            .forbid_scan
+            .borrow()
+            .as_ref()
+            .is_some_and(|f| f.starts_with(p) || p.starts_with(f));
+        if forbidden {
+            self.forbidden_scans.set(self.forbidden_scans.get() + 1);
+            return Err(CoreError::Storage("scan of a forbidden namespace".into()));
+        }
         self.inner.scan_prefix(p).await
     }
     async fn clear(&self) -> Result<(), CoreError> {
@@ -440,6 +459,7 @@ impl KvBackend for TestBackend {
     }
     async fn flush(&self) -> Result<(), CoreError> {
         self.flushes.set(self.flushes.get() + 1);
+        self.ops.borrow_mut().push(("flush", vec![]));
         Ok(())
     }
 }
@@ -1289,9 +1309,9 @@ fn storage_failure_is_not_acked_and_redelivery_is_persisted_once() {
 /// Stores a message (id `<sender>.<ts>`) with one attachment per plaintext and
 /// serves each attachment's blob on the fake CDN. Returns the message id and
 /// the pointers (blob path is `/attachments/k<ts>_<i>`).
-async fn store_with_attachments(
+async fn store_with_attachments<B: KvBackend + Clone + 'static, K: Clock + Clone + 'static>(
     e: &Env,
-    client: &C,
+    client: &Client<B, Factory, K>,
     ts: u64,
     plains: &[&[u8]],
 ) -> (String, Vec<crate::model::AttachmentRef>) {
@@ -1326,8 +1346,8 @@ async fn store_with_attachments(
     (id, refs)
 }
 
-async fn put_attachment_message(
-    client: &C,
+async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone + 'static>(
+    client: &Client<B, Factory, K>,
     id: &str,
     conv: &str,
     ts: u64,
@@ -1735,4 +1755,481 @@ fn open_after_relock_and_unlock_is_not_stopped() {
     );
     assert!(pool.run_until(again.open_attachment(&id, 0)).is_ok());
     assert_eq!(cdn_opens(&e.world), 2);
+}
+
+// ---- Keeping attachments ----
+
+/// Small chunks so that a few hundred bytes span several commits.
+const CHUNK: usize = 100;
+
+fn kept_key(client: &C, ns: &str, key: &str) -> Vec<u8> {
+    client.store().unwrap().physical_key_for_test(ns, key)
+}
+
+fn raw_has(e: &Env, k: &[u8]) -> bool {
+    e.backend.inner.raw_entries().iter().any(|(rk, _)| rk == k)
+}
+
+#[test]
+fn keep_writes_chunks_then_index_and_reads_back() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    client.set_open_cache_cap(0); // reads below cannot come from the LRU
+    let plain = sample(950, 3); // 10 chunks: 8 + 2
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&plain, b"x"]));
+    e.backend.ops.borrow_mut().clear();
+
+    pool.run_until(client.keep_attachment(&id, 0)).unwrap();
+    assert_eq!(cdn_opens(&e.world), 1);
+    let aid = crate::kept::attachment_id(&id, 0);
+    let chunk = |n: u32| kept_key(&client, "kept", &crate::kept::chunk_key(&aid, n));
+    let index = kept_key(&client, "kept-index", &aid);
+    let ops: Vec<Op> = e.backend.ops.borrow().clone();
+    let mut expected: Vec<Op> = vec![];
+    for n in 0..8 {
+        expected.push(("put", chunk(n)));
+    }
+    expected.push(("flush", vec![]));
+    expected.extend([("put", chunk(8)), ("put", chunk(9)), ("flush", vec![])]);
+    expected.extend([("put", index.clone()), ("flush", vec![])]);
+    assert_eq!(ops, expected, "chunks in commits of at most 8, index last");
+    let rec = pool
+        .run_until(crate::kept::get_index(&client.store().unwrap(), &aid))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec,
+        crate::kept::KeptRecord::V1 {
+            size: 950,
+            chunks: 10,
+            sha256: Sha256::digest(&plain).into(),
+            content_type: "image/test0".into(),
+        }
+    );
+
+    // Read back from the vault: the CDN is gone, nothing is downloaded.
+    e.world.cdn.borrow_mut().clear();
+    let o = pool.run_until(client.open_attachment(&id, 0)).unwrap();
+    assert_eq!(&**o.bytes, &plain[..]);
+    assert_eq!(o.content_type, "image/test0");
+    assert_eq!(cdn_opens(&e.world), 1);
+    // Keeping again is a no-op.
+    e.backend.ops.borrow_mut().clear();
+    pool.run_until(client.keep_attachment(&id, 0)).unwrap();
+    assert!(e.backend.ops.borrow().is_empty());
+
+    // The views say which attachment is kept.
+    let conv = id.rsplit_once('.').unwrap().0;
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(conv, u64::MAX, 10)).unwrap())
+            .unwrap();
+    assert_eq!(msgs[0]["attachments"][0]["kept"], true);
+    assert_eq!(msgs[0]["attachments"][1]["kept"], false);
+
+    // Range checks as for opening.
+    for (m, i) in [(id.as_str(), 2), (id.as_str(), u32::MAX), ("nope.1", 0)] {
+        assert_eq!(
+            pool.run_until(client.keep_attachment(m, i)).unwrap_err(),
+            KeepFailure::NotFound
+        );
+        assert_eq!(
+            pool.run_until(client.unkeep_attachment(m, i)).unwrap_err(),
+            KeepFailure::NotFound
+        );
+    }
+}
+
+#[test]
+fn kept_namespace_is_never_listed() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    client.set_kept_limits(1000, CHUNK);
+    // Sealed mode: a namespace's keys share its 16-byte tag.
+    let tag = kept_key(&client, "kept", "x")[..16].to_vec();
+    *e.backend.forbid_scan.borrow_mut() = Some(tag);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(450, 1)]));
+    let (id2, _) = pool.run_until(store_with_attachments(&e, &client, 6, &[&sample(600, 2)]));
+    pool.run_until(client.keep_attachment(&id, 0)).unwrap();
+    assert_eq!(
+        pool.run_until(client.keep_attachment(&id2, 0)).unwrap_err(),
+        KeepFailure::CapReached
+    );
+    pool.run_until(client.open_attachment(&id, 0)).unwrap();
+    let conv = id.rsplit_once('.').unwrap().0;
+    pool.run_until(client.messages(conv, u64::MAX, 10)).unwrap();
+    pool.run_until(client.unkeep_attachment(&id, 0)).unwrap();
+    pool.run_until(client.keep_attachment(&id2, 0)).unwrap();
+    assert_eq!(e.backend.forbidden_scans.get(), 0);
+    // The guard works: a list of `kept` is caught.
+    let store = client.store().unwrap();
+    assert!(pool.run_until(store.list::<Vec<u8>>("kept")).is_err());
+    assert_eq!(e.backend.forbidden_scans.get(), 1);
+}
+
+#[test]
+fn keep_over_cap_is_refused() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    client.set_kept_limits(1500, CHUNK);
+    let (a, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(1000, 1)]));
+    let (b, _) = pool.run_until(store_with_attachments(&e, &client, 6, &[&sample(501, 2)]));
+    let (c, _) = pool.run_until(store_with_attachments(&e, &client, 7, &[&sample(500, 3)]));
+    pool.run_until(client.keep_attachment(&a, 0)).unwrap();
+    assert_eq!(cdn_opens(&e.world), 1);
+    e.backend.ops.borrow_mut().clear();
+    // 1000 + 501 > 1500: refused before downloading or writing anything.
+    assert_eq!(
+        pool.run_until(client.keep_attachment(&b, 0)).unwrap_err(),
+        KeepFailure::CapReached
+    );
+    assert_eq!(cdn_opens(&e.world), 1);
+    assert!(e.backend.ops.borrow().is_empty());
+    assert_eq!(KeepFailure::CapReached.code(), "capReached");
+    // Exactly at the cap is fine.
+    pool.run_until(client.keep_attachment(&c, 0)).unwrap();
+    // Freeing space makes room again.
+    pool.run_until(client.unkeep_attachment(&a, 0)).unwrap();
+    pool.run_until(client.keep_attachment(&b, 0)).unwrap();
+}
+
+#[test]
+fn unkeep_deletes_chunks_and_index() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    client.set_open_cache_cap(0);
+    let plain = sample(250, 4);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&plain]));
+    pool.run_until(client.keep_attachment(&id, 0)).unwrap();
+    let aid = crate::kept::attachment_id(&id, 0);
+    let keys: Vec<Vec<u8>> = (0..3)
+        .map(|n| kept_key(&client, "kept", &crate::kept::chunk_key(&aid, n)))
+        .chain([kept_key(&client, "kept-index", &aid)])
+        .collect();
+    assert!(keys.iter().all(|k| raw_has(&e, k)));
+    let flushes = e.backend.flushes.get();
+
+    pool.run_until(client.unkeep_attachment(&id, 0)).unwrap();
+    assert!(
+        keys.iter().all(|k| !raw_has(&e, k)),
+        "chunks and index gone"
+    );
+    assert!(e.backend.flushes.get() > flushes, "committed");
+    // Opening downloads again.
+    let o = pool.run_until(client.open_attachment(&id, 0)).unwrap();
+    assert_eq!(&**o.bytes, &plain[..]);
+    assert_eq!(cdn_opens(&e.world), 2);
+    // Unkeeping what is not kept is fine.
+    pool.run_until(client.unkeep_attachment(&id, 0)).unwrap();
+}
+
+#[test]
+fn tampered_chunk_is_damaged() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    client.set_open_cache_cap(0);
+    let plain = sample(250, 5);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&plain]));
+    pool.run_until(client.keep_attachment(&id, 0)).unwrap();
+    e.world.cdn.borrow_mut().clear();
+    let aid = crate::kept::attachment_id(&id, 0);
+    let store = client.store().unwrap();
+    let put = |n: u32, v: &[u8]| {
+        pool_put(&store, &crate::kept::chunk_key(&aid, n), v);
+    };
+    // Same length, other bytes: the hash does not match.
+    let mut other = plain[100..200].to_vec();
+    other[0] ^= 1;
+    put(1, &other);
+    let open = |pool: &mut LocalPool| pool.run_until(client.open_attachment(&id, 0));
+    assert_eq!(open(&mut pool).unwrap_err(), AttachmentFailure::Damaged);
+    // Too long, or a chunk missing: damaged too.
+    put(1, &sample(150, 0));
+    assert_eq!(open(&mut pool).unwrap_err(), AttachmentFailure::Damaged);
+    put(1, &plain[100..200]);
+    assert_eq!(&**open(&mut pool).unwrap().bytes, &plain[..]);
+    pool.run_until(store.delete("kept", &crate::kept::chunk_key(&aid, 2)))
+        .unwrap();
+    assert_eq!(open(&mut pool).unwrap_err(), AttachmentFailure::Damaged);
+    assert_eq!(cdn_opens(&e.world), 1, "never falls back to the CDN");
+}
+
+fn pool_put<B: KvBackend + Clone>(store: &EncryptedStore<B>, key: &str, v: &[u8]) {
+    futures::executor::block_on(store.put_encoded("kept", key, v)).unwrap();
+}
+
+#[test]
+fn partial_keep_without_index_is_cleaned() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    client.set_open_cache_cap(0);
+    let plain = sample(250, 6);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&plain]));
+    let aid = crate::kept::attachment_id(&id, 0);
+    let store = client.store().unwrap();
+    let chunks: Vec<Vec<u8>> = (0..3)
+        .map(|n| kept_key(&client, "kept", &crate::kept::chunk_key(&aid, n)))
+        .collect();
+    let partial = || {
+        pool_put(&store, &crate::kept::chunk_key(&aid, 0), &plain[..100]);
+        pool_put(&store, &crate::kept::chunk_key(&aid, 1), &plain[100..200]);
+    };
+    // A keep that stopped before its index entry: not kept, opened from
+    // the CDN.
+    partial();
+    let o = pool.run_until(client.open_attachment(&id, 0)).unwrap();
+    assert_eq!(&**o.bytes, &plain[..]);
+    assert_eq!(cdn_opens(&e.world), 1);
+    // Unkeep cleans it up.
+    pool.run_until(client.unkeep_attachment(&id, 0)).unwrap();
+    assert!(chunks.iter().all(|k| !raw_has(&e, k)));
+    // So does a keep that fails.
+    partial();
+    e.world.cdn.borrow_mut().clear();
+    assert_eq!(
+        pool.run_until(client.keep_attachment(&id, 0)).unwrap_err(),
+        KeepFailure::Gone
+    );
+    assert!(chunks.iter().all(|k| !raw_has(&e, k)));
+}
+
+#[test]
+fn lock_during_keep_writes_nothing_more() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(950, 7)]));
+    let aid = crate::kept::attachment_id(&id, 0);
+    // Hold the write of chunk 3.
+    let held = kept_key(&client, "kept", &crate::kept::chunk_key(&aid, 3));
+    *e.backend.gate.watch.borrow_mut() = Some((held, 0));
+    let result = Rc::new(RefCell::new(None));
+    let (c2, id2, r2) = (client.clone(), id.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.keep_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get());
+    let ops = e.backend.ops.borrow().len();
+    pool.run_until(client.lock());
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap_err(),
+        KeepFailure::NotFound
+    );
+    // Only the held put itself completed; no flush, no index.
+    let after: Vec<&str> = e.backend.ops.borrow()[ops..].iter().map(|o| o.0).collect();
+    assert_eq!(after, vec!["put"]);
+}
+
+/// A linked, connected client with one stored attachment message per
+/// plaintext queued for auto-keep; returns (client, msg ids, push sender,
+/// events).
+#[allow(clippy::type_complexity)]
+fn auto_keep_setup(
+    pool: &mut LocalPool,
+    e: &Env,
+    cap: u64,
+    plains: &[&[u8]],
+) -> (
+    C,
+    Vec<String>,
+    mpsc::UnboundedSender<WebSocketRequestMessage>,
+    Rc<RefCell<Vec<Value>>>,
+) {
+    let (client, _phone) = pool.run_until(link(e));
+    client.set_kept_limits(cap, CHUNK);
+    let mut ids = vec![];
+    for (i, p) in plains.iter().enumerate() {
+        let (id, _) = pool.run_until(store_with_attachments(e, &client, 100 + i as u64, &[p]));
+        let store = client.store().unwrap();
+        pool.run_until(store.put(
+            crate::kept::NS_KEEPQ,
+            &crate::kept::attachment_id(&id, 0),
+            &(),
+        ))
+        .unwrap();
+        ids.push(id);
+    }
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *e.world.pushes.borrow_mut() = Some(push_rx);
+    e.world.close_on_push_end.set(true);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    (client, ids, push_tx, events)
+}
+
+fn queue_empty(tx: &mpsc::UnboundedSender<WebSocketRequestMessage>, id: u64) {
+    tx.unbounded_send(WebSocketRequestMessage {
+        verb: Some("PUT".into()),
+        path: Some("/api/v1/queue/empty".into()),
+        body: None,
+        headers: vec![],
+        id: Some(id),
+    })
+    .unwrap();
+}
+
+fn queued(pool: &mut LocalPool, client: &C) -> usize {
+    let store = client.store().unwrap();
+    pool.run_until(store.list::<()>(crate::kept::NS_KEEPQ))
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn auto_keep_queue_survives_reconnect() {
+    let (mut pool, e) = env();
+    let plain = sample(250, 8);
+    let (client, ids, push, events) = auto_keep_setup(&mut pool, &e, KEPT_CAP_BYTES, &[&plain]);
+    // Not before the server's queue was delivered.
+    assert_eq!(cdn_opens(&e.world), 0);
+    // The CDN fails: a network error keeps the entry, no retry on this
+    // connection.
+    let path = "/attachments/k100_0".to_owned();
+    let blob = e.world.cdn.borrow_mut().insert(path.clone(), (500, vec![]));
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 1);
+    assert_eq!(queued(&mut pool, &client), 1);
+    queue_empty(&push, 2);
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 1, "not retried on this connection");
+
+    // Reconnect: the entry is worked again after the queue.
+    e.world.cdn.borrow_mut().insert(path, blob.unwrap());
+    let (push2, rx2) = mpsc::unbounded();
+    *e.world.pushes.borrow_mut() = Some(rx2);
+    drop(push);
+    pool.run_until_stalled();
+    e.clock.advance(1_000);
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 1);
+    queue_empty(&push2, 3);
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 2);
+    assert_eq!(queued(&mut pool, &client), 0);
+    let aid = crate::kept::attachment_id(&ids[0], 0);
+    assert!(
+        pool.run_until(crate::kept::get_index(&client.store().unwrap(), &aid))
+            .unwrap()
+            .is_some()
+    );
+    let ev = events.borrow();
+    let up = ev
+        .iter()
+        .find(|v| v["type"] == "messageUpdated")
+        .expect("messageUpdated");
+    assert_eq!(up["message"]["id"], ids[0].as_str());
+    assert_eq!(up["message"]["attachments"][0]["kept"], true);
+    drop(ev);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn auto_keep_cap_emits_event_once() {
+    let (mut pool, e) = env();
+    let (a, b) = (sample(300, 1), sample(300, 2));
+    let (client, _ids, push, events) = auto_keep_setup(&mut pool, &e, 200, &[&a, &b]);
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    let caps = |ev: &Rc<RefCell<Vec<Value>>>| {
+        ev.borrow()
+            .iter()
+            .filter(|v| **v == json!({"type": "keepCapReached"}))
+            .count()
+    };
+    assert_eq!(caps(&events), 1);
+    assert_eq!(queued(&mut pool, &client), 0, "both entries dropped");
+    assert_eq!(cdn_opens(&e.world), 0);
+    // Another over-cap entry later in the session: no second notice.
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 300, &[&sample(300, 3)]));
+    let store = client.store().unwrap();
+    pool.run_until(store.put(
+        crate::kept::NS_KEEPQ,
+        &crate::kept::attachment_id(&id, 0),
+        &(),
+    ))
+    .unwrap();
+    drop(store);
+    queue_empty(&push, 2);
+    pool.run_until_stalled();
+    assert_eq!(queued(&mut pool, &client), 0);
+    assert_eq!(caps(&events), 1);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn set_auto_keep_updates_conversation_and_enqueue_wakes_the_queue() {
+    let (mut pool, e) = env();
+    let plain = sample(250, 9);
+    let (client, ids, push, events) = auto_keep_setup(&mut pool, &e, KEPT_CAP_BYTES, &[]);
+    assert!(ids.is_empty());
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+
+    // A conversation to switch: a stored message from someone.
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 400, &[&plain]));
+    let conv = id.rsplit_once('.').unwrap().0.to_owned();
+    let store = client.store().unwrap();
+    let c = crate::model::Conversation {
+        id: conv.clone(),
+        kind: crate::model::ConversationKind::Direct,
+        title: "x".into(),
+        last_ts: 400,
+        unread: 0,
+        auto_keep: false,
+    };
+    pool.run_until(crate::receive::put_conversation(&store, &c))
+        .unwrap();
+    assert_eq!(
+        pool.run_until(client.set_auto_keep("nobody", true))
+            .unwrap_err(),
+        KeepFailure::NotFound
+    );
+    pool.run_until(client.set_auto_keep(&conv, true)).unwrap();
+    let last = events.borrow().last().cloned().unwrap();
+    assert_eq!(last["type"], "conversationUpdated");
+    assert_eq!(last["conversation"]["autoKeep"], true);
+    let convs: Value =
+        serde_json::from_str(&pool.run_until(client.conversations()).unwrap()).unwrap();
+    assert_eq!(convs[0]["autoKeep"], true);
+
+    // An enqueue during the connection wakes the worker once the batch is
+    // committed.
+    pool.run_until(store.put(
+        crate::kept::NS_KEEPQ,
+        &crate::kept::attachment_id(&id, 0),
+        &(),
+    ))
+    .unwrap();
+    drop(store);
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 0, "no wake-up yet");
+    client.session().unwrap().receiver.mark_keep_enqueued();
+    push.unbounded_send(WebSocketRequestMessage {
+        verb: Some("PUT".into()),
+        path: Some("/api/v1/message".into()),
+        body: Some(b"not an envelope".to_vec()),
+        headers: vec![format!("X-Signal-Timestamp:{}", T0 + 20)],
+        id: Some(2),
+    })
+    .unwrap();
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 1);
+    assert_eq!(queued(&mut pool, &client), 0);
+
+    pool.run_until(client.lock());
+    assert_eq!(
+        pool.run_until(client.set_auto_keep(&conv, false))
+            .unwrap_err(),
+        KeepFailure::NotFound
+    );
 }

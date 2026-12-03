@@ -4,7 +4,8 @@
 //!
 //! Every export returns a `Promise`; failures reject with a JS `Error`
 //! carrying the [`CoreError`] message (which never contains key material),
-//! except `openAttachment`, whose `Error` message is only a fixed code.
+//! except `openAttachment`, `keepAttachment`, `unkeepAttachment` and
+//! `setAutoKeep`, whose `Error` message is only a fixed code.
 //! Data crosses as JSON strings (see [`crate::client::Client`]).
 
 mod transport;
@@ -12,7 +13,7 @@ mod transport;
 pub use transport::{WebClock, WsFactory, WsTransport};
 
 use crate::CoreError;
-use crate::client::{AttachmentFailure, Client, EventSink, PairCallbacks, PairState};
+use crate::client::{AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState};
 use crate::store::VaultKv;
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
 use std::rc::Rc;
@@ -24,6 +25,10 @@ type Core = Client<VaultKv, WsFactory, WebClock>;
 
 fn js_err(e: CoreError) -> JsValue {
     js_sys::Error::new(&e.to_string()).into()
+}
+
+fn keep_err(f: KeepFailure) -> JsValue {
+    js_sys::Error::new(f.code()).into()
 }
 
 fn callback(f: Function) -> EventSink {
@@ -220,6 +225,47 @@ impl JsClient {
                 &JsValue::from_str(&opened.content_type),
             )?;
             Ok(o.into())
+        })
+    }
+
+    /// Keep attachment `index` of message `msgId` in the vault (downloaded
+    /// first if needed). Resolves once the copy is complete, or if it already
+    /// was; emits `messageUpdated` with `kept: true`. Rejects with an `Error`
+    /// whose message is exactly one of `gone`, `network`, `damaged`,
+    /// `tooLarge`, `notFound`, `capReached`.
+    #[wasm_bindgen(js_name = keepAttachment)]
+    pub fn keep_attachment(&self, msg_id: String, index: u32) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.keep_attachment(&msg_id, index)
+                .await
+                .map_err(keep_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// Delete the kept copy of attachment `index` of message `msgId`; emits
+    /// `messageUpdated` with `kept: false`. Rejects like `keepAttachment`.
+    #[wasm_bindgen(js_name = unkeepAttachment)]
+    pub fn unkeep_attachment(&self, msg_id: String, index: u32) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.unkeep_attachment(&msg_id, index)
+                .await
+                .map_err(keep_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// Turn "keep media automatically" of conversation `convId` on or off;
+    /// emits `conversationUpdated`. Rejects like `keepAttachment` (`notFound`
+    /// for an unknown conversation, `network` if the vault write failed).
+    #[wasm_bindgen(js_name = setAutoKeep)]
+    pub fn set_auto_keep(&self, conv_id: String, on: bool) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.set_auto_keep(&conv_id, on).await.map_err(keep_err)?;
+            Ok(JsValue::UNDEFINED)
         })
     }
 

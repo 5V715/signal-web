@@ -52,6 +52,7 @@
 use crate::CoreError;
 use crate::account::Account;
 use crate::cdn::cdn_location;
+use crate::kept::{NS_KEEPQ, attachment_id, message_view};
 use crate::model::{
     AttachmentRef, Conversation, ConversationKind, Event, MAX_ATTACHMENTS_PER_MESSAGE, Message,
     MessageStatus, MessageView, decode_conversation, decode_message, encode_conversation,
@@ -385,6 +386,9 @@ pub struct Receiver<B: KvBackend + Clone> {
     wiped: Cell<bool>,
     /// Server time of the last `dedupe` prune.
     last_prune_ms: Cell<Option<u64>>,
+    /// An attachment was queued for auto-keep since the last
+    /// [`Self::take_keep_enqueued`].
+    keep_enqueued: Cell<bool>,
 }
 
 fn wiped_err() -> CoreError {
@@ -441,6 +445,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             commit_gate: Mutex::new(()),
             wiped: Cell::new(false),
             last_prune_ms: Cell::new(None),
+            keep_enqueued: Cell::new(false),
         })
     }
 
@@ -482,6 +487,49 @@ impl<B: KvBackend + Clone> Receiver<B> {
     pub(crate) async fn commit(&self) -> Result<(), CoreError> {
         let _gate = self.commit_gate.lock().await;
         self.store.flush().await
+    }
+
+    /// [`Self::commit`], then `after` while still holding the commit gate
+    /// (no other commit can start in between; used to evict what the commit
+    /// made durable from the vault client's cache).
+    pub(crate) async fn commit_then(&self, after: impl FnOnce()) -> Result<(), CoreError> {
+        let _gate = self.commit_gate.lock().await;
+        self.store.flush().await?;
+        after();
+        Ok(())
+    }
+
+    /// Whether an incoming message queued attachments for auto-keep since
+    /// the last call (the flag is cleared).
+    pub(crate) fn take_keep_enqueued(&self) -> bool {
+        self.keep_enqueued.replace(false)
+    }
+
+    /// Test hook: as if an incoming message had queued attachments.
+    #[cfg(test)]
+    pub(crate) fn mark_keep_enqueued(&self) {
+        self.keep_enqueued.set(true);
+    }
+
+    /// Set `auto_keep` of conversation `conv_id` (buffered; commit to make
+    /// it durable). `None` if there is no such conversation.
+    pub(crate) async fn set_auto_keep(
+        &self,
+        conv_id: &str,
+        on: bool,
+    ) -> Result<Option<Conversation>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let Some(mut conv) = get_conversation(&self.store, conv_id).await? else {
+            return Ok(None);
+        };
+        if conv.auto_keep != on {
+            conv.auto_keep = on;
+            put_conversation(&self.store, &conv).await?;
+        }
+        Ok(Some(conv))
     }
 
     /// Whether the store was wiped (unlinked); senders must stop writing.
@@ -1056,8 +1104,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
             conv.unread = conv.unread.saturating_add(1);
         }
         put_conversation(&self.store, &conv).await?;
+        // Auto-keep: the client works the queue while connected.
+        if conv.auto_keep && !message.outgoing && !message.attachments.is_empty() {
+            for index in (0u32..).take(message.attachments.len().min(MAX_ATTACHMENTS_PER_MESSAGE)) {
+                self.store
+                    .put(NS_KEEPQ, &attachment_id(&message.id, index), &())
+                    .await?;
+            }
+            self.keep_enqueued.set(true);
+        }
         put_message(&self.store, &message).await?;
         Ok(vec![
+            // A message stored only now has nothing kept: keeping needs
+            // the stored message, so `kept` is false for all attachments.
             Event::MessageAdded {
                 message: MessageView::from(&message),
             },
@@ -1097,7 +1156,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             msg.status = status;
             put_message(&self.store, &msg).await?;
             events.push(Event::MessageUpdated {
-                message: MessageView::from(&msg),
+                message: message_view(&self.store, &msg).await?,
             });
         }
         Ok(events)
@@ -1117,7 +1176,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         put_conversation(&self.store, &conv).await?;
         Ok(vec![
             Event::MessageUpdated {
-                message: MessageView::from(&msg),
+                message: message_view(&self.store, &msg).await?,
             },
             Event::ConversationUpdated { conversation: conv },
         ])

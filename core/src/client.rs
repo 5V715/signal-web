@@ -59,7 +59,8 @@
 //!
 //! Attachments are fetched only when the UI asks for one, and decrypted in
 //! memory only. The path: the stored message (`index` checked against its
-//! attachments and [`MAX_ATTACHMENTS_PER_MESSAGE`]) → a kept copy (Task 8) →
+//! attachments and [`MAX_ATTACHMENTS_PER_MESSAGE`]) → a kept copy (see
+//! below) →
 //! the in-memory LRU cache ([`OPEN_CACHE_BYTES`] of plaintext, keyed
 //! `<msg_id>.<index>`; an item larger than the cap is not cached) →
 //! [`cdn::download`] over a fresh tunnel from the client's
@@ -69,6 +70,33 @@
 //! session clear the cache and end every open in progress: it fails with
 //! `NotFound` at its next step (a running download is dropped at once) and
 //! never returns bytes or refills the cache.
+//!
+//! # Keeping attachments ([`Client::keep_attachment`])
+//!
+//! Layout and namespaces: [`crate::kept`]. A keep checks the message and
+//! index as an open does, refuses with `CapReached` if the kept total plus
+//! the attachment's size would pass [`KEPT_CAP_BYTES`] (before anything is
+//! downloaded), opens the attachment, then writes its plaintext in
+//! [`KEPT_CHUNK_BYTES`] chunks, committing after at most
+//! [`KEPT_CHUNKS_PER_FLUSH`] and evicting the committed chunks from the
+//! vault client's cache, and writes the `kept-index` entry last (its
+//! presence = complete). A kept copy is read chunk by chunk, each evicted
+//! once copied, and checked against the index's size and SHA-256
+//! (`Damaged`, never the CDN). Keeps and unkeeps run one at a time. A lock
+//! stops them like opens: nothing is written after it (a partial keep has
+//! no index entry and is cleaned up by the next keep or unkeep of it).
+//! Commits go through the receiver's commit gate when linked, so a keep
+//! never commits half of an envelope. Keep and unkeep emit
+//! `MessageUpdated`; every [`MessageView`] the UI gets has `kept` set from
+//! `kept-index`.
+//!
+//! Auto-keep: storing an incoming message in a conversation with
+//! `autoKeep` queues its attachments (`keepq`). Each connection works the
+//! queue one attachment at a time, starting after `queueEmpty` and again
+//! after each committed batch that queued something. `CapReached` drops the
+//! entry and emits `{"type":"keepCapReached"}` once per session; `Gone`,
+//! `Damaged`, `TooLarge` and a missing message drop it; `Network` keeps it
+//! for the next connection.
 
 use crate::CoreError;
 use crate::account::{
@@ -82,6 +110,10 @@ use crate::cdn::{self, Download};
 use crate::chat::{
     Backoff, Chat, ChatDriver, ChatEvent, Clock, IncomingRequest, IncomingStream, Transport,
 };
+use crate::kept::{
+    self, KEPT_CAP_BYTES, KEPT_CHUNK_BYTES, KEPT_CHUNKS_PER_FLUSH, KeptRecord, NS_KEEPQ, NS_KEPT,
+    NS_KEPT_INDEX, attachment_id, chunk_count, chunk_key,
+};
 use crate::model::{AttachmentRef, Event, MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView};
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
 use crate::receive::{Receiver, find_message, list_conversations, list_messages};
@@ -89,6 +121,7 @@ use crate::send::{Requester, Sender};
 use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
 use async_trait::async_trait;
+use futures::channel::mpsc;
 use futures::future::{Either, LocalBoxFuture, Shared, select};
 use futures::{FutureExt, StreamExt, pin_mut};
 use libsignal_core::{Aci, Pni};
@@ -97,8 +130,9 @@ use libsignal_protocol::{
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
@@ -175,6 +209,48 @@ impl AttachmentFailure {
 }
 
 type OpenResult = Result<Opened, AttachmentFailure>;
+
+/// Why [`Client::keep_attachment`], [`Client::unkeep_attachment`] or
+/// [`Client::set_auto_keep`] failed: an [`AttachmentFailure`] of the open
+/// behind a keep, or the cap. Only [`Self::code`] reaches the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeepFailure {
+    Gone,
+    Network,
+    Damaged,
+    TooLarge,
+    /// No such message, attachment index or conversation, or the client is
+    /// locked (also when a lock ended the keep).
+    NotFound,
+    /// Keeping it would put the kept media over [`KEPT_CAP_BYTES`].
+    CapReached,
+}
+
+impl KeepFailure {
+    /// The fixed string the UI sees.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Gone => "gone",
+            Self::Network => "network",
+            Self::Damaged => "damaged",
+            Self::TooLarge => "tooLarge",
+            Self::NotFound => "notFound",
+            Self::CapReached => "capReached",
+        }
+    }
+}
+
+impl From<AttachmentFailure> for KeepFailure {
+    fn from(f: AttachmentFailure) -> Self {
+        match f {
+            AttachmentFailure::Gone => Self::Gone,
+            AttachmentFailure::Network => Self::Network,
+            AttachmentFailure::Damaged => Self::Damaged,
+            AttachmentFailure::TooLarge => Self::TooLarge,
+            AttachmentFailure::NotFound => Self::NotFound,
+        }
+    }
+}
 
 /// Decrypted attachments by `<msg_id>.<index>`, least recently used first,
 /// bounded by plaintext bytes.
@@ -454,6 +530,8 @@ struct Session<B: KvBackend + Clone> {
     /// id counter to the server's answer, so concurrent uploads never reuse
     /// ids.
     upload_locks: [futures::lock::Mutex<()>; 2],
+    /// [`Event::KeepCapReached`] was emitted in this session.
+    cap_noticed: Cell<bool>,
 }
 
 impl<B: KvBackend + Clone> Session<B> {
@@ -505,6 +583,7 @@ impl<B: KvBackend + Clone> Session<B> {
             receiver,
             sender,
             upload_locks: Default::default(),
+            cap_noticed: Cell::new(false),
         })
     }
 
@@ -652,6 +731,13 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     /// once, dropping their transport) and fails with `NotFound`; it never
     /// returns bytes, fills the cache or touches `pending`.
     open_stop: RefCell<Rc<Signal>>,
+    /// Serializes keeps and unkeeps (auto-keep included): the cap check and
+    /// the chunk writes of one attachment never interleave with another.
+    keep_lock: futures::lock::Mutex<()>,
+    /// [`KEPT_CAP_BYTES`] (tests lower it).
+    kept_cap: Cell<u64>,
+    /// [`KEPT_CHUNK_BYTES`] (tests lower it).
+    kept_chunk: Cell<usize>,
     #[cfg(test)]
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
@@ -865,6 +951,9 @@ where
             open_cache: RefCell::new(OpenCache::new(OPEN_CACHE_BYTES)),
             pending: RefCell::new(HashMap::new()),
             open_stop: RefCell::default(),
+            keep_lock: futures::lock::Mutex::new(()),
+            kept_cap: Cell::new(KEPT_CAP_BYTES),
+            kept_chunk: Cell::new(KEPT_CHUNK_BYTES),
             #[cfg(test)]
             roots: RefCell::new(None),
         });
@@ -913,6 +1002,12 @@ where
     #[cfg(test)]
     pub(crate) fn set_open_cache_cap(&self, cap: usize) {
         self.inner.open_cache.borrow_mut().cap = cap;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_kept_limits(&self, cap: u64, chunk: usize) {
+        self.inner.kept_cap.set(cap);
+        self.inner.kept_chunk.set(chunk);
     }
 
     /// Plaintext bytes currently in the open-attachment cache.
@@ -1095,73 +1190,56 @@ where
         msgs.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
         msgs.truncate(limit);
         msgs.reverse();
-        let views: Vec<MessageView> = msgs.iter().map(MessageView::from).collect();
+        // `kept-index` is small and may be listed (`kept` never is).
+        let kept = if msgs.iter().any(|m| !m.attachments.is_empty()) {
+            kept::kept_ids(&store).await?
+        } else {
+            HashSet::new()
+        };
+        let views: Vec<MessageView> = msgs.iter().map(|m| kept::view_with(m, &kept)).collect();
         serde_json::to_string(&views).map_err(storage)
     }
 
     /// Attachment `index` of message `msg_id`, decrypted (see the module
     /// docs, "Opening attachments").
     pub async fn open_attachment(&self, msg_id: &str, index: u32) -> OpenResult {
-        // A lock at any await below makes this open fail with NotFound.
-        let stop = self.inner.open_stop.borrow().clone();
-        let stale = || stop.is_set();
-        let store = self.store().map_err(|_| AttachmentFailure::NotFound)?;
-        let msg = find_message(&store, msg_id).await;
-        drop(store);
-        if stale() {
-            return Err(AttachmentFailure::NotFound);
-        }
-        let msg = msg
-            .map_err(|_| AttachmentFailure::Network)?
-            .ok_or(AttachmentFailure::NotFound)?;
-        // Only indices the UI was shown (`MessageView`) exist.
-        let i = usize::try_from(index).map_err(|_| AttachmentFailure::NotFound)?;
-        let mut attachments = msg.attachments;
-        if i >= attachments.len().min(MAX_ATTACHMENTS_PER_MESSAGE) {
-            return Err(AttachmentFailure::NotFound);
-        }
-        let r = attachments.swap_remove(i);
-        drop(attachments);
-
-        let kept = self.kept_attachment(msg_id, index).await;
-        if stale() {
-            return Err(AttachmentFailure::NotFound);
-        }
-        if let Some(o) = kept {
-            return Ok(o);
-        }
-        let key = format!("{msg_id}.{index}");
-        let cached = self.inner.open_cache.borrow_mut().get(&key);
-        if let Some(o) = cached {
-            return Ok(o);
-        }
-        if r.size > MAX_ATTACHMENT_BYTES {
-            return Err(AttachmentFailure::TooLarge);
-        }
-        let download = self
-            .inner
-            .pending
-            .borrow_mut()
-            .entry(key.clone())
-            .or_insert_with(|| {
-                self.inner
-                    .clone()
-                    .fetch_attachment(key, r, stop.clone())
-                    .boxed_local()
-                    .shared()
-            })
-            .clone();
-        let result = download.await;
-        if stale() {
-            return Err(AttachmentFailure::NotFound);
-        }
-        result
+        self.inner.open(msg_id, index).await
     }
 
-    /// The copy of attachment `index` of `msg_id` kept in the vault, if any.
-    /// Task 8 fills this in; until then nothing is kept.
-    async fn kept_attachment(&self, _msg_id: &str, _index: u32) -> Option<Opened> {
-        None
+    /// Keep attachment `index` of `msg_id` in the vault (see the module docs,
+    /// "Keeping attachments"). `Ok` once the copy is complete and committed,
+    /// or if it was already kept.
+    pub async fn keep_attachment(&self, msg_id: &str, index: u32) -> Result<(), KeepFailure> {
+        self.inner.keep(msg_id, index).await
+    }
+
+    /// Delete the kept copy of attachment `index` of `msg_id` (and any
+    /// partial one). `Ok` also if nothing was kept.
+    pub async fn unkeep_attachment(&self, msg_id: &str, index: u32) -> Result<(), KeepFailure> {
+        self.inner.unkeep(msg_id, index).await
+    }
+
+    /// Turn "keep media automatically" of conversation `conv_id` on or off
+    /// (emits `ConversationUpdated`). Fails with `NotFound` for an unknown
+    /// conversation or a locked or unlinked client, `Network` if the vault
+    /// write failed.
+    pub async fn set_auto_keep(&self, conv_id: &str, on: bool) -> Result<(), KeepFailure> {
+        let s = self.session().map_err(|_| KeepFailure::NotFound)?;
+        let conv = s
+            .receiver
+            .set_auto_keep(conv_id, on)
+            .await
+            .map_err(|_| KeepFailure::Network)?
+            .ok_or(KeepFailure::NotFound)?;
+        s.receiver
+            .commit()
+            .await
+            .map_err(|_| KeepFailure::Network)?;
+        let sink = self.inner.sink.borrow().clone();
+        if let Some(sink) = sink {
+            emit(&sink, &Event::ConversationUpdated { conversation: conv });
+        }
+        Ok(())
     }
 
     /// Send a text; emits the resulting events to the `connect` sink and
@@ -1209,6 +1287,15 @@ where
         }
         self.inner.teardown();
     }
+}
+
+/// Wakes the auto-keep worker of a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepWake {
+    /// The server delivered its queue.
+    QueueEmpty,
+    /// An incoming message queued attachments.
+    Enqueued,
 }
 
 /// Feed provisioning-socket requests to a [`Provisioner`] until the
@@ -1442,6 +1529,420 @@ where
     F: TransportFactory + 'static,
     C: Clock + Clone + 'static,
 {
+    fn store(&self) -> Result<Rc<EncryptedStore<B>>, CoreError> {
+        self.store.borrow().clone().ok_or_else(locked)
+    }
+
+    /// Make buffered writes durable, then run `after` before any other
+    /// commit can start (through the receiver's commit gate when linked).
+    async fn commit_then(
+        &self,
+        store: &EncryptedStore<B>,
+        after: impl FnOnce(),
+    ) -> Result<(), CoreError> {
+        let session = self.session.borrow().clone();
+        match session {
+            Some(s) => s.receiver.commit_then(after).await,
+            None => {
+                store.flush().await?;
+                after();
+                Ok(())
+            }
+        }
+    }
+
+    /// The stored message `msg_id` and its attachment `index`'s size, if
+    /// the UI could have shown that index. Fails with `NotFound` if `stop`
+    /// fired meanwhile.
+    async fn find_attachment(
+        &self,
+        msg_id: &str,
+        index: u32,
+        stop: &Signal,
+    ) -> Result<(Message, usize), AttachmentFailure> {
+        let store = self.store().map_err(|_| AttachmentFailure::NotFound)?;
+        let msg = find_message(&store, msg_id).await;
+        drop(store);
+        if stop.is_set() {
+            return Err(AttachmentFailure::NotFound);
+        }
+        let msg = msg
+            .map_err(|_| AttachmentFailure::Network)?
+            .ok_or(AttachmentFailure::NotFound)?;
+        // Only indices the UI was shown (`MessageView`) exist.
+        let i = usize::try_from(index).map_err(|_| AttachmentFailure::NotFound)?;
+        if i >= msg.attachments.len().min(MAX_ATTACHMENTS_PER_MESSAGE) {
+            return Err(AttachmentFailure::NotFound);
+        }
+        Ok((msg, i))
+    }
+
+    /// See [`Client::open_attachment`].
+    async fn open(self: &Rc<Self>, msg_id: &str, index: u32) -> OpenResult {
+        // A lock at any await below makes this open fail with NotFound.
+        let stop = self.open_stop.borrow().clone();
+        let stale = || stop.is_set();
+        let (msg, i) = self.find_attachment(msg_id, index, &stop).await?;
+        let mut attachments = msg.attachments;
+        let r = attachments.swap_remove(i);
+        drop(attachments);
+
+        let kept = self.kept_read(msg_id, index, &stop).await;
+        if stale() {
+            return Err(AttachmentFailure::NotFound);
+        }
+        if let Some(o) = kept? {
+            return Ok(o);
+        }
+        let key = attachment_id(msg_id, index);
+        let cached = self.open_cache.borrow_mut().get(&key);
+        if let Some(o) = cached {
+            return Ok(o);
+        }
+        if r.size > MAX_ATTACHMENT_BYTES {
+            return Err(AttachmentFailure::TooLarge);
+        }
+        let download = self
+            .pending
+            .borrow_mut()
+            .entry(key.clone())
+            .or_insert_with(|| {
+                self.clone()
+                    .fetch_attachment(key, r, stop.clone())
+                    .boxed_local()
+                    .shared()
+            })
+            .clone();
+        let result = download.await;
+        if stale() {
+            return Err(AttachmentFailure::NotFound);
+        }
+        result
+    }
+
+    /// The kept copy of attachment `index` of `msg_id`, if its index entry
+    /// exists: read chunk by chunk by key (each evicted from the vault
+    /// client's cache right after it was copied out), checked against the
+    /// index's size and SHA-256 (`Damaged` on any mismatch or missing
+    /// chunk). Never touches the CDN.
+    async fn kept_read(
+        &self,
+        msg_id: &str,
+        index: u32,
+        stop: &Signal,
+    ) -> Result<Option<Opened>, AttachmentFailure> {
+        let store = self.store().map_err(|_| AttachmentFailure::NotFound)?;
+        let id = attachment_id(msg_id, index);
+        let rec = kept::get_index(&store, &id)
+            .await
+            .map_err(|_| AttachmentFailure::Network)?;
+        let Some(KeptRecord::V1 {
+            size,
+            chunks,
+            sha256,
+            content_type,
+        }) = rec
+        else {
+            return Ok(None);
+        };
+        let size = usize::try_from(size)
+            .ok()
+            .filter(|&n| n as u64 <= u64::from(MAX_ATTACHMENT_BYTES))
+            .ok_or(AttachmentFailure::Damaged)?;
+        // Exact capacity: the buffer never reallocates, so no stray copies.
+        let mut buf = Zeroizing::new(Vec::with_capacity(size));
+        for n in 0..chunks {
+            if stop.is_set() {
+                return Err(AttachmentFailure::NotFound);
+            }
+            let key = chunk_key(&id, n);
+            let overflow = Cell::new(false);
+            let got = store
+                .get_with(NS_KEPT, &key, |v| {
+                    if buf.len() + v.len() > size {
+                        overflow.set(true);
+                    } else {
+                        buf.extend_from_slice(v);
+                    }
+                    Ok(())
+                })
+                .await;
+            store.evict(NS_KEPT, &key);
+            match got {
+                Ok(Some(())) if !overflow.get() => {}
+                Ok(_) => return Err(AttachmentFailure::Damaged),
+                Err(_) => return Err(AttachmentFailure::Network),
+            }
+        }
+        if buf.len() != size || <[u8; 32]>::from(Sha256::digest(&buf[..])) != sha256 {
+            return Err(AttachmentFailure::Damaged);
+        }
+        Ok(Some(Opened {
+            bytes: Rc::new(buf),
+            content_type,
+        }))
+    }
+
+    /// See [`Client::keep_attachment`].
+    async fn keep(self: &Rc<Self>, msg_id: &str, index: u32) -> Result<(), KeepFailure> {
+        let stop = self.open_stop.borrow().clone();
+        let _keeping = self.keep_lock.lock().await;
+        if stop.is_set() {
+            return Err(KeepFailure::NotFound);
+        }
+        let (msg, i) = self.find_attachment(msg_id, index, &stop).await?;
+        let declared = u64::from(msg.attachments[i].size);
+        let id = attachment_id(msg_id, index);
+        {
+            let store = self.store().map_err(|_| KeepFailure::NotFound)?;
+            let existing = kept::get_index(&store, &id).await;
+            if stop.is_set() {
+                return Err(KeepFailure::NotFound);
+            }
+            if existing.map_err(|_| KeepFailure::Network)?.is_some() {
+                return Ok(());
+            }
+            if declared > u64::from(MAX_ATTACHMENT_BYTES) {
+                return Err(KeepFailure::TooLarge);
+            }
+            let total = kept::total_size(&store).await;
+            if stop.is_set() {
+                return Err(KeepFailure::NotFound);
+            }
+            let total = total.map_err(|_| KeepFailure::Network)?;
+            if total.saturating_add(declared) > self.kept_cap.get() {
+                return Err(KeepFailure::CapReached);
+            }
+        }
+        // No store handle is held during the download.
+        let opened = match self.open(msg_id, index).await {
+            Ok(o) => o,
+            Err(f) => {
+                // Clean up what an earlier, interrupted keep may have left.
+                if !stop.is_set() {
+                    let _ = self.delete_chunks(&id, declared, 0, &stop).await;
+                }
+                return Err(f.into());
+            }
+        };
+        let store = self.store().map_err(|_| KeepFailure::NotFound)?;
+        let bytes = &opened.bytes[..];
+        let chunk = self.kept_chunk.get().max(1);
+        let chunks = chunk_count(bytes.len() as u64, chunk);
+        let mut n = 0u32;
+        for batch in bytes.chunks(chunk * KEPT_CHUNKS_PER_FLUSH) {
+            let mut written = Vec::with_capacity(KEPT_CHUNKS_PER_FLUSH);
+            for part in batch.chunks(chunk) {
+                if stop.is_set() {
+                    return Err(KeepFailure::NotFound);
+                }
+                let key = chunk_key(&id, n);
+                store
+                    .put_encoded(NS_KEPT, &key, part)
+                    .await
+                    .map_err(|_| KeepFailure::Network)?;
+                written.push(key);
+                n += 1;
+            }
+            if stop.is_set() {
+                return Err(KeepFailure::NotFound);
+            }
+            self.commit_then(&store, || {
+                for k in &written {
+                    store.evict(NS_KEPT, k);
+                }
+            })
+            .await
+            .map_err(|_| KeepFailure::Network)?;
+        }
+        let rec = KeptRecord::V1 {
+            size: bytes.len() as u64,
+            chunks,
+            sha256: Sha256::digest(bytes).into(),
+            content_type: opened.content_type.clone(),
+        };
+        drop(opened);
+        if stop.is_set() {
+            return Err(KeepFailure::NotFound);
+        }
+        let rec = rec.encode().map_err(|_| KeepFailure::Network)?;
+        store
+            .put_encoded(NS_KEPT_INDEX, &id, &rec)
+            .await
+            .map_err(|_| KeepFailure::Network)?;
+        if stop.is_set() {
+            return Err(KeepFailure::NotFound);
+        }
+        // Evict every chunk once more (the vault client also retries
+        // evictions after each commit): none may stay cached.
+        self.commit_then(&store, || {
+            for n in 0..chunks {
+                store.evict(NS_KEPT, &chunk_key(&id, n));
+            }
+        })
+        .await
+        .map_err(|_| KeepFailure::Network)?;
+        self.message_updated(&store, &msg).await;
+        Ok(())
+    }
+
+    /// See [`Client::unkeep_attachment`].
+    async fn unkeep(self: &Rc<Self>, msg_id: &str, index: u32) -> Result<(), KeepFailure> {
+        let stop = self.open_stop.borrow().clone();
+        let _keeping = self.keep_lock.lock().await;
+        if stop.is_set() {
+            return Err(KeepFailure::NotFound);
+        }
+        let (msg, i) = self.find_attachment(msg_id, index, &stop).await?;
+        let declared = u64::from(msg.attachments[i].size);
+        let id = attachment_id(msg_id, index);
+        let store = self.store().map_err(|_| KeepFailure::NotFound)?;
+        let rec = kept::get_index(&store, &id).await;
+        if stop.is_set() {
+            return Err(KeepFailure::NotFound);
+        }
+        let had = match rec.map_err(|_| KeepFailure::Network)? {
+            Some(KeptRecord::V1 { chunks, .. }) => chunks,
+            None => 0,
+        };
+        // The index goes first: a crash after it leaves only chunks, which
+        // the next keep or unkeep cleans up.
+        store
+            .delete(NS_KEPT_INDEX, &id)
+            .await
+            .map_err(|_| KeepFailure::Network)?;
+        self.delete_chunks(&id, declared, had, &stop).await?;
+        self.message_updated(&store, &msg).await;
+        Ok(())
+    }
+
+    /// Delete chunks `0..max(had, chunks for declared size)` of `id`, commit
+    /// (with any other buffered write) and evict them.
+    async fn delete_chunks(
+        &self,
+        id: &str,
+        declared: u64,
+        had: u32,
+        stop: &Signal,
+    ) -> Result<(), KeepFailure> {
+        let store = self.store().map_err(|_| KeepFailure::NotFound)?;
+        let n = had.max(chunk_count(declared, self.kept_chunk.get()));
+        for k in 0..n {
+            if stop.is_set() {
+                return Err(KeepFailure::NotFound);
+            }
+            store
+                .delete(NS_KEPT, &chunk_key(id, k))
+                .await
+                .map_err(|_| KeepFailure::Network)?;
+        }
+        if stop.is_set() {
+            return Err(KeepFailure::NotFound);
+        }
+        self.commit_then(&store, || {
+            for k in 0..n {
+                store.evict(NS_KEPT, &chunk_key(id, k));
+            }
+        })
+        .await
+        .map_err(|_| KeepFailure::Network)
+    }
+
+    /// Emit `MessageUpdated` for `msg` with its current `kept` flags (when
+    /// connected).
+    async fn message_updated(&self, store: &EncryptedStore<B>, msg: &Message) {
+        let sink = self.sink.borrow().clone();
+        let Some(sink) = sink else { return };
+        if let Ok(view) = kept::message_view(store, msg).await {
+            emit(&sink, &Event::MessageUpdated { message: view });
+        }
+    }
+
+    /// The auto-keep queue of one connection: started by the first
+    /// `queueEmpty`, worked again on every later wake-up (a new `queueEmpty`
+    /// or an enqueue). Ends when the connection's wake-ups end.
+    async fn keep_worker(
+        self: &Rc<Self>,
+        s: &Session<B>,
+        mut wake: mpsc::UnboundedReceiver<KeepWake>,
+        sink: &EventSink,
+    ) {
+        let mut started = false;
+        // `Network` failures of this connection: retried on the next one.
+        let mut skip = HashSet::new();
+        while let Some(w) = wake.next().await {
+            started |= w == KeepWake::QueueEmpty;
+            while let Ok(w) = wake.try_recv() {
+                started |= w == KeepWake::QueueEmpty;
+            }
+            if started && !self.work_keep_queue(s, &mut skip, sink).await {
+                return;
+            }
+        }
+    }
+
+    /// Keep queued attachments one at a time until none is left to try.
+    /// `false` once locked or the vault failed (stop working).
+    async fn work_keep_queue(
+        self: &Rc<Self>,
+        s: &Session<B>,
+        skip: &mut HashSet<String>,
+        sink: &EventSink,
+    ) -> bool {
+        let stop = self.open_stop.borrow().clone();
+        loop {
+            if stop.is_set() {
+                return false;
+            }
+            let Ok(store) = self.store() else {
+                return false;
+            };
+            let queue = store.list_with(NS_KEEPQ, |_| Ok(())).await;
+            // No store handle is held during a keep.
+            drop(store);
+            let Ok(queue) = queue else {
+                return false;
+            };
+            let Some(id) = queue
+                .into_iter()
+                .map(|(k, _)| k)
+                .find(|k| !skip.contains(k))
+            else {
+                return true;
+            };
+            let drop_entry = match kept::parse_attachment_id(&id) {
+                None => true,
+                Some((msg_id, index)) => match self.keep(msg_id, index).await {
+                    Err(KeepFailure::Network) => {
+                        skip.insert(id.clone());
+                        false
+                    }
+                    Err(KeepFailure::NotFound) if stop.is_set() => return false,
+                    Err(KeepFailure::CapReached) => {
+                        if !s.cap_noticed.replace(true) {
+                            emit(sink, &Event::KeepCapReached);
+                        }
+                        true
+                    }
+                    // Kept, or never keepable (gone, damaged, too large, no
+                    // such message).
+                    _ => true,
+                },
+            };
+            if drop_entry {
+                let Ok(store) = self.store() else {
+                    return false;
+                };
+                if stop.is_set() || store.delete(NS_KEEPQ, &id).await.is_err() {
+                    return false;
+                }
+                if self.commit_then(&store, || {}).await.is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+
     async fn handshake(
         &self,
         t: F::Transport,
@@ -1505,7 +2006,7 @@ where
         r
     }
 
-    async fn run(&self, s: &Rc<Session<B>>, stop: &Signal, sink: &EventSink) {
+    async fn run(self: &Rc<Self>, s: &Rc<Session<B>>, stop: &Signal, sink: &EventSink) {
         let mut backoff = Backoff::new();
         loop {
             match self.connection(s, stop, sink).await {
@@ -1526,7 +2027,12 @@ where
         }
     }
 
-    async fn connection(&self, s: &Rc<Session<B>>, stop: &Signal, sink: &EventSink) -> Conn {
+    async fn connection(
+        self: &Rc<Self>,
+        s: &Rc<Session<B>>,
+        stop: &Signal,
+        sink: &EventSink,
+    ) -> Conn {
         if stop.is_set() {
             return Conn::Stopped;
         }
@@ -1545,10 +2051,13 @@ where
         };
         self.chat.set(Some(chat.clone()));
         let finished = Signal::default();
+        // The keep worker ends once `serve` returned (its sender dropped).
+        let (wake_tx, wake_rx) = mpsc::unbounded();
         let tasks = async {
-            futures::future::join(
+            futures::future::join3(
                 self.after_connect(s, &chat),
-                self.serve(s, &chat, incoming, sink),
+                self.serve(s, &chat, incoming, sink, wake_tx),
+                self.keep_worker(s, wake_rx, sink),
             )
             .await;
             finished.fire();
@@ -1624,6 +2133,7 @@ where
         chat: &Chat,
         mut incoming: IncomingStream,
         sink: &EventSink,
+        wake: mpsc::UnboundedSender<KeepWake>,
     ) {
         let mut carry: Option<IncomingRequest> = None;
         loop {
@@ -1635,7 +2145,7 @@ where
                 },
             };
             if !is_message(&req) {
-                self.other_push(chat, &req, sink).await;
+                self.other_push(chat, &req, sink, &wake).await;
                 continue;
             }
             let started = self.clock.now_ms();
@@ -1676,6 +2186,9 @@ where
                 if s.receiver.commit().await.is_err() {
                     return;
                 }
+                if s.receiver.take_keep_enqueued() {
+                    let _ = wake.unbounded_send(KeepWake::Enqueued);
+                }
                 for e in &events {
                     emit(sink, e);
                 }
@@ -1689,11 +2202,18 @@ where
         }
     }
 
-    async fn other_push(&self, chat: &Chat, req: &IncomingRequest, sink: &EventSink) {
+    async fn other_push(
+        &self,
+        chat: &Chat,
+        req: &IncomingRequest,
+        sink: &EventSink,
+        wake: &mpsc::UnboundedSender<KeepWake>,
+    ) {
         match (req.verb.as_str(), req.path.as_str()) {
             ("PUT", "/api/v1/queue/empty") => {
                 let _ = chat.respond(req.id, 200).await;
                 sink(QUEUE_EMPTY.into());
+                let _ = wake.unbounded_send(KeepWake::QueueEmpty);
             }
             _ => {
                 let _ = chat.respond(req.id, 200).await;
@@ -1901,7 +2421,7 @@ where
     /// behind. Anything that writes (pre-key refresh, ...) runs after
     /// `Active`, from `connect`/`start_linking`.
     async fn activate(&self, backend: RemoteBackend) -> Result<(), String> {
-        let store = Rc::new(EncryptedStore::transparent(VaultKv(backend)));
+        let store = Rc::new(EncryptedStore::transparent(VaultKv::new(backend)));
         *self.store.borrow_mut() = Some(store.clone());
         match store.get::<StoredAccount>(NS, K_ACCOUNT).await {
             Ok(Some(stored)) => match Session::new(store, &stored, self.chat.clone()) {

@@ -353,6 +353,14 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         }
     }
 
+    /// Drop the backend's in-memory copy of (`ns`, `key`) (see
+    /// [`KvBackend::evict`]); the stored record stays.
+    pub fn evict(&self, ns: &str, key: &str) {
+        if let Ok(pk) = self.physical_key(ns, key) {
+            self.backend.evict(&pk);
+        }
+    }
+
     /// Make earlier writes durable (a vault commit for the remote backend;
     /// local backends write through).
     pub async fn flush(&self) -> Result<(), CoreError> {
