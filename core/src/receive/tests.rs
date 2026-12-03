@@ -1110,14 +1110,14 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
         assert!(up[0].attachments.is_empty());
 
         // Rewritten as MessageRecord::V1 (M1 fields kept, received_ts = ts).
-        let stored = us
+        let raw = us
             .store
-            .get::<crate::model::MessageRecord>(&format!("msg/{}", b.aci()), &id)
+            .get_with(&format!("msg/{}", b.aci()), &id, |v| Ok(v.to_vec()))
             .await
+            .unwrap()
             .unwrap();
-        let Some(crate::model::MessageRecord::V1(m)) = stored else {
-            panic!("not V1: {stored:?}");
-        };
+        assert_eq!(raw[0], 1, "V1 tag");
+        let crate::model::MessageRecord::V1(m) = crate::model::MessageRecord::decode(&raw).unwrap();
         assert_eq!(
             (m.ts, m.received_ts, m.status, m.outgoing),
             (T0, T0, MessageStatus::Delivered, true)

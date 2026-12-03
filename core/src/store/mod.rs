@@ -260,6 +260,26 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         self.backend.put(&pk, &blob).await
     }
 
+    /// Store a value that is already postcard-encoded (`value` is written
+    /// as the value bytes, not wrapped again): for types that are encoded by
+    /// their own code instead of a `Serialize` impl. Reads back with
+    /// [`get_with`](Self::get_with) / [`list_with`](Self::list_with).
+    pub async fn put_encoded(&self, ns: &str, key: &str, value: &[u8]) -> Result<(), CoreError> {
+        let pk = self.physical_key(ns, key)?;
+        let blob = match &self.mode {
+            Mode::Transparent => Zeroizing::new(value.to_vec()),
+            Mode::Sealed(keys) => {
+                // postcard `(key, value)` = postcard(key) ‖ value bytes.
+                let n = postcard::experimental::serialized_size(&key).map_err(storage)?;
+                let mut plain = Zeroizing::new(vec![0u8; n + value.len()]);
+                postcard::to_slice(&key, &mut plain[..n]).map_err(storage)?;
+                plain[n..].copy_from_slice(value);
+                Zeroizing::new(crypto::seal(&keys.enc, &pk, &plain)?)
+            }
+        };
+        self.backend.put(&pk, &blob).await
+    }
+
     /// Store only if the key is absent (atomic in the backend). Returns whether
     /// the value was written.
     pub async fn put_if_absent<T: Serialize>(

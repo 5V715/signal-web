@@ -52,8 +52,8 @@
 use crate::CoreError;
 use crate::account::Account;
 use crate::model::{
-    Conversation, ConversationKind, Event, Message, MessageStatus, MessageView, RecordV1,
-    decode_conversation, decode_message,
+    Conversation, ConversationKind, Event, Message, MessageStatus, MessageView,
+    decode_conversation, decode_message, encode_conversation, encode_message,
 };
 #[cfg(doc)]
 use crate::model::{ConversationRecord, MessageRecord};
@@ -104,21 +104,13 @@ pub(crate) fn msg_ns(conv_id: &str) -> String {
     format!("msg/{conv_id}")
 }
 
-fn record_err(e: postcard::Error) -> CoreError {
-    CoreError::Storage(format!("record: {e}"))
-}
-
 /// The stored message `id` of conversation `conv_id`.
 pub(crate) async fn get_message<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     conv_id: &str,
     id: &str,
 ) -> Result<Option<Message>, CoreError> {
-    store
-        .get_with(&msg_ns(conv_id), id, |b| {
-            decode_message(b).map_err(record_err)
-        })
-        .await
+    store.get_with(&msg_ns(conv_id), id, decode_message).await
 }
 
 /// Store `m` (as `MessageRecord::V1`) under its conversation and id.
@@ -126,7 +118,9 @@ pub(crate) async fn put_message<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
 ) -> Result<(), CoreError> {
-    store.put(&msg_ns(&m.conv_id), &m.id, &RecordV1(m)).await
+    store
+        .put_encoded(&msg_ns(&m.conv_id), &m.id, &encode_message(m)?)
+        .await
 }
 
 /// All stored messages of `conv_id` (unordered).
@@ -135,7 +129,7 @@ pub(crate) async fn list_messages<B: KvBackend + Clone>(
     conv_id: &str,
 ) -> Result<Vec<Message>, CoreError> {
     Ok(store
-        .list_with(&msg_ns(conv_id), |b| decode_message(b).map_err(record_err))
+        .list_with(&msg_ns(conv_id), decode_message)
         .await?
         .into_iter()
         .map(|(_, m)| m)
@@ -146,9 +140,7 @@ pub(crate) async fn get_conversation<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     id: &str,
 ) -> Result<Option<Conversation>, CoreError> {
-    store
-        .get_with(NS_CONV, id, |b| decode_conversation(b).map_err(record_err))
-        .await
+    store.get_with(NS_CONV, id, decode_conversation).await
 }
 
 /// Store `c` (as `ConversationRecord::V1`) under its id.
@@ -156,7 +148,9 @@ pub(crate) async fn put_conversation<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     c: &Conversation,
 ) -> Result<(), CoreError> {
-    store.put(NS_CONV, &c.id, &RecordV1(c)).await
+    store
+        .put_encoded(NS_CONV, &c.id, &encode_conversation(c)?)
+        .await
 }
 
 /// All stored conversations (unordered).
@@ -164,7 +158,7 @@ pub(crate) async fn list_conversations<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
 ) -> Result<Vec<Conversation>, CoreError> {
     Ok(store
-        .list_with(NS_CONV, |b| decode_conversation(b).map_err(record_err))
+        .list_with(NS_CONV, decode_conversation)
         .await?
         .into_iter()
         .map(|(_, c)| c)
