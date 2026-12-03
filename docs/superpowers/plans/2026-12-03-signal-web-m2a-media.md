@@ -165,3 +165,32 @@ Reviewer checks: each claim has a source; the sources are Signal's own repos at 
 - [ ] Document: media load on demand, what is persisted (pointer + preview metadata), the CDN window from the fact sheet and "kept" as the only way past it, the kept cap, image types shown, size limit.
 - [ ] Full CI-equivalent local run: core tests, wasm build, `ui` tests, `web` tests, bundle build (`scripts/bundle.sh`), as in `ci.yml`. Commit.
 - [ ] Push the branch; open a PR into `main` (owner merges).
+
+### Task 12: Dark mode (added 2026-12-04, owner: "Dark mode can go in 0.1.0")
+
+**Spec:** `docs/superpowers/specs/2026-12-04-dark-mode-design.md`.
+
+**Files:** `ui/src/renderer/renderer.css`, `ui/src/shell.css` (and `web/` page CSS if it has
+colours), `ui/src/renderer/{main,render}.ts`, `ui/src/shell-app.ts`, `ui/src/protocol.ts`,
+`ui/src/worker-logic.ts`, `core/src/model.rs` (ThemeRecord), `core/src/client.rs`,
+`core/src/wasm/mod.rs`, `ui/src/core/signal_web_core.d.ts`; tests in `core/src/client/tests.rs`,
+`ui/test/{protocol,render,shell,worker}.test.mjs`.
+
+**Interfaces:**
+- Core: `Client::theme() -> ThemeMode` (default System when absent), `Client::set_theme(mode)`
+  persisting `settings/theme` as `ThemeRecord::V1`; WASM `getTheme(): Promise<"system"|"light"|"dark">`,
+  `setTheme(mode)`.
+- `RendererAction` += `{ t: "setTheme"; mode: "system"|"light"|"dark" }`; `ViewUpdate` +=
+  `{ t: "theme"; mode: "light"|"dark"; setting: "system"|"light"|"dark" }`.
+- Shell: computes the effective theme (setting, or `matchMedia('(prefers-color-scheme: dark)')`
+  with a change listener), sets `data-theme` + `color-scheme` on its own `<html>` and sends
+  `theme` to the renderer on mount and on every change; before unlock and after lock: system.
+
+- [ ] Tests: core `theme_defaults_to_system`, `set_theme_persists_versioned_record`,
+  `theme_record_rejects_unknown_version`; ui `system theme follows prefers-color-scheme changes`,
+  `stored dark overrides a light system`, `lock falls back to system theme`,
+  `renderer applies theme updates`, parser cases for the new messages; contrast check
+  (a small test computing WCAG ratios for the main text/background pairs of both palettes).
+- [ ] Implement; QR stays dark-on-light; `npm run build && npm test`, `scripts/check-sinks.sh`,
+  core tests, clippy, fmt.
+- [ ] Commit.
