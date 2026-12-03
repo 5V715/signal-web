@@ -532,16 +532,22 @@ impl<B: KvBackend + Clone> Session<B> {
 }
 
 /// One-shot broadcast flag with async waiters.
+///
+/// Each pending [`Self::wait`] future holds one waker slot, replaced on every
+/// poll and removed when the future is dropped, so a long-lived signal that
+/// is raced against many reads keeps at most one waker per live waiter.
 #[derive(Default)]
 struct Signal {
     set: Cell<bool>,
-    wakers: RefCell<Vec<Waker>>,
+    next_slot: Cell<u64>,
+    wakers: RefCell<HashMap<u64, Waker>>,
 }
 
 impl Signal {
     fn fire(&self) {
         self.set.set(true);
-        for w in self.wakers.borrow_mut().drain(..) {
+        let wakers = std::mem::take(&mut *self.wakers.borrow_mut());
+        for (_, w) in wakers {
             w.wake();
         }
     }
@@ -550,16 +556,47 @@ impl Signal {
         self.set.get()
     }
 
-    async fn wait(&self) {
-        futures::future::poll_fn(|cx| {
-            if self.set.get() {
-                Poll::Ready(())
-            } else {
-                self.wakers.borrow_mut().push(cx.waker().clone());
-                Poll::Pending
+    fn wait(&self) -> SignalWait<'_> {
+        let slot = self.next_slot.get();
+        self.next_slot.set(slot.wrapping_add(1));
+        SignalWait { signal: self, slot }
+    }
+
+    #[cfg(test)]
+    fn waker_count(&self) -> usize {
+        self.wakers.borrow().len()
+    }
+}
+
+/// Future of [`Signal::wait`]; frees its waker slot when dropped.
+struct SignalWait<'a> {
+    signal: &'a Signal,
+    slot: u64,
+}
+
+impl Future for SignalWait<'_> {
+    type Output = ();
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+        if self.signal.set.get() {
+            self.signal.wakers.borrow_mut().remove(&self.slot);
+            return Poll::Ready(());
+        }
+        let mut wakers = self.signal.wakers.borrow_mut();
+        match wakers.get_mut(&self.slot) {
+            Some(w) if w.will_wake(cx.waker()) => {}
+            Some(w) => w.clone_from(cx.waker()),
+            None => {
+                wakers.insert(self.slot, cx.waker().clone());
             }
-        })
-        .await;
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for SignalWait<'_> {
+    fn drop(&mut self) {
+        self.signal.wakers.borrow_mut().remove(&self.slot);
     }
 }
 
@@ -638,8 +675,9 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         self.clear_open_cache();
     }
 
-    /// Forget every decrypted attachment and in-flight download (callers
-    /// that still hold an [`Opened`] or await a download keep theirs).
+    /// Forget every decrypted attachment and end every open in progress:
+    /// opens (including callers awaiting a shared download) fail with
+    /// `NotFound`. Callers that already hold an [`Opened`] keep it.
     fn clear_open_cache(&self) {
         let old = std::mem::take(&mut *self.open_stop.borrow_mut());
         old.fire();

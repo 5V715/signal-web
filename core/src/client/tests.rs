@@ -1677,3 +1677,62 @@ fn failure_codes_are_fixed_strings() {
         ["gone", "network", "damaged", "tooLarge", "notFound"]
     );
 }
+
+#[test]
+fn signal_wait_does_not_accumulate_wakers() {
+    use std::task::Context;
+    let signal = Signal::default();
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut a = Box::pin(signal.wait());
+    let mut b = Box::pin(signal.wait());
+    for _ in 0..1000 {
+        assert!(a.as_mut().poll(&mut cx).is_pending());
+        assert!(b.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(signal.waker_count(), 2);
+    // Waiters that go away (as in `unless_stopped` after each read) free
+    // their slot.
+    for _ in 0..1000 {
+        let mut w = Box::pin(signal.wait());
+        assert!(w.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(signal.waker_count(), 2);
+    drop(b);
+    assert_eq!(signal.waker_count(), 1);
+    signal.fire();
+    assert_eq!(signal.waker_count(), 0);
+    assert!(a.as_mut().poll(&mut cx).is_ready());
+    assert!(Box::pin(signal.wait()).as_mut().poll(&mut cx).is_ready());
+    assert_eq!(signal.waker_count(), 0);
+}
+
+#[test]
+fn open_after_relock_and_unlock_is_not_stopped() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"one"]));
+    pool.run_until(client.open_attachment(&id, 0)).unwrap();
+    pool.run_until(client.lock());
+    let again = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    again.set_test_roots(e.roots());
+    let opened = pool.run_until(again.open_attachment(&id, 0)).unwrap();
+    assert_eq!(&**opened.bytes, b"one");
+    assert_eq!(cdn_opens(&e.world), 2);
+    // Locking and opening again on the relocked handle: NotFound, and the
+    // unlocked one is unaffected (a fresh epoch per client and per lock).
+    pool.run_until(client.lock());
+    assert_eq!(
+        pool.run_until(client.open_attachment(&id, 0)).unwrap_err(),
+        AttachmentFailure::NotFound
+    );
+    assert!(pool.run_until(again.open_attachment(&id, 0)).is_ok());
+    assert_eq!(cdn_opens(&e.world), 2);
+}
