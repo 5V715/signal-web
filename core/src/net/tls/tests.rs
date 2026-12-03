@@ -185,7 +185,7 @@ fn signal_root_parses() {
     let store = signal_root_store().unwrap();
     assert_eq!(store.roots.len(), 2);
     assert!(TlsStream::new("chat.signal.org", Roots::Signal).is_ok());
-    assert!(TlsStream::new("cdn.signal.org", Roots::Public).is_ok());
+    assert!(TlsStream::new("cdn.signal.org", Roots::Signal).is_ok());
 }
 
 #[test]
@@ -225,6 +225,20 @@ fn close_notify_vs_truncation() {
     assert!(c.read_app().is_err(), "and stay an error");
 }
 
+/// Owner decision D1: the CDN hosts verify against Signal's root, never public CAs.
+#[test]
+fn cdn_hosts_use_signal_root() {
+    for h in ["cdn.signal.org", "cdn2.signal.org", "cdn3.signal.org"] {
+        let roots = roots_for_host(h).unwrap_or_else(|| panic!("{h} must be allowed"));
+        let store = roots.store().unwrap();
+        assert_eq!(
+            store.roots.len(),
+            2,
+            "{h}: exactly Signal's two pinned roots"
+        );
+    }
+}
+
 #[test]
 fn roots_for_host_mapping() {
     assert!(matches!(
@@ -236,7 +250,7 @@ fn roots_for_host_mapping() {
         Some(Roots::Signal)
     ));
     for h in ["cdn.signal.org", "cdn2.signal.org", "cdn3.signal.org"] {
-        assert!(matches!(roots_for_host(h), Some(Roots::Public)), "{h}");
+        assert!(matches!(roots_for_host(h), Some(Roots::Signal)), "{h}");
     }
     for h in [
         "signal.org",

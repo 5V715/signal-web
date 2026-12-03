@@ -345,6 +345,7 @@ Each entry lists the fact, what the design or plan assumed, and the impact.
   tunnel approach: a direct browser `fetch()` to the CDN could never work, so the
   CSP `connect-src` for CDN hosts in the design is moot (the renderer stays
   `connect-src 'none'`; only the relay tunnel is used).
+- **Resolved 2026-12-03: owner chose Signal's root.** `roots_for_host` maps the CDN hosts to `Roots::Signal`; `Roots::Public` and the `webpki-roots` dependency were removed from core.
 - **Per the brief: stop and ask the owner before Task 3.** The change is small (one match
   arm plus a test) but it contradicts a stated plan constraint.
 

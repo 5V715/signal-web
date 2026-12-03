@@ -4,7 +4,7 @@
 
 **Goal:** Received images and files show up in signal-web as tiles that load, decrypt and display on demand from Signal's CDN, with an optional "keep" into the vault, after the Signal facts the whole M2/M3 design leans on are verified.
 
-**Architecture:** The core worker persists each attachment's pointer inside its (now versioned) message record. On open, it fetches the ciphertext over the existing relay tunnel (TLS in WASM, public roots for the CDN hosts), checks digest and MAC, decrypts, and hands the plaintext bytes (transferred, not copied) via the shell to the sandboxed renderer. The renderer makes a blob URL and revokes it when the view closes. Kept media are stored as chunked plaintext in the vault. A new `evict` in vault-client keeps those chunks out of the browser's RAM cache.
+**Architecture:** The core worker persists each attachment's pointer inside its (now versioned) message record. On open, it fetches the ciphertext over the existing relay tunnel (TLS in WASM, Signal's pinned root for the CDN hosts), checks digest and MAC, decrypts, and hands the plaintext bytes (transferred, not copied) via the shell to the sandboxed renderer. The renderer makes a blob URL and revokes it when the view closes. Kept media are stored as chunked plaintext in the vault. A new `evict` in vault-client keeps those chunks out of the browser's RAM cache.
 
 **Tech Stack:** existing: Rust core (libsignal v0.108.1, rustls, prost, `aes` 0.8 + `cbc`, `hmac`, `sha2`), wasm-bindgen, TypeScript UI (tsc only); vault crates pinned by git rev.
 
@@ -15,7 +15,7 @@
 - License AGPL-3.0-only (signal-web), MIT (vault).
 - Attachment key, digest, CDN id/key and CDN number **never leave the core worker**. The UI JSON carries a view type without them (`AttachmentView`). `model.rs` keeps its rule: "None of them carries key material" applies to everything serialized to the UI.
 - No plaintext media in IndexedDB, Cache Storage, `localStorage`, service worker, logs, or blob URLs that outlive the view. Plaintext exists only in worker memory (bounded cache), in transit between compartments (transferred `ArrayBuffer`), in the renderer while shown, and in the vault when kept.
-- Relay host allowlist and TLS roots are unchanged: `cdn.signal.org`, `cdn2.signal.org`, `cdn3.signal.org` already use `Roots::Public` (`core/src/net/tls.rs::roots_for_host`). No new hosts in this plan; renderer CSP stays `img-src blob:` / `connect-src 'none'`.
+- Relay host allowlist is unchanged; TLS roots change per D1 (owner decision 2026-12-03): `cdn.signal.org`, `cdn2.signal.org`, `cdn3.signal.org` map to `Roots::Signal` (`core/src/net/tls.rs::roots_for_host`), and `Roots::Public` is removed. No new hosts in this plan; renderer CSP stays `img-src blob:` / `connect-src 'none'`.
 - Image types decoded in the renderer: exactly `image/jpeg`, `image/png`, `image/gif`, `image/webp`. Everything else (including `image/svg+xml`, HEIC) is "Save" only.
 - Limits (owner to confirm at plan review; constants, one place each):
   - `MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024` (plaintext `size` from the pointer; larger → "too large", never downloaded);
