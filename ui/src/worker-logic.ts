@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Core worker logic, independent of the wasm module so it can be tested with
-// a fake core. This compartment alone holds keys, the encrypted store and
+// a fake core. This compartment alone holds keys, the vault session and
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  LIMITS, parseConversation, parseMessage, parseShellCommand, parseWorkerEvent,
-  type Conversation, type Message, type ShellCommand, type WorkerEvent,
+  LIMITS, isSas, parseConversation, parseMessage, parseShellCommand, parseWorkerEvent,
+  type CloseReason, type Conversation, type Message, type ShellCommand, type WorkerEvent,
 } from "./protocol.js";
 
-/** The JS API of core/src/wasm/mod.rs `Client` (an unlocked handle). */
+/** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
 export interface CoreClient {
   isLinked(): Promise<boolean>;
   startLinking(deviceName: string, onUrl: (url: string) => void): Promise<void>;
@@ -17,18 +17,53 @@ export interface CoreClient {
   messages(convId: string, beforeTs: number, limit: number): Promise<string>;
   sendText(convId: string, text: string): Promise<string>;
   lock(): Promise<void>;
+  /** The user saw the same code on the phone; rejects before the code was shown. */
+  confirmSas(): Promise<void>;
+  /**
+   * The user cancelled the code comparison; the session closes with "denied" (cancel wins
+   * until "active"). Rejects once the session is active or closed (nothing changes).
+   */
+  cancelPairing(): Promise<void>;
   free?(): void;
 }
 
-/** Static side of the core module (`Client.*` and `qrMatrix`). */
+/** Vault session states reported by `Client.pair`. */
+export type PairState = "pairing" | "awaitingApproval" | "active" | "closed";
+
+/** Static side of the core module (`Client.pair` and `qrMatrix`). */
 export interface CoreModule {
-  isInitialized(): Promise<boolean>;
-  create(relayUrl: string, passphrase: string): Promise<CoreClient>;
-  unlock(relayUrl: string, passphrase: string): Promise<CoreClient>;
+  /**
+   * Pair with a vault through the relay. `pageOrigin` is this page's
+   * `location.origin`: the vault must have been created for app "signal-web"
+   * at it (else "closed" with reason "wrong app"). Resolves at once with the
+   * handle; the session runs in the background and reports through the
+   * callbacks (`reason` accompanies "closed"). Nothing is persisted in the browser.
+   */
+  pair(
+    relayOrigin: string,
+    pageOrigin: string,
+    deviceName: string,
+    onOffer: (qrText: string) => void,
+    onSas: (sas: string) => void,
+    onState: (state: PairState, reason?: string) => void,
+  ): Promise<CoreClient>;
   qrMatrix(text: string): Promise<{ size: number; modules: Uint8Array }>;
 }
 
+/** Device name shown on the phone for the pairing. */
+const DEVICE_NAME = "signal-web (browser)";
+
 export const PAGE_SIZE = 50;
+
+/** Core close reason text -> the fixed set the UI has text for. */
+export function closeReason(reason: string | undefined): CloseReason {
+  if (reason === undefined) return "failed";
+  if (reason === "locked") return "locked";
+  if (reason === "denied") return "denied";
+  if (reason === "wrong app") return "wrongApp"; // vault-client CloseReason::WrongApp
+  if (reason.startsWith("terminated")) return "terminated";
+  return "failed";
+}
 
 function errMessage(e: unknown): string {
   const m = e instanceof Error ? e.message : String(e);
@@ -72,25 +107,58 @@ export function qrRows(size: number, modules: Uint8Array): boolean[][] {
  * Start the worker state machine. Returns the handler for raw incoming
  * messages (validated with parseShellCommand; invalid ones are dropped).
  */
-export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: WorkerEvent) => void):
+export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: string,
+  postRaw: (e: WorkerEvent) => void):
   (data: unknown) => Promise<void> {
   // Validate our own output too: the shell would drop it anyway.
   const post = (e: WorkerEvent): void => {
     const ok = parseWorkerEvent(e);
     if (ok) postRaw(ok);
   };
-  const fail = (where: "unlock" | "link" | "send" | "core", e: unknown): void => {
+  const fail = (where: "link" | "send" | "core", e: unknown): void => {
     const message = errMessage(e);
-    post({ t: "error", where, code: message === "bad passphrase" ? "badPassphrase" : "failed", message });
+    post({ t: "error", where, code: "failed", message });
   };
 
   let client: CoreClient | null = null;
-  let unlocking = false;
-  let lockRequested = false; // lock arrived while unlocking: honour it once unlock resolves
+  /** The client between `pair()` and "active": the one a code decision goes to. */
+  let pairing: CoreClient | null = null;
+  let starting = false;
+  let lockRequested = false; // lock arrived while pairing was starting: honour it once the handle exists
   let generation = 0; // bumps on lock/unlink: late results of an old client are dropped
   // Generation whose client is linking (null: none). A link abandoned by
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
+
+  let rejectPair: ((e: Error) => void) | null = null;
+  let abortReason: CloseReason = "locked"; // reported when a start-up abort (lock / bad SAS) wins
+
+  /** Back to the pair screen: the UI drops everything it showed, then explains why. */
+  const postClosed = (reason: CloseReason): void => {
+    post({ t: "state", state: "pair" });
+    post({ t: "pairState", state: "closed", reason });
+  };
+
+  /** End the vault session of `c` from our side (lock, unlinked) and report it. */
+  async function dropClient(c: CoreClient, reason: CloseReason): Promise<void> {
+    if (client === c) client = null;
+    if (pairing === c) pairing = null;
+    generation++;
+    linkingGen = null;
+    // Clear the screen first: the lock can take seconds (goodbye, loop teardown).
+    postClosed(reason);
+    rejectPair?.(new Error(reason)); // settle a pending pair handler
+    rejectPair = null;
+    await c.lock().catch(() => {}); // dropping the handle below stops the loop anyway
+    c.free?.();
+  }
+
+  /** Protocol error while pairing: close the session (the handle may not exist yet). */
+  const closeBy = (c: CoreClient | undefined, gen: number, reason: CloseReason): void => {
+    if (gen !== generation) return;
+    if (c && client === c) void dropClient(c, reason);
+    else { lockRequested = true; abortReason = reason; }
+  };
 
   const postMessages = (convId: string, raw: unknown, append: boolean): void => {
     if (!Array.isArray(raw)) return;
@@ -126,12 +194,8 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
       case "unlinked": {
         // The core wiped the local store.
         const c = client;
-        client = null;
-        generation++;
-        linkingGen = null;
-        void c?.lock().catch(() => {}).finally(() => c.free?.());
         post({ t: "unlinked" });
-        post({ t: "state", state: "create" });
+        if (c) void dropClient(c, "locked"); // closes the vault session
         return;
       }
       default:
@@ -168,30 +232,97 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
 
   async function handle(cmd: ShellCommand): Promise<void> {
     switch (cmd.t) {
-      case "unlock": {
-        if (client || unlocking) return;
-        unlocking = true;
+      case "pair": {
+        if (client || starting) return;
+        starting = true;
         lockRequested = false;
-        let c: CoreClient;
+        abortReason = "locked";
+        const gen = ++generation;
+        let ready!: { res: () => void; rej: (e: Error) => void };
+        const active = new Promise<void>((res, rej) => { ready = { res, rej }; });
+        rejectPair = ready.rej;
+        active.catch(() => {}); // settled before anyone awaits it (lock during start): not unhandled
+        let c: CoreClient | undefined;
         try {
-          c = cmd.create ? await core.create(relayUrl, cmd.passphrase) : await core.unlock(relayUrl, cmd.passphrase);
-        } catch (e) {
-          fail("unlock", e);
+          c = await core.pair(
+            relayUrl,
+            pageOrigin,
+            DEVICE_NAME,
+            (text) => {
+              core.qrMatrix(text).then(
+                (q) => { if (gen === generation) post({ t: "pairOffer", size: q.size, modules: qrRows(q.size, q.modules) }); },
+                () => { if (gen === generation) closeBy(c, gen, "failed"); },
+              );
+            },
+            (sas) => {
+              if (gen !== generation) return;
+              if (typeof sas === "string" && isSas(sas)) post({ t: "pairSas", sas });
+              else closeBy(c, gen, "failed"); // malformed code: protocol error
+            },
+            (state, reason) => {
+              if (gen !== generation) return;
+              if (state === "pairing" || state === "awaitingApproval") post({ t: "pairState", state });
+              else if (state === "active") ready.res();
+              else if (state === "closed") {
+                ready.rej(new Error(reason ?? "closed"));
+                if (client === c && c) {
+                  // The vault session ended: cache and keys are gone.
+                  client = null;
+                  generation++;
+                  linkingGen = null;
+                  c.free?.();
+                  postClosed(closeReason(reason));
+                }
+              }
+            },
+          );
+        } catch {
+          if (gen === generation) postClosed("failed");
           return;
         } finally {
-          unlocking = false;
+          starting = false;
         }
+        if (gen !== generation) return;
         if (lockRequested) {
           lockRequested = false;
+          generation++;
           await c.lock().catch(() => {});
           c.free?.();
-          post({ t: "state", state: "unlock" });
+          postClosed(abortReason);
           return;
         }
         client = c;
-        const gen = ++generation;
+        pairing = c;
+        try {
+          await active;
+        } catch (e) {
+          if (gen === generation) {
+            // Denied, cancelled or failed before the vault approved.
+            client = null;
+            generation++;
+            c.free?.();
+            postClosed(closeReason(e instanceof Error ? e.message : undefined));
+          }
+          return;
+        } finally {
+          if (pairing === c) pairing = null;
+        }
+        if (gen !== generation) return;
         if (await c.isLinked()) await goOnline(c, gen);
         else if (gen === generation) post({ t: "state", state: "link" });
+        return;
+      }
+      case "confirmSas":
+      case "cancelPairing": {
+        // Only for the session still comparing codes (not yet active).
+        const c = pairing;
+        if (!c) return;
+        try {
+          await (cmd.t === "confirmSas" ? c.confirmSas() : c.cancelPairing());
+        } catch {
+          // Refused (no code yet, already cancelled, already active or closed): the
+          // session reports its state; nothing to do here.
+        }
         return;
       }
       case "startLinking": {
@@ -252,24 +383,18 @@ export function startWorker(core: CoreModule, relayUrl: string, postRaw: (e: Wor
         return;
       }
       case "lock": {
-        if (unlocking) lockRequested = true;
+        if (starting) lockRequested = true;
         const c = client;
         if (!c) return;
-        client = null;
-        generation++;
-        linkingGen = null;
-        await c.lock().catch(() => {}); // dropping the handle below stops the loop anyway
-        c.free?.();
-        post({ t: "state", state: "unlock" });
+        await dropClient(c, "locked");
         return;
       }
     }
   }
 
-  void core.isInitialized().then(
-    (init) => post({ t: "state", state: init ? "unlock" : "create" }),
-    (e) => fail("core", e),
-  );
+  // Nothing is stored in the browser: start at the pair screen and pair at once.
+  post({ t: "state", state: "pair" });
+  void handle({ t: "pair" });
 
   return async (data: unknown) => {
     const cmd = parseShellCommand(data);

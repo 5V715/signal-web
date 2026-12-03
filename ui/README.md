@@ -24,5 +24,5 @@ The tests run in node with linkedom. Before a release, check the following in cu
 2. The renderer CSP is enforced: inline script and style hashes match, `connect-src 'none'` and `webrtc 'block'` apply, and `require-trusted-types-for 'script'` holds (Chrome).
 3. The shell's Trusted Types policy `signal-web-srcdoc` is allowed by the shell CSP, so the iframe mounts.
 4. Port handover, the module Worker and the wasm load all work under COOP `same-origin` / COEP `require-corp`.
-5. Unlock/Create, Send (button click and Enter) and the link dialog work. The renderer must not use `<form>`, because the sandbox lacks `allow-forms`.
+5. Pairing (QR, code comparison, waiting, disconnected/retry), Send (button click and Enter) and the link dialog work. The renderer must not use `<form>`, because the sandbox lacks `allow-forms`.
 6. A second tab shows "open in another tab". A tampered `sw.js` update shows the integrity alert and locks the client.

@@ -89,9 +89,10 @@ self.addEventListener("message", (event) => {
       const cur = await ready();
       const staged = await loadRelease({ ...deps(), which: "staged" }).catch(() => null);
       const buf = (u8) => u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
-      port.postMessage({ current: buf(cur.manifestBytes), staged: staged ? buf(staged.manifestBytes) : null });
+      const refusal = (await meta.get()).refusal ?? null;
+      port.postMessage({ current: buf(cur.manifestBytes), staged: staged ? buf(staged.manifestBytes) : null, refusal });
     } catch {
-      port.postMessage({ current: null, staged: null });
+      port.postMessage({ current: null, staged: null, refusal: null });
     }
   })());
 });

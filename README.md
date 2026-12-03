@@ -2,8 +2,9 @@
 
 A browser-based Signal client in the spirit of web.whatsapp.com. It links to an
 existing Signal account as a *linked device*, like Signal Desktop. Everything
-secret (identity keys, sessions, messages) is decrypted and stored only in the
-browser, encrypted at rest under your passphrase. The code the browser runs is
+secret (identity keys, sessions, messages) is decrypted only in the browser;
+nothing is stored there: the state lives in a vault on your phone (the vault app)
+that the browser pairs with. The code the browser runs is
 signed offline by the owner, and installed clients refuse builds that are not
 signed by the pinned key.
 
@@ -22,7 +23,11 @@ audited.
   if `manifest.json` verifies and every file matches its hash. It then serves
   every app response from that verified cache, with the response headers (CSP,
   COOP/COEP, Permissions-Policy) taken from the signed manifest. Updates must be
-  signed and carry a higher version.
+  signed by the same key and carry a higher version. Images CI builds from `main`
+  are signed with a throwaway key and say so in the signed manifest (channel
+  `ci-ephemeral`, version 0): the page shows an "UNRELEASED CI BUILD" banner,
+  and a browser never switches between such a build, another one, or an owner
+  release without clearing the site's data.
 - **Compartments.** The keys, store and network live in a dedicated Worker
   (wasm). Untrusted message text is rendered only in a sandboxed `srcdoc` iframe
   with an opaque origin, `connect-src 'none'` and `textContent`-only rendering.
@@ -46,7 +51,7 @@ audited.
  │                                                                ├ rustls (pinned CA)
  │                                                                ├ HTTP/1.1 + WebSocket
  │                                                                ├ Signal chat protocol
- │                                                                └ encrypted store → IndexedDB
+ │                                                                └ vault session (no local storage)
  │                       WebSocket (binary frames = raw TLS records)    │
  └───────────────────────────────┬───────────────────────────────────────┘
                                  ▼
@@ -62,22 +67,31 @@ audited.
 | `relay/` | WebSocket-to-TCP relay and static file server |
 | `tools/signer/` | Offline release signer: `keygen`, `manifest`, `sign`, `verify` |
 | `scripts/bundle.sh` | Assembles `dist/` and its manifest |
-| `Dockerfile` | Multi-arch image (7 platforms): static relay + signed bundle, `FROM scratch` |
+| `Dockerfile` | Multi-arch image (amd64, arm64, arm/v7): static relay + signed bundle, `FROM scratch` |
 
 ## Run it
 
-On a Raspberry Pi or any Linux host with Docker. Images are built for amd64, arm64, arm/v7, arm/v6
-(Pi Zero/1), 386, ppc64le and riscv64; s390x is not supported:
+On a Raspberry Pi or any Linux host with Docker. Images are built for amd64,
+arm64 and arm/v7 (Raspberry Pi 2 to 5):
 
 ```sh
-docker run -d -p 127.0.0.1:8080:8080 --restart unless-stopped ghcr.io/5v715/signal-web
+docker run -d -p 127.0.0.1:8080:8080 --restart unless-stopped \
+  -e RELAY_TRUST_PROXY=true -e RELAY_ALLOWED_ORIGINS=https://signal.example.org \
+  ghcr.io/5v715/signal-web:v1
 ```
 
-Put an HTTPS reverse proxy (e.g. Caddy) in front of it: browsers allow service
-workers only on HTTPS origins and `localhost`. Then open the origin, choose a
-passphrase and scan the QR code with Signal on your phone (*Settings → Linked
-devices*). See [docs/RELEASE.md](docs/RELEASE.md#3-run-on-a-raspberry-pi) for the
-proxy setup and the relay's environment variables.
+`RELAY_ALLOWED_ORIGINS` is required: the page origin(s) you serve the app from
+(comma-separated; `https://`, or `http://` only for `localhost`, `127.0.0.1`,
+`[::1]`). Without it, or with an invalid entry, the relay refuses to start and
+says why; browsers from any other origin cannot open a tunnel or a vault
+mailbox. Put an HTTPS reverse proxy (e.g. Caddy) in front of it: browsers allow
+service workers only on HTTPS origins and `localhost`. Then open the origin,
+pair the page with your vault (the vault phone app), and scan the QR code with
+Signal on your phone (*Settings → Linked devices*).
+[docs/DEPLOY.md](docs/DEPLOY.md) has the image tags (release tags are
+owner-signed; `main` builds are not), digest pinning, the reverse proxy
+examples, every environment variable and the step-by-step pairing with the
+vault app.
 
 ## Build locally
 
@@ -93,8 +107,31 @@ scripts/check-sinks.sh
 cargo run -p signer -- keygen keys/release   # once; never commit keys/release.key
 scripts/bundle.sh dist 1                     # build dist/ + manifest.json
 cargo run -p signer -- sign dist keys/release.key
-RELAY_STATIC_DIR=dist cargo run -p relay     # http://localhost:8080
+RELAY_STATIC_DIR=dist RELAY_ALLOWED_ORIGINS=http://localhost:8080 \
+  cargo run -p relay                         # http://localhost:8080
 ```
+
+Open exactly the origin you allowed: `http://127.0.0.1:8080` is a different
+origin and the relay refuses its tunnels (list both if you use both).
+
+### Test vault
+
+The browser stores nothing; it pairs with a vault (repository `5V715/vault`:
+the phone app, see [docs/DEPLOY.md](docs/DEPLOY.md#use-it-with-the-vault-phone-app)).
+For a test vault on your laptop, create a container bound to signal-web at the
+origin you open the app from, then serve it with `vault-dev` and paste the
+pairing text from the QR code:
+
+```sh
+vaultctl --dir ~/vault init --app signal-web --origin http://localhost:8080
+vault-dev serve --dir ~/vault --pair "vault-pair:v1:..."
+```
+
+The origin must be exactly the page's origin (`https://host[:port]`;
+`http://` only for `localhost`, `127.0.0.1`, `[::1]`), otherwise the browser
+reports "This vault belongs to a different app or address." Vaults created
+before vault v1 (with any signal-web before vault `d668f37` was pinned) cannot
+be opened any more: create a new one. Details: [docs/vault/README.md](docs/vault/README.md).
 
 Releases (tag → CI-built dist → offline signature → image) are described in
 [docs/RELEASE.md](docs/RELEASE.md), including the browser checks that must pass

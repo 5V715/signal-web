@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The client over the vault protocol (`vault-client`): signal-web's relay
+//! with the mounted `vault-mailbox` and a `vault-server` in process (tokio
+//! worker threads), the fake Signal server from the parent module, and the
+//! single-threaded client on a `LocalPool` with real time.
+//!
+//! These are the vault tests that need Signal (linking, receiving, sending,
+//! the commit gate). The Signal-free pairing tests live in `vault-client`
+//! (`tests/session.rs` in 5V715/vault).
+
+use super::vaultkit::{
+    ACTIVATION, Stack, TEST_ORIGIN, TestMailboxes, TokioClock, eventually, run, sever_all,
+};
+use super::*;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex as StdMutex};
+use vault_server::EndReason;
+
+type VC = Client<VaultKv, Factory, TokioClock>;
+
+struct V {
+    pool: LocalPool,
+    e: Env,
+    st: Stack,
+}
+
+fn venv() -> V {
+    let (pool, e) = env();
+    V {
+        pool,
+        e,
+        st: Stack::new(),
+    }
+}
+
+/// What one paired client reported.
+#[derive(Clone, Default)]
+struct Seen {
+    states: Rc<RefCell<Vec<PairState>>>,
+    sas: Rc<RefCell<Vec<String>>>,
+    offers: Rc<RefCell<Vec<String>>>,
+    /// How the vault's side of this session ended (set once it finished,
+    /// including the compaction that may follow).
+    vault_ended: Arc<StdMutex<Option<EndReason>>>,
+}
+
+impl Seen {
+    fn has(&self, s: &PairState) -> bool {
+        self.states.borrow().contains(s)
+    }
+    fn vault_end(&self) -> Option<EndReason> {
+        *self.vault_ended.lock().unwrap()
+    }
+    fn closed(&self) -> Option<String> {
+        self.states.borrow().iter().find_map(|s| match s {
+            PairState::Closed(r) => Some(r.clone()),
+            _ => None,
+        })
+    }
+}
+
+impl V {
+    fn new_client(&mut self, ping_ms: u64) -> (VC, Seen) {
+        let seen = Seen::default();
+        let st_url = self.st.origin();
+        let scan = {
+            let rt = self.st.rt.handle().clone();
+            let server = self.st.server.clone();
+            let ended = seen.vault_ended.clone();
+            move |qr: &str| {
+                let offer = vault_proto::PairOffer::from_qr(qr).unwrap();
+                let server = server.clone();
+                let ended = ended.clone();
+                rt.spawn(async move {
+                    let reason = match server.serve_offer(offer).await {
+                        Ok(h) => h.finished().await,
+                        Err(_) => EndReason::Internal,
+                    };
+                    *ended.lock().unwrap() = Some(reason);
+                });
+            }
+        };
+        let cb = PairCallbacks {
+            on_offer: {
+                let o = seen.offers.clone();
+                Rc::new(move |qr: &str| {
+                    o.borrow_mut().push(qr.to_string());
+                    scan(qr);
+                })
+            },
+            on_sas: {
+                let o = seen.sas.clone();
+                Rc::new(move |s: &str| o.borrow_mut().push(s.to_string()))
+            },
+            on_state: {
+                let o = seen.states.clone();
+                Rc::new(move |s| o.borrow_mut().push(s))
+            },
+        };
+        let (client, fut) = Client::pair_with(
+            self.e.factory.clone(),
+            TestMailboxes,
+            TokioClock,
+            &st_url,
+            TEST_ORIGIN,
+            "My Browser",
+            cb,
+            ping_ms,
+        )
+        .unwrap();
+        client.set_test_roots(self.e.roots());
+        self.pool.spawner().spawn_local(fut).unwrap();
+        (client, seen)
+    }
+
+    /// Pair, confirm the code locally once shown, and wait for Active.
+    fn pair(&mut self) -> (VC, Seen) {
+        let (c, seen) = self.new_client(vault_client::PING_INTERVAL_MS);
+        self.confirm_and_wait_active(&c, &seen);
+        (c, seen)
+    }
+
+    /// The user clicks "Codes match" once the code is shown; wait for Active.
+    fn confirm_and_wait_active(&mut self, c: &VC, seen: &Seen) {
+        let s = seen.clone();
+        run(
+            &mut self.pool,
+            &self.st,
+            eventually("sas shown", move || !s.sas.borrow().is_empty()),
+        );
+        c.confirm_sas().unwrap();
+        let s = seen.clone();
+        run(
+            &mut self.pool,
+            &self.st,
+            eventually("active", move || s.has(&PairState::Active)),
+        );
+    }
+}
+
+/// The link flow of `link()` over an already active vault client.
+async fn link_vault(e: &Env, client: &VC) -> Phone {
+    let phone = Phone::new();
+    *e.world.our_identity.borrow_mut() =
+        Some(STANDARD_NO_PAD.encode(phone.aci_identity.identity_key().serialize()));
+    *e.world.link_answer.borrow_mut() = Some((
+        200,
+        json!({"uuid": phone.aci.service_id_string(),
+               "pni": uuid::Uuid::from_bytes(phone.pni_bytes).to_string(),
+               "deviceId": OUR_DEVICE}),
+    ));
+    let (tx, rx) = mpsc::unbounded();
+    *e.world.envelopes.borrow_mut() = Some(rx);
+    assert!(!client.is_linked());
+    let on_url = |u: &str| {
+        tx.unbounded_send(phone.envelope_for(u)).unwrap();
+    };
+    client.start_linking("My Browser", &on_url).await.unwrap();
+    phone
+}
+
+type Connected = (
+    mpsc::UnboundedSender<WebSocketRequestMessage>,
+    Rc<RefCell<Vec<Value>>>,
+    Rc<Cell<bool>>,
+);
+
+/// Connect the Signal loop with a push channel; returns (push sender, events, done).
+fn connect_vault(v: &mut V, client: &VC) -> Connected {
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *v.e.world.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let done = spawn_run(&v.pool, client.connect(sink).unwrap());
+    (push_tx, events, done)
+}
+
+fn push_msg(tx: &mpsc::UnboundedSender<WebSocketRequestMessage>, id: u64, body: Vec<u8>) {
+    tx.unbounded_send(WebSocketRequestMessage {
+        verb: Some("PUT".into()),
+        path: Some("/api/v1/message".into()),
+        body: Some(body),
+        headers: vec![format!("X-Signal-Timestamp:{}", T0 + 20)],
+        id: Some(id),
+    })
+    .unwrap();
+}
+
+fn added(events: &Rc<RefCell<Vec<Value>>>, body: &str) -> bool {
+    events
+        .borrow()
+        .iter()
+        .any(|e| e["type"] == "messageAdded" && e["message"]["body"] == body)
+}
+
+#[test]
+fn link_and_receive_through_vault() {
+    let mut v = venv();
+    let w = v.e.world.clone();
+    let (c1, seen) = v.pair();
+    assert_eq!(
+        *seen.states.borrow(),
+        vec![
+            PairState::Pairing,
+            PairState::AwaitingApproval,
+            PairState::Active
+        ]
+    );
+    // The phone was shown the same SAS and the device name.
+    let calls = v.st.approver.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![("My Browser".to_string(), seen.sas.borrow()[0].clone())]
+    );
+    assert_eq!(
+        *v.st.approver.bindings.lock().unwrap(),
+        vec![(APP_ID.to_string(), TEST_ORIGIN.to_string())],
+        "the vault was asked for signal-web at the page origin"
+    );
+    assert!(seen.offers.borrow()[0].starts_with("vault-pair:v1:"));
+
+    let phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    assert!(c1.is_linked());
+    // Next session: the account is in the vault, nothing local.
+    run(&mut v.pool, &v.st, c1.lock());
+    assert_eq!(seen.closed().as_deref(), Some("locked"));
+
+    let (c2, _s2) = v.pair();
+    assert!(c2.is_linked(), "account loaded from the vault");
+    let (push, events, done) = connect_vault(&mut v, &c2);
+    let alice = run(&mut v.pool, &v.st, Alice::new());
+    let env_bytes = run(
+        &mut v.pool,
+        &v.st,
+        alice.message_to(&w, &phone, "hello via vault", T0 + 10),
+    );
+    push_msg(&push, 4242, env_bytes);
+    let (w2, ev2) = (w.clone(), events.clone());
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("ack + event", move || {
+            !w2.acks.borrow().is_empty() && added(&ev2, "hello via vault")
+        }),
+    );
+    assert_eq!(*w.acks.borrow(), vec![(4242, 200)]);
+
+    // Everything is in the vault: a third session sees the conversation.
+    run(&mut v.pool, &v.st, c2.lock());
+    assert!(
+        done.get() || {
+            v.pool.run_until_stalled();
+            done.get()
+        }
+    );
+    let (c3, _s3) = v.pair();
+    let alice_id = alice.aci.service_id_string();
+    let msgs: Value = serde_json::from_str(
+        &run(&mut v.pool, &v.st, c3.messages(&alice_id, u64::MAX, 10)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(msgs[0]["body"], "hello via vault");
+}
+
+#[test]
+fn ack_only_after_vault_commit() {
+    let mut v = venv();
+    let w = v.e.world.clone();
+    let (c1, _s) = v.pair();
+    let phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    let (push, events, _done) = connect_vault(&mut v, &c1);
+    let alice = run(&mut v.pool, &v.st, Alice::new());
+    let env_bytes = run(
+        &mut v.pool,
+        &v.st,
+        alice.message_to(&w, &phone, "held", T0 + 10),
+    );
+    let started = v.st.knobs.writes_started.load(Ordering::SeqCst);
+    v.st.knobs.hold.store(true, Ordering::SeqCst);
+    push_msg(&push, 7, env_bytes);
+    let knobs = v.st.knobs.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("commit reached the vault", move || {
+            knobs.writes_started.load(Ordering::SeqCst) > started
+        }),
+    );
+    // The commit is stuck: no ack, no event, however long we wait.
+    run(&mut v.pool, &v.st, async {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    });
+    assert!(
+        w.acks.borrow().is_empty(),
+        "acked before the vault committed"
+    );
+    assert!(!added(&events, "held"));
+    v.st.knobs.hold.store(false, Ordering::SeqCst);
+    let w2 = w.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("ack after commit", move || !w2.acks.borrow().is_empty()),
+    );
+    assert_eq!(*w.acks.borrow(), vec![(7, 200)]);
+    assert!(added(&events, "held"));
+}
+
+#[test]
+fn drop_mid_session_discards_pending_and_redelivers() {
+    let mut v = venv();
+    let w = v.e.world.clone();
+    let (c1, seen1) = v.pair();
+    let phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    let (push, events, _done) = connect_vault(&mut v, &c1);
+    let alice = run(&mut v.pool, &v.st, Alice::new());
+    let env_bytes = run(
+        &mut v.pool,
+        &v.st,
+        alice.message_to(&w, &phone, "redeliver me", T0 + 10),
+    );
+    let backend = c1.remote_backend().unwrap();
+    let started = v.st.knobs.writes_started.load(Ordering::SeqCst);
+    v.st.knobs.hold.store(true, Ordering::SeqCst);
+    push_msg(&push, 9, env_bytes.clone());
+    let knobs = v.st.knobs.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("commit started", move || {
+            knobs.writes_started.load(Ordering::SeqCst) > started
+        }),
+    );
+    // The network drops mid-commit; the vault's commit then fails, so
+    // nothing of this message is durable anywhere.
+    sever_all();
+    let s = seen1.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("closed", move || s.closed().is_some()),
+    );
+    v.st.knobs.fail.store(true, Ordering::SeqCst);
+    v.st.knobs.hold.store(false, Ordering::SeqCst);
+    assert_eq!(seen1.closed().as_deref(), Some("disconnected"));
+    assert!(w.acks.borrow().is_empty());
+    assert!(!added(&events, "redeliver me"));
+    assert_eq!(backend.sizes(), (0, 0), "cache and pending writes dropped");
+    assert!(run(&mut v.pool, &v.st, backend.get(b"anything")).is_err());
+    assert!(run(&mut v.pool, &v.st, c1.conversations()).is_err());
+    // Give the vault time to run (and fail) the held commit.
+    run(&mut v.pool, &v.st, async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    });
+    v.st.knobs.fail.store(false, Ordering::SeqCst);
+
+    // A new session; the server redelivers the unacked envelope.
+    let (c2, _s2) = v.pair();
+    assert!(c2.is_linked());
+    let (push2, events2, _done2) = connect_vault(&mut v, &c2);
+    push_msg(&push2, 10, env_bytes);
+    let (w2, ev2) = (w.clone(), events2.clone());
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("redelivery handled", move || {
+            !w2.acks.borrow().is_empty() && added(&ev2, "redeliver me")
+        }),
+    );
+    assert_eq!(*w.acks.borrow(), vec![(10, 200)]);
+}
+
+#[test]
+fn cache_dropped_on_lock() {
+    let mut v = venv();
+    let (c1, seen) = v.pair();
+    let _phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    let backend = c1.remote_backend().unwrap();
+    assert!(backend.sizes().0 > 0, "linking filled the cache");
+    let (_push, _events, done) = connect_vault(&mut v, &c1);
+    run(&mut v.pool, &v.st, c1.lock());
+    v.pool.run_until_stalled();
+    assert!(done.get(), "Signal loop stopped");
+    assert_eq!(seen.closed().as_deref(), Some("locked"));
+    assert_eq!(backend.sizes(), (0, 0));
+    assert!(run(&mut v.pool, &v.st, backend.get(b"k")).is_err());
+    assert!(run(&mut v.pool, &v.st, c1.conversations()).is_err());
+    assert!(c1.connect(Rc::new(|_| {})).is_err());
+}
+
+#[test]
+fn no_local_persistence() {
+    // The browser build only knows the vault-backed backend: no IndexedDB, no
+    // in-memory store, no passphrase in its API.
+    let wasm = [
+        include_str!("../../wasm/mod.rs"),
+        include_str!("../../wasm/transport.rs"),
+        include_str!("../../store/vault.rs"),
+    ]
+    .concat();
+    for banned in [
+        "IdbBackend",
+        "MemoryBackend",
+        "indexedDB",
+        "localStorage",
+        "sessionStorage",
+        "passphrase",
+        "Passphrase",
+    ] {
+        assert!(!wasm.contains(banned), "wasm layer mentions {banned}");
+    }
+    assert!(wasm.contains("Client<VaultKv, WsFactory, WebClock>"));
+    assert!(wasm.contains("vault_client::wasm::WsFactory"));
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(!dir.join("js/idb.js").exists());
+    assert!(!dir.join("src/wasm/idb.rs").exists());
+    // The only constructors of a Client for the browser path are `pair`.
+    let client = include_str!("../../client.rs");
+    let prod = client.split("#[cfg(test)]\nmod tests;").next().unwrap();
+    for ctor in ["pub async fn create(", "pub async fn unlock("] {
+        let at = prod.find(ctor).expect("constructor exists");
+        assert!(
+            prod[..at].trim_end().ends_with("#[cfg(test)]"),
+            "{ctor} must be test-only"
+        );
+    }
+}
+
+#[test]
+fn commit_failure_prevents_send() {
+    use crate::send::tests::Remote;
+    let mut v = venv();
+    let w = v.e.world.clone();
+    let (c1, seen1) = v.pair();
+    let _phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    let (_push, _events, _done) = connect_vault(&mut v, &c1);
+    let bob = random_aci().service_id_string();
+    let remote = run(&mut v.pool, &v.st, Remote::new(&[1]));
+    w.recipients
+        .borrow_mut()
+        .insert(bob.clone(), remote.keys_json(None));
+    let sends = |w: &World| w.requests_to("PUT", &format!("/v1/messages/{bob}")).len();
+    let connected = |w: Rc<World>, n: usize| {
+        eventually("signal connected", move || {
+            w.requests_to("GET", "/v2/keys?identity=aci").len() >= n
+        })
+    };
+    run(&mut v.pool, &v.st, connected(w.clone(), 1));
+
+    // The vault cannot commit: the ratchet step is not durable, so nothing
+    // may leave the device.
+    v.st.knobs.fail.store(true, Ordering::SeqCst);
+    let r = run(&mut v.pool, &v.st, c1.send_text(&bob, "lost?"));
+    assert!(r.is_err(), "send must fail when the commit fails: {r:?}");
+    assert_eq!(sends(&w), 0, "no ciphertext reached Signal");
+    let s = seen1.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("closed", move || s.closed().is_some()),
+    );
+
+    // A fresh session starts from the committed state and sends fine.
+    v.st.knobs.fail.store(false, Ordering::SeqCst);
+    let (c2, _s2) = v.pair();
+    let (_p2, _e2, _d2) = connect_vault(&mut v, &c2);
+    run(&mut v.pool, &v.st, connected(w.clone(), 2));
+    let out: Value =
+        serde_json::from_str(&run(&mut v.pool, &v.st, c2.send_text(&bob, "second try")).unwrap())
+            .unwrap();
+    assert!(out["persistError"].is_null(), "{out}");
+    assert_eq!(sends(&w), 1);
+}
+
+/// A flush from another task must not commit a half-handled envelope: while an
+/// envelope is being handled (here: held inside the store), commits wait.
+#[test]
+fn concurrent_send_during_receive_does_not_commit_partial_envelope() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    let alice = pool.run_until(Alice::new());
+    let env_bytes = pool.run_until(alice.message_to(&w, &phone, "half", T0 + 10));
+    // Hold the `unprocessed` plaintext record of that envelope: the ratchet has
+    // advanced, the record is not written yet.
+    let key = format!("{}.1.{}", alice.aci.service_id_string(), T0 + 10);
+    let phys = client
+        .store()
+        .unwrap()
+        .physical_key_for_test(crate::receive::NS_UNPROCESSED, &key);
+    *e.backend.gate.watch.borrow_mut() = Some((phys, 0));
+    let flushes_before = e.backend.flushes.get();
+    push_tx
+        .unbounded_send(WebSocketRequestMessage {
+            verb: Some("PUT".into()),
+            path: Some("/api/v1/message".into()),
+            body: Some(env_bytes),
+            headers: vec![format!("X-Signal-Timestamp:{}", T0 + 20)],
+            id: Some(55),
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get(), "envelope handling is suspended");
+
+    // Another task commits meanwhile (e.g. a send finishing, a PNI pre-key
+    // upload): it holds no identity lock, so only the commit gate stops it.
+    let sent: Rc<RefCell<Option<Result<(), CoreError>>>> = Rc::default();
+    let (session, s2) = (client.session().unwrap(), sent.clone());
+    pool.spawner()
+        .spawn_local(async move { *s2.borrow_mut() = Some(session.receiver.commit().await) })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(sent.borrow().is_none(), "commit waits for the envelope");
+    assert_eq!(
+        e.backend.flushes.get(),
+        flushes_before,
+        "no commit while an envelope is half handled"
+    );
+    assert!(w.acks.borrow().is_empty());
+
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    assert!(matches!(&*sent.borrow(), Some(Ok(_))));
+    assert!(e.backend.flushes.get() > flushes_before);
+    assert_eq!(*w.acks.borrow(), vec![(55, 200)]);
+}
+
+impl V {
+    /// Wait until the vault's side of `seen`'s session ended (after any
+    /// compaction), and return how.
+    fn wait_vault_end(&mut self, seen: &Seen) -> EndReason {
+        let s = seen.clone();
+        run(
+            &mut self.pool,
+            &self.st,
+            eventually("vault session ended", move || s.vault_end().is_some()),
+        );
+        seen.vault_end().unwrap()
+    }
+
+    /// A linked account in the vault, its session ended on both sides.
+    fn linked_vault(&mut self) {
+        let (c1, s1) = self.pair();
+        let _phone = run(&mut self.pool, &self.st, link_vault(&self.e, &c1));
+        run(&mut self.pool, &self.st, c1.lock());
+        assert_eq!(s1.closed().as_deref(), Some("locked"));
+        self.wait_vault_end(&s1);
+    }
+
+    /// (storage writes and deletes so far, high-water mark of the vault).
+    fn vault_snapshot(&mut self) -> (usize, Option<vault_container::engine::HighWater>) {
+        let server = self.st.server.clone();
+        let hw = self
+            .st
+            .rt
+            .block_on(async move { server.high_water().await });
+        (self.st.knobs.mutations(), hw)
+    }
+}
+
+#[test]
+fn wrong_app_maps_to_closed_reason() {
+    assert_eq!(
+        pair_state(SessionState::Closed(vault_client::CloseReason::WrongApp)),
+        PairState::Closed("wrong app".into()),
+        "the text the worker maps to `wrongApp`"
+    );
+    // A vault created for another app, and one for signal-web at another origin.
+    for st in [
+        Stack::bound_to("other-app", TEST_ORIGIN),
+        Stack::bound_to(APP_ID, "https://other.example"),
+    ] {
+        let (pool, e) = env();
+        let mut v = V { pool, e, st };
+        let before = v.vault_snapshot();
+        let (c, seen) = v.new_client(vault_client::PING_INTERVAL_MS);
+        let s = seen.clone();
+        run(
+            &mut v.pool,
+            &v.st,
+            eventually("closed", move || s.closed().is_some()),
+        );
+        assert_eq!(seen.closed().as_deref(), Some("wrong app"));
+        assert!(!seen.has(&PairState::Active));
+        assert_eq!(v.wait_vault_end(&seen), EndReason::WrongApp);
+        assert!(
+            v.st.approver.calls.lock().unwrap().is_empty(),
+            "nobody was asked"
+        );
+        assert!(c.remote_backend().is_none());
+        assert!(!c.is_linked());
+        assert!(c.cancel_pairing().is_err(), "nothing left to cancel");
+        assert_eq!(v.vault_snapshot(), before, "the vault did no work");
+    }
+}
+
+#[test]
+fn on_activate_is_read_only() {
+    let mut v = venv();
+    v.linked_vault();
+    let before = v.vault_snapshot();
+    let (c2, s2) = v.new_client(vault_client::PING_INTERVAL_MS);
+    v.confirm_and_wait_active(&c2, &s2);
+    assert!(c2.is_linked(), "the account was loaded during activation");
+    assert_eq!(
+        c2.remote_backend().unwrap().sizes().1,
+        0,
+        "activation buffered no write"
+    );
+    assert_eq!(
+        v.vault_snapshot(),
+        before,
+        "activation wrote or committed nothing"
+    );
+}
+
+#[test]
+fn cancel_during_activation_leaves_no_new_data() {
+    let mut v = venv();
+    v.linked_vault();
+    let before = v.vault_snapshot();
+    ACTIVATION.with(|a| {
+        a.entered.set(false);
+        a.hold.set(true);
+    });
+    let (c2, s2) = v.new_client(vault_client::PING_INTERVAL_MS);
+    let s = s2.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("sas shown", move || !s.sas.borrow().is_empty()),
+    );
+    c2.confirm_sas().unwrap();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("activation running", || {
+            ACTIVATION.with(|a| a.entered.get())
+        }),
+    );
+    // Both sides approved, the account is loaded, Active is not reported yet.
+    assert!(!s2.has(&PairState::Active));
+    c2.cancel_pairing().unwrap();
+    ACTIVATION.with(|a| a.hold.set(false));
+    let s = s2.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("closed", move || s.closed().is_some()),
+    );
+    assert_eq!(s2.closed().as_deref(), Some("denied"));
+    assert!(!s2.has(&PairState::Active), "cancel won");
+    v.wait_vault_end(&s2);
+    assert!(!c2.is_linked(), "the loaded account was dropped");
+    assert!(c2.remote_backend().is_none());
+    // A cancel after the close is refused (vault-client: Err once Closed) and
+    // changes nothing.
+    assert!(c2.cancel_pairing().is_err(), "nothing left to cancel");
+    assert_eq!(
+        s2.states.borrow().last(),
+        Some(&PairState::Closed("denied".into()))
+    );
+    assert_eq!(v.vault_snapshot(), before, "no new data in the vault");
+    // The vault still serves the account.
+    let (c3, _s3) = v.pair();
+    assert!(c3.is_linked());
+}

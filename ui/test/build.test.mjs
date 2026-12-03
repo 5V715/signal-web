@@ -107,38 +107,27 @@ test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
   }
 });
 
-test("renderer_passphrase_leaves_input_once", async () => {
+test("renderer_retry_posts_one_action_and_asks_for_a_new_code", async () => {
   const r = bootRenderer();
   try {
     r.deliver(r.parent, [r.ch.port2]);
-    r.ch.port1.postMessage({ t: "screen", screen: "create" });
+    const send = (u) => r.ch.port1.postMessage(u);
+    send({ t: "screen", screen: "pair" });
+    send({ t: "pairSas", sas: "123456" });
     await tick();
-    const [p1, p2] = r.document.querySelectorAll("input[type=password]");
-    p1.value = "correct horse";
-    p2.value = "correct horse";
-    r.document.querySelector("button.primary").dispatchEvent(new r.window.Event("click"));
+    assert.ok(r.document.body.textContent.includes("123456"));
+    assert.equal(r.document.querySelectorAll("input").length, 0, "no inputs on the pair screen");
+    send({ t: "pairSas", sas: "12345x" }); // invalid: ignored, never rendered
     await tick();
-    assert.deepEqual(r.actions, [{ t: "submitPassphrase", value: "correct horse" }]);
-    assert.equal(p1.value, "");
-    assert.equal(p2.value, "");
-    r.ch.port1.postMessage({ t: "error", where: "unlock", code: "badPassphrase", message: "bad passphrase" });
+    assert.ok(!r.document.body.textContent.includes("12345x"));
+    send({ t: "pairState", state: "closed", reason: "terminated" });
     await tick();
-    assert.match(r.document.querySelector("[role=alert]").textContent, /Wrong passphrase/);
-    // mismatch never leaves the renderer
-    p1.value = "correct horse";
-    p2.value = "correct horsf";
-    r.document.querySelector("button.primary").dispatchEvent(new r.window.Event("click"));
+    const btn = [...r.document.querySelectorAll("button")].find((b) => b.textContent === "Connect again");
+    btn.dispatchEvent(new r.window.Event("click"));
+    btn.dispatchEvent(new r.window.Event("click"));
     await tick();
-    assert.equal(r.actions.length, 1);
-    // Enter in the field submits too (re-enabled after the error above)
-    p1.value = "correct horse";
-    p2.value = "correct horse";
-    const enter = new r.window.Event("keydown");
-    enter.key = "Enter";
-    p2.dispatchEvent(enter);
-    await tick();
-    assert.deepEqual(r.actions.at(-1), { t: "submitPassphrase", value: "correct horse" });
-    assert.equal(r.actions.length, 2);
+    assert.deepEqual(r.actions, [{ t: "retryPair" }]);
+    assert.match(r.document.body.textContent, /Connect to your vault/);
   } finally {
     r.close();
   }
@@ -170,7 +159,7 @@ test("renderer_creates_no_forms", async () => {
   try {
     r.deliver(r.parent, [r.ch.port2]);
     const send = (u) => r.ch.port1.postMessage(u);
-    for (const screen of ["create", "unlock", "link", "chats"]) {
+    for (const screen of ["pair", "link", "chats"]) {
       send({ t: "screen", screen });
       if (screen === "chats") {
         send({ t: "conversations", items: [{ id: "c1", kind: "direct", title: "A", lastTs: 1, unread: 0 }] });

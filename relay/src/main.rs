@@ -27,7 +27,8 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    tracing::info!(%addr, "relay listening");
+    let addr = listener.local_addr().unwrap_or(addr);
+    tracing::info!(%addr, allowed_origins = ?cfg.allowed_origins, "relay listening");
     relay::serve(listener, Arc::new(cfg), shutdown_signal()).await;
     tracing::info!("relay stopped");
 }

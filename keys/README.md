@@ -14,4 +14,8 @@ the app then accepts only bundles signed with the matching private key.
 Move it offline (for example to an encrypted USB stick) and keep a backup. If you
 lose it, you cannot ship updates to installed clients. If it leaks, anyone who can
 serve your origin can push code to your users. Rotating the key needs a new pinned
-`sw.js`, which existing installs treat as an unverified update (see docs/RELEASE.md).
+`sw.js`. Existing installs refuse a build from another signer, whatever its
+version (the install is bound to the signer's fingerprint), so every user has to
+clear the site's data and pair the vault again (see docs/RELEASE.md). The page
+warns about the new signer and tells users not to clear data unless they trust
+it, so announce a key change outside the site before you ship it.

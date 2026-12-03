@@ -10,8 +10,15 @@
 // ignored. This file is inlined into the renderer, so it must stay
 // dependency-free.
 
-export type Screen = "unlock" | "create" | "link" | "chats" | "otherTab" | "integrityAlert";
-export type CoreState = "unlock" | "create" | "link" | "chats";
+export type Screen = "pair" | "link" | "chats" | "otherTab" | "integrityAlert";
+export type CoreState = "pair" | "link" | "chats";
+/**
+ * Why a vault session ended; the renderer shows fixed text per reason (core text is never forwarded).
+ * "wrongApp": the vault was created for another app or page origin and refused the session.
+ */
+export type CloseReason = "terminated" | "denied" | "locked" | "failed" | "wrongApp";
+/** Pairing progress reported by the worker ("active" is `state: chats|link`). */
+export type PairProgress = "pairing" | "awaitingApproval";
 export type MessageStatus = "received" | "sent" | "delivered" | "read" | "failed";
 
 /** Mirrors core/src/model.rs `Conversation` (JSON, camelCase). */
@@ -39,16 +46,26 @@ export type RendererAction =
   | { t: "sendText"; convId: string; text: string }
   | { t: "loadMore"; convId: string; before: number }
   | { t: "openLink"; url: string }
-  | { t: "submitPassphrase"; value: string }
+  | { t: "retryPair" }
+  /** Compare screen: the phone shows the same code ("Codes match"). */
+  | { t: "confirmSas" }
+  /** Compare screen: the codes differ or the phone shows none ("Cancel"). */
+  | { t: "cancelPairing" }
   | { t: "startLinking"; deviceName?: string }
   | { t: "lock" };
 
-export type ErrorWhere = "unlock" | "link" | "send" | "core";
-export type ErrorCode = "badPassphrase" | "failed";
+export type ErrorWhere = "link" | "send" | "core";
+export type ErrorCode = "failed";
 
 export type ViewUpdate =
   | { t: "screen"; screen: Screen }
   | { t: "qr"; size: number; modules: boolean[][] }
+  /** The pairing offer for the phone to scan (QR modules; the offer text stays in the worker). */
+  | { t: "pairOffer"; size: number; modules: boolean[][] }
+  /** Short authentication string: exactly 6 ASCII digits, shown as text. */
+  | { t: "pairSas"; sas: string }
+  | { t: "pairState"; state: PairProgress }
+  | { t: "pairState"; state: "closed"; reason: CloseReason }
   | { t: "conversations"; items: Conversation[] }
   /** Upsert by message id into `convId`; `append` = live/new (scroll to end), else older history. */
   | { t: "messages"; convId: string; items: Message[]; append: boolean }
@@ -56,15 +73,27 @@ export type ViewUpdate =
   | { t: "error"; where: ErrorWhere; code: ErrorCode; message: string }
   | { t: "identityChanged"; convId: string }
   | { t: "connection"; state: "connecting" | "online" | "offline" }
-  | { t: "release"; version: number }
+  | { t: "release"; version: number; channel: Channel; signer: string }
+  /**
+   * An update was refused and this tab keeps the installed build. "mismatch": the
+   * service worker recorded a validly signed build from another signer/channel
+   * (`channel`/`signer` are the offered build's); "failed": any other install
+   * failure (network, storage, verification).
+   */
+  | ({ t: "buildRefused" } & BuildRefusal)
   /** Shell-issued, fixed-text notice for the current screen (never worker data). */
   | { t: "notice"; notice: Notice };
 
 /** "unlinked": the primary removed this device; the local store was wiped. */
 export type Notice = "unlinked";
 
+/** Who signed the running bundle: the owner (`release`) or CI with a throwaway key (`ci-ephemeral`). */
+/** Why an update was refused; see ViewUpdate "buildRefused". */
+export type BuildRefusal = { kind: "failed" } | { kind: "mismatch"; channel: Channel; signer: string };
+export type Channel = "release" | "ci-ephemeral";
+
 type Forwarded = Extract<ViewUpdate, {
-  t: "qr" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection";
+  t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection";
 }>;
 
 export type WorkerEvent =
@@ -73,7 +102,9 @@ export type WorkerEvent =
   | Forwarded;
 
 export type ShellCommand =
-  | { t: "unlock"; passphrase: string; create: boolean }
+  | { t: "pair" }
+  | { t: "confirmSas" }
+  | { t: "cancelPairing" }
   | { t: "startLinking"; deviceName: string }
   | { t: "openConversation"; convId: string }
   | { t: "loadMore"; convId: string; before: number }
@@ -87,7 +118,7 @@ export const LIMITS = Object.freeze({
   body: 1024 * 1024,
   sendText: 64 * 1024,
   url: 4096,
-  passphrase: 1024,
+  sas: 6,
   deviceName: 64,
   message: 2048,
   conversations: 10000,
@@ -150,12 +181,21 @@ function list<T>(o: Rec, k: string, max: number, item: (x: unknown) => T | null)
   return out;
 }
 
-const SCREENS = ["unlock", "create", "link", "chats", "otherTab", "integrityAlert"] as const;
-const CORE_STATES = ["unlock", "create", "link", "chats"] as const;
+const SCREENS = ["pair", "link", "chats", "otherTab", "integrityAlert"] as const;
+const CORE_STATES = ["pair", "link", "chats"] as const;
+const CLOSE_REASONS = ["terminated", "denied", "locked", "failed", "wrongApp"] as const;
+const PAIR_PROGRESS = ["pairing", "awaitingApproval"] as const;
 const STATUSES = ["received", "sent", "delivered", "read", "failed"] as const;
-const WHERES = ["unlock", "link", "send", "core"] as const;
-const CODES = ["badPassphrase", "failed"] as const;
+const WHERES = ["link", "send", "core"] as const;
+const CODES = ["failed"] as const;
 const NOTICES = ["unlinked"] as const;
+const CHANNELS = ["release", "ci-ephemeral"] as const;
+
+/** A signer fingerprint: 64 lowercase hex characters (SHA-256 of the release key). */
+function hex64(o: Rec, k: string): string | null {
+  const v = o[k];
+  return typeof v === "string" && /^[0-9a-f]{64}$/.test(v) ? v : null;
+}
 
 export function parseConversation(x: unknown): Conversation | null {
   const o = rec(x);
@@ -184,6 +224,11 @@ export function parseMessage(x: unknown): Message | null {
   return { id, convId, sender, ts: t, body, outgoing, status };
 }
 
+/** Exactly 6 ASCII digits (no other digits, no whitespace, no trailing newline). */
+export function isSas(v: string): boolean {
+  return v.length === LIMITS.sas && /^[0-9]+$/.test(v);
+}
+
 function parseModules(o: Rec): { size: number; modules: boolean[][] } | null {
   const size = ts(o, "size");
   if (size === null || size < LIMITS.qrMin || size > LIMITS.qrMax) return null;
@@ -205,6 +250,23 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
     case "qr": {
       const q = parseModules(o);
       return q ? { t, size: q.size, modules: q.modules } : null;
+    }
+    case "pairOffer": {
+      const q = parseModules(o);
+      return q ? { t, size: q.size, modules: q.modules } : null;
+    }
+    case "pairSas": {
+      const v = own(o, "sas");
+      return typeof v === "string" && isSas(v) ? { t, sas: v } : null;
+    }
+    case "pairState": {
+      const state = own(o, "state");
+      if (state === "closed") {
+        const reason = oneOf(o, "reason", CLOSE_REASONS);
+        return reason ? { t, state, reason } : null;
+      }
+      const progress = oneOf(o, "state", PAIR_PROGRESS);
+      return progress ? { t, state: progress } : null;
     }
     case "conversations": {
       const items = list(o, "items", LIMITS.conversations, parseConversation);
@@ -265,10 +327,10 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       const url = str(o, "url", LIMITS.url);
       return url ? { t, url } : null;
     }
-    case "submitPassphrase": {
-      const value = str(o, "value", LIMITS.passphrase);
-      return value ? { t, value } : null;
-    }
+    case "retryPair":
+    case "confirmSas":
+    case "cancelPairing":
+      return { t };
     case "startLinking": {
       const raw = own(o, "deviceName");
       if (raw === undefined) return { t };
@@ -306,7 +368,15 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
   }
   if (t === "release") {
     const version = ts(o, "version");
-    return version !== null ? { t, version } : null;
+    const channel = oneOf(o, "channel", CHANNELS);
+    const signer = hex64(o, "signer");
+    return version !== null && channel && signer ? { t, version, channel, signer } : null;
+  }
+  if (t === "buildRefused") {
+    if (o.kind === "failed") return { t, kind: "failed" };
+    const channel = oneOf(o, "channel", CHANNELS);
+    const signer = hex64(o, "signer");
+    return o.kind === "mismatch" && channel && signer ? { t, kind: "mismatch", channel, signer } : null;
   }
   if (t === "notice") {
     const notice = oneOf(o, "notice", NOTICES);
@@ -321,11 +391,10 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
   if (!tg) return null;
   const [o, t] = tg;
   switch (t) {
-    case "unlock": {
-      const passphrase = str(o, "passphrase", LIMITS.passphrase);
-      const create = bool(o, "create");
-      return passphrase && create !== null ? { t, passphrase, create } : null;
-    }
+    case "pair":
+    case "confirmSas":
+    case "cancelPairing":
+      return { t };
     case "startLinking": {
       const deviceName = str(o, "deviceName", LIMITS.deviceName);
       return deviceName ? { t, deviceName } : null;

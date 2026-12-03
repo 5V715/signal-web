@@ -17,6 +17,12 @@ pub trait KvBackend {
     async fn delete(&self, k: &[u8]) -> Result<(), CoreError>;
     async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError>;
     async fn clear(&self) -> Result<(), CoreError>;
+    /// Make every earlier write durable. Local backends write through, so the
+    /// default does nothing; the remote (vault) backend buffers writes and
+    /// commits them here, resolving only once the vault confirmed the commit.
+    async fn flush(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 /// In-memory backend for tests. Cloning yields another handle to the same data
@@ -24,11 +30,27 @@ pub trait KvBackend {
 #[derive(Clone, Default)]
 pub struct MemoryBackend {
     map: Rc<RefCell<BTreeMap<Vec<u8>, Vec<u8>>>>,
+    #[cfg(test)]
+    flushes: Rc<std::cell::Cell<usize>>,
+    #[cfg(test)]
+    fail_flush: Rc<std::cell::Cell<bool>>,
 }
 
 impl MemoryBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Test-only: number of successful `flush` calls.
+    #[cfg(test)]
+    pub(crate) fn flush_count(&self) -> usize {
+        self.flushes.get()
+    }
+
+    /// Test-only: make `flush` fail (a vault commit that does not happen).
+    #[cfg(test)]
+    pub(crate) fn set_fail_flush(&self, fail: bool) {
+        self.fail_flush.set(fail);
     }
 
     /// Test-only: every raw (key, value) pair currently stored.
@@ -74,6 +96,14 @@ impl KvBackend for MemoryBackend {
     }
     async fn clear(&self) -> Result<(), CoreError> {
         self.map.borrow_mut().clear();
+        Ok(())
+    }
+    #[cfg(test)]
+    async fn flush(&self) -> Result<(), CoreError> {
+        if self.fail_flush.get() {
+            return Err(CoreError::Storage("injected commit failure".into()));
+        }
+        self.flushes.set(self.flushes.get() + 1);
         Ok(())
     }
 }

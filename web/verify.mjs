@@ -5,6 +5,10 @@ import * as noble from "./vendor/noble-ed25519.js";
 
 export const PLACEHOLDER_KEY = "__RELEASE_PUBLIC_KEY__";
 export const MAX_VERSION = Number.MAX_SAFE_INTEGER; // 2^53 - 1
+/** Bundle signed offline by the owner's release key. */
+export const CHANNEL_RELEASE = "release";
+/** Bundle CI signed with a key made for that one build and thrown away: never an owner release. */
+export const CHANNEL_CI = "ci-ephemeral";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -80,10 +84,12 @@ export function parseManifest(bytes) {
   const j = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   const isObj = (o) => o !== null && typeof o === "object" && !Array.isArray(o);
   if (!isObj(j) || !isObj(j.files) || !isObj(j.headers)) throw new Error("malformed manifest");
-  const { version } = j;
+  const { version, channel, signer } = j;
   if (!Number.isSafeInteger(version) || version < 0 || version > MAX_VERSION) {
     throw new Error("malformed manifest: bad version");
   }
+  if (channel !== CHANNEL_RELEASE && channel !== CHANNEL_CI) throw new Error("malformed manifest: bad channel");
+  if (typeof signer !== "string" || !HEX64.test(signer)) throw new Error("malformed manifest: bad signer");
   const files = Object.create(null);
   for (const [p, h] of Object.entries(j.files)) {
     if (!validPath(p)) throw new Error(`malformed manifest: bad path ${JSON.stringify(p)}`);
@@ -101,7 +107,7 @@ export function parseManifest(bytes) {
   for (const r of REQUIRED_HEADERS) {
     if (!have.has(r)) throw new Error(`malformed manifest: missing required header ${r}`);
   }
-  return { version, files, headers };
+  return { version, channel, signer, files, headers };
 }
 
 export async function checkFile(path, bytes, manifest) {
@@ -116,10 +122,19 @@ export function isUpgrade(current, next) {
   return Number.isSafeInteger(current) && next > current;
 }
 
+function validRefusal(r) {
+  if (r === null || typeof r !== "object") return null;
+  if (r.channel !== CHANNEL_RELEASE && r.channel !== CHANNEL_CI) return null;
+  if (typeof r.signer !== "string" || !/^[0-9a-f]{64}$/.test(r.signer)) return null;
+  return { channel: r.channel, signer: r.signer };
+}
+
 /**
  * Ask the service worker for its verified manifests (it verified the signature
  * against the pinned key; the page never trusts the network copy).
- * Resolves to {current, staged} (parsed manifests; staged may be null).
+ * Resolves to {current, staged, refusal} (parsed manifests; staged may be null;
+ * refusal is the recorded signer/channel mismatch of the last refused install,
+ * {channel, signer}, or null).
  */
 export function requestManifests(worker, { timeoutMs = 5000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -133,6 +148,7 @@ export function requestManifests(worker, { timeoutMs = 5000 } = {}) {
         resolve({
           current: parseManifest(new Uint8Array(d.current)),
           staged: d.staged ? parseManifest(new Uint8Array(d.staged)) : null,
+          refusal: validRefusal(d.refusal),
         });
       } catch (err) {
         reject(err);
@@ -151,7 +167,10 @@ export function requestManifests(worker, { timeoutMs = 5000 } = {}) {
  * Manifests must come from the SW (verified), never from the network.
  * Checks any installing/waiting worker present at attach time and on every
  * `updatefound`: hashes the script bytes (no-store), waits for the worker to be
- * installed (redundant = install refused, no alert), then re-queries
+ * installed (redundant = install refused: no alert; `opts.onRefused` is called
+ * with {kind: "mismatch", channel, signer} when the service worker recorded a
+ * signer/channel mismatch (`opts.refusalInfo()` returns it), else {kind: "failed"}),
+ * then re-queries
  * extraManifests and accepts the sw.js hash of the current or a staged manifest.
  * Mismatch, fetch failure or no worker -> onAlert({type:"integrity-alert"}).
  * Limit: the browser's own update fetch can differ from ours.
@@ -181,7 +200,13 @@ export function watchServiceWorker(registration, manifest, onAlert, opts = {}) {
       const res = await fetchFn(worker.scriptURL, { cache: "no-store" });
       if (!res.ok) throw new Error("bad status");
       const hash = await sha256Hex(new Uint8Array(await res.arrayBuffer()));
-      if ((await settle(worker)) === "redundant") { opts.onChecked?.(null); return; } // install refused: no alert
+      if ((await settle(worker)) === "redundant") { // install refused: no alert (it never takes control), but say so
+        let info = null;
+        try { info = (await opts.refusalInfo?.()) ?? null; } catch { /* unknown: report a plain failure */ }
+        opts.onRefused?.(info ? { kind: "mismatch", channel: info.channel, signer: info.signer } : { kind: "failed" });
+        opts.onChecked?.(null);
+        return;
+      }
       const extra = opts.extraManifests ? await opts.extraManifests() : [];
       ok = [manifest, ...extra].some((m) => m.files["sw.js"] === hash);
     } catch {

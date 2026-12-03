@@ -5,11 +5,11 @@ use std::process::ExitCode;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use signer::{
-    Error, MANIFEST, build_manifest, generate_keypair, load_signing_key, load_verifying_key,
-    parse_version, sign_dist, verify_dist,
+    Error, Identity, MANIFEST, build_manifest, generate_keypair, load_signing_key,
+    load_verifying_key, parse_version, sign_dist, verify_dist,
 };
 
-const USAGE: &str = "usage:\n  signer keygen <out>\n  signer manifest <dist> --version N\n  signer sign <dist> <key>\n  signer verify <dist> <pub>";
+const USAGE: &str = "usage:\n  signer keygen <out>\n  signer manifest <dist> --version N --channel release|ci-ephemeral --pub <pub>\n  signer sign <dist> <key>\n  signer verify <dist> <pub>";
 
 fn run(args: &[String]) -> Result<(), Error> {
     let bad = || Error::Invalid(USAGE.to_string());
@@ -29,10 +29,21 @@ fn run(args: &[String]) -> Result<(), Error> {
             let pk = generate_keypair(&PathBuf::from(out))?;
             println!("{}", STANDARD.encode(pk.to_bytes()));
         }
-        ["manifest", dist, "--version", n] => {
+        [
+            "manifest",
+            dist,
+            "--version",
+            n,
+            "--channel",
+            channel,
+            "--pub",
+            pubkey,
+        ] => {
             let version = parse_version(n)?;
             let dist = PathBuf::from(dist);
-            let m = build_manifest(&dist, version)?;
+            // The manifest names the signing key (by fingerprint) and the channel; both are signed.
+            let id = Identity::new(channel, &load_verifying_key(&PathBuf::from(pubkey))?)?;
+            let m = build_manifest(&dist, version, &id)?;
             write(dist.join(MANIFEST), &m)?;
         }
         ["sign", dist, key] => {

@@ -11,6 +11,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::{self, Message};
 
+/// The page origin every test relay allows.
+const APP_ORIGIN: &str = "https://app.example";
+
 async fn flood_server() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
@@ -60,6 +63,7 @@ fn test_config(echo_port: u16, static_dir: &Path) -> Config {
         allowed_port: echo_port,
         allow_private_ips: true,
         static_dir: static_dir.to_path_buf(),
+        allowed_origins: vec![APP_ORIGIN.into()],
         ..Config::default()
     }
 }
@@ -87,8 +91,13 @@ async fn start(cfg: Config) -> Relay {
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 async fn connect(r: &Relay, host: &str, port: u16) -> Result<Ws, tungstenite::Error> {
-    let url = format!("ws://{}/tunnel?host={host}&port={port}", r.addr);
-    tokio_tungstenite::connect_async(url)
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://{}/tunnel?host={host}&port={port}", r.addr)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Origin", APP_ORIGIN.parse().unwrap());
+    tokio_tungstenite::connect_async(req)
         .await
         .map(|(ws, _)| ws)
 }
@@ -261,7 +270,7 @@ async fn origin_allowlist_enforced() {
     let port = echo_server().await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config {
-        allowed_origins: Some(vec!["https://good.example".into()]),
+        allowed_origins: vec!["https://good.example".into()],
         ..test_config(port, dir.path())
     };
     let r = start(cfg).await;
@@ -287,6 +296,49 @@ async fn origin_allowlist_enforced() {
         tokio_tungstenite::connect_async(mk(Some("https://good.example")))
             .await
             .is_ok()
+    );
+}
+
+/// Only a listed page origin may open a tunnel: an unlisted one, a missing one
+/// and any spelling other than the canonical (normalized) form are refused.
+#[tokio::test]
+async fn tunnel_refuses_unlisted_origin() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let port = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(test_config(port, dir.path())).await;
+    let url = format!("ws://{}/tunnel?host=127.0.0.1&port={port}", r.addr);
+    let mk = |origin: Option<&str>| {
+        let mut req = url.clone().into_client_request().unwrap();
+        if let Some(o) = origin {
+            req.headers_mut().insert("Origin", o.parse().unwrap());
+        }
+        req
+    };
+    for o in [
+        Some("https://evil.example"),
+        Some("http://app.example"),
+        Some("https://app.example:8443"),
+        Some("https://app.example/"),
+        Some("https://APP.example"),
+        Some("null"),
+        None,
+    ] {
+        let e = tokio_tungstenite::connect_async(mk(o))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{o:?} was admitted"));
+        assert_eq!(http_status(e), 403, "{o:?}");
+    }
+    let (mut ws, _) = tokio_tungstenite::connect_async(mk(Some(APP_ORIGIN)))
+        .await
+        .unwrap();
+    ws.send(Message::Binary(b"hi".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap().into_data().as_ref(),
+        b"hi"
     );
 }
 

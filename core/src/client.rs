@@ -3,8 +3,11 @@
 //! Target-independent client orchestration: the encrypted store, device
 //! linking, the authenticated connection loop and sending, composed from the
 //! protocol modules. The wasm layer (`crate::wasm`, wasm32 only) adds a browser
-//! [`TransportFactory`] (WebSocket to the relay), an IndexedDB [`KvBackend`]
-//! and a `setTimeout` [`Clock`].
+//! [`TransportFactory`] (WebSockets to the relay's tunnel) and a `setTimeout`
+//! [`Clock`]; the vault mailbox socket comes from `vault-client`. All state
+//! lives in the vault: the browser store is a transparent [`EncryptedStore`]
+//! over [`VaultKv`] ([`Client::pair`], a [`VaultSession`]); there is no local
+//! persistence and no passphrase.
 //!
 //! # Linking ([`Client::start_linking`])
 //!
@@ -57,12 +60,14 @@ use crate::account::{
     self, Account, IdentityKind, LinkKeys, PRE_KEY_BATCH, basic_auth_header,
     link_basic_auth_header, link_request_body,
 };
-use crate::chat::{Backoff, Chat, ChatDriver, ChatEvent, Clock, IncomingStream, Transport};
+use crate::chat::{
+    Backoff, Chat, ChatDriver, ChatEvent, Clock, IncomingRequest, IncomingStream, Transport,
+};
 use crate::model::{Conversation, Event, Message};
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
 use crate::receive::{NS_CONV, Receiver, msg_ns};
 use crate::send::{Requester, Sender};
-use crate::store::{EncryptedStore, KvBackend};
+use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
 use async_trait::async_trait;
 use futures::future::{Either, LocalBoxFuture, select};
@@ -77,6 +82,9 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
+use vault_client::{
+    MailboxFactory, RemoteBackend, SessionCallbacks, SessionOptions, SessionState, VaultSession,
+};
 use zeroize::Zeroize;
 
 /// The only host the client talks to in M1.
@@ -99,7 +107,8 @@ const K_SYNC_PENDING: &str = "sync-pending";
 pub type EventSink = Rc<dyn Fn(String)>;
 
 /// Opens a raw byte pipe to `host:443` (on wasm: a WebSocket to the relay's
-/// `/tunnel`, see [`tunnel_url`]).
+/// `/tunnel`, see [`tunnel_url`]). The vault mailbox socket is a separate
+/// [`vault_client::MailboxFactory`] (see [`Client::pair`]).
 #[async_trait(?Send)]
 pub trait TransportFactory {
     type Transport: Transport + 'static;
@@ -462,6 +471,9 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     /// Set while [`Client::start_linking`] runs; fired by `lock()` (and by
     /// dropping the last handle) to abandon the link.
     link_stop: RefCell<Option<Rc<Signal>>>,
+    /// The vault session (see [`Client::pair`]); `None` for clients not paired
+    /// with a vault, and once [`Client::lock`] or the last handle released it.
+    pair: RefCell<Option<VaultSession>>,
     #[cfg(test)]
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
@@ -505,6 +517,8 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Drop for Handl
         if let Some(r) = running {
             r.stop.fire();
         }
+        // Dropping the session handle ends the vault session (without waiting).
+        drop(self.0.pair.borrow_mut().take());
         self.0.stop_linking();
         self.0.teardown();
     }
@@ -601,6 +615,7 @@ where
             sink: RefCell::new(None),
             running: RefCell::new(None),
             link_stop: RefCell::new(None),
+            pair: RefCell::new(None),
             #[cfg(test)]
             roots: RefCell::new(None),
         });
@@ -610,12 +625,15 @@ where
         }
     }
 
-    /// Whether a store (header) exists in `backend`.
+    /// Whether a store (header) exists in `backend`. Native tests only: the
+    /// browser keeps no local store.
+    #[cfg(test)]
     pub async fn is_initialized(backend: &B) -> Result<bool, CoreError> {
         EncryptedStore::is_initialized(backend).await
     }
 
-    /// Create a new, empty store protected by `passphrase`.
+    /// Create a new, empty passphrase-sealed store (native tests only).
+    #[cfg(test)]
     pub async fn create(
         backend: B,
         factory: F,
@@ -643,7 +661,9 @@ where
         *self.inner.roots.borrow_mut() = Some(roots);
     }
 
-    /// Unlock an existing store; loads the account if one is linked.
+    /// Unlock an existing sealed store; loads the account if one is linked
+    /// (native tests only).
+    #[cfg(test)]
     pub async fn unlock(
         backend: B,
         factory: F,
@@ -829,12 +849,19 @@ where
     /// returns `{"message", "syncOk", "persistError"}`.
     pub async fn send_text(&self, conv_id: &str, text: &str) -> Result<String, CoreError> {
         let session = self.session()?;
-        let out = session
+        let mut out = session
             .sender
             .send_text(conv_id, text, self.inner.clock.now_ms())
             .await?;
+        // Durable in the vault before success is reported. The message already
+        // went out, so a failed commit is reported like a failed local write.
+        if let Err(e) = session.receiver.commit().await {
+            out.persist_error.get_or_insert_with(|| e.to_string());
+        }
         let sink = self.inner.sink.borrow().clone();
-        if let Some(sink) = sink {
+        if let Some(sink) = sink
+            && out.persist_error.is_none()
+        {
             for e in &out.events {
                 emit(&sink, e);
             }
@@ -850,6 +877,12 @@ where
     /// Stop the connection loop (waits for it) and forget all keys.
     pub async fn lock(&self) {
         self.inner.stop_linking();
+        // A vault session ends first (it says goodbye, drops the cache and
+        // stops the connection loop itself, see `on_deactivate`).
+        let pair = self.inner.pair.borrow_mut().take();
+        if let Some(p) = pair {
+            p.lock().await;
+        }
         let running = self.inner.running.borrow_mut().take();
         if let Some(r) = running {
             r.stop.fire();
@@ -963,7 +996,9 @@ async fn persist_link<B: KvBackend + Clone>(
     }
     store.put(NS, K_SYNC_PENDING, &true).await?;
     // Last: the account's presence means "linked".
-    store.put(NS, K_ACCOUNT, account).await
+    store.put(NS, K_ACCOUNT, account).await?;
+    // Durable (vault commit) before the link counts as done.
+    store.flush().await
 }
 
 /// Generate, store and upload a batch of one-time pre-keys (`ec` / `pq`
@@ -1023,6 +1058,8 @@ async fn upload_prekeys<B: KvBackend + Clone, R: Requester>(
             ids.next_kyber = account::next_key_id(ids.next_kyber, n);
         }
         s.store.put(NS, slot, &ids).await?;
+        // Committed before the upload: an uploaded key is never missing in the vault.
+        s.receiver.commit().await?;
     }
     let mut body = account::prekey_upload_body(&ecs, &kys)?;
     if let Some(obj) = body.as_object_mut() {
@@ -1251,10 +1288,17 @@ where
         for k in kinds {
             s.sender.request_sync(k, self.clock.now_ms()).await?;
         }
-        s.store.put(NS, K_SYNC_PENDING, &false).await
+        s.store.put(NS, K_SYNC_PENDING, &false).await?;
+        s.receiver.commit().await
     }
 
     /// Handle server pushes until the connection ends.
+    ///
+    /// Messages are handled in batches: after one arrives, the envelopes
+    /// already queued (up to [`BATCH_MAX`], within [`BATCH_WINDOW_MS`]) are
+    /// handled too, then one [`EncryptedStore::flush`] makes all of it durable
+    /// (a vault commit), and only then are the events emitted and the
+    /// envelopes acked. A failed flush acks nothing (the server redelivers).
     async fn serve(
         &self,
         s: &Session<B>,
@@ -1262,29 +1306,307 @@ where
         mut incoming: IncomingStream,
         sink: &EventSink,
     ) {
-        while let Some(req) = incoming.next().await {
-            match (req.verb.as_str(), req.path.as_str()) {
-                ("PUT", "/api/v1/message") => {
-                    let ts = header_value(&req.headers, "x-signal-timestamp")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or_else(|| self.clock.now_ms());
-                    // Err: not persisted; no ack, so the server redelivers.
-                    if let Ok(events) = s.receiver.handle(&req.body, ts).await {
-                        for e in &events {
-                            emit(sink, e);
-                        }
-                        let _ = chat.respond(req.id, 200).await;
+        let mut carry: Option<IncomingRequest> = None;
+        loop {
+            let req = match carry.take() {
+                Some(r) => r,
+                None => match incoming.next().await {
+                    Some(r) => r,
+                    None => return,
+                },
+            };
+            if !is_message(&req) {
+                self.other_push(chat, &req, sink).await;
+                continue;
+            }
+            let started = self.clock.now_ms();
+            let mut acks = Vec::new();
+            let mut events = Vec::new();
+            let mut ended = false;
+            let mut cur = req;
+            loop {
+                let ts = header_value(&cur.headers, "x-signal-timestamp")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| self.clock.now_ms());
+                // Err: not persisted; no ack, so the server redelivers.
+                if let Ok(evs) = s.receiver.handle(&cur.body, ts).await {
+                    events.extend(evs);
+                    acks.push(cur.id);
+                }
+                if acks.len() >= BATCH_MAX
+                    || self.clock.now_ms().saturating_sub(started) >= BATCH_WINDOW_MS
+                {
+                    break;
+                }
+                match incoming.next().now_or_never() {
+                    None => break,
+                    Some(None) => {
+                        ended = true;
+                        break;
+                    }
+                    Some(Some(next)) if is_message(&next) => cur = next,
+                    Some(Some(next)) => {
+                        carry = Some(next);
+                        break;
                     }
                 }
-                ("PUT", "/api/v1/queue/empty") => {
-                    let _ = chat.respond(req.id, 200).await;
-                    sink(QUEUE_EMPTY.into());
+            }
+            if !acks.is_empty() {
+                // Commit failed: nothing is acked or emitted; the session is dead
+                // (the backend closed it) and the server redelivers.
+                if s.receiver.commit().await.is_err() {
+                    return;
                 }
-                _ => {
-                    let _ = chat.respond(req.id, 200).await;
+                for e in &events {
+                    emit(sink, e);
+                }
+                for id in acks {
+                    let _ = chat.respond(id, 200).await;
                 }
             }
+            if ended {
+                return;
+            }
         }
+    }
+
+    async fn other_push(&self, chat: &Chat, req: &IncomingRequest, sink: &EventSink) {
+        match (req.verb.as_str(), req.path.as_str()) {
+            ("PUT", "/api/v1/queue/empty") => {
+                let _ = chat.respond(req.id, 200).await;
+                sink(QUEUE_EMPTY.into());
+            }
+            _ => {
+                let _ = chat.respond(req.id, 200).await;
+            }
+        }
+    }
+}
+
+fn is_message(req: &IncomingRequest) -> bool {
+    req.verb == "PUT" && req.path == "/api/v1/message"
+}
+
+/// At most this many envelopes are committed and acked together.
+const BATCH_MAX: usize = 64;
+/// Handling more queued envelopes into one batch stops after this long.
+const BATCH_WINDOW_MS: u64 = 200;
+
+/// The app id signal-web pairs with (`vaultctl init --app signal-web`); a
+/// vault created for another app refuses the session (`wrong app`).
+pub const APP_ID: &str = "signal-web";
+
+/// State of the vault session, reported to the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairState {
+    /// The QR code is shown; waiting for the phone.
+    Pairing,
+    /// The SAS is shown; waiting for the user's approval on the phone.
+    AwaitingApproval,
+    /// The vault approved; the store is open.
+    Active,
+    /// The session ended (cache and buffered writes are gone) with this reason.
+    Closed(String),
+}
+
+/// Callbacks of [`Client::pair`].
+#[derive(Clone)]
+pub struct PairCallbacks {
+    /// The QR text (`vault-pair:v1:...`) to show.
+    pub on_offer: Rc<dyn Fn(&str)>,
+    /// The 6-digit code to compare with the phone's.
+    pub on_sas: Rc<dyn Fn(&str)>,
+    pub on_state: Rc<dyn Fn(PairState)>,
+}
+
+/// [`vault_client::Clock`] over this crate's [`Clock`].
+struct VaultClock<C>(C);
+
+impl<C: Clock + Clone + 'static> vault_client::Clock for VaultClock<C> {
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+
+    fn sleep(&self, ms: u64) -> LocalBoxFuture<'static, ()> {
+        let c = self.0.clone();
+        async move { c.sleep_ms(ms).await }.boxed_local()
+    }
+}
+
+fn pair_state(s: SessionState) -> PairState {
+    match s {
+        SessionState::Pairing => PairState::Pairing,
+        SessionState::AwaitingApproval => PairState::AwaitingApproval,
+        SessionState::Active => PairState::Active,
+        SessionState::Closed(r) => PairState::Closed(r.to_string()),
+    }
+}
+
+/// Pairing with a vault; all persistence lives there.
+impl<F, C> Client<VaultKv, F, C>
+where
+    F: TransportFactory + 'static,
+    C: Clock + Clone + 'static,
+{
+    /// Pair this browser session with a vault through the relay at
+    /// `relay_origin`, opening the mailbox socket with `mailboxes`. `origin`
+    /// is the page's origin (`location.origin`); together with [`APP_ID`] it
+    /// must match what the vault was created for, or the session closes with
+    /// `wrong app` before anyone is asked. Returns the
+    /// (not yet usable) client and the future that runs the whole session
+    /// (spawn it): it reports the QR text, the SAS and the states
+    /// [`PairState`]; once `Active`, the client works like an unlocked one
+    /// ([`Self::is_linked`], [`Self::start_linking`], [`Self::connect`], ...).
+    /// When the session ends (disconnect, the vault's
+    /// `SessionTerminated`/`Locked`, a failed commit, [`Self::lock`]) the cache
+    /// and buffered writes are dropped, the Signal loop stops and `Closed` is
+    /// reported. A client pairs once; pair again with a new one.
+    pub fn pair<M: MailboxFactory + 'static>(
+        factory: F,
+        mailboxes: M,
+        clock: C,
+        relay_origin: &str,
+        origin: &str,
+        device_name: &str,
+        callbacks: PairCallbacks,
+    ) -> Result<(Self, LocalBoxFuture<'static, ()>), CoreError> {
+        Self::pair_with(
+            factory,
+            mailboxes,
+            clock,
+            relay_origin,
+            origin,
+            device_name,
+            callbacks,
+            vault_client::PING_INTERVAL_MS,
+        )
+    }
+
+    /// [`Self::pair`] with a custom ping interval (tests; protocol maximum 30 s).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pair_with<M: MailboxFactory + 'static>(
+        factory: F,
+        mailboxes: M,
+        clock: C,
+        relay_origin: &str,
+        origin: &str,
+        device_name: &str,
+        callbacks: PairCallbacks,
+        ping_interval_ms: u64,
+    ) -> Result<(Self, LocalBoxFuture<'static, ()>), CoreError> {
+        let client = Self::with_store(factory, clock.clone(), None);
+        let on_state = callbacks.on_state.clone();
+        // Between both approvals and `Active`: open the store and load the
+        // account (`Active` is reported only once that worked). Read-only: a
+        // cancel can still win here, so nothing may be written or committed.
+        let activate = {
+            let inner = client.inner.clone();
+            Rc::new(move |backend: RemoteBackend| {
+                let inner = inner.clone();
+                async move { inner.activate(backend).await }.boxed_local()
+            })
+        };
+        // After the backend was discarded and before `Closed`: stop the Signal
+        // loop and drop every key-bearing handle.
+        let deactivate = {
+            let inner = client.inner.clone();
+            Rc::new(move || {
+                let inner = inner.clone();
+                async move { inner.deactivate().await }.boxed_local()
+            })
+        };
+        let cb = SessionCallbacks::new(
+            callbacks.on_offer,
+            callbacks.on_sas,
+            Rc::new(move |s| on_state(pair_state(s))),
+        )
+        .with_activate(activate)
+        .with_deactivate(deactivate);
+        let (session, fut) = VaultSession::pair_with(
+            mailboxes,
+            VaultClock(clock),
+            &vault_client::SystemRng,
+            relay_origin,
+            APP_ID,
+            origin,
+            device_name,
+            cb,
+            SessionOptions { ping_interval_ms },
+        )
+        .map_err(vault_err)?;
+        *client.inner.pair.borrow_mut() = Some(session);
+        Ok((client, fut))
+    }
+
+    /// The user confirmed in the browser that the phone shows the same code
+    /// (the "Codes match" button). The session becomes `Active` only once both
+    /// this and the vault's `Approved` happened, in either order; until then no
+    /// store request is sent and nothing can be linked or connected. Refused
+    /// before the code was shown and after the pairing was cancelled or ended.
+    pub fn confirm_sas(&self) -> Result<(), CoreError> {
+        match self.inner.pair.borrow().as_ref() {
+            None => Err(perr("no pairing in progress")),
+            Some(s) => s.confirm_sas().map_err(vault_err),
+        }
+    }
+
+    /// The user cancelled the code comparison (or closed the dialog): the
+    /// session ends with reason `denied`. Cancel wins at any point before
+    /// `Active`, also after "Codes match" and while the account is being
+    /// loaded. Idempotent while pending; refused (an error, nothing changes)
+    /// once the session is `Active` (use [`Self::lock`]) or closed.
+    pub fn cancel_pairing(&self) -> Result<(), CoreError> {
+        match self.inner.pair.borrow().as_ref() {
+            None => Err(perr("no pairing in progress")),
+            Some(s) => s.cancel_pairing().map_err(vault_err),
+        }
+    }
+
+    /// Test hook: the backend of the active session.
+    #[cfg(test)]
+    pub(crate) fn remote_backend(&self) -> Option<RemoteBackend> {
+        self.inner.pair.borrow().as_ref().and_then(|s| s.backend())
+    }
+}
+
+impl<F, C> Inner<VaultKv, F, C>
+where
+    F: TransportFactory + 'static,
+    C: Clock + Clone + 'static,
+{
+    /// Both sides approved: the vault is the store; load the account if one
+    /// is linked. `Err` ends the session with that reason.
+    ///
+    /// Read-only (only `get`; `Session::new` only builds handles): a cancel
+    /// can still end the session after this ran, so it must leave no data
+    /// behind. Anything that writes (pre-key refresh, ...) runs after
+    /// `Active`, from `connect`/`start_linking`.
+    async fn activate(&self, backend: RemoteBackend) -> Result<(), String> {
+        let store = Rc::new(EncryptedStore::transparent(VaultKv(backend)));
+        *self.store.borrow_mut() = Some(store.clone());
+        match store.get::<StoredAccount>(NS, K_ACCOUNT).await {
+            Ok(Some(stored)) => match Session::new(store, &stored, self.chat.clone()) {
+                Ok(session) => *self.session.borrow_mut() = Some(Rc::new(session)),
+                Err(e) => return Err(format!("stored account unusable: {e}")),
+            },
+            Ok(None) => {}
+            Err(e) => return Err(format!("vault read failed: {e}")),
+        }
+        #[cfg(test)]
+        tests::vaultkit::activation_probe(&self.clock).await;
+        Ok(())
+    }
+
+    /// End of session (the backend and its cache are already gone): stop the
+    /// Signal loop and wait for it, abandon linking, forget every key.
+    async fn deactivate(&self) {
+        let running = self.running.borrow_mut().take();
+        if let Some(r) = running {
+            r.stop.fire();
+            r.done.wait().await;
+        }
+        self.stop_linking();
+        self.teardown();
     }
 }
 

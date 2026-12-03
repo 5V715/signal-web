@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Encrypted-at-rest key/value store. Logical (namespace, key) pairs are hashed
+//! Typed key/value store over a [`KvBackend`], in one of two modes.
+//!
+//! **Transparent** (the browser, over [`VaultKv`], the vault session's backend): physical key
+//! `ns ‖ 0x00 ‖ key`, value = postcard. The browser holds no storage key: the
+//! vault encrypts at rest, and sees logical key names (it is the user's own
+//! trusted device). The rest of this comment describes the **sealed** mode
+//! (native tests and tools only; no passphrase reaches the browser build's API).
+//!
+//! Sealed mode: logical (namespace, key) pairs are hashed
 //! into opaque physical keys; values are AES-256-GCM sealed and carry their
 //! logical key so `list` can recover it.
 //!
@@ -21,11 +29,13 @@
 
 pub mod crypto;
 pub mod kv;
+pub mod vault;
 
 use crate::CoreError;
 use crypto::{KdfParams, Key, SubKeys};
 pub use kv::{KvBackend, MemoryBackend};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+pub use vault::{VaultKv, vault_err};
 use zeroize::Zeroizing;
 
 const HDR_KEY: &[u8] = b"hdr";
@@ -48,9 +58,20 @@ fn header_aad(v: u8, salt: &[u8; crypto::SALT_LEN], params: KdfParams) -> Vec<u8
     aad
 }
 
+/// How records are protected.
+enum Mode {
+    /// Opaque keys, AES-256-GCM sealed values, DEK wrapped by a passphrase KEK
+    /// (native tests and tools; the browser no longer holds a storage key).
+    Sealed(SubKeys),
+    /// Namespace-prefixed plaintext keys and postcard values, for a backend
+    /// that is itself a trusted encrypted store (the vault, over a Noise
+    /// channel): physical key = `ns ‖ 0x00 ‖ key`.
+    Transparent,
+}
+
 pub struct EncryptedStore<B: KvBackend> {
     backend: B,
-    keys: SubKeys,
+    mode: Mode,
 }
 
 fn storage<E: std::fmt::Display>(e: E) -> CoreError {
@@ -95,8 +116,17 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         );
         Ok(Self {
             backend,
-            keys: crypto::derive_subkeys(&dek),
+            mode: Mode::Sealed(crypto::derive_subkeys(&dek)),
         })
+    }
+
+    /// Transparent mode over `backend` (see [`Mode::Transparent`]): no
+    /// passphrase, no storage key; the backend provides confidentiality.
+    pub fn transparent(backend: B) -> Self {
+        Self {
+            backend,
+            mode: Mode::Transparent,
+        }
     }
 
     /// Crate-private: tests inject a cheap profile; the public API cannot.
@@ -124,27 +154,49 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         }
         Ok(Self {
             backend,
-            keys: crypto::derive_subkeys(&dek),
+            mode: Mode::Sealed(crypto::derive_subkeys(&dek)),
         })
     }
 
-    fn ns_tag(&self, ns: &str) -> [u8; NS_TAG_LEN] {
-        let full = crypto::hmac(&self.keys.mac, &[ns.as_bytes()]);
+    fn ns_tag(&self, mac: &Key, ns: &str) -> [u8; NS_TAG_LEN] {
+        let full = crypto::hmac(mac, &[ns.as_bytes()]);
         full[..NS_TAG_LEN].try_into().expect("16 <= 32")
     }
 
     #[cfg(test)]
-    pub(crate) fn physical_key_for_test(&self, ns: &str, key: &str) -> Vec<u8> {
-        self.physical_key(ns, key)
+    pub(crate) fn backend_for_test(&self) -> B
+    where
+        B: Clone,
+    {
+        self.backend.clone()
     }
 
-    fn physical_key(&self, ns: &str, key: &str) -> Vec<u8> {
-        let mut k = self.ns_tag(ns).to_vec();
-        k.extend_from_slice(&crypto::hmac(
-            &self.keys.mac,
-            &[ns.as_bytes(), &[0], key.as_bytes()],
-        ));
-        k
+    #[cfg(test)]
+    pub(crate) fn physical_key_for_test(&self, ns: &str, key: &str) -> Vec<u8> {
+        self.physical_key(ns, key).expect("valid namespace")
+    }
+
+    fn physical_key(&self, ns: &str, key: &str) -> Result<Vec<u8>, CoreError> {
+        match &self.mode {
+            Mode::Sealed(keys) => {
+                let mut k = self.ns_tag(&keys.mac, ns).to_vec();
+                k.extend_from_slice(&crypto::hmac(
+                    &keys.mac,
+                    &[ns.as_bytes(), &[0], key.as_bytes()],
+                ));
+                Ok(k)
+            }
+            Mode::Transparent => {
+                if ns.as_bytes().contains(&0) {
+                    return Err(CoreError::Storage("namespace contains NUL".into()));
+                }
+                let mut k = Vec::with_capacity(ns.len() + 1 + key.len());
+                k.extend_from_slice(ns.as_bytes());
+                k.push(0);
+                k.extend_from_slice(key.as_bytes());
+                Ok(k)
+            }
+        }
     }
 
     pub async fn get<T: DeserializeOwned>(
@@ -152,12 +204,15 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         ns: &str,
         key: &str,
     ) -> Result<Option<T>, CoreError> {
-        let pk = self.physical_key(ns, key);
+        let pk = self.physical_key(ns, key)?;
         match self.backend.get(&pk).await? {
             None => Ok(None),
             Some(blob) => {
+                let blob = Zeroizing::new(blob);
                 let (k, v) = self.decode::<T>(&pk, &blob)?;
-                if k != key {
+                if let Some(k) = k
+                    && k != key
+                {
                     return Err(CoreError::Storage("record key mismatch".into()));
                 }
                 Ok(Some(v))
@@ -170,16 +225,24 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         pk: &[u8],
         key: &str,
         value: &T,
-    ) -> Result<Vec<u8>, CoreError> {
-        // Exact-size buffer: no reallocation, so no stale plaintext copies are left behind.
-        let n = postcard::experimental::serialized_size(&(key, value)).map_err(storage)?;
-        let mut plain = Zeroizing::new(vec![0u8; n]);
-        postcard::to_slice(&(key, value), &mut plain).map_err(storage)?;
-        crypto::seal(&self.keys.enc, pk, &plain)
+    ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        match &self.mode {
+            // The record bytes are the secret itself: wiped when dropped.
+            Mode::Transparent => postcard::to_allocvec(value)
+                .map(Zeroizing::new)
+                .map_err(storage),
+            Mode::Sealed(keys) => {
+                // Exact-size buffer: no reallocation, so no stale plaintext copies are left behind.
+                let n = postcard::experimental::serialized_size(&(key, value)).map_err(storage)?;
+                let mut plain = Zeroizing::new(vec![0u8; n]);
+                postcard::to_slice(&(key, value), &mut plain).map_err(storage)?;
+                crypto::seal(&keys.enc, pk, &plain).map(Zeroizing::new)
+            }
+        }
     }
 
     pub async fn put<T: Serialize>(&self, ns: &str, key: &str, value: &T) -> Result<(), CoreError> {
-        let pk = self.physical_key(ns, key);
+        let pk = self.physical_key(ns, key)?;
         let blob = self.seal_record(&pk, key, value)?;
         self.backend.put(&pk, &blob).await
     }
@@ -192,38 +255,67 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         key: &str,
         value: &T,
     ) -> Result<bool, CoreError> {
-        let pk = self.physical_key(ns, key);
+        let pk = self.physical_key(ns, key)?;
         let blob = self.seal_record(&pk, key, value)?;
         self.backend.put_if_absent(&pk, &blob).await
     }
 
     pub async fn delete(&self, ns: &str, key: &str) -> Result<(), CoreError> {
-        self.backend.delete(&self.physical_key(ns, key)).await
+        self.backend.delete(&self.physical_key(ns, key)?).await
     }
 
     pub async fn list<T: DeserializeOwned>(&self, ns: &str) -> Result<Vec<(String, T)>, CoreError> {
-        let tag = self.ns_tag(ns);
+        let prefix = match &self.mode {
+            Mode::Sealed(keys) => self.ns_tag(&keys.mac, ns).to_vec(),
+            Mode::Transparent => {
+                let mut p = self.physical_key(ns, "")?;
+                p.truncate(ns.len() + 1);
+                p
+            }
+        };
         let mut out = Vec::new();
-        for (pk, blob) in self.backend.scan_prefix(&tag).await? {
-            out.push(self.decode::<T>(&pk, &blob)?);
+        for (pk, blob) in self.backend.scan_prefix(&prefix).await? {
+            let blob = Zeroizing::new(blob);
+            let (k, v) = self.decode::<T>(&pk, &blob)?;
+            let k = match k {
+                Some(k) => k,
+                None => String::from_utf8(pk[prefix.len()..].to_vec())
+                    .map_err(|_| CoreError::Storage("record key is not UTF-8".into()))?,
+            };
+            out.push((k, v));
         }
         Ok(out)
     }
 
+    /// The logical key is recovered from the record itself in sealed mode
+    /// (`Some`); in transparent mode it is part of the physical key (`None`).
     fn decode<T: DeserializeOwned>(
         &self,
         pk: &[u8],
         blob: &[u8],
-    ) -> Result<(String, T), CoreError> {
-        let plain = crypto::open(&self.keys.enc, pk, blob)
-            .ok_or_else(|| CoreError::Storage("record failed authentication".into()))?;
-        postcard::from_bytes(&plain).map_err(storage)
+    ) -> Result<(Option<String>, T), CoreError> {
+        match &self.mode {
+            Mode::Transparent => Ok((None, postcard::from_bytes(blob).map_err(storage)?)),
+            Mode::Sealed(keys) => {
+                let plain = crypto::open(&keys.enc, pk, blob)
+                    .ok_or_else(|| CoreError::Storage("record failed authentication".into()))?;
+                let (k, v): (String, T) = postcard::from_bytes(&plain).map_err(storage)?;
+                Ok((Some(k), v))
+            }
+        }
+    }
+
+    /// Make earlier writes durable (a vault commit for the remote backend;
+    /// local backends write through).
+    pub async fn flush(&self) -> Result<(), CoreError> {
+        self.backend.flush().await
     }
 
     /// Clear the backend (header included) and drop (zeroize) in-memory keys.
     pub async fn wipe(self) -> Result<(), CoreError> {
-        self.backend.clear().await
-        // `self.keys` zeroizes on drop.
+        self.backend.clear().await?;
+        self.backend.flush().await
+        // Sealed keys zeroize on drop.
     }
 
     /// Clear the backend (header included) through a shared handle, for when
@@ -232,7 +324,8 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
     /// must stop writing through any handle afterwards (writes would create
     /// orphan records that can never be read without the header).
     pub async fn wipe_shared(&self) -> Result<(), CoreError> {
-        self.backend.clear().await
+        self.backend.clear().await?;
+        self.backend.flush().await
     }
 }
 
@@ -320,7 +413,10 @@ mod tests {
         block_on(async {
             s.put("ns", "a", &1u8).await.unwrap();
             s.put("ns", "b", &2u8).await.unwrap();
-            let (ka, kb) = (s.physical_key("ns", "a"), s.physical_key("ns", "b"));
+            let (ka, kb) = (
+                s.physical_key_for_test("ns", "a"),
+                s.physical_key_for_test("ns", "b"),
+            );
             let vb = s.backend.get(&kb).await.unwrap().unwrap();
             s.backend.put(&ka, &vb).await.unwrap();
             assert!(s.get::<u8>("ns", "a").await.is_err());
@@ -490,5 +586,40 @@ mod tests {
         assert_ne!(base, header_aad(1, &salt, p2));
         assert_ne!(base, header_aad(2, &salt, TEST_PARAMS));
         assert_ne!(base, header_aad(1, &[2u8; crypto::SALT_LEN], TEST_PARAMS));
+    }
+
+    #[test]
+    fn transparent_mode_layout_and_roundtrip() {
+        let backend = MemoryBackend::new();
+        let s = EncryptedStore::transparent(backend.clone());
+        block_on(async {
+            s.put("conv", "a", &7u8).await.unwrap();
+        });
+        // Physical key = ns ‖ 0x00 ‖ key; value = postcard of the value.
+        assert_eq!(
+            backend.raw_entries()[0],
+            (b"conv\0a".to_vec(), postcard::to_allocvec(&7u8).unwrap())
+        );
+    }
+
+    #[test]
+    fn transparent_list_put_if_absent_delete_and_ns_isolation() {
+        let s = EncryptedStore::transparent(MemoryBackend::new());
+        block_on(async {
+            s.put("one", "a", &1u8).await.unwrap();
+            s.put("one", "b", &2u8).await.unwrap();
+            s.put("one2", "c", &3u8).await.unwrap();
+            let mut l = s.list::<u8>("one").await.unwrap();
+            l.sort();
+            assert_eq!(l, vec![("a".to_string(), 1), ("b".to_string(), 2)]);
+            assert!(!s.put_if_absent("one", "a", &9u8).await.unwrap());
+            assert!(s.put_if_absent("one", "z", &9u8).await.unwrap());
+            s.delete("one", "a").await.unwrap();
+            assert_eq!(s.get::<u8>("one", "a").await.unwrap(), None);
+            assert_eq!(s.get::<u8>("one", "z").await.unwrap(), Some(9));
+            assert!(s.put("bad\0ns", "k", &1u8).await.is_err());
+            s.wipe_shared().await.unwrap();
+            assert!(s.list::<u8>("one").await.unwrap().is_empty());
+        });
     }
 }

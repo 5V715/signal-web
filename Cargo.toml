@@ -9,3 +9,17 @@ rust-version = "1.93"
 
 [workspace.dependencies]
 thiserror = "2"
+# The vault crates (MIT, public repo 5V715/vault, fetched over plain https), pinned
+# to one exact commit. Bump all of them together: change `rev` here, then
+# `cargo update -p vault-client` (docs/RELEASE.md, "Vault dependency").
+vault-proto = { git = "https://github.com/5V715/vault", rev = "ca5b51c1611d3692ce9e7b3e51b52929260ecb37" }
+vault-client = { git = "https://github.com/5V715/vault", rev = "ca5b51c1611d3692ce9e7b3e51b52929260ecb37" }
+vault-mailbox = { git = "https://github.com/5V715/vault", rev = "ca5b51c1611d3692ce9e7b3e51b52929260ecb37", default-features = false }
+vault-server = { git = "https://github.com/5V715/vault", rev = "ca5b51c1611d3692ce9e7b3e51b52929260ecb37", default-features = false }
+vault-container = { git = "https://github.com/5V715/vault", rev = "ca5b51c1611d3692ce9e7b3e51b52929260ecb37", default-features = false }
+
+# The passphrase store (native tests) derives its key with Argon2id; keep that fast in debug builds/tests.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.test.package.argon2]
+opt-level = 3

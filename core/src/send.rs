@@ -479,6 +479,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 return Err(perr("recipient has no devices"));
             }
             let msgs = self.encrypt_all(sid, &devices, &plaintext, now).await?;
+            // Write-ahead: the advanced ratchet (and any new session) must be
+            // durable in the vault before the ciphertext leaves the device;
+            // otherwise a lost commit would make the next session reuse the
+            // message key. A failed commit sends nothing.
+            self.receiver.commit().await?;
             let resp = self.put(sid, &msgs, ts).await?;
             match resp.status {
                 200 | 204 => return Ok(()),
@@ -663,4 +668,4 @@ fn is_identity_changed(e: &CoreError) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

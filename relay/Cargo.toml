@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Dumb WebSocket-to-TCP byte pipe and static file server for signal-web"
+description = "Dumb WebSocket-to-TCP byte pipe, vault mailbox and static file server for signal-web"
 
 [lib]
 name = "relay"
@@ -25,6 +25,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time",
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+# `/mailbox/<id>` for the vault protocol, mounted into this server.
+vault-mailbox.workspace = true
+# Validates and normalizes RELAY_ALLOWED_ORIGINS with the vault app-binding origin rules.
+vault-proto.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

@@ -33,6 +33,9 @@ const T0: u64 = 1_800_000_000_000;
 const OUR_DEVICE: u32 = 2;
 const PASS: &str = "correct horse";
 
+mod vault;
+pub(crate) mod vaultkit;
+
 fn random_aci() -> Aci {
     let mut b = [0u8; 16];
     SystemRng.fill_bytes(&mut b);
@@ -71,6 +74,8 @@ struct World {
     link_answer: RefCell<Option<(u16, Value)>>,
     /// Our ACI identity public key (for the own-device key answer).
     our_identity: RefCell<Option<String>>,
+    /// Pre-key bundles of other accounts: service id -> `GET /v2/keys/{sid}/*` body.
+    recipients: RefCell<HashMap<String, Value>>,
 }
 
 impl World {
@@ -183,6 +188,16 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
             (200, json!({"count": c, "pqCount": pq}))
         }
         ("PUT", p) if p.starts_with("/v2/keys?identity=") => (200, json!({})),
+        ("PUT", p) if p.starts_with("/v1/messages/") => (200, json!({})),
+        ("GET", p)
+            if p.starts_with("/v2/keys/") && p.ends_with("/*") && {
+                let sid = &p["/v2/keys/".len()..p.len() - 2];
+                w.recipients.borrow().contains_key(sid)
+            } =>
+        {
+            let sid = &p["/v2/keys/".len()..p.len() - 2];
+            (200, w.recipients.borrow()[sid].clone())
+        }
         // Our own account: no other device registered.
         ("GET", p) if p.starts_with("/v2/keys/") => (
             200,
@@ -283,6 +298,8 @@ struct TestBackend {
     gate: Rc<Gate>,
     /// The next `put` of this physical key fails (once).
     fail_put: Rc<RefCell<Option<Vec<u8>>>>,
+    /// Completed `flush` calls (vault commits in production).
+    flushes: Rc<Cell<usize>>,
 }
 
 #[derive(Default)]
@@ -371,6 +388,10 @@ impl KvBackend for TestBackend {
     }
     async fn clear(&self) -> Result<(), CoreError> {
         self.inner.clear().await
+    }
+    async fn flush(&self) -> Result<(), CoreError> {
+        self.flushes.set(self.flushes.get() + 1);
+        Ok(())
     }
 }
 

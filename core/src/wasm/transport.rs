@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Browser drivers: a WebSocket [`Transport`] to the relay's `/tunnel`
-//! (binary frames carry raw TLS records) and a `setTimeout` [`Clock`].
+//! (binary frames carry raw TLS records) and a `setTimeout` [`Clock`]. The
+//! vault's `/mailbox` socket is `vault_client::wasm::WsTransport`.
 
 use crate::CoreError;
 use crate::chat::{Clock, Transport};
