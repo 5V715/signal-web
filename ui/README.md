@@ -14,6 +14,13 @@ npm test                  # node --test against build/
 
 `build/renderer-csp.json` holds the renderer's script and style hashes and the Trusted Types policy name. The srcdoc document inherits the shell's CSP, so the shell's signed headers must allow both hashes and `trusted-types signal-web-srcdoc`.
 
+## Message set for attachments (`src/protocol.ts`)
+
+- Renderer to shell: `openAttachment`, `keepAttachment`, `unkeepAttachment`, `setAutoKeep` (per conversation), `saveAttachment`. Each names a message and an index; the renderer never sees keys, digests or CDN locations.
+- Shell to worker: the same, with `openAttachment` carrying a purpose, `view` or `save`.
+- Updates to the renderer: `attachment` (decrypted bytes, transferred, never copied, only for the open conversation), `attachmentError` (`gone`, `network`, `damaged`, `tooLarge`, `notFound`, `capReached`) and `keepCapReached` (auto-keep stopped at the vault's 1 GB cap). `Conversation` has an `autoKeep` flag.
+- The renderer shows images (jpeg, png, gif, webp, up to 50 MB) from a blob URL and revokes it when the image closes, the conversation changes or the vault locks. Anything else is save-only: for `save` the shell, not the renderer, asks for confirmation in a dialog and sanitizes the file name.
+
 ## Release-blocking browser checks (not covered by the node tests)
 
 The tests run in node with linkedom. Before a release, check the following in current Firefox, Chrome and Safari:

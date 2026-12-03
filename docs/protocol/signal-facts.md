@@ -358,6 +358,7 @@ Each entry lists the fact, what the design or plan assumed, and the impact.
   `curl -v --tlsv1.3 --tls-max 1.3 https://cdn2.signal.org/` and the same for cdn3. A
   certificate error is expected there (Signal root); the point is the negotiated
   version. Task 5's tests should give a clear error message for a handshake failure.
+- Resolved 2026-12-03: the owner ran openssl -tls1_3 from the relay host; cdn, cdn2 and cdn3 all negotiated TLSv1.3.
 
 ### D3. Expiry status codes: 403 on cdn 0, 404 on cdn 2/3, no 410
 
