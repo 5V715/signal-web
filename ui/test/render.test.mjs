@@ -675,6 +675,7 @@ test("clicking a shown image opens the viewer with the same URL", () => {
     assert.ok(v, "viewer open");
     assert.equal(v.getAttribute("role"), "dialog");
     assert.equal(v.getAttribute("aria-modal"), "true");
+    assert.equal(v.getAttribute("aria-label"), "Image viewer");
     assert.ok(!appOf(document).contains(v), "the viewer is outside the inert UI");
     assert.equal(appOf(document).inert, true, "the rest of the UI is inert");
     const vi = v.querySelector("img");
@@ -739,11 +740,18 @@ test("viewer closes when the tile's URL is revoked", () => {
       const app = appOf(r.document);
       assert.notEqual(app?.inert, true, `${label}: UI not inert`);
     }
-    // The viewer's broken image is shown as damaged on the tile, like the tile's own.
+    // The viewer's broken image is shown as damaged on the tile, like the tile's own,
+    // and focus goes to the surviving tile's first control (not left on body).
     const r = shownImage();
-    r.click(tileImg(r.document));
-    viewerOf(r.document).querySelector("img").dispatchEvent(new r.document.defaultView.Event("error"));
-    assert.equal(r.document.querySelector(".att-error").textContent, "Damaged attachment");
+    const f = trackFocus(r.document);
+    try {
+      r.click(tileImg(r.document));
+      viewerOf(r.document).querySelector("img").dispatchEvent(new r.document.defaultView.Event("error"));
+      assert.equal(r.document.querySelector(".att-error").textContent, "Damaged attachment");
+      const tile = r.document.querySelector(".tile");
+      assert.equal(f.last, tile.querySelector("button"), "focus on the damaged tile's first control");
+      assert.ok(r.document.body.contains(f.last));
+    } finally { f.restore(); }
   } finally { u.restore(); }
 });
 

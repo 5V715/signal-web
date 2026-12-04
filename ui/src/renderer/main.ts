@@ -159,7 +159,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const overlay = el("div", "viewer", "", doc);
     overlay.setAttribute("role", "dialog");
     overlay.setAttribute("aria-modal", "true");
-    overlay.setAttribute("aria-label", "Image");
+    overlay.setAttribute("aria-label", "Image viewer");
     // Focusable, so Escape still reaches it after a click on the image.
     overlay.setAttribute("tabindex", "-1");
     const close = el("button", "viewer-close", "✕", doc);
@@ -202,9 +202,17 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   function brokenImage(key: string, msgId: string, index: number, url: string): void {
     // Only the tile's current image: a stale <img> of a closed view changes nothing.
     if (st.tiles.get(key)?.url !== url) return;
+    const viewed = viewer?.key === key;
     dropTile(key);
     st.tiles.set(key, { url: null, loading: false, error: "damaged" });
     refreshTile(msgId, index);
+    // The viewer closed under the user: focus goes to the surviving tile, not body.
+    if (viewed) {
+      const tile = tileEls.get(key);
+      const target = tile?.querySelector<HTMLElement>("button") ?? null;
+      if (target) target.focus?.();
+      else if (tile) { tile.setAttribute("tabindex", "-1"); tile.focus?.(); }
+    }
   }
 
   function revokeAll(): void {

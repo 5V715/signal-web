@@ -192,7 +192,7 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 }
 .viewer-img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
 .viewer-close {
-  position: absolute; top: 8px; right: 8px; width: 40px; height: 40px; border-radius: 50%;
+  position: absolute; top: 6px; right: 6px; width: 44px; height: 44px; border-radius: 50%;
   border: 1px solid #ffffff; background: #1b1d22; color: #ffffff; font-size: 18px; line-height: 1; cursor: pointer;
 }
 .viewer-close:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
@@ -203,6 +203,8 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .att-error { font-size: 12px; color: var(--danger); }
 .att-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .att-actions .secondary { height: 32px; padding: 0 12px; font-size: 13px; }
+/* Touch target >= 44 px (a new control; the older tile buttons are unchanged). */
+.att-actions .att-full { min-width: 44px; min-height: 44px; }
 .toggle {
   margin-left: auto; flex: none; height: 32px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border-strong);
   background: var(--surface); color: var(--text); font-size: 13px;

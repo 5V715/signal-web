@@ -150,3 +150,16 @@ test("the theme is never kept in browser storage", async () => {
     assert.ok(!/localStorage|sessionStorage|indexedDB|document\.cookie/.test(src), `${f} uses browser storage`);
   }
 });
+
+test("viewer close and full screen buttons are at least 44 px touch targets", () => {
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  for (const sel of [".viewer-close", ".att-actions .att-full"]) {
+    const at = css.indexOf("\n" + sel + " {");
+    assert.ok(at >= 0, sel);
+    const body = css.slice(at, css.indexOf("}", at));
+    for (const dim of ["width", "height"]) {
+      const m = new RegExp(`(?:^|[;{\\s])(?:min-)?${dim}:\\s*(\\d+)px`).exec(body);
+      assert.ok(m && Number(m[1]) >= 44, `${sel} ${dim}`);
+    }
+  }
+});
