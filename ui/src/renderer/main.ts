@@ -150,11 +150,20 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   // rest of the renderer is inert, as the shell makes the renderer inert for its dialogs.
 
   let viewer: { key: string; node: HTMLElement } | null = null;
+  /** A viewer closed under the user (not on lock): the tile whose area gets focus once re-rendered. */
+  let refocusKey: string | null = null;
+
+  /** The viewer's focusable elements, in document order (✕, plus anything else focusable). */
+  function viewerFocusables(node: HTMLElement): HTMLElement[] {
+    return [...node.querySelectorAll<HTMLElement>("button, input, textarea, select, a[href], [tabindex]")]
+      .filter((e) => e.getAttribute("tabindex") !== "-1" && !(e as HTMLButtonElement).disabled);
+  }
 
   function openViewer(key: string, msgId: string, index: number): void {
     const url = st.tiles.get(key)?.url;
     if (!url || !shownAttachment(msgId, index)) return;
     closeViewer(false); // one viewer at a time
+    refocusKey = null; // focus moves into the new one
     const overlay = el("div", "viewer", "", doc);
     overlay.setAttribute("role", "dialog");
     overlay.setAttribute("aria-modal", "true");
@@ -172,7 +181,20 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     // The backdrop closes it; a click on the image (or the button) does not.
     overlay.addEventListener("click", (e) => { if (e.target === overlay) closeViewer(true); });
     overlay.addEventListener("keydown", (e) => {
-      if ((e as KeyboardEvent).key !== "Escape") return;
+      const k = e as KeyboardEvent;
+      if (k.key === "Tab") {
+        // Focus trap: Tab and Shift+Tab cycle through the viewer's own controls only.
+        e.preventDefault();
+        const items = viewerFocusables(overlay);
+        if (items.length === 0) return;
+        const i = items.indexOf(doc.activeElement as HTMLElement);
+        const next = k.shiftKey
+          ? (i <= 0 ? items[items.length - 1] : items[i - 1])
+          : (i < 0 || i === items.length - 1 ? items[0] : items[i + 1]);
+        next?.focus?.();
+        return;
+      }
+      if (k.key !== "Escape") return;
       e.preventDefault();
       closeViewer(true);
     });
@@ -183,39 +205,63 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     close.focus?.();
   }
 
-  /** Close the viewer; `refocus`: back to the tile's Full screen button (a user close). */
+  /**
+   * Close the viewer. `refocus` (a user close): focus back to the tile's Full screen
+   * button now. Otherwise (the image was pruned, broke, or the screen goes), if focus was
+   * in the viewer, the tile's area gets it once re-rendered (flushViewerFocus); callers
+   * that lock or change screen drop that with revokeAll.
+   */
   function closeViewer(refocus: boolean): void {
     const v = viewer;
     if (!v) return;
+    const active = doc.activeElement;
+    // No hasFocus/activeElement (tests): assume focus was in the viewer, as it is while open.
+    const hadFocus = (doc.hasFocus?.() ?? true) && (!active || active === doc.body || v.node.contains(active));
     viewer = null;
     v.node.remove();
     root.inert = false;
-    if (!refocus) return;
-    // The tile may have been re-rendered while the viewer was open: the live one.
-    const tile = tileEls.get(v.key);
-    const target = tile?.querySelector<HTMLElement>(".att-full") ?? null;
-    target?.focus?.();
+    if (refocus) focusAfterViewer(v.key, ".att-full");
+    else if (hadFocus) refocusKey = v.key;
+  }
+
+  /**
+   * Focus after a closed viewer, never left on body: the live tile's `prefer` control or
+   * first button; a tile without buttons; else the message list (or the pane) as a
+   * script-only focus target (tabindex=-1, not a tab stop).
+   */
+  function focusAfterViewer(key: string, prefer = "button"): void {
+    const tile = tileEls.get(key);
+    const live = tile && doc.body.contains(tile) ? tile : null;
+    const target = live?.querySelector<HTMLElement>(prefer) ?? live?.querySelector<HTMLElement>("button") ?? null;
+    if (target) { target.focus?.(); return; }
+    const box = live ?? msgSection ?? ui.pane ?? null;
+    if (!box) return;
+    box.setAttribute("tabindex", "-1");
+    box.focus?.();
+  }
+
+  /** After a re-render: move focus for a viewer that closed under the user, if any. */
+  function flushViewerFocus(): void {
+    const key = refocusKey;
+    refocusKey = null;
+    if (key !== null) focusAfterViewer(key);
   }
 
   /** The shown image (blob `url`) failed to decode: revoke it and mark the tile damaged. */
   function brokenImage(key: string, msgId: string, index: number, url: string): void {
     // Only the tile's current image: a stale <img> of a closed view changes nothing.
     if (st.tiles.get(key)?.url !== url) return;
-    const viewed = viewer?.key === key;
     dropTile(key);
     st.tiles.set(key, { url: null, loading: false, error: "damaged" });
     refreshTile(msgId, index);
-    // The viewer closed under the user: focus goes to the surviving tile, not body.
-    if (viewed) {
-      const tile = tileEls.get(key);
-      const target = tile?.querySelector<HTMLElement>("button") ?? null;
-      if (target) target.focus?.();
-      else if (tile) { tile.setAttribute("tabindex", "-1"); tile.focus?.(); }
-    }
+    // If the viewer closed under the user: focus to the surviving tile, not body.
+    flushViewerFocus();
   }
 
+  /** Lock, screen or conversation change: every URL goes, and no focus is restored. */
   function revokeAll(): void {
     for (const key of [...st.tiles.keys()]) dropTile(key);
+    refocusKey = null;
   }
 
   /** Forget tiles whose message or attachment is no longer in the open conversation. */
@@ -636,6 +682,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       close: () => {
         dropTile(key);
         refreshTile(msgId, index);
+        flushViewerFocus();
       },
       broken: (url) => brokenImage(key, msgId, index, url),
       full: () => openViewer(key, msgId, index),
@@ -792,6 +839,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         }
         pruneTiles();
         refreshMessages(u.append);
+        flushViewerFocus();
         return;
       case "attachment": {
         // Only bytes a tile of the open conversation is waiting for, of an image type

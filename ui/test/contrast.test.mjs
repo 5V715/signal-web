@@ -182,3 +182,18 @@ test("theme toggle is a 44 px target with a visible focus ring", () => {
   assert.match(body, /color:\s*var\(--text-2\)/, "the icon is currentColor: checked text-2 on surface");
   assert.match(rule(".theme-toggle:focus-visible"), /outline:\s*2px solid var\(--accent\)/);
 });
+
+test("every renderer control is at least 44 px tall", () => {
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  // Every button, input and textarea class the renderer builds (inline text links in
+  // message bodies, .link, are exempt as inline targets).
+  const CONTROLS = [".primary", ".secondary", ".secondary.small", ".att-actions .secondary", ".toggle", ".search",
+    ".more", ".field input", ".composer textarea", ".send", ".ghost", ".theme-toggle", ".viewer-close", ".conv"];
+  for (const sel of CONTROLS) {
+    const at = css.indexOf("\n" + sel + " {");
+    assert.ok(at >= 0, sel);
+    const body = css.slice(at, css.indexOf("}", at));
+    const m = /(?:^|[;{\s])(?:min-)?height:\s*(\d+)px/.exec(body);
+    assert.ok(m && Number(m[1]) >= 44, `${sel} height ${m?.[1]}`);
+  }
+});

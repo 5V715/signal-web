@@ -755,6 +755,100 @@ test("viewer closes when the tile's URL is revoked", () => {
   } finally { u.restore(); }
 });
 
+test("viewer closed by prune restores focus to the pane", () => {
+  const u = trackUrls();
+  try {
+    // The attachment leaves the view (message edited): the tile is gone, focus goes to
+    // the message list (focusable by script only, not a tab stop).
+    {
+      const { h, document, click } = shownImage();
+      const f = trackFocus(document);
+      try {
+        click(tileImg(document));
+        assert.ok(viewerOf(document).contains(f.last), "focus in the viewer");
+        h.apply({ t: "messages", convId: CONV.id, append: false, items: [{ ...msgWith([]), body: "edited" }] });
+        assert.ok(viewerOf(document) === null);
+        const list = document.querySelector(".messages");
+        assert.ok(f.last === list, "focus on the message list");
+        assert.equal(list.getAttribute("tabindex"), "-1", "not a tab stop");
+        assert.ok(document.body.contains(f.last), "a live element");
+      } finally { f.restore(); }
+    }
+    // Not an image any more: the tile survives (Save only), focus on its first button.
+    {
+      const { h, document, click } = shownImage();
+      const f = trackFocus(document);
+      try {
+        click(tileImg(document));
+        h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([att({ contentType: "application/pdf" })])] });
+        assert.ok(viewerOf(document) === null);
+        const tile = document.querySelector(".tile");
+        assert.ok(f.last === tile.querySelector("button"), "the surviving tile's first button");
+        assert.ok(document.body.contains(f.last), "a live element, not the pruned one");
+      } finally { f.restore(); }
+    }
+    // Lock: no refocus (the screen goes), and no late refocus on a later update.
+    {
+      const { h, document, click } = shownImage();
+      const f = trackFocus(document);
+      try {
+        click(tileImg(document));
+        const inViewer = f.last;
+        click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lock")));
+        assert.ok(viewerOf(document) === null);
+        assert.ok(f.last === inViewer, "no focus move on lock");
+        h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([])] });
+        assert.ok(f.last === inViewer, "nothing pending");
+      } finally { f.restore(); }
+    }
+  } finally { u.restore(); }
+});
+
+test("tab stays inside the viewer", () => {
+  const u = trackUrls();
+  const { document, click } = shownImage();
+  const f = trackFocus(document);
+  // linkedom has no activeElement: the last focused element stands in for it.
+  Object.defineProperty(document, "activeElement", { configurable: true, get: () => f.last ?? document.body });
+  const tab = (node, shiftKey = false) => {
+    const ev = new document.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+    Object.assign(ev, { key: "Tab", shiftKey });
+    node.dispatchEvent(ev);
+    return ev;
+  };
+  try {
+    click(tileImg(document));
+    const v = viewerOf(document);
+    const close = v.querySelector("button");
+    assert.ok(f.last === close);
+    // One focusable element: Tab and Shift+Tab stay on it.
+    for (const shift of [false, true]) {
+      const ev = tab(close, shift);
+      assert.equal(ev.defaultPrevented, true, `shift=${shift}: the browser does not move focus`);
+      assert.ok(f.last === close, `shift=${shift}`);
+    }
+    // Anything else focusable in the viewer is part of the cycle, both ways.
+    const extra = document.createElement("button");
+    v.appendChild(extra);
+    tab(close);
+    assert.ok(f.last === extra, "Tab: next");
+    tab(extra);
+    assert.ok(f.last === close, "Tab from the last wraps to the first");
+    tab(close, true);
+    assert.ok(f.last === extra, "Shift+Tab from the first wraps to the last");
+    tab(extra, true);
+    assert.ok(f.last === close, "Shift+Tab: previous");
+    // Focus outside the viewer (e.g. on body after a click): Tab brings it back in.
+    f.last = null;
+    tab(v);
+    assert.ok(f.last === close);
+    // Other keys are not handled; the viewer stays open throughout.
+    const enter = tab(close);
+    assert.ok(enter.defaultPrevented);
+    assert.ok(viewerOf(document), "still open");
+  } finally { delete document.activeElement; f.restore(); u.restore(); }
+});
+
 test("re-render keeps one viewer and one URL", () => {
   const u = trackUrls();
   try {
