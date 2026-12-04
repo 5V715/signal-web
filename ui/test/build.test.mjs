@@ -90,11 +90,19 @@ test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
     const bodies = r.document.querySelectorAll(".msg .body");
     assert.equal(bodies.length, 30);
     for (const [i, b] of [...bodies].entries()) assert.equal(b.textContent, XSS_PAYLOADS[i]);
-    // The one trusted SVG is the theme toggle's icon (built by the renderer, not from payloads).
+    // The one trusted SVG is the theme toggle's icon (built by the renderer, not from payloads):
+    // exactly that icon, with exactly its shapes. Any other SVG, even inside the toggle, fails.
     const icons = [...r.document.querySelectorAll("svg")];
     assert.equal(icons.length, 1, "only the theme toggle icon");
-    assert.ok(icons[0].closest(".theme-toggle"), "inside the theme toggle");
-    const tags = new Set([...r.document.querySelectorAll("*")].filter((e) => !e.closest(".theme-toggle")).map((e) => e.tagName));
+    const [icon] = icons;
+    assert.equal(icon.parentElement, r.document.querySelector(".side-head .theme-toggle"), "the toggle's own child");
+    assert.equal(icon.parentElement.children.length, 1, "nothing else in the toggle");
+    const kind = icon.getAttribute("data-icon");
+    assert.ok(kind === "sun" || kind === "moon", `data-icon=${kind}`);
+    const shapes = [...icon.children].map((c) => c.tagName.toLowerCase());
+    assert.deepEqual(shapes, kind === "sun" ? ["circle", ...Array(8).fill("line")] : ["path"], "the icon's shapes only");
+    for (const c of icon.children) assert.equal(c.children.length, 0, "shapes have no children");
+    const tags = new Set([...r.document.querySelectorAll("*")].filter((e) => e !== icon && e.parentElement !== icon).map((e) => e.tagName));
     for (const t of ["IMG", "SVG", "IFRAME", "A", "OBJECT", "EMBED", "VIDEO", "AUDIO", "DETAILS", "BASE", "LINK", "TEMPLATE", "MATH"]) {
       assert.ok(!tags.has(t), `no ${t} element`);
     }

@@ -64,3 +64,10 @@ test("first_install_waits_for_controller_then_enters_app_once", async () => {
   p.fire("controllerchange");
   assert.deepEqual(p.nav, [["replace", "/"]]);
 });
+
+test("bootstrap page is dark from the first frame without inline style", () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  assert.match(html, /<meta name="color-scheme" content="dark">/);
+  // The CSP allows style-src 'self' plus the renderer's hash only: no inline style here.
+  assert.ok(!/<style|\sstyle=/i.test(html), "no inline style");
+});

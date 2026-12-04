@@ -2,6 +2,7 @@
 
 Status: approved by the owner (2026-12-03: "Dark mode can go in 0.1.0", after Claude's
 proposal below). Small change.
+Superseded in part by 2026-12-04-ui-tweaks-design.md §2 (dark by default, sun/moon toggle, no system detection).
 
 ## Intent
 Follow the operating system's light/dark setting, with a manual override.
