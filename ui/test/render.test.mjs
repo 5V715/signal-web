@@ -914,7 +914,7 @@ test("keep, kept and keep media automatically", () => {
   // The cap notice is shown once, however often it comes.
   h.apply({ t: "keepCapReached" });
   h.apply({ t: "keepCapReached" });
-  const notes = () => elements(document.body).filter((e) => e.className.includes("note") && !e.hidden &&
+  const notes = () => elements(document.body).filter((e) => (e.getAttribute("class") ?? "").includes("note") && !e.hidden &&
     e.textContent.includes(CODE_TEXT.capReached));
   assert.equal(notes().length, 1);
   assert.equal(notes()[0].getAttribute("role"), "status");
@@ -984,37 +984,81 @@ test("invalid blurhash falls back", async () => {
   }
 });
 
-test("renderer applies theme updates", () => {
-  const { h, document, sent, click } = rendererWithPort();
+/** The theme toggle: the one button labelled "Switch to …". */
+const themeToggle = (document) =>
+  elements(document.body).filter((e) => e.tagName === "BUTTON" && /^Switch to /.test(e.getAttribute("aria-label") ?? ""));
+
+/** The icon a toggle draws: "sun" (a circle and rays) or "moon" (one path, no rays). */
+function iconOf(btn) {
+  const svgs = elements(btn).filter((e) => e.tagName.toLowerCase() === "svg");
+  assert.equal(svgs.length, 1, "one inline svg");
+  const svg = svgs[0];
+  assert.equal(svg.namespaceURI, "http://www.w3.org/2000/svg", "built with createElementNS");
+  assert.equal(svg.getAttribute("aria-hidden"), "true");
+  assert.equal(svg.getAttribute("focusable"), "false");
+  const parts = elements(svg).filter((e) => e !== svg);
+  for (const e of [svg, ...parts]) {
+    for (const attr of ["fill", "stroke"]) {
+      const v = e.getAttribute(attr);
+      assert.ok(v === null || v === "none" || v === "currentColor", `${attr}=${v}: currentColor only`);
+    }
+  }
+  return svg.getAttribute("data-icon");
+}
+
+test("toggle shows sun in dark and moon in light", () => {
+  const { h, document } = rendererWithPort();
   const root = document.documentElement;
-  assert.equal(root.getAttribute("data-theme"), null, "light until the shell says otherwise");
-  h.apply({ t: "theme", mode: "dark", setting: "system" });
-  assert.equal(root.getAttribute("data-theme"), "dark");
+  assert.equal(root.getAttribute("data-theme"), null, "the served palette is dark until the shell says otherwise");
   h.apply({ t: "screen", screen: "pair" });
-  assert.equal(root.getAttribute("data-theme"), "dark", "a screen change keeps the theme");
-  assert.equal(button(document, "Dark"), undefined, "the toggle is on the chats screen only");
+  assert.deepEqual(themeToggle(document), [], "the toggle is on the chats screen only");
 
   h.apply({ t: "screen", screen: "chats" });
-  const group = elements(document.body).find((e) => e.getAttribute("role") === "group" && e.getAttribute("aria-label") === "Theme");
-  assert.ok(group, "one labelled control");
-  const pressed = () => ["System", "Light", "Dark"].filter((l) => button(document, l).getAttribute("aria-pressed") === "true");
-  for (const l of ["System", "Light", "Dark"]) {
-    assert.equal(button(document, l).getAttribute("type"), "button");
-    assert.ok(group.contains(button(document, l)));
-  }
-  assert.deepEqual(pressed(), ["System"]);
-  click(button(document, "Dark"));
-  assert.deepEqual(sent.at(-1), { t: "setTheme", mode: "dark" });
-  assert.deepEqual(pressed(), ["System"], "not optimistic: the shell confirms");
-  h.apply({ t: "theme", mode: "dark", setting: "dark" });
-  assert.deepEqual(pressed(), ["Dark"]);
-  click(button(document, "Dark")); // already the setting: nothing to do
-  assert.equal(sent.filter((a) => a.t === "setTheme").length, 1);
-  h.apply({ t: "theme", mode: "light", setting: "light" });
+  let [t, ...rest] = themeToggle(document);
+  assert.ok(t && rest.length === 0, "one toggle");
+  assert.equal(t.getAttribute("type"), "button");
+  assert.ok(t.closest(".side-head"), "in the chats header");
+  assert.equal(t.getAttribute("aria-label"), "Switch to light", "dark by default");
+  assert.equal(iconOf(t), "sun");
+  assert.equal(t.textContent, "", "icon only: the name is the aria-label");
+  assert.equal(t.getAttribute("aria-pressed"), null, "an action, not a pressed state");
+
+  h.apply({ t: "theme", mode: "light" });
   assert.equal(root.getAttribute("data-theme"), "light");
-  assert.deepEqual(pressed(), ["Light"]);
-  click(button(document, "System"));
-  assert.deepEqual(sent.at(-1), { t: "setTheme", mode: "system" });
+  [t] = themeToggle(document);
+  assert.equal(t.getAttribute("aria-label"), "Switch to dark");
+  assert.equal(iconOf(t), "moon");
+  h.apply({ t: "theme", mode: "dark" });
+  assert.equal(root.getAttribute("data-theme"), "dark");
+  [t] = themeToggle(document);
+  assert.equal(t.getAttribute("aria-label"), "Switch to light");
+  assert.equal(iconOf(t), "sun");
+
+  // A screen change keeps the theme; a fresh chats screen shows the current one.
+  h.apply({ t: "theme", mode: "light" });
+  h.apply({ t: "screen", screen: "link" });
+  assert.equal(root.getAttribute("data-theme"), "light");
+  h.apply({ t: "screen", screen: "chats" });
+  assert.equal(themeToggle(document)[0].getAttribute("aria-label"), "Switch to dark");
+  assert.equal(iconOf(themeToggle(document)[0]), "moon");
   // No inline styles for the theme: only the attribute.
   assert.equal(root.getAttribute("style"), null);
+});
+
+test("toggle flips and persists the choice", () => {
+  const { h, document, sent, click } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  const setThemes = () => sent.filter((a) => a.t === "setTheme");
+  click(themeToggle(document)[0]);
+  assert.deepEqual(setThemes(), [{ t: "setTheme", mode: "light" }], "dark flips to light, saved via the shell");
+  // Not optimistic: the shell applies it once the vault has stored it.
+  assert.equal(themeToggle(document)[0].getAttribute("aria-label"), "Switch to light");
+  assert.equal(document.documentElement.getAttribute("data-theme"), null);
+  h.apply({ t: "theme", mode: "light" });
+  click(themeToggle(document)[0]);
+  assert.deepEqual(setThemes().at(-1), { t: "setTheme", mode: "dark" }, "light flips to dark");
+  h.apply({ t: "theme", mode: "dark" });
+  click(themeToggle(document)[0]);
+  assert.deepEqual(setThemes().at(-1), { t: "setTheme", mode: "light" });
+  assert.equal(setThemes().length, 3);
 });

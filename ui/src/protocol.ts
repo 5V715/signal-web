@@ -20,9 +20,10 @@ export type CloseReason = "terminated" | "denied" | "locked" | "failed" | "wrong
 /** Pairing progress reported by the worker ("active" is `state: chats|link`). */
 export type PairProgress = "pairing" | "awaitingApproval";
 export type MessageStatus = "received" | "sent" | "delivered" | "read" | "failed";
-/** The stored theme setting ("system": follow `prefers-color-scheme`). */
-export type ThemeSetting = "system" | "light" | "dark";
-/** The theme in effect (the shell resolves "system"). */
+/**
+ * A theme: the stored choice and the theme in effect (dark when none is stored, before
+ * unlock and after lock). An earlier build's stored "system" reads as dark in the core.
+ */
 export type ThemeMode = "light" | "dark";
 
 /** Mirrors core/src/model.rs `Conversation` (JSON, camelCase). */
@@ -85,8 +86,8 @@ export type RendererAction =
   | { t: "setAutoKeep"; convId: string; on: boolean }
   /** Save attachment `index` to a file; the shell does the save, the bytes never reach the renderer. */
   | { t: "saveAttachment"; msgId: string; index: number }
-  /** Store a theme setting (chats screen); the shell answers with a "theme" update. */
-  | { t: "setTheme"; mode: ThemeSetting };
+  /** Store a theme choice (chats screen); the shell answers with a "theme" update. */
+  | { t: "setTheme"; mode: ThemeMode };
 
 /** Why an attachment could not be opened, kept or unkept (the core's error codes). */
 export type AttachmentCode = "gone" | "network" | "damaged" | "tooLarge" | "notFound" | "capReached";
@@ -144,11 +145,8 @@ export type ViewUpdate =
   | { t: "attachmentError"; msgId: string; index: number; code: AttachmentCode }
   /** Automatic keeping stopped: the vault's media cap is reached. */
   | { t: "keepCapReached" }
-  /**
-   * Shell-issued: the theme in effect (`mode`) and the setting behind it (for the
-   * toggle). Sent on mount and on every change; never worker data.
-   */
-  | { t: "theme"; mode: ThemeMode; setting: ThemeSetting };
+  /** Shell-issued: the theme in effect. Sent on mount and on every change; never worker data. */
+  | { t: "theme"; mode: ThemeMode };
 
 /** "unlinked": the primary removed this device; the local store was wiped. */
 export type Notice = "unlinked";
@@ -166,8 +164,8 @@ type Forwarded = Extract<ViewUpdate, {
 export type WorkerEvent =
   | { t: "state"; state: CoreState }
   | { t: "unlinked" }
-  /** The stored theme setting of the open vault session (after unlock and after each change). */
-  | { t: "themeSetting"; setting: ThemeSetting }
+  /** The theme choice of the open vault session (after unlock and after each change): light or dark. */
+  | { t: "themeSetting"; setting: ThemeMode }
   /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
   | (AttachmentBytes & { purpose: AttachmentPurpose })
   | Forwarded;
@@ -185,7 +183,7 @@ export type ShellCommand =
   | { t: "keepAttachment"; msgId: string; index: number }
   | { t: "unkeepAttachment"; msgId: string; index: number }
   | { t: "setAutoKeep"; convId: string; on: boolean }
-  | { t: "setTheme"; mode: ThemeSetting };
+  | { t: "setTheme"; mode: ThemeMode };
 
 /** Size limits in UTF-16 code units / items. */
 export const LIMITS = Object.freeze({
@@ -292,7 +290,6 @@ const NOTICES = ["unlinked"] as const;
 const CHANNELS = ["release", "ci-ephemeral"] as const;
 const ATTACHMENT_CODES = ["gone", "network", "damaged", "tooLarge", "notFound", "capReached"] as const;
 const PURPOSES = ["view", "save"] as const;
-const THEME_SETTINGS = ["system", "light", "dark"] as const;
 const THEME_MODES = ["light", "dark"] as const;
 
 /** `msgId` and `index` (an integer below LIMITS.attachments) of an attachment reference. */
@@ -516,7 +513,7 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       return convId && on !== null ? { t, convId, on } : null;
     }
     case "setTheme": {
-      const mode = oneOf(o, "mode", THEME_SETTINGS);
+      const mode = oneOf(o, "mode", THEME_MODES);
       return mode ? { t, mode } : null;
     }
     default:
@@ -535,7 +532,7 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
   }
   if (t === "unlinked") return { t };
   if (t === "themeSetting") {
-    const setting = oneOf(o, "setting", THEME_SETTINGS);
+    const setting = oneOf(o, "setting", THEME_MODES);
     return setting ? { t, setting } : null;
   }
   if (t === "attachment") {
@@ -573,8 +570,7 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
   }
   if (t === "theme") {
     const mode = oneOf(o, "mode", THEME_MODES);
-    const setting = oneOf(o, "setting", THEME_SETTINGS);
-    return mode && setting ? { t, mode, setting } : null;
+    return mode ? { t, mode } : null;
   }
   if (t === "attachment") return parseAttachmentBytes(o);
   return parseForwarded(o, t);
@@ -626,7 +622,7 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       return convId && on !== null ? { t, convId, on } : null;
     }
     case "setTheme": {
-      const mode = oneOf(o, "mode", THEME_SETTINGS);
+      const mode = oneOf(o, "mode", THEME_MODES);
       return mode ? { t, mode } : null;
     }
     default:

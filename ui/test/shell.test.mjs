@@ -350,7 +350,7 @@ test("unlinked_shows_notice_on_the_fresh_pair_screen", async () => {
   const fresh = env.renderers[1];
   assert.deepEqual(fresh.got, [
     { t: "release", version: 7, channel: "release", signer: SIG },
-    { t: "theme", mode: "light", setting: "system" },
+    { t: "theme", mode: "dark" },
     { t: "screen", screen: "pair" },
     { t: "notice", notice: "unlinked" },
   ]);
@@ -832,105 +832,76 @@ test("the renderer is inert while a shell dialog is open", async () => {
   assert.equal(saveDialog(env), null);
 });
 
-/** A fake `prefers-color-scheme: dark` media query. */
-function fakeScheme(dark = false) {
-  const fns = [];
-  return {
-    dark: () => dark,
-    onChange: (fn) => fns.push(fn),
-    set(v) { dark = v; for (const fn of fns) fn(); },
-    listeners: () => fns.length,
-  };
-}
 const themeOf = (env) => env.doc.documentElement.getAttribute("data-theme");
 const themes = (r) => r.got.filter((u) => u.t === "theme");
 
-test("system theme follows prefers-color-scheme changes", async () => {
+test("theme is dark before unlock, including the shell's own screens", async () => {
   const env = fakeEnv();
-  env.systemTheme = fakeScheme(false);
   await S.startShell(env);
   const [r] = env.renderers;
-  assert.equal(themeOf(env), "light");
-  assert.deepEqual(themes(r), [{ t: "theme", mode: "light", setting: "system" }], "sent on mount");
-  assert.equal(env.systemTheme.listeners(), 1);
-  env.systemTheme.set(true);
   assert.equal(themeOf(env), "dark");
-  assert.deepEqual(themes(r).at(-1), { t: "theme", mode: "dark", setting: "system" });
-  env.systemTheme.set(true); // no change: nothing new
-  assert.equal(themes(r).length, 2);
-  env.systemTheme.set(false);
-  assert.equal(themeOf(env), "light");
-  assert.deepEqual(themes(r).at(-1), { t: "theme", mode: "light", setting: "system" });
+  assert.deepEqual(themes(r), [{ t: "theme", mode: "dark" }], "sent on mount");
+  // The system preference is no longer read: the env has no such hook.
+  assert.ok(!("systemTheme" in env));
+  const other = fakeEnv({ lock: false });
+  await S.startShell(other);
+  assert.equal(themeOf(other), "dark", "the other-tab card is dark");
 });
 
-test("theme applies before unlock, including the shell's own screens", async () => {
-  const env = fakeEnv({ lock: false });
-  env.systemTheme = fakeScheme(true);
-  await S.startShell(env);
-  assert.equal(themeOf(env), "dark", "the other-tab card follows the system");
-});
-
-test("stored dark overrides a light system", async () => {
+test("stored light applies once unlocked; the toggle goes through the worker", async () => {
   const env = fakeEnv();
-  env.systemTheme = fakeScheme(false);
   await S.startShell(env);
   const [w] = env.workers;
   const [r] = env.renderers;
   w.emit({ t: "state", state: "pair" });
   // Before unlock the stored setting cannot apply (nor can a worker claim one).
-  w.emit({ t: "themeSetting", setting: "dark" });
-  assert.equal(themeOf(env), "light");
-  r.act({ t: "setTheme", mode: "dark" });
+  w.emit({ t: "themeSetting", setting: "light" });
+  assert.equal(themeOf(env), "dark");
+  r.act({ t: "setTheme", mode: "light" });
   assert.ok(!w.sent.some((c) => c.t === "setTheme"), "no setting before unlock");
 
   w.emit({ t: "state", state: "chats" });
-  w.emit({ t: "themeSetting", setting: "dark" });
-  assert.equal(themeOf(env), "dark");
-  assert.deepEqual(themes(r).at(-1), { t: "theme", mode: "dark", setting: "dark" });
+  w.emit({ t: "themeSetting", setting: "light" });
+  assert.equal(themeOf(env), "light");
+  assert.deepEqual(themes(r).at(-1), { t: "theme", mode: "light" });
   const n = themes(r).length;
-  env.systemTheme.set(true);
-  env.systemTheme.set(false);
-  assert.equal(themeOf(env), "dark", "the stored choice wins over the system");
-  assert.equal(themes(r).length, n, "the effective theme did not change");
+  w.emit({ t: "themeSetting", setting: "light" });
+  assert.equal(themes(r).length, n, "unchanged: nothing new");
 
   // The toggle: forwarded to the worker, applied once the worker reports it stored.
-  r.act({ t: "setTheme", mode: "system" });
+  r.act({ t: "setTheme", mode: "dark" });
+  r.act({ t: "setTheme", mode: "system" }); // no longer a choice: dropped
   r.act({ t: "setTheme", mode: "sepia" }); // invalid: dropped
-  assert.deepEqual(w.sent.filter((c) => c.t === "setTheme"), [{ t: "setTheme", mode: "system" }]);
-  assert.equal(themeOf(env), "dark");
-  w.emit({ t: "themeSetting", setting: "system" });
+  assert.deepEqual(w.sent.filter((c) => c.t === "setTheme"), [{ t: "setTheme", mode: "dark" }]);
   assert.equal(themeOf(env), "light");
-  assert.deepEqual(themes(r).at(-1), { t: "theme", mode: "light", setting: "system" });
-  w.emit({ t: "themeSetting", setting: "light" });
-  assert.deepEqual(themes(r).at(-1), { t: "theme", mode: "light", setting: "light" }, "a setting change alone is sent too");
+  w.emit({ t: "themeSetting", setting: "system" }); // invalid from the worker too: dropped
+  assert.equal(themeOf(env), "light");
+  w.emit({ t: "themeSetting", setting: "dark" });
+  assert.equal(themeOf(env), "dark");
+  assert.deepEqual(themes(r).at(-1), { t: "theme", mode: "dark" });
 });
 
-test("lock falls back to system theme", async () => {
+test("lock returns to dark", async () => {
   const env = fakeEnv();
-  env.systemTheme = fakeScheme(false);
   await S.startShell(env);
   const [w] = env.workers;
   w.emit({ t: "state", state: "chats" });
-  w.emit({ t: "themeSetting", setting: "dark" });
-  assert.equal(themeOf(env), "dark");
+  w.emit({ t: "themeSetting", setting: "light" });
+  assert.equal(themeOf(env), "light");
   env.renderers[0].act({ t: "lock" });
   w.emit({ t: "state", state: "pair" });
-  assert.equal(themeOf(env), "light");
+  assert.equal(themeOf(env), "dark");
   const fresh = env.renderers.at(-1);
   assert.notEqual(fresh, env.renderers[0]);
-  assert.deepEqual(themes(fresh), [{ t: "theme", mode: "light", setting: "system" }]);
-  // The system setting applies again, live.
-  env.systemTheme.set(true);
-  assert.equal(themeOf(env), "dark");
+  assert.deepEqual(themes(fresh), [{ t: "theme", mode: "dark" }]);
   // A late setting from the closed session is ignored.
-  env.systemTheme.set(false);
-  w.emit({ t: "themeSetting", setting: "dark" });
-  assert.equal(themeOf(env), "light");
+  w.emit({ t: "themeSetting", setting: "light" });
+  assert.equal(themeOf(env), "dark");
 
   // The link screen is unlocked too; an integrity stop locks.
   w.emit({ t: "state", state: "link" });
-  w.emit({ t: "themeSetting", setting: "dark" });
-  assert.equal(themeOf(env), "dark");
+  w.emit({ t: "themeSetting", setting: "light" });
+  assert.equal(themeOf(env), "light");
   env.alertCb();
-  assert.equal(themeOf(env), "light", "the alert screen follows the system");
+  assert.equal(themeOf(env), "dark", "the alert screen is dark");
 });

@@ -286,29 +286,26 @@ test("attachment_events_validate", () => {
 });
 
 test("theme_messages_validate", () => {
-  const SETTINGS = ["system", "light", "dark"];
-  const junk = ["", "System", "DARK", "dark ", "auto", "<b>dark</b>", 1, null, undefined, ["dark"], { dark: true }];
-  for (const mode of SETTINGS) {
+  const MODES = ["light", "dark"];
+  const junk = ["system", "", "System", "DARK", "dark ", "auto", "<b>dark</b>", 1, null, undefined, ["dark"], { dark: true }];
+  for (const mode of MODES) {
     assert.deepEqual(parseRendererAction({ t: "setTheme", mode, x: 1 }), { t: "setTheme", mode });
     assert.deepEqual(parseShellCommand({ t: "setTheme", mode, x: 1 }), { t: "setTheme", mode });
     assert.deepEqual(parseWorkerEvent({ t: "themeSetting", setting: mode, x: 1 }), { t: "themeSetting", setting: mode });
-    for (const eff of ["light", "dark"]) {
-      assert.deepEqual(parseViewUpdate({ t: "theme", mode: eff, setting: mode, x: 1 }), { t: "theme", mode: eff, setting: mode });
-    }
-    assert.equal(parseViewUpdate({ t: "theme", mode: "system", setting: mode }), null, "the effective mode is light or dark");
+    assert.deepEqual(parseViewUpdate({ t: "theme", mode, setting: "system", x: 1 }), { t: "theme", mode });
   }
   for (const v of junk) {
     assert.equal(parseRendererAction({ t: "setTheme", mode: v }), null, String(v));
     assert.equal(parseShellCommand({ t: "setTheme", mode: v }), null, String(v));
     assert.equal(parseWorkerEvent({ t: "themeSetting", setting: v }), null, String(v));
-    assert.equal(parseViewUpdate({ t: "theme", mode: v, setting: "system" }), null, String(v));
-    assert.equal(parseViewUpdate({ t: "theme", mode: "dark", setting: v }), null, String(v));
+    assert.equal(parseViewUpdate({ t: "theme", mode: v }), null, String(v));
   }
   assert.equal(parseRendererAction({ t: "setTheme" }), null);
-  assert.equal(parseViewUpdate({ t: "theme", mode: "dark" }), null);
+  assert.equal(parseViewUpdate({ t: "theme" }), null);
   assert.equal(parseRendererAction(Object.assign(Object.create({ mode: "dark" }), { t: "setTheme" })), null, "inherited mode");
+  assert.equal(parseViewUpdate(Object.assign(Object.create({ mode: "dark" }), { t: "theme" })), null, "inherited mode");
   // The worker reports the stored setting only; the shell alone issues "theme" view updates.
-  assert.equal(parseWorkerEvent({ t: "theme", mode: "dark", setting: "dark" }), null);
+  assert.equal(parseWorkerEvent({ t: "theme", mode: "dark" }), null);
   assert.equal(parseViewUpdate({ t: "themeSetting", setting: "dark" }), null);
   assert.equal(parseRendererAction({ t: "theme", mode: "dark" }), null);
 });

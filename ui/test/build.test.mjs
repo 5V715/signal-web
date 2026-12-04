@@ -90,7 +90,11 @@ test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
     const bodies = r.document.querySelectorAll(".msg .body");
     assert.equal(bodies.length, 30);
     for (const [i, b] of [...bodies].entries()) assert.equal(b.textContent, XSS_PAYLOADS[i]);
-    const tags = new Set([...r.document.querySelectorAll("*")].map((e) => e.tagName));
+    // The one trusted SVG is the theme toggle's icon (built by the renderer, not from payloads).
+    const icons = [...r.document.querySelectorAll("svg")];
+    assert.equal(icons.length, 1, "only the theme toggle icon");
+    assert.ok(icons[0].closest(".theme-toggle"), "inside the theme toggle");
+    const tags = new Set([...r.document.querySelectorAll("*")].filter((e) => !e.closest(".theme-toggle")).map((e) => e.tagName));
     for (const t of ["IMG", "SVG", "IFRAME", "A", "OBJECT", "EMBED", "VIDEO", "AUDIO", "DETAILS", "BASE", "LINK", "TEMPLATE", "MATH"]) {
       assert.ok(!tags.has(t), `no ${t} element`);
     }

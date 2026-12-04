@@ -17,6 +17,43 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   return e;
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+/** An SVG element with fixed (trusted, static) attributes. */
+function svgEl(tag: string, attrs: Record<string, string>, doc: Document): SVGElement {
+  const e = doc.createElementNS(SVG_NS, tag) as SVGElement;
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  return e;
+}
+
+/** Sun rays: 8 strokes between radius 7 and 9.5 around (12, 12), rounded to 0.01. */
+const SUN_RAYS: readonly (readonly [number, number, number, number])[] = Array.from({ length: 8 }, (_, i) => {
+  const a = (i * Math.PI) / 4;
+  const r = (n: number): number => Math.round(n * 100) / 100;
+  return [r(12 + 7 * Math.cos(a)), r(12 + 7 * Math.sin(a)), r(12 + 9.5 * Math.cos(a)), r(12 + 9.5 * Math.sin(a))] as const;
+});
+
+/**
+ * A decorative 20 px line icon in currentColor (the button carries the name): "sun"
+ * (a circle and eight rays) or "moon" (a crescent). Built element by element.
+ */
+export function themeIcon(kind: "sun" | "moon", doc: Document = document): SVGElement {
+  const svg = svgEl("svg", {
+    viewBox: "0 0 24 24", width: "20", height: "20", fill: "none", stroke: "currentColor",
+    "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round",
+    "aria-hidden": "true", focusable: "false", "data-icon": kind,
+  }, doc);
+  if (kind === "sun") {
+    svg.appendChild(svgEl("circle", { cx: "12", cy: "12", r: "4" }, doc));
+    for (const [x1, y1, x2, y2] of SUN_RAYS) {
+      svg.appendChild(svgEl("line", { x1: String(x1), y1: String(y1), x2: String(x2), y2: String(y2) }, doc));
+    }
+  } else {
+    svg.appendChild(svgEl("path", { d: "M20.5 13.5A8.5 8.5 0 1 1 10.5 3.5a7.5 7.5 0 0 0 10 10z" }, doc));
+  }
+  return svg;
+}
+
 const STATUS_LABEL: Record<MessageStatus, string> = {
   received: "", sent: "Sent", delivered: "Delivered", read: "Read", failed: "Not delivered",
 };

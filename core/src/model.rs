@@ -502,10 +502,11 @@ pub fn decode_conversation(bytes: &[u8]) -> Result<Conversation, CoreError> {
 
 /// The UI theme setting (`settings/theme`, [`ThemeRecord`]). Holds no
 /// secret, but like everything persisted it lives only in the vault.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
-    /// Follow the operating system (`prefers-color-scheme`).
-    #[default]
+    /// Followed the operating system in earlier builds. Kept so that such a
+    /// stored record still decodes; it reads as [`Self::Dark`] and can no
+    /// longer be stored or named by the UI.
     System,
     Light,
     Dark,
@@ -521,10 +522,10 @@ impl ThemeMode {
         }
     }
 
-    /// The mode named by [`Self::as_str`]; anything else is `None`.
+    /// The mode the UI may choose: `"light"` or `"dark"`; anything else
+    /// (including `"system"`) is `None`.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "system" => Some(Self::System),
             "light" => Some(Self::Light),
             "dark" => Some(Self::Dark),
             _ => None,

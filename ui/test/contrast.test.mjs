@@ -46,11 +46,13 @@ const TEXT = [
 const UI = [
   ["accent", "surface", "lock icon, pressed toggle border"], ["accent", "bg", "lock icon on the page"],
   ["primary", "surface", "send button"], ["primary", "bg", "send button on the page"],
-  // Boundaries of inputs, the search field (on bg), toggles and the theme control.
-  ["border-strong", "surface", "input, textarea, toggle, theme control"], ["border-strong", "bg", "search field"],
+  // Boundaries of inputs, the search field (on bg) and toggles.
+  ["border-strong", "surface", "input, textarea, toggle"], ["border-strong", "bg", "search field"],
 ];
 
-for (const [name, sel] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
+const PALETTES = [["dark", ":root"], ["light", ':root[data-theme="light"]']];
+
+for (const [name, sel] of PALETTES) {
   test(`${name} palette meets WCAG contrast`, () => {
     const p = palette(sel);
     const ratio = (f, b) => contrast(p.get(f), p.get(b));
@@ -64,11 +66,11 @@ for (const [name, sel] of [["light", ":root"], ["dark", ':root[data-theme="dark"
 }
 
 test("both palettes define the same colours", () => {
-  const light = palette(":root");
-  const dark = palette(':root[data-theme="dark"]');
+  const dark = palette(":root");
+  const light = palette(':root[data-theme="light"]');
   assert.deepEqual([...dark.keys()].sort(), [...light.keys()].sort());
-  assert.match(CSS, /:root\s*\{\s*color-scheme:\s*light;/);
-  assert.match(CSS, /:root\[data-theme="dark"\]\s*\{\s*color-scheme:\s*dark;/);
+  assert.match(CSS, /:root\s*\{\s*color-scheme:\s*dark;/);
+  assert.match(CSS, /:root\[data-theme="light"\]\s*\{\s*color-scheme:\s*light;/);
 });
 
 test("the QR code stays dark-on-light in both themes", () => {
@@ -95,7 +97,7 @@ test("avatar initials are readable in both themes (fixed colours)", () => {
 
 test("every input, search and toggle boundary uses the checked border colour", () => {
   const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
-  for (const sel of [".field input", ".search", ".composer textarea", ".toggle", ".seg", ".secondary"]) {
+  for (const sel of [".field input", ".search", ".composer textarea", ".toggle", ".secondary"]) {
     const at = css.indexOf("\n" + sel + " {");
     assert.ok(at >= 0, sel);
     const body = css.slice(at, css.indexOf("}", at));
@@ -106,22 +108,22 @@ test("every input, search and toggle boundary uses the checked border colour", (
   assert.match(shell.slice(at, shell.indexOf("}", at)), /border: 1px solid var\(--border-strong\)/);
 });
 
-test("system dark applies before the first theme update (generated from the one dark block)", async () => {
+test("served palette defaults to dark", async () => {
+  // The one source: dark on plain :root (no light first frame), light only via data-theme="light".
+  const blocks = [...CSS.matchAll(/([^{}]+)\{[^}]*\}/g)].map((m) => m[1].replace(/\/\*[\s\S]*?\*\//g, "").trim());
+  assert.deepEqual(blocks, [":root", ':root[data-theme="light"]'], "exactly two blocks");
+  assert.ok(!/prefers-color-scheme|@media/.test(CSS), "the system preference is not read");
+  assert.ok(!/data-theme="dark"/.test(CSS), "dark needs no attribute");
   const { servedPalette } = await import("../build.mjs");
-  const served = servedPalette(CSS);
-  assert.ok(served.startsWith(CSS), "the source palette, unchanged, first");
-  const media = /@media \(prefers-color-scheme: dark\) \{\s*:root:not\(\[data-theme="light"\]\) \{([^}]*)\}\s*\}/.exec(served);
-  assert.ok(media, "generated media block");
-  const decls = (body) => [...body.matchAll(/(--[a-z0-9-]+|color-scheme):\s*([^;]+);/g)].map((m) => m[1] + ":" + m[2].trim());
-  const darkBody = /:root\[data-theme="dark"\]\s*\{([^}]*)\}/.exec(CSS)[1];
-  assert.deepEqual(decls(media[1]), decls(darkBody), "identical to the dark block");
-  assert.ok(decls(media[1]).includes("color-scheme:dark"));
-  assert.throws(() => servedPalette(":root { --bg: #fff; }"), /no :root\[data-theme/);
-  // Both built documents carry it.
+  assert.equal(servedPalette(CSS), CSS, "served as written");
+  assert.throws(() => servedPalette(":root { color-scheme: light; --bg: #fff; }"), /dark/);
+  assert.throws(() => servedPalette(CSS + "@media (prefers-color-scheme: light) { :root { --bg: #fff; } }"), /prefers-color-scheme/);
+  // Both built documents carry it, and nothing generated after it.
   const shellCss = readFileSync(new URL("../build/shell.css", import.meta.url), "utf8");
-  assert.ok(shellCss.startsWith(served), "build/shell.css = served palette + shell.css");
+  assert.ok(shellCss.startsWith(CSS), "build/shell.css = palette + shell.css");
   const { RENDERER_SRCDOC } = await import("../build/renderer-bundle.js");
-  assert.ok(RENDERER_SRCDOC.includes(served), "renderer style starts with the served palette");
+  assert.ok(RENDERER_SRCDOC.includes(CSS), "renderer style starts with the palette");
+  for (const doc of [shellCss, RENDERER_SRCDOC]) assert.ok(!/prefers-color-scheme/.test(doc));
 });
 
 test("contrast formula matches known values", () => {
@@ -132,7 +134,7 @@ test("contrast formula matches known values", () => {
 
 // Print the table when asked (CONTRAST_TABLE=1 node --test test/contrast.test.mjs).
 if (process.env.CONTRAST_TABLE) {
-  for (const [name, sel] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
+  for (const [name, sel] of PALETTES) {
     const p = palette(sel);
     for (const [f, b, where] of [...TEXT, ...UI]) {
       console.log(`${name}\t${f} ${p.get(f)} on ${b} ${p.get(b)}\t${contrast(p.get(f), p.get(b)).toFixed(2)}\t${where}`);
@@ -163,4 +165,20 @@ test("viewer close and tile action buttons are at least 44 px touch targets", ()
       assert.ok(m && Number(m[1]) >= 44, `${sel} ${dim}`);
     }
   }
+});
+
+test("theme toggle is a 44 px target with a visible focus ring", () => {
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  const rule = (sel) => {
+    const at = css.indexOf("\n" + sel + " {");
+    assert.ok(at >= 0, sel);
+    return css.slice(at, css.indexOf("}", at));
+  };
+  const body = rule(".theme-toggle");
+  for (const dim of ["width", "height"]) {
+    const m = new RegExp(`(?:^|[;{\\s])(?:min-)?${dim}:\\s*(\\d+)px`).exec(body);
+    assert.ok(m && Number(m[1]) >= 44, dim);
+  }
+  assert.match(body, /color:\s*var\(--text-2\)/, "the icon is currentColor: checked text-2 on surface");
+  assert.match(rule(".theme-toggle:focus-visible"), /outline:\s*2px solid var\(--accent\)/);
 });

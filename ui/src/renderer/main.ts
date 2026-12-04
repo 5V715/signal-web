@@ -11,10 +11,11 @@
 import {
   parseViewUpdate,
   type AttachmentView, type BuildRefusal, type Channel, type CloseReason, type Conversation, type Message, type Notice,
-  type RendererAction, type Screen, type ThemeSetting, type ViewUpdate,
+  type RendererAction, type Screen, type ThemeMode, type ViewUpdate,
 } from "../protocol.js";
 import {
-  ATTACHMENT_ERROR_TEXT, el, imageType, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, type TileView,
+  ATTACHMENT_ERROR_TEXT, el, imageType, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, themeIcon,
+  type TileView,
 } from "./render.js";
 import { safeText } from "./text.js";
 
@@ -39,11 +40,9 @@ interface RendererState {
   tiles: Map<string, TileView>;
   /** The kept-media cap notice: shown at most once per session. */
   capNotice: "none" | "shown" | "dismissed";
-  /** The theme setting the shell reported (for the toggle; the shell resolves it). */
-  theme: ThemeSetting;
+  /** The theme in effect as the shell reported it (dark until it does). */
+  theme: ThemeMode;
 }
-
-const THEME_CHOICES: readonly [ThemeSetting, string][] = [["system", "System"], ["light", "Light"], ["dark", "Dark"]];
 
 const tileKey = (msgId: string, index: number): string => `${index}:${msgId}`;
 
@@ -108,7 +107,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   const st: RendererState = {
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
     release: null, channel: null, signer: null, refused: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
-    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "system",
+    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark",
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
@@ -127,7 +126,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
     list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement;
-    theme?: Map<ThemeSetting, HTMLButtonElement>;
+    themeToggle?: HTMLButtonElement;
   } = {};
 
   // ---- attachment blob URLs --------------------------------------------------
@@ -431,7 +430,14 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       refreshMessages(false);
       send({ t: "lock" });
     });
-    head.append(el("h1", "", "Chats", doc), lock);
+    // Sun in dark (switch to light), moon in light (switch to dark). Not optimistic:
+    // the icon follows the shell's "theme" update once the vault has stored the choice.
+    const themeToggle = el("button", "ghost theme-toggle", "", doc);
+    themeToggle.setAttribute("type", "button");
+    themeToggle.addEventListener("click", () => { send({ t: "setTheme", mode: st.theme === "dark" ? "light" : "dark" }); });
+    const actions = el("div", "side-actions", "", doc);
+    actions.append(themeToggle, lock);
+    head.append(el("h1", "", "Chats", doc), actions);
     const search = el("input", "search", "", doc);
     search.type = "search";
     search.placeholder = "Search";
@@ -445,26 +451,10 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
     const foot = el("div", "side-foot", footerText(), doc);
-    const themeRow = el("div", "side-theme", "", doc);
-    const themeGroup = el("div", "seg", "", doc);
-    themeGroup.setAttribute("role", "group");
-    themeGroup.setAttribute("aria-label", "Theme");
-    const themeBtns = new Map<ThemeSetting, HTMLButtonElement>();
-    for (const [mode, label] of THEME_CHOICES) {
-      const b = el("button", "", label, doc);
-      b.setAttribute("type", "button");
-      // Not optimistic: the pressed state follows the shell's "theme" update.
-      b.addEventListener("click", () => { if (st.theme !== mode) send({ t: "setTheme", mode }); });
-      themeBtns.set(mode, b);
-      themeGroup.appendChild(b);
-    }
-    const themeLabel = el("span", "", "Theme", doc);
-    themeLabel.setAttribute("aria-hidden", "true");
-    themeRow.append(themeLabel, themeGroup);
-    aside.append(head, searchWrap, pill, list, themeRow, foot);
+    aside.append(head, searchWrap, pill, list, foot);
     const pane = el("main", "pane", "", doc);
     shell.append(aside, pane);
-    ui = { list, pill, pane, footer: foot, theme: themeBtns };
+    ui = { list, pill, pane, footer: foot, themeToggle };
     refreshTheme();
     refreshPill();
     refreshList();
@@ -473,8 +463,11 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   }
 
   function refreshTheme(): void {
-    if (!ui.theme) return;
-    for (const [mode, b] of ui.theme) b.setAttribute("aria-pressed", mode === st.theme ? "true" : "false");
+    const b = ui.themeToggle;
+    if (!b) return;
+    const dark = st.theme === "dark";
+    b.setAttribute("aria-label", dark ? "Switch to light" : "Switch to dark");
+    b.replaceChildren(themeIcon(dark ? "sun" : "moon", doc));
   }
 
   function refreshPill(): void {
@@ -824,7 +817,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       case "theme":
         // Only the attribute: the colours are in renderer.css (no inline style).
         doc.documentElement.setAttribute("data-theme", u.mode);
-        st.theme = u.setting;
+        st.theme = u.mode;
         refreshTheme();
         return;
       case "keepCapReached":
