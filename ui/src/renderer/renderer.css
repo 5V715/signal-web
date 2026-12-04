@@ -201,10 +201,9 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .att-meta { font-size: 12px; color: var(--muted); }
 .att-caption { white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
 .att-error { font-size: 12px; color: var(--danger); }
-.att-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
-.att-actions .secondary { height: 32px; padding: 0 12px; font-size: 13px; }
-/* Touch target >= 44 px (a new control; the older tile buttons are unchanged). */
-.att-actions .att-full { min-width: 44px; min-height: 44px; }
+.att-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+/* Every tile button is a >= 44 px touch target, one row height; tighter padding keeps the tile compact. */
+.att-actions .secondary { height: 44px; min-width: 44px; padding: 0 10px; font-size: 13px; }
 .toggle {
   margin-left: auto; flex: none; height: 32px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border-strong);
   background: var(--surface); color: var(--text); font-size: 13px;

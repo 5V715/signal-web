@@ -151,9 +151,10 @@ test("the theme is never kept in browser storage", async () => {
   }
 });
 
-test("viewer close and full screen buttons are at least 44 px touch targets", () => {
+test("viewer close and tile action buttons are at least 44 px touch targets", () => {
   const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
-  for (const sel of [".viewer-close", ".att-actions .att-full"]) {
+  // .att-actions .secondary: every tile button (Show, Close, Save, Keep/Kept, Full screen), one row height.
+  for (const sel of [".viewer-close", ".att-actions .secondary"]) {
     const at = css.indexOf("\n" + sel + " {");
     assert.ok(at >= 0, sel);
     const body = css.slice(at, css.indexOf("}", at));
