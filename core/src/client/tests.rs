@@ -2457,24 +2457,41 @@ fn raw_theme(pool: &mut LocalPool, client: &C) -> Option<Vec<u8>> {
 }
 
 #[test]
-fn theme_defaults_to_system() {
+fn theme_defaults_to_dark() {
     let (mut pool, e) = env();
     let client = pool.run_until(e.create());
-    assert_eq!(pool.run_until(client.theme()).unwrap(), ThemeMode::System);
+    assert_eq!(pool.run_until(client.theme()).unwrap(), ThemeMode::Dark);
     assert_eq!(
         raw_theme(&mut pool, &client),
         None,
         "reading writes nothing"
     );
-    assert_eq!(ThemeMode::System.as_str(), "system");
+    assert_eq!(ThemeMode::Dark.as_str(), "dark");
+    assert_eq!(ThemeMode::Light.as_str(), "light");
     assert_eq!(ThemeMode::parse("dark"), Some(ThemeMode::Dark));
     assert_eq!(ThemeMode::parse("light"), Some(ThemeMode::Light));
-    assert_eq!(ThemeMode::parse("system"), Some(ThemeMode::System));
+    assert_eq!(ThemeMode::parse("system"), None, "no longer a choice");
     assert_eq!(ThemeMode::parse("Dark"), None);
     // Locked: no store, no setting.
     pool.run_until(client.lock());
     assert!(pool.run_until(client.theme()).is_err());
     assert!(pool.run_until(client.set_theme(ThemeMode::Dark)).is_err());
+}
+
+#[test]
+fn stored_system_theme_reads_as_dark() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    // A previous build stored V1 { System } (discriminant 0): it reads as Dark,
+    // and the record is left as it is (no format change, no rewrite on read).
+    let store = client.store().unwrap();
+    pool.run_until(store.put_encoded(NS_SETTINGS, K_THEME, &[1, 0]))
+        .unwrap();
+    assert_eq!(pool.run_until(client.theme()).unwrap(), ThemeMode::Dark);
+    assert_eq!(raw_theme(&mut pool, &client), Some(vec![1, 0]));
+    // System can no longer be stored.
+    assert!(pool.run_until(client.set_theme(ThemeMode::System)).is_err());
+    assert_eq!(raw_theme(&mut pool, &client), Some(vec![1, 0]));
 }
 
 #[test]
@@ -2506,9 +2523,9 @@ fn set_theme_persists_versioned_record() {
         ))
         .unwrap();
     assert_eq!(pool.run_until(again.theme()).unwrap(), ThemeMode::Light);
-    pool.run_until(again.set_theme(ThemeMode::System)).unwrap();
-    assert_eq!(raw_theme(&mut pool, &again), Some(vec![1, 0]));
-    assert_eq!(pool.run_until(again.theme()).unwrap(), ThemeMode::System);
+    pool.run_until(again.set_theme(ThemeMode::Dark)).unwrap();
+    assert_eq!(raw_theme(&mut pool, &again), Some(vec![1, 2]));
+    assert_eq!(pool.run_until(again.theme()).unwrap(), ThemeMode::Dark);
 }
 
 #[test]

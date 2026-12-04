@@ -637,6 +637,280 @@ test("a shown attachment that stops being an image is revoked", () => {
   } finally { u.restore(); }
 });
 
+// ---- full-screen image viewer ------------------------------------------------
+
+/** CONV open with one image shown (one blob URL made). */
+function shownImage() {
+  const r = chatWith([att()]);
+  r.click(button(r.document, "Show"));
+  r.h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+  return r;
+}
+const viewerOf = (document) => document.querySelector(".viewer");
+const appOf = (document) => document.querySelector(".app");
+const tileImg = (document) => document.querySelector(".tile img");
+/** A bubbling event (linkedom's Event does not bubble by default). */
+const fire = (document, node, type, props = {}) => {
+  const ev = new document.defaultView.Event(type, { bubbles: true });
+  Object.assign(ev, props);
+  node.dispatchEvent(ev);
+};
+/** Record HTMLElement.focus() calls (linkedom has no focus or activeElement). */
+function trackFocus(document) {
+  const proto = document.defaultView.HTMLElement.prototype;
+  const had = Object.prototype.hasOwnProperty.call(proto, "focus");
+  const orig = proto.focus;
+  const t = { last: null, restore: () => { if (had) proto.focus = orig; else delete proto.focus; } };
+  proto.focus = function () { t.last = this; };
+  return t;
+}
+
+test("clicking a shown image opens the viewer with the same URL", () => {
+  const u = trackUrls();
+  try {
+    const { document, click } = shownImage();
+    assert.equal(viewerOf(document), null, "no viewer before a click");
+    click(tileImg(document));
+    const v = viewerOf(document);
+    assert.ok(v, "viewer open");
+    assert.equal(v.getAttribute("role"), "dialog");
+    assert.equal(v.getAttribute("aria-modal"), "true");
+    assert.equal(v.getAttribute("aria-label"), "Image viewer");
+    assert.ok(!appOf(document).contains(v), "the viewer is outside the inert UI");
+    assert.equal(appOf(document).inert, true, "the rest of the UI is inert");
+    const vi = v.querySelector("img");
+    assert.equal(vi.getAttribute("src"), u.made[0].url, "the tile's URL");
+    assert.equal(vi.getAttribute("alt"), "Image");
+    assert.equal(u.made.length, 1, "no second URL");
+    const close = elements(v).find((e) => e.tagName === "BUTTON");
+    assert.equal(close.getAttribute("aria-label"), "Close");
+    assert.equal(close.getAttribute("type"), "button");
+    assert.deepEqual(u.revoked, []);
+  } finally { u.restore(); }
+});
+
+test("viewer closes on close button, Escape and backdrop click but not image click", () => {
+  const u = trackUrls();
+  try {
+    for (const how of ["button", "escape", "backdrop"]) {
+      const { document, click } = shownImage();
+      click(tileImg(document));
+      const v = viewerOf(document);
+      // A click on the image (bubbling to the backdrop) keeps the viewer open.
+      fire(document, v.querySelector("img"), "click");
+      assert.ok(viewerOf(document), `${how}: image click keeps it open`);
+      fire(document, v.querySelector("img"), "keydown", { key: "Enter" });
+      assert.ok(viewerOf(document), `${how}: other keys keep it open`);
+      if (how === "button") fire(document, v.querySelector("button"), "click");
+      if (how === "escape") fire(document, v.querySelector("button"), "keydown", { key: "Escape" });
+      if (how === "backdrop") fire(document, v, "click");
+      assert.equal(viewerOf(document), null, how);
+      assert.equal(appOf(document).inert, false, `${how}: UI usable again`);
+      // Closing the viewer does not close the image.
+      assert.equal(imgs(document).length, 1, how);
+      assert.deepEqual(u.revoked, [], how);
+    }
+    assert.equal(u.made.length, 3, "one URL per shown image, none for the viewer");
+  } finally { u.restore(); }
+});
+
+test("viewer closes when the tile's URL is revoked", () => {
+  const u = trackUrls();
+  try {
+    const cases = {
+      "close image": (r) => r.click(button(r.document, "Close")),
+      "conversation switch": (r) => r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max"))),
+      lock: (r) => r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lock"))),
+      "screen change": (r) => r.h.apply({ t: "screen", screen: "pair" }),
+      "screen chats again": (r) => r.h.apply({ t: "screen", screen: "chats" }),
+      "attachment leaves the view": (r) => r.h.apply({ t: "messages", convId: CONV.id, append: false, items: [{ ...msgWith([]), body: "edited" }] }),
+      "not an image any more": (r) => r.h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([att({ contentType: "application/pdf" })])] }),
+      "tile image error": (r) => r.tileImg.dispatchEvent(new r.document.defaultView.Event("error")),
+      "viewer image error": (r) => viewerOf(r.document).querySelector("img").dispatchEvent(new r.document.defaultView.Event("error")),
+    };
+    for (const [label, act] of Object.entries(cases)) {
+      const r = shownImage();
+      const url = u.made.at(-1).url;
+      r.tileImg = tileImg(r.document);
+      r.click(r.tileImg);
+      assert.ok(viewerOf(r.document), label);
+      act(r);
+      assert.ok(u.revoked.includes(url), `${label}: URL revoked`);
+      assert.equal(viewerOf(r.document), null, `${label}: viewer closed`);
+      const app = appOf(r.document);
+      assert.notEqual(app?.inert, true, `${label}: UI not inert`);
+    }
+    // The viewer's broken image is shown as damaged on the tile, like the tile's own,
+    // and focus goes to the surviving tile's first control (not left on body).
+    const r = shownImage();
+    const f = trackFocus(r.document);
+    try {
+      r.click(tileImg(r.document));
+      viewerOf(r.document).querySelector("img").dispatchEvent(new r.document.defaultView.Event("error"));
+      assert.equal(r.document.querySelector(".att-error").textContent, "Damaged attachment");
+      const tile = r.document.querySelector(".tile");
+      assert.equal(f.last, tile.querySelector("button"), "focus on the damaged tile's first control");
+      assert.ok(r.document.body.contains(f.last));
+    } finally { f.restore(); }
+  } finally { u.restore(); }
+});
+
+test("viewer closed by prune restores focus to the pane", () => {
+  const u = trackUrls();
+  try {
+    // The attachment leaves the view (message edited): the tile is gone, focus goes to
+    // the message list (focusable by script only, not a tab stop).
+    {
+      const { h, document, click } = shownImage();
+      const f = trackFocus(document);
+      try {
+        click(tileImg(document));
+        assert.ok(viewerOf(document).contains(f.last), "focus in the viewer");
+        h.apply({ t: "messages", convId: CONV.id, append: false, items: [{ ...msgWith([]), body: "edited" }] });
+        assert.ok(viewerOf(document) === null);
+        const list = document.querySelector(".messages");
+        assert.ok(f.last === list, "focus on the message list");
+        assert.equal(list.getAttribute("tabindex"), "-1", "not a tab stop");
+        assert.ok(document.body.contains(f.last), "a live element");
+      } finally { f.restore(); }
+    }
+    // Not an image any more: the tile survives (Save only), focus on its first button.
+    {
+      const { h, document, click } = shownImage();
+      const f = trackFocus(document);
+      try {
+        click(tileImg(document));
+        h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([att({ contentType: "application/pdf" })])] });
+        assert.ok(viewerOf(document) === null);
+        const tile = document.querySelector(".tile");
+        assert.ok(f.last === tile.querySelector("button"), "the surviving tile's first button");
+        assert.ok(document.body.contains(f.last), "a live element, not the pruned one");
+      } finally { f.restore(); }
+    }
+    // Lock: no refocus (the screen goes), and no late refocus on a later update.
+    {
+      const { h, document, click } = shownImage();
+      const f = trackFocus(document);
+      try {
+        click(tileImg(document));
+        const inViewer = f.last;
+        click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lock")));
+        assert.ok(viewerOf(document) === null);
+        assert.ok(f.last === inViewer, "no focus move on lock");
+        h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([])] });
+        assert.ok(f.last === inViewer, "nothing pending");
+      } finally { f.restore(); }
+    }
+  } finally { u.restore(); }
+});
+
+test("tab stays inside the viewer", () => {
+  const u = trackUrls();
+  const { document, click } = shownImage();
+  const f = trackFocus(document);
+  // linkedom has no activeElement: the last focused element stands in for it.
+  Object.defineProperty(document, "activeElement", { configurable: true, get: () => f.last ?? document.body });
+  const tab = (node, shiftKey = false) => {
+    const ev = new document.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+    Object.assign(ev, { key: "Tab", shiftKey });
+    node.dispatchEvent(ev);
+    return ev;
+  };
+  try {
+    click(tileImg(document));
+    const v = viewerOf(document);
+    const close = v.querySelector("button");
+    assert.ok(f.last === close);
+    // One focusable element: Tab and Shift+Tab stay on it.
+    for (const shift of [false, true]) {
+      const ev = tab(close, shift);
+      assert.equal(ev.defaultPrevented, true, `shift=${shift}: the browser does not move focus`);
+      assert.ok(f.last === close, `shift=${shift}`);
+    }
+    // Anything else focusable in the viewer is part of the cycle, both ways.
+    const extra = document.createElement("button");
+    v.appendChild(extra);
+    tab(close);
+    assert.ok(f.last === extra, "Tab: next");
+    tab(extra);
+    assert.ok(f.last === close, "Tab from the last wraps to the first");
+    tab(close, true);
+    assert.ok(f.last === extra, "Shift+Tab from the first wraps to the last");
+    tab(extra, true);
+    assert.ok(f.last === close, "Shift+Tab: previous");
+    // Focus outside the viewer (e.g. on body after a click): Tab brings it back in.
+    f.last = null;
+    tab(v);
+    assert.ok(f.last === close);
+    // Other keys are not handled; the viewer stays open throughout.
+    const enter = tab(close);
+    assert.ok(enter.defaultPrevented);
+    assert.ok(viewerOf(document), "still open");
+  } finally { delete document.activeElement; f.restore(); u.restore(); }
+});
+
+test("re-render keeps one viewer and one URL", () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = shownImage();
+    click(tileImg(document));
+    // Updates that re-render the tile, the message list and the pane.
+    h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([att()])] });
+    h.apply({ t: "conversations", items: [{ ...CONV, title: "Lena B" }, CONV2] });
+    h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "network" });
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+    assert.equal(document.querySelectorAll(".viewer").length, 1);
+    // Opening again (from the re-rendered tile) replaces, never stacks.
+    click(button(document, "Full screen"));
+    click(tileImg(document));
+    assert.equal(document.querySelectorAll(".viewer").length, 1);
+    assert.equal(u.made.length, 1);
+    assert.equal(viewerOf(document).querySelector("img").getAttribute("src"), u.made[0].url);
+    assert.equal(tileImg(document).getAttribute("src"), u.made[0].url);
+    assert.deepEqual(u.revoked, []);
+    // Still tied to the tile after the re-renders: closing the image closes it.
+    click(button(document, "Close"));
+    assert.equal(viewerOf(document), null);
+    assert.deepEqual(u.revoked, [u.made[0].url]);
+  } finally { u.restore(); }
+});
+
+test("escape closes the viewer and restores focus", () => {
+  const u = trackUrls();
+  const { h, document, click } = shownImage();
+  const f = trackFocus(document);
+  try {
+    click(button(document, "Full screen"));
+    const v = viewerOf(document);
+    assert.ok(f.last && v.contains(f.last), "focus moves into the viewer");
+    // The tile is re-rendered while the viewer is open: focus goes to the live tile.
+    h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([att()])] });
+    fire(document, f.last, "keydown", { key: "Escape" });
+    assert.equal(viewerOf(document), null);
+    assert.equal(f.last, button(document, "Full screen"), "focus back on the tile");
+    assert.ok(document.body.contains(f.last), "a live element");
+  } finally { f.restore(); u.restore(); }
+});
+
+test("full screen button is keyboard reachable", () => {
+  const u = trackUrls();
+  try {
+    const r = chatWith([att()]);
+    assert.equal(button(r.document, "Full screen"), undefined, "only for a shown image");
+    r.click(button(r.document, "Show"));
+    assert.equal(button(r.document, "Full screen"), undefined, "not while loading");
+    r.h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+    const b = button(r.document, "Full screen");
+    assert.ok(b, "a real button");
+    assert.equal(b.getAttribute("type"), "button");
+    assert.equal(b.disabled, false);
+    assert.equal(b.getAttribute("tabindex"), null, "in the tab order");
+    r.click(b);
+    assert.ok(viewerOf(r.document));
+    assert.equal(viewerOf(r.document).querySelector("img").getAttribute("src"), u.made[0].url);
+  } finally { u.restore(); }
+});
+
 test("preview aspect ratio follows the attachment, clamped", () => {
   assert.equal(R.previewRatio(640, 480), 640 / 480);
   assert.equal(R.previewRatio(10000, 10), 4);
@@ -734,7 +1008,7 @@ test("keep, kept and keep media automatically", () => {
   // The cap notice is shown once, however often it comes.
   h.apply({ t: "keepCapReached" });
   h.apply({ t: "keepCapReached" });
-  const notes = () => elements(document.body).filter((e) => e.className.includes("note") && !e.hidden &&
+  const notes = () => elements(document.body).filter((e) => (e.getAttribute("class") ?? "").includes("note") && !e.hidden &&
     e.textContent.includes(CODE_TEXT.capReached));
   assert.equal(notes().length, 1);
   assert.equal(notes()[0].getAttribute("role"), "status");
@@ -804,37 +1078,81 @@ test("invalid blurhash falls back", async () => {
   }
 });
 
-test("renderer applies theme updates", () => {
-  const { h, document, sent, click } = rendererWithPort();
+/** The theme toggle: the one button labelled "Switch to …". */
+const themeToggle = (document) =>
+  elements(document.body).filter((e) => e.tagName === "BUTTON" && /^Switch to /.test(e.getAttribute("aria-label") ?? ""));
+
+/** The icon a toggle draws: "sun" (a circle and rays) or "moon" (one path, no rays). */
+function iconOf(btn) {
+  const svgs = elements(btn).filter((e) => e.tagName.toLowerCase() === "svg");
+  assert.equal(svgs.length, 1, "one inline svg");
+  const svg = svgs[0];
+  assert.equal(svg.namespaceURI, "http://www.w3.org/2000/svg", "built with createElementNS");
+  assert.equal(svg.getAttribute("aria-hidden"), "true");
+  assert.equal(svg.getAttribute("focusable"), "false");
+  const parts = elements(svg).filter((e) => e !== svg);
+  for (const e of [svg, ...parts]) {
+    for (const attr of ["fill", "stroke"]) {
+      const v = e.getAttribute(attr);
+      assert.ok(v === null || v === "none" || v === "currentColor", `${attr}=${v}: currentColor only`);
+    }
+  }
+  return svg.getAttribute("data-icon");
+}
+
+test("toggle shows sun in dark and moon in light", () => {
+  const { h, document } = rendererWithPort();
   const root = document.documentElement;
-  assert.equal(root.getAttribute("data-theme"), null, "light until the shell says otherwise");
-  h.apply({ t: "theme", mode: "dark", setting: "system" });
-  assert.equal(root.getAttribute("data-theme"), "dark");
+  assert.equal(root.getAttribute("data-theme"), null, "the served palette is dark until the shell says otherwise");
   h.apply({ t: "screen", screen: "pair" });
-  assert.equal(root.getAttribute("data-theme"), "dark", "a screen change keeps the theme");
-  assert.equal(button(document, "Dark"), undefined, "the toggle is on the chats screen only");
+  assert.deepEqual(themeToggle(document), [], "the toggle is on the chats screen only");
 
   h.apply({ t: "screen", screen: "chats" });
-  const group = elements(document.body).find((e) => e.getAttribute("role") === "group" && e.getAttribute("aria-label") === "Theme");
-  assert.ok(group, "one labelled control");
-  const pressed = () => ["System", "Light", "Dark"].filter((l) => button(document, l).getAttribute("aria-pressed") === "true");
-  for (const l of ["System", "Light", "Dark"]) {
-    assert.equal(button(document, l).getAttribute("type"), "button");
-    assert.ok(group.contains(button(document, l)));
-  }
-  assert.deepEqual(pressed(), ["System"]);
-  click(button(document, "Dark"));
-  assert.deepEqual(sent.at(-1), { t: "setTheme", mode: "dark" });
-  assert.deepEqual(pressed(), ["System"], "not optimistic: the shell confirms");
-  h.apply({ t: "theme", mode: "dark", setting: "dark" });
-  assert.deepEqual(pressed(), ["Dark"]);
-  click(button(document, "Dark")); // already the setting: nothing to do
-  assert.equal(sent.filter((a) => a.t === "setTheme").length, 1);
-  h.apply({ t: "theme", mode: "light", setting: "light" });
+  let [t, ...rest] = themeToggle(document);
+  assert.ok(t && rest.length === 0, "one toggle");
+  assert.equal(t.getAttribute("type"), "button");
+  assert.ok(t.closest(".side-head"), "in the chats header");
+  assert.equal(t.getAttribute("aria-label"), "Switch to light", "dark by default");
+  assert.equal(iconOf(t), "sun");
+  assert.equal(t.textContent, "", "icon only: the name is the aria-label");
+  assert.equal(t.getAttribute("aria-pressed"), null, "an action, not a pressed state");
+
+  h.apply({ t: "theme", mode: "light" });
   assert.equal(root.getAttribute("data-theme"), "light");
-  assert.deepEqual(pressed(), ["Light"]);
-  click(button(document, "System"));
-  assert.deepEqual(sent.at(-1), { t: "setTheme", mode: "system" });
+  [t] = themeToggle(document);
+  assert.equal(t.getAttribute("aria-label"), "Switch to dark");
+  assert.equal(iconOf(t), "moon");
+  h.apply({ t: "theme", mode: "dark" });
+  assert.equal(root.getAttribute("data-theme"), "dark");
+  [t] = themeToggle(document);
+  assert.equal(t.getAttribute("aria-label"), "Switch to light");
+  assert.equal(iconOf(t), "sun");
+
+  // A screen change keeps the theme; a fresh chats screen shows the current one.
+  h.apply({ t: "theme", mode: "light" });
+  h.apply({ t: "screen", screen: "link" });
+  assert.equal(root.getAttribute("data-theme"), "light");
+  h.apply({ t: "screen", screen: "chats" });
+  assert.equal(themeToggle(document)[0].getAttribute("aria-label"), "Switch to dark");
+  assert.equal(iconOf(themeToggle(document)[0]), "moon");
   // No inline styles for the theme: only the attribute.
   assert.equal(root.getAttribute("style"), null);
+});
+
+test("toggle flips and persists the choice", () => {
+  const { h, document, sent, click } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  const setThemes = () => sent.filter((a) => a.t === "setTheme");
+  click(themeToggle(document)[0]);
+  assert.deepEqual(setThemes(), [{ t: "setTheme", mode: "light" }], "dark flips to light, saved via the shell");
+  // Not optimistic: the shell applies it once the vault has stored it.
+  assert.equal(themeToggle(document)[0].getAttribute("aria-label"), "Switch to light");
+  assert.equal(document.documentElement.getAttribute("data-theme"), null);
+  h.apply({ t: "theme", mode: "light" });
+  click(themeToggle(document)[0]);
+  assert.deepEqual(setThemes().at(-1), { t: "setTheme", mode: "dark" }, "light flips to dark");
+  h.apply({ t: "theme", mode: "dark" });
+  click(themeToggle(document)[0]);
+  assert.deepEqual(setThemes().at(-1), { t: "setTheme", mode: "light" });
+  assert.equal(setThemes().length, 3);
 });

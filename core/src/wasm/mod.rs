@@ -270,8 +270,8 @@ impl JsClient {
         })
     }
 
-    /// The stored theme setting: resolves with `"system"`, `"light"` or
-    /// `"dark"` (`"system"` when none was set).
+    /// The theme in effect: resolves with `"light"` or `"dark"` (`"dark"` when
+    /// none was set or an earlier build stored "system").
     #[wasm_bindgen(js_name = getTheme)]
     pub fn get_theme(&self) -> Promise {
         let core = self.core.clone();
@@ -281,7 +281,7 @@ impl JsClient {
         })
     }
 
-    /// Store the theme setting `mode` (`"system"`, `"light"` or `"dark"`) in
+    /// Store the theme setting `mode` (`"light"` or `"dark"`) in
     /// the vault. Rejects for any other string, when locked, or if the vault
     /// write failed.
     #[wasm_bindgen(js_name = setTheme)]

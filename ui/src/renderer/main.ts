@@ -11,10 +11,11 @@
 import {
   parseViewUpdate,
   type AttachmentView, type BuildRefusal, type Channel, type CloseReason, type Conversation, type Message, type Notice,
-  type RendererAction, type Screen, type ThemeSetting, type ViewUpdate,
+  type RendererAction, type Screen, type ThemeMode, type ViewUpdate,
 } from "../protocol.js";
 import {
-  ATTACHMENT_ERROR_TEXT, el, imageType, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, type TileView,
+  ATTACHMENT_ERROR_TEXT, el, imageType, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, themeIcon,
+  type TileView,
 } from "./render.js";
 import { safeText } from "./text.js";
 
@@ -39,11 +40,9 @@ interface RendererState {
   tiles: Map<string, TileView>;
   /** The kept-media cap notice: shown at most once per session. */
   capNotice: "none" | "shown" | "dismissed";
-  /** The theme setting the shell reported (for the toggle; the shell resolves it). */
-  theme: ThemeSetting;
+  /** The theme in effect as the shell reported it (dark until it does). */
+  theme: ThemeMode;
 }
-
-const THEME_CHOICES: readonly [ThemeSetting, string][] = [["system", "System"], ["light", "Light"], ["dark", "Dark"]];
 
 const tileKey = (msgId: string, index: number): string => `${index}:${msgId}`;
 
@@ -108,7 +107,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   const st: RendererState = {
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
     release: null, channel: null, signer: null, refused: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
-    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "system",
+    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark",
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
@@ -127,22 +126,142 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
     list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement;
-    theme?: Map<ThemeSetting, HTMLButtonElement>;
+    themeToggle?: HTMLButtonElement;
   } = {};
 
   // ---- attachment blob URLs --------------------------------------------------
   // Every blob URL belongs to one tile in st.tiles; it is revoked when the image is
   // closed, the conversation or screen changes, on lock, and when its message or
-  // attachment leaves the view. Nothing else creates URLs.
+  // attachment leaves the view. Nothing else creates URLs (the viewer reuses the tile's).
 
   function dropTile(key: string): void {
     const t = st.tiles.get(key);
+    // The viewer shows this URL: it closes before the URL goes.
+    if (viewer?.key === key) closeViewer(false);
     if (t?.url) URL.revokeObjectURL(t.url);
     st.tiles.delete(key);
   }
 
+  // ---- full-screen viewer ----------------------------------------------------
+  // An overlay on top of the renderer (which fills the window), not the Fullscreen
+  // API (that would need allow="fullscreen" on the sandboxed iframe). It shows the
+  // tile's own blob URL and never makes one; every path that revokes the tile's
+  // URL goes through dropTile, which closes the viewer first. While it is open the
+  // rest of the renderer is inert, as the shell makes the renderer inert for its dialogs.
+
+  let viewer: { key: string; node: HTMLElement } | null = null;
+  /** A viewer closed under the user (not on lock): the tile whose area gets focus once re-rendered. */
+  let refocusKey: string | null = null;
+
+  /** The viewer's focusable elements, in document order (✕, plus anything else focusable). */
+  function viewerFocusables(node: HTMLElement): HTMLElement[] {
+    return [...node.querySelectorAll<HTMLElement>("button, input, textarea, select, a[href], [tabindex]")]
+      .filter((e) => e.getAttribute("tabindex") !== "-1" && !(e as HTMLButtonElement).disabled);
+  }
+
+  function openViewer(key: string, msgId: string, index: number): void {
+    const url = st.tiles.get(key)?.url;
+    if (!url || !shownAttachment(msgId, index)) return;
+    closeViewer(false); // one viewer at a time
+    refocusKey = null; // focus moves into the new one
+    const overlay = el("div", "viewer", "", doc);
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-label", "Image viewer");
+    // Focusable, so Escape still reaches it after a click on the image.
+    overlay.setAttribute("tabindex", "-1");
+    const close = el("button", "viewer-close", "✕", doc);
+    close.setAttribute("type", "button");
+    close.setAttribute("aria-label", "Close");
+    close.addEventListener("click", () => closeViewer(true));
+    const img = el("img", "viewer-img", "", doc);
+    img.setAttribute("alt", "Image");
+    img.addEventListener("error", () => brokenImage(key, msgId, index, url));
+    img.src = url;
+    // The backdrop closes it; a click on the image (or the button) does not.
+    overlay.addEventListener("click", (e) => { if (e.target === overlay) closeViewer(true); });
+    overlay.addEventListener("keydown", (e) => {
+      const k = e as KeyboardEvent;
+      if (k.key === "Tab") {
+        // Focus trap: Tab and Shift+Tab cycle through the viewer's own controls only.
+        e.preventDefault();
+        const items = viewerFocusables(overlay);
+        if (items.length === 0) return;
+        const i = items.indexOf(doc.activeElement as HTMLElement);
+        const next = k.shiftKey
+          ? (i <= 0 ? items[items.length - 1] : items[i - 1])
+          : (i < 0 || i === items.length - 1 ? items[0] : items[i + 1]);
+        next?.focus?.();
+        return;
+      }
+      if (k.key !== "Escape") return;
+      e.preventDefault();
+      closeViewer(true);
+    });
+    overlay.append(close, img);
+    doc.body.appendChild(overlay);
+    viewer = { key, node: overlay };
+    root.inert = true;
+    close.focus?.();
+  }
+
+  /**
+   * Close the viewer. `refocus` (a user close): focus back to the tile's Full screen
+   * button now. Otherwise (the image was pruned, broke, or the screen goes), if focus was
+   * in the viewer, the tile's area gets it once re-rendered (flushViewerFocus); callers
+   * that lock or change screen drop that with revokeAll.
+   */
+  function closeViewer(refocus: boolean): void {
+    const v = viewer;
+    if (!v) return;
+    const active = doc.activeElement;
+    // No hasFocus/activeElement (tests): assume focus was in the viewer, as it is while open.
+    const hadFocus = (doc.hasFocus?.() ?? true) && (!active || active === doc.body || v.node.contains(active));
+    viewer = null;
+    v.node.remove();
+    root.inert = false;
+    if (refocus) focusAfterViewer(v.key, ".att-full");
+    else if (hadFocus) refocusKey = v.key;
+  }
+
+  /**
+   * Focus after a closed viewer, never left on body: the live tile's `prefer` control or
+   * first button; a tile without buttons; else the message list (or the pane) as a
+   * script-only focus target (tabindex=-1, not a tab stop).
+   */
+  function focusAfterViewer(key: string, prefer = "button"): void {
+    const tile = tileEls.get(key);
+    const live = tile && doc.body.contains(tile) ? tile : null;
+    const target = live?.querySelector<HTMLElement>(prefer) ?? live?.querySelector<HTMLElement>("button") ?? null;
+    if (target) { target.focus?.(); return; }
+    const box = live ?? msgSection ?? ui.pane ?? null;
+    if (!box) return;
+    box.setAttribute("tabindex", "-1");
+    box.focus?.();
+  }
+
+  /** After a re-render: move focus for a viewer that closed under the user, if any. */
+  function flushViewerFocus(): void {
+    const key = refocusKey;
+    refocusKey = null;
+    if (key !== null) focusAfterViewer(key);
+  }
+
+  /** The shown image (blob `url`) failed to decode: revoke it and mark the tile damaged. */
+  function brokenImage(key: string, msgId: string, index: number, url: string): void {
+    // Only the tile's current image: a stale <img> of a closed view changes nothing.
+    if (st.tiles.get(key)?.url !== url) return;
+    dropTile(key);
+    st.tiles.set(key, { url: null, loading: false, error: "damaged" });
+    refreshTile(msgId, index);
+    // If the viewer closed under the user: focus to the surviving tile, not body.
+    flushViewerFocus();
+  }
+
+  /** Lock, screen or conversation change: every URL goes, and no focus is restored. */
   function revokeAll(): void {
     for (const key of [...st.tiles.keys()]) dropTile(key);
+    refocusKey = null;
   }
 
   /** Forget tiles whose message or attachment is no longer in the open conversation. */
@@ -357,7 +476,14 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       refreshMessages(false);
       send({ t: "lock" });
     });
-    head.append(el("h1", "", "Chats", doc), lock);
+    // Sun in dark (switch to light), moon in light (switch to dark). Not optimistic:
+    // the icon follows the shell's "theme" update once the vault has stored the choice.
+    const themeToggle = el("button", "ghost theme-toggle", "", doc);
+    themeToggle.setAttribute("type", "button");
+    themeToggle.addEventListener("click", () => { send({ t: "setTheme", mode: st.theme === "dark" ? "light" : "dark" }); });
+    const actions = el("div", "side-actions", "", doc);
+    actions.append(themeToggle, lock);
+    head.append(el("h1", "", "Chats", doc), actions);
     const search = el("input", "search", "", doc);
     search.type = "search";
     search.placeholder = "Search";
@@ -371,26 +497,10 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
     const foot = el("div", "side-foot", footerText(), doc);
-    const themeRow = el("div", "side-theme", "", doc);
-    const themeGroup = el("div", "seg", "", doc);
-    themeGroup.setAttribute("role", "group");
-    themeGroup.setAttribute("aria-label", "Theme");
-    const themeBtns = new Map<ThemeSetting, HTMLButtonElement>();
-    for (const [mode, label] of THEME_CHOICES) {
-      const b = el("button", "", label, doc);
-      b.setAttribute("type", "button");
-      // Not optimistic: the pressed state follows the shell's "theme" update.
-      b.addEventListener("click", () => { if (st.theme !== mode) send({ t: "setTheme", mode }); });
-      themeBtns.set(mode, b);
-      themeGroup.appendChild(b);
-    }
-    const themeLabel = el("span", "", "Theme", doc);
-    themeLabel.setAttribute("aria-hidden", "true");
-    themeRow.append(themeLabel, themeGroup);
-    aside.append(head, searchWrap, pill, list, themeRow, foot);
+    aside.append(head, searchWrap, pill, list, foot);
     const pane = el("main", "pane", "", doc);
     shell.append(aside, pane);
-    ui = { list, pill, pane, footer: foot, theme: themeBtns };
+    ui = { list, pill, pane, footer: foot, themeToggle };
     refreshTheme();
     refreshPill();
     refreshList();
@@ -399,8 +509,11 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   }
 
   function refreshTheme(): void {
-    if (!ui.theme) return;
-    for (const [mode, b] of ui.theme) b.setAttribute("aria-pressed", mode === st.theme ? "true" : "false");
+    const b = ui.themeToggle;
+    if (!b) return;
+    const dark = st.theme === "dark";
+    b.setAttribute("aria-label", dark ? "Switch to light" : "Switch to dark");
+    b.replaceChildren(themeIcon(dark ? "sun" : "moon", doc));
   }
 
   function refreshPill(): void {
@@ -569,14 +682,10 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       close: () => {
         dropTile(key);
         refreshTile(msgId, index);
+        flushViewerFocus();
       },
-      broken: (url) => {
-        // Only the tile's current image: a stale <img> of a closed view changes nothing.
-        if (st.tiles.get(key)?.url !== url) return;
-        dropTile(key);
-        st.tiles.set(key, { url: null, loading: false, error: "damaged" });
-        refreshTile(msgId, index);
-      },
+      broken: (url) => brokenImage(key, msgId, index, url),
+      full: () => openViewer(key, msgId, index),
       save: () => send({ t: "saveAttachment", msgId, index }),
       keep: () => send({ t: "keepAttachment", msgId, index }),
       unkeep: () => send({ t: "unkeepAttachment", msgId, index }),
@@ -730,6 +839,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         }
         pruneTiles();
         refreshMessages(u.append);
+        flushViewerFocus();
         return;
       case "attachment": {
         // Only bytes a tile of the open conversation is waiting for, of an image type
@@ -755,7 +865,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       case "theme":
         // Only the attribute: the colours are in renderer.css (no inline style).
         doc.documentElement.setAttribute("data-theme", u.mode);
-        st.theme = u.setting;
+        st.theme = u.mode;
         refreshTheme();
         return;
       case "keepCapReached":

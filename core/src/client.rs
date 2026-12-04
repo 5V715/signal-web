@@ -1254,20 +1254,31 @@ where
         Ok(())
     }
 
-    /// The stored theme setting; [`ThemeMode::System`] when none was set.
-    /// Fails when locked or when the stored record cannot be decoded.
+    /// The theme in effect: [`ThemeMode::Light`] or [`ThemeMode::Dark`].
+    /// Dark when none was set, and for a stored [`ThemeMode::System`] (from an
+    /// earlier build; the record is left as it is). Fails when locked or when
+    /// the stored record cannot be decoded.
     pub async fn theme(&self) -> Result<ThemeMode, CoreError> {
         let store = self.store()?;
         let rec = store
             .get_with(NS_SETTINGS, K_THEME, ThemeRecord::decode)
             .await?;
-        Ok(rec.map(ThemeRecord::mode).unwrap_or_default())
+        Ok(match rec.map(ThemeRecord::mode) {
+            Some(ThemeMode::Light) => ThemeMode::Light,
+            Some(ThemeMode::Dark | ThemeMode::System) | None => ThemeMode::Dark,
+        })
     }
 
-    /// Store the theme setting as `settings/theme` ([`ThemeRecord::V1`]) and
-    /// commit it (through the receiver's commit gate when linked). Works once
-    /// the vault session is active, linked or not; fails when locked.
+    /// Store the theme setting (Light or Dark) as `settings/theme`
+    /// ([`ThemeRecord::V1`]) and commit it (through the receiver's commit gate
+    /// when linked). Works once the vault session is active, linked or not;
+    /// fails when locked and for [`ThemeMode::System`] (no longer a choice).
     pub async fn set_theme(&self, mode: ThemeMode) -> Result<(), CoreError> {
+        if mode == ThemeMode::System {
+            return Err(CoreError::Protocol(
+                "theme: only light or dark can be stored".into(),
+            ));
+        }
         let store = self.store()?;
         let bytes = ThemeRecord::V1 { mode }.encode()?;
         store.put_encoded(NS_SETTINGS, K_THEME, &bytes).await?;

@@ -9,7 +9,7 @@
 
 import {
   parseRendererAction, parseWorkerEvent,
-  type BuildRefusal, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode, type ThemeSetting,
+  type BuildRefusal, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 
@@ -24,13 +24,6 @@ export interface RendererPort {
   /** Make the renderer frame inert (no focus, no clicks) while a shell dialog is open. */
   setInert(on: boolean): void;
   destroy(): void;
-}
-
-/** The operating system's light/dark preference (`prefers-color-scheme: dark`). */
-export interface SystemTheme {
-  dark(): boolean;
-  /** Called on every change of the preference. */
-  onChange(fn: () => void): void;
 }
 
 export interface ShellEnv {
@@ -48,8 +41,6 @@ export interface ShellEnv {
   now?: () => number;
   /** Blob URLs for saving attachments (default URL.createObjectURL / revokeObjectURL). */
   objectUrls?: { create(b: Blob): string; revoke(url: string): void };
-  /** The system light/dark preference (default: always light). */
-  systemTheme?: SystemTheme;
 }
 
 export interface ShellHandle {
@@ -179,30 +170,24 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   const handle: ShellHandle = { get screen() { return screen; } };
 
   // ---- theme ---------------------------------------------------------------------
-  // The shell is the one source of truth: it resolves the setting (the vault's,
-  // reported by the worker while a session is unlocked; "system" otherwise) against
-  // the system preference, themes its own document and tells the renderer.
-  const system = env.systemTheme ?? { dark: () => false, onChange: () => {} };
-  let themeSetting: ThemeSetting = "system";
-  let sentTheme = ""; // the last (mode, setting) sent to the current renderer
-  const effectiveTheme = (): ThemeMode =>
-    themeSetting === "system" ? (system.dark() ? "dark" : "light") : themeSetting;
-  /** Apply the effective theme; `force`: send it to the renderer even if unchanged (a new one). */
+  // The shell is the one source of truth: the theme in effect is the vault's choice,
+  // reported by the worker while a session is unlocked, and dark otherwise. No system
+  // preference is read. It themes its own document and tells the renderer.
+  let theme: ThemeMode = "dark";
+  let sentTheme: ThemeMode | null = null; // the last mode sent to the current renderer
+  /** Apply the theme; `force`: send it to the renderer even if unchanged (a new one). */
   function applyTheme(force = false): void {
-    const mode = effectiveTheme();
-    // `color-scheme` follows from the attribute in shell.css (no inline style).
-    doc.documentElement.setAttribute("data-theme", mode);
-    const key = mode + "/" + themeSetting;
-    if (!renderer || (!force && key === sentTheme)) return;
-    sentTheme = key;
-    renderer.post({ t: "theme", mode, setting: themeSetting });
+    // `color-scheme` follows from the attribute in palette.css (no inline style).
+    doc.documentElement.setAttribute("data-theme", theme);
+    if (!renderer || (!force && theme === sentTheme)) return;
+    sentTheme = theme;
+    renderer.post({ t: "theme", mode: theme });
   }
-  /** Locked (or never unlocked): the system preference applies. */
-  function themeToSystem(): void {
-    themeSetting = "system";
+  /** Locked (or never unlocked): dark. */
+  function themeToDefault(): void {
+    theme = "dark";
     applyTheme();
   }
-  system.onChange(() => applyTheme());
   applyTheme();
 
   // ---- shell-owned screens (trusted, static text) --------------------------
@@ -233,7 +218,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     stopped = true;
     renderer?.destroy();
     renderer = null;
-    themeToSystem();
+    themeToDefault();
     const w = worker;
     if (w) {
       w.post({ t: "lock" });
@@ -478,7 +463,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (screen === "chats" && known.has(a.convId)) toWorker({ t: "setAutoKeep", convId: a.convId, on: a.on });
         return;
       case "setTheme":
-        // Applied once the worker reports the setting stored ("themeSetting").
+        // Applied once the worker reports the choice stored ("themeSetting").
         if (screen === "chats") toWorker({ t: "setTheme", mode: a.mode });
         return;
     }
@@ -495,7 +480,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     // screen: start from a fresh srcdoc document (chat list, messages and
     // drafts are gone with the old one).
     // Locked: the stored setting no longer applies (before a fresh renderer is told).
-    if (state === "pair") themeSetting = "system";
+    if (state === "pair") theme = "dark";
     if (state === "pair" && shownContent) mount();
     if (state === "pair") {
       pairClosed = false;
@@ -523,7 +508,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "themeSetting":
         // Only an unlocked session has a stored setting.
         if (screen !== "chats" && screen !== "link") return;
-        themeSetting = e.setting;
+        theme = e.setting;
         applyTheme();
         return;
       case "unlinked":

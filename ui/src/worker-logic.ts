@@ -5,7 +5,7 @@
 
 import {
   LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, parseConversation, parseMessage, parseShellCommand, parseWorkerEvent,
-  type AttachmentCode, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeSetting,
+  type AttachmentCode, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
   type WorkerEvent,
 } from "./protocol.js";
 
@@ -34,10 +34,10 @@ export interface CoreClient {
   keepAttachment(msgId: string, index: number): Promise<void>;
   unkeepAttachment(msgId: string, index: number): Promise<void>;
   setAutoKeep(convId: string, on: boolean): Promise<void>;
-  /** The stored theme setting ("system" when none was set). */
+  /** The theme choice: "light" or "dark" ("dark" when none was set; anything else reads as dark). */
   getTheme(): Promise<string>;
-  /** Store the theme setting in the vault. */
-  setTheme(mode: ThemeSetting): Promise<void>;
+  /** Store the theme choice in the vault. */
+  setTheme(mode: ThemeMode): Promise<void>;
   free?(): void;
 }
 
@@ -175,8 +175,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
 
-  /** The stored theme setting of the open session, as last reported. */
-  let themeSetting: ThemeSetting = "system";
+  /** The theme choice of the open session, as last reported (dark when none). */
+  let themeSetting: ThemeMode = "dark";
   /** Bumped by every setTheme: a read that started before one is stale. */
   let themeWrites = 0;
 
@@ -192,7 +192,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   /** End the vault session of `c` from our side (lock, unlinked) and report it. */
   async function dropClient(c: CoreClient, reason: CloseReason): Promise<void> {
     if (client === c) client = null;
-    themeSetting = "system";
+    themeSetting = "dark";
     if (pairing === c) pairing = null;
     generation++;
     linkingGen = null;
@@ -267,18 +267,18 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   }
 
   /**
-   * Read the session's stored theme setting (unreadable: "system") into `themeSetting`,
+   * Read the session's theme choice (missing, unreadable or anything but "light": dark,
+   * e.g. an earlier build's "system") into `themeSetting`,
    * unless a setTheme started meanwhile (its result wins). Before the screen is posted,
    * so that the screen and its theme arrive back to back.
    */
   async function loadTheme(c: CoreClient): Promise<void> {
     const writes = themeWrites;
-    let setting: ThemeSetting = "system";
+    let setting: ThemeMode = "dark";
     try {
-      const v = await c.getTheme();
-      if (v === "light" || v === "dark") setting = v;
+      if (await c.getTheme() === "light") setting = "light";
     } catch {
-      // A missing or unreadable record: "system".
+      // An unreadable record: dark.
     }
     if (writes === themeWrites) themeSetting = setting;
   }
@@ -369,7 +369,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                 if (client === c && c) {
                   // The vault session ended: cache and keys are gone.
                   client = null;
-                  themeSetting = "system";
+                  themeSetting = "dark";
                   generation++;
                   linkingGen = null;
                   c.free?.();
@@ -401,7 +401,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           if (gen === generation) {
             // Denied, cancelled or failed before the vault approved.
             client = null;
-            themeSetting = "system";
+            themeSetting = "dark";
             generation++;
             c.free?.();
             postClosed(closeReason(e instanceof Error ? e.message : undefined));

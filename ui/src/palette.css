@@ -1,42 +1,10 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* Colour palette shared by the shell page and the renderer (ui/build.mjs prepends this
-   file to shell.css and renderer.css). Light by default; the shell sets data-theme on
-   both documents ("light" | "dark"). Contrast is checked by test/contrast.test.mjs.
-   This is the one source: build.mjs appends a generated copy of the dark block under
-   @media (prefers-color-scheme: dark) for documents without data-theme yet (system dark
-   from the first frame; data-theme="light" opts out).
+   file, as written, to shell.css and renderer.css). Dark by default, from the first frame
+   (no system preference is read); light via data-theme="light". The shell sets data-theme
+   on both documents ("light" | "dark"). Contrast is checked by test/contrast.test.mjs.
    The QR code does not use the palette: it stays dark-on-light in both themes. */
 :root {
-  color-scheme: light;
-  --bg: #f4f5f7;
-  --surface: #ffffff;
-  --text: #1b1d22;
-  --text-2: #3d4250;
-  --muted: #5f6573;
-  --border: #e3e5e9;
-  --border-strong: #838994;
-  --subtle: #e9ebef;
-  --primary: #1f5bd6;
-  --primary-hover: #16469f;
-  --on-primary: #ffffff;
-  --on-primary-muted: #dbe6fb;
-  --accent: #1f5bd6;
-  --primary-soft: #e8effc;
-  --primary-soft-text: #16469f;
-  --danger: #a3261c;
-  --danger-bg: #fdf0ef;
-  --danger-border: #e2a39d;
-  --danger-solid: #a3261c;
-  --warn-bg: #fff4e5;
-  --warn-text: #6b3d00;
-  --warn-text-2: #7a4a0c;
-  --warn-border: #d9a560;
-  --ok-bg: #eaf6ef;
-  --ok-text: #1d5c37;
-  --alert-solid: #8f1d14;
-  --overlay: rgba(27, 29, 34, 0.45);
-}
-:root[data-theme="dark"] {
   color-scheme: dark;
   --bg: #121417;
   --surface: #1c1f24;
@@ -65,4 +33,34 @@
   --ok-text: #93d9ac;
   --alert-solid: #8f1d14;
   --overlay: rgba(0, 0, 0, 0.6);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f5f7;
+  --surface: #ffffff;
+  --text: #1b1d22;
+  --text-2: #3d4250;
+  --muted: #5f6573;
+  --border: #e3e5e9;
+  --border-strong: #838994;
+  --subtle: #e9ebef;
+  --primary: #1f5bd6;
+  --primary-hover: #16469f;
+  --on-primary: #ffffff;
+  --on-primary-muted: #dbe6fb;
+  --accent: #1f5bd6;
+  --primary-soft: #e8effc;
+  --primary-soft-text: #16469f;
+  --danger: #a3261c;
+  --danger-bg: #fdf0ef;
+  --danger-border: #e2a39d;
+  --danger-solid: #a3261c;
+  --warn-bg: #fff4e5;
+  --warn-text: #6b3d00;
+  --warn-text-2: #7a4a0c;
+  --warn-border: #d9a560;
+  --ok-bg: #eaf6ef;
+  --ok-text: #1d5c37;
+  --alert-solid: #8f1d14;
+  --overlay: rgba(27, 29, 34, 0.45);
 }
