@@ -133,12 +133,78 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   // ---- attachment blob URLs --------------------------------------------------
   // Every blob URL belongs to one tile in st.tiles; it is revoked when the image is
   // closed, the conversation or screen changes, on lock, and when its message or
-  // attachment leaves the view. Nothing else creates URLs.
+  // attachment leaves the view. Nothing else creates URLs (the viewer reuses the tile's).
 
   function dropTile(key: string): void {
     const t = st.tiles.get(key);
+    // The viewer shows this URL: it closes before the URL goes.
+    if (viewer?.key === key) closeViewer(false);
     if (t?.url) URL.revokeObjectURL(t.url);
     st.tiles.delete(key);
+  }
+
+  // ---- full-screen viewer ----------------------------------------------------
+  // An overlay on top of the renderer (which fills the window), not the Fullscreen
+  // API (that would need allow="fullscreen" on the sandboxed iframe). It shows the
+  // tile's own blob URL and never makes one; every path that revokes the tile's
+  // URL goes through dropTile, which closes the viewer first. While it is open the
+  // rest of the renderer is inert, as the shell makes the renderer inert for its dialogs.
+
+  let viewer: { key: string; node: HTMLElement } | null = null;
+
+  function openViewer(key: string, msgId: string, index: number): void {
+    const url = st.tiles.get(key)?.url;
+    if (!url || !shownAttachment(msgId, index)) return;
+    closeViewer(false); // one viewer at a time
+    const overlay = el("div", "viewer", "", doc);
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-label", "Image");
+    // Focusable, so Escape still reaches it after a click on the image.
+    overlay.setAttribute("tabindex", "-1");
+    const close = el("button", "viewer-close", "✕", doc);
+    close.setAttribute("type", "button");
+    close.setAttribute("aria-label", "Close");
+    close.addEventListener("click", () => closeViewer(true));
+    const img = el("img", "viewer-img", "", doc);
+    img.setAttribute("alt", "Image");
+    img.addEventListener("error", () => brokenImage(key, msgId, index, url));
+    img.src = url;
+    // The backdrop closes it; a click on the image (or the button) does not.
+    overlay.addEventListener("click", (e) => { if (e.target === overlay) closeViewer(true); });
+    overlay.addEventListener("keydown", (e) => {
+      if ((e as KeyboardEvent).key !== "Escape") return;
+      e.preventDefault();
+      closeViewer(true);
+    });
+    overlay.append(close, img);
+    doc.body.appendChild(overlay);
+    viewer = { key, node: overlay };
+    root.inert = true;
+    close.focus?.();
+  }
+
+  /** Close the viewer; `refocus`: back to the tile's Full screen button (a user close). */
+  function closeViewer(refocus: boolean): void {
+    const v = viewer;
+    if (!v) return;
+    viewer = null;
+    v.node.remove();
+    root.inert = false;
+    if (!refocus) return;
+    // The tile may have been re-rendered while the viewer was open: the live one.
+    const tile = tileEls.get(v.key);
+    const target = tile?.querySelector<HTMLElement>(".att-full") ?? null;
+    target?.focus?.();
+  }
+
+  /** The shown image (blob `url`) failed to decode: revoke it and mark the tile damaged. */
+  function brokenImage(key: string, msgId: string, index: number, url: string): void {
+    // Only the tile's current image: a stale <img> of a closed view changes nothing.
+    if (st.tiles.get(key)?.url !== url) return;
+    dropTile(key);
+    st.tiles.set(key, { url: null, loading: false, error: "damaged" });
+    refreshTile(msgId, index);
   }
 
   function revokeAll(): void {
@@ -570,13 +636,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         dropTile(key);
         refreshTile(msgId, index);
       },
-      broken: (url) => {
-        // Only the tile's current image: a stale <img> of a closed view changes nothing.
-        if (st.tiles.get(key)?.url !== url) return;
-        dropTile(key);
-        st.tiles.set(key, { url: null, loading: false, error: "damaged" });
-        refreshTile(msgId, index);
-      },
+      broken: (url) => brokenImage(key, msgId, index, url),
+      full: () => openViewer(key, msgId, index),
       save: () => send({ t: "saveAttachment", msgId, index }),
       keep: () => send({ t: "keepAttachment", msgId, index }),
       unkeep: () => send({ t: "unkeepAttachment", msgId, index }),

@@ -183,6 +183,19 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 }
 .att-preview { height: auto; image-rendering: auto; }
 .att-img { display: block; max-width: 100%; max-height: 320px; border-radius: 8px; object-fit: contain; }
+.att-img.zoom { cursor: zoom-in; }
+/* Full-screen viewer: an overlay over the whole renderer (which fills the window).
+   Fixed dark backdrop in both themes; the image is scaled down to fit, never cropped. */
+.viewer {
+  position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
+  padding: 56px 16px 16px; box-sizing: border-box; background: rgba(0, 0, 0, 0.92); outline: none;
+}
+.viewer-img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
+.viewer-close {
+  position: absolute; top: 8px; right: 8px; width: 40px; height: 40px; border-radius: 50%;
+  border: 1px solid #ffffff; background: #1b1d22; color: #ffffff; font-size: 18px; line-height: 1; cursor: pointer;
+}
+.viewer-close:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
 .att-info { display: flex; flex-direction: column; gap: 2px; font-size: 13px; min-width: 0; }
 .att-name { font-weight: 600; overflow-wrap: anywhere; unicode-bidi: isolate; }
 .att-meta { font-size: 12px; color: var(--muted); }

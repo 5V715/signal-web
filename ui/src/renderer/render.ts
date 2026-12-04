@@ -163,6 +163,8 @@ export interface TileHandlers {
   /** The shown image (blob `url`) failed to decode. */
   broken(url: string): void;
   close(): void;
+  /** Open the shown image in the full-screen viewer (image click or the "Full screen" button). */
+  full(): void;
   save(): void;
   keep(): void;
   unkeep(): void;
@@ -228,16 +230,18 @@ function button(label: string, cls: string, onClick: () => void, doc: Document):
 /**
  * One attachment: preview (or the shown image), file name, dimensions, size and
  * caption as text, an error line, and the actions. Images (the four decoded types)
- * get Show/Close; every type gets Save.
+ * get Show, or Full screen/Close once shown; every type gets Save.
  */
 export function renderAttachmentTile(a: AttachmentView, v: TileView, h: TileHandlers, doc: Document = document): HTMLDivElement {
   const tile = el("div", "tile", "", doc);
   const media = el("div", "att-media", "", doc);
   if (v.url !== null) {
-    const img = el("img", "att-img", "", doc);
+    const img = el("img", "att-img zoom", "", doc);
     img.setAttribute("alt", "Image");
     const url = v.url;
     img.addEventListener("error", () => h.broken(url));
+    // Mouse: click the image. Keyboard: the "Full screen" button below.
+    img.addEventListener("click", h.full);
     img.src = url;
     media.appendChild(img);
   } else {
@@ -269,6 +273,7 @@ export function renderAttachmentTile(a: AttachmentView, v: TileView, h: TileHand
   const actions = el("div", "att-actions", "", doc);
   if (imageType(a.contentType) !== null) {
     if (v.url !== null) {
+      actions.appendChild(button("Full screen", "secondary att-full", h.full, doc));
       actions.appendChild(button("Close", "secondary", h.close, doc));
     } else if (v.error === null || !FINAL.has(v.error)) {
       // Stays enabled while loading: a dropped request can be asked for again.

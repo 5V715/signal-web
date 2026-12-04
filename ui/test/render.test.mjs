@@ -637,6 +637,178 @@ test("a shown attachment that stops being an image is revoked", () => {
   } finally { u.restore(); }
 });
 
+// ---- full-screen image viewer ------------------------------------------------
+
+/** CONV open with one image shown (one blob URL made). */
+function shownImage() {
+  const r = chatWith([att()]);
+  r.click(button(r.document, "Show"));
+  r.h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+  return r;
+}
+const viewerOf = (document) => document.querySelector(".viewer");
+const appOf = (document) => document.querySelector(".app");
+const tileImg = (document) => document.querySelector(".tile img");
+/** A bubbling event (linkedom's Event does not bubble by default). */
+const fire = (document, node, type, props = {}) => {
+  const ev = new document.defaultView.Event(type, { bubbles: true });
+  Object.assign(ev, props);
+  node.dispatchEvent(ev);
+};
+/** Record HTMLElement.focus() calls (linkedom has no focus or activeElement). */
+function trackFocus(document) {
+  const proto = document.defaultView.HTMLElement.prototype;
+  const had = Object.prototype.hasOwnProperty.call(proto, "focus");
+  const orig = proto.focus;
+  const t = { last: null, restore: () => { if (had) proto.focus = orig; else delete proto.focus; } };
+  proto.focus = function () { t.last = this; };
+  return t;
+}
+
+test("clicking a shown image opens the viewer with the same URL", () => {
+  const u = trackUrls();
+  try {
+    const { document, click } = shownImage();
+    assert.equal(viewerOf(document), null, "no viewer before a click");
+    click(tileImg(document));
+    const v = viewerOf(document);
+    assert.ok(v, "viewer open");
+    assert.equal(v.getAttribute("role"), "dialog");
+    assert.equal(v.getAttribute("aria-modal"), "true");
+    assert.ok(!appOf(document).contains(v), "the viewer is outside the inert UI");
+    assert.equal(appOf(document).inert, true, "the rest of the UI is inert");
+    const vi = v.querySelector("img");
+    assert.equal(vi.getAttribute("src"), u.made[0].url, "the tile's URL");
+    assert.equal(vi.getAttribute("alt"), "Image");
+    assert.equal(u.made.length, 1, "no second URL");
+    const close = elements(v).find((e) => e.tagName === "BUTTON");
+    assert.equal(close.getAttribute("aria-label"), "Close");
+    assert.equal(close.getAttribute("type"), "button");
+    assert.deepEqual(u.revoked, []);
+  } finally { u.restore(); }
+});
+
+test("viewer closes on close button, Escape and backdrop click but not image click", () => {
+  const u = trackUrls();
+  try {
+    for (const how of ["button", "escape", "backdrop"]) {
+      const { document, click } = shownImage();
+      click(tileImg(document));
+      const v = viewerOf(document);
+      // A click on the image (bubbling to the backdrop) keeps the viewer open.
+      fire(document, v.querySelector("img"), "click");
+      assert.ok(viewerOf(document), `${how}: image click keeps it open`);
+      fire(document, v.querySelector("img"), "keydown", { key: "Enter" });
+      assert.ok(viewerOf(document), `${how}: other keys keep it open`);
+      if (how === "button") fire(document, v.querySelector("button"), "click");
+      if (how === "escape") fire(document, v.querySelector("button"), "keydown", { key: "Escape" });
+      if (how === "backdrop") fire(document, v, "click");
+      assert.equal(viewerOf(document), null, how);
+      assert.equal(appOf(document).inert, false, `${how}: UI usable again`);
+      // Closing the viewer does not close the image.
+      assert.equal(imgs(document).length, 1, how);
+      assert.deepEqual(u.revoked, [], how);
+    }
+    assert.equal(u.made.length, 3, "one URL per shown image, none for the viewer");
+  } finally { u.restore(); }
+});
+
+test("viewer closes when the tile's URL is revoked", () => {
+  const u = trackUrls();
+  try {
+    const cases = {
+      "close image": (r) => r.click(button(r.document, "Close")),
+      "conversation switch": (r) => r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max"))),
+      lock: (r) => r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lock"))),
+      "screen change": (r) => r.h.apply({ t: "screen", screen: "pair" }),
+      "screen chats again": (r) => r.h.apply({ t: "screen", screen: "chats" }),
+      "attachment leaves the view": (r) => r.h.apply({ t: "messages", convId: CONV.id, append: false, items: [{ ...msgWith([]), body: "edited" }] }),
+      "not an image any more": (r) => r.h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([att({ contentType: "application/pdf" })])] }),
+      "tile image error": (r) => r.tileImg.dispatchEvent(new r.document.defaultView.Event("error")),
+      "viewer image error": (r) => viewerOf(r.document).querySelector("img").dispatchEvent(new r.document.defaultView.Event("error")),
+    };
+    for (const [label, act] of Object.entries(cases)) {
+      const r = shownImage();
+      const url = u.made.at(-1).url;
+      r.tileImg = tileImg(r.document);
+      r.click(r.tileImg);
+      assert.ok(viewerOf(r.document), label);
+      act(r);
+      assert.ok(u.revoked.includes(url), `${label}: URL revoked`);
+      assert.equal(viewerOf(r.document), null, `${label}: viewer closed`);
+      const app = appOf(r.document);
+      assert.notEqual(app?.inert, true, `${label}: UI not inert`);
+    }
+    // The viewer's broken image is shown as damaged on the tile, like the tile's own.
+    const r = shownImage();
+    r.click(tileImg(r.document));
+    viewerOf(r.document).querySelector("img").dispatchEvent(new r.document.defaultView.Event("error"));
+    assert.equal(r.document.querySelector(".att-error").textContent, "Damaged attachment");
+  } finally { u.restore(); }
+});
+
+test("re-render keeps one viewer and one URL", () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = shownImage();
+    click(tileImg(document));
+    // Updates that re-render the tile, the message list and the pane.
+    h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([att()])] });
+    h.apply({ t: "conversations", items: [{ ...CONV, title: "Lena B" }, CONV2] });
+    h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "network" });
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+    assert.equal(document.querySelectorAll(".viewer").length, 1);
+    // Opening again (from the re-rendered tile) replaces, never stacks.
+    click(button(document, "Full screen"));
+    click(tileImg(document));
+    assert.equal(document.querySelectorAll(".viewer").length, 1);
+    assert.equal(u.made.length, 1);
+    assert.equal(viewerOf(document).querySelector("img").getAttribute("src"), u.made[0].url);
+    assert.equal(tileImg(document).getAttribute("src"), u.made[0].url);
+    assert.deepEqual(u.revoked, []);
+    // Still tied to the tile after the re-renders: closing the image closes it.
+    click(button(document, "Close"));
+    assert.equal(viewerOf(document), null);
+    assert.deepEqual(u.revoked, [u.made[0].url]);
+  } finally { u.restore(); }
+});
+
+test("escape closes the viewer and restores focus", () => {
+  const u = trackUrls();
+  const { h, document, click } = shownImage();
+  const f = trackFocus(document);
+  try {
+    click(button(document, "Full screen"));
+    const v = viewerOf(document);
+    assert.ok(f.last && v.contains(f.last), "focus moves into the viewer");
+    // The tile is re-rendered while the viewer is open: focus goes to the live tile.
+    h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([att()])] });
+    fire(document, f.last, "keydown", { key: "Escape" });
+    assert.equal(viewerOf(document), null);
+    assert.equal(f.last, button(document, "Full screen"), "focus back on the tile");
+    assert.ok(document.body.contains(f.last), "a live element");
+  } finally { f.restore(); u.restore(); }
+});
+
+test("full screen button is keyboard reachable", () => {
+  const u = trackUrls();
+  try {
+    const r = chatWith([att()]);
+    assert.equal(button(r.document, "Full screen"), undefined, "only for a shown image");
+    r.click(button(r.document, "Show"));
+    assert.equal(button(r.document, "Full screen"), undefined, "not while loading");
+    r.h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+    const b = button(r.document, "Full screen");
+    assert.ok(b, "a real button");
+    assert.equal(b.getAttribute("type"), "button");
+    assert.equal(b.disabled, false);
+    assert.equal(b.getAttribute("tabindex"), null, "in the tab order");
+    r.click(b);
+    assert.ok(viewerOf(r.document));
+    assert.equal(viewerOf(r.document).querySelector("img").getAttribute("src"), u.made[0].url);
+  } finally { u.restore(); }
+});
+
 test("preview aspect ratio follows the attachment, clamped", () => {
   assert.equal(R.previewRatio(640, 480), 640 / 480);
   assert.equal(R.previewRatio(10000, 10), 4);
