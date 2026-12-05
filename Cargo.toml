@@ -12,11 +12,11 @@ thiserror = "2"
 # The vault crates (MIT, public repo 5V715/vault, fetched over plain https), pinned
 # to one exact commit. Bump all of them together: change `rev` here, then
 # `cargo update -p vault-client` (docs/RELEASE.md, "Vault dependency").
-vault-proto = { git = "https://github.com/5V715/vault", rev = "7b6306a7b7d83cf74cd4c0c0b29ffd3089eb0a88" }
-vault-client = { git = "https://github.com/5V715/vault", rev = "7b6306a7b7d83cf74cd4c0c0b29ffd3089eb0a88" }
-vault-mailbox = { git = "https://github.com/5V715/vault", rev = "7b6306a7b7d83cf74cd4c0c0b29ffd3089eb0a88", default-features = false }
-vault-server = { git = "https://github.com/5V715/vault", rev = "7b6306a7b7d83cf74cd4c0c0b29ffd3089eb0a88", default-features = false }
-vault-container = { git = "https://github.com/5V715/vault", rev = "7b6306a7b7d83cf74cd4c0c0b29ffd3089eb0a88", default-features = false }
+vault-proto = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb" }
+vault-client = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb" }
+vault-mailbox = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = false }
+vault-server = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = false }
+vault-container = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = false }
 
 # The passphrase store (native tests) derives its key with Argon2id; keep that fast in debug builds/tests.
 [profile.dev.package.argon2]
