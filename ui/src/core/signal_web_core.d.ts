@@ -51,20 +51,33 @@ export class Client {
   /** End the history transfer and delete its vault state and key; rejects when locked. */
   skipHistory(): Promise<void>;
   connect(onEvent: (json: string) => void): Promise<void>;
+  /**
+   * The user saw conversation `convId`: its unread incoming messages are marked read (one
+   * vault commit; "messageUpdated"/"conversationUpdated" events follow) and a read sync goes
+   * to our own devices. No read receipts to the senders. Resolves also when nothing was unread.
+   */
+  markConversationRead(convId: string): Promise<void>;
+  /**
+   * Delete all signal-web data from the vault, then lock. Only proceeds when `confirm` is
+   * exactly "RESET"; rejects otherwise (nothing changes) or when the wipe failed (locked anyway).
+   */
+  resetData(confirm: string): Promise<void>;
   conversations(): Promise<string>;
   messages(convId: string, beforeTs: number, limit: number): Promise<string>;
   sendText(convId: string, text: string): Promise<string>;
   /**
    * Decrypt attachment `index` of message `msgId` (downloaded on demand, cached in memory).
    * `bytes` is a fresh copy owned by the caller. Rejects with an Error whose message is
-   * exactly one of "gone" | "network" | "damaged" | "tooLarge" | "notFound".
+   * exactly one of "gone" | "network" | "damaged" | "tooLarge" | "notFound" | "unavailable"
+   * (transferred history without its media).
    */
   openAttachment(msgId: string, index: number): Promise<{ bytes: Uint8Array; contentType: string }>;
   /**
    * Keep attachment `index` of message `msgId` in the vault (decrypted, chunked; read back
    * by openAttachment without the CDN). Resolves once complete (or if already kept); a
    * "messageUpdated" event follows with `kept: true`. Rejects with an Error whose message is
-   * exactly one of "gone" | "network" | "damaged" | "tooLarge" | "notFound" | "capReached".
+   * exactly one of "gone" | "network" | "damaged" | "tooLarge" | "notFound" | "capReached" |
+   * "unavailable".
    */
   keepAttachment(msgId: string, index: number): Promise<void>;
   /** Delete the kept copy ("messageUpdated" with `kept: false`). Rejects like keepAttachment. */

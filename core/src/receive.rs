@@ -703,12 +703,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// 12) must drop them on `Unlinked` and never write through them again:
     /// writes after the wipe create orphan records without a header.
     pub async fn on_auth_failure(&self) -> Result<Event, CoreError> {
+        self.wipe().await?;
+        Ok(Event::Unlinked)
+    }
+
+    /// Delete everything in the store (every namespace, the account and the
+    /// protocol state) once no envelope, send or persist is in progress;
+    /// afterwards this receiver refuses all work.
+    pub async fn wipe(&self) -> Result<(), CoreError> {
         let _a = self.aci_lock.lock().await;
         let _p = self.pni_lock.lock().await;
         let _s = self.persist_lock.lock().await;
         self.wiped.set(true);
-        self.store.wipe_shared().await?;
-        Ok(Event::Unlinked)
+        self.store.wipe_shared().await
     }
 
     /// Process one serialized `Envelope`. `server_timestamp_ms` (the request's
@@ -1446,6 +1453,55 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Err(wiped_err());
         }
         self.read_one(msg_id, now_server_ms).await
+    }
+
+    /// Every unread incoming message of conversation `conv_id` was read on
+    /// this device at Signal server time `now_server_ms` (`None`: their
+    /// timers start at the next sweep). Buffered; one commit makes it
+    /// durable. Returns the events and the (author, sent timestamp) of each
+    /// message marked, oldest first, for the read sync to our own devices.
+    /// Nothing is read or written when the conversation has no unread
+    /// message.
+    pub(crate) async fn mark_conversation_read_here(
+        &self,
+        conv_id: &str,
+        now_server_ms: Option<u64>,
+    ) -> Result<(Vec<Event>, Vec<(String, u64)>), CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let Some(mut conv) = get_conversation(&self.store, conv_id).await? else {
+            return Ok((vec![], vec![]));
+        };
+        if conv.unread == 0 {
+            return Ok((vec![], vec![]));
+        }
+        let mut msgs = list_messages(&self.store, conv_id).await?;
+        msgs.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+        let mut events = vec![];
+        let mut reads = vec![];
+        for mut msg in msgs {
+            if msg.outgoing || !msg.status.is_upgrade(MessageStatus::Read) {
+                continue;
+            }
+            msg.status = MessageStatus::Read;
+            if let Some(at) = now_server_ms {
+                expiry::start_timer(&mut msg, at);
+            }
+            expiry::track(&self.store, &msg).await?;
+            put_message(&self.store, &msg).await?;
+            reads.push((msg.sender.clone(), msg.ts));
+            events.push(Event::MessageUpdated {
+                message: message_view(&self.store, &msg).await?,
+            });
+        }
+        conv.unread = 0;
+        put_conversation(&self.store, &conv).await?;
+        events.push(Event::ConversationUpdated {
+            conversation: titled(&self.store, conv).await,
+        });
+        Ok((events, reads))
     }
 
     /// Mark incoming message `id` read and start its disappearing timer at

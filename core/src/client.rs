@@ -215,6 +215,9 @@ const NS_SETTINGS: &str = "settings";
 /// [`ThemeRecord`].
 const K_THEME: &str = "theme";
 
+/// What the user types to confirm [`Client::reset_data`].
+pub const RESET_CONFIRM: &str = "RESET";
+
 /// Plaintext bytes the open-attachment cache holds at most.
 pub const OPEN_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -251,6 +254,9 @@ pub enum AttachmentFailure {
     TooLarge,
     /// No such message or attachment index, or the client is locked.
     NotFound,
+    /// Transferred history whose media the archive did not carry (no
+    /// transit locator): never downloadable, nothing was fetched.
+    Unavailable,
 }
 
 impl AttachmentFailure {
@@ -262,6 +268,7 @@ impl AttachmentFailure {
             Self::Damaged => "damaged",
             Self::TooLarge => "tooLarge",
             Self::NotFound => "notFound",
+            Self::Unavailable => "unavailable",
         }
     }
 }
@@ -282,6 +289,8 @@ pub enum KeepFailure {
     NotFound,
     /// Keeping it would put the kept media over [`KEPT_CAP_BYTES`].
     CapReached,
+    /// See [`AttachmentFailure::Unavailable`].
+    Unavailable,
 }
 
 impl KeepFailure {
@@ -294,6 +303,7 @@ impl KeepFailure {
             Self::TooLarge => "tooLarge",
             Self::NotFound => "notFound",
             Self::CapReached => "capReached",
+            Self::Unavailable => "unavailable",
         }
     }
 }
@@ -306,6 +316,7 @@ impl From<AttachmentFailure> for KeepFailure {
             AttachmentFailure::Damaged => Self::Damaged,
             AttachmentFailure::TooLarge => Self::TooLarge,
             AttachmentFailure::NotFound => Self::NotFound,
+            AttachmentFailure::Unavailable => Self::Unavailable,
         }
     }
 }
@@ -813,6 +824,35 @@ const ARCHIVE_TRIES: u32 = 3;
 /// yields to the event loop.
 const PACE_MS: u64 = 50;
 
+/// Least time between two `downloading` progress events with byte counts.
+pub(crate) const DOWNLOAD_PROGRESS_MS: u64 = 250;
+
+/// Lets an event through at most once per `every_ms` (the first at once).
+pub(crate) struct Throttle {
+    every_ms: u64,
+    last: Cell<Option<u64>>,
+}
+
+impl Throttle {
+    pub(crate) fn new(every_ms: u64) -> Self {
+        Self {
+            every_ms,
+            last: Cell::new(None),
+        }
+    }
+
+    /// Whether an event may go out at `now_ms` (and if so, it counts as sent).
+    pub(crate) fn ready(&self, now_ms: u64) -> bool {
+        match self.last.get() {
+            Some(last) if now_ms < last.saturating_add(self.every_ms) => false,
+            _ => {
+                self.last.set(Some(now_ms));
+                true
+            }
+        }
+    }
+}
+
 /// Yields (a 0 ms timer, so the browser runs its event loop: socket
 /// messages, keepalive timers) once [`PACE_MS`] passed since the last yield.
 struct Pacer<'a, C: Clock> {
@@ -980,7 +1020,7 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
     async fn download_attachment(&self, r: &AttachmentRef) -> OpenResult {
         // Transferred history without media: nothing to download.
         if r.is_unavailable() {
-            return Err(AttachmentFailure::Gone);
+            return Err(AttachmentFailure::Unavailable);
         }
         // An unusable locator is the pointer's fault, not the network's.
         cdn::cdn_location(r).map_err(|_| AttachmentFailure::Damaged)?;
@@ -1583,6 +1623,75 @@ where
             }
         }
         Ok(())
+    }
+
+    /// The user saw conversation `conv_id` (opened, or new messages while
+    /// it is open and visible): every unread incoming message is marked
+    /// read in one commit, their disappearing timers start at Signal server
+    /// time (not known yet: at the next sweep), and the resulting events go
+    /// to the `connect` sink. Then our own devices get a read sync
+    /// ([`Sender::send_read_sync`]: author and sent timestamp of each), so
+    /// the phone starts the same timers. No read receipt goes to the
+    /// senders. `Ok` also when nothing was unread. A failed read sync is
+    /// not an error: the messages stay read here (like a failed sync
+    /// transcript of a send).
+    pub async fn mark_conversation_read(&self, conv_id: &str) -> Result<(), CoreError> {
+        let session = self.session()?;
+        let local_now = self.inner.clock.now_ms();
+        let now = self.inner.server_offset_ms.fresh_now_ms(local_now);
+        let (events, reads) = session
+            .receiver
+            .mark_conversation_read_here(conv_id, now)
+            .await?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        session.receiver.commit().await?;
+        let sink = self.inner.sink.borrow().clone();
+        if let Some(sink) = sink {
+            for e in &events {
+                emit(&sink, e);
+            }
+        }
+        let _ = session.sender.send_read_sync(&reads, local_now).await;
+        Ok(())
+    }
+
+    /// Delete all signal-web data from the vault (design C2), then lock.
+    /// Only proceeds when `confirm` is exactly [`RESET_CONFIRM`] (else an
+    /// error, nothing changes). A link in progress and the connection loop
+    /// (with the history job and the keep queue) are stopped first and no
+    /// keep runs, so nothing writes after the wipe. The wipe clears the
+    /// whole signal-web store: conversations (`conv`), messages (`msg/*`,
+    /// `msgidx`), names (`contact`, `group`), kept media (`kept`,
+    /// `kept-index`, `keepq`), the history transfer (`import`), settings
+    /// (theme), timers, and the account and protocol session records. Old
+    /// data leaves the vault and its replicas at the vault's next
+    /// compaction. Signal is not told: the user removes the old linked
+    /// device on the phone. The session is locked afterwards also when the
+    /// wipe failed (its error is returned).
+    pub async fn reset_data(&self, confirm: &str) -> Result<(), CoreError> {
+        if confirm != RESET_CONFIRM {
+            return Err(perr("reset not confirmed"));
+        }
+        let store = self.store()?;
+        self.inner.stop_linking();
+        let running = self.inner.running.borrow_mut().take();
+        if let Some(r) = running {
+            r.stop.fire();
+            r.done.wait().await;
+        }
+        let wiped = {
+            let _keeping = self.inner.keep_lock.lock().await;
+            let session = self.inner.session.borrow().clone();
+            match session {
+                Some(s) => s.receiver.wipe().await,
+                None => store.wipe_shared().await,
+            }
+        };
+        drop(store);
+        self.lock().await;
+        wiped
     }
 
     /// Stop the connection loop (waits for it) and forget all keys.
@@ -2532,7 +2641,8 @@ where
                     return self.commit_then(&store, || {}).await;
                 }
                 drop(store);
-                self.history_step(HistoryPhase::Waiting, 0, 0, None);
+                // `total`: the longest wait (ms), for the UI's "up to N min".
+                self.history_step(HistoryPhase::Waiting, 0, WAIT_MS, None);
                 match self.wait_archive(s, skip, server_ms).await? {
                     TransferOutcome::Archive { cdn, key: cdn_key } => {
                         let state = ImportState::new(&key, cdn, cdn_key);
@@ -2556,10 +2666,23 @@ where
             }
         };
         self.history_step(HistoryPhase::Downloading, 0, 0, None);
+        // Bytes received so far (`total` unknown: 0), at most every
+        // DOWNLOAD_PROGRESS_MS; the 0 above counts as the first.
+        let throttle = Throttle::new(DOWNLOAD_PROGRESS_MS);
+        throttle.ready(self.clock.now_ms());
+        let on_bytes = |n: u64| {
+            if throttle.ready(self.clock.now_ms()) {
+                self.history_step(HistoryPhase::Downloading, n, 0, None);
+            }
+        };
         // Held in worker memory only: one download, verified, then parsed
         // from the same buffer.
-        let archive = match self.fetch_archive(&state, skip).await {
-            Ok(Download::Ok(archive)) => archive,
+        let archive = match self.fetch_archive(&state, skip, &on_bytes).await {
+            Ok(Download::Ok(archive)) => {
+                let n = archive.len() as u64;
+                self.history_step(HistoryPhase::Downloading, n, n, None);
+                archive
+            }
             Ok(Download::Gone) => return self.end_history(Some(HistoryDetail::Expired)).await,
             Ok(Download::TooLarge) => {
                 return self.end_history(Some(HistoryDetail::Unverified)).await;
@@ -2690,11 +2813,15 @@ where
         &self,
         state: &ImportState,
         skip: &Signal,
+        on_bytes: &dyn Fn(u64),
     ) -> Result<Download, CoreError> {
         let mut backoff = Backoff::new();
         let mut tries = 1;
         loop {
-            match self.archive_download(state.cdn, &state.cdn_key).await {
+            match self
+                .archive_download(state.cdn, &state.cdn_key, on_bytes)
+                .await
+            {
                 Err(CoreError::Network(_)) if tries < ARCHIVE_TRIES && !skip.is_set() => {
                     tries += 1;
                     let delay = u64::try_from(backoff.next_delay().as_millis()).unwrap_or(60_000);
@@ -2705,7 +2832,12 @@ where
         }
     }
 
-    async fn archive_download(&self, cdn: u32, key: &str) -> Result<Download, CoreError> {
+    async fn archive_download(
+        &self,
+        cdn: u32,
+        key: &str,
+        on_bytes: &dyn Fn(u64),
+    ) -> Result<Download, CoreError> {
         #[cfg(test)]
         {
             let roots = self.roots.borrow().clone();
@@ -2717,11 +2849,20 @@ where
                     key,
                     MAX_ARCHIVE_BYTES,
                     roots,
+                    on_bytes,
                 )
                 .await;
             }
         }
-        cdn::download_archive(&self.factory, &self.clock, cdn, key, MAX_ARCHIVE_BYTES).await
+        cdn::download_archive(
+            &self.factory,
+            &self.clock,
+            cdn,
+            key,
+            MAX_ARCHIVE_BYTES,
+            on_bytes,
+        )
+        .await
     }
 
     async fn handshake(

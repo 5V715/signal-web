@@ -982,3 +982,53 @@ fn outgoing_timer_waits_for_server_time() {
         );
     });
 }
+
+#[test]
+fn read_sync_lists_sender_and_timestamp_for_own_devices_only() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let me = us.aci_str();
+        let alice = random_aci().service_id_string();
+        let bob = random_aci().service_id_string();
+        // 101 valid reads (two sync messages) and one author that is not an ACI.
+        let mut reads: Vec<(String, u64)> = (0..101).map(|i| (alice.clone(), T0 + i)).collect();
+        reads.insert(1, ("PNI:not-an-aci".into(), T0 + 500));
+        reads.push((bob.clone(), T0 + 900));
+        us.sender.send_read_sync(&reads, T0 + 1_000).await.unwrap();
+        let puts = us.server.accepted();
+        assert_eq!(puts.len(), 2, "chunks of MAX_READS_PER_SYNC");
+        let remotes = us.server.remotes.borrow();
+        let mut got: Vec<(String, u64)> = vec![];
+        for put in &puts {
+            // Only our own account: never a receipt to the authors.
+            assert_eq!(put.sid, me);
+            assert_eq!(devices_of(put), vec![1]);
+            let (_, c) = open(&us, &remotes[&me], 1, put).await;
+            let Some(sp::content::Content::SyncMessage(sm)) = &c.content else {
+                panic!("not a sync message: {c:?}")
+            };
+            assert!(sm.content.is_none());
+            assert!(sm.read.len() <= MAX_READS_PER_SYNC);
+            assert!(sm.padding.as_ref().is_some_and(|p| !p.is_empty()));
+            for r in &sm.read {
+                got.push((r.sender_aci.clone().unwrap(), r.timestamp.unwrap()));
+            }
+        }
+        let want: Vec<(String, u64)> = reads
+            .into_iter()
+            .filter(|(a, _)| a != "PNI:not-an-aci")
+            .collect();
+        assert_eq!(got, want);
+    });
+}
+
+#[test]
+fn read_sync_without_reads_sends_nothing() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        us.sender.send_read_sync(&[], T0).await.unwrap();
+        assert!(us.server.accepted().is_empty());
+    });
+}

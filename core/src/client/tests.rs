@@ -1748,14 +1748,35 @@ fn concurrent_opens_share_one_download() {
 #[test]
 fn failure_codes_are_fixed_strings() {
     use AttachmentFailure::*;
-    let codes: Vec<_> = [Gone, Network, Damaged, TooLarge, NotFound]
+    let codes: Vec<_> = [Gone, Network, Damaged, TooLarge, NotFound, Unavailable]
         .iter()
         .map(|f| f.code())
         .collect();
     assert_eq!(
         codes,
-        ["gone", "network", "damaged", "tooLarge", "notFound"]
+        [
+            "gone",
+            "network",
+            "damaged",
+            "tooLarge",
+            "notFound",
+            "unavailable"
+        ]
     );
+    assert_eq!(KeepFailure::from(Unavailable).code(), "unavailable");
+}
+
+#[test]
+fn throttle_lets_one_event_through_per_interval() {
+    let t = Throttle::new(DOWNLOAD_PROGRESS_MS);
+    assert!(t.ready(1_000), "the first goes out at once");
+    assert!(!t.ready(1_000));
+    assert!(!t.ready(1_249));
+    assert!(t.ready(1_250));
+    assert!(!t.ready(1_400));
+    assert!(t.ready(9_000));
+    // A clock that goes back never lets a burst through.
+    assert!(!t.ready(8_000));
 }
 
 #[test]
@@ -2891,6 +2912,12 @@ fn state_persisted_before_download_and_cleared_on_skip() {
         .map(|e| e["phase"].clone())
         .collect();
     assert_eq!(phases, vec![json!("waiting"), json!("downloading")]);
+    // Waiting carries the longest wait for the UI's "up to N min".
+    let waiting = &history_events(&events)[0];
+    assert_eq!(
+        (waiting["done"].clone(), waiting["total"].clone()),
+        (json!(0), json!(crate::backup::transfer::WAIT_MS))
+    );
     let status = client.history_status();
     assert!(status.running);
     assert_eq!(status.progress.unwrap().phase, HistoryPhase::Downloading);
@@ -2978,10 +3005,11 @@ fn resume_after_reload_uses_stored_locator() {
         paths.last().map(String::as_str),
         Some(format!("/attachments/{ARCHIVE_KEY}").as_str())
     );
-    let phases: Vec<Value> = history_events(&events)
+    let mut phases: Vec<Value> = history_events(&events)
         .iter()
         .map(|e| e["phase"].clone())
         .collect();
+    phases.dedup();
     assert_eq!(
         phases,
         vec![
@@ -2990,6 +3018,19 @@ fn resume_after_reload_uses_stored_locator() {
             json!("importing"),
             json!("done")
         ]
+    );
+    // The last download step reports the real byte count.
+    let size = archive_for(&phone).len() as u64;
+    let last_download = history_events(&events)
+        .into_iter()
+        .rfind(|e| e["phase"] == "downloading")
+        .unwrap();
+    assert_eq!(
+        (
+            last_download["done"].clone(),
+            last_download["total"].clone()
+        ),
+        (json!(size), json!(size))
     );
     // Done: the importer's last commit deleted the state and the key.
     assert!(import_state(&mut pool, &client).is_none());
@@ -3073,10 +3114,14 @@ fn fresh_import_uses_transfer_server_time() {
         "the timed one expired"
     );
 
-    // Media without a locator: "gone" without any download.
+    // Media without a locator: "unavailable" (not "gone") without any
+    // download, also for a keep.
     let cdn_before = w.cdn_paths.borrow().len();
-    let opened = pool.run_until(client.open_attachment(&format!("{bob}.{}", T0 - 3_000), 0));
-    assert_eq!(opened.err(), Some(AttachmentFailure::Gone));
+    let id = format!("{bob}.{}", T0 - 3_000);
+    let opened = pool.run_until(client.open_attachment(&id, 0));
+    assert_eq!(opened.err(), Some(AttachmentFailure::Unavailable));
+    let kept = pool.run_until(client.keep_attachment(&id, 0));
+    assert_eq!(kept.err(), Some(KeepFailure::Unavailable));
     assert_eq!(w.cdn_paths.borrow().len(), cdn_before);
     pool.run_until(client.lock());
 }
@@ -3488,4 +3533,272 @@ fn sweep_uses_server_time_not_browser_clock() {
     assert!(!stored(&mut pool, &client, &conv, &id));
     assert_eq!(removed(&events).len(), 2);
     pool.run_until(client.lock());
+}
+
+// --- Read on this device, reset ---
+
+/// A direct conversation with `unread` incoming unread messages (sent at
+/// `T0 + 1..`, 60 s timers not started) and one outgoing message.
+fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<String>) {
+    use crate::model::{ConversationKind, MessageStatus};
+    let store = client.store().unwrap();
+    let me = client.session().unwrap().account.aci.service_id_string();
+    let peer = random_aci().service_id_string();
+    let mut msgs: Vec<Message> = (1..=u64::from(unread))
+        .map(|i| Message {
+            id: format!("{peer}.{}", T0 + i),
+            conv_id: peer.clone(),
+            sender: peer.clone(),
+            ts: T0 + i,
+            body: format!("in {i}"),
+            outgoing: false,
+            status: MessageStatus::Received,
+            received_ts: T0 + i,
+            attachments: vec![],
+            expires_in_ms: Some(60_000),
+            expires_at: None,
+        })
+        .collect();
+    msgs.push(Message {
+        id: format!("{me}.{}", T0 + 100),
+        conv_id: peer.clone(),
+        sender: me.clone(),
+        ts: T0 + 100,
+        body: "out".into(),
+        outgoing: true,
+        status: MessageStatus::Delivered,
+        received_ts: T0 + 100,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+    });
+    pool.run_until(async {
+        crate::receive::put_conversation(
+            &store,
+            &crate::model::Conversation {
+                id: peer.clone(),
+                kind: ConversationKind::Direct,
+                title: "Bob".into(),
+                last_ts: T0 + 100,
+                unread,
+                auto_keep: false,
+                expire_timer_s: Some(60),
+            },
+        )
+        .await
+        .unwrap();
+        for m in &msgs {
+            store.put("msgidx", &m.id, &peer).await.unwrap();
+            crate::receive::put_message(&store, m).await.unwrap();
+        }
+        store.flush().await.unwrap();
+    });
+    let ids = msgs
+        .iter()
+        .take(unread as usize)
+        .map(|m| m.id.clone())
+        .collect();
+    (peer, ids)
+}
+
+#[test]
+fn mark_conversation_read_commits_once_and_syncs_own_devices() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // Signal server time is known: the timers start at it.
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    let (peer, ids) = put_unread(&mut pool, &client, 2);
+    events.borrow_mut().clear();
+    let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    let key_fetches = w.requests_to("GET", &own_keys).len();
+    let flushes = e.backend.flushes.get();
+
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    assert_eq!(e.backend.flushes.get(), flushes + 1, "one commit");
+    let msgs: Value = serde_json::from_str(
+        &pool
+            .run_until(client.messages(&peer, u64::MAX, 10))
+            .unwrap(),
+    )
+    .unwrap();
+    let statuses: Vec<&str> = msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["read", "read", "delivered"]);
+    let store = client.store().unwrap();
+    for id in &ids {
+        let m = pool
+            .run_until(crate::receive::get_message(&store, &peer, id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            m.expires_at,
+            Some(SERVER_NOW + 60_000),
+            "timer at server time"
+        );
+    }
+    drop(store);
+    let ev = events.borrow().clone();
+    let updated: Vec<&Value> = ev
+        .iter()
+        .filter(|e| e["type"] == "messageUpdated")
+        .collect();
+    assert_eq!(updated.len(), 2);
+    let conv = ev
+        .iter()
+        .find(|e| e["type"] == "conversationUpdated")
+        .unwrap();
+    assert_eq!(conv["conversation"]["unread"], 0);
+    // The read sync went the own-device path (our account has no other
+    // device on the fake server, so nothing is put); no receipt to the peer.
+    assert_eq!(w.requests_to("GET", &own_keys).len(), key_fetches + 1);
+    assert!(
+        w.requests_to("PUT", &format!("/v1/messages/{peer}"))
+            .is_empty()
+    );
+    assert!(
+        w.requests_to("GET", &format!("/v2/keys/{peer}/*"))
+            .is_empty()
+    );
+
+    // Nothing unread any more: no write, no sync.
+    events.borrow_mut().clear();
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    assert_eq!(e.backend.flushes.get(), flushes + 1);
+    assert_eq!(w.requests_to("GET", &own_keys).len(), key_fetches + 1);
+    assert!(events.borrow().is_empty());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn mark_conversation_read_without_server_time_leaves_timers_to_the_sweep() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (peer, ids) = put_unread(&mut pool, &client, 1);
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    let store = client.store().unwrap();
+    let m = pool
+        .run_until(crate::receive::get_message(&store, &peer, &ids[0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.status, crate::model::MessageStatus::Read);
+    assert_eq!(m.expires_at, None);
+    drop(store);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn reset_requires_exact_confirm_and_deletes_all_namespaces() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    pool.run_until(client.set_theme(ThemeMode::Light)).unwrap();
+    let names = [
+        NS_CONV,
+        "msgidx",
+        "contact",
+        "group",
+        NS_KEPT,
+        NS_KEPT_INDEX,
+        NS_KEEPQ,
+        crate::backup::state::NS_IMPORT,
+        NS_SETTINGS,
+        NS,
+    ];
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            store.put("contact", "x", &1u8).await.unwrap();
+            store.put("group", "y", &1u8).await.unwrap();
+            store.put(NS_KEPT, "k", &1u8).await.unwrap();
+            store.put(NS_KEPT_INDEX, "k", &1u8).await.unwrap();
+            store.put(NS_KEEPQ, "k", &1u8).await.unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    let raw_len = || pool_len(&e);
+    let before = raw_len();
+    assert!(before > 10);
+
+    // Anything but exactly "RESET": refused, nothing changes.
+    for wrong in [
+        "",
+        "reset",
+        "RESET ",
+        " RESET",
+        "RESET\n",
+        "RESE",
+        "ＲＥＳＥＴ",
+    ] {
+        let r = pool.run_until(client.reset_data(wrong));
+        assert!(r.is_err(), "{wrong:?}");
+        assert!(client.is_linked());
+        assert_eq!(raw_len(), before, "{wrong:?}");
+    }
+    let store = client.store().unwrap();
+    let msgs = pool
+        .run_until(crate::receive::list_messages(&store, &peer))
+        .unwrap();
+    assert_eq!(msgs.len(), 2);
+    for ns in names {
+        let n = pool
+            .run_until(store.list_with(ns, |_| Ok(())))
+            .unwrap()
+            .len();
+        assert!(n > 0, "{ns} has data before the reset");
+    }
+    drop(store);
+
+    let flushes = e.backend.flushes.get();
+    pool.run_until(client.reset_data("RESET")).unwrap();
+    // Everything is gone (header, account, protocol records, every
+    // namespace), durably, and the session is locked.
+    assert_eq!(raw_len(), 0);
+    assert!(e.backend.flushes.get() > flushes);
+    assert!(!client.is_linked());
+    assert!(client.store().is_err());
+    assert!(
+        pool.run_until(Client::<TestBackend, Factory, FakeClock>::is_initialized(
+            &e.backend
+        ))
+        .map(|init| !init)
+        .unwrap()
+    );
+}
+
+#[test]
+fn reset_stops_the_connection_and_the_history_wait() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let (sink, _events) = events_sink();
+    let done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // The transfer long poll is open.
+    assert_eq!(e.world.requests_to("GET", TRANSFER_PATH).len(), 1);
+    assert!(client.history_status().running);
+    pool.run_until(client.reset_data("RESET")).unwrap();
+    pool.run_until_stalled();
+    assert!(done.get(), "the connection loop ended");
+    assert_eq!(pool_len(&e), 0);
+    assert!(!client.is_linked());
+}
+
+/// Records in the raw backend.
+fn pool_len(e: &Env) -> usize {
+    futures::executor::block_on(e.backend.inner.scan_prefix(b""))
+        .unwrap()
+        .len()
 }

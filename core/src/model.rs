@@ -973,7 +973,10 @@ pub enum Event {
     /// reached their cap (once per session).
     KeepCapReached,
     /// Progress of the link-and-sync history transfer. `detail` is only ever
-    /// one of the fixed [`HistoryDetail`] codes, never content.
+    /// one of the fixed [`HistoryDetail`] codes, never content. `done` /
+    /// `total` by phase: waiting 0 / the longest wait (ms); downloading the
+    /// bytes received / 0 while it runs (then the archive size twice);
+    /// importing and done the messages / messages + skipped items.
     HistoryProgress {
         phase: HistoryPhase,
         done: u64,

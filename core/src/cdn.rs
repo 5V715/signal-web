@@ -124,25 +124,31 @@ pub fn archive_location(cdn: u32, key: &str) -> Result<(&'static str, String), C
 /// Download a history archive (no auth, Signal roots only, through a fresh
 /// transport). The 200 body is capped by `max_bytes`
 /// ([`crate::backup::MAX_ARCHIVE_BYTES`]) and held in memory only; 404 and
-/// 410 (and 403 on cdn 0) are [`Download::Gone`].
+/// 410 (and 403 on cdn 0) are [`Download::Gone`]. `on_bytes(n)` is called
+/// after each piece that arrives with `n`, the response bytes (head and
+/// body) received so far; callers throttle what they make of it.
 pub async fn download_archive<F: TransportFactory, C: Clock>(
     factory: &F,
     clock: &C,
     cdn: u32,
     key: &str,
     max_bytes: u64,
+    on_bytes: &dyn Fn(u64),
 ) -> Result<Download, CoreError> {
     let (host, path) = archive_location(cdn, key)?;
     let roots = roots_for_host(host).ok_or_else(|| net(format!("refusing unknown host {host}")))?;
     download_timed(
         factory,
         clock,
-        host,
-        &path,
-        cdn,
+        Target {
+            host,
+            path: &path,
+            cdn_number: cdn,
+        },
         max_bytes,
         roots,
         ARCHIVE_DOWNLOAD_TIMEOUT_MS,
+        on_bytes,
     )
     .await
 }
@@ -156,17 +162,21 @@ pub(crate) async fn download_archive_with_roots<F: TransportFactory, C: Clock>(
     key: &str,
     max_bytes: u64,
     roots: Roots,
+    on_bytes: &dyn Fn(u64),
 ) -> Result<Download, CoreError> {
     let (host, path) = archive_location(cdn, key)?;
     download_timed(
         factory,
         clock,
-        host,
-        &path,
-        cdn,
+        Target {
+            host,
+            path: &path,
+            cdn_number: cdn,
+        },
         max_bytes,
         roots,
         ARCHIVE_DOWNLOAD_TIMEOUT_MS,
+        on_bytes,
     )
     .await
 }
@@ -186,12 +196,15 @@ pub async fn download<F: TransportFactory, C: Clock>(
     download_timed(
         factory,
         clock,
-        host,
-        &path,
-        r.cdn_number,
+        Target {
+            host,
+            path: &path,
+            cdn_number: r.cdn_number,
+        },
         max_bytes,
         roots,
         DOWNLOAD_TIMEOUT_MS,
+        &|_| {},
     )
     .await
 }
@@ -209,29 +222,38 @@ pub(crate) async fn download_with_roots<F: TransportFactory, C: Clock>(
     download_timed(
         factory,
         clock,
-        host,
-        &path,
-        r.cdn_number,
+        Target {
+            host,
+            path: &path,
+            cdn_number: r.cdn_number,
+        },
         max_bytes,
         roots,
         DOWNLOAD_TIMEOUT_MS,
+        &|_| {},
     )
     .await
 }
 
+/// Where one download goes: host, path and the cdn number (which decides
+/// whether a 403 means "gone").
+struct Target<'a> {
+    host: &'static str,
+    path: &'a str,
+    cdn_number: u32,
+}
+
 /// Races the download against the overall deadline `total_ms`.
-#[allow(clippy::too_many_arguments)]
 async fn download_timed<F: TransportFactory, C: Clock>(
     factory: &F,
     clock: &C,
-    host: &'static str,
-    path: &str,
-    cdn_number: u32,
+    target: Target<'_>,
     max_bytes: u64,
     roots: Roots,
     total_ms: u64,
+    on_bytes: &dyn Fn(u64),
 ) -> Result<Download, CoreError> {
-    let work = download_inner(factory, clock, host, path, cdn_number, max_bytes, roots).fuse();
+    let work = download_inner(factory, clock, target, max_bytes, roots, on_bytes).fuse();
     let deadline = clock.sleep_ms(total_ms).fuse();
     futures::pin_mut!(work, deadline);
     futures::select_biased! {
@@ -251,12 +273,16 @@ async fn flush<T: Transport>(tls: &mut TlsStream, transport: &T) -> Result<(), C
 async fn download_inner<F: TransportFactory, C: Clock>(
     factory: &F,
     clock: &C,
-    host: &str,
-    path: &str,
-    cdn_number: u32,
+    target: Target<'_>,
     max_bytes: u64,
     roots: Roots,
+    on_bytes: &dyn Fn(u64),
 ) -> Result<Download, CoreError> {
+    let Target {
+        host,
+        path,
+        cdn_number,
+    } = target;
     let request = Request {
         method: "GET".into(),
         path: path.into(),
@@ -272,7 +298,7 @@ async fn download_inner<F: TransportFactory, C: Clock>(
     tls.write_app(&request)?;
     let transport = factory.open(host).await?;
     let mut parser = ResponseParser::with_body_limits(max_bytes, ERROR_BODY_LIMIT);
-    let resp = match read_response(&mut tls, &transport, clock, &mut parser).await {
+    let resp = match read_response(&mut tls, &transport, clock, &mut parser, on_bytes).await {
         Ok(resp) => resp,
         // A 200 over the cap is the blob's fault, not the network's.
         Err(_) if parser.body_too_large() == Some(200) => return Ok(Download::TooLarge),
@@ -303,7 +329,9 @@ async fn read_response<T: Transport, C: Clock>(
     transport: &T,
     clock: &C,
     parser: &mut ResponseParser,
+    on_bytes: &dyn Fn(u64),
 ) -> Result<Response, CoreError> {
+    let mut received: u64 = 0;
     loop {
         flush(tls, transport).await?;
         let Some(data) = recv_idle(transport, clock).await? else {
@@ -322,9 +350,12 @@ async fn read_response<T: Transport, C: Clock>(
         for chunk in data.chunks(FEED_CHUNK) {
             tls.feed_network(chunk)?;
             let plain = tls.read_app()?;
-            if !plain.is_empty()
-                && let Some(r) = parser.push(&plain)?
-            {
+            if plain.is_empty() {
+                continue;
+            }
+            received = received.saturating_add(plain.len() as u64);
+            on_bytes(received);
+            if let Some(r) = parser.push(&plain)? {
                 return Ok(r);
             }
         }

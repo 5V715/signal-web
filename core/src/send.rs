@@ -60,6 +60,9 @@ use std::time::{Duration, SystemTime};
 const MAX_BODY_BYTES: usize = 2048;
 /// Desktop `PADDING_BLOCK`.
 const PADDING_BLOCK: usize = 80;
+/// Entries per `SyncMessage.Read` (the receiving side reads at most as many
+/// per envelope, see `receive.rs` `MAX_RECEIPTS_PER_ENVELOPE`).
+pub const MAX_READS_PER_SYNC: usize = 100;
 
 /// The server sends unpadded base64; tolerate either.
 const LENIENT_B64: GeneralPurpose = GeneralPurpose::new(
@@ -478,6 +481,50 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         self.last_ts.set(ts);
         let own = self.our_name();
         self.send_to(&own, &content, ts, now_ms, true).await
+    }
+
+    /// Tell our other devices (the primary) that the incoming messages
+    /// `reads` (author service id, sent timestamp) were read here: padded
+    /// `SyncMessage.Read` lists sent to our own ACI, at most
+    /// [`MAX_READS_PER_SYNC`] entries each (Desktop `sendReadReceipts` sync
+    /// half), so their disappearing timers start too. Authors that are not
+    /// an ACI are skipped. No read receipt goes to the authors. Having no
+    /// other device is not an error. Nothing is stored.
+    pub async fn send_read_sync(
+        &self,
+        reads: &[(String, u64)],
+        now_ms: u64,
+    ) -> Result<(), CoreError> {
+        let entries: Vec<sp::sync_message::Read> = reads
+            .iter()
+            .filter_map(|(author, ts)| {
+                let aci = Aci::parse_from_service_id_string(author)?;
+                Some(sp::sync_message::Read {
+                    sender_aci: Some(aci.service_id_string()),
+                    timestamp: Some(*ts),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        for chunk in entries.chunks(MAX_READS_PER_SYNC) {
+            let content = sp::Content {
+                content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+                    read: chunk.to_vec(),
+                    padding: Some(sync_padding()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let _guard = self.receiver.aci_lock().lock().await;
+            if self.receiver.is_wiped() {
+                return Err(CoreError::Storage("store wiped (unlinked)".into()));
+            }
+            let ts = now_ms.max(self.last_ts.get() + 1);
+            self.last_ts.set(ts);
+            let own = self.our_name();
+            self.send_to(&own, &content, ts, now_ms, true).await?;
+        }
+        Ok(())
     }
 
     /// Encrypt `content` for every device of `sid` and deliver it, handling

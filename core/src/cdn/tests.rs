@@ -471,3 +471,45 @@ fn archive_location_is_fixed_hosts_and_checked_keys() {
     }
     assert!(archive_location(2, &"a".repeat(257)).is_err());
 }
+
+#[test]
+fn archive_download_reports_received_bytes() {
+    let host = "cdn3.signal.org";
+    let pki = make_pki(host);
+    // Large enough to arrive in more than one TLS record.
+    let body: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+    let mut resp =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    resp.extend_from_slice(&body);
+    let total = resp.len() as u64;
+    let mut pool = LocalPool::new();
+    let (c, s) = pipe();
+    let pki2 = pki.clone();
+    pool.spawner()
+        .spawn_local(async move {
+            let mut s = FakeServer::new(&pki2, s);
+            s.read_http_head().await;
+            s.write_plain(&resp);
+        })
+        .unwrap();
+    let factory = FakeFactory {
+        pipe: RefCell::new(Some(c)),
+        opened: Rc::default(),
+    };
+    let seen = RefCell::new(Vec::<u64>::new());
+    let on_bytes = |n: u64| seen.borrow_mut().push(n);
+    let r = pool.run_until(download_archive_with_roots(
+        &factory,
+        &FakeClock::default(),
+        3,
+        "abc_DEF-123",
+        1 << 20,
+        Roots::Custom(vec![pki.ca_der.clone()]),
+        &on_bytes,
+    ));
+    assert_eq!(r.unwrap(), Download::Ok(body));
+    let seen = seen.into_inner();
+    assert!(seen.len() > 1, "{seen:?}");
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "increasing: {seen:?}");
+    assert_eq!(*seen.last().unwrap(), total);
+}

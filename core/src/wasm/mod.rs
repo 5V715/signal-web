@@ -236,7 +236,8 @@ impl JsClient {
     /// Decrypt attachment `index` of message `msgId` (fetching it if needed):
     /// resolves with `{ bytes: Uint8Array, contentType: string }`, a fresh
     /// copy the caller owns. Rejects with an `Error` whose message is exactly
-    /// one of `gone`, `network`, `damaged`, `tooLarge`, `notFound`.
+    /// one of `gone`, `network`, `damaged`, `tooLarge`, `notFound`,
+    /// `unavailable` (transferred history without its media).
     #[wasm_bindgen(js_name = openAttachment)]
     pub fn open_attachment(&self, msg_id: String, index: u32) -> Promise {
         let core = self.core.clone();
@@ -264,7 +265,7 @@ impl JsClient {
     /// first if needed). Resolves once the copy is complete, or if it already
     /// was; emits `messageUpdated` with `kept: true`. Rejects with an `Error`
     /// whose message is exactly one of `gone`, `network`, `damaged`,
-    /// `tooLarge`, `notFound`, `capReached`.
+    /// `tooLarge`, `notFound`, `capReached`, `unavailable`.
     #[wasm_bindgen(js_name = keepAttachment)]
     pub fn keep_attachment(&self, msg_id: String, index: u32) -> Promise {
         let core = self.core.clone();
@@ -322,6 +323,35 @@ impl JsClient {
             let mode = ThemeMode::parse(&mode)
                 .ok_or_else(|| JsValue::from(js_sys::Error::new("unknown theme")))?;
             core.set_theme(mode).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// The user saw conversation `convId`: mark its unread incoming messages
+    /// read (one vault commit, events to `connect`'s `onEvent`) and send a
+    /// read sync to our own devices; no read receipts to the senders.
+    /// Resolves also when nothing was unread; rejects when locked or not
+    /// linked.
+    #[wasm_bindgen(js_name = markConversationRead)]
+    pub fn mark_conversation_read(&self, conv_id: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.mark_conversation_read(&conv_id)
+                .await
+                .map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// Delete all signal-web data from the vault, then lock (the session
+    /// ends; pair again to link anew). Only proceeds when `confirm` is
+    /// exactly `"RESET"`; rejects otherwise (nothing changes), or when the
+    /// wipe failed (the session is locked anyway).
+    #[wasm_bindgen(js_name = resetData)]
+    pub fn reset_data(&self, confirm: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.reset_data(&confirm).await.map_err(js_err)?;
             Ok(JsValue::UNDEFINED)
         })
     }
