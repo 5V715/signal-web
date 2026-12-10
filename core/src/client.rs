@@ -149,7 +149,7 @@ use crate::model::{
     MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView, ThemeMode, ThemeRecord,
 };
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
-use crate::receive::{Receiver, find_message, list_conversations, list_messages};
+use crate::receive::{Receiver, find_message, list_messages, list_titled_conversations, titled};
 use crate::send::{Requester, Sender};
 use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
@@ -885,10 +885,11 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
             Ok(Download::TooLarge) => return Err(AttachmentFailure::Damaged),
             Err(_) => return Err(AttachmentFailure::Network),
         };
-        let bytes = decrypt_attachment(&blob, &r.key, &r.digest, r.size).map_err(|e| match e {
-            AttachmentError::Damaged => AttachmentFailure::Damaged,
-            AttachmentError::TooLarge => AttachmentFailure::TooLarge,
-        })?;
+        let bytes =
+            decrypt_attachment(&blob, &r.key, &r.integrity, r.size).map_err(|e| match e {
+                AttachmentError::Damaged => AttachmentFailure::Damaged,
+                AttachmentError::TooLarge => AttachmentFailure::TooLarge,
+            })?;
         Ok(Opened {
             bytes: Rc::new(bytes),
             content_type: r.content_type.clone(),
@@ -1301,10 +1302,11 @@ where
         Ok(())
     }
 
-    /// Conversations, newest first (JSON array of [`crate::model::Conversation`]).
+    /// Conversations, newest first (JSON array of [`crate::model::Conversation`]),
+    /// with titles computed from the name records ([`crate::names`]).
     pub async fn conversations(&self) -> Result<String, CoreError> {
         let store = self.store()?;
-        let mut convs = list_conversations(&store).await?;
+        let mut convs = list_titled_conversations(&store).await?;
         convs.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
         serde_json::to_string(&convs).map_err(storage)
     }
@@ -1372,6 +1374,11 @@ where
             .commit()
             .await
             .map_err(|_| KeepFailure::Network)?;
+        // The title the UI sees; reading it cannot undo the committed change.
+        let conv = match self.store() {
+            Ok(store) => titled(&store, conv.clone()).await.unwrap_or(conv),
+            Err(_) => conv,
+        };
         let sink = self.inner.sink.borrow().clone();
         if let Some(sink) = sink {
             emit(&sink, &Event::ConversationUpdated { conversation: conv });

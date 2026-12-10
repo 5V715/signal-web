@@ -349,6 +349,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             status: MessageStatus::Sent,
             received_ts: 0,
             attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
         };
 
         let _guard = self.receiver.aci_lock().lock().await;

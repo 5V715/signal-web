@@ -8,6 +8,7 @@ pub mod chat;
 pub mod client;
 pub mod kept;
 pub mod model;
+pub mod names;
 pub mod net;
 pub mod provision;
 pub mod receive;

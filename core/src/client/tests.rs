@@ -1374,7 +1374,7 @@ async fn store_with_attachments<B: KvBackend + Clone + 'static, K: Clock + Clone
             cdn_id: None,
             cdn_key: Some(cdn_key),
             key,
-            digest,
+            integrity: digest,
             size: plain.len() as u32,
             content_type: format!("image/test{i}"),
             file_name: None,
@@ -1408,6 +1408,8 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         status: crate::model::MessageStatus::Delivered,
         received_ts: ts,
         attachments,
+        expires_in_ms: None,
+        expires_at: None,
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
     crate::receive::put_message(&store, &m).await.unwrap();

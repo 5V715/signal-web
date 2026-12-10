@@ -375,7 +375,7 @@ fn pointer(cdn_number: u32, cdn_id: Option<u64>, cdn_key: Option<&str>) -> Attac
         cdn_id,
         cdn_key: cdn_key.map(str::to_string),
         key: [0; 64],
-        digest: vec![],
+        integrity: crate::model::Integrity::EncryptedDigest(vec![]),
         size: 0,
         content_type: String::new(),
         file_name: None,

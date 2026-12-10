@@ -27,11 +27,15 @@
 //!
 //! # Storage (encrypted store namespaces)
 //!
-//! - `conv`: [`ConversationRecord`] by conversation id.
+//! - `conv`: [`ConversationRecord`] by conversation id. Its `title` is set
+//!   once at creation and is only the fallback: the title the UI sees is
+//!   computed from the name records when listed or reported
+//!   (`titled`, [`crate::names`]).
 //! - `msg/<conv id>`: [`MessageRecord`] by message id (`<author>.<sent ts>`).
-//!   Both are written as `V1`; M1 records (bare structs) still decode, see
-//!   [`crate::model`]. Use the record helpers (`get_message`,
-//!   `put_message`, ...) rather than `get`/`put` on these namespaces.
+//!   Written as the current version; older versions (and M1 bare structs)
+//!   still decode, see [`crate::model`]. Use the record helpers
+//!   (`get_message`, `put_message`, ...) rather than `get`/`put` on these
+//!   namespaces.
 //! - `msgidx`: message id -> conversation id (receipts and read syncs only
 //!   name the author and timestamp).
 //! - `dedupe`: `<sender service id>.<device>.<envelope timestamp>` -> server
@@ -46,20 +50,25 @@
 //!   here instead (Desktop's unprocessed cache plays the same role).
 //! - `pending`/`contacts`: the contact-sync `AttachmentPointer` (protobuf
 //!   bytes; carries the attachment key) for download in M2.
-//! - `contact`: ACI -> display name (written by contact sync in M2; read here
-//!   for titles).
+//! - `contact`: ACI -> [`ContactNames`] (`V1`, or the legacy plain-string
+//!   display name of M1/M2a; [`get_contact`] / [`put_contact`]).
+//! - `group`: group conversation id (`g:` + hex(SHA-256(master key)),
+//!   [`group_conversation_id`]) -> [`GroupInfo`] ([`get_group`] /
+//!   [`put_group`]).
 
 use crate::CoreError;
 use crate::account::Account;
 use crate::cdn::cdn_location;
 use crate::kept::{NS_KEEPQ, attachment_id, message_view};
 use crate::model::{
-    AttachmentRef, Conversation, ConversationKind, Event, MAX_ATTACHMENTS_PER_MESSAGE, Message,
-    MessageStatus, MessageView, decode_conversation, decode_message, encode_conversation,
-    encode_message,
+    AttachmentRef, ContactNames, Conversation, ConversationKind, Event, GroupInfo, Integrity,
+    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, MessageView, decode_contact,
+    decode_conversation, decode_group, decode_message, encode_contact, encode_conversation,
+    encode_group, encode_message,
 };
 #[cfg(doc)]
 use crate::model::{ConversationRecord, MessageRecord};
+use crate::names;
 use crate::provision::{SystemRng, proto as sp};
 use crate::store::{EncryptedStore, KvBackend};
 use crate::stores::ProtocolStores;
@@ -121,7 +130,8 @@ const NS_MSGIDX: &str = "msgidx";
 const NS_DEDUPE: &str = "dedupe";
 const NS_PENDING: &str = "pending";
 pub(crate) const NS_UNPROCESSED: &str = "unprocessed";
-const NS_CONTACT: &str = "contact";
+pub(crate) const NS_CONTACT: &str = "contact";
+pub(crate) const NS_GROUP: &str = "group";
 
 pub(crate) fn msg_ns(conv_id: &str) -> String {
     format!("msg/{conv_id}")
@@ -185,6 +195,84 @@ pub(crate) async fn put_conversation<B: KvBackend + Clone>(
     store
         .put_encoded(NS_CONV, &c.id, &encode_conversation(c)?)
         .await
+}
+
+/// The names stored for contact `aci` (service id string).
+pub async fn get_contact<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    aci: &str,
+) -> Result<Option<ContactNames>, CoreError> {
+    store.get_with(NS_CONTACT, aci, decode_contact).await
+}
+
+/// Store `c` (as `V1`) for contact `aci`. Callers bound the strings
+/// ([`names::bound`]).
+pub async fn put_contact<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    aci: &str,
+    c: &ContactNames,
+) -> Result<(), CoreError> {
+    store
+        .put_encoded(NS_CONTACT, aci, &encode_contact(c)?)
+        .await
+}
+
+/// The conversation id of the group with `master_key`: `g:` +
+/// hex(SHA-256(master key)) (M1; not the zkgroup group id).
+pub fn group_conversation_id(master_key: &[u8; 32]) -> String {
+    format!("g:{}", hex(&Sha256::digest(master_key)))
+}
+
+/// The stored [`GroupInfo`] of group conversation `conv_id`.
+pub async fn get_group<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv_id: &str,
+) -> Result<Option<GroupInfo>, CoreError> {
+    store.get_with(NS_GROUP, conv_id, decode_group).await
+}
+
+/// Store `g` (as `V1`) under its conversation id
+/// ([`group_conversation_id`] of its master key). Callers bound the title.
+pub async fn put_group<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    g: &GroupInfo,
+) -> Result<(), CoreError> {
+    store
+        .put_encoded(
+            NS_GROUP,
+            &group_conversation_id(&g.master_key),
+            &encode_group(g)?,
+        )
+        .await
+}
+
+/// `c` with the title the UI sees ([`names::conversation_title`] from its
+/// name record). The stored conversation is not touched.
+pub(crate) async fn titled<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    mut c: Conversation,
+) -> Result<Conversation, CoreError> {
+    c.title = match c.kind {
+        ConversationKind::Direct => {
+            names::conversation_title(&c, get_contact(store, &c.id).await?.as_ref(), None)
+        }
+        ConversationKind::Group => {
+            names::conversation_title(&c, None, get_group(store, &c.id).await?.as_ref())
+        }
+    };
+    Ok(c)
+}
+
+/// All stored conversations (unordered) with the titles the UI sees
+/// ([`titled`]).
+pub(crate) async fn list_titled_conversations<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<Vec<Conversation>, CoreError> {
+    let mut out = vec![];
+    for c in list_conversations(store).await? {
+        out.push(titled(store, c).await?);
+    }
+    Ok(out)
 }
 
 /// All stored conversations (unordered).
@@ -364,9 +452,9 @@ impl Target {
     /// M1: `g:` + hex(SHA-256(master key)) instead of the real (zkgroup)
     /// group id; `None` for a malformed master key.
     fn group(ctx: &sp::GroupContextV2) -> Option<Self> {
-        let mk = ctx.master_key.as_deref().filter(|k| k.len() == 32)?;
+        let mk: &[u8; 32] = ctx.master_key.as_deref()?.try_into().ok()?;
         Some(Self {
-            id: format!("g:{}", hex(&Sha256::digest(mk))),
+            id: group_conversation_id(mk),
             kind: ConversationKind::Group,
             e164: None,
         })
@@ -1023,6 +1111,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             status: MessageStatus::Received,
             received_ts: d.received_ms,
             attachments,
+            expires_in_ms: None,
+            expires_at: None,
         };
         self.store_message(&target, message).await
     }
@@ -1100,17 +1190,28 @@ impl<B: KvBackend + Clone> Receiver<B> {
             // Sent-sync transcript: the send time.
             received_ts: ts,
             attachments,
+            expires_in_ms: None,
+            expires_at: None,
         };
         self.store_message(&target, message).await
     }
 
+    /// The fallback title stored with a new conversation (the UI sees the
+    /// computed one, [`titled`]).
     async fn title(&self, target: &Target) -> Result<String, CoreError> {
         Ok(match target.kind {
-            ConversationKind::Group => format!("Group {}", &target.id[2..10]),
+            ConversationKind::Group => {
+                let info = get_group(&self.store, &target.id).await?;
+                names::group_title(info.as_ref(), &target.id)
+            }
             ConversationKind::Direct => {
-                match self.store.get::<String>(NS_CONTACT, &target.id).await? {
-                    Some(name) if !name.is_empty() => name,
-                    _ => target.e164.clone().unwrap_or_else(|| target.id.clone()),
+                match get_contact(&self.store, &target.id)
+                    .await?
+                    .as_ref()
+                    .and_then(names::contact_name)
+                {
+                    Some(name) => name,
+                    None => target.e164.clone().unwrap_or_else(|| target.id.clone()),
                 }
             }
         })
@@ -1164,7 +1265,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Event::MessageAdded {
                 message: MessageView::from(&message),
             },
-            Event::ConversationUpdated { conversation: conv },
+            Event::ConversationUpdated {
+                conversation: titled(&self.store, conv).await?,
+            },
         ])
     }
 
@@ -1222,7 +1325,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Event::MessageUpdated {
                 message: message_view(&self.store, &msg).await?,
             },
-            Event::ConversationUpdated { conversation: conv },
+            Event::ConversationUpdated {
+                conversation: titled(&self.store, conv).await?,
+            },
         ])
     }
 }
@@ -1256,7 +1361,7 @@ fn attachment_ref(p: &sp::AttachmentPointer) -> Option<AttachmentRef> {
         cdn_id: None,
         cdn_key: None,
         key,
-        digest: vec![],
+        integrity: Integrity::EncryptedDigest(vec![]),
         size: p.size.unwrap_or(0),
         content_type: String::new(),
         file_name: None,
@@ -1273,7 +1378,8 @@ fn attachment_ref(p: &sp::AttachmentPointer) -> Option<AttachmentRef> {
         None => {}
     }
     cdn_location(&r).ok()?;
-    r.digest = p.digest.as_ref().filter(|d| d.len() == DIGEST_LEN)?.clone();
+    r.integrity =
+        Integrity::EncryptedDigest(p.digest.as_ref().filter(|d| d.len() == DIGEST_LEN)?.clone());
     r.content_type = match p.content_type.as_deref() {
         None | Some("") => APPLICATION_OCTET_STREAM.into(),
         Some(t) if t.len() > MAX_CONTENT_TYPE_BYTES => return None,

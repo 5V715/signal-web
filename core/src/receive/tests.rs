@@ -7,8 +7,8 @@
 use super::*;
 use crate::account::generate_prekeys;
 use crate::model::{
-    AttachmentRef, Conversation, ConversationKind, MAX_ATTACHMENTS_PER_MESSAGE, Message,
-    MessageStatus, MessageView,
+    AttachmentRef, ContactNames, Conversation, ConversationKind, GroupInfo,
+    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, MessageView,
 };
 use crate::provision::{SystemRng, proto as sp};
 use crate::store::{MemoryBackend, crypto::TEST_PARAMS};
@@ -341,6 +341,8 @@ fn text_message_creates_conversation_and_message() {
             // Server time of receipt (the envelope's serverTimestamp).
             received_ts: T0 + 5,
             attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
         };
         assert_eq!(m[0], MessageView::from(&expected));
         let conv = Conversation {
@@ -459,6 +461,8 @@ fn sync_sent_is_stored_outgoing() {
             // Sent-sync transcript: the send time.
             received_ts: T0,
             attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         let conv = us.conversation(&bob).await.unwrap();
@@ -1112,15 +1116,20 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
         assert_eq!(up[0].status, MessageStatus::Delivered);
         assert!(up[0].attachments.is_empty());
 
-        // Rewritten as MessageRecord::V1 (M1 fields kept, received_ts = ts).
+        // Rewritten as the current MessageRecord::V2 (M1 fields kept,
+        // received_ts = ts, no timers).
         let raw = us
             .store
             .get_with(&format!("msg/{}", b.aci()), &id, |v| Ok(v.to_vec()))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(raw[0], 1, "V1 tag");
-        let crate::model::MessageRecord::V1(m) = crate::model::MessageRecord::decode(&raw).unwrap();
+        assert_eq!(raw[0], 2, "V2 tag");
+        let crate::model::MessageRecord::V2(m) = crate::model::MessageRecord::decode(&raw).unwrap()
+        else {
+            panic!("rewritten as V2");
+        };
+        assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
         assert_eq!(
             (m.ts, m.received_ts, m.status, m.outgoing),
             (T0, T0, MessageStatus::Delivered, true)
@@ -1169,6 +1178,8 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 status: MessageStatus::Sent,
                 received_ts: *t,
                 attachments: vec![],
+                expires_in_ms: None,
+                expires_at: None,
             };
             put_message(&us.store, &m).await.unwrap();
             us.store.put("msgidx", &m.id, &b.aci()).await.unwrap();
@@ -1261,7 +1272,7 @@ fn stored_ref(seed: u8) -> AttachmentRef {
         cdn_id: None,
         cdn_key: Some(format!("key_{seed}-x")),
         key: [seed | 1; 64],
-        digest: vec![seed ^ 0x5a; 32],
+        integrity: crate::model::Integrity::EncryptedDigest(vec![seed ^ 0x5a; 32]),
         size: 1000 + u32::from(seed),
         content_type: "image/jpeg".into(),
         file_name: Some(format!("p{seed}.jpg")),
@@ -1315,6 +1326,8 @@ fn attachment_only_message_is_stored() {
             status: MessageStatus::Received,
             received_ts: T0 + 6,
             attachments: vec![stored_ref(1)],
+            expires_in_ms: None,
+            expires_at: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&a.aci()).await, vec![expected]);
@@ -1544,6 +1557,8 @@ fn sent_sync_keeps_attachments() {
             // Sent-sync transcript: the send time, not the envelope's.
             received_ts: T0,
             attachments: vec![stored_ref(4)],
+            expires_in_ms: None,
+            expires_at: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&bob).await, vec![expected]);
@@ -1966,5 +1981,127 @@ fn auto_keep_off_drops_the_conversations_queue_entries() {
         let conv = rx.set_auto_keep(&a.aci(), false).await.unwrap().unwrap();
         assert!(!conv.auto_keep);
         assert_eq!(queued().await, vec![attachment_id("other.5", 0)]);
+    });
+}
+
+#[test]
+fn conversation_title_computed_from_contact_record() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let aci = random_aci().service_id_string();
+        let conv = Conversation {
+            id: aci.clone(),
+            kind: ConversationKind::Direct,
+            title: "+4930123456".into(),
+            last_ts: T0,
+            unread: 1,
+            auto_keep: false,
+        };
+        put_conversation(&store, &conv).await.unwrap();
+        let raw = |store: Rc<EncryptedStore<MemoryBackend>>, id: String| async move {
+            store
+                .get_with(NS_CONV, &id, |v| Ok(v.to_vec()))
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let before = raw(store.clone(), aci.clone()).await;
+        // No name record: the stored title.
+        let listed = list_titled_conversations(&store).await.unwrap();
+        assert_eq!(listed, vec![conv.clone()]);
+
+        // A contact record written after the conversation exists.
+        let mut names = ContactNames::default();
+        names.profile_given = Some("Pro".into());
+        names.system_given = Some("Alice".into());
+        names.system_family = Some("Example".into());
+        put_contact(&store, &aci, &names).await.unwrap();
+        let listed = list_titled_conversations(&store).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].title, "Alice Example");
+        assert_eq!(
+            (listed[0].id.as_str(), listed[0].last_ts, listed[0].unread),
+            (aci.as_str(), T0, 1)
+        );
+        // The conversation record is not rewritten.
+        assert_eq!(raw(store.clone(), aci.clone()).await, before);
+        assert_eq!(get_conversation(&store, &aci).await.unwrap(), Some(conv));
+
+        // A newer record wins at the next listing (nickname first).
+        names.nickname_given = Some("Ally".into());
+        put_contact(&store, &aci, &names).await.unwrap();
+        assert_eq!(
+            list_titled_conversations(&store).await.unwrap()[0].title,
+            "Ally"
+        );
+        assert_eq!(get_contact(&store, &aci).await.unwrap(), Some(names));
+
+        // Groups: keyed by the conversation id of the master key.
+        let mk = [0x42u8; 32];
+        let gid = group_conversation_id(&mk);
+        assert_eq!(gid, format!("g:{}", hex(&Sha256::digest(mk))));
+        let group = Conversation {
+            id: gid.clone(),
+            kind: ConversationKind::Group,
+            title: format!("Group {}", &gid[2..10]),
+            last_ts: T0 - 1,
+            unread: 0,
+            auto_keep: false,
+        };
+        put_conversation(&store, &group).await.unwrap();
+        let before = raw(store.clone(), gid.clone()).await;
+        let info = GroupInfo {
+            title: Some("Book club".into()),
+            master_key: mk,
+        };
+        put_group(&store, &info).await.unwrap();
+        assert_eq!(get_group(&store, &gid).await.unwrap(), Some(info));
+        let mut listed = list_titled_conversations(&store).await.unwrap();
+        listed.sort_by_key(|c| c.last_ts);
+        assert_eq!(listed[0].title, "Book club");
+        assert_eq!(raw(store.clone(), gid.clone()).await, before);
+    });
+}
+
+#[test]
+fn new_conversation_title_and_events_use_name_records() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // A legacy (M1/M2a) plain-string contact value still names the
+        // conversation.
+        us.store
+            .put(NS_CONTACT, &a.aci(), &"Legacy Name".to_string())
+            .await
+            .unwrap();
+        let c = text("hi", T0);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let conv = us.conversation(&a.aci()).await.unwrap();
+        assert_eq!(conv.title, "Legacy Name", "stored fallback title");
+        // A V1 record written later: the event carries the computed title,
+        // the stored title stays.
+        let mut names = ContactNames::default();
+        names.nickname_given = Some("Nick".into());
+        put_contact(&us.store, &a.aci(), &names).await.unwrap();
+        let ev2 = rx
+            .handle(&send(&a, &us, &text("again", T0 + 1), T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        let titles = |ev: &[Event]| -> Vec<String> {
+            ev.iter()
+                .filter_map(|e| match e {
+                    Event::ConversationUpdated { conversation } => Some(conversation.title.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(titles(&ev), vec!["Legacy Name".to_string()]);
+        assert_eq!(titles(&ev2), vec!["Nick".to_string()]);
+        assert_eq!(
+            us.conversation(&a.aci()).await.unwrap().title,
+            "Legacy Name"
+        );
     });
 }
