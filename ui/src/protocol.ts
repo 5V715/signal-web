@@ -639,6 +639,30 @@ export function parseRendererAction(x: unknown): RendererAction | null {
 }
 
 /** worker -> shell. Anything else is dropped (null). */
+/**
+ * The core's `historyImported` event (an import batch committed and changed these
+ * conversations), as the worker reads it: exactly `type` and `convIds` (own data
+ * properties), 1..LIMITS.messages ids of 1..LIMITS.id code units each. Anything
+ * else: null. It never crosses to the shell.
+ */
+export function parseCoreHistoryImported(x: unknown): string[] | null {
+  const o = rec(x);
+  if (!o) return null;
+  const keys = Reflect.ownKeys(o);
+  if (keys.length !== 2 || !keys.includes("type") || !keys.includes("convIds")) return null;
+  if (own(o, "type") !== "historyImported") return null;
+  const ids = own(o, "convIds");
+  if (!Array.isArray(ids) || ids.length < 1 || ids.length > LIMITS.messages) return null;
+  const out: string[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(ids, i);
+    const v: unknown = d && "value" in d ? d.value : undefined;
+    if (typeof v !== "string" || v.length < 1 || v.length > LIMITS.id) return null;
+    out.push(v);
+  }
+  return out;
+}
+
 export function parseWorkerEvent(x: unknown): WorkerEvent | null {
   const tg = tag(x);
   if (!tg) return null;

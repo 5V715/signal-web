@@ -1049,3 +1049,25 @@ test("mark_read_needs_the_shell_page_visible", async () => {
   r.act({ t: "markRead", convId: "c" });
   assert.deepEqual(w.sent, [{ t: "markRead", convId: "c" }]);
 });
+
+test("conversation_announced_mid_import_becomes_actionable", async () => {
+  // Worker -> shell: a conversation first announced by an import batch (not by the
+  // initial list) can be opened and written to.
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("live"));
+  r.act({ t: "openConversation", id: "imported" });
+  assert.deepEqual(w.sent, [], "unknown before the batch");
+  w.emit(convs("imported"));
+  r.act({ t: "openConversation", id: "imported" });
+  r.act({ t: "sendText", convId: "imported", text: "hi" });
+  r.act({ t: "setAutoKeep", convId: "imported", on: true });
+  assert.deepEqual(w.sent, [
+    { t: "openConversation", convId: "imported" },
+    { t: "sendText", convId: "imported", text: "hi" },
+    { t: "setAutoKeep", convId: "imported", on: true },
+  ]);
+});

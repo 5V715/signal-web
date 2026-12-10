@@ -662,3 +662,41 @@ test("reset_needs_the_exact_text_reports_the_outcome_and_ends_the_session", asyn
   assert.ok(b.out.some((e) => e.t === "reset" && e.ok === false));
   assert.deepEqual(b.out.at(-1), { t: "pairState", state: "closed", reason: "locked" });
 });
+
+test("history_imported_refreshes_the_open_conversation_only", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "openConversation", convId: "aci:1" });
+  const reads = () => core.calls.filter((c) => c[0] === "messages");
+  assert.equal(reads().length, 1);
+  const n = out.length;
+  // Another conversation's batch: nothing to reload, nothing posted.
+  core.emit({ type: "historyImported", convIds: ["aci:2"] });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 1);
+  assert.equal(out.length, n, "historyImported itself never crosses");
+  // The open one: its latest page again, merged as older history (no jump).
+  core.emit({ type: "historyImported", convIds: ["aci:2", "aci:1"] });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.deepEqual(reads().at(-1), ["messages", "aci:1", Number.NaN, PAGE_SIZE]);
+  assert.deepEqual(out.slice(n), [{ t: "messages", convId: "aci:1", items: [msg()], append: false }]);
+  // Malformed events reload nothing.
+  for (const bad of [
+    { type: "historyImported", convIds: "aci:1" },
+    { type: "historyImported", convIds: ["aci:1"], extra: 1 },
+    { type: "historyImported", convIds: [7] },
+  ]) core.emit(bad);
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 2);
+  // After a lock nothing is open any more.
+  await h({ t: "lock" });
+  core.emit({ type: "historyImported", convIds: ["aci:1"] });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 2);
+});
+
+test("history_imported_conversations_arrive_as_conversations", async () => {
+  const { core, out } = await boot();
+  const fresh = { id: "aci:new", kind: "direct", title: "Imported", lastTs: 9, unread: 1, autoKeep: false };
+  core.emit({ type: "conversationUpdated", conversation: fresh });
+  assert.deepEqual(out.at(-1), { t: "conversations", items: [fresh] });
+});

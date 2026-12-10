@@ -4,7 +4,8 @@
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, parseConversation, parseMessage, parseShellCommand, parseWorkerEvent,
+  LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, parseConversation, parseCoreHistoryImported, parseMessage,
+  parseShellCommand, parseWorkerEvent,
   type AttachmentCode, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
   type WorkerEvent,
 } from "./protocol.js";
@@ -187,6 +188,9 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
 
+  /** The conversation the shell last opened, in generation `gen` (its messages reload after an import batch). */
+  let openConv: { id: string; gen: number } | null = null;
+
   /** The theme choice of the open session, as last reported (dark when none). */
   let themeSetting: ThemeMode = "dark";
   /** Bumped by every setTheme: a read that started before one is stale. */
@@ -264,6 +268,16 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "messageRemoved":
         post({ t: "messageRemoved", convId: e.convId, messageId: e.messageId } as WorkerEvent);
         return;
+      case "historyImported": {
+        // An import batch changed these conversations (each also came as
+        // conversationUpdated): reload the open one's latest page.
+        const ids = parseCoreHistoryImported(e);
+        const open = openConv;
+        const c = client;
+        if (!ids || !c || !open || open.gen !== gen || !ids.includes(open.id)) return;
+        void reloadOpen(c, gen, open.id);
+        return;
+      }
       case "unlinked": {
         // The core wiped the local store.
         const c = client;
@@ -275,6 +289,19 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         return; // decryptionError and future events: nothing to show in M1
     }
   };
+
+  /**
+   * The latest page of the open conversation `convId` again, merged into the view as
+   * older history (no scroll jump, not taken as new messages to mark read).
+   */
+  async function reloadOpen(c: CoreClient, gen: number, convId: string): Promise<void> {
+    try {
+      const raw = parseJson(await c.messages(convId, Number.NaN, PAGE_SIZE));
+      if (gen === generation && openConv?.id === convId) postMessages(convId, raw, false);
+    } catch (e) {
+      if (gen === generation) fail("core", e);
+    }
+  }
 
   async function loadConversations(c: CoreClient, gen: number): Promise<void> {
     const raw = parseJson(await c.conversations());
@@ -480,6 +507,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const c = client;
         if (!c) return;
         const gen = generation;
+        if (cmd.t === "openConversation") openConv = { id: cmd.convId, gen };
         const before = cmd.t === "loadMore" ? cmd.before : Number.NaN;
         try {
           const raw = parseJson(await c.messages(cmd.convId, before, PAGE_SIZE));

@@ -2,7 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, LIMITS, MAX_ATTACHMENT_BYTES,
+  parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, parseCoreHistoryImported, LIMITS,
+  MAX_ATTACHMENT_BYTES,
 } from "../build/protocol.js";
 
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
@@ -427,4 +428,26 @@ test("start_linking_is_strict_too", () => {
   assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d", withHistory: true, extra: 1 }), null);
   assert.equal(parseShellCommand({ t: "startLinking", withHistory: true }), null);
   assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d" }), null);
+});
+
+test("core_history_imported_is_parsed_strictly", () => {
+  const ok = { type: "historyImported", convIds: ["aci:1", "g:ab"] };
+  assert.deepEqual(parseCoreHistoryImported(ok), ["aci:1", "g:ab"]);
+  const many = Array.from({ length: LIMITS.messages }, (_, i) => "c" + i);
+  assert.deepEqual(parseCoreHistoryImported({ type: "historyImported", convIds: many }), many);
+  const sym = { ...ok };
+  sym[Symbol("x")] = 1;
+  const inherited = Object.create({ convIds: ["a"] });
+  inherited.type = "historyImported";
+  const getter = { type: "historyImported", get convIds() { return ["a"]; } };
+  const sparse = { type: "historyImported", convIds: [, "a"] };
+  for (const bad of [
+    null, "historyImported", [], {}, { type: "historyImported" }, { convIds: ["a"] },
+    { type: "conversationUpdated", convIds: ["a"] }, { ...ok, extra: 1 },
+    { type: "historyImported", convIds: "aci:1" }, { type: "historyImported", convIds: [] },
+    { type: "historyImported", convIds: [1] }, { type: "historyImported", convIds: [""] },
+    { type: "historyImported", convIds: ["x".repeat(LIMITS.id + 1)] },
+    { type: "historyImported", convIds: [...many, "one more"] },
+    { type: "historyImported", convIds: [null] }, sym, inherited, getter, sparse,
+  ]) assert.equal(parseCoreHistoryImported(bad), null, String(JSON.stringify(bad)).slice(0, 80));
 });
