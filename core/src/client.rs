@@ -43,8 +43,14 @@
 //! On an archive, save `import/state` and
 //! commit it, then download. The archive is held in worker memory only
 //! (capped at [`MAX_ARCHIVE_BYTES`]), its MAC verified, then handed to the
-//! importer. No history, relink, CDN expiry, a failed verification or
-//! [`Client::skip_history`] delete the state and the key
+//! importer ([`crate::backup::import`]; batched, resumable after the last
+//! committed batch). The MAC pass and the import yield to the event loop
+//! every `PACE_MS`. What has already expired is decided by Signal server
+//! time: the `transfer_archive` answer's timestamp, or on a resumed import
+//! the first `X-Signal-Timestamp` push of the connection (`ServerTime`;
+//! the import waits for it, it never uses the local clock). No history,
+//! relink, CDN expiry, a failed verification (or a malformed frame stream)
+//! or [`Client::skip_history`] delete the state and the key
 //! ([`crate::backup::state::clear_state`]); network and storage failures
 //! keep them for the next session. Progress: [`Event::HistoryProgress`] and
 //! [`Client::history_status`].
@@ -131,11 +137,12 @@ use crate::account::{
 use crate::attachment::{
     AttachmentError, MAX_ATTACHMENT_BYTES, decrypt_attachment, max_ciphertext_len,
 };
+use crate::backup::import::{self, ImportVault};
 use crate::backup::state::{
     ImportState, clear_state, is_requested, load_state, mark_requested, save_state,
 };
 use crate::backup::transfer::{TransferOutcome, WAIT_MS, wait_for_archive};
-use crate::backup::{BackupKeys, MAX_ARCHIVE_BYTES, derive_keys, verify_archive};
+use crate::backup::{FrameIter, MAX_ARCHIVE_BYTES, derive_keys, verify_archive_yielding};
 use crate::cdn::{self, Download};
 use crate::chat::{
     Backoff, Chat, ChatDriver, ChatEvent, Clock, IncomingRequest, IncomingStream, Transport,
@@ -653,6 +660,62 @@ impl<B: KvBackend + Clone> Session<B> {
     }
 }
 
+/// Signal server time, learned from the `X-Signal-Timestamp` header of the
+/// chat connection's pushes: the offset of server time from the local
+/// [`Clock`], so "server now" is the local clock plus the offset (the local
+/// clock alone is never used as server time). Unknown until the first
+/// timestamped push of a session; cleared on teardown.
+#[derive(Default)]
+pub(crate) struct ServerTime {
+    offset_ms: Cell<Option<i64>>,
+    wakers: RefCell<Vec<Waker>>,
+}
+
+impl ServerTime {
+    /// Record that the server said `server_ms` at local time `local_ms`.
+    pub(crate) fn observe(&self, server_ms: u64, local_ms: u64) {
+        let offset = i64::try_from(i128::from(server_ms) - i128::from(local_ms)).unwrap_or(0);
+        self.offset_ms.set(Some(offset));
+        for w in self.wakers.borrow_mut().drain(..) {
+            w.wake();
+        }
+    }
+
+    /// Server time at local time `local_ms`, if known.
+    pub(crate) fn now_ms(&self, local_ms: u64) -> Option<u64> {
+        let offset = self.offset_ms.get()?;
+        Some(local_ms.saturating_add_signed(offset))
+    }
+
+    /// Server time now, waiting for the first timestamp if none came yet.
+    pub(crate) async fn wait_now_ms(&self, clock: &impl Clock) -> u64 {
+        futures::future::poll_fn(|cx| match self.now_ms(clock.now_ms()) {
+            Some(t) => Poll::Ready(t),
+            None => {
+                let mut w = self.wakers.borrow_mut();
+                if !w.iter().any(|x| x.will_wake(cx.waker())) {
+                    w.push(cx.waker().clone());
+                }
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    fn clear(&self) {
+        self.offset_ms.set(None);
+    }
+
+    /// Record the `x-signal-timestamp` of `headers`, if any.
+    fn observe_headers(&self, headers: &[String], local_ms: u64) {
+        if let Some(ts) =
+            header_value(headers, "x-signal-timestamp").and_then(|v| v.parse::<u64>().ok())
+        {
+            self.observe(ts, local_ms);
+        }
+    }
+}
+
 /// One-shot broadcast flag with async waiters.
 ///
 /// Each pending [`Self::wait`] future holds one waker slot, replaced on every
@@ -773,6 +836,57 @@ impl Drop for HistoryGuard<'_> {
 /// fails and the state stays for the next session).
 const ARCHIVE_TRIES: u32 = 3;
 
+/// Longest stretch of history work (MAC pass, frame import) between two
+/// yields to the event loop.
+const PACE_MS: u64 = 50;
+
+/// Yields (a 0 ms timer, so the browser runs its event loop: socket
+/// messages, keepalive timers) once [`PACE_MS`] passed since the last yield.
+struct Pacer<'a, C: Clock> {
+    clock: &'a C,
+    last: Cell<u64>,
+}
+
+impl<'a, C: Clock> Pacer<'a, C> {
+    fn new(clock: &'a C) -> Self {
+        Self {
+            clock,
+            last: Cell::new(clock.now_ms()),
+        }
+    }
+
+    async fn pause(&self) {
+        if self.clock.now_ms().saturating_sub(self.last.get()) >= PACE_MS {
+            self.clock.sleep_ms(0).await;
+            self.last.set(self.clock.now_ms());
+        }
+    }
+}
+
+/// The history importer's view of a live session: the session's store,
+/// the receiver's persist lock and commit gate.
+struct LiveVault<'a, B: KvBackend + Clone, C: Clock> {
+    session: &'a Session<B>,
+    pacer: &'a Pacer<'a, C>,
+}
+
+#[async_trait(?Send)]
+impl<B: KvBackend + Clone, C: Clock> ImportVault for LiveVault<'_, B, C> {
+    type Backend = B;
+    fn store(&self) -> &EncryptedStore<B> {
+        &self.session.store
+    }
+    fn persist_lock(&self) -> &futures::lock::Mutex<()> {
+        self.session.receiver.persist_lock()
+    }
+    async fn commit(&self) -> Result<(), CoreError> {
+        self.session.receiver.commit().await
+    }
+    async fn pause(&self) {
+        self.pacer.pause().await;
+    }
+}
+
 struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     factory: F,
     clock: C,
@@ -815,6 +929,9 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     /// Linked with history, but the phone sent no transfer key: reported as
     /// "no history" by the first connection.
     history_no_key: Cell<bool>,
+    /// Signal server time from the chat connection (history import expiry
+    /// now; the timer sweep later).
+    server_offset_ms: ServerTime,
     #[cfg(test)]
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
@@ -838,6 +955,7 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         self.clear_open_cache();
         self.history_progress.set(None);
         self.history_no_key.set(false);
+        self.server_offset_ms.clear();
     }
 
     /// Forget every decrypted attachment and end every open in progress:
@@ -876,6 +994,10 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
     }
 
     async fn download_attachment(&self, r: &AttachmentRef) -> OpenResult {
+        // Transferred history without media: nothing to download.
+        if r.is_unavailable() {
+            return Err(AttachmentFailure::Gone);
+        }
         // An unusable locator is the pointer's fault, not the network's.
         cdn::cdn_location(r).map_err(|_| AttachmentFailure::Damaged)?;
         let blob = match self.cdn_download(r, max_ciphertext_len(r.size)).await {
@@ -1037,6 +1159,7 @@ where
             history: RefCell::new(None),
             history_progress: Cell::new(None),
             history_no_key: Cell::new(false),
+            server_offset_ms: ServerTime::default(),
             #[cfg(test)]
             roots: RefCell::new(None),
         });
@@ -2350,32 +2473,67 @@ where
             Err(e) => return Err(e),
         };
         self.history_step(HistoryPhase::Verifying, 0, 0, None);
-        let verified = derive_keys(&state.ephemeral_backup_key, &s.account.aci)
-            .and_then(|keys| verify_archive(&archive, &keys).map(|()| keys));
-        let Ok(keys) = verified else {
+        let pacer = Pacer::new(&self.clock);
+        let Ok(keys) = derive_keys(&state.ephemeral_backup_key, &s.account.aci) else {
+            return self.end_history(Some(HistoryDetail::Unverified)).await;
+        };
+        // The MAC pass yields now and then: up to 512 MiB on the one
+        // worker thread must not starve the chat connection.
+        let frames = verify_archive_yielding(&archive, &keys, || pacer.pause())
+            .await
+            .and_then(|verified| verified.frames());
+        let Ok(frames) = frames else {
             drop(archive);
             return self.end_history(Some(HistoryDetail::Unverified)).await;
         };
-        self.import_archive(&state, &archive, &keys, server_ms.get())
+        self.import_archive(s, state, frames, server_ms.get(), &pacer)
             .await
     }
 
-    /// Placeholder for the importer (Task 4): it will parse `archive` with
-    /// [`crate::backup::frames`] and `keys`, resume after
-    /// `state.next_frame`, and use `now_server_ms` for expiry. For now the
-    /// transfer just ends: state and key are deleted, `done` is reported.
+    /// Import the verified archive's `frames` (see [`crate::backup::import`]),
+    /// continuing after `state.next_frame`. Expiry is decided by Signal
+    /// server time: the transfer poll's timestamp (`now_server_ms`), or on a
+    /// resumed import the first timestamp of this connection (waited for;
+    /// never the local clock). Reports `importing` after each batch and
+    /// `done` (messages / messages + skipped) at the end; the importer's
+    /// last commit deletes the state and the key. A malformed archive ends
+    /// the transfer as unverified; storage errors keep the state.
     async fn import_archive(
         &self,
-        _state: &ImportState,
-        _archive: &[u8],
-        _keys: &BackupKeys,
-        _now_server_ms: Option<u64>,
+        s: &Session<B>,
+        mut state: ImportState,
+        frames: FrameIter<'_>,
+        now_server_ms: Option<u64>,
+        pacer: &Pacer<'_, C>,
     ) -> Result<(), CoreError> {
-        let store = self.store()?;
-        clear_state(&store).await?;
-        self.commit_then(&store, || {}).await?;
-        self.history_step(HistoryPhase::Done, 0, 0, None);
-        Ok(())
+        let (done, total) = import::progress(&state.counters);
+        self.history_step(HistoryPhase::Importing, done, total, None);
+        let now = match now_server_ms {
+            Some(t) => t,
+            None => self.server_offset_ms.wait_now_ms(&self.clock).await,
+        };
+        let vault = LiveVault { session: s, pacer };
+        let on_progress = |done, total| {
+            self.history_step(HistoryPhase::Importing, done, total, None);
+        };
+        match import::import(
+            &vault,
+            &s.account.aci,
+            frames,
+            &mut state,
+            now,
+            &on_progress,
+        )
+        .await
+        {
+            Ok(counters) => {
+                let (done, total) = import::progress(&counters);
+                self.history_step(HistoryPhase::Done, done, total, None);
+                Ok(())
+            }
+            Err(CoreError::Protocol(_)) => self.end_history(Some(HistoryDetail::Unverified)).await,
+            Err(e) => Err(e),
+        }
     }
 
     /// The transfer ended for good: delete the state and the key, then
@@ -2683,9 +2841,11 @@ where
             let mut ended = false;
             let mut cur = req;
             loop {
+                let local = self.clock.now_ms();
+                self.server_offset_ms.observe_headers(&cur.headers, local);
                 let ts = header_value(&cur.headers, "x-signal-timestamp")
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| self.clock.now_ms());
+                    .unwrap_or(local);
                 // Err: not persisted; no ack, so the server redelivers.
                 if let Ok(evs) = s.receiver.handle(&cur.body, ts).await {
                     events.extend(evs);
@@ -2738,6 +2898,8 @@ where
         sink: &EventSink,
         wake: &mpsc::UnboundedSender<KeepWake>,
     ) {
+        self.server_offset_ms
+            .observe_headers(&req.headers, self.clock.now_ms());
         match (req.verb.as_str(), req.path.as_str()) {
             ("PUT", "/api/v1/queue/empty") => {
                 let _ = chat.respond(req.id, 200).await;

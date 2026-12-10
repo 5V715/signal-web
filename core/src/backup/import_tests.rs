@@ -1,0 +1,1128 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Importer tests. Fixtures are real archives (`make_archive`), read through
+//! [`crate::backup::frames`]; the vault is a transparent store over
+//! [`Staged`], which buffers writes until a commit like the vault does.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use async_trait::async_trait;
+use futures::executor::block_on;
+use futures::lock::Mutex;
+use libsignal_core::Aci;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use super::*;
+use crate::backup::state::{ImportCounters, ImportState, load_state};
+use crate::backup::tests::{info, make_archive};
+use crate::backup::{BackupKeys, Frame, derive_keys, frames, proto};
+use crate::model::{
+    AttachmentRef, ContactNames, ConversationKind, GroupInfo, Integrity, Message, MessageStatus,
+};
+use crate::receive::{
+    get_contact, get_conversation, get_group, get_message, group_conversation_id, list_messages,
+    put_contact, put_message,
+};
+use crate::store::{EncryptedStore, KvBackend};
+
+// --- A vault-like backend: writes are staged until `flush` ---
+
+type Map<V> = Rc<RefCell<BTreeMap<Vec<u8>, V>>>;
+
+#[derive(Clone, Default)]
+struct Staged {
+    committed: Map<Vec<u8>>,
+    /// Uncommitted writes (`None` = delete).
+    staged: Map<Option<Vec<u8>>>,
+    commits: Rc<Cell<usize>>,
+    /// Fail this commit (1-based): its writes are lost and the session is
+    /// dead (every later call fails), like a vault session whose commit
+    /// did not happen.
+    fail_commit: Rc<Cell<Option<usize>>>,
+    dead: Rc<Cell<bool>>,
+    /// Keys of every effective write (put, put-if-absent that wrote,
+    /// delete), in order.
+    writes: Rc<RefCell<Vec<Vec<u8>>>>,
+}
+
+impl Staged {
+    /// A new session over the committed data only (a reload).
+    fn reopen(&self) -> Self {
+        Self {
+            committed: self.committed.clone(),
+            ..Self::default()
+        }
+    }
+
+    fn current(&self, k: &[u8]) -> Option<Vec<u8>> {
+        match self.staged.borrow().get(k) {
+            Some(v) => v.clone(),
+            None => self.committed.borrow().get(k).cloned(),
+        }
+    }
+
+    fn alive(&self) -> Result<(), CoreError> {
+        if self.dead.get() {
+            Err(CoreError::Storage("session closed".into()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Effective writes whose key starts with `prefix` (`ns\0` in a
+    /// transparent store).
+    fn writes_to(&self, ns: &str) -> usize {
+        let mut prefix = ns.as_bytes().to_vec();
+        prefix.push(0);
+        self.writes
+            .borrow()
+            .iter()
+            .filter(|k| k.starts_with(&prefix))
+            .count()
+    }
+
+    fn data_writes(&self) -> Vec<String> {
+        self.writes
+            .borrow()
+            .iter()
+            .map(|k| String::from_utf8_lossy(k).into_owned())
+            .filter(|k| !k.starts_with("import\0"))
+            .collect()
+    }
+}
+
+#[async_trait(?Send)]
+impl KvBackend for Staged {
+    async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        self.alive()?;
+        Ok(self.current(k))
+    }
+    async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
+        self.alive()?;
+        self.writes.borrow_mut().push(k.to_vec());
+        self.staged
+            .borrow_mut()
+            .insert(k.to_vec(), Some(v.to_vec()));
+        Ok(())
+    }
+    async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
+        self.alive()?;
+        if self.current(k).is_some() {
+            return Ok(false);
+        }
+        self.put(k, v).await?;
+        Ok(true)
+    }
+    async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
+        self.alive()?;
+        if self.current(k).is_some() {
+            self.writes.borrow_mut().push(k.to_vec());
+        }
+        self.staged.borrow_mut().insert(k.to_vec(), None);
+        Ok(())
+    }
+    async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+        self.alive()?;
+        let mut all = self.committed.borrow().clone();
+        for (k, v) in self.staged.borrow().iter() {
+            match v {
+                Some(v) => all.insert(k.clone(), v.clone()),
+                None => all.remove(k),
+            };
+        }
+        Ok(all.into_iter().filter(|(k, _)| k.starts_with(p)).collect())
+    }
+    async fn clear(&self) -> Result<(), CoreError> {
+        unreachable!("not used by the importer")
+    }
+    async fn flush(&self) -> Result<(), CoreError> {
+        self.alive()?;
+        let n = self.commits.get() + 1;
+        self.commits.set(n);
+        let staged = std::mem::take(&mut *self.staged.borrow_mut());
+        if self.fail_commit.get() == Some(n) {
+            self.dead.set(true);
+            return Err(CoreError::Storage("injected commit failure".into()));
+        }
+        let mut c = self.committed.borrow_mut();
+        for (k, v) in staged {
+            match v {
+                Some(v) => c.insert(k, v),
+                None => c.remove(&k),
+            };
+        }
+        Ok(())
+    }
+}
+
+struct TestVault {
+    store: EncryptedStore<Staged>,
+    backend: Staged,
+    lock: Mutex<()>,
+    pauses: Cell<u64>,
+}
+
+impl TestVault {
+    fn new(backend: Staged) -> Self {
+        Self {
+            store: EncryptedStore::transparent(backend.clone()),
+            backend,
+            lock: Mutex::new(()),
+            pauses: Cell::new(0),
+        }
+    }
+}
+
+#[async_trait(?Send)]
+impl ImportVault for TestVault {
+    type Backend = Staged;
+    fn store(&self) -> &EncryptedStore<Staged> {
+        &self.store
+    }
+    fn persist_lock(&self) -> &Mutex<()> {
+        &self.lock
+    }
+    async fn commit(&self) -> Result<(), CoreError> {
+        // The importer never commits while holding the persist lock.
+        assert!(self.lock.try_lock().is_some(), "commit under persist lock");
+        self.store.flush().await
+    }
+    async fn pause(&self) {
+        self.pauses.set(self.pauses.get() + 1);
+    }
+}
+
+// --- Fixtures ---
+
+const NOW: u64 = 1_800_000_000_000;
+const ME: [u8; 16] = [0x11; 16];
+pub(crate) const BOB: [u8; 16] = [0x22; 16];
+const CAROL: [u8; 16] = [0x33; 16];
+const GROUP_KEY: [u8; 32] = [0x55; 32];
+
+const R_SELF: u64 = 1;
+const R_BOB: u64 = 2;
+const R_CAROL: u64 = 3;
+const R_GROUP: u64 = 4;
+const R_NOTES: u64 = 5;
+const R_PNI_ONLY: u64 = 6;
+const C_BOB: u64 = 10;
+const C_GROUP: u64 = 11;
+const C_NOTES: u64 = 12;
+const C_SELF: u64 = 13;
+const C_PNI_ONLY: u64 = 14;
+
+fn me() -> Aci {
+    Aci::from_uuid_bytes(ME)
+}
+
+pub(crate) fn sid(b: [u8; 16]) -> String {
+    Aci::from_uuid_bytes(b).service_id_string()
+}
+
+fn keys() -> BackupKeys {
+    derive_keys(&[7u8; 32], &me()).unwrap()
+}
+
+fn fresh_state() -> ImportState {
+    ImportState::new(&[7u8; 32], 2, Zeroizing::new("archive".into()))
+}
+
+fn frame(item: proto::frame::Item) -> Frame {
+    Frame::Item(Box::new(proto::Frame { item: Some(item) }))
+}
+
+fn recipient(id: u64, d: proto::recipient::Destination) -> Frame {
+    frame(proto::frame::Item::Recipient(proto::Recipient {
+        id,
+        destination: Some(d),
+    }))
+}
+
+fn contact(id: u64, aci: [u8; 16], c: proto::Contact) -> Frame {
+    recipient(
+        id,
+        proto::recipient::Destination::Contact(proto::Contact {
+            aci: Some(aci.to_vec()),
+            ..c
+        }),
+    )
+}
+
+fn group(id: u64, master_key: [u8; 32], title: &str) -> Frame {
+    use proto::group::group_attribute_blob::Content;
+    recipient(
+        id,
+        proto::recipient::Destination::Group(proto::Group {
+            master_key: master_key.to_vec(),
+            snapshot: Some(proto::group::GroupSnapshot {
+                title: Some(proto::group::GroupAttributeBlob {
+                    content: Some(Content::Title(title.into())),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+}
+
+fn chat(id: u64, recipient_id: u64) -> Frame {
+    frame(proto::frame::Item::Chat(proto::Chat {
+        id,
+        recipient_id,
+        ..Default::default()
+    }))
+}
+
+/// The recipients and chats every fixture starts with.
+pub(crate) fn header() -> Vec<Frame> {
+    use proto::recipient::Destination;
+    vec![
+        info(),
+        frame(proto::frame::Item::Account(proto::AccountData {
+            given_name: "Me".into(),
+            ..Default::default()
+        })),
+        recipient(R_SELF, Destination::Self_(proto::Self_::default())),
+        contact(
+            R_BOB,
+            BOB,
+            proto::Contact {
+                e164: Some(4_930_123_456),
+                profile_key: Some(vec![9; 32]),
+                profile_given_name: Some("Bobby".into()),
+                profile_family_name: Some("Tables".into()),
+                nickname: Some(proto::contact::Name {
+                    given: "Bob".into(),
+                    family: String::new(),
+                }),
+                system_given_name: "Robert".into(),
+                system_family_name: "T".into(),
+                ..Default::default()
+            },
+        ),
+        contact(
+            R_CAROL,
+            CAROL,
+            proto::Contact {
+                profile_given_name: Some("Carol".into()),
+                ..Default::default()
+            },
+        ),
+        group(R_GROUP, GROUP_KEY, "Family"),
+        recipient(R_NOTES, Destination::ReleaseNotes(proto::ReleaseNotes {})),
+        recipient(
+            R_PNI_ONLY,
+            Destination::Contact(proto::Contact {
+                pni: Some(vec![0x66; 16]),
+                ..Default::default()
+            }),
+        ),
+        chat(C_BOB, R_BOB),
+        chat(C_GROUP, R_GROUP),
+        chat(C_NOTES, R_NOTES),
+        chat(C_SELF, R_SELF),
+        chat(C_PNI_ONLY, R_PNI_ONLY),
+    ]
+}
+
+fn text(body: &str) -> proto::StandardMessage {
+    proto::StandardMessage {
+        text: Some(proto::Text {
+            body: body.into(),
+            body_ranges: vec![],
+        }),
+        ..Default::default()
+    }
+}
+
+fn chat_item(
+    chat_id: u64,
+    author_id: u64,
+    date_sent: u64,
+    dir: proto::chat_item::DirectionalDetails,
+    item: proto::chat_item::Item,
+) -> proto::ChatItem {
+    proto::ChatItem {
+        chat_id,
+        author_id,
+        date_sent,
+        directional_details: Some(dir),
+        item: Some(item),
+        ..Default::default()
+    }
+}
+
+fn incoming(date_received: u64, read: bool) -> proto::chat_item::DirectionalDetails {
+    proto::chat_item::DirectionalDetails::Incoming(proto::chat_item::IncomingMessageDetails {
+        date_received,
+        read,
+        ..Default::default()
+    })
+}
+
+fn outgoing(status: proto::send_status::DeliveryStatus) -> proto::chat_item::DirectionalDetails {
+    proto::chat_item::DirectionalDetails::Outgoing(proto::chat_item::OutgoingMessageDetails {
+        send_status: vec![proto::SendStatus {
+            recipient_id: R_BOB,
+            timestamp: 0,
+            delivery_status: Some(status),
+        }],
+        date_received: 0,
+    })
+}
+
+fn item_frame(ci: proto::ChatItem) -> Frame {
+    frame(proto::frame::Item::ChatItem(ci))
+}
+
+/// Incoming text from Bob in his chat.
+pub(crate) fn from_bob(ts: u64, body: &str) -> Frame {
+    item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        ts,
+        incoming(ts + 1, true),
+        proto::chat_item::Item::StandardMessage(text(body)),
+    ))
+}
+
+/// Incoming text from Bob whose timer started at `start` and runs `in_ms`.
+pub(crate) fn timed_from_bob(ts: u64, start: u64, in_ms: u64) -> Frame {
+    let mut ci = chat_item(
+        C_BOB,
+        R_BOB,
+        ts,
+        incoming(ts + 1, true),
+        proto::chat_item::Item::StandardMessage(text("timed")),
+    );
+    ci.expire_start_date = Some(start);
+    ci.expires_in_ms = Some(in_ms);
+    item_frame(ci)
+}
+
+/// Incoming message from Bob with one attachment that has no locator.
+pub(crate) fn media_from_bob(ts: u64) -> Frame {
+    item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        ts,
+        incoming(ts + 1, true),
+        with_attachments("", vec![pointer(None)]),
+    ))
+}
+
+fn run_with(
+    vault: &TestVault,
+    frames_in: &[Frame],
+    state: &mut ImportState,
+    now: u64,
+    progress: &dyn Fn(u64, u64),
+) -> Result<ImportCounters, CoreError> {
+    let keys = keys();
+    let archive = make_archive(&keys, frames_in);
+    let it = frames(&archive, &keys).unwrap();
+    block_on(import(vault, &me(), it, state, now, progress))
+}
+
+fn run(vault: &TestVault, frames_in: &[Frame]) -> ImportCounters {
+    run_with(vault, frames_in, &mut fresh_state(), NOW, &|_, _| {}).unwrap()
+}
+
+fn msg(vault: &TestVault, conv: &str, id: &str) -> Option<Message> {
+    block_on(get_message(&vault.store, conv, id)).unwrap()
+}
+
+fn msgidx(vault: &TestVault, id: &str) -> Option<String> {
+    block_on(vault.store.get::<String>("msgidx", id)).unwrap()
+}
+
+fn locator(cdn: u32, key: &str) -> proto::file_pointer::LocatorInfo {
+    use proto::file_pointer::locator_info::IntegrityCheck;
+    proto::file_pointer::LocatorInfo {
+        key: vec![3; 64],
+        size: 1234,
+        transit_cdn_key: Some(key.into()),
+        transit_cdn_number: Some(cdn),
+        transit_tier_upload_timestamp: Some(NOW - 5),
+        integrity_check: Some(IntegrityCheck::PlaintextHash(vec![4; 32])),
+        ..Default::default()
+    }
+}
+
+fn pointer(locator_info: Option<proto::file_pointer::LocatorInfo>) -> proto::FilePointer {
+    proto::FilePointer {
+        content_type: Some("image/jpeg".into()),
+        file_name: Some("cat.jpg".into()),
+        width: Some(640),
+        height: Some(480),
+        caption: Some("a cat".into()),
+        blur_hash: Some("LKO2?U%2Tw=w".into()),
+        locator_info,
+        ..Default::default()
+    }
+}
+
+fn with_attachments(body: &str, pointers: Vec<proto::FilePointer>) -> proto::chat_item::Item {
+    let mut sm = text(body);
+    sm.attachments = pointers
+        .into_iter()
+        .map(|p| proto::MessageAttachment {
+            pointer: Some(p),
+            flag: proto::message_attachment::Flag::Gif as i32,
+            ..Default::default()
+        })
+        .collect();
+    proto::chat_item::Item::StandardMessage(sm)
+}
+
+// --- Tests ---
+
+#[test]
+fn imports_contacts_groups_chats_messages() {
+    use proto::send_status::{Delivered, DeliveryStatus};
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    f.push(from_bob(NOW - 3000, "hi from bob"));
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_SELF,
+        NOW - 2000,
+        outgoing(DeliveryStatus::Delivered(Delivered::default())),
+        with_attachments("look", vec![pointer(Some(locator(2, "abcKEY_1-x")))]),
+    )));
+    f.push(item_frame(chat_item(
+        C_GROUP,
+        R_CAROL,
+        NOW - 1000,
+        incoming(NOW - 900, false),
+        proto::chat_item::Item::StandardMessage(text("hello group")),
+    )));
+    f.push(item_frame(chat_item(
+        C_SELF,
+        R_SELF,
+        NOW - 500,
+        proto::chat_item::DirectionalDetails::Outgoing(Default::default()),
+        proto::chat_item::Item::StandardMessage(text("note to self")),
+    )));
+    let counters = run(&vault, &f);
+    assert_eq!(
+        counters,
+        ImportCounters {
+            conversations: 3,
+            messages: 4,
+            ..Default::default()
+        }
+    );
+
+    // Contacts: every name the archive has, keyed by ACI.
+    let bob = block_on(get_contact(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(bob.nickname_given.as_deref(), Some("Bob"));
+    assert_eq!(bob.nickname_family, None);
+    assert_eq!(bob.system_given.as_deref(), Some("Robert"));
+    assert_eq!(bob.system_family.as_deref(), Some("T"));
+    assert_eq!(bob.profile_given.as_deref(), Some("Bobby"));
+    assert_eq!(bob.profile_family.as_deref(), Some("Tables"));
+    assert_eq!(bob.e164.as_deref(), Some("+4930123456"));
+    assert_eq!(bob.profile_key, Some([9; 32]));
+    let carol = block_on(get_contact(&vault.store, &sid(CAROL)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(carol.profile_given.as_deref(), Some("Carol"));
+    // No contact record for ourselves or the PNI-only contact.
+    assert!(
+        block_on(get_contact(&vault.store, &sid(ME)))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(vault.backend.writes_to("contact"), 2);
+
+    // The group: title and master key, under the live conversation id.
+    let gid = group_conversation_id(&GROUP_KEY);
+    let g = block_on(get_group(&vault.store, &gid)).unwrap().unwrap();
+    assert_eq!(g.title.as_deref(), Some("Family"));
+    assert_eq!(g.master_key, GROUP_KEY);
+
+    // Conversations: Bob, the group, Note to Self; not release notes or
+    // the PNI-only contact. last_ts is the newest imported message.
+    let convs = block_on(crate::receive::list_conversations(&vault.store)).unwrap();
+    assert_eq!(convs.len(), 3);
+    let bob_conv = block_on(get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(bob_conv.kind, ConversationKind::Direct);
+    assert_eq!(bob_conv.last_ts, NOW - 2000);
+    assert_eq!(bob_conv.unread, 0);
+    assert_eq!(bob_conv.title, "Bob");
+    let gconv = block_on(get_conversation(&vault.store, &gid))
+        .unwrap()
+        .unwrap();
+    assert_eq!(gconv.kind, ConversationKind::Group);
+    assert_eq!(gconv.last_ts, NOW - 1000);
+    assert_eq!(gconv.title, "Family");
+    let self_conv = block_on(get_conversation(&vault.store, &sid(ME)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(self_conv.last_ts, NOW - 500);
+
+    // Messages: live id scheme, times, status, attachments; indexed.
+    let in_id = format!("{}.{}", sid(BOB), NOW - 3000);
+    let m = msg(&vault, &sid(BOB), &in_id).unwrap();
+    assert_eq!(m.body, "hi from bob");
+    assert!(!m.outgoing);
+    assert_eq!(m.sender, sid(BOB));
+    assert_eq!(m.ts, NOW - 3000);
+    assert_eq!(m.received_ts, NOW - 2999);
+    assert_eq!(m.status, MessageStatus::Read);
+    assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
+    assert_eq!(msgidx(&vault, &in_id), Some(sid(BOB)));
+
+    let out_id = format!("{}.{}", sid(ME), NOW - 2000);
+    let m = msg(&vault, &sid(BOB), &out_id).unwrap();
+    assert!(m.outgoing);
+    assert_eq!(m.status, MessageStatus::Delivered);
+    assert_eq!(m.received_ts, NOW - 2000);
+    assert_eq!(m.attachments.len(), 1);
+    let a = &m.attachments[0];
+    assert!(!a.is_unavailable());
+    assert_eq!(a.cdn_number, 2);
+    assert_eq!(a.cdn_key.as_deref(), Some("abcKEY_1-x"));
+    assert_eq!(a.key, [3; 64]);
+    assert_eq!(a.integrity, Integrity::PlaintextHash(vec![4; 32]));
+    assert_eq!(a.size, 1234);
+    assert_eq!(a.content_type, "image/jpeg");
+    assert_eq!(a.file_name.as_deref(), Some("cat.jpg"));
+    assert_eq!(a.caption.as_deref(), Some("a cat"));
+    assert_eq!((a.width, a.height), (640, 480));
+    assert_eq!(a.blur_hash.as_deref(), Some("LKO2?U%2Tw=w"));
+    assert_eq!(a.upload_ts, NOW - 5);
+    assert_eq!(a.flags, 8, "GIF");
+
+    let gm_id = format!("{}.{}", sid(CAROL), NOW - 1000);
+    let m = msg(&vault, &gid, &gm_id).unwrap();
+    assert_eq!(m.status, MessageStatus::Received);
+    assert_eq!(m.received_ts, NOW - 900);
+    assert_eq!(msgidx(&vault, &gm_id), Some(gid.clone()));
+
+    let note = msg(&vault, &sid(ME), &format!("{}.{}", sid(ME), NOW - 500)).unwrap();
+    assert_eq!(note.status, MessageStatus::Sent);
+
+    // Done: import/state is gone (deleted in the last commit).
+    assert!(block_on(load_state(&vault.store)).unwrap().is_none());
+    assert!(vault.backend.staged.borrow().is_empty(), "all committed");
+    assert!(vault.pauses.get() >= f.len() as u64 - 1);
+}
+
+#[test]
+fn group_conv_id_matches_live_scheme() {
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    f.push(item_frame(chat_item(
+        C_GROUP,
+        R_BOB,
+        NOW - 10,
+        incoming(NOW - 9, true),
+        proto::chat_item::Item::StandardMessage(text("x")),
+    )));
+    run(&vault, &f);
+    // `Target::group` (live receive) = `group_conversation_id` = "g:" +
+    // hex(SHA-256(master key)).
+    let hex: String = Sha256::digest(GROUP_KEY)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let id = format!("g:{hex}");
+    assert_eq!(group_conversation_id(&GROUP_KEY), id);
+    assert!(
+        block_on(get_conversation(&vault.store, &id))
+            .unwrap()
+            .is_some()
+    );
+    assert!(block_on(get_group(&vault.store, &id)).unwrap().is_some());
+    assert_eq!(
+        block_on(list_messages(&vault.store, &id)).unwrap().len(),
+        1,
+        "the group message is in the group conversation"
+    );
+}
+
+#[test]
+fn reimport_writes_nothing() {
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    for i in 0..250 {
+        f.push(from_bob(NOW - 10_000 + i, &format!("m{i}")));
+    }
+    let first = run(&vault, &f);
+    assert_eq!(first.messages, 250);
+    let before = vault.backend.committed.borrow().clone();
+    vault.backend.writes.borrow_mut().clear();
+
+    let second = run(&vault, &f);
+    assert_eq!(second, first, "same counts");
+    assert_eq!(vault.backend.data_writes(), Vec::<String>::new());
+    assert_eq!(*vault.backend.committed.borrow(), before);
+}
+
+#[test]
+fn live_message_not_overwritten() {
+    use proto::send_status::{DeliveryStatus, Sent};
+    let vault = TestVault::new(Staged::default());
+    let ts = NOW - 5000;
+    let id = format!("{}.{ts}", sid(ME));
+    // Stored live (with a read receipt) before the import reaches it.
+    let live = Message {
+        id: id.clone(),
+        conv_id: sid(BOB),
+        sender: sid(ME),
+        ts,
+        body: "live copy".into(),
+        outgoing: true,
+        status: MessageStatus::Read,
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+    };
+    block_on(put_message(&vault.store, &live)).unwrap();
+    block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
+    block_on(vault.store.flush()).unwrap();
+
+    let mut f = header();
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_SELF,
+        ts,
+        outgoing(DeliveryStatus::Sent(Sent::default())),
+        proto::chat_item::Item::StandardMessage(text("archive copy")),
+    )));
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 1, "counted as imported (it is there)");
+    assert_eq!(msg(&vault, &sid(BOB), &id).unwrap(), live);
+    assert_eq!(
+        block_on(list_messages(&vault.store, &sid(BOB)))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn contact_merge_fills_only_empty_fields() {
+    let vault = TestVault::new(Staged::default());
+    let mut existing = ContactNames::default();
+    existing.system_given = Some("Bob from the phone book".into());
+    existing.profile_given = Some(String::new());
+    existing.profile_key = Some([1; 32]);
+    block_on(put_contact(&vault.store, &sid(BOB), &existing)).unwrap();
+    block_on(
+        vault.store.put_encoded(
+            "group",
+            &group_conversation_id(&GROUP_KEY),
+            &crate::model::encode_group(&GroupInfo {
+                title: Some("Our name".into()),
+                master_key: GROUP_KEY,
+            })
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    block_on(vault.store.flush()).unwrap();
+
+    run(&vault, &header());
+    let bob = block_on(get_contact(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    // Kept: the existing non-empty values.
+    assert_eq!(bob.system_given.as_deref(), Some("Bob from the phone book"));
+    assert_eq!(bob.profile_key, Some([1; 32]));
+    // Filled: empty or absent fields.
+    assert_eq!(bob.profile_given.as_deref(), Some("Bobby"));
+    assert_eq!(bob.system_family.as_deref(), Some("T"));
+    assert_eq!(bob.nickname_given.as_deref(), Some("Bob"));
+    assert_eq!(bob.e164.as_deref(), Some("+4930123456"));
+    let g = block_on(get_group(&vault.store, &group_conversation_id(&GROUP_KEY)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(g.title.as_deref(), Some("Our name"));
+}
+
+/// 998 messages + Bob's contact + his chat = 1000 records = 5 batches.
+fn five_batches() -> Vec<Frame> {
+    use proto::recipient::Destination;
+    let mut f = vec![
+        info(),
+        recipient(R_SELF, Destination::Self_(proto::Self_::default())),
+        contact(R_BOB, BOB, proto::Contact::default()),
+        chat(C_BOB, R_BOB),
+    ];
+    for i in 0..998 {
+        f.push(from_bob(NOW - 100_000 + i, &format!("m{i}")));
+    }
+    f
+}
+
+#[test]
+fn resume_after_interrupt_continues() {
+    assert_eq!(IMPORT_BATCH, 200);
+    let f = five_batches();
+
+    // Uninterrupted reference run.
+    let reference = run(&TestVault::new(Staged::default()), &f);
+    assert_eq!(reference.messages, 998);
+
+    // The vault fails the third commit: batches 1 and 2 are durable, batch
+    // 3 is lost with the session.
+    let backend = Staged::default();
+    backend.fail_commit.set(Some(3));
+    let vault = TestVault::new(backend.clone());
+    let progress = RefCell::new(vec![]);
+    let err = run_with(&vault, &f, &mut fresh_state(), NOW, &|d, t| {
+        progress.borrow_mut().push((d, t));
+    });
+    assert!(matches!(err, Err(CoreError::Storage(_))), "{err:?}");
+    assert_eq!(*progress.borrow(), vec![(198, 198), (398, 398)]);
+
+    // Reload: a new session over what was committed.
+    let vault = TestVault::new(backend.reopen());
+    let mut state = block_on(load_state(&vault.store)).unwrap().expect("state");
+    // Frame 0 is BackupInfo, 1..=3 recipients and chat: batch 2 ended
+    // with the 400th record = frame 401 (message 398).
+    assert_eq!(state.next_frame, 402);
+    assert_eq!(state.counters.messages, 398);
+    let stored = block_on(list_messages(&vault.store, &sid(BOB))).unwrap();
+    assert_eq!(stored.len(), 398);
+
+    let counters = run_with(&vault, &f, &mut state, NOW, &|_, _| {}).unwrap();
+    assert_eq!(counters, reference, "counted as one run");
+    // Frames below next_frame wrote nothing again: only batches 3..5.
+    assert_eq!(vault.backend.writes_to("contact"), 0);
+    assert_eq!(vault.backend.writes_to("conv"), 3, "last_ts updates only");
+    assert_eq!(vault.backend.writes_to(&format!("msg/{}", sid(BOB))), 600);
+    let stored = block_on(list_messages(&vault.store, &sid(BOB))).unwrap();
+    assert_eq!(stored.len(), 998, "every message exactly once");
+    let mut ids: Vec<&str> = stored.iter().map(|m| m.id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 998);
+    assert!(block_on(load_state(&vault.store)).unwrap().is_none());
+}
+
+#[test]
+fn expired_skipped_and_counted() {
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    let timed = |ts: u64, start: Option<u64>, in_ms: u64| {
+        let mut ci = chat_item(
+            C_BOB,
+            R_BOB,
+            ts,
+            incoming(ts + 1, true),
+            proto::chat_item::Item::StandardMessage(text("timed")),
+        );
+        ci.expire_start_date = start;
+        ci.expires_in_ms = Some(in_ms);
+        item_frame(ci)
+    };
+    // Expired by server time (exactly now counts as expired) ...
+    f.push(timed(NOW - 100_000, Some(NOW - 90_000), 90_000));
+    f.push(timed(NOW - 100_001, Some(NOW - 90_000), 10_000));
+    // ... still running ...
+    f.push(timed(NOW - 50_000, Some(NOW - 40_000), 60_000));
+    // ... not started yet (never expires before it is read).
+    f.push(timed(NOW - 30_000, None, 5_000));
+    let c = run(&vault, &f);
+    assert_eq!(c.skipped_expired, 2);
+    assert_eq!(c.messages, 2);
+    assert!(
+        msg(
+            &vault,
+            &sid(BOB),
+            &format!("{}.{}", sid(BOB), NOW - 100_000)
+        )
+        .is_none()
+    );
+    assert!(msgidx(&vault, &format!("{}.{}", sid(BOB), NOW - 100_000)).is_none());
+    let running = msg(&vault, &sid(BOB), &format!("{}.{}", sid(BOB), NOW - 50_000)).unwrap();
+    assert_eq!(running.expires_in_ms, Some(60_000));
+    assert_eq!(running.expires_at, Some(NOW + 20_000));
+    let unstarted = msg(&vault, &sid(BOB), &format!("{}.{}", sid(BOB), NOW - 30_000)).unwrap();
+    assert_eq!(
+        (unstarted.expires_in_ms, unstarted.expires_at),
+        (Some(5_000), None)
+    );
+}
+
+#[test]
+fn unsupported_items_counted() {
+    use proto::chat_item::Item;
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    let unsupported = [
+        Item::StickerMessage(Default::default()),
+        Item::RemoteDeletedMessage(Default::default()),
+        Item::UpdateMessage(Default::default()),
+        Item::PaymentNotification(Default::default()),
+        Item::GiftBadge(Default::default()),
+        Item::ViewOnceMessage(Default::default()),
+        Item::ContactMessage(Default::default()),
+        Item::DirectStoryReplyMessage(Default::default()),
+        Item::Poll(Default::default()),
+        Item::AdminDeletedMessage(Default::default()),
+    ];
+    let n = unsupported.len() as u64;
+    for (i, it) in unsupported.into_iter().enumerate() {
+        f.push(item_frame(chat_item(
+            C_BOB,
+            R_BOB,
+            NOW - 1000 + i as u64,
+            incoming(NOW, true),
+            it,
+        )));
+    }
+    // No item at all (a future type): unsupported.
+    let mut empty = chat_item(
+        C_BOB,
+        R_BOB,
+        NOW - 1,
+        incoming(NOW, true),
+        Item::Poll(Default::default()),
+    );
+    empty.item = None;
+    f.push(item_frame(empty));
+    // A chat whose recipient we cannot address: unsupported.
+    f.push(item_frame(chat_item(
+        C_PNI_ONLY,
+        R_PNI_ONLY,
+        NOW - 2,
+        incoming(NOW, true),
+        Item::StandardMessage(text("pni")),
+    )));
+    // Release notes: skipped silently.
+    f.push(item_frame(chat_item(
+        C_NOTES,
+        R_NOTES,
+        NOW - 3,
+        incoming(NOW, true),
+        Item::StandardMessage(text("news")),
+    )));
+    // Invalid: empty message, no date, unknown chat, wrong author,
+    // directionless, outgoing not by us.
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        NOW - 4,
+        incoming(NOW, true),
+        Item::StandardMessage(text("")),
+    )));
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        0,
+        incoming(NOW, true),
+        Item::StandardMessage(text("x")),
+    )));
+    f.push(item_frame(chat_item(
+        999,
+        R_BOB,
+        NOW - 5,
+        incoming(NOW, true),
+        Item::StandardMessage(text("x")),
+    )));
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_CAROL,
+        NOW - 6,
+        incoming(NOW, true),
+        Item::StandardMessage(text("x")),
+    )));
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        NOW - 7,
+        proto::chat_item::DirectionalDetails::Directionless(Default::default()),
+        Item::StandardMessage(text("x")),
+    )));
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        NOW - 8,
+        proto::chat_item::DirectionalDetails::Outgoing(Default::default()),
+        Item::StandardMessage(text("x")),
+    )));
+    let c = run(&vault, &f);
+    assert_eq!(c.skipped_unsupported, n + 2);
+    assert_eq!(c.skipped_invalid, 6);
+    assert_eq!(c.skipped_expired, 0);
+    assert_eq!(c.messages, 0);
+    assert_eq!(c.conversations, 3);
+    assert_eq!(progress(&c), (0, n + 8));
+    assert!(
+        block_on(list_messages(&vault.store, &sid(BOB)))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn attachment_without_locator_is_unavailable() {
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    let mut bad_key = locator(2, "abc");
+    bad_key.key = vec![3; 32];
+    let mut bad_cdn = locator(7, "abc");
+    bad_cdn.key = vec![3; 64];
+    let mut no_hash = locator(2, "abc");
+    no_hash.integrity_check = None;
+    let cdn0 = locator(0, "123456");
+    let pointers = vec![
+        pointer(None),
+        pointer(Some(bad_key)),
+        pointer(Some(bad_cdn)),
+        pointer(Some(no_hash)),
+        pointer(Some(locator(2, "../etc"))),
+        pointer(Some(cdn0)),
+    ];
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        NOW - 10,
+        incoming(NOW, true),
+        with_attachments("", pointers),
+    )));
+    let c = run(&vault, &f);
+    assert_eq!(
+        c.messages, 1,
+        "a message with only unavailable media is kept"
+    );
+    let m = msg(&vault, &sid(BOB), &format!("{}.{}", sid(BOB), NOW - 10)).unwrap();
+    let a: &[AttachmentRef] = &m.attachments;
+    assert_eq!(a.len(), 6);
+    for (i, r) in a[..5].iter().enumerate() {
+        assert!(r.is_unavailable(), "{i}");
+        assert_eq!(r.key, [0; 64], "{i}");
+        // The metadata is still shown.
+        assert_eq!(r.content_type, "image/jpeg", "{i}");
+        assert_eq!(r.file_name.as_deref(), Some("cat.jpg"), "{i}");
+        assert_eq!(r.caption.as_deref(), Some("a cat"), "{i}");
+    }
+    assert!(!a[5].is_unavailable());
+    assert_eq!((a[5].cdn_number, a[5].cdn_id), (0, Some(123_456)));
+}
+
+#[test]
+fn oversized_fields_bounded() {
+    use proto::recipient::Destination;
+    let vault = TestVault::new(Staged::default());
+    let long = "\u{202E}x\u{200B}".repeat(10_000);
+    let mut f = vec![
+        info(),
+        recipient(R_SELF, Destination::Self_(proto::Self_::default())),
+        contact(
+            R_BOB,
+            BOB,
+            proto::Contact {
+                profile_given_name: Some(long.clone()),
+                system_given_name: long.clone(),
+                nickname: Some(proto::contact::Name {
+                    given: long.clone(),
+                    family: long.clone(),
+                }),
+                ..Default::default()
+            },
+        ),
+        group(R_GROUP, GROUP_KEY, &long),
+        chat(C_BOB, R_BOB),
+        chat(C_GROUP, R_GROUP),
+    ];
+    let mut big = pointer(Some(locator(2, "abc")));
+    big.file_name = Some("n".repeat(10_000));
+    big.caption = Some("c".repeat(10_000));
+    big.content_type = Some("t".repeat(300));
+    big.blur_hash = Some("b".repeat(100));
+    let mut item = with_attachments(&"y".repeat(10_000), vec![big; 100]);
+    if let proto::chat_item::Item::StandardMessage(sm) = &mut item {
+        sm.long_text = Some(pointer(None));
+    }
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        NOW - 1,
+        incoming(NOW, true),
+        item,
+    )));
+    run(&vault, &f);
+
+    let bob = block_on(get_contact(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    for v in [
+        &bob.profile_given,
+        &bob.system_given,
+        &bob.nickname_given,
+        &bob.nickname_family,
+    ] {
+        assert_eq!(
+            v.as_ref().unwrap().chars().count(),
+            crate::names::MAX_NAME_CHARS
+        );
+    }
+    let g = block_on(get_group(&vault.store, &group_conversation_id(&GROUP_KEY)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        g.title.as_ref().unwrap().chars().count(),
+        crate::names::MAX_NAME_CHARS
+    );
+    let conv = block_on(get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert!(conv.title.chars().count() <= crate::names::MAX_NAME_CHARS);
+
+    let m = msg(&vault, &sid(BOB), &format!("{}.{}", sid(BOB), NOW - 1)).unwrap();
+    assert!(m.body.len() <= crate::receive::MAX_BODY_BYTES);
+    assert!(m.body.ends_with("[text shortened]"));
+    assert_eq!(
+        m.attachments.len(),
+        crate::model::MAX_ATTACHMENTS_PER_MESSAGE
+    );
+    let a = &m.attachments[0];
+    assert_eq!(a.file_name, None);
+    assert_eq!(a.caption, None);
+    assert_eq!(a.content_type, "application/octet-stream");
+    assert_eq!(a.blur_hash, None);
+}
+
+#[test]
+fn progress_reported() {
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    for i in 0..450 {
+        f.push(from_bob(NOW - 10_000 + i, "m"));
+    }
+    let mut sticker = chat_item(
+        C_BOB,
+        R_BOB,
+        NOW - 1,
+        incoming(NOW, true),
+        proto::chat_item::Item::StickerMessage(Default::default()),
+    );
+    sticker.date_sent = NOW - 1;
+    f.push(item_frame(sticker));
+    let seen = RefCell::new(vec![]);
+    let c = run_with(&vault, &f, &mut fresh_state(), NOW, &|d, t| {
+        seen.borrow_mut().push((d, t));
+    })
+    .unwrap();
+    // Header: 3 contacts/groups + 3 conversations = 6 records; batches end
+    // after 200 and 400 records. The last commit is not reported: the
+    // returned counters are (the caller's `done`).
+    assert_eq!(*seen.borrow(), vec![(194, 194), (394, 394)]);
+    assert_eq!(progress(&c), (450, 451));
+    assert_eq!(vault.backend.commits.get(), 3);
+}

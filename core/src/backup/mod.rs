@@ -22,6 +22,7 @@ use libsignal_core::Aci;
 use sha2::Sha256;
 use zeroize::Zeroize;
 
+pub mod import;
 mod reader;
 pub mod state;
 pub mod transfer;
@@ -142,14 +143,66 @@ pub fn verify_archive(ciphertext: &[u8], keys: &BackupKeys) -> Result<(), Backup
     mac.verify_slice(tag).map_err(|_| BackupError::Mac)
 }
 
+/// Bytes MACed between two calls of the `pause` hook of
+/// [`verify_archive_yielding`].
+pub const VERIFY_CHUNK: usize = 1024 * 1024;
+
+/// A ciphertext whose bounds and MAC verified under `keys`
+/// ([`verify_archive_yielding`]); [`Self::frames`] reads it without a
+/// second MAC pass.
+pub struct VerifiedArchive<'a> {
+    ciphertext: &'a [u8],
+    keys: &'a BackupKeys,
+}
+
+impl std::fmt::Debug for VerifiedArchive<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedArchive")
+            .field("len", &self.ciphertext.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> VerifiedArchive<'a> {
+    /// The verified archive's frames (see [`frames`]).
+    pub fn frames(&self) -> Result<FrameIter<'a>, BackupError> {
+        open(self.ciphertext, self.keys)
+    }
+}
+
+/// The frame stream of a ciphertext whose MAC has verified.
+fn open<'a>(ciphertext: &'a [u8], keys: &BackupKeys) -> Result<FrameIter<'a>, BackupError> {
+    let (iv, rest) = ciphertext.split_at(IV_LEN);
+    let body = &rest[..rest.len() - MAC_LEN];
+    FrameIter::new(&keys.aes_key, iv, body, MAX_DECOMPRESSED_BYTES)
+}
+
+/// [`verify_archive`] in [`VERIFY_CHUNK`] steps, awaiting `pause()` after
+/// each one, so a single-threaded executor can run other work (chat
+/// keepalives) during the MAC pass over a large archive.
+pub async fn verify_archive_yielding<'a, F: Future<Output = ()>>(
+    ciphertext: &'a [u8],
+    keys: &'a BackupKeys,
+    mut pause: impl FnMut() -> F,
+) -> Result<VerifiedArchive<'a>, BackupError> {
+    check_len(ciphertext.len())?;
+    let (signed, tag) = ciphertext.split_at(ciphertext.len() - MAC_LEN);
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(&keys.hmac_key).map_err(|_| BackupError::Crypto)?;
+    for chunk in signed.chunks(VERIFY_CHUNK) {
+        mac.update(chunk);
+        pause().await;
+    }
+    mac.verify_slice(tag).map_err(|_| BackupError::Mac)?;
+    Ok(VerifiedArchive { ciphertext, keys })
+}
+
 /// Verifies the archive ([`verify_archive`]), then returns a streaming iterator
 /// over its frames: `(index, Frame)`, index 0 being the `BackupInfo`. The
 /// iterator stops after the first error.
 pub fn frames<'a>(ciphertext: &'a [u8], keys: &BackupKeys) -> Result<FrameIter<'a>, BackupError> {
     verify_archive(ciphertext, keys)?;
-    let (iv, rest) = ciphertext.split_at(IV_LEN);
-    let body = &rest[..rest.len() - MAC_LEN];
-    FrameIter::new(&keys.aes_key, iv, body, MAX_DECOMPRESSED_BYTES)
+    open(ciphertext, keys)
 }
 
 #[cfg(test)]

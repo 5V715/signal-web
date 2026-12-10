@@ -24,7 +24,7 @@ fn test_keys() -> BackupKeys {
 }
 
 /// Encrypts and MACs an arbitrary (already gzipped) plaintext in the legacy layout.
-fn seal(keys: &BackupKeys, gzipped: &[u8]) -> Vec<u8> {
+pub(crate) fn seal(keys: &BackupKeys, gzipped: &[u8]) -> Vec<u8> {
     let enc = cbc::Encryptor::<Aes256>::new((&keys.aes_key).into(), (&IV).into());
     let ct = enc.encrypt_padded_vec_mut::<Pkcs7>(gzipped);
     let mut out = IV.to_vec();
@@ -385,4 +385,53 @@ fn hex16(s: &str) -> [u8; 16] {
         *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
     }
     out
+}
+
+#[test]
+fn verify_yielding_pauses_and_reads_once_verified() {
+    use std::cell::Cell;
+    let keys = test_keys();
+    // Over two VERIFY_CHUNKs of incompressible-ish frames.
+    let mut input = vec![info()];
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..3 {
+        let name: String = (0..VERIFY_CHUNK)
+            .map(|_| {
+                // xorshift: letters that gzip cannot squeeze much.
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                char::from(b'a' + (x % 26) as u8)
+            })
+            .collect();
+        input.push(item(proto::frame::Item::Account(proto::AccountData {
+            given_name: name,
+            ..Default::default()
+        })));
+    }
+    let archive = make_archive(&keys, &input);
+    let pauses = Cell::new(0usize);
+    let pause = || {
+        pauses.set(pauses.get() + 1);
+        async {}
+    };
+    let verified =
+        futures::executor::block_on(verify_archive_yielding(&archive, &keys, pause)).unwrap();
+    assert_eq!(pauses.get(), (archive.len() - 32).div_ceil(VERIFY_CHUNK));
+    assert!(pauses.get() >= 2);
+    let got: Vec<(u64, Frame)> = verified
+        .frames()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(got.len(), input.len());
+    assert_eq!(got[3].1, input[3]);
+
+    // Any flipped byte is a MAC failure; nothing to read.
+    let mut bad = archive.clone();
+    bad[archive.len() / 2] ^= 1;
+    let r = futures::executor::block_on(verify_archive_yielding(&bad, &keys, || async {}));
+    assert_eq!(r.err(), Some(BackupError::Mac));
+    let r = futures::executor::block_on(verify_archive_yielding(&bad[..40], &keys, || async {}));
+    assert!(matches!(r, Err(BackupError::Format(_))));
 }

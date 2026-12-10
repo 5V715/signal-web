@@ -1,0 +1,748 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! History importer: the verified archive's frames → the records live
+//! messages use (`contact`, `group`, `conv`, `msg/<conv>`, `msgidx`).
+//!
+//! # Batches and resume
+//!
+//! Records are written in batches of [`IMPORT_BATCH`]; each batch ends with
+//! the conversations' `last_ts` updates and `import/state` (`next_frame` =
+//! the first frame after the batch, and the counters), then one vault
+//! commit. A reload re-reads the archive and skips the writes of every
+//! frame below `next_frame`; those frames are still read to rebuild the
+//! archive's id maps (recipient id → contact/group, chat id →
+//! conversation), which later frames refer to. The last batch commits
+//! together with [`clear_state`].
+//!
+//! The live receiver may commit while a batch is half written (its commit
+//! flushes everything buffered). That is harmless: every write is
+//! idempotent (below), and the counters live in `import/state`, which is
+//! only ever written together with its `next_frame`, so a redone batch
+//! counts exactly as the first try did.
+//!
+//! # Idempotence
+//!
+//! Messages, `msgidx` entries and conversations are put-if-absent: a message
+//! that already exists (stored live, or by an earlier run) is never
+//! overwritten, so live status and receipts win over the older archive
+//! copy. Name records are merged field by field: an archive value fills an
+//! empty field and never replaces a non-empty one; nothing is written when
+//! nothing changes. A conversation's `last_ts` only grows. Re-importing the
+//! same archive writes no data record.
+//!
+//! # What is imported
+//!
+//! See the mapping table in the module's tests and the task report. In
+//! short: contacts with an ACI, groups (title, master key), their chats,
+//! and standard messages (text and attachments; quotes, reactions, link
+//! previews, body ranges and edit history are dropped). Other chat items are
+//! counted as unsupported, malformed ones as invalid, already expired ones
+//! (Signal server time) as expired. The self recipient, release notes and
+//! frames that are not chat items (settings, sticker packs, call log,
+//! notification profiles, chat folders) are skipped without a count.
+//!
+//! Every string from the archive is bounded before it is stored (names by
+//! [`names::bound`] in `put_contact` / `put_group`, bodies and attachment
+//! fields as on the live receive path). Nothing here logs, and no error
+//! carries archive content.
+
+use std::collections::HashMap;
+
+use async_trait::async_trait;
+use futures::lock::Mutex;
+use libsignal_core::Aci;
+
+use super::proto;
+use super::state::{ImportCounters, ImportState, clear_state, save_state};
+use super::{BackupError, Frame, FrameIter};
+use crate::CoreError;
+use crate::cdn::cdn_location;
+use crate::model::{
+    AttachmentRef, ContactNames, Conversation, ConversationKind, GroupInfo, Integrity,
+    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, encode_conversation, encode_message,
+};
+use crate::names;
+use crate::receive::{
+    APPLICATION_OCTET_STREAM, DIGEST_LEN, MAX_BLUR_HASH_CHARS, MAX_BODY_BYTES,
+    MAX_CONTENT_TYPE_BYTES, NS_CONV, NS_MSGIDX, get_contact, get_conversation, get_group,
+    group_conversation_id, msg_ns, put_contact, put_conversation, put_group, shorten,
+};
+use crate::store::{EncryptedStore, KvBackend};
+
+/// Records (contacts, groups, conversations, messages) per vault commit.
+pub const IMPORT_BATCH: usize = 200;
+/// Recipients and chats the importer keeps in its id maps; an archive with
+/// more is cut off there (later ones count as invalid).
+pub const MAX_IDS: usize = 200_000;
+
+/// Where the importer writes, and how it shares the vault with the live
+/// receiver.
+#[async_trait(?Send)]
+pub trait ImportVault {
+    type Backend: KvBackend + Clone;
+    fn store(&self) -> &EncryptedStore<Self::Backend>;
+    /// The receiver's lock around read-modify-write of shared records; held
+    /// only around such updates, never across [`Self::commit`].
+    fn persist_lock(&self) -> &Mutex<()>;
+    /// Make the buffered writes durable (a vault commit, through the
+    /// receiver's commit gate).
+    async fn commit(&self) -> Result<(), CoreError>;
+    /// Called once per frame: lets a single-threaded executor run other
+    /// work now and then (the implementation decides how often).
+    async fn pause(&self);
+}
+
+/// What an archive recipient id stands for.
+#[derive(Clone)]
+enum Peer {
+    /// Ourselves (outgoing author, "Note to Self").
+    Me,
+    /// A contact with an ACI (service id string).
+    Contact(String),
+    /// A group: its conversation id (`g:<hex>`).
+    Group(String),
+    /// Release notes: skipped silently.
+    ReleaseNotes,
+    /// Anything we cannot address: contacts without an ACI, distribution
+    /// lists, call links.
+    Unsupported,
+}
+
+/// What an archive chat id stands for.
+#[derive(Clone)]
+enum ChatTarget {
+    Conv {
+        id: String,
+        kind: ConversationKind,
+        /// The peer's service id for direct chats (authors of incoming items).
+        peer: Option<String>,
+    },
+    ReleaseNotes,
+    Unsupported,
+}
+
+enum Outcome {
+    /// A name record (contact, group) written or found up to date.
+    Name,
+    /// A conversation written or found present.
+    Conversation,
+    /// A message written or found present.
+    Message,
+    /// Nothing to write, nothing to count.
+    Silent,
+    Expired,
+    Unsupported,
+    Invalid,
+}
+
+struct Importer<'a, V: ImportVault> {
+    vault: &'a V,
+    me: String,
+    now_server_ms: u64,
+    peers: HashMap<u64, Peer>,
+    chats: HashMap<u64, ChatTarget>,
+    /// Newest message ts per conversation in the current batch.
+    last_ts: HashMap<String, u64>,
+}
+
+fn archive_err(e: BackupError) -> CoreError {
+    // Content-free (see `BackupError`); a terminal "unverified" failure.
+    CoreError::Protocol(e.to_string())
+}
+
+/// Import `frames` (a verified archive) into the vault, continuing after
+/// `state.next_frame`, with `now_server_ms` (Signal server time) deciding
+/// what has already expired. After each committed batch but the last,
+/// `on_progress(done, total)` reports [`progress`] (messages imported so
+/// far; those plus the skipped items). On success `import/state` and the
+/// transfer key are deleted in the last commit and the final counters
+/// returned (the caller reports them as `done`).
+///
+/// Errors: a malformed archive (past its MAC) is `CoreError::Protocol` (end
+/// the transfer); storage errors are returned as they are (the state of the
+/// last committed batch stays for a resume).
+pub async fn import<V: ImportVault>(
+    vault: &V,
+    own_aci: &Aci,
+    frames: FrameIter<'_>,
+    state: &mut ImportState,
+    now_server_ms: u64,
+    on_progress: &dyn Fn(u64, u64),
+) -> Result<ImportCounters, CoreError> {
+    let mut im = Importer {
+        vault,
+        me: own_aci.service_id_string(),
+        now_server_ms,
+        peers: HashMap::new(),
+        chats: HashMap::new(),
+        last_ts: HashMap::new(),
+    };
+    let mut pending = 0usize;
+    for next in frames {
+        vault.pause().await;
+        let (index, frame) = next.map_err(archive_err)?;
+        let Frame::Item(frame) = frame else {
+            continue;
+        };
+        let Some(item) = frame.item else {
+            continue;
+        };
+        let write = index >= state.next_frame;
+        let outcome = im.frame(item, write).await?;
+        if !write {
+            continue;
+        }
+        let c = &mut state.counters;
+        match outcome {
+            Outcome::Name => pending += 1,
+            Outcome::Conversation => {
+                pending += 1;
+                c.conversations += 1;
+            }
+            Outcome::Message => {
+                pending += 1;
+                c.messages += 1;
+            }
+            Outcome::Silent => {}
+            Outcome::Expired => c.skipped_expired += 1,
+            Outcome::Unsupported => c.skipped_unsupported += 1,
+            Outcome::Invalid => c.skipped_invalid += 1,
+        }
+        if pending >= IMPORT_BATCH {
+            state.next_frame = index + 1;
+            im.finish_batch().await?;
+            save_state(vault.store(), state).await?;
+            vault.commit().await?;
+            pending = 0;
+            let (done, total) = progress(&state.counters);
+            on_progress(done, total);
+        }
+    }
+    im.finish_batch().await?;
+    clear_state(vault.store()).await?;
+    vault.commit().await?;
+    Ok(state.counters)
+}
+
+/// `(messages, messages + skipped)`.
+pub fn progress(c: &ImportCounters) -> (u64, u64) {
+    let skipped = c.skipped_expired + c.skipped_unsupported + c.skipped_invalid;
+    (c.messages, c.messages.saturating_add(skipped))
+}
+
+impl<V: ImportVault> Importer<'_, V> {
+    fn store(&self) -> &EncryptedStore<V::Backend> {
+        self.vault.store()
+    }
+
+    /// Map one frame; write its records only if `write` (frames of
+    /// committed batches only refill the id maps). Counters are the
+    /// caller's.
+    async fn frame(&mut self, item: proto::frame::Item, write: bool) -> Result<Outcome, CoreError> {
+        use proto::frame::Item;
+        match item {
+            Item::Recipient(r) => self.recipient(r, write).await,
+            Item::Chat(c) => self.chat(&c, write).await,
+            Item::ChatItem(ci) if write => self.chat_item(ci).await,
+            Item::ChatItem(_) => Ok(Outcome::Silent),
+            // Account settings, sticker packs, call log, notification
+            // profiles, chat folders: nothing signal-web models.
+            Item::Account(_)
+            | Item::InstalledStickerPack(_)
+            | Item::AdHocCall(_)
+            | Item::NotificationProfile(_)
+            | Item::ChatFolder(_)
+            | Item::HiddenStickerPack(_)
+            | Item::FavoriteStickerList(_) => Ok(Outcome::Silent),
+        }
+    }
+
+    async fn recipient(&mut self, r: proto::Recipient, write: bool) -> Result<Outcome, CoreError> {
+        use proto::recipient::Destination;
+        if self.peers.len() >= MAX_IDS && !self.peers.contains_key(&r.id) {
+            return Ok(Outcome::Invalid);
+        }
+        let (peer, outcome) = match r.destination {
+            Some(Destination::Self_(_)) => (Peer::Me, Outcome::Silent),
+            Some(Destination::ReleaseNotes(_)) => (Peer::ReleaseNotes, Outcome::Silent),
+            Some(Destination::Contact(c)) => match aci_of(&c) {
+                Some(aci) => {
+                    let aci = aci.service_id_string();
+                    if write {
+                        self.merge_contact(&aci, &c).await?;
+                    }
+                    (Peer::Contact(aci), Outcome::Name)
+                }
+                // PNI- or phone-number-only contacts: no conversation id
+                // the live path would use.
+                None => (Peer::Unsupported, Outcome::Silent),
+            },
+            Some(Destination::Group(g)) => {
+                let Ok(master_key) = <[u8; 32]>::try_from(g.master_key.as_slice()) else {
+                    self.peers.insert(r.id, Peer::Unsupported);
+                    return Ok(Outcome::Invalid);
+                };
+                let id = group_conversation_id(&master_key);
+                if write {
+                    self.merge_group(&id, master_key, group_title(&g)).await?;
+                }
+                (Peer::Group(id), Outcome::Name)
+            }
+            Some(Destination::DistributionList(_) | Destination::CallLink(_)) | None => {
+                (Peer::Unsupported, Outcome::Silent)
+            }
+        };
+        self.peers.insert(r.id, peer);
+        Ok(outcome)
+    }
+
+    async fn merge_contact(&self, aci: &str, c: &proto::Contact) -> Result<(), CoreError> {
+        let _p = self.vault.persist_lock().lock().await;
+        // A record we cannot read (newer version, damaged) is left alone,
+        // as titles treat it: names never block the import.
+        let Ok(existing) = get_contact(self.store(), aci).await else {
+            return Ok(());
+        };
+        let mut merged = existing.clone().unwrap_or_default();
+        let nickname = c.nickname.as_ref();
+        fill(
+            &mut merged.nickname_given,
+            nickname.map(|n| n.given.as_str()),
+        );
+        fill(
+            &mut merged.nickname_family,
+            nickname.map(|n| n.family.as_str()),
+        );
+        fill(&mut merged.system_given, Some(&c.system_given_name));
+        fill(&mut merged.system_family, Some(&c.system_family_name));
+        fill(&mut merged.profile_given, c.profile_given_name.as_deref());
+        fill(&mut merged.profile_family, c.profile_family_name.as_deref());
+        if merged.e164.as_deref().is_none_or(str::is_empty)
+            && let Some(n) = c.e164.filter(|n| *n != 0)
+        {
+            merged.e164 = Some(format!("+{n}"));
+        }
+        if merged.profile_key.is_none()
+            && let Some(k) = c
+                .profile_key
+                .as_deref()
+                .and_then(|k| <[u8; 32]>::try_from(k).ok())
+        {
+            merged.profile_key = Some(k);
+        }
+        // Bounded as `put_contact` stores it, so an unchanged record (also
+        // one with oversized archive values) is not rewritten.
+        if existing.as_ref().map(bounded_contact) != Some(bounded_contact(&merged)) {
+            put_contact(self.store(), aci, &merged).await?;
+        }
+        Ok(())
+    }
+
+    async fn merge_group(
+        &self,
+        id: &str,
+        master_key: [u8; 32],
+        title: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let _p = self.vault.persist_lock().lock().await;
+        let Ok(existing) = get_group(self.store(), id).await else {
+            return Ok(());
+        };
+        let mut merged = existing.clone().unwrap_or(GroupInfo {
+            title: None,
+            master_key,
+        });
+        fill(&mut merged.title, title);
+        let bounded = |g: &GroupInfo| g.title.as_deref().map(names::bound);
+        if existing.as_ref().map(bounded) != Some(bounded(&merged)) {
+            put_group(self.store(), &merged).await?;
+        }
+        Ok(())
+    }
+
+    async fn chat(&mut self, c: &proto::Chat, write: bool) -> Result<Outcome, CoreError> {
+        if self.chats.len() >= MAX_IDS && !self.chats.contains_key(&c.id) {
+            return Ok(Outcome::Invalid);
+        }
+        let target = match self.peers.get(&c.recipient_id) {
+            Some(Peer::Me) => ChatTarget::Conv {
+                id: self.me.clone(),
+                kind: ConversationKind::Direct,
+                peer: Some(self.me.clone()),
+            },
+            Some(Peer::Contact(aci)) => ChatTarget::Conv {
+                id: aci.clone(),
+                kind: ConversationKind::Direct,
+                peer: Some(aci.clone()),
+            },
+            Some(Peer::Group(id)) => ChatTarget::Conv {
+                id: id.clone(),
+                kind: ConversationKind::Group,
+                peer: None,
+            },
+            Some(Peer::ReleaseNotes) => ChatTarget::ReleaseNotes,
+            Some(Peer::Unsupported) => ChatTarget::Unsupported,
+            None => {
+                self.chats.insert(c.id, ChatTarget::Unsupported);
+                return Ok(Outcome::Invalid);
+            }
+        };
+        let outcome = match &target {
+            ChatTarget::Conv { id, kind, .. } => {
+                if write {
+                    self.create_conversation(id, *kind).await?;
+                }
+                Outcome::Conversation
+            }
+            ChatTarget::ReleaseNotes | ChatTarget::Unsupported => Outcome::Silent,
+        };
+        self.chats.insert(c.id, target);
+        Ok(outcome)
+    }
+
+    /// Store the conversation if it does not exist yet (its `title` is the
+    /// fallback; the UI computes the shown one from the name records).
+    async fn create_conversation(&self, id: &str, kind: ConversationKind) -> Result<(), CoreError> {
+        let title = match kind {
+            ConversationKind::Direct => {
+                let contact = get_contact(self.store(), id).await.ok().flatten();
+                contact
+                    .as_ref()
+                    .and_then(names::contact_name)
+                    .unwrap_or_else(|| id.to_owned())
+            }
+            ConversationKind::Group => {
+                let group = get_group(self.store(), id).await.ok().flatten();
+                names::group_title(group.as_ref(), id)
+            }
+        };
+        let c = Conversation {
+            id: id.to_owned(),
+            kind,
+            title,
+            last_ts: 0,
+            unread: 0,
+            auto_keep: false,
+        };
+        self.store()
+            .put_encoded_if_absent(NS_CONV, id, &encode_conversation(&c)?)
+            .await?;
+        Ok(())
+    }
+
+    async fn chat_item(&mut self, ci: proto::ChatItem) -> Result<Outcome, CoreError> {
+        use proto::chat_item::{DirectionalDetails, Item};
+        let Some(target) = self.chats.get(&ci.chat_id).cloned() else {
+            return Ok(Outcome::Invalid);
+        };
+        let (conv_id, kind, peer) = match target {
+            ChatTarget::Conv { id, kind, peer } => (id, kind, peer),
+            ChatTarget::ReleaseNotes => return Ok(Outcome::Silent),
+            ChatTarget::Unsupported => return Ok(Outcome::Unsupported),
+        };
+        let sm = match ci.item {
+            Some(Item::StandardMessage(sm)) => sm,
+            // Everything else (and unknown future item types) is not shown.
+            _ => return Ok(Outcome::Unsupported),
+        };
+        if ci.date_sent == 0 {
+            return Ok(Outcome::Invalid);
+        }
+        let (outgoing, sender, status, received_ts) = match &ci.directional_details {
+            Some(DirectionalDetails::Incoming(d)) => {
+                let Some(Peer::Contact(author)) = self.peers.get(&ci.author_id) else {
+                    return Ok(Outcome::Invalid);
+                };
+                // A direct chat's incoming messages come from its peer.
+                if kind == ConversationKind::Direct && peer.as_deref() != Some(author.as_str()) {
+                    return Ok(Outcome::Invalid);
+                }
+                let status = if d.read {
+                    MessageStatus::Read
+                } else {
+                    MessageStatus::Received
+                };
+                let received = if d.date_received == 0 {
+                    ci.date_sent
+                } else {
+                    d.date_received
+                };
+                (false, author.clone(), status, received)
+            }
+            Some(DirectionalDetails::Outgoing(d)) => {
+                if !matches!(self.peers.get(&ci.author_id), Some(Peer::Me)) {
+                    return Ok(Outcome::Invalid);
+                }
+                (
+                    true,
+                    self.me.clone(),
+                    send_status(&d.send_status),
+                    ci.date_sent,
+                )
+            }
+            Some(DirectionalDetails::Directionless(_)) | None => return Ok(Outcome::Invalid),
+        };
+        let expires_in_ms = ci.expires_in_ms.filter(|t| *t > 0);
+        let expires_at = match (expires_in_ms, ci.expire_start_date.filter(|s| *s > 0)) {
+            (Some(t), Some(start)) => Some(start.saturating_add(t)),
+            _ => None,
+        };
+        if expires_at.is_some_and(|at| at <= self.now_server_ms) {
+            return Ok(Outcome::Expired);
+        }
+        let Some((body, attachments)) = payload(sm) else {
+            return Ok(Outcome::Invalid);
+        };
+        let message = Message {
+            id: format!("{sender}.{}", ci.date_sent),
+            conv_id: conv_id.clone(),
+            sender,
+            ts: ci.date_sent,
+            body,
+            outgoing,
+            status,
+            received_ts,
+            attachments,
+            expires_in_ms,
+            expires_at,
+        };
+        // As the live path: index first, message last (its presence means
+        // "stored"). Both put-if-absent: a stored message is never replaced.
+        self.store()
+            .put_if_absent(NS_MSGIDX, &message.id, &conv_id)
+            .await?;
+        self.store()
+            .put_encoded_if_absent(&msg_ns(&conv_id), &message.id, &encode_message(&message)?)
+            .await?;
+        let ts = self.last_ts.entry(conv_id).or_insert(0);
+        *ts = (*ts).max(message.ts);
+        Ok(Outcome::Message)
+    }
+
+    /// Raise `last_ts` of the conversations this batch wrote to.
+    async fn finish_batch(&mut self) -> Result<(), CoreError> {
+        let updates: Vec<(String, u64)> = self.last_ts.drain().collect();
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let _p = self.vault.persist_lock().lock().await;
+        for (id, ts) in updates {
+            if let Some(mut c) = get_conversation(self.store(), &id).await?
+                && c.last_ts < ts
+            {
+                c.last_ts = ts;
+                put_conversation(self.store(), &c).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The contact's ACI, if it has a valid one.
+fn aci_of(c: &proto::Contact) -> Option<Aci> {
+    let bytes: [u8; 16] = c.aci.as_deref()?.try_into().ok()?;
+    Some(Aci::from_uuid_bytes(bytes))
+}
+
+/// `snapshot.title` of a group.
+fn group_title(g: &proto::Group) -> Option<&str> {
+    use proto::group::group_attribute_blob::Content;
+    match g.snapshot.as_ref()?.title.as_ref()?.content.as_ref()? {
+        Content::Title(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// Fill an empty `dst` with a non-blank `src`; never replace a value.
+fn fill(dst: &mut Option<String>, src: Option<&str>) {
+    if dst.as_deref().is_some_and(|d| !d.trim().is_empty()) {
+        return;
+    }
+    if let Some(s) = src.filter(|s| !s.trim().is_empty()) {
+        *dst = Some(s.to_owned());
+    }
+}
+
+/// The name fields as `put_contact` stores them, and the profile key.
+fn bounded_contact(c: &ContactNames) -> (Vec<Option<String>>, Option<[u8; 32]>) {
+    let f = |v: &Option<String>| v.as_deref().map(names::bound);
+    (
+        vec![
+            f(&c.nickname_given),
+            f(&c.nickname_family),
+            f(&c.system_given),
+            f(&c.system_family),
+            f(&c.profile_given),
+            f(&c.profile_family),
+            f(&c.e164),
+        ],
+        c.profile_key,
+    )
+}
+
+/// The best delivery state over all recipients: read (or viewed) >
+/// delivered > sent; only failures (and pending/skipped) → failed if any
+/// failed, else sent. No statuses (Note to Self) → sent.
+fn send_status(statuses: &[proto::SendStatus]) -> MessageStatus {
+    use proto::send_status::DeliveryStatus as D;
+    let mut best: Option<MessageStatus> = None;
+    let mut failed = false;
+    for s in statuses {
+        let st = match s.delivery_status {
+            Some(D::Read(_) | D::Viewed(_)) => MessageStatus::Read,
+            Some(D::Delivered(_)) => MessageStatus::Delivered,
+            Some(D::Sent(_)) => MessageStatus::Sent,
+            Some(D::Failed(_)) => {
+                failed = true;
+                continue;
+            }
+            Some(D::Pending(_) | D::Skipped(_)) | None => continue,
+        };
+        best = Some(match best {
+            Some(b) if !b.is_upgrade(st) => b,
+            _ => st,
+        });
+    }
+    match best {
+        Some(b) => b,
+        None if failed => MessageStatus::Failed,
+        None => MessageStatus::Sent,
+    }
+}
+
+/// Body and attachments of a standard message, or `None` if it has neither.
+/// The body is bounded like a live one (over [`MAX_BODY_BYTES`]: shortened
+/// with the "text shortened" marker; the full text is the `longText`
+/// attachment, kept as an attachment like the live path does). At most
+/// [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments; quotes, link previews,
+/// reactions and body ranges are dropped.
+fn payload(sm: proto::StandardMessage) -> Option<(String, Vec<AttachmentRef>)> {
+    let body = sm.text.map(|t| t.body).unwrap_or_default();
+    let body = if body.len() > MAX_BODY_BYTES {
+        shorten(&body)
+    } else {
+        body
+    };
+    let pointers = sm
+        .attachments
+        .iter()
+        .filter_map(|a| a.pointer.as_ref().map(|p| (p, flags(a.flag))))
+        .chain(sm.long_text.as_ref().map(|p| (p, 0)));
+    let attachments: Vec<AttachmentRef> = pointers
+        .take(MAX_ATTACHMENTS_PER_MESSAGE)
+        .map(|(p, f)| attachment(p, f))
+        .collect();
+    if body.is_empty() && attachments.is_empty() {
+        return None;
+    }
+    Some((body, attachments))
+}
+
+/// `MessageAttachment.Flag` → `AttachmentPointer.flags` bits (voice 1,
+/// borderless 2, gif 8).
+fn flags(flag: i32) -> u32 {
+    use proto::message_attachment::Flag;
+    match Flag::try_from(flag) {
+        Ok(Flag::VoiceMessage) => 1,
+        Ok(Flag::Borderless) => 2,
+        Ok(Flag::Gif) => 8,
+        _ => 0,
+    }
+}
+
+/// An archive `FilePointer` as an [`AttachmentRef`]. With a usable transit
+/// locator (64-byte key, CDN 0/2/3 locator, 32-byte plaintext hash or
+/// encrypted digest) it can be opened like a live one; otherwise it is
+/// kept without a locator ([`AttachmentRef::is_unavailable`]): shown, not
+/// downloadable. Strings are bounded as on the live path.
+fn attachment(p: &proto::FilePointer, flags: u32) -> AttachmentRef {
+    let mut r = AttachmentRef {
+        cdn_number: 0,
+        cdn_id: None,
+        cdn_key: None,
+        key: [0; 64],
+        integrity: Integrity::EncryptedDigest(vec![]),
+        size: p.locator_info.as_ref().map_or(0, |l| l.size),
+        content_type: match p.content_type.as_deref() {
+            Some(t) if !t.is_empty() && t.len() <= MAX_CONTENT_TYPE_BYTES => t.to_owned(),
+            _ => APPLICATION_OCTET_STREAM.into(),
+        },
+        file_name: bounded(p.file_name.as_deref()),
+        width: p.width.unwrap_or(0),
+        height: p.height.unwrap_or(0),
+        blur_hash: p
+            .blur_hash
+            .as_ref()
+            .filter(|s| !s.is_empty() && s.chars().count() <= MAX_BLUR_HASH_CHARS)
+            .cloned(),
+        caption: bounded(p.caption.as_deref()),
+        upload_ts: 0,
+        flags,
+    };
+    if let Some(l) = &p.locator_info {
+        locate(&mut r, l);
+    }
+    r
+}
+
+fn bounded(s: Option<&str>) -> Option<String> {
+    s.filter(|s| !s.is_empty() && s.len() <= MAX_BODY_BYTES)
+        .map(str::to_owned)
+}
+
+/// Set the transit locator, key and integrity of `r` from `l`, all or
+/// nothing.
+fn locate(r: &mut AttachmentRef, l: &proto::file_pointer::LocatorInfo) {
+    use proto::file_pointer::locator_info::IntegrityCheck;
+    let (Some(cdn_key), Some(cdn_number)) = (l.transit_cdn_key.as_deref(), l.transit_cdn_number)
+    else {
+        return;
+    };
+    let Ok(key) = <[u8; 64]>::try_from(l.key.as_slice()) else {
+        return;
+    };
+    let integrity = match &l.integrity_check {
+        Some(IntegrityCheck::PlaintextHash(h)) if h.len() == DIGEST_LEN => {
+            Integrity::PlaintextHash(h.clone())
+        }
+        Some(IntegrityCheck::EncryptedDigest(d)) if d.len() == DIGEST_LEN => {
+            Integrity::EncryptedDigest(d.clone())
+        }
+        _ => return,
+    };
+    let mut located = AttachmentRef {
+        cdn_number,
+        cdn_id: None,
+        cdn_key: None,
+        key,
+        integrity,
+        size: r.size,
+        content_type: std::mem::take(&mut r.content_type),
+        file_name: r.file_name.take(),
+        width: r.width,
+        height: r.height,
+        blur_hash: r.blur_hash.take(),
+        caption: r.caption.take(),
+        upload_ts: l.transit_tier_upload_timestamp.unwrap_or(0),
+        flags: r.flags,
+    };
+    // CDN 0 locators are numeric ids, CDN 2/3 ones keys.
+    if cdn_number == 0 {
+        located.cdn_id = cdn_key.parse().ok();
+    } else {
+        located.cdn_key = Some(cdn_key.to_owned());
+    }
+    if cdn_location(&located).is_ok() {
+        *r = located;
+    } else {
+        // Give the metadata back; stay without a locator.
+        r.content_type = std::mem::take(&mut located.content_type);
+        r.file_name = located.file_name.take();
+        r.blur_hash = located.blur_hash.take();
+        r.caption = located.caption.take();
+    }
+}
+
+#[cfg(test)]
+#[path = "import_tests.rs"]
+pub(crate) mod tests;

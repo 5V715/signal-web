@@ -105,7 +105,7 @@ const DEDUPE_PRUNE_INTERVAL_MS: u64 = 60 * 60 * 1000;
 /// Desktop `MAX_MESSAGE_BODY_BYTE_LENGTH`: longer bodies are dropped
 /// (`isBodyTooLong`), or shortened when the message has a valid attachment
 /// (see [`TRUNCATED_MARKER`]); long text arrives as an attachment.
-const MAX_BODY_BYTES: usize = 2048;
+pub(crate) const MAX_BODY_BYTES: usize = 2048;
 
 /// Appended to a body over [`MAX_BODY_BYTES`] that arrives with a valid
 /// attachment; the shortened body including it stays within the limit.
@@ -117,16 +117,16 @@ const VIEW_ONCE_MARKER: &str = "View-once media — open it on your phone";
 /// Attachment pointer strings: a longer content type drops the pointer; a
 /// longer blur hash is ignored. File name and caption share the body limit
 /// ([`MAX_BODY_BYTES`]) and are dropped (not truncated) when longer.
-const MAX_CONTENT_TYPE_BYTES: usize = 255;
+pub(crate) const MAX_CONTENT_TYPE_BYTES: usize = 255;
 /// See [`MAX_CONTENT_TYPE_BYTES`].
-const MAX_BLUR_HASH_CHARS: usize = 64;
+pub(crate) const MAX_BLUR_HASH_CHARS: usize = 64;
 /// Content type of a pointer without one (Desktop `processAttachment`).
-const APPLICATION_OCTET_STREAM: &str = "application/octet-stream";
+pub(crate) const APPLICATION_OCTET_STREAM: &str = "application/octet-stream";
 /// SHA-256 of the encrypted blob (signal-facts §1.3).
-const DIGEST_LEN: usize = 32;
+pub(crate) const DIGEST_LEN: usize = 32;
 
 pub(crate) const NS_CONV: &str = "conv";
-const NS_MSGIDX: &str = "msgidx";
+pub(crate) const NS_MSGIDX: &str = "msgidx";
 const NS_DEDUPE: &str = "dedupe";
 const NS_PENDING: &str = "pending";
 pub(crate) const NS_UNPROCESSED: &str = "unprocessed";
@@ -595,6 +595,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// The PNI identity lock (pre-key maintenance writes the PNI stores).
     pub(crate) fn pni_lock(&self) -> &Mutex<()> {
         &self.pni_lock
+    }
+
+    /// The lock around read-modify-write updates of shared records
+    /// (conversations); the history importer takes it too. Never hold it
+    /// across [`Self::commit`].
+    pub(crate) fn persist_lock(&self) -> &Mutex<()> {
+        &self.persist_lock
     }
 
     /// Make all buffered writes durable (a vault commit), waiting for any
@@ -1362,7 +1369,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
 
 /// Cut `body` at a char boundary so that it plus [`TRUNCATED_MARKER`] fits
 /// in [`MAX_BODY_BYTES`], and append the marker.
-fn shorten(body: &str) -> String {
+pub(crate) fn shorten(body: &str) -> String {
     shorten_to(body, MAX_BODY_BYTES)
 }
 

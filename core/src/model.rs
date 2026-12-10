@@ -193,6 +193,16 @@ impl Drop for AttachmentRef {
     }
 }
 
+impl AttachmentRef {
+    /// Whether the pointer has no CDN locator at all: an attachment from a
+    /// transferred history whose media were not available (no transit
+    /// locator in the archive). Opening one fails with "gone", without a
+    /// download. Live pointers always have a locator.
+    pub fn is_unavailable(&self) -> bool {
+        self.cdn_id.is_none() && self.cdn_key.is_none()
+    }
+}
+
 impl fmt::Debug for AttachmentRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AttachmentRef")

@@ -2944,8 +2944,13 @@ fn resume_after_reload_uses_stored_locator() {
     let client = reopen(&mut pool, &e);
     // Locked: the state stayed for the resume.
     assert!(import_state(&mut pool, &client).is_some());
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
     let (sink, events) = events_sink();
     let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // A resumed import needs Signal server time from the connection.
+    push_timestamp(&push_tx, SERVER_NOW);
     pool.run_until_stalled();
 
     assert_eq!(
@@ -2964,14 +2969,181 @@ fn resume_after_reload_uses_stored_locator() {
         .collect();
     assert_eq!(
         phases,
-        vec![json!("downloading"), json!("verifying"), json!("done")]
+        vec![
+            json!("downloading"),
+            json!("verifying"),
+            json!("importing"),
+            json!("done")
+        ]
     );
-    // Until the importer exists, done clears the state and the key.
+    // Done: the importer's last commit deleted the state and the key.
     assert!(import_state(&mut pool, &client).is_none());
     assert_eq!(stored_backup_key(&mut pool, &client), None);
     let status = client.history_status();
     assert!(!status.running);
     assert_eq!(status.progress.unwrap().phase, HistoryPhase::Done);
+    pool.run_until(client.lock());
+}
+
+/// `PUT /api/v1/queue/empty` with `X-Signal-Timestamp: ts` (Signal-Server
+/// stamps every push).
+fn push_timestamp(tx: &mpsc::UnboundedSender<WebSocketRequestMessage>, ts: u64) {
+    tx.unbounded_send(WebSocketRequestMessage {
+        verb: Some("PUT".into()),
+        path: Some("/api/v1/queue/empty".into()),
+        body: None,
+        headers: vec![format!("X-Signal-Timestamp:{ts}")],
+        id: Some(ts),
+    })
+    .unwrap();
+}
+
+/// An archive for `phone` (under [`BACKUP_KEY`]) with `frames`.
+fn archive_with(phone: &Phone, frames: &[crate::backup::Frame]) -> Vec<u8> {
+    let keys = crate::backup::derive_keys(&BACKUP_KEY, &phone.aci).unwrap();
+    crate::backup::tests::make_archive(&keys, frames)
+}
+
+#[test]
+fn fresh_import_uses_transfer_server_time() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    // The local clock (T0) is behind Signal's (SERVER_NOW): a timer that
+    // ran out between the two has expired.
+    const { assert!(T0 + 60_000 < SERVER_NOW) };
+    let mut frames = fx::header();
+    frames.push(fx::from_bob(T0 - 5_000, "from the archive"));
+    frames.push(fx::timed_from_bob(T0 - 4_000, T0 - 4_000, 64_000));
+    frames.push(fx::media_from_bob(T0 - 3_000));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "done", "done": 2, "total": 3, "detail": null})
+    );
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    let bob = fx::sid(fx::BOB);
+    let convs: Value =
+        serde_json::from_str(&pool.run_until(client.conversations()).unwrap()).unwrap();
+    let titles: Vec<&str> = convs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["title"].as_str().unwrap())
+        .collect();
+    assert!(titles.contains(&"Bob"), "{titles:?}");
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&bob, u64::MAX, 10)).unwrap())
+            .unwrap();
+    let bodies: Vec<&str> = msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        bodies,
+        vec!["from the archive", ""],
+        "the timed one expired"
+    );
+
+    // Media without a locator: "gone" without any download.
+    let cdn_before = w.cdn_paths.borrow().len();
+    let opened = pool.run_until(client.open_attachment(&format!("{bob}.{}", T0 - 3_000), 0));
+    assert_eq!(opened.err(), Some(AttachmentFailure::Gone));
+    assert_eq!(w.cdn_paths.borrow().len(), cdn_before);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn resumed_import_waits_for_server_time() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let phone = link_and_lock_mid_download(&mut pool, &e);
+    // While locked, the local clock jumps ten years ahead: it must not
+    // decide what has expired.
+    e.clock.advance(10 * 365 * 24 * 3_600_000);
+    let mut frames = fx::header();
+    // Running until SERVER_NOW + 1 h: kept.
+    frames.push(fx::timed_from_bob(
+        SERVER_NOW - 10_000,
+        SERVER_NOW - 10_000,
+        3_600_000,
+    ));
+    // Ran out before SERVER_NOW: skipped.
+    frames.push(fx::timed_from_bob(
+        SERVER_NOW - 20_000,
+        SERVER_NOW - 20_000,
+        10_000,
+    ));
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let client = reopen(&mut pool, &e);
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    // No server timestamp yet: the import waits, nothing written.
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "importing");
+    assert!(client.history_status().running);
+    let bob = fx::sid(fx::BOB);
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&bob, u64::MAX, 10)).unwrap())
+            .unwrap();
+    assert_eq!(msgs, json!([]));
+    assert!(import_state(&mut pool, &client).is_some());
+
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "done", "done": 1, "total": 2, "detail": null})
+    );
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&bob, u64::MAX, 10)).unwrap())
+            .unwrap();
+    assert_eq!(msgs.as_array().unwrap().len(), 1);
+    assert!(import_state(&mut pool, &client).is_none());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn malformed_archive_after_mac_ends_unverified() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    // MAC-valid, but the frame stream is not gzip.
+    let keys = crate::backup::derive_keys(&BACKUP_KEY, &phone.aci).unwrap();
+    let archive = crate::backup::tests::seal(&keys, b"not a gzip stream");
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/attachments/{ARCHIVE_KEY}"), (200, archive));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert_eq!(last["detail"], "unverified");
+    assert!(import_state(&mut pool, &client).is_none());
     pool.run_until(client.lock());
 }
 
