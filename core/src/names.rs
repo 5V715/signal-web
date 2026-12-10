@@ -76,8 +76,9 @@ pub fn group_title(info: Option<&GroupInfo>, conv_id: &str) -> String {
 }
 
 /// The title shown for `c`: the name from its record (`contact` for direct,
-/// `group` for group conversations), else the stored title (bounded), else
-/// the shortened id.
+/// `group` for group conversations), else the stored title (bounded) unless
+/// it is just the conversation id (stored for a direct chat with no name and
+/// no phone number), else the shortened id.
 pub fn conversation_title(
     c: &Conversation,
     contact: Option<&ContactNames>,
@@ -88,7 +89,7 @@ pub fn conversation_title(
         ConversationKind::Group => group.and_then(group_name),
     };
     named
-        .or_else(|| full_name(Some(&c.title), None))
+        .or_else(|| full_name(Some(&c.title), None).filter(|t| *t != c.id))
         .unwrap_or_else(|| match c.kind {
             ConversationKind::Direct => display_name(None, &c.id),
             ConversationKind::Group => group_title(None, &c.id),
@@ -230,6 +231,15 @@ mod tests {
         assert_eq!(conversation_title(&conv, Some(&c), None), "Pro");
         conv.title = "\u{0007}".into();
         assert_eq!(conversation_title(&conv, None, None), "11111111");
+        // A stored title that is just the id (no name, no phone number at
+        // creation) loses to the shortened id.
+        conv.title = ACI.into();
+        assert_eq!(conversation_title(&conv, None, None), "11111111");
+        let pni = format!("PNI:{ACI}");
+        conv.id = pni.clone();
+        conv.title = pni;
+        assert_eq!(conversation_title(&conv, None, None), "11111111");
+        conv.id = ACI.into();
 
         let gid = format!("g:{}", "cd".repeat(32));
         let mut g = Conversation {

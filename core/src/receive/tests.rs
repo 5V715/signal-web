@@ -353,7 +353,10 @@ fn text_message_creates_conversation_and_message() {
             unread: 1,
             auto_keep: false,
         };
-        assert_eq!(conv_updates(&ev), vec![conv.clone()]);
+        // Stored with the id as fallback title; shown as the shortened id.
+        let mut shown = conv.clone();
+        shown.title = a.aci().chars().take(8).collect();
+        assert_eq!(conv_updates(&ev), vec![shown]);
         assert_eq!(us.conversation(&a.aci()).await, Some(conv));
         assert_eq!(us.messages(&a.aci()).await, vec![expected]);
 
@@ -2103,5 +2106,117 @@ fn new_conversation_title_and_events_use_name_records() {
             us.conversation(&a.aci()).await.unwrap().title,
             "Legacy Name"
         );
+    });
+}
+
+#[test]
+fn bad_name_records_fall_back_and_never_block() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let gid = group_conversation_id(&[0x42; 32]);
+        put_conversation(
+            &us.store,
+            &Conversation {
+                id: gid.clone(),
+                kind: ConversationKind::Group,
+                title: format!("Group {}", &gid[2..10]),
+                last_ts: 1,
+                unread: 0,
+                auto_keep: false,
+            },
+        )
+        .await
+        .unwrap();
+        // Garbage, then a valid-looking record with an unknown version tag.
+        let mut v1 = ContactNames::default();
+        v1.system_given = Some("Alice".into());
+        let mut tag2 = crate::model::encode_contact(&v1).unwrap().to_vec();
+        tag2[0] = 2;
+        let g = GroupInfo {
+            title: Some("Team".into()),
+            master_key: [0x42; 32],
+        };
+        let mut gtag2 = crate::model::encode_group(&g).unwrap().to_vec();
+        gtag2[0] = 2;
+        let bad: [(Vec<u8>, Vec<u8>); 2] = [(vec![0xff; 40], vec![0xff; 40]), (tag2, gtag2)];
+        for (i, (contact, group)) in bad.into_iter().enumerate() {
+            us.store
+                .put_encoded(NS_CONTACT, &a.aci(), &contact)
+                .await
+                .unwrap();
+            us.store.put_encoded(NS_GROUP, &gid, &group).await.unwrap();
+            assert!(get_contact(&us.store, &a.aci()).await.is_err());
+            assert!(get_group(&us.store, &gid).await.is_err());
+
+            let ts = T0 + i as u64;
+            let ev = rx
+                .handle(&send(&a, &us, &text("hi", ts), ts).await, ts)
+                .await
+                .expect("a bad name record does not block receiving");
+            let conv = ev
+                .iter()
+                .find_map(|e| match e {
+                    Event::ConversationUpdated { conversation } => Some(conversation.clone()),
+                    _ => None,
+                })
+                .expect("conversation event");
+            let short: String = a.aci().chars().take(8).collect();
+            assert_eq!(conv.title, short, "fallback: shortened id");
+            assert_eq!(us.messages(&a.aci()).await.len(), i + 1);
+
+            let mut listed = list_titled_conversations(&us.store)
+                .await
+                .expect("a bad name record does not block listing");
+            listed.sort_by_key(|c| c.last_ts);
+            assert_eq!(listed[0].title, format!("Group {}", &gid[2..10]));
+            assert_eq!(listed[1].title, short);
+        }
+    });
+}
+
+#[test]
+fn name_records_are_bounded_when_stored() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let long = format!("\u{0007}{}", "x".repeat(10_000));
+        let mut c = ContactNames::default();
+        c.nickname_given = Some(long.clone());
+        c.nickname_family = Some(long.clone());
+        c.system_given = Some(long.clone());
+        c.system_family = Some(long.clone());
+        c.profile_given = Some(long.clone());
+        c.profile_family = Some(long.clone());
+        c.e164 = Some(long.clone());
+        c.profile_key = Some([7; 32]);
+        put_contact(&store, "aci", &c).await.unwrap();
+        let got = get_contact(&store, "aci").await.unwrap().unwrap();
+        let bounded = Some("x".repeat(256));
+        for f in [
+            &got.nickname_given,
+            &got.nickname_family,
+            &got.system_given,
+            &got.system_family,
+            &got.profile_given,
+            &got.profile_family,
+            &got.e164,
+        ] {
+            assert_eq!(f, &bounded);
+        }
+        assert_eq!(got.profile_key, Some([7; 32]));
+
+        let g = GroupInfo {
+            title: Some(long),
+            master_key: [9; 32],
+        };
+        put_group(&store, &g).await.unwrap();
+        let got = get_group(&store, &group_conversation_id(&[9; 32]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.title, bounded);
+        assert_eq!(got.master_key, [9; 32]);
     });
 }

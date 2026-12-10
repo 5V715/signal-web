@@ -1376,7 +1376,7 @@ where
             .map_err(|_| KeepFailure::Network)?;
         // The title the UI sees; reading it cannot undo the committed change.
         let conv = match self.store() {
-            Ok(store) => titled(&store, conv.clone()).await.unwrap_or(conv),
+            Ok(store) => titled(&store, conv).await,
             Err(_) => conv,
         };
         let sink = self.inner.sink.borrow().clone();

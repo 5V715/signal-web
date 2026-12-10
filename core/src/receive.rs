@@ -205,15 +205,29 @@ pub async fn get_contact<B: KvBackend + Clone>(
     store.get_with(NS_CONTACT, aci, decode_contact).await
 }
 
-/// Store `c` (as `V1`) for contact `aci`. Callers bound the strings
-/// ([`names::bound`]).
+/// Store `c` (as `V1`) for contact `aci`, every name field bounded
+/// ([`names::bound`]) first.
 pub async fn put_contact<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     aci: &str,
     c: &ContactNames,
 ) -> Result<(), CoreError> {
+    let mut b = c.clone();
+    for f in [
+        &mut b.nickname_given,
+        &mut b.nickname_family,
+        &mut b.system_given,
+        &mut b.system_family,
+        &mut b.profile_given,
+        &mut b.profile_family,
+        &mut b.e164,
+    ] {
+        if let Some(v) = f.as_mut() {
+            *v = names::bound(v);
+        }
+    }
     store
-        .put_encoded(NS_CONTACT, aci, &encode_contact(c)?)
+        .put_encoded(NS_CONTACT, aci, &encode_contact(&b)?)
         .await
 }
 
@@ -232,35 +246,45 @@ pub async fn get_group<B: KvBackend + Clone>(
 }
 
 /// Store `g` (as `V1`) under its conversation id
-/// ([`group_conversation_id`] of its master key). Callers bound the title.
+/// ([`group_conversation_id`] of its master key), the title bounded
+/// ([`names::bound`]) first.
 pub async fn put_group<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     g: &GroupInfo,
 ) -> Result<(), CoreError> {
+    let mut b = g.clone();
+    if let Some(t) = b.title.as_mut() {
+        *t = names::bound(t);
+    }
     store
         .put_encoded(
             NS_GROUP,
-            &group_conversation_id(&g.master_key),
-            &encode_group(g)?,
+            &group_conversation_id(&b.master_key),
+            &encode_group(&b)?,
         )
         .await
 }
 
 /// `c` with the title the UI sees ([`names::conversation_title`] from its
-/// name record). The stored conversation is not touched.
+/// name record). The stored conversation is not touched. Titles are display
+/// only: a name record that cannot be read (store error, corrupt record,
+/// unknown version) counts as absent, so it never blocks receiving or
+/// listing.
 pub(crate) async fn titled<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     mut c: Conversation,
-) -> Result<Conversation, CoreError> {
+) -> Conversation {
     c.title = match c.kind {
         ConversationKind::Direct => {
-            names::conversation_title(&c, get_contact(store, &c.id).await?.as_ref(), None)
+            let contact = get_contact(store, &c.id).await.ok().flatten();
+            names::conversation_title(&c, contact.as_ref(), None)
         }
         ConversationKind::Group => {
-            names::conversation_title(&c, None, get_group(store, &c.id).await?.as_ref())
+            let group = get_group(store, &c.id).await.ok().flatten();
+            names::conversation_title(&c, None, group.as_ref())
         }
     };
-    Ok(c)
+    c
 }
 
 /// All stored conversations (unordered) with the titles the UI sees
@@ -270,7 +294,7 @@ pub(crate) async fn list_titled_conversations<B: KvBackend + Clone>(
 ) -> Result<Vec<Conversation>, CoreError> {
     let mut out = vec![];
     for c in list_conversations(store).await? {
-        out.push(titled(store, c).await?);
+        out.push(titled(store, c).await);
     }
     Ok(out)
 }
@@ -1200,13 +1224,17 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// computed one, [`titled`]).
     async fn title(&self, target: &Target) -> Result<String, CoreError> {
         Ok(match target.kind {
+            // A name record that cannot be read counts as absent (as in
+            // `titled`).
             ConversationKind::Group => {
-                let info = get_group(&self.store, &target.id).await?;
+                let info = get_group(&self.store, &target.id).await.ok().flatten();
                 names::group_title(info.as_ref(), &target.id)
             }
             ConversationKind::Direct => {
                 match get_contact(&self.store, &target.id)
-                    .await?
+                    .await
+                    .ok()
+                    .flatten()
                     .as_ref()
                     .and_then(names::contact_name)
                 {
@@ -1266,7 +1294,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 message: MessageView::from(&message),
             },
             Event::ConversationUpdated {
-                conversation: titled(&self.store, conv).await?,
+                conversation: titled(&self.store, conv).await,
             },
         ])
     }
@@ -1326,7 +1354,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 message: message_view(&self.store, &msg).await?,
             },
             Event::ConversationUpdated {
-                conversation: titled(&self.store, conv).await?,
+                conversation: titled(&self.store, conv).await,
             },
         ])
     }
