@@ -38,18 +38,19 @@
 //! `import/state` exists → download its locator again; else the account
 //! still has a key and `import/requested` (written at link time) exists →
 //! wait for the archive (`transfer_archive` long polls on a separate
-//! authenticated socket, up to 1 h; any failure past the deadline counts as
-//! no history); a key without that marker is stale and silently deleted.
+//! authenticated socket, up to 1 h of Signal server time, never the browser
+//! clock; any failure past that deadline counts as no history); a key
+//! without that marker is stale and silently deleted.
 //! On an archive, save `import/state` and
 //! commit it, then download. The archive is held in worker memory only
 //! (capped at [`MAX_ARCHIVE_BYTES`]), its MAC verified, then handed to the
 //! importer ([`crate::backup::import`]; batched, resumable after the last
 //! committed batch). The MAC pass and the import yield to the event loop
-//! every `PACE_MS`. What has already expired is decided by Signal server
-//! time: the `transfer_archive` answer's timestamp, or on a resumed import
-//! the first `X-Signal-Timestamp` of the connection, from a push or a
-//! response such as the 30 s keepalive (`ServerTime`;
-//! the import waits for it, it never uses the local clock). No history,
+//! every `PACE_MS`. What has already expired is decided by fresh Signal
+//! server time from `ServerTime` (validated `X-Signal-Timestamp`s of the
+//! `transfer_archive` answers and of the connection: pushes and responses
+//! such as the 30 s keepalive); the import waits for it, it never uses the
+//! local clock. No history,
 //! relink, CDN expiry, a failed verification (or a malformed frame stream)
 //! or [`Client::skip_history`] delete the state and the key
 //! ([`crate::backup::state::clear_state`]); network and storage failures
@@ -2757,8 +2758,7 @@ where
             self.history_step(HistoryPhase::Failed, 0, 0, Some(HistoryDetail::NoHistory));
             return;
         }
-        let server_ms = Cell::new(None);
-        let job = self.history_steps(s, &skip, &server_ms);
+        let job = self.history_steps(s, &skip);
         // Storage or network trouble: the vault state stays, the next
         // session resumes.
         if let Some(Err(_)) = unless_stopped(job, &skip).await {
@@ -2766,12 +2766,7 @@ where
         }
     }
 
-    async fn history_steps(
-        &self,
-        s: &Session<B>,
-        skip: &Signal,
-        server_ms: &Cell<Option<u64>>,
-    ) -> Result<(), CoreError> {
+    async fn history_steps(&self, s: &Session<B>, skip: &Signal) -> Result<(), CoreError> {
         let store = self.store()?;
         let resumed = load_state(&store).await?;
         let state = match resumed {
@@ -2795,7 +2790,7 @@ where
                 drop(store);
                 // `total`: the longest wait (ms), for the UI's "up to N min".
                 self.history_step(HistoryPhase::Waiting, 0, WAIT_MS, None);
-                match self.wait_archive(s, skip, server_ms).await? {
+                match self.wait_archive(s, skip).await? {
                     TransferOutcome::Archive { cdn, key: cdn_key } => {
                         let state = ImportState::new(&key, cdn, cdn_key);
                         drop(key);
@@ -2862,15 +2857,14 @@ where
             drop(archive);
             return self.end_history(Some(HistoryDetail::Unverified)).await;
         };
-        self.import_archive(s, state, frames, server_ms.get(), &pacer)
-            .await
+        self.import_archive(s, state, frames, &pacer).await
     }
 
     /// Import the verified archive's `frames` (see [`crate::backup::import`]),
-    /// continuing after `state.next_frame`. Expiry is decided by Signal
-    /// server time: the transfer poll's timestamp (`now_server_ms`), or on a
-    /// resumed import a fresh timestamp of this connection (waited for;
-    /// never the local clock). Reports `importing` after each batch and
+    /// continuing after `state.next_frame`. Expiry is decided by fresh,
+    /// validated Signal server time ([`ServerTime`]: the transfer polls' and
+    /// this connection's timestamps; waited for if none is fresh; never the
+    /// local clock). Reports `importing` after each batch and
     /// `done` (messages / messages + skipped) at the end; the importer's
     /// last commit deletes the state and the key. A malformed archive ends
     /// the transfer as unverified; storage errors keep the state.
@@ -2879,15 +2873,11 @@ where
         s: &Session<B>,
         mut state: ImportState,
         frames: FrameIter<'_>,
-        now_server_ms: Option<u64>,
         pacer: &Pacer<'_, C>,
     ) -> Result<(), CoreError> {
         let (done, total) = import::progress(&state.counters);
         self.history_step(HistoryPhase::Importing, done, total, None);
-        let now = match now_server_ms {
-            Some(t) => t,
-            None => self.server_offset_ms.wait_now_ms(&self.clock).await,
-        };
+        let now = self.server_offset_ms.wait_now_ms(&self.clock).await;
         let vault = LiveVault {
             inner: self,
             session: s,
@@ -2927,27 +2917,33 @@ where
     }
 
     /// Poll `transfer_archive` on a fresh authenticated socket; a failed
-    /// socket is replaced (with backoff) until the deadline.
+    /// socket is replaced (with backoff) until the wait's deadline passes by
+    /// Signal server time ([`wait_for_archive`]; the browser clock never
+    /// ends the wait, since that deletes the key).
     async fn wait_archive(
         &self,
         s: &Session<B>,
         skip: &Signal,
-        server_ms: &Cell<Option<u64>>,
     ) -> Result<TransferOutcome, CoreError> {
-        let deadline = self.clock.now_ms().saturating_add(WAIT_MS);
+        let deadline = Cell::new(None);
         let mut backoff = Backoff::new();
         loop {
             let headers = auth_headers(&s.account);
-            let clock = &self.clock;
+            let (clock, server, deadline) = (&self.clock, &*self.server_offset_ms, &deadline);
             let r = self
                 .with_chat(CHAT_PATH, &headers, |chat| async move {
-                    wait_for_archive(&chat, clock, deadline, skip, server_ms).await
+                    wait_for_archive(&chat, clock, server, deadline, skip).await
                 })
                 .await;
+            let over = deadline
+                .get()
+                .zip(self.server_offset_ms.fresh_now_ms(self.clock.now_ms()))
+                .is_some_and(|(d, now)| now >= d);
             match r {
-                // Past the deadline every failure means "no archive came",
-                // as the deadline check itself does (the key is cleared).
-                Err(_) if self.clock.now_ms() >= deadline => {
+                // Past the deadline (server time) every failure means "no
+                // archive came", as the deadline check itself does (the key
+                // is cleared).
+                Err(_) if over => {
                     return Ok(TransferOutcome::NoHistory);
                 }
                 Err(CoreError::Network(_)) => {

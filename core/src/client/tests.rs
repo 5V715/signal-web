@@ -95,6 +95,9 @@ struct World {
     /// Answers to `GET /v1/devices/transfer_archive?…`, in order: (status,
     /// body). When none is left, the request is held (a long poll).
     transfer: RefCell<std::collections::VecDeque<(u16, Vec<u8>)>>,
+    /// `X-Signal-Timestamp` of transfer-archive answers (default
+    /// [`SERVER_NOW`]).
+    transfer_ts: Cell<Option<u64>>,
     /// When set, `GET /v1/keepalive` answers 200 with this
     /// `X-Signal-Timestamp` (Signal-Server stamps every response).
     keepalive_ts: Cell<Option<u64>>,
@@ -209,7 +212,8 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
         };
         let mut m = response(id, status, body);
         if let Some(r) = m.response.as_mut() {
-            r.headers = vec![format!("X-Signal-Timestamp:{SERVER_NOW}")];
+            let ts = w.transfer_ts.get().unwrap_or(SERVER_NOW);
+            r.headers = vec![format!("X-Signal-Timestamp:{ts}")];
         }
         s.send_msg(m);
         return;
@@ -2697,34 +2701,36 @@ fn history_events(events: &RefCell<Vec<Value>>) -> Vec<Value> {
         .collect()
 }
 
-/// Run [`wait_for_archive`] on an authenticated socket of `client`.
+/// Run [`wait_for_archive`] on an authenticated socket of `client`, with
+/// `deadline` (server time) and the client's server time.
 async fn wait_on(
     client: &C,
     clock: &FakeClock,
-    deadline_ms: u64,
+    deadline: &Cell<Option<u64>>,
     skip: &Signal,
-    server: &Cell<Option<u64>>,
 ) -> Result<TransferOutcome, CoreError> {
     let s = client.session().unwrap();
     let headers = auth_headers(&s.account);
+    let server = client.inner.server_offset_ms.clone();
     client
         .inner
         .with_chat(CHAT_PATH, &headers, |chat| async move {
-            wait_for_archive(&chat, clock, deadline_ms, skip, server).await
+            wait_for_archive(&chat, clock, &server, deadline, skip).await
         })
         .await
 }
 
+/// [`wait_on`] with no deadline yet; returns the result and the server
+/// time the client knows afterwards.
 fn run_wait(
     pool: &mut LocalPool,
     e: &Env,
     client: &C,
 ) -> (Result<TransferOutcome, CoreError>, Option<u64>) {
     let skip = Signal::default();
-    let server = Cell::new(None);
-    let deadline = e.clock.now_ms() + 3_600_000;
-    let r = pool.run_until(wait_on(client, &e.clock, deadline, &skip, &server));
-    (r, server.get())
+    let deadline = Cell::new(None);
+    let r = pool.run_until(wait_on(client, &e.clock, &deadline, &skip));
+    (r, client.inner.server_offset_ms.now_ms(e.clock.now_ms()))
 }
 
 #[test]
@@ -2775,9 +2781,11 @@ fn wait_timeout_never_passes_the_deadline() {
     let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
     e.world.transfer.borrow_mut().push_back(locator());
     let skip = Signal::default();
-    let server = Cell::new(None);
-    let deadline = e.clock.now_ms() + 42_500;
-    let r = pool.run_until(wait_on(&client, &e.clock, deadline, &skip, &server));
+    // Server time known (and fresh); the deadline 42.5 s ahead of it.
+    let server = client.inner.server_offset_ms.clone();
+    assert!(server.observe(SERVER_NOW, e.clock.now_ms()));
+    let deadline = Cell::new(Some(SERVER_NOW + 42_500));
+    let r = pool.run_until(wait_on(&client, &e.clock, &deadline, &skip));
     assert!(matches!(r, Ok(TransferOutcome::Archive { .. })));
     assert_eq!(
         e.world
@@ -2787,7 +2795,8 @@ fn wait_timeout_never_passes_the_deadline() {
     );
     // Past the deadline: no history, no request.
     let n = e.world.requests.borrow().len();
-    let r = pool.run_until(wait_on(&client, &e.clock, e.clock.now_ms(), &skip, &server));
+    let deadline = Cell::new(Some(SERVER_NOW));
+    let r = pool.run_until(wait_on(&client, &e.clock, &deadline, &skip));
     assert_eq!(r.unwrap(), TransferOutcome::NoHistory);
     assert_eq!(e.world.requests.borrow().len(), n);
 }
@@ -2854,9 +2863,8 @@ fn wait_skip_ends_early() {
     );
     pool.spawner()
         .spawn_local(async move {
-            let server = Cell::new(None);
-            let deadline = clock.now_ms() + 3_600_000;
-            *r.borrow_mut() = Some(wait_on(&c, &clock, deadline, &k, &server).await);
+            let deadline = Cell::new(None);
+            *r.borrow_mut() = Some(wait_on(&c, &clock, &deadline, &k).await);
         })
         .unwrap();
     pool.run_until_stalled();
@@ -3400,23 +3408,121 @@ fn stale_key_without_marker_is_cleared_without_a_wait() {
     pool.run_until(client.lock());
 }
 
+/// I2: the browser clock jumping two hours ahead mid-wait never ends the
+/// wait (that would delete the key): the unanswered poll times out locally,
+/// a new socket polls again. Only Signal server time past the deadline
+/// (first fresh server time + `WAIT_MS`) ends it as "no history".
 #[test]
-fn network_error_past_the_deadline_is_no_history() {
+fn wait_deadline_is_server_time_not_the_browser_clock() {
+    use crate::backup::transfer::WAIT_MS;
     let (mut pool, e) = env();
+    let w = e.world.clone();
     let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
-    // The poll stays unanswered; the whole wait time passes at once, so the
-    // poll's request timeout (a network error) arrives after the deadline.
+    // The first poll answers 204 at SERVER_NOW (the deadline is set from
+    // it); the second stays open.
+    w.transfer.borrow_mut().push_back((204, vec![]));
     let (sink, events) = events_sink();
     let _done = spawn_run(&pool, client.connect(sink).unwrap());
     pool.run_until_stalled();
-    assert_eq!(e.world.requests_to("GET", TRANSFER_PATH).len(), 1);
-    e.clock.advance(crate::backup::transfer::WAIT_MS + 60_000);
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 2);
+
+    // The browser clock jumps 2 h: the open poll times out locally.
+    e.clock.advance(2 * 3_600_000);
     pool.run_until_stalled();
+    // Reconnect backoff (local timers only delay, never decide).
+    for _ in 0..5 {
+        e.clock.advance(60_000);
+        pool.run_until_stalled();
+    }
+    let still_waiting = |events: &RefCell<Vec<Value>>| {
+        !history_events(events)
+            .iter()
+            .any(|e| e["phase"] == "failed" || e["phase"] == "done")
+    };
+    assert!(still_waiting(&events), "{:?}", history_events(&events));
+    assert!(client.history_status().running);
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+    assert!(history_marker(&mut pool, &client));
+    let polls = w.requests_to("GET", TRANSFER_PATH).len();
+    assert!(polls >= 3, "polled again after the jump: {polls}");
+
+    // Server time 10 min on: still waiting; the poll asks for at most the
+    // 50 min left.
+    w.transfer_ts.set(Some(SERVER_NOW + 600_000));
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    // Answer the open poll (a fresh socket poll picks up the queue).
+    e.clock.advance(400_000);
+    pool.run_until_stalled();
+    for _ in 0..5 {
+        e.clock.advance(60_000);
+        pool.run_until_stalled();
+    }
+    assert!(still_waiting(&events), "{:?}", history_events(&events));
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+
+    // Server time past the deadline: no history, key cleared.
+    w.transfer_ts.set(Some(SERVER_NOW + WAIT_MS));
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    for _ in 0..10 {
+        e.clock.advance(400_000);
+        pool.run_until_stalled();
+        if !still_waiting(&events) {
+            break;
+        }
+    }
     let last = history_events(&events).pop().unwrap();
     assert_eq!(last["phase"], "failed");
     assert_eq!(last["detail"], "no_history");
     assert_eq!(stored_backup_key(&mut pool, &client), None);
     assert!(!history_marker(&mut pool, &client));
+    pool.run_until(client.lock());
+}
+
+/// M1: an implausible `X-Signal-Timestamp` on the transfer answer (here
+/// past 2100) is not taken as server time for the import's expiry: the
+/// import waits for validated, fresh server time, and a timer still
+/// running then is kept.
+#[test]
+fn implausible_transfer_timestamp_is_not_import_time() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let mut frames = fx::header();
+    // Running until SERVER_NOW + 1 h.
+    frames.push(fx::timed_from_bob(
+        SERVER_NOW - 10_000,
+        SERVER_NOW - 10_000,
+        3_600_000,
+    ));
+    w.transfer_ts.set(Some(5_000_000_000_000));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // Not taken: the import waits for server time.
+    assert_eq!(history_events(&events).pop().unwrap()["phase"], "importing");
+    assert_eq!(client.inner.server_offset_ms.offset_ms(), None);
+
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "done", "done": 1, "total": 1, "detail": null})
+    );
+    let bob = fx::sid(fx::BOB);
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&bob, u64::MAX, 10)).unwrap())
+            .unwrap();
+    assert_eq!(msgs.as_array().unwrap().len(), 1, "not expired");
     pool.run_until(client.lock());
 }
 
