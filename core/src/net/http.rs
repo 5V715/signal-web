@@ -329,8 +329,10 @@ impl ResponseParser {
     /// `other` as usual. A declared Content-Length over the cap still fails
     /// on the head; one within it is reserved in full before the body
     /// arrives, so the buffer never grows by doubling (peak memory = body).
-    /// A reservation the allocator refuses counts as too large
-    /// ([`Self::body_too_large`]), never an abort. Bytes past the declared
+    /// A chunked body reserves room for each chunk as its size line arrives
+    /// (at most doubling, never past the cap). A reservation the allocator
+    /// refuses counts as too large ([`Self::body_too_large`]), never an
+    /// abort. Bytes past the declared
     /// length are a [`CoreError::Protocol`], refused before they are
     /// appended (the buffer never outgrows its reservation).
     pub fn for_large_body(success: u64, other: u64) -> Self {
@@ -544,6 +546,23 @@ impl ResponseParser {
                     if total.is_none_or(|t| t > self.limit) {
                         self.too_large = Some(resp.status);
                         return Err(err("body too large"));
+                    }
+                    // Large body: make room for the whole chunk now, at
+                    // most doubling and never past the cap; a refused
+                    // allocation is "too large" (never an abort), and the
+                    // data below never reallocates.
+                    if self.reserve && size > 0 {
+                        let len = resp.body.len();
+                        let needed = len + size as usize; // <= limit (checked above)
+                        if needed > resp.body.capacity() {
+                            let cap = usize::try_from(self.limit).unwrap_or(usize::MAX);
+                            let target =
+                                needed.max(resp.body.capacity().saturating_mul(2)).min(cap);
+                            if !try_reserve(&mut resp.body, target - len) {
+                                self.too_large = Some(resp.status);
+                                return Err(err("body too large for memory"));
+                            }
+                        }
                     }
                     *phase = if size == 0 {
                         Chunk::Trailers { lines: 0, bytes: 0 }

@@ -466,3 +466,34 @@ fn large_body_surplus_is_rejected_without_growing() {
     let r = p.push(b"def").unwrap().expect("complete");
     assert_eq!(r.body, b"abcdef");
 }
+
+/// R1 (chunked): a legitimate chunked large body still parses, and its
+/// buffer never grows past the body cap (no doubling past it).
+#[test]
+fn large_chunked_body_never_outgrows_its_cap() {
+    let mut p = ResponseParser::for_large_body(1000, 64 * 1024);
+    p.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .unwrap();
+    for _ in 0..3 {
+        let mut piece = b"12c\r\n".to_vec(); // 300
+        piece.extend_from_slice(&[7; 300]);
+        piece.extend_from_slice(b"\r\n");
+        assert!(p.push(&piece).unwrap().is_none());
+    }
+    let r = p.push(b"0\r\n\r\n").unwrap().expect("complete");
+    assert_eq!(r.body, vec![7; 900]);
+    assert!(r.body.capacity() <= 1000, "capacity {}", r.body.capacity());
+}
+
+/// R1 (chunked): a chunk whose memory cannot be reserved is "too large",
+/// not an abort.
+#[test]
+fn large_chunked_reservation_failure_is_too_large() {
+    let mut p = ResponseParser::for_large_body(MAX_LARGE_BODY_BYTES, 64 * 1024);
+    p.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .unwrap();
+    let _fail = super::FailReserve::set();
+    let e = p.push(b"10\r\n").unwrap_err();
+    assert!(e.to_string().contains("too large"), "{e}");
+    assert_eq!(p.body_too_large(), Some(200));
+}
