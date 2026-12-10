@@ -1,6 +1,7 @@
 # signal-web: history import at link time (M3 history)
 
-Status: approved in chat by the owner (2026-12-10, "go on"); builder check pending.
+Status: approved in chat by the owner (2026-12-10, "go on"); builder check done and
+answered (owner decisions O1, O2; Claude's calls C1, C2).
 Addendum to `2026-12-03-media-names-history-design.md` (sections "History", "History
 import (M3)", "Decisions after the builder check", "Order of work" step 5). Where this
 document is more specific, it wins; everything else there still holds. Protocol facts:
@@ -36,10 +37,9 @@ retention.
 
 ## Non-goals
 
-- Storage-service names, retention, disappearing-timer sweeps (later steps; retention is
-  off by default, so the base design's retention watermark is implemented with
-  retention, not here. Messages whose disappearing timer has already run out at import
-  time are skipped now, since that needs no retention setting).
+- Storage-service names and retention (later steps; retention is off by default, so the
+  base design's retention watermark is implemented with retention, not here).
+  Disappearing timers ARE in scope now (see "Decisions after the builder check").
 - Chat items signal-web cannot render today (calls, payments, stickers, polls, story
   replies, group-change updates beyond a plain notice): they are skipped and counted
   ("N items not shown"). Builder lists the mapping.
@@ -118,8 +118,50 @@ names and retention; names from the archive cover existing chats.
 7. **Reset signal-web data:** settings action with typed confirmation; deletes all
    signal-web namespaces in the vault (and the session), then compaction is requested
    as in the base design; the user then links again.
-8. **Key hygiene:** `ephemeralBackupKey` and derived keys zeroized after the import or
-   on cancel; never persisted.
+8. **Key hygiene:** see decision O1 below (kept only in the encrypted vault while an
+   import is unfinished; zeroized and deleted on completion or cancel).
+
+## Decisions after the builder check
+
+Owner decisions (2026-12-10):
+
+- **O1. Resume keeps the transfer key in the vault until done.** The
+  `ephemeralBackupKey` (already stored today in the encrypted account record,
+  `core/src/client.rs` `StoredAccount`) and the archive locator `{cdn, key}` from
+  `transfer_archive` are stored **only in the encrypted phone vault** while an import is
+  unfinished, so a reload resumes (re-download, re-verify HMAC, continue after the last
+  committed frame). On completion or cancel both are deleted from the vault and zeroized
+  in memory; the derived `MessageBackupKey` is never stored. If the CDN object is gone
+  (transit expiry) on resume, the import ends with "history no longer available" and the
+  stored key is deleted.
+- **O2. Disappearing messages: import them and build the timer sweep now.** Messages
+  get `expires_in_ms` and, once the timer has started, `expires_at` (archive
+  `expireStartDate` + `expiresInMs`; live: start on read on any device / own read sync,
+  outgoing at send time, per the base design). Already expired at import → skipped and
+  counted. A sweep deletes expired messages (live and imported) together with their
+  `msgidx` entry, attachment references and kept media, using **Signal server time** from
+  the chat connection, not the browser clock, as the base design requires for retention.
+  Runs at session start and on a timer while connected. The "deleted" wording in the UI
+  follows the base design (gone from the vault and replicas after the next compaction).
+
+Claude's calls (owner can override):
+
+- **C1. Name records are defined now, versioned, for reuse by the later names step:**
+  `contact/<aci>` (nickname given/family, system given/family name, profile given/family
+  name, `profileKey`), `group/<groupId>` (title, `masterKey`, member count if cheap).
+  Conversation titles are **computed when shown**, not stored, so imported, live and
+  later storage-service updates all show up without rewriting conversations.
+  Precedence (Signal's own order): nickname > system name > profile name > phone number
+  > shortened id; groups: title > shortened id. Archive values are written; the later
+  storage-service step overwrites with newer data. The existing plain-string `contact`
+  records from M1/M2a are read as a legacy layout (record versioning already supports
+  this) and are gone after the owner's reset anyway.
+- **C2. Reset is local only:** it deletes all signal-web namespaces in the vault and the
+  local session/account state; it does not call Signal to remove the device. The UI then
+  tells the user to remove the old "signal-web" entry under Linked devices on the phone.
+  No `CompactWhenIdle` in this step (that vault-wide change stays with retention): the
+  UI says old data leaves the vault and replicas "at the vault's next compaction".
+  Same wording for the timer sweep.
 
 ## Left to the builder
 
