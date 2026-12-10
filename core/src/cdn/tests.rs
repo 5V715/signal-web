@@ -513,3 +513,110 @@ fn archive_download_reports_received_bytes() {
     assert!(seen.windows(2).all(|w| w[0] < w[1]), "increasing: {seen:?}");
     assert_eq!(*seen.last().unwrap(), total);
 }
+
+/// Starts an archive download (cap `crate::backup::MAX_ARCHIVE_BYTES`)
+/// against a server that answers with `head` and then sends only what the
+/// test feeds.
+#[allow(clippy::type_complexity)]
+fn archive_stalling(
+    head: Vec<u8>,
+) -> (
+    LocalPool,
+    FakeClock,
+    futures::channel::mpsc::UnboundedSender<Vec<u8>>,
+    Rc<RefCell<Option<Result<Download, CoreError>>>>,
+) {
+    let host = "cdn3.signal.org";
+    let pki = make_pki(host);
+    let pool = LocalPool::new();
+    let sp = pool.spawner();
+    let (c, s) = pipe();
+    let (feed_tx, mut feed_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+    let pki2 = pki.clone();
+    sp.spawn_local(async move {
+        use futures::StreamExt;
+        let mut s = FakeServer::new(&pki2, s);
+        s.read_http_head().await;
+        s.write_plain(&head);
+        while let Some(bytes) = feed_rx.next().await {
+            s.write_plain(&bytes);
+        }
+    })
+    .unwrap();
+    let clock = FakeClock::default();
+    let out: Rc<RefCell<Option<Result<Download, CoreError>>>> = Rc::default();
+    let (out2, clock2) = (out.clone(), clock.clone());
+    sp.spawn_local(async move {
+        let factory = FakeFactory {
+            pipe: RefCell::new(Some(c)),
+            opened: Rc::default(),
+        };
+        let r = download_archive_with_roots(
+            &factory,
+            &clock2,
+            3,
+            "abc_DEF-123",
+            crate::backup::MAX_ARCHIVE_BYTES,
+            Roots::Custom(vec![pki.ca_der.clone()]),
+            &|_| {},
+        )
+        .await;
+        *out2.borrow_mut() = Some(r);
+    })
+    .unwrap();
+    (pool, clock, feed_tx, out)
+}
+
+fn head_of(len: u64) -> Vec<u8> {
+    format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").into_bytes()
+}
+
+/// I1: a 200 MiB archive (over the 100 MiB attachment cap) is downloaded,
+/// not refused as too large.
+#[test]
+fn archive_head_of_200_mib_is_not_too_large() {
+    let (mut pool, _clock, feed, out) = archive_stalling(head_of(200 * 1024 * 1024));
+    pool.run_until_stalled();
+    assert!(out.borrow().is_none(), "{:?}", out.borrow());
+    feed.unbounded_send(vec![1; 1000]).unwrap();
+    pool.run_until_stalled();
+    assert!(out.borrow().is_none(), "{:?}", out.borrow());
+}
+
+/// I1: over `MAX_ARCHIVE_BYTES` the head alone ends the download as
+/// `TooLarge`, before any body byte.
+#[test]
+fn archive_head_over_512_mib_is_too_large_before_the_body() {
+    let (mut pool, _clock, _feed, out) =
+        archive_stalling(head_of(crate::backup::MAX_ARCHIVE_BYTES + 1));
+    pool.run_until_stalled();
+    assert_eq!(
+        out.borrow_mut().take().unwrap().unwrap(),
+        Download::TooLarge
+    );
+}
+
+/// I1: a large archive on a slow but moving link (one piece every 20 s) is
+/// not cut off after a fixed half hour; its deadline scales with its
+/// declared length (256 kbit/s), and only past that does it time out.
+#[test]
+fn slow_archive_download_gets_a_deadline_scaled_by_its_length() {
+    let len: u64 = 100 * 1024 * 1024;
+    let deadline = archive_deadline_ms(len);
+    assert!(deadline > 60 * 60_000, "{deadline}");
+    let (mut pool, clock, feed, out) = archive_stalling(head_of(len));
+    pool.run_until_stalled();
+    let mut elapsed = 0;
+    while elapsed + 20_000 <= deadline {
+        assert!(out.borrow().is_none(), "ended at {elapsed} ms");
+        clock.advance(20_000);
+        elapsed += 20_000;
+        feed.unbounded_send(vec![0; 1024]).unwrap();
+        pool.run_until_stalled();
+    }
+    assert!(out.borrow().is_none(), "ended at {elapsed} ms");
+    clock.advance(20_000);
+    feed.unbounded_send(vec![0; 1024]).unwrap();
+    pool.run_until_stalled();
+    expect_timeout(&out, "download timed out");
+}

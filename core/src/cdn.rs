@@ -21,6 +21,13 @@
 //! three from the pointer via [`cdn_location`]. A stalled CDN or relay cannot
 //! hang a download: no bytes for [`IDLE_TIMEOUT_MS`] or a total time over
 //! [`DOWNLOAD_TIMEOUT_MS`] is a [`CoreError::Network`].
+//!
+//! History archives ([`download_archive`]) may be larger than any attachment
+//! (up to [`crate::backup::MAX_ARCHIVE_BYTES`]): their 200 body is parsed
+//! with [`ResponseParser::for_large_body`] (the declared length is reserved
+//! once, so memory peaks at the archive size), and their deadline scales
+//! with the declared length ([`archive_deadline_ms`]): a slow but moving link
+//! is never cut off by a fixed total time.
 
 use crate::CoreError;
 use crate::chat::{Clock, Transport};
@@ -36,9 +43,18 @@ pub const CDN_HOSTS: [&str; 3] = ["cdn.signal.org", "cdn2.signal.org", "cdn3.sig
 pub const DOWNLOAD_TIMEOUT_MS: u64 = 120_000;
 /// Longest wait for the next bytes from the tunnel.
 pub const IDLE_TIMEOUT_MS: u64 = 30_000;
-/// Deadline for a whole history archive download (up to
-/// [`crate::backup::MAX_ARCHIVE_BYTES`]; the idle timeout still applies).
-pub const ARCHIVE_DOWNLOAD_TIMEOUT_MS: u64 = 30 * 60_000;
+/// Time for connecting and the response head of a history archive, and the
+/// fixed part of its deadline ([`archive_deadline_ms`]).
+pub const ARCHIVE_DOWNLOAD_BASE_MS: u64 = 10 * 60_000;
+/// The slowest link an archive download must still finish on: 256 kbit/s.
+pub const ARCHIVE_MIN_BYTES_PER_S: u64 = 256_000 / 8;
+
+/// Deadline (ms from the start) of a history archive download whose body
+/// is `len` bytes: [`ARCHIVE_DOWNLOAD_BASE_MS`] plus `len` at
+/// [`ARCHIVE_MIN_BYTES_PER_S`]. The idle timeout still applies.
+pub fn archive_deadline_ms(len: u64) -> u64 {
+    ARCHIVE_DOWNLOAD_BASE_MS.saturating_add(len.saturating_mul(1000) / ARCHIVE_MIN_BYTES_PER_S)
+}
 /// Largest `cdnKey` accepted (the server issues 20-character keys).
 const MAX_CDN_KEY_LEN: usize = 256;
 /// Body cap for non-2xx answers (their bodies are read, then discarded).
@@ -144,10 +160,11 @@ pub async fn download_archive<F: TransportFactory, C: Clock>(
             host,
             path: &path,
             cdn_number: cdn,
+            archive: true,
         },
         max_bytes,
         roots,
-        ARCHIVE_DOWNLOAD_TIMEOUT_MS,
+        archive_deadline_ms(max_bytes),
         on_bytes,
     )
     .await
@@ -172,10 +189,11 @@ pub(crate) async fn download_archive_with_roots<F: TransportFactory, C: Clock>(
             host,
             path: &path,
             cdn_number: cdn,
+            archive: true,
         },
         max_bytes,
         roots,
-        ARCHIVE_DOWNLOAD_TIMEOUT_MS,
+        archive_deadline_ms(max_bytes),
         on_bytes,
     )
     .await
@@ -200,6 +218,7 @@ pub async fn download<F: TransportFactory, C: Clock>(
             host,
             path: &path,
             cdn_number: r.cdn_number,
+            archive: false,
         },
         max_bytes,
         roots,
@@ -226,6 +245,7 @@ pub(crate) async fn download_with_roots<F: TransportFactory, C: Clock>(
             host,
             path: &path,
             cdn_number: r.cdn_number,
+            archive: false,
         },
         max_bytes,
         roots,
@@ -236,14 +256,17 @@ pub(crate) async fn download_with_roots<F: TransportFactory, C: Clock>(
 }
 
 /// Where one download goes: host, path and the cdn number (which decides
-/// whether a 403 means "gone").
+/// whether a 403 means "gone"); `archive`: a history archive (large body,
+/// deadline scaled by its declared length).
 struct Target<'a> {
     host: &'static str,
     path: &'a str,
     cdn_number: u32,
+    archive: bool,
 }
 
-/// Races the download against the overall deadline `total_ms`.
+/// Races the download against the overall deadline `total_ms` (for an
+/// archive the ceiling; its own deadline follows from the declared length).
 async fn download_timed<F: TransportFactory, C: Clock>(
     factory: &F,
     clock: &C,
@@ -282,7 +305,9 @@ async fn download_inner<F: TransportFactory, C: Clock>(
         host,
         path,
         cdn_number,
+        archive,
     } = target;
+    let started = clock.now_ms();
     let request = Request {
         method: "GET".into(),
         path: path.into(),
@@ -297,8 +322,30 @@ async fn download_inner<F: TransportFactory, C: Clock>(
     let mut tls = TlsStream::new(host, roots)?;
     tls.write_app(&request)?;
     let transport = factory.open(host).await?;
-    let mut parser = ResponseParser::with_body_limits(max_bytes, ERROR_BODY_LIMIT);
-    let resp = match read_response(&mut tls, &transport, clock, &mut parser, on_bytes).await {
+    let mut parser = if archive {
+        ResponseParser::for_large_body(max_bytes, ERROR_BODY_LIMIT)
+    } else {
+        ResponseParser::with_body_limits(max_bytes, ERROR_BODY_LIMIT)
+    };
+    // An archive's own deadline, once its length is declared.
+    let deadline = |p: &ResponseParser| {
+        if archive {
+            p.declared_len()
+                .map(|n| started.saturating_add(archive_deadline_ms(n)))
+        } else {
+            None
+        }
+    };
+    let resp = match read_response(
+        &mut tls,
+        &transport,
+        clock,
+        &mut parser,
+        on_bytes,
+        &deadline,
+    )
+    .await
+    {
         Ok(resp) => resp,
         // A 200 over the cap is the blob's fault, not the network's.
         Err(_) if parser.body_too_large() == Some(200) => return Ok(Download::TooLarge),
@@ -324,12 +371,16 @@ async fn recv_idle<T: Transport, C: Clock>(
     }
 }
 
+/// Read one response. `deadline(parser)` may name a local clock time (ms)
+/// past which arriving bytes end the download as timed out (a stall ends it
+/// through the idle timeout).
 async fn read_response<T: Transport, C: Clock>(
     tls: &mut TlsStream,
     transport: &T,
     clock: &C,
     parser: &mut ResponseParser,
     on_bytes: &dyn Fn(u64),
+    deadline: &dyn Fn(&ResponseParser) -> Option<u64>,
 ) -> Result<Response, CoreError> {
     let mut received: u64 = 0;
     loop {
@@ -357,6 +408,9 @@ async fn read_response<T: Transport, C: Clock>(
             on_bytes(received);
             if let Some(r) = parser.push(&plain)? {
                 return Ok(r);
+            }
+            if deadline(parser).is_some_and(|d| clock.now_ms() > d) {
+                return Err(net("download timed out"));
             }
         }
         if tls.is_closed() {

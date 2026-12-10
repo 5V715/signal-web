@@ -144,6 +144,7 @@ export const HISTORY_FAILED_TEXT: Readonly<Record<NonNullable<HistoryProgress["d
   relink: "Your phone asked to link again.",
   expired: "History is no longer available.",
   unverified: "History could not be verified and was not imported.",
+  too_large: "History is too large for this browser.",
   none: "History import paused. It continues when you're online again.",
 };
 

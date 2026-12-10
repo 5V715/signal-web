@@ -1186,6 +1186,7 @@ test("history_texts_per_phase", () => {
   assert.equal(R.historyText(HP("failed", 0, 0, "relink")), "Your phone asked to link again.");
   assert.equal(R.historyText(HP("failed", 0, 0, "expired")), "History is no longer available.");
   assert.equal(R.historyText(HP("failed", 0, 0, "unverified")), "History could not be verified and was not imported.");
+  assert.equal(R.historyText(HP("failed", 0, 0, "too_large")), "History is too large for this browser.");
   assert.equal(R.historyText(HP("failed")), "History import paused. It continues when you're online again.");
 });
 

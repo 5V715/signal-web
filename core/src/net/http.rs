@@ -12,6 +12,9 @@ pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 pub const MAX_HEADERS: usize = 100;
 /// Maximum body size (Content-Length, or total of all chunks).
 pub const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
+/// Hard ceiling for the 2xx body of a parser made with
+/// [`ResponseParser::for_large_body`] (the history archive).
+pub const MAX_LARGE_BODY_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum length of a chunk-size line (hex digits plus extensions).
 const MAX_CHUNK_LINE: usize = 1024;
 /// Maximum hex digits in a chunk size.
@@ -133,6 +136,11 @@ pub struct ResponseParser {
     limit: u64,
     /// Status of a response whose declared body passed its cap.
     too_large: Option<u16>,
+    /// Reserve the whole declared Content-Length at once (large bodies: no
+    /// doubling reallocations, so the peak stays at the body size).
+    reserve: bool,
+    /// The Content-Length of the response being parsed, once its head is.
+    declared: Option<u64>,
 }
 
 impl Default for ResponseParser {
@@ -270,7 +278,28 @@ impl ResponseParser {
             other_limit: other.min(MAX_BODY_BYTES),
             limit: 0,
             too_large: None,
+            reserve: false,
+            declared: None,
         }
+    }
+
+    /// A parser for one large 2xx body (the history archive): `success` is
+    /// clamped to [`MAX_LARGE_BODY_BYTES`] instead of [`MAX_BODY_BYTES`],
+    /// `other` as usual. A declared Content-Length over the cap still fails
+    /// on the head; one within it is reserved in full before the body
+    /// arrives, so the buffer never grows by doubling (peak memory = body).
+    pub fn for_large_body(success: u64, other: u64) -> Self {
+        Self {
+            success_limit: success.min(MAX_LARGE_BODY_BYTES),
+            reserve: true,
+            ..Self::with_body_limits(0, other)
+        }
+    }
+
+    /// The Content-Length of the response, once its head was parsed (`None`
+    /// for chunked or before the head).
+    pub fn declared_len(&self) -> Option<u64> {
+        self.declared
     }
 
     /// The status of the response if parsing failed because its body
@@ -338,7 +367,13 @@ impl ResponseParser {
                             (_, Framing::None) => {
                                 return Err(err("close-delimited body unsupported"));
                             }
-                            (_, Framing::Length(len)) => State::Body { resp, len },
+                            (_, Framing::Length(len)) => {
+                                if self.reserve {
+                                    // Within the cap (checked on the head).
+                                    self.buf.reserve_exact(len.saturating_sub(self.buf.len()));
+                                }
+                                State::Body { resp, len }
+                            }
                             (_, Framing::Chunked) => State::Chunked {
                                 resp,
                                 phase: Chunk::Size,
@@ -405,6 +440,9 @@ impl ResponseParser {
             self.other_limit
         };
         let fr = framing(&resp, self.limit, &mut self.too_large)?;
+        if let Framing::Length(n) = fr {
+            self.declared = Some(n as u64);
+        }
         Ok(Some((resp, fr)))
     }
 

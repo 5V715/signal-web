@@ -90,6 +90,8 @@ struct World {
     cdn_paths: RefCell<Vec<String>>,
     /// Runs whenever the client opens a CDN transport.
     cdn_open_hook: RefCell<Option<Box<dyn Fn()>>>,
+    /// Raw CDN answers by request path (sent as they are, before `cdn`).
+    cdn_raw: RefCell<HashMap<String, Vec<u8>>>,
     /// Answers to `GET /v1/devices/transfer_archive?…`, in order: (status,
     /// body). When none is left, the request is held (a long poll).
     transfer: RefCell<std::collections::VecDeque<(u16, Vec<u8>)>>,
@@ -326,6 +328,13 @@ async fn cdn_server(w: Rc<World>, mut s: FakeServer) {
     }
     let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
     w.cdn_paths.borrow_mut().push(path.clone());
+    let raw = w.cdn_raw.borrow().get(&path).cloned();
+    if let Some(raw) = raw {
+        s.write_plain(&raw);
+        // Keep the tunnel open until the client goes.
+        while s.fill().await {}
+        return;
+    }
     let (status, body) = w.cdn.borrow().get(&path).cloned().unwrap_or((404, vec![]));
     let mut resp = format!(
         "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n",
@@ -4099,5 +4108,35 @@ fn import_emits_conversations_per_batch() {
             .iter()
             .any(|e| e["type"] == "historyProgress" && e["phase"] == "importing")
     );
+    pool.run_until(client.lock());
+}
+
+/// I1: an archive declared over `MAX_ARCHIVE_BYTES` ends the transfer with
+/// its own detail (`too_large`, not "could not be verified"); it is final,
+/// so the key goes.
+#[test]
+fn archive_over_the_cap_ends_too_large() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn_raw.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            crate::backup::MAX_ARCHIVE_BYTES + 1
+        )
+        .into_bytes(),
+    );
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "failed", "done": 0, "total": 0, "detail": "too_large"})
+    );
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
     pool.run_until(client.lock());
 }

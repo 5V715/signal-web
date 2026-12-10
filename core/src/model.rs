@@ -1015,8 +1015,11 @@ pub enum HistoryDetail {
     Relink,
     /// The archive is no longer on the CDN (transit expiry).
     Expired,
-    /// The archive failed its MAC or bounds check (or was over the cap).
+    /// The archive failed its MAC or bounds check.
     Unverified,
+    /// The archive is over the size this browser takes
+    /// ([`crate::backup::MAX_ARCHIVE_BYTES`]); refused before its body.
+    TooLarge,
 }
 
 /// One [`Event::HistoryProgress`] (also kept as [`HistoryStatus::progress`]).
@@ -1173,6 +1176,7 @@ mod tests {
             (HistoryDetail::Relink, "relink"),
             (HistoryDetail::Expired, "expired"),
             (HistoryDetail::Unverified, "unverified"),
+            (HistoryDetail::TooLarge, "too_large"),
         ] {
             assert_eq!(serde_json::to_value(d).unwrap(), json!(s));
         }

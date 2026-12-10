@@ -368,3 +368,53 @@ fn body_limits_apply_per_status_class() {
             .is_err()
     );
 }
+
+/// I1: the archive parser takes a 2xx body past [`MAX_BODY_BYTES`] up to its
+/// own cap, reserving the declared length at once (no doubling reallocs).
+#[test]
+fn large_body_parser_accepts_200_mib_and_reserves_it() {
+    let n: u64 = 200 * 1024 * 1024;
+    assert!(n > MAX_BODY_BYTES);
+    let mut p = ResponseParser::for_large_body(MAX_LARGE_BODY_BYTES, 64 * 1024);
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\nabc");
+    assert!(p.push(head.as_bytes()).unwrap().is_none());
+    assert_eq!(p.body_too_large(), None);
+    assert_eq!(p.declared_len(), Some(n));
+    let cap = p.buf.capacity() as u64;
+    assert!(cap >= n, "reserved {cap}");
+    // More body bytes do not reallocate.
+    let ptr = p.buf.as_ptr();
+    assert!(p.push(&[7u8; 4096]).unwrap().is_none());
+    assert_eq!(p.buf.as_ptr(), ptr);
+    assert_eq!(p.buf.capacity() as u64, cap);
+}
+
+/// I1: over the archive cap the head alone fails ("too large"), before any
+/// body byte is read; the error answer cap stays small.
+#[test]
+fn large_body_parser_rejects_over_its_cap_on_the_head() {
+    let over = MAX_LARGE_BODY_BYTES + 1;
+    let mut p = ResponseParser::for_large_body(MAX_LARGE_BODY_BYTES, 64 * 1024);
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {over}\r\n\r\n");
+    assert!(p.push(head.as_bytes()).is_err());
+    assert_eq!(p.body_too_large(), Some(200));
+    assert!(p.buf.capacity() < 1024 * 1024, "nothing reserved");
+    // A larger requested cap is clamped to MAX_LARGE_BODY_BYTES.
+    let mut p = ResponseParser::for_large_body(u64::MAX, 64 * 1024);
+    assert!(p.push(head.as_bytes()).is_err());
+    assert_eq!(p.body_too_large(), Some(200));
+    // Non-2xx answers keep the small cap.
+    let mut p = ResponseParser::for_large_body(MAX_LARGE_BODY_BYTES, 64 * 1024);
+    assert!(
+        p.push(b"HTTP/1.1 500 X\r\nContent-Length: 70000\r\n\r\n")
+            .is_err()
+    );
+    assert_eq!(p.body_too_large(), Some(500));
+    // The ordinary parser still stops at MAX_BODY_BYTES.
+    let mut p = ResponseParser::with_body_limits(MAX_LARGE_BODY_BYTES, 64 * 1024);
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+        MAX_BODY_BYTES + 1
+    );
+    assert!(p.push(head.as_bytes()).is_err());
+}

@@ -2836,8 +2836,10 @@ where
                 archive
             }
             Ok(Download::Gone) => return self.end_history(Some(HistoryDetail::Expired)).await,
+            // Over MAX_ARCHIVE_BYTES (declared on the head): it will not
+            // shrink, so this is final.
             Ok(Download::TooLarge) => {
-                return self.end_history(Some(HistoryDetail::Unverified)).await;
+                return self.end_history(Some(HistoryDetail::TooLarge)).await;
             }
             // A locator that cannot be fetched (only a damaged record): the
             // state is deleted, so this is final, never "paused".
