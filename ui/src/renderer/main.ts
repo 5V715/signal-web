@@ -52,6 +52,11 @@ interface RendererState {
   historyNote: string | null;
   /** The finished (done/failed/stopped) panel was dismissed. */
   historyDismissed: boolean;
+  /**
+   * A skip or stop succeeded: this session's transfer is over, and progress events
+   * still in flight from it are ignored until the next session.
+   */
+  historyHalted: boolean;
 }
 
 /** Shown in the history panel during these phases: "Stop for now". */
@@ -132,7 +137,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
     release: null, channel: null, signer: null, refused: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
     pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark",
-    history: null, historyBusy: "none", historyNote: null, historyDismissed: false,
+    history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
@@ -882,6 +887,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     st.historyBusy = "none";
     st.historyNote = null;
     st.historyDismissed = false;
+    st.historyHalted = false;
     stopCountdown();
     st.linkStatus = "idle";
     st.connection = "connecting";
@@ -1005,10 +1011,13 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         return;
       }
       case "historyProgress": {
+        if (st.historyHalted) return;
         stopCountdown();
         st.history = { p: u, at: Date.now() };
-        st.historyBusy = "none";
-        st.historyNote = null;
+        // A pending skip/stop stays pending (its answer clears it), unless the
+        // transfer ended by itself meanwhile.
+        if (u.phase === "done" || u.phase === "failed") st.historyBusy = "none";
+        if (st.historyBusy === "none") st.historyNote = null;
         st.historyDismissed = false;
         if (u.phase === "waiting" && win.setInterval) countdown = win.setInterval(refreshHistory, 30_000);
         refreshHistory();
@@ -1019,6 +1028,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         st.historyBusy = "none";
         if (u.ok) {
           stopCountdown();
+          st.historyHalted = true;
           st.history = null;
           st.historyDismissed = false;
           // A skip ends the transfer for good; a stop continues next time.
@@ -1044,11 +1054,12 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       }
       case "attachmentError": {
         if (!shownAttachment(u.msgId, u.index)) return;
+        // The answer to the user's own cancel: the click already put the tile back,
+        // and a new Show or Keep since then must not be reset by this late answer.
+        if (u.code === "cancelled") return;
         const key = tileKey(u.msgId, u.index);
         const t = st.tiles.get(key);
-        // Cancelled by the user: back to the normal state, no error line.
-        const error = u.code === "cancelled" ? null : u.code;
-        st.tiles.set(key, { url: t?.url ?? null, loading: false, error, keeping: false });
+        st.tiles.set(key, { url: t?.url ?? null, loading: false, error: u.code, keeping: false });
         refreshTile(u.msgId, u.index);
         return;
       }

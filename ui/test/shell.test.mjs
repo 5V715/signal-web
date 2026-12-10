@@ -977,7 +977,9 @@ test("reset_outcome_becomes_a_notice_on_the_fresh_pair_screen", async () => {
 });
 
 test("history_read_and_cancel_actions_are_gated", async () => {
-  const { w, r } = await chatWithAttachments("a.png");
+  const { env, w, r } = await chatWithAttachments("a.png");
+  Object.defineProperty(env.doc, "visibilityState", { value: "visible", configurable: true });
+  w.emit({ t: "historyProgress", phase: "waiting", done: 0, total: 3600000, detail: null });
   r.act({ t: "skipHistory" });
   r.act({ t: "stopHistory" });
   r.act({ t: "markRead", convId: "c" });
@@ -1013,4 +1015,37 @@ test("history_events_and_removed_messages_reach_the_renderer", async () => {
   r.act({ t: "cancelAttachment", msgId: "m1", index: 0 });
   assert.deepEqual(w.sent, []);
   void env;
+});
+
+// ---- fix round 1 ----
+
+const setVisibility = (env, v) => Object.defineProperty(env.doc, "visibilityState", { value: v, configurable: true });
+
+test("skip_is_forwarded_only_while_the_history_waits", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  setVisibility(env, "visible");
+  r.act({ t: "skipHistory" }); // no history phase known
+  const hp = (phase) => ({ t: "historyProgress", phase, done: 0, total: 0, detail: null });
+  for (const phase of ["downloading", "verifying", "importing", "done", "failed"]) {
+    w.emit(hp(phase));
+    r.act({ t: "skipHistory" });
+  }
+  assert.deepEqual(w.sent, []);
+  w.emit(hp("waiting"));
+  r.act({ t: "skipHistory" });
+  assert.deepEqual(w.sent, [{ t: "skipHistory" }]);
+  // Stop goes on in any phase (the core keeps the state).
+  w.emit(hp("importing"));
+  r.act({ t: "stopHistory" });
+  assert.deepEqual(w.sent.at(-1), { t: "stopHistory" });
+});
+
+test("mark_read_needs_the_shell_page_visible", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  setVisibility(env, "hidden");
+  r.act({ t: "markRead", convId: "c" }); // the renderer claims it was seen
+  assert.deepEqual(w.sent, []);
+  setVisibility(env, "visible");
+  r.act({ t: "markRead", convId: "c" });
+  assert.deepEqual(w.sent, [{ t: "markRead", convId: "c" }]);
 });

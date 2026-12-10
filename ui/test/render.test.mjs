@@ -1387,3 +1387,60 @@ test("reset_button_asks_the_shell_and_reset_notices_have_fixed_text", () => {
   h.apply({ t: "notice", notice: "resetFailed" });
   assert.ok(document.body.textContent.includes("signal-web data could not be deleted."));
 });
+
+// ---- fix round 1 ----
+
+test("a_progress_event_between_the_click_and_the_answer_keeps_the_stop_pending", () => {
+  const { h, document, sent } = chatsOnly();
+  h.apply(HP("downloading", 1024 * 1024));
+  click(document, button(document, STOP));
+  assert.deepEqual(sent.at(-1), { t: "stopHistory" });
+  // A throttled byte count arrives before the answer.
+  h.apply(HP("downloading", 2 * 1024 * 1024));
+  assert.ok(button(document, STOP).disabled, "still waiting for the answer");
+  h.apply({ t: "historyAction", action: "stop", ok: true });
+  assert.ok(historyBox(document).textContent.includes("History import stopped. It continues next time you unlock."));
+  assert.equal(button(document, STOP), undefined);
+  // Stale progress of the stopped job changes nothing until the next session.
+  h.apply(HP("downloading", 3 * 1024 * 1024));
+  assert.ok(!historyBox(document).textContent.includes("Downloading"));
+
+  // A failed stop is reported even after a progress event.
+  const b = chatsOnly();
+  b.h.apply(HP("importing", 1, 2));
+  click(b.document, button(b.document, STOP));
+  b.h.apply(HP("importing", 2, 3));
+  b.h.apply({ t: "historyAction", action: "stop", ok: false });
+  assert.equal(historyBox(b.document).querySelector(".history-note").textContent, "History could not be stopped. Try again.");
+  assert.ok(!button(b.document, STOP).disabled);
+
+  // Same for skip.
+  const c = chatsOnly();
+  c.h.apply(HP("waiting", 0, 3_600_000));
+  click(c.document, button(c.document, "Skip history"));
+  c.h.apply(HP("waiting", 0, 3_600_000));
+  c.h.apply({ t: "historyAction", action: "skip", ok: false });
+  assert.equal(historyBox(c.document).querySelector(".history-note").textContent, "History could not be skipped. Try again.");
+});
+
+test("a_late_cancelled_answer_does_not_clobber_a_new_request", () => {
+  const r = chatWith([att()]);
+  const urls = trackUrls();
+  try {
+    click(r.document, button(r.document, "Show"));
+    click(r.document, button(r.document, "Cancel"));
+    click(r.document, button(r.document, "Show")); // a new open
+    r.h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "cancelled" }); // the old one's answer
+    assert.ok(r.document.querySelector(".att-meta").textContent.includes("Loading…"), "the new open still loads");
+    r.h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+    assert.equal(urls.made.length, 1, "its bytes are shown");
+  } finally {
+    urls.restore();
+  }
+  click(r.document, button(r.document, "Close"));
+  click(r.document, button(r.document, "Keep"));
+  click(r.document, button(r.document, "Cancel"));
+  click(r.document, button(r.document, "Keep")); // a new keep
+  r.h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "cancelled" });
+  assert.ok(r.document.querySelector(".att-meta").textContent.includes("Keeping…"), "the new keep still runs");
+});

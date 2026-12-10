@@ -414,3 +414,17 @@ test("new_shell_commands_are_strict", () => {
   assert.equal(parseShellCommand({ t: "cancelAttachment", msgId: "a.1", index: 0, purpose: "view" }), null);
   assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d", withHistory: 1 }), null);
 });
+
+test("start_linking_is_strict_too", () => {
+  // Renderer action: both keys optional, nothing else.
+  for (const ok of [{ t: "startLinking" }, { t: "startLinking", withHistory: true }, { t: "startLinking", deviceName: "d" },
+    { t: "startLinking", deviceName: "d", withHistory: false }]) assert.deepEqual(parseRendererAction(ok), ok);
+  for (const bad of [{ t: "startLinking", extra: 1 }, { t: "startLinking", deviceName: "d", withHistory: true, capabilities: "backup5" },
+    { t: "startLinking", withHistory: true, [Symbol("x")]: 1 }]) assert.equal(parseRendererAction(bad), null, String(Object.keys(bad)));
+  const getter = { t: "startLinking", get withHistory() { return true; } };
+  assert.equal(parseRendererAction(getter), null, "accessor");
+  // Shell command: both keys required, nothing else.
+  assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d", withHistory: true, extra: 1 }), null);
+  assert.equal(parseShellCommand({ t: "startLinking", withHistory: true }), null);
+  assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d" }), null);
+});

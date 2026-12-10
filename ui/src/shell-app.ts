@@ -123,6 +123,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let comparing = false;
   let shownContent = false; // the current renderer has shown chats/messages
   let pendingNotice: Notice | null = null; // explain the next pair screen
+  // The history phase the worker last reported: a skip is only forwarded while it waits.
+  let historyPhase: string | null = null;
   let dialog: HTMLElement | null = null;
   // Conversation ids the worker announced, and the one the renderer opened.
   // Renderer actions naming any other id are dropped, so a compromised
@@ -148,6 +150,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     revoke: (u: string) => URL.revokeObjectURL(u),
   };
   const forgetSession = (): void => {
+    historyPhase = null;
     known.clear();
     groups.clear();
     openConv = null;
@@ -476,6 +479,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         }
         return;
       case "skipHistory":
+        // Past the wait a skip would leave a half-done import (the core refuses too).
+        if (screen === "chats" && historyPhase === "waiting") toWorker({ t: a.t });
+        return;
       case "stopHistory":
         if (screen === "chats") toWorker({ t: a.t });
         return;
@@ -483,7 +489,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (screen === "chats") confirmReset();
         return;
       case "markRead":
-        if (screen === "chats" && a.convId === openConv) toWorker({ t: "markRead", convId: a.convId });
+        // The renderer's word is not enough: this page itself must be shown.
+        if (screen === "chats" && a.convId === openConv && doc.visibilityState === "visible") {
+          toWorker({ t: "markRead", convId: a.convId });
+        }
         return;
       case "cancelAttachment":
         if (shownAttachment(a.msgId, a.index) !== undefined) {
@@ -606,6 +615,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       }
       case "messageRemoved":
         if (e.convId === openConv) shownMsgs.delete(e.messageId);
+        renderer?.post(e);
+        return;
+      case "historyProgress":
+        historyPhase = e.phase;
+        renderer?.post(e);
+        return;
+      case "historyAction":
+        if (e.ok) historyPhase = null;
         renderer?.post(e);
         return;
       case "conversations":

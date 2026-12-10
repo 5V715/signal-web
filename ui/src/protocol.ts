@@ -349,13 +349,15 @@ const HISTORY_ACTIONS = ["skip", "stop"] as const;
 
 /**
  * Strict shape check for the messages added with the history import: the own keys
- * of `o` are exactly `keys` (plus "t"); nothing extra, nothing missing, no symbols.
+ * of `o` are "t", every key of `keys` and any of `optional`; nothing else, no
+ * symbols, no accessors.
  */
-function exactKeys(o: Rec, keys: readonly string[]): boolean {
+function exactKeys(o: Rec, keys: readonly string[], optional: readonly string[] = []): boolean {
   const own = Reflect.ownKeys(o);
-  if (own.length !== keys.length + 1) return false;
-  return own.every((k) => typeof k === "string" && (k === "t" || keys.includes(k)) && "value" in
-    (Object.getOwnPropertyDescriptor(o, k) as PropertyDescriptor));
+  const allowed = (k: string): boolean => k === "t" || keys.includes(k) || optional.includes(k);
+  if (!own.every((k) => typeof k === "string" && allowed(k) &&
+    "value" in (Object.getOwnPropertyDescriptor(o, k) as PropertyDescriptor))) return false;
+  return keys.every((k) => own.includes(k)) && own.includes("t");
 }
 
 function parseHistoryProgress(o: Rec): HistoryProgress | null {
@@ -586,6 +588,7 @@ export function parseRendererAction(x: unknown): RendererAction | null {
     case "cancelPairing":
       return { t };
     case "startLinking": {
+      if (!exactKeys(o, [], ["deviceName", "withHistory"])) return null;
       const raw = own(o, "deviceName");
       const h = own(o, "withHistory");
       if (h !== undefined && typeof h !== "boolean") return null;
@@ -706,6 +709,7 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
     case "cancelPairing":
       return { t };
     case "startLinking": {
+      if (!exactKeys(o, ["deviceName", "withHistory"])) return null;
       const deviceName = str(o, "deviceName", LIMITS.deviceName);
       const withHistory = bool(o, "withHistory");
       return deviceName && withHistory !== null ? { t, deviceName, withHistory } : null;
