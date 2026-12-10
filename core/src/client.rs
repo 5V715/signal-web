@@ -54,8 +54,10 @@
 //! relink, CDN expiry, a failed verification (or a malformed frame stream)
 //! or [`Client::skip_history`] delete the state and the key
 //! ([`crate::backup::state::clear_state`]); network and storage failures
-//! keep them for the next session. Progress: [`Event::HistoryProgress`] and
-//! [`Client::history_status`].
+//! keep them and pause the job (`failed` without a detail): it runs again
+//! after the next reconnect (or `HISTORY_RETRY_MS`) in this session, unless
+//! [`Client::stop_history`] stopped it, and in any later session. Progress:
+//! [`Event::HistoryProgress`] and [`Client::history_status`].
 //!
 //! The post-link sync requests (contacts, configuration, blocked, and keys
 //! when no account entropy pool was provisioned) are sent on the first
@@ -826,8 +828,60 @@ impl Drop for HistoryGuard<'_> {
     }
 }
 
+/// How a run of the history job ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryEnd {
+    /// Nothing (more) to do: done, ended for good, skipped, or no transfer.
+    Over,
+    /// Network or storage trouble: the vault state stays; the job runs
+    /// again after the next reconnect (or [`HISTORY_RETRY_MS`]).
+    Paused,
+    /// The user stopped it ([`Client::stop_history`]): not again this session.
+    Stopped,
+}
+
+/// Counts established chat connections; a task can wait for the next one.
+#[derive(Default)]
+struct Pulse {
+    n: Cell<u64>,
+    wakers: RefCell<Vec<Waker>>,
+}
+
+impl Pulse {
+    fn bump(&self) {
+        self.n.set(self.n.get().wrapping_add(1));
+        for w in self.wakers.borrow_mut().drain(..) {
+            w.wake();
+        }
+    }
+
+    fn count(&self) -> u64 {
+        self.n.get()
+    }
+
+    /// Ready once the count differs from `seen`.
+    async fn after(&self, seen: u64) {
+        futures::future::poll_fn(|cx| {
+            if self.n.get() != seen {
+                return Poll::Ready(());
+            }
+            let mut w = self.wakers.borrow_mut();
+            if !w.iter().any(|x| x.will_wake(cx.waker())) {
+                w.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
+/// A paused history job (network or storage failure) runs again after the
+/// next reconnect, or after this long while the connection stays up (e.g.
+/// the CDN failed but the chat connection did not).
+const HISTORY_RETRY_MS: u64 = 5 * 60_000;
+
 /// Archive download attempts per job on network failures (then the job
-/// fails and the state stays for the next session).
+/// pauses: it runs again after a reconnect, see [`HistoryEnd::Paused`]).
 const ARCHIVE_TRIES: u32 = 3;
 
 /// Longest stretch of history work (MAC pass, frame import) between two
@@ -974,6 +1028,11 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     /// Linked with history, but the phone sent no transfer key: reported as
     /// "no history" by the first connection.
     history_no_key: Cell<bool>,
+    /// Fired by [`Client::stop_history`]: the history job does not restart
+    /// in this session (a fresh one after teardown).
+    history_halt: RefCell<Rc<Signal>>,
+    /// Established chat connections (a paused history job waits for one).
+    connections: Pulse,
     /// Signal server time from the chat connection (history import expiry
     /// now; the timer sweep later).
     server_offset_ms: Rc<ServerTime>,
@@ -1000,6 +1059,7 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         self.clear_open_cache();
         self.history_progress.set(None);
         self.history_no_key.set(false);
+        *self.history_halt.borrow_mut() = Rc::default();
         self.server_offset_ms.clear();
     }
 
@@ -1243,6 +1303,8 @@ where
             history_progress: Cell::new(None),
             attachment_cancels: RefCell::default(),
             history_no_key: Cell::new(false),
+            history_halt: RefCell::default(),
+            connections: Pulse::default(),
             server_offset_ms: Rc::default(),
             #[cfg(test)]
             roots: RefCell::new(None),
@@ -1476,9 +1538,20 @@ where
             let _done = done;
             // The history job lives as long as the connection loop: a lock or
             // an unlink drops it (its vault state stays for the next session).
+            // A paused job (network or storage failure) runs again after the
+            // next reconnect, unless the user stopped it in this session.
             let run = inner.run(&session, &stop, &on_event);
+            let halt = inner.history_halt.borrow().clone();
             let history = async {
-                inner.history(&session).await;
+                loop {
+                    if inner.history(&session).await != HistoryEnd::Paused {
+                        break;
+                    }
+                    inner.history_retry_wait(&halt).await;
+                    if halt.is_set() {
+                        break;
+                    }
+                }
                 futures::future::pending::<()>().await;
             };
             pin_mut!(run, history);
@@ -1546,9 +1619,12 @@ where
     /// Stop the history transfer of this session (the wait, a download, the
     /// verification or the import), keeping its vault state and key, as a
     /// lock does: the next session resumes it (the import after its last
-    /// committed batch). `Ok` also when none runs. Fails when locked.
+    /// committed batch); a reconnect in this session does not. `Ok` also
+    /// when none runs. Fails when locked.
     pub async fn stop_history(&self) -> Result<(), CoreError> {
         self.store()?;
+        // Not restarted after a reconnect in this session either.
+        self.inner.history_halt.borrow().fire();
         let job = self
             .inner
             .history
@@ -2743,10 +2819,21 @@ where
         }
     }
 
+    /// A paused history job's pause: until the next established connection
+    /// (counted from now), [`HISTORY_RETRY_MS`], or `halt`.
+    async fn history_retry_wait(&self, halt: &Signal) {
+        let seen = self.connections.count();
+        let reconnected = self.connections.after(seen);
+        let later = self.clock.sleep_ms(HISTORY_RETRY_MS);
+        let halted = halt.wait();
+        pin_mut!(reconnected, later, halted);
+        select(select(reconnected, later), halted).await;
+    }
+
     /// The history transfer of this connection: resume `import/state` if
     /// it exists, else wait for the archive if the account still has a
     /// transfer key, else nothing. Ends at once when skipped.
-    async fn history(&self, s: &Session<B>) {
+    async fn history(&self, s: &Session<B>) -> HistoryEnd {
         let skip = Rc::new(Signal::default());
         let done = Rc::new(Signal::default());
         *self.history.borrow_mut() = Some(HistoryJob {
@@ -2756,13 +2843,18 @@ where
         let _guard = HistoryGuard(&self.history, done);
         if self.history_no_key.replace(false) {
             self.history_step(HistoryPhase::Failed, 0, 0, Some(HistoryDetail::NoHistory));
-            return;
+            return HistoryEnd::Over;
         }
         let job = self.history_steps(s, &skip);
-        // Storage or network trouble: the vault state stays, the next
-        // session resumes.
-        if let Some(Err(_)) = unless_stopped(job, &skip).await {
-            self.history_step(HistoryPhase::Failed, 0, 0, None);
+        match unless_stopped(job, &skip).await {
+            // Storage or network trouble: the vault state stays; this
+            // session tries again after a reconnect ("paused").
+            Some(Err(_)) => {
+                self.history_step(HistoryPhase::Failed, 0, 0, None);
+                HistoryEnd::Paused
+            }
+            Some(Ok(())) => HistoryEnd::Over,
+            None => HistoryEnd::Stopped,
         }
     }
 
@@ -3121,6 +3213,7 @@ where
             Some(Err(_)) => return Conn::Dropped { connected: false },
             Some(Ok(c)) => c,
         };
+        self.connections.bump();
         let Some(incoming) = chat.incoming() else {
             return Conn::Dropped { connected: true };
         };

@@ -4246,3 +4246,107 @@ fn archive_over_the_cap_ends_too_large() {
     assert_eq!(stored_backup_key(&mut pool, &client), None);
     pool.run_until(client.lock());
 }
+
+/// Link with history; the CDN answers 500 to every archive download, so the
+/// job pauses (network failure) with its state kept. The authenticated
+/// socket closes when `push_tx` is dropped. Returns the phone, the push
+/// sender and the events.
+#[allow(clippy::type_complexity)]
+fn paused_by_cdn_failures(
+    pool: &mut LocalPool,
+    e: &Env,
+) -> (
+    C,
+    Phone,
+    mpsc::UnboundedSender<WebSocketRequestMessage>,
+    Rc<RefCell<Vec<Value>>>,
+) {
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/attachments/{ARCHIVE_KEY}"), (500, vec![]));
+    w.close_on_push_end.set(true);
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // The download retries with backoff (1 s, 2 s), then the job pauses.
+    for _ in 0..3 {
+        e.clock.advance(2_000);
+        pool.run_until_stalled();
+    }
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "failed", "done": 0, "total": 0, "detail": null}),
+        "paused"
+    );
+    assert!(import_state(pool, &client).is_some(), "state kept");
+    assert_eq!(w.cdn_paths.borrow().len(), 3);
+    (client, phone, push_tx, events)
+}
+
+/// I3: "History import paused. It continues when you're online again." is
+/// true: after a network failure the job runs again once the connection is
+/// back, in the same session, and finishes the import.
+#[test]
+fn paused_history_resumes_after_a_reconnect() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, push_tx, events) = paused_by_cdn_failures(&mut pool, &e);
+    // The CDN is back; the connection drops and comes back.
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_for(&phone)),
+    );
+    w.keepalive_ts.set(Some(SERVER_NOW));
+    drop(push_tx);
+    pool.run_until_stalled();
+    e.clock.advance(1_000); // reconnect backoff
+    pool.run_until_stalled();
+    assert_eq!(w.cdn_paths.borrow().len(), 4, "downloaded again");
+    // Server time from the new connection's first keepalive.
+    e.clock.advance(30_000);
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "done", "{last}");
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    pool.run_until(client.lock());
+}
+
+/// I3: a paused job the user stopped is not restarted by a reconnect in
+/// this session (its state stays for the next unlock).
+#[test]
+fn stopped_history_is_not_restarted_by_a_reconnect() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, push_tx, events) = paused_by_cdn_failures(&mut pool, &e);
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_for(&phone)),
+    );
+    pool.run_until(client.stop_history()).unwrap();
+    drop(push_tx);
+    pool.run_until_stalled();
+    for _ in 0..10 {
+        e.clock.advance(60_000);
+        pool.run_until_stalled();
+    }
+    assert!(
+        w.opens
+            .borrow()
+            .iter()
+            .filter(|(h, _)| h == CHAT_HOST)
+            .count()
+            >= 3,
+        "reconnected"
+    );
+    assert_eq!(w.cdn_paths.borrow().len(), 3, "no new download");
+    assert_eq!(history_events(&events).pop().unwrap()["phase"], "failed");
+    assert!(import_state(&mut pool, &client).is_some());
+    pool.run_until(client.lock());
+}
