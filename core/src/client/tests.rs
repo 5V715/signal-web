@@ -406,6 +406,8 @@ struct TestBackend {
     flushes: Rc<Cell<usize>>,
     /// `put`/`delete` (with the physical key) and `flush`, in order.
     ops: Rc<RefCell<Vec<Op>>>,
+    /// Every scanned prefix, in order.
+    scans: Rc<RefCell<Vec<Vec<u8>>>>,
     /// A scan of a prefix overlapping this one fails (and is counted).
     forbid_scan: Rc<RefCell<Option<Vec<u8>>>>,
     forbidden_scans: Rc<Cell<usize>>,
@@ -495,6 +497,7 @@ impl KvBackend for TestBackend {
     }
     async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
         self.before(p).await;
+        self.scans.borrow_mut().push(p.to_vec());
         let forbidden = self
             .forbid_scan
             .borrow()
@@ -4348,5 +4351,46 @@ fn stopped_history_is_not_restarted_by_a_reconnect() {
     assert_eq!(w.cdn_paths.borrow().len(), 3, "no new download");
     assert_eq!(history_events(&events).pop().unwrap()["phase"], "failed");
     assert!(import_state(&mut pool, &client).is_some());
+    pool.run_until(client.lock());
+}
+
+/// M2: the import does not list the whole expiry namespace after every
+/// batch: with server time standing still it sweeps after the first batch
+/// and after the last one only (the connection's own sweeper adds one).
+#[test]
+fn import_sweeps_are_throttled() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let mut frames = fx::header();
+    for i in 0..1200 {
+        frames.push(fx::from_bob(T0 - 10_000 + i, "imported"));
+    }
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let expiry = client.store().unwrap().scan_prefix_for_test("expiry");
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "done");
+    let batches = events
+        .borrow()
+        .iter()
+        .filter(|e| e["type"] == "historyImported")
+        .count();
+    assert!(batches >= 6, "{batches}");
+    let sweeps = e
+        .backend
+        .scans
+        .borrow()
+        .iter()
+        .filter(|p| **p == expiry)
+        .count();
+    assert!(sweeps <= 3, "{sweeps} expiry scans for {batches} batches");
     pool.run_until(client.lock());
 }

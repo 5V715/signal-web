@@ -171,6 +171,15 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         self.backend.clone()
     }
 
+    /// The scan prefix of namespace `ns` (what [`Self::list`] scans).
+    #[cfg(test)]
+    pub(crate) fn scan_prefix_for_test(&self, ns: &str) -> Vec<u8> {
+        match &self.mode {
+            Mode::Sealed(keys) => self.ns_tag(&keys.mac, ns).to_vec(),
+            Mode::Transparent => format!("{ns}\0").into_bytes(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn physical_key_for_test(&self, ns: &str, key: &str) -> Vec<u8> {
         self.physical_key(ns, key).expect("valid namespace")

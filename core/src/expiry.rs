@@ -32,8 +32,10 @@
 //! its auto-keep queue entries, kept media (index entries and chunks) and
 //! `msgidx` entry, then the message record (with its attachment pointers),
 //! then the index entry. The client runs it once server time is known, every
-//! [`SWEEP_INTERVAL_MS`] while connected and after each history import
-//! batch, holding the keep lock and the receiver's persist lock, then
+//! [`SWEEP_INTERVAL_MS`] while connected and during a history import (after
+//! its first and last batch, and at most every [`SWEEP_INTERVAL_MS`] of
+//! server time in between), holding the keep lock and the receiver's
+//! persist lock, then
 //! commits and emits [`Event::MessageRemoved`] and
 //! [`Event::ConversationUpdated`].
 

@@ -90,7 +90,8 @@
 //! Layout and rules: [`crate::expiry`]. Each connection runs a sweep once
 //! Signal server time is known (the first accepted `X-Signal-Timestamp`)
 //! and then every [`SWEEP_INTERVAL_MS`]; the history import sweeps after
-//! each committed batch. A sweep only runs with fresh server time (an
+//! its first and last committed batch and at most every
+//! [`SWEEP_INTERVAL_MS`] of server time in between. A sweep only runs with fresh server time (an
 //! observation at most `expiry::FRESH_MS` old by the local clock), so a
 //! jump of the browser clock never deletes anything. Outgoing timers start
 //! at send time and [`Client::mark_read`] starts incoming ones, both by
@@ -941,11 +942,16 @@ impl<'a, C: Clock> Pacer<'a, C> {
 }
 
 /// The history importer's view of a live session: the session's store,
-/// the receiver's persist lock and commit gate; a sweep after each batch.
+/// the receiver's persist lock and commit gate; after a batch its
+/// conversations are reported and, at most every [`SWEEP_INTERVAL_MS`] of
+/// server time and after the last batch, expired messages swept (a sweep
+/// lists the whole expiry index).
 struct LiveVault<'a, B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     inner: &'a Inner<B, F, C>,
     session: &'a Session<B>,
     pacer: &'a Pacer<'a, C>,
+    /// Server time of the import's last sweep.
+    swept_at: Cell<Option<u64>>,
 }
 
 #[async_trait(?Send)]
@@ -971,11 +977,28 @@ where
     async fn pause(&self) {
         self.pacer.pause().await;
     }
-    async fn after_batch(&self, touched: &[String], _last: bool) {
+    async fn after_batch(&self, touched: &[String], last: bool) {
         // Show the batch's conversations now, not at the next unlock.
         self.inner
             .report_imported(&self.session.store, touched)
             .await;
+        // Throttled by server time (no fresh time: the sweep would not run
+        // anyway); the connection's own sweeper runs meanwhile.
+        let Some(now) = self
+            .inner
+            .server_offset_ms
+            .fresh_now_ms(self.inner.clock.now_ms())
+        else {
+            return;
+        };
+        let due = self
+            .swept_at
+            .get()
+            .is_none_or(|at| now.saturating_sub(at) >= SWEEP_INTERVAL_MS);
+        if !(last || due) {
+            return;
+        }
+        self.swept_at.set(Some(now));
         // Never waits for a keep in progress (the periodic sweep catches
         // up); failures are retried by the next sweep.
         let _ = self.inner.sweep_once(self.session, false).await;
@@ -2974,6 +2997,7 @@ where
             inner: self,
             session: s,
             pacer,
+            swept_at: Cell::new(None),
         };
         let on_progress = |done, total| {
             self.history_step(HistoryPhase::Importing, done, total, None);
