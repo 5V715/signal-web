@@ -134,12 +134,29 @@ export function renderConversationRow(
   return b;
 }
 
+/** Side of the QR drawing area in CSS px (`.qrbox` 264 px minus 2 × 12 px padding). */
+export const QR_AREA_PX = 240;
+
+/**
+ * Module size in CSS px: the largest whole number of device pixels that fits
+ * `n` modules into {@link QR_AREA_PX}. Fractional module sizes let browsers
+ * round rows and columns differently (Firefox on Linux drew uneven, partly
+ * merged modules), which scanners reject.
+ */
+export function qrCellPx(n: number, devicePixelRatio: number): number {
+  const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+  const modules = Math.max(1, n);
+  const device = Math.max(1, Math.floor((QR_AREA_PX * dpr) / modules));
+  return device / dpr;
+}
+
 /** QR module matrix as a grid of <div> cells (no image decoding). */
 export function renderQr(modules: boolean[][], doc: Document = document, label = "Linking QR code"): HTMLDivElement {
   const grid = el("div", "qr", "", doc);
   grid.setAttribute("role", "img");
   grid.setAttribute("aria-label", label);
   grid.style.setProperty("--n", String(modules.length));
+  grid.style.setProperty("--cell", `${qrCellPx(modules.length, doc.defaultView?.devicePixelRatio ?? 1)}px`);
   for (const row of modules) {
     for (const on of row) grid.appendChild(el("div", on ? "q1" : "q0", "", doc));
   }

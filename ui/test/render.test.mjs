@@ -73,6 +73,26 @@ test("qr_is_drawn_with_divs", () => {
   assert.equal(cells.filter((e) => e.className === "q1").length, 221);
 });
 
+test("qr_cells_are_whole_device_pixels", () => {
+  for (const [n, dpr] of [[21, 1], [57, 1], [57, 1.25], [57, 1.5], [57, 2], [77, 1.25], [177, 1]]) {
+    const cell = R.qrCellPx(n, dpr);
+    const device = cell * dpr;
+    assert.ok(Math.abs(device - Math.round(device)) < 1e-9, `n=${n} dpr=${dpr}: ${device} device px`);
+    assert.ok(device >= 1);
+    assert.ok(cell * n <= R.QR_AREA_PX + 1e-9, `n=${n} dpr=${dpr} fits`);
+    assert.ok((device + 1) / dpr * n > R.QR_AREA_PX, `n=${n} dpr=${dpr} is the largest fit`);
+  }
+  assert.equal(R.qrCellPx(57, Number.NaN), 4);
+  assert.equal(R.qrCellPx(57, 0), 4);
+});
+
+test("qr_grid_sets_module_size", () => {
+  const modules = Array.from({ length: 57 }, () => Array.from({ length: 57 }, () => false));
+  const grid = R.renderQr(modules);
+  assert.equal(grid.style.getPropertyValue("--n"), "57");
+  assert.match(grid.style.getPropertyValue("--cell"), /^\d+(\.\d+)?px$/);
+});
+
 const sha = (s) => "'sha256-" + createHash("sha256").update(s, "utf8").digest("base64") + "'";
 
 function cspOf(srcdoc) {
