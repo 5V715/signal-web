@@ -8,7 +8,9 @@
 //! Records are written in batches of [`IMPORT_BATCH`]; each batch ends with
 //! the conversations' `last_ts` updates and `import/state` (`next_frame` =
 //! the first frame after the batch, and the counters), then one vault
-//! commit. A reload re-reads the archive and skips the writes of every
+//! commit. A batch also ends after [`COMMIT_FRAMES`] frames, so that long
+//! runs of skipped items (which write no record) still move `next_frame`
+//! and a resume does not redo them. A reload re-reads the archive and skips the writes of every
 //! frame below `next_frame`; those frames are still read to rebuild the
 //! archive's id maps (recipient id → contact/group, chat id →
 //! conversation), which later frames refer to. The last batch commits
@@ -34,6 +36,22 @@
 //! After every committed batch the vault is told which conversations the
 //! batch touched (created, new messages, names or timer changed), so the
 //! client can show them at once ([`ImportVault::after_batch`]).
+//!
+//! # Malformed frames
+//!
+//! A frame that cannot be read (past the MAC) ends the import with
+//! `CoreError::Protocol`, but first the current batch is finished like any
+//! other (`last_ts`, `import/state`, commit, [`ImportVault::after_batch`]
+//! with `last`), so what it wrote is shown and stays consistent with its
+//! counters. Nothing is committed if the run read no frame at all.
+//!
+//! # Id maps
+//!
+//! The recipient and chat maps hold up to [`MAX_IDS`] entries each, so their
+//! values are compact and fixed-size ([`Peer`]): a contact is its full
+//! 16-byte ACI, a group its conversation id (boxed; groups are few). Keys
+//! are the archive's full `u64` ids. No hashing or truncation: two
+//! different ids or ACIs never share an entry.
 //!
 //! # Idempotence
 //!
@@ -87,6 +105,9 @@ use crate::store::{EncryptedStore, KvBackend};
 
 /// Records (contacts, groups, conversations, messages) per vault commit.
 pub const IMPORT_BATCH: usize = 200;
+/// Frames per vault commit at most, also when they write fewer than
+/// [`IMPORT_BATCH`] records (runs of skipped items).
+pub const COMMIT_FRAMES: u64 = 5000;
 /// Recipients and chats the importer keeps in its id maps; an archive with
 /// more is cut off there (later ones count as invalid).
 pub const MAX_IDS: usize = 200_000;
@@ -186,7 +207,8 @@ fn archive_err(e: BackupError) -> CoreError {
 /// returned (the caller reports them as `done`).
 ///
 /// Errors: a malformed archive (past its MAC) is `CoreError::Protocol` (end
-/// the transfer); storage errors are returned as they are (the state of the
+/// the transfer), after the frames read so far were committed as a last
+/// batch (module docs); storage errors are returned as they are (the state of the
 /// last committed batch stays for a resume).
 pub async fn import<V: ImportVault>(
     vault: &V,
@@ -206,20 +228,40 @@ pub async fn import<V: ImportVault>(
         touched: BTreeSet::new(),
     };
     let mut pending = 0usize;
+    // Frames read (at or past `next_frame`) since the last commit.
+    let mut since_commit = 0u64;
+    // The first frame not yet handled by this run.
+    let mut next_index = state.next_frame;
     for next in frames {
         vault.pause().await;
-        let (index, frame) = next.map_err(archive_err)?;
-        let Frame::Item(frame) = frame else {
-            continue;
-        };
-        let Some(item) = frame.item else {
-            continue;
+        let (index, frame) = match next {
+            Ok(f) => f,
+            Err(e) => {
+                // Malformed past the MAC: finish what this run wrote as a
+                // batch (module docs), then end.
+                if next_index > state.next_frame {
+                    state.next_frame = next_index;
+                    let touched = im.finish_batch().await?;
+                    save_state(vault.store(), state).await?;
+                    vault.commit().await?;
+                    vault.after_batch(&touched, true).await;
+                }
+                return Err(archive_err(e));
+            }
         };
         let write = index >= state.next_frame;
-        let outcome = im.frame(item, write).await?;
+        let outcome = match frame {
+            Frame::Item(frame) => match frame.item {
+                Some(item) => im.frame(item, write).await?,
+                None => Outcome::Silent,
+            },
+            Frame::Info(_) => Outcome::Silent,
+        };
         if !write {
             continue;
         }
+        next_index = index + 1;
+        since_commit += 1;
         let c = &mut state.counters;
         match outcome {
             Outcome::Name => pending += 1,
@@ -236,12 +278,13 @@ pub async fn import<V: ImportVault>(
             Outcome::Unsupported => c.skipped_unsupported += 1,
             Outcome::Invalid => c.skipped_invalid += 1,
         }
-        if pending >= IMPORT_BATCH {
-            state.next_frame = index + 1;
+        if pending >= IMPORT_BATCH || since_commit >= COMMIT_FRAMES {
+            state.next_frame = next_index;
             let touched = im.finish_batch().await?;
             save_state(vault.store(), state).await?;
             vault.commit().await?;
             pending = 0;
+            since_commit = 0;
             let (done, total) = progress(&state.counters);
             on_progress(done, total);
             vault.after_batch(&touched, false).await;
@@ -523,10 +566,10 @@ impl<V: ImportVault> Importer<'_, V> {
         // latest. Its `dateReceived` likewise.
         let original = ci.revisions.first().filter(|r| r.date_sent != 0);
         let sent_ts = original.map_or(ci.date_sent, |r| r.date_sent);
-        let original_received = original.and_then(|r| match &r.directional_details {
-            Some(DirectionalDetails::Incoming(d)) if d.date_received != 0 => Some(d.date_received),
-            _ => None,
-        });
+        let original_received = original
+            .and_then(|r| date_received(r.directional_details.as_ref()))
+            .filter(|t| *t != 0);
+        let received = |own: u64| original_received.unwrap_or(if own == 0 { sent_ts } else { own });
         let (outgoing, sender, status, received_ts) = match &ci.directional_details {
             Some(DirectionalDetails::Incoming(d)) => {
                 let Some(Peer::Contact(author)) = self.peers.get(&ci.author_id) else {
@@ -541,20 +584,23 @@ impl<V: ImportVault> Importer<'_, V> {
                 } else {
                     MessageStatus::Received
                 };
-                let received = original_received.unwrap_or(if d.date_received == 0 {
-                    sent_ts
-                } else {
-                    d.date_received
-                });
-                (false, author.clone(), status, received)
+                (false, author.clone(), status, received(d.date_received))
             }
             Some(DirectionalDetails::Outgoing(d)) => {
                 if !matches!(self.peers.get(&ci.author_id), Some(Peer::Me)) {
                     return Ok(Outcome::Invalid);
                 }
-                (true, self.me.clone(), send_status(&d.send_status), sent_ts)
+                // `dateReceived`: when the phone got it (a sync message from
+                // another device of ours); backup.proto: "may be different
+                // from dateSent for sync messages".
+                let status = send_status(&d.send_status);
+                (true, self.me.clone(), status, received(d.date_received))
             }
-            Some(DirectionalDetails::Directionless(_)) | None => return Ok(Outcome::Invalid),
+            // Standard messages always have a direction.
+            Some(DirectionalDetails::Directionless(_)) => return Ok(Outcome::Invalid),
+            // Unset: a direction this version does not know (a newer
+            // exporter's oneof case decodes as unset).
+            None => return Ok(Outcome::Unsupported),
         };
         let expires_in_ms = ci.expires_in_ms.filter(|t| *t > 0);
         let expires_at = match (expires_in_ms, ci.expire_start_date.filter(|s| *s > 0)) {
@@ -648,6 +694,16 @@ impl<V: ImportVault> Importer<'_, V> {
 fn aci_of(c: &proto::Contact) -> Option<Aci> {
     let bytes: [u8; 16] = c.aci.as_deref()?.try_into().ok()?;
     Some(Aci::from_uuid_bytes(bytes))
+}
+
+/// `dateReceived` of an incoming or outgoing item (0: unset).
+fn date_received(d: Option<&proto::chat_item::DirectionalDetails>) -> Option<u64> {
+    use proto::chat_item::DirectionalDetails as D;
+    match d? {
+        D::Incoming(d) => Some(d.date_received),
+        D::Outgoing(d) => Some(d.date_received),
+        D::Directionless(_) => None,
+    }
 }
 
 /// `snapshot.title` of a group.
