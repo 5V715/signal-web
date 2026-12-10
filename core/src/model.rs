@@ -28,7 +28,7 @@
 //! | record | written | still decoded |
 //! |---|---|---|
 //! | [`MessageRecord`] (`msg/<conv id>`) | `V2`: + `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`] | `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
-//! | [`ConversationRecord`] (`conv`) | `V1` | M1 |
+//! | [`ConversationRecord`] (`conv`) | `V2`: + `expire_timer_s` | `V1` (timer `None`), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V1` | none |
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
@@ -66,6 +66,10 @@ pub struct Conversation {
     pub unread: u32,
     /// Keep this conversation's media automatically (M2a; M1 records: false).
     pub auto_keep: bool,
+    /// Signal's disappearing-message timer of this conversation (seconds),
+    /// set by timer-change messages; `None`: off (also for `V1` and M1
+    /// records). New outgoing messages carry it.
+    pub expire_timer_s: Option<u32>,
 }
 
 /// Delivery state. Incoming: `Received` -> `Read`. Outgoing: `Sent` ->
@@ -327,11 +331,12 @@ pub enum MessageRecord {
     V2(Message),
 }
 
-/// A decoded [`Conversation`] record (`conv` namespace); M1 records decode
-/// as `V1`.
+/// A decoded [`Conversation`] record (`conv` namespace); `V1` and M1
+/// records decode as `V1` (no timer).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConversationRecord {
     V1(Conversation),
+    V2(Conversation),
 }
 
 /// Version tag of `V1` records (postcard discriminant 1).
@@ -374,19 +379,6 @@ fn exact<'a, T: Deserialize<'a>>(what: &str, bytes: &'a [u8]) -> Result<T, CoreE
         return Err(record_err(what, "trailing bytes"));
     }
     Ok(v)
-}
-
-/// Decode the payload of a version-`V1` record, or an M1 record.
-fn decode_record<'a, T: Deserialize<'a>, L: Deserialize<'a>>(
-    what: &str,
-    bytes: &'a [u8],
-    legacy: impl FnOnce(L) -> T,
-) -> Result<T, CoreError> {
-    match record_layout(bytes) {
-        Layout::Version(V1) => exact(what, &bytes[1..]),
-        Layout::Version(tag) => Err(unknown_version(what, tag)),
-        Layout::M1 => exact(what, bytes).map(legacy),
-    }
 }
 
 /// Version `tag` + `value` as postcard bytes, in an exact-size zeroizing
@@ -543,11 +535,36 @@ mod persist {
     }
 }
 
-/// `V1` message layout (M2a .. history import), decode only.
+/// `V1` message and conversation layouts (M2a .. history import), decode
+/// only.
 mod v1 {
-    use super::{AttachmentRef, Integrity, MessageStatus, key64};
+    use super::{AttachmentRef, ConversationKind, Integrity, MessageStatus, key64};
     use serde::Deserialize;
     use zeroize::Zeroize;
+
+    #[derive(Deserialize)]
+    pub struct Conversation {
+        id: String,
+        kind: ConversationKind,
+        title: String,
+        last_ts: u64,
+        unread: u32,
+        auto_keep: bool,
+    }
+
+    impl From<Conversation> for super::Conversation {
+        fn from(c: Conversation) -> Self {
+            Self {
+                id: c.id,
+                kind: c.kind,
+                title: c.title,
+                last_ts: c.last_ts,
+                unread: c.unread,
+                auto_keep: c.auto_keep,
+                expire_timer_s: None,
+            }
+        }
+    }
 
     #[derive(Deserialize)]
     pub struct Message {
@@ -663,9 +680,9 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     encode_tagged("message", V2, &persist::MessageV2::from(m))
 }
 
-/// `ConversationRecord::V1(c)` as stored bytes (postcard).
+/// `ConversationRecord::V2(c)` as stored bytes (postcard).
 pub fn encode_conversation(c: &Conversation) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    encode_tagged("conversation", V1, c)
+    encode_tagged("conversation", V2, c)
 }
 
 impl MessageRecord {
@@ -706,17 +723,34 @@ impl MessageRecord {
 }
 
 impl ConversationRecord {
-    /// Decode a stored conversation record (V1, or M1 converted to V1).
+    /// Decode a stored conversation record (`V2`; `V1` and M1 converted, as
+    /// `V1`).
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        decode_record("conversation", bytes, |c: m1::Conversation| Conversation {
-            id: c.id,
-            kind: c.kind,
-            title: c.title,
-            last_ts: c.last_ts,
-            unread: c.unread,
-            auto_keep: false,
-        })
-        .map(Self::V1)
+        const WHAT: &str = "conversation";
+        match record_layout(bytes) {
+            Layout::Version(V2) => exact(WHAT, &bytes[1..]).map(Self::V2),
+            Layout::Version(V1) => exact::<v1::Conversation>(WHAT, &bytes[1..])
+                .map(|c| Self::V1(Conversation::from(c))),
+            Layout::Version(tag) => Err(unknown_version(WHAT, tag)),
+            Layout::M1 => exact::<m1::Conversation>(WHAT, bytes).map(|c| {
+                Self::V1(Conversation {
+                    id: c.id,
+                    kind: c.kind,
+                    title: c.title,
+                    last_ts: c.last_ts,
+                    unread: c.unread,
+                    auto_keep: false,
+                    expire_timer_s: None,
+                })
+            }),
+        }
+    }
+
+    /// The conversation, in the current form.
+    pub fn into_conversation(self) -> Conversation {
+        match self {
+            Self::V1(c) | Self::V2(c) => c,
+        }
     }
 }
 
@@ -727,9 +761,7 @@ pub fn decode_message(bytes: &[u8]) -> Result<Message, CoreError> {
 
 /// Decode a stored conversation to the current [`Conversation`].
 pub fn decode_conversation(bytes: &[u8]) -> Result<Conversation, CoreError> {
-    match ConversationRecord::decode(bytes)? {
-        ConversationRecord::V1(c) => Ok(c),
-    }
+    ConversationRecord::decode(bytes).map(ConversationRecord::into_conversation)
 }
 
 /// The names Signal knows for a contact (`contact` namespace, key = ACI;
@@ -920,6 +952,12 @@ pub enum Event {
     MessageUpdated {
         message: MessageView,
     },
+    /// A message was deleted (its disappearing timer ran out); it is gone
+    /// from the vault with its attachments' kept media.
+    MessageRemoved {
+        conv_id: String,
+        message_id: String,
+    },
     /// A contact's identity key changed (safety number change).
     IdentityChanged {
         conv_id: String,
@@ -1079,11 +1117,20 @@ mod tests {
             last_ts: 5,
             unread: 2,
             auto_keep: false,
+            expire_timer_s: None,
         };
         assert_eq!(
             j(&Event::ConversationUpdated { conversation }),
             json!({"type": "conversationUpdated", "conversation": {"id": "g:00",
-                "kind": "group", "title": "t", "lastTs": 5, "unread": 2, "autoKeep": false}})
+                "kind": "group", "title": "t", "lastTs": 5, "unread": 2, "autoKeep": false,
+                "expireTimerS": null}})
+        );
+        assert_eq!(
+            j(&Event::MessageRemoved {
+                conv_id: "c".into(),
+                message_id: "a.1".into(),
+            }),
+            json!({"type": "messageRemoved", "convId": "c", "messageId": "a.1"})
         );
         assert_eq!(
             j(&Event::IdentityChanged {
@@ -1495,6 +1542,7 @@ mod tests {
                     last_ts: 7,
                     unread: 3,
                     auto_keep: false,
+                    expire_timer_s: None,
                 }
             );
         }
@@ -1544,15 +1592,65 @@ mod tests {
             last_ts: 5,
             unread: 2,
             auto_keep: true,
+            expire_timer_s: Some(86_400),
         };
         let bytes = encode_conversation(&c).unwrap();
-        assert_eq!(bytes[0], 1);
+        assert_eq!(bytes[0], 2);
         assert_eq!(&bytes[1..], &postcard::to_allocvec(&c).unwrap()[..]);
         assert_eq!(
             ConversationRecord::decode(&bytes).unwrap(),
-            ConversationRecord::V1(c.clone())
+            ConversationRecord::V2(c.clone())
         );
         assert_eq!(decode_conversation(&bytes).unwrap(), c);
+        let mut cut = bytes.to_vec();
+        cut.pop();
+        assert!(decode_conversation(&cut).is_err());
+    }
+
+    /// Verbatim copy of the `V1` conversation layout (M2a .. history
+    /// import).
+    #[derive(Serialize)]
+    struct ConversationV1 {
+        id: String,
+        kind: ConversationKind,
+        title: String,
+        last_ts: u64,
+        unread: u32,
+        auto_keep: bool,
+    }
+
+    #[test]
+    fn old_conversation_record_decodes_without_timer() {
+        let old = ConversationV1 {
+            id: "g:00".into(),
+            kind: ConversationKind::Group,
+            title: "t".into(),
+            last_ts: 5,
+            unread: 2,
+            auto_keep: true,
+        };
+        let mut bytes = vec![1u8];
+        bytes.extend(postcard::to_allocvec(&old).unwrap());
+        let expected = Conversation {
+            id: "g:00".into(),
+            kind: ConversationKind::Group,
+            title: "t".into(),
+            last_ts: 5,
+            unread: 2,
+            auto_keep: true,
+            expire_timer_s: None,
+        };
+        assert_eq!(
+            ConversationRecord::decode(&bytes).unwrap(),
+            ConversationRecord::V1(expected.clone())
+        );
+        // Rewritten as V2 with the same content.
+        let again = encode_conversation(&expected).unwrap();
+        assert_eq!(again[0], 2);
+        assert_eq!(decode_conversation(&again).unwrap(), expected);
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(decode_conversation(&trailing).is_err());
     }
 
     #[test]
@@ -1605,6 +1703,7 @@ mod tests {
             last_ts: 5,
             unread: 2,
             auto_keep: false,
+            expire_timer_s: None,
         })
         .unwrap();
         for tag in 2..=31u8 {
@@ -1614,10 +1713,12 @@ mod tests {
                 let e = decode_message(&b).unwrap_err().to_string();
                 assert!(e.contains("unknown record version"), "{tag}: {e}");
             }
-            let mut b = c.to_vec();
-            b[0] = tag;
-            let e = decode_conversation(&b).unwrap_err().to_string();
-            assert!(e.contains("unknown record version"), "{tag}: {e}");
+            if tag > 2 {
+                let mut b = c.to_vec();
+                b[0] = tag;
+                let e = decode_conversation(&b).unwrap_err().to_string();
+                assert!(e.contains("unknown record version"), "{tag}: {e}");
+            }
         }
     }
 

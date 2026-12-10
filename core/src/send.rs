@@ -33,6 +33,7 @@
 
 use crate::CoreError;
 use crate::chat::{Chat, Response};
+use crate::expiry::{self, ServerTime};
 use crate::model::{Event, Message, MessageStatus};
 use crate::provision::{SystemRng, proto as sp};
 use crate::receive::Receiver;
@@ -281,6 +282,9 @@ pub struct Sender<B: KvBackend + Clone, R: Requester> {
     /// Last sent timestamp; timestamps are strictly increasing (they are
     /// message ids).
     last_ts: Cell<u64>,
+    /// Signal server time: disappearing timers of sent messages start at
+    /// send time by it (unknown: at the next sweep).
+    server_time: Rc<ServerTime>,
 }
 
 impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
@@ -302,7 +306,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             device: self::device_id(device_id)?,
             profile_key,
             last_ts: Cell::new(0),
+            server_time: Rc::default(),
         })
+    }
+
+    /// Use `t` (the client's server time) to start disappearing timers.
+    pub(crate) fn with_server_time(mut self, t: Rc<ServerTime>) -> Self {
+        self.server_time = t;
+        self
     }
 
     fn our_name(&self) -> String {
@@ -334,9 +345,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Err(perr("message body too long"));
         }
         let dest_str = dest.service_id_string();
+        // The conversation's disappearing timer goes on the message.
+        let timer = self.receiver.expire_timer(&dest_str).await?;
         let data = sp::DataMessage {
             body: Some(text.to_owned()),
             profile_key: Some(self.profile_key.to_vec()),
+            expire_timer: timer,
             ..Default::default()
         };
         let mut message = Message {
@@ -349,7 +363,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             status: MessageStatus::Sent,
             received_ts: 0,
             attachments: vec![],
-            expires_in_ms: None,
+            expires_in_ms: timer.map(|t| u64::from(t) * 1000),
             expires_at: None,
         };
 
@@ -378,6 +392,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             };
             self.send_to(&dest_str, &content, ts, now_ms, false).await
         };
+        // Outgoing timers start at send time (Signal server time; the send
+        // just refreshed it). Unknown: the next sweep starts it.
+        if let Some(at) = self.server_time.fresh_now_ms(now_ms) {
+            expiry::start_timer(&mut message, at);
+        }
         match delivered {
             Ok(()) => {}
             // Nothing was sent: leave no trace, the UI shows the change.
@@ -399,6 +418,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     destination_service_id: Some(dest_str.clone()),
                     timestamp: Some(now_ms),
                     message: Some(data),
+                    expiration_start_timestamp: message
+                        .expires_at
+                        .zip(message.expires_in_ms)
+                        .map(|(at, t)| at.saturating_sub(t)),
                     unidentified_status: vec![sp::sync_message::sent::UnidentifiedDeliveryStatus {
                         destination_service_id: Some(dest_str),
                         unidentified: Some(false),

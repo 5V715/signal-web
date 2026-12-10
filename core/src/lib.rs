@@ -6,6 +6,7 @@ pub mod backup;
 pub mod cdn;
 pub mod chat;
 pub mod client;
+pub mod expiry;
 pub mod kept;
 pub mod model;
 pub mod names;

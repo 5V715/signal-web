@@ -871,3 +871,114 @@ fn failed_commit_sends_nothing() {
         assert!(us.server.puts.borrow().is_empty());
     });
 }
+
+#[test]
+fn outgoing_timer_starts_at_send() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        crate::receive::put_conversation(
+            &us.store,
+            &crate::model::Conversation {
+                id: bob.clone(),
+                kind: crate::model::ConversationKind::Direct,
+                title: "Bob".into(),
+                last_ts: 0,
+                unread: 0,
+                auto_keep: false,
+                expire_timer_s: Some(60),
+            },
+        )
+        .await
+        .unwrap();
+        // Signal server time runs 3 years behind this (local) clock.
+        let server_now = T0 - 3 * 365 * 86_400_000;
+        let time = Rc::new(ServerTime::default());
+        assert!(time.observe(server_now, T0));
+        let receiver = Rc::new(
+            Receiver::new(
+                us.store.clone(),
+                us.aci,
+                OUR_DEVICE,
+                us.stores.clone(),
+                None,
+            )
+            .unwrap(),
+        );
+        let sender = Sender::new(
+            receiver,
+            us.stores.clone(),
+            us.aci,
+            OUR_DEVICE,
+            PROFILE_KEY,
+            FakeChat(us.server.clone()),
+        )
+        .unwrap()
+        .with_server_time(time);
+
+        let out = sender.send_text(&bob, "poof", T0).await.unwrap();
+        let m = out.message;
+        assert_eq!(m.expires_in_ms, Some(60_000));
+        assert_eq!(m.expires_at, Some(server_now + 60_000));
+        let stored = crate::receive::get_message(&us.store, &bob, &m.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.expires_at, Some(server_now + 60_000));
+        assert_eq!(
+            us.store
+                .get::<String>("expiry", &format!("{:020}.{}", server_now + 60_000, m.id))
+                .await
+                .unwrap(),
+            Some(bob.clone())
+        );
+        // The recipient and the phone learn the timer.
+        let puts = us.server.accepted();
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&bob], 1, &puts[0]).await;
+        match &c.content {
+            Some(sp::content::Content::DataMessage(d)) => assert_eq!(d.expire_timer, Some(60)),
+            _ => unreachable!(),
+        }
+        let (_, c) = open(&us, &remotes[&us.aci_str()], 1, &puts[1]).await;
+        let sent = sent_of(&c);
+        assert_eq!(sent.expiration_start_timestamp, Some(server_now));
+        assert_eq!(sent.message.unwrap().expire_timer, Some(60));
+    });
+}
+
+#[test]
+fn outgoing_timer_waits_for_server_time() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        crate::receive::put_conversation(
+            &us.store,
+            &crate::model::Conversation {
+                id: bob.clone(),
+                kind: crate::model::ConversationKind::Direct,
+                title: "Bob".into(),
+                last_ts: 0,
+                unread: 0,
+                auto_keep: false,
+                expire_timer_s: Some(60),
+            },
+        )
+        .await
+        .unwrap();
+        // No server time: never the local clock; the sweep starts it.
+        let m = us.sender.send_text(&bob, "poof", T0).await.unwrap().message;
+        assert_eq!((m.expires_in_ms, m.expires_at), (Some(60_000), None));
+        assert_eq!(
+            us.store
+                .get::<String>("expiry", &format!("p.{}", m.id))
+                .await
+                .unwrap(),
+            Some(bob)
+        );
+    });
+}

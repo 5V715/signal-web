@@ -82,6 +82,18 @@
 //! and a fresh batch of 100 uploaded for each kind below 10 (Desktop
 //! `maybeUpdateKeys`), with ids continuing from the stored counters.
 //!
+//! # Disappearing messages
+//!
+//! Layout and rules: [`crate::expiry`]. Each connection runs a sweep once
+//! Signal server time is known (the first accepted `X-Signal-Timestamp`)
+//! and then every [`SWEEP_INTERVAL_MS`]; the history import sweeps after
+//! each committed batch. A sweep only runs with fresh server time (an
+//! observation at most `expiry::FRESH_MS` old by the local clock), so a
+//! jump of the browser clock never deletes anything. Outgoing timers start
+//! at send time and [`Client::mark_read`] starts incoming ones, both by
+//! server time (unknown: at the next sweep). Deleted messages are also
+//! dropped from the open-attachment cache.
+//!
 //! # Opening attachments ([`Client::open_attachment`])
 //!
 //! Attachments are fetched only when the UI asks for one, and decrypted in
@@ -148,6 +160,7 @@ use crate::cdn::{self, Download};
 use crate::chat::{
     Backoff, Chat, ChatDriver, ChatEvent, Clock, IncomingRequest, IncomingStream, Transport,
 };
+use crate::expiry::{self, SWEEP_INTERVAL_MS, ServerTime};
 use crate::kept::{
     self, KEPT_CAP_BYTES, KEPT_CHUNK_BYTES, KEPT_CHUNKS_PER_FLUSH, KeptRecord, NS_KEEPQ, NS_KEPT,
     NS_KEPT_INDEX, attachment_id, chunk_count, chunk_key,
@@ -343,6 +356,19 @@ impl OpenCache {
         }
         self.bytes += n;
         self.entries.push_back((key, o));
+    }
+
+    /// Drop every cached attachment of message `msg_id`.
+    fn remove_message(&mut self, msg_id: &str) {
+        let mut kept = VecDeque::with_capacity(self.entries.len());
+        for (k, o) in self.entries.drain(..) {
+            if kept::parse_attachment_id(&k).is_some_and(|(m, _)| m == msg_id) {
+                self.bytes -= o.bytes.len();
+            } else {
+                kept.push_back((k, o));
+            }
+        }
+        self.entries = kept;
     }
 
     fn take(&mut self) -> VecDeque<(String, Opened)> {
@@ -590,6 +616,7 @@ impl<B: KvBackend + Clone> Session<B> {
         store: Rc<EncryptedStore<B>>,
         stored: &StoredAccount,
         chat: SharedChat,
+        server_time: Rc<ServerTime>,
     ) -> Result<Self, CoreError> {
         let account = stored.account()?;
         let aci_identity = identity(&stored.aci_identity)?;
@@ -622,7 +649,8 @@ impl<B: KvBackend + Clone> Session<B> {
             account.device_id,
             account.profile_key,
             chat,
-        )?;
+        )?
+        .with_server_time(server_time);
         Ok(Self {
             store,
             has_aep: account.account_entropy_pool.is_some(),
@@ -657,63 +685,6 @@ impl<B: KvBackend + Clone> Session<B> {
                 self.pni_stores.as_ref()?,
                 self.receiver.pni_lock(),
             )),
-        }
-    }
-}
-
-/// Signal server time, learned from the `X-Signal-Timestamp` header of the
-/// chat connection's pushes and responses (keepalive answers included): the
-/// offset of server time from the local [`Clock`], so "server now" is the
-/// local clock plus the offset (the local clock alone is never used as
-/// server time). Unknown until the first timestamp of a session; cleared on
-/// teardown.
-#[derive(Default)]
-pub(crate) struct ServerTime {
-    offset_ms: Cell<Option<i64>>,
-    wakers: RefCell<Vec<Waker>>,
-}
-
-impl ServerTime {
-    /// Record that the server said `server_ms` at local time `local_ms`.
-    pub(crate) fn observe(&self, server_ms: u64, local_ms: u64) {
-        let offset = i64::try_from(i128::from(server_ms) - i128::from(local_ms)).unwrap_or(0);
-        self.offset_ms.set(Some(offset));
-        for w in self.wakers.borrow_mut().drain(..) {
-            w.wake();
-        }
-    }
-
-    /// Server time at local time `local_ms`, if known.
-    pub(crate) fn now_ms(&self, local_ms: u64) -> Option<u64> {
-        let offset = self.offset_ms.get()?;
-        Some(local_ms.saturating_add_signed(offset))
-    }
-
-    /// Server time now, waiting for the first timestamp if none came yet.
-    pub(crate) async fn wait_now_ms(&self, clock: &impl Clock) -> u64 {
-        futures::future::poll_fn(|cx| match self.now_ms(clock.now_ms()) {
-            Some(t) => Poll::Ready(t),
-            None => {
-                let mut w = self.wakers.borrow_mut();
-                if !w.iter().any(|x| x.will_wake(cx.waker())) {
-                    w.push(cx.waker().clone());
-                }
-                Poll::Pending
-            }
-        })
-        .await
-    }
-
-    fn clear(&self) {
-        self.offset_ms.set(None);
-    }
-
-    /// Record the `x-signal-timestamp` of `headers`, if any.
-    fn observe_headers(&self, headers: &[String], local_ms: u64) {
-        if let Some(ts) =
-            header_value(headers, "x-signal-timestamp").and_then(|v| v.parse::<u64>().ok())
-        {
-            self.observe(ts, local_ms);
         }
     }
 }
@@ -866,14 +837,20 @@ impl<'a, C: Clock> Pacer<'a, C> {
 }
 
 /// The history importer's view of a live session: the session's store,
-/// the receiver's persist lock and commit gate.
-struct LiveVault<'a, B: KvBackend + Clone, C: Clock> {
+/// the receiver's persist lock and commit gate; a sweep after each batch.
+struct LiveVault<'a, B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
+    inner: &'a Inner<B, F, C>,
     session: &'a Session<B>,
     pacer: &'a Pacer<'a, C>,
 }
 
 #[async_trait(?Send)]
-impl<B: KvBackend + Clone, C: Clock> ImportVault for LiveVault<'_, B, C> {
+impl<B, F, C> ImportVault for LiveVault<'_, B, F, C>
+where
+    B: KvBackend + Clone + 'static,
+    F: TransportFactory + 'static,
+    C: Clock + Clone + 'static,
+{
     type Backend = B;
     fn store(&self) -> &EncryptedStore<B> {
         &self.session.store
@@ -886,6 +863,11 @@ impl<B: KvBackend + Clone, C: Clock> ImportVault for LiveVault<'_, B, C> {
     }
     async fn pause(&self) {
         self.pacer.pause().await;
+    }
+    async fn after_batch(&self) {
+        // Never waits for a keep in progress (the periodic sweep catches
+        // up); failures are retried by the next sweep.
+        let _ = self.inner.sweep_once(self.session, false).await;
     }
 }
 
@@ -1237,7 +1219,12 @@ where
         let client = Self::with_store(factory, clock, Some(store));
         let store = client.store()?;
         if let Some(stored) = store.get::<StoredAccount>(NS, K_ACCOUNT).await? {
-            let session = Session::new(store, &stored, client.inner.chat.clone())?;
+            let session = Session::new(
+                store,
+                &stored,
+                client.inner.chat.clone(),
+                client.inner.server_offset_ms.clone(),
+            )?;
             *client.inner.session.borrow_mut() = Some(Rc::new(session));
         }
         Ok(client)
@@ -1329,7 +1316,12 @@ where
 
         let stored = StoredAccount::new(&data, &keys, device_id, with_history);
         persist_link(&store, &data, &keys, &stored).await?;
-        let session = Rc::new(Session::new(store.clone(), &stored, inner.chat.clone())?);
+        let session = Rc::new(Session::new(
+            store.clone(),
+            &stored,
+            inner.chat.clone(),
+            inner.server_offset_ms.clone(),
+        )?);
         // `lock()` while linking: the link is stored, but stay locked. No
         // await between this check and the assignment, so a lock cannot
         // slip in and leave a live session behind.
@@ -1569,6 +1561,28 @@ where
             "persistError": out.persist_error,
         })
         .to_string())
+    }
+
+    /// The incoming message `msg_id` was read on this device: mark it read
+    /// and start its disappearing timer at Signal server time (not known
+    /// yet: at the next sweep). Emits the resulting events to the `connect`
+    /// sink. Sends no read receipt or read sync. `Ok` also when there is no
+    /// such unread incoming message.
+    pub async fn mark_read(&self, msg_id: &str) -> Result<(), CoreError> {
+        let session = self.session()?;
+        let now = self
+            .inner
+            .server_offset_ms
+            .fresh_now_ms(self.inner.clock.now_ms());
+        let events = session.receiver.mark_read_here(msg_id, now).await?;
+        session.receiver.commit().await?;
+        let sink = self.inner.sink.borrow().clone();
+        if let Some(sink) = sink {
+            for e in &events {
+                emit(&sink, e);
+            }
+        }
+        Ok(())
     }
 
     /// Stop the connection loop (waits for it) and forget all keys.
@@ -2366,6 +2380,86 @@ where
         }
     }
 
+    /// Sweep expired messages ([`expiry`]) by Signal server time, if it is
+    /// known and fresh (else nothing happens: `Ok(false)`). Holds the keep
+    /// lock (a keep in progress never writes media of a deleted message;
+    /// `wait_keep = false`: skip the sweep if a keep runs) and the persist
+    /// lock, commits, evicts deleted chunks and dropped decrypted
+    /// attachments of deleted messages from the caches, then emits the
+    /// events.
+    async fn sweep_once(&self, s: &Session<B>, wait_keep: bool) -> Result<bool, CoreError> {
+        if self
+            .server_offset_ms
+            .fresh_now_ms(self.clock.now_ms())
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let _keeping = if wait_keep {
+            self.keep_lock.lock().await
+        } else {
+            match self.keep_lock.try_lock() {
+                Some(g) => g,
+                None => return Ok(false),
+            }
+        };
+        let swept = {
+            let _p = s.receiver.persist_lock().lock().await;
+            if s.receiver.is_wiped() {
+                return Err(locked());
+            }
+            // Read only now: the locks may have taken a while.
+            let Some(now) = self.server_offset_ms.fresh_now_ms(self.clock.now_ms()) else {
+                return Ok(false);
+            };
+            expiry::sweep_with(&s.store, now, self.kept_chunk.get()).await?
+        };
+        if swept.is_empty() {
+            return Ok(true);
+        }
+        let store = &s.store;
+        s.receiver
+            .commit_then(|| {
+                for k in &swept.chunks {
+                    store.evict(NS_KEPT, k);
+                }
+            })
+            .await?;
+        if !swept.removed.is_empty() {
+            let mut cache = self.open_cache.borrow_mut();
+            for id in &swept.removed {
+                cache.remove_message(id);
+            }
+        }
+        let sink = self.sink.borrow().clone();
+        if let Some(sink) = sink {
+            for e in &swept.events {
+                emit(&sink, e);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The sweep of one connection: once Signal server time is known, then
+    /// every [`SWEEP_INTERVAL_MS`] until the connection `ended`.
+    async fn sweeper(&self, s: &Session<B>, ended: &Signal) {
+        loop {
+            if unless_stopped(self.server_offset_ms.wait_now_ms(&self.clock), ended)
+                .await
+                .is_none()
+            {
+                return;
+            }
+            let _ = self.sweep_once(s, true).await;
+            if unless_stopped(self.clock.sleep_ms(SWEEP_INTERVAL_MS), ended)
+                .await
+                .is_none()
+            {
+                return;
+            }
+        }
+    }
+
     /// Record and emit one history progress step.
     fn history_step(
         &self,
@@ -2514,7 +2608,11 @@ where
             Some(t) => t,
             None => self.server_offset_ms.wait_now_ms(&self.clock).await,
         };
-        let vault = LiveVault { session: s, pacer };
+        let vault = LiveVault {
+            inner: self,
+            session: s,
+            pacer,
+        };
         let on_progress = |done, total| {
             self.history_step(HistoryPhase::Importing, done, total, None);
         };
@@ -2746,13 +2844,14 @@ where
         let served = Signal::default();
         let (wake_tx, wake_rx) = mpsc::unbounded();
         let tasks = async {
-            futures::future::join3(
+            futures::future::join4(
                 self.after_connect(s, &chat),
                 async {
                     self.serve(s, &chat, incoming, sink, wake_tx).await;
                     served.fire();
                 },
                 self.keep_worker(s, wake_rx, sink, &served),
+                self.sweeper(s, &served),
             )
             .await;
             finished.fire();
@@ -2851,8 +2950,12 @@ where
             loop {
                 let local = self.clock.now_ms();
                 self.server_offset_ms.observe_headers(&cur.headers, local);
+                // Server time (the envelope's own `serverTimestamp` comes
+                // first in the receiver); the local clock only as the last
+                // resort for sealed-sender validation.
                 let ts = header_value(&cur.headers, "x-signal-timestamp")
                     .and_then(|v| v.parse().ok())
+                    .or_else(|| self.server_offset_ms.now_ms(local))
                     .unwrap_or(local);
                 // Err: not persisted; no ack, so the server redelivers.
                 if let Ok(evs) = s.receiver.handle(&cur.body, ts).await {
@@ -3123,7 +3226,12 @@ where
         let store = Rc::new(EncryptedStore::transparent(VaultKv::new(backend)));
         *self.store.borrow_mut() = Some(store.clone());
         match store.get::<StoredAccount>(NS, K_ACCOUNT).await {
-            Ok(Some(stored)) => match Session::new(store, &stored, self.chat.clone()) {
+            Ok(Some(stored)) => match Session::new(
+                store,
+                &stored,
+                self.chat.clone(),
+                self.server_offset_ms.clone(),
+            ) {
                 Ok(session) => *self.session.borrow_mut() = Some(Rc::new(session)),
                 Err(e) => return Err(format!("stored account unusable: {e}")),
             },

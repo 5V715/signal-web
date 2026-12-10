@@ -856,6 +856,41 @@ fn expired_skipped_and_counted() {
         (unstarted.expires_in_ms, unstarted.expires_at),
         (Some(5_000), None)
     );
+    // The running timer is indexed for the sweep. The unstarted one was
+    // read on the phone without a start stamp: pending, started by the
+    // next sweep.
+    let mut keys: Vec<String> = block_on(vault.store.list::<String>("expiry"))
+        .unwrap()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            format!("{:020}.{}", NOW + 20_000, running.id),
+            format!("p.{}", unstarted.id),
+        ]
+    );
+}
+
+#[test]
+fn chat_timer_imported() {
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    for fr in &mut f {
+        if let Frame::Item(item) = fr
+            && let Some(proto::frame::Item::Chat(c)) = item.item.as_mut()
+            && c.id == C_BOB
+        {
+            c.expiration_timer_ms = Some(604_800_000);
+        }
+    }
+    run(&vault, &f);
+    let conv = block_on(crate::receive::get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.expire_timer_s, Some(604_800));
 }
 
 #[test]

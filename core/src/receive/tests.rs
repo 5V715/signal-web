@@ -352,6 +352,7 @@ fn text_message_creates_conversation_and_message() {
             last_ts: T0,
             unread: 1,
             auto_keep: false,
+            expire_timer_s: None,
         };
         // Stored with the id as fallback title; shown as the shortened id.
         let mut shown = conv.clone();
@@ -1147,6 +1148,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
                 last_ts: T0,
                 unread: 0,
                 auto_keep: false,
+                expire_timer_s: None,
             })
         );
     });
@@ -1167,6 +1169,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
             last_ts: T0,
             unread: 0,
             auto_keep: false,
+            expire_timer_s: None,
         };
         put_conversation(&us.store, &conv).await.unwrap();
         let ts: Vec<u64> = (0..150).map(|i| T0 + i).collect();
@@ -1999,6 +2002,7 @@ fn conversation_title_computed_from_contact_record() {
             last_ts: T0,
             unread: 1,
             auto_keep: false,
+            expire_timer_s: None,
         };
         put_conversation(&store, &conv).await.unwrap();
         let raw = |store: Rc<EncryptedStore<MemoryBackend>>, id: String| async move {
@@ -2050,6 +2054,7 @@ fn conversation_title_computed_from_contact_record() {
             last_ts: T0 - 1,
             unread: 0,
             auto_keep: false,
+            expire_timer_s: None,
         };
         put_conversation(&store, &group).await.unwrap();
         let before = raw(store.clone(), gid.clone()).await;
@@ -2126,6 +2131,7 @@ fn bad_name_records_fall_back_and_never_block() {
                 last_ts: 1,
                 unread: 0,
                 auto_keep: false,
+                expire_timer_s: None,
             },
         )
         .await
@@ -2218,5 +2224,222 @@ fn name_records_are_bounded_when_stored() {
             .unwrap();
         assert_eq!(got.title, bounded);
         assert_eq!(got.master_key, [9; 32]);
+    });
+}
+
+fn timed_text(body: &str, ts: u64, timer_s: u32) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            body: Some(body.into()),
+            timestamp: Some(ts),
+            expire_timer: Some(timer_s),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+fn timer_update(ts: u64, timer_s: u32) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            timestamp: Some(ts),
+            flags: Some(2),
+            expire_timer: Some(timer_s),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+async fn expiry_keys(us: &Us) -> Vec<String> {
+    us.store
+        .list::<String>(crate::expiry::NS_EXPIRY)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect()
+}
+
+#[test]
+fn incoming_timer_starts_on_read() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        rx.handle(&send(&a, &us, &timed_text("poof", T0, 60), T0).await, T0)
+            .await
+            .unwrap();
+        // Unread: the timer has not started.
+        let m = us.messages(&a.aci()).await.remove(0);
+        assert_eq!((m.expires_in_ms, m.expires_at), (Some(60_000), None));
+        assert!(expiry_keys(&us).await.is_empty());
+
+        // Read here at server time T0 + 500.
+        let id = format!("{}.{T0}", a.aci());
+        let ev = rx.mark_read_here(&id, Some(T0 + 500)).await.unwrap();
+        assert_eq!(updated(&ev)[0].status, MessageStatus::Read);
+        assert_eq!(conv_updates(&ev)[0].unread, 0);
+        let m = us.messages(&a.aci()).await.remove(0);
+        assert_eq!(m.expires_at, Some(T0 + 500 + 60_000));
+        assert_eq!(
+            expiry_keys(&us).await,
+            vec![format!("{:020}.{id}", T0 + 60_500)]
+        );
+        // Reading again changes nothing.
+        assert!(
+            rx.mark_read_here(&id, Some(T0 + 9_000))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(us.messages(&a.aci()).await[0].expires_at, Some(T0 + 60_500));
+
+        // Read before server time is known: pending, started by the sweep.
+        rx.handle(
+            &send(&a, &us, &timed_text("later", T0 + 1, 60), T0 + 1).await,
+            T0 + 1,
+        )
+        .await
+        .unwrap();
+        let id2 = format!("{}.{}", a.aci(), T0 + 1);
+        rx.mark_read_here(&id2, None).await.unwrap();
+        let m = get_message(&us.store, &a.aci(), &id2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((m.status, m.expires_at), (MessageStatus::Read, None));
+        assert!(expiry_keys(&us).await.contains(&format!("p.{id2}")));
+    });
+}
+
+#[test]
+fn incoming_timer_starts_on_read_sync() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        rx.handle(&send(&a, &us, &timed_text("poof", T0, 3_600), T0).await, T0)
+            .await
+            .unwrap();
+        assert_eq!(us.messages(&a.aci()).await[0].expires_at, None);
+        let c = sync(sp::SyncMessage {
+            read: vec![sp::sync_message::Read {
+                sender_aci: Some(a.aci()),
+                timestamp: Some(T0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        // The read sync's server time (`envelope`: client ts + 5) starts it.
+        rx.handle(&send(&ph, &us, &c, T0 + 1_000).await, T0 + 1_000)
+            .await
+            .unwrap();
+        let m = us.messages(&a.aci()).await.remove(0);
+        assert_eq!(m.status, MessageStatus::Read);
+        assert_eq!(m.expires_at, Some(T0 + 1_005 + 3_600_000));
+        assert_eq!(
+            expiry_keys(&us).await,
+            vec![format!("{:020}.{}", T0 + 1_005 + 3_600_000, m.id)]
+        );
+    });
+}
+
+#[test]
+fn timer_change_message_updates_conversation_timer() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ev = rx
+            .handle(&send(&a, &us, &timer_update(T0, 86_400), T0).await, T0)
+            .await
+            .unwrap();
+        let conv = us.conversation(&a.aci()).await.unwrap();
+        assert_eq!(conv.expire_timer_s, Some(86_400));
+        assert_eq!(conv_updates(&ev)[0].expire_timer_s, Some(86_400));
+        // No message is stored for it.
+        assert!(added(&ev).is_empty());
+        assert!(us.messages(&a.aci()).await.is_empty());
+        assert_eq!(conv.unread, 0);
+        // Repeated (same value): nothing changes.
+        let ev = rx
+            .handle(
+                &send(&a, &us, &timer_update(T0 + 1, 86_400), T0 + 1).await,
+                T0 + 1,
+            )
+            .await
+            .unwrap();
+        assert!(ev.is_empty());
+
+        // Our phone turns it off (sent-sync transcript of the change).
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let update = match timer_update(T0 + 2, 0).content {
+            Some(sp::content::Content::DataMessage(d)) => d,
+            _ => unreachable!(),
+        };
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(a.aci()),
+                timestamp: Some(T0 + 2),
+                message: Some(update),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let ev = rx
+            .handle(&send(&ph, &us, &c, T0 + 2).await, T0 + 2)
+            .await
+            .unwrap();
+        assert_eq!(conv_updates(&ev)[0].expire_timer_s, None);
+        assert_eq!(
+            us.conversation(&a.aci()).await.unwrap().expire_timer_s,
+            None
+        );
+        assert!(us.messages(&a.aci()).await.is_empty());
+    });
+}
+
+#[test]
+fn sent_sync_timer_starts_at_send() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let bob = random_aci().service_id_string();
+        let dm = match timed_text("bye", T0, 60).content {
+            Some(sp::content::Content::DataMessage(d)) => d,
+            _ => unreachable!(),
+        };
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(bob.clone()),
+                timestamp: Some(T0),
+                message: Some(dm),
+                expiration_start_timestamp: Some(T0 + 7),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        rx.handle(&send(&ph, &us, &c, T0 + 50).await, T0 + 50)
+            .await
+            .unwrap();
+        let m = us.messages(&bob).await.remove(0);
+        assert!(m.outgoing);
+        assert_eq!(
+            (m.expires_in_ms, m.expires_at),
+            (Some(60_000), Some(T0 + 60_007))
+        );
+        assert_eq!(
+            expiry_keys(&us).await,
+            vec![format!("{:020}.{}", T0 + 60_007, m.id)]
+        );
     });
 }

@@ -38,6 +38,12 @@
 //!   namespaces.
 //! - `msgidx`: message id -> conversation id (receipts and read syncs only
 //!   name the author and timestamp).
+//! - `expiry`: disappearing-message timers ([`crate::expiry`]). Incoming
+//!   messages carry their `expireTimer` and start it when read (read sync:
+//!   at the sync's server time); sent-sync transcripts start at the phone's
+//!   `expirationStartTimestamp`; timer-change messages
+//!   (`EXPIRATION_TIMER_UPDATE`) set `Conversation.expire_timer_s` and
+//!   store no message.
 //! - `dedupe`: `<sender service id>.<device>.<envelope timestamp>` -> server
 //!   time of receipt (ms), inserted with `put_if_absent` before a message is
 //!   persisted. Entries older than 30 days (server time) are pruned during
@@ -59,6 +65,7 @@
 use crate::CoreError;
 use crate::account::Account;
 use crate::cdn::cdn_location;
+use crate::expiry;
 use crate::kept::{NS_KEEPQ, attachment_id, message_view};
 use crate::model::{
     AttachmentRef, ContactNames, Conversation, ConversationKind, Event, GroupInfo, Integrity,
@@ -1119,15 +1126,26 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut dm: sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
+        if is_timer_update(&dm) {
+            // No content is stored from it (this also wipes any pointer key).
+            let _ = Self::payload(&mut dm, client_ts);
+            if client_ts == 0 || dm.timestamp != Some(client_ts) {
+                return Ok(vec![]);
+            }
+            let Some(target) = data_target(&dm, || Some(Target::direct(d.sender.clone(), None)))
+            else {
+                return Ok(vec![]);
+            };
+            if !self.first_delivery(d, client_ts).await? {
+                return Ok(vec![]);
+            }
+            return self.set_expire_timer(&target, dm.expire_timer).await;
+        }
         let Some((body, attachments)) = Self::payload(&mut dm, client_ts) else {
             return Ok(vec![]);
         };
-        let target = match &dm.group_v2 {
-            Some(g) => match Target::group(g) {
-                Some(t) => t,
-                None => return Ok(vec![]),
-            },
-            None => Target::direct(d.sender.clone(), None),
+        let Some(target) = data_target(&dm, || Some(Target::direct(d.sender.clone(), None))) else {
+            return Ok(vec![]);
         };
         if !self.first_delivery(d, client_ts).await? {
             return Ok(vec![]);
@@ -1142,7 +1160,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             status: MessageStatus::Received,
             received_ts: d.received_ms,
             attachments,
-            expires_in_ms: None,
+            // Starts when read (on any device).
+            expires_in_ms: timer_ms(&dm),
             expires_at: None,
         };
         self.store_message(&target, message).await
@@ -1175,7 +1194,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         for r in sm.read.into_iter().take(MAX_RECEIPTS_PER_ENVELOPE) {
             let author = parse_service_id(r.sender_aci_binary.as_deref(), r.sender_aci.as_deref());
             if let (Some(ServiceId::Aci(a)), Some(ts)) = (author, r.timestamp) {
-                events.extend(self.mark_read(&a.service_id_string(), ts).await?);
+                let read_at = Some(d.received_ms).filter(|t| *t > 0);
+                events.extend(self.mark_read(&a.service_id_string(), ts, read_at).await?);
             }
         }
         Ok(events)
@@ -1190,26 +1210,38 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let (Some(dm), Some(ts)) = (sent.message.as_mut(), sent.timestamp) else {
             return Ok(vec![]);
         };
-        let Some((body, attachments)) = Self::payload(dm, ts) else {
+        let timer_update = is_timer_update(dm);
+        let payload = Self::payload(dm, ts);
+        if timer_update && (ts == 0 || dm.timestamp != Some(ts)) {
+            return Ok(vec![]);
+        }
+        let Some((body, attachments)) = payload.or(timer_update.then(Default::default)) else {
             return Ok(vec![]);
         };
-        let target = match &dm.group_v2 {
-            Some(g) => match Target::group(g) {
-                Some(t) => t,
-                None => return Ok(vec![]),
-            },
-            None => match parse_service_id(
+        let dest = || {
+            parse_service_id(
                 sent.destination_service_id_binary.as_deref(),
                 sent.destination_service_id.as_deref(),
-            ) {
-                Some(dest) => Target::direct(dest.service_id_string(), sent.destination_e164),
-                None => return Ok(vec![]),
-            },
+            )
+            .map(|dest| Target::direct(dest.service_id_string(), sent.destination_e164.clone()))
+        };
+        let Some(target) = data_target(dm, dest) else {
+            return Ok(vec![]);
         };
         if !self.first_delivery(d, client_ts).await? {
             return Ok(vec![]);
         }
+        if timer_update {
+            return self.set_expire_timer(&target, dm.expire_timer).await;
+        }
         let me = self.our_aci_str();
+        let expires_in_ms = timer_ms(dm);
+        // Outgoing timers start at send time: the phone's start stamp, else
+        // the server's receipt time of the transcript.
+        let start = sent
+            .expiration_start_timestamp
+            .filter(|t| *t > 0)
+            .or(Some(d.received_ms).filter(|t| *t > 0));
         let message = Message {
             id: format!("{me}.{ts}"),
             conv_id: target.id.clone(),
@@ -1221,8 +1253,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             // Sent-sync transcript: the send time.
             received_ts: ts,
             attachments,
-            expires_in_ms: None,
-            expires_at: None,
+            expires_in_ms,
+            expires_at: expires_in_ms.zip(start).map(|(t, s)| s.saturating_add(t)),
         };
         self.store_message(&target, message).await
     }
@@ -1263,17 +1295,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         {
             return Ok(vec![]);
         }
-        let mut conv = match get_conversation(&self.store, &target.id).await? {
-            Some(c) => c,
-            None => Conversation {
-                id: target.id.clone(),
-                kind: target.kind,
-                title: self.title(target).await?,
-                last_ts: 0,
-                unread: 0,
-                auto_keep: false,
-            },
-        };
+        let mut conv = self.conversation_for(target).await?;
         // The message record goes last: its presence (checked above) means
         // "fully stored", so a redelivery after a failed write here redoes
         // the index and conversation instead of skipping them. (A failure of
@@ -1293,6 +1315,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
             self.keep_enqueued.set(true);
         }
+        expiry::track(&self.store, &message).await?;
         put_message(&self.store, &message).await?;
         Ok(vec![
             // A message stored only now has nothing kept: keeping needs
@@ -1304,6 +1327,51 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 conversation: titled(&self.store, conv).await,
             },
         ])
+    }
+
+    /// The stored conversation of `target`, or a new one (not stored yet).
+    async fn conversation_for(&self, target: &Target) -> Result<Conversation, CoreError> {
+        Ok(match get_conversation(&self.store, &target.id).await? {
+            Some(c) => c,
+            None => Conversation {
+                id: target.id.clone(),
+                kind: target.kind,
+                title: self.title(target).await?,
+                last_ts: 0,
+                unread: 0,
+                auto_keep: false,
+                expire_timer_s: None,
+            },
+        })
+    }
+
+    /// A timer-change message: set the conversation's timer (`seconds`; 0
+    /// or absent = off), creating the conversation if needed. Nothing is
+    /// stored when it does not change.
+    async fn set_expire_timer(
+        &self,
+        target: &Target,
+        seconds: Option<u32>,
+    ) -> Result<Vec<Event>, CoreError> {
+        let timer = seconds.filter(|s| *s > 0);
+        let exists = get_conversation(&self.store, &target.id).await?.is_some();
+        let mut conv = self.conversation_for(target).await?;
+        if conv.expire_timer_s == timer && (exists || timer.is_none()) {
+            return Ok(vec![]);
+        }
+        conv.expire_timer_s = timer;
+        put_conversation(&self.store, &conv).await?;
+        Ok(vec![Event::ConversationUpdated {
+            conversation: titled(&self.store, conv).await,
+        }])
+    }
+
+    /// The disappearing-message timer of conversation `conv_id` (seconds;
+    /// `None`: off or no such conversation).
+    pub(crate) async fn expire_timer(&self, conv_id: &str) -> Result<Option<u32>, CoreError> {
+        Ok(get_conversation(&self.store, conv_id)
+            .await?
+            .and_then(|c| c.expire_timer_s))
     }
 
     async fn load(&self, id: &str) -> Result<Option<(Conversation, Message)>, CoreError> {
@@ -1344,16 +1412,48 @@ impl<B: KvBackend + Clone> Receiver<B> {
         Ok(events)
     }
 
-    /// Read sync from our phone: incoming message `<author>.<ts>` was read.
-    async fn mark_read(&self, author: &str, ts: u64) -> Result<Vec<Event>, CoreError> {
-        let Some((mut conv, mut msg)) = self.load(&format!("{author}.{ts}")).await? else {
+    /// Read sync from our phone: incoming message `<author>.<ts>` was read
+    /// at server time `read_at` (the sync's receipt time).
+    async fn mark_read(
+        &self,
+        author: &str,
+        ts: u64,
+        read_at: Option<u64>,
+    ) -> Result<Vec<Event>, CoreError> {
+        self.read_one(&format!("{author}.{ts}"), read_at).await
+    }
+
+    /// The incoming message `msg_id` was read on this device at Signal
+    /// server time `now_server_ms` (`None`: not known yet; its timer then
+    /// starts at the next sweep). Buffered; commit to make it durable. No
+    /// read receipt or read sync is sent.
+    pub(crate) async fn mark_read_here(
+        &self,
+        msg_id: &str,
+        now_server_ms: Option<u64>,
+    ) -> Result<Vec<Event>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        self.read_one(msg_id, now_server_ms).await
+    }
+
+    /// Mark incoming message `id` read and start its disappearing timer at
+    /// `read_at` (server time). Caller holds the persist lock.
+    async fn read_one(&self, id: &str, read_at: Option<u64>) -> Result<Vec<Event>, CoreError> {
+        let Some((mut conv, mut msg)) = self.load(id).await? else {
             return Ok(vec![]);
         };
         if msg.outgoing || !msg.status.is_upgrade(MessageStatus::Read) {
             return Ok(vec![]);
         }
         msg.status = MessageStatus::Read;
+        if let Some(at) = read_at {
+            expiry::start_timer(&mut msg, at);
+        }
         conv.unread = conv.unread.saturating_sub(1);
+        expiry::track(&self.store, &msg).await?;
         put_message(&self.store, &msg).await?;
         put_conversation(&self.store, &conv).await?;
         Ok(vec![
@@ -1364,6 +1464,30 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 conversation: titled(&self.store, conv).await,
             },
         ])
+    }
+}
+
+/// `DataMessage.Flags.EXPIRATION_TIMER_UPDATE`.
+const EXPIRATION_TIMER_UPDATE: u32 = 2;
+
+/// Whether `dm` is a timer-change message.
+fn is_timer_update(dm: &sp::DataMessage) -> bool {
+    dm.flags.unwrap_or(0) & EXPIRATION_TIMER_UPDATE != 0
+}
+
+/// The message's disappearing timer (ms), if any.
+fn timer_ms(dm: &sp::DataMessage) -> Option<u64> {
+    dm.expire_timer
+        .filter(|t| *t > 0)
+        .map(|t| u64::from(t) * 1000)
+}
+
+/// The conversation of `dm`: its group, else `direct()`. `None` for a
+/// malformed group context.
+fn data_target(dm: &sp::DataMessage, direct: impl FnOnce() -> Option<Target>) -> Option<Target> {
+    match &dm.group_v2 {
+        Some(g) => Target::group(g),
+        None => direct(),
     }
 }
 

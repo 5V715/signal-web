@@ -2334,6 +2334,7 @@ fn set_auto_keep_updates_conversation_and_enqueue_wakes_the_queue() {
         last_ts: 400,
         unread: 0,
         auto_keep: false,
+        expire_timer_s: None,
     };
     pool.run_until(crate::receive::put_conversation(&store, &c))
         .unwrap();
@@ -3334,4 +3335,147 @@ fn transfer_outcome_debug_redacts_the_locator() {
     };
     let d = format!("{o:?}");
     assert!(!d.contains(ARCHIVE_KEY) && d.contains("redacted"), "{d}");
+}
+
+/// Store a read incoming message whose timer runs out at `expires_at`
+/// (server time), as the receiver would; returns (conversation, id).
+fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (String, String) {
+    let store = client.store().unwrap();
+    let peer = random_aci().service_id_string();
+    let m = Message {
+        id: format!("{peer}.{ts}"),
+        conv_id: peer.clone(),
+        sender: peer.clone(),
+        ts,
+        body: "poof".into(),
+        outgoing: false,
+        status: crate::model::MessageStatus::Read,
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: Some(60_000),
+        expires_at: Some(expires_at),
+    };
+    pool.run_until(async {
+        crate::receive::put_conversation(
+            &store,
+            &crate::model::Conversation {
+                id: peer.clone(),
+                kind: crate::model::ConversationKind::Direct,
+                title: "Bob".into(),
+                last_ts: ts,
+                unread: 0,
+                auto_keep: false,
+                expire_timer_s: Some(60),
+            },
+        )
+        .await
+        .unwrap();
+        store.put("msgidx", &m.id, &peer).await.unwrap();
+        crate::expiry::track(&store, &m).await.unwrap();
+        crate::receive::put_message(&store, &m).await.unwrap();
+        store.flush().await.unwrap();
+    });
+    (peer, m.id)
+}
+
+fn stored(pool: &mut LocalPool, client: &C, conv: &str, id: &str) -> bool {
+    let store = client.store().unwrap();
+    pool.run_until(crate::receive::get_message(&store, conv, id))
+        .unwrap()
+        .is_some()
+}
+
+fn removed(events: &RefCell<Vec<Value>>) -> Vec<Value> {
+    events
+        .borrow()
+        .iter()
+        .filter(|e| e["type"] == "messageRemoved")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn sweep_waits_for_server_time() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    // Expired by Signal server time, and by the local clock.
+    let (conv, id) = put_timed(
+        &mut pool,
+        &client,
+        SERVER_NOW - 120_000,
+        SERVER_NOW - 60_000,
+    );
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *e.world.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // No server timestamp yet: no sweep, however much local time passes.
+    for _ in 0..3 {
+        e.clock.advance(SWEEP_INTERVAL_MS);
+        pool.run_until_stalled();
+    }
+    assert!(stored(&mut pool, &client, &conv, &id));
+    assert!(removed(&events).is_empty());
+
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    assert!(!stored(&mut pool, &client, &conv, &id));
+    assert_eq!(
+        removed(&events),
+        vec![json!({"type": "messageRemoved", "convId": conv, "messageId": id})]
+    );
+    let conv_event = events
+        .borrow()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "conversationUpdated")
+        .cloned()
+        .unwrap();
+    assert_eq!(conv_event["conversation"]["id"], json!(conv));
+    assert_eq!(conv_event["conversation"]["expireTimerS"], json!(60));
+    let store = client.store().unwrap();
+    assert!(
+        pool.run_until(store.get::<String>(crate::receive::NS_MSGIDX, &id))
+            .unwrap()
+            .is_none()
+    );
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn sweep_uses_server_time_not_browser_clock() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    // Valid for another hour by Signal server time.
+    let (conv, id) = put_timed(
+        &mut pool,
+        &client,
+        SERVER_NOW - 1_000,
+        SERVER_NOW + 3_600_000,
+    );
+    // The browser clock is ten years ahead.
+    e.clock.advance(10 * 365 * 24 * 3_600_000);
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *e.world.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    // Swept at least once (session start), periodic sweeps too: kept.
+    for i in 1..=3 {
+        e.clock.advance(SWEEP_INTERVAL_MS);
+        push_timestamp(&push_tx, SERVER_NOW + i * SWEEP_INTERVAL_MS);
+        pool.run_until_stalled();
+    }
+    assert!(stored(&mut pool, &client, &conv, &id));
+    assert!(removed(&events).is_empty());
+    // An hour later by server time it goes.
+    push_timestamp(&push_tx, SERVER_NOW + 3_600_000);
+    pool.run_until_stalled();
+    e.clock.advance(SWEEP_INTERVAL_MS);
+    pool.run_until_stalled();
+    assert!(!stored(&mut pool, &client, &conv, &id));
+    assert_eq!(removed(&events).len(), 1);
+    pool.run_until(client.lock());
 }

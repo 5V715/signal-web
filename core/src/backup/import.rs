@@ -57,6 +57,7 @@ use super::state::{ImportCounters, ImportState, clear_state, save_state};
 use super::{BackupError, Frame, FrameIter};
 use crate::CoreError;
 use crate::cdn::cdn_location;
+use crate::expiry;
 use crate::model::{
     AttachmentRef, ContactNames, Conversation, ConversationKind, GroupInfo, Integrity,
     MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, encode_conversation, encode_message,
@@ -90,6 +91,9 @@ pub trait ImportVault {
     /// Called once per frame: lets a single-threaded executor run other
     /// work now and then (the implementation decides how often).
     async fn pause(&self);
+    /// Called after each committed batch (the last one included): the live
+    /// client sweeps expired messages here.
+    async fn after_batch(&self) {}
 }
 
 /// What an archive recipient id stands for.
@@ -216,11 +220,13 @@ pub async fn import<V: ImportVault>(
             pending = 0;
             let (done, total) = progress(&state.counters);
             on_progress(done, total);
+            vault.after_batch().await;
         }
     }
     im.finish_batch().await?;
     clear_state(vault.store()).await?;
     vault.commit().await?;
+    vault.after_batch().await;
     Ok(state.counters)
 }
 
@@ -390,7 +396,8 @@ impl<V: ImportVault> Importer<'_, V> {
         let outcome = match &target {
             ChatTarget::Conv { id, kind, .. } => {
                 if write {
-                    self.create_conversation(id, *kind).await?;
+                    self.create_conversation(id, *kind, c.expiration_timer_ms)
+                        .await?;
                 }
                 Outcome::Conversation
             }
@@ -401,8 +408,17 @@ impl<V: ImportVault> Importer<'_, V> {
     }
 
     /// Store the conversation if it does not exist yet (its `title` is the
-    /// fallback; the UI computes the shown one from the name records).
-    async fn create_conversation(&self, id: &str, kind: ConversationKind) -> Result<(), CoreError> {
+    /// fallback; the UI computes the shown one from the name records), with
+    /// the chat's disappearing timer (`expirationTimerMs`, whole seconds).
+    async fn create_conversation(
+        &self,
+        id: &str,
+        kind: ConversationKind,
+        expiration_timer_ms: Option<u64>,
+    ) -> Result<(), CoreError> {
+        let expire_timer_s = expiration_timer_ms
+            .map(|ms| u32::try_from(ms / 1000).unwrap_or(u32::MAX))
+            .filter(|s| *s > 0);
         let title = match kind {
             ConversationKind::Direct => {
                 let contact = get_contact(self.store(), id).await.ok().flatten();
@@ -423,6 +439,7 @@ impl<V: ImportVault> Importer<'_, V> {
             last_ts: 0,
             unread: 0,
             auto_keep: false,
+            expire_timer_s,
         };
         self.store()
             .put_encoded_if_absent(NS_CONV, id, &encode_conversation(&c)?)
@@ -522,6 +539,10 @@ impl<V: ImportVault> Importer<'_, V> {
         self.store()
             .put_if_absent(NS_MSGIDX, &message.id, &conv_id)
             .await?;
+        // Its timer is indexed for the sweep before the message is written.
+        // If a copy is stored already, the entry is stale unless that copy
+        // expires at the same time; the sweep drops stale entries.
+        expiry::track(self.store(), &message).await?;
         self.store()
             .put_encoded_if_absent(&msg_ns(&conv_id), &message.id, &encode_message(&message)?)
             .await?;

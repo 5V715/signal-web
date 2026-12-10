@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Server time plausibility and the sweep, on an in-memory store.
+
+use super::*;
+use crate::model::{AttachmentRef, Conversation, ConversationKind, Integrity};
+use crate::store::MemoryBackend;
+use crate::store::crypto::TEST_PARAMS;
+use futures::executor::block_on;
+
+/// Signal server time in these tests (2027).
+const NOW: u64 = 1_800_000_000_000;
+const DAY: u64 = 86_400_000;
+const PEER: &str = "11111111-2222-4333-8444-555555555555";
+const CHUNK: usize = 100;
+
+async fn store() -> EncryptedStore<MemoryBackend> {
+    EncryptedStore::create_with(MemoryBackend::new(), "pw", TEST_PARAMS)
+        .await
+        .unwrap()
+}
+
+fn attachment(size: u32) -> AttachmentRef {
+    AttachmentRef {
+        cdn_number: 3,
+        cdn_id: None,
+        cdn_key: Some("k".into()),
+        key: [7; 64],
+        integrity: Integrity::EncryptedDigest(vec![1; 32]),
+        size,
+        content_type: "image/png".into(),
+        file_name: None,
+        width: 1,
+        height: 1,
+        blur_hash: None,
+        caption: None,
+        upload_ts: 0,
+        flags: 0,
+    }
+}
+
+fn message(ts: u64, status: MessageStatus, expires: Option<(u64, Option<u64>)>) -> Message {
+    Message {
+        id: format!("{PEER}.{ts}"),
+        conv_id: PEER.into(),
+        sender: PEER.into(),
+        ts,
+        body: "secret".into(),
+        outgoing: false,
+        status,
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: expires.map(|(t, _)| t),
+        expires_at: expires.and_then(|(_, at)| at),
+    }
+}
+
+/// Store `m` as the receiver does (index, timer entry, record).
+async fn put(store: &EncryptedStore<MemoryBackend>, m: &Message) {
+    store.put(NS_MSGIDX, &m.id, &m.conv_id).await.unwrap();
+    track(store, m).await.unwrap();
+    put_message(store, m).await.unwrap();
+}
+
+async fn conversation(store: &EncryptedStore<MemoryBackend>, unread: u32) {
+    put_conversation(
+        store,
+        &Conversation {
+            id: PEER.into(),
+            kind: ConversationKind::Direct,
+            title: "Bob".into(),
+            last_ts: NOW,
+            unread,
+            auto_keep: true,
+            expire_timer_s: Some(60),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// Keep attachment `index` of `m` (index entry + chunks) and queue it.
+async fn keep(store: &EncryptedStore<MemoryBackend>, m: &Message, index: u32, chunks: u32) {
+    let id = attachment_id(&m.id, index);
+    for k in 0..chunks {
+        store
+            .put(NS_KEPT, &chunk_key(&id, k), &vec![9u8; CHUNK])
+            .await
+            .unwrap();
+    }
+    let rec = KeptRecord::V1 {
+        size: u64::from(chunks) * CHUNK as u64,
+        chunks,
+        sha256: [0; 32],
+        content_type: "image/png".into(),
+    };
+    store
+        .put_encoded(NS_KEPT_INDEX, &id, &rec.encode().unwrap())
+        .await
+        .unwrap();
+    store.put(NS_KEEPQ, &id, &()).await.unwrap();
+}
+
+async fn has(store: &EncryptedStore<MemoryBackend>, ns: &str, key: &str) -> bool {
+    store.get_with(ns, key, |_| Ok(())).await.unwrap().is_some()
+}
+
+async fn expiry_keys(store: &EncryptedStore<MemoryBackend>) -> Vec<String> {
+    let mut keys: Vec<String> = store
+        .list::<String>(NS_EXPIRY)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn server_time_rejects_implausible_values() {
+    let t = ServerTime::default();
+    // Before 2020, from 2100 on: ignored, never replaced by the local clock.
+    assert!(!t.observe(1_000, NOW));
+    assert!(!t.observe(MIN_PLAUSIBLE_MS - 1, NOW));
+    assert!(!t.observe(MAX_PLAUSIBLE_MS, NOW));
+    assert!(!t.observe(u64::MAX, 0));
+    assert_eq!(t.now_ms(NOW), None);
+    // An offset outside i64: ignored.
+    assert!(!t.observe(NOW, u64::MAX));
+    assert_eq!(t.offset_ms(), None);
+    // A plausible one, with a local clock ten years ahead.
+    let local = NOW + 3_650 * DAY;
+    assert!(t.observe(NOW, local));
+    assert_eq!(t.now_ms(local + 5), Some(NOW + 5));
+    // More than a year from the last accepted timestamp: ignored.
+    assert!(!t.observe(NOW + 367 * DAY, local + 10));
+    assert!(!t.observe(NOW - 367 * DAY, local + 10));
+    assert_eq!(t.now_ms(local + 10), Some(NOW + 10));
+    // Within a year: accepted.
+    assert!(t.observe(NOW + DAY, local + 20));
+    assert_eq!(t.now_ms(local + 20), Some(NOW + DAY));
+    // Headers go through the same checks.
+    t.observe_headers(&["X-Signal-Timestamp:1000".into()], local + 30);
+    assert_eq!(t.now_ms(local + 30), Some(NOW + DAY + 10));
+    t.clear();
+    assert_eq!(t.now_ms(local), None);
+}
+
+#[test]
+fn server_time_goes_stale_after_a_local_clock_jump() {
+    let t = ServerTime::default();
+    assert_eq!(t.fresh_now_ms(NOW), None);
+    t.observe(NOW, NOW);
+    assert_eq!(t.fresh_now_ms(NOW + FRESH_MS), Some(NOW + FRESH_MS));
+    // The local clock jumped ten years (either way): no sweep time until
+    // the next server timestamp.
+    assert_eq!(t.fresh_now_ms(NOW + 3_650 * DAY), None);
+    assert_eq!(t.fresh_now_ms(NOW - 3_650 * DAY), None);
+    t.observe(NOW + 1_000, NOW + 3_650 * DAY);
+    assert_eq!(t.fresh_now_ms(NOW + 3_650 * DAY + 5), Some(NOW + 1_005));
+}
+
+#[test]
+fn sweep_deletes_expired_with_index_and_kept_media() {
+    block_on(async {
+        let s = store().await;
+        conversation(&s, 1).await;
+        // Expired: read, two attachments, one kept, one only queued.
+        let mut gone = message(NOW - DAY, MessageStatus::Read, Some((DAY, Some(NOW - 1))));
+        gone.attachments = vec![attachment(250), attachment(50)];
+        put(&s, &gone).await;
+        keep(&s, &gone, 0, 3).await;
+        s.put(NS_KEEPQ, &attachment_id(&gone.id, 1), &())
+            .await
+            .unwrap();
+        // Still running.
+        let alive = message(NOW - 10, MessageStatus::Read, Some((DAY, Some(NOW + 1))));
+        put(&s, &alive).await;
+        // No timer; unread with a timer that has not started.
+        let plain = message(NOW - 20, MessageStatus::Read, None);
+        put(&s, &plain).await;
+        let unread = message(NOW - 30, MessageStatus::Received, Some((DAY, None)));
+        put(&s, &unread).await;
+        assert_eq!(expiry_keys(&s).await.len(), 2, "only started timers");
+
+        let out = sweep_with(&s, NOW, CHUNK).await.unwrap();
+        assert_eq!(out.removed, vec![gone.id.clone()]);
+        assert_eq!(out.events.len(), 2);
+        assert_eq!(
+            out.events[0],
+            Event::MessageRemoved {
+                conv_id: PEER.into(),
+                message_id: gone.id.clone(),
+            }
+        );
+        let Event::ConversationUpdated { conversation } = &out.events[1] else {
+            panic!("{:?}", out.events[1]);
+        };
+        // A read message does not change the unread count.
+        assert_eq!((conversation.id.as_str(), conversation.unread), (PEER, 1));
+
+        // Gone: record, index, kept media (index entry and every chunk),
+        // queue entries, timer entry.
+        assert_eq!(get_message(&s, PEER, &gone.id).await.unwrap(), None);
+        assert!(!has(&s, NS_MSGIDX, &gone.id).await);
+        for index in 0..2 {
+            let id = attachment_id(&gone.id, index);
+            assert!(!has(&s, NS_KEPT_INDEX, &id).await);
+            assert!(!has(&s, NS_KEEPQ, &id).await);
+        }
+        let kept0 = attachment_id(&gone.id, 0);
+        for k in 0..3 {
+            assert!(!has(&s, NS_KEPT, &chunk_key(&kept0, k)).await, "chunk {k}");
+        }
+        assert!(out.chunks.contains(&chunk_key(&kept0, 2)));
+        assert_eq!(expiry_keys(&s).await, vec![timed_key(NOW + 1, &alive.id)]);
+        // The others stay.
+        for m in [&alive, &plain, &unread] {
+            assert_eq!(
+                get_message(&s, PEER, &m.id).await.unwrap().as_ref(),
+                Some(m)
+            );
+            assert!(has(&s, NS_MSGIDX, &m.id).await);
+        }
+        // Idempotent.
+        let again = sweep_with(&s, NOW, CHUNK).await.unwrap();
+        assert!(again.is_empty() && again.events.is_empty());
+        // Its time comes: the last one goes.
+        let out = sweep(&s, NOW + 1).await.unwrap();
+        assert!(
+            matches!(&out[0], Event::MessageRemoved { message_id, .. } if *message_id == alive.id)
+        );
+        assert_eq!(expiry_keys(&s).await, Vec::<String>::new());
+    });
+}
+
+#[test]
+fn sweep_counts_unread_and_drops_stale_entries() {
+    block_on(async {
+        let s = store().await;
+        conversation(&s, 2).await;
+        // Imported unread with a started timer (expireStartDate set).
+        let m = message(
+            NOW - DAY,
+            MessageStatus::Received,
+            Some((DAY, Some(NOW - 5))),
+        );
+        put(&s, &m).await;
+        // A stale entry: the stored copy has another expiry.
+        let other = message(NOW - 7, MessageStatus::Read, Some((DAY, Some(NOW + DAY))));
+        put(&s, &other).await;
+        s.put(NS_EXPIRY, &timed_key(NOW - 9, &other.id), &PEER.to_string())
+            .await
+            .unwrap();
+        // An entry without its message, and a malformed key.
+        s.put(
+            NS_EXPIRY,
+            &timed_key(NOW - 9, "nobody.1"),
+            &PEER.to_string(),
+        )
+        .await
+        .unwrap();
+        s.put(NS_EXPIRY, "garbage", &PEER.to_string())
+            .await
+            .unwrap();
+
+        let out = sweep_with(&s, NOW, CHUNK).await.unwrap();
+        assert_eq!(out.removed, vec![m.id.clone()]);
+        let conv = get_conversation(&s, PEER).await.unwrap().unwrap();
+        assert_eq!(conv.unread, 1);
+        assert_eq!(
+            get_message(&s, PEER, &other.id).await.unwrap().as_ref(),
+            Some(&other)
+        );
+        assert_eq!(expiry_keys(&s).await, vec![timed_key(NOW + DAY, &other.id)]);
+    });
+}
+
+#[test]
+fn sweep_starts_pending_timers_at_server_time() {
+    block_on(async {
+        let s = store().await;
+        conversation(&s, 0).await;
+        // Sent while server time was unknown.
+        let mut sent = message(NOW - 1_000, MessageStatus::Sent, Some((60_000, None)));
+        sent.outgoing = true;
+        put(&s, &sent).await;
+        assert_eq!(expiry_keys(&s).await, vec![pending_key(&sent.id)]);
+
+        let out = sweep_with(&s, NOW, CHUNK).await.unwrap();
+        assert_eq!((out.started, out.removed.len()), (1, 0));
+        let stored = get_message(&s, PEER, &sent.id).await.unwrap().unwrap();
+        assert_eq!(stored.expires_at, Some(NOW + 60_000));
+        assert_eq!(
+            expiry_keys(&s).await,
+            vec![timed_key(NOW + 60_000, &sent.id)]
+        );
+        let out = sweep_with(&s, NOW + 60_000, CHUNK).await.unwrap();
+        assert_eq!(out.removed, vec![sent.id.clone()]);
+    });
+}
