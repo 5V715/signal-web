@@ -12,13 +12,57 @@ pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 pub const MAX_HEADERS: usize = 100;
 /// Maximum body size (Content-Length, or total of all chunks).
 pub const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
+/// Hard ceiling for the 2xx body of a parser made with
+/// [`ResponseParser::for_large_body`] (the history archive).
+pub const MAX_LARGE_BODY_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum length of a chunk-size line (hex digits plus extensions).
 const MAX_CHUNK_LINE: usize = 1024;
 /// Maximum hex digits in a chunk size.
 const MAX_CHUNK_DIGITS: usize = 16;
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_RESERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test seam: while held, every large-body reservation fails as if the
+/// allocator refused it (tests run on their own threads).
+#[cfg(test)]
+pub(crate) struct FailReserve;
+
+#[cfg(test)]
+impl FailReserve {
+    pub(crate) fn set() -> Self {
+        FAIL_RESERVE.with(|f| f.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for FailReserve {
+    fn drop(&mut self) {
+        FAIL_RESERVE.with(|f| f.set(false));
+    }
+}
+
 fn err(msg: &str) -> CoreError {
     CoreError::Network(format!("http: {msg}"))
+}
+
+/// A response that breaks the framing it declared (bytes past its
+/// Content-Length in large-body mode).
+fn protocol_err(msg: &str) -> CoreError {
+    CoreError::Protocol(format!("http: {msg}"))
+}
+
+/// Reserve `additional` bytes in `buf` exactly; `false` if the allocator
+/// refuses (never an abort).
+fn try_reserve(buf: &mut Vec<u8>, additional: usize) -> bool {
+    #[cfg(test)]
+    if FAIL_RESERVE.with(std::cell::Cell::get) {
+        return false;
+    }
+    buf.try_reserve_exact(additional).is_ok()
 }
 
 fn is_token_byte(b: u8) -> bool {
@@ -133,6 +177,11 @@ pub struct ResponseParser {
     limit: u64,
     /// Status of a response whose declared body passed its cap.
     too_large: Option<u16>,
+    /// Reserve the whole declared Content-Length at once (large bodies: no
+    /// doubling reallocations, so the peak stays at the body size).
+    reserve: bool,
+    /// The Content-Length of the response being parsed, once its head is.
+    declared: Option<u64>,
 }
 
 impl Default for ResponseParser {
@@ -270,7 +319,34 @@ impl ResponseParser {
             other_limit: other.min(MAX_BODY_BYTES),
             limit: 0,
             too_large: None,
+            reserve: false,
+            declared: None,
         }
+    }
+
+    /// A parser for one large 2xx body (the history archive): `success` is
+    /// clamped to [`MAX_LARGE_BODY_BYTES`] instead of [`MAX_BODY_BYTES`],
+    /// `other` as usual. A declared Content-Length over the cap still fails
+    /// on the head; one within it is reserved in full before the body
+    /// arrives, so the buffer never grows by doubling (peak memory = body).
+    /// A chunked body reserves room for each chunk as its size line arrives
+    /// (at most doubling, never past the cap). A reservation the allocator
+    /// refuses counts as too large ([`Self::body_too_large`]), never an
+    /// abort. Bytes past the declared
+    /// length are a [`CoreError::Protocol`], refused before they are
+    /// appended (the buffer never outgrows its reservation).
+    pub fn for_large_body(success: u64, other: u64) -> Self {
+        Self {
+            success_limit: success.min(MAX_LARGE_BODY_BYTES),
+            reserve: true,
+            ..Self::with_body_limits(0, other)
+        }
+    }
+
+    /// The Content-Length of the response, once its head was parsed (`None`
+    /// for chunked or before the head).
+    pub fn declared_len(&self) -> Option<u64> {
+        self.declared
     }
 
     /// The status of the response if parsing failed because its body
@@ -287,6 +363,15 @@ impl ResponseParser {
             // Surplus goes via take_remaining() to the next layer (e.g. the WS codec).
             State::Done => return Err(err("push after complete response")),
             _ => {}
+        }
+        // Large body: never append past the declared length.
+        if self.reserve
+            && let State::Body { len, .. } = &self.state
+            && self.buf.len().saturating_add(data.len()) > *len
+        {
+            self.state = State::Failed;
+            self.buf.clear();
+            return Err(protocol_err("data after the declared body"));
         }
         self.buf.extend_from_slice(data);
         let r = self.advance();
@@ -338,7 +423,16 @@ impl ResponseParser {
                             (_, Framing::None) => {
                                 return Err(err("close-delimited body unsupported"));
                             }
-                            (_, Framing::Length(len)) => State::Body { resp, len },
+                            (_, Framing::Length(len)) => {
+                                // Within the cap (checked on the head); a
+                                // refused allocation is "too large" too.
+                                let additional = len.saturating_sub(self.buf.len());
+                                if self.reserve && !try_reserve(&mut self.buf, additional) {
+                                    self.too_large = Some(resp.status);
+                                    return Err(err("body too large for memory"));
+                                }
+                                State::Body { resp, len }
+                            }
                             (_, Framing::Chunked) => State::Chunked {
                                 resp,
                                 phase: Chunk::Size,
@@ -350,6 +444,9 @@ impl ResponseParser {
                     if self.buf.len() < len {
                         self.state = State::Body { resp, len };
                         return Ok(None);
+                    }
+                    if self.reserve && self.buf.len() > len {
+                        return Err(protocol_err("data after the declared body"));
                     }
                     let rest = self.buf.split_off(len);
                     resp.body = std::mem::replace(&mut self.buf, rest);
@@ -405,6 +502,9 @@ impl ResponseParser {
             self.other_limit
         };
         let fr = framing(&resp, self.limit, &mut self.too_large)?;
+        if let Framing::Length(n) = fr {
+            self.declared = Some(n as u64);
+        }
         Ok(Some((resp, fr)))
     }
 
@@ -446,6 +546,23 @@ impl ResponseParser {
                     if total.is_none_or(|t| t > self.limit) {
                         self.too_large = Some(resp.status);
                         return Err(err("body too large"));
+                    }
+                    // Large body: make room for the whole chunk now, at
+                    // most doubling and never past the cap; a refused
+                    // allocation is "too large" (never an abort), and the
+                    // data below never reallocates.
+                    if self.reserve && size > 0 {
+                        let len = resp.body.len();
+                        let needed = len + size as usize; // <= limit (checked above)
+                        if needed > resp.body.capacity() {
+                            let cap = usize::try_from(self.limit).unwrap_or(usize::MAX);
+                            let target =
+                                needed.max(resp.body.capacity().saturating_mul(2)).min(cap);
+                            if !try_reserve(&mut resp.body, target - len) {
+                                self.too_large = Some(resp.status);
+                                return Err(err("body too large for memory"));
+                            }
+                        }
                     }
                     *phase = if size == 0 {
                         Chunk::Trailers { lines: 0, bytes: 0 }

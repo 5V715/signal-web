@@ -21,6 +21,13 @@
 //! three from the pointer via [`cdn_location`]. A stalled CDN or relay cannot
 //! hang a download: no bytes for [`IDLE_TIMEOUT_MS`] or a total time over
 //! [`DOWNLOAD_TIMEOUT_MS`] is a [`CoreError::Network`].
+//!
+//! History archives ([`download_archive`]) may be larger than any attachment
+//! (up to [`crate::backup::MAX_ARCHIVE_BYTES`]): their 200 body is parsed
+//! with [`ResponseParser::for_large_body`] (the declared length is reserved
+//! once, so memory peaks at the archive size), and their deadline scales
+//! with the declared length ([`archive_deadline_ms`]): a slow but moving link
+//! is never cut off by a fixed total time.
 
 use crate::CoreError;
 use crate::chat::{Clock, Transport};
@@ -36,6 +43,18 @@ pub const CDN_HOSTS: [&str; 3] = ["cdn.signal.org", "cdn2.signal.org", "cdn3.sig
 pub const DOWNLOAD_TIMEOUT_MS: u64 = 120_000;
 /// Longest wait for the next bytes from the tunnel.
 pub const IDLE_TIMEOUT_MS: u64 = 30_000;
+/// Time for connecting and the response head of a history archive, and the
+/// fixed part of its deadline ([`archive_deadline_ms`]).
+pub const ARCHIVE_DOWNLOAD_BASE_MS: u64 = 10 * 60_000;
+/// The slowest link an archive download must still finish on: 256 kbit/s.
+pub const ARCHIVE_MIN_BYTES_PER_S: u64 = 256_000 / 8;
+
+/// Deadline (ms from the start) of a history archive download whose body
+/// is `len` bytes: [`ARCHIVE_DOWNLOAD_BASE_MS`] plus `len` at
+/// [`ARCHIVE_MIN_BYTES_PER_S`]. The idle timeout still applies.
+pub fn archive_deadline_ms(len: u64) -> u64 {
+    ARCHIVE_DOWNLOAD_BASE_MS.saturating_add(len.saturating_mul(1000) / ARCHIVE_MIN_BYTES_PER_S)
+}
 /// Largest `cdnKey` accepted (the server issues 20-character keys).
 const MAX_CDN_KEY_LEN: usize = 256;
 /// Body cap for non-2xx answers (their bodies are read, then discarded).
@@ -63,7 +82,7 @@ fn bad_pointer(msg: &str) -> CoreError {
 }
 
 /// `^[A-Za-z0-9_-]{1,256}$`
-fn valid_cdn_key(key: &str) -> bool {
+pub(crate) fn valid_cdn_key(key: &str) -> bool {
     (1..=MAX_CDN_KEY_LEN).contains(&key.len())
         && key
             .bytes()
@@ -98,6 +117,88 @@ pub fn cdn_location(r: &AttachmentRef) -> Result<(&'static str, String), CoreErr
     }
 }
 
+/// Host and path of a link-and-sync history archive (`cdn{n}/attachments/<key>`,
+/// fact sheet §2.4.4): cdn 0, 2 or 3 and a key of the `cdnKey` form, else an
+/// error. Never a free-form host or path.
+pub fn archive_location(cdn: u32, key: &str) -> Result<(&'static str, String), CoreError> {
+    let host = match cdn {
+        0 => CDN_HOSTS[0],
+        2 => CDN_HOSTS[1],
+        3 => CDN_HOSTS[2],
+        n => {
+            return Err(CoreError::Protocol(format!(
+                "history archive: unknown cdn number {n}"
+            )));
+        }
+    };
+    if !valid_cdn_key(key) {
+        return Err(CoreError::Protocol("history archive: malformed key".into()));
+    }
+    Ok((host, format!("/attachments/{key}")))
+}
+
+/// Download a history archive (no auth, Signal roots only, through a fresh
+/// transport). The 200 body is capped by `max_bytes`
+/// ([`crate::backup::MAX_ARCHIVE_BYTES`]) and held in memory only; 404 and
+/// 410 (and 403 on cdn 0) are [`Download::Gone`]. `on_bytes(n)` is called
+/// after each piece that arrives with `n`, the response bytes (head and
+/// body) received so far; callers throttle what they make of it.
+pub async fn download_archive<F: TransportFactory, C: Clock>(
+    factory: &F,
+    clock: &C,
+    cdn: u32,
+    key: &str,
+    max_bytes: u64,
+    on_bytes: &dyn Fn(u64),
+) -> Result<Download, CoreError> {
+    let (host, path) = archive_location(cdn, key)?;
+    let roots = roots_for_host(host).ok_or_else(|| net(format!("refusing unknown host {host}")))?;
+    download_timed(
+        factory,
+        clock,
+        Target {
+            host,
+            path: &path,
+            cdn_number: cdn,
+            archive: true,
+        },
+        max_bytes,
+        roots,
+        archive_deadline_ms(max_bytes),
+        on_bytes,
+    )
+    .await
+}
+
+/// Like [`download_archive`] with test roots. Location rules are the same.
+#[cfg(test)]
+pub(crate) async fn download_archive_with_roots<F: TransportFactory, C: Clock>(
+    factory: &F,
+    clock: &C,
+    cdn: u32,
+    key: &str,
+    max_bytes: u64,
+    roots: Roots,
+    on_bytes: &dyn Fn(u64),
+) -> Result<Download, CoreError> {
+    let (host, path) = archive_location(cdn, key)?;
+    download_timed(
+        factory,
+        clock,
+        Target {
+            host,
+            path: &path,
+            cdn_number: cdn,
+            archive: true,
+        },
+        max_bytes,
+        roots,
+        archive_deadline_ms(max_bytes),
+        on_bytes,
+    )
+    .await
+}
+
 /// Download the blob `r` points to through a fresh transport. Host, path
 /// and cdn number (which decides whether a 403 means "gone": cdn 0 only)
 /// all come from [`cdn_location`]; `max_bytes` caps the 200 body (pass
@@ -110,7 +211,21 @@ pub async fn download<F: TransportFactory, C: Clock>(
 ) -> Result<Download, CoreError> {
     let (host, path) = cdn_location(r)?;
     let roots = roots_for_host(host).ok_or_else(|| net(format!("refusing unknown host {host}")))?;
-    download_timed(factory, clock, host, &path, r.cdn_number, max_bytes, roots).await
+    download_timed(
+        factory,
+        clock,
+        Target {
+            host,
+            path: &path,
+            cdn_number: r.cdn_number,
+            archive: false,
+        },
+        max_bytes,
+        roots,
+        DOWNLOAD_TIMEOUT_MS,
+        &|_| {},
+    )
+    .await
 }
 
 /// Like [`download`] with test roots. Location rules are the same.
@@ -123,21 +238,46 @@ pub(crate) async fn download_with_roots<F: TransportFactory, C: Clock>(
     roots: Roots,
 ) -> Result<Download, CoreError> {
     let (host, path) = cdn_location(r)?;
-    download_timed(factory, clock, host, &path, r.cdn_number, max_bytes, roots).await
+    download_timed(
+        factory,
+        clock,
+        Target {
+            host,
+            path: &path,
+            cdn_number: r.cdn_number,
+            archive: false,
+        },
+        max_bytes,
+        roots,
+        DOWNLOAD_TIMEOUT_MS,
+        &|_| {},
+    )
+    .await
 }
 
-/// Races the download against the overall deadline.
+/// Where one download goes: host, path and the cdn number (which decides
+/// whether a 403 means "gone"); `archive`: a history archive (large body,
+/// deadline scaled by its declared length).
+struct Target<'a> {
+    host: &'static str,
+    path: &'a str,
+    cdn_number: u32,
+    archive: bool,
+}
+
+/// Races the download against the overall deadline `total_ms` (for an
+/// archive the ceiling; its own deadline follows from the declared length).
 async fn download_timed<F: TransportFactory, C: Clock>(
     factory: &F,
     clock: &C,
-    host: &'static str,
-    path: &str,
-    cdn_number: u32,
+    target: Target<'_>,
     max_bytes: u64,
     roots: Roots,
+    total_ms: u64,
+    on_bytes: &dyn Fn(u64),
 ) -> Result<Download, CoreError> {
-    let work = download_inner(factory, clock, host, path, cdn_number, max_bytes, roots).fuse();
-    let deadline = clock.sleep_ms(DOWNLOAD_TIMEOUT_MS).fuse();
+    let work = download_inner(factory, clock, target, max_bytes, roots, on_bytes).fuse();
+    let deadline = clock.sleep_ms(total_ms).fuse();
     futures::pin_mut!(work, deadline);
     futures::select_biased! {
         r = work => r,
@@ -156,12 +296,18 @@ async fn flush<T: Transport>(tls: &mut TlsStream, transport: &T) -> Result<(), C
 async fn download_inner<F: TransportFactory, C: Clock>(
     factory: &F,
     clock: &C,
-    host: &str,
-    path: &str,
-    cdn_number: u32,
+    target: Target<'_>,
     max_bytes: u64,
     roots: Roots,
+    on_bytes: &dyn Fn(u64),
 ) -> Result<Download, CoreError> {
+    let Target {
+        host,
+        path,
+        cdn_number,
+        archive,
+    } = target;
+    let started = clock.now_ms();
     let request = Request {
         method: "GET".into(),
         path: path.into(),
@@ -176,8 +322,30 @@ async fn download_inner<F: TransportFactory, C: Clock>(
     let mut tls = TlsStream::new(host, roots)?;
     tls.write_app(&request)?;
     let transport = factory.open(host).await?;
-    let mut parser = ResponseParser::with_body_limits(max_bytes, ERROR_BODY_LIMIT);
-    let resp = match read_response(&mut tls, &transport, clock, &mut parser).await {
+    let mut parser = if archive {
+        ResponseParser::for_large_body(max_bytes, ERROR_BODY_LIMIT)
+    } else {
+        ResponseParser::with_body_limits(max_bytes, ERROR_BODY_LIMIT)
+    };
+    // An archive's own deadline, once its length is declared.
+    let deadline = |p: &ResponseParser| {
+        if archive {
+            p.declared_len()
+                .map(|n| started.saturating_add(archive_deadline_ms(n)))
+        } else {
+            None
+        }
+    };
+    let resp = match read_response(
+        &mut tls,
+        &transport,
+        clock,
+        &mut parser,
+        on_bytes,
+        &deadline,
+    )
+    .await
+    {
         Ok(resp) => resp,
         // A 200 over the cap is the blob's fault, not the network's.
         Err(_) if parser.body_too_large() == Some(200) => return Ok(Download::TooLarge),
@@ -203,12 +371,18 @@ async fn recv_idle<T: Transport, C: Clock>(
     }
 }
 
+/// Read one response. `deadline(parser)` may name a local clock time (ms)
+/// past which arriving bytes end the download as timed out (a stall ends it
+/// through the idle timeout).
 async fn read_response<T: Transport, C: Clock>(
     tls: &mut TlsStream,
     transport: &T,
     clock: &C,
     parser: &mut ResponseParser,
+    on_bytes: &dyn Fn(u64),
+    deadline: &dyn Fn(&ResponseParser) -> Option<u64>,
 ) -> Result<Response, CoreError> {
+    let mut received: u64 = 0;
     loop {
         flush(tls, transport).await?;
         let Some(data) = recv_idle(transport, clock).await? else {
@@ -227,10 +401,16 @@ async fn read_response<T: Transport, C: Clock>(
         for chunk in data.chunks(FEED_CHUNK) {
             tls.feed_network(chunk)?;
             let plain = tls.read_app()?;
-            if !plain.is_empty()
-                && let Some(r) = parser.push(&plain)?
-            {
+            if plain.is_empty() {
+                continue;
+            }
+            received = received.saturating_add(plain.len() as u64);
+            on_bytes(received);
+            if let Some(r) = parser.push(&plain)? {
                 return Ok(r);
+            }
+            if deadline(parser).is_some_and(|d| clock.now_ms() > d) {
+                return Err(net("download timed out"));
             }
         }
         if tls.is_closed() {

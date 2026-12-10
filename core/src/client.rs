@@ -29,6 +29,36 @@
 //!    fail linking: the account exists server-side, and [`Client::connect`]
 //!    refills missing keys.
 //!
+//! # History transfer (link-and-sync, fact sheet §2.4)
+//!
+//! `start_linking(.., with_history = true, ..)` lists `backup5` in the QR URL
+//! and keeps the phone's `ephemeralBackupKey` in the account record (vault
+//! only). The transfer runs inside the [`Client::connect`] future, so a lock
+//! or an unlink drops it and the next session resumes it:
+//! `import/state` exists → download its locator again; else the account
+//! still has a key and `import/requested` (written at link time) exists →
+//! wait for the archive (`transfer_archive` long polls on a separate
+//! authenticated socket, up to 1 h of Signal server time, never the browser
+//! clock; any failure past that deadline counts as no history); a key
+//! without that marker is stale and silently deleted.
+//! On an archive, save `import/state` and
+//! commit it, then download. The archive is held in worker memory only
+//! (capped at [`MAX_ARCHIVE_BYTES`]), its MAC verified, then handed to the
+//! importer ([`crate::backup::import`]; batched, resumable after the last
+//! committed batch). The MAC pass and the import yield to the event loop
+//! every `PACE_MS`. What has already expired is decided by fresh Signal
+//! server time from `ServerTime` (validated `X-Signal-Timestamp`s of the
+//! `transfer_archive` answers and of the connection: pushes and responses
+//! such as the 30 s keepalive); the import waits for it, it never uses the
+//! local clock. No history,
+//! relink, CDN expiry, a failed verification (or a malformed frame stream)
+//! or [`Client::skip_history`] delete the state and the key
+//! ([`crate::backup::state::clear_state`]); network and storage failures
+//! keep them and pause the job (`failed` without a detail): it runs again
+//! after the next reconnect (or `HISTORY_RETRY_MS`) in this session, unless
+//! [`Client::stop_history`] stopped it, and in any later session. Progress:
+//! [`Event::HistoryProgress`] and [`Client::history_status`].
+//!
 //! The post-link sync requests (contacts, configuration, blocked, and keys
 //! when no account entropy pool was provisioned) are sent on the first
 //! authenticated connection, as Desktop does (`postRegistrationSyncsStatus`),
@@ -54,6 +84,19 @@
 //! After each connect the pre-key counts are checked (`GET /v2/keys?identity=`)
 //! and a fresh batch of 100 uploaded for each kind below 10 (Desktop
 //! `maybeUpdateKeys`), with ids continuing from the stored counters.
+//!
+//! # Disappearing messages
+//!
+//! Layout and rules: [`crate::expiry`]. Each connection runs a sweep once
+//! Signal server time is known (the first accepted `X-Signal-Timestamp`)
+//! and then every [`SWEEP_INTERVAL_MS`]; the history import sweeps after
+//! its first and last committed batch and at most every
+//! [`SWEEP_INTERVAL_MS`] of server time in between. A sweep only runs with fresh server time (an
+//! observation at most `expiry::FRESH_MS` old by the local clock), so a
+//! jump of the browser clock never deletes anything. Outgoing timers start
+//! at send time and [`Client::mark_read`] starts incoming ones, both by
+//! server time (unknown: at the next sweep). Deleted messages are also
+//! dropped from the open-attachment cache.
 //!
 //! # Opening attachments ([`Client::open_attachment`])
 //!
@@ -111,19 +154,29 @@ use crate::account::{
 use crate::attachment::{
     AttachmentError, MAX_ATTACHMENT_BYTES, decrypt_attachment, max_ciphertext_len,
 };
+use crate::backup::import::{self, ImportVault};
+use crate::backup::state::{
+    ImportState, clear_state, is_requested, load_state, mark_requested, save_state,
+};
+use crate::backup::transfer::{TransferOutcome, WAIT_MS, wait_for_archive};
+use crate::backup::{FrameIter, MAX_ARCHIVE_BYTES, derive_keys, verify_archive_yielding};
 use crate::cdn::{self, Download};
 use crate::chat::{
     Backoff, Chat, ChatDriver, ChatEvent, Clock, IncomingRequest, IncomingStream, Transport,
 };
+use crate::expiry::{self, SWEEP_INTERVAL_MS, ServerTime};
 use crate::kept::{
     self, KEPT_CAP_BYTES, KEPT_CHUNK_BYTES, KEPT_CHUNKS_PER_FLUSH, KeptRecord, NS_KEEPQ, NS_KEPT,
     NS_KEPT_INDEX, attachment_id, chunk_count, chunk_key,
 };
 use crate::model::{
-    AttachmentRef, Event, MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView, ThemeMode, ThemeRecord,
+    AttachmentRef, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
+    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView, ThemeMode, ThemeRecord,
 };
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
-use crate::receive::{Receiver, find_message, list_conversations, list_messages};
+use crate::receive::{
+    Receiver, find_message, get_conversation, list_messages, list_titled_conversations, titled,
+};
 use crate::send::{Requester, Sender};
 use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
@@ -160,13 +213,16 @@ pub const USER_AGENT: &str = concat!("signal-web/", env!("CARGO_PKG_VERSION"));
 const QUEUE_EMPTY: &str = r#"{"type":"queueEmpty"}"#;
 
 /// Client namespace in the encrypted store.
-const NS: &str = "client";
-const K_ACCOUNT: &str = "account";
+pub(crate) const NS: &str = "client";
+pub(crate) const K_ACCOUNT: &str = "account";
 const K_SYNC_PENDING: &str = "sync-pending";
 /// UI settings in the encrypted store (no secrets, but only ever in the vault).
 const NS_SETTINGS: &str = "settings";
 /// [`ThemeRecord`].
 const K_THEME: &str = "theme";
+
+/// What the user types to confirm [`Client::reset_data`].
+pub const RESET_CONFIRM: &str = "RESET";
 
 /// Plaintext bytes the open-attachment cache holds at most.
 pub const OPEN_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -204,6 +260,11 @@ pub enum AttachmentFailure {
     TooLarge,
     /// No such message or attachment index, or the client is locked.
     NotFound,
+    /// Transferred history whose media the archive did not carry (no
+    /// transit locator): never downloadable, nothing was fetched.
+    Unavailable,
+    /// [`Client::cancel_attachment`] ended it; nothing was cached.
+    Cancelled,
 }
 
 impl AttachmentFailure {
@@ -215,6 +276,8 @@ impl AttachmentFailure {
             Self::Damaged => "damaged",
             Self::TooLarge => "tooLarge",
             Self::NotFound => "notFound",
+            Self::Unavailable => "unavailable",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -235,6 +298,10 @@ pub enum KeepFailure {
     NotFound,
     /// Keeping it would put the kept media over [`KEPT_CAP_BYTES`].
     CapReached,
+    /// See [`AttachmentFailure::Unavailable`].
+    Unavailable,
+    /// [`Client::cancel_attachment`] ended it; what it wrote was deleted.
+    Cancelled,
 }
 
 impl KeepFailure {
@@ -247,6 +314,8 @@ impl KeepFailure {
             Self::TooLarge => "tooLarge",
             Self::NotFound => "notFound",
             Self::CapReached => "capReached",
+            Self::Unavailable => "unavailable",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -259,6 +328,8 @@ impl From<AttachmentFailure> for KeepFailure {
             AttachmentFailure::Damaged => Self::Damaged,
             AttachmentFailure::TooLarge => Self::TooLarge,
             AttachmentFailure::NotFound => Self::NotFound,
+            AttachmentFailure::Unavailable => Self::Unavailable,
+            AttachmentFailure::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -309,6 +380,19 @@ impl OpenCache {
         }
         self.bytes += n;
         self.entries.push_back((key, o));
+    }
+
+    /// Drop every cached attachment of message `msg_id`.
+    fn remove_message(&mut self, msg_id: &str) {
+        let mut kept = VecDeque::with_capacity(self.entries.len());
+        for (k, o) in self.entries.drain(..) {
+            if kept::parse_attachment_id(&k).is_some_and(|(m, _)| m == msg_id) {
+                self.bytes -= o.bytes.len();
+            } else {
+                kept.push_back((k, o));
+            }
+        }
+        self.entries = kept;
     }
 
     fn take(&mut self) -> VecDeque<(String, Opened)> {
@@ -379,8 +463,12 @@ fn not_linked() -> CoreError {
 
 /// The persisted account (the encrypted store holds it; secrets are wiped
 /// from memory on drop).
+///
+/// `ephemeral_backup_key` is only stored when linking with history, and
+/// only until the transfer ends ([`crate::backup::state::clear_state`]); it
+/// is never copied into the in-memory [`Account`] of a session.
 #[derive(Serialize, Deserialize)]
-struct StoredAccount {
+pub(crate) struct StoredAccount {
     aci: String,
     pni: Option<String>,
     device_id: u32,
@@ -393,7 +481,7 @@ struct StoredAccount {
     account_entropy_pool: Option<String>,
     read_receipts: bool,
     auth_credential_salt: Option<[u8; 16]>,
-    ephemeral_backup_key: Option<[u8; 32]>,
+    pub(crate) ephemeral_backup_key: Option<[u8; 32]>,
     media_root_backup_key: Option<[u8; 32]>,
     aci_identity: Vec<u8>,
     pni_identity: Option<Vec<u8>>,
@@ -414,7 +502,7 @@ impl Drop for StoredAccount {
 }
 
 impl StoredAccount {
-    fn new(data: &ProvisionData, keys: &LinkKeys, device_id: u32) -> Self {
+    fn new(data: &ProvisionData, keys: &LinkKeys, device_id: u32, with_history: bool) -> Self {
         Self {
             aci: data.aci.service_id_string(),
             pni: data.pni.map(|p| p.service_id_string()),
@@ -428,7 +516,8 @@ impl StoredAccount {
             account_entropy_pool: data.account_entropy_pool.clone(),
             read_receipts: data.read_receipts,
             auth_credential_salt: data.auth_credential_salt,
-            ephemeral_backup_key: data.ephemeral_backup_key,
+            // Only needed for the history transfer.
+            ephemeral_backup_key: data.ephemeral_backup_key.filter(|_| with_history),
             media_root_backup_key: data.media_root_backup_key,
             aci_identity: data.aci_identity.serialize().to_vec(),
             pni_identity: data.pni_identity.map(|k| k.serialize().to_vec()),
@@ -458,7 +547,8 @@ impl StoredAccount {
             account_entropy_pool: self.account_entropy_pool.clone(),
             read_receipts: self.read_receipts,
             auth_credential_salt: self.auth_credential_salt,
-            ephemeral_backup_key: self.ephemeral_backup_key,
+            // Read from the vault only by the history job, never kept here.
+            ephemeral_backup_key: None,
             media_root_backup_key: self.media_root_backup_key,
         })
     }
@@ -550,6 +640,7 @@ impl<B: KvBackend + Clone> Session<B> {
         store: Rc<EncryptedStore<B>>,
         stored: &StoredAccount,
         chat: SharedChat,
+        server_time: Rc<ServerTime>,
     ) -> Result<Self, CoreError> {
         let account = stored.account()?;
         let aci_identity = identity(&stored.aci_identity)?;
@@ -582,7 +673,8 @@ impl<B: KvBackend + Clone> Session<B> {
             account.device_id,
             account.profile_key,
             chat,
-        )?;
+        )?
+        .with_server_time(server_time);
         Ok(Self {
             store,
             has_aep: account.account_entropy_pool.is_some(),
@@ -627,14 +719,14 @@ impl<B: KvBackend + Clone> Session<B> {
 /// poll and removed when the future is dropped, so a long-lived signal that
 /// is raced against many reads keeps at most one waker per live waiter.
 #[derive(Default)]
-struct Signal {
+pub(crate) struct Signal {
     set: Cell<bool>,
     next_slot: Cell<u64>,
     wakers: RefCell<HashMap<u64, Waker>>,
 }
 
 impl Signal {
-    fn fire(&self) {
+    pub(crate) fn fire(&self) {
         self.set.set(true);
         let wakers = std::mem::take(&mut *self.wakers.borrow_mut());
         for (_, w) in wakers {
@@ -642,11 +734,11 @@ impl Signal {
         }
     }
 
-    fn is_set(&self) -> bool {
+    pub(crate) fn is_set(&self) -> bool {
         self.set.get()
     }
 
-    fn wait(&self) -> SignalWait<'_> {
+    pub(crate) fn wait(&self) -> SignalWait<'_> {
         let slot = self.next_slot.get();
         self.next_slot.set(slot.wrapping_add(1));
         SignalWait { signal: self, slot }
@@ -659,7 +751,7 @@ impl Signal {
 }
 
 /// Future of [`Signal::wait`]; frees its waker slot when dropped.
-struct SignalWait<'a> {
+pub(crate) struct SignalWait<'a> {
     signal: &'a Signal,
     slot: u64,
 }
@@ -691,7 +783,7 @@ impl Drop for SignalWait<'_> {
 }
 
 /// Race `fut` against `stop`; `None` if stopped first.
-async fn unless_stopped<T>(fut: impl Future<Output = T>, stop: &Signal) -> Option<T> {
+pub(crate) async fn unless_stopped<T>(fut: impl Future<Output = T>, stop: &Signal) -> Option<T> {
     let w = stop.wait();
     pin_mut!(fut, w);
     match select(fut, w).await {
@@ -712,6 +804,205 @@ enum Conn {
 struct Running {
     stop: Rc<Signal>,
     done: Rc<Signal>,
+}
+
+/// The history transfer job of the current connection (see
+/// [`Client::skip_history`]).
+struct HistoryJob {
+    skip: Rc<Signal>,
+    done: Rc<Signal>,
+}
+
+/// Clears [`Inner::history`] (if still ours) and fires `done` when the job
+/// ends or is dropped.
+struct HistoryGuard<'a>(&'a RefCell<Option<HistoryJob>>, Rc<Signal>);
+
+impl Drop for HistoryGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut slot = self.0.borrow_mut();
+            if slot.as_ref().is_some_and(|j| Rc::ptr_eq(&j.done, &self.1)) {
+                *slot = None;
+            }
+        }
+        self.1.fire();
+    }
+}
+
+/// How a run of the history job ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryEnd {
+    /// Nothing (more) to do: done, ended for good, skipped, or no transfer.
+    Over,
+    /// Network or storage trouble: the vault state stays; the job runs
+    /// again after the next reconnect (or [`HISTORY_RETRY_MS`]).
+    Paused,
+    /// The user stopped it ([`Client::stop_history`]): not again this session.
+    Stopped,
+}
+
+/// Counts established chat connections; a task can wait for the next one.
+#[derive(Default)]
+struct Pulse {
+    n: Cell<u64>,
+    wakers: RefCell<Vec<Waker>>,
+}
+
+impl Pulse {
+    fn bump(&self) {
+        self.n.set(self.n.get().wrapping_add(1));
+        for w in self.wakers.borrow_mut().drain(..) {
+            w.wake();
+        }
+    }
+
+    fn count(&self) -> u64 {
+        self.n.get()
+    }
+
+    /// Ready once the count differs from `seen`.
+    async fn after(&self, seen: u64) {
+        futures::future::poll_fn(|cx| {
+            if self.n.get() != seen {
+                return Poll::Ready(());
+            }
+            let mut w = self.wakers.borrow_mut();
+            if !w.iter().any(|x| x.will_wake(cx.waker())) {
+                w.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
+/// A paused history job (network or storage failure) runs again after the
+/// next reconnect, or after this long while the connection stays up (e.g.
+/// the CDN failed but the chat connection did not).
+const HISTORY_RETRY_MS: u64 = 5 * 60_000;
+
+/// Archive download attempts per job on network failures (then the job
+/// pauses: it runs again after a reconnect, see [`HistoryEnd::Paused`]).
+const ARCHIVE_TRIES: u32 = 3;
+
+/// Longest stretch of history work (MAC pass, frame import) between two
+/// yields to the event loop.
+const PACE_MS: u64 = 50;
+
+/// Least time between two `downloading` progress events with byte counts.
+pub(crate) const DOWNLOAD_PROGRESS_MS: u64 = 250;
+
+/// Lets an event through at most once per `every_ms` (the first at once).
+pub(crate) struct Throttle {
+    every_ms: u64,
+    last: Cell<Option<u64>>,
+}
+
+impl Throttle {
+    pub(crate) fn new(every_ms: u64) -> Self {
+        Self {
+            every_ms,
+            last: Cell::new(None),
+        }
+    }
+
+    /// Whether an event may go out at `now_ms` (and if so, it counts as sent).
+    pub(crate) fn ready(&self, now_ms: u64) -> bool {
+        match self.last.get() {
+            Some(last) if now_ms < last.saturating_add(self.every_ms) => false,
+            _ => {
+                self.last.set(Some(now_ms));
+                true
+            }
+        }
+    }
+}
+
+/// Yields (a 0 ms timer, so the browser runs its event loop: socket
+/// messages, keepalive timers) once [`PACE_MS`] passed since the last yield.
+struct Pacer<'a, C: Clock> {
+    clock: &'a C,
+    last: Cell<u64>,
+}
+
+impl<'a, C: Clock> Pacer<'a, C> {
+    fn new(clock: &'a C) -> Self {
+        Self {
+            clock,
+            last: Cell::new(clock.now_ms()),
+        }
+    }
+
+    async fn pause(&self) {
+        if self.clock.now_ms().saturating_sub(self.last.get()) >= PACE_MS {
+            self.clock.sleep_ms(0).await;
+            self.last.set(self.clock.now_ms());
+        }
+    }
+}
+
+/// The history importer's view of a live session: the session's store,
+/// the receiver's persist lock and commit gate; after a batch its
+/// conversations are reported and, at most every [`SWEEP_INTERVAL_MS`] of
+/// server time and after the last batch, expired messages swept (a sweep
+/// lists the whole expiry index).
+struct LiveVault<'a, B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
+    inner: &'a Inner<B, F, C>,
+    session: &'a Session<B>,
+    pacer: &'a Pacer<'a, C>,
+    /// Server time of the import's last sweep.
+    swept_at: Cell<Option<u64>>,
+}
+
+#[async_trait(?Send)]
+impl<B, F, C> ImportVault for LiveVault<'_, B, F, C>
+where
+    B: KvBackend + Clone + 'static,
+    F: TransportFactory + 'static,
+    C: Clock + Clone + 'static,
+{
+    type Backend = B;
+    fn store(&self) -> &EncryptedStore<B> {
+        &self.session.store
+    }
+    fn persist_lock(&self) -> &futures::lock::Mutex<()> {
+        self.session.receiver.persist_lock()
+    }
+    fn commit_gate(&self) -> &futures::lock::Mutex<()> {
+        self.session.receiver.commit_gate()
+    }
+    async fn commit(&self) -> Result<(), CoreError> {
+        self.session.receiver.commit().await
+    }
+    async fn pause(&self) {
+        self.pacer.pause().await;
+    }
+    async fn after_batch(&self, touched: &[String], last: bool) {
+        // Show the batch's conversations now, not at the next unlock.
+        self.inner
+            .report_imported(&self.session.store, touched)
+            .await;
+        // Throttled by server time (no fresh time: the sweep would not run
+        // anyway); the connection's own sweeper runs meanwhile.
+        let Some(now) = self
+            .inner
+            .server_offset_ms
+            .fresh_now_ms(self.inner.clock.now_ms())
+        else {
+            return;
+        };
+        let due = self
+            .swept_at
+            .get()
+            .is_none_or(|at| now.saturating_sub(at) >= SWEEP_INTERVAL_MS);
+        if !(last || due) {
+            return;
+        }
+        self.swept_at.set(Some(now));
+        // Never waits for a keep in progress (the periodic sweep catches
+        // up); failures are retried by the next sweep.
+        let _ = self.inner.sweep_once(self.session, false).await;
+    }
 }
 
 struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
@@ -749,6 +1040,25 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     kept_cap: Cell<u64>,
     /// [`KEPT_CHUNK_BYTES`] (tests lower it).
     kept_chunk: Cell<usize>,
+    /// The history job running now (inside the connection future).
+    history: RefCell<Option<HistoryJob>>,
+    /// The last history progress of this session.
+    history_progress: Cell<Option<HistoryProgress>>,
+    /// Cancel signals of the UI's opens and keeps in progress, by
+    /// attachment id, with the number of users (see
+    /// [`Client::cancel_attachment`]).
+    attachment_cancels: RefCell<HashMap<String, (Rc<Signal>, usize)>>,
+    /// Linked with history, but the phone sent no transfer key: reported as
+    /// "no history" by the first connection.
+    history_no_key: Cell<bool>,
+    /// Fired by [`Client::stop_history`]: the history job does not restart
+    /// in this session (a fresh one after teardown).
+    history_halt: RefCell<Rc<Signal>>,
+    /// Established chat connections (a paused history job waits for one).
+    connections: Pulse,
+    /// Signal server time from the chat connection (history import expiry
+    /// now; the timer sweep later).
+    server_offset_ms: Rc<ServerTime>,
     #[cfg(test)]
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
@@ -770,6 +1080,10 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         *self.store.borrow_mut() = None;
         *self.sink.borrow_mut() = None;
         self.clear_open_cache();
+        self.history_progress.set(None);
+        self.history_no_key.set(false);
+        *self.history_halt.borrow_mut() = Rc::default();
+        self.server_offset_ms.clear();
     }
 
     /// Forget every decrypted attachment and end every open in progress:
@@ -808,6 +1122,10 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
     }
 
     async fn download_attachment(&self, r: &AttachmentRef) -> OpenResult {
+        // Transferred history without media: nothing to download.
+        if r.is_unavailable() {
+            return Err(AttachmentFailure::Unavailable);
+        }
         // An unusable locator is the pointer's fault, not the network's.
         cdn::cdn_location(r).map_err(|_| AttachmentFailure::Damaged)?;
         let blob = match self.cdn_download(r, max_ciphertext_len(r.size)).await {
@@ -817,10 +1135,11 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
             Ok(Download::TooLarge) => return Err(AttachmentFailure::Damaged),
             Err(_) => return Err(AttachmentFailure::Network),
         };
-        let bytes = decrypt_attachment(&blob, &r.key, &r.digest, r.size).map_err(|e| match e {
-            AttachmentError::Damaged => AttachmentFailure::Damaged,
-            AttachmentError::TooLarge => AttachmentFailure::TooLarge,
-        })?;
+        let bytes =
+            decrypt_attachment(&blob, &r.key, &r.integrity, r.size).map_err(|e| match e {
+                AttachmentError::Damaged => AttachmentFailure::Damaged,
+                AttachmentError::TooLarge => AttachmentFailure::TooLarge,
+            })?;
         Ok(Opened {
             bytes: Rc::new(bytes),
             content_type: r.content_type.clone(),
@@ -891,7 +1210,7 @@ fn emit(sink: &EventSink, e: &Event) {
 }
 
 /// Value of `name` in `name:value` header lines (case-insensitive).
-fn header_value<'a>(headers: &'a [String], name: &str) -> Option<&'a str> {
+pub(crate) fn header_value<'a>(headers: &'a [String], name: &str) -> Option<&'a str> {
     headers.iter().find_map(|h| {
         let (n, v) = h.split_once(':')?;
         n.trim().eq_ignore_ascii_case(name).then(|| v.trim())
@@ -913,6 +1232,44 @@ fn auth_headers(account: &Account) -> zeroize::Zeroizing<Vec<(String, String)>> 
         ("X-Signal-Receive-Stories".into(), "false".into()),
         ("User-Agent".into(), USER_AGENT.into()),
     ])
+}
+
+/// One open's or keep's share of an attachment's cancel signal
+/// ([`Inner::attachment_cancels`]); the entry goes with its last user.
+struct CancelShare<'a> {
+    map: &'a RefCell<HashMap<String, (Rc<Signal>, usize)>>,
+    key: String,
+    signal: Rc<Signal>,
+}
+
+impl<'a> CancelShare<'a> {
+    fn new(map: &'a RefCell<HashMap<String, (Rc<Signal>, usize)>>, key: String) -> Self {
+        let signal = {
+            let mut m = map.borrow_mut();
+            let e = m
+                .entry(key.clone())
+                .or_insert_with(|| (Rc::new(Signal::default()), 0));
+            e.1 += 1;
+            e.0.clone()
+        };
+        Self { map, key, signal }
+    }
+}
+
+impl Drop for CancelShare<'_> {
+    fn drop(&mut self) {
+        let mut m = self.map.borrow_mut();
+        let last = match m.get_mut(&self.key) {
+            Some(e) if Rc::ptr_eq(&e.0, &self.signal) => {
+                e.1 -= 1;
+                e.1 == 0
+            }
+            _ => false,
+        };
+        if last {
+            m.remove(&self.key);
+        }
+    }
 }
 
 /// Clears [`Inner::link_stop`] when linking ends (if it is still ours).
@@ -965,6 +1322,13 @@ where
             keep_lock: futures::lock::Mutex::new(()),
             kept_cap: Cell::new(KEPT_CAP_BYTES),
             kept_chunk: Cell::new(KEPT_CHUNK_BYTES),
+            history: RefCell::new(None),
+            history_progress: Cell::new(None),
+            attachment_cancels: RefCell::default(),
+            history_no_key: Cell::new(false),
+            history_halt: RefCell::default(),
+            connections: Pulse::default(),
+            server_offset_ms: Rc::default(),
             #[cfg(test)]
             roots: RefCell::new(None),
         });
@@ -1040,7 +1404,12 @@ where
         let client = Self::with_store(factory, clock, Some(store));
         let store = client.store()?;
         if let Some(stored) = store.get::<StoredAccount>(NS, K_ACCOUNT).await? {
-            let session = Session::new(store, &stored, client.inner.chat.clone())?;
+            let session = Session::new(
+                store,
+                &stored,
+                client.inner.chat.clone(),
+                client.inner.server_offset_ms.clone(),
+            )?;
             *client.inner.session.borrow_mut() = Some(Rc::new(session));
         }
         Ok(client)
@@ -1064,12 +1433,18 @@ where
     /// Link this browser as a secondary device; `on_url` receives the
     /// `sgnl://linkdevice` URL to show as a QR code. Resolves once linked.
     ///
+    /// With `with_history` the URL lists the `backup5` capability and the
+    /// phone's transfer key is kept in the vault; the transfer itself (wait,
+    /// download, verify, import) runs inside the [`Self::connect`] future
+    /// (see [`Self::history_status`]).
+    ///
     /// [`Self::lock`] abandons it at any point (`Err`): the provisioning
     /// socket closes, so a later scan of the shown QR links nothing, and the
     /// store is only taken once the primary's envelope has arrived.
     pub async fn start_linking(
         &self,
         device_name: &str,
+        with_history: bool,
         on_url: &dyn Fn(&str),
     ) -> Result<(), CoreError> {
         if self.inner.store.borrow().is_none() {
@@ -1084,16 +1459,21 @@ where
         let stop = Rc::new(Signal::default());
         *self.inner.link_stop.borrow_mut() = Some(stop.clone());
         let _guard = LinkingGuard(&self.inner.link_stop, stop.clone());
-        unless_stopped(self.link(device_name, on_url), &stop)
+        unless_stopped(self.link(device_name, with_history, on_url), &stop)
             .await
             .unwrap_or_else(|| Err(locked()))
     }
 
-    async fn link(&self, device_name: &str, on_url: &dyn Fn(&str)) -> Result<(), CoreError> {
+    async fn link(
+        &self,
+        device_name: &str,
+        with_history: bool,
+        on_url: &dyn Fn(&str),
+    ) -> Result<(), CoreError> {
         let inner = &self.inner;
         let data = inner
             .with_chat(PROVISIONING_PATH, &base_headers(), |chat| {
-                provision(chat, on_url)
+                provision(chat, with_history, on_url)
             })
             .await?;
         // Only now: no store handle (DEK) is held while the QR is shown.
@@ -1119,9 +1499,14 @@ where
             .await?;
         let device_id = check_link_response(&data, resp)?;
 
-        let stored = StoredAccount::new(&data, &keys, device_id);
+        let stored = StoredAccount::new(&data, &keys, device_id, with_history);
         persist_link(&store, &data, &keys, &stored).await?;
-        let session = Rc::new(Session::new(store.clone(), &stored, inner.chat.clone())?);
+        let session = Rc::new(Session::new(
+            store.clone(),
+            &stored,
+            inner.chat.clone(),
+            inner.server_offset_ms.clone(),
+        )?);
         // `lock()` while linking: the link is stored, but stay locked. No
         // await between this check and the assignment, so a lock cannot
         // slip in and leave a live session behind.
@@ -1134,6 +1519,9 @@ where
             return Err(locked());
         }
         *inner.session.borrow_mut() = Some(session.clone());
+        inner
+            .history_no_key
+            .set(with_history && data.ephemeral_backup_key.is_none());
 
         // Desktop `registerKeys` after linking; PNI failures are tolerated
         // there too. Not fatal: `connect` refills missing keys.
@@ -1171,15 +1559,115 @@ where
         let done = FireOnDrop(done);
         Ok(async move {
             let _done = done;
-            inner.run(&session, &stop, &on_event).await;
+            // The history job lives as long as the connection loop: a lock or
+            // an unlink drops it (its vault state stays for the next session).
+            // A paused job (network or storage failure) runs again after the
+            // next reconnect, unless the user stopped it in this session.
+            let run = inner.run(&session, &stop, &on_event);
+            let halt = inner.history_halt.borrow().clone();
+            let history = async {
+                loop {
+                    if inner.history(&session).await != HistoryEnd::Paused {
+                        break;
+                    }
+                    inner.history_retry_wait(&halt).await;
+                    if halt.is_set() {
+                        break;
+                    }
+                }
+                futures::future::pending::<()>().await;
+            };
+            pin_mut!(run, history);
+            select(run, history).await;
         }
         .boxed_local())
     }
 
-    /// Conversations, newest first (JSON array of [`crate::model::Conversation`]).
+    /// Whether a history transfer runs now, and its last progress in this
+    /// session (also emitted as [`Event::HistoryProgress`] to the
+    /// [`Self::connect`] sink).
+    pub fn history_status(&self) -> HistoryStatus {
+        HistoryStatus {
+            running: self.inner.history.borrow().is_some(),
+            progress: self.inner.history_progress.get(),
+        }
+    }
+
+    /// Skip the history transfer while it still waits for the phone: end
+    /// the wait and delete the transfer key and marker. `Ok` also when no
+    /// transfer runs and none was started. Refused (an error, nothing
+    /// changes) once the archive's locator is saved, i.e. from the download
+    /// on: deleting the state then would leave a half-done import that can
+    /// never resume (use [`Self::stop_history`]). Fails when locked.
+    pub async fn skip_history(&self) -> Result<(), CoreError> {
+        let not_now = || perr("history: only the wait for the phone can be skipped");
+        let past_waiting = |p: Option<HistoryProgress>| {
+            p.is_some_and(|p| {
+                matches!(
+                    p.phase,
+                    HistoryPhase::Downloading | HistoryPhase::Verifying | HistoryPhase::Importing
+                )
+            })
+        };
+        let store = self.store()?;
+        let running = self.inner.history.borrow().is_some();
+        if (running && past_waiting(self.inner.history_progress.get()))
+            || load_state(&store).await?.is_some()
+        {
+            return Err(not_now());
+        }
+        drop(store);
+        let job = self
+            .inner
+            .history
+            .borrow()
+            .as_ref()
+            .map(|j| (j.skip.clone(), j.done.clone()));
+        if let Some((skip, done)) = job {
+            skip.fire();
+            done.wait().await;
+        }
+        // The wait may have ended with a locator just before the skip: then
+        // the download had begun and the state stays for a resume.
+        if past_waiting(self.inner.history_progress.get()) {
+            return Err(not_now());
+        }
+        let store = self.store()?;
+        clear_state(&store).await?;
+        self.inner.commit_then(&store, || {}).await?;
+        self.inner.history_progress.set(None);
+        Ok(())
+    }
+
+    /// Stop the history transfer of this session (the wait, a download, the
+    /// verification or the import), keeping its vault state and key, as a
+    /// lock does: the next session resumes it (the import after its last
+    /// committed batch); a reconnect in this session does not. `Ok` also
+    /// when none runs. Fails when locked.
+    pub async fn stop_history(&self) -> Result<(), CoreError> {
+        self.store()?;
+        // Not restarted after a reconnect in this session either.
+        self.inner.history_halt.borrow().fire();
+        let job = self
+            .inner
+            .history
+            .borrow()
+            .as_ref()
+            .map(|j| (j.skip.clone(), j.done.clone()));
+        if let Some((stop, done)) = job {
+            // The job ends at once on this signal, before it writes anything
+            // more; the state is only deleted by `skip_history`.
+            stop.fire();
+            done.wait().await;
+        }
+        Ok(())
+    }
+
+    /// Conversations, newest first (JSON array of [`crate::model::Conversation`]),
+    /// with titles computed from the name records ([`crate::names`]).
     pub async fn conversations(&self) -> Result<String, CoreError> {
         let store = self.store()?;
-        let mut convs = list_conversations(&store).await?;
+        let mut convs = list_titled_conversations(&store).await?;
         convs.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
         serde_json::to_string(&convs).map_err(storage)
     }
@@ -1214,14 +1702,41 @@ where
     /// Attachment `index` of message `msg_id`, decrypted (see the module
     /// docs, "Opening attachments").
     pub async fn open_attachment(&self, msg_id: &str, index: u32) -> OpenResult {
-        self.inner.open(msg_id, index).await
+        let share = CancelShare::new(&self.inner.attachment_cancels, attachment_id(msg_id, index));
+        // Cancelled: this open is dropped. As its download's last waiter it
+        // drops the download too (transport closed); nothing is cached.
+        unless_stopped(self.inner.open(msg_id, index), &share.signal)
+            .await
+            .unwrap_or(Err(AttachmentFailure::Cancelled))
+    }
+
+    /// Cancel the UI's open and keep of attachment `index` of `msg_id` in
+    /// progress: they fail with `Cancelled`. A running download is dropped
+    /// at once; an open leaves nothing cached, a keep deletes what it wrote
+    /// (see `Inner::keep_with`). Nothing happens when none runs (a later
+    /// open or keep is not affected).
+    pub fn cancel_attachment(&self, msg_id: &str, index: u32) {
+        let entry = self
+            .inner
+            .attachment_cancels
+            .borrow_mut()
+            .remove(&attachment_id(msg_id, index));
+        if let Some((signal, _)) = entry {
+            signal.fire();
+        }
     }
 
     /// Keep attachment `index` of `msg_id` in the vault (see the module docs,
     /// "Keeping attachments"). `Ok` once the copy is complete and committed,
     /// or if it was already kept.
     pub async fn keep_attachment(&self, msg_id: &str, index: u32) -> Result<(), KeepFailure> {
-        self.inner.keep(msg_id, index).await
+        let share = CancelShare::new(&self.inner.attachment_cancels, attachment_id(msg_id, index));
+        let r = self.inner.keep_with(msg_id, index, &share.signal).await;
+        match r {
+            // A lock wins over the cancel (`NotFound`).
+            Err(KeepFailure::Network) if share.signal.is_set() => Err(KeepFailure::Cancelled),
+            r => r,
+        }
     }
 
     /// Delete the kept copy of attachment `index` of `msg_id` (and any
@@ -1247,6 +1762,11 @@ where
             .commit()
             .await
             .map_err(|_| KeepFailure::Network)?;
+        // The title the UI sees; reading it cannot undo the committed change.
+        let conv = match self.store() {
+            Ok(store) => titled(&store, conv).await,
+            Err(_) => conv,
+        };
         let sink = self.inner.sink.borrow().clone();
         if let Some(sink) = sink {
             emit(&sink, &Event::ConversationUpdated { conversation: conv });
@@ -1312,6 +1832,97 @@ where
             "persistError": out.persist_error,
         })
         .to_string())
+    }
+
+    /// The incoming message `msg_id` was read on this device: mark it read
+    /// and start its disappearing timer at Signal server time (not known
+    /// yet: at the next sweep). Emits the resulting events to the `connect`
+    /// sink. Sends no read receipt or read sync. `Ok` also when there is no
+    /// such unread incoming message.
+    pub async fn mark_read(&self, msg_id: &str) -> Result<(), CoreError> {
+        let session = self.session()?;
+        let now = self
+            .inner
+            .server_offset_ms
+            .fresh_now_ms(self.inner.clock.now_ms());
+        let events = session.receiver.mark_read_here(msg_id, now).await?;
+        session.receiver.commit().await?;
+        let sink = self.inner.sink.borrow().clone();
+        if let Some(sink) = sink {
+            for e in &events {
+                emit(&sink, e);
+            }
+        }
+        Ok(())
+    }
+
+    /// The user saw conversation `conv_id` (opened, or new messages while
+    /// it is open and visible): every unread incoming message is marked
+    /// read in one commit, their disappearing timers start at Signal server
+    /// time (not known yet: at the next sweep), and the resulting events go
+    /// to the `connect` sink. Then our own devices get a read sync
+    /// ([`Sender::send_read_sync`]: author and sent timestamp of each), so
+    /// the phone starts the same timers. No read receipt goes to the
+    /// senders. `Ok` also when nothing was unread. A failed read sync is
+    /// not an error: the messages stay read here (like a failed sync
+    /// transcript of a send).
+    pub async fn mark_conversation_read(&self, conv_id: &str) -> Result<(), CoreError> {
+        let session = self.session()?;
+        let local_now = self.inner.clock.now_ms();
+        let now = self.inner.server_offset_ms.fresh_now_ms(local_now);
+        let (events, reads) = session
+            .receiver
+            .mark_conversation_read_here(conv_id, now)
+            .await?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        session.receiver.commit().await?;
+        let sink = self.inner.sink.borrow().clone();
+        if let Some(sink) = sink {
+            for e in &events {
+                emit(&sink, e);
+            }
+        }
+        let _ = session.sender.send_read_sync(&reads, local_now).await;
+        Ok(())
+    }
+
+    /// Delete all signal-web data from the vault (design C2), then lock.
+    /// Only proceeds when `confirm` is exactly [`RESET_CONFIRM`] (else an
+    /// error, nothing changes). A link in progress and the connection loop
+    /// (with the history job and the keep queue) are stopped first and no
+    /// keep runs, so nothing writes after the wipe. The wipe clears the
+    /// whole signal-web store: conversations (`conv`), messages (`msg/*`,
+    /// `msgidx`), names (`contact`, `group`), kept media (`kept`,
+    /// `kept-index`, `keepq`), the history transfer (`import`), settings
+    /// (theme), timers, and the account and protocol session records. Old
+    /// data leaves the vault and its replicas at the vault's next
+    /// compaction. Signal is not told: the user removes the old linked
+    /// device on the phone. The session is locked afterwards also when the
+    /// wipe failed (its error is returned).
+    pub async fn reset_data(&self, confirm: &str) -> Result<(), CoreError> {
+        if confirm != RESET_CONFIRM {
+            return Err(perr("reset not confirmed"));
+        }
+        let store = self.store()?;
+        self.inner.stop_linking();
+        let running = self.inner.running.borrow_mut().take();
+        if let Some(r) = running {
+            r.stop.fire();
+            r.done.wait().await;
+        }
+        let wiped = {
+            let _keeping = self.inner.keep_lock.lock().await;
+            let session = self.inner.session.borrow().clone();
+            match session {
+                Some(s) => s.receiver.wipe().await,
+                None => store.wipe_shared().await,
+            }
+        };
+        drop(store);
+        self.lock().await;
+        wiped
     }
 
     /// Stop the connection loop (waits for it) and forget all keys.
@@ -1381,11 +1992,15 @@ enum KeepWake {
 
 /// Feed provisioning-socket requests to a [`Provisioner`] until the
 /// primary's envelope arrives.
-async fn provision(chat: Chat, on_url: &dyn Fn(&str)) -> Result<Box<ProvisionData>, CoreError> {
+async fn provision(
+    chat: Chat,
+    with_history: bool,
+    on_url: &dyn Fn(&str),
+) -> Result<Box<ProvisionData>, CoreError> {
     let mut incoming = chat
         .incoming()
         .ok_or_else(|| perr("provisioning stream taken"))?;
-    let mut p = Provisioner::new(&mut SystemRng);
+    let mut p = Provisioner::new(&mut SystemRng).with_history(with_history);
     while let Some(req) = incoming.next().await {
         let id = req.id;
         let ev = ChatEvent::Request {
@@ -1482,6 +2097,11 @@ async fn persist_link<B: KvBackend + Clone>(
         store.put(NS, key_ids_slot(kind), &KeyIds::random()).await?;
     }
     store.put(NS, K_SYNC_PENDING, &true).await?;
+    // Linked with history (the key is only stored then): the history job
+    // waits for the archive only with this marker.
+    if account.ephemeral_backup_key.is_some() {
+        mark_requested(store).await?;
+    }
     // Last: the account's presence means "linked".
     store.put(NS, K_ACCOUNT, account).await?;
     // Durable (vault commit) before the link counts as done.
@@ -1777,12 +2397,7 @@ where
         }))
     }
 
-    /// See [`Client::keep_attachment`].
-    async fn keep(self: &Rc<Self>, msg_id: &str, index: u32) -> Result<(), KeepFailure> {
-        self.keep_with(msg_id, index, &Signal::default()).await
-    }
-
-    /// [`Self::keep`], abandoned (`Network`) once `cancel` fires: a running
+    /// See [`Client::keep_attachment`]; abandoned (`Network`) once `cancel` fires: a running
     /// download is dropped at once (the auto-keep queue cancels at the end
     /// of its connection).
     ///
@@ -2100,6 +2715,438 @@ where
         }
     }
 
+    /// Sweep expired messages ([`expiry`]) by Signal server time, if it is
+    /// known and fresh (else nothing happens: `Ok(false)`). Holds the keep
+    /// lock (a keep in progress never writes media of a deleted message;
+    /// `wait_keep = false`: skip the sweep if a keep runs) and the persist
+    /// lock, commits, evicts deleted chunks and dropped decrypted
+    /// attachments of deleted messages from the caches, then emits the
+    /// events.
+    async fn sweep_once(&self, s: &Session<B>, wait_keep: bool) -> Result<bool, CoreError> {
+        if self
+            .server_offset_ms
+            .fresh_now_ms(self.clock.now_ms())
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let _keeping = if wait_keep {
+            self.keep_lock.lock().await
+        } else {
+            match self.keep_lock.try_lock() {
+                Some(g) => g,
+                None => return Ok(false),
+            }
+        };
+        let swept = {
+            let _p = s.receiver.persist_lock().lock().await;
+            if s.receiver.is_wiped() {
+                return Err(locked());
+            }
+            // Read only now: the locks may have taken a while.
+            let Some(now) = self.server_offset_ms.fresh_now_ms(self.clock.now_ms()) else {
+                return Ok(false);
+            };
+            expiry::sweep_with(&s.store, now, self.kept_chunk.get()).await?
+        };
+        if swept.is_empty() {
+            return Ok(true);
+        }
+        let store = &s.store;
+        s.receiver
+            .commit_then(|| {
+                for k in &swept.chunks {
+                    store.evict(NS_KEPT, k);
+                }
+            })
+            .await?;
+        if !swept.removed.is_empty() {
+            let mut cache = self.open_cache.borrow_mut();
+            for id in &swept.removed {
+                cache.remove_message(id);
+            }
+        }
+        let sink = self.sink.borrow().clone();
+        if let Some(sink) = sink {
+            for e in &swept.events {
+                emit(&sink, e);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The sweep of one connection: once Signal server time is known, then
+    /// every [`SWEEP_INTERVAL_MS`] until the connection `ended`.
+    async fn sweeper(&self, s: &Session<B>, ended: &Signal) {
+        loop {
+            if unless_stopped(self.server_offset_ms.wait_now_ms(&self.clock), ended)
+                .await
+                .is_none()
+            {
+                return;
+            }
+            let _ = self.sweep_once(s, true).await;
+            if unless_stopped(self.clock.sleep_ms(SWEEP_INTERVAL_MS), ended)
+                .await
+                .is_none()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Emit [`Event::ConversationUpdated`] (titled) for each conversation an
+    /// import batch touched that exists, then one [`Event::HistoryImported`]
+    /// naming them. Called after the batch's commit.
+    async fn report_imported(&self, store: &EncryptedStore<B>, touched: &[String]) {
+        let sink = self.sink.borrow().clone();
+        let Some(sink) = sink else {
+            return;
+        };
+        let mut shown = Vec::with_capacity(touched.len());
+        for id in touched {
+            // Unreadable or missing (a contact without a chat): nothing to show.
+            if let Ok(Some(c)) = get_conversation(store, id).await {
+                emit(
+                    &sink,
+                    &Event::ConversationUpdated {
+                        conversation: titled(store, c).await,
+                    },
+                );
+                shown.push(id.clone());
+            }
+        }
+        if !shown.is_empty() {
+            emit(&sink, &Event::HistoryImported { conv_ids: shown });
+        }
+    }
+
+    /// Record and emit one history progress step.
+    fn history_step(
+        &self,
+        phase: HistoryPhase,
+        done: u64,
+        total: u64,
+        detail: Option<HistoryDetail>,
+    ) {
+        let p = HistoryProgress {
+            phase,
+            done,
+            total,
+            detail,
+        };
+        self.history_progress.set(Some(p));
+        let sink = self.sink.borrow().clone();
+        if let Some(sink) = sink {
+            emit(&sink, &p.event());
+        }
+    }
+
+    /// A paused history job's pause: until the next established connection
+    /// (counted from now), [`HISTORY_RETRY_MS`], or `halt`.
+    async fn history_retry_wait(&self, halt: &Signal) {
+        let seen = self.connections.count();
+        let reconnected = self.connections.after(seen);
+        let later = self.clock.sleep_ms(HISTORY_RETRY_MS);
+        let halted = halt.wait();
+        pin_mut!(reconnected, later, halted);
+        select(select(reconnected, later), halted).await;
+    }
+
+    /// The history transfer of this connection: resume `import/state` if
+    /// it exists, else wait for the archive if the account still has a
+    /// transfer key, else nothing. Ends at once when skipped.
+    async fn history(&self, s: &Session<B>) -> HistoryEnd {
+        let skip = Rc::new(Signal::default());
+        let done = Rc::new(Signal::default());
+        *self.history.borrow_mut() = Some(HistoryJob {
+            skip: skip.clone(),
+            done: done.clone(),
+        });
+        let _guard = HistoryGuard(&self.history, done);
+        if self.history_no_key.replace(false) {
+            self.history_step(HistoryPhase::Failed, 0, 0, Some(HistoryDetail::NoHistory));
+            return HistoryEnd::Over;
+        }
+        let job = self.history_steps(s, &skip);
+        match unless_stopped(job, &skip).await {
+            // Storage or network trouble: the vault state stays; this
+            // session tries again after a reconnect ("paused").
+            Some(Err(_)) => {
+                self.history_step(HistoryPhase::Failed, 0, 0, None);
+                HistoryEnd::Paused
+            }
+            Some(Ok(())) => HistoryEnd::Over,
+            None => HistoryEnd::Stopped,
+        }
+    }
+
+    async fn history_steps(&self, s: &Session<B>, skip: &Signal) -> Result<(), CoreError> {
+        let store = self.store()?;
+        let resumed = load_state(&store).await?;
+        let state = match resumed {
+            Some(state) => state,
+            None => {
+                let Some(key) = store
+                    .get::<StoredAccount>(NS, K_ACCOUNT)
+                    .await?
+                    .and_then(|a| a.ephemeral_backup_key.map(Zeroizing::new))
+                else {
+                    return Ok(());
+                };
+                if !is_requested(&store).await? {
+                    // A key without the "linked with history" marker (stored
+                    // by builds before the marker existed): stale. Delete it
+                    // silently; nobody asked for a transfer.
+                    drop(key);
+                    clear_state(&store).await?;
+                    return self.commit_then(&store, || {}).await;
+                }
+                drop(store);
+                // `total`: the longest wait (ms), for the UI's "up to N min".
+                self.history_step(HistoryPhase::Waiting, 0, WAIT_MS, None);
+                match self.wait_archive(s, skip).await? {
+                    TransferOutcome::Archive { cdn, key: cdn_key } => {
+                        let state = ImportState::new(&key, cdn, cdn_key);
+                        drop(key);
+                        // Durable before the download starts, so a reload
+                        // resumes with this locator.
+                        let store = self.store()?;
+                        save_state(&store, &state).await?;
+                        self.commit_then(&store, || {}).await?;
+                        state
+                    }
+                    TransferOutcome::NoHistory => {
+                        return self.end_history(Some(HistoryDetail::NoHistory)).await;
+                    }
+                    TransferOutcome::RelinkRequested => {
+                        return self.end_history(Some(HistoryDetail::Relink)).await;
+                    }
+                    // `skip_history` clears the state.
+                    TransferOutcome::Skipped => return Ok(()),
+                }
+            }
+        };
+        self.history_step(HistoryPhase::Downloading, 0, 0, None);
+        // Bytes received so far (`total` unknown: 0), at most every
+        // DOWNLOAD_PROGRESS_MS; the 0 above counts as the first.
+        let throttle = Throttle::new(DOWNLOAD_PROGRESS_MS);
+        throttle.ready(self.clock.now_ms());
+        let on_bytes = |n: u64| {
+            if throttle.ready(self.clock.now_ms()) {
+                self.history_step(HistoryPhase::Downloading, n, 0, None);
+            }
+        };
+        // Held in worker memory only: one download, verified, then parsed
+        // from the same buffer.
+        let archive = match self.fetch_archive(&state, skip, &on_bytes).await {
+            Ok(Download::Ok(archive)) => {
+                let n = archive.len() as u64;
+                self.history_step(HistoryPhase::Downloading, n, n, None);
+                archive
+            }
+            Ok(Download::Gone) => return self.end_history(Some(HistoryDetail::Expired)).await,
+            // Over MAX_ARCHIVE_BYTES (declared on the head): it will not
+            // shrink, so this is final.
+            Ok(Download::TooLarge) => {
+                return self.end_history(Some(HistoryDetail::TooLarge)).await;
+            }
+            // A locator that cannot be fetched (only a damaged record): the
+            // state is deleted, so this is final, never "paused".
+            Err(CoreError::Protocol(_)) => {
+                return self.end_history(Some(HistoryDetail::Unverified)).await;
+            }
+            Err(e) => return Err(e),
+        };
+        self.history_step(HistoryPhase::Verifying, 0, 0, None);
+        let pacer = Pacer::new(&self.clock);
+        let Ok(keys) = derive_keys(&state.ephemeral_backup_key, &s.account.aci) else {
+            return self.end_history(Some(HistoryDetail::Unverified)).await;
+        };
+        // The MAC pass yields now and then: up to 512 MiB on the one
+        // worker thread must not starve the chat connection.
+        let frames = verify_archive_yielding(&archive, &keys, || pacer.pause())
+            .await
+            .and_then(|verified| verified.frames());
+        let Ok(frames) = frames else {
+            drop(archive);
+            return self.end_history(Some(HistoryDetail::Unverified)).await;
+        };
+        self.import_archive(s, state, frames, &pacer).await
+    }
+
+    /// Import the verified archive's `frames` (see [`crate::backup::import`]),
+    /// continuing after `state.next_frame`. Expiry is decided by fresh,
+    /// validated Signal server time ([`ServerTime`]: the transfer polls' and
+    /// this connection's timestamps; waited for if none is fresh; never the
+    /// local clock). Reports `importing` after each batch and
+    /// `done` (messages / messages + skipped) at the end; the importer's
+    /// last commit deletes the state and the key. A malformed archive ends
+    /// the transfer as unverified, or as partial once something was
+    /// imported; storage errors keep the state.
+    async fn import_archive(
+        &self,
+        s: &Session<B>,
+        mut state: ImportState,
+        frames: FrameIter<'_>,
+        pacer: &Pacer<'_, C>,
+    ) -> Result<(), CoreError> {
+        let (done, total) = import::progress(&state.counters);
+        self.history_step(HistoryPhase::Importing, done, total, None);
+        let now = self.server_offset_ms.wait_now_ms(&self.clock).await;
+        let vault = LiveVault {
+            inner: self,
+            session: s,
+            pacer,
+            swept_at: Cell::new(None),
+        };
+        let on_progress = |done, total| {
+            self.history_step(HistoryPhase::Importing, done, total, None);
+        };
+        match import::import(
+            &vault,
+            &s.account.aci,
+            frames,
+            &mut state,
+            now,
+            &on_progress,
+        )
+        .await
+        {
+            Ok(counters) => {
+                let (done, total) = import::progress(&counters);
+                self.history_step(HistoryPhase::Done, done, total, None);
+                Ok(())
+            }
+            // A malformed frame (past the MAC): final. Anything written so
+            // far (committed batches; the current one is committed with the
+            // cleared state) stays, so say "partly" then.
+            Err(CoreError::Protocol(_)) => {
+                let c = &state.counters;
+                let partial = state.next_frame > 0 || c.messages > 0 || c.conversations > 0;
+                let detail = if partial {
+                    HistoryDetail::Partial
+                } else {
+                    HistoryDetail::Unverified
+                };
+                self.end_history(Some(detail)).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The transfer ended for good: delete the state and the key, then
+    /// report `failed` with `detail`.
+    async fn end_history(&self, detail: Option<HistoryDetail>) -> Result<(), CoreError> {
+        let store = self.store()?;
+        clear_state(&store).await?;
+        self.commit_then(&store, || {}).await?;
+        self.history_step(HistoryPhase::Failed, 0, 0, detail);
+        Ok(())
+    }
+
+    /// Poll `transfer_archive` on a fresh authenticated socket; a failed
+    /// socket is replaced (with backoff) until the wait's deadline passes by
+    /// Signal server time ([`wait_for_archive`]; the browser clock never
+    /// ends the wait, since that deletes the key).
+    async fn wait_archive(
+        &self,
+        s: &Session<B>,
+        skip: &Signal,
+    ) -> Result<TransferOutcome, CoreError> {
+        let deadline = Cell::new(None);
+        let mut backoff = Backoff::new();
+        loop {
+            let headers = auth_headers(&s.account);
+            let (clock, server, deadline) = (&self.clock, &*self.server_offset_ms, &deadline);
+            let r = self
+                .with_chat(CHAT_PATH, &headers, |chat| async move {
+                    wait_for_archive(&chat, clock, server, deadline, skip).await
+                })
+                .await;
+            let over = deadline
+                .get()
+                .zip(self.server_offset_ms.fresh_now_ms(self.clock.now_ms()))
+                .is_some_and(|(d, now)| now >= d);
+            match r {
+                // Past the deadline (server time) every failure means "no
+                // archive came", as the deadline check itself does (the key
+                // is cleared).
+                Err(_) if over => {
+                    return Ok(TransferOutcome::NoHistory);
+                }
+                Err(CoreError::Network(_)) => {
+                    let delay = u64::try_from(backoff.next_delay().as_millis()).unwrap_or(60_000);
+                    if unless_stopped(self.clock.sleep_ms(delay), skip)
+                        .await
+                        .is_none()
+                    {
+                        return Ok(TransferOutcome::Skipped);
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// Download the archive of `state`, retrying network failures
+    /// ([`ARCHIVE_TRIES`] attempts with backoff).
+    async fn fetch_archive(
+        &self,
+        state: &ImportState,
+        skip: &Signal,
+        on_bytes: &dyn Fn(u64),
+    ) -> Result<Download, CoreError> {
+        let mut backoff = Backoff::new();
+        let mut tries = 1;
+        loop {
+            match self
+                .archive_download(state.cdn, &state.cdn_key, on_bytes)
+                .await
+            {
+                Err(CoreError::Network(_)) if tries < ARCHIVE_TRIES && !skip.is_set() => {
+                    tries += 1;
+                    let delay = u64::try_from(backoff.next_delay().as_millis()).unwrap_or(60_000);
+                    self.clock.sleep_ms(delay).await;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    async fn archive_download(
+        &self,
+        cdn: u32,
+        key: &str,
+        on_bytes: &dyn Fn(u64),
+    ) -> Result<Download, CoreError> {
+        #[cfg(test)]
+        {
+            let roots = self.roots.borrow().clone();
+            if let Some(roots) = roots {
+                return cdn::download_archive_with_roots(
+                    &self.factory,
+                    &self.clock,
+                    cdn,
+                    key,
+                    MAX_ARCHIVE_BYTES,
+                    roots,
+                    on_bytes,
+                )
+                .await;
+            }
+        }
+        cdn::download_archive(
+            &self.factory,
+            &self.clock,
+            cdn,
+            key,
+            MAX_ARCHIVE_BYTES,
+            on_bytes,
+        )
+        .await
+    }
+
     async fn handshake(
         &self,
         t: F::Transport,
@@ -2203,9 +3250,16 @@ where
             Some(Err(_)) => return Conn::Dropped { connected: false },
             Some(Ok(c)) => c,
         };
+        self.connections.bump();
         let Some(incoming) = chat.incoming() else {
             return Conn::Dropped { connected: true };
         };
+        // Signal's time from every response, keepalives included: a quiet
+        // account gets no pushes, but a keepalive answer every 30 s.
+        {
+            let (server, clock) = (self.server_offset_ms.clone(), self.clock.clone());
+            chat.on_response_headers(move |h| server.observe_headers(h, clock.now_ms()));
+        }
         self.chat.set(Some(chat.clone()));
         let finished = Signal::default();
         // Fired when `serve` returned: the keep worker drops the keep in
@@ -2214,13 +3268,14 @@ where
         let served = Signal::default();
         let (wake_tx, wake_rx) = mpsc::unbounded();
         let tasks = async {
-            futures::future::join3(
+            futures::future::join4(
                 self.after_connect(s, &chat),
                 async {
                     self.serve(s, &chat, incoming, sink, wake_tx).await;
                     served.fire();
                 },
                 self.keep_worker(s, wake_rx, sink, &served),
+                self.sweeper(s, &served),
             )
             .await;
             finished.fire();
@@ -2317,9 +3372,15 @@ where
             let mut ended = false;
             let mut cur = req;
             loop {
+                let local = self.clock.now_ms();
+                self.server_offset_ms.observe_headers(&cur.headers, local);
+                // Server time (the envelope's own `serverTimestamp` comes
+                // first in the receiver); the local clock only as the last
+                // resort for sealed-sender validation.
                 let ts = header_value(&cur.headers, "x-signal-timestamp")
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| self.clock.now_ms());
+                    .or_else(|| self.server_offset_ms.now_ms(local))
+                    .unwrap_or(local);
                 // Err: not persisted; no ack, so the server redelivers.
                 if let Ok(evs) = s.receiver.handle(&cur.body, ts).await {
                     events.extend(evs);
@@ -2372,6 +3433,8 @@ where
         sink: &EventSink,
         wake: &mpsc::UnboundedSender<KeepWake>,
     ) {
+        self.server_offset_ms
+            .observe_headers(&req.headers, self.clock.now_ms());
         match (req.verb.as_str(), req.path.as_str()) {
             ("PUT", "/api/v1/queue/empty") => {
                 let _ = chat.respond(req.id, 200).await;
@@ -2587,7 +3650,12 @@ where
         let store = Rc::new(EncryptedStore::transparent(VaultKv::new(backend)));
         *self.store.borrow_mut() = Some(store.clone());
         match store.get::<StoredAccount>(NS, K_ACCOUNT).await {
-            Ok(Some(stored)) => match Session::new(store, &stored, self.chat.clone()) {
+            Ok(Some(stored)) => match Session::new(
+                store,
+                &stored,
+                self.chat.clone(),
+                self.server_offset_ms.clone(),
+            ) {
                 Ok(session) => *self.session.borrow_mut() = Some(Rc::new(session)),
                 Err(e) => return Err(format!("stored account unusable: {e}")),
             },

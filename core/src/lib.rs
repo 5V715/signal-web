@@ -2,11 +2,14 @@
 
 pub mod account;
 pub mod attachment;
+pub mod backup;
 pub mod cdn;
 pub mod chat;
 pub mod client;
+pub mod expiry;
 pub mod kept;
 pub mod model;
+pub mod names;
 pub mod net;
 pub mod provision;
 pub mod receive;

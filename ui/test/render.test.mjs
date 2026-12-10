@@ -1176,3 +1176,293 @@ test("toggle flips and persists the choice", () => {
   assert.deepEqual(setThemes().at(-1), { t: "setTheme", mode: "light" });
   assert.equal(setThemes().length, 3);
 });
+
+// ---- history import UI ----
+
+const click = (document, el) => el.dispatchEvent(new document.defaultView.Event("click"));
+
+const HP = (phase, done = 0, total = 0, detail = null) => ({ t: "historyProgress", phase, done, total, detail });
+const historyBox = (document) => document.querySelector(".history");
+const STOP = "Stop for now — continues next time you unlock";
+
+function chatsOnly() {
+  const r = rendererWithPort();
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [CONV] });
+  return r;
+}
+
+test("history_texts_per_phase", () => {
+  assert.equal(R.historyText(HP("waiting", 0, 3_600_000)), "Waiting for your phone to send your history… (up to 60 min)");
+  assert.equal(R.historyText(HP("waiting", 0, 3_600_000), 30 * 60_000 + 1), "Waiting for your phone to send your history… (up to 30 min)");
+  assert.equal(R.historyText(HP("waiting", 0, 3_600_000), 99 * 60_000), "Waiting for your phone to send your history… (up to 1 min)");
+  assert.equal(R.historyText(HP("downloading", 0)), "Downloading history (0.0 MB)");
+  assert.equal(R.historyText(HP("downloading", 5 * 1024 * 1024 + 300 * 1024)), "Downloading history (5.3 MB)");
+  assert.equal(R.historyText(HP("verifying")), "Checking history");
+  assert.equal(R.historyText(HP("importing", 120, 130)), "Importing messages (120 / 130)");
+  assert.equal(R.historyText(HP("done", 1200, 1234)), "History imported: 1200 messages. 34 items not shown.");
+  assert.equal(R.historyText(HP("done", 7, 7)), "History imported: 7 messages.");
+  assert.equal(R.historyText(HP("failed", 0, 0, "no_history")), "Your phone sent no history.");
+  assert.equal(R.historyText(HP("failed", 0, 0, "relink")), "Your phone asked to link again.");
+  assert.equal(R.historyText(HP("failed", 0, 0, "expired")), "History is no longer available.");
+  assert.equal(R.historyText(HP("failed", 0, 0, "unverified")), "History could not be verified and was not imported.");
+  assert.equal(R.historyText(HP("failed", 0, 0, "too_large")), "History is too large for this browser.");
+  assert.equal(R.historyText(HP("failed", 0, 0, "partial")), "History was imported only partly: the rest could not be read.");
+  assert.equal(R.historyText(HP("failed")), "History import paused. It continues when you're online again.");
+});
+
+test("history_panel_shows_each_phase_with_the_right_button", () => {
+  const { h, document } = chatsOnly();
+  assert.ok(historyBox(document).hidden, "nothing to show yet");
+  const cases = [
+    [HP("waiting", 0, 3_600_000), "Waiting for your phone to send your history… (up to 60 min)", ["Skip history"]],
+    [HP("downloading", 2 * 1024 * 1024), "Downloading history (2.0 MB)", [STOP]],
+    [HP("verifying"), "Checking history", [STOP]],
+    [HP("importing", 3, 4), "Importing messages (3 / 4)", [STOP]],
+    [HP("done", 3, 4), "History imported: 3 messages. 1 items not shown.", ["Dismiss"]],
+    [HP("failed", 0, 0, "relink"), "Your phone asked to link again.", ["Dismiss"]],
+    [HP("failed"), "History import paused. It continues when you're online again.", ["Dismiss"]],
+  ];
+  for (const [u, line, buttons] of cases) {
+    h.apply(u);
+    const box = historyBox(document);
+    assert.ok(!box.hidden, u.phase);
+    assert.equal(box.querySelector(".history-text").textContent, line);
+    assert.deepEqual([...box.querySelectorAll("button")].map((b) => b.textContent), buttons, u.phase);
+  }
+  // Skip only while waiting; Stop only while downloading, checking or importing.
+  click(document, button(document, "Dismiss"));
+  assert.ok(historyBox(document).hidden);
+});
+
+test("skip_waits_for_the_answer_and_shows_a_failure", () => {
+  const { h, document, sent } = chatsOnly();
+  h.apply(HP("waiting", 0, 3_600_000));
+  click(document, button(document, "Skip history"));
+  assert.deepEqual(sent.at(-1), { t: "skipHistory" });
+  const busy = button(document, "Skipping…");
+  assert.ok(busy && busy.disabled, "no second skip while the first is pending");
+  // The skip lost a race with a lock: the panel says so, nothing is assumed.
+  h.apply({ t: "historyAction", action: "skip", ok: false });
+  assert.ok(!historyBox(document).hidden);
+  assert.equal(historyBox(document).querySelector(".history-note").textContent, "History could not be skipped. Try again.");
+  assert.ok(!button(document, "Skip history").disabled);
+  click(document, button(document, "Skip history"));
+  h.apply({ t: "historyAction", action: "skip", ok: true });
+  assert.ok(historyBox(document).hidden, "skipped: nothing more to show");
+});
+
+test("stop_keeps_the_transfer_for_next_time", () => {
+  const { h, document, sent } = chatsOnly();
+  h.apply(HP("importing", 10, 20));
+  click(document, button(document, STOP));
+  assert.deepEqual(sent.at(-1), { t: "stopHistory" });
+  assert.ok(button(document, STOP).disabled);
+  h.apply({ t: "historyAction", action: "stop", ok: false });
+  assert.equal(historyBox(document).querySelector(".history-note").textContent, "History could not be stopped. Try again.");
+  click(document, button(document, STOP));
+  h.apply({ t: "historyAction", action: "stop", ok: true });
+  assert.equal(historyBox(document).textContent.includes("History import stopped. It continues next time you unlock."), true);
+  assert.equal(button(document, STOP), undefined);
+  click(document, button(document, "Dismiss"));
+  assert.ok(historyBox(document).hidden);
+  // An answer nobody waits for changes nothing.
+  h.apply({ t: "historyAction", action: "skip", ok: false });
+  assert.ok(historyBox(document).hidden);
+});
+
+test("link_screen_offers_history_transfer_checked_by_default", () => {
+  const { h, document, sent } = rendererWithPort();
+  h.apply({ t: "screen", screen: "link" });
+  const box = document.querySelector("#with-history");
+  assert.equal(box.getAttribute("type"), "checkbox");
+  assert.equal(box.checked, true);
+  assert.equal(document.querySelector("label[for=with-history]").textContent, "Transfer message history");
+  // Right under the heading.
+  assert.equal(document.querySelector("h1").nextElementSibling.querySelector("#with-history"), box);
+  click(document, document.querySelector(".card button.secondary"));
+  assert.equal(sent.at(-1).withHistory, true);
+  h.apply({ t: "linkStatus", status: "error" });
+  box.checked = false;
+  click(document, document.querySelector(".card button.secondary"));
+  assert.equal(sent.at(-1).withHistory, false);
+});
+
+// ---- names, removed messages, read, media ----
+
+test("long_rtl_and_zero_width_names_render_escaped_and_bounded", () => {
+  const evil = "‮evil" + "x".repeat(10_000) + "<img src=x onerror=alert(1)>";
+  const zw = "​‍﻿⁠";
+  const { h, document } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [{ ...CONV, title: evil }, { ...CONV2, title: zw }] });
+  const names = [...document.querySelectorAll("button.conv .name")];
+  const long = names.find((n) => n.textContent.includes("evil"));
+  assert.ok(long.textContent.length <= R.MAX_TITLE_SHOWN + 20, `bounded: ${long.textContent.length}`);
+  assert.ok(long.textContent.startsWith("⟨U+202E⟩"), "the override is shown, not applied");
+  assert.ok(long.textContent.endsWith("…"));
+  assert.equal(long.getAttribute("dir"), "auto");
+  assert.ok(names.some((n) => n.textContent === "Unknown"), "an invisible-only name reads Unknown");
+  for (const e of elements(document.querySelector("nav.list"))) {
+    assert.ok(["BUTTON", "SPAN", "NAV", "P"].includes(e.tagName), e.tagName);
+    assert.ok(!e.getAttributeNames().some((a) => /^on|^src$|^href$/i.test(a)), e.getAttributeNames().join());
+  }
+  // The open conversation's header too.
+  click(document, long.closest("button"));
+  const title = document.querySelector(".pane-head .title");
+  assert.ok(title.textContent.length <= R.MAX_TITLE_SHOWN + 20);
+  assert.ok(!document.querySelector(".pane-head img"));
+  assert.equal(R.displayTitle("Ann​a"), "Anna");
+});
+
+test("removed_message_leaves_the_open_view", () => {
+  const r = chatWith([]);
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [{ ...msgWith([], "m2"), body: "second" }] });
+  assert.equal(r.document.querySelectorAll(".msg").length, 2);
+  r.h.apply({ t: "messageRemoved", convId: CONV2.id, messageId: "m2" }); // another conversation: nothing
+  assert.equal(r.document.querySelectorAll(".msg").length, 2);
+  r.h.apply({ t: "messageRemoved", convId: CONV.id, messageId: "m2" });
+  assert.equal(r.document.querySelectorAll(".msg").length, 1);
+  assert.ok(!r.document.body.textContent.includes("second"));
+});
+
+test("an_open_visible_conversation_is_marked_read", () => {
+  const r = rendererWithPort();
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [{ ...CONV, unread: 2 }, CONV2] });
+  click(r.document, elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+  assert.deepEqual(r.sent.slice(-2), [{ t: "openConversation", id: CONV.id }, { t: "markRead", convId: CONV.id }]);
+  const n = r.sent.length;
+  // A new incoming message while visible: read.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [msgWith([], "m9")] });
+  assert.deepEqual(r.sent.slice(n), [{ t: "markRead", convId: CONV.id }]);
+  // Our own message or an already read one: nothing to mark.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [{ ...msgWith([], "m9"), status: "read" }] });
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [{ ...msgWith([], "me.1"), outgoing: true, status: "sent" }] });
+  assert.equal(r.sent.length, n + 1);
+  // A background tab does not read; showing it again does.
+  Object.defineProperty(r.document, "visibilityState", { value: "hidden", configurable: true });
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [msgWith([], "m10")] });
+  assert.equal(r.sent.length, n + 1);
+  Object.defineProperty(r.document, "visibilityState", { value: "visible", configurable: true });
+  r.document.dispatchEvent(new r.document.defaultView.Event("visibilitychange"));
+  assert.deepEqual(r.sent.at(-1), { t: "markRead", convId: CONV.id });
+});
+
+test("media_missing_from_transferred_history_has_its_own_text", () => {
+  const r = chatWith([att()]);
+  click(r.document, button(r.document, "Show"));
+  r.h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "unavailable" });
+  assert.equal(r.document.querySelector(".att-error").textContent, "Not available in transferred history");
+  assert.equal(button(r.document, "Show"), undefined, "final: no Show");
+  const g = chatWith([att()]);
+  click(g.document, button(g.document, "Show"));
+  g.h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "gone" });
+  assert.equal(g.document.querySelector(".att-error").textContent, "No longer available");
+});
+
+test("a_running_open_or_keep_can_be_cancelled", () => {
+  const r = chatWith([att()]);
+  assert.equal(button(r.document, "Cancel"), undefined, "nothing runs: no Cancel");
+  click(r.document, button(r.document, "Show"));
+  assert.ok(r.document.querySelector(".att-meta").textContent.includes("Loading…"));
+  click(r.document, button(r.document, "Cancel"));
+  assert.deepEqual(r.sent.at(-1), { t: "cancelAttachment", msgId: "m1", index: 0 });
+  assert.ok(!r.document.querySelector(".att-meta").textContent.includes("Loading…"), "back to normal");
+  assert.equal(button(r.document, "Cancel"), undefined);
+  r.h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "cancelled" });
+  assert.equal(r.document.querySelector(".att-error"), null, "no error line for a cancel");
+  assert.ok(button(r.document, "Show"));
+  // Late bytes after a cancel make no URL.
+  const urls = trackUrls();
+  try {
+    r.h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+    assert.equal(urls.made.length, 0);
+  } finally {
+    urls.restore();
+  }
+
+  click(r.document, button(r.document, "Keep"));
+  assert.deepEqual(r.sent.at(-1), { t: "keepAttachment", msgId: "m1", index: 0 });
+  assert.ok(r.document.querySelector(".att-meta").textContent.includes("Keeping…"));
+  assert.equal(button(r.document, "Keep"), undefined);
+  click(r.document, button(r.document, "Cancel"));
+  assert.deepEqual(r.sent.at(-1), { t: "cancelAttachment", msgId: "m1", index: 0 });
+  assert.ok(button(r.document, "Keep"), "back to normal");
+  r.h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "cancelled" });
+  assert.equal(r.document.querySelector(".att-error"), null);
+
+  // A keep that completes leaves the Keeping state.
+  click(r.document, button(r.document, "Keep"));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [msgWith([att({ kept: true })])] });
+  assert.equal(button(r.document, "Cancel"), undefined);
+  assert.ok(button(r.document, "Kept ✓ (remove)"));
+});
+
+test("reset_button_asks_the_shell_and_reset_notices_have_fixed_text", () => {
+  const { h, document, sent } = chatsOnly();
+  click(document, document.querySelector("button[aria-label='Reset signal-web data']"));
+  assert.deepEqual(sent.at(-1), { t: "resetData" });
+  h.apply({ t: "screen", screen: "pair" });
+  h.apply({ t: "notice", notice: "reset" });
+  assert.ok(document.body.textContent.includes("signal-web data was deleted from your vault."));
+  h.apply({ t: "notice", notice: "resetFailed" });
+  assert.ok(document.body.textContent.includes("signal-web data could not be deleted."));
+});
+
+// ---- fix round 1 ----
+
+test("a_progress_event_between_the_click_and_the_answer_keeps_the_stop_pending", () => {
+  const { h, document, sent } = chatsOnly();
+  h.apply(HP("downloading", 1024 * 1024));
+  click(document, button(document, STOP));
+  assert.deepEqual(sent.at(-1), { t: "stopHistory" });
+  // A throttled byte count arrives before the answer.
+  h.apply(HP("downloading", 2 * 1024 * 1024));
+  assert.ok(button(document, STOP).disabled, "still waiting for the answer");
+  h.apply({ t: "historyAction", action: "stop", ok: true });
+  assert.ok(historyBox(document).textContent.includes("History import stopped. It continues next time you unlock."));
+  assert.equal(button(document, STOP), undefined);
+  // Stale progress of the stopped job changes nothing until the next session.
+  h.apply(HP("downloading", 3 * 1024 * 1024));
+  assert.ok(!historyBox(document).textContent.includes("Downloading"));
+
+  // A failed stop is reported even after a progress event.
+  const b = chatsOnly();
+  b.h.apply(HP("importing", 1, 2));
+  click(b.document, button(b.document, STOP));
+  b.h.apply(HP("importing", 2, 3));
+  b.h.apply({ t: "historyAction", action: "stop", ok: false });
+  assert.equal(historyBox(b.document).querySelector(".history-note").textContent, "History could not be stopped. Try again.");
+  assert.ok(!button(b.document, STOP).disabled);
+
+  // Same for skip.
+  const c = chatsOnly();
+  c.h.apply(HP("waiting", 0, 3_600_000));
+  click(c.document, button(c.document, "Skip history"));
+  c.h.apply(HP("waiting", 0, 3_600_000));
+  c.h.apply({ t: "historyAction", action: "skip", ok: false });
+  assert.equal(historyBox(c.document).querySelector(".history-note").textContent, "History could not be skipped. Try again.");
+});
+
+test("a_late_cancelled_answer_does_not_clobber_a_new_request", () => {
+  const r = chatWith([att()]);
+  const urls = trackUrls();
+  try {
+    click(r.document, button(r.document, "Show"));
+    click(r.document, button(r.document, "Cancel"));
+    click(r.document, button(r.document, "Show")); // a new open
+    r.h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "cancelled" }); // the old one's answer
+    assert.ok(r.document.querySelector(".att-meta").textContent.includes("Loading…"), "the new open still loads");
+    r.h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+    assert.equal(urls.made.length, 1, "its bytes are shown");
+  } finally {
+    urls.restore();
+  }
+  click(r.document, button(r.document, "Close"));
+  click(r.document, button(r.document, "Keep"));
+  click(r.document, button(r.document, "Cancel"));
+  click(r.document, button(r.document, "Keep")); // a new keep
+  r.h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "cancelled" });
+  assert.ok(r.document.querySelector(".att-meta").textContent.includes("Keeping…"), "the new keep still runs");
+});

@@ -3,7 +3,7 @@
 // goes through safeText/linkify only; styling is by class names chosen here,
 // never derived from content.
 
-import type { AttachmentCode, AttachmentView, Conversation, Message, MessageStatus } from "../protocol.js";
+import type { AttachmentCode, AttachmentView, Conversation, HistoryProgress, Message, MessageStatus } from "../protocol.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { linkify, safeText } from "./text.js";
 
@@ -111,16 +111,78 @@ export function initialOf(title: string): string {
   return "#";
 }
 
+/** Longest title shown (code points; the rest is cut with "…"). */
+export const MAX_TITLE_SHOWN = 200;
+// Zero-width and other invisible format characters that would hide a title (bidi
+// controls are left in: safeText shows them as visible ⟨U+XXXX⟩ labels).
+const INVISIBLE = /[\u200B-\u200D\u2060-\u2064\uFEFF\u00AD\u180E\u034F]/gu;
+
+/**
+ * A conversation title as shown: invisible characters removed, at most
+ * MAX_TITLE_SHOWN code points, "Unknown" when nothing visible is left. The result
+ * still goes through safeText (escaping, bidi labels) wherever it is shown.
+ */
+export function displayTitle(title: string): string {
+  const chars = Array.from(title.replace(INVISIBLE, ""));
+  const cut = chars.length > MAX_TITLE_SHOWN ? chars.slice(0, MAX_TITLE_SHOWN).join("") + "…" : chars.join("");
+  return cut.trim() === "" ? "Unknown" : cut;
+}
+
+/** The longest wait for the phone's history, as whole minutes still left (at least 1). */
+export function waitMinutes(totalMs: number, elapsedMs: number): number {
+  return Math.max(1, Math.ceil((totalMs - Math.max(0, elapsedMs)) / 60_000));
+}
+
+/** "12.3" (MiB, one decimal) for the download progress. */
+export function megabytes(bytes: number): string {
+  return (bytes / (1024 * 1024)).toFixed(1);
+}
+
+/** Fixed text per history failure code (null: network or storage, retried later). */
+export const HISTORY_FAILED_TEXT: Readonly<Record<NonNullable<HistoryProgress["detail"]> | "none", string>> = {
+  no_history: "Your phone sent no history.",
+  relink: "Your phone asked to link again.",
+  expired: "History is no longer available.",
+  unverified: "History could not be verified and was not imported.",
+  too_large: "History is too large for this browser.",
+  partial: "History was imported only partly: the rest could not be read.",
+  none: "History import paused. It continues when you're online again.",
+};
+
+/**
+ * The status line for history progress `p` (only numbers and fixed text). `elapsedMs`:
+ * time since the waiting step arrived (for "up to N min").
+ */
+export function historyText(p: HistoryProgress, elapsedMs = 0): string {
+  switch (p.phase) {
+    case "waiting":
+      return `Waiting for your phone to send your history… (up to ${waitMinutes(p.total, elapsedMs)} min)`;
+    case "downloading":
+      return `Downloading history (${megabytes(p.done)} MB)`;
+    case "verifying":
+      return "Checking history";
+    case "importing":
+      return `Importing messages (${p.done} / ${p.total})`;
+    case "done": {
+      const notShown = Math.max(0, p.total - p.done);
+      return `History imported: ${p.done} messages.` + (notShown > 0 ? ` ${notShown} items not shown.` : "");
+    }
+    case "failed":
+      return HISTORY_FAILED_TEXT[p.detail ?? "none"];
+  }
+}
+
 export function renderConversationRow(
   c: Conversation, selected: boolean, onPick: (id: string) => void, doc: Document = document,
 ): HTMLButtonElement {
   const b = el("button", selected ? "conv sel" : "conv", "", doc);
   b.setAttribute("type", "button");
-  const av = el("span", avatarClass(c.id), initialOf(c.title), doc);
+  const title = displayTitle(c.title);
+  const av = el("span", avatarClass(c.id), initialOf(title), doc);
   av.setAttribute("aria-hidden", "true");
   const col = el("span", "col", "", doc);
   const top = el("span", "row", "", doc);
-  const name = safeText(c.title || "Unknown", doc);
+  const name = safeText(title, doc);
   name.className = "name";
   name.setAttribute("dir", "auto");
   top.append(name, el("span", "time", formatTime(c.lastTs), doc));
@@ -188,10 +250,13 @@ export const ATTACHMENT_ERROR_TEXT: Readonly<Record<AttachmentCode, string>> = {
   damaged: "Damaged attachment",
   tooLarge: "Too large to open here",
   capReached: "Kept media full (1 GB). Remove kept media to keep more.",
+  unavailable: "Not available in transferred history",
+  // The user's own cancel: the tile simply goes back to its normal state.
+  cancelled: "",
 };
 
 /** Errors after which showing cannot succeed (no Show button). */
-const FINAL: ReadonlySet<AttachmentCode> = new Set<AttachmentCode>(["gone", "notFound", "damaged", "tooLarge"]);
+const FINAL: ReadonlySet<AttachmentCode> = new Set<AttachmentCode>(["gone", "notFound", "damaged", "tooLarge", "unavailable"]);
 
 /** "512 B", "2.0 KB", "1.5 MB", "1.0 GB" (binary units). */
 export function formatSize(n: number): string {
@@ -210,6 +275,8 @@ export interface TileView {
   /** Show was pressed and the bytes have not arrived yet. */
   loading: boolean;
   error: AttachmentCode | null;
+  /** Keep was pressed and the copy is not complete yet. */
+  keeping?: boolean;
 }
 
 export interface TileHandlers {
@@ -222,6 +289,8 @@ export interface TileHandlers {
   save(): void;
   keep(): void;
   unkeep(): void;
+  /** Cancel the running open or keep (the tile goes back to normal). */
+  cancel(): void;
 }
 
 // Decoded previews by hash and size (bounded; a chat re-renders often).
@@ -312,6 +381,7 @@ export function renderAttachmentTile(a: AttachmentView, v: TileView, h: TileHand
   if (a.width > 0 && a.height > 0) meta.push(`${a.width}×${a.height}`);
   meta.push(formatSize(a.size));
   if (v.loading) meta.push("Loading…");
+  if (v.keeping) meta.push("Keeping…");
   info.appendChild(el("span", "att-meta", meta.join(" · "), doc));
   if (a.caption !== null) {
     const cap = safeText(a.caption, doc);
@@ -319,7 +389,7 @@ export function renderAttachmentTile(a: AttachmentView, v: TileView, h: TileHand
     cap.setAttribute("dir", "auto");
     info.appendChild(cap);
   }
-  if (v.error !== null) {
+  if (v.error !== null && ATTACHMENT_ERROR_TEXT[v.error] !== "") {
     const err = el("div", "att-error", ATTACHMENT_ERROR_TEXT[v.error], doc);
     err.setAttribute("role", "status");
     info.appendChild(err);
@@ -334,9 +404,11 @@ export function renderAttachmentTile(a: AttachmentView, v: TileView, h: TileHand
       actions.appendChild(button("Show", "secondary", h.show, doc));
     }
   }
+  if (v.loading || v.keeping) actions.appendChild(button("Cancel", "secondary att-cancel", h.cancel, doc));
   // Every type can be saved (the shell confirms; no acknowledgement is awaited).
   actions.appendChild(button("Save", "secondary", h.save, doc));
-  actions.appendChild(a.kept ? button("Kept ✓ (remove)", "secondary", h.unkeep, doc) : button("Keep", "secondary", h.keep, doc));
+  if (a.kept) actions.appendChild(button("Kept ✓ (remove)", "secondary", h.unkeep, doc));
+  else if (!v.keeping) actions.appendChild(button("Keep", "secondary", h.keep, doc));
   info.appendChild(actions);
   tile.append(media, info);
   return tile;

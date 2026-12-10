@@ -33,6 +33,7 @@
 
 use crate::CoreError;
 use crate::chat::{Chat, Response};
+use crate::expiry::{self, ServerTime};
 use crate::model::{Event, Message, MessageStatus};
 use crate::provision::{SystemRng, proto as sp};
 use crate::receive::Receiver;
@@ -59,6 +60,9 @@ use std::time::{Duration, SystemTime};
 const MAX_BODY_BYTES: usize = 2048;
 /// Desktop `PADDING_BLOCK`.
 const PADDING_BLOCK: usize = 80;
+/// Entries per `SyncMessage.Read` (the receiving side reads at most as many
+/// per envelope, see `receive.rs` `MAX_RECEIPTS_PER_ENVELOPE`).
+pub const MAX_READS_PER_SYNC: usize = 100;
 
 /// The server sends unpadded base64; tolerate either.
 const LENIENT_B64: GeneralPurpose = GeneralPurpose::new(
@@ -281,6 +285,9 @@ pub struct Sender<B: KvBackend + Clone, R: Requester> {
     /// Last sent timestamp; timestamps are strictly increasing (they are
     /// message ids).
     last_ts: Cell<u64>,
+    /// Signal server time: disappearing timers of sent messages start at
+    /// send time by it (unknown: at the next sweep).
+    server_time: Rc<ServerTime>,
 }
 
 impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
@@ -302,7 +309,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             device: self::device_id(device_id)?,
             profile_key,
             last_ts: Cell::new(0),
+            server_time: Rc::default(),
         })
+    }
+
+    /// Use `t` (the client's server time) to start disappearing timers.
+    pub(crate) fn with_server_time(mut self, t: Rc<ServerTime>) -> Self {
+        self.server_time = t;
+        self
     }
 
     fn our_name(&self) -> String {
@@ -334,9 +348,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Err(perr("message body too long"));
         }
         let dest_str = dest.service_id_string();
+        // The conversation's disappearing timer goes on the message.
+        let timer = self.receiver.expire_timer(&dest_str).await?;
         let data = sp::DataMessage {
             body: Some(text.to_owned()),
             profile_key: Some(self.profile_key.to_vec()),
+            expire_timer: timer,
             ..Default::default()
         };
         let mut message = Message {
@@ -349,6 +366,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             status: MessageStatus::Sent,
             received_ts: 0,
             attachments: vec![],
+            expires_in_ms: timer.map(|t| u64::from(t) * 1000),
+            expires_at: None,
         };
 
         let _guard = self.receiver.aci_lock().lock().await;
@@ -376,6 +395,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             };
             self.send_to(&dest_str, &content, ts, now_ms, false).await
         };
+        // Outgoing timers start at send time (Signal server time; the send
+        // just refreshed it). Unknown: the next sweep starts it.
+        if let Some(at) = self.server_time.fresh_now_ms(now_ms) {
+            expiry::start_timer(&mut message, at);
+        }
         match delivered {
             Ok(()) => {}
             // Nothing was sent: leave no trace, the UI shows the change.
@@ -397,6 +421,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     destination_service_id: Some(dest_str.clone()),
                     timestamp: Some(now_ms),
                     message: Some(data),
+                    expiration_start_timestamp: message
+                        .expires_at
+                        .zip(message.expires_in_ms)
+                        .map(|(at, t)| at.saturating_sub(t)),
                     unidentified_status: vec![sp::sync_message::sent::UnidentifiedDeliveryStatus {
                         destination_service_id: Some(dest_str),
                         unidentified: Some(false),
@@ -453,6 +481,52 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         self.last_ts.set(ts);
         let own = self.our_name();
         self.send_to(&own, &content, ts, now_ms, true).await
+    }
+
+    /// Tell our other devices (the primary) that the incoming messages
+    /// `reads` (author service id, sent timestamp) were read here: padded
+    /// `SyncMessage.Read` lists sent to our own ACI, at most
+    /// [`MAX_READS_PER_SYNC`] entries each (Desktop `sendReadReceipts` sync
+    /// half), so their disappearing timers start too. Authors that are not
+    /// an ACI are skipped. No read receipt goes to the authors. Having no
+    /// other device is not an error. Nothing is stored.
+    pub async fn send_read_sync(
+        &self,
+        reads: &[(String, u64)],
+        now_ms: u64,
+    ) -> Result<(), CoreError> {
+        let entries: Vec<sp::sync_message::Read> = reads
+            .iter()
+            .filter_map(|(author, ts)| {
+                let aci = Aci::parse_from_service_id_string(author)?;
+                // Both forms (the pinned proto has `senderAciBinary`, a
+                // 16-byte UUID); receivers accept either.
+                Some(sp::sync_message::Read {
+                    sender_aci: Some(aci.service_id_string()),
+                    timestamp: Some(*ts),
+                    sender_aci_binary: Some(uuid::Uuid::from(aci).into_bytes().to_vec()),
+                })
+            })
+            .collect();
+        for chunk in entries.chunks(MAX_READS_PER_SYNC) {
+            let content = sp::Content {
+                content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+                    read: chunk.to_vec(),
+                    padding: Some(sync_padding()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let _guard = self.receiver.aci_lock().lock().await;
+            if self.receiver.is_wiped() {
+                return Err(CoreError::Storage("store wiped (unlinked)".into()));
+            }
+            let ts = now_ms.max(self.last_ts.get() + 1);
+            self.last_ts.set(ts);
+            let own = self.our_name();
+            self.send_to(&own, &content, ts, now_ms, true).await?;
+        }
+        Ok(())
     }
 
     /// Encrypt `content` for every device of `sid` and deliver it, handling

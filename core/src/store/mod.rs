@@ -171,6 +171,15 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         self.backend.clone()
     }
 
+    /// The scan prefix of namespace `ns` (what [`Self::list`] scans).
+    #[cfg(test)]
+    pub(crate) fn scan_prefix_for_test(&self, ns: &str) -> Vec<u8> {
+        match &self.mode {
+            Mode::Sealed(keys) => self.ns_tag(&keys.mac, ns).to_vec(),
+            Mode::Transparent => format!("{ns}\0").into_bytes(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn physical_key_for_test(&self, ns: &str, key: &str) -> Vec<u8> {
         self.physical_key(ns, key).expect("valid namespace")
@@ -266,7 +275,31 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
     /// [`get_with`](Self::get_with) / [`list_with`](Self::list_with).
     pub async fn put_encoded(&self, ns: &str, key: &str, value: &[u8]) -> Result<(), CoreError> {
         let pk = self.physical_key(ns, key)?;
-        let blob = match &self.mode {
+        let blob = self.seal_encoded(&pk, key, value)?;
+        self.backend.put(&pk, &blob).await
+    }
+
+    /// [`put_encoded`](Self::put_encoded), only if the key is absent (atomic
+    /// in the backend). Returns whether the value was written.
+    pub async fn put_encoded_if_absent(
+        &self,
+        ns: &str,
+        key: &str,
+        value: &[u8],
+    ) -> Result<bool, CoreError> {
+        let pk = self.physical_key(ns, key)?;
+        let blob = self.seal_encoded(&pk, key, value)?;
+        self.backend.put_if_absent(&pk, &blob).await
+    }
+
+    /// The stored bytes of an already postcard-encoded value.
+    fn seal_encoded(
+        &self,
+        pk: &[u8],
+        key: &str,
+        value: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        Ok(match &self.mode {
             Mode::Transparent => Zeroizing::new(value.to_vec()),
             Mode::Sealed(keys) => {
                 // postcard `(key, value)` = postcard(key) ‖ value bytes.
@@ -274,10 +307,9 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
                 let mut plain = Zeroizing::new(vec![0u8; n + value.len()]);
                 postcard::to_slice(&key, &mut plain[..n]).map_err(storage)?;
                 plain[n..].copy_from_slice(value);
-                Zeroizing::new(crypto::seal(&keys.enc, &pk, &plain)?)
+                Zeroizing::new(crypto::seal(&keys.enc, pk, &plain)?)
             }
-        };
-        self.backend.put(&pk, &blob).await
+        })
     }
 
     /// Store only if the key is absent (atomic in the backend). Returns whether

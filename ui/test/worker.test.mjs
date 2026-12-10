@@ -16,7 +16,7 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
   const links = [];
   const client = {
     isLinked: async () => linked,
-    startLinking: (name, cb) => { calls.push(["startLinking", name]); onUrl = cb; return new Promise((res, rej) => { finishLink = { res, rej }; links.push(finishLink); }); },
+    startLinking: (name, withHistory, cb) => { calls.push(["startLinking", name, withHistory]); onUrl = cb; return new Promise((res, rej) => { finishLink = { res, rej }; links.push(finishLink); }); },
     connect: async (cb) => { calls.push(["connect"]); onEvent = cb; },
     conversations: async () => JSON.stringify([conv, { bogus: true }]),
     messages: async (c, b, l) => { calls.push(["messages", c, b, l]); return JSON.stringify([msg(), msg({ id: "x", convId: "other" })]); },
@@ -35,6 +35,11 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     theme: "dark",
     getTheme: async () => { calls.push(["getTheme"]); return client.theme; },
     setTheme: async (m) => { calls.push(["setTheme", m]); client.theme = m; },
+    skipHistory: async () => { calls.push(["skipHistory"]); },
+    stopHistory: async () => { calls.push(["stopHistory"]); },
+    markConversationRead: async (c) => { calls.push(["markConversationRead", c]); },
+    cancelAttachment: (m, i) => { calls.push(["cancelAttachment", m, i]); },
+    resetData: async (c) => { calls.push(["resetData", c]); },
   };
   let onState = null;
   let offer = null;
@@ -253,9 +258,9 @@ test("oversized_body_is_truncated_not_dropped", async () => {
 test("linking_shows_qr_then_chats", async () => {
   const { core, out, h } = await boot({ linked: false });
   assert.deepEqual(out.slice(-2), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }]);
-  const p = h({ t: "startLinking", deviceName: "signal-web (Test)" });
+  const p = h({ t: "startLinking", deviceName: "signal-web (Test)", withHistory: false });
   await tick();
-  assert.deepEqual(core.calls.at(-1), ["startLinking", "signal-web (Test)"]);
+  assert.deepEqual(core.calls.at(-1), ["startLinking", "signal-web (Test)", false]);
   assert.deepEqual(out.at(-1), { t: "linkStatus", status: "waiting" });
   core.scan("sgnl://linkdevice?uuid=x&pub_key=y");
   await tick();
@@ -265,7 +270,7 @@ test("linking_shows_qr_then_chats", async () => {
   assert.equal(qr.modules.length, 21);
   assert.equal(qr.modules[0][1], true);
   assert.ok(!JSON.stringify(out).includes("sgnl://"), "link URL stays in the worker");
-  await h({ t: "startLinking", deviceName: "again" }); // concurrent: ignored
+  await h({ t: "startLinking", deviceName: "again", withHistory: false }); // concurrent: ignored
   assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 1);
   core.finishLink();
   await p;
@@ -274,7 +279,7 @@ test("linking_shows_qr_then_chats", async () => {
 
 test("linking_failure_is_reported", async () => {
   const { core, out, h } = await boot({ linked: false });
-  const p = h({ t: "startLinking", deviceName: "d" });
+  const p = h({ t: "startLinking", deviceName: "d", withHistory: false });
   await tick();
   core.failLink("timeout");
   await p;
@@ -344,7 +349,7 @@ test("lock_during_pairing_cancels_it", async () => {
 
 test("lock_during_linking_then_retry_can_link_again", async () => {
   const { core, out, h } = await boot({ linked: false });
-  const first = h({ t: "startLinking", deviceName: "d" });
+  const first = h({ t: "startLinking", deviceName: "d", withHistory: false });
   await tick();
   core.scan("sgnl://linkdevice?uuid=x&pub_key=y");
   await tick();
@@ -353,7 +358,7 @@ test("lock_during_linking_then_retry_can_link_again", async () => {
   await h({ t: "pair" });
   for (let i = 0; i < 4; i++) await tick();
   assert.deepEqual(out.slice(-2), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }]);
-  const second = h({ t: "startLinking", deviceName: "d" });
+  const second = h({ t: "startLinking", deviceName: "d", withHistory: false });
   await tick();
   assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 2, "re-pair can link");
   assert.deepEqual(out.at(-1), { t: "linkStatus", status: "waiting" });
@@ -361,7 +366,7 @@ test("lock_during_linking_then_retry_can_link_again", async () => {
   core.links[0].rej(new Error("locked"));
   await first;
   assert.ok(!out.some((e) => e.t === "error"), "stale failure not reported");
-  await h({ t: "startLinking", deviceName: "again" });
+  await h({ t: "startLinking", deviceName: "again", withHistory: false });
   assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 2, "new link still in progress");
   core.links[1].res();
   await second;
@@ -570,4 +575,128 @@ test("a late theme read never overwrites a completed setTheme; lock resets the s
   assert.deepEqual(out.at(-1), { t: "themeSetting", setting: "dark" }, "not the previous session's light");
   finishRead2("light");
   await paired;
+});
+
+
+test("history_progress_and_message_removed_are_forwarded_with_fixed_fields", async () => {
+  const { core, out } = await boot();
+  core.emit({ type: "historyProgress", phase: "downloading", done: 1048576, total: 0, detail: null });
+  assert.deepEqual(out.at(-1), { t: "historyProgress", phase: "downloading", done: 1048576, total: 0, detail: null });
+  core.emit({ type: "historyProgress", phase: "failed", done: 0, total: 0, detail: "unverified" });
+  assert.deepEqual(out.at(-1), { t: "historyProgress", phase: "failed", done: 0, total: 0, detail: "unverified" });
+  core.emit({ type: "messageRemoved", convId: "aci:1", messageId: "a.1" });
+  assert.deepEqual(out.at(-1), { t: "messageRemoved", convId: "aci:1", messageId: "a.1" });
+  const n = out.length;
+  for (const bad of [
+    { type: "historyProgress", phase: "done", done: 1, total: 1, detail: "<b>free text</b>" },
+    { type: "historyProgress", phase: "exploded", done: 1, total: 1, detail: null },
+    { type: "historyProgress", phase: "done", done: -1, total: 1, detail: null },
+    { type: "messageRemoved", convId: "aci:1" },
+  ]) core.emit(bad);
+  assert.equal(out.length, n, "malformed core events never cross");
+});
+
+test("linking_passes_the_history_choice", async () => {
+  const { core, h } = await boot({ linked: false });
+  void h({ t: "startLinking", deviceName: "d", withHistory: true });
+  await tick();
+  assert.deepEqual(core.calls.filter((c) => c[0] === "startLinking").at(-1), ["startLinking", "d", true]);
+});
+
+test("skip_and_stop_report_their_outcome_and_a_failed_skip_is_not_assumed", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "skipHistory" });
+  assert.deepEqual(out.at(-1), { t: "historyAction", action: "skip", ok: true });
+  core.client.skipHistory = async () => { throw new Error("locked"); };
+  await h({ t: "skipHistory" });
+  assert.deepEqual(out.at(-1), { t: "historyAction", action: "skip", ok: false });
+  await h({ t: "stopHistory" });
+  assert.deepEqual(out.at(-1), { t: "historyAction", action: "stop", ok: true });
+  core.client.stopHistory = async () => { throw new Error("locked"); };
+  await h({ t: "stopHistory" });
+  assert.deepEqual(out.at(-1), { t: "historyAction", action: "stop", ok: false });
+});
+
+test("mark_read_and_cancel_reach_the_core", async () => {
+  const { core, h } = await boot();
+  await h({ t: "markRead", convId: "aci:1" });
+  assert.deepEqual(core.calls.at(-1), ["markConversationRead", "aci:1"]);
+  core.client.markConversationRead = async () => { throw new Error("offline"); };
+  await h({ t: "markRead", convId: "aci:1" }); // best effort: no throw, no error event
+  await h({ t: "cancelAttachment", msgId: "a.1", index: 2 });
+  assert.deepEqual(core.calls.at(-1), ["cancelAttachment", "a.1", 2]);
+  // Strict commands: extra fields are refused.
+  const n = core.calls.length;
+  await h({ t: "markRead", convId: "aci:1", extra: 1 });
+  await h({ t: "cancelAttachment", msgId: "a.1", index: 2, purpose: "view" });
+  assert.equal(core.calls.length, n);
+});
+
+test("unavailable_and_cancelled_attachment_codes_cross", async () => {
+  const { core, out, h } = await boot();
+  for (const code of ["unavailable", "cancelled"]) {
+    core.client.openAttachment = async () => { throw new Error(code); };
+    await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view" });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code });
+    core.client.keepAttachment = async () => { throw new Error(code); };
+    await h({ t: "keepAttachment", msgId: "a.1", index: 0 });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code });
+  }
+});
+
+test("reset_needs_the_exact_text_reports_the_outcome_and_ends_the_session", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "resetData", confirm: "reset" });
+  await h({ t: "resetData" });
+  assert.ok(!core.calls.some((c) => c[0] === "resetData"), "only the exact confirmation reaches the core");
+  await h({ t: "resetData", confirm: "RESET" });
+  assert.deepEqual(core.calls.filter((c) => c[0] === "resetData"), [["resetData", "RESET"]]);
+  const i = out.findIndex((e) => e.t === "reset");
+  assert.deepEqual(out[i], { t: "reset", ok: true });
+  assert.deepEqual(out.slice(i + 1, i + 3), [{ t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "locked" }]);
+  assert.ok(core.calls.some((c) => c[0] === "lock"));
+
+  const b = await boot();
+  b.core.client.resetData = async () => { throw new Error("vault: write failed"); };
+  await b.h({ t: "resetData", confirm: "RESET" });
+  assert.ok(b.out.some((e) => e.t === "reset" && e.ok === false));
+  assert.deepEqual(b.out.at(-1), { t: "pairState", state: "closed", reason: "locked" });
+});
+
+test("history_imported_refreshes_the_open_conversation_only", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "openConversation", convId: "aci:1" });
+  const reads = () => core.calls.filter((c) => c[0] === "messages");
+  assert.equal(reads().length, 1);
+  const n = out.length;
+  // Another conversation's batch: nothing to reload, nothing posted.
+  core.emit({ type: "historyImported", convIds: ["aci:2"] });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 1);
+  assert.equal(out.length, n, "historyImported itself never crosses");
+  // The open one: its latest page again, merged as older history (no jump).
+  core.emit({ type: "historyImported", convIds: ["aci:2", "aci:1"] });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.deepEqual(reads().at(-1), ["messages", "aci:1", Number.NaN, PAGE_SIZE]);
+  assert.deepEqual(out.slice(n), [{ t: "messages", convId: "aci:1", items: [msg()], append: false }]);
+  // Malformed events reload nothing.
+  for (const bad of [
+    { type: "historyImported", convIds: "aci:1" },
+    { type: "historyImported", convIds: ["aci:1"], extra: 1 },
+    { type: "historyImported", convIds: [7] },
+  ]) core.emit(bad);
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 2);
+  // After a lock nothing is open any more.
+  await h({ t: "lock" });
+  core.emit({ type: "historyImported", convIds: ["aci:1"] });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 2);
+});
+
+test("history_imported_conversations_arrive_as_conversations", async () => {
+  const { core, out } = await boot();
+  const fresh = { id: "aci:new", kind: "direct", title: "Imported", lastTs: 9, unread: 1, autoKeep: false };
+  core.emit({ type: "conversationUpdated", conversation: fresh });
+  assert.deepEqual(out.at(-1), { t: "conversations", items: [fresh] });
 });

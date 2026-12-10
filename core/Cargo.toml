@@ -43,6 +43,9 @@ uuid = "1.5"
 getrandom03 = { package = "getrandom", version = "0.3" }
 # QR matrix for the link URL (rendered by the UI; no image features).
 qrcode = { version = "0.14", default-features = false }
+# gunzip for the link-and-sync history archive (pure-Rust miniz_oxide backend; builds
+# for wasm32-unknown-unknown without C).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # rand 0.8 / aes-gcm / argon2 all use rand_core 0.6 -> getrandom 0.2, which needs
 # the `js` feature to build for wasm32-unknown-unknown (browser crypto.getRandomValues).
@@ -69,6 +72,8 @@ rustls-pki-types = { version = "1", features = ["web"] }
 futures = { version = "0.3", features = ["executor"] }
 rcgen = "0.14"
 rand09 = { package = "rand", version = "0.9" }
+# Test vectors for the history-archive key derivation (libsignal's own BackupKey).
+libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.1" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Native vault-protocol tests: in-process relay (mounting vault-mailbox) and vault
 # server, tokio mailbox client.

@@ -871,3 +871,169 @@ fn failed_commit_sends_nothing() {
         assert!(us.server.puts.borrow().is_empty());
     });
 }
+
+#[test]
+fn outgoing_timer_starts_at_send() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        crate::receive::put_conversation(
+            &us.store,
+            &crate::model::Conversation {
+                id: bob.clone(),
+                kind: crate::model::ConversationKind::Direct,
+                title: "Bob".into(),
+                last_ts: 0,
+                unread: 0,
+                auto_keep: false,
+                expire_timer_s: Some(60),
+            },
+        )
+        .await
+        .unwrap();
+        // Signal server time runs 3 years behind this (local) clock.
+        let server_now = T0 - 3 * 365 * 86_400_000;
+        let time = Rc::new(ServerTime::default());
+        assert!(time.observe(server_now, T0));
+        let receiver = Rc::new(
+            Receiver::new(
+                us.store.clone(),
+                us.aci,
+                OUR_DEVICE,
+                us.stores.clone(),
+                None,
+            )
+            .unwrap(),
+        );
+        let sender = Sender::new(
+            receiver,
+            us.stores.clone(),
+            us.aci,
+            OUR_DEVICE,
+            PROFILE_KEY,
+            FakeChat(us.server.clone()),
+        )
+        .unwrap()
+        .with_server_time(time);
+
+        let out = sender.send_text(&bob, "poof", T0).await.unwrap();
+        let m = out.message;
+        assert_eq!(m.expires_in_ms, Some(60_000));
+        assert_eq!(m.expires_at, Some(server_now + 60_000));
+        let stored = crate::receive::get_message(&us.store, &bob, &m.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.expires_at, Some(server_now + 60_000));
+        assert_eq!(
+            us.store
+                .get::<String>("expiry", &format!("{:020}.{}", server_now + 60_000, m.id))
+                .await
+                .unwrap(),
+            Some(bob.clone())
+        );
+        // The recipient and the phone learn the timer.
+        let puts = us.server.accepted();
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&bob], 1, &puts[0]).await;
+        match &c.content {
+            Some(sp::content::Content::DataMessage(d)) => assert_eq!(d.expire_timer, Some(60)),
+            _ => unreachable!(),
+        }
+        let (_, c) = open(&us, &remotes[&us.aci_str()], 1, &puts[1]).await;
+        let sent = sent_of(&c);
+        assert_eq!(sent.expiration_start_timestamp, Some(server_now));
+        assert_eq!(sent.message.unwrap().expire_timer, Some(60));
+    });
+}
+
+#[test]
+fn outgoing_timer_waits_for_server_time() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        crate::receive::put_conversation(
+            &us.store,
+            &crate::model::Conversation {
+                id: bob.clone(),
+                kind: crate::model::ConversationKind::Direct,
+                title: "Bob".into(),
+                last_ts: 0,
+                unread: 0,
+                auto_keep: false,
+                expire_timer_s: Some(60),
+            },
+        )
+        .await
+        .unwrap();
+        // No server time: never the local clock; the sweep starts it.
+        let m = us.sender.send_text(&bob, "poof", T0).await.unwrap().message;
+        assert_eq!((m.expires_in_ms, m.expires_at), (Some(60_000), None));
+        assert_eq!(
+            us.store
+                .get::<String>("expiry", &format!("p.{}", m.id))
+                .await
+                .unwrap(),
+            Some(bob)
+        );
+    });
+}
+
+#[test]
+fn read_sync_lists_sender_and_timestamp_for_own_devices_only() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let me = us.aci_str();
+        let alice = random_aci().service_id_string();
+        let bob = random_aci().service_id_string();
+        // 101 valid reads (two sync messages) and one author that is not an ACI.
+        let mut reads: Vec<(String, u64)> = (0..101).map(|i| (alice.clone(), T0 + i)).collect();
+        reads.insert(1, ("PNI:not-an-aci".into(), T0 + 500));
+        reads.push((bob.clone(), T0 + 900));
+        us.sender.send_read_sync(&reads, T0 + 1_000).await.unwrap();
+        let puts = us.server.accepted();
+        assert_eq!(puts.len(), 2, "chunks of MAX_READS_PER_SYNC");
+        let remotes = us.server.remotes.borrow();
+        let mut got: Vec<(String, u64)> = vec![];
+        for put in &puts {
+            // Only our own account: never a receipt to the authors.
+            assert_eq!(put.sid, me);
+            assert_eq!(devices_of(put), vec![1]);
+            let (_, c) = open(&us, &remotes[&me], 1, put).await;
+            let Some(sp::content::Content::SyncMessage(sm)) = &c.content else {
+                panic!("not a sync message: {c:?}")
+            };
+            assert!(sm.content.is_none());
+            assert!(sm.read.len() <= MAX_READS_PER_SYNC);
+            assert!(sm.padding.as_ref().is_some_and(|p| !p.is_empty()));
+            for r in &sm.read {
+                let author = r.sender_aci.clone().unwrap();
+                let binary = r.sender_aci_binary.clone().unwrap();
+                assert_eq!(binary.len(), 16);
+                let from_binary = Aci::from_uuid_bytes(binary.try_into().unwrap());
+                assert_eq!(from_binary.service_id_string(), author, "both forms agree");
+                got.push((author, r.timestamp.unwrap()));
+            }
+        }
+        let want: Vec<(String, u64)> = reads
+            .into_iter()
+            .filter(|(a, _)| a != "PNI:not-an-aci")
+            .collect();
+        assert_eq!(got, want);
+    });
+}
+
+#[test]
+fn read_sync_without_reads_sends_nothing() {
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        us.sender.send_read_sync(&[], T0).await.unwrap();
+        assert!(us.server.accepted().is_empty());
+    });
+}

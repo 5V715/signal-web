@@ -10,11 +10,13 @@
 
 import {
   parseViewUpdate,
-  type AttachmentView, type BuildRefusal, type Channel, type CloseReason, type Conversation, type Message, type Notice,
+  type AttachmentView, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
+  type Message, type Notice,
   type RendererAction, type Screen, type ThemeMode, type ViewUpdate,
 } from "../protocol.js";
 import {
-  ATTACHMENT_ERROR_TEXT, el, imageType, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, themeIcon,
+  ATTACHMENT_ERROR_TEXT, displayTitle, el, historyText, imageType, renderAttachmentTile, renderConversationRow,
+  renderMessage, renderQr, themeIcon,
   type TileView,
 } from "./render.js";
 import { safeText } from "./text.js";
@@ -42,7 +44,29 @@ interface RendererState {
   capNotice: "none" | "shown" | "dismissed";
   /** The theme in effect as the shell reported it (dark until it does). */
   theme: ThemeMode;
+  /** The last history progress and when it arrived (renderer clock, for "up to N min"). */
+  history: { p: HistoryProgress; at: number } | null;
+  /** Skip or Stop was pressed and its answer is pending. */
+  historyBusy: "none" | "skip" | "stop";
+  /** A fixed line under the history panel (an action's outcome), or null. */
+  historyNote: string | null;
+  /** The finished (done/failed/stopped) panel was dismissed. */
+  historyDismissed: boolean;
+  /**
+   * A skip or stop succeeded: this session's transfer is over, and progress events
+   * still in flight from it are ignored until the next session.
+   */
+  historyHalted: boolean;
 }
+
+/** Shown in the history panel during these phases: "Stop for now". */
+const STOPPABLE: ReadonlySet<HistoryProgress["phase"]> = new Set(["downloading", "verifying", "importing"]);
+const STOP_LABEL = "Stop for now — continues next time you unlock";
+const HISTORY_NOTES = {
+  skipFailed: "History could not be skipped. Try again.",
+  stopFailed: "History could not be stopped. Try again.",
+  stopped: "History import stopped. It continues next time you unlock.",
+} as const;
 
 const tileKey = (msgId: string, index: number): string => `${index}:${msgId}`;
 
@@ -61,6 +85,9 @@ const PAIR_START: Readonly<PairView> = Object.freeze({ stage: "connect", sas: nu
 export interface RendererWindow {
   parent: unknown;
   addEventListener(type: "message", fn: (e: MessageEvent) => void): void;
+  /** Refreshes the "up to N min" countdown while waiting (absent in tests: no countdown). */
+  setInterval?(fn: () => void, ms: number): number;
+  clearInterval?(id: number): void;
 }
 
 export interface RendererHandle {
@@ -70,6 +97,8 @@ export interface RendererHandle {
 
 const NOTICES: Record<Notice, string> = {
   unlinked: "This device was removed from your Signal account. The vault session was closed. Connect again to link it.",
+  reset: "signal-web data was deleted from your vault. Remove the old “signal-web” entry under Settings › Linked devices on your phone, then link again.",
+  resetFailed: "signal-web data could not be deleted. Connect again and retry the reset.",
 };
 
 /** Fixed text per close reason (the core's reason string is never shown). */
@@ -108,6 +137,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
     release: null, channel: null, signer: null, refused: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
     pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark",
+    history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
@@ -126,8 +156,26 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
     list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement;
-    themeToggle?: HTMLButtonElement;
+    themeToggle?: HTMLButtonElement; history?: HTMLElement; withHistory?: HTMLInputElement;
   } = {};
+
+  /** The page is shown (not a background tab): only then is a conversation "seen". */
+  const visible = (): boolean => (doc as { visibilityState?: string }).visibilityState !== "hidden";
+
+  /** Mark the open conversation read if it is visible and has incoming unread messages. */
+  function markSeen(): void {
+    const id = st.current;
+    if (id === null || st.screen !== "chats" || !visible()) return;
+    const unread = [...st.msgs.values()].some((m) => m.convId === id && !m.outgoing && m.status === "received");
+    if (unread || (st.convs.get(id)?.unread ?? 0) > 0) send({ t: "markRead", convId: id });
+  }
+  doc.addEventListener("visibilitychange", () => markSeen());
+
+  let countdown: number | null = null;
+  function stopCountdown(): void {
+    if (countdown !== null) win.clearInterval?.(countdown);
+    countdown = null;
+  }
 
   // ---- attachment blob URLs --------------------------------------------------
   // Every blob URL belongs to one tile in st.tiles; it is revoked when the image is
@@ -416,6 +464,15 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const sec = el("section", "card wide", "", doc);
     const left = el("div", "stack grow", "", doc);
     left.appendChild(el("h1", "", "Link this browser to your phone", doc));
+    const check = el("div", "check", "", doc);
+    const withHistory = el("input", "", "", doc);
+    withHistory.id = "with-history";
+    withHistory.type = "checkbox";
+    withHistory.checked = true;
+    const checkLabel = el("label", "", "Transfer message history", doc);
+    checkLabel.setAttribute("for", "with-history");
+    check.append(withHistory, checkLabel);
+    left.appendChild(check);
     const ol = el("ol", "steps", "", doc);
     for (const s of ["Open Signal on your phone.", "Go to Settings → Linked devices.",
       "Tap “Link new device” and scan this code."]) ol.appendChild(el("li", "", s, doc));
@@ -442,11 +499,12 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       st.linkStatus = "waiting";
       st.qr = null;
       refreshLink();
-      send(deviceName ? { t: "startLinking", deviceName } : { t: "startLinking" });
+      const h = withHistory.checked;
+      send(deviceName ? { t: "startLinking", deviceName, withHistory: h } : { t: "startLinking", withHistory: h });
     });
     right.append(qrBox, el("span", "muted small", "The code is generated locally and never leaves this device unencrypted.", doc), btn);
     sec.append(left, right);
-    ui = { qrBox, linkStatus: status, linkBtn: btn };
+    ui = { qrBox, linkStatus: status, linkBtn: btn, withHistory };
     refreshLink();
     return sec;
   }
@@ -461,6 +519,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
           : "Choose a name, then show the code.";
     ui.linkBtn.textContent = st.linkStatus === "idle" ? "Show code" : "New code";
     ui.linkBtn.disabled = st.linkStatus === "waiting";
+    // The choice goes with the code: fixed while a code is shown.
+    if (ui.withHistory) ui.withHistory.disabled = st.linkStatus === "waiting";
   }
 
   // ---- chats ---------------------------------------------------------------
@@ -481,8 +541,13 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const themeToggle = el("button", "ghost theme-toggle", "", doc);
     themeToggle.setAttribute("type", "button");
     themeToggle.addEventListener("click", () => { send({ t: "setTheme", mode: st.theme === "dark" ? "light" : "dark" }); });
+    const reset = el("button", "ghost", "Reset", doc);
+    reset.setAttribute("type", "button");
+    reset.setAttribute("aria-label", "Reset signal-web data");
+    // The shell asks for the confirmation in its own dialog.
+    reset.addEventListener("click", () => send({ t: "resetData" }));
     const actions = el("div", "side-actions", "", doc);
-    actions.append(themeToggle, lock);
+    actions.append(themeToggle, reset, lock);
     head.append(el("h1", "", "Chats", doc), actions);
     const search = el("input", "search", "", doc);
     search.type = "search";
@@ -494,15 +559,19 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     searchWrap.appendChild(search);
     const pill = el("div", "pill", "", doc);
     pill.setAttribute("role", "status");
+    const history = el("div", "history", "", doc);
+    history.setAttribute("role", "status");
+    history.hidden = true;
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
     const foot = el("div", "side-foot", footerText(), doc);
-    aside.append(head, searchWrap, pill, list, foot);
+    aside.append(head, searchWrap, pill, history, list, foot);
     const pane = el("main", "pane", "", doc);
     shell.append(aside, pane);
-    ui = { list, pill, pane, footer: foot, themeToggle };
+    ui = { list, pill, pane, footer: foot, themeToggle, history };
     refreshTheme();
     refreshPill();
+    refreshHistory();
     refreshList();
     refreshPane();
     return shell;
@@ -514,6 +583,65 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const dark = st.theme === "dark";
     b.setAttribute("aria-label", dark ? "Switch to light" : "Switch to dark");
     b.replaceChildren(themeIcon(dark ? "sun" : "moon", doc));
+  }
+
+  /**
+   * The history panel: the phase's fixed text with numbers, "Skip history" while
+   * waiting, "Stop for now" while downloading, checking or importing, and Dismiss
+   * once finished. Hidden when there is nothing to show.
+   */
+  function refreshHistory(): void {
+    const box = ui.history;
+    if (!box) return;
+    const h = st.history;
+    const nodes: HTMLElement[] = [];
+    const finished = h === null || h.p.phase === "done" || h.p.phase === "failed";
+    if (h && !(finished && st.historyDismissed)) {
+      const line = el("p", "history-text", historyText(h.p, Date.now() - h.at), doc);
+      nodes.push(line);
+      const busy = st.historyBusy !== "none";
+      if (h.p.phase === "waiting") {
+        const skip = el("button", "secondary small", busy ? "Skipping…" : "Skip history", doc);
+        skip.setAttribute("type", "button");
+        skip.disabled = busy;
+        skip.addEventListener("click", () => {
+          if (st.historyBusy !== "none" || st.history?.p.phase !== "waiting") return;
+          st.historyBusy = "skip";
+          st.historyNote = null;
+          refreshHistory();
+          send({ t: "skipHistory" });
+        });
+        nodes.push(skip);
+      } else if (STOPPABLE.has(h.p.phase)) {
+        const stop = el("button", "secondary small", STOP_LABEL, doc);
+        stop.setAttribute("type", "button");
+        stop.disabled = busy;
+        stop.addEventListener("click", () => {
+          if (st.historyBusy !== "none" || !st.history || !STOPPABLE.has(st.history.p.phase)) return;
+          st.historyBusy = "stop";
+          st.historyNote = null;
+          refreshHistory();
+          send({ t: "stopHistory" });
+        });
+        nodes.push(stop);
+      }
+    }
+    if (st.historyNote !== null && !(st.historyNote === HISTORY_NOTES.stopped && st.historyDismissed)) {
+      nodes.push(el("p", "history-note", st.historyNote, doc));
+    }
+    const done = (h !== null && finished) || st.historyNote === HISTORY_NOTES.stopped;
+    if (nodes.length > 0 && done && !st.historyDismissed) {
+      const dismiss = el("button", "secondary small", "Dismiss", doc);
+      dismiss.setAttribute("type", "button");
+      dismiss.addEventListener("click", () => {
+        st.historyDismissed = true;
+        if (st.historyNote === HISTORY_NOTES.stopped) st.historyNote = null;
+        refreshHistory();
+      });
+      nodes.push(dismiss);
+    }
+    box.replaceChildren(...nodes);
+    box.hidden = nodes.length === 0;
   }
 
   function refreshPill(): void {
@@ -538,8 +666,10 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     st.current = id;
     st.msgs.clear();
     const c = st.convs.get(id);
-    if (c) st.convs.set(id, { ...c, unread: 0 });
     send({ t: "openConversation", id });
+    // Opened by the user, so seen: the core marks it read (with a read sync).
+    if (c && c.unread > 0 && visible()) send({ t: "markRead", convId: id });
+    if (c) st.convs.set(id, { ...c, unread: 0 });
     refreshList();
     refreshPane();
   }
@@ -567,8 +697,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     }
     const convId = st.current;
     const header = el("header", "pane-head", "", doc);
-    const title = c?.title ?? "";
-    const titleEl = safeText(title || "Unknown", doc);
+    const title = c ? displayTitle(c.title) : "Unknown";
+    const titleEl = safeText(title, doc);
     titleEl.className = "title";
     titleEl.setAttribute("dir", "auto");
     const col = el("div", "col", "", doc);
@@ -592,7 +722,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       const banner = el("div", "banner", "", doc);
       banner.setAttribute("role", "status");
       const text = el("span", "grow", "", doc);
-      text.append(doc.createTextNode("Your safety number with "), safeText(title || "this contact", doc),
+      text.append(doc.createTextNode("Your safety number with "), safeText(c ? title : "this contact", doc),
         doc.createTextNode(" changed. This can mean they reinstalled Signal or got a new phone. Compare safety numbers in Signal on your phone."));
       const dismiss = el("button", "secondary small", "Dismiss", doc);
       dismiss.setAttribute("type", "button");
@@ -687,8 +817,22 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       broken: (url) => brokenImage(key, msgId, index, url),
       full: () => openViewer(key, msgId, index),
       save: () => send({ t: "saveAttachment", msgId, index }),
-      keep: () => send({ t: "keepAttachment", msgId, index }),
+      keep: () => {
+        if (!shownAttachment(msgId, index)) return;
+        const cur = st.tiles.get(key) ?? { url: null, loading: false, error: null };
+        st.tiles.set(key, { ...cur, keeping: true, error: null });
+        refreshTile(msgId, index);
+        send({ t: "keepAttachment", msgId, index });
+      },
       unkeep: () => send({ t: "unkeepAttachment", msgId, index }),
+      cancel: () => {
+        // Back to normal at once; the core's "cancelled" answer changes nothing more.
+        const cur = st.tiles.get(key);
+        if (!cur || (!cur.loading && !cur.keeping)) return;
+        st.tiles.set(key, { url: cur.url, loading: false, error: null, keeping: false });
+        refreshTile(msgId, index);
+        send({ t: "cancelAttachment", msgId, index });
+      },
     }, doc);
     tileEls.set(key, node);
     return node;
@@ -739,6 +883,12 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     st.current = null;
     st.search = "";
     st.qr = null;
+    st.history = null;
+    st.historyBusy = "none";
+    st.historyNote = null;
+    st.historyDismissed = false;
+    st.historyHalted = false;
+    stopCountdown();
     st.linkStatus = "idle";
     st.connection = "connecting";
     st.pair = { ...PAIR_START };
@@ -837,10 +987,58 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
           const drop = sortedMsgs().slice(0, st.msgs.size - MAX_MESSAGES);
           for (const m of drop) st.msgs.delete(m.id);
         }
+        // A finished keep: the tile leaves its "Keeping…" state.
+        for (const m of u.items) {
+          for (const a of m.attachments) {
+            const key = tileKey(m.id, a.index);
+            const t = st.tiles.get(key);
+            if (a.kept && t?.keeping) st.tiles.set(key, { ...t, keeping: false });
+          }
+        }
         pruneTiles();
         refreshMessages(u.append);
         flushViewerFocus();
+        // New incoming messages while the conversation is open and visible.
+        if (u.append && u.items.some((m) => !m.outgoing && m.status === "received")) markSeen();
         return;
+      case "messageRemoved": {
+        if (u.convId === st.current && st.msgs.delete(u.messageId)) {
+          pruneTiles();
+          refreshMessages(false);
+          flushViewerFocus();
+        }
+        refreshList();
+        return;
+      }
+      case "historyProgress": {
+        if (st.historyHalted) return;
+        stopCountdown();
+        st.history = { p: u, at: Date.now() };
+        // A pending skip/stop stays pending (its answer clears it), unless the
+        // transfer ended by itself meanwhile.
+        if (u.phase === "done" || u.phase === "failed") st.historyBusy = "none";
+        if (st.historyBusy === "none") st.historyNote = null;
+        st.historyDismissed = false;
+        if (u.phase === "waiting" && win.setInterval) countdown = win.setInterval(refreshHistory, 30_000);
+        refreshHistory();
+        return;
+      }
+      case "historyAction": {
+        if (st.historyBusy !== (u.action === "skip" ? "skip" : "stop")) return;
+        st.historyBusy = "none";
+        if (u.ok) {
+          stopCountdown();
+          st.historyHalted = true;
+          st.history = null;
+          st.historyDismissed = false;
+          // A skip ends the transfer for good; a stop continues next time.
+          st.historyNote = u.action === "stop" ? HISTORY_NOTES.stopped : null;
+        } else {
+          st.historyNote = u.action === "skip" ? HISTORY_NOTES.skipFailed : HISTORY_NOTES.stopFailed;
+        }
+        refreshHistory();
+        return;
+      }
       case "attachment": {
         // Only bytes a tile of the open conversation is waiting for, of an image type
         // this renderer decodes; anything else is dropped without creating a URL.
@@ -856,9 +1054,12 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       }
       case "attachmentError": {
         if (!shownAttachment(u.msgId, u.index)) return;
+        // The answer to the user's own cancel: the click already put the tile back,
+        // and a new Show or Keep since then must not be reset by this late answer.
+        if (u.code === "cancelled") return;
         const key = tileKey(u.msgId, u.index);
         const t = st.tiles.get(key);
-        st.tiles.set(key, { url: t?.url ?? null, loading: false, error: u.code });
+        st.tiles.set(key, { url: t?.url ?? null, loading: false, error: u.code, keeping: false });
         refreshTile(u.msgId, u.index);
         return;
       }

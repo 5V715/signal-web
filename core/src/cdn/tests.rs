@@ -375,7 +375,7 @@ fn pointer(cdn_number: u32, cdn_id: Option<u64>, cdn_key: Option<&str>) -> Attac
         cdn_id,
         cdn_key: cdn_key.map(str::to_string),
         key: [0; 64],
-        digest: vec![],
+        integrity: crate::model::Integrity::EncryptedDigest(vec![]),
         size: 0,
         content_type: String::new(),
         file_name: None,
@@ -449,4 +449,174 @@ fn location_hosts_are_downloadable() {
         assert!(CDN_HOSTS.contains(&host), "{host}");
         assert!(roots_for_host(host).is_some(), "{host}");
     }
+}
+
+#[test]
+fn archive_location_is_fixed_hosts_and_checked_keys() {
+    assert_eq!(
+        archive_location(2, "Ab_9-z").unwrap(),
+        ("cdn2.signal.org", "/attachments/Ab_9-z".to_owned())
+    );
+    assert_eq!(archive_location(3, "k").unwrap().0, "cdn3.signal.org");
+    assert_eq!(archive_location(0, "k").unwrap().0, "cdn.signal.org");
+    for (cdn, key) in [
+        (1, "k"),
+        (4, "k"),
+        (2, ""),
+        (2, "a/b"),
+        (2, "a?b"),
+        (2, "a b"),
+    ] {
+        assert!(archive_location(cdn, key).is_err(), "{cdn} {key}");
+    }
+    assert!(archive_location(2, &"a".repeat(257)).is_err());
+}
+
+#[test]
+fn archive_download_reports_received_bytes() {
+    let host = "cdn3.signal.org";
+    let pki = make_pki(host);
+    // Large enough to arrive in more than one TLS record.
+    let body: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+    let mut resp =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    resp.extend_from_slice(&body);
+    let total = resp.len() as u64;
+    let mut pool = LocalPool::new();
+    let (c, s) = pipe();
+    let pki2 = pki.clone();
+    pool.spawner()
+        .spawn_local(async move {
+            let mut s = FakeServer::new(&pki2, s);
+            s.read_http_head().await;
+            s.write_plain(&resp);
+        })
+        .unwrap();
+    let factory = FakeFactory {
+        pipe: RefCell::new(Some(c)),
+        opened: Rc::default(),
+    };
+    let seen = RefCell::new(Vec::<u64>::new());
+    let on_bytes = |n: u64| seen.borrow_mut().push(n);
+    let r = pool.run_until(download_archive_with_roots(
+        &factory,
+        &FakeClock::default(),
+        3,
+        "abc_DEF-123",
+        1 << 20,
+        Roots::Custom(vec![pki.ca_der.clone()]),
+        &on_bytes,
+    ));
+    assert_eq!(r.unwrap(), Download::Ok(body));
+    let seen = seen.into_inner();
+    assert!(seen.len() > 1, "{seen:?}");
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "increasing: {seen:?}");
+    assert_eq!(*seen.last().unwrap(), total);
+}
+
+/// Starts an archive download (cap `crate::backup::MAX_ARCHIVE_BYTES`)
+/// against a server that answers with `head` and then sends only what the
+/// test feeds.
+#[allow(clippy::type_complexity)]
+fn archive_stalling(
+    head: Vec<u8>,
+) -> (
+    LocalPool,
+    FakeClock,
+    futures::channel::mpsc::UnboundedSender<Vec<u8>>,
+    Rc<RefCell<Option<Result<Download, CoreError>>>>,
+) {
+    let host = "cdn3.signal.org";
+    let pki = make_pki(host);
+    let pool = LocalPool::new();
+    let sp = pool.spawner();
+    let (c, s) = pipe();
+    let (feed_tx, mut feed_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+    let pki2 = pki.clone();
+    sp.spawn_local(async move {
+        use futures::StreamExt;
+        let mut s = FakeServer::new(&pki2, s);
+        s.read_http_head().await;
+        s.write_plain(&head);
+        while let Some(bytes) = feed_rx.next().await {
+            s.write_plain(&bytes);
+        }
+    })
+    .unwrap();
+    let clock = FakeClock::default();
+    let out: Rc<RefCell<Option<Result<Download, CoreError>>>> = Rc::default();
+    let (out2, clock2) = (out.clone(), clock.clone());
+    sp.spawn_local(async move {
+        let factory = FakeFactory {
+            pipe: RefCell::new(Some(c)),
+            opened: Rc::default(),
+        };
+        let r = download_archive_with_roots(
+            &factory,
+            &clock2,
+            3,
+            "abc_DEF-123",
+            crate::backup::MAX_ARCHIVE_BYTES,
+            Roots::Custom(vec![pki.ca_der.clone()]),
+            &|_| {},
+        )
+        .await;
+        *out2.borrow_mut() = Some(r);
+    })
+    .unwrap();
+    (pool, clock, feed_tx, out)
+}
+
+fn head_of(len: u64) -> Vec<u8> {
+    format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").into_bytes()
+}
+
+/// I1: a 200 MiB archive (over the 100 MiB attachment cap) is downloaded,
+/// not refused as too large.
+#[test]
+fn archive_head_of_200_mib_is_not_too_large() {
+    let (mut pool, _clock, feed, out) = archive_stalling(head_of(200 * 1024 * 1024));
+    pool.run_until_stalled();
+    assert!(out.borrow().is_none(), "{:?}", out.borrow());
+    feed.unbounded_send(vec![1; 1000]).unwrap();
+    pool.run_until_stalled();
+    assert!(out.borrow().is_none(), "{:?}", out.borrow());
+}
+
+/// I1: over `MAX_ARCHIVE_BYTES` the head alone ends the download as
+/// `TooLarge`, before any body byte.
+#[test]
+fn archive_head_over_512_mib_is_too_large_before_the_body() {
+    let (mut pool, _clock, _feed, out) =
+        archive_stalling(head_of(crate::backup::MAX_ARCHIVE_BYTES + 1));
+    pool.run_until_stalled();
+    assert_eq!(
+        out.borrow_mut().take().unwrap().unwrap(),
+        Download::TooLarge
+    );
+}
+
+/// I1: a large archive on a slow but moving link (one piece every 20 s) is
+/// not cut off after a fixed half hour; its deadline scales with its
+/// declared length (256 kbit/s), and only past that does it time out.
+#[test]
+fn slow_archive_download_gets_a_deadline_scaled_by_its_length() {
+    let len: u64 = 100 * 1024 * 1024;
+    let deadline = archive_deadline_ms(len);
+    assert!(deadline > 60 * 60_000, "{deadline}");
+    let (mut pool, clock, feed, out) = archive_stalling(head_of(len));
+    pool.run_until_stalled();
+    let mut elapsed = 0;
+    while elapsed + 20_000 <= deadline {
+        assert!(out.borrow().is_none(), "ended at {elapsed} ms");
+        clock.advance(20_000);
+        elapsed += 20_000;
+        feed.unbounded_send(vec![0; 1024]).unwrap();
+        pool.run_until_stalled();
+    }
+    assert!(out.borrow().is_none(), "ended at {elapsed} ms");
+    clock.advance(20_000);
+    feed.unbounded_send(vec![0; 1024]).unwrap();
+    pool.run_until_stalled();
+    expect_timeout(&out, "download timed out");
 }

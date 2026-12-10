@@ -27,13 +27,23 @@
 //!
 //! # Storage (encrypted store namespaces)
 //!
-//! - `conv`: [`ConversationRecord`] by conversation id.
+//! - `conv`: [`ConversationRecord`] by conversation id. Its `title` is set
+//!   once at creation and is only the fallback: the title the UI sees is
+//!   computed from the name records when listed or reported
+//!   (`titled`, [`crate::names`]).
 //! - `msg/<conv id>`: [`MessageRecord`] by message id (`<author>.<sent ts>`).
-//!   Both are written as `V1`; M1 records (bare structs) still decode, see
-//!   [`crate::model`]. Use the record helpers (`get_message`,
-//!   `put_message`, ...) rather than `get`/`put` on these namespaces.
+//!   Written as the current version; older versions (and M1 bare structs)
+//!   still decode, see [`crate::model`]. Use the record helpers
+//!   (`get_message`, `put_message`, ...) rather than `get`/`put` on these
+//!   namespaces.
 //! - `msgidx`: message id -> conversation id (receipts and read syncs only
 //!   name the author and timestamp).
+//! - `expiry`: disappearing-message timers ([`crate::expiry`]). Incoming
+//!   messages carry their `expireTimer` and start it when read (read sync:
+//!   at the sync's server time); sent-sync transcripts start at the phone's
+//!   `expirationStartTimestamp`; timer-change messages
+//!   (`EXPIRATION_TIMER_UPDATE`) set `Conversation.expire_timer_s` and
+//!   store no message.
 //! - `dedupe`: `<sender service id>.<device>.<envelope timestamp>` -> server
 //!   time of receipt (ms), inserted with `put_if_absent` before a message is
 //!   persisted. Entries older than 30 days (server time) are pruned during
@@ -46,20 +56,26 @@
 //!   here instead (Desktop's unprocessed cache plays the same role).
 //! - `pending`/`contacts`: the contact-sync `AttachmentPointer` (protobuf
 //!   bytes; carries the attachment key) for download in M2.
-//! - `contact`: ACI -> display name (written by contact sync in M2; read here
-//!   for titles).
+//! - `contact`: ACI -> [`ContactNames`] (`V1`, or the legacy plain-string
+//!   display name of M1/M2a; [`get_contact`] / [`put_contact`]).
+//! - `group`: group conversation id (`g:` + hex(SHA-256(master key)),
+//!   [`group_conversation_id`]) -> [`GroupInfo`] ([`get_group`] /
+//!   [`put_group`]).
 
 use crate::CoreError;
 use crate::account::Account;
 use crate::cdn::cdn_location;
+use crate::expiry;
 use crate::kept::{NS_KEEPQ, attachment_id, message_view};
 use crate::model::{
-    AttachmentRef, Conversation, ConversationKind, Event, MAX_ATTACHMENTS_PER_MESSAGE, Message,
-    MessageStatus, MessageView, decode_conversation, decode_message, encode_conversation,
-    encode_message,
+    AttachmentRef, ContactNames, Conversation, ConversationKind, Event, GroupInfo, Integrity,
+    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, MessageView, decode_contact,
+    decode_conversation, decode_group, decode_message, encode_contact, encode_conversation,
+    encode_group, encode_message,
 };
 #[cfg(doc)]
 use crate::model::{ConversationRecord, MessageRecord};
+use crate::names;
 use crate::provision::{SystemRng, proto as sp};
 use crate::store::{EncryptedStore, KvBackend};
 use crate::stores::ProtocolStores;
@@ -96,7 +112,7 @@ const DEDUPE_PRUNE_INTERVAL_MS: u64 = 60 * 60 * 1000;
 /// Desktop `MAX_MESSAGE_BODY_BYTE_LENGTH`: longer bodies are dropped
 /// (`isBodyTooLong`), or shortened when the message has a valid attachment
 /// (see [`TRUNCATED_MARKER`]); long text arrives as an attachment.
-const MAX_BODY_BYTES: usize = 2048;
+pub(crate) const MAX_BODY_BYTES: usize = 2048;
 
 /// Appended to a body over [`MAX_BODY_BYTES`] that arrives with a valid
 /// attachment; the shortened body including it stays within the limit.
@@ -108,20 +124,21 @@ const VIEW_ONCE_MARKER: &str = "View-once media — open it on your phone";
 /// Attachment pointer strings: a longer content type drops the pointer; a
 /// longer blur hash is ignored. File name and caption share the body limit
 /// ([`MAX_BODY_BYTES`]) and are dropped (not truncated) when longer.
-const MAX_CONTENT_TYPE_BYTES: usize = 255;
+pub(crate) const MAX_CONTENT_TYPE_BYTES: usize = 255;
 /// See [`MAX_CONTENT_TYPE_BYTES`].
-const MAX_BLUR_HASH_CHARS: usize = 64;
+pub(crate) const MAX_BLUR_HASH_CHARS: usize = 64;
 /// Content type of a pointer without one (Desktop `processAttachment`).
-const APPLICATION_OCTET_STREAM: &str = "application/octet-stream";
+pub(crate) const APPLICATION_OCTET_STREAM: &str = "application/octet-stream";
 /// SHA-256 of the encrypted blob (signal-facts §1.3).
-const DIGEST_LEN: usize = 32;
+pub(crate) const DIGEST_LEN: usize = 32;
 
 pub(crate) const NS_CONV: &str = "conv";
-const NS_MSGIDX: &str = "msgidx";
+pub(crate) const NS_MSGIDX: &str = "msgidx";
 const NS_DEDUPE: &str = "dedupe";
 const NS_PENDING: &str = "pending";
 pub(crate) const NS_UNPROCESSED: &str = "unprocessed";
-const NS_CONTACT: &str = "contact";
+pub(crate) const NS_CONTACT: &str = "contact";
+pub(crate) const NS_GROUP: &str = "group";
 
 pub(crate) fn msg_ns(conv_id: &str) -> String {
     format!("msg/{conv_id}")
@@ -185,6 +202,108 @@ pub(crate) async fn put_conversation<B: KvBackend + Clone>(
     store
         .put_encoded(NS_CONV, &c.id, &encode_conversation(c)?)
         .await
+}
+
+/// The names stored for contact `aci` (service id string).
+pub async fn get_contact<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    aci: &str,
+) -> Result<Option<ContactNames>, CoreError> {
+    store.get_with(NS_CONTACT, aci, decode_contact).await
+}
+
+/// Store `c` (as `V1`) for contact `aci`, every name field bounded
+/// ([`names::bound`]) first.
+pub async fn put_contact<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    aci: &str,
+    c: &ContactNames,
+) -> Result<(), CoreError> {
+    let mut b = c.clone();
+    for f in [
+        &mut b.nickname_given,
+        &mut b.nickname_family,
+        &mut b.system_given,
+        &mut b.system_family,
+        &mut b.profile_given,
+        &mut b.profile_family,
+        &mut b.e164,
+    ] {
+        if let Some(v) = f.as_mut() {
+            *v = names::bound(v);
+        }
+    }
+    store
+        .put_encoded(NS_CONTACT, aci, &encode_contact(&b)?)
+        .await
+}
+
+/// The conversation id of the group with `master_key`: `g:` +
+/// hex(SHA-256(master key)) (M1; not the zkgroup group id).
+pub fn group_conversation_id(master_key: &[u8; 32]) -> String {
+    format!("g:{}", hex(&Sha256::digest(master_key)))
+}
+
+/// The stored [`GroupInfo`] of group conversation `conv_id`.
+pub async fn get_group<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv_id: &str,
+) -> Result<Option<GroupInfo>, CoreError> {
+    store.get_with(NS_GROUP, conv_id, decode_group).await
+}
+
+/// Store `g` (as `V1`) under its conversation id
+/// ([`group_conversation_id`] of its master key), the title bounded
+/// ([`names::bound`]) first.
+pub async fn put_group<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    g: &GroupInfo,
+) -> Result<(), CoreError> {
+    let mut b = g.clone();
+    if let Some(t) = b.title.as_mut() {
+        *t = names::bound(t);
+    }
+    store
+        .put_encoded(
+            NS_GROUP,
+            &group_conversation_id(&b.master_key),
+            &encode_group(&b)?,
+        )
+        .await
+}
+
+/// `c` with the title the UI sees ([`names::conversation_title`] from its
+/// name record). The stored conversation is not touched. Titles are display
+/// only: a name record that cannot be read (store error, corrupt record,
+/// unknown version) counts as absent, so it never blocks receiving or
+/// listing.
+pub(crate) async fn titled<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    mut c: Conversation,
+) -> Conversation {
+    c.title = match c.kind {
+        ConversationKind::Direct => {
+            let contact = get_contact(store, &c.id).await.ok().flatten();
+            names::conversation_title(&c, contact.as_ref(), None)
+        }
+        ConversationKind::Group => {
+            let group = get_group(store, &c.id).await.ok().flatten();
+            names::conversation_title(&c, None, group.as_ref())
+        }
+    };
+    c
+}
+
+/// All stored conversations (unordered) with the titles the UI sees
+/// ([`titled`]).
+pub(crate) async fn list_titled_conversations<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<Vec<Conversation>, CoreError> {
+    let mut out = vec![];
+    for c in list_conversations(store).await? {
+        out.push(titled(store, c).await);
+    }
+    Ok(out)
 }
 
 /// All stored conversations (unordered).
@@ -364,9 +483,9 @@ impl Target {
     /// M1: `g:` + hex(SHA-256(master key)) instead of the real (zkgroup)
     /// group id; `None` for a malformed master key.
     fn group(ctx: &sp::GroupContextV2) -> Option<Self> {
-        let mk = ctx.master_key.as_deref().filter(|k| k.len() == 32)?;
+        let mk: &[u8; 32] = ctx.master_key.as_deref()?.try_into().ok()?;
         Some(Self {
-            id: format!("g:{}", hex(&Sha256::digest(mk))),
+            id: group_conversation_id(mk),
             kind: ConversationKind::Group,
             e164: None,
         })
@@ -485,6 +604,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
         &self.pni_lock
     }
 
+    /// The lock around read-modify-write updates of shared records
+    /// (conversations); the history importer takes it too. Never hold it
+    /// across [`Self::commit`].
+    pub(crate) fn persist_lock(&self) -> &Mutex<()> {
+        &self.persist_lock
+    }
+
+    /// The gate every commit takes (see [`Self::commit`]): writes made while
+    /// holding it become durable together. Taken before the persist lock.
+    pub(crate) fn commit_gate(&self) -> &Mutex<()> {
+        &self.commit_gate
+    }
+
     /// Make all buffered writes durable (a vault commit), waiting for any
     /// envelope being handled so that a commit never holds half of one.
     /// Callers may hold the identity locks, never the persist lock.
@@ -577,12 +709,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// 12) must drop them on `Unlinked` and never write through them again:
     /// writes after the wipe create orphan records without a header.
     pub async fn on_auth_failure(&self) -> Result<Event, CoreError> {
+        self.wipe().await?;
+        Ok(Event::Unlinked)
+    }
+
+    /// Delete everything in the store (every namespace, the account and the
+    /// protocol state) once no envelope, send or persist is in progress;
+    /// afterwards this receiver refuses all work.
+    pub async fn wipe(&self) -> Result<(), CoreError> {
         let _a = self.aci_lock.lock().await;
         let _p = self.pni_lock.lock().await;
         let _s = self.persist_lock.lock().await;
         self.wiped.set(true);
-        self.store.wipe_shared().await?;
-        Ok(Event::Unlinked)
+        self.store.wipe_shared().await
     }
 
     /// Process one serialized `Envelope`. `server_timestamp_ms` (the request's
@@ -1000,15 +1139,26 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut dm: sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
+        if is_timer_update(&dm) {
+            // No content is stored from it (this also wipes any pointer key).
+            let _ = Self::payload(&mut dm, client_ts);
+            if client_ts == 0 || dm.timestamp != Some(client_ts) {
+                return Ok(vec![]);
+            }
+            let Some(target) = data_target(&dm, || Some(Target::direct(d.sender.clone(), None)))
+            else {
+                return Ok(vec![]);
+            };
+            if !self.first_delivery(d, client_ts).await? {
+                return Ok(vec![]);
+            }
+            return self.set_expire_timer(&target, dm.expire_timer).await;
+        }
         let Some((body, attachments)) = Self::payload(&mut dm, client_ts) else {
             return Ok(vec![]);
         };
-        let target = match &dm.group_v2 {
-            Some(g) => match Target::group(g) {
-                Some(t) => t,
-                None => return Ok(vec![]),
-            },
-            None => Target::direct(d.sender.clone(), None),
+        let Some(target) = data_target(&dm, || Some(Target::direct(d.sender.clone(), None))) else {
+            return Ok(vec![]);
         };
         if !self.first_delivery(d, client_ts).await? {
             return Ok(vec![]);
@@ -1023,6 +1173,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             status: MessageStatus::Received,
             received_ts: d.received_ms,
             attachments,
+            // Starts when read (on any device).
+            expires_in_ms: timer_ms(&dm),
+            expires_at: None,
         };
         self.store_message(&target, message).await
     }
@@ -1054,7 +1207,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         for r in sm.read.into_iter().take(MAX_RECEIPTS_PER_ENVELOPE) {
             let author = parse_service_id(r.sender_aci_binary.as_deref(), r.sender_aci.as_deref());
             if let (Some(ServiceId::Aci(a)), Some(ts)) = (author, r.timestamp) {
-                events.extend(self.mark_read(&a.service_id_string(), ts).await?);
+                let read_at = Some(d.received_ms).filter(|t| *t > 0);
+                events.extend(self.mark_read(&a.service_id_string(), ts, read_at).await?);
             }
         }
         Ok(events)
@@ -1069,26 +1223,38 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let (Some(dm), Some(ts)) = (sent.message.as_mut(), sent.timestamp) else {
             return Ok(vec![]);
         };
-        let Some((body, attachments)) = Self::payload(dm, ts) else {
+        let timer_update = is_timer_update(dm);
+        let payload = Self::payload(dm, ts);
+        if timer_update && (ts == 0 || dm.timestamp != Some(ts)) {
+            return Ok(vec![]);
+        }
+        let Some((body, attachments)) = payload.or(timer_update.then(Default::default)) else {
             return Ok(vec![]);
         };
-        let target = match &dm.group_v2 {
-            Some(g) => match Target::group(g) {
-                Some(t) => t,
-                None => return Ok(vec![]),
-            },
-            None => match parse_service_id(
+        let dest = || {
+            parse_service_id(
                 sent.destination_service_id_binary.as_deref(),
                 sent.destination_service_id.as_deref(),
-            ) {
-                Some(dest) => Target::direct(dest.service_id_string(), sent.destination_e164),
-                None => return Ok(vec![]),
-            },
+            )
+            .map(|dest| Target::direct(dest.service_id_string(), sent.destination_e164.clone()))
+        };
+        let Some(target) = data_target(dm, dest) else {
+            return Ok(vec![]);
         };
         if !self.first_delivery(d, client_ts).await? {
             return Ok(vec![]);
         }
+        if timer_update {
+            return self.set_expire_timer(&target, dm.expire_timer).await;
+        }
         let me = self.our_aci_str();
+        let expires_in_ms = timer_ms(dm);
+        // Outgoing timers start at send time: the phone's start stamp, else
+        // the server's receipt time of the transcript.
+        let start = sent
+            .expiration_start_timestamp
+            .filter(|t| *t > 0)
+            .or(Some(d.received_ms).filter(|t| *t > 0));
         let message = Message {
             id: format!("{me}.{ts}"),
             conv_id: target.id.clone(),
@@ -1100,17 +1266,32 @@ impl<B: KvBackend + Clone> Receiver<B> {
             // Sent-sync transcript: the send time.
             received_ts: ts,
             attachments,
+            expires_in_ms,
+            expires_at: expires_in_ms.zip(start).map(|(t, s)| s.saturating_add(t)),
         };
         self.store_message(&target, message).await
     }
 
+    /// The fallback title stored with a new conversation (the UI sees the
+    /// computed one, [`titled`]).
     async fn title(&self, target: &Target) -> Result<String, CoreError> {
         Ok(match target.kind {
-            ConversationKind::Group => format!("Group {}", &target.id[2..10]),
+            // A name record that cannot be read counts as absent (as in
+            // `titled`).
+            ConversationKind::Group => {
+                let info = get_group(&self.store, &target.id).await.ok().flatten();
+                names::group_title(info.as_ref(), &target.id)
+            }
             ConversationKind::Direct => {
-                match self.store.get::<String>(NS_CONTACT, &target.id).await? {
-                    Some(name) if !name.is_empty() => name,
-                    _ => target.e164.clone().unwrap_or_else(|| target.id.clone()),
+                match get_contact(&self.store, &target.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .and_then(names::contact_name)
+                {
+                    Some(name) => name,
+                    None => target.e164.clone().unwrap_or_else(|| target.id.clone()),
                 }
             }
         })
@@ -1127,17 +1308,16 @@ impl<B: KvBackend + Clone> Receiver<B> {
         {
             return Ok(vec![]);
         }
-        let mut conv = match get_conversation(&self.store, &target.id).await? {
-            Some(c) => c,
-            None => Conversation {
-                id: target.id.clone(),
-                kind: target.kind,
-                title: self.title(target).await?,
-                last_ts: 0,
-                unread: 0,
-                auto_keep: false,
-            },
-        };
+        let mut conv = self.conversation_for(target).await?;
+        // A conversation without a known timer adopts the message's (its
+        // timer was set before linking, or the change message was missed),
+        // so our replies carry it too.
+        if conv.expire_timer_s.is_none() {
+            conv.expire_timer_s = message
+                .expires_in_ms
+                .map(|t| u32::try_from(t / 1000).unwrap_or(u32::MAX))
+                .filter(|s| *s > 0);
+        }
         // The message record goes last: its presence (checked above) means
         // "fully stored", so a redelivery after a failed write here redoes
         // the index and conversation instead of skipping them. (A failure of
@@ -1157,6 +1337,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
             self.keep_enqueued.set(true);
         }
+        expiry::track(&self.store, &message).await?;
         put_message(&self.store, &message).await?;
         Ok(vec![
             // A message stored only now has nothing kept: keeping needs
@@ -1164,8 +1345,55 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Event::MessageAdded {
                 message: MessageView::from(&message),
             },
-            Event::ConversationUpdated { conversation: conv },
+            Event::ConversationUpdated {
+                conversation: titled(&self.store, conv).await,
+            },
         ])
+    }
+
+    /// The stored conversation of `target`, or a new one (not stored yet).
+    async fn conversation_for(&self, target: &Target) -> Result<Conversation, CoreError> {
+        Ok(match get_conversation(&self.store, &target.id).await? {
+            Some(c) => c,
+            None => Conversation {
+                id: target.id.clone(),
+                kind: target.kind,
+                title: self.title(target).await?,
+                last_ts: 0,
+                unread: 0,
+                auto_keep: false,
+                expire_timer_s: None,
+            },
+        })
+    }
+
+    /// A timer-change message: set the conversation's timer (`seconds`; 0
+    /// or absent = off), creating the conversation if needed. Nothing is
+    /// stored when it does not change.
+    async fn set_expire_timer(
+        &self,
+        target: &Target,
+        seconds: Option<u32>,
+    ) -> Result<Vec<Event>, CoreError> {
+        let timer = seconds.filter(|s| *s > 0);
+        let exists = get_conversation(&self.store, &target.id).await?.is_some();
+        let mut conv = self.conversation_for(target).await?;
+        if conv.expire_timer_s == timer && (exists || timer.is_none()) {
+            return Ok(vec![]);
+        }
+        conv.expire_timer_s = timer;
+        put_conversation(&self.store, &conv).await?;
+        Ok(vec![Event::ConversationUpdated {
+            conversation: titled(&self.store, conv).await,
+        }])
+    }
+
+    /// The disappearing-message timer of conversation `conv_id` (seconds;
+    /// `None`: off or no such conversation).
+    pub(crate) async fn expire_timer(&self, conv_id: &str) -> Result<Option<u32>, CoreError> {
+        Ok(get_conversation(&self.store, conv_id)
+            .await?
+            .and_then(|c| c.expire_timer_s))
     }
 
     async fn load(&self, id: &str) -> Result<Option<(Conversation, Message)>, CoreError> {
@@ -1206,30 +1434,137 @@ impl<B: KvBackend + Clone> Receiver<B> {
         Ok(events)
     }
 
-    /// Read sync from our phone: incoming message `<author>.<ts>` was read.
-    async fn mark_read(&self, author: &str, ts: u64) -> Result<Vec<Event>, CoreError> {
-        let Some((mut conv, mut msg)) = self.load(&format!("{author}.{ts}")).await? else {
+    /// Read sync from our phone: incoming message `<author>.<ts>` was read
+    /// at server time `read_at` (the sync's receipt time).
+    async fn mark_read(
+        &self,
+        author: &str,
+        ts: u64,
+        read_at: Option<u64>,
+    ) -> Result<Vec<Event>, CoreError> {
+        self.read_one(&format!("{author}.{ts}"), read_at).await
+    }
+
+    /// The incoming message `msg_id` was read on this device at Signal
+    /// server time `now_server_ms` (`None`: not known yet; its timer then
+    /// starts at the next sweep). Buffered; commit to make it durable. No
+    /// read receipt or read sync is sent.
+    pub(crate) async fn mark_read_here(
+        &self,
+        msg_id: &str,
+        now_server_ms: Option<u64>,
+    ) -> Result<Vec<Event>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        self.read_one(msg_id, now_server_ms).await
+    }
+
+    /// Every unread incoming message of conversation `conv_id` was read on
+    /// this device at Signal server time `now_server_ms` (`None`: their
+    /// timers start at the next sweep). Buffered; one commit makes it
+    /// durable. Returns the events and the (author, sent timestamp) of each
+    /// message marked, oldest first, for the read sync to our own devices.
+    /// Nothing is read or written when the conversation has no unread
+    /// message.
+    pub(crate) async fn mark_conversation_read_here(
+        &self,
+        conv_id: &str,
+        now_server_ms: Option<u64>,
+    ) -> Result<(Vec<Event>, Vec<(String, u64)>), CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let Some(mut conv) = get_conversation(&self.store, conv_id).await? else {
+            return Ok((vec![], vec![]));
+        };
+        if conv.unread == 0 {
+            return Ok((vec![], vec![]));
+        }
+        let mut msgs = list_messages(&self.store, conv_id).await?;
+        msgs.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+        let mut events = vec![];
+        let mut reads = vec![];
+        for mut msg in msgs {
+            if msg.outgoing || !msg.status.is_upgrade(MessageStatus::Read) {
+                continue;
+            }
+            msg.status = MessageStatus::Read;
+            if let Some(at) = now_server_ms {
+                expiry::start_timer(&mut msg, at);
+            }
+            expiry::track(&self.store, &msg).await?;
+            put_message(&self.store, &msg).await?;
+            reads.push((msg.sender.clone(), msg.ts));
+            events.push(Event::MessageUpdated {
+                message: message_view(&self.store, &msg).await?,
+            });
+        }
+        conv.unread = 0;
+        put_conversation(&self.store, &conv).await?;
+        events.push(Event::ConversationUpdated {
+            conversation: titled(&self.store, conv).await,
+        });
+        Ok((events, reads))
+    }
+
+    /// Mark incoming message `id` read and start its disappearing timer at
+    /// `read_at` (server time). Caller holds the persist lock.
+    async fn read_one(&self, id: &str, read_at: Option<u64>) -> Result<Vec<Event>, CoreError> {
+        let Some((mut conv, mut msg)) = self.load(id).await? else {
             return Ok(vec![]);
         };
         if msg.outgoing || !msg.status.is_upgrade(MessageStatus::Read) {
             return Ok(vec![]);
         }
         msg.status = MessageStatus::Read;
+        if let Some(at) = read_at {
+            expiry::start_timer(&mut msg, at);
+        }
         conv.unread = conv.unread.saturating_sub(1);
+        expiry::track(&self.store, &msg).await?;
         put_message(&self.store, &msg).await?;
         put_conversation(&self.store, &conv).await?;
         Ok(vec![
             Event::MessageUpdated {
                 message: message_view(&self.store, &msg).await?,
             },
-            Event::ConversationUpdated { conversation: conv },
+            Event::ConversationUpdated {
+                conversation: titled(&self.store, conv).await,
+            },
         ])
+    }
+}
+
+/// `DataMessage.Flags.EXPIRATION_TIMER_UPDATE`.
+const EXPIRATION_TIMER_UPDATE: u32 = 2;
+
+/// Whether `dm` is a timer-change message.
+fn is_timer_update(dm: &sp::DataMessage) -> bool {
+    dm.flags.unwrap_or(0) & EXPIRATION_TIMER_UPDATE != 0
+}
+
+/// The message's disappearing timer (ms), if any.
+fn timer_ms(dm: &sp::DataMessage) -> Option<u64> {
+    dm.expire_timer
+        .filter(|t| *t > 0)
+        .map(|t| u64::from(t) * 1000)
+}
+
+/// The conversation of `dm`: its group, else `direct()`. `None` for a
+/// malformed group context.
+fn data_target(dm: &sp::DataMessage, direct: impl FnOnce() -> Option<Target>) -> Option<Target> {
+    match &dm.group_v2 {
+        Some(g) => Target::group(g),
+        None => direct(),
     }
 }
 
 /// Cut `body` at a char boundary so that it plus [`TRUNCATED_MARKER`] fits
 /// in [`MAX_BODY_BYTES`], and append the marker.
-fn shorten(body: &str) -> String {
+pub(crate) fn shorten(body: &str) -> String {
     shorten_to(body, MAX_BODY_BYTES)
 }
 
@@ -1256,7 +1591,7 @@ fn attachment_ref(p: &sp::AttachmentPointer) -> Option<AttachmentRef> {
         cdn_id: None,
         cdn_key: None,
         key,
-        digest: vec![],
+        integrity: Integrity::EncryptedDigest(vec![]),
         size: p.size.unwrap_or(0),
         content_type: String::new(),
         file_name: None,
@@ -1273,7 +1608,8 @@ fn attachment_ref(p: &sp::AttachmentPointer) -> Option<AttachmentRef> {
         None => {}
     }
     cdn_location(&r).ok()?;
-    r.digest = p.digest.as_ref().filter(|d| d.len() == DIGEST_LEN)?.clone();
+    r.integrity =
+        Integrity::EncryptedDigest(p.digest.as_ref().filter(|d| d.len() == DIGEST_LEN)?.clone());
     r.content_type = match p.content_type.as_deref() {
         None | Some("") => APPLICATION_OCTET_STREAM.into(),
         Some(t) if t.len() > MAX_CONTENT_TYPE_BYTES => return None,

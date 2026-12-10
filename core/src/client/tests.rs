@@ -34,6 +34,8 @@ const T0: u64 = 1_800_000_000_000;
 const OUR_DEVICE: u32 = 2;
 const PASS: &str = "correct horse";
 const CDN_HOST: &str = "cdn2.signal.org";
+/// Signal server time in `X-Signal-Timestamp` of transfer-archive answers.
+const SERVER_NOW: u64 = 1_800_000_123_456;
 
 mod vault;
 pub(crate) mod vaultkit;
@@ -84,6 +86,21 @@ struct World {
     cdn_gate: RefCell<Option<Rc<Gate>>>,
     /// Gated CDN connections whose client side went away before the gate opened.
     cdn_closed: Cell<usize>,
+    /// Paths of every CDN request, in order.
+    cdn_paths: RefCell<Vec<String>>,
+    /// Runs whenever the client opens a CDN transport.
+    cdn_open_hook: RefCell<Option<Box<dyn Fn()>>>,
+    /// Raw CDN answers by request path (sent as they are, before `cdn`).
+    cdn_raw: RefCell<HashMap<String, Vec<u8>>>,
+    /// Answers to `GET /v1/devices/transfer_archive?…`, in order: (status,
+    /// body). When none is left, the request is held (a long poll).
+    transfer: RefCell<std::collections::VecDeque<(u16, Vec<u8>)>>,
+    /// `X-Signal-Timestamp` of transfer-archive answers (default
+    /// [`SERVER_NOW`]).
+    transfer_ts: Cell<Option<u64>>,
+    /// When set, `GET /v1/keepalive` answers 200 with this
+    /// `X-Signal-Timestamp` (Signal-Server stamps every response).
+    keepalive_ts: Cell<Option<u64>>,
 }
 
 impl World {
@@ -188,6 +205,30 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
         .borrow_mut()
         .push((verb.clone(), path.clone(), r.headers.clone(), body));
     let id = r.id.unwrap();
+    if verb == "GET" && path.starts_with("/v1/devices/transfer_archive?") {
+        // Nothing queued: the long poll stays open.
+        let Some((status, body)) = w.transfer.borrow_mut().pop_front() else {
+            return;
+        };
+        let mut m = response(id, status, body);
+        if let Some(r) = m.response.as_mut() {
+            let ts = w.transfer_ts.get().unwrap_or(SERVER_NOW);
+            r.headers = vec![format!("X-Signal-Timestamp:{ts}")];
+        }
+        s.send_msg(m);
+        return;
+    }
+    if verb == "GET"
+        && path == "/v1/keepalive"
+        && let Some(ts) = w.keepalive_ts.get()
+    {
+        let mut m = response(id, 200, vec![]);
+        if let Some(r) = m.response.as_mut() {
+            r.headers = vec![format!("X-Signal-Timestamp:{ts}")];
+        }
+        s.send_msg(m);
+        return;
+    }
     let (status, out): (u16, Value) = match (verb.as_str(), path.as_str()) {
         ("PUT", "/v1/devices/link") => w.link_answer.borrow().clone().unwrap_or((500, json!({}))),
         ("GET", p) if p.starts_with("/v2/keys?identity=") => {
@@ -290,6 +331,14 @@ async fn cdn_server(w: Rc<World>, mut s: FakeServer) {
         }
     }
     let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+    w.cdn_paths.borrow_mut().push(path.clone());
+    let raw = w.cdn_raw.borrow().get(&path).cloned();
+    if let Some(raw) = raw {
+        s.write_plain(&raw);
+        // Keep the tunnel open until the client goes.
+        while s.fill().await {}
+        return;
+    }
     let (status, body) = w.cdn.borrow().get(&path).cloned().unwrap_or((404, vec![]));
     let mut resp = format!(
         "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n",
@@ -324,6 +373,9 @@ impl TransportFactory for Factory {
         }
         let (c, s) = pipe();
         if host == CDN_HOST {
+            if let Some(hook) = &*self.world.cdn_open_hook.borrow() {
+                hook();
+            }
             let srv = FakeServer::new(&self.cdn_pki, s);
             self.spawner
                 .spawn_local(cdn_server(self.world.clone(), srv))
@@ -354,6 +406,8 @@ struct TestBackend {
     flushes: Rc<Cell<usize>>,
     /// `put`/`delete` (with the physical key) and `flush`, in order.
     ops: Rc<RefCell<Vec<Op>>>,
+    /// Every scanned prefix, in order.
+    scans: Rc<RefCell<Vec<Vec<u8>>>>,
     /// A scan of a prefix overlapping this one fails (and is counted).
     forbid_scan: Rc<RefCell<Option<Vec<u8>>>>,
     forbidden_scans: Rc<Cell<usize>>,
@@ -443,6 +497,7 @@ impl KvBackend for TestBackend {
     }
     async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
         self.before(p).await;
+        self.scans.borrow_mut().push(p.to_vec());
         let forbidden = self
             .forbid_scan
             .borrow()
@@ -524,6 +579,8 @@ struct Phone {
     pni_bytes: [u8; 16],
     aci_identity: IdentityKeyPair,
     pni_identity: IdentityKeyPair,
+    /// `ephemeralBackupKey` for link-and-sync (absent by default).
+    backup_key: Option<[u8; 32]>,
 }
 
 impl Phone {
@@ -538,6 +595,7 @@ impl Phone {
             pni_bytes: b,
             aci_identity: IdentityKeyPair::generate(&mut SystemRng),
             pni_identity: IdentityKeyPair::generate(&mut SystemRng),
+            backup_key: None,
         }
     }
 
@@ -567,6 +625,7 @@ impl Phone {
             read_receipts: Some(true),
             master_key: Some(vec![9; 32]),
             account_entropy_pool: Some("a".repeat(64)),
+            ephemeral_backup_key: self.backup_key.map(|k| k.to_vec()),
             ..Default::default()
         };
         libsignal_provisioning::encrypt_provision_message(
@@ -580,7 +639,19 @@ impl Phone {
 
 /// Run the whole link flow; returns the client and the phone.
 async fn link(e: &Env) -> (C, Phone) {
-    let phone = Phone::new();
+    let (client, phone, _url) = link_with(e, false, None).await;
+    (client, phone)
+}
+
+/// [`link`] with the history option and the phone's `ephemeralBackupKey`;
+/// also returns the QR URL.
+async fn link_with(
+    e: &Env,
+    with_history: bool,
+    backup_key: Option<[u8; 32]>,
+) -> (C, Phone, String) {
+    let mut phone = Phone::new();
+    phone.backup_key = backup_key;
     *e.world.our_identity.borrow_mut() =
         Some(STANDARD_NO_PAD.encode(phone.aci_identity.identity_key().serialize()));
     *e.world.link_answer.borrow_mut() = Some((
@@ -598,13 +669,16 @@ async fn link(e: &Env) -> (C, Phone) {
         urls.borrow_mut().push(u.to_owned());
         tx.unbounded_send(phone.envelope_for(u)).unwrap();
     };
-    client.start_linking("My Browser", &on_url).await.unwrap();
+    client
+        .start_linking("My Browser", with_history, &on_url)
+        .await
+        .unwrap();
     // provisioning, link (unauthenticated), key upload (authenticated)
     assert_eq!(e.world.opens.borrow().len(), 3);
-    let urls = urls.into_inner();
+    let mut urls = urls.into_inner();
     assert_eq!(urls.len(), 1);
     assert!(urls[0].starts_with("sgnl://linkdevice?uuid=prov-addr&pub_key="));
-    (client, phone)
+    (client, phone, urls.remove(0))
 }
 
 fn auth_head(w: &World) -> Option<String> {
@@ -1068,7 +1142,7 @@ fn lock_during_linking_never_leaves_a_session() {
         let (c, r) = (client.clone(), result.clone());
         pool.spawner()
             .spawn_local(async move {
-                *r.borrow_mut() = Some(c.start_linking("x", &on_url).await);
+                *r.borrow_mut() = Some(c.start_linking("x", false, &on_url).await);
             })
             .unwrap();
         pool.run_until_stalled();
@@ -1189,7 +1263,7 @@ fn lock_while_qr_shown_cancels_linking() {
     pool.spawner()
         .spawn_local(async move {
             let on_url = |s: &str| *u.borrow_mut() = Some(s.to_owned());
-            *r.borrow_mut() = Some(c.start_linking("x", &on_url).await);
+            *r.borrow_mut() = Some(c.start_linking("x", false, &on_url).await);
         })
         .unwrap();
     pool.run_until_stalled();
@@ -1330,7 +1404,7 @@ async fn store_with_attachments<B: KvBackend + Clone + 'static, K: Clock + Clone
             cdn_id: None,
             cdn_key: Some(cdn_key),
             key,
-            digest,
+            integrity: digest,
             size: plain.len() as u32,
             content_type: format!("image/test{i}"),
             file_name: None,
@@ -1364,6 +1438,8 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         status: crate::model::MessageStatus::Delivered,
         received_ts: ts,
         attachments,
+        expires_in_ms: None,
+        expires_at: None,
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
     crate::receive::put_message(&store, &m).await.unwrap();
@@ -1688,14 +1764,35 @@ fn concurrent_opens_share_one_download() {
 #[test]
 fn failure_codes_are_fixed_strings() {
     use AttachmentFailure::*;
-    let codes: Vec<_> = [Gone, Network, Damaged, TooLarge, NotFound]
+    let codes: Vec<_> = [Gone, Network, Damaged, TooLarge, NotFound, Unavailable]
         .iter()
         .map(|f| f.code())
         .collect();
     assert_eq!(
         codes,
-        ["gone", "network", "damaged", "tooLarge", "notFound"]
+        [
+            "gone",
+            "network",
+            "damaged",
+            "tooLarge",
+            "notFound",
+            "unavailable"
+        ]
     );
+    assert_eq!(KeepFailure::from(Unavailable).code(), "unavailable");
+}
+
+#[test]
+fn throttle_lets_one_event_through_per_interval() {
+    let t = Throttle::new(DOWNLOAD_PROGRESS_MS);
+    assert!(t.ready(1_000), "the first goes out at once");
+    assert!(!t.ready(1_000));
+    assert!(!t.ready(1_249));
+    assert!(t.ready(1_250));
+    assert!(!t.ready(1_400));
+    assert!(t.ready(9_000));
+    // A clock that goes back never lets a burst through.
+    assert!(!t.ready(8_000));
 }
 
 #[test]
@@ -2274,6 +2371,7 @@ fn set_auto_keep_updates_conversation_and_enqueue_wakes_the_queue() {
         last_ts: 400,
         unread: 0,
         auto_keep: false,
+        expire_timer_s: None,
     };
     pool.run_until(crate::receive::put_conversation(&store, &c))
         .unwrap();
@@ -2552,4 +2650,1820 @@ fn theme_record_rejects_unknown_version() {
         let r = ThemeRecord::V1 { mode: m };
         assert_eq!(ThemeRecord::decode(&r.encode().unwrap()).unwrap(), r);
     }
+}
+
+// --- Link with history (link-and-sync transfer) ---
+
+use crate::backup::state::{ImportState, load_state};
+use crate::backup::transfer::{TransferOutcome, wait_for_archive};
+use crate::model::{HistoryDetail, HistoryPhase};
+
+const BACKUP_KEY: [u8; 32] = [0x42; 32];
+const TRANSFER_PATH: &str = "/v1/devices/transfer_archive?timeout=300";
+const ARCHIVE_KEY: &str = "archiveKey_1-x";
+
+fn transfer_json(v: Value) -> (u16, Vec<u8>) {
+    (200, v.to_string().into_bytes())
+}
+
+fn locator() -> (u16, Vec<u8>) {
+    transfer_json(json!({"cdn": 2, "key": ARCHIVE_KEY}))
+}
+
+/// A valid (MAC-checked) archive for `phone`'s ACI under [`BACKUP_KEY`].
+fn archive_for(phone: &Phone) -> Vec<u8> {
+    let keys = crate::backup::derive_keys(&BACKUP_KEY, &phone.aci).unwrap();
+    crate::backup::tests::make_archive(&keys, &[crate::backup::tests::info()])
+}
+
+fn stored_backup_key(pool: &mut LocalPool, client: &C) -> Option<[u8; 32]> {
+    let store = client.store().unwrap();
+    pool.run_until(store.get::<StoredAccount>(NS, K_ACCOUNT))
+        .unwrap()
+        .unwrap()
+        .ephemeral_backup_key
+}
+
+fn history_marker(pool: &mut LocalPool, client: &C) -> bool {
+    let store = client.store().unwrap();
+    pool.run_until(crate::backup::state::is_requested(&store))
+        .unwrap()
+}
+
+fn import_state(pool: &mut LocalPool, client: &C) -> Option<ImportState> {
+    let store = client.store().unwrap();
+    pool.run_until(load_state(&store)).unwrap()
+}
+
+fn history_events(events: &RefCell<Vec<Value>>) -> Vec<Value> {
+    events
+        .borrow()
+        .iter()
+        .filter(|e| e["type"] == "historyProgress")
+        .cloned()
+        .collect()
+}
+
+/// Run [`wait_for_archive`] on an authenticated socket of `client`, with
+/// `deadline` (server time) and the client's server time.
+async fn wait_on(
+    client: &C,
+    clock: &FakeClock,
+    deadline: &Cell<Option<u64>>,
+    skip: &Signal,
+) -> Result<TransferOutcome, CoreError> {
+    let s = client.session().unwrap();
+    let headers = auth_headers(&s.account);
+    let server = client.inner.server_offset_ms.clone();
+    client
+        .inner
+        .with_chat(CHAT_PATH, &headers, |chat| async move {
+            wait_for_archive(&chat, clock, &server, deadline, skip).await
+        })
+        .await
+}
+
+/// [`wait_on`] with no deadline yet; returns the result and the server
+/// time the client knows afterwards.
+fn run_wait(
+    pool: &mut LocalPool,
+    e: &Env,
+    client: &C,
+) -> (Result<TransferOutcome, CoreError>, Option<u64>) {
+    let skip = Signal::default();
+    let deadline = Cell::new(None);
+    let r = pool.run_until(wait_on(client, &e.clock, &deadline, &skip));
+    (r, client.inner.server_offset_ms.now_ms(e.clock.now_ms()))
+}
+
+#[test]
+fn qr_lists_backup5_only_with_history() {
+    let (mut pool, e) = env();
+    let (client, _phone, url) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    assert!(
+        url.ends_with("&capabilities=nopni%2Cnopni2%2Cbackup5"),
+        "{url}"
+    );
+    // The key is kept (vault only) while the transfer is unfinished, with
+    // the "linked with history" marker.
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+    assert!(history_marker(&mut pool, &client));
+
+    let (mut pool, e) = env();
+    let (client, _phone, url) = pool.run_until(link_with(&e, false, Some(BACKUP_KEY)));
+    assert!(url.ends_with("&capabilities=nopni%2Cnopni2"), "{url}");
+    assert!(!url.contains("backup5"));
+    // Without history the key is never stored.
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert!(!history_marker(&mut pool, &client));
+}
+
+#[test]
+fn wait_polls_until_200() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    e.world
+        .transfer
+        .borrow_mut()
+        .extend([(204, vec![]), (204, vec![]), locator()]);
+    let (r, server) = run_wait(&mut pool, &e, &client);
+    assert_eq!(
+        r.unwrap(),
+        TransferOutcome::Archive {
+            cdn: 2,
+            key: Zeroizing::new(ARCHIVE_KEY.into())
+        }
+    );
+    assert_eq!(e.world.requests_to("GET", TRANSFER_PATH).len(), 3);
+    assert_eq!(server, Some(SERVER_NOW));
+}
+
+#[test]
+fn wait_timeout_never_passes_the_deadline() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    e.world.transfer.borrow_mut().push_back(locator());
+    let skip = Signal::default();
+    // Server time known (and fresh); the deadline 42.5 s ahead of it.
+    let server = client.inner.server_offset_ms.clone();
+    assert!(server.observe(SERVER_NOW, e.clock.now_ms()));
+    let deadline = Cell::new(Some(SERVER_NOW + 42_500));
+    let r = pool.run_until(wait_on(&client, &e.clock, &deadline, &skip));
+    assert!(matches!(r, Ok(TransferOutcome::Archive { .. })));
+    assert_eq!(
+        e.world
+            .requests_to("GET", "/v1/devices/transfer_archive?timeout=43")
+            .len(),
+        1
+    );
+    // Past the deadline: no history, no request.
+    let n = e.world.requests.borrow().len();
+    let deadline = Cell::new(Some(SERVER_NOW));
+    let r = pool.run_until(wait_on(&client, &e.clock, &deadline, &skip));
+    assert_eq!(r.unwrap(), TransferOutcome::NoHistory);
+    assert_eq!(e.world.requests.borrow().len(), n);
+}
+
+#[test]
+fn wait_404_is_no_history() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    e.world.transfer.borrow_mut().push_back((404, vec![]));
+    let (r, _) = run_wait(&mut pool, &e, &client);
+    assert_eq!(r.unwrap(), TransferOutcome::NoHistory);
+}
+
+#[test]
+fn wait_continue_without_upload_is_no_history() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    e.world
+        .transfer
+        .borrow_mut()
+        .push_back(transfer_json(json!({"error": "CONTINUE_WITHOUT_UPLOAD"})));
+    let (r, _) = run_wait(&mut pool, &e, &client);
+    assert_eq!(r.unwrap(), TransferOutcome::NoHistory);
+}
+
+#[test]
+fn wait_relink_requested() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    e.world
+        .transfer
+        .borrow_mut()
+        .push_back(transfer_json(json!({"error": "RELINK_REQUESTED"})));
+    let (r, _) = run_wait(&mut pool, &e, &client);
+    assert_eq!(r.unwrap(), TransferOutcome::RelinkRequested);
+}
+
+#[test]
+fn wait_rejects_a_malformed_locator() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    for bad in [
+        json!({"cdn": 2, "key": "../etc"}),
+        json!({"cdn": 7, "key": "abc"}),
+        json!({"cdn": 2}),
+    ] {
+        e.world.transfer.borrow_mut().push_back(transfer_json(bad));
+        let (r, _) = run_wait(&mut pool, &e, &client);
+        assert!(matches!(r, Err(CoreError::Protocol(_))), "{r:?}");
+    }
+}
+
+#[test]
+fn wait_skip_ends_early() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let skip = Rc::new(Signal::default());
+    let result: Rc<RefCell<Option<Result<TransferOutcome, CoreError>>>> = Rc::default();
+    let (c, k, r, clock) = (
+        client.clone(),
+        skip.clone(),
+        result.clone(),
+        e.clock.clone(),
+    );
+    pool.spawner()
+        .spawn_local(async move {
+            let deadline = Cell::new(None);
+            *r.borrow_mut() = Some(wait_on(&c, &clock, &deadline, &k).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    // The long poll is open and unanswered.
+    assert_eq!(e.world.requests_to("GET", TRANSFER_PATH).len(), 1);
+    assert!(result.borrow().is_none());
+    skip.fire();
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap(),
+        TransferOutcome::Skipped
+    );
+}
+
+#[test]
+fn state_persisted_before_download_and_skip_refused_after() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_for(&phone)),
+    );
+    // Hold the download; record the store ops at the moment it starts.
+    let gate = Rc::new(Gate::default());
+    *w.cdn_gate.borrow_mut() = Some(gate.clone());
+    let state_key = client
+        .store()
+        .unwrap()
+        .physical_key_for_test("import", "state");
+    let ops_at_open: Rc<RefCell<Option<Vec<Op>>>> = Rc::default();
+    {
+        let (ops, at) = (e.backend.ops.clone(), ops_at_open.clone());
+        *w.cdn_open_hook.borrow_mut() = Some(Box::new(move || {
+            *at.borrow_mut() = Some(ops.borrow().clone());
+        }));
+    }
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    // The locator was saved and committed before the download started.
+    let ops = ops_at_open.borrow().clone().expect("download started");
+    let put = ops
+        .iter()
+        .rposition(|(op, k)| *op == "put" && *k == state_key)
+        .expect("state written before the download");
+    assert!(
+        ops[put..].iter().any(|(op, _)| *op == "flush"),
+        "state committed before the download"
+    );
+    let st = import_state(&mut pool, &client).expect("import/state");
+    assert_eq!(st.v, 1);
+    assert_eq!(st.cdn, 2);
+    assert_eq!(st.cdn_key.as_str(), ARCHIVE_KEY);
+    assert_eq!(st.ephemeral_backup_key, BACKUP_KEY);
+    assert_eq!(st.archive_id, <[u8; 32]>::from(Sha256::digest(ARCHIVE_KEY)));
+    assert_eq!(st.next_frame, 0);
+    let phases: Vec<Value> = history_events(&events)
+        .iter()
+        .map(|e| e["phase"].clone())
+        .collect();
+    assert_eq!(phases, vec![json!("waiting"), json!("downloading")]);
+    // Waiting carries the longest wait for the UI's "up to N min".
+    let waiting = &history_events(&events)[0];
+    assert_eq!(
+        (waiting["done"].clone(), waiting["total"].clone()),
+        (json!(0), json!(crate::backup::transfer::WAIT_MS))
+    );
+    let status = client.history_status();
+    assert!(status.running);
+    assert_eq!(status.progress.unwrap().phase, HistoryPhase::Downloading);
+
+    // Past the wait a skip is refused: nothing changes, the download goes on.
+    assert!(pool.run_until(client.skip_history()).is_err());
+    pool.run_until_stalled();
+    assert_eq!(w.cdn_closed.get(), 0);
+    assert!(client.history_status().running);
+    assert!(import_state(&mut pool, &client).is_some());
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+    assert!(history_marker(&mut pool, &client));
+    // Stop for now instead: the download is dropped, the state stays.
+    pool.run_until(client.stop_history()).unwrap();
+    pool.run_until_stalled();
+    assert_eq!(w.cdn_closed.get(), 1);
+    assert!(!client.history_status().running);
+    assert!(import_state(&mut pool, &client).is_some());
+    // Even with no job running, a stored locator cannot be skipped.
+    assert!(pool.run_until(client.skip_history()).is_err());
+    assert!(import_state(&mut pool, &client).is_some());
+    assert!(
+        !history_events(&events)
+            .iter()
+            .any(|e| e["phase"] == "done" || e["phase"] == "failed")
+    );
+    // The connection itself goes on.
+    assert!(client.is_linked());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn skip_during_the_wait_clears_the_key_and_marker() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    // No transfer answer: the long poll stays open.
+    let (sink, events) = events_sink();
+    let done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(e.world.requests_to("GET", TRANSFER_PATH).len(), 1);
+    assert_eq!(
+        client.history_status().progress.unwrap().phase,
+        HistoryPhase::Waiting
+    );
+    pool.run_until(client.skip_history()).unwrap();
+    pool.run_until_stalled();
+    assert!(!client.history_status().running);
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert!(!history_marker(&mut pool, &client));
+    assert!(import_state(&mut pool, &client).is_none());
+    assert!(
+        !history_events(&events)
+            .iter()
+            .any(|e| e["phase"] == "done" || e["phase"] == "failed")
+    );
+    assert!(!done.get(), "the connection goes on");
+    // Nothing runs any more: a second skip is fine.
+    pool.run_until(client.skip_history()).unwrap();
+    pool.run_until(client.lock());
+}
+
+/// Link with history, receive the locator, hold the download, then lock.
+fn link_and_lock_mid_download(pool: &mut LocalPool, e: &Env) -> Phone {
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    let gate = Rc::new(Gate::default());
+    *w.cdn_gate.borrow_mut() = Some(gate);
+    let (sink, _events) = events_sink();
+    let done = spawn_run(pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(import_state(pool, &client).is_some());
+    pool.run_until(client.lock());
+    pool.run_until_stalled();
+    assert!(done.get());
+    *w.cdn_gate.borrow_mut() = None;
+    phone
+}
+
+fn reopen(pool: &mut LocalPool, e: &Env) -> C {
+    let c = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    c.set_test_roots(e.roots());
+    c
+}
+
+#[test]
+fn resume_after_reload_uses_stored_locator() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let phone = link_and_lock_mid_download(&mut pool, &e);
+    let polls = w.requests_to("GET", TRANSFER_PATH).len();
+    assert_eq!(polls, 1);
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_for(&phone)),
+    );
+
+    let client = reopen(&mut pool, &e);
+    // Locked: the state stayed for the resume.
+    assert!(import_state(&mut pool, &client).is_some());
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // A resumed import needs Signal server time from the connection.
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+
+    assert_eq!(
+        w.requests_to("GET", TRANSFER_PATH).len(),
+        polls,
+        "no new poll"
+    );
+    let paths = w.cdn_paths.borrow().clone();
+    assert_eq!(
+        paths.last().map(String::as_str),
+        Some(format!("/attachments/{ARCHIVE_KEY}").as_str())
+    );
+    let mut phases: Vec<Value> = history_events(&events)
+        .iter()
+        .map(|e| e["phase"].clone())
+        .collect();
+    phases.dedup();
+    assert_eq!(
+        phases,
+        vec![
+            json!("downloading"),
+            json!("verifying"),
+            json!("importing"),
+            json!("done")
+        ]
+    );
+    // The last download step reports the real byte count.
+    let size = archive_for(&phone).len() as u64;
+    let last_download = history_events(&events)
+        .into_iter()
+        .rfind(|e| e["phase"] == "downloading")
+        .unwrap();
+    assert_eq!(
+        (
+            last_download["done"].clone(),
+            last_download["total"].clone()
+        ),
+        (json!(size), json!(size))
+    );
+    // Done: the importer's last commit deleted the state and the key.
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    let status = client.history_status();
+    assert!(!status.running);
+    assert_eq!(status.progress.unwrap().phase, HistoryPhase::Done);
+    pool.run_until(client.lock());
+}
+
+/// `PUT /api/v1/queue/empty` with `X-Signal-Timestamp: ts` (Signal-Server
+/// stamps every push).
+fn push_timestamp(tx: &mpsc::UnboundedSender<WebSocketRequestMessage>, ts: u64) {
+    tx.unbounded_send(WebSocketRequestMessage {
+        verb: Some("PUT".into()),
+        path: Some("/api/v1/queue/empty".into()),
+        body: None,
+        headers: vec![format!("X-Signal-Timestamp:{ts}")],
+        id: Some(ts),
+    })
+    .unwrap();
+}
+
+/// An archive for `phone` (under [`BACKUP_KEY`]) with `frames`.
+fn archive_with(phone: &Phone, frames: &[crate::backup::Frame]) -> Vec<u8> {
+    let keys = crate::backup::derive_keys(&BACKUP_KEY, &phone.aci).unwrap();
+    crate::backup::tests::make_archive(&keys, frames)
+}
+
+#[test]
+fn fresh_import_uses_transfer_server_time() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    // The local clock (T0) is behind Signal's (SERVER_NOW): a timer that
+    // ran out between the two has expired.
+    const { assert!(T0 + 60_000 < SERVER_NOW) };
+    let mut frames = fx::header();
+    frames.push(fx::from_bob(T0 - 5_000, "from the archive"));
+    frames.push(fx::timed_from_bob(T0 - 4_000, T0 - 4_000, 64_000));
+    frames.push(fx::media_from_bob(T0 - 3_000));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "done", "done": 2, "total": 3, "detail": null})
+    );
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    let bob = fx::sid(fx::BOB);
+    let convs: Value =
+        serde_json::from_str(&pool.run_until(client.conversations()).unwrap()).unwrap();
+    let titles: Vec<&str> = convs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["title"].as_str().unwrap())
+        .collect();
+    assert!(titles.contains(&"Bob"), "{titles:?}");
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&bob, u64::MAX, 10)).unwrap())
+            .unwrap();
+    let bodies: Vec<&str> = msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        bodies,
+        vec!["from the archive", ""],
+        "the timed one expired"
+    );
+
+    // Media without a locator: "unavailable" (not "gone") without any
+    // download, also for a keep.
+    let cdn_before = w.cdn_paths.borrow().len();
+    let id = format!("{bob}.{}", T0 - 3_000);
+    let opened = pool.run_until(client.open_attachment(&id, 0));
+    assert_eq!(opened.err(), Some(AttachmentFailure::Unavailable));
+    let kept = pool.run_until(client.keep_attachment(&id, 0));
+    assert_eq!(kept.err(), Some(KeepFailure::Unavailable));
+    assert_eq!(w.cdn_paths.borrow().len(), cdn_before);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn resumed_import_waits_for_server_time() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let phone = link_and_lock_mid_download(&mut pool, &e);
+    // While locked, the local clock jumps ten years ahead: it must not
+    // decide what has expired.
+    e.clock.advance(10 * 365 * 24 * 3_600_000);
+    let mut frames = fx::header();
+    // Running until SERVER_NOW + 1 h: kept.
+    frames.push(fx::timed_from_bob(
+        SERVER_NOW - 10_000,
+        SERVER_NOW - 10_000,
+        3_600_000,
+    ));
+    // Ran out before SERVER_NOW: skipped.
+    frames.push(fx::timed_from_bob(
+        SERVER_NOW - 20_000,
+        SERVER_NOW - 20_000,
+        10_000,
+    ));
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let client = reopen(&mut pool, &e);
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    // No server timestamp yet: the import waits, nothing written.
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "importing");
+    assert!(client.history_status().running);
+    let bob = fx::sid(fx::BOB);
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&bob, u64::MAX, 10)).unwrap())
+            .unwrap();
+    assert_eq!(msgs, json!([]));
+    assert!(import_state(&mut pool, &client).is_some());
+
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "done", "done": 1, "total": 2, "detail": null})
+    );
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&bob, u64::MAX, 10)).unwrap())
+            .unwrap();
+    assert_eq!(msgs.as_array().unwrap().len(), 1);
+    assert!(import_state(&mut pool, &client).is_none());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn resumed_import_gets_server_time_from_keepalive() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let phone = link_and_lock_mid_download(&mut pool, &e);
+    let mut frames = fx::header();
+    frames.push(fx::from_bob(SERVER_NOW - 10_000, "quiet account"));
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    w.keepalive_ts.set(Some(SERVER_NOW));
+    let client = reopen(&mut pool, &e);
+    // No pushes at all on this connection.
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(history_events(&events).pop().unwrap()["phase"], "importing");
+    // The first keepalive (30 s) answers with Signal's time.
+    e.clock.advance(30_000);
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "done", "done": 1, "total": 1, "detail": null})
+    );
+    assert!(import_state(&mut pool, &client).is_none());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn malformed_archive_after_mac_ends_unverified() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    // MAC-valid, but the frame stream is not gzip.
+    let keys = crate::backup::derive_keys(&BACKUP_KEY, &phone.aci).unwrap();
+    let archive = crate::backup::tests::seal(&keys, b"not a gzip stream");
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/attachments/{ARCHIVE_KEY}"), (200, archive));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert_eq!(last["detail"], "unverified");
+    assert!(import_state(&mut pool, &client).is_none());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn cdn_404_on_resume_ends_expired() {
+    let (mut pool, e) = env();
+    let _phone = link_and_lock_mid_download(&mut pool, &e);
+    // No blob on the CDN any more: 404.
+    let client = reopen(&mut pool, &e);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "failed", "done": 0, "total": 0, "detail": "expired"})
+    );
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert_eq!(
+        client.history_status().progress.unwrap().detail,
+        Some(HistoryDetail::Expired)
+    );
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn tampered_archive_fails_unverified_and_clears() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    let mut archive = archive_for(&phone);
+    archive[20] ^= 1;
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/attachments/{ARCHIVE_KEY}"), (200, archive));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert_eq!(last["detail"], "unverified");
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn no_history_and_relink_clear_the_key() {
+    for (answer, detail) in [
+        ((404, vec![]), "no_history"),
+        (
+            transfer_json(json!({"error": "CONTINUE_WITHOUT_UPLOAD"})),
+            "no_history",
+        ),
+        (
+            transfer_json(json!({"error": "RELINK_REQUESTED"})),
+            "relink",
+        ),
+    ] {
+        let (mut pool, e) = env();
+        let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+        e.world.transfer.borrow_mut().push_back(answer);
+        let (sink, events) = events_sink();
+        let _done = spawn_run(&pool, client.connect(sink).unwrap());
+        pool.run_until_stalled();
+        let last = history_events(&events).pop().unwrap();
+        assert_eq!(last["phase"], "failed");
+        assert_eq!(last["detail"], detail);
+        assert_eq!(stored_backup_key(&mut pool, &client), None);
+        assert!(import_state(&mut pool, &client).is_none());
+        pool.run_until(client.lock());
+    }
+}
+
+#[test]
+fn history_without_a_key_from_the_phone_is_no_history() {
+    let (mut pool, e) = env();
+    let (client, _phone, url) = pool.run_until(link_with(&e, true, None));
+    assert!(url.contains("backup5"));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(e.world.requests_to("GET", TRANSFER_PATH).is_empty());
+    let ev = history_events(&events);
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0]["detail"], "no_history");
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn stale_key_without_marker_is_cleared_without_a_wait() {
+    // An account linked before the marker existed: key stored, no marker.
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let store = client.store().unwrap();
+    pool.run_until(store.delete("import", "requested")).unwrap();
+    pool.run_until(store.flush()).unwrap();
+    drop(store);
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(
+        e.world.requests_to("GET", TRANSFER_PATH).is_empty(),
+        "no poll"
+    );
+    assert_eq!(stored_backup_key(&mut pool, &client), None, "key cleared");
+    assert!(history_events(&events).is_empty(), "no progress events");
+    let status = client.history_status();
+    assert!(!status.running);
+    assert!(status.progress.is_none());
+    pool.run_until(client.lock());
+}
+
+/// I2: the browser clock jumping two hours ahead mid-wait never ends the
+/// wait (that would delete the key): the unanswered poll times out locally,
+/// a new socket polls again. Only Signal server time past the deadline
+/// (first fresh server time + `WAIT_MS`) ends it as "no history".
+#[test]
+fn wait_deadline_is_server_time_not_the_browser_clock() {
+    use crate::backup::transfer::WAIT_MS;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    // The first poll answers 204 at SERVER_NOW (the deadline is set from
+    // it); the second stays open.
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 2);
+
+    // The browser clock jumps 2 h: the open poll times out locally.
+    e.clock.advance(2 * 3_600_000);
+    pool.run_until_stalled();
+    // Reconnect backoff (local timers only delay, never decide).
+    for _ in 0..5 {
+        e.clock.advance(60_000);
+        pool.run_until_stalled();
+    }
+    let still_waiting = |events: &RefCell<Vec<Value>>| {
+        !history_events(events)
+            .iter()
+            .any(|e| e["phase"] == "failed" || e["phase"] == "done")
+    };
+    assert!(still_waiting(&events), "{:?}", history_events(&events));
+    assert!(client.history_status().running);
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+    assert!(history_marker(&mut pool, &client));
+    let polls = w.requests_to("GET", TRANSFER_PATH).len();
+    assert!(polls >= 3, "polled again after the jump: {polls}");
+
+    // Server time 10 min on: still waiting; the poll asks for at most the
+    // 50 min left.
+    w.transfer_ts.set(Some(SERVER_NOW + 600_000));
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    // Answer the open poll (a fresh socket poll picks up the queue).
+    e.clock.advance(400_000);
+    pool.run_until_stalled();
+    for _ in 0..5 {
+        e.clock.advance(60_000);
+        pool.run_until_stalled();
+    }
+    assert!(still_waiting(&events), "{:?}", history_events(&events));
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+
+    // Server time past the deadline: no history, key cleared.
+    w.transfer_ts.set(Some(SERVER_NOW + WAIT_MS));
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    for _ in 0..10 {
+        e.clock.advance(400_000);
+        pool.run_until_stalled();
+        if !still_waiting(&events) {
+            break;
+        }
+    }
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert_eq!(last["detail"], "no_history");
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert!(!history_marker(&mut pool, &client));
+    pool.run_until(client.lock());
+}
+
+/// M1: an implausible `X-Signal-Timestamp` on the transfer answer (here
+/// past 2100) is not taken as server time for the import's expiry: the
+/// import waits for validated, fresh server time, and a timer still
+/// running then is kept.
+#[test]
+fn implausible_transfer_timestamp_is_not_import_time() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let mut frames = fx::header();
+    // Running until SERVER_NOW + 1 h.
+    frames.push(fx::timed_from_bob(
+        SERVER_NOW - 10_000,
+        SERVER_NOW - 10_000,
+        3_600_000,
+    ));
+    w.transfer_ts.set(Some(5_000_000_000_000));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // Not taken: the import waits for server time.
+    assert_eq!(history_events(&events).pop().unwrap()["phase"], "importing");
+    assert_eq!(client.inner.server_offset_ms.offset_ms(), None);
+
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "done", "done": 1, "total": 1, "detail": null})
+    );
+    let bob = fx::sid(fx::BOB);
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&bob, u64::MAX, 10)).unwrap())
+            .unwrap();
+    assert_eq!(msgs.as_array().unwrap().len(), 1, "not expired");
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn transfer_outcome_debug_redacts_the_locator() {
+    let o = TransferOutcome::Archive {
+        cdn: 2,
+        key: Zeroizing::new(ARCHIVE_KEY.into()),
+    };
+    let d = format!("{o:?}");
+    assert!(!d.contains(ARCHIVE_KEY) && d.contains("redacted"), "{d}");
+}
+
+/// Store a read incoming message whose timer runs out at `expires_at`
+/// (server time), as the receiver would; returns (conversation, id).
+fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (String, String) {
+    let store = client.store().unwrap();
+    let peer = random_aci().service_id_string();
+    let m = Message {
+        id: format!("{peer}.{ts}"),
+        conv_id: peer.clone(),
+        sender: peer.clone(),
+        ts,
+        body: "poof".into(),
+        outgoing: false,
+        status: crate::model::MessageStatus::Read,
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: Some(60_000),
+        expires_at: Some(expires_at),
+    };
+    pool.run_until(async {
+        crate::receive::put_conversation(
+            &store,
+            &crate::model::Conversation {
+                id: peer.clone(),
+                kind: crate::model::ConversationKind::Direct,
+                title: "Bob".into(),
+                last_ts: ts,
+                unread: 0,
+                auto_keep: false,
+                expire_timer_s: Some(60),
+            },
+        )
+        .await
+        .unwrap();
+        store.put("msgidx", &m.id, &peer).await.unwrap();
+        crate::expiry::track(&store, &m).await.unwrap();
+        crate::receive::put_message(&store, &m).await.unwrap();
+        store.flush().await.unwrap();
+    });
+    (peer, m.id)
+}
+
+fn stored(pool: &mut LocalPool, client: &C, conv: &str, id: &str) -> bool {
+    let store = client.store().unwrap();
+    pool.run_until(crate::receive::get_message(&store, conv, id))
+        .unwrap()
+        .is_some()
+}
+
+fn removed(events: &RefCell<Vec<Value>>) -> Vec<Value> {
+    events
+        .borrow()
+        .iter()
+        .filter(|e| e["type"] == "messageRemoved")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn sweep_waits_for_server_time() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    // Expired by Signal server time, and by the local clock.
+    let (conv, id) = put_timed(
+        &mut pool,
+        &client,
+        SERVER_NOW - 120_000,
+        SERVER_NOW - 60_000,
+    );
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *e.world.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // No server timestamp yet: no sweep, however much local time passes.
+    for _ in 0..3 {
+        e.clock.advance(SWEEP_INTERVAL_MS);
+        pool.run_until_stalled();
+    }
+    assert!(stored(&mut pool, &client, &conv, &id));
+    assert!(removed(&events).is_empty());
+
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    assert!(!stored(&mut pool, &client, &conv, &id));
+    assert_eq!(
+        removed(&events),
+        vec![json!({"type": "messageRemoved", "convId": conv, "messageId": id})]
+    );
+    let conv_event = events
+        .borrow()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "conversationUpdated")
+        .cloned()
+        .unwrap();
+    assert_eq!(conv_event["conversation"]["id"], json!(conv));
+    assert_eq!(conv_event["conversation"]["expireTimerS"], json!(60));
+    let store = client.store().unwrap();
+    assert!(
+        pool.run_until(store.get::<String>(crate::receive::NS_MSGIDX, &id))
+            .unwrap()
+            .is_none()
+    );
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn sweep_uses_server_time_not_browser_clock() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    // Valid for another hour by Signal server time.
+    let (conv, id) = put_timed(
+        &mut pool,
+        &client,
+        SERVER_NOW - 1_000,
+        SERVER_NOW + 3_600_000,
+    );
+    // Due by Signal server time: proves the sweep ran.
+    let (due_conv, due) = put_timed(&mut pool, &client, SERVER_NOW - 2_000, SERVER_NOW - 1);
+    // The browser clock is ten years ahead.
+    e.clock.advance(10 * 365 * 24 * 3_600_000);
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *e.world.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    // The session-start sweep ran: the due message is gone, the other
+    // stays.
+    assert!(!stored(&mut pool, &client, &due_conv, &due));
+    assert_eq!(
+        removed(&events),
+        vec![json!({"type": "messageRemoved", "convId": due_conv, "messageId": due})]
+    );
+    assert!(stored(&mut pool, &client, &conv, &id));
+    // Periodic sweeps keep it too.
+    for i in 1..=3 {
+        e.clock.advance(SWEEP_INTERVAL_MS);
+        push_timestamp(&push_tx, SERVER_NOW + i * SWEEP_INTERVAL_MS);
+        pool.run_until_stalled();
+    }
+    assert!(stored(&mut pool, &client, &conv, &id));
+    assert_eq!(removed(&events).len(), 1);
+    // An hour later by server time it goes.
+    push_timestamp(&push_tx, SERVER_NOW + 3_600_000);
+    pool.run_until_stalled();
+    e.clock.advance(SWEEP_INTERVAL_MS);
+    pool.run_until_stalled();
+    assert!(!stored(&mut pool, &client, &conv, &id));
+    assert_eq!(removed(&events).len(), 2);
+    pool.run_until(client.lock());
+}
+
+// --- Read on this device, reset ---
+
+/// A direct conversation with `unread` incoming unread messages (sent at
+/// `T0 + 1..`, 60 s timers not started) and one outgoing message.
+fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<String>) {
+    use crate::model::{ConversationKind, MessageStatus};
+    let store = client.store().unwrap();
+    let me = client.session().unwrap().account.aci.service_id_string();
+    let peer = random_aci().service_id_string();
+    let mut msgs: Vec<Message> = (1..=u64::from(unread))
+        .map(|i| Message {
+            id: format!("{peer}.{}", T0 + i),
+            conv_id: peer.clone(),
+            sender: peer.clone(),
+            ts: T0 + i,
+            body: format!("in {i}"),
+            outgoing: false,
+            status: MessageStatus::Received,
+            received_ts: T0 + i,
+            attachments: vec![],
+            expires_in_ms: Some(60_000),
+            expires_at: None,
+        })
+        .collect();
+    msgs.push(Message {
+        id: format!("{me}.{}", T0 + 100),
+        conv_id: peer.clone(),
+        sender: me.clone(),
+        ts: T0 + 100,
+        body: "out".into(),
+        outgoing: true,
+        status: MessageStatus::Delivered,
+        received_ts: T0 + 100,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+    });
+    pool.run_until(async {
+        crate::receive::put_conversation(
+            &store,
+            &crate::model::Conversation {
+                id: peer.clone(),
+                kind: ConversationKind::Direct,
+                title: "Bob".into(),
+                last_ts: T0 + 100,
+                unread,
+                auto_keep: false,
+                expire_timer_s: Some(60),
+            },
+        )
+        .await
+        .unwrap();
+        for m in &msgs {
+            store.put("msgidx", &m.id, &peer).await.unwrap();
+            crate::receive::put_message(&store, m).await.unwrap();
+        }
+        store.flush().await.unwrap();
+    });
+    let ids = msgs
+        .iter()
+        .take(unread as usize)
+        .map(|m| m.id.clone())
+        .collect();
+    (peer, ids)
+}
+
+#[test]
+fn mark_conversation_read_commits_once_and_syncs_own_devices() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // Signal server time is known: the timers start at it.
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    let (peer, ids) = put_unread(&mut pool, &client, 2);
+    events.borrow_mut().clear();
+    let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    let key_fetches = w.requests_to("GET", &own_keys).len();
+    let flushes = e.backend.flushes.get();
+
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    assert_eq!(e.backend.flushes.get(), flushes + 1, "one commit");
+    let msgs: Value = serde_json::from_str(
+        &pool
+            .run_until(client.messages(&peer, u64::MAX, 10))
+            .unwrap(),
+    )
+    .unwrap();
+    let statuses: Vec<&str> = msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["read", "read", "delivered"]);
+    let store = client.store().unwrap();
+    for id in &ids {
+        let m = pool
+            .run_until(crate::receive::get_message(&store, &peer, id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            m.expires_at,
+            Some(SERVER_NOW + 60_000),
+            "timer at server time"
+        );
+    }
+    drop(store);
+    let ev = events.borrow().clone();
+    let updated: Vec<&Value> = ev
+        .iter()
+        .filter(|e| e["type"] == "messageUpdated")
+        .collect();
+    assert_eq!(updated.len(), 2);
+    let conv = ev
+        .iter()
+        .find(|e| e["type"] == "conversationUpdated")
+        .unwrap();
+    assert_eq!(conv["conversation"]["unread"], 0);
+    // The read sync went the own-device path (our account has no other
+    // device on the fake server, so nothing is put); no receipt to the peer.
+    assert_eq!(w.requests_to("GET", &own_keys).len(), key_fetches + 1);
+    assert!(
+        w.requests_to("PUT", &format!("/v1/messages/{peer}"))
+            .is_empty()
+    );
+    assert!(
+        w.requests_to("GET", &format!("/v2/keys/{peer}/*"))
+            .is_empty()
+    );
+
+    // Nothing unread any more: no write, no sync.
+    events.borrow_mut().clear();
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    assert_eq!(e.backend.flushes.get(), flushes + 1);
+    assert_eq!(w.requests_to("GET", &own_keys).len(), key_fetches + 1);
+    assert!(events.borrow().is_empty());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn mark_conversation_read_without_server_time_leaves_timers_to_the_sweep() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (peer, ids) = put_unread(&mut pool, &client, 1);
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    let store = client.store().unwrap();
+    let m = pool
+        .run_until(crate::receive::get_message(&store, &peer, &ids[0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.status, crate::model::MessageStatus::Read);
+    assert_eq!(m.expires_at, None);
+    drop(store);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn reset_requires_exact_confirm_and_deletes_all_namespaces() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    pool.run_until(client.set_theme(ThemeMode::Light)).unwrap();
+    let names = [
+        NS_CONV,
+        "msgidx",
+        "contact",
+        "group",
+        NS_KEPT,
+        NS_KEPT_INDEX,
+        NS_KEEPQ,
+        crate::backup::state::NS_IMPORT,
+        NS_SETTINGS,
+        NS,
+    ];
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            store.put("contact", "x", &1u8).await.unwrap();
+            store.put("group", "y", &1u8).await.unwrap();
+            store.put(NS_KEPT, "k", &1u8).await.unwrap();
+            store.put(NS_KEPT_INDEX, "k", &1u8).await.unwrap();
+            store.put(NS_KEEPQ, "k", &1u8).await.unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    let raw_len = || pool_len(&e);
+    let before = raw_len();
+    assert!(before > 10);
+
+    // Anything but exactly "RESET": refused, nothing changes.
+    for wrong in [
+        "",
+        "reset",
+        "RESET ",
+        " RESET",
+        "RESET\n",
+        "RESE",
+        "ＲＥＳＥＴ",
+    ] {
+        let r = pool.run_until(client.reset_data(wrong));
+        assert!(r.is_err(), "{wrong:?}");
+        assert!(client.is_linked());
+        assert_eq!(raw_len(), before, "{wrong:?}");
+    }
+    let store = client.store().unwrap();
+    let msgs = pool
+        .run_until(crate::receive::list_messages(&store, &peer))
+        .unwrap();
+    assert_eq!(msgs.len(), 2);
+    for ns in names {
+        let n = pool
+            .run_until(store.list_with(ns, |_| Ok(())))
+            .unwrap()
+            .len();
+        assert!(n > 0, "{ns} has data before the reset");
+    }
+    drop(store);
+
+    let flushes = e.backend.flushes.get();
+    pool.run_until(client.reset_data("RESET")).unwrap();
+    // Everything is gone (header, account, protocol records, every
+    // namespace), durably, and the session is locked.
+    assert_eq!(raw_len(), 0);
+    assert!(e.backend.flushes.get() > flushes);
+    assert!(!client.is_linked());
+    assert!(client.store().is_err());
+    assert!(
+        pool.run_until(Client::<TestBackend, Factory, FakeClock>::is_initialized(
+            &e.backend
+        ))
+        .map(|init| !init)
+        .unwrap()
+    );
+}
+
+#[test]
+fn reset_stops_the_connection_and_the_history_wait() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let (sink, _events) = events_sink();
+    let done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // The transfer long poll is open.
+    assert_eq!(e.world.requests_to("GET", TRANSFER_PATH).len(), 1);
+    assert!(client.history_status().running);
+    pool.run_until(client.reset_data("RESET")).unwrap();
+    pool.run_until_stalled();
+    assert!(done.get(), "the connection loop ended");
+    assert_eq!(pool_len(&e), 0);
+    assert!(!client.is_linked());
+}
+
+/// Records in the raw backend.
+fn pool_len(e: &Env) -> usize {
+    futures::executor::block_on(e.backend.inner.scan_prefix(b""))
+        .unwrap()
+        .len()
+}
+
+// --- Cancelling opens and keeps; stopping the history job ---
+
+#[test]
+fn cancel_open_drops_the_download_and_caches_nothing() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"one"]));
+    let gate = Rc::new(Gate::default());
+    *e.world.cdn_gate.borrow_mut() = Some(gate.clone());
+    let result = Rc::new(RefCell::new(None));
+    let (c2, id2, r2) = (client.clone(), id.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.open_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 1);
+    // Another attachment's cancel changes nothing.
+    client.cancel_attachment(&id, 1);
+    client.cancel_attachment("nope.1", 0);
+    pool.run_until_stalled();
+    assert!(result.borrow().is_none());
+
+    client.cancel_attachment(&id, 0);
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap_err(),
+        AttachmentFailure::Cancelled
+    );
+    assert_eq!(AttachmentFailure::Cancelled.code(), "cancelled");
+    assert_eq!(e.world.cdn_closed.get(), 1, "the transport was dropped");
+    assert_eq!(client.open_cache_bytes(), 0);
+    assert!(client.inner.pending.borrow().is_empty());
+    assert!(client.inner.attachment_cancels.borrow().is_empty());
+
+    // A later open is not affected by the old cancel.
+    *e.world.cdn_gate.borrow_mut() = None;
+    gate.release();
+    let o = pool.run_until(client.open_attachment(&id, 0)).unwrap();
+    assert_eq!(&**o.bytes, b"one");
+}
+
+#[test]
+fn cancel_keep_mid_write_deletes_what_it_wrote() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let plain = sample(950, 3); // 10 chunks: 8 + 2
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&plain]));
+    let aid = crate::kept::attachment_id(&id, 0);
+    // Hold the write of chunk 9: the first batch of 8 is committed by then.
+    let chunk9 = kept_key(&client, "kept", &crate::kept::chunk_key(&aid, 9));
+    *e.backend.gate.watch.borrow_mut() = Some((chunk9, 0));
+    let result = Rc::new(RefCell::new(None));
+    let (c2, id2, r2) = (client.clone(), id.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.keep_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get());
+    assert!(raw_has(
+        &e,
+        &kept_key(&client, "kept", &crate::kept::chunk_key(&aid, 0))
+    ));
+    client.cancel_attachment(&id, 0);
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap_err(),
+        KeepFailure::Cancelled
+    );
+    for n in 0..10 {
+        let k = kept_key(&client, "kept", &crate::kept::chunk_key(&aid, n));
+        assert!(!raw_has(&e, &k), "chunk {n} deleted");
+    }
+    assert!(!raw_has(&e, &kept_key(&client, "kept-index", &aid)));
+    assert!(client.inner.attachment_cancels.borrow().is_empty());
+}
+
+#[test]
+fn cancel_keep_during_download_writes_nothing() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"one"]));
+    *e.world.cdn_gate.borrow_mut() = Some(Rc::new(Gate::default()));
+    let result = Rc::new(RefCell::new(None));
+    let (c2, id2, r2) = (client.clone(), id.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.keep_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    e.backend.ops.borrow_mut().clear();
+    client.cancel_attachment(&id, 0);
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap_err(),
+        KeepFailure::Cancelled
+    );
+    assert_eq!(e.world.cdn_closed.get(), 1);
+    let aid = crate::kept::attachment_id(&id, 0);
+    assert!(!raw_has(&e, &kept_key(&client, "kept-index", &aid)));
+    assert!(
+        !e.backend.ops.borrow().iter().any(|(op, _)| *op == "put"),
+        "nothing written"
+    );
+}
+
+#[test]
+fn stop_history_keeps_the_state_for_the_next_session() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_for(&phone)),
+    );
+    let gate = Rc::new(Gate::default());
+    *w.cdn_gate.borrow_mut() = Some(gate.clone());
+    let (sink, events) = events_sink();
+    let done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(client.history_status().running);
+
+    pool.run_until(client.stop_history()).unwrap();
+    pool.run_until_stalled();
+    assert_eq!(w.cdn_closed.get(), 1, "the download was dropped");
+    assert!(!client.history_status().running);
+    // Kept for the resume: the locator, the key and the marker.
+    let st = import_state(&mut pool, &client).expect("import/state kept");
+    assert_eq!(st.cdn_key.as_str(), ARCHIVE_KEY);
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+    assert!(
+        !history_events(&events)
+            .iter()
+            .any(|e| e["phase"] == "done" || e["phase"] == "failed")
+    );
+    // The connection goes on; nothing runs to stop any more.
+    assert!(!done.get());
+    pool.run_until(client.stop_history()).unwrap();
+    pool.run_until(client.lock());
+    assert!(pool.run_until(client.stop_history()).is_err(), "locked");
+
+    // The next session resumes the same download.
+    *w.cdn_gate.borrow_mut() = None;
+    gate.release();
+    let client = reopen(&mut pool, &e);
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 1, "no new poll");
+    assert!(history_events(&events).iter().any(|e| e["phase"] == "done"));
+    assert!(import_state(&mut pool, &client).is_none());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn unfetchable_stored_locator_ends_unverified_not_paused() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    // A damaged record: a key the CDN path refuses.
+    let st = ImportState::new(&BACKUP_KEY, 2, Zeroizing::new("../etc".into()));
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            crate::backup::state::save_state(&store, &st).await.unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert_eq!(last["detail"], "unverified", "final: the state is gone");
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert!(e.world.cdn_paths.borrow().is_empty(), "nothing fetched");
+    pool.run_until(client.lock());
+}
+
+// --- Final review fixes ---
+
+/// C1: every committed import batch reports its conversations to the UI
+/// (`conversationUpdated`, titled, then `historyImported`), before `done`:
+/// imported chats show (and can be opened) without a new unlock.
+#[test]
+fn import_emits_conversations_per_batch() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let mut frames = fx::header();
+    // More than one batch of Bob's messages.
+    for i in 0..300 {
+        frames.push(fx::from_bob(T0 - 10_000 + i, "imported"));
+    }
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    let bob = fx::sid(fx::BOB);
+    let ev = events.borrow().clone();
+    let done_at = ev
+        .iter()
+        .position(|e| e["type"] == "historyProgress" && e["phase"] == "done")
+        .expect("done");
+    let imported: Vec<usize> = ev
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e["type"] == "historyImported")
+        .map(|(i, _)| i)
+        .collect();
+    // 300 messages + names + chats: two batches, both touching Bob.
+    assert_eq!(imported.len(), 2, "{ev:?}");
+    for &i in &imported {
+        assert!(i < done_at);
+        let ids = ev[i]["convIds"].as_array().unwrap();
+        assert!(ids.contains(&json!(bob)), "{ids:?}");
+        // Each id was reported as a (titled) conversation just before.
+        for id in ids {
+            assert!(
+                ev[..i]
+                    .iter()
+                    .rev()
+                    .take(ids.len())
+                    .any(|e| e["type"] == "conversationUpdated" && e["conversation"]["id"] == *id),
+                "{id} before historyImported"
+            );
+        }
+    }
+    let first = imported[0];
+    let bob_conv = ev[..first]
+        .iter()
+        .rfind(|e| e["type"] == "conversationUpdated" && e["conversation"]["id"] == json!(bob))
+        .unwrap();
+    assert_eq!(bob_conv["conversation"]["title"], "Bob");
+    // The first batch was reported while the import still ran.
+    assert!(
+        ev[..first]
+            .iter()
+            .any(|e| e["type"] == "historyProgress" && e["phase"] == "importing")
+    );
+    pool.run_until(client.lock());
+}
+
+/// I1: an archive declared over `MAX_ARCHIVE_BYTES` ends the transfer with
+/// its own detail (`too_large`, not "could not be verified"); it is final,
+/// so the key goes.
+#[test]
+fn archive_over_the_cap_ends_too_large() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn_raw.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            crate::backup::MAX_ARCHIVE_BYTES + 1
+        )
+        .into_bytes(),
+    );
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "failed", "done": 0, "total": 0, "detail": "too_large"})
+    );
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    pool.run_until(client.lock());
+}
+
+/// Link with history; the CDN answers 500 to every archive download, so the
+/// job pauses (network failure) with its state kept. The authenticated
+/// socket closes when `push_tx` is dropped. Returns the phone, the push
+/// sender and the events.
+#[allow(clippy::type_complexity)]
+fn paused_by_cdn_failures(
+    pool: &mut LocalPool,
+    e: &Env,
+) -> (
+    C,
+    Phone,
+    mpsc::UnboundedSender<WebSocketRequestMessage>,
+    Rc<RefCell<Vec<Value>>>,
+) {
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/attachments/{ARCHIVE_KEY}"), (500, vec![]));
+    w.close_on_push_end.set(true);
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // The download retries with backoff (1 s, 2 s), then the job pauses.
+    for _ in 0..3 {
+        e.clock.advance(2_000);
+        pool.run_until_stalled();
+    }
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "failed", "done": 0, "total": 0, "detail": null}),
+        "paused"
+    );
+    assert!(import_state(pool, &client).is_some(), "state kept");
+    assert_eq!(w.cdn_paths.borrow().len(), 3);
+    (client, phone, push_tx, events)
+}
+
+/// I3: "History import paused. It continues when you're online again." is
+/// true: after a network failure the job runs again once the connection is
+/// back, in the same session, and finishes the import.
+#[test]
+fn paused_history_resumes_after_a_reconnect() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, push_tx, events) = paused_by_cdn_failures(&mut pool, &e);
+    // The CDN is back; the connection drops and comes back.
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_for(&phone)),
+    );
+    w.keepalive_ts.set(Some(SERVER_NOW));
+    drop(push_tx);
+    pool.run_until_stalled();
+    e.clock.advance(1_000); // reconnect backoff
+    pool.run_until_stalled();
+    assert_eq!(w.cdn_paths.borrow().len(), 4, "downloaded again");
+    // Server time from the new connection's first keepalive.
+    e.clock.advance(30_000);
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "done", "{last}");
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    pool.run_until(client.lock());
+}
+
+/// I3: a paused job the user stopped is not restarted by a reconnect in
+/// this session (its state stays for the next unlock).
+#[test]
+fn stopped_history_is_not_restarted_by_a_reconnect() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, push_tx, events) = paused_by_cdn_failures(&mut pool, &e);
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_for(&phone)),
+    );
+    pool.run_until(client.stop_history()).unwrap();
+    drop(push_tx);
+    pool.run_until_stalled();
+    for _ in 0..10 {
+        e.clock.advance(60_000);
+        pool.run_until_stalled();
+    }
+    assert!(
+        w.opens
+            .borrow()
+            .iter()
+            .filter(|(h, _)| h == CHAT_HOST)
+            .count()
+            >= 3,
+        "reconnected"
+    );
+    assert_eq!(w.cdn_paths.borrow().len(), 3, "no new download");
+    assert_eq!(history_events(&events).pop().unwrap()["phase"], "failed");
+    assert!(import_state(&mut pool, &client).is_some());
+    pool.run_until(client.lock());
+}
+
+/// M2: the import does not list the whole expiry namespace after every
+/// batch: with server time standing still it sweeps after the first batch
+/// and after the last one only (the connection's own sweeper adds one).
+#[test]
+fn import_sweeps_are_throttled() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let mut frames = fx::header();
+    for i in 0..1200 {
+        frames.push(fx::from_bob(T0 - 10_000 + i, "imported"));
+    }
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let expiry = client.store().unwrap().scan_prefix_for_test("expiry");
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "done");
+    let batches = events
+        .borrow()
+        .iter()
+        .filter(|e| e["type"] == "historyImported")
+        .count();
+    assert!(batches >= 6, "{batches}");
+    let sweeps = e
+        .backend
+        .scans
+        .borrow()
+        .iter()
+        .filter(|p| **p == expiry)
+        .count();
+    assert!(sweeps <= 3, "{sweeps} expiry scans for {batches} batches");
+    pool.run_until(client.lock());
+}
+
+/// M3: a frame stream that breaks after batches were committed keeps them
+/// (and says so: `partial`, not "was not imported"); the transfer ends.
+#[test]
+fn malformed_frame_after_committed_batches_is_partial() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let mut frames = fx::header();
+    for i in 0..250 {
+        frames.push(fx::from_bob(T0 - 10_000 + i, "imported"));
+    }
+    let keys = crate::backup::derive_keys(&BACKUP_KEY, &phone.aci).unwrap();
+    // A frame length far over MAX_FRAME_BYTES: malformed, past the MAC.
+    let archive = crate::backup::tests::make_archive_with_tail(
+        &keys,
+        &frames,
+        &[0xff, 0xff, 0xff, 0xff, 0x0f],
+    );
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/attachments/{ARCHIVE_KEY}"), (200, archive));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert_eq!(last["detail"], "partial");
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    let bob = fx::sid(fx::BOB);
+    let msgs: Value = serde_json::from_str(
+        &pool
+            .run_until(client.messages(&bob, u64::MAX, 500))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !msgs.as_array().unwrap().is_empty(),
+        "the committed batches stay"
+    );
+    pool.run_until(client.lock());
+}
+
+/// R1: when the archive's buffer cannot be reserved, the transfer ends as
+/// `too_large` (the existing final path: state and key are deleted), never
+/// an aborted worker that would repeat at every unlock.
+#[test]
+fn archive_reservation_failure_ends_too_large() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_for(&phone)),
+    );
+    let _fail = crate::net::http::FailReserve::set();
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "failed", "done": 0, "total": 0, "detail": "too_large"})
+    );
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert!(!history_marker(&mut pool, &client));
+    pool.run_until(client.lock());
 }

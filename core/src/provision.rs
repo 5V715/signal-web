@@ -44,6 +44,9 @@ const FORM_ENCODE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_');
 
 const CAPABILITIES: &str = "nopni,nopni2";
+/// With "Transfer message history": `backup5` asks the phone for the
+/// link-and-sync transfer (fact sheet §2.4.1).
+const CAPABILITIES_HISTORY: &str = "nopni,nopni2,backup5";
 
 fn perr(msg: impl Into<String>) -> CoreError {
     CoreError::Protocol(msg.into())
@@ -166,12 +169,14 @@ enum State {
 pub struct Provisioner {
     keys: RecvProvisionCiphertextState,
     state: State,
+    capabilities: &'static str,
 }
 
 impl fmt::Debug for Provisioner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Provisioner")
             .field("state", &self.state)
+            .field("capabilities", &self.capabilities)
             .finish_non_exhaustive()
     }
 }
@@ -181,7 +186,19 @@ impl Provisioner {
         Self {
             keys: RecvProvisionCiphertextState::generate(rng),
             state: State::AwaitingAddress,
+            capabilities: CAPABILITIES,
         }
+    }
+
+    /// Whether the link URL offers the history transfer (`backup5`).
+    #[must_use]
+    pub fn with_history(mut self, on: bool) -> Self {
+        self.capabilities = if on {
+            CAPABILITIES_HISTORY
+        } else {
+            CAPABILITIES
+        };
+        self
     }
 
     /// Handle one server request. Returns the step plus the HTTP status to ack with.
@@ -233,7 +250,7 @@ impl Provisioner {
             "sgnl://linkdevice?uuid={}&pub_key={}&capabilities={}",
             form_encode(address),
             form_encode(&pub_key),
-            form_encode(CAPABILITIES),
+            form_encode(self.capabilities),
         )
     }
 
@@ -478,6 +495,23 @@ mod tests {
                 "sgnl://linkdevice?uuid=abc%2Fdef%2B1&pub_key={expected_key}&capabilities=nopni%2Cnopni2"
             )
         );
+    }
+
+    #[test]
+    fn history_adds_backup5_capability() {
+        let mut rng = rand09::rng();
+        for (on, caps) in [
+            (true, "nopni%2Cnopni2%2Cbackup5"),
+            (false, "nopni%2Cnopni2"),
+        ] {
+            let mut p = Provisioner::new(&mut rng).with_history(on);
+            let (ProvisionStep::Url(url), _) =
+                p.on_request(req("/v1/address", address_body("a"))).unwrap()
+            else {
+                panic!("expected url")
+            };
+            assert!(url.ends_with(&format!("&capabilities={caps}")), "{url}");
+        }
     }
 
     #[test]

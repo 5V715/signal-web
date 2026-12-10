@@ -198,7 +198,7 @@ test("invalid_actions_are_dropped_by_the_shell", async () => {
   r.act({ t: "retryPair" });
   assert.equal(w.sent.length, 3);
   r.act({ t: "startLinking" });
-  assert.deepEqual(w.sent.at(-1), { t: "startLinking", deviceName: "signal-web (Test)" });
+  assert.deepEqual(w.sent.at(-1), { t: "startLinking", deviceName: "signal-web (Test)", withHistory: true });
 });
 
 test("invalid_worker_events_are_dropped", async () => {
@@ -904,4 +904,170 @@ test("lock returns to dark", async () => {
   assert.equal(themeOf(env), "light");
   env.alertCb();
   assert.equal(themeOf(env), "dark", "the alert screen is dark");
+});
+
+// ---- reset, history, read, cancel ----
+
+const resetDialog = (env) => env.doc.querySelector("[role=dialog][aria-labelledby=reset-title]");
+const typeInto = (env, input, v) => { input.value = v; input.dispatchEvent(new env.doc.defaultView.Event("input")); };
+
+test("reset_asks_in_a_shell_dialog_and_requires_exactly_RESET", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  r.act({ t: "resetData" });
+  const d = resetDialog(env);
+  assert.ok(d, "shell-owned dialog");
+  assert.ok(r.inert, "renderer inert while it is open");
+  assert.equal(d.querySelector("h2").textContent, "Reset signal-web data");
+  assert.equal(d.querySelector("p").textContent,
+    "This deletes all signal-web messages, names and kept media from your vault. Old data leaves the vault and its replicas at the vault's next compaction. Afterwards, remove the old “signal-web” entry under Settings › Linked devices on your phone, then link again.");
+  assert.equal(d.querySelector("label").textContent, "Type RESET to confirm");
+  const input = d.querySelector("input");
+  assert.equal(input.value, "", "not prefilled");
+  assert.equal(input.getAttribute("autocomplete"), "off");
+  assert.equal(input.getAttribute("spellcheck"), "false");
+  assert.equal(input.getAttribute("value"), null);
+  const btn = d.querySelector("button.danger");
+  assert.ok(btn.disabled);
+  for (const v of ["reset", "RESET ", " RESET", "RESE", "RESETT", "ＲＥＳＥＴ", "R​ESET"]) {
+    typeInto(env, input, v);
+    assert.ok(btn.disabled, v);
+    btn.disabled = false; // even a forced click does nothing
+    click(env, btn);
+    assert.equal(w.sent.length, 0, v);
+    assert.ok(resetDialog(env), v);
+  }
+  typeInto(env, input, "RESET");
+  assert.ok(!btn.disabled);
+  click(env, btn);
+  assert.deepEqual(w.sent, [{ t: "resetData", confirm: "RESET" }]);
+  assert.equal(resetDialog(env), null);
+  assert.ok(!r.inert);
+});
+
+test("reset_dialog_cancel_sends_nothing_and_only_opens_on_chats", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  r.act({ t: "resetData" });
+  click(env, resetDialog(env).querySelector("button.cancel"));
+  assert.equal(resetDialog(env), null);
+  assert.equal(w.sent.length, 0);
+  w.emit({ t: "state", state: "link" });
+  r.act({ t: "resetData" });
+  assert.equal(resetDialog(env), null, "not on the link screen");
+});
+
+test("reset_outcome_becomes_a_notice_on_the_fresh_pair_screen", async () => {
+  for (const [ok, notice] of [[true, "reset"], [false, "resetFailed"]]) {
+    const env = fakeEnv();
+    await S.startShell(env);
+    const [w] = env.workers;
+    w.emit({ t: "state", state: "chats" });
+    w.emit({ t: "reset", ok });
+    w.emit({ t: "state", state: "pair" });
+    assert.ok(env.renderers[0].destroyed, "fresh renderer");
+    assert.deepEqual(env.renderers[1].got.filter((u) => u.t === "notice"), [{ t: "notice", notice }]);
+    // The vault session closed first: the notice goes to the pair screen at once.
+    const env2 = fakeEnv();
+    await S.startShell(env2);
+    const [w2] = env2.workers;
+    w2.emit({ t: "state", state: "chats" });
+    w2.emit({ t: "state", state: "pair" });
+    w2.emit({ t: "reset", ok });
+    assert.deepEqual(env2.renderers.at(-1).got.at(-1), { t: "notice", notice });
+  }
+});
+
+test("history_read_and_cancel_actions_are_gated", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  Object.defineProperty(env.doc, "visibilityState", { value: "visible", configurable: true });
+  w.emit({ t: "historyProgress", phase: "waiting", done: 0, total: 3600000, detail: null });
+  r.act({ t: "skipHistory" });
+  r.act({ t: "stopHistory" });
+  r.act({ t: "markRead", convId: "c" });
+  r.act({ t: "markRead", convId: "d" }); // known but not open
+  r.act({ t: "markRead", convId: "zzz" });
+  r.act({ t: "cancelAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "cancelAttachment", msgId: "m1", index: 5 }); // not shown
+  r.act({ t: "cancelAttachment", msgId: "other", index: 0 });
+  r.act({ t: "skipHistory", extra: 1 }); // invalid
+  assert.deepEqual(w.sent, [
+    { t: "skipHistory" }, { t: "stopHistory" }, { t: "markRead", convId: "c" },
+    { t: "cancelAttachment", msgId: "m1", index: 0 },
+  ]);
+  w.sent.length = 0;
+  w.emit({ t: "state", state: "link" });
+  r.act({ t: "skipHistory" });
+  r.act({ t: "markRead", convId: "c" });
+  assert.deepEqual(w.sent, []);
+});
+
+test("history_events_and_removed_messages_reach_the_renderer", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  const p = { t: "historyProgress", phase: "verifying", done: 0, total: 0, detail: null };
+  w.emit(p);
+  w.emit({ ...p, extra: "x" }); // dropped
+  w.emit({ t: "historyAction", action: "skip", ok: false });
+  w.emit({ t: "messageRemoved", convId: "c", messageId: "m1" });
+  assert.deepEqual(r.got.slice(-3), [p, { t: "historyAction", action: "skip", ok: false },
+    { t: "messageRemoved", convId: "c", messageId: "m1" }]);
+  // The removed message is no longer addressable.
+  w.sent.length = 0;
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "cancelAttachment", msgId: "m1", index: 0 });
+  assert.deepEqual(w.sent, []);
+  void env;
+});
+
+// ---- fix round 1 ----
+
+const setVisibility = (env, v) => Object.defineProperty(env.doc, "visibilityState", { value: v, configurable: true });
+
+test("skip_is_forwarded_only_while_the_history_waits", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  setVisibility(env, "visible");
+  r.act({ t: "skipHistory" }); // no history phase known
+  const hp = (phase) => ({ t: "historyProgress", phase, done: 0, total: 0, detail: null });
+  for (const phase of ["downloading", "verifying", "importing", "done", "failed"]) {
+    w.emit(hp(phase));
+    r.act({ t: "skipHistory" });
+  }
+  assert.deepEqual(w.sent, []);
+  w.emit(hp("waiting"));
+  r.act({ t: "skipHistory" });
+  assert.deepEqual(w.sent, [{ t: "skipHistory" }]);
+  // Stop goes on in any phase (the core keeps the state).
+  w.emit(hp("importing"));
+  r.act({ t: "stopHistory" });
+  assert.deepEqual(w.sent.at(-1), { t: "stopHistory" });
+});
+
+test("mark_read_needs_the_shell_page_visible", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  setVisibility(env, "hidden");
+  r.act({ t: "markRead", convId: "c" }); // the renderer claims it was seen
+  assert.deepEqual(w.sent, []);
+  setVisibility(env, "visible");
+  r.act({ t: "markRead", convId: "c" });
+  assert.deepEqual(w.sent, [{ t: "markRead", convId: "c" }]);
+});
+
+test("conversation_announced_mid_import_becomes_actionable", async () => {
+  // Worker -> shell: a conversation first announced by an import batch (not by the
+  // initial list) can be opened and written to.
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("live"));
+  r.act({ t: "openConversation", id: "imported" });
+  assert.deepEqual(w.sent, [], "unknown before the batch");
+  w.emit(convs("imported"));
+  r.act({ t: "openConversation", id: "imported" });
+  r.act({ t: "sendText", convId: "imported", text: "hi" });
+  r.act({ t: "setAutoKeep", convId: "imported", on: true });
+  assert.deepEqual(w.sent, [
+    { t: "openConversation", convId: "imported" },
+    { t: "sendText", convId: "imported", text: "hi" },
+    { t: "setAutoKeep", convId: "imported", on: true },
+  ]);
 });

@@ -411,6 +411,9 @@ Each entry lists the fact, what the design or plan assumed, and the impact.
 - Impact (history plan): add `backup5` when the user picks "Transfer message history"
   (and only if the import is implemented, otherwise the phone uploads for nothing),
   then the `transfer_archive` long-poll and the error cases.
+- **Implemented** (history import, 2026-12-10): the link screen's "Transfer message
+  history" checkbox (on by default) adds `backup5`; the `transfer_archive` wait,
+  download, verification and import run in the core with progress in the UI.
 
 ### D8. History archive: own format, media references are transit pointers (not text-only)
 
@@ -431,6 +434,9 @@ Each entry lists the fact, what the design or plan assumed, and the impact.
   plaintext group titles (2.4.6), so the import can fill `contact`/`profile`/`group`
   directly; (e) `ChatItem.expireStartDate`/`expiresInMs` feed the retention watermark and
   disappearing timers as the design wants.
+- **Implemented** (history import, 2026-12-10): archive reader, importer (names, groups,
+  messages, timers) and transit pointers; archive media without a locator open as
+  "Not available in transferred history" (code `unavailable`), distinct from expired (`gone`).
 
 ### D9. Padding: zero-padding check and exact-size bound
 

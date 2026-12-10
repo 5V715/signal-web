@@ -139,17 +139,60 @@ impl JsClient {
     }
 
     /// Link as a secondary device; `onUrl(url)` gets the QR URL. Resolves
-    /// once linked.
+    /// once linked. With `withHistory` the QR offers the phone's history
+    /// transfer (`backup5`); it then runs inside `connect` and reports
+    /// `{"type":"historyProgress",...}` events (see `historyStatus`).
     #[wasm_bindgen(js_name = startLinking)]
-    pub fn start_linking(&self, device_name: String, on_url: Function) -> Promise {
+    pub fn start_linking(
+        &self,
+        device_name: String,
+        with_history: bool,
+        on_url: Function,
+    ) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
             let cb = |url: &str| {
                 let _ = on_url.call1(&JsValue::NULL, &JsValue::from_str(url));
             };
-            core.start_linking(&device_name, &cb)
+            core.start_linking(&device_name, with_history, &cb)
                 .await
                 .map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// JSON `{"running": bool, "progress": null | {"phase", "done", "total",
+    /// "detail"}}`: whether a history transfer runs and its last progress in
+    /// this session.
+    #[wasm_bindgen(js_name = historyStatus)]
+    pub fn history_status(&self) -> Promise {
+        let status = self.core.history_status();
+        future_to_promise(async move {
+            let json = serde_json::to_string(&status)
+                .map_err(|e| js_err(CoreError::Protocol(e.to_string())))?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// End the history transfer and delete its vault state and key.
+    /// Resolves also when none runs; rejects when locked.
+    #[wasm_bindgen(js_name = skipHistory)]
+    pub fn skip_history(&self) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.skip_history().await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// Stop the history transfer of this session (wait, download,
+    /// verification or import) and keep its vault state and key: the next
+    /// unlock resumes it. Resolves also when none runs; rejects when locked.
+    #[wasm_bindgen(js_name = stopHistory)]
+    pub fn stop_history(&self) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.stop_history().await.map_err(js_err)?;
             Ok(JsValue::UNDEFINED)
         })
     }
@@ -205,7 +248,9 @@ impl JsClient {
     /// Decrypt attachment `index` of message `msgId` (fetching it if needed):
     /// resolves with `{ bytes: Uint8Array, contentType: string }`, a fresh
     /// copy the caller owns. Rejects with an `Error` whose message is exactly
-    /// one of `gone`, `network`, `damaged`, `tooLarge`, `notFound`.
+    /// one of `gone`, `network`, `damaged`, `tooLarge`, `notFound`,
+    /// `unavailable` (transferred history without its media), `cancelled`
+    /// (see `cancelAttachment`).
     #[wasm_bindgen(js_name = openAttachment)]
     pub fn open_attachment(&self, msg_id: String, index: u32) -> Promise {
         let core = self.core.clone();
@@ -233,7 +278,7 @@ impl JsClient {
     /// first if needed). Resolves once the copy is complete, or if it already
     /// was; emits `messageUpdated` with `kept: true`. Rejects with an `Error`
     /// whose message is exactly one of `gone`, `network`, `damaged`,
-    /// `tooLarge`, `notFound`, `capReached`.
+    /// `tooLarge`, `notFound`, `capReached`, `unavailable`, `cancelled`.
     #[wasm_bindgen(js_name = keepAttachment)]
     pub fn keep_attachment(&self, msg_id: String, index: u32) -> Promise {
         let core = self.core.clone();
@@ -243,6 +288,15 @@ impl JsClient {
                 .map_err(keep_err)?;
             Ok(JsValue::UNDEFINED)
         })
+    }
+
+    /// Cancel the open and keep of attachment `index` of message `msgId` in
+    /// progress: they reject with `cancelled`, a running download is dropped,
+    /// an open caches nothing and a keep deletes what it wrote. Does nothing
+    /// when none runs.
+    #[wasm_bindgen(js_name = cancelAttachment)]
+    pub fn cancel_attachment(&self, msg_id: String, index: u32) {
+        self.core.cancel_attachment(&msg_id, index);
     }
 
     /// Delete the kept copy of attachment `index` of message `msgId`; emits
@@ -291,6 +345,35 @@ impl JsClient {
             let mode = ThemeMode::parse(&mode)
                 .ok_or_else(|| JsValue::from(js_sys::Error::new("unknown theme")))?;
             core.set_theme(mode).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// The user saw conversation `convId`: mark its unread incoming messages
+    /// read (one vault commit, events to `connect`'s `onEvent`) and send a
+    /// read sync to our own devices; no read receipts to the senders.
+    /// Resolves also when nothing was unread; rejects when locked or not
+    /// linked.
+    #[wasm_bindgen(js_name = markConversationRead)]
+    pub fn mark_conversation_read(&self, conv_id: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.mark_conversation_read(&conv_id)
+                .await
+                .map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// Delete all signal-web data from the vault, then lock (the session
+    /// ends; pair again to link anew). Only proceeds when `confirm` is
+    /// exactly `"RESET"`; rejects otherwise (nothing changes), or when the
+    /// wipe failed (the session is locked anyway).
+    #[wasm_bindgen(js_name = resetData)]
+    pub fn reset_data(&self, confirm: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.reset_data(&confirm).await.map_err(js_err)?;
             Ok(JsValue::UNDEFINED)
         })
     }

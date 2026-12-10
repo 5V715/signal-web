@@ -77,7 +77,18 @@ export type RendererAction =
   | { t: "confirmSas" }
   /** Compare screen: the codes differ or the phone shows none ("Cancel"). */
   | { t: "cancelPairing" }
-  | { t: "startLinking"; deviceName?: string }
+  /** `withHistory`: the "Transfer message history" choice (absent: on). */
+  | { t: "startLinking"; deviceName?: string; withHistory?: boolean }
+  /** End the wait for the phone's history and drop the transfer (waiting phase only). */
+  | { t: "skipHistory" }
+  /** Stop the history work of this session; it continues after the next unlock. */
+  | { t: "stopHistory" }
+  /** Ask for the reset confirmation (a shell-owned dialog; nothing is deleted yet). */
+  | { t: "resetData" }
+  /** The open conversation was seen (opened, or new messages while it is visible). */
+  | { t: "markRead"; convId: string }
+  /** Cancel the open/keep of attachment `index` of message `msgId` in progress. */
+  | { t: "cancelAttachment"; msgId: string; index: number }
   | { t: "lock" }
   /** Show attachment `index` of message `msgId` (bytes come back as an "attachment" update). */
   | { t: "openAttachment"; msgId: string; index: number }
@@ -90,7 +101,12 @@ export type RendererAction =
   | { t: "setTheme"; mode: ThemeMode };
 
 /** Why an attachment could not be opened, kept or unkept (the core's error codes). */
-export type AttachmentCode = "gone" | "network" | "damaged" | "tooLarge" | "notFound" | "capReached";
+export type AttachmentCode =
+  | "gone" | "network" | "damaged" | "tooLarge" | "notFound" | "capReached"
+  /** Transferred history whose media the archive did not carry. */
+  | "unavailable"
+  /** The user cancelled the open or keep. */
+  | "cancelled";
 /** What the shell does with opened bytes: hand them to the renderer, or save them to a file itself. */
 export type AttachmentPurpose = "view" | "save";
 
@@ -112,6 +128,23 @@ export interface AttachmentBytes {
 }
 
 export type ErrorWhere = "link" | "send" | "core";
+
+/** Phase of the history transfer (core `HistoryPhase`). */
+export type HistoryPhase = "waiting" | "downloading" | "verifying" | "importing" | "done" | "failed";
+/** Why the transfer ended without an import (core `HistoryDetail`); null: network or storage. */
+export type HistoryDetail = "no_history" | "relink" | "expired" | "unverified" | "too_large" | "partial";
+/**
+ * History progress. `done`/`total` by phase: waiting 0 / the longest wait (ms);
+ * downloading bytes received / 0 (then the size twice); importing and done the
+ * messages / messages + items not shown.
+ */
+export interface HistoryProgress {
+  t: "historyProgress";
+  phase: HistoryPhase;
+  done: number;
+  total: number;
+  detail: HistoryDetail | null;
+}
 export type ErrorCode = "failed";
 
 export type ViewUpdate =
@@ -143,13 +176,21 @@ export type ViewUpdate =
   /** Bytes to display, only for a message of the conversation the renderer shows. */
   | AttachmentBytes
   | { t: "attachmentError"; msgId: string; index: number; code: AttachmentCode }
+  | HistoryProgress
+  /** A message was deleted (its disappearing timer ran out). */
+  | { t: "messageRemoved"; convId: string; messageId: string }
+  /** The answer to skipHistory / stopHistory: `ok` false means it did not happen. */
+  | { t: "historyAction"; action: "skip" | "stop"; ok: boolean }
   /** Automatic keeping stopped: the vault's media cap is reached. */
   | { t: "keepCapReached" }
   /** Shell-issued: the theme in effect. Sent on mount and on every change; never worker data. */
   | { t: "theme"; mode: ThemeMode };
 
-/** "unlinked": the primary removed this device; the local store was wiped. */
-export type Notice = "unlinked";
+/**
+ * "unlinked": the primary removed this device; the local store was wiped.
+ * "reset" / "resetFailed": the user's reset deleted the data / could not.
+ */
+export type Notice = "unlinked" | "reset" | "resetFailed";
 
 /** Who signed the running bundle: the owner (`release`) or CI with a throwaway key (`ci-ephemeral`). */
 /** Why an update was refused; see ViewUpdate "buildRefused". */
@@ -158,7 +199,7 @@ export type Channel = "release" | "ci-ephemeral";
 
 type Forwarded = Extract<ViewUpdate, {
   t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection" |
-    "attachmentError" | "keepCapReached";
+    "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "historyAction";
 }>;
 
 export type WorkerEvent =
@@ -166,6 +207,8 @@ export type WorkerEvent =
   | { t: "unlinked" }
   /** The theme choice of the open vault session (after unlock and after each change): light or dark. */
   | { t: "themeSetting"; setting: ThemeMode }
+  /** A reset ended the session: `ok` false if the wipe failed (locked anyway). */
+  | { t: "reset"; ok: boolean }
   /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
   | (AttachmentBytes & { purpose: AttachmentPurpose })
   | Forwarded;
@@ -174,7 +217,13 @@ export type ShellCommand =
   | { t: "pair" }
   | { t: "confirmSas" }
   | { t: "cancelPairing" }
-  | { t: "startLinking"; deviceName: string }
+  | { t: "startLinking"; deviceName: string; withHistory: boolean }
+  | { t: "skipHistory" }
+  | { t: "stopHistory" }
+  /** Only ever with the exact confirmation text the user typed. */
+  | { t: "resetData"; confirm: typeof RESET_CONFIRM }
+  | { t: "markRead"; convId: string }
+  | { t: "cancelAttachment"; msgId: string; index: number }
   | { t: "openConversation"; convId: string }
   | { t: "loadMore"; convId: string; before: number }
   | { t: "sendText"; convId: string; text: string }
@@ -184,6 +233,9 @@ export type ShellCommand =
   | { t: "unkeepAttachment"; msgId: string; index: number }
   | { t: "setAutoKeep"; convId: string; on: boolean }
   | { t: "setTheme"; mode: ThemeMode };
+
+/** What the user types to confirm a reset (core `RESET_CONFIRM`). */
+export const RESET_CONFIRM = "RESET";
 
 /** Size limits in UTF-16 code units / items. */
 export const LIMITS = Object.freeze({
@@ -286,9 +338,38 @@ const PAIR_PROGRESS = ["pairing", "awaitingApproval"] as const;
 const STATUSES = ["received", "sent", "delivered", "read", "failed"] as const;
 const WHERES = ["link", "send", "core"] as const;
 const CODES = ["failed"] as const;
-const NOTICES = ["unlinked"] as const;
+const NOTICES = ["unlinked", "reset", "resetFailed"] as const;
 const CHANNELS = ["release", "ci-ephemeral"] as const;
-const ATTACHMENT_CODES = ["gone", "network", "damaged", "tooLarge", "notFound", "capReached"] as const;
+const ATTACHMENT_CODES = [
+  "gone", "network", "damaged", "tooLarge", "notFound", "capReached", "unavailable", "cancelled",
+] as const;
+const HISTORY_PHASES = ["waiting", "downloading", "verifying", "importing", "done", "failed"] as const;
+const HISTORY_DETAILS = ["no_history", "relink", "expired", "unverified", "too_large", "partial"] as const;
+const HISTORY_ACTIONS = ["skip", "stop"] as const;
+
+/**
+ * Strict shape check for the messages added with the history import: the own keys
+ * of `o` are "t", every key of `keys` and any of `optional`; nothing else, no
+ * symbols, no accessors.
+ */
+function exactKeys(o: Rec, keys: readonly string[], optional: readonly string[] = []): boolean {
+  const own = Reflect.ownKeys(o);
+  const allowed = (k: string): boolean => k === "t" || keys.includes(k) || optional.includes(k);
+  if (!own.every((k) => typeof k === "string" && allowed(k) &&
+    "value" in (Object.getOwnPropertyDescriptor(o, k) as PropertyDescriptor))) return false;
+  return keys.every((k) => own.includes(k)) && own.includes("t");
+}
+
+function parseHistoryProgress(o: Rec): HistoryProgress | null {
+  if (!exactKeys(o, ["phase", "done", "total", "detail"])) return null;
+  const phase = oneOf(o, "phase", HISTORY_PHASES);
+  const done = ts(o, "done");
+  const total = ts(o, "total");
+  const d = own(o, "detail");
+  const detail = d === null ? null : oneOf(o, "detail", HISTORY_DETAILS);
+  if (phase === null || done === null || total === null || (d !== null && detail === null)) return null;
+  return { t: "historyProgress", phase, done, total, detail };
+}
 const PURPOSES = ["view", "save"] as const;
 const THEME_MODES = ["light", "dark"] as const;
 
@@ -459,6 +540,20 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
     }
     case "keepCapReached":
       return { t };
+    case "historyProgress":
+      return parseHistoryProgress(o);
+    case "messageRemoved": {
+      if (!exactKeys(o, ["convId", "messageId"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      const messageId = str(o, "messageId", LIMITS.id);
+      return convId && messageId ? { t, convId, messageId } : null;
+    }
+    case "historyAction": {
+      if (!exactKeys(o, ["action", "ok"])) return null;
+      const action = oneOf(o, "action", HISTORY_ACTIONS);
+      const ok = bool(o, "ok");
+      return action && ok !== null ? { t, action, ok } : null;
+    }
     default:
       return null;
   }
@@ -493,13 +588,35 @@ export function parseRendererAction(x: unknown): RendererAction | null {
     case "cancelPairing":
       return { t };
     case "startLinking": {
+      if (!exactKeys(o, [], ["deviceName", "withHistory"])) return null;
       const raw = own(o, "deviceName");
-      if (raw === undefined) return { t };
-      const deviceName = str(o, "deviceName", LIMITS.deviceName);
-      return deviceName ? { t, deviceName } : null;
+      const h = own(o, "withHistory");
+      if (h !== undefined && typeof h !== "boolean") return null;
+      const out: { t: "startLinking"; deviceName?: string; withHistory?: boolean } = { t };
+      if (raw !== undefined) {
+        const deviceName = str(o, "deviceName", LIMITS.deviceName);
+        if (!deviceName) return null;
+        out.deviceName = deviceName;
+      }
+      if (typeof h === "boolean") out.withHistory = h;
+      return out;
     }
     case "lock":
       return { t };
+    case "skipHistory":
+    case "stopHistory":
+    case "resetData":
+      return exactKeys(o, []) ? { t } : null;
+    case "markRead": {
+      if (!exactKeys(o, ["convId"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      return convId ? { t, convId } : null;
+    }
+    case "cancelAttachment": {
+      if (!exactKeys(o, ["msgId", "index"])) return null;
+      const ref = attRef(o);
+      return ref ? { t, msgId: ref.msgId, index: ref.index } : null;
+    }
     case "openAttachment":
     case "keepAttachment":
     case "unkeepAttachment":
@@ -522,6 +639,30 @@ export function parseRendererAction(x: unknown): RendererAction | null {
 }
 
 /** worker -> shell. Anything else is dropped (null). */
+/**
+ * The core's `historyImported` event (an import batch committed and changed these
+ * conversations), as the worker reads it: exactly `type` and `convIds` (own data
+ * properties), 1..LIMITS.messages ids of 1..LIMITS.id code units each. Anything
+ * else: null. It never crosses to the shell.
+ */
+export function parseCoreHistoryImported(x: unknown): string[] | null {
+  const o = rec(x);
+  if (!o) return null;
+  const keys = Reflect.ownKeys(o);
+  if (keys.length !== 2 || !keys.includes("type") || !keys.includes("convIds")) return null;
+  if (own(o, "type") !== "historyImported") return null;
+  const ids = own(o, "convIds");
+  if (!Array.isArray(ids) || ids.length < 1 || ids.length > LIMITS.messages) return null;
+  const out: string[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(ids, i);
+    const v: unknown = d && "value" in d ? d.value : undefined;
+    if (typeof v !== "string" || v.length < 1 || v.length > LIMITS.id) return null;
+    out.push(v);
+  }
+  return out;
+}
+
 export function parseWorkerEvent(x: unknown): WorkerEvent | null {
   const tg = tag(x);
   if (!tg) return null;
@@ -534,6 +675,11 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
   if (t === "themeSetting") {
     const setting = oneOf(o, "setting", THEME_MODES);
     return setting ? { t, setting } : null;
+  }
+  if (t === "reset") {
+    if (!exactKeys(o, ["ok"])) return null;
+    const ok = bool(o, "ok");
+    return ok === null ? null : { t, ok };
   }
   if (t === "attachment") {
     const a = parseAttachmentBytes(o);
@@ -587,8 +733,26 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
     case "cancelPairing":
       return { t };
     case "startLinking": {
+      if (!exactKeys(o, ["deviceName", "withHistory"])) return null;
       const deviceName = str(o, "deviceName", LIMITS.deviceName);
-      return deviceName ? { t, deviceName } : null;
+      const withHistory = bool(o, "withHistory");
+      return deviceName && withHistory !== null ? { t, deviceName, withHistory } : null;
+    }
+    case "skipHistory":
+    case "stopHistory":
+      return exactKeys(o, []) ? { t } : null;
+    case "resetData":
+      // Only the exact confirmation; the core checks it once more.
+      return exactKeys(o, ["confirm"]) && own(o, "confirm") === RESET_CONFIRM ? { t, confirm: RESET_CONFIRM } : null;
+    case "markRead": {
+      if (!exactKeys(o, ["convId"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      return convId ? { t, convId } : null;
+    }
+    case "cancelAttachment": {
+      if (!exactKeys(o, ["msgId", "index"])) return null;
+      const ref = attRef(o);
+      return ref ? { t, msgId: ref.msgId, index: ref.index } : null;
     }
     case "openConversation": {
       const convId = str(o, "convId", LIMITS.id);

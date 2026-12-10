@@ -156,7 +156,10 @@ async fn link_vault(e: &Env, client: &VC) -> Phone {
     let on_url = |u: &str| {
         tx.unbounded_send(phone.envelope_for(u)).unwrap();
     };
-    client.start_linking("My Browser", &on_url).await.unwrap();
+    client
+        .start_linking("My Browser", false, &on_url)
+        .await
+        .unwrap();
     phone
 }
 

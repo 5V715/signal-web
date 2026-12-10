@@ -4,7 +4,8 @@
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, parseConversation, parseMessage, parseShellCommand, parseWorkerEvent,
+  LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, parseConversation, parseCoreHistoryImported, parseMessage,
+  parseShellCommand, parseWorkerEvent,
   type AttachmentCode, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
   type WorkerEvent,
 } from "./protocol.js";
@@ -12,7 +13,7 @@ import {
 /** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
 export interface CoreClient {
   isLinked(): Promise<boolean>;
-  startLinking(deviceName: string, onUrl: (url: string) => void): Promise<void>;
+  startLinking(deviceName: string, withHistory: boolean, onUrl: (url: string) => void): Promise<void>;
   connect(onEvent: (json: string) => void): Promise<void>;
   conversations(): Promise<string>;
   messages(convId: string, beforeTs: number, limit: number): Promise<string>;
@@ -38,6 +39,16 @@ export interface CoreClient {
   getTheme(): Promise<string>;
   /** Store the theme choice in the vault. */
   setTheme(mode: ThemeMode): Promise<void>;
+  /** End the history transfer and delete its state; rejects when locked (or racing a lock). */
+  skipHistory(): Promise<void>;
+  /** Stop this session's history work, keeping its state for the next unlock. */
+  stopHistory(): Promise<void>;
+  /** Mark the conversation's unread incoming messages read (+ read sync to own devices). */
+  markConversationRead(convId: string): Promise<void>;
+  /** Cancel the open/keep of an attachment in progress (they reject with "cancelled"). */
+  cancelAttachment(msgId: string, index: number): void;
+  /** Delete all signal-web data in the vault, then lock; only for exactly "RESET". */
+  resetData(confirm: string): Promise<void>;
   free?(): void;
 }
 
@@ -84,7 +95,9 @@ function errMessage(e: unknown): string {
   return m.slice(0, LIMITS.message);
 }
 
-const ATTACHMENT_CODES: readonly string[] = ["gone", "network", "damaged", "tooLarge", "notFound", "capReached"];
+const ATTACHMENT_CODES: readonly string[] = [
+  "gone", "network", "damaged", "tooLarge", "notFound", "capReached", "unavailable", "cancelled",
+];
 
 /**
  * Core rejection -> attachment error code. Anything else (core text, a panic) never
@@ -175,6 +188,9 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
 
+  /** The conversation the shell last opened, in generation `gen` (its messages reload after an import batch). */
+  let openConv: { id: string; gen: number } | null = null;
+
   /** The theme choice of the open session, as last reported (dark when none). */
   let themeSetting: ThemeMode = "dark";
   /** Bumped by every setTheme: a read that started before one is stale. */
@@ -245,6 +261,23 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "keepCapReached":
         post({ t: "keepCapReached" });
         return;
+      case "historyProgress":
+        // Fixed fields only; the parser drops anything else.
+        post({ t: "historyProgress", phase: e.phase, done: e.done, total: e.total, detail: e.detail } as WorkerEvent);
+        return;
+      case "messageRemoved":
+        post({ t: "messageRemoved", convId: e.convId, messageId: e.messageId } as WorkerEvent);
+        return;
+      case "historyImported": {
+        // An import batch changed these conversations (each also came as
+        // conversationUpdated): reload the open one's latest page.
+        const ids = parseCoreHistoryImported(e);
+        const open = openConv;
+        const c = client;
+        if (!ids || !c || !open || open.gen !== gen || !ids.includes(open.id)) return;
+        void reloadOpen(c, gen, open.id);
+        return;
+      }
       case "unlinked": {
         // The core wiped the local store.
         const c = client;
@@ -256,6 +289,19 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         return; // decryptionError and future events: nothing to show in M1
     }
   };
+
+  /**
+   * The latest page of the open conversation `convId` again, merged into the view as
+   * older history (no scroll jump, not taken as new messages to mark read).
+   */
+  async function reloadOpen(c: CoreClient, gen: number, convId: string): Promise<void> {
+    try {
+      const raw = parseJson(await c.messages(convId, Number.NaN, PAGE_SIZE));
+      if (gen === generation && openConv?.id === convId) postMessages(convId, raw, false);
+    } catch (e) {
+      if (gen === generation) fail("core", e);
+    }
+  }
 
   async function loadConversations(c: CoreClient, gen: number): Promise<void> {
     const raw = parseJson(await c.conversations());
@@ -438,7 +484,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         linkingGen = gen;
         post({ t: "linkStatus", status: "waiting" });
         try {
-          await c.startLinking(cmd.deviceName, (url) => {
+          await c.startLinking(cmd.deviceName, cmd.withHistory, (url) => {
             core.qrMatrix(url).then(
               (q) => { if (gen === generation) post({ t: "qr", size: q.size, modules: qrRows(q.size, q.modules) }); },
               (e) => { if (gen === generation) fail("link", e); },
@@ -461,6 +507,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const c = client;
         if (!c) return;
         const gen = generation;
+        if (cmd.t === "openConversation") openConv = { id: cmd.convId, gen };
         const before = cmd.t === "loadMore" ? cmd.before : Number.NaN;
         try {
           const raw = parseJson(await c.messages(cmd.convId, before, PAGE_SIZE));
@@ -535,6 +582,57 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           fail("core", e);
         }
         post({ t: "themeSetting", setting: themeSetting });
+        return;
+      }
+      case "skipHistory":
+      case "stopHistory": {
+        const c = client;
+        const action = cmd.t === "skipHistory" ? "skip" : "stop";
+        if (!c) {
+          post({ t: "historyAction", action, ok: false });
+          return;
+        }
+        const gen = generation;
+        let ok = true;
+        try {
+          // A skip can race a lock and fail: the UI shows that, it never assumes success.
+          await (cmd.t === "skipHistory" ? c.skipHistory() : c.stopHistory());
+        } catch {
+          ok = false;
+        }
+        if (gen === generation) post({ t: "historyAction", action, ok });
+        return;
+      }
+      case "markRead": {
+        const c = client;
+        if (!c) return;
+        // Best effort: the next open or message tries again.
+        await c.markConversationRead(cmd.convId).catch(() => {});
+        return;
+      }
+      case "cancelAttachment": {
+        const c = client;
+        if (!c) return;
+        try {
+          c.cancelAttachment(cmd.msgId, cmd.index);
+        } catch {
+          // Nothing ran: nothing to cancel.
+        }
+        return;
+      }
+      case "resetData": {
+        const c = client;
+        if (!c) return;
+        let ok = true;
+        try {
+          await c.resetData(cmd.confirm);
+        } catch {
+          ok = false;
+        }
+        // The core locked the session (its vault session may already have
+        // reported "closed"): the outcome, then back to the pair screen.
+        post({ t: "reset", ok });
+        if (client === c) await dropClient(c, "locked");
         return;
       }
       case "lock": {

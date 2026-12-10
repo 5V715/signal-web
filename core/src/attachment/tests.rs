@@ -19,8 +19,9 @@ fn ciphertext_len(p: usize) -> usize {
     16 + (p / 16 + 1) * 16 + 32
 }
 
-/// Test-only encryptor written from fact sheet 1.3/1.4. Returns (blob, key, digest).
-fn encrypt_with(plain: &[u8], padding_byte: u8) -> (Vec<u8>, [u8; 64], Vec<u8>) {
+/// Test-only encryptor written from fact sheet 1.3/1.4. Returns (blob, key,
+/// encrypted digest).
+fn encrypt_with(plain: &[u8], padding_byte: u8) -> (Vec<u8>, [u8; 64], Integrity) {
     let mut key = [0u8; 64];
     let mut iv = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut key);
@@ -34,11 +35,11 @@ fn encrypt_with(plain: &[u8], padding_byte: u8) -> (Vec<u8>, [u8; 64], Vec<u8>) 
     let mut mac = Hmac::<Sha256>::new_from_slice(&key[32..]).unwrap();
     mac.update(&blob);
     blob.extend_from_slice(&mac.finalize().into_bytes());
-    let digest = Sha256::digest(&blob).to_vec();
+    let digest = Integrity::EncryptedDigest(Sha256::digest(&blob).to_vec());
     (blob, key, digest)
 }
 
-pub(crate) fn encrypt(plain: &[u8]) -> (Vec<u8>, [u8; 64], Vec<u8>) {
+pub(crate) fn encrypt(plain: &[u8]) -> (Vec<u8>, [u8; 64], Integrity) {
     encrypt_with(plain, 0)
 }
 
@@ -81,15 +82,77 @@ fn padding_bytes_are_ignored() {
 
 #[test]
 fn wrong_digest_is_damaged() {
-    let (blob, key, mut digest) = encrypt(&sample(1000));
+    let (blob, key, _) = encrypt(&sample(1000));
+    let mut digest = Sha256::digest(&blob).to_vec();
     digest[0] ^= 1;
     assert_eq!(
-        decrypt_attachment(&blob, &key, &digest, 1000).unwrap_err(),
+        decrypt_attachment(&blob, &key, &ed(&digest), 1000).unwrap_err(),
         AttachmentError::Damaged
     );
     // Wrong-length digest too.
     assert_eq!(
-        decrypt_attachment(&blob, &key, &digest[..31], 1000).unwrap_err(),
+        decrypt_attachment(&blob, &key, &ed(&digest[..31]), 1000).unwrap_err(),
+        AttachmentError::Damaged
+    );
+}
+
+fn ed(digest: &[u8]) -> Integrity {
+    Integrity::EncryptedDigest(digest.to_vec())
+}
+
+fn ph(plain: &[u8]) -> Integrity {
+    Integrity::PlaintextHash(Sha256::digest(plain).to_vec())
+}
+
+#[test]
+fn plaintext_hash_attachment_verifies() {
+    for n in [0usize, 1, 1000, 70_000] {
+        let plain = sample(n);
+        let (blob, key, _) = encrypt(&plain);
+        // No encrypted digest at all: only MAC + plaintext hash.
+        let out = decrypt_attachment(&blob, &key, &ph(&plain), n as u32).unwrap();
+        assert_eq!(&out[..], &plain[..], "size {n}");
+    }
+    // The hash covers the `size` bytes returned, not the padding.
+    let plain = sample(1000);
+    let (blob, key, _) = encrypt_with(&plain, 0xAB);
+    let out = decrypt_attachment(&blob, &key, &ph(&plain), 1000).unwrap();
+    assert_eq!(&out[..], &plain[..]);
+}
+
+#[test]
+fn plaintext_hash_mismatch_rejected() {
+    let plain = sample(1000);
+    let (blob, key, _) = encrypt(&plain);
+    let mut other = plain.clone();
+    other[999] ^= 1;
+    assert_eq!(
+        decrypt_attachment(&blob, &key, &ph(&other), 1000).unwrap_err(),
+        AttachmentError::Damaged
+    );
+    // A hash of the padded plaintext is not the plaintext hash.
+    let mut padded_plain = plain.clone();
+    padded_plain.resize(1020, 0);
+    assert_eq!(
+        decrypt_attachment(&blob, &key, &ph(&padded_plain), 1000).unwrap_err(),
+        AttachmentError::Damaged
+    );
+    // Wrong length, and the blob's digest given as a plaintext hash.
+    let mut short = Sha256::digest(&plain).to_vec();
+    short.pop();
+    for bad in [short, Sha256::digest(&blob).to_vec(), vec![]] {
+        assert_eq!(
+            decrypt_attachment(&blob, &key, &Integrity::PlaintextHash(bad), 1000).unwrap_err(),
+            AttachmentError::Damaged
+        );
+    }
+    // The MAC is still checked first: a tampered blob fails even with the
+    // right plaintext hash.
+    let mut tampered = blob.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert_eq!(
+        decrypt_attachment(&tampered, &key, &ph(&plain), 1000).unwrap_err(),
         AttachmentError::Damaged
     );
 }
@@ -100,7 +163,7 @@ fn flipped_mac_is_damaged() {
     let last = blob.len() - 1;
     blob[last] ^= 1;
     // Digest recomputed so only the MAC check can fail.
-    let digest = Sha256::digest(&blob).to_vec();
+    let digest = ed(&Sha256::digest(&blob));
     assert_eq!(
         decrypt_attachment(&blob, &key, &digest, 1000).unwrap_err(),
         AttachmentError::Damaged
@@ -111,7 +174,7 @@ fn flipped_mac_is_damaged() {
 fn flipped_ciphertext_is_damaged() {
     let (mut blob, key, _) = encrypt(&sample(1000));
     blob[20] ^= 1;
-    let digest = Sha256::digest(&blob).to_vec();
+    let digest = ed(&Sha256::digest(&blob));
     assert_eq!(
         decrypt_attachment(&blob, &key, &digest, 1000).unwrap_err(),
         AttachmentError::Damaged
@@ -133,7 +196,7 @@ fn truncated_ciphertext_is_damaged() {
     let (blob, key, _) = encrypt(&sample(1000));
     for cut in [1usize, 16, 40] {
         let short = &blob[..blob.len() - cut];
-        let digest = Sha256::digest(short).to_vec();
+        let digest = ed(&Sha256::digest(short));
         assert_eq!(
             decrypt_attachment(short, &key, &digest, 1000).unwrap_err(),
             AttachmentError::Damaged,
@@ -141,7 +204,7 @@ fn truncated_ciphertext_is_damaged() {
         );
     }
     assert_eq!(
-        decrypt_attachment(&[], &key, &[0; 32], 0).unwrap_err(),
+        decrypt_attachment(&[], &key, &ed(&[0; 32]), 0).unwrap_err(),
         AttachmentError::Damaged
     );
 }
@@ -169,7 +232,7 @@ fn invalid_pkcs7_is_damaged() {
     let mut mac = Hmac::<Sha256>::new_from_slice(&key[32..]).unwrap();
     mac.update(&blob);
     blob.extend_from_slice(&mac.finalize().into_bytes());
-    let digest = Sha256::digest(&blob).to_vec();
+    let digest = ed(&Sha256::digest(&blob));
     assert_eq!(
         decrypt_attachment(&blob, &key, &digest, 10).unwrap_err(),
         AttachmentError::Damaged
@@ -192,7 +255,7 @@ fn oversized_blob_is_too_large() {
     let key = [0u8; 64];
     let blob = vec![0u8; max_ciphertext_len(MAX_ATTACHMENT_BYTES) as usize + 1];
     assert_eq!(
-        decrypt_attachment(&blob, &key, &[0; 32], 1000).unwrap_err(),
+        decrypt_attachment(&blob, &key, &ed(&[0; 32]), 1000).unwrap_err(),
         AttachmentError::TooLarge
     );
 }
