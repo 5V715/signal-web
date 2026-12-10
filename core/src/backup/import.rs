@@ -20,6 +20,21 @@
 //! only ever written together with its `next_frame`, so a redone batch
 //! counts exactly as the first try did.
 //!
+//! # Unread counts
+//!
+//! An imported unread message and its `+1` on the conversation's `unread`
+//! are written under the receiver's commit gate (as the live receiver
+//! handles one envelope), so no commit can make the message durable without
+//! its count, or the count without the message. A redone batch finds the
+//! message stored and never counts it again: after a crash at any point,
+//! `unread` matches the stored unread messages, as on the live path.
+//!
+//! # Events
+//!
+//! After every committed batch the vault is told which conversations the
+//! batch touched (created, new messages, names or timer changed), so the
+//! client can show them at once ([`ImportVault::after_batch`]).
+//!
 //! # Idempotence
 //!
 //! Messages, `msgidx` entries and conversations are put-if-absent: a message
@@ -46,7 +61,7 @@
 //! fields as on the live receive path). Nothing here logs, and no error
 //! carries archive content.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use async_trait::async_trait;
 use futures::lock::Mutex;
@@ -85,15 +100,20 @@ pub trait ImportVault {
     /// The receiver's lock around read-modify-write of shared records; held
     /// only around such updates, never across [`Self::commit`].
     fn persist_lock(&self) -> &Mutex<()>;
+    /// The receiver's commit gate: while it is held no commit can start, so
+    /// writes made under it become durable together. Taken before
+    /// [`Self::persist_lock`], never across [`Self::commit`].
+    fn commit_gate(&self) -> &Mutex<()>;
     /// Make the buffered writes durable (a vault commit, through the
     /// receiver's commit gate).
     async fn commit(&self) -> Result<(), CoreError>;
     /// Called once per frame: lets a single-threaded executor run other
     /// work now and then (the implementation decides how often).
     async fn pause(&self);
-    /// Called after each committed batch (the last one included): the live
-    /// client sweeps expired messages here.
-    async fn after_batch(&self) {}
+    /// Called after each committed batch (`last`: the final one) with the
+    /// conversations the batch touched: the live client reports them to the
+    /// UI and sweeps expired messages here.
+    async fn after_batch(&self, _touched: &[String], _last: bool) {}
 }
 
 /// What an archive recipient id stands for.
@@ -147,9 +167,9 @@ struct Importer<'a, V: ImportVault> {
     chats: HashMap<u64, ChatTarget>,
     /// Newest message ts per conversation in the current batch.
     last_ts: HashMap<String, u64>,
-    /// Incoming messages the archive marks unread, written in the current
-    /// batch, per conversation (added to `unread`).
-    unread: HashMap<String, u32>,
+    /// Conversations the current batch created or changed (messages, names,
+    /// timer).
+    touched: BTreeSet<String>,
 }
 
 fn archive_err(e: BackupError) -> CoreError {
@@ -183,7 +203,7 @@ pub async fn import<V: ImportVault>(
         peers: HashMap::new(),
         chats: HashMap::new(),
         last_ts: HashMap::new(),
-        unread: HashMap::new(),
+        touched: BTreeSet::new(),
     };
     let mut pending = 0usize;
     for next in frames {
@@ -218,19 +238,19 @@ pub async fn import<V: ImportVault>(
         }
         if pending >= IMPORT_BATCH {
             state.next_frame = index + 1;
-            im.finish_batch().await?;
+            let touched = im.finish_batch().await?;
             save_state(vault.store(), state).await?;
             vault.commit().await?;
             pending = 0;
             let (done, total) = progress(&state.counters);
             on_progress(done, total);
-            vault.after_batch().await;
+            vault.after_batch(&touched, false).await;
         }
     }
-    im.finish_batch().await?;
+    let touched = im.finish_batch().await?;
     clear_state(vault.store()).await?;
     vault.commit().await?;
-    vault.after_batch().await;
+    vault.after_batch(&touched, true).await;
     Ok(state.counters)
 }
 
@@ -278,8 +298,8 @@ impl<V: ImportVault> Importer<'_, V> {
             Some(Destination::Contact(c)) => match aci_of(&c) {
                 Some(aci) => {
                     let aci = aci.service_id_string();
-                    if write {
-                        self.merge_contact(&aci, &c).await?;
+                    if write && self.merge_contact(&aci, &c).await? {
+                        self.touched.insert(aci.clone());
                     }
                     (Peer::Contact(aci), Outcome::Name)
                 }
@@ -293,8 +313,8 @@ impl<V: ImportVault> Importer<'_, V> {
                     return Ok(Outcome::Invalid);
                 };
                 let id = group_conversation_id(&master_key);
-                if write {
-                    self.merge_group(&id, master_key, group_title(&g)).await?;
+                if write && self.merge_group(&id, master_key, group_title(&g)).await? {
+                    self.touched.insert(id.clone());
                 }
                 (Peer::Group(id), Outcome::Name)
             }
@@ -306,12 +326,13 @@ impl<V: ImportVault> Importer<'_, V> {
         Ok(outcome)
     }
 
-    async fn merge_contact(&self, aci: &str, c: &proto::Contact) -> Result<(), CoreError> {
+    /// Merge the archive's names into `contact/<aci>`; `true` if written.
+    async fn merge_contact(&self, aci: &str, c: &proto::Contact) -> Result<bool, CoreError> {
         let _p = self.vault.persist_lock().lock().await;
         // A record we cannot read (newer version, damaged) is left alone,
         // as titles treat it: names never block the import.
         let Ok(existing) = get_contact(self.store(), aci).await else {
-            return Ok(());
+            return Ok(false);
         };
         let mut merged = existing.clone().unwrap_or_default();
         let nickname = c.nickname.as_ref();
@@ -344,19 +365,22 @@ impl<V: ImportVault> Importer<'_, V> {
         // one with oversized archive values) is not rewritten.
         if existing.as_ref().map(bounded_contact) != Some(bounded_contact(&merged)) {
             put_contact(self.store(), aci, &merged).await?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
+    /// Merge the archive's title and key into `group/<id>`; `true` if
+    /// written.
     async fn merge_group(
         &self,
         id: &str,
         master_key: [u8; 32],
         title: Option<&str>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         let _p = self.vault.persist_lock().lock().await;
         let Ok(existing) = get_group(self.store(), id).await else {
-            return Ok(());
+            return Ok(false);
         };
         let mut merged = existing.clone().unwrap_or(GroupInfo {
             title: None,
@@ -366,8 +390,9 @@ impl<V: ImportVault> Importer<'_, V> {
         let bounded = |g: &GroupInfo| g.title.as_deref().map(names::bound);
         if existing.as_ref().map(bounded) != Some(bounded(&merged)) {
             put_group(self.store(), &merged).await?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn chat(&mut self, c: &proto::Chat, write: bool) -> Result<Outcome, CoreError> {
@@ -399,9 +424,12 @@ impl<V: ImportVault> Importer<'_, V> {
         };
         let outcome = match &target {
             ChatTarget::Conv { id, kind, .. } => {
-                if write {
-                    self.create_conversation(id, *kind, c.expiration_timer_ms)
-                        .await?;
+                if write
+                    && self
+                        .create_conversation(id, *kind, c.expiration_timer_ms)
+                        .await?
+                {
+                    self.touched.insert(id.clone());
                 }
                 Outcome::Conversation
             }
@@ -414,12 +442,13 @@ impl<V: ImportVault> Importer<'_, V> {
     /// Store the conversation if it does not exist yet (its `title` is the
     /// fallback; the UI computes the shown one from the name records), with
     /// the chat's disappearing timer (`expirationTimerMs`, whole seconds).
+    /// `true` if the conversation was written (created or timer adopted).
     async fn create_conversation(
         &self,
         id: &str,
         kind: ConversationKind,
         expiration_timer_ms: Option<u64>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         let expire_timer_s = expiration_timer_ms
             .map(|ms| u32::try_from(ms / 1000).unwrap_or(u32::MAX))
             .filter(|s| *s > 0);
@@ -458,9 +487,10 @@ impl<V: ImportVault> Importer<'_, V> {
             {
                 conv.expire_timer_s = expire_timer_s;
                 put_conversation(self.store(), &conv).await?;
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(written)
     }
 
     async fn chat_item(&mut self, ci: proto::ChatItem) -> Result<Outcome, CoreError> {
@@ -550,6 +580,10 @@ impl<V: ImportVault> Importer<'_, V> {
             expires_in_ms,
             expires_at,
         };
+        // One message and its unread count become durable together: no
+        // commit (live or ours) starts while the gate is held, as while the
+        // live receiver handles an envelope.
+        let _gate = self.vault.commit_gate().lock().await;
         // As the live path: index first, message last (its presence means
         // "stored"). Both put-if-absent: a stored message is never replaced.
         self.store()
@@ -572,8 +606,16 @@ impl<V: ImportVault> Importer<'_, V> {
                 .await?;
             // Unread on the phone: counted, so opening the chat marks it
             // read here (and syncs that). Read ones are imported as Read.
+            // Counted with the write, under the same gate (module docs).
             if written && !message.outgoing && message.status == MessageStatus::Received {
-                *self.unread.entry(conv_id.clone()).or_insert(0) += 1;
+                let _p = self.vault.persist_lock().lock().await;
+                if let Some(mut c) = get_conversation(self.store(), &conv_id).await? {
+                    c.unread = c.unread.saturating_add(1);
+                    put_conversation(self.store(), &c).await?;
+                }
+            }
+            if written {
+                self.touched.insert(conv_id.clone());
             }
         }
         let ts = self.last_ts.entry(conv_id).or_insert(0);
@@ -581,30 +623,24 @@ impl<V: ImportVault> Importer<'_, V> {
         Ok(Outcome::Message)
     }
 
-    /// Raise `last_ts` of the conversations this batch wrote to, and add
-    /// the unread incoming messages it wrote to their `unread`.
-    async fn finish_batch(&mut self) -> Result<(), CoreError> {
-        let mut updates: HashMap<String, (u64, u32)> = HashMap::new();
-        for (id, ts) in self.last_ts.drain() {
-            updates.entry(id).or_default().0 = ts;
-        }
-        for (id, n) in self.unread.drain() {
-            updates.entry(id).or_default().1 = n;
-        }
-        if updates.is_empty() {
-            return Ok(());
-        }
-        let _p = self.vault.persist_lock().lock().await;
-        for (id, (ts, unread)) in updates {
-            if let Some(mut c) = get_conversation(self.store(), &id).await?
-                && (c.last_ts < ts || unread > 0)
-            {
-                c.last_ts = c.last_ts.max(ts);
-                c.unread = c.unread.saturating_add(unread);
-                put_conversation(self.store(), &c).await?;
+    /// Raise `last_ts` of the conversations this batch wrote to. Returns
+    /// the conversations the batch touched (sorted), and starts the next
+    /// batch's set.
+    async fn finish_batch(&mut self) -> Result<Vec<String>, CoreError> {
+        let updates: Vec<(String, u64)> = self.last_ts.drain().collect();
+        if !updates.is_empty() {
+            let _p = self.vault.persist_lock().lock().await;
+            for (id, ts) in updates {
+                if let Some(mut c) = get_conversation(self.store(), &id).await?
+                    && c.last_ts < ts
+                {
+                    c.last_ts = ts;
+                    put_conversation(self.store(), &c).await?;
+                    self.touched.insert(id);
+                }
             }
         }
-        Ok(())
+        Ok(std::mem::take(&mut self.touched).into_iter().collect())
     }
 }
 

@@ -4031,3 +4031,73 @@ fn unfetchable_stored_locator_ends_unverified_not_paused() {
     assert!(e.world.cdn_paths.borrow().is_empty(), "nothing fetched");
     pool.run_until(client.lock());
 }
+
+// --- Final review fixes ---
+
+/// C1: every committed import batch reports its conversations to the UI
+/// (`conversationUpdated`, titled, then `historyImported`), before `done`:
+/// imported chats show (and can be opened) without a new unlock.
+#[test]
+fn import_emits_conversations_per_batch() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let mut frames = fx::header();
+    // More than one batch of Bob's messages.
+    for i in 0..300 {
+        frames.push(fx::from_bob(T0 - 10_000 + i, "imported"));
+    }
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    let bob = fx::sid(fx::BOB);
+    let ev = events.borrow().clone();
+    let done_at = ev
+        .iter()
+        .position(|e| e["type"] == "historyProgress" && e["phase"] == "done")
+        .expect("done");
+    let imported: Vec<usize> = ev
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e["type"] == "historyImported")
+        .map(|(i, _)| i)
+        .collect();
+    // 300 messages + names + chats: two batches, both touching Bob.
+    assert_eq!(imported.len(), 2, "{ev:?}");
+    for &i in &imported {
+        assert!(i < done_at);
+        let ids = ev[i]["convIds"].as_array().unwrap();
+        assert!(ids.contains(&json!(bob)), "{ids:?}");
+        // Each id was reported as a (titled) conversation just before.
+        for id in ids {
+            assert!(
+                ev[..i]
+                    .iter()
+                    .rev()
+                    .take(ids.len())
+                    .any(|e| e["type"] == "conversationUpdated" && e["conversation"]["id"] == *id),
+                "{id} before historyImported"
+            );
+        }
+    }
+    let first = imported[0];
+    let bob_conv = ev[..first]
+        .iter()
+        .rfind(|e| e["type"] == "conversationUpdated" && e["conversation"]["id"] == json!(bob))
+        .unwrap();
+    assert_eq!(bob_conv["conversation"]["title"], "Bob");
+    // The first batch was reported while the import still ran.
+    assert!(
+        ev[..first]
+            .iter()
+            .any(|e| e["type"] == "historyProgress" && e["phase"] == "importing")
+    );
+    pool.run_until(client.lock());
+}

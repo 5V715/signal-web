@@ -170,7 +170,9 @@ use crate::model::{
     MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView, ThemeMode, ThemeRecord,
 };
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
-use crate::receive::{Receiver, find_message, list_messages, list_titled_conversations, titled};
+use crate::receive::{
+    Receiver, find_message, get_conversation, list_messages, list_titled_conversations, titled,
+};
 use crate::send::{Requester, Sender};
 use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
@@ -905,13 +907,20 @@ where
     fn persist_lock(&self) -> &futures::lock::Mutex<()> {
         self.session.receiver.persist_lock()
     }
+    fn commit_gate(&self) -> &futures::lock::Mutex<()> {
+        self.session.receiver.commit_gate()
+    }
     async fn commit(&self) -> Result<(), CoreError> {
         self.session.receiver.commit().await
     }
     async fn pause(&self) {
         self.pacer.pause().await;
     }
-    async fn after_batch(&self) {
+    async fn after_batch(&self, touched: &[String], _last: bool) {
+        // Show the batch's conversations now, not at the next unlock.
+        self.inner
+            .report_imported(&self.session.store, touched)
+            .await;
         // Never waits for a keep in progress (the periodic sweep catches
         // up); failures are retried by the next sweep.
         let _ = self.inner.sweep_once(self.session, false).await;
@@ -2683,6 +2692,32 @@ where
             {
                 return;
             }
+        }
+    }
+
+    /// Emit [`Event::ConversationUpdated`] (titled) for each conversation an
+    /// import batch touched that exists, then one [`Event::HistoryImported`]
+    /// naming them. Called after the batch's commit.
+    async fn report_imported(&self, store: &EncryptedStore<B>, touched: &[String]) {
+        let sink = self.sink.borrow().clone();
+        let Some(sink) = sink else {
+            return;
+        };
+        let mut shown = Vec::with_capacity(touched.len());
+        for id in touched {
+            // Unreadable or missing (a contact without a chat): nothing to show.
+            if let Ok(Some(c)) = get_conversation(store, id).await {
+                emit(
+                    &sink,
+                    &Event::ConversationUpdated {
+                        conversation: titled(store, c).await,
+                    },
+                );
+                shown.push(id.clone());
+            }
+        }
+        if !shown.is_empty() {
+            emit(&sink, &Event::HistoryImported { conv_ids: shown });
         }
     }
 

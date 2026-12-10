@@ -46,6 +46,14 @@ struct Staged {
     /// Keys of every effective write (put, put-if-absent that wrote,
     /// delete), in order.
     writes: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// When set, a "live" commit lands right after every write unless this
+    /// gate (the receiver's commit gate) is held: the worst interleaving of
+    /// the live receiver's commits with the importer's writes.
+    live_gate: Rc<RefCell<Option<Rc<Mutex<()>>>>>,
+    /// The session dies at this (1-based) `put`/`delete`, which is lost
+    /// with everything staged.
+    crash_at_write: Rc<Cell<Option<usize>>>,
+    write_calls: Rc<Cell<usize>>,
 }
 
 impl Staged {
@@ -55,6 +63,53 @@ impl Staged {
             committed: self.committed.clone(),
             ..Self::default()
         }
+    }
+
+    /// A commit of everything staged (as `flush`, without awaiting).
+    fn commit_now(&self) -> Result<(), CoreError> {
+        self.alive()?;
+        let n = self.commits.get() + 1;
+        self.commits.set(n);
+        let staged = std::mem::take(&mut *self.staged.borrow_mut());
+        if self.fail_commit.get() == Some(n) {
+            self.dead.set(true);
+            return Err(CoreError::Storage("injected commit failure".into()));
+        }
+        let mut c = self.committed.borrow_mut();
+        for (k, v) in staged {
+            match v {
+                Some(v) => c.insert(k, v),
+                None => c.remove(&k),
+            };
+        }
+        Ok(())
+    }
+
+    /// Count a write; at the crash point the session dies (an error).
+    fn write_point(&self) -> Result<(), CoreError> {
+        let n = self.write_calls.get() + 1;
+        self.write_calls.set(n);
+        if self.crash_at_write.get() == Some(n) {
+            self.crash();
+            return Err(CoreError::Storage("crashed".into()));
+        }
+        Ok(())
+    }
+
+    /// A live commit after a write, if the commit gate is free.
+    fn maybe_live_commit(&self) {
+        let gate = self.live_gate.borrow().clone();
+        if let Some(gate) = gate
+            && let Some(_g) = gate.try_lock()
+        {
+            self.commit_now().unwrap();
+        }
+    }
+
+    /// The session dies now: what is staged is lost.
+    fn crash(&self) {
+        self.staged.borrow_mut().clear();
+        self.dead.set(true);
     }
 
     fn current(&self, k: &[u8]) -> Option<Vec<u8>> {
@@ -102,10 +157,12 @@ impl KvBackend for Staged {
     }
     async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
         self.alive()?;
+        self.write_point()?;
         self.writes.borrow_mut().push(k.to_vec());
         self.staged
             .borrow_mut()
             .insert(k.to_vec(), Some(v.to_vec()));
+        self.maybe_live_commit();
         Ok(())
     }
     async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
@@ -118,10 +175,12 @@ impl KvBackend for Staged {
     }
     async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
         self.alive()?;
+        self.write_point()?;
         if self.current(k).is_some() {
             self.writes.borrow_mut().push(k.to_vec());
         }
         self.staged.borrow_mut().insert(k.to_vec(), None);
+        self.maybe_live_commit();
         Ok(())
     }
     async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
@@ -139,22 +198,7 @@ impl KvBackend for Staged {
         unreachable!("not used by the importer")
     }
     async fn flush(&self) -> Result<(), CoreError> {
-        self.alive()?;
-        let n = self.commits.get() + 1;
-        self.commits.set(n);
-        let staged = std::mem::take(&mut *self.staged.borrow_mut());
-        if self.fail_commit.get() == Some(n) {
-            self.dead.set(true);
-            return Err(CoreError::Storage("injected commit failure".into()));
-        }
-        let mut c = self.committed.borrow_mut();
-        for (k, v) in staged {
-            match v {
-                Some(v) => c.insert(k, v),
-                None => c.remove(&k),
-            };
-        }
-        Ok(())
+        self.commit_now()
     }
 }
 
@@ -162,7 +206,14 @@ struct TestVault {
     store: EncryptedStore<Staged>,
     backend: Staged,
     lock: Mutex<()>,
+    gate: Rc<Mutex<()>>,
     pauses: Cell<u64>,
+    /// The importer's own commits so far.
+    import_commits: Cell<usize>,
+    /// The session dies at this (1-based) importer commit, before it lands.
+    crash_at_import_commit: Cell<Option<usize>>,
+    /// Every `after_batch` call: (touched conversations, last).
+    batches: RefCell<Vec<(Vec<String>, bool)>>,
 }
 
 impl TestVault {
@@ -171,8 +222,18 @@ impl TestVault {
             store: EncryptedStore::transparent(backend.clone()),
             backend,
             lock: Mutex::new(()),
+            gate: Rc::new(Mutex::new(())),
             pauses: Cell::new(0),
+            import_commits: Cell::new(0),
+            crash_at_import_commit: Cell::new(None),
+            batches: RefCell::new(vec![]),
         }
+    }
+
+    /// Live commits land after every write the commit gate allows.
+    fn with_live_commits(self) -> Self {
+        *self.backend.live_gate.borrow_mut() = Some(self.gate.clone());
+        self
     }
 }
 
@@ -185,13 +246,27 @@ impl ImportVault for TestVault {
     fn persist_lock(&self) -> &Mutex<()> {
         &self.lock
     }
+    fn commit_gate(&self) -> &Mutex<()> {
+        &self.gate
+    }
     async fn commit(&self) -> Result<(), CoreError> {
-        // The importer never commits while holding the persist lock.
+        // The importer never commits while holding the persist lock or the
+        // commit gate (the receiver's commit takes the gate).
         assert!(self.lock.try_lock().is_some(), "commit under persist lock");
+        let _gate = self.gate.try_lock().expect("commit under the commit gate");
+        let n = self.import_commits.get() + 1;
+        self.import_commits.set(n);
+        if self.crash_at_import_commit.get() == Some(n) {
+            self.backend.crash();
+            return Err(CoreError::Storage("crashed".into()));
+        }
         self.store.flush().await
     }
     async fn pause(&self) {
         self.pauses.set(self.pauses.get() + 1);
+    }
+    async fn after_batch(&self, touched: &[String], last: bool) {
+        self.batches.borrow_mut().push((touched.to_vec(), last));
     }
 }
 
@@ -1459,4 +1534,136 @@ fn all_read_archive_leaves_nothing_unread() {
     assert_eq!(conv.unread, 0);
     let msgs = block_on(crate::receive::list_messages(&vault.store, &sid(BOB))).unwrap();
     assert!(msgs.iter().all(|m| m.status == MessageStatus::Read));
+}
+
+/// `n` incoming messages from Bob, all unread in the archive, after Bob's
+/// contact and chat (records: 2 + n).
+fn unread_from_bob(n: u64) -> Vec<Frame> {
+    use proto::recipient::Destination;
+    let mut f = vec![
+        info(),
+        recipient(R_SELF, Destination::Self_(proto::Self_::default())),
+        contact(R_BOB, BOB, proto::Contact::default()),
+        chat(C_BOB, R_BOB),
+    ];
+    for i in 0..n {
+        let ts = NOW - 100_000 + i;
+        f.push(item_frame(chat_item(
+            C_BOB,
+            R_BOB,
+            ts,
+            incoming(ts + 1, false),
+            proto::chat_item::Item::StandardMessage(text("unread")),
+        )));
+    }
+    f
+}
+
+fn unread_of(vault: &TestVault, conv: &str) -> u32 {
+    block_on(get_conversation(&vault.store, conv))
+        .unwrap()
+        .unwrap()
+        .unread
+}
+
+/// Owner request U1: a live commit lands after every write the commit gate
+/// allows, and the session dies at write `k` (every `k` over a multi-batch
+/// import). After the resume `unread` equals the unread messages stored: no
+/// commit ever made a message durable without its count, or the count
+/// without the message.
+#[test]
+fn unread_exact_after_live_commits_and_crash_mid_batch() {
+    let f = unread_from_bob(260);
+    // Writes of an uninterrupted run (the crash points to try).
+    let probe = TestVault::new(Staged::default()).with_live_commits();
+    run(&probe, &f);
+    let total = probe.backend.write_calls.get();
+    assert!(total > 2 * 260, "{total}");
+    for crash_at in 1..=total {
+        let backend = Staged::default();
+        backend.crash_at_write.set(Some(crash_at));
+        let vault = TestVault::new(backend.clone()).with_live_commits();
+        let r = run_with(&vault, &f, &mut fresh_state(), NOW, &|_, _| {});
+        assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
+
+        // What the live commits made durable is consistent already.
+        let vault = TestVault::new(backend.reopen());
+        let stored = block_on(list_messages(&vault.store, &sid(BOB))).unwrap();
+        if let Some(c) = block_on(get_conversation(&vault.store, &sid(BOB))).unwrap() {
+            assert_eq!(c.unread as usize, stored.len(), "crash at write {crash_at}");
+        }
+
+        // Resume (or start over when no state was committed yet).
+        let mut state = block_on(load_state(&vault.store))
+            .unwrap()
+            .unwrap_or_else(fresh_state);
+        let counters = run_with(&vault, &f, &mut state, NOW, &|_, _| {}).unwrap();
+        assert_eq!(counters.messages, 260);
+        let stored = block_on(list_messages(&vault.store, &sid(BOB))).unwrap();
+        assert_eq!(stored.len(), 260);
+        assert_eq!(
+            unread_of(&vault, &sid(BOB)),
+            260,
+            "crash at write {crash_at}"
+        );
+    }
+}
+
+/// C1: every committed batch reports the conversations it touched (the
+/// last one flagged), so the client can show imported chats at once.
+#[test]
+fn after_batch_reports_touched_conversations() {
+    let f = five_batches();
+    let vault = TestVault::new(Staged::default());
+    run(&vault, &f);
+    let batches = vault.batches.borrow().clone();
+    // Five full batches, then the final commit (nothing left to write).
+    assert_eq!(batches.len(), 6, "{batches:?}");
+    for (i, (touched, last)) in batches.iter().take(5).enumerate() {
+        assert!(!last);
+        assert_eq!(touched, &vec![sid(BOB)], "batch {i}");
+    }
+    assert_eq!(batches[5], (vec![], true));
+
+    // A second run changes nothing: nothing touched.
+    vault.batches.borrow_mut().clear();
+    run(&vault, &f);
+    let batches = vault.batches.borrow().clone();
+    assert!(batches.iter().all(|(t, _)| t.is_empty()), "{batches:?}");
+}
+
+/// C1: names from the archive for an existing (live) conversation without
+/// any new message still report it, so its title refreshes.
+#[test]
+fn after_batch_reports_renamed_existing_conversation() {
+    let vault = TestVault::new(Staged::default());
+    let carol = sid(CAROL);
+    let conv = Conversation {
+        id: carol.clone(),
+        kind: ConversationKind::Direct,
+        title: carol.clone(),
+        last_ts: NOW - 1,
+        unread: 0,
+        auto_keep: false,
+        expire_timer_s: None,
+    };
+    block_on(put_conversation(&vault.store, &conv)).unwrap();
+    block_on(vault.store.flush()).unwrap();
+    // Carol's names, no chat, no messages.
+    let f = vec![
+        info(),
+        contact(
+            R_CAROL,
+            CAROL,
+            proto::Contact {
+                profile_given_name: Some("Carol".into()),
+                ..Default::default()
+            },
+        ),
+    ];
+    run(&vault, &f);
+    assert_eq!(
+        vault.batches.borrow().clone(),
+        vec![(vec![carol.clone()], true)]
+    );
 }

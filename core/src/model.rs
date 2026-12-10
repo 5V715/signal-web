@@ -983,6 +983,12 @@ pub enum Event {
         total: u64,
         detail: Option<HistoryDetail>,
     },
+    /// A history import batch was committed and changed these conversations
+    /// (each also reported by a [`Event::ConversationUpdated`] just before):
+    /// a view showing one of them reloads its messages.
+    HistoryImported {
+        conv_ids: Vec<String>,
+    },
 }
 
 /// Phase of the history transfer ([`Event::HistoryProgress`]).
@@ -1147,6 +1153,12 @@ mod tests {
         );
         assert_eq!(j(&Event::Unlinked), json!({"type": "unlinked"}));
         assert_eq!(j(&Event::KeepCapReached), json!({"type": "keepCapReached"}));
+        assert_eq!(
+            j(&Event::HistoryImported {
+                conv_ids: vec!["a".into(), "g:b".into()]
+            }),
+            json!({"type": "historyImported", "convIds": ["a", "g:b"]})
+        );
         assert_eq!(
             j(&Event::HistoryProgress {
                 phase: HistoryPhase::Failed,

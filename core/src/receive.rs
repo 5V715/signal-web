@@ -611,6 +611,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         &self.persist_lock
     }
 
+    /// The gate every commit takes (see [`Self::commit`]): writes made while
+    /// holding it become durable together. Taken before the persist lock.
+    pub(crate) fn commit_gate(&self) -> &Mutex<()> {
+        &self.commit_gate
+    }
+
     /// Make all buffered writes durable (a vault commit), waiting for any
     /// envelope being handled so that a commit never holds half of one.
     /// Callers may hold the identity locks, never the persist lock.
