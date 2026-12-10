@@ -2,6 +2,7 @@
 
 pub mod account;
 pub mod attachment;
+pub mod backup;
 pub mod cdn;
 pub mod chat;
 pub mod client;
