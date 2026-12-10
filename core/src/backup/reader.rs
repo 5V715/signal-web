@@ -17,6 +17,7 @@ use super::{BLOCK_LEN, BackupError, Frame, MAX_FRAME_BYTES, proto};
 
 /// Ciphertext decrypted per refill.
 const CHUNK: usize = 64 * 1024;
+const _: () = assert!(CHUNK.is_multiple_of(BLOCK_LEN));
 
 /// Decrypts `rest` chunk by chunk; strips and checks PKCS#7 on the last block.
 /// The plaintext buffer is zeroized on every refill and on drop.
@@ -36,7 +37,15 @@ impl<'a> CbcReader<'a> {
         let (chunk, rest) = self.rest.split_at(n);
         self.rest = rest;
         self.buf.extend_from_slice(chunk);
-        for block in self.buf.chunks_exact_mut(BLOCK_LEN) {
+        // Never a partial block: `check_len` makes the body a block multiple and
+        // CHUNK is one too. Should that ever break, fail rather than drop bytes.
+        if !self.buf.len().is_multiple_of(BLOCK_LEN) {
+            self.buf.zeroize();
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "partial block"));
+        }
+        let (blocks, remainder) = self.buf.as_chunks_mut::<BLOCK_LEN>();
+        debug_assert!(remainder.is_empty());
+        for block in blocks {
             self.cipher
                 .decrypt_block_mut(GenericArray::from_mut_slice(block));
         }
