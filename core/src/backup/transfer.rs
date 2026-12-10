@@ -8,8 +8,9 @@
 //! `CONTINUE_WITHOUT_UPLOAD` (any other error code counts as no history),
 //! 204 means "poll again", 404 means no history. 429 and 5xx are transient
 //! ([`CoreError::Network`]: the caller backs off and polls again); any other
-//! status (a 4xx such as 400/401/403) will not change by polling again and
-//! is a [`CoreError::Protocol`] failure.
+//! status (a 4xx such as 400/401/403) will not change by polling again and,
+//! like a malformed locator, is [`TransferOutcome::Rejected`]. Any other
+//! error (an unparseable answer, the socket, the vault) stays an error.
 //!
 //! The deadline is Signal server time, never the browser clock (running out
 //! deletes the transfer key): [`WAIT_MS`] after the first fresh server time
@@ -57,6 +58,10 @@ pub enum TransferOutcome {
     RelinkRequested,
     /// The user skipped the wait.
     Skipped,
+    /// A permanent failure of this wait: a status other than 200/204/404,
+    /// 429 and 5xx, or a malformed locator. Polling again soon would only
+    /// get the same answer (the caller pauses the job for long).
+    Rejected,
 }
 
 impl std::fmt::Debug for TransferOutcome {
@@ -70,6 +75,7 @@ impl std::fmt::Debug for TransferOutcome {
             Self::NoHistory => f.write_str("NoHistory"),
             Self::RelinkRequested => f.write_str("RelinkRequested"),
             Self::Skipped => f.write_str("Skipped"),
+            Self::Rejected => f.write_str("Rejected"),
         }
     }
 }
@@ -99,7 +105,9 @@ fn perr(msg: &str) -> CoreError {
 /// start; its error ends the wait). Every answer's `X-Signal-Timestamp` is
 /// observed into `server`. Transport failures, 429 and 5xx are
 /// [`CoreError::Network`] (the caller may retry with a new socket); other
-/// unexpected statuses and a malformed locator are [`CoreError::Protocol`].
+/// unexpected statuses and a malformed locator are
+/// [`TransferOutcome::Rejected`]; an unparseable answer is a
+/// [`CoreError::Protocol`].
 pub(crate) async fn wait_for_archive<C: Clock>(
     chat: &Chat,
     clock: &C,
@@ -148,7 +156,7 @@ pub(crate) async fn wait_for_archive<C: Clock>(
                 return Err(CoreError::Network(format!("transfer archive: HTTP {s}")));
             }
             // Any other status will not change by polling again.
-            s => return Err(perr(&format!("HTTP {s}"))),
+            _ => return Ok(TransferOutcome::Rejected),
         }
         let body = Zeroizing::new(resp.body);
         let mut a: Answer = serde_json::from_slice(&body).map_err(|_| perr("bad answer"))?;
@@ -161,10 +169,12 @@ pub(crate) async fn wait_for_archive<C: Clock>(
             });
         }
         let (Some(cdn), Some(key)) = (a.cdn, a.key.take().map(Zeroizing::new)) else {
-            return Err(perr("answer without a locator"));
+            return Ok(TransferOutcome::Rejected);
         };
         // The location (and its path copy) is only checked here.
-        archive_location(cdn, &key)?;
+        if archive_location(cdn, &key).is_err() {
+            return Ok(TransferOutcome::Rejected);
+        }
         return Ok(TransferOutcome::Archive { cdn, key });
     }
 }

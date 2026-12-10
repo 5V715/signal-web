@@ -58,10 +58,14 @@
 //! ([`crate::backup::state::clear_state`]); network and storage failures
 //! keep them and pause the job (`failed` without a detail): it runs again
 //! after the next reconnect (or `HISTORY_RETRY_MS`) in this session, unless
-//! [`Client::stop_history`] stopped it, and in any later session. A
-//! protocol failure of the wait (a permanent 4xx from `transfer_archive`,
-//! a malformed locator) keeps them too, but is not retried in this session
-//! before `HISTORY_REJECTED_RETRY_MS`. Progress:
+//! [`Client::stop_history`] stopped it, and in any later session (other
+//! errors, vault or socket protocol errors included, pause it the same
+//! way). A wait rejected for good (`TransferOutcome::Rejected`: a permanent
+//! 4xx from `transfer_archive`, a malformed locator) keeps them too, but is
+//! not retried in this session before `HISTORY_REJECTED_RETRY_MS` (1 h).
+//! That gate lives in memory only: a reload or a new session polls once
+//! right away (and is gated again if rejected again); the persisted
+//! server-time deadline still ends the wait. Progress:
 //! [`Event::HistoryProgress`] and [`Client::history_status`].
 //!
 //! The post-link sync requests (contacts, configuration, blocked, and keys
@@ -844,9 +848,12 @@ enum HistoryEnd {
     /// Network or storage trouble: the vault state stays; the job runs
     /// again after the next reconnect (or [`HISTORY_RETRY_MS`]).
     Paused,
-    /// A protocol failure (e.g. a permanent 4xx from `transfer_archive`):
-    /// the vault state stays; the job runs again after
-    /// [`HISTORY_REJECTED_RETRY_MS`] only, not on a reconnect.
+    /// The wait was rejected for good ([`TransferOutcome::Rejected`]: a
+    /// permanent 4xx from `transfer_archive`, a malformed locator): the
+    /// vault state stays; the job runs again after
+    /// [`HISTORY_REJECTED_RETRY_MS`] only, not on a reconnect. Every other
+    /// error, protocol errors of the vault or the socket included, is
+    /// [`HistoryEnd::Paused`].
     Rejected,
     /// The user stopped it ([`Client::stop_history`]): not again this session.
     Stopped,
@@ -892,9 +899,11 @@ impl Pulse {
 /// the CDN failed but the chat connection did not).
 const HISTORY_RETRY_MS: u64 = 5 * 60_000;
 
-/// A history job ended by a protocol failure ([`HistoryEnd::Rejected`])
-/// runs again after this long in the same session (reconnects do not
-/// shorten it). By then the wait's own deadline has normally passed.
+/// A history job whose wait was rejected ([`HistoryEnd::Rejected`]) runs
+/// again after this long in the same session (reconnects do not shorten
+/// it). By then the wait's own deadline has normally passed. The gate is
+/// held in memory only: a reload or a new session polls again at once
+/// (once; the persisted deadline still bounds the wait).
 const HISTORY_REJECTED_RETRY_MS: u64 = 3_600_000;
 
 /// Archive download attempts per job on network failures (then the job
@@ -2894,12 +2903,13 @@ where
             self.history_step(HistoryPhase::Failed, 0, 0, Some(HistoryDetail::NoHistory));
             return HistoryEnd::Over;
         }
-        let job = self.history_steps(s, &skip);
+        let rejected = Cell::new(false);
+        let job = self.history_steps(s, &skip, &rejected);
         match unless_stopped(job, &skip).await {
-            // A protocol failure (a permanent 4xx, a malformed locator):
-            // the vault state stays, but polling again soon would only get
-            // the same answer.
-            Some(Err(CoreError::Protocol(_))) => {
+            // The wait was rejected for good (a permanent 4xx, a malformed
+            // locator): the vault state stays, but polling again soon would
+            // only get the same answer.
+            Some(Ok(())) if rejected.get() => {
                 self.history_step(HistoryPhase::Failed, 0, 0, None);
                 HistoryEnd::Rejected
             }
@@ -2914,7 +2924,14 @@ where
         }
     }
 
-    async fn history_steps(&self, s: &Session<B>, skip: &Signal) -> Result<(), CoreError> {
+    /// The steps of [`Self::history`]; sets `rejected` when the wait ended
+    /// as [`TransferOutcome::Rejected`] (state kept).
+    async fn history_steps(
+        &self,
+        s: &Session<B>,
+        skip: &Signal,
+        rejected: &Cell<bool>,
+    ) -> Result<(), CoreError> {
         let store = self.store()?;
         let resumed = load_state(&store).await?;
         let state = match resumed {
@@ -2962,6 +2979,11 @@ where
                     }
                     // `skip_history` clears the state.
                     TransferOutcome::Skipped => return Ok(()),
+                    // Kept for a later try ([`HistoryEnd::Rejected`]).
+                    TransferOutcome::Rejected => {
+                        rejected.set(true);
+                        return Ok(());
+                    }
                 }
             }
         };
@@ -3120,7 +3142,7 @@ where
                 // Past the deadline (server time) every failure means "no
                 // archive came", as the deadline check itself does (the key
                 // is cleared).
-                Err(_) if over => {
+                Err(_) | Ok(TransferOutcome::Rejected) if over => {
                     return Ok(TransferOutcome::NoHistory);
                 }
                 Err(CoreError::Network(_)) => {

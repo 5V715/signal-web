@@ -402,6 +402,9 @@ struct TestBackend {
     gate: Rc<Gate>,
     /// The next `put` of this physical key fails (once).
     fail_put: Rc<RefCell<Option<Vec<u8>>>>,
+    /// That failure is a vault protocol error (as `vault_err` maps
+    /// `ErrorKind::Protocol`), not a storage error.
+    fail_put_protocol: Rc<Cell<bool>>,
     /// Completed `flush` calls (vault commits in production).
     flushes: Rc<Cell<usize>>,
     /// `put`/`delete` (with the physical key) and `flush`, in order.
@@ -481,6 +484,9 @@ impl KvBackend for TestBackend {
         let fail = self.fail_put.borrow().as_deref() == Some(k);
         if fail {
             self.fail_put.borrow_mut().take();
+            if self.fail_put_protocol.get() {
+                return Err(CoreError::Protocol("protocol error: injected".into()));
+            }
             return Err(CoreError::Storage("injected failure".into()));
         }
         self.ops.borrow_mut().push(("put", k.to_vec()));
@@ -2848,7 +2854,7 @@ fn wait_rejects_a_malformed_locator() {
     ] {
         e.world.transfer.borrow_mut().push_back(transfer_json(bad));
         let (r, _) = run_wait(&mut pool, &e, &client);
-        assert!(matches!(r, Err(CoreError::Protocol(_))), "{r:?}");
+        assert!(matches!(r, Ok(TransferOutcome::Rejected)), "{r:?}");
     }
 }
 
@@ -3477,7 +3483,10 @@ fn wait_status_classes() {
         e.world.transfer.borrow_mut().push_back((status, vec![]));
         let (r, _) = run_wait(&mut pool, &e, &client);
         if permanent {
-            assert!(matches!(r, Err(CoreError::Protocol(_))), "{status}: {r:?}");
+            assert!(
+                matches!(r, Ok(TransferOutcome::Rejected)),
+                "{status}: {r:?}"
+            );
         } else {
             assert!(matches!(r, Err(CoreError::Network(_))), "{status}: {r:?}");
         }
@@ -3543,13 +3552,54 @@ fn permanent_4xx_pauses_the_wait_for_an_hour() {
     pool.run_until(client.lock());
 }
 
+/// A vault protocol error during the wait (here: committing the wait's
+/// start) pauses the job like any other vault or network trouble: it runs
+/// again after `HISTORY_RETRY_MS`, not after the 1 h of a rejected wait.
+#[test]
+fn vault_protocol_error_during_the_wait_pauses() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let store = client.store().unwrap();
+    let key = store.physical_key_for_test("import", "requested");
+    drop(store);
+    *e.backend.fail_put.borrow_mut() = Some(key);
+    e.backend.fail_put_protocol.set(true);
+    // The first answer brings server time: the start is committed (fails).
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(e.backend.fail_put.borrow().is_none(), "failure hit");
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 1);
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert!(last["detail"].is_null(), "{last}");
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+    // Paused, not rejected: polls again within the 5-minute retry.
+    for _ in 0..6 {
+        e.clock.advance(60_000);
+        pool.run_until_stalled();
+    }
+    assert!(
+        w.requests_to("GET", TRANSFER_PATH).len() >= 2,
+        "retried before an hour"
+    );
+    pool.run_until(client.lock());
+}
+
 /// Past the wait's deadline (server time), a failure of the poll that is
-/// not a network error (a 403, a malformed locator) still means "no
-/// archive came" (the `Err(_) if over` branch), never a paused job.
+/// not a network error (a 403 or a malformed locator: `Rejected`; an
+/// unparseable answer: an error) still means "no archive came" (the
+/// `Err(_) | Ok(Rejected) if over` branch), never a paused job.
 #[test]
 fn failure_past_the_deadline_is_no_history() {
     use crate::backup::transfer::WAIT_MS;
-    for answer in [(403, vec![]), transfer_json(json!({"cdn": 2}))] {
+    for (answer, rejected) in [
+        ((403, vec![]), true),
+        (transfer_json(json!({"cdn": 2})), true),
+        ((200, b"not json".to_vec()), false),
+    ] {
         let (mut pool, e) = env();
         let w = e.world.clone();
         let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
@@ -3562,11 +3612,15 @@ fn failure_past_the_deadline_is_no_history() {
         let skip = Signal::default();
         let r = pool.run_until(client.inner.wait_archive(&s, Some(started), &skip));
         assert_eq!(r.unwrap(), TransferOutcome::NoHistory);
-        // Before the deadline the same answer is an error.
+        // Before the deadline the same answer is a rejection or an error.
         w.transfer_ts.set(Some(SERVER_NOW));
         w.transfer.borrow_mut().push_back(answer);
         let r = pool.run_until(client.inner.wait_archive(&s, Some(SERVER_NOW), &skip));
-        assert!(matches!(r, Err(CoreError::Protocol(_))), "{r:?}");
+        if rejected {
+            assert!(matches!(r, Ok(TransferOutcome::Rejected)), "{r:?}");
+        } else {
+            assert!(matches!(r, Err(CoreError::Protocol(_))), "{r:?}");
+        }
         drop(s);
         pool.run_until(client.lock());
     }
