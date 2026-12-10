@@ -2589,7 +2589,7 @@ where
     /// Import the verified archive's `frames` (see [`crate::backup::import`]),
     /// continuing after `state.next_frame`. Expiry is decided by Signal
     /// server time: the transfer poll's timestamp (`now_server_ms`), or on a
-    /// resumed import the first timestamp of this connection (waited for;
+    /// resumed import a fresh timestamp of this connection (waited for;
     /// never the local clock). Reports `importing` after each batch and
     /// `done` (messages / messages + skipped) at the end; the importer's
     /// last commit deletes the state and the key. A malformed archive ends

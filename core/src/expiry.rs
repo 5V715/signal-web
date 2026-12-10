@@ -130,9 +130,11 @@ impl ServerTime {
         self.now_ms(local_ms)
     }
 
-    /// Server time now, waiting for the first timestamp if none came yet.
+    /// Fresh server time now ([`Self::fresh_now_ms`]), waiting for the next
+    /// timestamp if none came yet or the last one is stale (the local clock
+    /// jumped).
     pub(crate) async fn wait_now_ms(&self, clock: &impl Clock) -> u64 {
-        futures::future::poll_fn(|cx| match self.now_ms(clock.now_ms()) {
+        futures::future::poll_fn(|cx| match self.fresh_now_ms(clock.now_ms()) {
             Some(t) => Poll::Ready(t),
             None => {
                 let mut w = self.wakers.borrow_mut();
@@ -186,12 +188,33 @@ pub(crate) async fn track<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
 ) -> Result<(), CoreError> {
+    track_with(store, m, true).await
+}
+
+/// [`track`] for a message about to be written for the first time (the
+/// history import): never deletes a pending entry, which can only belong
+/// to a stored copy that wins over this one.
+pub(crate) async fn track_new<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+) -> Result<(), CoreError> {
+    track_with(store, m, false).await
+}
+
+async fn track_with<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+    drop_pending: bool,
+) -> Result<(), CoreError> {
     match (m.expires_in_ms, m.expires_at) {
         (_, Some(at)) => {
             store
                 .put(NS_EXPIRY, &timed_key(at, &m.id), &m.conv_id)
                 .await?;
-            store.delete(NS_EXPIRY, &pending_key(&m.id)).await
+            if drop_pending {
+                store.delete(NS_EXPIRY, &pending_key(&m.id)).await?;
+            }
+            Ok(())
         }
         (Some(_), None) if m.outgoing || m.status == MessageStatus::Read => {
             store.put(NS_EXPIRY, &pending_key(&m.id), &m.conv_id).await

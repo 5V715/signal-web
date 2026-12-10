@@ -2443,3 +2443,70 @@ fn sent_sync_timer_starts_at_send() {
         );
     });
 }
+
+#[test]
+fn message_timer_adopted_when_conversation_has_none() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // The conversation exists without a timer (created before linking
+        // or by an earlier message).
+        rx.handle(&send(&a, &us, &text("plain", T0), T0).await, T0)
+            .await
+            .unwrap();
+        assert_eq!(
+            us.conversation(&a.aci()).await.unwrap().expire_timer_s,
+            None
+        );
+        let ev = rx
+            .handle(
+                &send(&a, &us, &timed_text("poof", T0 + 1, 600), T0 + 1).await,
+                T0 + 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(conv_updates(&ev)[0].expire_timer_s, Some(600));
+        assert_eq!(
+            us.conversation(&a.aci()).await.unwrap().expire_timer_s,
+            Some(600)
+        );
+        // A known timer is not replaced by a message's.
+        rx.handle(
+            &send(&a, &us, &timed_text("x", T0 + 2, 5), T0 + 2).await,
+            T0 + 2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            us.conversation(&a.aci()).await.unwrap().expire_timer_s,
+            Some(600)
+        );
+
+        // Sent-sync transcript into a conversation without a timer.
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let bob = random_aci().service_id_string();
+        let dm = match timed_text("bye", T0 + 3, 60).content {
+            Some(sp::content::Content::DataMessage(d)) => d,
+            _ => unreachable!(),
+        };
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(bob.clone()),
+                timestamp: Some(T0 + 3),
+                message: Some(dm),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        rx.handle(&send(&ph, &us, &c, T0 + 3).await, T0 + 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            us.conversation(&bob).await.unwrap().expire_timer_s,
+            Some(60)
+        );
+    });
+}

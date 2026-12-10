@@ -300,3 +300,22 @@ fn sweep_starts_pending_timers_at_server_time() {
         assert_eq!(out.removed, vec![sent.id.clone()]);
     });
 }
+
+#[test]
+fn wait_for_server_time_needs_a_fresh_observation() {
+    use crate::testutil::FakeClock;
+    use futures::FutureExt;
+    let clock = FakeClock::default();
+    clock.advance(NOW);
+    let t = ServerTime::default();
+    assert_eq!(t.wait_now_ms(&clock).now_or_never(), None);
+    t.observe(NOW, NOW);
+    assert_eq!(t.wait_now_ms(&clock).now_or_never(), Some(NOW));
+    // The local clock jumps ten years: the old observation is stale, so a
+    // waiter (the history import's skip time) waits for the next one.
+    clock.advance(3_650 * DAY);
+    let mut wait = Box::pin(t.wait_now_ms(&clock));
+    assert_eq!((&mut wait).now_or_never(), None);
+    t.observe(NOW + 1_000, clock.now_ms());
+    assert_eq!(wait.now_or_never(), Some(NOW + 1_000));
+}

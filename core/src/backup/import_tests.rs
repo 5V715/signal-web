@@ -1302,3 +1302,94 @@ fn outgoing_never_sent_is_failed() {
     // No recipients at all (Note to Self style): sent.
     assert_eq!(status(NOW - 2), MessageStatus::Sent);
 }
+
+fn conv_with_timer(vault: &TestVault, timer: Option<u32>) {
+    block_on(crate::receive::put_conversation(
+        &vault.store,
+        &crate::model::Conversation {
+            id: sid(BOB),
+            kind: crate::model::ConversationKind::Direct,
+            title: "live".into(),
+            last_ts: NOW,
+            unread: 3,
+            auto_keep: true,
+            expire_timer_s: timer,
+        },
+    ))
+    .unwrap();
+    block_on(vault.store.flush()).unwrap();
+}
+
+fn with_chat_timer(ms: u64) -> Vec<Frame> {
+    let mut f = header();
+    for fr in &mut f {
+        if let Frame::Item(item) = fr
+            && let Some(proto::frame::Item::Chat(c)) = item.item.as_mut()
+            && c.id == C_BOB
+        {
+            c.expiration_timer_ms = Some(ms);
+        }
+    }
+    f
+}
+
+#[test]
+fn chat_timer_fills_existing_conversation_without_timer() {
+    // A live message created the conversation before the import reached
+    // its Chat frame: the archive's timer is adopted, nothing else changes.
+    let vault = TestVault::new(Staged::default());
+    conv_with_timer(&vault, None);
+    run(&vault, &with_chat_timer(3_600_000));
+    let conv = block_on(crate::receive::get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.expire_timer_s, Some(3_600));
+    assert_eq!(
+        (conv.title.as_str(), conv.unread, conv.auto_keep),
+        ("live", 3, true)
+    );
+    // A timer the conversation already has wins.
+    let vault = TestVault::new(Staged::default());
+    conv_with_timer(&vault, Some(60));
+    run(&vault, &with_chat_timer(3_600_000));
+    let conv = block_on(crate::receive::get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.expire_timer_s, Some(60));
+}
+
+#[test]
+fn import_keeps_pending_timer_of_live_copy() {
+    // Read live (read sync before server time was known): timer pending.
+    let vault = TestVault::new(Staged::default());
+    let ts = NOW - 5_000;
+    let id = format!("{}.{ts}", sid(BOB));
+    let live = Message {
+        id: id.clone(),
+        conv_id: sid(BOB),
+        sender: sid(BOB),
+        ts,
+        body: "live copy".into(),
+        outgoing: false,
+        status: MessageStatus::Read,
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: Some(60_000),
+        expires_at: None,
+    };
+    block_on(crate::expiry::track(&vault.store, &live)).unwrap();
+    block_on(put_message(&vault.store, &live)).unwrap();
+    block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
+    block_on(vault.store.flush()).unwrap();
+
+    let mut f = header();
+    f.push(timed_from_bob(ts, ts + 1_000, 60_000));
+    run(&vault, &f);
+    assert_eq!(msg(&vault, &sid(BOB), &id).unwrap(), live);
+    let keys: Vec<String> = block_on(vault.store.list::<String>("expiry"))
+        .unwrap()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert_eq!(keys, vec![format!("p.{id}")]);
+}

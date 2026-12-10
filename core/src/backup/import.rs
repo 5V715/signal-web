@@ -441,9 +441,21 @@ impl<V: ImportVault> Importer<'_, V> {
             auto_keep: false,
             expire_timer_s,
         };
-        self.store()
+        let written = self
+            .store()
             .put_encoded_if_absent(NS_CONV, id, &encode_conversation(&c)?)
             .await?;
+        // Already there (a live message came first): it only adopts the
+        // archive's timer when it knows none.
+        if !written && expire_timer_s.is_some() {
+            let _p = self.vault.persist_lock().lock().await;
+            if let Some(mut conv) = get_conversation(self.store(), id).await?
+                && conv.expire_timer_s.is_none()
+            {
+                conv.expire_timer_s = expire_timer_s;
+                put_conversation(self.store(), &conv).await?;
+            }
+        }
         Ok(())
     }
 
@@ -539,13 +551,21 @@ impl<V: ImportVault> Importer<'_, V> {
         self.store()
             .put_if_absent(NS_MSGIDX, &message.id, &conv_id)
             .await?;
-        // Its timer is indexed for the sweep before the message is written.
-        // If a copy is stored already, the entry is stale unless that copy
-        // expires at the same time; the sweep drops stale entries.
-        expiry::track(self.store(), &message).await?;
-        self.store()
-            .put_encoded_if_absent(&msg_ns(&conv_id), &message.id, &encode_message(&message)?)
-            .await?;
+        // A stored copy (live) wins and keeps its own timer entries. Else
+        // the timer is indexed before the message is written; should a
+        // live copy land in between, the sweep drops the then stale entry,
+        // and a pending entry of that copy is never deleted here.
+        let stored = self
+            .store()
+            .get_with(&msg_ns(&conv_id), &message.id, |_| Ok(()))
+            .await?
+            .is_some();
+        if !stored {
+            expiry::track_new(self.store(), &message).await?;
+            self.store()
+                .put_encoded_if_absent(&msg_ns(&conv_id), &message.id, &encode_message(&message)?)
+                .await?;
+        }
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);
         Ok(Outcome::Message)

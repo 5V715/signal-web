@@ -3454,6 +3454,8 @@ fn sweep_uses_server_time_not_browser_clock() {
         SERVER_NOW - 1_000,
         SERVER_NOW + 3_600_000,
     );
+    // Due by Signal server time: proves the sweep ran.
+    let (due_conv, due) = put_timed(&mut pool, &client, SERVER_NOW - 2_000, SERVER_NOW - 1);
     // The browser clock is ten years ahead.
     e.clock.advance(10 * 365 * 24 * 3_600_000);
     let (push_tx, push_rx) = mpsc::unbounded();
@@ -3462,20 +3464,28 @@ fn sweep_uses_server_time_not_browser_clock() {
     let _done = spawn_run(&pool, client.connect(sink).unwrap());
     push_timestamp(&push_tx, SERVER_NOW);
     pool.run_until_stalled();
-    // Swept at least once (session start), periodic sweeps too: kept.
+    // The session-start sweep ran: the due message is gone, the other
+    // stays.
+    assert!(!stored(&mut pool, &client, &due_conv, &due));
+    assert_eq!(
+        removed(&events),
+        vec![json!({"type": "messageRemoved", "convId": due_conv, "messageId": due})]
+    );
+    assert!(stored(&mut pool, &client, &conv, &id));
+    // Periodic sweeps keep it too.
     for i in 1..=3 {
         e.clock.advance(SWEEP_INTERVAL_MS);
         push_timestamp(&push_tx, SERVER_NOW + i * SWEEP_INTERVAL_MS);
         pool.run_until_stalled();
     }
     assert!(stored(&mut pool, &client, &conv, &id));
-    assert!(removed(&events).is_empty());
+    assert_eq!(removed(&events).len(), 1);
     // An hour later by server time it goes.
     push_timestamp(&push_tx, SERVER_NOW + 3_600_000);
     pool.run_until_stalled();
     e.clock.advance(SWEEP_INTERVAL_MS);
     pool.run_until_stalled();
     assert!(!stored(&mut pool, &client, &conv, &id));
-    assert_eq!(removed(&events).len(), 1);
+    assert_eq!(removed(&events).len(), 2);
     pool.run_until(client.lock());
 }

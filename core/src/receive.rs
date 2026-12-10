@@ -1296,6 +1296,15 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Ok(vec![]);
         }
         let mut conv = self.conversation_for(target).await?;
+        // A conversation without a known timer adopts the message's (its
+        // timer was set before linking, or the change message was missed),
+        // so our replies carry it too.
+        if conv.expire_timer_s.is_none() {
+            conv.expire_timer_s = message
+                .expires_in_ms
+                .map(|t| u32::try_from(t / 1000).unwrap_or(u32::MAX))
+                .filter(|s| *s > 0);
+        }
         // The message record goes last: its presence (checked above) means
         // "fully stored", so a redelivery after a failed write here redoes
         // the index and conversation instead of skipping them. (A failure of
