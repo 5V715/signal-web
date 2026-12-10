@@ -4394,3 +4394,48 @@ fn import_sweeps_are_throttled() {
     assert!(sweeps <= 3, "{sweeps} expiry scans for {batches} batches");
     pool.run_until(client.lock());
 }
+
+/// M3: a frame stream that breaks after batches were committed keeps them
+/// (and says so: `partial`, not "was not imported"); the transfer ends.
+#[test]
+fn malformed_frame_after_committed_batches_is_partial() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let mut frames = fx::header();
+    for i in 0..250 {
+        frames.push(fx::from_bob(T0 - 10_000 + i, "imported"));
+    }
+    let keys = crate::backup::derive_keys(&BACKUP_KEY, &phone.aci).unwrap();
+    // A frame length far over MAX_FRAME_BYTES: malformed, past the MAC.
+    let archive = crate::backup::tests::make_archive_with_tail(
+        &keys,
+        &frames,
+        &[0xff, 0xff, 0xff, 0xff, 0x0f],
+    );
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/attachments/{ARCHIVE_KEY}"), (200, archive));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert_eq!(last["detail"], "partial");
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    let bob = fx::sid(fx::BOB);
+    let msgs: Value = serde_json::from_str(
+        &pool
+            .run_until(client.messages(&bob, u64::MAX, 500))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !msgs.as_array().unwrap().is_empty(),
+        "the committed batches stay"
+    );
+    pool.run_until(client.lock());
+}

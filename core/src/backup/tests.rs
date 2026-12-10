@@ -54,6 +54,14 @@ pub(crate) fn make_archive(keys: &BackupKeys, frames: &[Frame]) -> Vec<u8> {
     seal(keys, &gzip(&plain))
 }
 
+/// [`make_archive`] with `tail` (raw bytes, e.g. a broken frame) after the
+/// frames, inside the MAC.
+pub(crate) fn make_archive_with_tail(keys: &BackupKeys, frames: &[Frame], tail: &[u8]) -> Vec<u8> {
+    let mut plain: Vec<u8> = frames.iter().flat_map(encode_frame).collect();
+    plain.extend_from_slice(tail);
+    seal(keys, &gzip(&plain))
+}
+
 pub(crate) fn info() -> Frame {
     Frame::Info(proto::BackupInfo {
         version: 1,

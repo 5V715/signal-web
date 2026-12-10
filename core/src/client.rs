@@ -2982,7 +2982,8 @@ where
     /// local clock). Reports `importing` after each batch and
     /// `done` (messages / messages + skipped) at the end; the importer's
     /// last commit deletes the state and the key. A malformed archive ends
-    /// the transfer as unverified; storage errors keep the state.
+    /// the transfer as unverified, or as partial once something was
+    /// imported; storage errors keep the state.
     async fn import_archive(
         &self,
         s: &Session<B>,
@@ -3017,7 +3018,19 @@ where
                 self.history_step(HistoryPhase::Done, done, total, None);
                 Ok(())
             }
-            Err(CoreError::Protocol(_)) => self.end_history(Some(HistoryDetail::Unverified)).await,
+            // A malformed frame (past the MAC): final. Anything written so
+            // far (committed batches; the current one is committed with the
+            // cleared state) stays, so say "partly" then.
+            Err(CoreError::Protocol(_)) => {
+                let c = &state.counters;
+                let partial = state.next_frame > 0 || c.messages > 0 || c.conversations > 0;
+                let detail = if partial {
+                    HistoryDetail::Partial
+                } else {
+                    HistoryDetail::Unverified
+                };
+                self.end_history(Some(detail)).await
+            }
             Err(e) => Err(e),
         }
     }

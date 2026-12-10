@@ -145,6 +145,7 @@ export const HISTORY_FAILED_TEXT: Readonly<Record<NonNullable<HistoryProgress["d
   expired: "History is no longer available.",
   unverified: "History could not be verified and was not imported.",
   too_large: "History is too large for this browser.",
+  partial: "History was imported only partly: the rest could not be read.",
   none: "History import paused. It continues when you're online again.",
 };
 

@@ -1020,6 +1020,9 @@ pub enum HistoryDetail {
     /// The archive is over the size this browser takes
     /// ([`crate::backup::MAX_ARCHIVE_BYTES`]); refused before its body.
     TooLarge,
+    /// The archive's frame stream broke (past its MAC) after part of it was
+    /// imported: what was imported stays, the rest could not be read.
+    Partial,
 }
 
 /// One [`Event::HistoryProgress`] (also kept as [`HistoryStatus::progress`]).
@@ -1177,6 +1180,7 @@ mod tests {
             (HistoryDetail::Expired, "expired"),
             (HistoryDetail::Unverified, "unverified"),
             (HistoryDetail::TooLarge, "too_large"),
+            (HistoryDetail::Partial, "partial"),
         ] {
             assert_eq!(serde_json::to_value(d).unwrap(), json!(s));
         }

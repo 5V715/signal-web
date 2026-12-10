@@ -322,13 +322,13 @@ test("history_progress_is_parsed_strictly", () => {
     for (const phase of ["waiting", "downloading", "verifying", "importing", "done", "failed"]) {
       assert.deepEqual(parse(hp({ phase })), hp({ phase }));
     }
-    for (const detail of ["no_history", "relink", "expired", "unverified", "too_large"]) {
+    for (const detail of ["no_history", "relink", "expired", "unverified", "too_large", "partial"]) {
       assert.deepEqual(parse(hp({ phase: "failed", detail })), hp({ phase: "failed", detail }));
     }
     const missing = (k) => { const o = hp(); delete o[k]; return o; };
     for (const bad of [
       hp({ extra: 1 }), hp({ message: "free text" }), missing("phase"), missing("done"), missing("total"), missing("detail"),
-      hp({ phase: "Done" }), hp({ phase: "stopped" }), hp({ detail: "other" }), hp({ detail: "" }), hp({ detail: "tooLarge" }), hp({ detail: "TOO_LARGE" }), hp({ detail: undefined }),
+      hp({ phase: "Done" }), hp({ phase: "stopped" }), hp({ detail: "other" }), hp({ detail: "" }), hp({ detail: "tooLarge" }), hp({ detail: "TOO_LARGE" }), hp({ detail: "Partial" }), hp({ detail: undefined }),
       hp({ done: -1 }), hp({ done: 1.5 }), hp({ total: "5" }), hp({ total: 2 ** 60 }),
     ]) assert.equal(parse(bad), null, JSON.stringify(bad));
     const sym = hp();

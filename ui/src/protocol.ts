@@ -132,7 +132,7 @@ export type ErrorWhere = "link" | "send" | "core";
 /** Phase of the history transfer (core `HistoryPhase`). */
 export type HistoryPhase = "waiting" | "downloading" | "verifying" | "importing" | "done" | "failed";
 /** Why the transfer ended without an import (core `HistoryDetail`); null: network or storage. */
-export type HistoryDetail = "no_history" | "relink" | "expired" | "unverified" | "too_large";
+export type HistoryDetail = "no_history" | "relink" | "expired" | "unverified" | "too_large" | "partial";
 /**
  * History progress. `done`/`total` by phase: waiting 0 / the longest wait (ms);
  * downloading bytes received / 0 (then the size twice); importing and done the
@@ -344,7 +344,7 @@ const ATTACHMENT_CODES = [
   "gone", "network", "damaged", "tooLarge", "notFound", "capReached", "unavailable", "cancelled",
 ] as const;
 const HISTORY_PHASES = ["waiting", "downloading", "verifying", "importing", "done", "failed"] as const;
-const HISTORY_DETAILS = ["no_history", "relink", "expired", "unverified", "too_large"] as const;
+const HISTORY_DETAILS = ["no_history", "relink", "expired", "unverified", "too_large", "partial"] as const;
 const HISTORY_ACTIONS = ["skip", "stop"] as const;
 
 /**
