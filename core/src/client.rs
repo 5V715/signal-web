@@ -36,8 +36,11 @@
 //! only). The transfer runs inside the [`Client::connect`] future, so a lock
 //! or an unlink drops it and the next session resumes it:
 //! `import/state` exists → download its locator again; else the account
-//! still has a key → wait for the archive (`transfer_archive` long polls on
-//! a separate authenticated socket, up to 1 h), save `import/state` and
+//! still has a key and `import/requested` (written at link time) exists →
+//! wait for the archive (`transfer_archive` long polls on a separate
+//! authenticated socket, up to 1 h; any failure past the deadline counts as
+//! no history); a key without that marker is stale and silently deleted.
+//! On an archive, save `import/state` and
 //! commit it, then download. The archive is held in worker memory only
 //! (capped at [`MAX_ARCHIVE_BYTES`]), its MAC verified, then handed to the
 //! importer. No history, relink, CDN expiry, a failed verification or
@@ -128,7 +131,9 @@ use crate::account::{
 use crate::attachment::{
     AttachmentError, MAX_ATTACHMENT_BYTES, decrypt_attachment, max_ciphertext_len,
 };
-use crate::backup::state::{ImportState, clear_state, load_state, save_state};
+use crate::backup::state::{
+    ImportState, clear_state, is_requested, load_state, mark_requested, save_state,
+};
 use crate::backup::transfer::{TransferOutcome, WAIT_MS, wait_for_archive};
 use crate::backup::{BackupKeys, MAX_ARCHIVE_BYTES, derive_keys, verify_archive};
 use crate::cdn::{self, Download};
@@ -1606,6 +1611,11 @@ async fn persist_link<B: KvBackend + Clone>(
         store.put(NS, key_ids_slot(kind), &KeyIds::random()).await?;
     }
     store.put(NS, K_SYNC_PENDING, &true).await?;
+    // Linked with history (the key is only stored then): the history job
+    // waits for the archive only with this marker.
+    if account.ephemeral_backup_key.is_some() {
+        mark_requested(store).await?;
+    }
     // Last: the account's presence means "linked".
     store.put(NS, K_ACCOUNT, account).await?;
     // Durable (vault commit) before the link counts as done.
@@ -2287,6 +2297,14 @@ where
                 else {
                     return Ok(());
                 };
+                if !is_requested(&store).await? {
+                    // A key without the "linked with history" marker (stored
+                    // by builds before the marker existed): stale. Delete it
+                    // silently; nobody asked for a transfer.
+                    drop(key);
+                    clear_state(&store).await?;
+                    return self.commit_then(&store, || {}).await;
+                }
                 drop(store);
                 self.history_step(HistoryPhase::Waiting, 0, 0, None);
                 match self.wait_archive(s, skip, server_ms).await? {
@@ -2382,7 +2400,12 @@ where
                 })
                 .await;
             match r {
-                Err(CoreError::Network(_)) if self.clock.now_ms() < deadline => {
+                // Past the deadline every failure means "no archive came",
+                // as the deadline check itself does (the key is cleared).
+                Err(_) if self.clock.now_ms() >= deadline => {
+                    return Ok(TransferOutcome::NoHistory);
+                }
+                Err(CoreError::Network(_)) => {
                     let delay = u64::try_from(backoff.next_delay().as_millis()).unwrap_or(60_000);
                     if unless_stopped(self.clock.sleep_ms(delay), skip)
                         .await

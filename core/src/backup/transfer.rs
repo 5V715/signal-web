@@ -8,10 +8,15 @@
 //! is `RELINK_REQUESTED` or `CONTINUE_WITHOUT_UPLOAD` (any other error code
 //! counts as no history), 204 means "poll again", 404 means no history.
 //! Every answer's `X-Signal-Timestamp` is reported as Signal server time.
+//!
+//! The locator's key is held in [`Zeroizing`] buffers here (answer body,
+//! decoded key); residual copies in the chat/TLS receive buffers and in
+//! serde_json's scratch are accepted.
 
 use std::cell::Cell;
 
 use serde::Deserialize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::CoreError;
 use crate::cdn::archive_location;
@@ -25,10 +30,10 @@ pub const WAIT_MS: u64 = 3_600_000;
 /// Extra time for an answer after the server's own poll timeout.
 const POLL_SLACK_MS: u64 = 30_000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum TransferOutcome {
-    /// The archive's locator.
-    Archive { cdn: u32, key: String },
+    /// The archive's locator (the key is wiped on drop).
+    Archive { cdn: u32, key: Zeroizing<String> },
     /// No archive is coming (404, `CONTINUE_WITHOUT_UPLOAD`, deadline).
     NoHistory,
     /// The phone asks the user to link again.
@@ -37,11 +42,32 @@ pub enum TransferOutcome {
     Skipped,
 }
 
+impl std::fmt::Debug for TransferOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Archive { cdn, .. } => f
+                .debug_struct("Archive")
+                .field("cdn", cdn)
+                .field("key", &"<redacted>")
+                .finish(),
+            Self::NoHistory => f.write_str("NoHistory"),
+            Self::RelinkRequested => f.write_str("RelinkRequested"),
+            Self::Skipped => f.write_str("Skipped"),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Answer {
     cdn: Option<u32>,
     key: Option<String>,
     error: Option<String>,
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 fn perr(msg: &str) -> CoreError {
@@ -89,7 +115,9 @@ pub(crate) async fn wait_for_archive<C: Clock>(
                 return Err(CoreError::Network(format!("transfer archive: HTTP {s}")));
             }
         }
-        let a: Answer = serde_json::from_slice(&resp.body).map_err(|_| perr("bad answer"))?;
+        let body = Zeroizing::new(resp.body);
+        let mut a: Answer = serde_json::from_slice(&body).map_err(|_| perr("bad answer"))?;
+        drop(body);
         if let Some(e) = a.error.as_deref() {
             return Ok(match e {
                 "RELINK_REQUESTED" => TransferOutcome::RelinkRequested,
@@ -97,9 +125,10 @@ pub(crate) async fn wait_for_archive<C: Clock>(
                 _ => TransferOutcome::NoHistory,
             });
         }
-        let (Some(cdn), Some(key)) = (a.cdn, a.key) else {
+        let (Some(cdn), Some(key)) = (a.cdn, a.key.take().map(Zeroizing::new)) else {
             return Err(perr("answer without a locator"));
         };
+        // The location (and its path copy) is only checked here.
         archive_location(cdn, &key)?;
         return Ok(TransferOutcome::Archive { cdn, key });
     }

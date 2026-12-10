@@ -8,9 +8,21 @@
 //! after `next_frame`. [`clear_state`] deletes both on completion, skip or a
 //! terminal failure. The derived `MessageBackupKey` is never stored.
 //!
+//! `import/requested` marks that the user linked *with* history (written at
+//! link time, before the account): only then does a transfer key in the
+//! account mean "wait for the archive". A key without it (accounts linked
+//! before this marker existed stored the key unconditionally) is stale and
+//! is cleared without a wait.
+//!
 //! Layout: the version byte `1`, then postcard of the V1 fields (see
-//! `model.rs`, "Record versions"); unknown versions are an error. None of
-//! these functions commits: callers make the writes durable.
+//! `model.rs`, "Record versions"); unknown versions are an error. The
+//! marker is the single byte `1`. None of these functions commits: callers
+//! make the writes durable.
+//!
+//! The locator `cdn_key` is wiped like the key (it names the archive on the
+//! CDN). Accepted residual copies: the chat/TLS receive buffers of the
+//! `transfer_archive` answer, serde_json's scratch while decoding it, and the
+//! request path / HTTP request bytes of the CDN download (`cdn.rs`).
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,6 +36,8 @@ use crate::store::{EncryptedStore, KvBackend};
 pub const NS_IMPORT: &str = "import";
 /// Key of the import record.
 pub const K_STATE: &str = "state";
+/// Key of the "linked with history" marker.
+pub const K_REQUESTED: &str = "requested";
 
 const V1: u8 = 1;
 
@@ -44,7 +58,7 @@ pub struct ImportState {
     pub v: u8,
     pub ephemeral_backup_key: [u8; 32],
     pub cdn: u32,
-    pub cdn_key: String,
+    pub cdn_key: Zeroizing<String>,
     /// SHA-256 of `cdn_key`: names this archive without repeating the locator.
     pub archive_id: [u8; 32],
     /// The first frame not yet committed.
@@ -95,6 +109,7 @@ struct V1Owned {
 impl Drop for V1Owned {
     fn drop(&mut self) {
         self.ephemeral_backup_key.zeroize();
+        self.cdn_key.zeroize();
     }
 }
 
@@ -104,7 +119,7 @@ fn err(e: impl std::fmt::Display) -> CoreError {
 
 impl ImportState {
     /// A fresh state for the archive at `{cdn, cdn_key}`.
-    pub fn new(ephemeral_backup_key: &[u8; 32], cdn: u32, cdn_key: String) -> Self {
+    pub fn new(ephemeral_backup_key: &[u8; 32], cdn: u32, cdn_key: Zeroizing<String>) -> Self {
         let archive_id = Sha256::digest(cdn_key.as_bytes()).into();
         Self {
             v: V1,
@@ -145,7 +160,7 @@ impl ImportState {
                     v: V1,
                     ephemeral_backup_key: b.ephemeral_backup_key,
                     cdn: b.cdn,
-                    cdn_key: std::mem::take(&mut b.cdn_key),
+                    cdn_key: Zeroizing::new(std::mem::take(&mut b.cdn_key)),
                     archive_id: b.archive_id,
                     next_frame: b.next_frame,
                     counters: b.counters,
@@ -175,10 +190,32 @@ pub async fn load_state<B: KvBackend + Clone>(
         .await
 }
 
-/// Delete `import/state` and the transfer key in the account record (not
-/// committed). The in-memory copies loaded here are wiped on drop.
+/// Record that the user linked with history (not committed).
+pub async fn mark_requested<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<(), CoreError> {
+    store.put_encoded(NS_IMPORT, K_REQUESTED, &[V1]).await
+}
+
+/// Whether the user linked with history (and the transfer is unfinished).
+pub async fn is_requested<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<bool, CoreError> {
+    let marker = store
+        .get_with(NS_IMPORT, K_REQUESTED, |v| match v {
+            [V1] => Ok(()),
+            _ => Err(err("bad history marker")),
+        })
+        .await?;
+    Ok(marker.is_some())
+}
+
+/// Delete `import/state`, the history marker and the transfer key in the
+/// account record (not committed). The in-memory copies loaded here are
+/// wiped on drop.
 pub async fn clear_state<B: KvBackend + Clone>(store: &EncryptedStore<B>) -> Result<(), CoreError> {
     store.delete(NS_IMPORT, K_STATE).await?;
+    store.delete(NS_IMPORT, K_REQUESTED).await?;
     if let Some(mut account) = store.get::<StoredAccount>(NS_CLIENT, K_ACCOUNT).await?
         && account.ephemeral_backup_key.is_some()
     {
@@ -195,7 +232,7 @@ mod tests {
 
     #[test]
     fn roundtrip_and_version_checks() {
-        let mut s = ImportState::new(&[3; 32], 2, "abc".into());
+        let mut s = ImportState::new(&[3; 32], 2, Zeroizing::new("abc".into()));
         s.next_frame = 7;
         s.counters.messages = 5;
         s.counters.skipped_invalid = 1;
@@ -216,7 +253,7 @@ mod tests {
 
     #[test]
     fn debug_redacts_the_key_and_locator() {
-        let s = ImportState::new(&[0xab; 32], 3, "secretlocator".into());
+        let s = ImportState::new(&[0xab; 32], 3, Zeroizing::new("secretlocator".into()));
         let d = format!("{s:?}");
         assert!(d.contains("redacted"));
         assert!(!d.contains("171") && !d.contains("secretlocator"), "{d}");

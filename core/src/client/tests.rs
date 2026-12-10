@@ -2630,6 +2630,12 @@ fn stored_backup_key(pool: &mut LocalPool, client: &C) -> Option<[u8; 32]> {
         .ephemeral_backup_key
 }
 
+fn history_marker(pool: &mut LocalPool, client: &C) -> bool {
+    let store = client.store().unwrap();
+    pool.run_until(crate::backup::state::is_requested(&store))
+        .unwrap()
+}
+
 fn import_state(pool: &mut LocalPool, client: &C) -> Option<ImportState> {
     let store = client.store().unwrap();
     pool.run_until(load_state(&store)).unwrap()
@@ -2682,8 +2688,10 @@ fn qr_lists_backup5_only_with_history() {
         url.ends_with("&capabilities=nopni%2Cnopni2%2Cbackup5"),
         "{url}"
     );
-    // The key is kept (vault only) while the transfer is unfinished.
+    // The key is kept (vault only) while the transfer is unfinished, with
+    // the "linked with history" marker.
     assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+    assert!(history_marker(&mut pool, &client));
 
     let (mut pool, e) = env();
     let (client, _phone, url) = pool.run_until(link_with(&e, false, Some(BACKUP_KEY)));
@@ -2691,6 +2699,7 @@ fn qr_lists_backup5_only_with_history() {
     assert!(!url.contains("backup5"));
     // Without history the key is never stored.
     assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert!(!history_marker(&mut pool, &client));
 }
 
 #[test]
@@ -2706,7 +2715,7 @@ fn wait_polls_until_200() {
         r.unwrap(),
         TransferOutcome::Archive {
             cdn: 2,
-            key: ARCHIVE_KEY.into()
+            key: Zeroizing::new(ARCHIVE_KEY.into())
         }
     );
     assert_eq!(e.world.requests_to("GET", TRANSFER_PATH).len(), 3);
@@ -2856,7 +2865,7 @@ fn state_persisted_before_download_and_cleared_on_skip() {
     let st = import_state(&mut pool, &client).expect("import/state");
     assert_eq!(st.v, 1);
     assert_eq!(st.cdn, 2);
-    assert_eq!(st.cdn_key, ARCHIVE_KEY);
+    assert_eq!(st.cdn_key.as_str(), ARCHIVE_KEY);
     assert_eq!(st.ephemeral_backup_key, BACKUP_KEY);
     assert_eq!(st.archive_id, <[u8; 32]>::from(Sha256::digest(ARCHIVE_KEY)));
     assert_eq!(st.next_frame, 0);
@@ -2875,6 +2884,7 @@ fn state_persisted_before_download_and_cleared_on_skip() {
     assert_eq!(w.cdn_closed.get(), 1);
     assert!(import_state(&mut pool, &client).is_none());
     assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert!(!history_marker(&mut pool, &client));
     assert!(!client.history_status().running);
     assert!(
         !history_events(&events)
@@ -3049,4 +3059,60 @@ fn history_without_a_key_from_the_phone_is_no_history() {
     assert_eq!(ev.len(), 1, "{ev:?}");
     assert_eq!(ev[0]["detail"], "no_history");
     pool.run_until(client.lock());
+}
+
+#[test]
+fn stale_key_without_marker_is_cleared_without_a_wait() {
+    // An account linked before the marker existed: key stored, no marker.
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let store = client.store().unwrap();
+    pool.run_until(store.delete("import", "requested")).unwrap();
+    pool.run_until(store.flush()).unwrap();
+    drop(store);
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(
+        e.world.requests_to("GET", TRANSFER_PATH).is_empty(),
+        "no poll"
+    );
+    assert_eq!(stored_backup_key(&mut pool, &client), None, "key cleared");
+    assert!(history_events(&events).is_empty(), "no progress events");
+    let status = client.history_status();
+    assert!(!status.running);
+    assert!(status.progress.is_none());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn network_error_past_the_deadline_is_no_history() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    // The poll stays unanswered; the whole wait time passes at once, so the
+    // poll's request timeout (a network error) arrives after the deadline.
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(e.world.requests_to("GET", TRANSFER_PATH).len(), 1);
+    e.clock.advance(crate::backup::transfer::WAIT_MS + 60_000);
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert_eq!(last["detail"], "no_history");
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert!(!history_marker(&mut pool, &client));
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn transfer_outcome_debug_redacts_the_locator() {
+    let o = TransferOutcome::Archive {
+        cdn: 2,
+        key: Zeroizing::new(ARCHIVE_KEY.into()),
+    };
+    let d = format!("{o:?}");
+    assert!(!d.contains(ARCHIVE_KEY) && d.contains("redacted"), "{d}");
 }
