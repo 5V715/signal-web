@@ -38,6 +38,16 @@ export interface CoreClient {
   getTheme(): Promise<string>;
   /** Store the theme choice in the vault. */
   setTheme(mode: ThemeMode): Promise<void>;
+  /** End the history transfer and delete its state; rejects when locked (or racing a lock). */
+  skipHistory(): Promise<void>;
+  /** Stop this session's history work, keeping its state for the next unlock. */
+  stopHistory(): Promise<void>;
+  /** Mark the conversation's unread incoming messages read (+ read sync to own devices). */
+  markConversationRead(convId: string): Promise<void>;
+  /** Cancel the open/keep of an attachment in progress (they reject with "cancelled"). */
+  cancelAttachment(msgId: string, index: number): void;
+  /** Delete all signal-web data in the vault, then lock; only for exactly "RESET". */
+  resetData(confirm: string): Promise<void>;
   free?(): void;
 }
 
@@ -84,7 +94,9 @@ function errMessage(e: unknown): string {
   return m.slice(0, LIMITS.message);
 }
 
-const ATTACHMENT_CODES: readonly string[] = ["gone", "network", "damaged", "tooLarge", "notFound", "capReached"];
+const ATTACHMENT_CODES: readonly string[] = [
+  "gone", "network", "damaged", "tooLarge", "notFound", "capReached", "unavailable", "cancelled",
+];
 
 /**
  * Core rejection -> attachment error code. Anything else (core text, a panic) never
@@ -244,6 +256,13 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         return;
       case "keepCapReached":
         post({ t: "keepCapReached" });
+        return;
+      case "historyProgress":
+        // Fixed fields only; the parser drops anything else.
+        post({ t: "historyProgress", phase: e.phase, done: e.done, total: e.total, detail: e.detail } as WorkerEvent);
+        return;
+      case "messageRemoved":
+        post({ t: "messageRemoved", convId: e.convId, messageId: e.messageId } as WorkerEvent);
         return;
       case "unlinked": {
         // The core wiped the local store.
@@ -438,8 +457,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         linkingGen = gen;
         post({ t: "linkStatus", status: "waiting" });
         try {
-          // The history option and its progress UI come later; until then, no transfer.
-          await c.startLinking(cmd.deviceName, false, (url) => {
+          await c.startLinking(cmd.deviceName, cmd.withHistory, (url) => {
             core.qrMatrix(url).then(
               (q) => { if (gen === generation) post({ t: "qr", size: q.size, modules: qrRows(q.size, q.modules) }); },
               (e) => { if (gen === generation) fail("link", e); },
@@ -536,6 +554,57 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           fail("core", e);
         }
         post({ t: "themeSetting", setting: themeSetting });
+        return;
+      }
+      case "skipHistory":
+      case "stopHistory": {
+        const c = client;
+        const action = cmd.t === "skipHistory" ? "skip" : "stop";
+        if (!c) {
+          post({ t: "historyAction", action, ok: false });
+          return;
+        }
+        const gen = generation;
+        let ok = true;
+        try {
+          // A skip can race a lock and fail: the UI shows that, it never assumes success.
+          await (cmd.t === "skipHistory" ? c.skipHistory() : c.stopHistory());
+        } catch {
+          ok = false;
+        }
+        if (gen === generation) post({ t: "historyAction", action, ok });
+        return;
+      }
+      case "markRead": {
+        const c = client;
+        if (!c) return;
+        // Best effort: the next open or message tries again.
+        await c.markConversationRead(cmd.convId).catch(() => {});
+        return;
+      }
+      case "cancelAttachment": {
+        const c = client;
+        if (!c) return;
+        try {
+          c.cancelAttachment(cmd.msgId, cmd.index);
+        } catch {
+          // Nothing ran: nothing to cancel.
+        }
+        return;
+      }
+      case "resetData": {
+        const c = client;
+        if (!c) return;
+        let ok = true;
+        try {
+          await c.resetData(cmd.confirm);
+        } catch {
+          ok = false;
+        }
+        // The core locked the session (its vault session may already have
+        // reported "closed"): the outcome, then back to the pair screen.
+        post({ t: "reset", ok });
+        if (client === c) await dropClient(c, "locked");
         return;
       }
       case "lock": {

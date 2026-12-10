@@ -8,8 +8,8 @@
 // provides the browser implementation.
 
 import {
-  parseRendererAction, parseWorkerEvent,
-  type BuildRefusal, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
+  RESET_CONFIRM, parseRendererAction, parseWorkerEvent,
+  type BuildRefusal, type Notice, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 
@@ -122,7 +122,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // match" / "Cancel" decision may be forwarded (the compare screen).
   let comparing = false;
   let shownContent = false; // the current renderer has shown chats/messages
-  let unlinkedNotice = false; // explain the next pair screen
+  let pendingNotice: Notice | null = null; // explain the next pair screen
   let dialog: HTMLElement | null = null;
   // Conversation ids the worker announced, and the one the renderer opened.
   // Renderer actions naming any other id are dropped, so a compromised
@@ -300,6 +300,65 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     cancel.focus?.();
   }
 
+  /**
+   * Ask before a reset: a shell-owned dialog (a compromised renderer can neither
+   * fill nor click it). The user types RESET; the input is never prefilled and
+   * never autocompleted, and the button works only for exactly that text.
+   */
+  function confirmReset(): void {
+    if (dialog) return;
+    const overlay = doc.createElement("div");
+    overlay.className = "overlay";
+    const box = doc.createElement("div");
+    box.className = "dialog";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-labelledby", "reset-title");
+    const h = doc.createElement("h2");
+    h.id = "reset-title";
+    h.textContent = "Reset signal-web data";
+    const body = doc.createElement("p");
+    body.textContent = "This deletes all signal-web messages, names and kept media from your vault. " +
+      "Old data leaves the vault and its replicas at the vault's next compaction. " +
+      "Afterwards, remove the old \u201Csignal-web\u201D entry under Settings \u203A Linked devices on your phone, then link again.";
+    const label = doc.createElement("label");
+    label.setAttribute("for", "reset-confirm");
+    label.textContent = "Type RESET to confirm";
+    const input = doc.createElement("input");
+    input.id = "reset-confirm";
+    input.setAttribute("type", "text");
+    input.setAttribute("autocomplete", "off");
+    input.setAttribute("autocapitalize", "off");
+    input.setAttribute("autocorrect", "off");
+    input.setAttribute("spellcheck", "false");
+    input.setAttribute("maxlength", "16");
+    // No value set: an empty field the user must type into.
+    const row = doc.createElement("div");
+    row.className = "actions";
+    const cancel = doc.createElement("button");
+    cancel.setAttribute("type", "button");
+    cancel.className = "cancel";
+    cancel.textContent = "Cancel";
+    const reset = doc.createElement("button");
+    reset.setAttribute("type", "button");
+    reset.className = "danger";
+    reset.textContent = "Reset";
+    reset.disabled = true;
+    input.addEventListener("input", () => { reset.disabled = input.value !== RESET_CONFIRM; });
+    cancel.addEventListener("click", closeDialog);
+    reset.addEventListener("click", () => {
+      if (dialog !== overlay || input.value !== RESET_CONFIRM || screen !== "chats") return;
+      closeDialog();
+      toWorker({ t: "resetData", confirm: RESET_CONFIRM });
+    });
+    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
+    row.append(cancel, reset);
+    box.append(h, body, label, input, row);
+    overlay.appendChild(box);
+    openDialog(overlay);
+    input.focus?.();
+  }
+
   function confirmLink(raw: string): void {
     if (dialog) return; // never swap the URL under the user's cursor
     const u = confirmableUrl(raw);
@@ -412,7 +471,24 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         }
         return;
       case "startLinking":
-        if (screen === "link") toWorker({ t: "startLinking", deviceName: a.deviceName ?? env.deviceName });
+        if (screen === "link") {
+          toWorker({ t: "startLinking", deviceName: a.deviceName ?? env.deviceName, withHistory: a.withHistory ?? true });
+        }
+        return;
+      case "skipHistory":
+      case "stopHistory":
+        if (screen === "chats") toWorker({ t: a.t });
+        return;
+      case "resetData":
+        if (screen === "chats") confirmReset();
+        return;
+      case "markRead":
+        if (screen === "chats" && a.convId === openConv) toWorker({ t: "markRead", convId: a.convId });
+        return;
+      case "cancelAttachment":
+        if (shownAttachment(a.msgId, a.index) !== undefined) {
+          toWorker({ t: "cancelAttachment", msgId: a.msgId, index: a.index });
+        }
         return;
       case "openConversation":
         if (screen !== "chats" || !known.has(a.id)) return;
@@ -494,9 +570,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     }
     screen = state;
     renderer?.post({ t: "screen", screen: state });
-    if (state === "pair" && unlinkedNotice) {
-      unlinkedNotice = false;
-      renderer?.post({ t: "notice", notice: "unlinked" });
+    if (state === "pair" && pendingNotice) {
+      const notice = pendingNotice;
+      pendingNotice = null;
+      renderer?.post({ t: "notice", notice });
     }
   }
 
@@ -513,8 +590,23 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       case "unlinked":
         shownContent = true; // force a fresh renderer for the next screen
-        unlinkedNotice = true;
+        pendingNotice = "unlinked";
         forgetSession();
+        return;
+      case "reset": {
+        const notice: Notice = e.ok ? "reset" : "resetFailed";
+        forgetSession();
+        // The vault session may already have closed (pair screen shown): tell it now.
+        if (screen === "pair") renderer?.post({ t: "notice", notice });
+        else {
+          shownContent = true;
+          pendingNotice = notice;
+        }
+        return;
+      }
+      case "messageRemoved":
+        if (e.convId === openConv) shownMsgs.delete(e.messageId);
+        renderer?.post(e);
         return;
       case "conversations":
         for (const c of e.items) {

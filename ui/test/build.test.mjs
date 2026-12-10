@@ -82,7 +82,8 @@ test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
     assert.equal(rows.length, 30);
     rows[0].dispatchEvent(new r.window.Event("click")); // newest first: c29
     await tick();
-    assert.deepEqual(r.actions.at(-1), { t: "openConversation", id: "c29" });
+    // Opening an unread conversation also marks it read.
+    assert.deepEqual(r.actions.slice(-2), [{ t: "openConversation", id: "c29" }, { t: "markRead", convId: "c29" }]);
     send({ t: "messages", convId: "c29", append: true,
       items: XSS_PAYLOADS.map((p, i) => ({ id: `m${i}`, convId: "c29", sender: "a", ts: i, body: p, outgoing: i % 2 === 0, status: "sent", attachments: [] })) });
     send({ t: "messages", convId: "c29", append: true, items: [{ id: "bad", convId: "c29" }] }); // invalid: dropped
@@ -153,7 +154,7 @@ test("renderer_draws_qr", async () => {
     await tick();
     r.document.querySelector(".card button.secondary").dispatchEvent(new r.window.Event("click"));
     await tick();
-    assert.deepEqual(r.actions.at(-1), { t: "startLinking", deviceName: "signal-web" });
+    assert.deepEqual(r.actions.at(-1), { t: "startLinking", deviceName: "signal-web", withHistory: true });
     const modules = Array.from({ length: 25 }, (_, y) => Array.from({ length: 25 }, (_, x) => x === y));
     r.ch.port1.postMessage({ t: "qr", size: 25, modules });
     await tick();

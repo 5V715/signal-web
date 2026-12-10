@@ -11,6 +11,7 @@ signed by the pinned key.
 **Status: M2a.** Link a device, receive messages, send 1:1 text, and open
 received media (see "Media" below). M2 continues with group titles and sealed
 sender. M3 adds history import. Nothing has been audited.
+History import: tick "Transfer message history" when linking to import the phone's chats and names into the vault (progress, skip, stop for now, resume after unlock); "Reset" in the chat list deletes all signal-web data from the vault.
 
 ## Media (M2a)
 

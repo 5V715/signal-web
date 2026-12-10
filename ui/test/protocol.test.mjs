@@ -130,7 +130,9 @@ test("view_updates_validate", () => {
 test("shell_commands_validate", () => {
   assert.deepEqual(parseShellCommand({ t: "pair", x: 1 }), { t: "pair" });
   assert.equal(parseShellCommand({ t: "unlock", passphrase: "p", create: false }), null);
-  assert.deepEqual(parseShellCommand({ t: "startLinking", deviceName: "d" }), { t: "startLinking", deviceName: "d" });
+  assert.deepEqual(parseShellCommand({ t: "startLinking", deviceName: "d", withHistory: true }),
+    { t: "startLinking", deviceName: "d", withHistory: true });
+  assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d" }), null, "withHistory is required");
   assert.equal(parseShellCommand({ t: "unlock", passphrase: "p" }), null);
   assert.equal(parseShellCommand({ t: "openLink", url: "https://x/" }), null);
 });
@@ -308,4 +310,107 @@ test("theme_messages_validate", () => {
   assert.equal(parseWorkerEvent({ t: "theme", mode: "dark" }), null);
   assert.equal(parseViewUpdate({ t: "themeSetting", setting: "dark" }), null);
   assert.equal(parseRendererAction({ t: "theme", mode: "dark" }), null);
+});
+
+// ---- history import, reset, read, cancel: strict shapes ----
+
+const hp = (over = {}) => ({ t: "historyProgress", phase: "importing", done: 3, total: 5, detail: null, ...over });
+
+test("history_progress_is_parsed_strictly", () => {
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    assert.deepEqual(parse(hp()), hp());
+    for (const phase of ["waiting", "downloading", "verifying", "importing", "done", "failed"]) {
+      assert.deepEqual(parse(hp({ phase })), hp({ phase }));
+    }
+    for (const detail of ["no_history", "relink", "expired", "unverified"]) {
+      assert.deepEqual(parse(hp({ phase: "failed", detail })), hp({ phase: "failed", detail }));
+    }
+    const missing = (k) => { const o = hp(); delete o[k]; return o; };
+    for (const bad of [
+      hp({ extra: 1 }), hp({ message: "free text" }), missing("phase"), missing("done"), missing("total"), missing("detail"),
+      hp({ phase: "Done" }), hp({ phase: "stopped" }), hp({ detail: "other" }), hp({ detail: "" }), hp({ detail: undefined }),
+      hp({ done: -1 }), hp({ done: 1.5 }), hp({ total: "5" }), hp({ total: 2 ** 60 }),
+    ]) assert.equal(parse(bad), null, JSON.stringify(bad));
+    const sym = hp();
+    sym[Symbol("x")] = 1;
+    assert.equal(parse(sym), null, "symbol keys are extra fields too");
+    const inherited = Object.create({ detail: null });
+    Object.assign(inherited, { t: "historyProgress", phase: "done", done: 1, total: 1 });
+    assert.equal(parse(inherited), null, "inherited fields do not count");
+    const getter = { t: "historyProgress", phase: "done", done: 1, total: 1, get detail() { return null; } };
+    assert.equal(parse(getter), null, "accessors are refused");
+  }
+});
+
+test("message_removed_and_history_action_are_parsed_strictly", () => {
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    const mr = { t: "messageRemoved", convId: "aci:1", messageId: "a.1" };
+    assert.deepEqual(parse(mr), mr);
+    for (const bad of [{ ...mr, extra: 1 }, { t: "messageRemoved", convId: "aci:1" }, { t: "messageRemoved", messageId: "a.1" },
+      { ...mr, messageId: "" }, { ...mr, convId: 5 }, { ...mr, messageId: "x".repeat(LIMITS.id + 1) }]) {
+      assert.equal(parse(bad), null, JSON.stringify(bad));
+    }
+    for (const action of ["skip", "stop"]) {
+      for (const ok of [true, false]) assert.deepEqual(parse({ t: "historyAction", action, ok }), { t: "historyAction", action, ok });
+    }
+    for (const bad of [{ t: "historyAction", action: "skip" }, { t: "historyAction", action: "skip", ok: 1 },
+      { t: "historyAction", action: "reset", ok: true }, { t: "historyAction", action: "skip", ok: true, why: "x" }]) {
+      assert.equal(parse(bad), null, JSON.stringify(bad));
+    }
+  }
+});
+
+test("reset_outcome_is_a_worker_event_only", () => {
+  assert.deepEqual(parseWorkerEvent({ t: "reset", ok: true }), { t: "reset", ok: true });
+  assert.deepEqual(parseWorkerEvent({ t: "reset", ok: false }), { t: "reset", ok: false });
+  for (const bad of [{ t: "reset" }, { t: "reset", ok: "yes" }, { t: "reset", ok: true, error: "x" }]) {
+    assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(parseViewUpdate({ t: "reset", ok: true }), null);
+  for (const n of ["reset", "resetFailed", "unlinked"]) assert.deepEqual(parseViewUpdate({ t: "notice", notice: n }), { t: "notice", notice: n });
+});
+
+test("new_attachment_codes_are_accepted", () => {
+  for (const code of ["unavailable", "cancelled"]) {
+    const e = { t: "attachmentError", msgId: "a.1", index: 0, code };
+    assert.deepEqual(parseWorkerEvent(e), e);
+    assert.deepEqual(parseViewUpdate(e), e);
+  }
+});
+
+test("new_renderer_actions_are_strict", () => {
+  for (const t of ["skipHistory", "stopHistory", "resetData"]) {
+    assert.deepEqual(parseRendererAction({ t }), { t });
+    assert.equal(parseRendererAction({ t, x: 1 }), null, t);
+  }
+  // The renderer never carries the confirmation text: the shell's dialog does.
+  assert.equal(parseRendererAction({ t: "resetData", confirm: "RESET" }), null);
+  assert.deepEqual(parseRendererAction({ t: "markRead", convId: "c" }), { t: "markRead", convId: "c" });
+  for (const bad of [{ t: "markRead" }, { t: "markRead", convId: "" }, { t: "markRead", convId: "c", all: true },
+    { t: "markRead", convId: "x".repeat(LIMITS.id + 1) }]) assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+  const ca = { t: "cancelAttachment", msgId: "a.1", index: 3 };
+  assert.deepEqual(parseRendererAction(ca), ca);
+  for (const bad of [{ ...ca, extra: 1 }, { t: "cancelAttachment", msgId: "a.1" }, { ...ca, index: LIMITS.attachments },
+    { ...ca, index: -1 }, { ...ca, msgId: "" }]) assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+  assert.deepEqual(parseRendererAction({ t: "startLinking", withHistory: false }), { t: "startLinking", withHistory: false });
+  assert.deepEqual(parseRendererAction({ t: "startLinking", deviceName: "d", withHistory: true }),
+    { t: "startLinking", deviceName: "d", withHistory: true });
+  assert.equal(parseRendererAction({ t: "startLinking", withHistory: "yes" }), null);
+});
+
+test("new_shell_commands_are_strict", () => {
+  assert.deepEqual(parseShellCommand({ t: "resetData", confirm: "RESET" }), { t: "resetData", confirm: "RESET" });
+  for (const bad of [{ t: "resetData" }, { t: "resetData", confirm: "reset" }, { t: "resetData", confirm: "RESET " },
+    { t: "resetData", confirm: " RESET" }, { t: "resetData", confirm: "RESET", x: 1 }, { t: "resetData", confirm: ["RESET"] }]) {
+    assert.equal(parseShellCommand(bad), null, JSON.stringify(bad));
+  }
+  for (const t of ["skipHistory", "stopHistory"]) {
+    assert.deepEqual(parseShellCommand({ t }), { t });
+    assert.equal(parseShellCommand({ t, x: 1 }), null);
+  }
+  assert.deepEqual(parseShellCommand({ t: "markRead", convId: "c" }), { t: "markRead", convId: "c" });
+  assert.equal(parseShellCommand({ t: "markRead", convId: "c", x: 1 }), null);
+  assert.deepEqual(parseShellCommand({ t: "cancelAttachment", msgId: "a.1", index: 0 }), { t: "cancelAttachment", msgId: "a.1", index: 0 });
+  assert.equal(parseShellCommand({ t: "cancelAttachment", msgId: "a.1", index: 0, purpose: "view" }), null);
+  assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d", withHistory: 1 }), null);
 });
