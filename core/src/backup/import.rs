@@ -137,15 +137,18 @@ pub trait ImportVault {
     async fn after_batch(&self, _touched: &[String], _last: bool) {}
 }
 
-/// What an archive recipient id stands for.
-#[derive(Clone)]
+/// What an archive recipient id stands for; a chat id stands for its
+/// recipient's (taken when the chat is read). Compact, as the id maps hold
+/// up to [`MAX_IDS`] of them (module docs): 24 bytes, no allocation for
+/// contacts. Ids are kept whole, never hashed or truncated.
+#[derive(PartialEq, Eq)]
 enum Peer {
     /// Ourselves (outgoing author, "Note to Self").
     Me,
-    /// A contact with an ACI (service id string).
-    Contact(String),
-    /// A group: its conversation id (`g:<hex>`).
-    Group(String),
+    /// A contact with an ACI: its full 16 UUID bytes.
+    Contact([u8; 16]),
+    /// A group: its full conversation id (`g:<hex>`).
+    Group(Box<str>),
     /// Release notes: skipped silently.
     ReleaseNotes,
     /// Anything we cannot address: contacts without an ACI, distribution
@@ -153,17 +156,9 @@ enum Peer {
     Unsupported,
 }
 
-/// What an archive chat id stands for.
-#[derive(Clone)]
-enum ChatTarget {
-    Conv {
-        id: String,
-        kind: ConversationKind,
-        /// The peer's service id for direct chats (authors of incoming items).
-        peer: Option<String>,
-    },
-    ReleaseNotes,
-    Unsupported,
+/// The service id string of the ACI with `uuid`.
+fn aci_string(uuid: [u8; 16]) -> String {
+    Aci::from_uuid_bytes(uuid).service_id_string()
 }
 
 enum Outcome {
@@ -183,9 +178,11 @@ enum Outcome {
 struct Importer<'a, V: ImportVault> {
     vault: &'a V,
     me: String,
+    /// Our ACI's UUID bytes (the peer of "Note to Self").
+    me_uuid: [u8; 16],
     now_server_ms: u64,
     peers: HashMap<u64, Peer>,
-    chats: HashMap<u64, ChatTarget>,
+    chats: HashMap<u64, Peer>,
     /// Newest message ts per conversation in the current batch.
     last_ts: HashMap<String, u64>,
     /// Conversations the current batch created or changed (messages, names,
@@ -221,6 +218,7 @@ pub async fn import<V: ImportVault>(
     let mut im = Importer {
         vault,
         me: own_aci.service_id_string(),
+        me_uuid: uuid::Uuid::from(*own_aci).into_bytes(),
         now_server_ms,
         peers: HashMap::new(),
         chats: HashMap::new(),
@@ -339,12 +337,14 @@ impl<V: ImportVault> Importer<'_, V> {
             Some(Destination::Self_(_)) => (Peer::Me, Outcome::Silent),
             Some(Destination::ReleaseNotes(_)) => (Peer::ReleaseNotes, Outcome::Silent),
             Some(Destination::Contact(c)) => match aci_of(&c) {
-                Some(aci) => {
-                    let aci = aci.service_id_string();
-                    if write && self.merge_contact(&aci, &c).await? {
-                        self.touched.insert(aci.clone());
+                Some(uuid) => {
+                    if write {
+                        let aci = aci_string(uuid);
+                        if self.merge_contact(&aci, &c).await? {
+                            self.touched.insert(aci);
+                        }
                     }
-                    (Peer::Contact(aci), Outcome::Name)
+                    (Peer::Contact(uuid), Outcome::Name)
                 }
                 // PNI- or phone-number-only contacts: no conversation id
                 // the live path would use.
@@ -359,7 +359,7 @@ impl<V: ImportVault> Importer<'_, V> {
                 if write && self.merge_group(&id, master_key, group_title(&g)).await? {
                     self.touched.insert(id.clone());
                 }
-                (Peer::Group(id), Outcome::Name)
+                (Peer::Group(id.into_boxed_str()), Outcome::Name)
             }
             Some(Destination::DistributionList(_) | Destination::CallLink(_)) | None => {
                 (Peer::Unsupported, Outcome::Silent)
@@ -443,43 +443,50 @@ impl<V: ImportVault> Importer<'_, V> {
             return Ok(Outcome::Invalid);
         }
         let target = match self.peers.get(&c.recipient_id) {
-            Some(Peer::Me) => ChatTarget::Conv {
-                id: self.me.clone(),
-                kind: ConversationKind::Direct,
-                peer: Some(self.me.clone()),
-            },
-            Some(Peer::Contact(aci)) => ChatTarget::Conv {
-                id: aci.clone(),
-                kind: ConversationKind::Direct,
-                peer: Some(aci.clone()),
-            },
-            Some(Peer::Group(id)) => ChatTarget::Conv {
-                id: id.clone(),
-                kind: ConversationKind::Group,
-                peer: None,
-            },
-            Some(Peer::ReleaseNotes) => ChatTarget::ReleaseNotes,
-            Some(Peer::Unsupported) => ChatTarget::Unsupported,
+            Some(Peer::Me) => Peer::Me,
+            Some(Peer::Contact(uuid)) => Peer::Contact(*uuid),
+            Some(Peer::Group(id)) => Peer::Group(id.clone()),
+            Some(Peer::ReleaseNotes) => Peer::ReleaseNotes,
+            Some(Peer::Unsupported) => Peer::Unsupported,
             None => {
-                self.chats.insert(c.id, ChatTarget::Unsupported);
+                self.chats.insert(c.id, Peer::Unsupported);
                 return Ok(Outcome::Invalid);
             }
         };
-        let outcome = match &target {
-            ChatTarget::Conv { id, kind, .. } => {
+        let outcome = match self.conversation_of(&target) {
+            Some((id, kind, _)) => {
                 if write
                     && self
-                        .create_conversation(id, *kind, c.expiration_timer_ms)
+                        .create_conversation(&id, kind, c.expiration_timer_ms)
                         .await?
                 {
-                    self.touched.insert(id.clone());
+                    self.touched.insert(id);
                 }
                 Outcome::Conversation
             }
-            ChatTarget::ReleaseNotes | ChatTarget::Unsupported => Outcome::Silent,
+            None => Outcome::Silent,
         };
         self.chats.insert(c.id, target);
         Ok(outcome)
+    }
+
+    /// The conversation a chat with `target` writes to: its id, kind and,
+    /// for a direct chat, the peer's UUID (the only author of its incoming
+    /// items). `None` for release notes and unsupported chats.
+    fn conversation_of(
+        &self,
+        target: &Peer,
+    ) -> Option<(String, ConversationKind, Option<[u8; 16]>)> {
+        match target {
+            Peer::Me => Some((
+                self.me.clone(),
+                ConversationKind::Direct,
+                Some(self.me_uuid),
+            )),
+            Peer::Contact(uuid) => Some((aci_string(*uuid), ConversationKind::Direct, Some(*uuid))),
+            Peer::Group(id) => Some((id.to_string(), ConversationKind::Group, None)),
+            Peer::ReleaseNotes | Peer::Unsupported => None,
+        }
     }
 
     /// Store the conversation if it does not exist yet (its `title` is the
@@ -538,13 +545,16 @@ impl<V: ImportVault> Importer<'_, V> {
 
     async fn chat_item(&mut self, ci: proto::ChatItem) -> Result<Outcome, CoreError> {
         use proto::chat_item::{DirectionalDetails, Item};
-        let Some(target) = self.chats.get(&ci.chat_id).cloned() else {
+        let Some(target) = self.chats.get(&ci.chat_id) else {
             return Ok(Outcome::Invalid);
         };
         let (conv_id, kind, peer) = match target {
-            ChatTarget::Conv { id, kind, peer } => (id, kind, peer),
-            ChatTarget::ReleaseNotes => return Ok(Outcome::Silent),
-            ChatTarget::Unsupported => return Ok(Outcome::Unsupported),
+            Peer::ReleaseNotes => return Ok(Outcome::Silent),
+            Peer::Unsupported => return Ok(Outcome::Unsupported),
+            target => match self.conversation_of(target) {
+                Some(c) => c,
+                None => return Ok(Outcome::Unsupported),
+            },
         };
         let sm = match ci.item {
             Some(Item::StandardMessage(sm)) => sm,
@@ -576,7 +586,7 @@ impl<V: ImportVault> Importer<'_, V> {
                     return Ok(Outcome::Invalid);
                 };
                 // A direct chat's incoming messages come from its peer.
-                if kind == ConversationKind::Direct && peer.as_deref() != Some(author.as_str()) {
+                if kind == ConversationKind::Direct && peer != Some(*author) {
                     return Ok(Outcome::Invalid);
                 }
                 let status = if d.read {
@@ -584,7 +594,12 @@ impl<V: ImportVault> Importer<'_, V> {
                 } else {
                     MessageStatus::Received
                 };
-                (false, author.clone(), status, received(d.date_received))
+                (
+                    false,
+                    aci_string(*author),
+                    status,
+                    received(d.date_received),
+                )
             }
             Some(DirectionalDetails::Outgoing(d)) => {
                 if !matches!(self.peers.get(&ci.author_id), Some(Peer::Me)) {
@@ -690,10 +705,9 @@ impl<V: ImportVault> Importer<'_, V> {
     }
 }
 
-/// The contact's ACI, if it has a valid one.
-fn aci_of(c: &proto::Contact) -> Option<Aci> {
-    let bytes: [u8; 16] = c.aci.as_deref()?.try_into().ok()?;
-    Some(Aci::from_uuid_bytes(bytes))
+/// The UUID bytes of the contact's ACI, if it has a valid one.
+fn aci_of(c: &proto::Contact) -> Option<[u8; 16]> {
+    c.aci.as_deref()?.try_into().ok()
 }
 
 /// `dateReceived` of an incoming or outgoing item (0: unset).

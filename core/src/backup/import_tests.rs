@@ -2053,3 +2053,17 @@ fn id_maps_keep_near_identical_ids_apart() {
     assert_eq!(title(&g1).as_deref(), Some("Family"));
     assert_eq!(title(&g2).as_deref(), Some("Family 2"));
 }
+
+/// The id maps' entries are fixed-size and small: with `MAX_IDS` entries in
+/// each map, a contact (the common case) costs one 32-byte slot and no
+/// allocation (before: a service id `String` per recipient, and a chat
+/// entry with two `String`s).
+#[test]
+fn id_map_entries_are_compact() {
+    assert!(
+        std::mem::size_of::<Peer>() <= 24,
+        "{}",
+        std::mem::size_of::<Peer>()
+    );
+    assert!(std::mem::size_of::<(u64, Peer)>() <= 32);
+}
