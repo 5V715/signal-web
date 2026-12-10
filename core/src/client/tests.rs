@@ -4439,3 +4439,31 @@ fn malformed_frame_after_committed_batches_is_partial() {
     );
     pool.run_until(client.lock());
 }
+
+/// R1: when the archive's buffer cannot be reserved, the transfer ends as
+/// `too_large` (the existing final path: state and key are deleted), never
+/// an aborted worker that would repeat at every unlock.
+#[test]
+fn archive_reservation_failure_ends_too_large() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_for(&phone)),
+    );
+    let _fail = crate::net::http::FailReserve::set();
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "failed", "done": 0, "total": 0, "detail": "too_large"})
+    );
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert!(!history_marker(&mut pool, &client));
+    pool.run_until(client.lock());
+}

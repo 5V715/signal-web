@@ -418,3 +418,51 @@ fn large_body_parser_rejects_over_its_cap_on_the_head() {
     );
     assert!(p.push(head.as_bytes()).is_err());
 }
+
+/// R1: a reservation the allocator refuses (in wasm: a 512 MiB claim in a
+/// worker without that much memory) is "too large", not an abort.
+#[test]
+fn large_body_reservation_failure_is_too_large() {
+    let _fail = super::FailReserve::set();
+    let mut p = ResponseParser::for_large_body(MAX_LARGE_BODY_BYTES, 64 * 1024);
+    let e = p
+        .push(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+        .unwrap_err();
+    assert!(e.to_string().contains("too large"), "{e}");
+    assert_eq!(p.body_too_large(), Some(200));
+    assert!(p.buf.capacity() < 1000, "nothing reserved");
+}
+
+/// R1: bytes past the declared Content-Length are a protocol error, and the
+/// reserved buffer never grows past its reservation (no doubling).
+#[test]
+fn large_body_surplus_is_rejected_without_growing() {
+    let mut p = ResponseParser::for_large_body(MAX_LARGE_BODY_BYTES, 64 * 1024);
+    assert!(
+        p.push(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+            .unwrap()
+            .is_none()
+    );
+    let cap = p.buf.capacity();
+    assert!(cap >= 100);
+    assert!(p.push(&[1; 60]).unwrap().is_none());
+    // 60 + 60 > 100: refused before the bytes are appended.
+    let e = p.push(&[2; 60]).unwrap_err();
+    assert!(matches!(e, CoreError::Protocol(_)), "{e:?}");
+    assert_eq!(p.buf.capacity(), cap, "never grown");
+    assert_eq!(p.body_too_large(), None);
+
+    // Surplus in the same piece as the head (whole body plus more).
+    let mut p = ResponseParser::for_large_body(MAX_LARGE_BODY_BYTES, 64 * 1024);
+    let e = p
+        .push(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcdef")
+        .unwrap_err();
+    assert!(matches!(e, CoreError::Protocol(_)), "{e:?}");
+
+    // Exactly the body: fine.
+    let mut p = ResponseParser::for_large_body(MAX_LARGE_BODY_BYTES, 64 * 1024);
+    p.push(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc")
+        .unwrap();
+    let r = p.push(b"def").unwrap().expect("complete");
+    assert_eq!(r.body, b"abcdef");
+}

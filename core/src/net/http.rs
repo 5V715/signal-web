@@ -20,8 +20,49 @@ const MAX_CHUNK_LINE: usize = 1024;
 /// Maximum hex digits in a chunk size.
 const MAX_CHUNK_DIGITS: usize = 16;
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_RESERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test seam: while held, every large-body reservation fails as if the
+/// allocator refused it (tests run on their own threads).
+#[cfg(test)]
+pub(crate) struct FailReserve;
+
+#[cfg(test)]
+impl FailReserve {
+    pub(crate) fn set() -> Self {
+        FAIL_RESERVE.with(|f| f.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for FailReserve {
+    fn drop(&mut self) {
+        FAIL_RESERVE.with(|f| f.set(false));
+    }
+}
+
 fn err(msg: &str) -> CoreError {
     CoreError::Network(format!("http: {msg}"))
+}
+
+/// A response that breaks the framing it declared (bytes past its
+/// Content-Length in large-body mode).
+fn protocol_err(msg: &str) -> CoreError {
+    CoreError::Protocol(format!("http: {msg}"))
+}
+
+/// Reserve `additional` bytes in `buf` exactly; `false` if the allocator
+/// refuses (never an abort).
+fn try_reserve(buf: &mut Vec<u8>, additional: usize) -> bool {
+    #[cfg(test)]
+    if FAIL_RESERVE.with(std::cell::Cell::get) {
+        return false;
+    }
+    buf.try_reserve_exact(additional).is_ok()
 }
 
 fn is_token_byte(b: u8) -> bool {
@@ -288,6 +329,10 @@ impl ResponseParser {
     /// `other` as usual. A declared Content-Length over the cap still fails
     /// on the head; one within it is reserved in full before the body
     /// arrives, so the buffer never grows by doubling (peak memory = body).
+    /// A reservation the allocator refuses counts as too large
+    /// ([`Self::body_too_large`]), never an abort. Bytes past the declared
+    /// length are a [`CoreError::Protocol`], refused before they are
+    /// appended (the buffer never outgrows its reservation).
     pub fn for_large_body(success: u64, other: u64) -> Self {
         Self {
             success_limit: success.min(MAX_LARGE_BODY_BYTES),
@@ -316,6 +361,15 @@ impl ResponseParser {
             // Surplus goes via take_remaining() to the next layer (e.g. the WS codec).
             State::Done => return Err(err("push after complete response")),
             _ => {}
+        }
+        // Large body: never append past the declared length.
+        if self.reserve
+            && let State::Body { len, .. } = &self.state
+            && self.buf.len().saturating_add(data.len()) > *len
+        {
+            self.state = State::Failed;
+            self.buf.clear();
+            return Err(protocol_err("data after the declared body"));
         }
         self.buf.extend_from_slice(data);
         let r = self.advance();
@@ -368,9 +422,12 @@ impl ResponseParser {
                                 return Err(err("close-delimited body unsupported"));
                             }
                             (_, Framing::Length(len)) => {
-                                if self.reserve {
-                                    // Within the cap (checked on the head).
-                                    self.buf.reserve_exact(len.saturating_sub(self.buf.len()));
+                                // Within the cap (checked on the head); a
+                                // refused allocation is "too large" too.
+                                let additional = len.saturating_sub(self.buf.len());
+                                if self.reserve && !try_reserve(&mut self.buf, additional) {
+                                    self.too_large = Some(resp.status);
+                                    return Err(err("body too large for memory"));
                                 }
                                 State::Body { resp, len }
                             }
@@ -385,6 +442,9 @@ impl ResponseParser {
                     if self.buf.len() < len {
                         self.state = State::Body { resp, len };
                         return Ok(None);
+                    }
+                    if self.reserve && self.buf.len() > len {
+                        return Err(protocol_err("data after the declared body"));
                     }
                     let rest = self.buf.split_off(len);
                     resp.body = std::mem::replace(&mut self.buf, rest);
