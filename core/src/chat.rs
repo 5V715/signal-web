@@ -28,7 +28,8 @@ const KEEPALIVE_PATH: &str = "/v1/keepalive";
 /// What a received frame means to the chat layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatEvent {
-    /// Answer to a request we sent (keepalive answers are consumed internally).
+    /// Answer to a request we sent (keepalive answers are
+    /// [`Self::KeepaliveAnswered`]).
     Response {
         id: u64,
         status: u16,
@@ -43,6 +44,9 @@ pub enum ChatEvent {
         headers: Vec<String>,
         body: Vec<u8>,
     },
+    /// Our keepalive was answered (consumed here); its headers carry
+    /// Signal's `X-Signal-Timestamp`.
+    KeepaliveAnswered { headers: Vec<String> },
     /// A binary frame that is not a well-formed `WebSocketMessage`.
     Malformed(String),
 }
@@ -141,7 +145,7 @@ impl ChatConnection {
             };
             if self.keepalive.is_some_and(|(kid, _)| kid == id) {
                 self.keepalive = None;
-                return vec![];
+                return vec![ChatEvent::KeepaliveAnswered { headers: r.headers }];
             }
             return vec![ChatEvent::Response {
                 id,

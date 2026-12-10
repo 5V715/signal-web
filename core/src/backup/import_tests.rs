@@ -1126,3 +1126,144 @@ fn progress_reported() {
     assert_eq!(progress(&c), (450, 451));
     assert_eq!(vault.backend.commits.get(), 3);
 }
+
+/// Signal's exporters put the latest version at the top level and the
+/// earlier ones in `revisions`, oldest first (libsignal v0.108.1
+/// `tests/res/test-cases/valid/incoming-message-with-edits.jsonproto`: top
+/// level `dateSent` 3000 "Latest revision", revisions 1000 "Original
+/// message", 2000 "First revision").
+fn edited(
+    original: u64,
+    latest: u64,
+    dir: proto::chat_item::DirectionalDetails,
+    author: u64,
+) -> Frame {
+    let mut ci = chat_item(
+        C_BOB,
+        author,
+        latest,
+        dir.clone(),
+        proto::chat_item::Item::StandardMessage(text("latest revision")),
+    );
+    ci.revisions = vec![
+        chat_item(
+            C_BOB,
+            author,
+            original,
+            dir.clone(),
+            proto::chat_item::Item::StandardMessage(text("original")),
+        ),
+        chat_item(
+            C_BOB,
+            author,
+            original + 1,
+            dir,
+            proto::chat_item::Item::StandardMessage(text("first revision")),
+        ),
+    ];
+    item_frame(ci)
+}
+
+#[test]
+fn edited_message_keeps_original_id() {
+    let vault = TestVault::new(Staged::default());
+    let (orig, latest) = (NOW - 3000, NOW - 1000);
+    let mut f = header();
+    f.push(edited(orig, latest, incoming(NOW - 900, true), R_BOB));
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 1);
+    let msgs = block_on(list_messages(&vault.store, &sid(BOB))).unwrap();
+    assert_eq!(msgs.len(), 1);
+    let m = &msgs[0];
+    assert_eq!(m.id, format!("{}.{orig}", sid(BOB)));
+    assert_eq!(m.ts, orig);
+    assert_eq!(m.body, "latest revision");
+    assert_eq!(msgidx(&vault, &m.id), Some(sid(BOB)));
+    assert!(msgidx(&vault, &format!("{}.{latest}", sid(BOB))).is_none());
+}
+
+#[test]
+fn edited_message_and_live_original_stay_one() {
+    use proto::send_status::{DeliveryStatus, Read};
+    let vault = TestVault::new(Staged::default());
+    let (orig, latest) = (NOW - 3000, NOW - 1000);
+    let id = format!("{}.{orig}", sid(ME));
+    let live = Message {
+        id: id.clone(),
+        conv_id: sid(BOB),
+        sender: sid(ME),
+        ts: orig,
+        body: "live copy".into(),
+        outgoing: true,
+        status: MessageStatus::Read,
+        received_ts: orig,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+    };
+    block_on(put_message(&vault.store, &live)).unwrap();
+    block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
+    block_on(vault.store.flush()).unwrap();
+    let mut f = header();
+    f.push(edited(
+        orig,
+        latest,
+        outgoing(DeliveryStatus::Read(Read::default())),
+        R_SELF,
+    ));
+    run(&vault, &f);
+    let msgs = block_on(list_messages(&vault.store, &sid(BOB))).unwrap();
+    assert_eq!(msgs, vec![live], "one message, the live copy");
+}
+
+#[test]
+fn outgoing_never_sent_is_failed() {
+    use proto::send_status::{DeliveryStatus, Pending, Skipped};
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    let with = |ts: u64, statuses: Vec<Option<DeliveryStatus>>| {
+        item_frame(chat_item(
+            C_BOB,
+            R_SELF,
+            ts,
+            proto::chat_item::DirectionalDetails::Outgoing(
+                proto::chat_item::OutgoingMessageDetails {
+                    send_status: statuses
+                        .into_iter()
+                        .map(|d| proto::SendStatus {
+                            recipient_id: R_BOB,
+                            timestamp: 0,
+                            delivery_status: d,
+                        })
+                        .collect(),
+                    date_received: 0,
+                },
+            ),
+            proto::chat_item::Item::StandardMessage(text("x")),
+        ))
+    };
+    f.push(with(
+        NOW - 5,
+        vec![Some(DeliveryStatus::Pending(Pending::default()))],
+    ));
+    f.push(with(NOW - 4, vec![None]));
+    f.push(with(
+        NOW - 3,
+        vec![
+            Some(DeliveryStatus::Pending(Pending::default())),
+            Some(DeliveryStatus::Skipped(Skipped::default())),
+        ],
+    ));
+    f.push(with(NOW - 2, vec![]));
+    run(&vault, &f);
+    let status = |ts: u64| {
+        msg(&vault, &sid(BOB), &format!("{}.{ts}", sid(ME)))
+            .unwrap()
+            .status
+    };
+    assert_eq!(status(NOW - 5), MessageStatus::Failed, "pending");
+    assert_eq!(status(NOW - 4), MessageStatus::Failed, "unset = pending");
+    assert_eq!(status(NOW - 3), MessageStatus::Failed, "pending + skipped");
+    // No recipients at all (Note to Self style): sent.
+    assert_eq!(status(NOW - 2), MessageStatus::Sent);
+}

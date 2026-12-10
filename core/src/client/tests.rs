@@ -93,6 +93,9 @@ struct World {
     /// Answers to `GET /v1/devices/transfer_archive?…`, in order: (status,
     /// body). When none is left, the request is held (a long poll).
     transfer: RefCell<std::collections::VecDeque<(u16, Vec<u8>)>>,
+    /// When set, `GET /v1/keepalive` answers 200 with this
+    /// `X-Signal-Timestamp` (Signal-Server stamps every response).
+    keepalive_ts: Cell<Option<u64>>,
 }
 
 impl World {
@@ -205,6 +208,17 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
         let mut m = response(id, status, body);
         if let Some(r) = m.response.as_mut() {
             r.headers = vec![format!("X-Signal-Timestamp:{SERVER_NOW}")];
+        }
+        s.send_msg(m);
+        return;
+    }
+    if verb == "GET"
+        && path == "/v1/keepalive"
+        && let Some(ts) = w.keepalive_ts.get()
+    {
+        let mut m = response(id, 200, vec![]);
+        if let Some(r) = m.response.as_mut() {
+            r.headers = vec![format!("X-Signal-Timestamp:{ts}")];
         }
         s.send_msg(m);
         return;
@@ -3121,6 +3135,37 @@ fn resumed_import_waits_for_server_time() {
         serde_json::from_str(&pool.run_until(client.messages(&bob, u64::MAX, 10)).unwrap())
             .unwrap();
     assert_eq!(msgs.as_array().unwrap().len(), 1);
+    assert!(import_state(&mut pool, &client).is_none());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn resumed_import_gets_server_time_from_keepalive() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let phone = link_and_lock_mid_download(&mut pool, &e);
+    let mut frames = fx::header();
+    frames.push(fx::from_bob(SERVER_NOW - 10_000, "quiet account"));
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    w.keepalive_ts.set(Some(SERVER_NOW));
+    let client = reopen(&mut pool, &e);
+    // No pushes at all on this connection.
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(history_events(&events).pop().unwrap()["phase"], "importing");
+    // The first keepalive (30 s) answers with Signal's time.
+    e.clock.advance(30_000);
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "done", "done": 1, "total": 1, "detail": null})
+    );
     assert!(import_state(&mut pool, &client).is_none());
     pool.run_until(client.lock());
 }

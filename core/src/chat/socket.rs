@@ -61,6 +61,10 @@ pub struct IncomingRequest {
 
 pub type IncomingStream = mpsc::UnboundedReceiver<IncomingRequest>;
 
+/// Called with the headers of every response the server sends (our
+/// requests and keepalives), see [`Chat::on_response_headers`].
+type HeadersHook = Rc<RefCell<Option<Box<dyn Fn(&[String])>>>>;
+
 enum Command {
     Request {
         verb: String,
@@ -84,9 +88,17 @@ pub struct Chat {
     cmd: mpsc::UnboundedSender<Command>,
     clock: Rc<dyn Clock>,
     incoming: Rc<RefCell<Option<IncomingStream>>>,
+    headers_hook: HeadersHook,
 }
 
 impl Chat {
+    /// Call `f` with the headers of every response from now on, keepalive
+    /// answers included (their `X-Signal-Timestamp` gives Signal's time on
+    /// a connection that has no pushes). Replaces an earlier hook.
+    pub fn on_response_headers(&self, f: impl Fn(&[String]) + 'static) {
+        *self.headers_hook.borrow_mut() = Some(Box::new(f));
+    }
+
     /// Send a request and await its response (30 s timeout).
     pub async fn request(
         &self,
@@ -157,6 +169,7 @@ struct Core {
     conn: ChatConnection,
     pending: HashMap<u64, oneshot::Sender<Result<Response, CoreError>>>,
     incoming: mpsc::UnboundedSender<IncomingRequest>,
+    headers_hook: HeadersHook,
 }
 
 /// The single future that pumps the connection; the caller must spawn
@@ -251,10 +264,12 @@ async fn connect_inner<T: Transport, C: Clock + 'static>(
     let clock = Rc::new(clock);
     let conn = ChatConnection::new(clock.now_ms());
     let dyn_clock: Rc<dyn Clock> = clock.clone();
+    let headers_hook = HeadersHook::default();
     let chat = Chat {
         cmd: cmd_tx,
         clock: dyn_clock,
         incoming: Rc::new(RefCell::new(Some(inc_rx))),
+        headers_hook: headers_hook.clone(),
     };
     let driver = ChatDriver {
         transport,
@@ -265,6 +280,7 @@ async fn connect_inner<T: Transport, C: Clock + 'static>(
             conn,
             pending: HashMap::new(),
             incoming: inc_tx,
+            headers_hook,
         },
         cmd_rx,
     };
@@ -310,6 +326,12 @@ impl Core {
         Ok(false)
     }
 
+    fn report_headers(&self, headers: &[String]) {
+        if let Some(f) = self.headers_hook.borrow().as_ref() {
+            f(headers);
+        }
+    }
+
     fn dispatch(&mut self, ev: ChatEvent) -> Result<(), CoreError> {
         match ev {
             ChatEvent::Response {
@@ -318,6 +340,7 @@ impl Core {
                 headers,
                 body,
             } => {
+                self.report_headers(&headers);
                 if let Some(tx) = self.pending.remove(&id) {
                     let _ = tx.send(Ok(Response {
                         status,
@@ -341,6 +364,7 @@ impl Core {
                     body,
                 });
             }
+            ChatEvent::KeepaliveAnswered { headers } => self.report_headers(&headers),
             ChatEvent::Malformed(m) => return Err(CoreError::Protocol(format!("chat: {m}"))),
         }
         Ok(())

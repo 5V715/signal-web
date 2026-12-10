@@ -448,6 +448,22 @@ impl<V: ImportVault> Importer<'_, V> {
         if ci.date_sent == 0 {
             return Ok(Outcome::Invalid);
         }
+        // An edited message: Signal's exporters put the latest version at
+        // the top level (its `dateSent` is the last edit's) and the earlier
+        // versions in `revisions`, oldest first (backup.proto field 6;
+        // libsignal v0.108.1 test case
+        // `valid/incoming-message-with-edits.jsonproto`: top level 3000
+        // "Latest revision", revisions 1000 "Original message", 2000).
+        // Signal identifies the message by its original send time (edits,
+        // receipts and deletes refer to it, and the live copy carries it),
+        // so id and ts come from the oldest revision; the body is the
+        // latest. Its `dateReceived` likewise.
+        let original = ci.revisions.first().filter(|r| r.date_sent != 0);
+        let sent_ts = original.map_or(ci.date_sent, |r| r.date_sent);
+        let original_received = original.and_then(|r| match &r.directional_details {
+            Some(DirectionalDetails::Incoming(d)) if d.date_received != 0 => Some(d.date_received),
+            _ => None,
+        });
         let (outgoing, sender, status, received_ts) = match &ci.directional_details {
             Some(DirectionalDetails::Incoming(d)) => {
                 let Some(Peer::Contact(author)) = self.peers.get(&ci.author_id) else {
@@ -462,23 +478,18 @@ impl<V: ImportVault> Importer<'_, V> {
                 } else {
                     MessageStatus::Received
                 };
-                let received = if d.date_received == 0 {
-                    ci.date_sent
+                let received = original_received.unwrap_or(if d.date_received == 0 {
+                    sent_ts
                 } else {
                     d.date_received
-                };
+                });
                 (false, author.clone(), status, received)
             }
             Some(DirectionalDetails::Outgoing(d)) => {
                 if !matches!(self.peers.get(&ci.author_id), Some(Peer::Me)) {
                     return Ok(Outcome::Invalid);
                 }
-                (
-                    true,
-                    self.me.clone(),
-                    send_status(&d.send_status),
-                    ci.date_sent,
-                )
+                (true, self.me.clone(), send_status(&d.send_status), sent_ts)
             }
             Some(DirectionalDetails::Directionless(_)) | None => return Ok(Outcome::Invalid),
         };
@@ -494,10 +505,10 @@ impl<V: ImportVault> Importer<'_, V> {
             return Ok(Outcome::Invalid);
         };
         let message = Message {
-            id: format!("{sender}.{}", ci.date_sent),
+            id: format!("{sender}.{}", sent_ts),
             conv_id: conv_id.clone(),
             sender,
-            ts: ci.date_sent,
+            ts: sent_ts,
             body,
             outgoing,
             status,
@@ -581,12 +592,15 @@ fn bounded_contact(c: &ContactNames) -> (Vec<Option<String>>, Option<[u8; 32]>) 
 }
 
 /// The best delivery state over all recipients: read (or viewed) >
-/// delivered > sent; only failures (and pending/skipped) → failed if any
-/// failed, else sent. No statuses (Note to Self) → sent.
+/// delivered > sent. With none of those: failed if any recipient failed or
+/// is still pending (an unset status counts as pending, per backup.proto):
+/// this device will never send it. Only skipped recipients, or none at all
+/// (Note to Self) → sent.
 fn send_status(statuses: &[proto::SendStatus]) -> MessageStatus {
     use proto::send_status::DeliveryStatus as D;
     let mut best: Option<MessageStatus> = None;
     let mut failed = false;
+    let mut pending = false;
     for s in statuses {
         let st = match s.delivery_status {
             Some(D::Read(_) | D::Viewed(_)) => MessageStatus::Read,
@@ -596,7 +610,11 @@ fn send_status(statuses: &[proto::SendStatus]) -> MessageStatus {
                 failed = true;
                 continue;
             }
-            Some(D::Pending(_) | D::Skipped(_)) | None => continue,
+            Some(D::Pending(_)) | None => {
+                pending = true;
+                continue;
+            }
+            Some(D::Skipped(_)) => continue,
         };
         best = Some(match best {
             Some(b) if !b.is_upgrade(st) => b,
@@ -605,7 +623,7 @@ fn send_status(statuses: &[proto::SendStatus]) -> MessageStatus {
     }
     match best {
         Some(b) => b,
-        None if failed => MessageStatus::Failed,
+        None if failed || pending => MessageStatus::Failed,
         None => MessageStatus::Sent,
     }
 }

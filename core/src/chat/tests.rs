@@ -158,9 +158,12 @@ fn keepalive_every_30s() {
     // not again while outstanding
     assert!(c.keepalive_due(61_000).is_none());
     // answer, then the next one is 30 s after the previous send
-    assert!(
-        c.on_frame(response_frame(m.id.unwrap(), 200, b""))
-            .is_empty()
+    // The answer is consumed here; only its headers go out (server time).
+    assert_eq!(
+        c.on_frame(response_frame(m.id.unwrap(), 200, b"")),
+        vec![ChatEvent::KeepaliveAnswered {
+            headers: vec!["x:y".into()]
+        }]
     );
     assert!(c.keepalive_due(60_999).is_none());
     assert!(c.keepalive_due(61_000).is_some());

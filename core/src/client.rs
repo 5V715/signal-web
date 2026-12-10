@@ -47,7 +47,8 @@
 //! committed batch). The MAC pass and the import yield to the event loop
 //! every `PACE_MS`. What has already expired is decided by Signal server
 //! time: the `transfer_archive` answer's timestamp, or on a resumed import
-//! the first `X-Signal-Timestamp` push of the connection (`ServerTime`;
+//! the first `X-Signal-Timestamp` of the connection, from a push or a
+//! response such as the 30 s keepalive (`ServerTime`;
 //! the import waits for it, it never uses the local clock). No history,
 //! relink, CDN expiry, a failed verification (or a malformed frame stream)
 //! or [`Client::skip_history`] delete the state and the key
@@ -661,10 +662,11 @@ impl<B: KvBackend + Clone> Session<B> {
 }
 
 /// Signal server time, learned from the `X-Signal-Timestamp` header of the
-/// chat connection's pushes: the offset of server time from the local
-/// [`Clock`], so "server now" is the local clock plus the offset (the local
-/// clock alone is never used as server time). Unknown until the first
-/// timestamped push of a session; cleared on teardown.
+/// chat connection's pushes and responses (keepalive answers included): the
+/// offset of server time from the local [`Clock`], so "server now" is the
+/// local clock plus the offset (the local clock alone is never used as
+/// server time). Unknown until the first timestamp of a session; cleared on
+/// teardown.
 #[derive(Default)]
 pub(crate) struct ServerTime {
     offset_ms: Cell<Option<i64>>,
@@ -931,7 +933,7 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     history_no_key: Cell<bool>,
     /// Signal server time from the chat connection (history import expiry
     /// now; the timer sweep later).
-    server_offset_ms: ServerTime,
+    server_offset_ms: Rc<ServerTime>,
     #[cfg(test)]
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
@@ -1159,7 +1161,7 @@ where
             history: RefCell::new(None),
             history_progress: Cell::new(None),
             history_no_key: Cell::new(false),
-            server_offset_ms: ServerTime::default(),
+            server_offset_ms: Rc::default(),
             #[cfg(test)]
             roots: RefCell::new(None),
         });
@@ -2730,6 +2732,12 @@ where
         let Some(incoming) = chat.incoming() else {
             return Conn::Dropped { connected: true };
         };
+        // Signal's time from every response, keepalives included: a quiet
+        // account gets no pushes, but a keepalive answer every 30 s.
+        {
+            let (server, clock) = (self.server_offset_ms.clone(), self.clock.clone());
+            chat.on_response_headers(move |h| server.observe_headers(h, clock.now_ms()));
+        }
         self.chat.set(Some(chat.clone()));
         let finished = Signal::default();
         // Fired when `serve` returned: the keep worker drops the keep in
