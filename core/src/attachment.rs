@@ -9,8 +9,10 @@
 use crate::model::Integrity;
 use aes::Aes256;
 use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+// hmac 0.13 / sha2 0.11 with `zeroize`: the MAC key state and the
+// plaintext-hash state are wiped on drop (see `backup` for the residuals).
+use hmac013::{Hmac, KeyInit, Mac};
+use sha2_011::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 

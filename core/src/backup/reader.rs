@@ -164,6 +164,12 @@ impl<'a> FrameIter<'a> {
         })
     }
 
+    /// The decompression cap this iterator reads with.
+    #[cfg(test)]
+    pub(super) fn limit(&self) -> u64 {
+        self.src.limit
+    }
+
     /// Maps a read error to the cause recorded by the layer that raised it.
     fn io_error(&self, e: &io::Error) -> BackupError {
         if self.src.exceeded {

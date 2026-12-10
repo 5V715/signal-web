@@ -32,6 +32,8 @@
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V1` | none |
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
+//! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V1` | none |
+//! | `HistoryMarker` (`import/requested`) | `V1` (the byte 1) at link time; `V2` (+ wait start, server ms, u64 BE) once the wait starts | `V1`; anything else reads as `Corrupt` and is cleared with the stale key |
 //!
 //! The legacy `contact` value is a postcard `String` (length varint, then
 //! that many UTF-8 bytes), so its first byte can be a version tag. It is

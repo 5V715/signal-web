@@ -6,7 +6,10 @@
 //! socket, long polls of at most [`POLL_S`] seconds until a deadline: 200
 //! `{cdn, key}` is the archive, 200 `{error}` is `RELINK_REQUESTED` or
 //! `CONTINUE_WITHOUT_UPLOAD` (any other error code counts as no history),
-//! 204 means "poll again", 404 means no history.
+//! 204 means "poll again", 404 means no history. 429 and 5xx are transient
+//! ([`CoreError::Network`]: the caller backs off and polls again); any other
+//! status (a 4xx such as 400/401/403) will not change by polling again and
+//! is a [`CoreError::Protocol`] failure.
 //!
 //! The deadline is Signal server time, never the browser clock (running out
 //! deletes the transfer key): [`WAIT_MS`] after the first fresh server time
@@ -14,7 +17,9 @@
 //! [`ServerTime`] (implausible values are ignored); while no fresh server
 //! time is known the wait never ends on its own, and each poll asks for the
 //! full [`POLL_S`] (the server bounds it). The local clock only times out a
-//! single poll that gets no answer.
+//! single poll that gets no answer. When the deadline is first set, the
+//! caller's `started` hook persists its start (`import/requested` V2), so a
+//! wait restarted by a reload or a new session keeps the original deadline.
 //!
 //! The locator's key is held in [`Zeroizing`] buffers here (answer body,
 //! decoded key); residual copies in the chat/TLS receive buffers and in
@@ -38,7 +43,10 @@ pub const WAIT_MS: u64 = 3_600_000;
 /// Extra time for an answer after the server's own poll timeout.
 const POLL_SLACK_MS: u64 = 30_000;
 
-#[derive(Clone, PartialEq, Eq)]
+/// `PartialEq` only in test builds (a derived comparison of the locator key
+/// would not be constant time).
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub enum TransferOutcome {
     /// The archive's locator (the key is wiped on drop).
     Archive { cdn: u32, key: Zeroizing<String> },
@@ -86,15 +94,18 @@ fn perr(msg: &str) -> CoreError {
 /// Poll until the archive's locator arrives, the phone gives up, the wait
 /// `deadline` (Signal server time; set here to [`WAIT_MS`] after the first
 /// fresh server time if still `None`, and kept by the caller across
-/// sockets) passes by `server` time, or `skip` fires. Every answer's
-/// `X-Signal-Timestamp` is observed into `server`. Transport failures and
-/// unexpected statuses are errors (the caller may retry with a new socket);
-/// a malformed locator is a [`CoreError::Protocol`].
+/// sockets) passes by `server` time, or `skip` fires. When this sets the
+/// deadline it first awaits `started(start)` (the caller persists the
+/// start; its error ends the wait). Every answer's `X-Signal-Timestamp` is
+/// observed into `server`. Transport failures, 429 and 5xx are
+/// [`CoreError::Network`] (the caller may retry with a new socket); other
+/// unexpected statuses and a malformed locator are [`CoreError::Protocol`].
 pub(crate) async fn wait_for_archive<C: Clock>(
     chat: &Chat,
     clock: &C,
     server: &ServerTime,
     deadline: &Cell<Option<u64>>,
+    started: impl AsyncFn(u64) -> Result<(), CoreError>,
     skip: &Signal,
 ) -> Result<TransferOutcome, CoreError> {
     loop {
@@ -105,6 +116,7 @@ pub(crate) async fn wait_for_archive<C: Clock>(
         if deadline.get().is_none()
             && let Some(n) = now
         {
+            started(n).await?;
             deadline.set(Some(n.saturating_add(WAIT_MS)));
         }
         let timeout_s = match (deadline.get(), now) {
@@ -131,9 +143,12 @@ pub(crate) async fn wait_for_archive<C: Clock>(
             204 => continue,
             404 => return Ok(TransferOutcome::NoHistory),
             200 => {}
-            s => {
+            // Rate limited or a server error: transient, back off.
+            s @ (429 | 500..=599) => {
                 return Err(CoreError::Network(format!("transfer archive: HTTP {s}")));
             }
+            // Any other status will not change by polling again.
+            s => return Err(perr(&format!("HTTP {s}"))),
         }
         let body = Zeroizing::new(resp.body);
         let mut a: Answer = serde_json::from_slice(&body).map_err(|_| perr("bad answer"))?;

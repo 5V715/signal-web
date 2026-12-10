@@ -2718,7 +2718,7 @@ async fn wait_on(
     client
         .inner
         .with_chat(CHAT_PATH, &headers, |chat| async move {
-            wait_for_archive(&chat, clock, &server, deadline, skip).await
+            wait_for_archive(&chat, clock, &server, deadline, async |_| Ok(()), skip).await
         })
         .await
 }
@@ -3408,6 +3408,225 @@ fn stale_key_without_marker_is_cleared_without_a_wait() {
     let status = client.history_status();
     assert!(!status.running);
     assert!(status.progress.is_none());
+    pool.run_until(client.lock());
+}
+
+fn history_marker_record(pool: &mut LocalPool, client: &C) -> crate::backup::state::HistoryMarker {
+    let store = client.store().unwrap();
+    pool.run_until(crate::backup::state::load_marker(&store))
+        .unwrap()
+}
+
+/// An unreadable `import/requested` marker (unknown version, bad length)
+/// is stale like a missing one: it and the key are cleared without a wait,
+/// instead of failing the job in every session.
+#[test]
+fn corrupt_marker_is_cleared_with_the_stale_key() {
+    use crate::backup::state::HistoryMarker;
+    for bad in [&[7u8][..], &[2, 0, 0, 0][..], &[1, 1][..], &[][..]] {
+        let (mut pool, e) = env();
+        let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+        let store = client.store().unwrap();
+        pool.run_until(store.put_encoded("import", "requested", bad))
+            .unwrap();
+        pool.run_until(store.flush()).unwrap();
+        drop(store);
+        assert_eq!(
+            history_marker_record(&mut pool, &client),
+            HistoryMarker::Corrupt
+        );
+
+        let (sink, events) = events_sink();
+        let _done = spawn_run(&pool, client.connect(sink).unwrap());
+        pool.run_until_stalled();
+        assert!(
+            e.world.requests_to("GET", TRANSFER_PATH).is_empty(),
+            "no poll"
+        );
+        assert_eq!(stored_backup_key(&mut pool, &client), None, "key cleared");
+        assert_eq!(
+            history_marker_record(&mut pool, &client),
+            HistoryMarker::Absent,
+            "marker cleared"
+        );
+        assert!(
+            history_events(&events).is_empty(),
+            "{bad:?}: no progress events"
+        );
+        assert!(!client.history_status().running);
+        pool.run_until(client.lock());
+    }
+}
+
+/// A permanent 4xx from `transfer_archive` is a protocol failure; 429 and
+/// 5xx stay transient (network) so the caller backs off and polls again.
+#[test]
+fn wait_status_classes() {
+    for (status, permanent) in [
+        (400, true),
+        (401, true),
+        (403, true),
+        (410, true),
+        (429, false),
+        (500, false),
+        (502, false),
+        (503, false),
+    ] {
+        let (mut pool, e) = env();
+        let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+        e.world.transfer.borrow_mut().push_back((status, vec![]));
+        let (r, _) = run_wait(&mut pool, &e, &client);
+        if permanent {
+            assert!(matches!(r, Err(CoreError::Protocol(_))), "{status}: {r:?}");
+        } else {
+            assert!(matches!(r, Err(CoreError::Network(_))), "{status}: {r:?}");
+        }
+        pool.run_until(client.lock());
+    }
+}
+
+/// A 403 ends the job as a protocol failure: `failed` (no detail), the key
+/// and marker kept, and no new poll on reconnects or the 5-minute retry,
+/// only after an hour. A 429 keeps polling (backoff) without failing.
+#[test]
+fn permanent_4xx_pauses_the_wait_for_an_hour() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back((403, vec![]));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 1);
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert!(last["detail"].is_null(), "{last}");
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+    assert!(history_marker(&mut pool, &client));
+    // 59 minutes (reconnects included): no new poll.
+    for _ in 0..59 {
+        e.clock.advance(60_000);
+        pool.run_until_stalled();
+    }
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 1, "not retried");
+    // After an hour it polls again.
+    e.clock.advance(61_000);
+    pool.run_until_stalled();
+    let polls = w
+        .requests
+        .borrow()
+        .iter()
+        .filter(|r| r.0 == "GET" && r.1.starts_with("/v1/devices/transfer_archive?"))
+        .count();
+    assert_eq!(polls, 2, "polled again after an hour");
+    pool.run_until(client.lock());
+
+    // 429: backs off and polls again; the job does not fail.
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back((429, vec![]));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    e.clock.advance(1_000);
+    pool.run_until_stalled();
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 2, "polled again");
+    assert!(
+        !history_events(&events)
+            .iter()
+            .any(|e| e["phase"] == "failed"),
+        "{:?}",
+        history_events(&events)
+    );
+    assert!(client.history_status().running);
+    pool.run_until(client.lock());
+}
+
+/// Past the wait's deadline (server time), a failure of the poll that is
+/// not a network error (a 403, a malformed locator) still means "no
+/// archive came" (the `Err(_) if over` branch), never a paused job.
+#[test]
+fn failure_past_the_deadline_is_no_history() {
+    use crate::backup::transfer::WAIT_MS;
+    for answer in [(403, vec![]), transfer_json(json!({"cdn": 2}))] {
+        let (mut pool, e) = env();
+        let w = e.world.clone();
+        let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+        // Started 59 min before SERVER_NOW: the deadline is SERVER_NOW + 1 min;
+        // the answer comes 2 min later by server time.
+        let started = SERVER_NOW + 60_000 - WAIT_MS;
+        w.transfer_ts.set(Some(SERVER_NOW + 120_000));
+        w.transfer.borrow_mut().push_back(answer.clone());
+        let s = client.session().unwrap();
+        let skip = Signal::default();
+        let r = pool.run_until(client.inner.wait_archive(&s, Some(started), &skip));
+        assert_eq!(r.unwrap(), TransferOutcome::NoHistory);
+        // Before the deadline the same answer is an error.
+        w.transfer_ts.set(Some(SERVER_NOW));
+        w.transfer.borrow_mut().push_back(answer);
+        let r = pool.run_until(client.inner.wait_archive(&s, Some(SERVER_NOW), &skip));
+        assert!(matches!(r, Err(CoreError::Protocol(_))), "{r:?}");
+        drop(s);
+        pool.run_until(client.lock());
+    }
+}
+
+/// A wait restarted in a new session keeps the deadline of the first one
+/// (its start is kept in the marker, V2), instead of a fresh hour.
+#[test]
+fn restarted_wait_keeps_the_original_deadline() {
+    use crate::backup::state::HistoryMarker;
+    use crate::backup::transfer::WAIT_MS;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    assert_eq!(
+        history_marker_record(&mut pool, &client),
+        HistoryMarker::Requested {
+            wait_started_ms: None
+        }
+    );
+    // The first answer brings server time: the wait starts at SERVER_NOW.
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 2);
+    assert_eq!(
+        history_marker_record(&mut pool, &client),
+        HistoryMarker::Requested {
+            wait_started_ms: Some(SERVER_NOW)
+        }
+    );
+    pool.run_until(client.lock());
+
+    // Next session, 58 min later by server time: 2 min are left.
+    let client = reopen(&mut pool, &e);
+    w.transfer_ts.set(Some(SERVER_NOW + WAIT_MS - 120_000));
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(
+        w.requests_to("GET", "/v1/devices/transfer_archive?timeout=120")
+            .len(),
+        1,
+        "polls only for the 2 min left: {:?}",
+        w.requests
+            .borrow()
+            .iter()
+            .map(|r| r.1.clone())
+            .filter(|p| p.starts_with("/v1/devices/transfer"))
+            .collect::<Vec<_>>()
+    );
+    // The start is not moved.
+    assert_eq!(
+        history_marker_record(&mut pool, &client),
+        HistoryMarker::Requested {
+            wait_started_ms: Some(SERVER_NOW)
+        }
+    );
     pool.run_until(client.lock());
 }
 

@@ -39,8 +39,10 @@
 //! still has a key and `import/requested` (written at link time) exists →
 //! wait for the archive (`transfer_archive` long polls on a separate
 //! authenticated socket, up to 1 h of Signal server time, never the browser
-//! clock; any failure past that deadline counts as no history); a key
-//! without that marker is stale and silently deleted.
+//! clock; the start is kept in the marker, so a restarted wait keeps its
+//! deadline; any failure past that deadline counts as no history); a key
+//! without that marker, or with an unreadable one, is stale and silently
+//! deleted.
 //! On an archive, save `import/state` and
 //! commit it, then download. The archive is held in worker memory only
 //! (capped at [`MAX_ARCHIVE_BYTES`]), its MAC verified, then handed to the
@@ -56,7 +58,10 @@
 //! ([`crate::backup::state::clear_state`]); network and storage failures
 //! keep them and pause the job (`failed` without a detail): it runs again
 //! after the next reconnect (or `HISTORY_RETRY_MS`) in this session, unless
-//! [`Client::stop_history`] stopped it, and in any later session. Progress:
+//! [`Client::stop_history`] stopped it, and in any later session. A
+//! protocol failure of the wait (a permanent 4xx from `transfer_archive`,
+//! a malformed locator) keeps them too, but is not retried in this session
+//! before `HISTORY_REJECTED_RETRY_MS`. Progress:
 //! [`Event::HistoryProgress`] and [`Client::history_status`].
 //!
 //! The post-link sync requests (contacts, configuration, blocked, and keys
@@ -156,7 +161,8 @@ use crate::attachment::{
 };
 use crate::backup::import::{self, ImportVault};
 use crate::backup::state::{
-    ImportState, clear_state, is_requested, load_state, mark_requested, save_state,
+    HistoryMarker, ImportState, clear_state, load_marker, load_state, mark_requested,
+    mark_wait_started, save_state,
 };
 use crate::backup::transfer::{TransferOutcome, WAIT_MS, wait_for_archive};
 use crate::backup::{FrameIter, MAX_ARCHIVE_BYTES, derive_keys, verify_archive_yielding};
@@ -190,7 +196,8 @@ use libsignal_protocol::{
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+// sha2 0.11 with `zeroize`: the hash state over kept plaintext is wiped on drop.
+use sha2_011::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -837,6 +844,10 @@ enum HistoryEnd {
     /// Network or storage trouble: the vault state stays; the job runs
     /// again after the next reconnect (or [`HISTORY_RETRY_MS`]).
     Paused,
+    /// A protocol failure (e.g. a permanent 4xx from `transfer_archive`):
+    /// the vault state stays; the job runs again after
+    /// [`HISTORY_REJECTED_RETRY_MS`] only, not on a reconnect.
+    Rejected,
     /// The user stopped it ([`Client::stop_history`]): not again this session.
     Stopped,
 }
@@ -880,6 +891,11 @@ impl Pulse {
 /// next reconnect, or after this long while the connection stays up (e.g.
 /// the CDN failed but the chat connection did not).
 const HISTORY_RETRY_MS: u64 = 5 * 60_000;
+
+/// A history job ended by a protocol failure ([`HistoryEnd::Rejected`])
+/// runs again after this long in the same session (reconnects do not
+/// shorten it). By then the wait's own deadline has normally passed.
+const HISTORY_REJECTED_RETRY_MS: u64 = 3_600_000;
 
 /// Archive download attempts per job on network failures (then the job
 /// pauses: it runs again after a reconnect, see [`HistoryEnd::Paused`]).
@@ -1567,10 +1583,11 @@ where
             let halt = inner.history_halt.borrow().clone();
             let history = async {
                 loop {
-                    if inner.history(&session).await != HistoryEnd::Paused {
-                        break;
+                    match inner.history(&session).await {
+                        HistoryEnd::Paused => inner.history_retry_wait(&halt).await,
+                        HistoryEnd::Rejected => inner.history_rejected_wait(&halt).await,
+                        HistoryEnd::Over | HistoryEnd::Stopped => break,
                     }
-                    inner.history_retry_wait(&halt).await;
                     if halt.is_set() {
                         break;
                     }
@@ -2853,6 +2870,15 @@ where
         select(select(reconnected, later), halted).await;
     }
 
+    /// A rejected history job's pause: [`HISTORY_REJECTED_RETRY_MS`] or
+    /// `halt`, whatever the connection does.
+    async fn history_rejected_wait(&self, halt: &Signal) {
+        let later = self.clock.sleep_ms(HISTORY_REJECTED_RETRY_MS);
+        let halted = halt.wait();
+        pin_mut!(later, halted);
+        select(later, halted).await;
+    }
+
     /// The history transfer of this connection: resume `import/state` if
     /// it exists, else wait for the archive if the account still has a
     /// transfer key, else nothing. Ends at once when skipped.
@@ -2870,6 +2896,13 @@ where
         }
         let job = self.history_steps(s, &skip);
         match unless_stopped(job, &skip).await {
+            // A protocol failure (a permanent 4xx, a malformed locator):
+            // the vault state stays, but polling again soon would only get
+            // the same answer.
+            Some(Err(CoreError::Protocol(_))) => {
+                self.history_step(HistoryPhase::Failed, 0, 0, None);
+                HistoryEnd::Rejected
+            }
             // Storage or network trouble: the vault state stays; this
             // session tries again after a reconnect ("paused").
             Some(Err(_)) => {
@@ -2894,18 +2927,23 @@ where
                 else {
                     return Ok(());
                 };
-                if !is_requested(&store).await? {
+                let wait_started_ms = match load_marker(&store).await? {
+                    HistoryMarker::Requested { wait_started_ms } => wait_started_ms,
                     // A key without the "linked with history" marker (stored
-                    // by builds before the marker existed): stale. Delete it
-                    // silently; nobody asked for a transfer.
-                    drop(key);
-                    clear_state(&store).await?;
-                    return self.commit_then(&store, || {}).await;
-                }
+                    // by builds before the marker existed), or with one that
+                    // cannot be read: stale. Delete both silently (an
+                    // unreadable marker would otherwise fail every session);
+                    // nobody asked for a transfer.
+                    HistoryMarker::Absent | HistoryMarker::Corrupt => {
+                        drop(key);
+                        clear_state(&store).await?;
+                        return self.commit_then(&store, || {}).await;
+                    }
+                };
                 drop(store);
                 // `total`: the longest wait (ms), for the UI's "up to N min".
                 self.history_step(HistoryPhase::Waiting, 0, WAIT_MS, None);
-                match self.wait_archive(s, skip).await? {
+                match self.wait_archive(s, wait_started_ms, skip).await? {
                     TransferOutcome::Archive { cdn, key: cdn_key } => {
                         let state = ImportState::new(&key, cdn, cdn_key);
                         drop(key);
@@ -3048,20 +3086,30 @@ where
     /// Poll `transfer_archive` on a fresh authenticated socket; a failed
     /// socket is replaced (with backoff) until the wait's deadline passes by
     /// Signal server time ([`wait_for_archive`]; the browser clock never
-    /// ends the wait, since that deletes the key).
+    /// ends the wait, since that deletes the key). The deadline is
+    /// [`WAIT_MS`] after `wait_started_ms` (from the marker) when an earlier
+    /// run already started the wait; else the start is taken now and
+    /// committed to the marker (V2) before the first poll that counts.
     async fn wait_archive(
         &self,
         s: &Session<B>,
+        wait_started_ms: Option<u64>,
         skip: &Signal,
     ) -> Result<TransferOutcome, CoreError> {
-        let deadline = Cell::new(None);
+        let deadline = Cell::new(wait_started_ms.map(|t| t.saturating_add(WAIT_MS)));
+        let started = async |start: u64| -> Result<(), CoreError> {
+            let store = self.store()?;
+            mark_wait_started(&store, start).await?;
+            self.commit_then(&store, || {}).await
+        };
         let mut backoff = Backoff::new();
         loop {
             let headers = auth_headers(&s.account);
             let (clock, server, deadline) = (&self.clock, &*self.server_offset_ms, &deadline);
+            let started = &started;
             let r = self
                 .with_chat(CHAT_PATH, &headers, |chat| async move {
-                    wait_for_archive(&chat, clock, server, deadline, skip).await
+                    wait_for_archive(&chat, clock, server, deadline, started, skip).await
                 })
                 .await;
             let over = deadline

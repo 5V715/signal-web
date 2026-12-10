@@ -15,11 +15,20 @@
 //! decompressed total is capped ([`MAX_DECOMPRESSED_BYTES`]).
 //!
 //! No error carries archive content or key material.
+//!
+//! Key material in hash state: HKDF (its PRK is an HMAC key state) and the
+//! archive HMAC use hmac 0.13 / hkdf 0.13 / sha2 0.11 with `zeroize`, whose
+//! SHA-256 cores (the HMAC ipad/opad states) and block buffers are wiped on
+//! drop. Accepted residuals, inside those crates, on the stack only (no
+//! heap copies): the padded key block of HMAC's key setup (the key XOR
+//! opad), HMAC's inner hash in `finalize`, and HKDF-Expand's previous output
+//! block (`T(n-1)`, i.e. derived key bytes); the crates offer no hook to
+//! wipe them, and the stack frames are reused by later calls.
 
-use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hkdf013::Hkdf;
+use hmac013::{Hmac, KeyInit, Mac};
 use libsignal_core::Aci;
-use sha2::Sha256;
+use sha2_011::Sha256;
 use zeroize::Zeroize;
 
 pub mod import;
@@ -175,6 +184,18 @@ fn open<'a>(ciphertext: &'a [u8], keys: &BackupKeys) -> Result<FrameIter<'a>, Ba
     let (iv, rest) = ciphertext.split_at(IV_LEN);
     let body = &rest[..rest.len() - MAC_LEN];
     FrameIter::new(&keys.aes_key, iv, body, MAX_DECOMPRESSED_BYTES)
+}
+
+/// [`open`] with another decompression cap (tests: a small gzip bomb).
+#[cfg(test)]
+fn open_with_cap<'a>(
+    ciphertext: &'a [u8],
+    keys: &BackupKeys,
+    max_decompressed: u64,
+) -> Result<FrameIter<'a>, BackupError> {
+    let (iv, rest) = ciphertext.split_at(IV_LEN);
+    let body = &rest[..rest.len() - MAC_LEN];
+    FrameIter::new(&keys.aes_key, iv, body, max_decompressed)
 }
 
 /// [`verify_archive`] in [`VERIFY_CHUNK`] steps, awaiting `pause()` after

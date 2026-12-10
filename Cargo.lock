@@ -742,6 +742,7 @@ dependencies = [
  "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -2852,7 +2853,9 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",
  "hkdf 0.12.4",
+ "hkdf 0.13.0",
  "hmac 0.12.1",
+ "hmac 0.13.0",
  "js-sys",
  "libsignal-account-keys",
  "libsignal-core",
@@ -2875,6 +2878,7 @@ dependencies = [
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
+ "sha2 0.11.1",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
