@@ -50,6 +50,16 @@ export class Client {
   historyStatus(): Promise<string>;
   /** End the history transfer and delete its vault state and key; rejects when locked. */
   skipHistory(): Promise<void>;
+  /**
+   * Stop this session's history transfer, keeping its vault state and key: the next unlock
+   * resumes it. Resolves also when none runs; rejects when locked.
+   */
+  stopHistory(): Promise<void>;
+  /**
+   * Cancel the open and keep of attachment `index` of `msgId` in progress (they reject with
+   * "cancelled"; an open caches nothing, a keep deletes what it wrote). No-op when none runs.
+   */
+  cancelAttachment(msgId: string, index: number): void;
   connect(onEvent: (json: string) => void): Promise<void>;
   /**
    * The user saw conversation `convId`: its unread incoming messages are marked read (one
@@ -69,7 +79,7 @@ export class Client {
    * Decrypt attachment `index` of message `msgId` (downloaded on demand, cached in memory).
    * `bytes` is a fresh copy owned by the caller. Rejects with an Error whose message is
    * exactly one of "gone" | "network" | "damaged" | "tooLarge" | "notFound" | "unavailable"
-   * (transferred history without its media).
+   * (transferred history without its media) | "cancelled" (cancelAttachment).
    */
   openAttachment(msgId: string, index: number): Promise<{ bytes: Uint8Array; contentType: string }>;
   /**
@@ -77,7 +87,7 @@ export class Client {
    * by openAttachment without the CDN). Resolves once complete (or if already kept); a
    * "messageUpdated" event follows with `kept: true`. Rejects with an Error whose message is
    * exactly one of "gone" | "network" | "damaged" | "tooLarge" | "notFound" | "capReached" |
-   * "unavailable".
+   * "unavailable" | "cancelled".
    */
   keepAttachment(msgId: string, index: number): Promise<void>;
   /** Delete the kept copy ("messageUpdated" with `kept: false`). Rejects like keepAttachment. */

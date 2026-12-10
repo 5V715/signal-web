@@ -257,6 +257,8 @@ pub enum AttachmentFailure {
     /// Transferred history whose media the archive did not carry (no
     /// transit locator): never downloadable, nothing was fetched.
     Unavailable,
+    /// [`Client::cancel_attachment`] ended it; nothing was cached.
+    Cancelled,
 }
 
 impl AttachmentFailure {
@@ -269,6 +271,7 @@ impl AttachmentFailure {
             Self::TooLarge => "tooLarge",
             Self::NotFound => "notFound",
             Self::Unavailable => "unavailable",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -291,6 +294,8 @@ pub enum KeepFailure {
     CapReached,
     /// See [`AttachmentFailure::Unavailable`].
     Unavailable,
+    /// [`Client::cancel_attachment`] ended it; what it wrote was deleted.
+    Cancelled,
 }
 
 impl KeepFailure {
@@ -304,6 +309,7 @@ impl KeepFailure {
             Self::NotFound => "notFound",
             Self::CapReached => "capReached",
             Self::Unavailable => "unavailable",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -317,6 +323,7 @@ impl From<AttachmentFailure> for KeepFailure {
             AttachmentFailure::TooLarge => Self::TooLarge,
             AttachmentFailure::NotFound => Self::NotFound,
             AttachmentFailure::Unavailable => Self::Unavailable,
+            AttachmentFailure::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -950,6 +957,10 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     history: RefCell<Option<HistoryJob>>,
     /// The last history progress of this session.
     history_progress: Cell<Option<HistoryProgress>>,
+    /// Cancel signals of the UI's opens and keeps in progress, by
+    /// attachment id, with the number of users (see
+    /// [`Client::cancel_attachment`]).
+    attachment_cancels: RefCell<HashMap<String, (Rc<Signal>, usize)>>,
     /// Linked with history, but the phone sent no transfer key: reported as
     /// "no history" by the first connection.
     history_no_key: Cell<bool>,
@@ -1130,6 +1141,44 @@ fn auth_headers(account: &Account) -> zeroize::Zeroizing<Vec<(String, String)>> 
     ])
 }
 
+/// One open's or keep's share of an attachment's cancel signal
+/// ([`Inner::attachment_cancels`]); the entry goes with its last user.
+struct CancelShare<'a> {
+    map: &'a RefCell<HashMap<String, (Rc<Signal>, usize)>>,
+    key: String,
+    signal: Rc<Signal>,
+}
+
+impl<'a> CancelShare<'a> {
+    fn new(map: &'a RefCell<HashMap<String, (Rc<Signal>, usize)>>, key: String) -> Self {
+        let signal = {
+            let mut m = map.borrow_mut();
+            let e = m
+                .entry(key.clone())
+                .or_insert_with(|| (Rc::new(Signal::default()), 0));
+            e.1 += 1;
+            e.0.clone()
+        };
+        Self { map, key, signal }
+    }
+}
+
+impl Drop for CancelShare<'_> {
+    fn drop(&mut self) {
+        let mut m = self.map.borrow_mut();
+        let last = match m.get_mut(&self.key) {
+            Some(e) if Rc::ptr_eq(&e.0, &self.signal) => {
+                e.1 -= 1;
+                e.1 == 0
+            }
+            _ => false,
+        };
+        if last {
+            m.remove(&self.key);
+        }
+    }
+}
+
 /// Clears [`Inner::link_stop`] when linking ends (if it is still ours).
 struct LinkingGuard<'a>(&'a RefCell<Option<Rc<Signal>>>, Rc<Signal>);
 
@@ -1182,6 +1231,7 @@ where
             kept_chunk: Cell::new(KEPT_CHUNK_BYTES),
             history: RefCell::new(None),
             history_progress: Cell::new(None),
+            attachment_cancels: RefCell::default(),
             history_no_key: Cell::new(false),
             server_offset_ms: Rc::default(),
             #[cfg(test)]
@@ -1459,6 +1509,27 @@ where
         Ok(())
     }
 
+    /// Stop the history transfer of this session (the wait, a download, the
+    /// verification or the import), keeping its vault state and key, as a
+    /// lock does: the next session resumes it (the import after its last
+    /// committed batch). `Ok` also when none runs. Fails when locked.
+    pub async fn stop_history(&self) -> Result<(), CoreError> {
+        self.store()?;
+        let job = self
+            .inner
+            .history
+            .borrow()
+            .as_ref()
+            .map(|j| (j.skip.clone(), j.done.clone()));
+        if let Some((stop, done)) = job {
+            // The job ends at once on this signal, before it writes anything
+            // more; the state is only deleted by `skip_history`.
+            stop.fire();
+            done.wait().await;
+        }
+        Ok(())
+    }
+
     /// Conversations, newest first (JSON array of [`crate::model::Conversation`]),
     /// with titles computed from the name records ([`crate::names`]).
     pub async fn conversations(&self) -> Result<String, CoreError> {
@@ -1498,14 +1569,41 @@ where
     /// Attachment `index` of message `msg_id`, decrypted (see the module
     /// docs, "Opening attachments").
     pub async fn open_attachment(&self, msg_id: &str, index: u32) -> OpenResult {
-        self.inner.open(msg_id, index).await
+        let share = CancelShare::new(&self.inner.attachment_cancels, attachment_id(msg_id, index));
+        // Cancelled: this open is dropped. As its download's last waiter it
+        // drops the download too (transport closed); nothing is cached.
+        unless_stopped(self.inner.open(msg_id, index), &share.signal)
+            .await
+            .unwrap_or(Err(AttachmentFailure::Cancelled))
+    }
+
+    /// Cancel the UI's open and keep of attachment `index` of `msg_id` in
+    /// progress: they fail with `Cancelled`. A running download is dropped
+    /// at once; an open leaves nothing cached, a keep deletes what it wrote
+    /// (see `Inner::keep_with`). Nothing happens when none runs (a later
+    /// open or keep is not affected).
+    pub fn cancel_attachment(&self, msg_id: &str, index: u32) {
+        let entry = self
+            .inner
+            .attachment_cancels
+            .borrow_mut()
+            .remove(&attachment_id(msg_id, index));
+        if let Some((signal, _)) = entry {
+            signal.fire();
+        }
     }
 
     /// Keep attachment `index` of `msg_id` in the vault (see the module docs,
     /// "Keeping attachments"). `Ok` once the copy is complete and committed,
     /// or if it was already kept.
     pub async fn keep_attachment(&self, msg_id: &str, index: u32) -> Result<(), KeepFailure> {
-        self.inner.keep(msg_id, index).await
+        let share = CancelShare::new(&self.inner.attachment_cancels, attachment_id(msg_id, index));
+        let r = self.inner.keep_with(msg_id, index, &share.signal).await;
+        match r {
+            // A lock wins over the cancel (`NotFound`).
+            Err(KeepFailure::Network) if share.signal.is_set() => Err(KeepFailure::Cancelled),
+            r => r,
+        }
     }
 
     /// Delete the kept copy of attachment `index` of `msg_id` (and any
@@ -2166,12 +2264,7 @@ where
         }))
     }
 
-    /// See [`Client::keep_attachment`].
-    async fn keep(self: &Rc<Self>, msg_id: &str, index: u32) -> Result<(), KeepFailure> {
-        self.keep_with(msg_id, index, &Signal::default()).await
-    }
-
-    /// [`Self::keep`], abandoned (`Network`) once `cancel` fires: a running
+    /// See [`Client::keep_attachment`]; abandoned (`Network`) once `cancel` fires: a running
     /// download is dropped at once (the auto-keep queue cancels at the end
     /// of its connection).
     ///

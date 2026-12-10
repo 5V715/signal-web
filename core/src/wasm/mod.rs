@@ -185,6 +185,18 @@ impl JsClient {
         })
     }
 
+    /// Stop the history transfer of this session (wait, download,
+    /// verification or import) and keep its vault state and key: the next
+    /// unlock resumes it. Resolves also when none runs; rejects when locked.
+    #[wasm_bindgen(js_name = stopHistory)]
+    pub fn stop_history(&self) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.stop_history().await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// Start the connection loop in the background; `onEvent(json)` gets
     /// every event. Resolves once started.
     pub fn connect(&self, on_event: Function) -> Promise {
@@ -237,7 +249,8 @@ impl JsClient {
     /// resolves with `{ bytes: Uint8Array, contentType: string }`, a fresh
     /// copy the caller owns. Rejects with an `Error` whose message is exactly
     /// one of `gone`, `network`, `damaged`, `tooLarge`, `notFound`,
-    /// `unavailable` (transferred history without its media).
+    /// `unavailable` (transferred history without its media), `cancelled`
+    /// (see `cancelAttachment`).
     #[wasm_bindgen(js_name = openAttachment)]
     pub fn open_attachment(&self, msg_id: String, index: u32) -> Promise {
         let core = self.core.clone();
@@ -265,7 +278,7 @@ impl JsClient {
     /// first if needed). Resolves once the copy is complete, or if it already
     /// was; emits `messageUpdated` with `kept: true`. Rejects with an `Error`
     /// whose message is exactly one of `gone`, `network`, `damaged`,
-    /// `tooLarge`, `notFound`, `capReached`, `unavailable`.
+    /// `tooLarge`, `notFound`, `capReached`, `unavailable`, `cancelled`.
     #[wasm_bindgen(js_name = keepAttachment)]
     pub fn keep_attachment(&self, msg_id: String, index: u32) -> Promise {
         let core = self.core.clone();
@@ -275,6 +288,15 @@ impl JsClient {
                 .map_err(keep_err)?;
             Ok(JsValue::UNDEFINED)
         })
+    }
+
+    /// Cancel the open and keep of attachment `index` of message `msgId` in
+    /// progress: they reject with `cancelled`, a running download is dropped,
+    /// an open caches nothing and a keep deletes what it wrote. Does nothing
+    /// when none runs.
+    #[wasm_bindgen(js_name = cancelAttachment)]
+    pub fn cancel_attachment(&self, msg_id: String, index: u32) {
+        self.core.cancel_attachment(&msg_id, index);
     }
 
     /// Delete the kept copy of attachment `index` of message `msgId`; emits

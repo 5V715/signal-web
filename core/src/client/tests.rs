@@ -3802,3 +3802,168 @@ fn pool_len(e: &Env) -> usize {
         .unwrap()
         .len()
 }
+
+// --- Cancelling opens and keeps; stopping the history job ---
+
+#[test]
+fn cancel_open_drops_the_download_and_caches_nothing() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"one"]));
+    let gate = Rc::new(Gate::default());
+    *e.world.cdn_gate.borrow_mut() = Some(gate.clone());
+    let result = Rc::new(RefCell::new(None));
+    let (c2, id2, r2) = (client.clone(), id.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.open_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 1);
+    // Another attachment's cancel changes nothing.
+    client.cancel_attachment(&id, 1);
+    client.cancel_attachment("nope.1", 0);
+    pool.run_until_stalled();
+    assert!(result.borrow().is_none());
+
+    client.cancel_attachment(&id, 0);
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap_err(),
+        AttachmentFailure::Cancelled
+    );
+    assert_eq!(AttachmentFailure::Cancelled.code(), "cancelled");
+    assert_eq!(e.world.cdn_closed.get(), 1, "the transport was dropped");
+    assert_eq!(client.open_cache_bytes(), 0);
+    assert!(client.inner.pending.borrow().is_empty());
+    assert!(client.inner.attachment_cancels.borrow().is_empty());
+
+    // A later open is not affected by the old cancel.
+    *e.world.cdn_gate.borrow_mut() = None;
+    gate.release();
+    let o = pool.run_until(client.open_attachment(&id, 0)).unwrap();
+    assert_eq!(&**o.bytes, b"one");
+}
+
+#[test]
+fn cancel_keep_mid_write_deletes_what_it_wrote() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let plain = sample(950, 3); // 10 chunks: 8 + 2
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&plain]));
+    let aid = crate::kept::attachment_id(&id, 0);
+    // Hold the write of chunk 9: the first batch of 8 is committed by then.
+    let chunk9 = kept_key(&client, "kept", &crate::kept::chunk_key(&aid, 9));
+    *e.backend.gate.watch.borrow_mut() = Some((chunk9, 0));
+    let result = Rc::new(RefCell::new(None));
+    let (c2, id2, r2) = (client.clone(), id.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.keep_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get());
+    assert!(raw_has(
+        &e,
+        &kept_key(&client, "kept", &crate::kept::chunk_key(&aid, 0))
+    ));
+    client.cancel_attachment(&id, 0);
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap_err(),
+        KeepFailure::Cancelled
+    );
+    for n in 0..10 {
+        let k = kept_key(&client, "kept", &crate::kept::chunk_key(&aid, n));
+        assert!(!raw_has(&e, &k), "chunk {n} deleted");
+    }
+    assert!(!raw_has(&e, &kept_key(&client, "kept-index", &aid)));
+    assert!(client.inner.attachment_cancels.borrow().is_empty());
+}
+
+#[test]
+fn cancel_keep_during_download_writes_nothing() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"one"]));
+    *e.world.cdn_gate.borrow_mut() = Some(Rc::new(Gate::default()));
+    let result = Rc::new(RefCell::new(None));
+    let (c2, id2, r2) = (client.clone(), id.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.keep_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    e.backend.ops.borrow_mut().clear();
+    client.cancel_attachment(&id, 0);
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap_err(),
+        KeepFailure::Cancelled
+    );
+    assert_eq!(e.world.cdn_closed.get(), 1);
+    let aid = crate::kept::attachment_id(&id, 0);
+    assert!(!raw_has(&e, &kept_key(&client, "kept-index", &aid)));
+    assert!(
+        !e.backend.ops.borrow().iter().any(|(op, _)| *op == "put"),
+        "nothing written"
+    );
+}
+
+#[test]
+fn stop_history_keeps_the_state_for_the_next_session() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_for(&phone)),
+    );
+    let gate = Rc::new(Gate::default());
+    *w.cdn_gate.borrow_mut() = Some(gate.clone());
+    let (sink, events) = events_sink();
+    let done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(client.history_status().running);
+
+    pool.run_until(client.stop_history()).unwrap();
+    pool.run_until_stalled();
+    assert_eq!(w.cdn_closed.get(), 1, "the download was dropped");
+    assert!(!client.history_status().running);
+    // Kept for the resume: the locator, the key and the marker.
+    let st = import_state(&mut pool, &client).expect("import/state kept");
+    assert_eq!(st.cdn_key.as_str(), ARCHIVE_KEY);
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+    assert!(
+        !history_events(&events)
+            .iter()
+            .any(|e| e["phase"] == "done" || e["phase"] == "failed")
+    );
+    // The connection goes on; nothing runs to stop any more.
+    assert!(!done.get());
+    pool.run_until(client.stop_history()).unwrap();
+    pool.run_until(client.lock());
+    assert!(pool.run_until(client.stop_history()).is_err(), "locked");
+
+    // The next session resumes the same download.
+    *w.cdn_gate.borrow_mut() = None;
+    gate.release();
+    let client = reopen(&mut pool, &e);
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 1, "no new poll");
+    assert!(history_events(&events).iter().any(|e| e["phase"] == "done"));
+    assert!(import_state(&mut pool, &client).is_none());
+    pool.run_until(client.lock());
+}
