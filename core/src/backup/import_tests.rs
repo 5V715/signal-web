@@ -303,13 +303,13 @@ pub(crate) const BOB: [u8; 16] = [0x22; 16];
 const CAROL: [u8; 16] = [0x33; 16];
 const GROUP_KEY: [u8; 32] = [0x55; 32];
 
-const R_SELF: u64 = 1;
-const R_BOB: u64 = 2;
+pub(crate) const R_SELF: u64 = 1;
+pub(crate) const R_BOB: u64 = 2;
 const R_CAROL: u64 = 3;
 const R_GROUP: u64 = 4;
 const R_NOTES: u64 = 5;
 const R_PNI_ONLY: u64 = 6;
-const C_BOB: u64 = 10;
+pub(crate) const C_BOB: u64 = 10;
 const C_GROUP: u64 = 11;
 const C_NOTES: u64 = 12;
 const C_SELF: u64 = 13;
@@ -331,18 +331,18 @@ fn fresh_state() -> ImportState {
     ImportState::new(&[7u8; 32], 2, Zeroizing::new("archive".into()))
 }
 
-fn frame(item: proto::frame::Item) -> Frame {
+pub(crate) fn frame(item: proto::frame::Item) -> Frame {
     Frame::Item(Box::new(proto::Frame { item: Some(item) }))
 }
 
-fn recipient(id: u64, d: proto::recipient::Destination) -> Frame {
+pub(crate) fn recipient(id: u64, d: proto::recipient::Destination) -> Frame {
     frame(proto::frame::Item::Recipient(proto::Recipient {
         id,
         destination: Some(d),
     }))
 }
 
-fn contact(id: u64, aci: [u8; 16], c: proto::Contact) -> Frame {
+pub(crate) fn contact(id: u64, aci: [u8; 16], c: proto::Contact) -> Frame {
     recipient(
         id,
         proto::recipient::Destination::Contact(proto::Contact {
@@ -369,7 +369,7 @@ fn group(id: u64, master_key: [u8; 32], title: &str) -> Frame {
     )
 }
 
-fn chat(id: u64, recipient_id: u64) -> Frame {
+pub(crate) fn chat(id: u64, recipient_id: u64) -> Frame {
     frame(proto::frame::Item::Chat(proto::Chat {
         id,
         recipient_id,
@@ -429,7 +429,7 @@ pub(crate) fn header() -> Vec<Frame> {
     ]
 }
 
-fn text(body: &str) -> proto::StandardMessage {
+pub(crate) fn text(body: &str) -> proto::StandardMessage {
     proto::StandardMessage {
         text: Some(proto::Text {
             body: body.into(),
@@ -439,7 +439,7 @@ fn text(body: &str) -> proto::StandardMessage {
     }
 }
 
-fn chat_item(
+pub(crate) fn chat_item(
     chat_id: u64,
     author_id: u64,
     date_sent: u64,
@@ -456,7 +456,7 @@ fn chat_item(
     }
 }
 
-fn incoming(date_received: u64, read: bool) -> proto::chat_item::DirectionalDetails {
+pub(crate) fn incoming(date_received: u64, read: bool) -> proto::chat_item::DirectionalDetails {
     proto::chat_item::DirectionalDetails::Incoming(proto::chat_item::IncomingMessageDetails {
         date_received,
         read,
@@ -475,7 +475,7 @@ fn outgoing(status: proto::send_status::DeliveryStatus) -> proto::chat_item::Dir
     })
 }
 
-fn item_frame(ci: proto::ChatItem) -> Frame {
+pub(crate) fn item_frame(ci: proto::ChatItem) -> Frame {
     frame(proto::frame::Item::ChatItem(ci))
 }
 

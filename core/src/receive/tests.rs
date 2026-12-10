@@ -2510,3 +2510,147 @@ fn message_timer_adopted_when_conversation_has_none() {
         );
     });
 }
+
+/// The history importer writing through this receiver: its store, locks
+/// and commit, as the live client wires it.
+struct ImportVia<'a>(&'a Receiver<MemoryBackend>);
+
+#[async_trait::async_trait(?Send)]
+impl crate::backup::import::ImportVault for ImportVia<'_> {
+    type Backend = MemoryBackend;
+    fn store(&self) -> &EncryptedStore<MemoryBackend> {
+        &self.0.store
+    }
+    fn persist_lock(&self) -> &Mutex<()> {
+        self.0.persist_lock()
+    }
+    fn commit_gate(&self) -> &Mutex<()> {
+        self.0.commit_gate()
+    }
+    async fn commit(&self) -> Result<(), CoreError> {
+        self.0.commit().await
+    }
+    async fn pause(&self) {}
+}
+
+/// Import first, then live updates for the same ids: a read receipt from
+/// the recipient upgrades the imported outgoing message, and our phone's
+/// read sync marks the imported unread incoming one read (unread back to
+/// 0). Each stays one copy, under its archive id.
+#[test]
+fn live_receipt_and_read_sync_update_imported_messages() {
+    use crate::backup::import::tests as fx;
+    use crate::backup::proto as bp;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let b = alice().await;
+        establish(&b, &us, 1).await;
+        let bob = b.aci();
+        let bob_uuid =
+            uuid::Uuid::from(Aci::parse_from_service_id_string(&bob).unwrap()).into_bytes();
+
+        // The archive: Bob's chat with our message at T0 (sent, not yet
+        // delivered) and his unread reply at T0 + 10.
+        let sent =
+            bp::chat_item::DirectionalDetails::Outgoing(bp::chat_item::OutgoingMessageDetails {
+                send_status: vec![bp::SendStatus {
+                    recipient_id: fx::R_BOB,
+                    timestamp: 0,
+                    delivery_status: Some(bp::send_status::DeliveryStatus::Sent(
+                        bp::send_status::Sent::default(),
+                    )),
+                }],
+                date_received: 0,
+            });
+        let frames = vec![
+            crate::backup::tests::info(),
+            fx::recipient(
+                fx::R_SELF,
+                bp::recipient::Destination::Self_(bp::Self_::default()),
+            ),
+            fx::contact(fx::R_BOB, bob_uuid, bp::Contact::default()),
+            fx::chat(fx::C_BOB, fx::R_BOB),
+            fx::item_frame(fx::chat_item(
+                fx::C_BOB,
+                fx::R_SELF,
+                T0,
+                sent,
+                bp::chat_item::Item::StandardMessage(fx::text("hi bob")),
+            )),
+            fx::item_frame(fx::chat_item(
+                fx::C_BOB,
+                fx::R_BOB,
+                T0 + 10,
+                fx::incoming(T0 + 11, false),
+                bp::chat_item::Item::StandardMessage(fx::text("hi back")),
+            )),
+        ];
+        let keys = crate::backup::derive_keys(&[7u8; 32], &us.aci).unwrap();
+        let archive = crate::backup::tests::make_archive(&keys, &frames);
+        let mut state = crate::backup::state::ImportState::new(
+            &[7u8; 32],
+            2,
+            zeroize::Zeroizing::new("archive".into()),
+        );
+        let it = crate::backup::frames(&archive, &keys).unwrap();
+        let c = crate::backup::import::import(
+            &ImportVia(&rx),
+            &us.aci,
+            it,
+            &mut state,
+            T0 + 100,
+            &|_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.messages, 2);
+        let out_id = format!("{}.{T0}", us.aci_str());
+        let in_id = format!("{bob}.{}", T0 + 10);
+        let status = |id: String| {
+            let us = &us;
+            let bob = bob.clone();
+            async move {
+                let msgs = us.messages(&bob).await;
+                assert_eq!(msgs.len(), 2, "one copy each");
+                msgs.into_iter().find(|m| m.id == id).unwrap().status
+            }
+        };
+        assert_eq!(status(out_id.clone()).await, MessageStatus::Sent);
+        assert_eq!(status(in_id.clone()).await, MessageStatus::Received);
+        assert_eq!(us.conversation(&bob).await.unwrap().unread, 1);
+
+        use sp::receipt_message::Type as R;
+        let ev = rx
+            .handle(
+                &send(&b, &us, &receipt(R::Read, &[T0]), T0 + 200).await,
+                T0 + 200,
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev)[0].id, out_id);
+        assert_eq!(status(out_id.clone()).await, MessageStatus::Read);
+
+        let c = sync(sp::SyncMessage {
+            read: vec![sp::sync_message::Read {
+                sender_aci: Some(bob.clone()),
+                timestamp: Some(T0 + 10),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let ev = rx
+            .handle(&send(&ph, &us, &c, T0 + 300).await, T0 + 300)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev)[0].id, in_id);
+        assert_eq!(status(in_id.clone()).await, MessageStatus::Read);
+        assert_eq!(us.conversation(&bob).await.unwrap().unread, 0);
+        assert_eq!(
+            rx.store.get::<String>(NS_MSGIDX, &out_id).await.unwrap(),
+            Some(bob.clone())
+        );
+    });
+}
