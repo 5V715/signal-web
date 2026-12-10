@@ -499,10 +499,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             .iter()
             .filter_map(|(author, ts)| {
                 let aci = Aci::parse_from_service_id_string(author)?;
+                // Both forms (the pinned proto has `senderAciBinary`, a
+                // 16-byte UUID); receivers accept either.
                 Some(sp::sync_message::Read {
                     sender_aci: Some(aci.service_id_string()),
                     timestamp: Some(*ts),
-                    ..Default::default()
+                    sender_aci_binary: Some(uuid::Uuid::from(aci).into_bytes().to_vec()),
                 })
             })
             .collect();

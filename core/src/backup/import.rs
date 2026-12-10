@@ -147,6 +147,9 @@ struct Importer<'a, V: ImportVault> {
     chats: HashMap<u64, ChatTarget>,
     /// Newest message ts per conversation in the current batch.
     last_ts: HashMap<String, u64>,
+    /// Incoming messages the archive marks unread, written in the current
+    /// batch, per conversation (added to `unread`).
+    unread: HashMap<String, u32>,
 }
 
 fn archive_err(e: BackupError) -> CoreError {
@@ -180,6 +183,7 @@ pub async fn import<V: ImportVault>(
         peers: HashMap::new(),
         chats: HashMap::new(),
         last_ts: HashMap::new(),
+        unread: HashMap::new(),
     };
     let mut pending = 0usize;
     for next in frames {
@@ -562,27 +566,41 @@ impl<V: ImportVault> Importer<'_, V> {
             .is_some();
         if !stored {
             expiry::track_new(self.store(), &message).await?;
-            self.store()
+            let written = self
+                .store()
                 .put_encoded_if_absent(&msg_ns(&conv_id), &message.id, &encode_message(&message)?)
                 .await?;
+            // Unread on the phone: counted, so opening the chat marks it
+            // read here (and syncs that). Read ones are imported as Read.
+            if written && !message.outgoing && message.status == MessageStatus::Received {
+                *self.unread.entry(conv_id.clone()).or_insert(0) += 1;
+            }
         }
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);
         Ok(Outcome::Message)
     }
 
-    /// Raise `last_ts` of the conversations this batch wrote to.
+    /// Raise `last_ts` of the conversations this batch wrote to, and add
+    /// the unread incoming messages it wrote to their `unread`.
     async fn finish_batch(&mut self) -> Result<(), CoreError> {
-        let updates: Vec<(String, u64)> = self.last_ts.drain().collect();
+        let mut updates: HashMap<String, (u64, u32)> = HashMap::new();
+        for (id, ts) in self.last_ts.drain() {
+            updates.entry(id).or_default().0 = ts;
+        }
+        for (id, n) in self.unread.drain() {
+            updates.entry(id).or_default().1 = n;
+        }
         if updates.is_empty() {
             return Ok(());
         }
         let _p = self.vault.persist_lock().lock().await;
-        for (id, ts) in updates {
+        for (id, (ts, unread)) in updates {
             if let Some(mut c) = get_conversation(self.store(), &id).await?
-                && c.last_ts < ts
+                && (c.last_ts < ts || unread > 0)
             {
-                c.last_ts = ts;
+                c.last_ts = c.last_ts.max(ts);
+                c.unread = c.unread.saturating_add(unread);
                 put_conversation(self.store(), &c).await?;
             }
         }

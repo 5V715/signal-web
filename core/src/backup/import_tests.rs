@@ -565,6 +565,8 @@ fn imports_contacts_groups_chats_messages() {
     assert_eq!(gconv.kind, ConversationKind::Group);
     assert_eq!(gconv.last_ts, NOW - 1000);
     assert_eq!(gconv.title, "Family");
+    // Carol's message is unread in the archive: counted.
+    assert_eq!(gconv.unread, 1);
     let self_conv = block_on(get_conversation(&vault.store, &sid(ME)))
         .unwrap()
         .unwrap();
@@ -1392,4 +1394,69 @@ fn import_keeps_pending_timer_of_live_copy() {
         .map(|(k, _)| k)
         .collect();
     assert_eq!(keys, vec![format!("p.{id}")]);
+}
+
+#[test]
+fn unread_in_the_archive_counts_read_is_imported_read() {
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    // Two read, three unread incoming; one outgoing.
+    for (i, read) in [true, false, true, false, false].into_iter().enumerate() {
+        let ts = NOW - 10_000 + i as u64;
+        f.push(item_frame(chat_item(
+            C_BOB,
+            R_BOB,
+            ts,
+            incoming(ts + 1, read),
+            proto::chat_item::Item::StandardMessage(text("x")),
+        )));
+    }
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_SELF,
+        NOW - 100,
+        proto::chat_item::DirectionalDetails::Outgoing(Default::default()),
+        proto::chat_item::Item::StandardMessage(text("out")),
+    )));
+    run(&vault, &f);
+    let conv = block_on(get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.unread, 3);
+    let msgs = block_on(crate::receive::list_messages(&vault.store, &sid(BOB))).unwrap();
+    let statuses = |st: MessageStatus| {
+        msgs.iter()
+            .filter(|m| !m.outgoing && m.status == st)
+            .count()
+    };
+    assert_eq!(
+        (
+            statuses(MessageStatus::Read),
+            statuses(MessageStatus::Received)
+        ),
+        (2, 3)
+    );
+
+    // A second run (resume or re-import) never counts a stored message again.
+    run(&vault, &f);
+    let conv = block_on(get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.unread, 3);
+}
+
+#[test]
+fn all_read_archive_leaves_nothing_unread() {
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    for i in 0..5 {
+        f.push(from_bob(NOW - 10_000 + i, "read"));
+    }
+    run(&vault, &f);
+    let conv = block_on(get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.unread, 0);
+    let msgs = block_on(crate::receive::list_messages(&vault.store, &sid(BOB))).unwrap();
+    assert!(msgs.iter().all(|m| m.status == MessageStatus::Read));
 }

@@ -1487,11 +1487,30 @@ where
         }
     }
 
-    /// End the history transfer (the wait, a download or a verification in
-    /// progress) and delete its vault state and the transfer key. `Ok` also
-    /// when none runs. Fails when locked.
+    /// Skip the history transfer while it still waits for the phone: end
+    /// the wait and delete the transfer key and marker. `Ok` also when no
+    /// transfer runs and none was started. Refused (an error, nothing
+    /// changes) once the archive's locator is saved, i.e. from the download
+    /// on: deleting the state then would leave a half-done import that can
+    /// never resume (use [`Self::stop_history`]). Fails when locked.
     pub async fn skip_history(&self) -> Result<(), CoreError> {
-        self.store()?;
+        let not_now = || perr("history: only the wait for the phone can be skipped");
+        let past_waiting = |p: Option<HistoryProgress>| {
+            p.is_some_and(|p| {
+                matches!(
+                    p.phase,
+                    HistoryPhase::Downloading | HistoryPhase::Verifying | HistoryPhase::Importing
+                )
+            })
+        };
+        let store = self.store()?;
+        let running = self.inner.history.borrow().is_some();
+        if (running && past_waiting(self.inner.history_progress.get()))
+            || load_state(&store).await?.is_some()
+        {
+            return Err(not_now());
+        }
+        drop(store);
         let job = self
             .inner
             .history
@@ -1501,6 +1520,11 @@ where
         if let Some((skip, done)) = job {
             skip.fire();
             done.wait().await;
+        }
+        // The wait may have ended with a locator just before the skip: then
+        // the download had begun and the state stays for a resume.
+        if past_waiting(self.inner.history_progress.get()) {
+            return Err(not_now());
         }
         let store = self.store()?;
         clear_state(&store).await?;
@@ -2780,8 +2804,11 @@ where
             Ok(Download::TooLarge) => {
                 return self.end_history(Some(HistoryDetail::Unverified)).await;
             }
-            // A locator that cannot be fetched (only a damaged record).
-            Err(CoreError::Protocol(_)) => return self.end_history(None).await,
+            // A locator that cannot be fetched (only a damaged record): the
+            // state is deleted, so this is final, never "paused".
+            Err(CoreError::Protocol(_)) => {
+                return self.end_history(Some(HistoryDetail::Unverified)).await;
+            }
             Err(e) => return Err(e),
         };
         self.history_step(HistoryPhase::Verifying, 0, 0, None);

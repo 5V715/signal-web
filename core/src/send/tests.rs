@@ -1012,7 +1012,12 @@ fn read_sync_lists_sender_and_timestamp_for_own_devices_only() {
             assert!(sm.read.len() <= MAX_READS_PER_SYNC);
             assert!(sm.padding.as_ref().is_some_and(|p| !p.is_empty()));
             for r in &sm.read {
-                got.push((r.sender_aci.clone().unwrap(), r.timestamp.unwrap()));
+                let author = r.sender_aci.clone().unwrap();
+                let binary = r.sender_aci_binary.clone().unwrap();
+                assert_eq!(binary.len(), 16);
+                let from_binary = Aci::from_uuid_bytes(binary.try_into().unwrap());
+                assert_eq!(from_binary.service_id_string(), author, "both forms agree");
+                got.push((author, r.timestamp.unwrap()));
             }
         }
         let want: Vec<(String, u64)> = reads

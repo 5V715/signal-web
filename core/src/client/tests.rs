@@ -2863,7 +2863,7 @@ fn wait_skip_ends_early() {
 }
 
 #[test]
-fn state_persisted_before_download_and_cleared_on_skip() {
+fn state_persisted_before_download_and_skip_refused_after() {
     let (mut pool, e) = env();
     let w = e.world.clone();
     let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
@@ -2922,14 +2922,23 @@ fn state_persisted_before_download_and_cleared_on_skip() {
     assert!(status.running);
     assert_eq!(status.progress.unwrap().phase, HistoryPhase::Downloading);
 
-    // Skip: the download is dropped, the record and the key are gone.
-    pool.run_until(client.skip_history()).unwrap();
+    // Past the wait a skip is refused: nothing changes, the download goes on.
+    assert!(pool.run_until(client.skip_history()).is_err());
+    pool.run_until_stalled();
+    assert_eq!(w.cdn_closed.get(), 0);
+    assert!(client.history_status().running);
+    assert!(import_state(&mut pool, &client).is_some());
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+    assert!(history_marker(&mut pool, &client));
+    // Stop for now instead: the download is dropped, the state stays.
+    pool.run_until(client.stop_history()).unwrap();
     pool.run_until_stalled();
     assert_eq!(w.cdn_closed.get(), 1);
-    assert!(import_state(&mut pool, &client).is_none());
-    assert_eq!(stored_backup_key(&mut pool, &client), None);
-    assert!(!history_marker(&mut pool, &client));
     assert!(!client.history_status().running);
+    assert!(import_state(&mut pool, &client).is_some());
+    // Even with no job running, a stored locator cannot be skipped.
+    assert!(pool.run_until(client.skip_history()).is_err());
+    assert!(import_state(&mut pool, &client).is_some());
     assert!(
         !history_events(&events)
             .iter()
@@ -2937,6 +2946,36 @@ fn state_persisted_before_download_and_cleared_on_skip() {
     );
     // The connection itself goes on.
     assert!(client.is_linked());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn skip_during_the_wait_clears_the_key_and_marker() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    // No transfer answer: the long poll stays open.
+    let (sink, events) = events_sink();
+    let done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(e.world.requests_to("GET", TRANSFER_PATH).len(), 1);
+    assert_eq!(
+        client.history_status().progress.unwrap().phase,
+        HistoryPhase::Waiting
+    );
+    pool.run_until(client.skip_history()).unwrap();
+    pool.run_until_stalled();
+    assert!(!client.history_status().running);
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert!(!history_marker(&mut pool, &client));
+    assert!(import_state(&mut pool, &client).is_none());
+    assert!(
+        !history_events(&events)
+            .iter()
+            .any(|e| e["phase"] == "done" || e["phase"] == "failed")
+    );
+    assert!(!done.get(), "the connection goes on");
+    // Nothing runs any more: a second skip is fine.
+    pool.run_until(client.skip_history()).unwrap();
     pool.run_until(client.lock());
 }
 
@@ -3965,5 +4004,30 @@ fn stop_history_keeps_the_state_for_the_next_session() {
     assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 1, "no new poll");
     assert!(history_events(&events).iter().any(|e| e["phase"] == "done"));
     assert!(import_state(&mut pool, &client).is_none());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn unfetchable_stored_locator_ends_unverified_not_paused() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    // A damaged record: a key the CDN path refuses.
+    let st = ImportState::new(&BACKUP_KEY, 2, Zeroizing::new("../etc".into()));
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            crate::backup::state::save_state(&store, &st).await.unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert_eq!(last["detail"], "unverified", "final: the state is gone");
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert!(e.world.cdn_paths.borrow().is_empty(), "nothing fetched");
     pool.run_until(client.lock());
 }
