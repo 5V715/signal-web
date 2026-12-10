@@ -29,6 +29,23 @@
 //!    fail linking: the account exists server-side, and [`Client::connect`]
 //!    refills missing keys.
 //!
+//! # History transfer (link-and-sync, fact sheet §2.4)
+//!
+//! `start_linking(.., with_history = true, ..)` lists `backup5` in the QR URL
+//! and keeps the phone's `ephemeralBackupKey` in the account record (vault
+//! only). The transfer runs inside the [`Client::connect`] future, so a lock
+//! or an unlink drops it and the next session resumes it:
+//! `import/state` exists → download its locator again; else the account
+//! still has a key → wait for the archive (`transfer_archive` long polls on
+//! a separate authenticated socket, up to 1 h), save `import/state` and
+//! commit it, then download. The archive is held in worker memory only
+//! (capped at [`MAX_ARCHIVE_BYTES`]), its MAC verified, then handed to the
+//! importer. No history, relink, CDN expiry, a failed verification or
+//! [`Client::skip_history`] delete the state and the key
+//! ([`crate::backup::state::clear_state`]); network and storage failures
+//! keep them for the next session. Progress: [`Event::HistoryProgress`] and
+//! [`Client::history_status`].
+//!
 //! The post-link sync requests (contacts, configuration, blocked, and keys
 //! when no account entropy pool was provisioned) are sent on the first
 //! authenticated connection, as Desktop does (`postRegistrationSyncsStatus`),
@@ -111,6 +128,9 @@ use crate::account::{
 use crate::attachment::{
     AttachmentError, MAX_ATTACHMENT_BYTES, decrypt_attachment, max_ciphertext_len,
 };
+use crate::backup::state::{ImportState, clear_state, load_state, save_state};
+use crate::backup::transfer::{TransferOutcome, WAIT_MS, wait_for_archive};
+use crate::backup::{BackupKeys, MAX_ARCHIVE_BYTES, derive_keys, verify_archive};
 use crate::cdn::{self, Download};
 use crate::chat::{
     Backoff, Chat, ChatDriver, ChatEvent, Clock, IncomingRequest, IncomingStream, Transport,
@@ -120,7 +140,8 @@ use crate::kept::{
     NS_KEPT_INDEX, attachment_id, chunk_count, chunk_key,
 };
 use crate::model::{
-    AttachmentRef, Event, MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView, ThemeMode, ThemeRecord,
+    AttachmentRef, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
+    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView, ThemeMode, ThemeRecord,
 };
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
 use crate::receive::{Receiver, find_message, list_conversations, list_messages};
@@ -160,8 +181,8 @@ pub const USER_AGENT: &str = concat!("signal-web/", env!("CARGO_PKG_VERSION"));
 const QUEUE_EMPTY: &str = r#"{"type":"queueEmpty"}"#;
 
 /// Client namespace in the encrypted store.
-const NS: &str = "client";
-const K_ACCOUNT: &str = "account";
+pub(crate) const NS: &str = "client";
+pub(crate) const K_ACCOUNT: &str = "account";
 const K_SYNC_PENDING: &str = "sync-pending";
 /// UI settings in the encrypted store (no secrets, but only ever in the vault).
 const NS_SETTINGS: &str = "settings";
@@ -379,8 +400,12 @@ fn not_linked() -> CoreError {
 
 /// The persisted account (the encrypted store holds it; secrets are wiped
 /// from memory on drop).
+///
+/// `ephemeral_backup_key` is only stored when linking with history, and
+/// only until the transfer ends ([`crate::backup::state::clear_state`]); it
+/// is never copied into the in-memory [`Account`] of a session.
 #[derive(Serialize, Deserialize)]
-struct StoredAccount {
+pub(crate) struct StoredAccount {
     aci: String,
     pni: Option<String>,
     device_id: u32,
@@ -393,7 +418,7 @@ struct StoredAccount {
     account_entropy_pool: Option<String>,
     read_receipts: bool,
     auth_credential_salt: Option<[u8; 16]>,
-    ephemeral_backup_key: Option<[u8; 32]>,
+    pub(crate) ephemeral_backup_key: Option<[u8; 32]>,
     media_root_backup_key: Option<[u8; 32]>,
     aci_identity: Vec<u8>,
     pni_identity: Option<Vec<u8>>,
@@ -414,7 +439,7 @@ impl Drop for StoredAccount {
 }
 
 impl StoredAccount {
-    fn new(data: &ProvisionData, keys: &LinkKeys, device_id: u32) -> Self {
+    fn new(data: &ProvisionData, keys: &LinkKeys, device_id: u32, with_history: bool) -> Self {
         Self {
             aci: data.aci.service_id_string(),
             pni: data.pni.map(|p| p.service_id_string()),
@@ -428,7 +453,8 @@ impl StoredAccount {
             account_entropy_pool: data.account_entropy_pool.clone(),
             read_receipts: data.read_receipts,
             auth_credential_salt: data.auth_credential_salt,
-            ephemeral_backup_key: data.ephemeral_backup_key,
+            // Only needed for the history transfer.
+            ephemeral_backup_key: data.ephemeral_backup_key.filter(|_| with_history),
             media_root_backup_key: data.media_root_backup_key,
             aci_identity: data.aci_identity.serialize().to_vec(),
             pni_identity: data.pni_identity.map(|k| k.serialize().to_vec()),
@@ -458,7 +484,8 @@ impl StoredAccount {
             account_entropy_pool: self.account_entropy_pool.clone(),
             read_receipts: self.read_receipts,
             auth_credential_salt: self.auth_credential_salt,
-            ephemeral_backup_key: self.ephemeral_backup_key,
+            // Read from the vault only by the history job, never kept here.
+            ephemeral_backup_key: None,
             media_root_backup_key: self.media_root_backup_key,
         })
     }
@@ -627,14 +654,14 @@ impl<B: KvBackend + Clone> Session<B> {
 /// poll and removed when the future is dropped, so a long-lived signal that
 /// is raced against many reads keeps at most one waker per live waiter.
 #[derive(Default)]
-struct Signal {
+pub(crate) struct Signal {
     set: Cell<bool>,
     next_slot: Cell<u64>,
     wakers: RefCell<HashMap<u64, Waker>>,
 }
 
 impl Signal {
-    fn fire(&self) {
+    pub(crate) fn fire(&self) {
         self.set.set(true);
         let wakers = std::mem::take(&mut *self.wakers.borrow_mut());
         for (_, w) in wakers {
@@ -642,11 +669,11 @@ impl Signal {
         }
     }
 
-    fn is_set(&self) -> bool {
+    pub(crate) fn is_set(&self) -> bool {
         self.set.get()
     }
 
-    fn wait(&self) -> SignalWait<'_> {
+    pub(crate) fn wait(&self) -> SignalWait<'_> {
         let slot = self.next_slot.get();
         self.next_slot.set(slot.wrapping_add(1));
         SignalWait { signal: self, slot }
@@ -659,7 +686,7 @@ impl Signal {
 }
 
 /// Future of [`Signal::wait`]; frees its waker slot when dropped.
-struct SignalWait<'a> {
+pub(crate) struct SignalWait<'a> {
     signal: &'a Signal,
     slot: u64,
 }
@@ -691,7 +718,7 @@ impl Drop for SignalWait<'_> {
 }
 
 /// Race `fut` against `stop`; `None` if stopped first.
-async fn unless_stopped<T>(fut: impl Future<Output = T>, stop: &Signal) -> Option<T> {
+pub(crate) async fn unless_stopped<T>(fut: impl Future<Output = T>, stop: &Signal) -> Option<T> {
     let w = stop.wait();
     pin_mut!(fut, w);
     match select(fut, w).await {
@@ -713,6 +740,33 @@ struct Running {
     stop: Rc<Signal>,
     done: Rc<Signal>,
 }
+
+/// The history transfer job of the current connection (see
+/// [`Client::skip_history`]).
+struct HistoryJob {
+    skip: Rc<Signal>,
+    done: Rc<Signal>,
+}
+
+/// Clears [`Inner::history`] (if still ours) and fires `done` when the job
+/// ends or is dropped.
+struct HistoryGuard<'a>(&'a RefCell<Option<HistoryJob>>, Rc<Signal>);
+
+impl Drop for HistoryGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut slot = self.0.borrow_mut();
+            if slot.as_ref().is_some_and(|j| Rc::ptr_eq(&j.done, &self.1)) {
+                *slot = None;
+            }
+        }
+        self.1.fire();
+    }
+}
+
+/// Archive download attempts per job on network failures (then the job
+/// fails and the state stays for the next session).
+const ARCHIVE_TRIES: u32 = 3;
 
 struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     factory: F,
@@ -749,6 +803,13 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     kept_cap: Cell<u64>,
     /// [`KEPT_CHUNK_BYTES`] (tests lower it).
     kept_chunk: Cell<usize>,
+    /// The history job running now (inside the connection future).
+    history: RefCell<Option<HistoryJob>>,
+    /// The last history progress of this session.
+    history_progress: Cell<Option<HistoryProgress>>,
+    /// Linked with history, but the phone sent no transfer key: reported as
+    /// "no history" by the first connection.
+    history_no_key: Cell<bool>,
     #[cfg(test)]
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
@@ -770,6 +831,8 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         *self.store.borrow_mut() = None;
         *self.sink.borrow_mut() = None;
         self.clear_open_cache();
+        self.history_progress.set(None);
+        self.history_no_key.set(false);
     }
 
     /// Forget every decrypted attachment and end every open in progress:
@@ -891,7 +954,7 @@ fn emit(sink: &EventSink, e: &Event) {
 }
 
 /// Value of `name` in `name:value` header lines (case-insensitive).
-fn header_value<'a>(headers: &'a [String], name: &str) -> Option<&'a str> {
+pub(crate) fn header_value<'a>(headers: &'a [String], name: &str) -> Option<&'a str> {
     headers.iter().find_map(|h| {
         let (n, v) = h.split_once(':')?;
         n.trim().eq_ignore_ascii_case(name).then(|| v.trim())
@@ -965,6 +1028,9 @@ where
             keep_lock: futures::lock::Mutex::new(()),
             kept_cap: Cell::new(KEPT_CAP_BYTES),
             kept_chunk: Cell::new(KEPT_CHUNK_BYTES),
+            history: RefCell::new(None),
+            history_progress: Cell::new(None),
+            history_no_key: Cell::new(false),
             #[cfg(test)]
             roots: RefCell::new(None),
         });
@@ -1064,12 +1130,18 @@ where
     /// Link this browser as a secondary device; `on_url` receives the
     /// `sgnl://linkdevice` URL to show as a QR code. Resolves once linked.
     ///
+    /// With `with_history` the URL lists the `backup5` capability and the
+    /// phone's transfer key is kept in the vault; the transfer itself (wait,
+    /// download, verify, import) runs inside the [`Self::connect`] future
+    /// (see [`Self::history_status`]).
+    ///
     /// [`Self::lock`] abandons it at any point (`Err`): the provisioning
     /// socket closes, so a later scan of the shown QR links nothing, and the
     /// store is only taken once the primary's envelope has arrived.
     pub async fn start_linking(
         &self,
         device_name: &str,
+        with_history: bool,
         on_url: &dyn Fn(&str),
     ) -> Result<(), CoreError> {
         if self.inner.store.borrow().is_none() {
@@ -1084,16 +1156,21 @@ where
         let stop = Rc::new(Signal::default());
         *self.inner.link_stop.borrow_mut() = Some(stop.clone());
         let _guard = LinkingGuard(&self.inner.link_stop, stop.clone());
-        unless_stopped(self.link(device_name, on_url), &stop)
+        unless_stopped(self.link(device_name, with_history, on_url), &stop)
             .await
             .unwrap_or_else(|| Err(locked()))
     }
 
-    async fn link(&self, device_name: &str, on_url: &dyn Fn(&str)) -> Result<(), CoreError> {
+    async fn link(
+        &self,
+        device_name: &str,
+        with_history: bool,
+        on_url: &dyn Fn(&str),
+    ) -> Result<(), CoreError> {
         let inner = &self.inner;
         let data = inner
             .with_chat(PROVISIONING_PATH, &base_headers(), |chat| {
-                provision(chat, on_url)
+                provision(chat, with_history, on_url)
             })
             .await?;
         // Only now: no store handle (DEK) is held while the QR is shown.
@@ -1119,7 +1196,7 @@ where
             .await?;
         let device_id = check_link_response(&data, resp)?;
 
-        let stored = StoredAccount::new(&data, &keys, device_id);
+        let stored = StoredAccount::new(&data, &keys, device_id, with_history);
         persist_link(&store, &data, &keys, &stored).await?;
         let session = Rc::new(Session::new(store.clone(), &stored, inner.chat.clone())?);
         // `lock()` while linking: the link is stored, but stay locked. No
@@ -1134,6 +1211,9 @@ where
             return Err(locked());
         }
         *inner.session.borrow_mut() = Some(session.clone());
+        inner
+            .history_no_key
+            .set(with_history && data.ephemeral_backup_key.is_none());
 
         // Desktop `registerKeys` after linking; PNI failures are tolerated
         // there too. Not fatal: `connect` refills missing keys.
@@ -1171,9 +1251,49 @@ where
         let done = FireOnDrop(done);
         Ok(async move {
             let _done = done;
-            inner.run(&session, &stop, &on_event).await;
+            // The history job lives as long as the connection loop: a lock or
+            // an unlink drops it (its vault state stays for the next session).
+            let run = inner.run(&session, &stop, &on_event);
+            let history = async {
+                inner.history(&session).await;
+                futures::future::pending::<()>().await;
+            };
+            pin_mut!(run, history);
+            select(run, history).await;
         }
         .boxed_local())
+    }
+
+    /// Whether a history transfer runs now, and its last progress in this
+    /// session (also emitted as [`Event::HistoryProgress`] to the
+    /// [`Self::connect`] sink).
+    pub fn history_status(&self) -> HistoryStatus {
+        HistoryStatus {
+            running: self.inner.history.borrow().is_some(),
+            progress: self.inner.history_progress.get(),
+        }
+    }
+
+    /// End the history transfer (the wait, a download or a verification in
+    /// progress) and delete its vault state and the transfer key. `Ok` also
+    /// when none runs. Fails when locked.
+    pub async fn skip_history(&self) -> Result<(), CoreError> {
+        self.store()?;
+        let job = self
+            .inner
+            .history
+            .borrow()
+            .as_ref()
+            .map(|j| (j.skip.clone(), j.done.clone()));
+        if let Some((skip, done)) = job {
+            skip.fire();
+            done.wait().await;
+        }
+        let store = self.store()?;
+        clear_state(&store).await?;
+        self.inner.commit_then(&store, || {}).await?;
+        self.inner.history_progress.set(None);
+        Ok(())
     }
 
     /// Conversations, newest first (JSON array of [`crate::model::Conversation`]).
@@ -1381,11 +1501,15 @@ enum KeepWake {
 
 /// Feed provisioning-socket requests to a [`Provisioner`] until the
 /// primary's envelope arrives.
-async fn provision(chat: Chat, on_url: &dyn Fn(&str)) -> Result<Box<ProvisionData>, CoreError> {
+async fn provision(
+    chat: Chat,
+    with_history: bool,
+    on_url: &dyn Fn(&str),
+) -> Result<Box<ProvisionData>, CoreError> {
     let mut incoming = chat
         .incoming()
         .ok_or_else(|| perr("provisioning stream taken"))?;
-    let mut p = Provisioner::new(&mut SystemRng);
+    let mut p = Provisioner::new(&mut SystemRng).with_history(with_history);
     while let Some(req) = incoming.next().await {
         let id = req.id;
         let ev = ChatEvent::Request {
@@ -2098,6 +2222,218 @@ where
                 }
             }
         }
+    }
+
+    /// Record and emit one history progress step.
+    fn history_step(
+        &self,
+        phase: HistoryPhase,
+        done: u64,
+        total: u64,
+        detail: Option<HistoryDetail>,
+    ) {
+        let p = HistoryProgress {
+            phase,
+            done,
+            total,
+            detail,
+        };
+        self.history_progress.set(Some(p));
+        let sink = self.sink.borrow().clone();
+        if let Some(sink) = sink {
+            emit(&sink, &p.event());
+        }
+    }
+
+    /// The history transfer of this connection: resume `import/state` if
+    /// it exists, else wait for the archive if the account still has a
+    /// transfer key, else nothing. Ends at once when skipped.
+    async fn history(&self, s: &Session<B>) {
+        let skip = Rc::new(Signal::default());
+        let done = Rc::new(Signal::default());
+        *self.history.borrow_mut() = Some(HistoryJob {
+            skip: skip.clone(),
+            done: done.clone(),
+        });
+        let _guard = HistoryGuard(&self.history, done);
+        if self.history_no_key.replace(false) {
+            self.history_step(HistoryPhase::Failed, 0, 0, Some(HistoryDetail::NoHistory));
+            return;
+        }
+        let server_ms = Cell::new(None);
+        let job = self.history_steps(s, &skip, &server_ms);
+        // Storage or network trouble: the vault state stays, the next
+        // session resumes.
+        if let Some(Err(_)) = unless_stopped(job, &skip).await {
+            self.history_step(HistoryPhase::Failed, 0, 0, None);
+        }
+    }
+
+    async fn history_steps(
+        &self,
+        s: &Session<B>,
+        skip: &Signal,
+        server_ms: &Cell<Option<u64>>,
+    ) -> Result<(), CoreError> {
+        let store = self.store()?;
+        let resumed = load_state(&store).await?;
+        let state = match resumed {
+            Some(state) => state,
+            None => {
+                let Some(key) = store
+                    .get::<StoredAccount>(NS, K_ACCOUNT)
+                    .await?
+                    .and_then(|a| a.ephemeral_backup_key.map(Zeroizing::new))
+                else {
+                    return Ok(());
+                };
+                drop(store);
+                self.history_step(HistoryPhase::Waiting, 0, 0, None);
+                match self.wait_archive(s, skip, server_ms).await? {
+                    TransferOutcome::Archive { cdn, key: cdn_key } => {
+                        let state = ImportState::new(&key, cdn, cdn_key);
+                        drop(key);
+                        // Durable before the download starts, so a reload
+                        // resumes with this locator.
+                        let store = self.store()?;
+                        save_state(&store, &state).await?;
+                        self.commit_then(&store, || {}).await?;
+                        state
+                    }
+                    TransferOutcome::NoHistory => {
+                        return self.end_history(Some(HistoryDetail::NoHistory)).await;
+                    }
+                    TransferOutcome::RelinkRequested => {
+                        return self.end_history(Some(HistoryDetail::Relink)).await;
+                    }
+                    // `skip_history` clears the state.
+                    TransferOutcome::Skipped => return Ok(()),
+                }
+            }
+        };
+        self.history_step(HistoryPhase::Downloading, 0, 0, None);
+        // Held in worker memory only: one download, verified, then parsed
+        // from the same buffer.
+        let archive = match self.fetch_archive(&state, skip).await {
+            Ok(Download::Ok(archive)) => archive,
+            Ok(Download::Gone) => return self.end_history(Some(HistoryDetail::Expired)).await,
+            Ok(Download::TooLarge) => {
+                return self.end_history(Some(HistoryDetail::Unverified)).await;
+            }
+            // A locator that cannot be fetched (only a damaged record).
+            Err(CoreError::Protocol(_)) => return self.end_history(None).await,
+            Err(e) => return Err(e),
+        };
+        self.history_step(HistoryPhase::Verifying, 0, 0, None);
+        let verified = derive_keys(&state.ephemeral_backup_key, &s.account.aci)
+            .and_then(|keys| verify_archive(&archive, &keys).map(|()| keys));
+        let Ok(keys) = verified else {
+            drop(archive);
+            return self.end_history(Some(HistoryDetail::Unverified)).await;
+        };
+        self.import_archive(&state, &archive, &keys, server_ms.get())
+            .await
+    }
+
+    /// Placeholder for the importer (Task 4): it will parse `archive` with
+    /// [`crate::backup::frames`] and `keys`, resume after
+    /// `state.next_frame`, and use `now_server_ms` for expiry. For now the
+    /// transfer just ends: state and key are deleted, `done` is reported.
+    async fn import_archive(
+        &self,
+        _state: &ImportState,
+        _archive: &[u8],
+        _keys: &BackupKeys,
+        _now_server_ms: Option<u64>,
+    ) -> Result<(), CoreError> {
+        let store = self.store()?;
+        clear_state(&store).await?;
+        self.commit_then(&store, || {}).await?;
+        self.history_step(HistoryPhase::Done, 0, 0, None);
+        Ok(())
+    }
+
+    /// The transfer ended for good: delete the state and the key, then
+    /// report `failed` with `detail`.
+    async fn end_history(&self, detail: Option<HistoryDetail>) -> Result<(), CoreError> {
+        let store = self.store()?;
+        clear_state(&store).await?;
+        self.commit_then(&store, || {}).await?;
+        self.history_step(HistoryPhase::Failed, 0, 0, detail);
+        Ok(())
+    }
+
+    /// Poll `transfer_archive` on a fresh authenticated socket; a failed
+    /// socket is replaced (with backoff) until the deadline.
+    async fn wait_archive(
+        &self,
+        s: &Session<B>,
+        skip: &Signal,
+        server_ms: &Cell<Option<u64>>,
+    ) -> Result<TransferOutcome, CoreError> {
+        let deadline = self.clock.now_ms().saturating_add(WAIT_MS);
+        let mut backoff = Backoff::new();
+        loop {
+            let headers = auth_headers(&s.account);
+            let clock = &self.clock;
+            let r = self
+                .with_chat(CHAT_PATH, &headers, |chat| async move {
+                    wait_for_archive(&chat, clock, deadline, skip, server_ms).await
+                })
+                .await;
+            match r {
+                Err(CoreError::Network(_)) if self.clock.now_ms() < deadline => {
+                    let delay = u64::try_from(backoff.next_delay().as_millis()).unwrap_or(60_000);
+                    if unless_stopped(self.clock.sleep_ms(delay), skip)
+                        .await
+                        .is_none()
+                    {
+                        return Ok(TransferOutcome::Skipped);
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// Download the archive of `state`, retrying network failures
+    /// ([`ARCHIVE_TRIES`] attempts with backoff).
+    async fn fetch_archive(
+        &self,
+        state: &ImportState,
+        skip: &Signal,
+    ) -> Result<Download, CoreError> {
+        let mut backoff = Backoff::new();
+        let mut tries = 1;
+        loop {
+            match self.archive_download(state.cdn, &state.cdn_key).await {
+                Err(CoreError::Network(_)) if tries < ARCHIVE_TRIES && !skip.is_set() => {
+                    tries += 1;
+                    let delay = u64::try_from(backoff.next_delay().as_millis()).unwrap_or(60_000);
+                    self.clock.sleep_ms(delay).await;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    async fn archive_download(&self, cdn: u32, key: &str) -> Result<Download, CoreError> {
+        #[cfg(test)]
+        {
+            let roots = self.roots.borrow().clone();
+            if let Some(roots) = roots {
+                return cdn::download_archive_with_roots(
+                    &self.factory,
+                    &self.clock,
+                    cdn,
+                    key,
+                    MAX_ARCHIVE_BYTES,
+                    roots,
+                )
+                .await;
+            }
+        }
+        cdn::download_archive(&self.factory, &self.clock, cdn, key, MAX_ARCHIVE_BYTES).await
     }
 
     async fn handshake(

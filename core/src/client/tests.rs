@@ -34,6 +34,8 @@ const T0: u64 = 1_800_000_000_000;
 const OUR_DEVICE: u32 = 2;
 const PASS: &str = "correct horse";
 const CDN_HOST: &str = "cdn2.signal.org";
+/// Signal server time in `X-Signal-Timestamp` of transfer-archive answers.
+const SERVER_NOW: u64 = 1_800_000_123_456;
 
 mod vault;
 pub(crate) mod vaultkit;
@@ -84,6 +86,13 @@ struct World {
     cdn_gate: RefCell<Option<Rc<Gate>>>,
     /// Gated CDN connections whose client side went away before the gate opened.
     cdn_closed: Cell<usize>,
+    /// Paths of every CDN request, in order.
+    cdn_paths: RefCell<Vec<String>>,
+    /// Runs whenever the client opens a CDN transport.
+    cdn_open_hook: RefCell<Option<Box<dyn Fn()>>>,
+    /// Answers to `GET /v1/devices/transfer_archive?…`, in order: (status,
+    /// body). When none is left, the request is held (a long poll).
+    transfer: RefCell<std::collections::VecDeque<(u16, Vec<u8>)>>,
 }
 
 impl World {
@@ -188,6 +197,18 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
         .borrow_mut()
         .push((verb.clone(), path.clone(), r.headers.clone(), body));
     let id = r.id.unwrap();
+    if verb == "GET" && path.starts_with("/v1/devices/transfer_archive?") {
+        // Nothing queued: the long poll stays open.
+        let Some((status, body)) = w.transfer.borrow_mut().pop_front() else {
+            return;
+        };
+        let mut m = response(id, status, body);
+        if let Some(r) = m.response.as_mut() {
+            r.headers = vec![format!("X-Signal-Timestamp:{SERVER_NOW}")];
+        }
+        s.send_msg(m);
+        return;
+    }
     let (status, out): (u16, Value) = match (verb.as_str(), path.as_str()) {
         ("PUT", "/v1/devices/link") => w.link_answer.borrow().clone().unwrap_or((500, json!({}))),
         ("GET", p) if p.starts_with("/v2/keys?identity=") => {
@@ -290,6 +311,7 @@ async fn cdn_server(w: Rc<World>, mut s: FakeServer) {
         }
     }
     let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+    w.cdn_paths.borrow_mut().push(path.clone());
     let (status, body) = w.cdn.borrow().get(&path).cloned().unwrap_or((404, vec![]));
     let mut resp = format!(
         "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n",
@@ -324,6 +346,9 @@ impl TransportFactory for Factory {
         }
         let (c, s) = pipe();
         if host == CDN_HOST {
+            if let Some(hook) = &*self.world.cdn_open_hook.borrow() {
+                hook();
+            }
             let srv = FakeServer::new(&self.cdn_pki, s);
             self.spawner
                 .spawn_local(cdn_server(self.world.clone(), srv))
@@ -524,6 +549,8 @@ struct Phone {
     pni_bytes: [u8; 16],
     aci_identity: IdentityKeyPair,
     pni_identity: IdentityKeyPair,
+    /// `ephemeralBackupKey` for link-and-sync (absent by default).
+    backup_key: Option<[u8; 32]>,
 }
 
 impl Phone {
@@ -538,6 +565,7 @@ impl Phone {
             pni_bytes: b,
             aci_identity: IdentityKeyPair::generate(&mut SystemRng),
             pni_identity: IdentityKeyPair::generate(&mut SystemRng),
+            backup_key: None,
         }
     }
 
@@ -567,6 +595,7 @@ impl Phone {
             read_receipts: Some(true),
             master_key: Some(vec![9; 32]),
             account_entropy_pool: Some("a".repeat(64)),
+            ephemeral_backup_key: self.backup_key.map(|k| k.to_vec()),
             ..Default::default()
         };
         libsignal_provisioning::encrypt_provision_message(
@@ -580,7 +609,19 @@ impl Phone {
 
 /// Run the whole link flow; returns the client and the phone.
 async fn link(e: &Env) -> (C, Phone) {
-    let phone = Phone::new();
+    let (client, phone, _url) = link_with(e, false, None).await;
+    (client, phone)
+}
+
+/// [`link`] with the history option and the phone's `ephemeralBackupKey`;
+/// also returns the QR URL.
+async fn link_with(
+    e: &Env,
+    with_history: bool,
+    backup_key: Option<[u8; 32]>,
+) -> (C, Phone, String) {
+    let mut phone = Phone::new();
+    phone.backup_key = backup_key;
     *e.world.our_identity.borrow_mut() =
         Some(STANDARD_NO_PAD.encode(phone.aci_identity.identity_key().serialize()));
     *e.world.link_answer.borrow_mut() = Some((
@@ -598,13 +639,16 @@ async fn link(e: &Env) -> (C, Phone) {
         urls.borrow_mut().push(u.to_owned());
         tx.unbounded_send(phone.envelope_for(u)).unwrap();
     };
-    client.start_linking("My Browser", &on_url).await.unwrap();
+    client
+        .start_linking("My Browser", with_history, &on_url)
+        .await
+        .unwrap();
     // provisioning, link (unauthenticated), key upload (authenticated)
     assert_eq!(e.world.opens.borrow().len(), 3);
-    let urls = urls.into_inner();
+    let mut urls = urls.into_inner();
     assert_eq!(urls.len(), 1);
     assert!(urls[0].starts_with("sgnl://linkdevice?uuid=prov-addr&pub_key="));
-    (client, phone)
+    (client, phone, urls.remove(0))
 }
 
 fn auth_head(w: &World) -> Option<String> {
@@ -1068,7 +1112,7 @@ fn lock_during_linking_never_leaves_a_session() {
         let (c, r) = (client.clone(), result.clone());
         pool.spawner()
             .spawn_local(async move {
-                *r.borrow_mut() = Some(c.start_linking("x", &on_url).await);
+                *r.borrow_mut() = Some(c.start_linking("x", false, &on_url).await);
             })
             .unwrap();
         pool.run_until_stalled();
@@ -1189,7 +1233,7 @@ fn lock_while_qr_shown_cancels_linking() {
     pool.spawner()
         .spawn_local(async move {
             let on_url = |s: &str| *u.borrow_mut() = Some(s.to_owned());
-            *r.borrow_mut() = Some(c.start_linking("x", &on_url).await);
+            *r.borrow_mut() = Some(c.start_linking("x", false, &on_url).await);
         })
         .unwrap();
     pool.run_until_stalled();
@@ -2552,4 +2596,457 @@ fn theme_record_rejects_unknown_version() {
         let r = ThemeRecord::V1 { mode: m };
         assert_eq!(ThemeRecord::decode(&r.encode().unwrap()).unwrap(), r);
     }
+}
+
+// --- Link with history (link-and-sync transfer) ---
+
+use crate::backup::state::{ImportState, load_state};
+use crate::backup::transfer::{TransferOutcome, wait_for_archive};
+use crate::model::{HistoryDetail, HistoryPhase};
+
+const BACKUP_KEY: [u8; 32] = [0x42; 32];
+const TRANSFER_PATH: &str = "/v1/devices/transfer_archive?timeout=300";
+const ARCHIVE_KEY: &str = "archiveKey_1-x";
+
+fn transfer_json(v: Value) -> (u16, Vec<u8>) {
+    (200, v.to_string().into_bytes())
+}
+
+fn locator() -> (u16, Vec<u8>) {
+    transfer_json(json!({"cdn": 2, "key": ARCHIVE_KEY}))
+}
+
+/// A valid (MAC-checked) archive for `phone`'s ACI under [`BACKUP_KEY`].
+fn archive_for(phone: &Phone) -> Vec<u8> {
+    let keys = crate::backup::derive_keys(&BACKUP_KEY, &phone.aci).unwrap();
+    crate::backup::tests::make_archive(&keys, &[crate::backup::tests::info()])
+}
+
+fn stored_backup_key(pool: &mut LocalPool, client: &C) -> Option<[u8; 32]> {
+    let store = client.store().unwrap();
+    pool.run_until(store.get::<StoredAccount>(NS, K_ACCOUNT))
+        .unwrap()
+        .unwrap()
+        .ephemeral_backup_key
+}
+
+fn import_state(pool: &mut LocalPool, client: &C) -> Option<ImportState> {
+    let store = client.store().unwrap();
+    pool.run_until(load_state(&store)).unwrap()
+}
+
+fn history_events(events: &RefCell<Vec<Value>>) -> Vec<Value> {
+    events
+        .borrow()
+        .iter()
+        .filter(|e| e["type"] == "historyProgress")
+        .cloned()
+        .collect()
+}
+
+/// Run [`wait_for_archive`] on an authenticated socket of `client`.
+async fn wait_on(
+    client: &C,
+    clock: &FakeClock,
+    deadline_ms: u64,
+    skip: &Signal,
+    server: &Cell<Option<u64>>,
+) -> Result<TransferOutcome, CoreError> {
+    let s = client.session().unwrap();
+    let headers = auth_headers(&s.account);
+    client
+        .inner
+        .with_chat(CHAT_PATH, &headers, |chat| async move {
+            wait_for_archive(&chat, clock, deadline_ms, skip, server).await
+        })
+        .await
+}
+
+fn run_wait(
+    pool: &mut LocalPool,
+    e: &Env,
+    client: &C,
+) -> (Result<TransferOutcome, CoreError>, Option<u64>) {
+    let skip = Signal::default();
+    let server = Cell::new(None);
+    let deadline = e.clock.now_ms() + 3_600_000;
+    let r = pool.run_until(wait_on(client, &e.clock, deadline, &skip, &server));
+    (r, server.get())
+}
+
+#[test]
+fn qr_lists_backup5_only_with_history() {
+    let (mut pool, e) = env();
+    let (client, _phone, url) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    assert!(
+        url.ends_with("&capabilities=nopni%2Cnopni2%2Cbackup5"),
+        "{url}"
+    );
+    // The key is kept (vault only) while the transfer is unfinished.
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+
+    let (mut pool, e) = env();
+    let (client, _phone, url) = pool.run_until(link_with(&e, false, Some(BACKUP_KEY)));
+    assert!(url.ends_with("&capabilities=nopni%2Cnopni2"), "{url}");
+    assert!(!url.contains("backup5"));
+    // Without history the key is never stored.
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+}
+
+#[test]
+fn wait_polls_until_200() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    e.world
+        .transfer
+        .borrow_mut()
+        .extend([(204, vec![]), (204, vec![]), locator()]);
+    let (r, server) = run_wait(&mut pool, &e, &client);
+    assert_eq!(
+        r.unwrap(),
+        TransferOutcome::Archive {
+            cdn: 2,
+            key: ARCHIVE_KEY.into()
+        }
+    );
+    assert_eq!(e.world.requests_to("GET", TRANSFER_PATH).len(), 3);
+    assert_eq!(server, Some(SERVER_NOW));
+}
+
+#[test]
+fn wait_timeout_never_passes_the_deadline() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    e.world.transfer.borrow_mut().push_back(locator());
+    let skip = Signal::default();
+    let server = Cell::new(None);
+    let deadline = e.clock.now_ms() + 42_500;
+    let r = pool.run_until(wait_on(&client, &e.clock, deadline, &skip, &server));
+    assert!(matches!(r, Ok(TransferOutcome::Archive { .. })));
+    assert_eq!(
+        e.world
+            .requests_to("GET", "/v1/devices/transfer_archive?timeout=43")
+            .len(),
+        1
+    );
+    // Past the deadline: no history, no request.
+    let n = e.world.requests.borrow().len();
+    let r = pool.run_until(wait_on(&client, &e.clock, e.clock.now_ms(), &skip, &server));
+    assert_eq!(r.unwrap(), TransferOutcome::NoHistory);
+    assert_eq!(e.world.requests.borrow().len(), n);
+}
+
+#[test]
+fn wait_404_is_no_history() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    e.world.transfer.borrow_mut().push_back((404, vec![]));
+    let (r, _) = run_wait(&mut pool, &e, &client);
+    assert_eq!(r.unwrap(), TransferOutcome::NoHistory);
+}
+
+#[test]
+fn wait_continue_without_upload_is_no_history() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    e.world
+        .transfer
+        .borrow_mut()
+        .push_back(transfer_json(json!({"error": "CONTINUE_WITHOUT_UPLOAD"})));
+    let (r, _) = run_wait(&mut pool, &e, &client);
+    assert_eq!(r.unwrap(), TransferOutcome::NoHistory);
+}
+
+#[test]
+fn wait_relink_requested() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    e.world
+        .transfer
+        .borrow_mut()
+        .push_back(transfer_json(json!({"error": "RELINK_REQUESTED"})));
+    let (r, _) = run_wait(&mut pool, &e, &client);
+    assert_eq!(r.unwrap(), TransferOutcome::RelinkRequested);
+}
+
+#[test]
+fn wait_rejects_a_malformed_locator() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    for bad in [
+        json!({"cdn": 2, "key": "../etc"}),
+        json!({"cdn": 7, "key": "abc"}),
+        json!({"cdn": 2}),
+    ] {
+        e.world.transfer.borrow_mut().push_back(transfer_json(bad));
+        let (r, _) = run_wait(&mut pool, &e, &client);
+        assert!(matches!(r, Err(CoreError::Protocol(_))), "{r:?}");
+    }
+}
+
+#[test]
+fn wait_skip_ends_early() {
+    let (mut pool, e) = env();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let skip = Rc::new(Signal::default());
+    let result: Rc<RefCell<Option<Result<TransferOutcome, CoreError>>>> = Rc::default();
+    let (c, k, r, clock) = (
+        client.clone(),
+        skip.clone(),
+        result.clone(),
+        e.clock.clone(),
+    );
+    pool.spawner()
+        .spawn_local(async move {
+            let server = Cell::new(None);
+            let deadline = clock.now_ms() + 3_600_000;
+            *r.borrow_mut() = Some(wait_on(&c, &clock, deadline, &k, &server).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    // The long poll is open and unanswered.
+    assert_eq!(e.world.requests_to("GET", TRANSFER_PATH).len(), 1);
+    assert!(result.borrow().is_none());
+    skip.fire();
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap(),
+        TransferOutcome::Skipped
+    );
+}
+
+#[test]
+fn state_persisted_before_download_and_cleared_on_skip() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_for(&phone)),
+    );
+    // Hold the download; record the store ops at the moment it starts.
+    let gate = Rc::new(Gate::default());
+    *w.cdn_gate.borrow_mut() = Some(gate.clone());
+    let state_key = client
+        .store()
+        .unwrap()
+        .physical_key_for_test("import", "state");
+    let ops_at_open: Rc<RefCell<Option<Vec<Op>>>> = Rc::default();
+    {
+        let (ops, at) = (e.backend.ops.clone(), ops_at_open.clone());
+        *w.cdn_open_hook.borrow_mut() = Some(Box::new(move || {
+            *at.borrow_mut() = Some(ops.borrow().clone());
+        }));
+    }
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    // The locator was saved and committed before the download started.
+    let ops = ops_at_open.borrow().clone().expect("download started");
+    let put = ops
+        .iter()
+        .rposition(|(op, k)| *op == "put" && *k == state_key)
+        .expect("state written before the download");
+    assert!(
+        ops[put..].iter().any(|(op, _)| *op == "flush"),
+        "state committed before the download"
+    );
+    let st = import_state(&mut pool, &client).expect("import/state");
+    assert_eq!(st.v, 1);
+    assert_eq!(st.cdn, 2);
+    assert_eq!(st.cdn_key, ARCHIVE_KEY);
+    assert_eq!(st.ephemeral_backup_key, BACKUP_KEY);
+    assert_eq!(st.archive_id, <[u8; 32]>::from(Sha256::digest(ARCHIVE_KEY)));
+    assert_eq!(st.next_frame, 0);
+    let phases: Vec<Value> = history_events(&events)
+        .iter()
+        .map(|e| e["phase"].clone())
+        .collect();
+    assert_eq!(phases, vec![json!("waiting"), json!("downloading")]);
+    let status = client.history_status();
+    assert!(status.running);
+    assert_eq!(status.progress.unwrap().phase, HistoryPhase::Downloading);
+
+    // Skip: the download is dropped, the record and the key are gone.
+    pool.run_until(client.skip_history()).unwrap();
+    pool.run_until_stalled();
+    assert_eq!(w.cdn_closed.get(), 1);
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert!(!client.history_status().running);
+    assert!(
+        !history_events(&events)
+            .iter()
+            .any(|e| e["phase"] == "done" || e["phase"] == "failed")
+    );
+    // The connection itself goes on.
+    assert!(client.is_linked());
+    pool.run_until(client.lock());
+}
+
+/// Link with history, receive the locator, hold the download, then lock.
+fn link_and_lock_mid_download(pool: &mut LocalPool, e: &Env) -> Phone {
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    let gate = Rc::new(Gate::default());
+    *w.cdn_gate.borrow_mut() = Some(gate);
+    let (sink, _events) = events_sink();
+    let done = spawn_run(pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(import_state(pool, &client).is_some());
+    pool.run_until(client.lock());
+    pool.run_until_stalled();
+    assert!(done.get());
+    *w.cdn_gate.borrow_mut() = None;
+    phone
+}
+
+fn reopen(pool: &mut LocalPool, e: &Env) -> C {
+    let c = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    c.set_test_roots(e.roots());
+    c
+}
+
+#[test]
+fn resume_after_reload_uses_stored_locator() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let phone = link_and_lock_mid_download(&mut pool, &e);
+    let polls = w.requests_to("GET", TRANSFER_PATH).len();
+    assert_eq!(polls, 1);
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_for(&phone)),
+    );
+
+    let client = reopen(&mut pool, &e);
+    // Locked: the state stayed for the resume.
+    assert!(import_state(&mut pool, &client).is_some());
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    assert_eq!(
+        w.requests_to("GET", TRANSFER_PATH).len(),
+        polls,
+        "no new poll"
+    );
+    let paths = w.cdn_paths.borrow().clone();
+    assert_eq!(
+        paths.last().map(String::as_str),
+        Some(format!("/attachments/{ARCHIVE_KEY}").as_str())
+    );
+    let phases: Vec<Value> = history_events(&events)
+        .iter()
+        .map(|e| e["phase"].clone())
+        .collect();
+    assert_eq!(
+        phases,
+        vec![json!("downloading"), json!("verifying"), json!("done")]
+    );
+    // Until the importer exists, done clears the state and the key.
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    let status = client.history_status();
+    assert!(!status.running);
+    assert_eq!(status.progress.unwrap().phase, HistoryPhase::Done);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn cdn_404_on_resume_ends_expired() {
+    let (mut pool, e) = env();
+    let _phone = link_and_lock_mid_download(&mut pool, &e);
+    // No blob on the CDN any more: 404.
+    let client = reopen(&mut pool, &e);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "failed", "done": 0, "total": 0, "detail": "expired"})
+    );
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    assert_eq!(
+        client.history_status().progress.unwrap().detail,
+        Some(HistoryDetail::Expired)
+    );
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn tampered_archive_fails_unverified_and_clears() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back(locator());
+    let mut archive = archive_for(&phone);
+    archive[20] ^= 1;
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/attachments/{ARCHIVE_KEY}"), (200, archive));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert_eq!(last["detail"], "unverified");
+    assert!(import_state(&mut pool, &client).is_none());
+    assert_eq!(stored_backup_key(&mut pool, &client), None);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn no_history_and_relink_clear_the_key() {
+    for (answer, detail) in [
+        ((404, vec![]), "no_history"),
+        (
+            transfer_json(json!({"error": "CONTINUE_WITHOUT_UPLOAD"})),
+            "no_history",
+        ),
+        (
+            transfer_json(json!({"error": "RELINK_REQUESTED"})),
+            "relink",
+        ),
+    ] {
+        let (mut pool, e) = env();
+        let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+        e.world.transfer.borrow_mut().push_back(answer);
+        let (sink, events) = events_sink();
+        let _done = spawn_run(&pool, client.connect(sink).unwrap());
+        pool.run_until_stalled();
+        let last = history_events(&events).pop().unwrap();
+        assert_eq!(last["phase"], "failed");
+        assert_eq!(last["detail"], detail);
+        assert_eq!(stored_backup_key(&mut pool, &client), None);
+        assert!(import_state(&mut pool, &client).is_none());
+        pool.run_until(client.lock());
+    }
+}
+
+#[test]
+fn history_without_a_key_from_the_phone_is_no_history() {
+    let (mut pool, e) = env();
+    let (client, _phone, url) = pool.run_until(link_with(&e, true, None));
+    assert!(url.contains("backup5"));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(e.world.requests_to("GET", TRANSFER_PATH).is_empty());
+    let ev = history_events(&events);
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0]["detail"], "no_history");
+    pool.run_until(client.lock());
 }

@@ -36,6 +36,9 @@ pub const CDN_HOSTS: [&str; 3] = ["cdn.signal.org", "cdn2.signal.org", "cdn3.sig
 pub const DOWNLOAD_TIMEOUT_MS: u64 = 120_000;
 /// Longest wait for the next bytes from the tunnel.
 pub const IDLE_TIMEOUT_MS: u64 = 30_000;
+/// Deadline for a whole history archive download (up to
+/// [`crate::backup::MAX_ARCHIVE_BYTES`]; the idle timeout still applies).
+pub const ARCHIVE_DOWNLOAD_TIMEOUT_MS: u64 = 30 * 60_000;
 /// Largest `cdnKey` accepted (the server issues 20-character keys).
 const MAX_CDN_KEY_LEN: usize = 256;
 /// Body cap for non-2xx answers (their bodies are read, then discarded).
@@ -63,7 +66,7 @@ fn bad_pointer(msg: &str) -> CoreError {
 }
 
 /// `^[A-Za-z0-9_-]{1,256}$`
-fn valid_cdn_key(key: &str) -> bool {
+pub(crate) fn valid_cdn_key(key: &str) -> bool {
     (1..=MAX_CDN_KEY_LEN).contains(&key.len())
         && key
             .bytes()
@@ -98,6 +101,76 @@ pub fn cdn_location(r: &AttachmentRef) -> Result<(&'static str, String), CoreErr
     }
 }
 
+/// Host and path of a link-and-sync history archive (`cdn{n}/attachments/<key>`,
+/// fact sheet §2.4.4): cdn 0, 2 or 3 and a key of the `cdnKey` form, else an
+/// error. Never a free-form host or path.
+pub fn archive_location(cdn: u32, key: &str) -> Result<(&'static str, String), CoreError> {
+    let host = match cdn {
+        0 => CDN_HOSTS[0],
+        2 => CDN_HOSTS[1],
+        3 => CDN_HOSTS[2],
+        n => {
+            return Err(CoreError::Protocol(format!(
+                "history archive: unknown cdn number {n}"
+            )));
+        }
+    };
+    if !valid_cdn_key(key) {
+        return Err(CoreError::Protocol("history archive: malformed key".into()));
+    }
+    Ok((host, format!("/attachments/{key}")))
+}
+
+/// Download a history archive (no auth, Signal roots only, through a fresh
+/// transport). The 200 body is capped by `max_bytes`
+/// ([`crate::backup::MAX_ARCHIVE_BYTES`]) and held in memory only; 404 and
+/// 410 (and 403 on cdn 0) are [`Download::Gone`].
+pub async fn download_archive<F: TransportFactory, C: Clock>(
+    factory: &F,
+    clock: &C,
+    cdn: u32,
+    key: &str,
+    max_bytes: u64,
+) -> Result<Download, CoreError> {
+    let (host, path) = archive_location(cdn, key)?;
+    let roots = roots_for_host(host).ok_or_else(|| net(format!("refusing unknown host {host}")))?;
+    download_timed(
+        factory,
+        clock,
+        host,
+        &path,
+        cdn,
+        max_bytes,
+        roots,
+        ARCHIVE_DOWNLOAD_TIMEOUT_MS,
+    )
+    .await
+}
+
+/// Like [`download_archive`] with test roots. Location rules are the same.
+#[cfg(test)]
+pub(crate) async fn download_archive_with_roots<F: TransportFactory, C: Clock>(
+    factory: &F,
+    clock: &C,
+    cdn: u32,
+    key: &str,
+    max_bytes: u64,
+    roots: Roots,
+) -> Result<Download, CoreError> {
+    let (host, path) = archive_location(cdn, key)?;
+    download_timed(
+        factory,
+        clock,
+        host,
+        &path,
+        cdn,
+        max_bytes,
+        roots,
+        ARCHIVE_DOWNLOAD_TIMEOUT_MS,
+    )
+    .await
+}
+
 /// Download the blob `r` points to through a fresh transport. Host, path
 /// and cdn number (which decides whether a 403 means "gone": cdn 0 only)
 /// all come from [`cdn_location`]; `max_bytes` caps the 200 body (pass
@@ -110,7 +183,17 @@ pub async fn download<F: TransportFactory, C: Clock>(
 ) -> Result<Download, CoreError> {
     let (host, path) = cdn_location(r)?;
     let roots = roots_for_host(host).ok_or_else(|| net(format!("refusing unknown host {host}")))?;
-    download_timed(factory, clock, host, &path, r.cdn_number, max_bytes, roots).await
+    download_timed(
+        factory,
+        clock,
+        host,
+        &path,
+        r.cdn_number,
+        max_bytes,
+        roots,
+        DOWNLOAD_TIMEOUT_MS,
+    )
+    .await
 }
 
 /// Like [`download`] with test roots. Location rules are the same.
@@ -123,10 +206,21 @@ pub(crate) async fn download_with_roots<F: TransportFactory, C: Clock>(
     roots: Roots,
 ) -> Result<Download, CoreError> {
     let (host, path) = cdn_location(r)?;
-    download_timed(factory, clock, host, &path, r.cdn_number, max_bytes, roots).await
+    download_timed(
+        factory,
+        clock,
+        host,
+        &path,
+        r.cdn_number,
+        max_bytes,
+        roots,
+        DOWNLOAD_TIMEOUT_MS,
+    )
+    .await
 }
 
-/// Races the download against the overall deadline.
+/// Races the download against the overall deadline `total_ms`.
+#[allow(clippy::too_many_arguments)]
 async fn download_timed<F: TransportFactory, C: Clock>(
     factory: &F,
     clock: &C,
@@ -135,9 +229,10 @@ async fn download_timed<F: TransportFactory, C: Clock>(
     cdn_number: u32,
     max_bytes: u64,
     roots: Roots,
+    total_ms: u64,
 ) -> Result<Download, CoreError> {
     let work = download_inner(factory, clock, host, path, cdn_number, max_bytes, roots).fuse();
-    let deadline = clock.sleep_ms(DOWNLOAD_TIMEOUT_MS).fuse();
+    let deadline = clock.sleep_ms(total_ms).fuse();
     futures::pin_mut!(work, deadline);
     futures::select_biased! {
         r = work => r,

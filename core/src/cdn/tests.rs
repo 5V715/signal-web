@@ -450,3 +450,24 @@ fn location_hosts_are_downloadable() {
         assert!(roots_for_host(host).is_some(), "{host}");
     }
 }
+
+#[test]
+fn archive_location_is_fixed_hosts_and_checked_keys() {
+    assert_eq!(
+        archive_location(2, "Ab_9-z").unwrap(),
+        ("cdn2.signal.org", "/attachments/Ab_9-z".to_owned())
+    );
+    assert_eq!(archive_location(3, "k").unwrap().0, "cdn3.signal.org");
+    assert_eq!(archive_location(0, "k").unwrap().0, "cdn.signal.org");
+    for (cdn, key) in [
+        (1, "k"),
+        (4, "k"),
+        (2, ""),
+        (2, "a/b"),
+        (2, "a?b"),
+        (2, "a b"),
+    ] {
+        assert!(archive_location(cdn, key).is_err(), "{cdn} {key}");
+    }
+    assert!(archive_location(2, &"a".repeat(257)).is_err());
+}

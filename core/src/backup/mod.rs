@@ -23,6 +23,8 @@ use sha2::Sha256;
 use zeroize::Zeroize;
 
 mod reader;
+pub mod state;
+pub mod transfer;
 pub use reader::FrameIter;
 
 /// Pinned libsignal v0.108.1 `backup.proto` (`core/proto/Backup.proto`).
@@ -151,4 +153,4 @@ pub fn frames<'a>(ciphertext: &'a [u8], keys: &BackupKeys) -> Result<FrameIter<'
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -16,7 +16,7 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
   const links = [];
   const client = {
     isLinked: async () => linked,
-    startLinking: (name, cb) => { calls.push(["startLinking", name]); onUrl = cb; return new Promise((res, rej) => { finishLink = { res, rej }; links.push(finishLink); }); },
+    startLinking: (name, withHistory, cb) => { calls.push(["startLinking", name, withHistory]); onUrl = cb; return new Promise((res, rej) => { finishLink = { res, rej }; links.push(finishLink); }); },
     connect: async (cb) => { calls.push(["connect"]); onEvent = cb; },
     conversations: async () => JSON.stringify([conv, { bogus: true }]),
     messages: async (c, b, l) => { calls.push(["messages", c, b, l]); return JSON.stringify([msg(), msg({ id: "x", convId: "other" })]); },
@@ -255,7 +255,7 @@ test("linking_shows_qr_then_chats", async () => {
   assert.deepEqual(out.slice(-2), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }]);
   const p = h({ t: "startLinking", deviceName: "signal-web (Test)" });
   await tick();
-  assert.deepEqual(core.calls.at(-1), ["startLinking", "signal-web (Test)"]);
+  assert.deepEqual(core.calls.at(-1), ["startLinking", "signal-web (Test)", false]);
   assert.deepEqual(out.at(-1), { t: "linkStatus", status: "waiting" });
   core.scan("sgnl://linkdevice?uuid=x&pub_key=y");
   await tick();

@@ -139,17 +139,48 @@ impl JsClient {
     }
 
     /// Link as a secondary device; `onUrl(url)` gets the QR URL. Resolves
-    /// once linked.
+    /// once linked. With `withHistory` the QR offers the phone's history
+    /// transfer (`backup5`); it then runs inside `connect` and reports
+    /// `{"type":"historyProgress",...}` events (see `historyStatus`).
     #[wasm_bindgen(js_name = startLinking)]
-    pub fn start_linking(&self, device_name: String, on_url: Function) -> Promise {
+    pub fn start_linking(
+        &self,
+        device_name: String,
+        with_history: bool,
+        on_url: Function,
+    ) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
             let cb = |url: &str| {
                 let _ = on_url.call1(&JsValue::NULL, &JsValue::from_str(url));
             };
-            core.start_linking(&device_name, &cb)
+            core.start_linking(&device_name, with_history, &cb)
                 .await
                 .map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// JSON `{"running": bool, "progress": null | {"phase", "done", "total",
+    /// "detail"}}`: whether a history transfer runs and its last progress in
+    /// this session.
+    #[wasm_bindgen(js_name = historyStatus)]
+    pub fn history_status(&self) -> Promise {
+        let status = self.core.history_status();
+        future_to_promise(async move {
+            let json = serde_json::to_string(&status)
+                .map_err(|e| js_err(CoreError::Protocol(e.to_string())))?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// End the history transfer and delete its vault state and key.
+    /// Resolves also when none runs; rejects when locked.
+    #[wasm_bindgen(js_name = skipHistory)]
+    pub fn skip_history(&self) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.skip_history().await.map_err(js_err)?;
             Ok(JsValue::UNDEFINED)
         })
     }

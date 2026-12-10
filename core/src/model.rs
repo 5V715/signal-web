@@ -595,6 +595,70 @@ pub enum Event {
     /// The auto-keep queue dropped an attachment because the kept media
     /// reached their cap (once per session).
     KeepCapReached,
+    /// Progress of the link-and-sync history transfer. `detail` is only ever
+    /// one of the fixed [`HistoryDetail`] codes, never content.
+    HistoryProgress {
+        phase: HistoryPhase,
+        done: u64,
+        total: u64,
+        detail: Option<HistoryDetail>,
+    },
+}
+
+/// Phase of the history transfer ([`Event::HistoryProgress`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HistoryPhase {
+    Waiting,
+    Downloading,
+    Verifying,
+    Importing,
+    Done,
+    Failed,
+}
+
+/// Why the history transfer ended without an import (the fixed codes the
+/// UI sees).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryDetail {
+    /// No archive: 404, `CONTINUE_WITHOUT_UPLOAD`, the wait ran out, or the
+    /// phone sent no transfer key.
+    NoHistory,
+    /// The phone asked to link again (`RELINK_REQUESTED`).
+    Relink,
+    /// The archive is no longer on the CDN (transit expiry).
+    Expired,
+    /// The archive failed its MAC or bounds check (or was over the cap).
+    Unverified,
+}
+
+/// One [`Event::HistoryProgress`] (also kept as [`HistoryStatus::progress`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct HistoryProgress {
+    pub phase: HistoryPhase,
+    pub done: u64,
+    pub total: u64,
+    pub detail: Option<HistoryDetail>,
+}
+
+impl HistoryProgress {
+    pub fn event(self) -> Event {
+        Event::HistoryProgress {
+            phase: self.phase,
+            done: self.done,
+            total: self.total,
+            detail: self.detail,
+        }
+    }
+}
+
+/// What `Client::history_status` reports: whether a transfer job runs now,
+/// and the last progress of this session (`None`: nothing happened yet).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct HistoryStatus {
+    pub running: bool,
+    pub progress: Option<HistoryProgress>,
 }
 
 #[cfg(test)]
@@ -690,6 +754,33 @@ mod tests {
         );
         assert_eq!(j(&Event::Unlinked), json!({"type": "unlinked"}));
         assert_eq!(j(&Event::KeepCapReached), json!({"type": "keepCapReached"}));
+        assert_eq!(
+            j(&Event::HistoryProgress {
+                phase: HistoryPhase::Failed,
+                done: 1,
+                total: 2,
+                detail: Some(HistoryDetail::NoHistory),
+            }),
+            json!({"type": "historyProgress", "phase": "failed", "done": 1, "total": 2, "detail": "no_history"})
+        );
+        for (d, s) in [
+            (HistoryDetail::NoHistory, "no_history"),
+            (HistoryDetail::Relink, "relink"),
+            (HistoryDetail::Expired, "expired"),
+            (HistoryDetail::Unverified, "unverified"),
+        ] {
+            assert_eq!(serde_json::to_value(d).unwrap(), json!(s));
+        }
+        for (p, s) in [
+            (HistoryPhase::Waiting, "waiting"),
+            (HistoryPhase::Downloading, "downloading"),
+            (HistoryPhase::Verifying, "verifying"),
+            (HistoryPhase::Importing, "importing"),
+            (HistoryPhase::Done, "done"),
+            (HistoryPhase::Failed, "failed"),
+        ] {
+            assert_eq!(serde_json::to_value(p).unwrap(), json!(s));
+        }
     }
 
     #[test]

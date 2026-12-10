@@ -95,6 +95,19 @@ impl Chat {
         headers: Vec<String>,
         body: Option<Vec<u8>>,
     ) -> Result<Response, CoreError> {
+        self.request_with_timeout(verb, path, headers, body, REQUEST_TIMEOUT_MS)
+            .await
+    }
+
+    /// [`Self::request`] with its own timeout (long polls).
+    pub async fn request_with_timeout(
+        &self,
+        verb: &str,
+        path: &str,
+        headers: Vec<String>,
+        body: Option<Vec<u8>>,
+        timeout_ms: u64,
+    ) -> Result<Response, CoreError> {
         let (reply, rx) = oneshot::channel();
         self.cmd
             .unbounded_send(Command::Request {
@@ -106,7 +119,7 @@ impl Chat {
             })
             .map_err(|_| closed())?;
         let mut rx = rx.fuse();
-        let mut timeout = self.clock.sleep_ms(REQUEST_TIMEOUT_MS).fuse();
+        let mut timeout = self.clock.sleep_ms(timeout_ms).fuse();
         futures::select_biased! {
             r = rx => r.unwrap_or_else(|_| Err(closed())),
             _ = timeout => Err(CoreError::Network("request timed out".into())),

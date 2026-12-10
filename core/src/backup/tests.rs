@@ -49,12 +49,12 @@ fn encode_frame(frame: &Frame) -> Vec<u8> {
 }
 
 /// Test-only archive writer: varint-delimited frames, gzip, AES-256-CBC, HMAC-SHA256.
-fn make_archive(keys: &BackupKeys, frames: &[Frame]) -> Vec<u8> {
+pub(crate) fn make_archive(keys: &BackupKeys, frames: &[Frame]) -> Vec<u8> {
     let plain: Vec<u8> = frames.iter().flat_map(encode_frame).collect();
     seal(keys, &gzip(&plain))
 }
 
-fn info() -> Frame {
+pub(crate) fn info() -> Frame {
     Frame::Info(proto::BackupInfo {
         version: 1,
         backup_time_ms: 1_705_692_409_729,

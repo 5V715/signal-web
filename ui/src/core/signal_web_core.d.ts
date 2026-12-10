@@ -35,7 +35,21 @@ export class Client {
    */
   cancelPairing(): Promise<void>;
   isLinked(): Promise<boolean>;
-  startLinking(deviceName: string, onUrl: (url: string) => void): Promise<void>;
+  /**
+   * Link as a secondary device; onUrl gets the QR URL. With `withHistory` the QR offers the
+   * phone's history transfer ("backup5"); it then runs inside connect() and emits
+   * `{"type":"historyProgress","phase","done","total","detail"}` events: phase "waiting" |
+   * "downloading" | "verifying" | "importing" | "done" | "failed"; detail null or one of
+   * "no_history" | "relink" | "expired" | "unverified".
+   */
+  startLinking(deviceName: string, withHistory: boolean, onUrl: (url: string) => void): Promise<void>;
+  /**
+   * JSON `{"running": boolean, "progress": null | {"phase", "done", "total", "detail"}}`:
+   * whether a history transfer runs and its last progress in this session.
+   */
+  historyStatus(): Promise<string>;
+  /** End the history transfer and delete its vault state and key; rejects when locked. */
+  skipHistory(): Promise<void>;
   connect(onEvent: (json: string) => void): Promise<void>;
   conversations(): Promise<string>;
   messages(convId: string, beforeTs: number, limit: number): Promise<string>;

@@ -12,7 +12,7 @@ import {
 /** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
 export interface CoreClient {
   isLinked(): Promise<boolean>;
-  startLinking(deviceName: string, onUrl: (url: string) => void): Promise<void>;
+  startLinking(deviceName: string, withHistory: boolean, onUrl: (url: string) => void): Promise<void>;
   connect(onEvent: (json: string) => void): Promise<void>;
   conversations(): Promise<string>;
   messages(convId: string, beforeTs: number, limit: number): Promise<string>;
@@ -438,7 +438,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         linkingGen = gen;
         post({ t: "linkStatus", status: "waiting" });
         try {
-          await c.startLinking(cmd.deviceName, (url) => {
+          // The history option and its progress UI come later; until then, no transfer.
+          await c.startLinking(cmd.deviceName, false, (url) => {
             core.qrMatrix(url).then(
               (q) => { if (gen === generation) post({ t: "qr", size: q.size, modules: qrRows(q.size, q.modules) }); },
               (e) => { if (gen === generation) fail("link", e); },
