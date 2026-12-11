@@ -24,7 +24,7 @@ use crate::model::{
 };
 use crate::receive::{
     get_contact, get_conversation, get_group, get_message, group_conversation_id, list_messages,
-    put_contact, put_message,
+    put_contact, put_conversation, put_message,
 };
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -1456,6 +1456,7 @@ fn conv_with_timer(vault: &TestVault, timer: Option<u32>) {
             unread: 3,
             auto_keep: true,
             expire_timer_s: timer,
+            expire_timer_version: 0,
         },
     ))
     .unwrap();
@@ -1498,6 +1499,82 @@ fn chat_timer_fills_existing_conversation_without_timer() {
         .unwrap()
         .unwrap();
     assert_eq!(conv.expire_timer_s, Some(60));
+}
+
+/// Bob's chat with `ms` / `version`, and the group chat with a timer.
+fn with_versioned_timers(ms: Option<u64>, version: u32) -> Vec<Frame> {
+    let mut f = header();
+    for fr in &mut f {
+        if let Frame::Item(item) = fr
+            && let Some(proto::frame::Item::Chat(c)) = item.item.as_mut()
+        {
+            if c.id == C_BOB {
+                c.expiration_timer_ms = ms;
+                c.expire_timer_version = version;
+            } else if c.id == C_GROUP {
+                c.expiration_timer_ms = Some(3_600_000);
+                c.expire_timer_version = 9;
+            }
+        }
+    }
+    f
+}
+
+fn bob_timer(vault: &TestVault) -> (Option<u32>, u32) {
+    let c = block_on(get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    (c.expire_timer_s, c.expire_timer_version)
+}
+
+fn set_bob_timer(vault: &TestVault, timer: Option<u32>, version: u32) {
+    let mut c = block_on(get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    c.expire_timer_s = timer;
+    c.expire_timer_version = version;
+    block_on(put_conversation(&vault.store, &c)).unwrap();
+    block_on(vault.store.flush()).unwrap();
+}
+
+#[test]
+fn chat_timer_ordered_by_version() {
+    // New conversation: the archive's timer and version.
+    let vault = TestVault::new(Staged::default());
+    run(&vault, &with_versioned_timers(Some(60_000), 4));
+    assert_eq!(bob_timer(&vault), (Some(60), 4));
+    // The group's timer, without a version (group timers are unversioned).
+    let g = block_on(get_conversation(
+        &vault.store,
+        &group_conversation_id(&GROUP_KEY),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!((g.expire_timer_s, g.expire_timer_version), (Some(3_600), 0));
+
+    // Existing conversation with a newer live timer: an older or equal
+    // archive version changes nothing (also not "off").
+    for (ms, v) in [(Some(3_600_000), 4), (Some(3_600_000), 3), (None, 4)] {
+        let vault = TestVault::new(Staged::default());
+        conv_with_timer(&vault, Some(60));
+        set_bob_timer(&vault, Some(60), 4);
+        run(&vault, &with_versioned_timers(ms, v));
+        assert_eq!(bob_timer(&vault), (Some(60), 4), "{ms:?} v{v}");
+    }
+    // A newer archive version replaces it, "off" included.
+    for (ms, want) in [(Some(3_600_000), Some(3_600)), (None, None)] {
+        let vault = TestVault::new(Staged::default());
+        conv_with_timer(&vault, Some(60));
+        set_bob_timer(&vault, Some(60), 4);
+        run(&vault, &with_versioned_timers(ms, 5));
+        assert_eq!(bob_timer(&vault), (want, 5), "{ms:?}");
+    }
+    // A live conversation without a version (unknown) takes a versioned
+    // archive timer, version included.
+    let vault = TestVault::new(Staged::default());
+    conv_with_timer(&vault, Some(60));
+    run(&vault, &with_versioned_timers(Some(3_600_000), 2));
+    assert_eq!(bob_timer(&vault), (Some(3_600), 2));
 }
 
 #[test]
@@ -1711,6 +1788,7 @@ fn after_batch_reports_renamed_existing_conversation() {
         unread: 0,
         auto_keep: false,
         expire_timer_s: None,
+        expire_timer_version: 0,
     };
     block_on(put_conversation(&vault.store, &conv)).unwrap();
     block_on(vault.store.flush()).unwrap();

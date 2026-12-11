@@ -73,6 +73,7 @@ async fn conversation(store: &EncryptedStore<MemoryBackend>, unread: u32) {
             unread,
             auto_keep: true,
             expire_timer_s: Some(60),
+            expire_timer_version: 0,
         },
     )
     .await

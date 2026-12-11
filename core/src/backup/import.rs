@@ -105,8 +105,9 @@ use crate::model::{
 use crate::names;
 use crate::receive::{
     APPLICATION_OCTET_STREAM, DIGEST_LEN, MAX_BLUR_HASH_CHARS, MAX_BODY_BYTES,
-    MAX_CONTENT_TYPE_BYTES, NS_CONV, NS_MSGIDX, Names, get_contact, get_conversation, get_group,
-    group_conversation_id_of, msg_ns, names_of, put_contact, put_conversation, put_group, shorten,
+    MAX_CONTENT_TYPE_BYTES, NS_CONV, NS_MSGIDX, Names, TimerOrder, get_contact, get_conversation,
+    get_group, group_conversation_id_of, msg_ns, names_of, put_contact, put_conversation,
+    put_group, shorten, timer_order,
 };
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -479,7 +480,12 @@ impl<V: ImportVault> Importer<'_, V> {
             Some((id, kind, _)) => {
                 if write
                     && self
-                        .create_conversation(&id, kind, c.expiration_timer_ms)
+                        .create_conversation(
+                            &id,
+                            kind,
+                            c.expiration_timer_ms,
+                            c.expire_timer_version,
+                        )
                         .await?
                 {
                     self.touched.insert(id);
@@ -517,17 +523,28 @@ impl<V: ImportVault> Importer<'_, V> {
 
     /// Store the conversation if it does not exist yet (its `title` is the
     /// fallback; the UI computes the shown one from the name records), with
-    /// the chat's disappearing timer (`expirationTimerMs`, whole seconds).
-    /// `true` if the conversation was written (created or timer adopted).
+    /// the chat's disappearing timer (`expirationTimerMs`, whole seconds)
+    /// and, for a direct chat, its `expireTimerVersion`. An existing
+    /// conversation takes the archive's timer by the rules of
+    /// [`crate::receive`] "Disappearing timers" ([`timer_order`]): a newer
+    /// version replaces it; unversioned, it is adopted only when the
+    /// conversation knows none. `true` if the conversation was created or
+    /// its timer changed (what the UI shows).
     async fn create_conversation(
         &self,
         id: &str,
         kind: ConversationKind,
         expiration_timer_ms: Option<u64>,
+        expire_timer_version: u32,
     ) -> Result<bool, CoreError> {
         let expire_timer_s = expiration_timer_ms
             .map(|ms| u32::try_from(ms / 1000).unwrap_or(u32::MAX))
             .filter(|s| *s > 0);
+        // Group timers are not versioned (module docs of `receive`).
+        let version = match kind {
+            ConversationKind::Direct => expire_timer_version,
+            ConversationKind::Group => 0,
+        };
         // An undecodable name record counts as absent; a storage error is
         // returned.
         let title = match names_of(self.store(), kind, id).await? {
@@ -545,24 +562,40 @@ impl<V: ImportVault> Importer<'_, V> {
             unread: 0,
             auto_keep: false,
             expire_timer_s,
+            expire_timer_version: version,
         };
         let written = self
             .store()
             .put_encoded_if_absent(NS_CONV, id, &encode_conversation(&c)?)
             .await?;
-        // Already there (a live message came first): it only adopts the
-        // archive's timer when it knows none.
-        if !written && expire_timer_s.is_some() {
-            let _p = self.vault.persist_lock().lock().await;
-            if let Some(mut conv) = get_conversation(self.store(), id).await?
-                && conv.expire_timer_s.is_none()
+        if written {
+            return Ok(true);
+        }
+        // Already there (a live message came first).
+        let _p = self.vault.persist_lock().lock().await;
+        let Some(mut conv) = get_conversation(self.store(), id).await? else {
+            return Ok(false);
+        };
+        let changed = match timer_order(conv.kind, conv.expire_timer_version, version) {
+            TimerOrder::Newer => {
+                let changed = conv.expire_timer_s != expire_timer_s;
+                conv.expire_timer_s = expire_timer_s;
+                conv.expire_timer_version = version;
+                // The version alone is written too, but touches nothing
+                // the UI shows.
+                put_conversation(self.store(), &conv).await?;
+                changed
+            }
+            TimerOrder::Unversioned
+                if conv.expire_timer_s.is_none() && expire_timer_s.is_some() =>
             {
                 conv.expire_timer_s = expire_timer_s;
                 put_conversation(self.store(), &conv).await?;
-                return Ok(true);
+                true
             }
-        }
-        Ok(written)
+            TimerOrder::Unversioned | TimerOrder::Stale => false,
+        };
+        Ok(changed)
     }
 
     async fn chat_item(&mut self, ci: proto::ChatItem) -> Result<Outcome, CoreError> {

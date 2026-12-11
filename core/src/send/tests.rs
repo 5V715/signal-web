@@ -889,6 +889,7 @@ fn outgoing_timer_starts_at_send() {
                 unread: 0,
                 auto_keep: false,
                 expire_timer_s: Some(60),
+                expire_timer_version: 0,
             },
         )
         .await
@@ -966,6 +967,7 @@ fn outgoing_timer_waits_for_server_time() {
                 unread: 0,
                 auto_keep: false,
                 expire_timer_s: Some(60),
+                expire_timer_version: 0,
             },
         )
         .await

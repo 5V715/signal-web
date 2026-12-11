@@ -28,7 +28,7 @@
 //! | record | written | still decoded |
 //! |---|---|---|
 //! | [`MessageRecord`] (`msg/<conv id>`) | `V2`: + `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`] | `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
-//! | [`ConversationRecord`] (`conv`) | `V2`: + `expire_timer_s` | `V1` (timer `None`), M1 |
+//! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V1` | none |
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
@@ -72,6 +72,13 @@ pub struct Conversation {
     /// set by timer-change messages; `None`: off (also for `V1` and M1
     /// records). New outgoing messages carry it.
     pub expire_timer_s: Option<u32>,
+    /// Signal's `expireTimerVersion` of `expire_timer_s` (direct
+    /// conversations; 0: unknown, also for `V2` and older records and for
+    /// groups). A timer change with a lower version never replaces a higher
+    /// one ([`crate::receive`] "Disappearing timers"). Persisted only in
+    /// the record (`V3`); the UI never sees it.
+    #[serde(skip)]
+    pub expire_timer_version: u32,
 }
 
 /// Delivery state. Incoming: `Received` -> `Read`. Outgoing: `Sent` ->
@@ -334,17 +341,20 @@ pub enum MessageRecord {
 }
 
 /// A decoded [`Conversation`] record (`conv` namespace); `V1` and M1
-/// records decode as `V1` (no timer).
+/// records decode as `V1` (no timer), `V2` without a timer version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConversationRecord {
     V1(Conversation),
     V2(Conversation),
+    V3(Conversation),
 }
 
 /// Version tag of `V1` records (postcard discriminant 1).
 const V1: u8 = 1;
 /// Version tag of `V2` records (postcard discriminant 2).
 const V2: u8 = 2;
+/// Version tag of `V3` records (postcard discriminant 3).
+const V3: u8 = 3;
 /// First bytes reserved for version tags. M1 records start with their id's
 /// length varint, which is >= 36.
 const VERSION_TAGS: std::ops::RangeInclusive<u8> = 1..=31;
@@ -411,8 +421,67 @@ fn encode_tagged<T: Serialize>(
 /// the `Deserialize` layout of the real types (pinned by the roundtrip
 /// tests).
 mod persist {
-    use super::{AttachmentRef, ContactNames, GroupInfo, Integrity, Message, MessageStatus, key64};
-    use serde::Serialize;
+    use super::{
+        AttachmentRef, ContactNames, Conversation, ConversationKind, GroupInfo, Integrity, Message,
+        MessageStatus, key64,
+    };
+    use serde::{Deserialize, Serialize};
+
+    /// `V3` conversation layout (written). Field order = [`ConversationV3`].
+    #[derive(Serialize)]
+    pub struct ConversationV3Out<'a> {
+        id: &'a str,
+        kind: ConversationKind,
+        title: &'a str,
+        last_ts: u64,
+        unread: u32,
+        auto_keep: bool,
+        expire_timer_s: Option<u32>,
+        expire_timer_version: u32,
+    }
+
+    impl<'a> From<&'a Conversation> for ConversationV3Out<'a> {
+        fn from(c: &'a Conversation) -> Self {
+            Self {
+                id: &c.id,
+                kind: c.kind,
+                title: &c.title,
+                last_ts: c.last_ts,
+                unread: c.unread,
+                auto_keep: c.auto_keep,
+                expire_timer_s: c.expire_timer_s,
+                expire_timer_version: c.expire_timer_version,
+            }
+        }
+    }
+
+    /// `V3` conversation layout (read).
+    #[derive(Deserialize)]
+    pub struct ConversationV3 {
+        id: String,
+        kind: ConversationKind,
+        title: String,
+        last_ts: u64,
+        unread: u32,
+        auto_keep: bool,
+        expire_timer_s: Option<u32>,
+        expire_timer_version: u32,
+    }
+
+    impl From<ConversationV3> for Conversation {
+        fn from(c: ConversationV3) -> Self {
+            Self {
+                id: c.id,
+                kind: c.kind,
+                title: c.title,
+                last_ts: c.last_ts,
+                unread: c.unread,
+                auto_keep: c.auto_keep,
+                expire_timer_s: c.expire_timer_s,
+                expire_timer_version: c.expire_timer_version,
+            }
+        }
+    }
 
     #[derive(Serialize)]
     pub struct MessageV2<'a> {
@@ -566,6 +635,7 @@ mod v1 {
                 unread: c.unread,
                 auto_keep: c.auto_keep,
                 expire_timer_s: None,
+                expire_timer_version: 0,
             }
         }
     }
@@ -684,9 +754,9 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     encode_tagged("message", V2, &persist::MessageV2::from(m))
 }
 
-/// `ConversationRecord::V2(c)` as stored bytes (postcard).
+/// `ConversationRecord::V3(c)` as stored bytes (postcard).
 pub fn encode_conversation(c: &Conversation) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    encode_tagged("conversation", V2, c)
+    encode_tagged("conversation", V3, &persist::ConversationV3Out::from(c))
 }
 
 impl MessageRecord {
@@ -727,11 +797,16 @@ impl MessageRecord {
 }
 
 impl ConversationRecord {
-    /// Decode a stored conversation record (`V2`; `V1` and M1 converted, as
-    /// `V1`).
+    /// Decode a stored conversation record (`V3`; `V2` with version 0; `V1`
+    /// and M1 converted, as `V1`).
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
         const WHAT: &str = "conversation";
         match record_layout(bytes) {
+            Layout::Version(V3) => {
+                exact::<persist::ConversationV3>(WHAT, &bytes[1..]).map(|c| Self::V3(c.into()))
+            }
+            // `V2` is `Conversation`'s own serde layout (the version is
+            // `serde(skip)`: 0).
             Layout::Version(V2) => exact(WHAT, &bytes[1..]).map(Self::V2),
             Layout::Version(V1) => exact::<v1::Conversation>(WHAT, &bytes[1..])
                 .map(|c| Self::V1(Conversation::from(c))),
@@ -745,6 +820,7 @@ impl ConversationRecord {
                     unread: c.unread,
                     auto_keep: false,
                     expire_timer_s: None,
+                    expire_timer_version: 0,
                 })
             }),
         }
@@ -753,7 +829,7 @@ impl ConversationRecord {
     /// The conversation, in the current form.
     pub fn into_conversation(self) -> Conversation {
         match self {
-            Self::V1(c) | Self::V2(c) => c,
+            Self::V1(c) | Self::V2(c) | Self::V3(c) => c,
         }
     }
 }
@@ -1143,6 +1219,7 @@ mod tests {
             unread: 2,
             auto_keep: false,
             expire_timer_s: None,
+            expire_timer_version: 0,
         };
         assert_eq!(
             j(&Event::ConversationUpdated { conversation }),
@@ -1600,6 +1677,7 @@ mod tests {
                     unread: 3,
                     auto_keep: false,
                     expire_timer_s: None,
+                    expire_timer_version: 0,
                 }
             );
         }
@@ -1650,18 +1728,39 @@ mod tests {
             unread: 2,
             auto_keep: true,
             expire_timer_s: Some(86_400),
+            expire_timer_version: 7,
         };
         let bytes = encode_conversation(&c).unwrap();
-        assert_eq!(bytes[0], 2);
-        assert_eq!(&bytes[1..], &postcard::to_allocvec(&c).unwrap()[..]);
+        assert_eq!(bytes[0], 3, "V3");
+        // V3 = the V2 payload + the version (a u32 varint).
+        let v2_payload = postcard::to_allocvec(&c).unwrap();
+        assert_eq!(&bytes[1..=v2_payload.len()], &v2_payload[..]);
+        assert_eq!(&bytes[v2_payload.len() + 1..], &[7]);
         assert_eq!(
             ConversationRecord::decode(&bytes).unwrap(),
-            ConversationRecord::V2(c.clone())
+            ConversationRecord::V3(c.clone())
         );
         assert_eq!(decode_conversation(&bytes).unwrap(), c);
         let mut cut = bytes.to_vec();
         cut.pop();
         assert!(decode_conversation(&cut).is_err());
+        let mut trailing = bytes.to_vec();
+        trailing.push(0);
+        assert!(decode_conversation(&trailing).is_err());
+
+        // A V2 record (history import .. task 3) decodes with version 0.
+        let mut v2 = vec![2u8];
+        v2.extend(&v2_payload);
+        let mut expected = c.clone();
+        expected.expire_timer_version = 0;
+        assert_eq!(
+            ConversationRecord::decode(&v2).unwrap(),
+            ConversationRecord::V2(expected)
+        );
+        // The UI never sees the version.
+        let json = serde_json::to_value(&c).unwrap();
+        assert!(json.get("expireTimerVersion").is_none(), "{json}");
+        assert_eq!(json["expireTimerS"], 86_400);
     }
 
     /// Verbatim copy of the `V1` conversation layout (M2a .. history
@@ -1696,14 +1795,15 @@ mod tests {
             unread: 2,
             auto_keep: true,
             expire_timer_s: None,
+            expire_timer_version: 0,
         };
         assert_eq!(
             ConversationRecord::decode(&bytes).unwrap(),
             ConversationRecord::V1(expected.clone())
         );
-        // Rewritten as V2 with the same content.
+        // Rewritten as V3 with the same content.
         let again = encode_conversation(&expected).unwrap();
-        assert_eq!(again[0], 2);
+        assert_eq!(again[0], 3);
         assert_eq!(decode_conversation(&again).unwrap(), expected);
         let mut trailing = bytes.clone();
         trailing.push(0);
@@ -1761,6 +1861,7 @@ mod tests {
             unread: 2,
             auto_keep: false,
             expire_timer_s: None,
+            expire_timer_version: 0,
         })
         .unwrap();
         for tag in 2..=31u8 {
@@ -1770,7 +1871,7 @@ mod tests {
                 let e = decode_message(&b).unwrap_err().to_string();
                 assert!(e.contains("unknown record version"), "{tag}: {e}");
             }
-            if tag > 2 {
+            if tag > 3 {
                 let mut b = c.to_vec();
                 b[0] = tag;
                 let e = decode_conversation(&b).unwrap_err().to_string();

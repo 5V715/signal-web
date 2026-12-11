@@ -353,6 +353,7 @@ fn text_message_creates_conversation_and_message() {
             unread: 1,
             auto_keep: false,
             expire_timer_s: None,
+            expire_timer_version: 0,
         };
         // Stored with the id as fallback title; shown as the shortened id.
         let mut shown = conv.clone();
@@ -1149,6 +1150,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
                 unread: 0,
                 auto_keep: false,
                 expire_timer_s: None,
+                expire_timer_version: 0,
             })
         );
     });
@@ -1170,6 +1172,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
             unread: 0,
             auto_keep: false,
             expire_timer_s: None,
+            expire_timer_version: 0,
         };
         put_conversation(&us.store, &conv).await.unwrap();
         let ts: Vec<u64> = (0..150).map(|i| T0 + i).collect();
@@ -2003,6 +2006,7 @@ fn conversation_title_computed_from_contact_record() {
             unread: 1,
             auto_keep: false,
             expire_timer_s: None,
+            expire_timer_version: 0,
         };
         put_conversation(&store, &conv).await.unwrap();
         let raw = |store: Rc<EncryptedStore<MemoryBackend>>, id: String| async move {
@@ -2055,6 +2059,7 @@ fn conversation_title_computed_from_contact_record() {
             unread: 0,
             auto_keep: false,
             expire_timer_s: None,
+            expire_timer_version: 0,
         };
         put_conversation(&store, &group).await.unwrap();
         let before = raw(store.clone(), gid.clone()).await;
@@ -2132,6 +2137,7 @@ fn bad_name_records_fall_back_and_never_block() {
                 unread: 0,
                 auto_keep: false,
                 expire_timer_s: None,
+                expire_timer_version: 0,
             },
         )
         .await
@@ -2290,6 +2296,7 @@ fn name_lookup_io_errors_surface() {
                 unread: 0,
                 auto_keep: false,
                 expire_timer_s: None,
+                expire_timer_version: 0,
             },
         )
         .await
@@ -2322,6 +2329,7 @@ fn name_lookup_io_errors_surface() {
             unread: 0,
             auto_keep: false,
             expire_timer_s: None,
+            expire_timer_version: 0,
         };
         assert!(matches!(
             titled(&store, g).await,
@@ -2860,5 +2868,244 @@ fn live_receipt_and_read_sync_update_imported_messages() {
             rx.store.get::<String>(NS_MSGIDX, &out_id).await.unwrap(),
             Some(bob.clone())
         );
+    });
+}
+
+/// `content`'s DataMessage with `expireTimerVersion` `v` (`None`: absent).
+fn versioned(mut content: sp::Content, v: Option<u32>) -> sp::Content {
+    if let Some(sp::content::Content::DataMessage(dm)) = &mut content.content {
+        dm.expire_timer_version = v;
+    }
+    content
+}
+
+/// `content`'s DataMessage as a sent-sync transcript to `dest` at `ts`.
+fn sent_to(dest: &str, ts: u64, content: sp::Content) -> sp::Content {
+    let dm = match content.content {
+        Some(sp::content::Content::DataMessage(d)) => d,
+        _ => unreachable!(),
+    };
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+            destination_service_id: Some(dest.to_owned()),
+            timestamp: Some(ts),
+            message: Some(dm),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn timer_changes_ordered_by_version() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let timer = |c: Option<Conversation>| {
+            let c = c.unwrap();
+            (c.expire_timer_s, c.expire_timer_version)
+        };
+        let mut ts = T0;
+        let mut next = || {
+            ts += 1;
+            ts
+        };
+
+        // Version 2 sets the timer.
+        let t = next();
+        rx.handle(
+            &send(&a, &us, &versioned(timer_update(t, 60), Some(2)), t).await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&a.aci()).await), (Some(60), 2));
+
+        // Older, equal, and unversioned changes are ignored: timer-change
+        // messages, ordinary messages, and sent-sync transcripts.
+        let stale = [
+            versioned(timer_update(0, 600), Some(1)),
+            versioned(timer_update(0, 3_600), Some(2)),
+            versioned(timer_update(0, 5), None),
+            versioned(timer_update(0, 0), Some(1)),
+            versioned(timed_text("old", 0, 9), Some(1)),
+            versioned(text("no timer, old", 0), Some(2)),
+            versioned(text("no timer, no version", 0), None),
+        ];
+        for (i, c) in stale.into_iter().enumerate() {
+            let t = next();
+            let mut c = c;
+            if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+                dm.timestamp = Some(t);
+            }
+            let from_phone = i % 2 == 1;
+            let env = if from_phone {
+                send(&ph, &us, &sent_to(&a.aci(), t, c), t).await
+            } else {
+                send(&a, &us, &c, t).await
+            };
+            let ev = rx.handle(&env, t).await.unwrap();
+            assert_eq!(
+                timer(us.conversation(&a.aci()).await),
+                (Some(60), 2),
+                "stale change {i}"
+            );
+            for cv in conv_updates(&ev) {
+                assert_eq!(cv.expire_timer_s, Some(60), "stale change {i}");
+            }
+        }
+
+        // A newer ordinary message (sent-sync) replaces the timer, also with
+        // "off".
+        let t = next();
+        rx.handle(
+            &send(
+                &ph,
+                &us,
+                &sent_to(&a.aci(), t, versioned(timed_text("new", t, 120), Some(4))),
+                t,
+            )
+            .await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&a.aci()).await), (Some(120), 4));
+        let t = next();
+        rx.handle(
+            &send(&a, &us, &versioned(text("off", t), Some(5)), t).await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&a.aci()).await), (None, 5));
+        // Version 5 "off" holds against an older "on".
+        let t = next();
+        rx.handle(
+            &send(&a, &us, &versioned(timer_update(t, 30), Some(4)), t).await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&a.aci()).await), (None, 5));
+        // A newer timer-change message applies.
+        let t = next();
+        let ev = rx
+            .handle(
+                &send(&a, &us, &versioned(timer_update(t, 30), Some(6)), t).await,
+                t,
+            )
+            .await
+            .unwrap();
+        assert_eq!(conv_updates(&ev)[0].expire_timer_s, Some(30));
+        assert_eq!(timer(us.conversation(&a.aci()).await), (Some(30), 6));
+
+        // A versioned "off" for a conversation not stored yet keeps its
+        // version: an older "on" arriving later is ignored.
+        let b = random_aci().service_id_string();
+        let t = next();
+        rx.handle(
+            &send(
+                &ph,
+                &us,
+                &sent_to(&b, t, versioned(timer_update(t, 0), Some(3))),
+                t,
+            )
+            .await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&b).await), (None, 3));
+        let t = next();
+        rx.handle(
+            &send(
+                &ph,
+                &us,
+                &sent_to(&b, t, versioned(timed_text("old", t, 60), Some(2))),
+                t,
+            )
+            .await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&b).await), (None, 3));
+    });
+}
+
+#[test]
+fn group_timer_not_adopted_from_messages() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let group = |mut c: sp::Content| {
+            if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+                dm.group_v2 = Some(sp::GroupContextV2 {
+                    master_key: Some(vec![9; 32]),
+                    revision: Some(1),
+                    group_change: None,
+                });
+            }
+            c
+        };
+        let gid = group_conversation_id(&[9; 32]);
+        // An ordinary group message with a timer (versioned or not) does
+        // not set the group's timer.
+        rx.handle(
+            &send(&a, &us, &group(timed_text("poof", T0, 600)), T0).await,
+            T0,
+        )
+        .await
+        .unwrap();
+        let t = T0 + 1;
+        rx.handle(
+            &send(
+                &a,
+                &us,
+                &group(versioned(timed_text("poof", t, 600), Some(9))),
+                t,
+            )
+            .await,
+            t,
+        )
+        .await
+        .unwrap();
+        let conv = us.conversation(&gid).await.unwrap();
+        assert_eq!((conv.expire_timer_s, conv.expire_timer_version), (None, 0));
+        // The message itself still disappears.
+        assert!(
+            us.messages(&gid)
+                .await
+                .iter()
+                .all(|m| m.expires_in_ms == Some(600_000))
+        );
+        // A group timer-change message sets it (versions are not used for
+        // groups: any later change applies).
+        for (i, (v, secs)) in [(Some(5), 60), (Some(1), 120), (None, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let t = T0 + 10 + i as u64;
+            rx.handle(
+                &send(&a, &us, &group(versioned(timer_update(t, secs), v)), t).await,
+                t,
+            )
+            .await
+            .unwrap();
+            let conv = us.conversation(&gid).await.unwrap();
+            assert_eq!(
+                conv.expire_timer_s,
+                Some(secs).filter(|s| *s > 0),
+                "change {i}"
+            );
+            assert_eq!(conv.expire_timer_version, 0);
+        }
     });
 }

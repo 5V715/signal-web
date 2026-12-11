@@ -2378,6 +2378,7 @@ fn set_auto_keep_updates_conversation_and_enqueue_wakes_the_queue() {
         unread: 0,
         auto_keep: false,
         expire_timer_s: None,
+        expire_timer_version: 0,
     };
     pool.run_until(crate::receive::put_conversation(&store, &c))
         .unwrap();
@@ -3841,6 +3842,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
                 unread: 0,
                 auto_keep: false,
                 expire_timer_s: Some(60),
+                expire_timer_version: 0,
             },
         )
         .await
@@ -4013,6 +4015,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
                 unread,
                 auto_keep: false,
                 expire_timer_s: Some(60),
+                expire_timer_version: 0,
             },
         )
         .await
