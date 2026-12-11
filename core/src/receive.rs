@@ -591,7 +591,7 @@ pub struct Receiver<B: KvBackend + Clone> {
     keep_enqueued: Cell<bool>,
 }
 
-fn wiped_err() -> CoreError {
+pub(crate) fn wiped_err() -> CoreError {
     CoreError::Storage("store wiped (unlinked)".into())
 }
 

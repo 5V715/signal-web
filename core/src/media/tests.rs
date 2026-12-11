@@ -90,6 +90,10 @@ async fn entries<B: KvBackend + Clone>(store: &EncryptedStore<B>) -> Vec<(String
     e
 }
 
+fn tuple(p: BackfillProgress) -> (u64, u64, u64) {
+    (p.conversations_done, p.conversations_total, p.messages_done)
+}
+
 /// The entries `m` should have.
 fn expected(m: &Message) -> Vec<(String, MediaEntry)> {
     entries_of(m).collect()
@@ -271,9 +275,22 @@ fn backfill_indexes_existing_messages_once() {
     vault.backend.writes.borrow_mut().clear();
 
     let seen = RefCell::new(vec![]);
-    let ran = block_on(backfill(&vault, &|d, t| seen.borrow_mut().push((d, t)))).unwrap();
+    let ran = block_on(backfill(&vault, &|p| seen.borrow_mut().push(tuple(p)))).unwrap();
     assert!(ran);
-    assert_eq!(*seen.borrow(), vec![(0, 3), (1, 3), (2, 3), (3, 3)]);
+    // Per batch (4 messages with media per conversation) and per
+    // conversation.
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (0, 3, 0),
+            (0, 3, 4),
+            (1, 3, 4),
+            (1, 3, 8),
+            (2, 3, 8),
+            (2, 3, 12),
+            (3, 3, 12)
+        ]
+    );
     let mut want: Vec<(String, MediaEntry)> = msgs.iter().flat_map(expected).collect();
     for (id, e) in &mut want {
         if *id == pre_id {
@@ -296,7 +313,7 @@ fn backfill_indexes_existing_messages_once() {
     vault.backend.writes.borrow_mut().clear();
     let commits = vault.import_commits.get();
     let seen = RefCell::new(vec![]);
-    let ran = block_on(backfill(&vault, &|d, t| seen.borrow_mut().push((d, t)))).unwrap();
+    let ran = block_on(backfill(&vault, &|p| seen.borrow_mut().push(tuple(p)))).unwrap();
     assert!(!ran);
     assert!(seen.borrow().is_empty());
     assert!(vault.backend.data_writes().is_empty());
@@ -321,13 +338,13 @@ fn backfill_is_resumable_and_idempotent() {
     });
     // The session dies at the second batch commit.
     vault.crash_at_import_commit.set(Some(2));
-    assert!(block_on(backfill(&vault, &|_, _| {})).is_err());
+    assert!(block_on(backfill(&vault, &|_| {})).is_err());
 
     let vault = TestVault::new(backend.reopen());
     let done = block_on(entries(&vault.store)).len();
     assert_eq!(done, BACKFILL_BATCH, "the first batch is committed");
     assert!(!block_on(is_backfilled(&vault.store)).unwrap());
-    assert!(block_on(backfill(&vault, &|_, _| {})).unwrap());
+    assert!(block_on(backfill(&vault, &|_| {})).unwrap());
     // Only what was missing was written, then the marker.
     assert_eq!(vault.backend.writes_to(NS_MEDIA), n - done + 1);
     // Three commits: two batches and the marker.
@@ -355,7 +372,7 @@ fn backfill_reads_no_kept_media() {
     });
     // Any read of `kept` or `kept-index` fails.
     *vault.backend.fail_get_prefix.borrow_mut() = Some(b"kept".to_vec());
-    assert!(block_on(backfill(&vault, &|_, _| {})).unwrap());
+    assert!(block_on(backfill(&vault, &|_| {})).unwrap());
     assert_eq!(block_on(entries(&vault.store)).len(), 3 * (1 + 2 + 3 + 4));
 }
 
@@ -371,7 +388,7 @@ fn damaged_marker_runs_the_backfill_again() {
             .unwrap();
     });
     assert!(!block_on(is_backfilled(&vault.store)).unwrap());
-    assert!(block_on(backfill(&vault, &|_, _| {})).unwrap());
+    assert!(block_on(backfill(&vault, &|_| {})).unwrap());
     assert!(block_on(is_backfilled(&vault.store)).unwrap());
     assert_eq!(
         block_on(entries(&vault.store)).len(),
@@ -383,9 +400,121 @@ fn damaged_marker_runs_the_backfill_again() {
 fn backfill_of_an_empty_vault_sets_the_marker() {
     let vault = TestVault::new(Staged::default());
     let seen = RefCell::new(vec![]);
-    assert!(block_on(backfill(&vault, &|d, t| seen.borrow_mut().push((d, t)))).unwrap());
-    assert_eq!(*seen.borrow(), vec![(0, 0)]);
+    assert!(block_on(backfill(&vault, &|p| seen.borrow_mut().push(tuple(p)))).unwrap());
+    assert_eq!(*seen.borrow(), vec![(0, 0, 0)]);
     let reopened = TestVault::new(vault.backend.reopen());
     assert!(block_on(is_backfilled(&reopened.store)).unwrap());
     assert!(block_on(entries(&reopened.store)).is_empty());
+}
+
+/// One conversation with `n` legacy messages, one attachment each.
+fn many(vault: &TestVault, n: usize) -> Vec<Message> {
+    let msgs: Vec<Message> = (0..n as u64)
+        .map(|i| message(&peer(1), T + i, vec![att(10, T, true)]))
+        .collect();
+    block_on(async {
+        conversation(&vault.store, &peer(1)).await;
+        for m in &msgs {
+            legacy(&vault.store, m).await;
+        }
+        vault.store.flush().await.unwrap();
+    });
+    msgs
+}
+
+/// No `put_if_absent` (a round trip each on the vault): the existing ids
+/// are scanned once, and the missing entries buffered with `put`. The only
+/// reads besides the scans are the marker and the re-check of each message
+/// (a cache hit on the vault after its conversation's scan); no entry is
+/// read one by one.
+#[test]
+fn backfill_scans_once_and_never_puts_if_absent() {
+    let vault = TestVault::new(Staged::default());
+    let msgs = many(&vault, 2 * BACKFILL_BATCH + 7);
+    // Half indexed already.
+    block_on(async {
+        for m in msgs.iter().step_by(2) {
+            put_for_message(&vault.store, m).await.unwrap();
+        }
+        vault.store.flush().await.unwrap();
+    });
+    vault.backend.gets.borrow_mut().clear();
+    assert!(block_on(backfill(&vault, &|_| {})).unwrap());
+    assert_eq!(vault.backend.put_if_absent_calls.get(), 0);
+    let gets = vault.backend.gets.borrow().clone();
+    let media_gets: Vec<_> = gets.iter().filter(|k| k.starts_with(b"media\0")).collect();
+    assert_eq!(media_gets, vec![&b"media\0_backfilled".to_vec()]);
+    // Re-checks only for messages that were missing entries.
+    assert_eq!(gets.len(), 1 + msgs.len() / 2);
+    let mut want: Vec<(String, MediaEntry)> = msgs.iter().flat_map(expected).collect();
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(block_on(entries(&vault.store)), want);
+}
+
+/// Every scanned message record leaves the vault client's cache once its
+/// conversation is done, also those without attachments.
+#[test]
+fn backfill_evicts_scanned_messages() {
+    let vault = TestVault::new(Staged::default());
+    backfill_fixture(&vault);
+    assert!(block_on(backfill(&vault, &|_| {})).unwrap());
+    let mut evicted = vault.backend.evicted.borrow().clone();
+    evicted.sort();
+    let mut want = vec![];
+    for c in 1..=3u8 {
+        for i in 0..5u64 {
+            let conv = peer(c);
+            want.push(format!("msg/{conv}\0{conv}.{}", T + i).into_bytes());
+        }
+    }
+    want.sort();
+    assert_eq!(evicted, want);
+}
+
+/// A message listed for a later batch but deleted (by the sweep) before
+/// that batch runs gets no entry.
+#[test]
+fn backfill_skips_a_message_deleted_after_the_listing() {
+    let vault = TestVault::new(Staged::default());
+    let msgs = many(&vault, 2 * BACKFILL_BATCH + 7);
+    // Listing order is key order; the first pause comes after batch 1.
+    let mut sorted = msgs.clone();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let victim = sorted[BACKFILL_BATCH + 3].clone();
+    *vault.sweep_at.borrow_mut() = Some((1, victim.clone()));
+    assert!(block_on(backfill(&vault, &|_| {})).unwrap());
+    let reopened = TestVault::new(vault.backend.reopen());
+    assert_eq!(
+        block_on(get_entry(&reopened.store, &attachment_id(&victim.id, 0))).unwrap(),
+        None
+    );
+    let mut want: Vec<(String, MediaEntry)> = msgs
+        .iter()
+        .filter(|m| m.id != victim.id)
+        .flat_map(expected)
+        .collect();
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(block_on(entries(&reopened.store)), want);
+}
+
+/// A reset during the backfill: it stops at the next batch (under the
+/// persist lock) and writes neither entries nor the marker afterwards.
+#[test]
+fn backfill_stops_after_a_wipe() {
+    for at in [1, 2, 3] {
+        let vault = TestVault::new(Staged::default());
+        many(&vault, 2 * BACKFILL_BATCH + 7);
+        vault.wipe_at.set(Some(at));
+        vault.backend.writes.borrow_mut().clear();
+        let r = block_on(backfill(&vault, &|_| {}));
+        assert!(matches!(r, Err(CoreError::Storage(_))), "{at}: {r:?}");
+        // Nothing at all was written after the wipe.
+        assert!(vault.backend.staged.borrow().is_empty(), "{at}");
+        assert!(vault.backend.committed.borrow().is_empty(), "{at}");
+    }
+    // Wiped before it starts: nothing is read or written.
+    let vault = TestVault::new(Staged::default());
+    vault.wiped.set(true);
+    assert!(block_on(backfill(&vault, &|_| {})).is_err());
+    assert!(vault.backend.gets.borrow().is_empty());
 }

@@ -56,6 +56,12 @@ pub(crate) struct Staged {
     pub(crate) write_calls: Rc<Cell<usize>>,
     /// `get` of keys with this prefix fails (a storage outage).
     pub(crate) fail_get_prefix: Rc<RefCell<Option<Vec<u8>>>>,
+    /// Keys of every `get` and `put_if_absent` call (round trips to a
+    /// vault whose cache does not know the key), in order.
+    pub(crate) gets: Rc<RefCell<Vec<Vec<u8>>>>,
+    pub(crate) put_if_absent_calls: Rc<Cell<usize>>,
+    /// Keys passed to `evict`, in order.
+    pub(crate) evicted: Rc<RefCell<Vec<Vec<u8>>>>,
 }
 
 impl Staged {
@@ -155,6 +161,7 @@ impl Staged {
 impl KvBackend for Staged {
     async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
         self.alive()?;
+        self.gets.borrow_mut().push(k.to_vec());
         if let Some(p) = self.fail_get_prefix.borrow().as_deref()
             && k.starts_with(p)
         {
@@ -174,6 +181,8 @@ impl KvBackend for Staged {
     }
     async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
         self.alive()?;
+        self.put_if_absent_calls
+            .set(self.put_if_absent_calls.get() + 1);
         if self.current(k).is_some() {
             return Ok(false);
         }
@@ -207,6 +216,9 @@ impl KvBackend for Staged {
     async fn flush(&self) -> Result<(), CoreError> {
         self.commit_now()
     }
+    fn evict(&self, k: &[u8]) {
+        self.evicted.borrow_mut().push(k.to_vec());
+    }
 }
 
 pub(crate) struct TestVault {
@@ -225,6 +237,14 @@ pub(crate) struct TestVault {
     /// one: under the commit gate and the persist lock, `msgidx`, the
     /// conversation (`unread` +1 if incoming and not read), the message.
     pub(crate) live_at: RefCell<Option<(u64, Message)>>,
+    /// At this pause (1-based), the sweep deletes this message (under the
+    /// commit gate and the persist lock: its media entries, `msgidx`, the
+    /// record).
+    pub(crate) sweep_at: RefCell<Option<(u64, Message)>>,
+    /// At this pause (1-based), the store is wiped (reset), under the
+    /// persist lock.
+    pub(crate) wipe_at: Cell<Option<u64>>,
+    pub(crate) wiped: Cell<bool>,
 }
 
 impl TestVault {
@@ -239,6 +259,9 @@ impl TestVault {
             crash_at_import_commit: Cell::new(None),
             batches: RefCell::new(vec![]),
             live_at: RefCell::new(None),
+            sweep_at: RefCell::new(None),
+            wipe_at: Cell::new(None),
+            wiped: Cell::new(false),
         }
     }
 
@@ -296,6 +319,29 @@ impl ImportVault for TestVault {
             put_conversation(&self.store, &c).await.unwrap();
             put_message(&self.store, &m).await.unwrap();
         }
+        let swept = match &*self.sweep_at.borrow() {
+            Some((at, m)) if *at == n => Some(m.clone()),
+            _ => None,
+        };
+        if let Some(m) = swept {
+            let _g = self.gate.lock().await;
+            let _p = self.lock.lock().await;
+            crate::media::delete_for_message(&self.store, &m)
+                .await
+                .unwrap();
+            self.store.delete("msgidx", &m.id).await.unwrap();
+            self.store.delete(&msg_ns(&m.conv_id), &m.id).await.unwrap();
+        }
+        if self.wipe_at.get() == Some(n) {
+            let _p = self.lock.lock().await;
+            self.wiped.set(true);
+            // As `wipe_shared`: everything goes, durably.
+            self.backend.staged.borrow_mut().clear();
+            self.backend.committed.borrow_mut().clear();
+        }
+    }
+    fn wiped(&self) -> bool {
+        self.wiped.get()
     }
     async fn after_batch(&self, touched: &[String], last: bool) {
         self.batches.borrow_mut().push((touched.to_vec(), last));

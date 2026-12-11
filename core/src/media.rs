@@ -26,12 +26,13 @@
 //!
 //! Messages stored before the index existed get their entries from
 //! [`backfill`], once per vault (the versioned marker): it lists the
-//! conversation ids and each conversation's message records (never kept
-//! chunks or any other record) and writes the missing entries in batches,
-//! each under the receiver's persist lock (which the sweep holds, so a
-//! message is re-checked and written as one step) and committed after the
-//! lock is released. Interrupted, it starts over: every write is
-//! put-if-absent, so a rerun writes only what is missing.
+//! existing entry ids and the conversation ids (keys only), then each
+//! conversation's message records (never kept chunks or any other record),
+//! and writes the missing entries in batches, each under the receiver's
+//! persist lock (which the sweep and a wipe hold, so a message is
+//! re-checked and written as one step, and nothing is written after a
+//! wipe) and committed after the lock is released. Interrupted, it starts
+//! over and writes only what is still missing.
 //!
 //! No plaintext leaves the vault; `Debug` of the records prints no sizes
 //! or times.
@@ -44,9 +45,10 @@ use crate::model::{
     AttachmentRef, Layout, MAX_ATTACHMENTS_PER_MESSAGE, Message, V1, encode_tagged, exact,
     record_err, record_layout, unknown_version,
 };
-use crate::receive::{NS_CONV, list_messages, msg_ns};
+use crate::receive::{NS_CONV, list_messages, msg_ns, wiped_err};
 use crate::store::{EncryptedStore, KvBackend};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 use zeroize::Zeroizing;
 
@@ -63,8 +65,21 @@ pub const BACKFILL_BATCH: usize = 200;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MediaEntry {
     V1 {
-        /// Upload time (ms) the pointer reports; the message's
-        /// `received_ts` when the pointer has none (0).
+        /// Upload time (ms). Its source:
+        /// - live and sent-sync pointers: `AttachmentPointer.uploadTimestamp`,
+        ///   stamped by the uploading (sending) device's clock, so it is
+        ///   sender-controlled and may be wrong or hostile;
+        /// - imported pointers: the archive's
+        ///   `LocatorInfo.transitTierUploadTimestamp`, as the exporting phone
+        ///   recorded it;
+        /// - a pointer without one (0): the message's `received_ts`, which
+        ///   is Signal server time for live incoming messages, the sending
+        ///   device's send time for outgoing messages and sent-sync
+        ///   transcripts, and the archive's `dateReceived` (the phone's
+        ///   clock) for imported ones.
+        ///
+        /// Never the browser clock. Readers compare it with fresh Signal
+        /// server time only.
         upload_ts: u64,
         /// Plaintext bytes the pointer declares.
         size: u64,
@@ -203,21 +218,6 @@ pub(crate) async fn put_for_message<B: KvBackend + Clone>(
     Ok(())
 }
 
-/// [`put_for_message`], leaving existing entries alone; whether anything
-/// was written.
-async fn put_missing<B: KvBackend + Clone>(
-    store: &EncryptedStore<B>,
-    m: &Message,
-) -> Result<bool, CoreError> {
-    let mut wrote = false;
-    for (id, e) in entries_of(m) {
-        wrote |= store
-            .put_encoded_if_absent(NS_MEDIA, &id, &e.encode()?)
-            .await?;
-    }
-    Ok(wrote)
-}
-
 /// Delete the entries of `m`'s attachments (buffered: the caller commits
 /// with the message's deletion).
 pub(crate) async fn delete_for_message<B: KvBackend + Clone>(
@@ -265,65 +265,155 @@ pub async fn is_backfilled<B: KvBackend + Clone>(
         .is_some_and(|m| m.is_ok()))
 }
 
+/// How far [`backfill`] is, reported at the start, after every batch and
+/// after every conversation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackfillProgress {
+    /// Conversations whose messages are all done.
+    pub conversations_done: u64,
+    pub conversations_total: u64,
+    /// Messages with attachments looked at so far (all conversations).
+    pub messages_done: u64,
+}
+
 /// Index the attachments of every stored message that has no entry yet,
-/// once per vault (see the module docs). `progress(done, total)` counts
-/// conversations. Returns whether it ran (`false`: already done).
+/// once per vault (see the module docs). Returns whether it ran (`false`:
+/// already done).
 ///
-/// Holds the persist lock only while it writes a batch, never across a
-/// commit; reads message records only. The caller makes sure no wipe
-/// happens while it runs (as for the history import).
+/// Relay round trips: one scan of the `media` ids, one scan of the
+/// conversation ids, one scan per conversation's messages, and the
+/// commits. Under the persist lock it only re-reads messages the scan just
+/// cached and buffers writes; it holds the lock only per batch, never
+/// across a commit, and stops (an error) once the store was wiped. It
+/// reads message records only (no kept media). The scanned message records
+/// are evicted from the vault client's cache once their conversation is
+/// done.
 pub async fn backfill<V: ImportVault>(
     vault: &V,
-    progress: &dyn Fn(u64, u64),
+    progress: &dyn Fn(BackfillProgress),
 ) -> Result<bool, CoreError> {
     let store = vault.store();
+    if vault.wiped() {
+        return Err(wiped_err());
+    }
     if is_backfilled(store).await? {
         return Ok(false);
     }
-    // Ids only: no conversation record is decoded.
+    // Ids only: nothing is decoded. An entry that exists stays as it is
+    // (it was written with its message); one deleted meanwhile went with
+    // its message, which the check under the lock then misses.
+    let indexed: HashSet<String> = store
+        .list_with(NS_MEDIA, |_| Ok(()))
+        .await?
+        .into_iter()
+        .map(|(id, ())| id)
+        .collect();
     let convs: Vec<String> = store
         .list_with(NS_CONV, |_| Ok(()))
         .await?
         .into_iter()
         .map(|(id, ())| id)
         .collect();
-    let total = convs.len() as u64;
-    progress(0, total);
-    for (done, conv_id) in (1u64..).zip(&convs) {
-        let with_media: Vec<Message> = list_messages(store, conv_id)
-            .await?
-            .into_iter()
-            .filter(|m| !m.attachments.is_empty())
-            .collect();
-        for batch in with_media.chunks(BACKFILL_BATCH) {
-            let mut wrote = false;
-            {
-                // The sweep deletes messages under this lock: a message
-                // still stored now gets its entries before any sweep can
-                // delete it (and then deletes them with it).
-                let _p = vault.persist_lock().lock().await;
-                for m in batch {
-                    let stored = store
-                        .get_with(&msg_ns(&m.conv_id), &m.id, |_| Ok(()))
-                        .await?
-                        .is_some();
-                    if stored {
-                        wrote |= put_missing(store, m).await?;
-                    }
-                }
-            }
-            if wrote {
-                vault.commit().await?;
-            }
-            vault.pause().await;
-        }
-        progress(done, total);
+    let mut p = BackfillProgress {
+        conversations_total: convs.len() as u64,
+        ..Default::default()
+    };
+    progress(p);
+    for conv_id in &convs {
+        let msgs = list_messages(store, conv_id).await?;
+        let r = backfill_conversation(vault, &msgs, &indexed, &mut p, progress).await;
+        evict_conversation(store, conv_id, &msgs);
+        r?;
+        p.conversations_done += 1;
+        progress(p);
     }
-    store
-        .put_encoded(NS_MEDIA, BACKFILLED_KEY, &BackfillMarker::V1.encode()?)
-        .await?;
+    {
+        let _p = vault.persist_lock().lock().await;
+        if vault.wiped() {
+            return Err(wiped_err());
+        }
+        store
+            .put_encoded(NS_MEDIA, BACKFILLED_KEY, &BackfillMarker::V1.encode()?)
+            .await?;
+    }
     vault.commit().await?;
     Ok(true)
+}
+
+/// An attachment id and its encoded entry.
+type EncodedEntry = (String, Zeroizing<Vec<u8>>);
+
+/// The batches of one conversation's messages `msgs` (see [`backfill`]).
+async fn backfill_conversation<V: ImportVault>(
+    vault: &V,
+    msgs: &[Message],
+    indexed: &HashSet<String>,
+    p: &mut BackfillProgress,
+    progress: &dyn Fn(BackfillProgress),
+) -> Result<(), CoreError> {
+    let store = vault.store();
+    let with_media: Vec<&Message> = msgs.iter().filter(|m| !m.attachments.is_empty()).collect();
+    for batch in with_media.chunks(BACKFILL_BATCH) {
+        // Encoded before taking the lock: the missing entries per message.
+        let mut todo: Vec<(&Message, Vec<EncodedEntry>)> = vec![];
+        for m in batch {
+            let missing = entries_of(m)
+                .filter(|(id, _)| !indexed.contains(id))
+                .map(|(id, e)| Ok((id, e.encode()?)))
+                .collect::<Result<Vec<_>, CoreError>>()?;
+            if !missing.is_empty() {
+                todo.push((m, missing));
+            }
+        }
+        let mut wrote = false;
+        if !todo.is_empty() {
+            // The sweep deletes messages under this lock: a message still
+            // stored now gets its entries before any sweep can delete it
+            // (and then deletes them with it). A wipe also takes it.
+            let _p = vault.persist_lock().lock().await;
+            if vault.wiped() {
+                return Err(wiped_err());
+            }
+            for (m, missing) in &todo {
+                // Answered from the cache the conversation's scan filled
+                // (or the sweep's buffered delete): no round trip.
+                let stored = store
+                    .get_with(&msg_ns(&m.conv_id), &m.id, |_| Ok(()))
+                    .await?
+                    .is_some();
+                if !stored {
+                    continue;
+                }
+                for (id, bytes) in missing {
+                    store.put_encoded(NS_MEDIA, id, bytes).await?;
+                    wrote = true;
+                }
+            }
+        }
+        if wrote {
+            if vault.wiped() {
+                return Err(wiped_err());
+            }
+            vault.commit().await?;
+        }
+        p.messages_done += batch.len() as u64;
+        progress(*p);
+        vault.pause().await;
+    }
+    Ok(())
+}
+
+/// Drop the scanned message records of `conv_id` from the vault client's
+/// cache (the records stay stored).
+fn evict_conversation<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv_id: &str,
+    msgs: &[Message],
+) {
+    let ns = msg_ns(conv_id);
+    for m in msgs {
+        store.evict(&ns, &m.id);
+    }
 }
 
 #[cfg(test)]

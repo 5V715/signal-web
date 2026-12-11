@@ -1023,6 +1023,9 @@ where
     async fn pause(&self) {
         self.pacer.pause().await;
     }
+    fn wiped(&self) -> bool {
+        self.session.receiver.is_wiped()
+    }
     async fn after_batch(&self, touched: &[String], last: bool) {
         // Show the batch's conversations now, not at the next unlock.
         self.inner.report_imported(self.session, touched).await;
