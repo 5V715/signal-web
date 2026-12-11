@@ -2929,11 +2929,10 @@ fn timer_changes_ordered_by_version() {
         // messages, ordinary messages, and sent-sync transcripts.
         let stale = [
             versioned(timer_update(0, 600), Some(1)),
-            versioned(timer_update(0, 3_600), Some(2)),
             versioned(timer_update(0, 5), None),
             versioned(timer_update(0, 0), Some(1)),
             versioned(timed_text("old", 0, 9), Some(1)),
-            versioned(text("no timer, old", 0), Some(2)),
+            versioned(text("no timer, old", 0), Some(1)),
             versioned(text("no timer, no version", 0), None),
         ];
         for (i, c) in stale.into_iter().enumerate() {
@@ -2958,6 +2957,37 @@ fn timer_changes_ordered_by_version() {
                 assert_eq!(cv.expire_timer_s, Some(60), "stale change {i}");
             }
         }
+
+        // An equal version applies the incoming value (Desktop's "expire
+        // version glare"): timer-change message, then ordinary message.
+        let t = next();
+        let ev = rx
+            .handle(
+                &send(&a, &us, &versioned(timer_update(t, 3_600), Some(2)), t).await,
+                t,
+            )
+            .await
+            .unwrap();
+        assert_eq!(conv_updates(&ev)[0].expire_timer_s, Some(3_600));
+        assert_eq!(timer(us.conversation(&a.aci()).await), (Some(3_600), 2));
+        let t = next();
+        rx.handle(
+            &send(&a, &us, &versioned(timed_text("same", t, 90), Some(2)), t).await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&a.aci()).await), (Some(90), 2));
+        // The same value again at the same version writes nothing.
+        let t = next();
+        let ev = rx
+            .handle(
+                &send(&a, &us, &versioned(timer_update(t, 90), Some(2)), t).await,
+                t,
+            )
+            .await
+            .unwrap();
+        assert!(conv_updates(&ev).is_empty(), "{ev:?}");
 
         // A newer ordinary message (sent-sync) replaces the timer, also with
         // "off".
@@ -3086,26 +3116,44 @@ fn group_timer_not_adopted_from_messages() {
                 .iter()
                 .all(|m| m.expires_in_ms == Some(600_000))
         );
-        // A group timer-change message sets it (versions are not used for
-        // groups: any later change applies).
-        for (i, (v, secs)) in [(Some(5), 60), (Some(1), 120), (None, 0)]
+        // Group timer-change messages are ignored, received or sent-sync,
+        // versioned or not (Desktop `handleDataMessage`: no timer handling
+        // with a GroupV2 context); group timers come from the archive.
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        for (i, (v, secs)) in [(Some(5), 60), (Some(1), 120), (None, 0), (None, 30)]
             .into_iter()
             .enumerate()
         {
             let t = T0 + 10 + i as u64;
-            rx.handle(
-                &send(&a, &us, &group(versioned(timer_update(t, secs), v)), t).await,
-                t,
-            )
-            .await
-            .unwrap();
+            let c = group(versioned(timer_update(t, secs), v));
+            let env = if i % 2 == 0 {
+                send(&a, &us, &c, t).await
+            } else {
+                send(&ph, &us, &sent_to(&a.aci(), t, c), t).await
+            };
+            let ev = rx.handle(&env, t).await.unwrap();
+            assert!(ev.is_empty(), "change {i}: {ev:?}");
             let conv = us.conversation(&gid).await.unwrap();
             assert_eq!(
-                conv.expire_timer_s,
-                Some(secs).filter(|s| *s > 0),
+                (conv.expire_timer_s, conv.expire_timer_version),
+                (None, 0),
                 "change {i}"
             );
-            assert_eq!(conv.expire_timer_version, 0);
         }
+        // Nor do they create a group conversation.
+        let other = group_conversation_id(&[8; 32]);
+        let mut c = timer_update(T0 + 20, 60);
+        if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+            dm.group_v2 = Some(sp::GroupContextV2 {
+                master_key: Some(vec![8; 32]),
+                revision: Some(1),
+                group_change: None,
+            });
+        }
+        rx.handle(&send(&a, &us, &c, T0 + 20).await, T0 + 20)
+            .await
+            .unwrap();
+        assert!(us.conversation(&other).await.is_none());
     });
 }

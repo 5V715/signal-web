@@ -527,8 +527,8 @@ impl<V: ImportVault> Importer<'_, V> {
     /// and, for a direct chat, its `expireTimerVersion`. An existing
     /// conversation takes the archive's timer by the rules of
     /// [`crate::receive`] "Disappearing timers" ([`timer_order`]): a newer
-    /// version replaces it; unversioned, it is adopted only when the
-    /// conversation knows none. `true` if the conversation was created or
+    /// or equal version replaces it; unversioned, it is adopted only when
+    /// the conversation knows none. `true` if the conversation was created or
     /// its timer changed (what the UI shows).
     async fn create_conversation(
         &self,

@@ -36,21 +36,28 @@
 //! (`Conversation.expire_timer_version`, record `V3`). Sources: the fields
 //! `DataMessage.expireTimerVersion` (23) next to `expireTimer`
 //! (`core/proto/SignalService.proto`) and `Chat.expireTimerVersion` (10)
-//! next to `expirationTimerMs` (`core/proto/Backup.proto`); libsignal's
+//! next to `expirationTimerMs` (`core/proto/Backup.proto`). libsignal's
 //! backup validator (`rust/message-backup/src/backup/chat.rs`,
 //! `MissingExpireTimerVersion`) rejects a chat that has a timer but version
-//! 0, so 0 means "no version". Neither proto nor libsignal documents the
-//! comparison; the rule here (project ruling, history-minors task 3) is
-//! [`timer_order`]: a higher version replaces timer and version; a lower or
-//! equal version, or a missing one (old clients, 0) against a known
-//! version, changes nothing; with no version on either side the
-//! unversioned rules apply (a timer-change message sets the timer; a
-//! message's or the archive's timer is adopted only when none is known).
-//! Group timers are not versioned (Signal keeps them in the group state;
-//! `Backup.proto` separates `ExpirationTimerChatUpdate`, "For 1:1 chat
-//! updates only", from `GroupExpirationTimerUpdate`): they change only
-//! through timer-change messages and the archive, never through the timer
-//! of an ordinary message.
+//! 0, so 0 means "no version". The comparison follows Signal-Desktop
+//! (`ts/models/conversations.preload.ts` `updateExpirationTimer`, at
+//! 9ba3cfac): a lower version than the local one is ignored; an equal one
+//! applies the incoming value ("expire version glare"); a higher one
+//! replaces timer and version ([`timer_order`]). Project rulings
+//! (history-minors task 3) on top: a missing version (old clients, 0)
+//! never beats a known one (Desktop applies it); with no version on either
+//! side the unversioned rules apply (a timer-change message sets the timer;
+//! a message's or the archive's timer is adopted only when none is known).
+//! Outgoing messages carry the stored version when known.
+//!
+//! Group timers live in the group state, not in messages: a message with a
+//! group context never changes the conversation's timer, timer-change
+//! messages (`EXPIRATION_TIMER_UPDATE`) included (Desktop
+//! `ts/messages/handleDataMessage.preload.ts`, at 9ba3cfac, handles timers
+//! only `if (!hasGroupV2Prop && ...)`). Group timers come only from the
+//! archive, unversioned (adopted when none is known). `Backup.proto`
+//! likewise separates `ExpirationTimerChatUpdate` ("For 1:1 chat updates
+//! only") from `GroupExpirationTimerUpdate`.
 //!
 //! # Storage (encrypted store namespaces)
 //!
@@ -1454,14 +1461,18 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// A timer-change message: set the conversation's timer (`seconds`; 0
     /// or absent = off; `version`: its `expireTimerVersion`, 0 = absent),
     /// creating the conversation if needed. A stale change
-    /// ([`timer_order`]) is ignored. Nothing is stored when nothing changes;
-    /// an unversioned "off" creates no conversation.
+    /// ([`timer_order`]) is ignored, and so is any change in a group
+    /// (module docs, "Disappearing timers"). Nothing is stored when nothing
+    /// changes; an unversioned "off" creates no conversation.
     async fn set_expire_timer(
         &self,
         target: &Target,
         seconds: Option<u32>,
         version: u32,
     ) -> Result<Vec<Event>, CoreError> {
+        if target.kind == ConversationKind::Group {
+            return Ok(vec![]);
+        }
         let timer = seconds.filter(|s| *s > 0);
         let (mut conv, names) = self.conversation_for(target).await?;
         let exists = names.is_none();
@@ -1470,7 +1481,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             TimerOrder::Newer => true,
             TimerOrder::Unversioned => false,
         };
-        if !newer && conv.expire_timer_s == timer && (exists || timer.is_none()) {
+        let unchanged =
+            conv.expire_timer_s == timer && (!newer || conv.expire_timer_version == version);
+        if unchanged && (exists || (timer.is_none() && !newer)) {
             return Ok(vec![]);
         }
         conv.expire_timer_s = timer;
@@ -1649,13 +1662,13 @@ fn is_timer_update(dm: &sp::DataMessage) -> bool {
 /// `expireTimerVersion` (see "Disappearing timers" in the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TimerOrder {
-    /// A higher version than the stored one: replaces timer and version.
+    /// A version at least the stored one (equal: "glare", the incoming
+    /// value wins): replaces timer and version.
     Newer,
     /// Neither side has a version (old clients, groups): the unversioned
     /// rules apply.
     Unversioned,
-    /// Lower, equal (and known), or absent against a known version:
-    /// ignored.
+    /// Lower, or absent against a known version: ignored.
     Stale,
 }
 
@@ -1665,7 +1678,7 @@ pub(crate) enum TimerOrder {
 pub(crate) fn timer_order(kind: ConversationKind, stored: u32, incoming: u32) -> TimerOrder {
     match kind {
         ConversationKind::Group => TimerOrder::Unversioned,
-        ConversationKind::Direct if incoming > stored => TimerOrder::Newer,
+        ConversationKind::Direct if incoming > 0 && incoming >= stored => TimerOrder::Newer,
         ConversationKind::Direct if incoming == 0 && stored == 0 => TimerOrder::Unversioned,
         ConversationKind::Direct => TimerOrder::Stale,
     }
@@ -1673,11 +1686,11 @@ pub(crate) fn timer_order(kind: ConversationKind, stored: u32, incoming: u32) ->
 
 /// A received or sent-sync message's timer (`timer_s`, whole seconds,
 /// `None` = off) and its `expireTimerVersion` (`version`, 0 = absent)
-/// applied to `conv`: in a direct conversation, a newer version replaces
-/// timer and version; unversioned, the message's timer is only adopted
-/// when the conversation knows none (set before linking, or the change
-/// message was missed), so our replies carry it too. Group timers change
-/// only through timer-change messages and the archive.
+/// applied to `conv`: in a direct conversation, a newer or equal version
+/// replaces timer and version; unversioned, the message's timer is only
+/// adopted when the conversation knows none (set before linking, or the
+/// change message was missed), so our replies carry it too. Group timers
+/// come only from the archive.
 pub(crate) fn adopt_message_timer(conv: &mut Conversation, timer_s: Option<u32>, version: u32) {
     if conv.kind == ConversationKind::Group {
         return;

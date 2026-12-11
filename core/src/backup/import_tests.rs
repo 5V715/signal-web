@@ -1552,22 +1552,25 @@ fn chat_timer_ordered_by_version() {
     .unwrap();
     assert_eq!((g.expire_timer_s, g.expire_timer_version), (Some(3_600), 0));
 
-    // Existing conversation with a newer live timer: an older or equal
-    // archive version changes nothing (also not "off").
-    for (ms, v) in [(Some(3_600_000), 4), (Some(3_600_000), 3), (None, 4)] {
+    // Existing conversation with a newer live timer: an older archive
+    // version changes nothing (also not "off").
+    for (ms, v) in [(Some(3_600_000), 3), (None, 3)] {
         let vault = TestVault::new(Staged::default());
         conv_with_timer(&vault, Some(60));
         set_bob_timer(&vault, Some(60), 4);
         run(&vault, &with_versioned_timers(ms, v));
         assert_eq!(bob_timer(&vault), (Some(60), 4), "{ms:?} v{v}");
     }
-    // A newer archive version replaces it, "off" included.
-    for (ms, want) in [(Some(3_600_000), Some(3_600)), (None, None)] {
-        let vault = TestVault::new(Staged::default());
-        conv_with_timer(&vault, Some(60));
-        set_bob_timer(&vault, Some(60), 4);
-        run(&vault, &with_versioned_timers(ms, 5));
-        assert_eq!(bob_timer(&vault), (want, 5), "{ms:?}");
+    // A newer or equal archive version replaces it, "off" included
+    // (equal: the incoming value, Desktop's "expire version glare").
+    for v in [4, 5] {
+        for (ms, want) in [(Some(3_600_000), Some(3_600)), (None, None)] {
+            let vault = TestVault::new(Staged::default());
+            conv_with_timer(&vault, Some(60));
+            set_bob_timer(&vault, Some(60), 4);
+            run(&vault, &with_versioned_timers(ms, v));
+            assert_eq!(bob_timer(&vault), (want, v), "{ms:?} v{v}");
+        }
     }
     // A live conversation without a version (unknown) takes a versioned
     // archive timer, version included.
