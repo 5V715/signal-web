@@ -6329,3 +6329,93 @@ fn auto_keep_filling_the_cap_fails_the_job_item() {
     assert!(job_items(&mut pool, &client).is_none());
     pool.run_until(client.lock());
 }
+
+/// A `kept-index` record for `id` that does not decode.
+fn damaged_kept(pool: &mut LocalPool, client: &C, id: &str) {
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        store.put_encoded(NS_KEPT_INDEX, id, &[9]).await.unwrap();
+        store.flush().await.unwrap();
+    });
+}
+
+#[test]
+fn keep_succeeds_with_a_damaged_foreign_record() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let max = u64::from(MAX_ATTACHMENT_BYTES);
+    // No media entry: it counts as the largest attachment.
+    damaged_kept(&mut pool, &client, "other.1.0");
+    let plain = sample(400, 1);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&plain, &plain]));
+    client.set_kept_limits(max + 300, CHUNK);
+    assert_eq!(
+        pool.run_until(client.keep_attachment(&id, 0)).unwrap_err(),
+        KeepFailure::CapReached,
+        "counted at the maximum"
+    );
+    client.set_kept_limits(max + 400, CHUNK);
+    pool.run_until(client.keep_attachment(&id, 0)).unwrap();
+    assert!(is_kept(&mut pool, &client, &id));
+    // The message list still loads; the damaged record is no copy.
+    let conv = id.rsplit_once('.').unwrap().0;
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(conv, u64::MAX, 10)).unwrap())
+            .unwrap();
+    assert_eq!(msgs[0]["attachments"][0]["kept"], true);
+    assert_eq!(msgs[0]["attachments"][1]["kept"], false);
+
+    // Its own damaged record: not kept, the keep rewrites it.
+    damaged_kept(&mut pool, &client, &crate::kept::attachment_id(&id, 1));
+    client.set_kept_limits(max + 800, CHUNK);
+    pool.run_until(client.keep_attachment(&id, 1)).unwrap();
+    let store = client.store().unwrap();
+    let rec = pool
+        .run_until(crate::kept::get_index(
+            &store,
+            &crate::kept::attachment_id(&id, 1),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.size(), 400);
+    e.world.cdn.borrow_mut().clear();
+    client.set_open_cache_cap(0);
+    let o = pool.run_until(client.open_attachment(&id, 1)).unwrap();
+    assert_eq!(&**o.bytes, &plain[..]);
+    // Unkeep of a damaged record works too.
+    damaged_kept(&mut pool, &client, &crate::kept::attachment_id(&id, 0));
+    pool.run_until(client.unkeep_attachment(&id, 0)).unwrap();
+    assert!(!is_kept(&mut pool, &client, &id));
+}
+
+#[test]
+fn bulk_job_succeeds_with_a_damaged_foreign_record() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    // Damaged, with a media entry: counted at its declared 700 bytes.
+    let x = put_indexed(&mut pool, &e, &client, SERVER_NOW - 5, &[&sample(700, 9)]);
+    damaged_kept(&mut pool, &client, &crate::kept::attachment_id(&x, 0));
+    let b1 = put_indexed(&mut pool, &e, &client, SERVER_NOW - 10, &[&sample(100, 1)]);
+    let b2 = put_indexed(&mut pool, &e, &client, SERVER_NOW - 20, &[&sample(200, 2)]);
+    client.set_kept_limits(1_000, CHUNK);
+    let (push, events) = connect_with_pushes(&mut pool, &e, &client);
+    server_time(&client, &e, SERVER_NOW);
+    let t = ready(pool.run_until(client.media_backlog()).unwrap());
+    assert_eq!(t.remaining_cap_bytes, 300);
+    assert_eq!(
+        (t.days[0].count, t.days[0].bytes),
+        (2, 300),
+        "x not offered"
+    );
+    pool.run_until(client.load_media(45, u64::MAX)).unwrap();
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    assert!(is_kept(&mut pool, &client, &b1));
+    assert!(is_kept(&mut pool, &client, &b2));
+    assert_eq!(
+        media_events(&events).last().unwrap(),
+        &json!({"type": "mediaLoadDone", "kept": 2, "failed": 0})
+    );
+    pool.run_until(client.lock());
+}

@@ -1993,7 +1993,7 @@ where
         let s = self.session()?;
         self.ensure_media_index(&s).await?;
         let (entries, damaged) = media::list_entries_lenient(&s.store).await?;
-        let (kept, remaining) = self.kept_and_remaining(&s.store, &entries).await?;
+        let (kept, remaining) = self.kept_and_remaining(&s.store).await?;
         // Read only now: the listing may have taken a while.
         let Some(now) = self
             .inner
@@ -2029,7 +2029,7 @@ where
                 return Ok(LoadAnswer::AlreadyRunning);
             }
             let (entries, _) = media::list_entries_lenient(&s.store).await?;
-            let (kept, remaining) = self.kept_and_remaining(&s.store, &entries).await?;
+            let (kept, remaining) = self.kept_and_remaining(&s.store).await?;
             let Some(now) = self
                 .inner
                 .server_offset_ms
@@ -2102,29 +2102,18 @@ where
             .map(|(job, c)| BulkProgress::of(&job, &c)))
     }
 
-    /// The kept attachment ids and what is left under the cap. A
-    /// `kept-index` record that does not decode counts as kept, with the
-    /// size its media index entry declares (or [`MAX_ATTACHMENT_BYTES`]
-    /// without one): the conservative choice for the cap.
+    /// The kept attachment ids (damaged records included: they are not
+    /// offered again) and what is left under the cap
+    /// ([`kept::read_index`]: damaged records at their declared size).
     async fn kept_and_remaining(
         &self,
         store: &EncryptedStore<B>,
-        entries: &[(String, media::MediaEntry)],
     ) -> Result<(HashSet<String>, u64), CoreError> {
-        let index = store
-            .list_with(NS_KEPT_INDEX, |b| Ok(KeptRecord::decode(b).ok()))
-            .await?;
-        let declared = |id: &str| {
-            entries
-                .iter()
-                .find(|(k, _)| k == id)
-                .map_or(u64::from(MAX_ATTACHMENT_BYTES), |(_, e)| e.size())
-        };
-        let total = index.iter().fold(0u64, |t, (k, r)| {
-            t.saturating_add(r.as_ref().map_or_else(|| declared(k), KeptRecord::size))
-        });
-        let remaining = self.inner.kept_cap.get().saturating_sub(total);
-        Ok((index.into_iter().map(|(k, _)| k).collect(), remaining))
+        let index = kept::read_index(store, None).await?;
+        let remaining = self.inner.kept_cap.get().saturating_sub(index.total);
+        let mut ids = index.kept;
+        ids.extend(index.damaged);
+        Ok((ids, remaining))
     }
 
     /// Run the media index backfill if this vault never finished it.
@@ -2779,7 +2768,8 @@ where
     ) -> Result<Option<Opened>, AttachmentFailure> {
         let store = self.store().map_err(|_| AttachmentFailure::NotFound)?;
         let id = attachment_id(msg_id, index);
-        let rec = kept::get_index(&store, &id)
+        // A damaged record is no copy: the CDN is tried (a keep rewrites it).
+        let rec = kept::get_index_lenient(&store, &id)
             .await
             .map_err(|_| AttachmentFailure::Network)?;
         let Some(KeptRecord::V1 {
@@ -2865,7 +2855,8 @@ where
         let id = attachment_id(msg_id, index);
         {
             let store = self.store().map_err(|_| KeepFailure::NotFound)?;
-            let existing = kept::get_index(&store, &id).await;
+            // A record that does not decode is no copy: rewritten.
+            let existing = kept::get_index_lenient(&store, &id).await;
             if stop.is_set() {
                 return Err(KeepFailure::NotFound);
             }
@@ -2918,9 +2909,11 @@ where
         }
         {
             let store = self.store().map_err(|_| KeepFailure::NotFound)?;
-            let total = kept::total_size(&store).await;
+            // Damaged records of other attachments count at their declared
+            // size; this attachment's own (if damaged) is rewritten.
+            let total = kept::read_index(&store, Some(id)).await;
             check()?;
-            let total = total.map_err(|_| KeepFailure::Network)?;
+            let total = total.map_err(|_| KeepFailure::Network)?.total;
             if total.saturating_add(declared) > self.kept_cap.get() {
                 return Err(KeepFailure::CapReached);
             }
@@ -2994,7 +2987,9 @@ where
         let declared = u64::from(msg.attachments[i].size);
         let id = attachment_id(msg_id, index);
         let store = self.store().map_err(|_| KeepFailure::NotFound)?;
-        let rec = kept::get_index(&store, &id).await;
+        // A damaged record goes too (its chunks follow from the declared
+        // size).
+        let rec = kept::get_index_lenient(&store, &id).await;
         if stop.is_set() {
             return Err(KeepFailure::NotFound);
         }
