@@ -96,13 +96,15 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
   flex: 1 1 320px; max-width: 380px; min-width: 280px; height: 100%; background: var(--surface);
   border-right: 1px solid var(--border); display: flex; flex-direction: column;
 }
-.side-head { padding: 16px 16px 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.side-head {
+  padding: 16px 16px 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+}
 .side-head h1 { font-size: 20px; }
 .ghost {
   min-width: 44px; height: 44px; border: 1px solid var(--border); background: var(--surface); border-radius: 10px;
   display: flex; align-items: center; gap: 8px; padding: 0 12px; font-size: 14px; color: var(--text-2);
 }
-.side-actions { display: flex; align-items: center; gap: 8px; }
+.side-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 /* Theme toggle: icon only (the name is its aria-label); the icon is currentColor. */
 .theme-toggle {
   width: 44px; height: 44px; padding: 0; justify-content: center; color: var(--text-2);
@@ -119,6 +121,7 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .history[hidden] { display: none; }
 .history p { margin: 0; line-height: 1.4; }
 .history button { align-self: flex-start; }
+.media-card { display: flex; flex-direction: column; gap: 8px; }
 .check { display: flex; align-items: center; gap: 8px; font-size: 14px; }
 .pill { margin: 0 16px 12px; padding: 8px 12px; border-radius: 10px; font-size: 12px; }
 .pill.online { background: var(--ok-bg); color: var(--ok-text); }
@@ -200,6 +203,28 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
   position: absolute; top: 6px; right: 6px; width: 44px; height: 44px; border-radius: 50%;
   border: 1px solid #ffffff; background: #1b1d22; color: #ffffff; font-size: 18px; line-height: 1; cursor: pointer;
 }
+/* Media picker: a dialog over the renderer (like the viewer), two linked sliders. */
+.media-dialog {
+  position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
+  padding: 16px; box-sizing: border-box; background: rgba(0, 0, 0, 0.6);
+}
+.media-box {
+  width: 100%; max-width: 440px; box-sizing: border-box; padding: 24px; border-radius: 16px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 16px;
+}
+.media-box h2 { margin: 0; font-size: 18px; font-weight: 600; }
+.media-body { display: flex; flex-direction: column; gap: 12px; }
+.media-line { margin: 0; font-size: 14px; line-height: 1.5; }
+.media-field { display: flex; flex-direction: column; gap: 4px; }
+.media-head { display: flex; justify-content: space-between; gap: 12px; font-size: 14px; }
+.media-head label { font-weight: 500; }
+.media-out { color: var(--text-2); font-variant-numeric: tabular-nums; text-align: right; }
+.range { width: 100%; height: 44px; margin: 0; accent-color: var(--accent); }
+.media-note { margin: 0; font-size: 13px; line-height: 1.4; color: var(--muted); }
+.media-note[hidden] { display: none; }
+.media-actions { display: flex; justify-content: flex-end; gap: 12px; }
+.media-actions .primary { padding: 0 20px; }
 .viewer-close:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
 .att-info { display: flex; flex-direction: column; gap: 2px; font-size: 13px; min-width: 0; }
 .att-name { font-weight: 600; overflow-wrap: anywhere; unicode-bidi: isolate; }

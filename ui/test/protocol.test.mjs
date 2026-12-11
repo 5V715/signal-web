@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, parseCoreHistoryImported,
-  parseCoreHistoryStatus, LIMITS, MAX_ATTACHMENT_BYTES,
+  parseCoreHistoryStatus, parseCoreMediaBacklog, parseCoreLoadAnswer, parseCoreMediaLoadStatus, LIMITS, MAX_ATTACHMENT_BYTES,
 } from "../build/protocol.js";
 
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
@@ -493,4 +493,119 @@ test("core_history_imported_is_parsed_strictly", () => {
     { type: "historyImported", convIds: [...many, "one more"] },
     { type: "historyImported", convIds: [null] }, sym, inherited, getter, sparse,
   ]) assert.equal(parseCoreHistoryImported(bad), null, String(JSON.stringify(bad)).slice(0, 80));
+});
+
+// ---- media picker ----
+
+const days = (n, f = (i) => ({ daysBack: i + 1, count: i, bytes: i * 100 })) => Array.from({ length: n }, (_, i) => f(i));
+const backlog = (over = {}) => ({ t: "mediaBacklog", status: "ready", days: days(45), remainingCapBytes: 1000, maxDays: 45, ...over });
+const withSym = (o) => { const c = { ...o }; c[Symbol("x")] = 1; return c; };
+
+test("media_backlog_update_is_parsed_strictly", () => {
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    assert.deepEqual(parse(backlog()), backlog());
+    assert.deepEqual(parse(backlog({ days: days(3), maxDays: 3 })), backlog({ days: days(3), maxDays: 3 }));
+    for (const status of ["waiting", "failed"]) assert.deepEqual(parse({ t: "mediaBacklog", status }), { t: "mediaBacklog", status });
+    const getterRow = days(2);
+    Object.defineProperty(getterRow[1], "bytes", { get: () => 5, enumerable: true });
+    const holey = days(2);
+    delete holey[1];
+    for (const bad of [
+      { t: "mediaBacklog" }, { t: "mediaBacklog", status: "waitingForServerTime" }, { t: "mediaBacklog", status: "waiting", days: [] },
+      backlog({ extra: 1 }), backlog({ maxDays: 46, days: days(46) }), backlog({ maxDays: 0, days: [] }),
+      backlog({ maxDays: 44 }), backlog({ days: days(44) }), backlog({ maxDays: "45" }),
+      backlog({ remainingCapBytes: -1 }), backlog({ remainingCapBytes: 2 ** 53 }), backlog({ remainingCapBytes: 1.5 }),
+      backlog({ days: days(45, (i) => ({ daysBack: 45 - i, count: 0, bytes: 0 })) }), // out of order
+      backlog({ days: days(45, (i) => ({ daysBack: i, count: 0, bytes: 0 })) }), // starts at 0
+      backlog({ days: days(45, (i) => ({ daysBack: i + 1, count: -1, bytes: 0 })) }),
+      backlog({ days: days(45, (i) => ({ daysBack: i + 1, count: 0, bytes: Number.MAX_SAFE_INTEGER + 2 })) }),
+      backlog({ days: days(45, (i) => ({ daysBack: i + 1, count: 0, bytes: 0, msgId: "a.1" })) }), // no attachment metadata
+      backlog({ days: days(45, (i) => ({ daysBack: i + 1, count: 0 })) }),
+      backlog({ days: days(2), maxDays: 2, damaged: 0 }),
+      backlog({ days: getterRow, maxDays: 2 }), backlog({ days: holey, maxDays: 2 }), backlog({ days: "x" }),
+      withSym(backlog()), withSym({ t: "mediaBacklog", status: "waiting" }),
+    ]) assert.equal(parse(bad), null, String(JSON.stringify(bad)).slice(0, 120));
+  }
+  assert.equal(parseShellCommand(backlog()), null);
+});
+
+test("media_load_events_are_parsed_strictly", () => {
+  const p = { t: "mediaLoadProgress", done: 1, total: 2, bytesDone: 3, bytesTotal: 4, failed: 1 };
+  const done = { t: "mediaLoadDone", kept: 7, failed: 2 };
+  const bf = { t: "mediaBackfill", done: 1, total: 3 };
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    assert.deepEqual(parse(p), p);
+    assert.deepEqual(parse({ ...p, done: 2 }), { ...p, done: 2 });
+    assert.deepEqual(parse(done), done);
+    assert.deepEqual(parse(bf), bf);
+    for (const state of ["started", "alreadyRunning", "nothingToLoad", "waiting", "failed", "unreadable", "stopped", "stopFailed"]) {
+      assert.deepEqual(parse({ t: "mediaLoadState", state }), { t: "mediaLoadState", state });
+    }
+    for (const bad of [
+      { ...p, extra: 1 }, { ...p, done: 3 }, { ...p, failed: -1 }, { ...p, bytesDone: "3" }, { ...p, total: 1.5 },
+      { t: "mediaLoadProgress", done: 1, total: 2, bytesDone: 3, bytesTotal: 4 }, withSym(p),
+      { ...done, extra: 1 }, { t: "mediaLoadDone", kept: 1 }, { ...done, kept: -1 }, withSym(done),
+      { ...bf, messagesDone: 1 }, { t: "mediaBackfill", done: 1 }, { ...bf, total: null },
+      { t: "mediaLoadState", state: "running" }, { t: "mediaLoadState", state: "stopped", ok: true }, { t: "mediaLoadState" },
+    ]) assert.equal(parse(bad), null, JSON.stringify(bad));
+  }
+  for (const e of [p, done, bf, { t: "mediaLoadState", state: "stopped" }]) {
+    assert.equal(parseShellCommand(e), null);
+    assert.equal(parseRendererAction(e), null);
+  }
+});
+
+test("media_actions_and_commands_are_strict", () => {
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    for (const t of ["mediaBacklog", "stopMediaLoad"]) {
+      assert.deepEqual(parse({ t }), { t });
+      assert.equal(parse({ t, x: 1 }), null, t);
+      assert.equal(parse(withSym({ t })), null, t);
+    }
+    for (const [d, b] of [[1, 0], [45, 0], [12, 2 ** 30], [45, Number.MAX_SAFE_INTEGER]]) {
+      assert.deepEqual(parse({ t: "loadMedia", days: d, maxBytes: b }), { t: "loadMedia", days: d, maxBytes: b });
+    }
+    for (const bad of [
+      { t: "loadMedia" }, { t: "loadMedia", days: 1 }, { t: "loadMedia", maxBytes: 1 },
+      { t: "loadMedia", days: 0, maxBytes: 1 }, { t: "loadMedia", days: 46, maxBytes: 1 }, { t: "loadMedia", days: 1.5, maxBytes: 1 },
+      { t: "loadMedia", days: 2 ** 32 + 1, maxBytes: 1 }, { t: "loadMedia", days: "3", maxBytes: 1 },
+      { t: "loadMedia", days: 3, maxBytes: -1 }, { t: "loadMedia", days: 3, maxBytes: 0.5 }, { t: "loadMedia", days: 3, maxBytes: Infinity },
+      { t: "loadMedia", days: 3, maxBytes: NaN }, { t: "loadMedia", days: 3, maxBytes: 2 ** 53 },
+      { t: "loadMedia", days: 3, maxBytes: 1, convId: "c" }, withSym({ t: "loadMedia", days: 3, maxBytes: 1 }),
+      { t: "loadMedia", get days() { return 3; }, maxBytes: 1 },
+    ]) assert.equal(parse(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(LIMITS.mediaDays, 45);
+});
+
+test("core_media_answers_are_parsed_strictly", () => {
+  const ready = { status: "ready", days: days(45), remainingCapBytes: 1000, maxDays: 45, damaged: 2 };
+  // The damaged count stays in the worker.
+  assert.deepEqual(parseCoreMediaBacklog(ready), backlog());
+  assert.deepEqual(parseCoreMediaBacklog({ status: "waitingForServerTime" }), { t: "mediaBacklog", status: "waiting" });
+  for (const bad of [
+    null, "x", [], {}, { status: "waiting" }, { status: "waitingForServerTime", extra: 1 }, { status: "ready" },
+    { ...ready, extra: 1 }, { ...ready, damaged: undefined }, (() => { const r = { ...ready }; delete r.damaged; return r; })(),
+    { ...ready, damaged: -1 }, { ...ready, maxDays: 44 }, { ...ready, days: days(45, (i) => ({ daysBack: i + 1, count: 0, bytes: -1 })) },
+    { ...ready, t: "mediaBacklog" }, withSym(ready), withSym({ status: "waitingForServerTime" }),
+  ]) assert.equal(parseCoreMediaBacklog(bad), null, String(JSON.stringify(bad)).slice(0, 100));
+
+  assert.equal(parseCoreLoadAnswer({ status: "started", total: 2, bytesTotal: 300 }), "started");
+  assert.equal(parseCoreLoadAnswer({ status: "alreadyRunning" }), "alreadyRunning");
+  assert.equal(parseCoreLoadAnswer({ status: "nothingToLoad" }), "nothingToLoad");
+  assert.equal(parseCoreLoadAnswer({ status: "waitingForServerTime" }), "waiting");
+  for (const bad of [
+    null, {}, { status: "started" }, { status: "started", total: 2 }, { status: "started", total: -1, bytesTotal: 0 },
+    { status: "started", total: 1, bytesTotal: 1, x: 1 }, { status: "alreadyRunning", total: 1 }, { status: "waiting" },
+    { status: "failed" }, { status: "stopped" }, withSym({ status: "nothingToLoad" }),
+  ]) assert.equal(parseCoreLoadAnswer(bad), null, JSON.stringify(bad));
+
+  const st = { done: 1, total: 2, bytesDone: 3, bytesTotal: 4, failed: 0 };
+  assert.equal(parseCoreMediaLoadStatus(null), "none");
+  assert.deepEqual(parseCoreMediaLoadStatus(st), { t: "mediaLoadProgress", ...st });
+  for (const bad of [
+    undefined, "null", [], {}, { ...st, extra: 1 }, { ...st, done: 3 }, { ...st, t: "mediaLoadProgress" },
+    { done: 1, total: 2, bytesDone: 3, bytesTotal: 4 }, { ...st, failed: "0" }, withSym(st),
+    Object.assign(Object.create({ failed: 0 }), { done: 1, total: 2, bytesDone: 3, bytesTotal: 4 }),
+  ]) assert.equal(parseCoreMediaLoadStatus(bad), null, JSON.stringify(bad));
 });

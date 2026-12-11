@@ -1085,3 +1085,56 @@ test("conversation_announced_mid_import_becomes_actionable", async () => {
     { t: "setAutoKeep", convId: "imported", on: true },
   ]);
 });
+
+// ---- media picker ----
+
+const TABLE = { t: "mediaBacklog", status: "ready", days: [{ daysBack: 1, count: 2, bytes: 300 }], remainingCapBytes: 1000, maxDays: 1 };
+
+test("media_requests_are_forwarded_one_at_a_time_on_the_chats_screen", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  r.act({ t: "mediaBacklog" });
+  r.act({ t: "mediaBacklog" }); // one in flight
+  r.act({ t: "loadMedia", days: 1, maxBytes: 300 });
+  r.act({ t: "loadMedia", days: 1, maxBytes: 300 });
+  r.act({ t: "stopMediaLoad" });
+  r.act({ t: "stopMediaLoad" });
+  r.act({ t: "loadMedia", days: 46, maxBytes: 300 }); // invalid
+  r.act({ t: "mediaBacklog", extra: 1 }); // invalid
+  assert.deepEqual(w.sent, [{ t: "mediaBacklog" }, { t: "loadMedia", days: 1, maxBytes: 300 }, { t: "stopMediaLoad" }]);
+  // Each answer frees its slot; "unreadable" on its own (after unlock) does not answer a load.
+  w.sent.length = 0;
+  w.emit({ t: "mediaBacklog", status: "waiting" });
+  w.emit({ t: "mediaLoadState", state: "unreadable" });
+  w.emit({ t: "mediaLoadState", state: "stopFailed" });
+  r.act({ t: "mediaBacklog" });
+  r.act({ t: "loadMedia", days: 1, maxBytes: 300 });
+  r.act({ t: "stopMediaLoad" });
+  assert.deepEqual(w.sent, [{ t: "mediaBacklog" }, { t: "stopMediaLoad" }]);
+  w.emit({ t: "mediaLoadState", state: "alreadyRunning" });
+  r.act({ t: "loadMedia", days: 1, maxBytes: 300 });
+  assert.deepEqual(w.sent.at(-1), { t: "loadMedia", days: 1, maxBytes: 300 });
+  // Not on another screen; a lock forgets what was in flight.
+  w.emit({ t: "state", state: "link" });
+  w.sent.length = 0;
+  r.act({ t: "mediaBacklog" });
+  r.act({ t: "stopMediaLoad" });
+  assert.deepEqual(w.sent, []);
+  w.emit({ t: "state", state: "chats" });
+  r.act({ t: "mediaBacklog" });
+  r.act({ t: "loadMedia", days: 1, maxBytes: 300 });
+  assert.deepEqual(w.sent, [{ t: "mediaBacklog" }, { t: "loadMedia", days: 1, maxBytes: 300 }]);
+});
+
+test("media_events_reach_the_renderer_and_malformed_ones_do_not", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  const good = [
+    TABLE, { t: "mediaBackfill", done: 1, total: 2 },
+    { t: "mediaLoadProgress", done: 1, total: 2, bytesDone: 3, bytesTotal: 4, failed: 0 },
+    { t: "mediaLoadDone", kept: 1, failed: 1 }, { t: "mediaLoadState", state: "stopped" },
+  ];
+  const n = r.got.length;
+  for (const e of good) w.emit(e);
+  w.emit({ ...TABLE, days: [{ daysBack: 1, count: 2, bytes: 300, fileName: "x" }] });
+  w.emit({ t: "mediaLoadDone", kept: 1, failed: 1, extra: 1 });
+  assert.deepEqual(r.got.slice(n), good);
+});

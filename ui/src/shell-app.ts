@@ -136,6 +136,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // Displays asked for and not yet answered: key(msgId, index).
   const pendingViews = new Set<string>();
   const inFlight = (): number => pendingSaves.size + pendingViews.size;
+  // Media picker requests forwarded and not answered yet: at most one of each kind in
+  // flight (a renderer cannot queue up work in the core).
+  let backlogPending = false;
+  let loadPending = false;
+  let stopPending = false;
   // Bytes waiting in the save dialog for the user's click (dropped with the dialog).
   let saveOffer: ArrayBuffer | null = null;
   const attKey = (msgId: string, index: number): string => JSON.stringify([msgId, index]);
@@ -151,6 +156,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     shownMsgs.clear();
     pendingSaves.clear();
     pendingViews.clear();
+    backlogPending = false;
+    loadPending = false;
+    stopPending = false;
   };
   const now = env.now ?? (() => Date.now());
   let tokens = SEND_BURST;
@@ -545,6 +553,21 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // Applied once the worker reports the choice stored ("themeSetting").
         if (screen === "chats") toWorker({ t: "setTheme", mode: a.mode });
         return;
+      case "mediaBacklog":
+        if (screen !== "chats" || backlogPending) return;
+        backlogPending = true;
+        toWorker({ t: a.t });
+        return;
+      case "loadMedia":
+        if (screen !== "chats" || loadPending) return;
+        loadPending = true;
+        toWorker({ t: a.t, days: a.days, maxBytes: a.maxBytes });
+        return;
+      case "stopMediaLoad":
+        if (screen !== "chats" || stopPending) return;
+        stopPending = true;
+        toWorker({ t: a.t });
+        return;
     }
   }
 
@@ -670,6 +693,16 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (shownAttachment(e.msgId, e.index) !== undefined) renderer?.post(e);
         return;
       }
+      case "mediaBacklog":
+        backlogPending = false;
+        renderer?.post(e);
+        return;
+      case "mediaLoadState":
+        // The answer to a load or a Stop ("unreadable" also comes on its own after unlock).
+        if (e.state === "stopped" || e.state === "stopFailed") stopPending = false;
+        else if (e.state !== "unreadable") loadPending = false;
+        renderer?.post(e);
+        return;
       case "pairState":
         if (screen !== "pair") return;
         if (e.state === "closed") pairClosed = true;

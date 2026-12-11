@@ -11,17 +11,32 @@
 import {
   parseViewUpdate,
   type AttachmentView, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
-  type Message, type Notice,
+  type MediaLoadProgress, type MediaLoadState, type Message, type Notice,
   type RendererAction, type Screen, type ThemeMode, type ViewUpdate,
 } from "../protocol.js";
 import {
-  ATTACHMENT_ERROR_TEXT, displayTitle, el, historyText, imageType, renderAttachmentTile, renderConversationRow,
-  renderMessage, renderQr, themeIcon,
-  type TileView,
+  ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, displayTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
+  mediaDaysLabel, mediaDoneText, mediaPeriodText, mediaPickDays, mediaPickSize, mediaProgressText, mediaSizeMax,
+  mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon,
+  type MediaPick, type MediaTable, type TileView,
 } from "./render.js";
+import { formatSize } from "../bytes.js";
 import { safeText } from "./text.js";
 
 const MAX_MESSAGES = 2000;
+/** While the media dialog waits for Signal's time: ask again this often, at most MEDIA_RETRIES times. */
+export const MEDIA_RETRY_MS = 5000;
+export const MEDIA_RETRIES = 24;
+
+/** What the media dialog shows. */
+type MediaPhase = "counting" | "backfill" | "waiting" | "failed" | "ready" | "starting";
+
+/** The media load as the side panel shows it (null: nothing to show). */
+type MediaPanel =
+  | { kind: "running"; p: MediaLoadProgress | null }
+  | { kind: "unreadable" }
+  | { kind: "done"; kept: number; failed: number }
+  | { kind: "stopped" };
 
 interface RendererState {
   screen: Screen | null;
@@ -57,6 +72,14 @@ interface RendererState {
    * still in flight from it are ignored until the next session.
    */
   historyHalted: boolean;
+  /** The media load panel. */
+  media: MediaPanel | null;
+  /** Stop was pressed and its answer is pending. */
+  mediaStopping: boolean;
+  /** A fixed line under the media panel (Stop failed), or null. */
+  mediaNote: string | null;
+  /** Stop succeeded: progress still in flight from that job is ignored until the next Load. */
+  mediaStopped: boolean;
 }
 
 /** Shown in the history panel during these phases: "Stop for now". */
@@ -142,6 +165,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     release: null, channel: null, signer: null, refused: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
     pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark",
     history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
+    media: null, mediaStopping: false, mediaNote: null, mediaStopped: false,
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
@@ -161,6 +185,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement;
     themeToggle?: HTMLButtonElement; history?: HTMLElement; withHistory?: HTMLInputElement;
+    media?: HTMLElement; mediaEntry?: HTMLButtonElement;
   } = {};
 
   /** The page is shown (not a background tab): only then is a conversation "seen". */
@@ -550,8 +575,13 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     reset.setAttribute("aria-label", "Reset signal-web data");
     // The shell asks for the confirmation in its own dialog.
     reset.addEventListener("click", () => send({ t: "resetData" }));
+    // The settings entry of the media picker (the same dialog as the card after the import).
+    const mediaEntry = el("button", "ghost", MEDIA_TEXT.entry, doc);
+    mediaEntry.setAttribute("type", "button");
+    mediaEntry.setAttribute("aria-label", MEDIA_TEXT.title);
+    mediaEntry.addEventListener("click", () => openMediaDialog());
     const actions = el("div", "side-actions", "", doc);
-    actions.append(themeToggle, reset, lock);
+    actions.append(themeToggle, mediaEntry, reset, lock);
     head.append(el("h1", "", "Chats", doc), actions);
     const search = el("input", "search", "", doc);
     search.type = "search";
@@ -566,16 +596,20 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const history = el("div", "history", "", doc);
     history.setAttribute("role", "status");
     history.hidden = true;
+    const media = el("div", "history media-load", "", doc);
+    media.setAttribute("role", "status");
+    media.hidden = true;
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
     const foot = el("div", "side-foot", footerText(), doc);
-    aside.append(head, searchWrap, pill, history, list, foot);
+    aside.append(head, searchWrap, pill, history, media, list, foot);
     const pane = el("main", "pane", "", doc);
     shell.append(aside, pane);
-    ui = { list, pill, pane, footer: foot, themeToggle, history };
+    ui = { list, pill, pane, footer: foot, themeToggle, history, media, mediaEntry };
     refreshTheme();
     refreshPill();
     refreshHistory();
+    refreshMediaPanel();
     refreshList();
     refreshPane();
     return shell;
@@ -628,6 +662,14 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
           send({ t: "stopHistory" });
         });
         nodes.push(stop);
+      } else if (h.p.phase === "done" && !st.historyDismissed) {
+        // The media picker's card: media of the imported history is only fetched on demand.
+        const card = el("div", "media-card", "", doc);
+        const open = el("button", "secondary small", MEDIA_TEXT.title, doc);
+        open.setAttribute("type", "button");
+        open.addEventListener("click", () => openMediaDialog());
+        card.append(el("p", "", MEDIA_TEXT.card, doc), open);
+        nodes.push(card);
       }
     }
     if (st.historyNote !== null && !(PAUSED_NOTES.has(st.historyNote) && st.historyDismissed)) {
@@ -646,6 +688,358 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     }
     box.replaceChildren(...nodes);
     box.hidden = nodes.length === 0;
+  }
+
+  // ---- media picker ------------------------------------------------------------
+  // A dialog over the renderer (like the viewer): two linked sliders over the core's
+  // per-day table (counts and sizes only). The linkage is computed here, on the table.
+
+  interface MediaDialog {
+    phase: MediaPhase;
+    node: HTMLElement;
+    body: HTMLElement;
+    load: HTMLButtonElement;
+    table: MediaTable | null;
+    pick: MediaPick | null;
+    backfill: { done: number; total: number } | null;
+    /** A fixed line under the sliders (an answer to Load), or null. */
+    note: string | null;
+    /** Retries asked for while waiting for Signal's time (capped at MEDIA_RETRIES). */
+    retries: number;
+    /** Live controls of the ready phase. */
+    days?: HTMLInputElement | undefined; size?: HTMLInputElement | undefined;
+    daysLabel?: HTMLElement | undefined; daysOut?: HTMLElement | undefined; sizeOut?: HTMLElement | undefined;
+    capNote?: HTMLElement | undefined; noteEl?: HTMLElement | undefined;
+  }
+  let mediaDialog: MediaDialog | null = null;
+  let mediaTimer: number | null = null;
+
+  function stopMediaTimer(): void {
+    if (mediaTimer !== null) win.clearInterval?.(mediaTimer);
+    mediaTimer = null;
+  }
+
+  /** Waiting for Signal's time: ask again (on a timer tick or a connection event), capped. */
+  function retryMediaBacklog(): void {
+    const d = mediaDialog;
+    if (!d || d.phase !== "waiting") return;
+    if (d.retries >= MEDIA_RETRIES) {
+      stopMediaTimer();
+      return;
+    }
+    d.retries++;
+    send({ t: "mediaBacklog" });
+    if (d.retries >= MEDIA_RETRIES) {
+      stopMediaTimer();
+      renderMediaDialog();
+    }
+  }
+
+  /** Open the dialog (card or settings entry) and ask for the table. */
+  function openMediaDialog(): void {
+    if (st.screen !== "chats" || mediaDialog || viewer) return;
+    const overlay = el("div", "media-dialog", "", doc);
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-labelledby", "media-title");
+    const box = el("div", "media-box", "", doc);
+    const title = el("h2", "", MEDIA_TEXT.title, doc);
+    title.id = "media-title";
+    const body = el("div", "media-body", "", doc);
+    const row = el("div", "media-actions", "", doc);
+    const notNow = el("button", "secondary", MEDIA_TEXT.notNow, doc);
+    notNow.setAttribute("type", "button");
+    notNow.addEventListener("click", () => closeMediaDialog(true));
+    const load = el("button", "primary", MEDIA_TEXT.load, doc);
+    load.setAttribute("type", "button");
+    load.addEventListener("click", () => {
+      const d = mediaDialog;
+      if (!d || d.phase !== "ready" || !d.pick || d.pick.maxBytes <= 0) return;
+      d.phase = "starting";
+      d.note = null;
+      st.mediaStopped = false;
+      renderMediaDialog();
+      send({ t: "loadMedia", days: d.pick.days, maxBytes: d.pick.maxBytes });
+    });
+    row.append(notNow, load);
+    box.append(title, body, row);
+    overlay.appendChild(box);
+    overlay.addEventListener("keydown", (e) => {
+      const k = e as KeyboardEvent;
+      if (k.key === "Escape") {
+        e.preventDefault();
+        closeMediaDialog(true);
+      } else if (k.key === "Tab") {
+        // Focus trap: Tab and Shift+Tab stay in the dialog.
+        e.preventDefault();
+        const items = viewerFocusables(overlay);
+        if (items.length === 0) return;
+        const i = items.indexOf(doc.activeElement as HTMLElement);
+        const next = k.shiftKey
+          ? (i <= 0 ? items[items.length - 1] : items[i - 1])
+          : (i < 0 || i === items.length - 1 ? items[0] : items[i + 1]);
+        next?.focus?.();
+      }
+    });
+    doc.body.appendChild(overlay);
+    root.inert = true;
+    mediaDialog = { phase: "counting", node: overlay, body, load, table: null, pick: null, backfill: null, note: null, retries: 0 };
+    renderMediaDialog();
+    notNow.focus?.();
+    send({ t: "mediaBacklog" });
+  }
+
+  /** Close the dialog; `refocus`: the user closed it (focus back to the settings entry). */
+  function closeMediaDialog(refocus: boolean): void {
+    const d = mediaDialog;
+    if (!d) return;
+    mediaDialog = null;
+    stopMediaTimer();
+    d.node.remove();
+    if (!viewer) root.inert = false;
+    if (refocus) ui.mediaEntry?.focus?.();
+  }
+
+  /** Rebuild the dialog body for its phase (slider moves only update the readouts). */
+  function renderMediaDialog(): void {
+    const d = mediaDialog;
+    if (!d) return;
+    const nodes: HTMLElement[] = [];
+    d.days = d.size = undefined;
+    d.daysLabel = d.daysOut = d.sizeOut = d.capNote = d.noteEl = undefined;
+    const line = (text: string): HTMLElement => el("p", "media-line", text, doc);
+    switch (d.phase) {
+      case "counting":
+        nodes.push(line(MEDIA_TEXT.counting));
+        break;
+      case "backfill":
+        nodes.push(line(mediaBackfillText(d.backfill?.done ?? 0, d.backfill?.total ?? 0)));
+        break;
+      case "waiting":
+        nodes.push(line(d.retries >= MEDIA_RETRIES ? MEDIA_TEXT.waitingGaveUp : MEDIA_TEXT.waiting));
+        break;
+      case "failed":
+        nodes.push(line(MEDIA_TEXT.failed));
+        break;
+      case "ready":
+      case "starting":
+        nodes.push(...mediaSliders(d));
+        break;
+    }
+    d.body.replaceChildren(...nodes);
+    refreshMediaReadouts();
+  }
+
+  /** The sliders for the table (or why there is nothing to choose). */
+  function mediaSliders(d: MediaDialog): HTMLElement[] {
+    const t = d.table;
+    if (!t) return [];
+    const max = mediaSizeMax(t);
+    const out: HTMLElement[] = [];
+    if (max <= 0) {
+      out.push(el("p", "media-line", t.remainingCapBytes <= 0 ? MEDIA_TEXT.full : MEDIA_TEXT.empty, doc));
+      d.pick = null;
+      return out;
+    }
+    const busy = d.phase === "starting";
+    // Days back.
+    const daysField = el("div", "media-field", "", doc);
+    const daysHead = el("div", "media-head", "", doc);
+    const daysLabel = el("label", "", "", doc);
+    daysLabel.setAttribute("for", "media-days");
+    const daysOut = el("span", "media-out", "", doc);
+    daysHead.append(daysLabel, daysOut);
+    const days = el("input", "range", "", doc);
+    days.id = "media-days";
+    days.type = "range";
+    days.setAttribute("min", "1");
+    days.setAttribute("max", String(t.maxDays));
+    days.setAttribute("step", "1");
+    days.disabled = busy;
+    days.addEventListener("input", () => {
+      const cur = mediaDialog;
+      if (!cur || cur.phase !== "ready" || !cur.table) return;
+      cur.pick = mediaPickDays(cur.table, Number(days.value));
+      cur.note = null;
+      if (cur.size) cur.size.value = String(sizePos(cur.pick.maxBytes, mediaSizeMax(cur.table)));
+      refreshMediaReadouts();
+    });
+    daysField.append(daysHead, days);
+    // Size.
+    const sizeField = el("div", "media-field", "", doc);
+    const sizeHead = el("div", "media-head", "", doc);
+    const sizeLabel = el("label", "", MEDIA_TEXT.size, doc);
+    sizeLabel.setAttribute("for", "media-size");
+    const sizeOut = el("span", "media-out", "", doc);
+    sizeHead.append(sizeLabel, sizeOut);
+    const size = el("input", "range", "", doc);
+    size.id = "media-size";
+    size.type = "range";
+    size.setAttribute("min", "0");
+    size.setAttribute("max", String(SIZE_STEPS));
+    size.setAttribute("step", "1");
+    size.disabled = busy;
+    size.addEventListener("input", () => {
+      const cur = mediaDialog;
+      if (!cur || cur.phase !== "ready" || !cur.table) return;
+      // The thumb stays where the user put it; the days snap, the readout is exact.
+      cur.pick = mediaPickSize(cur.table, sizeAt(Number(size.value), mediaSizeMax(cur.table)));
+      cur.note = null;
+      if (cur.days) cur.days.value = String(cur.pick.days);
+      refreshMediaReadouts();
+    });
+    sizeField.append(sizeHead, size);
+    const capNote = el("p", "media-note", "", doc);
+    const noteEl = el("p", "media-note", "", doc);
+    noteEl.setAttribute("role", "status");
+    out.push(daysField, sizeField, capNote, el("p", "media-note", mediaWindowText(t.maxDays), doc), noteEl);
+    if (!d.pick) d.pick = mediaPickDays(t, t.maxDays);
+    days.value = String(d.pick.days);
+    size.value = String(sizePos(d.pick.maxBytes, max));
+    Object.assign(d, { days, size, daysLabel, daysOut, sizeOut, capNote, noteEl });
+    return out;
+  }
+
+  /** Readouts, notes and the Load button from the dialog's current pick. */
+  function refreshMediaReadouts(): void {
+    const d = mediaDialog;
+    if (!d) return;
+    const p = d.pick;
+    if (p && d.daysLabel && d.daysOut && d.sizeOut && d.capNote) {
+      d.daysLabel.textContent = mediaDaysLabel(p.days);
+      d.daysOut.textContent = mediaPeriodText(p);
+      d.sizeOut.textContent = formatSize(p.maxBytes);
+      d.days?.setAttribute("aria-valuetext", `${mediaDaysLabel(p.days)}: ${mediaPeriodText(p)}`);
+      d.size?.setAttribute("aria-valuetext", formatSize(p.maxBytes));
+      const cap = p.capped ? mediaCapText() : p.tooSmall ? MEDIA_TEXT.tooSmall : "";
+      d.capNote.textContent = cap;
+      d.capNote.hidden = cap === "";
+    }
+    if (d.noteEl) {
+      const note = d.phase === "starting" ? MEDIA_TEXT.starting : d.note ?? "";
+      d.noteEl.textContent = note;
+      d.noteEl.hidden = note === "";
+    }
+    d.load.disabled = d.phase !== "ready" || !p || p.maxBytes <= 0;
+  }
+
+  /** Back to choosing after an answer to Load, with `note` under the sliders. */
+  function mediaChooseAgain(note: string): void {
+    const d = mediaDialog;
+    if (!d || d.phase !== "starting") return;
+    d.phase = "ready";
+    d.note = note;
+    renderMediaDialog();
+  }
+
+  /** The media load panel: progress with Stop, or the outcome with Dismiss. */
+  function refreshMediaPanel(): void {
+    const box = ui.media;
+    if (!box) return;
+    const m = st.media;
+    const nodes: HTMLElement[] = [];
+    if (m) {
+      const text = m.kind === "running" ? (m.p ? mediaProgressText(m.p) : MEDIA_TEXT.loading)
+        : m.kind === "unreadable" ? MEDIA_TEXT.loading
+          : m.kind === "done" ? mediaDoneText(m.kept, m.failed)
+            : MEDIA_TEXT.stopped;
+      nodes.push(el("p", "media-progress", text, doc));
+      if (m.kind === "running" || m.kind === "unreadable") {
+        const stop = el("button", "secondary small", st.mediaStopping ? MEDIA_TEXT.stopping : MEDIA_TEXT.stop, doc);
+        stop.setAttribute("type", "button");
+        stop.disabled = st.mediaStopping;
+        stop.addEventListener("click", () => {
+          if (st.mediaStopping || (st.media?.kind !== "running" && st.media?.kind !== "unreadable")) return;
+          st.mediaStopping = true;
+          st.mediaNote = null;
+          refreshMediaPanel();
+          send({ t: "stopMediaLoad" });
+        });
+        nodes.push(stop);
+      } else {
+        const dismiss = el("button", "secondary small", "Dismiss", doc);
+        dismiss.setAttribute("type", "button");
+        dismiss.addEventListener("click", () => {
+          st.media = null;
+          st.mediaNote = null;
+          refreshMediaPanel();
+        });
+        nodes.push(dismiss);
+      }
+    }
+    if (st.mediaNote !== null) nodes.push(el("p", "history-note", st.mediaNote, doc));
+    box.replaceChildren(...nodes);
+    box.hidden = nodes.length === 0;
+  }
+
+  /** A media load runs (progress known or not): the dialog's Load got its answer. */
+  function mediaRunning(p: MediaLoadProgress | null): void {
+    const cur = st.media;
+    if (mediaDialog?.phase === "starting") closeMediaDialog(true);
+    if (p === null && (cur?.kind === "running" || cur?.kind === "unreadable")) return;
+    // The same numbers again change nothing (no re-render: Stop keeps its focus).
+    if (p !== null && cur?.kind === "running" && cur.p !== null && sameProgress(cur.p, p)) return;
+    st.media = { kind: "running", p };
+    refreshMediaPanel();
+  }
+
+  function sameProgress(a: MediaLoadProgress, b: MediaLoadProgress): boolean {
+    return a.done === b.done && a.total === b.total && a.bytesDone === b.bytesDone &&
+      a.bytesTotal === b.bytesTotal && a.failed === b.failed;
+  }
+
+  function applyMediaState(state: MediaLoadState): void {
+    switch (state) {
+      case "started":
+        mediaRunning(null);
+        return;
+      case "alreadyRunning":
+        // Its progress (or "unreadable") came first; without it the job just ended.
+        if (st.media?.kind === "running" || st.media?.kind === "unreadable") {
+          if (mediaDialog?.phase === "starting") closeMediaDialog(true);
+        } else mediaChooseAgain(MEDIA_TEXT.finished);
+        return;
+      case "nothingToLoad":
+        mediaChooseAgain(MEDIA_TEXT.nothingToLoad);
+        return;
+      case "failed":
+        mediaChooseAgain(MEDIA_TEXT.loadFailed);
+        return;
+      case "waiting": {
+        // Signal's time went stale: wait for it again, then a fresh table.
+        const d = mediaDialog;
+        if (!d || d.phase !== "starting") return;
+        d.phase = "waiting";
+        d.retries = 0;
+        d.pick = null;
+        renderMediaDialog();
+        startMediaTimer();
+        return;
+      }
+      case "unreadable":
+        if (mediaDialog?.phase === "starting") closeMediaDialog(true);
+        if (st.media?.kind === "unreadable") return;
+        st.media = { kind: "unreadable" };
+        refreshMediaPanel();
+        return;
+      case "stopped":
+        st.mediaStopping = false;
+        st.mediaStopped = true;
+        st.mediaNote = null;
+        st.media = { kind: "stopped" };
+        refreshMediaPanel();
+        return;
+      case "stopFailed":
+        if (!st.mediaStopping) return;
+        st.mediaStopping = false;
+        st.mediaNote = MEDIA_TEXT.stopFailed;
+        refreshMediaPanel();
+        return;
+    }
+  }
+
+  function startMediaTimer(): void {
+    if (mediaTimer === null && win.setInterval) mediaTimer = win.setInterval(retryMediaBacklog, MEDIA_RETRY_MS);
   }
 
   function refreshPill(): void {
@@ -892,6 +1286,10 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     st.historyNote = null;
     st.historyDismissed = false;
     st.historyHalted = false;
+    st.media = null;
+    st.mediaStopping = false;
+    st.mediaNote = null;
+    st.mediaStopped = false;
     stopCountdown();
     st.linkStatus = "idle";
     st.connection = "connecting";
@@ -900,6 +1298,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   }
 
   function show(screen: Screen): void {
+    closeMediaDialog(false);
     revokeAll();
     tileEls.clear();
     st.screen = screen;
@@ -1097,6 +1496,51 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       case "connection":
         st.connection = u.state;
         refreshPill();
+        if (u.state === "online") retryMediaBacklog();
+        return;
+      case "mediaBacklog": {
+        const d = mediaDialog;
+        if (!d || (d.phase !== "counting" && d.phase !== "backfill" && d.phase !== "waiting")) return;
+        if (u.status === "waiting") {
+          if (d.phase === "waiting") return; // unchanged: no re-render
+          d.phase = "waiting";
+          startMediaTimer();
+        } else if (u.status === "failed") {
+          stopMediaTimer();
+          d.phase = "failed";
+        } else {
+          stopMediaTimer();
+          d.phase = "ready";
+          d.table = { days: u.days, remainingCapBytes: u.remainingCapBytes, maxDays: u.maxDays };
+          d.pick = null;
+        }
+        renderMediaDialog();
+        return;
+      }
+      case "mediaBackfill": {
+        const d = mediaDialog;
+        if (!d || (d.phase !== "counting" && d.phase !== "backfill")) return;
+        if (d.phase === "backfill" && d.backfill?.done === u.done && d.backfill.total === u.total) return;
+        d.phase = "backfill";
+        d.backfill = { done: u.done, total: u.total };
+        renderMediaDialog();
+        return;
+      }
+      case "mediaLoadProgress":
+        if (st.mediaStopped) return;
+        mediaRunning({ t: "mediaLoadProgress", done: u.done, total: u.total, bytesDone: u.bytesDone,
+          bytesTotal: u.bytesTotal, failed: u.failed });
+        return;
+      case "mediaLoadDone":
+        if (st.mediaStopped) return;
+        if (mediaDialog?.phase === "starting") closeMediaDialog(true);
+        st.mediaStopping = false;
+        st.mediaNote = null;
+        st.media = { kind: "done", kept: u.kept, failed: u.failed };
+        refreshMediaPanel();
+        return;
+      case "mediaLoadState":
+        applyMediaState(u.state);
         return;
       case "error":
         if (u.where === "link") {
