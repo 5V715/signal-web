@@ -2927,7 +2927,7 @@ fn state_persisted_before_download_and_skip_refused_after() {
         "state committed before the download"
     );
     let st = import_state(&mut pool, &client).expect("import/state");
-    assert_eq!(st.v, 1);
+    assert_eq!(st.v, 2);
     assert_eq!(st.cdn, 2);
     assert_eq!(st.cdn_key.as_str(), ARCHIVE_KEY);
     assert_eq!(st.ephemeral_backup_key, BACKUP_KEY);
@@ -4711,6 +4711,70 @@ fn malformed_frame_after_committed_batches_is_partial() {
         "the committed batches stay"
     );
     pool.run_until(client.lock());
+}
+
+/// The detail of a transfer whose archive is `frames` and then a malformed
+/// frame (past the MAC).
+fn detail_after_corrupt_tail(frames: &[crate::backup::Frame]) -> Value {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let keys = crate::backup::derive_keys(&BACKUP_KEY, &phone.aci).unwrap();
+    let archive = crate::backup::tests::make_archive_with_tail(
+        &keys,
+        frames,
+        &[0xff, 0xff, 0xff, 0xff, 0x0f],
+    );
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/attachments/{ARCHIVE_KEY}"), (200, archive));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert!(import_state(&mut pool, &client).is_none());
+    pool.run_until(client.lock());
+    last["detail"].clone()
+}
+
+/// Fix round 1, I1: only the backup info (or only silent frames), then a
+/// malformed frame: nothing was imported, so "unverified", not "partial".
+#[test]
+fn malformed_frame_after_backup_info_is_unverified() {
+    let d = detail_after_corrupt_tail(&[crate::backup::tests::info()]);
+    assert_eq!(d, "unverified");
+    // More silent frames than one commit holds: their batch is committed
+    // (next_frame > 0), still no record.
+    let account = crate::backup::Frame::Item(Box::new(crate::backup::proto::Frame {
+        item: Some(crate::backup::proto::frame::Item::Account(
+            Default::default(),
+        )),
+    }));
+    let mut frames = vec![crate::backup::tests::info()];
+    let n = usize::try_from(crate::backup::import::COMMIT_FRAMES).unwrap() + 10;
+    frames.extend(std::iter::repeat_n(account, n));
+    assert_eq!(detail_after_corrupt_tail(&frames), "unverified");
+}
+
+/// Fix round 1, I1: a name record written, then a malformed frame:
+/// "partial".
+#[test]
+fn malformed_frame_after_names_is_partial() {
+    use crate::backup::import::tests as fx;
+    let frames = vec![
+        crate::backup::tests::info(),
+        fx::contact(
+            fx::R_BOB,
+            fx::BOB,
+            crate::backup::proto::Contact {
+                profile_given_name: Some("Bob".into()),
+                ..Default::default()
+            },
+        ),
+    ];
+    assert_eq!(detail_after_corrupt_tail(&frames), "partial");
 }
 
 /// R1: when the archive's buffer cannot be reserved, the transfer ends as

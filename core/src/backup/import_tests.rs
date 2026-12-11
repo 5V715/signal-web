@@ -2067,3 +2067,107 @@ fn id_map_entries_are_compact() {
     );
     assert!(std::mem::size_of::<(u64, Peer)>() <= 32);
 }
+
+/// Run `f` then a malformed frame; the importer's error, its commits and
+/// the state it leaves.
+fn run_then_corrupt(f: &[Frame]) -> (TestVault, ImportState) {
+    let keys = keys();
+    let archive =
+        crate::backup::tests::make_archive_with_tail(&keys, f, &[0xff, 0xff, 0xff, 0xff, 0x0f]);
+    let vault = TestVault::new(Staged::default());
+    let mut state = fresh_state();
+    let it = frames(&archive, &keys).unwrap();
+    let err = block_on(import(&vault, &me(), it, &mut state, NOW, &|_, _| {}));
+    assert!(matches!(err, Err(CoreError::Protocol(_))), "{err:?}");
+    (vault, state)
+}
+
+/// Fix round 1, I1: frames that write no record (the backup info, account
+/// settings, self, release notes, unaddressable recipients) and then a
+/// malformed frame: nothing committed, no record written ("unverified").
+#[test]
+fn malformed_after_silent_frames_writes_no_record() {
+    use proto::recipient::Destination;
+    for f in [
+        vec![info()],
+        header()
+            .into_iter()
+            .take(2)
+            .chain([
+                recipient(R_SELF, Destination::Self_(proto::Self_::default())),
+                recipient(R_NOTES, Destination::ReleaseNotes(proto::ReleaseNotes {})),
+                recipient(
+                    R_PNI_ONLY,
+                    Destination::Contact(proto::Contact {
+                        pni: Some(vec![0x66; 16]),
+                        ..Default::default()
+                    }),
+                ),
+            ])
+            .collect(),
+    ] {
+        let (vault, state) = run_then_corrupt(&f);
+        assert!(!state.records_written, "{} frames", f.len());
+        assert_eq!(vault.import_commits.get(), 0);
+        assert!(vault.batches.borrow().is_empty());
+        assert!(vault.backend.data_writes().is_empty());
+    }
+}
+
+/// Fix round 1, I1: names written, then a malformed frame: the batch is
+/// committed and the state says records were written ("partial").
+#[test]
+fn malformed_after_names_has_records_written() {
+    let mut f = vec![info()];
+    f.push(contact(
+        R_BOB,
+        BOB,
+        proto::Contact {
+            profile_given_name: Some("Bob".into()),
+            ..Default::default()
+        },
+    ));
+    let (vault, state) = run_then_corrupt(&f);
+    assert!(state.records_written);
+    assert_eq!(vault.import_commits.get(), 1);
+    let saved = block_on(load_state(&TestVault::new(vault.backend.reopen()).store))
+        .unwrap()
+        .expect("state");
+    assert!(saved.records_written);
+    assert_eq!(saved.next_frame, 2);
+}
+
+/// Fix round 1, M2: a group's chat shares its recipient's digest (one
+/// 32-byte allocation per group, no per-entry string).
+#[test]
+fn group_entries_share_one_digest() {
+    let vault = TestVault::new(Staged::default());
+    let mut im = Importer {
+        vault: &vault,
+        me: sid(ME),
+        me_uuid: ME,
+        now_server_ms: NOW,
+        peers: HashMap::new(),
+        chats: HashMap::new(),
+        last_ts: HashMap::new(),
+        touched: BTreeSet::new(),
+    };
+    let item = |f: Frame| match f {
+        Frame::Item(f) => f.item.unwrap(),
+        Frame::Info(_) => unreachable!(),
+    };
+    block_on(im.frame(item(group(R_GROUP, GROUP_KEY, "Family")), true)).unwrap();
+    block_on(im.frame(item(chat(C_GROUP, R_GROUP)), true)).unwrap();
+    let (Some(Peer::Group(a)), Some(Peer::Group(b))) =
+        (im.peers.get(&R_GROUP), im.chats.get(&C_GROUP))
+    else {
+        panic!("group entries");
+    };
+    assert!(Rc::ptr_eq(a, b));
+    assert_eq!(Rc::strong_count(a), 2);
+    assert_eq!(
+        group_conversation_id_of(a),
+        group_conversation_id(&GROUP_KEY)
+    );
+    assert!(std::mem::size_of::<(u64, Peer)>() <= 32);
+}

@@ -241,7 +241,12 @@ pub async fn put_contact<B: KvBackend + Clone>(
 /// The conversation id of the group with `master_key`: `g:` +
 /// hex(SHA-256(master key)) (M1; not the zkgroup group id).
 pub fn group_conversation_id(master_key: &[u8; 32]) -> String {
-    format!("g:{}", hex(&Sha256::digest(master_key)))
+    group_conversation_id_of(&Sha256::digest(master_key).into())
+}
+
+/// [`group_conversation_id`] from the master key's SHA-256 `digest`.
+pub(crate) fn group_conversation_id_of(digest: &[u8; 32]) -> String {
+    format!("g:{}", hex(digest))
 }
 
 /// The stored [`GroupInfo`] of group conversation `conv_id`.

@@ -40,18 +40,23 @@
 //! # Malformed frames
 //!
 //! A frame that cannot be read (past the MAC) ends the import with
-//! `CoreError::Protocol`, but first the current batch is finished like any
-//! other (`last_ts`, `import/state`, commit, [`ImportVault::after_batch`]
-//! with `last`), so what it wrote is shown and stays consistent with its
-//! counters. Nothing is committed if the run read no frame at all.
+//! `CoreError::Protocol`, but first the current batch, if it has records,
+//! is finished like any other (`last_ts`, `import/state`, commit,
+//! [`ImportVault::after_batch`] with `last`), so what it wrote is shown and
+//! stays consistent with its counters. `records_written` in the state says
+//! whether any record (name, conversation, message) was written at all: the
+//! caller reports "partly imported" then, "unverified" otherwise.
 //!
 //! # Id maps
 //!
 //! The recipient and chat maps hold up to [`MAX_IDS`] entries each, so their
-//! values are compact and fixed-size ([`Peer`]): a contact is its full
-//! 16-byte ACI, a group its conversation id (boxed; groups are few). Keys
-//! are the archive's full `u64` ids. No hashing or truncation: two
-//! different ids or ACIs never share an entry.
+//! values are compact and fixed-size ([`Peer`], 32 bytes per entry with its
+//! key): a contact is its full 16-byte ACI; a group the full SHA-256 of its
+//! master key (from which its conversation id `g:<hex>` is spelled), one
+//! 32-byte allocation shared by the recipient and its chat. Keys are the
+//! archive's full `u64` ids. Nothing is truncated: two different ids, ACIs
+//! or group keys never share an entry. Worst case at [`MAX_IDS`] per map:
+//! about 17 MB of map slots, plus about 48 bytes per group.
 //!
 //! # Idempotence
 //!
@@ -80,10 +85,12 @@
 //! carries archive content.
 
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use async_trait::async_trait;
 use futures::lock::Mutex;
 use libsignal_core::Aci;
+use sha2::{Digest, Sha256};
 
 use super::proto;
 use super::state::{ImportCounters, ImportState, clear_state, save_state};
@@ -99,7 +106,7 @@ use crate::names;
 use crate::receive::{
     APPLICATION_OCTET_STREAM, DIGEST_LEN, MAX_BLUR_HASH_CHARS, MAX_BODY_BYTES,
     MAX_CONTENT_TYPE_BYTES, NS_CONV, NS_MSGIDX, get_contact, get_conversation, get_group,
-    group_conversation_id, msg_ns, put_contact, put_conversation, put_group, shorten,
+    group_conversation_id_of, msg_ns, put_contact, put_conversation, put_group, shorten,
 };
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -139,16 +146,18 @@ pub trait ImportVault {
 
 /// What an archive recipient id stands for; a chat id stands for its
 /// recipient's (taken when the chat is read). Compact, as the id maps hold
-/// up to [`MAX_IDS`] of them (module docs): 24 bytes, no allocation for
-/// contacts. Ids are kept whole, never hashed or truncated.
+/// up to [`MAX_IDS`] of them (module docs): 24 bytes; no allocation for
+/// contacts; one shared 32-byte digest per group. Ids are kept whole,
+/// never truncated.
 #[derive(PartialEq, Eq)]
 enum Peer {
     /// Ourselves (outgoing author, "Note to Self").
     Me,
     /// A contact with an ACI: its full 16 UUID bytes.
     Contact([u8; 16]),
-    /// A group: its full conversation id (`g:<hex>`).
-    Group(Box<str>),
+    /// A group: the full SHA-256 of its master key, which its conversation
+    /// id (`g:<hex>`) spells out; shared by the recipient and chat maps.
+    Group(Rc<[u8; 32]>),
     /// Release notes: skipped silently.
     ReleaseNotes,
     /// Anything we cannot address: contacts without an ACI, distribution
@@ -235,9 +244,9 @@ pub async fn import<V: ImportVault>(
         let (index, frame) = match next {
             Ok(f) => f,
             Err(e) => {
-                // Malformed past the MAC: finish what this run wrote as a
-                // batch (module docs), then end.
-                if next_index > state.next_frame {
+                // Malformed past the MAC: finish this batch's records
+                // (module docs), then end.
+                if pending > 0 {
                     state.next_frame = next_index;
                     let touched = im.finish_batch().await?;
                     save_state(vault.store(), state).await?;
@@ -260,6 +269,12 @@ pub async fn import<V: ImportVault>(
         }
         next_index = index + 1;
         since_commit += 1;
+        if matches!(
+            outcome,
+            Outcome::Name | Outcome::Conversation | Outcome::Message
+        ) {
+            state.records_written = true;
+        }
         let c = &mut state.counters;
         match outcome {
             Outcome::Name => pending += 1,
@@ -355,11 +370,14 @@ impl<V: ImportVault> Importer<'_, V> {
                     self.peers.insert(r.id, Peer::Unsupported);
                     return Ok(Outcome::Invalid);
                 };
-                let id = group_conversation_id(&master_key);
-                if write && self.merge_group(&id, master_key, group_title(&g)).await? {
-                    self.touched.insert(id.clone());
+                let digest: [u8; 32] = Sha256::digest(master_key).into();
+                if write {
+                    let id = group_conversation_id_of(&digest);
+                    if self.merge_group(&id, master_key, group_title(&g)).await? {
+                        self.touched.insert(id);
+                    }
                 }
-                (Peer::Group(id.into_boxed_str()), Outcome::Name)
+                (Peer::Group(Rc::new(digest)), Outcome::Name)
             }
             Some(Destination::DistributionList(_) | Destination::CallLink(_)) | None => {
                 (Peer::Unsupported, Outcome::Silent)
@@ -445,7 +463,8 @@ impl<V: ImportVault> Importer<'_, V> {
         let target = match self.peers.get(&c.recipient_id) {
             Some(Peer::Me) => Peer::Me,
             Some(Peer::Contact(uuid)) => Peer::Contact(*uuid),
-            Some(Peer::Group(id)) => Peer::Group(id.clone()),
+            // The same digest, not a copy.
+            Some(Peer::Group(digest)) => Peer::Group(Rc::clone(digest)),
             Some(Peer::ReleaseNotes) => Peer::ReleaseNotes,
             Some(Peer::Unsupported) => Peer::Unsupported,
             None => {
@@ -484,7 +503,11 @@ impl<V: ImportVault> Importer<'_, V> {
                 Some(self.me_uuid),
             )),
             Peer::Contact(uuid) => Some((aci_string(*uuid), ConversationKind::Direct, Some(*uuid))),
-            Peer::Group(id) => Some((id.to_string(), ConversationKind::Group, None)),
+            Peer::Group(digest) => Some((
+                group_conversation_id_of(digest),
+                ConversationKind::Group,
+                None,
+            )),
             Peer::ReleaseNotes | Peer::Unsupported => None,
         }
     }

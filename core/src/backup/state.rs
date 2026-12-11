@@ -14,8 +14,11 @@
 //! before this marker existed stored the key unconditionally) is stale and
 //! is cleared without a wait.
 //!
-//! Layout: the version byte `1`, then postcard of the V1 fields (see
-//! `model.rs`, "Record versions"); unknown versions are an error. The
+//! Layout: the version byte, then postcard of that version's fields (see
+//! `model.rs`, "Record versions"); unknown versions are an error. V2 (written
+//! now) is V1 plus `records_written`; a V1 record decodes with
+//! `records_written = next_frame > 0` (exact: V1 committed state only after
+//! a batch of records). The
 //! marker ([`HistoryMarker`]) is versioned too: V1 is the single byte `1`
 //! (written at link time); V2 is the byte `2` and the Signal server time
 //! (ms, big-endian u64) at which the wait for the archive started, so a
@@ -45,6 +48,8 @@ pub const K_STATE: &str = "state";
 pub const K_REQUESTED: &str = "requested";
 
 const V1: u8 = 1;
+/// `import/state` V2: V1 plus `records_written`.
+const V2: u8 = 2;
 /// `import/requested` V2: the wait's start (server time) follows.
 const MARKER_V2: u8 = 2;
 
@@ -58,7 +63,7 @@ pub struct ImportCounters {
     pub skipped_invalid: u64,
 }
 
-/// `import/state`, version 1. The key is wiped on drop.
+/// `import/state`, version 2. The key is wiped on drop.
 ///
 /// `PartialEq` exists only in test builds: a derived comparison of the key
 /// would not be constant time, and nothing outside the tests compares
@@ -72,7 +77,7 @@ pub struct ImportCounters {
 #[derive(Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct ImportState {
-    /// Record version (1).
+    /// Record version (2).
     pub v: u8,
     pub ephemeral_backup_key: [u8; 32],
     pub cdn: u32,
@@ -82,6 +87,9 @@ pub struct ImportState {
     /// The first frame not yet committed.
     pub next_frame: u64,
     pub counters: ImportCounters,
+    /// Some record (name, conversation, message) was written: a transfer
+    /// that ends malformed now ended "partly imported", not "unverified".
+    pub records_written: bool,
 }
 
 impl Drop for ImportState {
@@ -98,19 +106,28 @@ impl std::fmt::Debug for ImportState {
             .field("cdn", &self.cdn)
             .field("next_frame", &self.next_frame)
             .field("counters", &self.counters)
+            .field("records_written", &self.records_written)
             .finish_non_exhaustive()
     }
 }
 
-/// The V1 payload after the version byte (encoding side, borrowed).
+/// The V2 payload after the version byte (encoding side, borrowed).
 #[derive(Serialize)]
-struct V1Ref<'a> {
+struct V2Ref<'a> {
     ephemeral_backup_key: &'a [u8; 32],
     cdn: u32,
     cdn_key: &'a str,
     archive_id: &'a [u8; 32],
     next_frame: u64,
     counters: ImportCounters,
+    records_written: bool,
+}
+
+/// The V2 payload (decoding side); its key copy is wiped on drop.
+#[derive(Deserialize)]
+struct V2Owned {
+    v1: V1Owned,
+    records_written: bool,
 }
 
 /// The V1 payload (decoding side); its key copy is wiped on drop.
@@ -135,36 +152,62 @@ fn err(e: impl std::fmt::Display) -> CoreError {
     CoreError::Storage(format!("import state record: {e}"))
 }
 
+/// `T` from all of `bytes` (trailing bytes are an error).
+fn take_all<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, CoreError> {
+    let (b, tail): (T, _) = postcard::take_from_bytes(bytes).map_err(err)?;
+    if !tail.is_empty() {
+        return Err(err("trailing bytes"));
+    }
+    Ok(b)
+}
+
 impl ImportState {
+    /// The current version from V1 fields (the key moves out, `b` is
+    /// wiped on drop).
+    fn from_v1(b: &mut V1Owned, records_written: bool) -> Self {
+        Self {
+            v: V2,
+            ephemeral_backup_key: b.ephemeral_backup_key,
+            cdn: b.cdn,
+            cdn_key: Zeroizing::new(std::mem::take(&mut b.cdn_key)),
+            archive_id: b.archive_id,
+            next_frame: b.next_frame,
+            counters: b.counters,
+            records_written,
+        }
+    }
+
     /// A fresh state for the archive at `{cdn, cdn_key}`.
     pub fn new(ephemeral_backup_key: &[u8; 32], cdn: u32, cdn_key: Zeroizing<String>) -> Self {
         // sha2 0.11 with `zeroize`: the hash state over the locator is
         // wiped on drop.
         let archive_id = Sha256::digest(cdn_key.as_bytes()).into();
         Self {
-            v: V1,
+            v: V2,
             ephemeral_backup_key: *ephemeral_backup_key,
             cdn,
             cdn_key,
             archive_id,
             next_frame: 0,
             counters: ImportCounters::default(),
+            records_written: false,
         }
     }
 
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        let body = V1Ref {
+        let body = V2Ref {
             ephemeral_backup_key: &self.ephemeral_backup_key,
             cdn: self.cdn,
             cdn_key: &self.cdn_key,
             archive_id: &self.archive_id,
             next_frame: self.next_frame,
             counters: self.counters,
+            records_written: self.records_written,
         };
         // Exact size: no reallocation leaves a stray copy of the key.
         let n = postcard::experimental::serialized_size(&body).map_err(err)?;
         let mut out = Zeroizing::new(vec![0u8; n + 1]);
-        out[0] = V1;
+        out[0] = V2;
         postcard::to_slice(&body, &mut out[1..]).map_err(err)?;
         Ok(out)
     }
@@ -172,19 +215,14 @@ impl ImportState {
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
         match bytes.split_first() {
             Some((&V1, rest)) => {
-                let (mut b, tail): (V1Owned, _) = postcard::take_from_bytes(rest).map_err(err)?;
-                if !tail.is_empty() {
-                    return Err(err("trailing bytes"));
-                }
-                Ok(Self {
-                    v: V1,
-                    ephemeral_backup_key: b.ephemeral_backup_key,
-                    cdn: b.cdn,
-                    cdn_key: Zeroizing::new(std::mem::take(&mut b.cdn_key)),
-                    archive_id: b.archive_id,
-                    next_frame: b.next_frame,
-                    counters: b.counters,
-                })
+                let mut b: V1Owned = take_all(rest)?;
+                // V1 committed state only after a batch of records.
+                let written = b.next_frame > 0;
+                Ok(Self::from_v1(&mut b, written))
+            }
+            Some((&V2, rest)) => {
+                let mut b: V2Owned = take_all(rest)?;
+                Ok(Self::from_v1(&mut b.v1, b.records_written))
             }
             Some((v, _)) => Err(err(format!("unknown record version {v}"))),
             None => Err(err("empty")),
@@ -310,18 +348,52 @@ mod tests {
         s.counters.messages = 5;
         s.counters.skipped_invalid = 1;
         assert_eq!(s.archive_id, <[u8; 32]>::from(Sha256::digest(b"abc")));
+        s.records_written = true;
         let bytes = s.encode().unwrap();
-        assert_eq!(bytes[0], 1);
+        assert_eq!(bytes[0], 2);
         assert_eq!(ImportState::decode(&bytes).unwrap(), s);
+        s.records_written = false;
+        assert_eq!(ImportState::decode(&s.encode().unwrap()).unwrap(), s);
 
         let mut other = bytes.to_vec();
-        other[0] = 2;
+        other[0] = 3;
         assert!(ImportState::decode(&other).is_err());
         let mut long = bytes.to_vec();
         long.push(0);
         assert!(ImportState::decode(&long).is_err());
         assert!(ImportState::decode(&[]).is_err());
         assert!(ImportState::decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    /// A V1 record (written before `records_written` existed) still
+    /// decodes; it had records committed exactly when `next_frame > 0`.
+    #[test]
+    fn v1_state_decodes() {
+        let v1 = |next_frame: u64| {
+            let body = (
+                [3u8; 32],
+                2u32,
+                "abc",
+                <[u8; 32]>::from(Sha256::digest(b"abc")),
+                next_frame,
+                ImportCounters {
+                    messages: 5,
+                    ..Default::default()
+                },
+            );
+            let mut out = vec![V1];
+            out.extend(postcard::to_allocvec(&body).unwrap());
+            out
+        };
+        let s = ImportState::decode(&v1(7)).unwrap();
+        assert_eq!(s.v, 2);
+        assert_eq!((s.cdn, s.cdn_key.as_str(), s.next_frame), (2, "abc", 7));
+        assert_eq!(s.counters.messages, 5);
+        assert!(s.records_written);
+        assert!(!ImportState::decode(&v1(0)).unwrap().records_written);
+        let mut long = v1(7);
+        long.push(0);
+        assert!(ImportState::decode(&long).is_err());
     }
 
     #[test]
