@@ -98,6 +98,7 @@ use super::{BackupError, Frame, FrameIter};
 use crate::CoreError;
 use crate::cdn::cdn_location;
 use crate::expiry;
+use crate::media;
 use crate::model::{
     AttachmentRef, ContactNames, Conversation, ConversationKind, GroupInfo, Integrity,
     MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, encode_conversation, encode_message,
@@ -143,6 +144,12 @@ pub trait ImportVault {
     /// conversations the batch touched: the live client reports them to the
     /// UI and sweeps expired messages here.
     async fn after_batch(&self, _touched: &[String], _last: bool) {}
+    /// Whether the store was wiped (reset or unlinked): nothing may be
+    /// written any more. Checked under [`Self::persist_lock`], which a wipe
+    /// holds, by the media index backfill ([`crate::media::backfill`]).
+    fn wiped(&self) -> bool {
+        false
+    }
 }
 
 /// What an archive recipient id stands for; a chat id stands for its
@@ -731,6 +738,10 @@ impl<V: ImportVault> Importer<'_, V> {
                 }
             }
             if written {
+                // The media index entries, in the message's commit (the
+                // gate is held). Only for the copy written here: a stored
+                // copy has its own.
+                media::put_for_message(self.store(), &message).await?;
                 self.touched.insert(conv_id.clone());
             }
         }

@@ -188,7 +188,7 @@ test("every renderer control is at least 44 px tall", () => {
   // Every button, input and textarea class the renderer builds (inline text links in
   // message bodies, .link, are exempt as inline targets).
   const CONTROLS = [".primary", ".secondary", ".secondary.small", ".att-actions .secondary", ".toggle", ".search",
-    ".more", ".field input", ".composer textarea", ".send", ".ghost", ".theme-toggle", ".viewer-close", ".conv"];
+    ".more", ".field input", ".composer textarea", ".send", ".ghost", ".theme-toggle", ".viewer-close", ".conv", ".range"];
   for (const sel of CONTROLS) {
     const at = css.indexOf("\n" + sel + " {");
     assert.ok(at >= 0, sel);

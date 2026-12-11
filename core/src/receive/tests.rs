@@ -1575,6 +1575,102 @@ fn sent_sync_keeps_attachments() {
     });
 }
 
+/// The media index entries of `m`'s attachments, as stored.
+async fn media_entries(us: &Us, m: &Message) -> Vec<Option<crate::media::MediaEntry>> {
+    let mut out = vec![];
+    for i in (0u32..).take(m.attachments.len()) {
+        out.push(
+            crate::media::get_entry(&us.store, &attachment_id(&m.id, i))
+                .await
+                .unwrap(),
+        );
+    }
+    out
+}
+
+/// Live messages and sent-sync transcripts are indexed while the envelope
+/// is handled, under the commit gate, with no commit in between: the
+/// caller's one commit makes message and entries durable together.
+#[test]
+fn stored_attachments_are_indexed_in_the_message_commit() {
+    use crate::media::MediaEntry;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+
+        let mut no_ts = pointer(2);
+        no_ts.upload_timestamp = None;
+        let c = data(Some("x"), T0 + 1, vec![pointer(1), no_ts]);
+        let env = send(&a, &us, &c, T0 + 1).await;
+        let flushes = us.backend.flush_count();
+        rx.handle(&env, T0 + 1).await.unwrap();
+        assert_eq!(us.backend.flush_count(), flushes, "no commit in between");
+        let m = &us.messages(&a.aci()).await[0];
+        assert_eq!(
+            media_entries(&us, m).await,
+            vec![
+                Some(MediaEntry::V1 {
+                    upload_ts: T0 - 1000 + 1,
+                    size: 1001,
+                    available: true,
+                }),
+                // No upload time: the receipt time.
+                Some(MediaEntry::V1 {
+                    upload_ts: m.received_ts,
+                    size: 1002,
+                    available: true,
+                }),
+            ]
+        );
+        // A message without attachments has none.
+        rx.handle(&send(&a, &us, &text("t", T0 + 2), T0 + 2).await, T0 + 2)
+            .await
+            .unwrap();
+        assert!(
+            crate::media::get_entry(
+                &us.store,
+                &attachment_id(&format!("{}.{}", a.aci(), T0 + 2), 0)
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // Sent-sync transcript.
+        let bob = random_aci().service_id_string();
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(bob.clone()),
+                timestamp: Some(T0),
+                message: Some(sp::DataMessage {
+                    timestamp: Some(T0),
+                    attachments: vec![pointer(4)],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let env = send(&ph, &us, &c, T0 + 50).await;
+        let flushes = us.backend.flush_count();
+        rx.handle(&env, T0 + 50).await.unwrap();
+        assert_eq!(us.backend.flush_count(), flushes, "no commit in between");
+        let m = &us.messages(&bob).await[0];
+        assert_eq!(
+            media_entries(&us, m).await,
+            vec![Some(MediaEntry::V1 {
+                upload_ts: T0 - 1000 + 4,
+                size: 1004,
+                available: true,
+            })]
+        );
+    });
+}
+
 #[test]
 fn message_view_lists_attachment_metadata_only() {
     block_on(async {

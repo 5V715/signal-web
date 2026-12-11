@@ -1237,7 +1237,7 @@ test("history_panel_shows_each_phase_with_the_right_button", () => {
     [HP("downloading", 2_000_000), "Downloading history (2.0 MB)", [STOP]],
     [HP("verifying"), "Checking history", [STOP]],
     [HP("importing", 3, 4), "Importing messages (3 / 4 so far)", [STOP]],
-    [HP("done", 3, 4), "History imported: 3 messages. 1 items not shown.", ["Dismiss"]],
+    [HP("done", 3, 4), "History imported: 3 messages. 1 items not shown.", ["Load media from your history", "Dismiss"]],
     [HP("failed", 0, 0, "relink"), "Your phone asked to link again.", ["Dismiss"]],
     [HP("failed"), "History import paused. It continues when you're online again.", ["Dismiss"]],
   ];
@@ -1520,4 +1520,476 @@ test("a_late_cancelled_answer_does_not_clobber_a_new_request", () => {
   click(r.document, button(r.document, "Keep")); // a new keep
   r.h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "cancelled" });
   assert.ok(r.document.querySelector(".att-meta").textContent.includes("Keeping…"), "the new keep still runs");
+});
+
+// ---- media picker ----
+
+/** A table from per-day [count, bytes] pairs (day 1 first). */
+const mtable = (rows, cap = 10_000) => ({
+  days: rows.map(([count, bytes], i) => ({ daysBack: i + 1, count, bytes })), remainingCapBytes: cap, maxDays: rows.length,
+});
+const mready = (t) => ({ t: "mediaBacklog", status: "ready", ...t });
+
+test("media_days_pick_the_exact_period_capped_by_the_remaining_cap", () => {
+  const t = mtable([[2, 100], [0, 0], [3, 250], [1, 50]], 300);
+  assert.deepEqual(R.mediaCumulative(t), { count: [0, 2, 2, 5, 6], bytes: [0, 100, 100, 350, 400] });
+  assert.equal(R.mediaSizeMax(t), 300, "min(total at max days, remaining cap)");
+  assert.equal(R.mediaSizeMax(mtable([[1, 100]], 5000)), 100);
+  assert.deepEqual(R.mediaPickDays(t, 1), { days: 1, count: 2, periodBytes: 100, maxBytes: 100, capped: false, tooSmall: false });
+  assert.deepEqual(R.mediaPickDays(t, 2), { days: 2, count: 2, periodBytes: 100, maxBytes: 100, capped: false, tooSmall: false });
+  assert.deepEqual(R.mediaPickDays(t, 3), { days: 3, count: 5, periodBytes: 350, maxBytes: 300, capped: true, tooSmall: false });
+  assert.deepEqual(R.mediaPickDays(t, 4), { days: 4, count: 6, periodBytes: 400, maxBytes: 300, capped: true, tooSmall: false });
+  // Out of range days are clamped (the renderer's slider bounds them anyway).
+  assert.equal(R.mediaPickDays(t, 0).days, 1);
+  assert.equal(R.mediaPickDays(t, 99).days, 4);
+  assert.equal(R.mediaPickDays(t, NaN).days, 1);
+});
+
+test("media_size_at_the_cap_gives_the_capped_pick", () => {
+  // The cap is below the newest day's total: below it nothing fits, at it day 1 capped.
+  const small = mtable([[2, 100], [1, 50]], 60);
+  assert.equal(R.mediaSizeMax(small), 60);
+  assert.deepEqual(R.mediaPickSize(small, 59), { days: 1, count: 2, periodBytes: 100, maxBytes: 0, capped: false, tooSmall: true });
+  assert.deepEqual(R.mediaPickSize(small, 60), { days: 1, count: 2, periodBytes: 100, maxBytes: 60, capped: true, tooSmall: false });
+  assert.deepEqual(R.mediaPickSize(small, 60), R.mediaPickDays(small, 1), "same as the days slider");
+  // The slider at its maximum with the cap cutting in: the first day past the cap.
+  const t = mtable([[2, 100], [0, 0], [3, 250], [1, 50]], 300);
+  const atMax = R.mediaPickSize(t, R.sizeAt(R.SIZE_STEPS, R.mediaSizeMax(t)));
+  assert.deepEqual(atMax, { days: 3, count: 5, periodBytes: 350, maxBytes: 300, capped: true, tooSmall: false });
+  assert.deepEqual(atMax, R.mediaPickDays(t, 3));
+  // Below the cap: the snapped exact total, as before.
+  assert.equal(R.mediaPickSize(t, 299).days, 2);
+  // Everything fits in the cap: no capped state, the slider max is the total.
+  const fits = mtable([[2, 100], [1, 50]], 1000);
+  assert.deepEqual(R.mediaPickSize(fits, R.mediaSizeMax(fits)), { days: 2, count: 3, periodBytes: 150, maxBytes: 150, capped: false, tooSmall: false });
+});
+
+test("media_size_snaps_days_to_the_furthest_day_that_fits", () => {
+  const t = mtable([[2, 100], [0, 0], [3, 250], [1, 50]], 10_000);
+  // Exactly the cumulative total of the furthest day that fits; empty days count as fitting.
+  assert.deepEqual(R.mediaPickSize(t, 100), { days: 2, count: 2, periodBytes: 100, maxBytes: 100, capped: false, tooSmall: false });
+  assert.deepEqual(R.mediaPickSize(t, 349), { days: 2, count: 2, periodBytes: 100, maxBytes: 100, capped: false, tooSmall: false });
+  assert.deepEqual(R.mediaPickSize(t, 350), { days: 3, count: 5, periodBytes: 350, maxBytes: 350, capped: false, tooSmall: false });
+  assert.deepEqual(R.mediaPickSize(t, 400), { days: 4, count: 6, periodBytes: 400, maxBytes: 400, capped: false, tooSmall: false });
+  // Below the newest day's total nothing fits.
+  assert.deepEqual(R.mediaPickSize(t, 99), { days: 1, count: 2, periodBytes: 100, maxBytes: 0, capped: false, tooSmall: true });
+  assert.deepEqual(R.mediaPickSize(t, 0), { days: 1, count: 2, periodBytes: 100, maxBytes: 0, capped: false, tooSmall: true });
+  // An empty newest day fits at size 0.
+  assert.equal(R.mediaPickSize(mtable([[0, 0], [1, 10]]), 0).days, 1);
+  assert.equal(R.mediaPickSize(mtable([[0, 0], [1, 10]]), 0).tooSmall, false);
+  // Slider positions: the last one is exactly the maximum.
+  assert.equal(R.sizeAt(R.SIZE_STEPS, 2 ** 30 + 7), 2 ** 30 + 7);
+  assert.equal(R.sizeAt(0, 2 ** 30), 0);
+  assert.equal(R.sizeAt(500, 1000), 500);
+  assert.equal(R.sizeAt(-5, 1000), 0);
+  assert.equal(R.sizePos(250, 1000), 250);
+  assert.equal(R.sizePos(1000, 1000), R.SIZE_STEPS);
+  assert.equal(R.sizePos(5, 0), 0);
+  // Hostile sizes do not overflow the sums.
+  const huge = mtable(Array.from({ length: 45 }, () => [2 ** 32, Number.MAX_SAFE_INTEGER]), Number.MAX_SAFE_INTEGER);
+  assert.equal(R.mediaCumulative(huge).bytes[45], Number.MAX_SAFE_INTEGER);
+  assert.ok(Number.isSafeInteger(R.mediaPickDays(huge, 45).count));
+});
+
+test("media_texts", () => {
+  const p = (over) => ({ t: "mediaLoadProgress", done: 87, total: 214, bytesDone: 600_000_000, bytesTotal: 1_300_000_000, failed: 0, ...over });
+  assert.equal(R.mediaProgressText(p()), "Loading media: 87 / 214 · 600.0 MB of 1.3 GB");
+  assert.equal(R.mediaProgressText(p({ failed: 3 })), "Loading media: 87 / 214 · 600.0 MB of 1.3 GB · 3 could not be loaded");
+  assert.equal(R.mediaDoneText(12, 2), "Kept 12 attachments. 2 could not be loaded.");
+  assert.equal(R.mediaDoneText(12, 0), "Kept 12 attachments.");
+  assert.equal(R.mediaDoneText(1, 1), "Kept 1 attachment. 1 could not be loaded.");
+  assert.equal(R.mediaBackfillText(3, 10), "Preparing… (3 / 10)");
+  assert.equal(R.mediaWindowText(45), "max 45 days — older media is no longer available");
+  assert.equal(R.mediaCapText(300_000_000), "Limited by the storage cap (300.0 MB of 1.1 GB left)");
+  assert.equal(R.mediaPeriodText({ count: 87, periodBytes: 600_000_000 }), "87 attachments · 600.0 MB");
+  assert.equal(R.mediaPeriodText({ count: 1, periodBytes: 5 }), "1 attachment · 5 B");
+  assert.equal(R.mediaDaysLabel(1), "Last day");
+  assert.equal(R.mediaDaysLabel(12), "Last 12 days");
+  assert.equal(R.MEDIA_TEXT.title, "Load media from your history");
+});
+
+/** Chats screen with a fake interval timer: `tick()` fires it. */
+function mediaRenderer() {
+  const { document, window } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const timers = new Map();
+  let next = 1;
+  const win = {
+    parent, addEventListener: (_t, fn) => { onMsg = fn; },
+    setInterval: (fn, ms) => { timers.set(next, { fn, ms }); return next++; },
+    clearInterval: (id) => { timers.delete(id); },
+  };
+  const h = M.startRenderer(win, document);
+  const sent = [];
+  onMsg({ source: parent, ports: [{ postMessage: (a) => sent.push(a) }] });
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [CONV] });
+  const fire = (e) => e.dispatchEvent(new window.Event(e.tagName === "INPUT" ? "input" : "click"));
+  return {
+    h, document, sent, timers, window,
+    click: (el) => fire(el),
+    tick: () => { for (const t of [...timers.values()]) t.fn(); },
+    dialog: () => document.querySelector(".media-dialog"),
+    line: () => document.querySelector(".media-line")?.textContent,
+    days: () => document.getElementById("media-days"),
+    size: () => document.getElementById("media-size"),
+    outs: () => [...document.querySelectorAll(".media-out")].map((e) => e.textContent),
+    notes: () => [...document.querySelectorAll(".media-note")].filter((e) => !e.hidden).map((e) => e.textContent),
+    load: () => button(document, "Load"),
+    panel: () => document.querySelector(".media-load"),
+    slide: (input, v) => { input.value = String(v); input.dispatchEvent(new window.Event("input")); },
+  };
+}
+
+const mediaRequests = (sent) => sent.filter((a) => ["mediaBacklog", "loadMedia", "stopMediaLoad"].includes(a.t));
+
+test("media_dialog_opens_from_settings_and_from_the_card_after_the_import", () => {
+  const m = mediaRenderer();
+  const entry = elements(m.document.body).find((e) => e.getAttribute?.("aria-label") === "Load media from your history");
+  assert.ok(entry && entry.tagName === "BUTTON", "settings entry");
+  m.click(entry);
+  assert.ok(m.dialog(), "dialog open");
+  assert.equal(m.dialog().getAttribute("role"), "dialog");
+  assert.equal(m.document.getElementById("media-title").textContent, "Load media from your history");
+  assert.equal(m.line(), "Counting media…");
+  assert.deepEqual(mediaRequests(m.sent), [{ t: "mediaBacklog" }]);
+  assert.ok(m.document.querySelector(".app").inert, "the rest is inert while open");
+  m.click(button(m.document, "Not now"));
+  assert.equal(m.dialog(), null);
+  assert.ok(!m.document.querySelector(".app").inert);
+  // The card after the import opens the same dialog.
+  m.h.apply(HP("importing", 3, 4));
+  assert.equal(button(m.document, "Load media from your history"), undefined, "no card before the import is done");
+  m.h.apply(HP("done", 3, 3));
+  m.click(button(m.document, "Load media from your history"));
+  assert.ok(m.dialog());
+  assert.deepEqual(mediaRequests(m.sent), [{ t: "mediaBacklog" }, { t: "mediaBacklog" }]);
+  // Escape closes it.
+  fire(m.document, button(m.document, "Not now"), "keydown", { key: "Escape" });
+  assert.equal(m.dialog(), null);
+  // No card for a failed import.
+  m.h.apply(HP("failed", 0, 0, "relink"));
+  assert.equal(button(m.document, "Load media from your history"), undefined);
+});
+
+test("media_dialog_links_the_sliders_on_the_table", () => {
+  const m = mediaRenderer();
+  m.click(button(m.document, "Media"));
+  // 4 days: 100, 0, 250, 50 bytes; remaining cap 300.
+  m.h.apply(mready(mtable([[2, 100], [0, 0], [3, 250], [1, 50]], 300)));
+  assert.equal(m.days().getAttribute("min"), "1");
+  assert.equal(m.days().getAttribute("max"), "4");
+  // Starts at max days, the size capped.
+  assert.equal(m.days().value, "4");
+  assert.equal(m.size().value, String(R.SIZE_STEPS));
+  assert.deepEqual(m.outs(), ["6 attachments · 400 B", "300 B"]);
+  assert.deepEqual(m.notes(), ["Limited by the storage cap (300 B of 1.1 GB left)", "max 4 days — older media is no longer available"]);
+  assert.ok(!m.load().disabled);
+  // Days -> size: that period's exact total.
+  m.slide(m.days(), 1);
+  assert.deepEqual(m.outs(), ["2 attachments · 100 B", "100 B"]);
+  assert.equal(m.size().value, String(R.sizePos(100, 300)));
+  assert.deepEqual(m.notes(), ["max 4 days — older media is no longer available"], "the cap does not cut in");
+  assert.match(m.document.querySelector("label[for=media-days]").textContent, /^Last day$/);
+  // Size -> days: the furthest day that fits, and exactly its total.
+  m.slide(m.size(), R.sizePos(299, 300));
+  assert.equal(m.days().value, "2");
+  assert.deepEqual(m.outs(), ["2 attachments · 100 B", "100 B"]);
+  assert.equal(m.document.querySelector("label[for=media-days]").textContent, "Last 2 days");
+  m.slide(m.size(), 0);
+  assert.equal(m.days().value, "1");
+  assert.deepEqual(m.outs(), ["2 attachments · 100 B", "0 B"]);
+  assert.ok(m.notes().includes("Too small for the newest day's media."));
+  assert.ok(m.load().disabled, "nothing fits: no Load");
+  m.slide(m.size(), R.SIZE_STEPS);
+  assert.equal(m.days().value, "3", "at the cap: the first day the cap cuts, as the days slider shows it");
+  assert.deepEqual(m.outs(), ["5 attachments · 350 B", "300 B"]);
+  assert.ok(m.notes().includes("Limited by the storage cap (300 B of 1.1 GB left)"));
+  assert.ok(!m.load().disabled);
+  // Load sends exactly the choice.
+  m.slide(m.days(), 3);
+  assert.deepEqual(m.outs(), ["5 attachments · 350 B", "300 B"]);
+  m.click(m.load());
+  assert.deepEqual(mediaRequests(m.sent).at(-1), { t: "loadMedia", days: 3, maxBytes: 300 });
+  assert.ok(m.load().disabled, "no second Load while starting");
+  assert.ok(m.notes().includes("Starting…"));
+  m.click(m.load());
+  assert.equal(mediaRequests(m.sent).filter((a) => a.t === "loadMedia").length, 1);
+});
+
+test("media_dialog_says_when_there_is_nothing_to_choose", () => {
+  const m = mediaRenderer();
+  m.click(button(m.document, "Media"));
+  m.h.apply(mready(mtable([[0, 0], [0, 0]])));
+  assert.equal(m.line(), "No media to load: recent media is already kept or no longer available.");
+  assert.equal(m.days(), null);
+  assert.ok(m.load().disabled);
+  m.click(button(m.document, "Not now"));
+  m.click(button(m.document, "Media"));
+  m.h.apply(mready(mtable([[1, 10]], 0)));
+  assert.equal(m.line(), "Kept media full (1.1 GB). Remove kept media to keep more.");
+  assert.ok(m.load().disabled);
+  m.click(button(m.document, "Not now"));
+  m.click(button(m.document, "Media"));
+  m.h.apply({ t: "mediaBacklog", status: "failed" });
+  assert.equal(m.line(), "Media could not be counted. Try again later.");
+});
+
+test("media_dialog_full_and_all_zero_states", () => {
+  // Full: remaining cap 0 with media in the window.
+  const m = mediaRenderer();
+  m.click(button(m.document, "Media"));
+  m.h.apply(mready(mtable([[3, 500], [1, 20]], 0)));
+  assert.equal(m.line(), "Kept media full (1.1 GB). Remove kept media to keep more.");
+  assert.equal(m.days(), null, "no sliders");
+  assert.equal(m.size(), null);
+  assert.ok(m.load().disabled);
+  m.click(m.load());
+  assert.equal(mediaRequests(m.sent).filter((a) => a.t === "loadMedia").length, 0);
+  // All-zero table over the whole window, with room in the cap.
+  const z = mediaRenderer();
+  z.click(button(z.document, "Media"));
+  z.h.apply(mready(mtable(Array.from({ length: 45 }, () => [0, 0]), 2 ** 30)));
+  assert.equal(z.line(), "No media to load: recent media is already kept or no longer available.");
+  assert.equal(z.days(), null);
+  assert.ok(z.load().disabled);
+  z.click(z.load());
+  assert.equal(mediaRequests(z.sent).filter((a) => a.t === "loadMedia").length, 0);
+});
+
+test("media_dialog_shows_backfill_progress", () => {
+  const m = mediaRenderer();
+  m.click(button(m.document, "Media"));
+  m.h.apply({ t: "mediaBackfill", done: 0, total: 12 });
+  assert.equal(m.line(), "Preparing… (0 / 12)");
+  m.h.apply({ t: "mediaBackfill", done: 5, total: 12 });
+  assert.equal(m.line(), "Preparing… (5 / 12)");
+  m.h.apply(mready(mtable([[1, 10]])));
+  assert.ok(m.days());
+  m.h.apply({ t: "mediaBackfill", done: 6, total: 12 }); // late: changes nothing
+  assert.ok(m.days());
+});
+
+test("media_dialog_waits_for_signal_time_and_retries_capped", () => {
+  const m = mediaRenderer();
+  m.click(button(m.document, "Media"));
+  m.h.apply({ t: "mediaBacklog", status: "waiting" });
+  assert.equal(m.line(), "Waiting for Signal's time…");
+  assert.equal(m.days(), null, "no table from the browser clock");
+  assert.deepEqual([...m.timers.values()].map((t) => t.ms), [M.MEDIA_RETRY_MS]);
+  m.tick();
+  assert.equal(mediaRequests(m.sent).length, 2, "a retry every 5 s");
+  // While that request is in flight, neither a tick nor a connection asks (or counts) again.
+  m.tick();
+  m.h.apply({ t: "connection", state: "online" });
+  assert.equal(mediaRequests(m.sent).length, 2, "one request in flight");
+  m.h.apply({ t: "mediaBacklog", status: "waiting" });
+  m.h.apply({ t: "connection", state: "online" });
+  assert.equal(mediaRequests(m.sent).length, 3, "and on a connection");
+  m.h.apply({ t: "mediaBacklog", status: "waiting" });
+  for (let i = 0; i < M.MEDIA_RETRIES + 5; i++) {
+    m.tick();
+    m.tick(); // in flight: not counted
+    m.h.apply({ t: "mediaBacklog", status: "waiting" });
+  }
+  assert.equal(mediaRequests(m.sent).length, 1 + M.MEDIA_RETRIES, "capped");
+  assert.equal(m.timers.size, 0);
+  assert.equal(m.line(), "Signal's time is not available yet. Try again later.");
+  m.h.apply({ t: "connection", state: "online" });
+  assert.equal(mediaRequests(m.sent).length, 1 + M.MEDIA_RETRIES);
+  // A late table still shows.
+  m.h.apply(mready(mtable([[1, 10]])));
+  assert.ok(m.days());
+  // Closed: no more retries.
+  const m2 = mediaRenderer();
+  m2.click(button(m2.document, "Media"));
+  m2.h.apply({ t: "mediaBacklog", status: "waiting" });
+  m2.click(button(m2.document, "Not now"));
+  assert.equal(m2.timers.size, 0);
+  m2.h.apply({ t: "connection", state: "online" });
+  assert.equal(mediaRequests(m2.sent).length, 1);
+});
+
+test("media_load_progress_stop_and_done", () => {
+  const m = mediaRenderer();
+  m.click(button(m.document, "Media"));
+  m.h.apply(mready(mtable([[2, 100], [1, 50]])));
+  m.click(m.load());
+  m.h.apply({ t: "mediaLoadState", state: "started" });
+  assert.equal(m.dialog(), null, "the dialog closes once started");
+  assert.equal(m.panel().querySelector(".media-progress").textContent, "Loading media…");
+  const p = { t: "mediaLoadProgress", done: 1, total: 3, bytesDone: 100, bytesTotal: 150, failed: 0 };
+  m.h.apply(p);
+  assert.equal(m.panel().querySelector(".media-progress").textContent, "Loading media: 1 / 3 · 100 B of 150 B");
+  const stop = button(m.document, "Stop");
+  assert.ok(stop);
+  // Repeated progress with the same numbers is harmless: nothing is rebuilt.
+  m.h.apply({ ...p });
+  m.h.apply({ ...p });
+  assert.equal(button(m.document, "Stop"), stop, "same Stop button (keeps focus)");
+  m.click(stop);
+  assert.deepEqual(mediaRequests(m.sent).at(-1), { t: "stopMediaLoad" });
+  assert.ok(button(m.document, "Stopping…").disabled);
+  m.click(button(m.document, "Stopping…"));
+  assert.equal(mediaRequests(m.sent).filter((a) => a.t === "stopMediaLoad").length, 1);
+  m.h.apply({ t: "mediaLoadState", state: "stopFailed" });
+  assert.equal(m.panel().querySelector(".history-note").textContent, "Media loading could not be stopped. Try again.");
+  m.click(button(m.document, "Stop"));
+  m.h.apply({ t: "mediaLoadState", state: "stopped" });
+  assert.equal(m.panel().querySelector(".media-progress").textContent, "Media loading stopped. What was already kept stays.");
+  // Late progress of the stopped job changes nothing.
+  m.h.apply({ ...p, done: 2 });
+  m.h.apply({ t: "mediaLoadDone", kept: 1, failed: 0 });
+  assert.equal(m.panel().querySelector(".media-progress").textContent, "Media loading stopped. What was already kept stays.");
+  m.click(button(m.document, "Dismiss"));
+  assert.ok(m.panel().hidden);
+  // A new load shows its progress and its outcome.
+  m.click(button(m.document, "Media"));
+  m.h.apply(mready(mtable([[2, 100], [1, 50]])));
+  m.click(m.load());
+  m.h.apply({ ...p, done: 0 });
+  assert.equal(m.dialog(), null, "the first progress also closes the dialog");
+  m.h.apply({ ...p, done: 3, bytesDone: 150, failed: 1 });
+  assert.equal(m.panel().querySelector(".media-progress").textContent,
+    "Loading media: 3 / 3 · 150 B of 150 B · 1 could not be loaded");
+  m.h.apply({ t: "mediaLoadDone", kept: 2, failed: 1 });
+  assert.equal(m.panel().querySelector(".media-progress").textContent, "Kept 2 attachments. 1 could not be loaded.");
+  assert.deepEqual([...m.panel().querySelectorAll("button")].map((b) => b.textContent), ["Dismiss"]);
+});
+
+test("media_load_answers_in_the_dialog", () => {
+  const m = mediaRenderer();
+  m.click(button(m.document, "Media"));
+  m.h.apply(mready(mtable([[2, 100]])));
+  m.click(m.load());
+  m.h.apply({ t: "mediaLoadState", state: "nothingToLoad" });
+  assert.ok(m.dialog());
+  assert.ok(m.notes().includes("Nothing to load for this choice."));
+  assert.ok(!m.load().disabled);
+  m.click(m.load());
+  m.h.apply({ t: "mediaLoadState", state: "failed" });
+  assert.ok(m.notes().includes("Media could not be loaded. Try again."));
+  // Signal's time went stale: wait again, then a fresh table.
+  m.click(m.load());
+  m.h.apply({ t: "mediaLoadState", state: "waiting" });
+  assert.equal(m.line(), "Waiting for Signal's time…");
+  assert.equal(m.timers.size, 1);
+  m.tick();
+  assert.deepEqual(mediaRequests(m.sent).at(-1), { t: "mediaBacklog" });
+  m.h.apply(mready(mtable([[2, 100]])));
+  assert.ok(m.days());
+  assert.equal(m.timers.size, 0);
+});
+
+test("an_already_running_or_unreadable_job_is_shown_with_stop", () => {
+  const m = mediaRenderer();
+  m.click(button(m.document, "Media"));
+  m.h.apply(mready(mtable([[2, 100]])));
+  m.click(m.load());
+  const p = { t: "mediaLoadProgress", done: 4, total: 9, bytesDone: 1000, bytesTotal: 5000, failed: 0 };
+  m.h.apply(p);
+  m.h.apply({ t: "mediaLoadState", state: "alreadyRunning" });
+  assert.equal(m.dialog(), null);
+  assert.equal(m.panel().querySelector(".media-progress").textContent, "Loading media: 4 / 9 · 1.0 kB of 5.0 kB");
+  assert.ok(button(m.document, "Stop"));
+  // An unreadable job (after unlock, or on Load): still shown with Stop.
+  const u = mediaRenderer();
+  u.h.apply({ t: "mediaLoadState", state: "unreadable" });
+  assert.equal(u.panel().querySelector(".media-progress").textContent, "Loading media…");
+  u.click(button(u.document, "Stop"));
+  assert.deepEqual(mediaRequests(u.sent), [{ t: "stopMediaLoad" }]);
+  // The job ended between Load and its status: choose again.
+  const e = mediaRenderer();
+  e.click(button(e.document, "Media"));
+  e.h.apply(mready(mtable([[2, 100]])));
+  e.click(e.load());
+  e.h.apply({ t: "mediaLoadState", state: "alreadyRunning" });
+  assert.ok(e.dialog());
+  assert.ok(e.notes().includes("The last media load has just finished. Choose again."));
+});
+
+test("media_dialog_and_panel_go_with_the_session", () => {
+  const m = mediaRenderer();
+  m.h.apply({ t: "mediaLoadProgress", done: 1, total: 2, bytesDone: 1, bytesTotal: 2, failed: 0 });
+  m.click(button(m.document, "Media"));
+  m.h.apply({ t: "mediaBacklog", status: "waiting" });
+  m.h.apply({ t: "screen", screen: "pair" });
+  assert.equal(m.dialog(), null);
+  assert.equal(m.timers.size, 0);
+  m.h.apply({ t: "screen", screen: "chats" });
+  assert.ok(m.panel().hidden, "nothing of the last session");
+  // Updates without an open dialog change nothing.
+  m.h.apply(mready(mtable([[2, 100]])));
+  m.h.apply({ t: "mediaBackfill", done: 1, total: 2 });
+  assert.equal(m.dialog(), null);
+});
+
+test("media_table_is_rendered_as_numbers_only", () => {
+  const m = mediaRenderer();
+  m.click(button(m.document, "Media"));
+  m.h.apply(mready(mtable([[2, 100]])));
+  const els = elements(m.dialog());
+  assert.deepEqual([...new Set(els.map((e) => e.tagName))].sort(), ["BUTTON", "DIV", "H2", "INPUT", "LABEL", "P", "SPAN"]);
+  assertInert(els.filter((e) => e.tagName !== "INPUT"), "media dialog");
+});
+
+test("media_dialog_keeps_focus_inside_and_returns_it", () => {
+  const m = mediaRenderer();
+  const f = trackFocus(m.document);
+  try {
+    const entry = button(m.document, "Media");
+    m.click(entry);
+    assert.equal(f.last, button(m.document, "Not now"), "focus moves into the dialog");
+    m.h.apply(mready(mtable([[2, 100]])));
+    fire(m.document, m.days(), "keydown", { key: "Tab" });
+    assert.ok(m.dialog().contains(f.last), "Tab stays in the dialog");
+    fire(m.document, m.days(), "keydown", { key: "Tab", shiftKey: true });
+    assert.ok(m.dialog().contains(f.last), "Shift+Tab stays in the dialog");
+    fire(m.document, m.days(), "keydown", { key: "Escape" });
+    assert.equal(m.dialog(), null);
+    assert.equal(f.last, entry, "focus back to the settings entry");
+  } finally {
+    f.restore();
+  }
+});
+
+test("media_pick_size_at_a_day_boundary_equal_to_the_cap_is_not_capped", () => {
+  // Cumulative 100, 300, 350; remaining cap 300 = the end of day 2.
+  const t = mtable([[1, 100], [1, 200], [1, 50]], 300);
+  assert.deepEqual(R.mediaPickSize(t, 300), { days: 2, count: 2, periodBytes: 300, maxBytes: 300, capped: false, tooSmall: false });
+  assert.deepEqual(R.mediaPickSize(t, R.sizeAt(R.SIZE_STEPS, R.mediaSizeMax(t))), R.mediaPickSize(t, 300), "the slider's end");
+  // Not at a boundary: still the capped pick.
+  const u = mtable([[1, 100], [1, 250], [1, 50]], 300);
+  assert.deepEqual(R.mediaPickSize(u, 300), { days: 2, count: 2, periodBytes: 350, maxBytes: 300, capped: true, tooSmall: false });
+  // A cap of 0 stays the capped pick.
+  assert.equal(R.mediaPickSize(mtable([[1, 10]], 0), 0).capped, true);
+});
+
+test("media_load_from_the_days_slider_sends_the_remaining_cap", () => {
+  const t = mtable([[2, 100], [0, 0], [3, 250], [1, 50]], 300);
+  assert.equal(R.mediaLoadBytes(t, R.mediaPickDays(t, 1), true), 300);
+  assert.equal(R.mediaLoadBytes(t, R.mediaPickSize(t, 120), false), 100);
+  const m = mediaRenderer();
+  m.click(button(m.document, "Media"));
+  m.h.apply(mready(t));
+  // Days only: the period, up to the remaining cap (new media cannot crowd it out).
+  m.slide(m.days(), 1);
+  assert.deepEqual(m.outs(), ["2 attachments · 100 B", "100 B"]);
+  m.click(m.load());
+  assert.deepEqual(mediaRequests(m.sent).at(-1), { t: "loadMedia", days: 1, maxBytes: 300 });
+  // A size pick sends exactly that size.
+  const n = mediaRenderer();
+  n.click(button(n.document, "Media"));
+  n.h.apply(mready(t));
+  n.slide(n.size(), R.sizePos(120, 300));
+  assert.equal(n.days().value, "2");
+  n.click(n.load());
+  assert.deepEqual(mediaRequests(n.sent).at(-1), { t: "loadMedia", days: 2, maxBytes: 100 });
+  // The initial pick (all days) counts as a days pick.
+  const o = mediaRenderer();
+  o.click(button(o.document, "Media"));
+  o.h.apply(mready(mtable([[1, 10], [1, 20]], 1000)));
+  o.click(o.load());
+  assert.deepEqual(mediaRequests(o.sent).at(-1), { t: "loadMedia", days: 2, maxBytes: 1000 });
 });

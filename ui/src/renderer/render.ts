@@ -3,7 +3,9 @@
 // goes through safeText/linkify only; styling is by class names chosen here,
 // never derived from content.
 
-import type { AttachmentCode, AttachmentView, Conversation, HistoryProgress, Message, MessageStatus } from "../protocol.js";
+import type {
+  AttachmentCode, AttachmentView, Conversation, HistoryProgress, MediaDay, MediaLoadProgress, Message, MessageStatus,
+} from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { linkify, safeText } from "./text.js";
@@ -408,4 +410,174 @@ export function renderAttachmentTile(a: AttachmentView, v: TileView, h: TileHand
   info.appendChild(actions);
   tile.append(media, info);
   return tile;
+}
+
+// ---- media picker --------------------------------------------------------------
+
+/** The media picker's table as the renderer gets it (counts and sizes per day only). */
+export interface MediaTable {
+  days: MediaDay[];
+  remainingCapBytes: number;
+  maxDays: number;
+}
+
+/** A choice in the media picker: what the readouts show and what Load sends. */
+export interface MediaPick {
+  /** Days back (1..maxDays): sent as `days`. */
+  days: number;
+  /** Attachments and bytes of exactly that period. */
+  count: number;
+  periodBytes: number;
+  /** The size limit sent as `maxBytes` (shown by the size readout). */
+  maxBytes: number;
+  /** The remaining storage cap cut the period's total down. */
+  capped: boolean;
+  /** The chosen size is below the newest day's total: nothing fits (Load is off). */
+  tooSmall: boolean;
+}
+
+const SAFE = Number.MAX_SAFE_INTEGER;
+
+/** Cumulative counts and bytes: index d = days 1..d (index 0 = nothing), saturating. */
+export function mediaCumulative(t: MediaTable): { count: number[]; bytes: number[] } {
+  const count = [0];
+  const bytes = [0];
+  for (const d of t.days) {
+    count.push(Math.min(SAFE, count[count.length - 1]! + d.count));
+    bytes.push(Math.min(SAFE, bytes[bytes.length - 1]! + d.bytes));
+  }
+  return { count, bytes };
+}
+
+/** The size slider's maximum: the total for maxDays, at most the remaining cap. */
+export function mediaSizeMax(t: MediaTable): number {
+  const { bytes } = mediaCumulative(t);
+  return Math.min(bytes[t.days.length] ?? 0, t.remainingCapBytes);
+}
+
+/** Days moved to `days`: that period's exact total, capped by the remaining cap. */
+export function mediaPickDays(t: MediaTable, days: number): MediaPick {
+  const { count, bytes } = mediaCumulative(t);
+  const d = Math.min(t.days.length, Math.max(1, Math.floor(days) || 1));
+  const periodBytes = bytes[d] ?? 0;
+  const maxBytes = Math.min(periodBytes, t.remainingCapBytes);
+  return { days: d, count: count[d] ?? 0, periodBytes, maxBytes, capped: periodBytes > maxBytes, tooSmall: false };
+}
+
+/**
+ * Size moved to `size` bytes: the days snap to the furthest day whose cumulative total
+ * is at most `size`, and the size shown (and sent) is exactly that total. Below the
+ * newest day's total nothing fits: day 1, 0 bytes, `tooSmall`. At or above the
+ * remaining cap, when the whole window does not fit in it: the capped pick (the first
+ * day whose total exceeds the cap, maxBytes = the cap), as the days slider gives it;
+ * but when a day's cumulative total equals the cap exactly, those days fit whole (that
+ * day, maxBytes = the cap, not capped).
+ */
+export function mediaPickSize(t: MediaTable, chosen: number): MediaPick {
+  let size = chosen;
+  const { count, bytes } = mediaCumulative(t);
+  const cap = t.remainingCapBytes;
+  if (size >= cap && (bytes[t.days.length] ?? 0) > cap) {
+    let c = 1;
+    while (c < t.days.length && (bytes[c] ?? 0) <= cap) c++;
+    // A day boundary exactly at the cap: the days up to it fit whole (normal pick below).
+    if (!(cap > 0 && (bytes[c - 1] ?? 0) === cap)) {
+      return { days: c, count: count[c] ?? 0, periodBytes: bytes[c] ?? 0, maxBytes: cap, capped: true, tooSmall: false };
+    }
+    size = cap;
+  }
+  let d = 0;
+  for (let i = 1; i <= t.days.length; i++) if ((bytes[i] ?? 0) <= size) d = i;
+  if (d === 0) {
+    return { days: 1, count: count[1] ?? 0, periodBytes: bytes[1] ?? 0, maxBytes: 0, capped: false, tooSmall: true };
+  }
+  return { days: d, count: count[d] ?? 0, periodBytes: bytes[d] ?? 0, maxBytes: bytes[d] ?? 0, capped: false, tooSmall: false };
+}
+
+/**
+ * The `maxBytes` that Load sends for `pick`. A pick from the days slider means "these
+ * days": it sends the remaining cap, so media that arrived after the table was counted
+ * does not push the period's oldest items out of the newest-first selection. A pick from
+ * the size slider sends exactly the chosen size.
+ */
+export function mediaLoadBytes(t: MediaTable, pick: MediaPick, fromDays: boolean): number {
+  return fromDays ? t.remainingCapBytes : pick.maxBytes;
+}
+
+/** Positions of the size slider (0..SIZE_STEPS, mapped linearly onto 0..mediaSizeMax). */
+export const SIZE_STEPS = 1000;
+
+/** Size slider position -> bytes (the last position is exactly `max`). */
+export function sizeAt(pos: number, max: number): number {
+  const p = Math.min(SIZE_STEPS, Math.max(0, Math.round(pos) || 0));
+  return p >= SIZE_STEPS ? max : Math.floor((max * p) / SIZE_STEPS);
+}
+
+/** Bytes -> the nearest size slider position. */
+export function sizePos(bytes: number, max: number): number {
+  return max > 0 ? Math.min(SIZE_STEPS, Math.max(0, Math.round((bytes / max) * SIZE_STEPS))) : 0;
+}
+
+const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
+
+/** Fixed media picker texts (numbers only come from the table and the progress). */
+export const MEDIA_TEXT = {
+  title: "Load media from your history",
+  entry: "Media",
+  counting: "Counting media…",
+  waiting: "Waiting for Signal's time…",
+  waitingGaveUp: "Signal's time is not available yet. Try again later.",
+  failed: "Media could not be counted. Try again later.",
+  empty: "No media to load: recent media is already kept or no longer available.",
+  full: ATTACHMENT_ERROR_TEXT.capReached,
+  tooSmall: "Too small for the newest day's media.",
+  nothingToLoad: "Nothing to load for this choice.",
+  loadFailed: "Media could not be loaded. Try again.",
+  finished: "The last media load has just finished. Choose again.",
+  starting: "Starting…",
+  notNow: "Not now",
+  load: "Load",
+  size: "Size",
+  card: "Media from your history is loaded only when you open it. You can keep recent media in your vault now.",
+  stop: "Stop",
+  stopping: "Stopping…",
+  loading: "Loading media…",
+  stopped: "Media loading stopped. What was already kept stays.",
+  stopFailed: "Media loading could not be stopped. Try again.",
+} as const;
+
+/** "Preparing… (n / total)" for the one-time media index backfill (conversations). */
+export function mediaBackfillText(done: number, total: number): string {
+  return `Preparing… (${done} / ${total})`;
+}
+
+/** The note under the sliders: the CDN window. */
+export function mediaWindowText(maxDays: number): string {
+  return `max ${maxDays} days — older media is no longer available`;
+}
+
+/** The note when the remaining storage cap cuts the period's total down. */
+export function mediaCapText(remainingBytes: number): string {
+  return `Limited by the storage cap (${formatSize(remainingBytes)} of ${formatSize(KEPT_CAP_BYTES)} left)`;
+}
+
+/** The days slider's label: "Last N days". */
+export function mediaDaysLabel(days: number): string {
+  return days === 1 ? "Last day" : `Last ${days} days`;
+}
+
+/** The days readout: "N attachments · X" for exactly the period. */
+export function mediaPeriodText(p: MediaPick): string {
+  return `${plural(p.count, "attachment", "attachments")} · ${formatSize(p.periodBytes)}`;
+}
+
+/** "done / total · bytesDone of bytesTotal" of a running media load. */
+export function mediaProgressText(p: MediaLoadProgress): string {
+  const failed = p.failed > 0 ? ` · ${p.failed} could not be loaded` : "";
+  return `Loading media: ${p.done} / ${p.total} · ${formatSize(p.bytesDone)} of ${formatSize(p.bytesTotal)}${failed}`;
+}
+
+/** The finished media load: "Kept N attachments. K could not be loaded." */
+export function mediaDoneText(kept: number, failed: number): string {
+  return `Kept ${plural(kept, "attachment", "attachments")}.` + (failed > 0 ? ` ${failed} could not be loaded.` : "");
 }

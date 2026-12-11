@@ -5,7 +5,7 @@
 
 import {
   LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, parseConversation, parseCoreHistoryImported,
-  parseCoreHistoryStatus, parseMessage,
+  parseCoreHistoryStatus, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent,
   type AttachmentCode, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
   type WorkerEvent,
@@ -52,6 +52,14 @@ export interface CoreClient {
   cancelAttachment(msgId: string, index: number): void;
   /** Delete all signal-web data in the vault, then lock; only for exactly "RESET". */
   resetData(confirm: string): Promise<void>;
+  /** JSON: the media picker's table or `{"status":"waitingForServerTime"}` (parseCoreMediaBacklog). */
+  mediaBacklog(): Promise<string>;
+  /** JSON `{"status": ...}` (parseCoreLoadAnswer); rejects for invalid arguments or when locked. */
+  loadMedia(days: number, maxBytes: number): Promise<string>;
+  /** Delete the media load job (kept media and auto-keep stay). */
+  stopMediaLoad(): Promise<void>;
+  /** JSON `null` or the running load's progress (parseCoreMediaLoadStatus); rejects for an unreadable job. */
+  mediaLoadStatus(): Promise<string>;
   free?(): void;
 }
 
@@ -309,6 +317,17 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "messageRemoved":
         post({ t: "messageRemoved", convId: e.convId, messageId: e.messageId } as WorkerEvent);
         return;
+      // Fixed fields only (the parser drops anything else); messagesDone is not shown.
+      case "mediaBackfillProgress":
+        post({ t: "mediaBackfill", done: e.conversationsDone, total: e.conversationsTotal } as WorkerEvent);
+        return;
+      case "mediaLoadProgress":
+        post({ t: "mediaLoadProgress", done: e.done, total: e.total, bytesDone: e.bytesDone,
+          bytesTotal: e.bytesTotal, failed: e.failed } as WorkerEvent);
+        return;
+      case "mediaLoadDone":
+        post({ t: "mediaLoadDone", kept: e.kept, failed: e.failed } as WorkerEvent);
+        return;
       case "historyImported": {
         // An import batch changed these conversations (each also came as
         // conversationUpdated): reload the open one's latest page.
@@ -357,6 +376,25 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     } catch {
       return false;
     }
+  }
+
+  /**
+   * The media load job of this session, if any, as progress (shown with Stop); a job
+   * whose progress cannot be read is "unreadable" (still shown with Stop, which deletes
+   * it). Returns whether a job exists.
+   */
+  async function postMediaLoadStatus(c: CoreClient, gen: number): Promise<boolean> {
+    let p: ReturnType<typeof parseCoreMediaLoadStatus>;
+    try {
+      p = parseCoreMediaLoadStatus(parseJson(await c.mediaLoadStatus()));
+    } catch {
+      p = null;
+    }
+    if (gen !== generation) return false;
+    if (p === "none") return false;
+    if (p === null) post({ t: "mediaLoadState", state: "unreadable" });
+    else post(p);
+    return true;
   }
 
   async function loadConversations(c: CoreClient, gen: number): Promise<void> {
@@ -409,6 +447,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     } catch (e) {
       if (gen === generation) fail("core", e);
     }
+    // A media load still running from an earlier session resumes: show it.
+    if (gen === generation) await postMediaLoadStatus(c, gen);
   }
 
   async function openAttachment(c: CoreClient, gen: number, msgId: string, index: number,
@@ -679,6 +719,59 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         } catch {
           // Nothing ran: nothing to cancel.
         }
+        return;
+      }
+      case "mediaBacklog": {
+        const c = client;
+        if (!c) {
+          post({ t: "mediaBacklog", status: "failed" });
+          return;
+        }
+        const gen = generation;
+        let table: ReturnType<typeof parseCoreMediaBacklog>;
+        try {
+          table = parseCoreMediaBacklog(parseJson(await c.mediaBacklog()));
+        } catch {
+          table = null;
+        }
+        if (gen !== generation) return;
+        post(table ?? { t: "mediaBacklog", status: "failed" });
+        return;
+      }
+      case "loadMedia": {
+        const c = client;
+        if (!c) {
+          post({ t: "mediaLoadState", state: "failed" });
+          return;
+        }
+        const gen = generation;
+        let answer: ReturnType<typeof parseCoreLoadAnswer>;
+        try {
+          answer = parseCoreLoadAnswer(parseJson(await c.loadMedia(cmd.days, cmd.maxBytes)));
+        } catch {
+          answer = null;
+        }
+        if (gen !== generation) return;
+        // A job exists: its progress (or "unreadable") first, so the UI shows it with Stop.
+        if (answer === "alreadyRunning") await postMediaLoadStatus(c, gen);
+        if (gen !== generation) return;
+        post({ t: "mediaLoadState", state: answer ?? "failed" });
+        return;
+      }
+      case "stopMediaLoad": {
+        const c = client;
+        if (!c) {
+          post({ t: "mediaLoadState", state: "stopFailed" });
+          return;
+        }
+        const gen = generation;
+        let ok = true;
+        try {
+          await c.stopMediaLoad();
+        } catch {
+          ok = false;
+        }
+        if (gen === generation) post({ t: "mediaLoadState", state: ok ? "stopped" : "stopFailed" });
         return;
       }
       case "resetData": {

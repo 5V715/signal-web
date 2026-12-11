@@ -98,7 +98,13 @@ export type RendererAction =
   /** Save attachment `index` to a file; the shell does the save, the bytes never reach the renderer. */
   | { t: "saveAttachment"; msgId: string; index: number }
   /** Store a theme choice (chats screen); the shell answers with a "theme" update. */
-  | { t: "setTheme"; mode: ThemeMode };
+  | { t: "setTheme"; mode: ThemeMode }
+  /** Ask for the media picker's table (answered with a "mediaBacklog" update). */
+  | { t: "mediaBacklog" }
+  /** Load the last `days` days of history media, at most `maxBytes` (the core caps it). */
+  | { t: "loadMedia"; days: number; maxBytes: number }
+  /** Stop the media load (kept media stay). */
+  | { t: "stopMediaLoad" };
 
 /** Why an attachment could not be opened, kept or unkept (the core's error codes). */
 export type AttachmentCode =
@@ -147,6 +153,45 @@ export interface HistoryProgress {
 }
 export type ErrorCode = "failed";
 
+/** One day of the media picker's table (core `DayBucket`; not cumulative). */
+export interface MediaDay {
+  /** 1 = the last 24 h by Signal server time, up to `maxDays`. */
+  daysBack: number;
+  count: number;
+  bytes: number;
+}
+
+/**
+ * The media picker's table (core `media_backlog`): "waiting" while Signal's server time
+ * is unknown, "failed" when it could not be read. Only counts and sizes per day: no
+ * attachment metadata reaches the renderer.
+ */
+export type MediaBacklog =
+  | { t: "mediaBacklog"; status: "waiting" }
+  | { t: "mediaBacklog"; status: "failed" }
+  | { t: "mediaBacklog"; status: "ready"; days: MediaDay[]; remainingCapBytes: number; maxDays: number };
+
+/** Progress of the bulk media load (core `mediaLoadProgress`). */
+export interface MediaLoadProgress {
+  t: "mediaLoadProgress";
+  /** Attachments done (kept or failed) of `total`. */
+  done: number;
+  total: number;
+  bytesDone: number;
+  bytesTotal: number;
+  failed: number;
+}
+
+/**
+ * The outcome of a media load request or Stop (worker-made, fixed set):
+ * "started", "alreadyRunning" (a job exists; its progress was posted first, or
+ * "unreadable"), "nothingToLoad", "waiting" (no Signal server time), "failed";
+ * "unreadable" (a job exists whose progress cannot be read; Stop deletes it);
+ * "stopped" / "stopFailed" (the answer to stopMediaLoad).
+ */
+export type MediaLoadState =
+  | "started" | "alreadyRunning" | "nothingToLoad" | "waiting" | "failed" | "unreadable" | "stopped" | "stopFailed";
+
 export type ViewUpdate =
   | { t: "screen"; screen: Screen }
   | { t: "qr"; size: number; modules: boolean[][] }
@@ -190,7 +235,14 @@ export type ViewUpdate =
   /** Automatic keeping stopped: the vault's media cap is reached. */
   | { t: "keepCapReached" }
   /** Shell-issued: the theme in effect. Sent on mount and on every change; never worker data. */
-  | { t: "theme"; mode: ThemeMode };
+  | { t: "theme"; mode: ThemeMode }
+  | MediaBacklog
+  /** The one-time media index backfill before the first table: conversations done of total. */
+  | { t: "mediaBackfill"; done: number; total: number }
+  | MediaLoadProgress
+  /** The media load finished: attachments kept and those that could not be loaded. */
+  | { t: "mediaLoadDone"; kept: number; failed: number }
+  | { t: "mediaLoadState"; state: MediaLoadState };
 
 /**
  * "unlinked": the primary removed this device; the local store was wiped.
@@ -205,7 +257,8 @@ export type Channel = "release" | "ci-ephemeral";
 
 type Forwarded = Extract<ViewUpdate, {
   t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection" |
-    "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "historyAction" | "historyHalted";
+    "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "historyAction" | "historyHalted" |
+    "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState";
 }>;
 
 export type WorkerEvent =
@@ -238,7 +291,10 @@ export type ShellCommand =
   | { t: "keepAttachment"; msgId: string; index: number }
   | { t: "unkeepAttachment"; msgId: string; index: number }
   | { t: "setAutoKeep"; convId: string; on: boolean }
-  | { t: "setTheme"; mode: ThemeMode };
+  | { t: "setTheme"; mode: ThemeMode }
+  | { t: "mediaBacklog" }
+  | { t: "loadMedia"; days: number; maxBytes: number }
+  | { t: "stopMediaLoad" };
 
 /** What the user types to confirm a reset (core `RESET_CONFIRM`). */
 export const RESET_CONFIRM = "RESET";
@@ -261,6 +317,8 @@ export const LIMITS = Object.freeze({
   attachments: 32,
   qrMin: 21,
   qrMax: 177,
+  /** Days of the media picker (core `MEDIA_WINDOW_DAYS`: Signal's CDN window). */
+  mediaDays: 45,
 });
 
 const MAX_TS = Number.MAX_SAFE_INTEGER;
@@ -352,6 +410,9 @@ const ATTACHMENT_CODES = [
 const HISTORY_PHASES = ["waiting", "downloading", "verifying", "importing", "done", "failed"] as const;
 const HISTORY_DETAILS = ["no_history", "relink", "expired", "unverified", "too_large", "partial"] as const;
 const HISTORY_ACTIONS = ["skip", "stop"] as const;
+const MEDIA_LOAD_STATES = [
+  "started", "alreadyRunning", "nothingToLoad", "waiting", "failed", "unreadable", "stopped", "stopFailed",
+] as const;
 
 /**
  * Strict shape check for the messages added with the history import: the own keys
@@ -376,6 +437,75 @@ function parseHistoryProgress(o: Rec): HistoryProgress | null {
   if (phase === null || done === null || total === null || (d !== null && detail === null)) return null;
   return { t: "historyProgress", phase, done, total, detail };
 }
+/**
+ * Strict shape check for core JSON (no "t"): the own keys of `o` are exactly `keys`,
+ * all data properties, no symbols.
+ */
+function coreKeys(o: Rec, keys: readonly string[]): boolean {
+  const own = Reflect.ownKeys(o);
+  return own.length === keys.length && keys.every((k) => own.includes(k)) &&
+    own.every((k) => typeof k === "string" && "value" in (Object.getOwnPropertyDescriptor(o, k) as PropertyDescriptor));
+}
+
+/** The media load arguments: `days` an integer 1..LIMITS.mediaDays, `maxBytes` a safe integer >= 0. */
+function loadArgs(o: Rec): { days: number; maxBytes: number } | null {
+  const days = ts(o, "days");
+  const maxBytes = ts(o, "maxBytes");
+  if (days === null || maxBytes === null || days < 1 || days > LIMITS.mediaDays) return null;
+  return { days, maxBytes };
+}
+
+/** One table row at position `i`: exactly daysBack (= i + 1), count, bytes, as safe integers. */
+function parseMediaDay(x: unknown, i: number): MediaDay | null {
+  const o = rec(x);
+  if (!o || !coreKeys(o, ["daysBack", "count", "bytes"])) return null;
+  const daysBack = ts(o, "daysBack");
+  const count = ts(o, "count");
+  const bytes = ts(o, "bytes");
+  if (daysBack !== i + 1 || count === null || bytes === null) return null;
+  return { daysBack, count, bytes };
+}
+
+/** `days` of `o`: exactly `maxDays` (1..LIMITS.mediaDays) rows, daysBack 1..maxDays in order. */
+function mediaDays(o: Rec, maxDays: number): MediaDay[] | null {
+  const v = own(o, "days");
+  if (!Array.isArray(v) || maxDays < 1 || maxDays > LIMITS.mediaDays || v.length !== maxDays) return null;
+  const out: MediaDay[] = [];
+  for (let i = 0; i < v.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(v, i);
+    const row = parseMediaDay(d && "value" in d ? d.value : undefined, i);
+    if (row === null) return null;
+    out.push(row);
+  }
+  return out;
+}
+
+function parseMediaBacklog(o: Rec): MediaBacklog | null {
+  const status = own(o, "status");
+  if (status === "waiting" || status === "failed") {
+    if (!exactKeys(o, ["status"])) return null;
+    return status === "waiting" ? { t: "mediaBacklog", status } : { t: "mediaBacklog", status };
+  }
+  if (status !== "ready" || !exactKeys(o, ["status", "days", "remainingCapBytes", "maxDays"])) return null;
+  const maxDays = ts(o, "maxDays");
+  const remainingCapBytes = ts(o, "remainingCapBytes");
+  if (maxDays === null || remainingCapBytes === null) return null;
+  const days = mediaDays(o, maxDays);
+  return days ? { t: "mediaBacklog", status, days, remainingCapBytes, maxDays } : null;
+}
+
+function parseMediaLoadProgress(o: Rec): MediaLoadProgress | null {
+  if (!exactKeys(o, ["done", "total", "bytesDone", "bytesTotal", "failed"])) return null;
+  const done = ts(o, "done");
+  const total = ts(o, "total");
+  const bytesDone = ts(o, "bytesDone");
+  const bytesTotal = ts(o, "bytesTotal");
+  const failed = ts(o, "failed");
+  if (done === null || total === null || bytesDone === null || bytesTotal === null || failed === null ||
+    done > total) return null;
+  return { t: "mediaLoadProgress", done, total, bytesDone, bytesTotal, failed };
+}
+
 const PURPOSES = ["view", "save"] as const;
 const THEME_MODES = ["light", "dark"] as const;
 
@@ -562,6 +692,27 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
     }
     case "historyHalted":
       return exactKeys(o, []) ? { t } : null;
+    case "mediaBacklog":
+      return parseMediaBacklog(o);
+    case "mediaBackfill": {
+      if (!exactKeys(o, ["done", "total"])) return null;
+      const done = ts(o, "done");
+      const total = ts(o, "total");
+      return done !== null && total !== null ? { t, done, total } : null;
+    }
+    case "mediaLoadProgress":
+      return parseMediaLoadProgress(o);
+    case "mediaLoadDone": {
+      if (!exactKeys(o, ["kept", "failed"])) return null;
+      const kept = ts(o, "kept");
+      const failed = ts(o, "failed");
+      return kept !== null && failed !== null ? { t, kept, failed } : null;
+    }
+    case "mediaLoadState": {
+      if (!exactKeys(o, ["state"])) return null;
+      const state = oneOf(o, "state", MEDIA_LOAD_STATES);
+      return state ? { t, state } : null;
+    }
     default:
       return null;
   }
@@ -640,6 +791,14 @@ export function parseRendererAction(x: unknown): RendererAction | null {
     case "setTheme": {
       const mode = oneOf(o, "mode", THEME_MODES);
       return mode ? { t, mode } : null;
+    }
+    case "mediaBacklog":
+    case "stopMediaLoad":
+      return exactKeys(o, []) ? { t } : null;
+    case "loadMedia": {
+      if (!exactKeys(o, ["days", "maxBytes"])) return null;
+      const a = loadArgs(o);
+      return a ? { t, days: a.days, maxBytes: a.maxBytes } : null;
     }
     default:
       return null;
@@ -825,7 +984,65 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       const mode = oneOf(o, "mode", THEME_MODES);
       return mode ? { t, mode } : null;
     }
+    case "mediaBacklog":
+    case "stopMediaLoad":
+      return exactKeys(o, []) ? { t } : null;
+    case "loadMedia": {
+      if (!exactKeys(o, ["days", "maxBytes"])) return null;
+      const a = loadArgs(o);
+      return a ? { t, days: a.days, maxBytes: a.maxBytes } : null;
+    }
     default:
       return null;
   }
+}
+
+/**
+ * Core `mediaBacklog()` JSON, strictly: exactly {"status":"waitingForServerTime"}, or
+ * exactly "status" ("ready"), "days", "remainingCapBytes", "maxDays" and "damaged" (a
+ * count, dropped here), days as in the "mediaBacklog" update. Anything else: null.
+ */
+export function parseCoreMediaBacklog(x: unknown): MediaBacklog | null {
+  const o = rec(x);
+  if (!o) return null;
+  const status = own(o, "status");
+  if (status === "waitingForServerTime") return coreKeys(o, ["status"]) ? { t: "mediaBacklog", status: "waiting" } : null;
+  if (status !== "ready" || !coreKeys(o, ["status", "days", "remainingCapBytes", "maxDays", "damaged"])) return null;
+  const maxDays = ts(o, "maxDays");
+  const remainingCapBytes = ts(o, "remainingCapBytes");
+  if (maxDays === null || remainingCapBytes === null || ts(o, "damaged") === null) return null;
+  const days = mediaDays(o, maxDays);
+  return days ? { t: "mediaBacklog", status: "ready", days, remainingCapBytes, maxDays } : null;
+}
+
+/**
+ * Core `loadMedia()` JSON, strictly: exactly {"status"} for "waitingForServerTime",
+ * "alreadyRunning" and "nothingToLoad", or exactly "status" ("started"), "total" and
+ * "bytesTotal". Returns the status as a MediaLoadState; anything else: null.
+ */
+export function parseCoreLoadAnswer(x: unknown): "started" | "alreadyRunning" | "nothingToLoad" | "waiting" | null {
+  const o = rec(x);
+  if (!o) return null;
+  const status = own(o, "status");
+  if (status === "started") {
+    return coreKeys(o, ["status", "total", "bytesTotal"]) && ts(o, "total") !== null && ts(o, "bytesTotal") !== null
+      ? "started" : null;
+  }
+  if (!coreKeys(o, ["status"])) return null;
+  if (status === "waitingForServerTime") return "waiting";
+  return status === "alreadyRunning" || status === "nothingToLoad" ? status : null;
+}
+
+/**
+ * Core `mediaLoadStatus()` JSON, strictly: `null` (no job: returns "none") or exactly
+ * "done", "total", "bytesDone", "bytesTotal", "failed" as in mediaLoadProgress.
+ * Anything else: null.
+ */
+export function parseCoreMediaLoadStatus(x: unknown): MediaLoadProgress | "none" | null {
+  if (x === null) return "none";
+  const o = rec(x);
+  if (!o || !coreKeys(o, ["done", "total", "bytesDone", "bytesTotal", "failed"])) return null;
+  const copy: Rec = { t: "mediaLoadProgress" };
+  for (const k of ["done", "total", "bytesDone", "bytesTotal", "failed"]) copy[k] = own(o, k);
+  return parseMediaLoadProgress(copy);
 }

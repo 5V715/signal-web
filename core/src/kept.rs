@@ -17,12 +17,19 @@
 //!   message views.
 //! - `keepq/<attachment id>`: `()`, the auto-keep queue.
 //!
+//! A `kept-index` record that does not decode never blocks a keep: for the
+//! cap it counts at the size its media index entry declares (or
+//! [`MAX_ATTACHMENT_BYTES`]), and for its own attachment it reads as "not
+//! kept" (a keep rewrites it, an unkeep deletes it, an open uses the CDN;
+//! see [`read_index`], [`get_index_lenient`]).
+//!
 //! A keep interrupted before its index entry leaves chunks without an index;
 //! they are overwritten by the next keep of that attachment, or deleted by
 //! an unkeep or a failed keep of it (the number of chunks follows from the
 //! attachment's size in its pointer).
 
 use crate::CoreError;
+use crate::attachment::MAX_ATTACHMENT_BYTES;
 use crate::model::{MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView};
 use crate::store::{EncryptedStore, KvBackend};
 use serde::{Deserialize, Serialize};
@@ -145,32 +152,73 @@ pub(crate) async fn get_index<B: KvBackend + Clone>(
     store.get_with(NS_KEPT_INDEX, id, KeptRecord::decode).await
 }
 
-/// Every index entry (attachment id, record).
-pub(crate) async fn list_index<B: KvBackend + Clone>(
+/// The index entry of `id`, if it is kept; an entry that does not decode
+/// reads as "not kept" (a keep rewrites it, as after an interrupted keep).
+/// Storage failures are errors.
+pub(crate) async fn get_index_lenient<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
-) -> Result<Vec<(String, KeptRecord)>, CoreError> {
-    store.list_with(NS_KEPT_INDEX, KeptRecord::decode).await
-}
-
-/// Plaintext bytes kept in total.
-pub(crate) async fn total_size<B: KvBackend + Clone>(
-    store: &EncryptedStore<B>,
-) -> Result<u64, CoreError> {
-    Ok(list_index(store)
+    id: &str,
+) -> Result<Option<KeptRecord>, CoreError> {
+    Ok(store
+        .get_with(NS_KEPT_INDEX, id, |b| Ok(KeptRecord::decode(b).ok()))
         .await?
-        .iter()
-        .fold(0u64, |t, (_, r)| t.saturating_add(r.size())))
+        .flatten())
 }
 
-/// The ids of all kept attachments.
+/// The kept attachments as listed from `kept-index`, read leniently.
+#[derive(Debug, Default)]
+pub(crate) struct KeptIndex {
+    /// Ids with a record that decodes.
+    pub kept: HashSet<String>,
+    /// Ids whose record does not decode.
+    pub damaged: HashSet<String>,
+    /// Plaintext bytes kept, for the cap: decodable records at their size;
+    /// damaged ones at the size their media index entry declares, or
+    /// [`MAX_ATTACHMENT_BYTES`] if none is known (the conservative
+    /// choice). Saturating.
+    pub total: u64,
+}
+
+/// List `kept-index` (small; never the chunks), without `except` (the
+/// attachment a keep is about to write: its damaged record is rewritten,
+/// so it does not count). One media index read per damaged record.
+pub(crate) async fn read_index<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    except: Option<&str>,
+) -> Result<KeptIndex, CoreError> {
+    let listed = store
+        .list_with(NS_KEPT_INDEX, |b| Ok(KeptRecord::decode(b).ok()))
+        .await?;
+    let mut out = KeptIndex::default();
+    for (id, rec) in listed {
+        if except == Some(id.as_str()) {
+            continue;
+        }
+        let size = match rec {
+            Some(r) => {
+                out.kept.insert(id);
+                r.size()
+            }
+            None => {
+                let declared = crate::media::get_entry(store, &id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or(u64::from(MAX_ATTACHMENT_BYTES), |e| e.size());
+                out.damaged.insert(id);
+                declared
+            }
+        };
+        out.total = out.total.saturating_add(size);
+    }
+    Ok(out)
+}
+
+/// The ids of all kept attachments (records that decode).
 pub(crate) async fn kept_ids<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
 ) -> Result<HashSet<String>, CoreError> {
-    Ok(list_index(store)
-        .await?
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect())
+    Ok(read_index(store, None).await?.kept)
 }
 
 /// `m` as the UI sees it, with `kept` set from the ids in `kept`.

@@ -8,7 +8,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
 const msg = (over = {}) => ({ id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received", attachments: [], ...over });
 
-function fakeCore({ linked = true, approve = true, sas = "123456", script = true } = {}) {
+function fakeCore({ linked = true, approve = true, sas = "123456", script = true, loadStatus = "null" } = {}) {
   const calls = [];
   let onEvent = null;
   let onUrl = null;
@@ -42,6 +42,17 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     markConversationRead: async (c) => { calls.push(["markConversationRead", c]); },
     cancelAttachment: (m, i) => { calls.push(["cancelAttachment", m, i]); },
     resetData: async (c) => { calls.push(["resetData", c]); },
+    backlog: JSON.stringify({ status: "waitingForServerTime" }),
+    mediaBacklog: async () => { calls.push(["mediaBacklog"]); return client.backlog; },
+    loadAnswer: JSON.stringify({ status: "started", total: 2, bytesTotal: 300 }),
+    loadMedia: async (d, b) => { calls.push(["loadMedia", d, b]); return client.loadAnswer; },
+    stopMediaLoad: async () => { calls.push(["stopMediaLoad"]); },
+    loadStatus,
+    mediaLoadStatus: async () => {
+      calls.push(["mediaLoadStatus"]);
+      if (client.loadStatus instanceof Error) throw client.loadStatus;
+      return client.loadStatus;
+    },
   };
   let onState = null;
   let offer = null;
@@ -784,4 +795,137 @@ test("pending_conversation_updates_of_a_locked_session_are_dropped", async () =>
   for (let i = 0; i < 3; i++) await tick();
   const i = out.findIndex((e) => e.t === "state" && e.state === "pair" && out.indexOf(e) > 0);
   assert.ok(!out.slice(i).some((e) => e.t === "conversations"), "nothing of the old session after the lock");
+});
+
+// ---- media picker ----
+
+const READY = { status: "ready", days: [{ daysBack: 1, count: 2, bytes: 300 }, { daysBack: 2, count: 1, bytes: 50 }],
+  remainingCapBytes: 1000, maxDays: 2, damaged: 1 };
+const STATUS = { done: 1, total: 2, bytesDone: 100, bytesTotal: 300, failed: 0 };
+
+test("media_backlog_is_answered_with_the_table_only", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "mediaBacklog" });
+  assert.deepEqual(out.at(-1), { t: "mediaBacklog", status: "waiting" });
+  core.client.backlog = JSON.stringify(READY);
+  await h({ t: "mediaBacklog" });
+  // The damaged count never leaves the worker.
+  assert.deepEqual(out.at(-1), { t: "mediaBacklog", status: "ready", days: READY.days, remainingCapBytes: 1000, maxDays: 2 });
+  for (const bad of [JSON.stringify({ ...READY, extra: 1 }), "not json", JSON.stringify({ status: "ready" })]) {
+    core.client.backlog = bad;
+    await h({ t: "mediaBacklog" });
+    assert.deepEqual(out.at(-1), { t: "mediaBacklog", status: "failed" }, bad);
+  }
+  core.client.mediaBacklog = async () => { throw new Error("locked: <core text>"); };
+  await h({ t: "mediaBacklog" });
+  assert.deepEqual(out.at(-1), { t: "mediaBacklog", status: "failed" });
+  assert.ok(!JSON.stringify(out).includes("core text"));
+});
+
+test("media_core_events_are_forwarded_with_fixed_fields", async () => {
+  const { core, out } = await boot();
+  core.emit({ type: "mediaBackfillProgress", conversationsDone: 1, conversationsTotal: 4, messagesDone: 99 });
+  assert.deepEqual(out.at(-1), { t: "mediaBackfill", done: 1, total: 4 });
+  core.emit({ type: "mediaLoadProgress", ...STATUS });
+  assert.deepEqual(out.at(-1), { t: "mediaLoadProgress", ...STATUS });
+  core.emit({ type: "mediaLoadProgress", ...STATUS }); // repeated: forwarded as is
+  assert.deepEqual(out.at(-1), { t: "mediaLoadProgress", ...STATUS });
+  core.emit({ type: "mediaLoadDone", kept: 2, failed: 0, extra: "ignored" });
+  assert.deepEqual(out.at(-1), { t: "mediaLoadDone", kept: 2, failed: 0 });
+  const n = out.length;
+  for (const bad of [
+    { type: "mediaBackfillProgress", conversationsDone: -1, conversationsTotal: 4, messagesDone: 0 },
+    { type: "mediaLoadProgress", ...STATUS, done: 3 },
+    { type: "mediaLoadProgress", ...STATUS, bytesDone: "1" },
+    { type: "mediaLoadDone", kept: 1 },
+  ]) core.emit(bad);
+  assert.equal(out.length, n, "malformed core events never cross");
+});
+
+test("load_media_reports_its_outcome", async () => {
+  const { core, out, h } = await boot();
+  const states = () => out.filter((e) => e.t === "mediaLoadState").map((e) => e.state);
+  await h({ t: "loadMedia", days: 2, maxBytes: 350 });
+  assert.deepEqual(core.calls.filter((c) => c[0] === "loadMedia"), [["loadMedia", 2, 350]]);
+  for (const [answer, state] of [
+    [{ status: "nothingToLoad" }, "nothingToLoad"], [{ status: "waitingForServerTime" }, "waiting"],
+    [{ status: "started", total: 1 }, "failed"], [{ status: "boom" }, "failed"],
+  ]) {
+    core.client.loadAnswer = JSON.stringify(answer);
+    await h({ t: "loadMedia", days: 1, maxBytes: 1 });
+    assert.equal(states().at(-1), state, JSON.stringify(answer));
+  }
+  core.client.loadMedia = async () => { throw new Error("days out of range"); };
+  await h({ t: "loadMedia", days: 1, maxBytes: 1 });
+  assert.equal(states().at(-1), "failed");
+  assert.deepEqual(states().slice(0, 1), ["started"]);
+  // Invalid commands never reach the core.
+  const n = core.calls.length;
+  await h({ t: "loadMedia", days: 0, maxBytes: 1 });
+  await h({ t: "loadMedia", days: 46, maxBytes: 1 });
+  await h({ t: "loadMedia", days: 3, maxBytes: -1 });
+  assert.equal(core.calls.length, n);
+});
+
+test("already_running_shows_the_running_job_or_an_unreadable_one", async () => {
+  const { core, out, h } = await boot();
+  core.client.loadAnswer = JSON.stringify({ status: "alreadyRunning" });
+  core.client.loadStatus = JSON.stringify(STATUS);
+  await h({ t: "loadMedia", days: 2, maxBytes: 350 });
+  assert.deepEqual(out.slice(-2), [{ t: "mediaLoadProgress", ...STATUS }, { t: "mediaLoadState", state: "alreadyRunning" }]);
+  core.client.loadStatus = new Error("damaged job");
+  await h({ t: "loadMedia", days: 2, maxBytes: 350 });
+  assert.deepEqual(out.slice(-2), [{ t: "mediaLoadState", state: "unreadable" }, { t: "mediaLoadState", state: "alreadyRunning" }]);
+  core.client.loadStatus = JSON.stringify({ ...STATUS, extra: 1 });
+  await h({ t: "loadMedia", days: 2, maxBytes: 350 });
+  assert.deepEqual(out.slice(-2), [{ t: "mediaLoadState", state: "unreadable" }, { t: "mediaLoadState", state: "alreadyRunning" }]);
+  // The job ended in between: only the answer.
+  core.client.loadStatus = "null";
+  const n = out.length;
+  await h({ t: "loadMedia", days: 2, maxBytes: 350 });
+  assert.deepEqual(out.slice(n), [{ t: "mediaLoadState", state: "alreadyRunning" }]);
+});
+
+test("stop_media_load_reports_its_outcome", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "stopMediaLoad" });
+  assert.deepEqual(out.at(-1), { t: "mediaLoadState", state: "stopped" });
+  core.client.stopMediaLoad = async () => { throw new Error("locked"); };
+  await h({ t: "stopMediaLoad" });
+  assert.deepEqual(out.at(-1), { t: "mediaLoadState", state: "stopFailed" });
+});
+
+test("a_media_load_still_running_is_shown_after_unlock", async () => {
+  let { out, core } = await boot({ loadStatus: JSON.stringify(STATUS) });
+  assert.ok(core.calls.some((c) => c[0] === "mediaLoadStatus"));
+  assert.deepEqual(out.at(-1), { t: "mediaLoadProgress", ...STATUS });
+  ({ out } = await boot({ loadStatus: new Error("damaged job") }));
+  assert.deepEqual(out.at(-1), { t: "mediaLoadState", state: "unreadable" });
+  ({ out } = await boot());
+  assert.ok(!out.some((e) => e.t.startsWith("mediaLoad")), "no job: nothing to show");
+});
+
+test("media_requests_without_a_session_are_answered", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "lock" });
+  const n = core.calls.length;
+  await h({ t: "mediaBacklog" });
+  await h({ t: "loadMedia", days: 1, maxBytes: 1 });
+  await h({ t: "stopMediaLoad" });
+  assert.deepEqual(out.slice(-3), [
+    { t: "mediaBacklog", status: "failed" }, { t: "mediaLoadState", state: "failed" }, { t: "mediaLoadState", state: "stopFailed" },
+  ]);
+  assert.equal(core.calls.length, n, "nothing reaches a locked core");
+});
+
+test("media_answers_after_lock_are_dropped", async () => {
+  const { core, out, h } = await boot();
+  let finish;
+  core.client.mediaBacklog = () => new Promise((r) => { finish = r; });
+  const pending = h({ t: "mediaBacklog" });
+  await tick();
+  await h({ t: "lock" });
+  finish(JSON.stringify(READY));
+  await pending;
+  assert.ok(!out.some((e) => e.t === "mediaBacklog"));
 });

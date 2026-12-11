@@ -33,6 +33,10 @@ History import: tick "Transfer message history" when linking to import the phone
 - **Keep.** "Keep" stores the plaintext in the vault on your phone, up to 1 GiB.
   Each conversation can also auto-keep incoming media (only while the client is
   connected and processing it).
+- **Load media from your history.** A card after the history import, and "Media"
+  in the chat list, open a dialog with two linked sliders (days back, up to 45, and
+  size): the chosen media are kept newest first within the 1 GiB cap, with progress
+  and Stop (what is already kept stays).
 - **CDN window.** Signal's CDN holds attachments for about 45 days. Past that,
   media you did not keep show "No longer available". Keeping is the only way
   past the window for now: asking the phone to re-upload (Signal's

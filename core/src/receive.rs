@@ -72,6 +72,8 @@
 //!   namespaces.
 //! - `msgidx`: message id -> conversation id (receipts and read syncs only
 //!   name the author and timestamp).
+//! - `media`: the media index, one entry per stored attachment, written
+//!   with its message ([`crate::media`]).
 //! - `expiry`: disappearing-message timers ([`crate::expiry`]). Incoming
 //!   messages carry their `expireTimer` and start it when read (read sync:
 //!   at the sync's server time); sent-sync transcripts start at the phone's
@@ -101,6 +103,7 @@ use crate::account::Account;
 use crate::cdn::cdn_location;
 use crate::expiry;
 use crate::kept::{NS_KEEPQ, attachment_id, message_view};
+use crate::media;
 use crate::model::{
     AttachmentRef, ContactNames, Conversation, ConversationKind, Event, GroupInfo, Integrity,
     MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, MessageView, decode_contact,
@@ -588,7 +591,7 @@ pub struct Receiver<B: KvBackend + Clone> {
     keep_enqueued: Cell<bool>,
 }
 
-fn wiped_err() -> CoreError {
+pub(crate) fn wiped_err() -> CoreError {
     CoreError::Storage("store wiped (unlinked)".into())
 }
 
@@ -1408,6 +1411,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             self.keep_enqueued.set(true);
         }
         expiry::track(&self.store, &message).await?;
+        // The media index entries, in the same commit as the message.
+        media::put_for_message(&self.store, &message).await?;
         put_message(&self.store, &message).await?;
         Ok(vec![
             // A message stored only now has nothing kept: keeping needs

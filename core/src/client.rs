@@ -154,6 +154,38 @@
 //! so the queue never holds up the reconnect. Every failed keep deletes
 //! what it may have written (see `Inner::keep_with`); after a lock that is
 //! left to the next keep or unkeep of the attachment.
+//!
+//! # Loading media from the history ([`Client::load_media`])
+//!
+//! [`Client::media_backlog`] folds the media index ([`crate::media`]) into
+//! a per-day table at fresh Signal server time (never the browser clock;
+//! without it the answer is "waiting for server time"), after running the
+//! one-time index backfill if needed. [`Client::load_media`] writes a bulk
+//! job (`bulk-keep/job`: the attachment ids, newest first, within the
+//! chosen days, size and the remaining kept media cap; `bulk-keep/cursor`:
+//! how far it is). The connection's keep worker works it after the
+//! auto-keep queue, one attachment at a time through the same keep path
+//! (`Inner::keep_with`: cap, cleanup, lock), serving newly queued auto-keep
+//! entries before each next attachment. Each attachment is counted (kept,
+//! also when it already was; or failed: gone or expired, damaged, too
+//! large, unavailable, over the cap, message deleted) and the cursor
+//! committed before [`Event::MediaLoadProgress`]; the last one deletes the
+//! job and emits [`Event::MediaLoadDone`]. A network failure pauses the
+//! job until the next connection; after `BULK_MAX_ATTEMPTS` connections it
+//! counts as failed. A `Gone` attachment (expired on the CDN) also gets its
+//! media index entry marked unavailable, in the cursor's commit, so the
+//! table never offers it again. The keep's cap check uses a cached kept
+//! total (`Inner::kept_total`, under the keep lock), so a job lists
+//! `kept-index` about once, not per attachment. [`Client::stop_media_load`] abandons the attachment in
+//! progress (its partial copy is deleted) and deletes the job; kept media
+//! and the auto-keep queue (`keepq`) are never touched. A job survives a
+//! reload and is resumed by the next connection; a reset wipes it.
+//!
+//! Locks: the bulk job lock (`Inner::bulk_lock`) and the backfill lock are
+//! taken with no other lock held and are never taken under the keep lock;
+//! under them only the persist lock and then (after releasing it) the
+//! commit gate are taken. The global order stays keep → aci → gate →
+//! read-sync → persist, with bulk/backfill before gate and persist.
 
 use crate::CoreError;
 use crate::account::{
@@ -179,6 +211,7 @@ use crate::kept::{
     self, KEPT_CAP_BYTES, KEPT_CHUNK_BYTES, KEPT_CHUNKS_PER_FLUSH, KeptRecord, NS_KEEPQ, NS_KEPT,
     NS_KEPT_INDEX, attachment_id, chunk_count, chunk_key,
 };
+use crate::media::{self, BackfillProgress, BulkCursor, BulkJob, BulkProgress, MediaBacklog};
 use crate::model::{
     AttachmentRef, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
     MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView, ReadSyncEntry, ReadSyncQueue, ThemeMode,
@@ -1023,6 +1056,9 @@ where
     async fn pause(&self) {
         self.pacer.pause().await;
     }
+    fn wiped(&self) -> bool {
+        self.session.receiver.is_wiped()
+    }
     async fn after_batch(&self, touched: &[String], last: bool) {
         // Show the batch's conversations now, not at the next unlock.
         self.inner.report_imported(self.session, touched).await;
@@ -1113,6 +1149,27 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     /// Signal server time from the chat connection (history import expiry
     /// now; the timer sweep later).
     server_offset_ms: Rc<ServerTime>,
+    /// Wakes the keep worker of the current connection (`None` while not
+    /// connected): [`Client::load_media`] starts a bulk job with it.
+    keep_wake: RefCell<Option<mpsc::UnboundedSender<KeepWake>>>,
+    /// Serializes changes to the bulk job (`bulk-keep`): load, stop and
+    /// the worker's cursor updates. Taken with no other lock held; under
+    /// it only the persist lock and the commit gate (a commit).
+    bulk_lock: futures::lock::Mutex<()>,
+    /// Fired (and replaced) by [`Client::stop_media_load`]: the bulk keep
+    /// in progress is abandoned.
+    bulk_stop: RefCell<Rc<Signal>>,
+    /// One media index backfill at a time ([`Client::media_backlog`]).
+    /// Taken with no other lock held.
+    backfill_lock: futures::lock::Mutex<()>,
+    /// The kept total ([`kept::read_index`] over all of `kept-index`) as
+    /// the keep path last knew it, so a keep's cap check does not list the
+    /// index each time. Set (`Some`) only under the keep lock, by a keep
+    /// that listed the index or committed its own record; anything else
+    /// that changes `kept-index` (unkeep, sweep, reset, a failed keep's
+    /// cleanup of a damaged record) and every new connection or session
+    /// clears it (`None`: list again).
+    kept_total: Cell<Option<u64>>,
     #[cfg(test)]
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
@@ -1138,6 +1195,8 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         self.history_no_key.set(false);
         *self.history_halt.borrow_mut() = Rc::default();
         self.server_offset_ms.clear();
+        *self.keep_wake.borrow_mut() = None;
+        self.kept_total.set(None);
     }
 
     /// Forget every decrypted attachment and end every open in progress:
@@ -1211,6 +1270,35 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         }
         cdn::download(&self.factory, &self.clock, r, max_bytes).await
     }
+}
+
+/// What [`Client::media_backlog`] answers (JSON: `status` tag, camelCase).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum BacklogAnswer {
+    /// No fresh Signal server time yet (never the browser clock): ask
+    /// again once connected.
+    WaitingForServerTime,
+    Ready(MediaBacklog),
+}
+
+/// What [`Client::load_media`] answers (JSON: `status` tag, camelCase).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum LoadAnswer {
+    WaitingForServerTime,
+    /// A job exists (stop it first); nothing was written.
+    AlreadyRunning,
+    /// Nothing in the period fits; nothing was written.
+    NothingToLoad,
+    Started {
+        total: u32,
+        bytes_total: u64,
+    },
 }
 
 /// Cheap clonable handle (all clones share one state).
@@ -1428,6 +1516,11 @@ where
             read_syncs_dropped_full: Cell::new(0),
             read_syncs_given_up: Cell::new(0),
             server_offset_ms: Rc::default(),
+            keep_wake: RefCell::new(None),
+            bulk_lock: futures::lock::Mutex::new(()),
+            bulk_stop: RefCell::default(),
+            backfill_lock: futures::lock::Mutex::new(()),
+            kept_total: Cell::new(None),
             #[cfg(test)]
             roots: RefCell::new(None),
         });
@@ -1903,6 +1996,185 @@ where
         Ok(())
     }
 
+    /// The media picker's table (see the module docs, "Loading media from
+    /// the history"). Runs the media index backfill first if this vault
+    /// never ran it (reported as [`Event::MediaBackfillProgress`] to the
+    /// [`Self::connect`] sink). Needs fresh Signal server time; without it
+    /// the answer is [`BacklogAnswer::WaitingForServerTime`] (ask again once
+    /// connected), given before any listing. Index entries that do not decode are skipped and counted
+    /// ([`MediaBacklog::damaged`]). Fails when locked or not linked.
+    pub async fn media_backlog(&self) -> Result<BacklogAnswer, CoreError> {
+        let s = self.session()?;
+        // Once per vault: then a single read of its marker.
+        self.ensure_media_index(&s).await?;
+        // No listing while waiting (the dialog asks again every few seconds).
+        if !self.has_fresh_server_time() {
+            return Ok(BacklogAnswer::WaitingForServerTime);
+        }
+        let (entries, damaged) = media::list_entries_lenient(&s.store).await?;
+        let (kept, remaining) = self.kept_and_remaining(&s.store).await?;
+        // Read only now: the listing may have taken a while.
+        let Some(now) = self
+            .inner
+            .server_offset_ms
+            .fresh_now_ms(self.inner.clock.now_ms())
+        else {
+            return Ok(BacklogAnswer::WaitingForServerTime);
+        };
+        Ok(BacklogAnswer::Ready(media::backlog(
+            &entries, &kept, now, remaining, damaged,
+        )))
+    }
+
+    /// Start the bulk load of the last `days` days (1 to
+    /// [`media::MEDIA_WINDOW_DAYS`], else an error) of media, newest first,
+    /// at most `max_bytes` and never past the kept media cap: writes the
+    /// bulk job (`bulk-keep`) and wakes the connection's keep worker, which
+    /// works it (also after a reload, until it is done or stopped). Emits
+    /// the job's first [`Event::MediaLoadProgress`]. Needs fresh Signal
+    /// server time ([`LoadAnswer::WaitingForServerTime`] otherwise). Writes
+    /// nothing when a job exists ([`LoadAnswer::AlreadyRunning`]) or
+    /// nothing is selected ([`LoadAnswer::NothingToLoad`]). Fails when
+    /// locked or not linked.
+    pub async fn load_media(&self, days: u32, max_bytes: u64) -> Result<LoadAnswer, CoreError> {
+        if !(1..=media::MEDIA_WINDOW_DAYS).contains(&days) {
+            return Err(perr("media load: days out of range"));
+        }
+        let s = self.session()?;
+        self.ensure_media_index(&s).await?;
+        let (job, cursor) = {
+            let _b = self.inner.bulk_lock.lock().await;
+            if media::has_job(&s.store).await? {
+                return Ok(LoadAnswer::AlreadyRunning);
+            }
+            if !self.has_fresh_server_time() {
+                return Ok(LoadAnswer::WaitingForServerTime);
+            }
+            let (entries, _) = media::list_entries_lenient(&s.store).await?;
+            let (kept, remaining) = self.kept_and_remaining(&s.store).await?;
+            let Some(now) = self
+                .inner
+                .server_offset_ms
+                .fresh_now_ms(self.inner.clock.now_ms())
+            else {
+                return Ok(LoadAnswer::WaitingForServerTime);
+            };
+            let items = media::select(&entries, &kept, now, days, max_bytes.min(remaining));
+            if items.is_empty() {
+                return Ok(LoadAnswer::NothingToLoad);
+            }
+            let job = BulkJob::V1 {
+                job_id: rand_core09::RngCore::next_u64(&mut SystemRng),
+                items,
+            };
+            {
+                let _p = s.receiver.persist_lock().lock().await;
+                if s.receiver.is_wiped() {
+                    return Err(locked());
+                }
+                media::put_job(&s.store, &job).await?;
+            }
+            s.receiver.commit().await?;
+            let cursor = BulkCursor {
+                job_id: job.job_id(),
+                ..Default::default()
+            };
+            (job, cursor)
+        };
+        let progress = BulkProgress::of(&job, &cursor);
+        let sink = self.inner.sink.borrow().clone();
+        if let Some(sink) = sink {
+            emit(&sink, &progress.event());
+        }
+        let wake = self.inner.keep_wake.borrow().clone();
+        if let Some(wake) = wake {
+            let _ = wake.unbounded_send(KeepWake::Bulk);
+        }
+        Ok(LoadAnswer::Started {
+            total: progress.total,
+            bytes_total: progress.bytes_total,
+        })
+    }
+
+    /// Stop the bulk load: deletes its job (an attachment being loaded is
+    /// abandoned and its partial copy deleted). What is kept stays kept;
+    /// the auto-keep queue is not touched. `Ok` also when no job exists.
+    /// Fails when locked or not linked.
+    pub async fn stop_media_load(&self) -> Result<(), CoreError> {
+        let s = self.session()?;
+        let _b = self.inner.bulk_lock.lock().await;
+        let halt = std::mem::take(&mut *self.inner.bulk_stop.borrow_mut());
+        halt.fire();
+        {
+            let _p = s.receiver.persist_lock().lock().await;
+            if s.receiver.is_wiped() {
+                return Err(locked());
+            }
+            media::delete_job(&s.store).await?;
+        }
+        s.receiver.commit().await
+    }
+
+    /// The bulk load's progress, if a job exists (`None`: none). Fails when
+    /// locked or not linked, or when the job record cannot be read.
+    pub async fn media_load_status(&self) -> Result<Option<BulkProgress>, CoreError> {
+        let s = self.session()?;
+        Ok(media::load_job(&s.store)
+            .await?
+            .map(|(job, c)| BulkProgress::of(&job, &c)))
+    }
+
+    /// Whether fresh Signal server time is known now.
+    fn has_fresh_server_time(&self) -> bool {
+        self.inner
+            .server_offset_ms
+            .fresh_now_ms(self.inner.clock.now_ms())
+            .is_some()
+    }
+
+    /// The kept attachment ids (damaged records included: they are not
+    /// offered again) and what is left under the cap
+    /// ([`kept::read_index`]: damaged records at their declared size).
+    async fn kept_and_remaining(
+        &self,
+        store: &EncryptedStore<B>,
+    ) -> Result<(HashSet<String>, u64), CoreError> {
+        let index = kept::read_index(store, None).await?;
+        let remaining = self.inner.kept_cap.get().saturating_sub(index.total);
+        let mut ids = index.kept;
+        ids.extend(index.damaged);
+        Ok((ids, remaining))
+    }
+
+    /// Run the media index backfill if this vault never finished it.
+    async fn ensure_media_index(&self, s: &Session<B>) -> Result<(), CoreError> {
+        let _b = self.inner.backfill_lock.lock().await;
+        if media::is_backfilled(&s.store).await? {
+            return Ok(());
+        }
+        let pacer = Pacer::new(&self.inner.clock);
+        let vault = LiveVault {
+            inner: &self.inner,
+            session: s,
+            pacer: &pacer,
+            swept_at: Cell::new(None),
+        };
+        let sink = self.inner.sink.borrow().clone();
+        let progress = |p: BackfillProgress| {
+            if let Some(sink) = &sink {
+                emit(
+                    sink,
+                    &Event::MediaBackfillProgress {
+                        conversations_done: p.conversations_done,
+                        conversations_total: p.conversations_total,
+                        messages_done: p.messages_done,
+                    },
+                );
+            }
+        };
+        media::backfill(&vault, &progress).await.map(|_| ())
+    }
+
     /// The theme in effect: [`ThemeMode::Light`] or [`ThemeMode::Dark`].
     /// Dark when none was set, and for a stored [`ThemeMode::System`] (from an
     /// earlier build; the record is left as it is). Fails when locked or when
@@ -2053,7 +2325,8 @@ where
     /// keep runs, so nothing writes after the wipe. The wipe clears the
     /// whole signal-web store: conversations (`conv`), messages (`msg/*`,
     /// `msgidx`), names (`contact`, `group`), kept media (`kept`,
-    /// `kept-index`, `keepq`), the history transfer (`import`), settings
+    /// `kept-index`, `keepq`), the media index (`media`), the bulk media
+    /// job (`bulk-keep`), the history transfer (`import`), settings
     /// (theme), timers, and the account and protocol session records. Old
     /// data leaves the vault and its replicas at the vault's next
     /// compaction. Signal is not told: the user removes the old linked
@@ -2072,6 +2345,7 @@ where
         }
         let wiped = {
             let _keeping = self.inner.keep_lock.lock().await;
+            self.inner.kept_total.set(None);
             let session = self.inner.session.borrow().clone();
             match session {
                 Some(s) => s.receiver.wipe().await,
@@ -2146,7 +2420,37 @@ enum KeepWake {
     QueueEmpty,
     /// An incoming message queued attachments.
     Enqueued,
+    /// A bulk job was written ([`Client::load_media`]).
+    Bulk,
 }
+
+/// What one step of the bulk job did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BulkStep {
+    /// Nothing (more) to do now.
+    Idle,
+    /// An attachment was worked (or the job was stopped meanwhile).
+    Progressed,
+    /// Locked, the vault failed or the connection ended.
+    Stop,
+}
+
+/// How one attachment of the bulk job went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BulkOutcome {
+    Kept,
+    Failed,
+    /// Failed with `Gone` (expired or deleted on the CDN): its media index
+    /// entry is marked unavailable.
+    Gone,
+    /// A network failure: tried again on the next connection, counted as
+    /// failed after [`BULK_MAX_ATTEMPTS`].
+    Retry,
+}
+
+/// Network failures of one bulk job attachment (across connections) after
+/// which it counts as failed.
+const BULK_MAX_ATTEMPTS: u32 = 3;
 
 /// Feed provisioning-socket requests to a [`Provisioner`] until the
 /// primary's envelope arrives.
@@ -2498,7 +2802,8 @@ where
     ) -> Result<Option<Opened>, AttachmentFailure> {
         let store = self.store().map_err(|_| AttachmentFailure::NotFound)?;
         let id = attachment_id(msg_id, index);
-        let rec = kept::get_index(&store, &id)
+        // A damaged record is no copy: the CDN is tried (a keep rewrites it).
+        let rec = kept::get_index_lenient(&store, &id)
             .await
             .map_err(|_| AttachmentFailure::Network)?;
         let Some(KeptRecord::V1 {
@@ -2584,12 +2889,18 @@ where
         let id = attachment_id(msg_id, index);
         {
             let store = self.store().map_err(|_| KeepFailure::NotFound)?;
-            let existing = kept::get_index(&store, &id).await;
+            // A record that does not decode is no copy: rewritten.
+            let existing = store
+                .get_with(NS_KEPT_INDEX, &id, |b| Ok(KeptRecord::decode(b).ok()))
+                .await;
             if stop.is_set() {
                 return Err(KeepFailure::NotFound);
             }
-            if existing.map_err(|_| KeepFailure::Network)?.is_some() {
-                return Ok(());
+            match existing.map_err(|_| KeepFailure::Network)? {
+                Some(Some(_)) => return Ok(()),
+                // Its size is in the cached total: list again.
+                Some(None) => self.kept_total.set(None),
+                None => {}
             }
         }
         let result = self
@@ -2635,14 +2946,27 @@ where
         if declared > u64::from(MAX_ATTACHMENT_BYTES) {
             return Err(KeepFailure::TooLarge);
         }
-        {
-            let store = self.store().map_err(|_| KeepFailure::NotFound)?;
-            let total = kept::total_size(&store).await;
-            check()?;
-            let total = total.map_err(|_| KeepFailure::Network)?;
-            if total.saturating_add(declared) > self.kept_cap.get() {
-                return Err(KeepFailure::CapReached);
+        // The kept total of the other attachments. Damaged records of
+        // other attachments count at their declared size; this
+        // attachment's own (if damaged; then the cache was cleared) is
+        // rewritten. Listed only when the cache is unknown.
+        let total = match self.kept_total.get() {
+            Some(t) => t,
+            None => {
+                let store = self.store().map_err(|_| KeepFailure::NotFound)?;
+                let listed = kept::read_index(&store, Some(id)).await;
+                check()?;
+                let listed = listed.map_err(|_| KeepFailure::Network)?;
+                // Exact for all of the index only if `id` has no record.
+                if !listed.damaged.contains(id) && !listed.kept.contains(id) {
+                    self.kept_total.set(Some(listed.total));
+                }
+                listed.total
             }
+        };
+        check()?;
+        if total.saturating_add(declared) > self.kept_cap.get() {
+            return Err(KeepFailure::CapReached);
         }
         // No store handle is held during the download.
         let opened = unless_stopped(self.open(msg_id, index), cancel).await;
@@ -2680,9 +3004,12 @@ where
             sha256: Sha256::digest(bytes).into(),
             content_type: opened.content_type.clone(),
         };
+        let new_total = total.saturating_add(bytes.len() as u64);
         drop(opened);
         check()?;
         let rec = rec.encode().map_err(|_| KeepFailure::Network)?;
+        // Unknown until the record is committed.
+        self.kept_total.set(None);
         store
             .put_encoded(NS_KEPT_INDEX, id, &rec)
             .await
@@ -2699,7 +3026,9 @@ where
             }
         })
         .await
-        .map_err(|_| KeepFailure::Network)
+        .map_err(|_| KeepFailure::Network)?;
+        self.kept_total.set(Some(new_total));
+        Ok(())
     }
 
     /// See [`Client::unkeep_attachment`].
@@ -2713,7 +3042,9 @@ where
         let declared = u64::from(msg.attachments[i].size);
         let id = attachment_id(msg_id, index);
         let store = self.store().map_err(|_| KeepFailure::NotFound)?;
-        let rec = kept::get_index(&store, &id).await;
+        // A damaged record goes too (its chunks follow from the declared
+        // size).
+        let rec = kept::get_index_lenient(&store, &id).await;
         if stop.is_set() {
             return Err(KeepFailure::NotFound);
         }
@@ -2721,6 +3052,7 @@ where
             Some(KeptRecord::V1 { chunks, .. }) => chunks,
             None => 0,
         };
+        self.kept_total.set(None);
         // The index goes first: a crash after it leaves only chunks, which
         // the next keep or unkeep cleans up.
         store
@@ -2784,9 +3116,13 @@ where
         }
     }
 
-    /// The auto-keep queue of one connection: started by the first
-    /// `queueEmpty`, worked again on every later wake-up (a new `queueEmpty`
-    /// or an enqueue). Ends when the connection's wake-ups end.
+    /// The keep work of one connection: the auto-keep queue and the bulk
+    /// job ([`Client::load_media`]). Started by the first `queueEmpty`,
+    /// worked again on every later wake-up (a new `queueEmpty`, an enqueue,
+    /// a new bulk job). The auto-keep queue goes first; the bulk job is
+    /// worked one attachment at a time, and an enqueue that arrives
+    /// meanwhile is served before its next attachment. Ends when the
+    /// connection `ended` (or its wake-ups end).
     async fn keep_worker(
         self: &Rc<Self>,
         s: &Session<B>,
@@ -2797,15 +3133,246 @@ where
         let mut started = false;
         // `Network` failures of this connection: retried on the next one.
         let mut skip = HashSet::new();
-        while let Some(w) = wake.next().await {
+        // The bulk job (its id) that hit a network failure: resumed on the
+        // next connection. Another job (after a Stop and a new load) runs.
+        let mut bulk_paused: Option<u64> = None;
+        loop {
+            let Some(Some(w)) = unless_stopped(wake.next(), ended).await else {
+                return;
+            };
             started |= w == KeepWake::QueueEmpty;
             while let Ok(w) = wake.try_recv() {
                 started |= w == KeepWake::QueueEmpty;
             }
-            if started && !self.work_keep_queue(s, &mut skip, sink, ended).await {
-                return;
+            if !started {
+                continue;
+            }
+            let mut queue_due = true;
+            loop {
+                if queue_due && !self.work_keep_queue(s, &mut skip, sink, ended).await {
+                    return;
+                }
+                queue_due = false;
+                match self.work_bulk_step(sink, ended, &mut bulk_paused).await {
+                    BulkStep::Stop => return,
+                    BulkStep::Idle => break,
+                    BulkStep::Progressed => {
+                        while let Ok(w) = wake.try_recv() {
+                            queue_due |= w != KeepWake::Bulk;
+                        }
+                    }
+                }
             }
         }
+    }
+
+    /// Work the next attachment of the bulk job (see the module docs,
+    /// "Loading media from the history").
+    async fn work_bulk_step(
+        self: &Rc<Self>,
+        sink: &EventSink,
+        ended: &Signal,
+        paused: &mut Option<u64>,
+    ) -> BulkStep {
+        let stop = self.open_stop.borrow().clone();
+        if stop.is_set() || ended.is_set() {
+            return BulkStep::Stop;
+        }
+        // Read under the bulk lock, with the stop signal of this job: a
+        // Stop after this point fires `halt`.
+        let (job, cursor, halt) = {
+            let _b = self.bulk_lock.lock().await;
+            let Ok(store) = self.store() else {
+                return BulkStep::Stop;
+            };
+            let loaded = media::load_job(&store).await;
+            let halt = self.bulk_stop.borrow().clone();
+            match loaded {
+                Ok(Some((job, cursor))) => (job, cursor, halt),
+                // No job; or one that cannot be read (left alone until
+                // Stop or reset; a storage failure is retried on the next
+                // wake-up).
+                Ok(None) | Err(_) => return BulkStep::Idle,
+            }
+        };
+        // Paused by a network failure until the next connection.
+        if *paused == Some(job.job_id()) {
+            return BulkStep::Idle;
+        }
+        let Ok(next) = usize::try_from(cursor.next) else {
+            return BulkStep::Idle;
+        };
+        let Some(item) = job.items().get(next) else {
+            // Every item done (a commit was interrupted before the end).
+            return self.update_bulk(&job, cursor, None, sink).await;
+        };
+        let size = item.size;
+        let item_id = item.id.clone();
+        let outcome = match kept::parse_attachment_id(&item.id) {
+            None => BulkOutcome::Failed,
+            Some((msg_id, index)) => {
+                let r = self.keep_unless(msg_id, index, ended, &halt).await;
+                if stop.is_set() || ended.is_set() {
+                    return BulkStep::Stop;
+                }
+                if halt.is_set() {
+                    // Stopped: the job is gone, nothing is counted.
+                    return BulkStep::Progressed;
+                }
+                match r {
+                    Ok(()) => BulkOutcome::Kept,
+                    Err(KeepFailure::Network) => BulkOutcome::Retry,
+                    // Expired or deleted on the CDN: never offered again.
+                    Err(KeepFailure::Gone) => BulkOutcome::Gone,
+                    // Gone or expired, damaged, too large, unavailable, over
+                    // the cap, or its message was deleted meanwhile.
+                    Err(_) => BulkOutcome::Failed,
+                }
+            }
+        };
+        let step = self
+            .update_bulk(&job, cursor, Some((outcome, &item_id, size)), sink)
+            .await;
+        // Not counted as failed yet: tried again on the next connection.
+        if outcome == BulkOutcome::Retry
+            && step == BulkStep::Progressed
+            && cursor.attempts.saturating_add(1) < BULK_MAX_ATTEMPTS
+        {
+            *paused = Some(job.job_id());
+            return BulkStep::Idle;
+        }
+        step
+    }
+
+    /// [`Self::keep_with`], abandoned when `ended` or `halt` fires (its
+    /// cleanup runs as for a cancel).
+    async fn keep_unless(
+        self: &Rc<Self>,
+        msg_id: &str,
+        index: u32,
+        ended: &Signal,
+        halt: &Signal,
+    ) -> Result<(), KeepFailure> {
+        let cancel = Signal::default();
+        let keep = self.keep_with(msg_id, index, &cancel);
+        let relay = async {
+            {
+                let a = ended.wait();
+                let b = halt.wait();
+                pin_mut!(a, b);
+                select(a, b).await;
+            }
+            cancel.fire();
+            futures::future::pending::<Result<(), KeepFailure>>().await
+        };
+        pin_mut!(keep, relay);
+        match select(keep, relay).await {
+            Either::Left((r, _)) | Either::Right((r, _)) => r,
+        }
+    }
+
+    /// Count `done` (an outcome and the item's size; `None`: nothing new)
+    /// into the job's cursor and commit it, or, once every item is done,
+    /// delete the job and emit [`Event::MediaLoadDone`]. Nothing happens
+    /// when the job was stopped or replaced meanwhile.
+    async fn update_bulk(
+        &self,
+        job: &BulkJob,
+        mut c: BulkCursor,
+        done: Option<(BulkOutcome, &str, u64)>,
+        sink: &EventSink,
+    ) -> BulkStep {
+        let s = self.session.borrow().clone();
+        let Some(s) = s else {
+            return BulkStep::Stop;
+        };
+        let _b = self.bulk_lock.lock().await;
+        // Still this job? (Stop deletes the cursor with the job; a new job
+        // has another id.)
+        match media::load_job(&s.store).await {
+            Ok(Some((j, _))) if j.job_id() == job.job_id() => {}
+            Ok(_) => return BulkStep::Progressed,
+            Err(_) => return BulkStep::Stop,
+        }
+        let total = u32::try_from(job.items().len()).unwrap_or(u32::MAX);
+        let mut gone: Option<&str> = None;
+        if let Some((outcome, id, size)) = done {
+            let advance = match outcome {
+                BulkOutcome::Kept => {
+                    c.kept = c.kept.saturating_add(1);
+                    true
+                }
+                BulkOutcome::Failed => {
+                    c.failed = c.failed.saturating_add(1);
+                    true
+                }
+                BulkOutcome::Gone => {
+                    c.failed = c.failed.saturating_add(1);
+                    gone = Some(id);
+                    true
+                }
+                BulkOutcome::Retry => {
+                    c.attempts = c.attempts.saturating_add(1);
+                    if c.attempts >= BULK_MAX_ATTEMPTS {
+                        c.failed = c.failed.saturating_add(1);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if advance {
+                c.next = c.next.saturating_add(1);
+                c.bytes_done = c.bytes_done.saturating_add(size);
+                c.attempts = 0;
+            }
+        }
+        let finished = c.next >= total;
+        let staged = async {
+            let _p = s.receiver.persist_lock().lock().await;
+            if s.receiver.is_wiped() {
+                return Err(locked());
+            }
+            // A gone attachment's index entry: no longer available (in the
+            // cursor's commit; an entry deleted with its message stays
+            // deleted).
+            if let Some(id) = gone
+                && let Some(media::MediaEntry::V1 {
+                    upload_ts, size, ..
+                }) = media::get_entry(&s.store, id).await?
+            {
+                let e = media::MediaEntry::V1 {
+                    upload_ts,
+                    size,
+                    available: false,
+                };
+                s.store
+                    .put_encoded(media::NS_MEDIA, id, &e.encode()?)
+                    .await?;
+            }
+            if finished {
+                media::delete_job(&s.store).await
+            } else {
+                s.store
+                    .put_encoded(media::NS_BULK, media::K_CURSOR, &c.encode()?)
+                    .await
+            }
+        };
+        if staged.await.is_err() || s.receiver.commit().await.is_err() {
+            return BulkStep::Stop;
+        }
+        emit(sink, &BulkProgress::of(job, &c).event());
+        if finished {
+            emit(
+                sink,
+                &Event::MediaLoadDone {
+                    kept: c.kept,
+                    failed: c.failed,
+                },
+            );
+            return BulkStep::Idle;
+        }
+        BulkStep::Progressed
     }
 
     /// Keep queued attachments one at a time until none is left to try.
@@ -2905,7 +3472,12 @@ where
             let Some(now) = self.server_offset_ms.fresh_now_ms(self.clock.now_ms()) else {
                 return Ok(false);
             };
-            expiry::sweep_with(&s.store, now, self.kept_chunk.get()).await?
+            let swept = expiry::sweep_with(&s.store, now, self.kept_chunk.get()).await;
+            // Kept media of deleted messages may have gone.
+            if swept.as_ref().map_or(true, |w| !w.is_empty()) {
+                self.kept_total.set(None);
+            }
+            swept?
         };
         if swept.is_empty() {
             return Ok(true);
@@ -3575,6 +4147,8 @@ where
             Some(Ok(c)) => c,
         };
         self.connections.bump();
+        // Another session of this vault may have kept or unkept meanwhile.
+        self.kept_total.set(None);
         let Some(incoming) = chat.incoming() else {
             return Conn::Dropped { connected: true };
         };
@@ -3591,11 +4165,14 @@ where
         // up the reconnect.
         let served = Signal::default();
         let (wake_tx, wake_rx) = mpsc::unbounded();
+        *self.keep_wake.borrow_mut() = Some(wake_tx.clone());
         let tasks = async {
             futures::future::join5(
                 self.after_connect(s, &chat),
                 async {
                     self.serve(s, &chat, incoming, sink, wake_tx).await;
+                    // The worker's wake-ups end with this connection.
+                    *self.keep_wake.borrow_mut() = None;
                     served.fire();
                 },
                 self.keep_worker(s, wake_rx, sink, &served),
