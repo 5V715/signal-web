@@ -50,4 +50,52 @@ mod tests {
             "storage error: disk"
         );
     }
+
+    /// Generated protobuf types print no content in `Debug` (`build.rs`
+    /// `redact_debug`): not message bodies, names, numbers, keys or bytes.
+    #[test]
+    fn proto_debug_is_redacted() {
+        use crate::backup::proto as bp;
+        use crate::provision::proto as sp;
+        let dm = sp::DataMessage {
+            body: Some("secret body".into()),
+            profile_key: Some(vec![0xab; 32]),
+            expire_timer: Some(4242),
+            ..Default::default()
+        };
+        let content = sp::Content {
+            content: Some(sp::content::Content::DataMessage(dm.clone())),
+            ..Default::default()
+        };
+        let frame = bp::Frame {
+            item: Some(bp::frame::Item::Recipient(bp::Recipient {
+                id: 7,
+                destination: Some(bp::recipient::Destination::Contact(bp::Contact {
+                    e164: Some(4_930_123_456),
+                    profile_given_name: Some("Secret Name".into()),
+                    ..Default::default()
+                })),
+            })),
+        };
+        let ws = crate::chat::proto::WebSocketMessage {
+            request: Some(crate::chat::proto::WebSocketRequestMessage {
+                path: Some("/secret/path".into()),
+                body: Some(b"secret bytes".to_vec()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let all = format!(
+            "{dm:?} {dm:#?} {content:?} {frame:?} {frame:#?} {:?} {ws:?}",
+            frame.item
+        );
+        for secret in ["secret", "Secret", "4242", "4930123456", "171", "ab"] {
+            assert!(!all.contains(secret), "{secret} in {all}");
+        }
+        assert_eq!(format!("{dm:?}"), "DataMessage { .. }");
+        assert_eq!(format!("{frame:?}"), "Frame { .. }");
+        assert_eq!(format!("{:?}", frame.item), "Some(Item { .. })");
+        // Enumerations keep their variant names (no content).
+        assert_eq!(format!("{:?}", sp::envelope::Type::Unknown), "UNKNOWN");
+    }
 }

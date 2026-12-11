@@ -772,8 +772,9 @@ pub fn decode_conversation(bytes: &[u8]) -> Result<Conversation, CoreError> {
 /// Strings are bounded ([`crate::names::bound`]) by whoever writes them.
 ///
 /// No `Serialize` (only [`encode_contact`]); the profile key is zeroized on
-/// drop (same caveats as [`AttachmentRef`]) and redacted in `Debug`.
-/// `Drop` rules out struct-update syntax: start from `default()` and assign.
+/// drop (same caveats as [`AttachmentRef`]). `Debug` shows only which fields
+/// are set (no names, number or key). `Drop` rules out struct-update
+/// syntax: start from `default()` and assign.
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct ContactNames {
     pub nickname_given: Option<String>,
@@ -794,20 +795,24 @@ impl Drop for ContactNames {
     }
 }
 
+/// `Some("<redacted>")` / `None`: whether a field is set, never its value.
+fn presence<T>(v: &Option<T>) -> Option<&'static str> {
+    v.as_ref().map(|_| "<redacted>")
+}
+
+/// Names, phone number and profile key are redacted: only which fields are
+/// set shows.
 impl fmt::Debug for ContactNames {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ContactNames")
-            .field("nickname_given", &self.nickname_given)
-            .field("nickname_family", &self.nickname_family)
-            .field("system_given", &self.system_given)
-            .field("system_family", &self.system_family)
-            .field("profile_given", &self.profile_given)
-            .field("profile_family", &self.profile_family)
-            .field("e164", &self.e164)
-            .field(
-                "profile_key",
-                &self.profile_key.as_ref().map(|_| "<redacted>"),
-            )
+            .field("nickname_given", &presence(&self.nickname_given))
+            .field("nickname_family", &presence(&self.nickname_family))
+            .field("system_given", &presence(&self.system_given))
+            .field("system_family", &presence(&self.system_family))
+            .field("profile_given", &presence(&self.profile_given))
+            .field("profile_family", &presence(&self.profile_family))
+            .field("e164", &presence(&self.e164))
+            .field("profile_key", &presence(&self.profile_key))
             .finish()
     }
 }
@@ -816,7 +821,8 @@ impl fmt::Debug for ContactNames {
 /// `g:` + hex(SHA-256(master key)); record `V1`, no legacy layout).
 ///
 /// No `Serialize` (only [`encode_group`]); the master key is zeroized on
-/// drop (same caveats as [`AttachmentRef`]) and redacted in `Debug`.
+/// drop (same caveats as [`AttachmentRef`]); key and title are redacted in
+/// `Debug`.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct GroupInfo {
     pub title: Option<String>,
@@ -832,7 +838,7 @@ impl Drop for GroupInfo {
 impl fmt::Debug for GroupInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GroupInfo")
-            .field("title", &self.title)
+            .field("title", &presence(&self.title))
             .field("master_key", &"<redacted>")
             .finish()
     }
@@ -1447,6 +1453,30 @@ mod tests {
         let dbg = format!("{:?}", contact());
         assert!(dbg.contains("profile_key: Some(\"<redacted>\")"), "{dbg}");
         assert!(!dbg.contains("156"), "{dbg}");
+    }
+
+    #[test]
+    fn name_records_debug_hides_names_and_numbers() {
+        let mut c = contact();
+        c.nickname_family = Some("Fam".into());
+        c.profile_family = Some("File".into());
+        let dbg = format!("{c:?} {c:#?}");
+        for secret in ["Nick", "Fam", "Sys", "Tem", "Pro", "File", "4930123456"] {
+            assert!(!dbg.contains(secret), "{secret} in {dbg}");
+        }
+        // Presence stays visible; absent fields stay `None`.
+        assert!(dbg.contains("e164: Some(\"<redacted>\")"), "{dbg}");
+        let empty = format!("{:?}", ContactNames::default());
+        assert!(empty.contains("nickname_given: None"), "{empty}");
+        assert!(!empty.contains("redacted"), "{empty}");
+
+        let g = GroupInfo {
+            title: Some("Secret Team".into()),
+            master_key: [3; 32],
+        };
+        let dbg = format!("{g:?}");
+        assert!(!dbg.contains("Secret"), "{dbg}");
+        assert!(dbg.contains("title: Some(\"<redacted>\")"), "{dbg}");
     }
 
     #[test]
