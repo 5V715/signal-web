@@ -12,6 +12,7 @@ import {
   type BuildRefusal, type Notice, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
+import { formatSize } from "./bytes.js";
 
 export interface WorkerPort {
   post(cmd: ShellCommand): void;
@@ -70,13 +71,6 @@ export function confirmableUrl(raw: string): URL | null {
 export const MAX_ATTACHMENTS_IN_FLIGHT = 4;
 /** How long a save's blob URL lives after the click (Firefox and Safari need a moment). */
 export const SAVE_REVOKE_MS = 1000;
-
-/** A byte count as short text for the save dialog. */
-export function formatSize(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-}
 
 /** Longest saved file name (code points). */
 export const MAX_FILE_NAME = 120;
@@ -623,6 +617,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       case "historyAction":
         if (e.ok) historyPhase = null;
+        renderer?.post(e);
+        return;
+      case "historyHalted":
+        // Nothing runs any more in this session: no skip to forward.
+        historyPhase = null;
         renderer?.post(e);
         return;
       case "conversations":

@@ -66,7 +66,11 @@ const HISTORY_NOTES = {
   skipFailed: "History could not be skipped. Try again.",
   stopFailed: "History could not be stopped. Try again.",
   stopped: "History import stopped. It continues next time you unlock.",
+  halted: "History could not be skipped: the download had already begun. It continues next time you unlock.",
 } as const;
+
+/** Notes for a transfer that ended in this session and resumes at the next unlock (Dismiss shown). */
+const PAUSED_NOTES: ReadonlySet<string> = new Set([HISTORY_NOTES.stopped, HISTORY_NOTES.halted]);
 
 const tileKey = (msgId: string, index: number): string => `${index}:${msgId}`;
 
@@ -626,16 +630,16 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         nodes.push(stop);
       }
     }
-    if (st.historyNote !== null && !(st.historyNote === HISTORY_NOTES.stopped && st.historyDismissed)) {
+    if (st.historyNote !== null && !(PAUSED_NOTES.has(st.historyNote) && st.historyDismissed)) {
       nodes.push(el("p", "history-note", st.historyNote, doc));
     }
-    const done = (h !== null && finished) || st.historyNote === HISTORY_NOTES.stopped;
+    const done = (h !== null && finished) || (st.historyNote !== null && PAUSED_NOTES.has(st.historyNote));
     if (nodes.length > 0 && done && !st.historyDismissed) {
       const dismiss = el("button", "secondary small", "Dismiss", doc);
       dismiss.setAttribute("type", "button");
       dismiss.addEventListener("click", () => {
         st.historyDismissed = true;
-        if (st.historyNote === HISTORY_NOTES.stopped) st.historyNote = null;
+        if (st.historyNote !== null && PAUSED_NOTES.has(st.historyNote)) st.historyNote = null;
         refreshHistory();
       });
       nodes.push(dismiss);
@@ -1036,6 +1040,18 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         } else {
           st.historyNote = u.action === "skip" ? HISTORY_NOTES.skipFailed : HISTORY_NOTES.stopFailed;
         }
+        refreshHistory();
+        return;
+      }
+      case "historyHalted": {
+        // The transfer of this session ended unfinished (a refused skip after the
+        // download began): no stale phase with a Stop button for a job that is gone.
+        stopCountdown();
+        st.historyBusy = "none";
+        st.historyHalted = true;
+        st.history = null;
+        st.historyDismissed = false;
+        st.historyNote = HISTORY_NOTES.halted;
         refreshHistory();
         return;
       }

@@ -39,8 +39,10 @@
 //! still has a key and `import/requested` (written at link time) exists →
 //! wait for the archive (`transfer_archive` long polls on a separate
 //! authenticated socket, up to 1 h of Signal server time, never the browser
-//! clock; any failure past that deadline counts as no history); a key
-//! without that marker is stale and silently deleted.
+//! clock; the start is kept in the marker, so a restarted wait keeps its
+//! deadline; any failure past that deadline counts as no history); a key
+//! without that marker, or with an unreadable one, is stale and silently
+//! deleted.
 //! On an archive, save `import/state` and
 //! commit it, then download. The archive is held in worker memory only
 //! (capped at [`MAX_ARCHIVE_BYTES`]), its MAC verified, then handed to the
@@ -56,7 +58,14 @@
 //! ([`crate::backup::state::clear_state`]); network and storage failures
 //! keep them and pause the job (`failed` without a detail): it runs again
 //! after the next reconnect (or `HISTORY_RETRY_MS`) in this session, unless
-//! [`Client::stop_history`] stopped it, and in any later session. Progress:
+//! [`Client::stop_history`] stopped it, and in any later session (other
+//! errors, vault or socket protocol errors included, pause it the same
+//! way). A wait rejected for good (`TransferOutcome::Rejected`: a permanent
+//! 4xx from `transfer_archive`, a malformed locator) keeps them too, but is
+//! not retried in this session before `HISTORY_REJECTED_RETRY_MS` (1 h).
+//! That gate lives in memory only: a reload or a new session polls once
+//! right away (and is gated again if rejected again); the persisted
+//! server-time deadline still ends the wait. Progress:
 //! [`Event::HistoryProgress`] and [`Client::history_status`].
 //!
 //! The post-link sync requests (contacts, configuration, blocked, and keys
@@ -156,7 +165,8 @@ use crate::attachment::{
 };
 use crate::backup::import::{self, ImportVault};
 use crate::backup::state::{
-    ImportState, clear_state, is_requested, load_state, mark_requested, save_state,
+    HistoryMarker, ImportState, clear_state, load_marker, load_state, mark_requested,
+    mark_wait_started, save_state,
 };
 use crate::backup::transfer::{TransferOutcome, WAIT_MS, wait_for_archive};
 use crate::backup::{FrameIter, MAX_ARCHIVE_BYTES, derive_keys, verify_archive_yielding};
@@ -171,13 +181,14 @@ use crate::kept::{
 };
 use crate::model::{
     AttachmentRef, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
-    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView, ThemeMode, ThemeRecord,
+    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView, ReadSyncEntry, ReadSyncQueue, ThemeMode,
+    ThemeRecord,
 };
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
 use crate::receive::{
     Receiver, find_message, get_conversation, list_messages, list_titled_conversations, titled,
 };
-use crate::send::{Requester, Sender};
+use crate::send::{MAX_READS_PER_SYNC, Requester, Sender};
 use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
 use async_trait::async_trait;
@@ -190,7 +201,8 @@ use libsignal_protocol::{
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+// sha2 0.11 with `zeroize`: the hash state over kept plaintext is wiped on drop.
+use sha2_011::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -216,6 +228,17 @@ const QUEUE_EMPTY: &str = r#"{"type":"queueEmpty"}"#;
 pub(crate) const NS: &str = "client";
 pub(crate) const K_ACCOUNT: &str = "account";
 const K_SYNC_PENDING: &str = "sync-pending";
+/// Read syncs still to send ([`ReadSyncQueue`]).
+const K_READ_SYNC: &str = "read-sync";
+/// First retry of a failed read sync; doubles per failure up to
+/// [`READ_SYNC_RETRY_MAX_MS`]. A new connection, or newly queued reads,
+/// try at once.
+const READ_SYNC_RETRY_MIN_MS: u64 = 5_000;
+const READ_SYNC_RETRY_MAX_MS: u64 = 5 * 60_000;
+/// Permanent failures in a row (HTTP 4xx other than 408/429, or errors
+/// other than network or storage errors) after which a chunk of read syncs
+/// is dropped ([`Client::read_syncs_given_up`]).
+const READ_SYNC_MAX_ATTEMPTS: u32 = 5;
 /// UI settings in the encrypted store (no secrets, but only ever in the vault).
 const NS_SETTINGS: &str = "settings";
 /// [`ThemeRecord`].
@@ -633,6 +656,13 @@ struct Session<B: KvBackend + Clone> {
     upload_locks: [futures::lock::Mutex<()>; 2],
     /// [`Event::KeepCapReached`] was emitted in this session.
     cap_noticed: Cell<bool>,
+    /// Serializes changes to the pending read syncs (`client/read-sync`):
+    /// from reading the record to its commit.
+    read_sync_lock: futures::lock::Mutex<()>,
+    /// The head chunk of read syncs that keeps failing permanently (its
+    /// first entry) and its failures in a row, for the whole session (a
+    /// reconnect does not reset it).
+    read_sync_strikes: Cell<Option<(ReadSyncEntry, u32)>>,
 }
 
 impl<B: KvBackend + Clone> Session<B> {
@@ -687,6 +717,8 @@ impl<B: KvBackend + Clone> Session<B> {
             sender,
             upload_locks: Default::default(),
             cap_noticed: Cell::new(false),
+            read_sync_lock: futures::lock::Mutex::new(()),
+            read_sync_strikes: Cell::new(None),
         })
     }
 
@@ -837,6 +869,13 @@ enum HistoryEnd {
     /// Network or storage trouble: the vault state stays; the job runs
     /// again after the next reconnect (or [`HISTORY_RETRY_MS`]).
     Paused,
+    /// The wait was rejected for good ([`TransferOutcome::Rejected`]: a
+    /// permanent 4xx from `transfer_archive`, a malformed locator): the
+    /// vault state stays; the job runs again after
+    /// [`HISTORY_REJECTED_RETRY_MS`] only, not on a reconnect. Every other
+    /// error, protocol errors of the vault or the socket included, is
+    /// [`HistoryEnd::Paused`].
+    Rejected,
     /// The user stopped it ([`Client::stop_history`]): not again this session.
     Stopped,
 }
@@ -880,6 +919,13 @@ impl Pulse {
 /// next reconnect, or after this long while the connection stays up (e.g.
 /// the CDN failed but the chat connection did not).
 const HISTORY_RETRY_MS: u64 = 5 * 60_000;
+
+/// A history job whose wait was rejected ([`HistoryEnd::Rejected`]) runs
+/// again after this long in the same session (reconnects do not shorten
+/// it). By then the wait's own deadline has normally passed. The gate is
+/// held in memory only: a reload or a new session polls again at once
+/// (once; the persisted deadline still bounds the wait).
+const HISTORY_REJECTED_RETRY_MS: u64 = 3_600_000;
 
 /// Archive download attempts per job on network failures (then the job
 /// pauses: it runs again after a reconnect, see [`HistoryEnd::Paused`]).
@@ -979,9 +1025,7 @@ where
     }
     async fn after_batch(&self, touched: &[String], last: bool) {
         // Show the batch's conversations now, not at the next unlock.
-        self.inner
-            .report_imported(&self.session.store, touched)
-            .await;
+        self.inner.report_imported(self.session, touched).await;
         // Throttled by server time (no fresh time: the sweep would not run
         // anyway); the connection's own sweeper runs meanwhile.
         let Some(now) = self
@@ -1012,6 +1056,10 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     session: RefCell<Option<Rc<Session<B>>>>,
     chat: SharedChat,
     sink: RefCell<Option<EventSink>>,
+    /// `ConversationUpdated` events skipped because a stored record (the
+    /// conversation or its name record) could not be read: a count only,
+    /// never content ([`Client::title_read_failures`]).
+    title_failures: Cell<u64>,
     running: RefCell<Option<Running>>,
     /// Set while [`Client::start_linking`] runs; fired by `lock()` (and by
     /// dropping the last handle) to abandon the link.
@@ -1056,6 +1104,12 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     history_halt: RefCell<Rc<Signal>>,
     /// Established chat connections (a paused history job waits for one).
     connections: Pulse,
+    /// Bumped when read syncs were queued: the read sync worker tries at once.
+    read_sync_wake: Pulse,
+    /// Read syncs dropped because the queue was full ([`Client::read_syncs_dropped_full`]).
+    read_syncs_dropped_full: Cell<u64>,
+    /// Read syncs dropped after repeated failures ([`Client::read_syncs_given_up`]).
+    read_syncs_given_up: Cell<u64>,
     /// Signal server time from the chat connection (history import expiry
     /// now; the timer sweep later).
     server_offset_ms: Rc<ServerTime>,
@@ -1205,6 +1259,47 @@ impl Drop for FireOnDrop {
     }
 }
 
+/// The pending read syncs; none stored: empty. A record that does not
+/// decode is dropped (read as empty, replaced by the next write): those
+/// syncs are lost, the reads themselves are not.
+async fn load_read_syncs<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<ReadSyncQueue, CoreError> {
+    match store.get_with(NS, K_READ_SYNC, ReadSyncQueue::decode).await {
+        Ok(q) => Ok(q.unwrap_or_default()),
+        Err(CoreError::Decode(_)) => Ok(ReadSyncQueue::default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`store_read_syncs`] unless the store was wiped (unlinked): checked and
+/// written under the persist lock, which [`Receiver::wipe`] takes, so the
+/// record never lands in a cleared store. The caller holds the commit gate
+/// and the read sync lock (taken before the persist lock) and commits.
+async fn store_read_syncs_unless_wiped<B: KvBackend + Clone>(
+    s: &Session<B>,
+    q: &ReadSyncQueue,
+) -> Result<(), CoreError> {
+    let _p = s.receiver.persist_lock().lock().await;
+    if s.receiver.is_wiped() {
+        return Err(CoreError::Storage("store wiped (unlinked)".into()));
+    }
+    store_read_syncs(&s.store, q).await
+}
+
+/// Stage `q` as the pending read syncs (deleted when empty); the caller
+/// commits.
+async fn store_read_syncs<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    q: &ReadSyncQueue,
+) -> Result<(), CoreError> {
+    if q.entries.is_empty() {
+        store.delete(NS, K_READ_SYNC).await
+    } else {
+        store.put_encoded(NS, K_READ_SYNC, &q.encode()?).await
+    }
+}
+
 fn emit(sink: &EventSink, e: &Event) {
     sink(serde_json::to_string(e).expect("events serialize"));
 }
@@ -1313,6 +1408,7 @@ where
             session: RefCell::new(None),
             chat: SharedChat::default(),
             sink: RefCell::new(None),
+            title_failures: Cell::new(0),
             running: RefCell::new(None),
             link_stop: RefCell::new(None),
             pair: RefCell::new(None),
@@ -1328,6 +1424,9 @@ where
             history_no_key: Cell::new(false),
             history_halt: RefCell::default(),
             connections: Pulse::default(),
+            read_sync_wake: Pulse::default(),
+            read_syncs_dropped_full: Cell::new(0),
+            read_syncs_given_up: Cell::new(0),
             server_offset_ms: Rc::default(),
             #[cfg(test)]
             roots: RefCell::new(None),
@@ -1567,10 +1666,11 @@ where
             let halt = inner.history_halt.borrow().clone();
             let history = async {
                 loop {
-                    if inner.history(&session).await != HistoryEnd::Paused {
-                        break;
+                    match inner.history(&session).await {
+                        HistoryEnd::Paused => inner.history_retry_wait(&halt).await,
+                        HistoryEnd::Rejected => inner.history_rejected_wait(&halt).await,
+                        HistoryEnd::Over | HistoryEnd::Stopped => break,
                     }
-                    inner.history_retry_wait(&halt).await;
                     if halt.is_set() {
                         break;
                     }
@@ -1581,6 +1681,29 @@ where
             select(run, history).await;
         }
         .boxed_local())
+    }
+
+    /// How many conversation updates were not shown in this client's
+    /// lifetime because a stored record could not be read (storage
+    /// failures while titling after an import batch or an auto-keep
+    /// change). Content-free: a count, nothing is logged.
+    pub fn title_read_failures(&self) -> u64 {
+        self.inner.title_failures.get()
+    }
+
+    /// Read syncs dropped in this client's lifetime because the queue was
+    /// full ([`crate::model::MAX_PENDING_READ_SYNCS`]; the oldest go).
+    /// Content-free: a count, nothing is logged.
+    pub fn read_syncs_dropped_full(&self) -> u64 {
+        self.inner.read_syncs_dropped_full.get()
+    }
+
+    /// Read syncs dropped in this client's lifetime after their message
+    /// failed [`READ_SYNC_MAX_ATTEMPTS`] times in a row permanently (an HTTP
+    /// 4xx other than 408/429, or an error that is neither a network nor a
+    /// storage error). Content-free.
+    pub fn read_syncs_given_up(&self) -> u64 {
+        self.inner.read_syncs_given_up.get()
     }
 
     /// Whether a history transfer runs now, and its last progress in this
@@ -1763,12 +1886,18 @@ where
             .await
             .map_err(|_| KeepFailure::Network)?;
         // The title the UI sees; reading it cannot undo the committed change.
+        // If its name record cannot be read (a storage failure), the change
+        // stands and is reported as done; only the event is skipped (never
+        // a fallback title).
         let conv = match self.store() {
-            Ok(store) => titled(&store, conv).await,
-            Err(_) => conv,
+            Ok(store) => titled(&store, conv).await.ok(),
+            Err(_) => Some(conv),
         };
+        if conv.is_none() {
+            self.inner.count_title_failure();
+        }
         let sink = self.inner.sink.borrow().clone();
-        if let Some(sink) = sink {
+        if let (Some(sink), Some(conv)) = (sink, conv) {
             emit(&sink, &Event::ConversationUpdated { conversation: conv });
         }
         Ok(())
@@ -1863,28 +1992,57 @@ where
     /// to the `connect` sink. Then our own devices get a read sync
     /// ([`Sender::send_read_sync`]: author and sent timestamp of each), so
     /// the phone starts the same timers. No read receipt goes to the
-    /// senders. `Ok` also when nothing was unread. A failed read sync is
-    /// not an error: the messages stay read here (like a failed sync
-    /// transcript of a send).
+    /// senders. `Ok` also when nothing was unread. The read syncs are
+    /// queued in the vault (`client/read-sync`, [`ReadSyncQueue`]) in the
+    /// same commit as the read marks, and sent by the connection's read
+    /// sync worker, which retries failures with backoff and on every
+    /// reconnect until they went out (a repeated read sync is harmless:
+    /// Signal's read syncs are idempotent). A failed read sync is not an
+    /// error here: the messages stay read.
     pub async fn mark_conversation_read(&self, conv_id: &str) -> Result<(), CoreError> {
         let session = self.session()?;
         let local_now = self.inner.clock.now_ms();
         let now = self.inner.server_offset_ms.fresh_now_ms(local_now);
-        let (events, reads) = session
-            .receiver
-            .mark_conversation_read_here(conv_id, now)
-            .await?;
-        if events.is_empty() {
-            return Ok(());
-        }
-        session.receiver.commit().await?;
+        let events = {
+            // The read marks and their queued read syncs land in one commit:
+            // no other commit can start between them (commit gate, then the
+            // read sync lock, then the persist lock inside
+            // `mark_conversation_read_here`). The queue is read before any
+            // mark is staged, so a failed read leaves nothing behind for the
+            // next commit.
+            let _gate = session.receiver.commit_gate().lock().await;
+            let _queue = session.read_sync_lock.lock().await;
+            let mut q = load_read_syncs(&session.store).await?;
+            let (events, reads) = session
+                .receiver
+                .mark_conversation_read_here(conv_id, now)
+                .await?;
+            if events.is_empty() {
+                return Ok(());
+            }
+            // Only ACI authors get a read sync (`send_read_sync` skips others).
+            let dropped = q.push(reads.into_iter().filter_map(|(author, ts)| {
+                Aci::parse_from_service_id_string(&author)?;
+                Some(ReadSyncEntry { author, ts })
+            }));
+            store_read_syncs_unless_wiped(&session, &q).await?;
+            // `Receiver::commit` with the gate already held.
+            session.store.flush().await?;
+            self.inner.read_syncs_dropped_full.set(
+                self.inner
+                    .read_syncs_dropped_full
+                    .get()
+                    .saturating_add(dropped as u64),
+            );
+            events
+        };
         let sink = self.inner.sink.borrow().clone();
         if let Some(sink) = sink {
             for e in &events {
                 emit(&sink, e);
             }
         }
-        let _ = session.sender.send_read_sync(&reads, local_now).await;
+        self.inner.read_sync_wake.bump();
         Ok(())
     }
 
@@ -2772,6 +2930,11 @@ where
                 emit(&sink, e);
             }
         }
+        // A title that could not be read: reported only now, after the
+        // committed removals' events are out.
+        if let Some(e) = swept.title_error {
+            return Err(e);
+        }
         Ok(true)
     }
 
@@ -2795,26 +2958,142 @@ where
         }
     }
 
+    /// Send the queued read syncs while the connection is up (`ended` not
+    /// fired): at once when it starts and whenever reads are queued; after
+    /// a failure again after [`READ_SYNC_RETRY_MIN_MS`], doubling up to
+    /// [`READ_SYNC_RETRY_MAX_MS`].
+    async fn read_sync_worker(&self, s: &Session<B>, ended: &Signal) {
+        let mut failures = 0u32;
+        loop {
+            let seen = self.read_sync_wake.count();
+            // Reads queued while this ran bumped the wake: tried again at once.
+            let retry_ms = match self.flush_read_syncs(s).await {
+                Ok(()) => {
+                    failures = 0;
+                    None
+                }
+                Err(_) => {
+                    let ms =
+                        (READ_SYNC_RETRY_MIN_MS << failures.min(10)).min(READ_SYNC_RETRY_MAX_MS);
+                    failures = failures.saturating_add(1);
+                    Some(ms)
+                }
+            };
+            let woken = self.read_sync_wake.after(seen);
+            let later = async {
+                match retry_ms {
+                    Some(ms) => self.clock.sleep_ms(ms).await,
+                    None => futures::future::pending::<()>().await,
+                }
+            };
+            pin_mut!(woken, later);
+            if unless_stopped(select(woken, later), ended).await.is_none() {
+                return;
+            }
+        }
+    }
+
+    /// Send the queued read syncs, [`MAX_READS_PER_SYNC`] per message, oldest
+    /// first; each sent chunk leaves the queue (committed). Stops at the
+    /// first failure (its entries stay queued). A chunk that failed
+    /// [`READ_SYNC_MAX_ATTEMPTS`] times in a row permanently (an HTTP 4xx
+    /// other than 408/429, or an error that is neither a network nor a
+    /// storage error; see [`crate::send::ReadSyncFailure::is_permanent`]) is
+    /// dropped and counted
+    /// ([`Client::read_syncs_given_up`]), so it cannot block the queue. The
+    /// strikes are counted per session (`Session::read_sync_strikes`), across
+    /// reconnects.
+    async fn flush_read_syncs(&self, s: &Session<B>) -> Result<(), CoreError> {
+        let head = &s.read_sync_strikes;
+        let pending = {
+            let _queue = s.read_sync_lock.lock().await;
+            load_read_syncs(&s.store).await?.entries
+        };
+        for chunk in pending.chunks(MAX_READS_PER_SYNC) {
+            let reads: Vec<(String, u64)> =
+                chunk.iter().map(|e| (e.author.clone(), e.ts)).collect();
+            match s
+                .sender
+                .send_read_sync_reporting(&reads, self.clock.now_ms())
+                .await
+            {
+                Ok(()) => head.set(None),
+                Err(f) if !f.is_permanent() => return Err(f.error),
+                Err(f) => {
+                    let e = f.error;
+                    let first = &chunk[0];
+                    let n = match head.take() {
+                        Some((f, n)) if &f == first => n + 1,
+                        _ => 1,
+                    };
+                    if n < READ_SYNC_MAX_ATTEMPTS {
+                        head.set(Some((first.clone(), n)));
+                        return Err(e);
+                    }
+                    self.read_syncs_given_up.set(
+                        self.read_syncs_given_up
+                            .get()
+                            .saturating_add(chunk.len() as u64),
+                    );
+                }
+            }
+            // Gate before the read sync lock (as in `mark_conversation_read`).
+            let _gate = s.receiver.commit_gate().lock().await;
+            let _queue = s.read_sync_lock.lock().await;
+            let mut q = load_read_syncs(&s.store).await?;
+            q.remove(chunk);
+            store_read_syncs_unless_wiped(s, &q).await?;
+            // `Receiver::commit` with the gate already held.
+            s.store.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Count one conversation update not shown for a read failure
+    /// ([`Client::title_read_failures`]).
+    fn count_title_failure(&self) {
+        self.title_failures
+            .set(self.title_failures.get().saturating_add(1));
+    }
+
     /// Emit [`Event::ConversationUpdated`] (titled) for each conversation an
     /// import batch touched that exists, then one [`Event::HistoryImported`]
-    /// naming them. Called after the batch's commit.
-    async fn report_imported(&self, store: &EncryptedStore<B>, touched: &[String]) {
+    /// naming them. Called after the batch's commit. All are read first and
+    /// then emitted back to back (no await in between), so the UI sees the
+    /// batch's updates together and can post them as one.
+    async fn report_imported(&self, s: &Session<B>, touched: &[String]) {
+        let store = &s.store;
         let sink = self.sink.borrow().clone();
         let Some(sink) = sink else {
             return;
         };
+        // Held from the first read to the last emit: a live update of one of
+        // these conversations (written under this lock) lands before the
+        // reads or after the emits, never between, so the last update the UI
+        // sees for each is the newest. Never held across a commit; no commit
+        // gate is taken while holding it.
+        let _p = s.receiver.persist_lock().lock().await;
         let mut shown = Vec::with_capacity(touched.len());
+        let mut updated = Vec::with_capacity(touched.len());
         for id in touched {
-            // Unreadable or missing (a contact without a chat): nothing to show.
-            if let Ok(Some(c)) = get_conversation(store, id).await {
-                emit(
-                    &sink,
-                    &Event::ConversationUpdated {
-                        conversation: titled(store, c).await,
-                    },
-                );
-                shown.push(id.clone());
+            // Missing (a contact without a chat): nothing to show. A record
+            // that cannot be read (the conversation or its name record):
+            // not shown either (never a fallback title), but counted.
+            let c = match get_conversation(store, id).await {
+                Ok(Some(c)) => titled(store, c).await,
+                Ok(None) => continue,
+                Err(e) => Err(e),
+            };
+            match c {
+                Ok(c) => {
+                    updated.push(c);
+                    shown.push(id.clone());
+                }
+                Err(_) => self.count_title_failure(),
             }
+        }
+        for conversation in updated {
+            emit(&sink, &Event::ConversationUpdated { conversation });
         }
         if !shown.is_empty() {
             emit(&sink, &Event::HistoryImported { conv_ids: shown });
@@ -2853,6 +3132,15 @@ where
         select(select(reconnected, later), halted).await;
     }
 
+    /// A rejected history job's pause: [`HISTORY_REJECTED_RETRY_MS`] or
+    /// `halt`, whatever the connection does.
+    async fn history_rejected_wait(&self, halt: &Signal) {
+        let later = self.clock.sleep_ms(HISTORY_REJECTED_RETRY_MS);
+        let halted = halt.wait();
+        pin_mut!(later, halted);
+        select(later, halted).await;
+    }
+
     /// The history transfer of this connection: resume `import/state` if
     /// it exists, else wait for the archive if the account still has a
     /// transfer key, else nothing. Ends at once when skipped.
@@ -2868,8 +3156,16 @@ where
             self.history_step(HistoryPhase::Failed, 0, 0, Some(HistoryDetail::NoHistory));
             return HistoryEnd::Over;
         }
-        let job = self.history_steps(s, &skip);
+        let rejected = Cell::new(false);
+        let job = self.history_steps(s, &skip, &rejected);
         match unless_stopped(job, &skip).await {
+            // The wait was rejected for good (a permanent 4xx, a malformed
+            // locator): the vault state stays, but polling again soon would
+            // only get the same answer.
+            Some(Ok(())) if rejected.get() => {
+                self.history_step(HistoryPhase::Failed, 0, 0, None);
+                HistoryEnd::Rejected
+            }
             // Storage or network trouble: the vault state stays; this
             // session tries again after a reconnect ("paused").
             Some(Err(_)) => {
@@ -2881,7 +3177,14 @@ where
         }
     }
 
-    async fn history_steps(&self, s: &Session<B>, skip: &Signal) -> Result<(), CoreError> {
+    /// The steps of [`Self::history`]; sets `rejected` when the wait ended
+    /// as [`TransferOutcome::Rejected`] (state kept).
+    async fn history_steps(
+        &self,
+        s: &Session<B>,
+        skip: &Signal,
+        rejected: &Cell<bool>,
+    ) -> Result<(), CoreError> {
         let store = self.store()?;
         let resumed = load_state(&store).await?;
         let state = match resumed {
@@ -2894,18 +3197,23 @@ where
                 else {
                     return Ok(());
                 };
-                if !is_requested(&store).await? {
+                let wait_started_ms = match load_marker(&store).await? {
+                    HistoryMarker::Requested { wait_started_ms } => wait_started_ms,
                     // A key without the "linked with history" marker (stored
-                    // by builds before the marker existed): stale. Delete it
-                    // silently; nobody asked for a transfer.
-                    drop(key);
-                    clear_state(&store).await?;
-                    return self.commit_then(&store, || {}).await;
-                }
+                    // by builds before the marker existed), or with one that
+                    // cannot be read: stale. Delete both silently (an
+                    // unreadable marker would otherwise fail every session);
+                    // nobody asked for a transfer.
+                    HistoryMarker::Absent | HistoryMarker::Corrupt => {
+                        drop(key);
+                        clear_state(&store).await?;
+                        return self.commit_then(&store, || {}).await;
+                    }
+                };
                 drop(store);
                 // `total`: the longest wait (ms), for the UI's "up to N min".
                 self.history_step(HistoryPhase::Waiting, 0, WAIT_MS, None);
-                match self.wait_archive(s, skip).await? {
+                match self.wait_archive(s, wait_started_ms, skip).await? {
                     TransferOutcome::Archive { cdn, key: cdn_key } => {
                         let state = ImportState::new(&key, cdn, cdn_key);
                         drop(key);
@@ -2924,6 +3232,11 @@ where
                     }
                     // `skip_history` clears the state.
                     TransferOutcome::Skipped => return Ok(()),
+                    // Kept for a later try ([`HistoryEnd::Rejected`]).
+                    TransferOutcome::Rejected => {
+                        rejected.set(true);
+                        return Ok(());
+                    }
                 }
             }
         };
@@ -2982,8 +3295,10 @@ where
     /// local clock). Reports `importing` after each batch and
     /// `done` (messages / messages + skipped) at the end; the importer's
     /// last commit deletes the state and the key. A malformed archive ends
-    /// the transfer as unverified, or as partial once something was
-    /// imported; storage errors keep the state.
+    /// the transfer as unverified, or as partial once records were
+    /// written; storage errors keep the state. After a malformed frame the
+    /// final expiry sweep may be skipped (no last batch to report); the
+    /// periodic sweep covers it.
     async fn import_archive(
         &self,
         s: &Session<B>,
@@ -3018,13 +3333,12 @@ where
                 self.history_step(HistoryPhase::Done, done, total, None);
                 Ok(())
             }
-            // A malformed frame (past the MAC): final. Anything written so
-            // far (committed batches; the current one is committed with the
-            // cleared state) stays, so say "partly" then.
+            // A malformed frame (past the MAC): final. Records written so
+            // far (committed batches, the current one finished by the
+            // importer) stay, so say "partly" then; with none written (only
+            // the backup info, silent or skipped frames) "unverified".
             Err(CoreError::Protocol(_)) => {
-                let c = &state.counters;
-                let partial = state.next_frame > 0 || c.messages > 0 || c.conversations > 0;
-                let detail = if partial {
+                let detail = if state.records_written {
                     HistoryDetail::Partial
                 } else {
                     HistoryDetail::Unverified
@@ -3048,20 +3362,30 @@ where
     /// Poll `transfer_archive` on a fresh authenticated socket; a failed
     /// socket is replaced (with backoff) until the wait's deadline passes by
     /// Signal server time ([`wait_for_archive`]; the browser clock never
-    /// ends the wait, since that deletes the key).
+    /// ends the wait, since that deletes the key). The deadline is
+    /// [`WAIT_MS`] after `wait_started_ms` (from the marker) when an earlier
+    /// run already started the wait; else the start is taken now and
+    /// committed to the marker (V2) before the first poll that counts.
     async fn wait_archive(
         &self,
         s: &Session<B>,
+        wait_started_ms: Option<u64>,
         skip: &Signal,
     ) -> Result<TransferOutcome, CoreError> {
-        let deadline = Cell::new(None);
+        let deadline = Cell::new(wait_started_ms.map(|t| t.saturating_add(WAIT_MS)));
+        let started = async |start: u64| -> Result<(), CoreError> {
+            let store = self.store()?;
+            mark_wait_started(&store, start).await?;
+            self.commit_then(&store, || {}).await
+        };
         let mut backoff = Backoff::new();
         loop {
             let headers = auth_headers(&s.account);
             let (clock, server, deadline) = (&self.clock, &*self.server_offset_ms, &deadline);
+            let started = &started;
             let r = self
                 .with_chat(CHAT_PATH, &headers, |chat| async move {
-                    wait_for_archive(&chat, clock, server, deadline, skip).await
+                    wait_for_archive(&chat, clock, server, deadline, started, skip).await
                 })
                 .await;
             let over = deadline
@@ -3072,7 +3396,7 @@ where
                 // Past the deadline (server time) every failure means "no
                 // archive came", as the deadline check itself does (the key
                 // is cleared).
-                Err(_) if over => {
+                Err(_) | Ok(TransferOutcome::Rejected) if over => {
                     return Ok(TransferOutcome::NoHistory);
                 }
                 Err(CoreError::Network(_)) => {
@@ -3268,7 +3592,7 @@ where
         let served = Signal::default();
         let (wake_tx, wake_rx) = mpsc::unbounded();
         let tasks = async {
-            futures::future::join4(
+            futures::future::join5(
                 self.after_connect(s, &chat),
                 async {
                     self.serve(s, &chat, incoming, sink, wake_tx).await;
@@ -3276,6 +3600,7 @@ where
                 },
                 self.keep_worker(s, wake_rx, sink, &served),
                 self.sweeper(s, &served),
+                self.read_sync_worker(s, &served),
             )
             .await;
             finished.fire();

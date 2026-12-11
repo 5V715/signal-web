@@ -15,11 +15,23 @@
 //! decompressed total is capped ([`MAX_DECOMPRESSED_BYTES`]).
 //!
 //! No error carries archive content or key material.
+//!
+//! Key material in hash state: HKDF (its PRK is an HMAC key state) and the
+//! archive HMAC use hmac 0.13 / hkdf 0.13 / sha2 0.11 with `zeroize`, whose
+//! SHA-256 cores (the HMAC ipad/opad states) and block buffers are wiped on
+//! drop. The raw PRK that HKDF-Extract hands back (`Hkdf::new` would drop
+//! it unwiped) is wiped by [`hkdf_extract`]. Accepted residuals, inside
+//! those crates, on the stack only (no heap copies): the padded key block
+//! of HMAC's key setup (the key XOR ipad/opad; for HKDF the PRK's), HMAC's
+//! inner hash in `finalize` (also the PRK before it is returned), and
+//! HKDF-Expand's previous output block (`T(n-1)`, i.e. derived key bytes);
+//! the crates offer no hook to wipe them, and the stack frames are reused
+//! by later calls.
 
-use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hkdf013::Hkdf;
+use hmac013::{Hmac, KeyInit, Mac};
 use libsignal_core::Aci;
-use sha2::Sha256;
+use sha2_011::Sha256;
 use zeroize::Zeroize;
 
 pub mod import;
@@ -84,12 +96,21 @@ impl std::fmt::Debug for BackupKeys {
     }
 }
 
+/// HKDF-SHA256-Extract with no salt. The PRK copy `extract` returns is
+/// wiped here; the returned `Hkdf` keeps the PRK only as HMAC state (wiped
+/// on drop).
+fn hkdf_extract(ikm: &[u8]) -> Hkdf<Sha256> {
+    let (mut prk, hkdf) = Hkdf::<Sha256>::extract(None, ikm);
+    prk.as_mut_slice().zeroize();
+    hkdf
+}
+
 /// libsignal `BackupKey::derive_backup_id` (account-keys `backup.rs`, V1):
 /// HKDF-SHA256(no salt, backup key, "20241024_SIGNAL_BACKUP_ID:" ‖ ACI bytes), 16 bytes.
 fn backup_id(backup_key: &[u8; 32], aci: &Aci) -> [u8; 16] {
     const INFO: &[u8] = b"20241024_SIGNAL_BACKUP_ID:";
     let mut id = [0u8; 16];
-    Hkdf::<Sha256>::new(None, backup_key)
+    hkdf_extract(backup_key)
         .expand_multi_info(&[INFO, &aci.service_id_binary()], &mut id)
         .expect("16 bytes is a valid HKDF-SHA256 length");
     id
@@ -105,7 +126,7 @@ pub fn derive_keys(
     const DST: &[u8] = b"20241007_SIGNAL_BACKUP_ENCRYPT_MESSAGE_BACKUP:";
     let id = backup_id(ephemeral_backup_key, own_aci);
     let mut okm = zeroize::Zeroizing::new([0u8; 64]);
-    Hkdf::<Sha256>::new(None, ephemeral_backup_key)
+    hkdf_extract(ephemeral_backup_key)
         .expand_multi_info(&[DST, &id], &mut okm[..])
         .map_err(|_| BackupError::Crypto)?;
     let mut keys = BackupKeys {
@@ -175,6 +196,18 @@ fn open<'a>(ciphertext: &'a [u8], keys: &BackupKeys) -> Result<FrameIter<'a>, Ba
     let (iv, rest) = ciphertext.split_at(IV_LEN);
     let body = &rest[..rest.len() - MAC_LEN];
     FrameIter::new(&keys.aes_key, iv, body, MAX_DECOMPRESSED_BYTES)
+}
+
+/// [`open`] with another decompression cap (tests: a small gzip bomb).
+#[cfg(test)]
+fn open_with_cap<'a>(
+    ciphertext: &'a [u8],
+    keys: &BackupKeys,
+    max_decompressed: u64,
+) -> Result<FrameIter<'a>, BackupError> {
+    let (iv, rest) = ciphertext.split_at(IV_LEN);
+    let body = &rest[..rest.len() - MAC_LEN];
+    FrameIter::new(&keys.aes_key, iv, body, max_decompressed)
 }
 
 /// [`verify_archive`] in [`VERIFY_CHUNK`] steps, awaiting `pause()` after

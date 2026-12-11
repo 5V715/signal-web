@@ -2,8 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, parseCoreHistoryImported, LIMITS,
-  MAX_ATTACHMENT_BYTES,
+  parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, parseCoreHistoryImported,
+  parseCoreHistoryStatus, LIMITS, MAX_ATTACHMENT_BYTES,
 } from "../build/protocol.js";
 
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
@@ -359,6 +359,49 @@ test("message_removed_and_history_action_are_parsed_strictly", () => {
       assert.equal(parse(bad), null, JSON.stringify(bad));
     }
   }
+});
+
+test("history_halted_is_parsed_strictly", () => {
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    assert.deepEqual(parse({ t: "historyHalted" }), { t: "historyHalted" });
+    const sym = { t: "historyHalted" };
+    sym[Symbol("x")] = 1;
+    const getter = { get t() { return "historyHalted"; } };
+    for (const bad of [{ t: "historyHalted", why: "x" }, { t: "historyHalted", ok: true }, sym, getter]) {
+      assert.equal(parse(bad), null, String(JSON.stringify(bad)));
+    }
+  }
+  // Worker-to-renderer only: never a command or a renderer action.
+  assert.equal(parseShellCommand({ t: "historyHalted" }), null);
+  assert.equal(parseRendererAction({ t: "historyHalted" }), null);
+});
+
+test("core_history_status_is_parsed_strictly", () => {
+  const p = (phase, over = {}) => ({ phase, done: 1, total: 2, detail: null, ...over });
+  assert.deepEqual(parseCoreHistoryStatus({ running: false, progress: null }), { running: false, phase: null });
+  for (const phase of ["waiting", "downloading", "verifying", "importing", "done", "failed"]) {
+    assert.deepEqual(parseCoreHistoryStatus({ running: true, progress: p(phase) }), { running: true, phase });
+  }
+  assert.deepEqual(parseCoreHistoryStatus({ running: false, progress: p("failed", { detail: "too_large" }) }),
+    { running: false, phase: "failed" });
+  const sym = { running: false, progress: null };
+  sym[Symbol("x")] = 1;
+  const symInner = p("importing");
+  symInner[Symbol("x")] = 1;
+  const inherited = Object.create({ running: true });
+  inherited.progress = null;
+  const getter = { get running() { return true; }, progress: null };
+  const innerGetter = { running: true, progress: { ...p("importing"), get done() { return 1; } } };
+  const inheritedInner = Object.assign(Object.create({ detail: null }), { phase: "importing", done: 1, total: 2 });
+  for (const bad of [
+    null, "x", [], {}, { running: true }, { progress: null }, { running: 1, progress: null },
+    { running: true, progress: null, extra: 1 }, { running: true, progress: "importing" },
+    { running: true, progress: [] }, { running: true, progress: p("paused") },
+    { running: true, progress: p("importing", { extra: 1 }) }, { running: true, progress: { phase: "importing", done: 1, total: 2 } },
+    { running: true, progress: p("importing", { done: -1 }) }, { running: true, progress: p("importing", { done: "1" }) },
+    { running: true, progress: p("failed", { detail: "boom" }) }, { running: true, progress: p("importing", { t: "historyProgress" }) },
+    sym, { running: true, progress: symInner }, inherited, getter, innerGetter, { running: true, progress: inheritedInner },
+  ]) assert.equal(parseCoreHistoryStatus(bad), null, String(JSON.stringify(bad)).slice(0, 100));
 });
 
 test("reset_outcome_is_a_worker_event_only", () => {

@@ -73,6 +73,7 @@ async fn conversation(store: &EncryptedStore<MemoryBackend>, unread: u32) {
             unread,
             auto_keep: true,
             expire_timer_s: Some(60),
+            expire_timer_version: 0,
         },
     )
     .await
@@ -227,7 +228,7 @@ fn sweep_deletes_expired_with_index_and_kept_media() {
         let again = sweep_with(&s, NOW, CHUNK).await.unwrap();
         assert!(again.is_empty() && again.events.is_empty());
         // Its time comes: the last one goes.
-        let out = sweep(&s, NOW + 1).await.unwrap();
+        let out = sweep(&s, NOW + 1).await.unwrap().events;
         assert!(
             matches!(&out[0], Event::MessageRemoved { message_id, .. } if *message_id == alive.id)
         );
@@ -318,4 +319,79 @@ fn wait_for_server_time_needs_a_fresh_observation() {
     assert_eq!((&mut wait).now_or_never(), None);
     t.observe(NOW + 1_000, clock.now_ms());
     assert_eq!(wait.now_or_never(), Some(NOW + 1_000));
+}
+
+#[test]
+fn sweep_title_outage_keeps_events_and_unread_fixups() {
+    // A storage error reading a name record for a conversation's title
+    // comes after every write: the removals and unread fix-ups of all
+    // conversations stand, their events are all there (the conversation
+    // without a title has none), and the error is reported at the end.
+    block_on(async {
+        use crate::testutil::FailKey;
+        const PEER2: &str = "22222222-2222-4333-8444-555555555555";
+        let fk = FailKey::new(MemoryBackend::new());
+        let s = EncryptedStore::create_with(fk.clone(), "pw", TEST_PARAMS)
+            .await
+            .unwrap();
+        let mut ids = vec![];
+        for peer in [PEER, PEER2] {
+            put_conversation(
+                &s,
+                &Conversation {
+                    id: peer.into(),
+                    kind: ConversationKind::Direct,
+                    title: "t".into(),
+                    last_ts: NOW,
+                    unread: 3,
+                    auto_keep: false,
+                    expire_timer_s: Some(60),
+                    expire_timer_version: 0,
+                },
+            )
+            .await
+            .unwrap();
+            let mut m = message(NOW - 9, MessageStatus::Received, Some((5, Some(NOW - 4))));
+            m.id = format!("{peer}.{}", NOW - 9);
+            m.conv_id = peer.into();
+            m.sender = peer.into();
+            s.put(NS_MSGIDX, &m.id, &m.conv_id).await.unwrap();
+            track(&s, &m).await.unwrap();
+            put_message(&s, &m).await.unwrap();
+            ids.push(m.id);
+        }
+        let mut names = crate::model::ContactNames::default();
+        names.nickname_given = Some("Nick".into());
+        fk.capture_next_put();
+        crate::receive::put_contact(&s, PEER, &names).await.unwrap();
+
+        let out = sweep_with(&s, NOW, CHUNK).await.unwrap();
+        assert!(
+            matches!(out.title_error, Some(CoreError::Storage(_))),
+            "{:?}",
+            out.title_error
+        );
+        let mut removed = out.removed.clone();
+        removed.sort();
+        assert_eq!(removed, ids);
+        let removed_events = out
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::MessageRemoved { .. }))
+            .count();
+        assert_eq!(removed_events, 2);
+        let titled: Vec<&str> = out
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ConversationUpdated { conversation } => Some(conversation.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(titled, vec![PEER2]);
+        for peer in [PEER, PEER2] {
+            let c = get_conversation(&s, peer).await.unwrap().unwrap();
+            assert_eq!(c.unread, 2, "{peer}");
+        }
+    });
 }

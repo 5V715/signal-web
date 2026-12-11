@@ -182,6 +182,64 @@ fn truncated_plaintext_rejected_after_mac() {
     ));
 }
 
+/// A correctly MACed archive whose PKCS#7 padding is wrong: a decryption
+/// failure (`Crypto`), never a frame or a format error.
+#[test]
+fn bad_padding_with_valid_mac_is_a_crypto_error() {
+    use aes::cipher::block_padding::NoPadding;
+    let keys = test_keys();
+    let gz = gzip(
+        &sample_frames()
+            .iter()
+            .flat_map(encode_frame)
+            .collect::<Vec<u8>>(),
+    );
+    let fill = 16 - gz.len() % 16;
+    // Last byte 0; last byte over the block size; inconsistent pad bytes; a
+    // pad byte count that is right but whose bytes are not all equal.
+    let bad_tails: [Vec<u8>; 4] = [
+        vec![0u8; fill],
+        [vec![0u8; fill - 1], vec![17]].concat(),
+        [vec![1u8; 16 + fill - 1], vec![16]].concat(),
+        [vec![9u8; fill + 16 - 3], vec![2, 3, 3]].concat(),
+    ];
+    for tail in bad_tails {
+        let mut plain = gz.clone();
+        plain.extend_from_slice(&tail);
+        assert!(plain.len().is_multiple_of(16));
+        let enc = cbc::Encryptor::<Aes256>::new((&keys.aes_key).into(), (&IV).into());
+        let ct = enc.encrypt_padded_vec_mut::<NoPadding>(&plain);
+        let mut archive = IV.to_vec();
+        archive.extend_from_slice(&ct);
+        let mut mac = Hmac::<Sha256>::new_from_slice(&keys.hmac_key).unwrap();
+        mac.update(&archive);
+        archive.extend_from_slice(&mac.finalize().into_bytes());
+        verify_archive(&archive, &keys).expect("MAC ok");
+        assert_eq!(
+            collect(&archive, &keys),
+            Err(BackupError::Crypto),
+            "{tail:?}"
+        );
+    }
+}
+
+/// Bytes after the end of the gzip member (inside the MAC) are ignored, as
+/// libsignal's reader does: the frames before them are all read.
+#[test]
+fn trailing_bytes_after_the_gzip_member_are_accepted() {
+    let keys = test_keys();
+    let input = sample_frames();
+    let plain: Vec<u8> = input.iter().flat_map(encode_frame).collect();
+    for tail in [&b"x"[..], &[0u8; 100][..], &[0x1f, 0x8b, 8, 0][..]] {
+        let mut gz = gzip(&plain);
+        gz.extend_from_slice(tail);
+        let archive = seal(&keys, &gz);
+        let got = collect(&archive, &keys).expect("reads");
+        assert_eq!(got.len(), input.len());
+        assert_eq!(got.last().unwrap().1, input[input.len() - 1]);
+    }
+}
+
 #[test]
 fn oversized_frame_rejected() {
     let keys = test_keys();
@@ -213,11 +271,12 @@ fn bad_frame_bytes_rejected() {
     assert!(matches!(got, Err(BackupError::Format(_))), "{got:?}");
 }
 
-/// A gzip stream that inflates to more than `MAX_DECOMPRESSED_BYTES` of valid-looking
-/// frames (each just under `MAX_FRAME_BYTES`, holding one unknown field of zeros)
-/// from a ~4 MiB ciphertext. Built from one sync-flushed deflate segment repeated:
-/// every repetition sees the same 32 KiB window (zeros), so it decodes the same way.
-fn gzip_bomb() -> Vec<u8> {
+/// A gzip stream that inflates to more than `cap` bytes of valid-looking
+/// frames (each just under `MAX_FRAME_BYTES`, holding one unknown field of
+/// zeros), from about `cap / 1000` bytes. Built from one sync-flushed deflate
+/// segment repeated: every repetition sees the same 32 KiB window (zeros),
+/// so it decodes the same way.
+fn gzip_bomb(cap: u64) -> Vec<u8> {
     const UNKNOWN_FIELD_KEY: u64 = (1000 << 3) | 2;
     let body_len = MAX_FRAME_BYTES - 16;
     let mut frame = Vec::new();
@@ -248,7 +307,7 @@ fn gzip_bomb() -> Vec<u8> {
     let first = segment(&unit);
     let repeat = segment(&unit);
 
-    let units = (MAX_DECOMPRESSED_BYTES / unit.len() as u64) + 2;
+    let units = (cap / unit.len() as u64) + 2;
     let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
     gz.extend_from_slice(&head);
     gz.extend_from_slice(&first);
@@ -258,10 +317,57 @@ fn gzip_bomb() -> Vec<u8> {
     gz
 }
 
+/// Reads `archive` (MAC-checked) with a decompression cap of `cap` until the
+/// first error; returns it and the number of frames read before it.
+fn read_bomb(archive: &[u8], keys: &BackupKeys, cap: u64) -> (BackupError, u64) {
+    verify_archive(archive, keys).expect("MAC ok");
+    let mut it = open_with_cap(archive, keys, cap).expect("opens");
+    let mut count = 0u64;
+    let err = loop {
+        match it.next() {
+            Some(Ok(_)) => count += 1,
+            Some(Err(e)) => break e,
+            None => panic!("bomb ended without error after {count} frames"),
+        }
+    };
+    assert!(it.next().is_none(), "fused");
+    (err, count)
+}
+
+/// The cap stops a gzip bomb. Run with a 64 MiB cap so it is fast in debug
+/// builds; `gzip_bomb_bounded_at_the_production_cap` (ignored) runs the
+/// same bomb against the real 4 GiB cap, and
+/// `production_reader_uses_the_production_cap` pins that `frames()` uses it.
 #[test]
 fn gzip_bomb_bounded() {
+    const CAP: u64 = 64 * 1024 * 1024;
     let keys = test_keys();
-    let archive = seal(&keys, &gzip_bomb());
+    let archive = seal(&keys, &gzip_bomb(CAP));
+    assert!(
+        archive.len() < 1024 * 1024,
+        "bomb is small: {}",
+        archive.len()
+    );
+    let (err, count) = read_bomb(&archive, &keys, CAP);
+    assert_eq!(err, BackupError::TooLarge);
+    // It got past most of the limit: the cap, not some other error, stopped it.
+    assert!(
+        count * MAX_FRAME_BYTES > CAP - 2 * MAX_FRAME_BYTES,
+        "{count}"
+    );
+    // Under a larger cap the same stream reads further.
+    let (err, more) = read_bomb(&archive, &keys, 2 * CAP);
+    assert_ne!(err, BackupError::TooLarge);
+    assert!(more > count);
+}
+
+/// The full-size bomb against [`MAX_DECOMPRESSED_BYTES`] (about 25 s in a
+/// debug build): `cargo test -p signal-web-core --release -- --ignored gzip_bomb`.
+#[test]
+#[ignore = "slow in debug builds; gzip_bomb_bounded covers the cap with 64 MiB"]
+fn gzip_bomb_bounded_at_the_production_cap() {
+    let keys = test_keys();
+    let archive = seal(&keys, &gzip_bomb(MAX_DECOMPRESSED_BYTES));
     assert!(
         archive.len() < 16 * 1024 * 1024,
         "bomb is small: {}",
@@ -277,9 +383,22 @@ fn gzip_bomb_bounded() {
         }
     };
     assert_eq!(err, BackupError::TooLarge);
-    // It got past most of the limit: the cap, not some other error, stopped it.
     assert!(count * MAX_FRAME_BYTES > MAX_DECOMPRESSED_BYTES - 2 * MAX_FRAME_BYTES);
-    assert!(it.next().is_none());
+}
+
+/// `frames()` and `VerifiedArchive::frames()` read with the 4 GiB cap, not
+/// the small one the fast bomb test injects.
+#[test]
+fn production_reader_uses_the_production_cap() {
+    let keys = test_keys();
+    let archive = make_archive(&keys, &sample_frames());
+    assert_eq!(
+        frames(&archive, &keys).unwrap().limit(),
+        MAX_DECOMPRESSED_BYTES
+    );
+    let verified =
+        futures::executor::block_on(verify_archive_yielding(&archive, &keys, || async {})).unwrap();
+    assert_eq!(verified.frames().unwrap().limit(), MAX_DECOMPRESSED_BYTES);
 }
 
 #[test]
@@ -442,4 +561,23 @@ fn verify_yielding_pauses_and_reads_once_verified() {
     assert_eq!(r.err(), Some(BackupError::Mac));
     let r = futures::executor::block_on(verify_archive_yielding(&bad[..40], &keys, || async {}));
     assert!(matches!(r, Err(BackupError::Format(_))));
+}
+
+/// The hash and MAC state behind the archive keys (HKDF's PRK, the HMAC
+/// ipad/opad states), the locator hash and the attachment plaintext hashes
+/// is wiped on drop: the crates in use implement `ZeroizeOnDrop` for it.
+/// (A compile-time check: with hmac 0.12/hkdf 0.12/sha2 0.10, or without
+/// their `zeroize` feature, this does not build.)
+#[test]
+fn hash_and_mac_state_is_wiped_on_drop() {
+    use zeroize::ZeroizeOnDrop;
+    fn wiped<T: ZeroizeOnDrop>() {}
+    // The hasher (locator hash, plaintext hashes): core and block buffer.
+    // `super::Sha256` is the one HKDF and the archive HMAC run on.
+    wiped::<super::Sha256>();
+    wiped::<sha2_011::Sha256>();
+    // The core HMAC and HKDF keep their key states in (`HmacCore` holds two).
+    wiped::<<sha2_011::Sha256 as sha2_011::digest::block_api::EagerHash>::Core>();
+    // HMAC's own block buffer.
+    wiped::<sha2_011::digest::block_api::Buffer<hmac013::block_api::HmacCore<sha2_011::Sha256>>>();
 }

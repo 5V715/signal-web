@@ -8,7 +8,9 @@
 //! Records are written in batches of [`IMPORT_BATCH`]; each batch ends with
 //! the conversations' `last_ts` updates and `import/state` (`next_frame` =
 //! the first frame after the batch, and the counters), then one vault
-//! commit. A reload re-reads the archive and skips the writes of every
+//! commit. A batch also ends after [`COMMIT_FRAMES`] frames, so that long
+//! runs of skipped items (which write no record) still move `next_frame`
+//! and a resume does not redo them. A reload re-reads the archive and skips the writes of every
 //! frame below `next_frame`; those frames are still read to rebuild the
 //! archive's id maps (recipient id → contact/group, chat id →
 //! conversation), which later frames refer to. The last batch commits
@@ -34,6 +36,27 @@
 //! After every committed batch the vault is told which conversations the
 //! batch touched (created, new messages, names or timer changed), so the
 //! client can show them at once ([`ImportVault::after_batch`]).
+//!
+//! # Malformed frames
+//!
+//! A frame that cannot be read (past the MAC) ends the import with
+//! `CoreError::Protocol`, but first the current batch, if it has records,
+//! is finished like any other (`last_ts`, `import/state`, commit,
+//! [`ImportVault::after_batch`] with `last`), so what it wrote is shown and
+//! stays consistent with its counters. `records_written` in the state says
+//! whether any record (name, conversation, message) was written at all: the
+//! caller reports "partly imported" then, "unverified" otherwise.
+//!
+//! # Id maps
+//!
+//! The recipient and chat maps hold up to [`MAX_IDS`] entries each, so their
+//! values are compact and fixed-size ([`Peer`], 32 bytes per entry with its
+//! key): a contact is its full 16-byte ACI; a group the full SHA-256 of its
+//! master key (from which its conversation id `g:<hex>` is spelled), one
+//! 32-byte allocation shared by the recipient and its chat. Keys are the
+//! archive's full `u64` ids. Nothing is truncated: two different ids, ACIs
+//! or group keys never share an entry. Worst case at [`MAX_IDS`] per map:
+//! about 17 MB of map slots, plus about 48 bytes per group.
 //!
 //! # Idempotence
 //!
@@ -62,10 +85,12 @@
 //! carries archive content.
 
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use async_trait::async_trait;
 use futures::lock::Mutex;
 use libsignal_core::Aci;
+use sha2::{Digest, Sha256};
 
 use super::proto;
 use super::state::{ImportCounters, ImportState, clear_state, save_state};
@@ -80,13 +105,17 @@ use crate::model::{
 use crate::names;
 use crate::receive::{
     APPLICATION_OCTET_STREAM, DIGEST_LEN, MAX_BLUR_HASH_CHARS, MAX_BODY_BYTES,
-    MAX_CONTENT_TYPE_BYTES, NS_CONV, NS_MSGIDX, get_contact, get_conversation, get_group,
-    group_conversation_id, msg_ns, put_contact, put_conversation, put_group, shorten,
+    MAX_CONTENT_TYPE_BYTES, NS_CONV, NS_MSGIDX, Names, TimerOrder, get_contact, get_conversation,
+    get_group, group_conversation_id_of, msg_ns, names_of, put_contact, put_conversation,
+    put_group, shorten, timer_order,
 };
 use crate::store::{EncryptedStore, KvBackend};
 
 /// Records (contacts, groups, conversations, messages) per vault commit.
 pub const IMPORT_BATCH: usize = 200;
+/// Frames per vault commit at most, also when they write fewer than
+/// [`IMPORT_BATCH`] records (runs of skipped items).
+pub const COMMIT_FRAMES: u64 = 5000;
 /// Recipients and chats the importer keeps in its id maps; an archive with
 /// more is cut off there (later ones count as invalid).
 pub const MAX_IDS: usize = 200_000;
@@ -116,15 +145,20 @@ pub trait ImportVault {
     async fn after_batch(&self, _touched: &[String], _last: bool) {}
 }
 
-/// What an archive recipient id stands for.
-#[derive(Clone)]
+/// What an archive recipient id stands for; a chat id stands for its
+/// recipient's (taken when the chat is read). Compact, as the id maps hold
+/// up to [`MAX_IDS`] of them (module docs): 24 bytes; no allocation for
+/// contacts; one shared 32-byte digest per group. Ids are kept whole,
+/// never truncated.
+#[derive(PartialEq, Eq)]
 enum Peer {
     /// Ourselves (outgoing author, "Note to Self").
     Me,
-    /// A contact with an ACI (service id string).
-    Contact(String),
-    /// A group: its conversation id (`g:<hex>`).
-    Group(String),
+    /// A contact with an ACI: its full 16 UUID bytes.
+    Contact([u8; 16]),
+    /// A group: the full SHA-256 of its master key, which its conversation
+    /// id (`g:<hex>`) spells out; shared by the recipient and chat maps.
+    Group(Rc<[u8; 32]>),
     /// Release notes: skipped silently.
     ReleaseNotes,
     /// Anything we cannot address: contacts without an ACI, distribution
@@ -132,17 +166,9 @@ enum Peer {
     Unsupported,
 }
 
-/// What an archive chat id stands for.
-#[derive(Clone)]
-enum ChatTarget {
-    Conv {
-        id: String,
-        kind: ConversationKind,
-        /// The peer's service id for direct chats (authors of incoming items).
-        peer: Option<String>,
-    },
-    ReleaseNotes,
-    Unsupported,
+/// The service id string of the ACI with `uuid`.
+fn aci_string(uuid: [u8; 16]) -> String {
+    Aci::from_uuid_bytes(uuid).service_id_string()
 }
 
 enum Outcome {
@@ -162,9 +188,11 @@ enum Outcome {
 struct Importer<'a, V: ImportVault> {
     vault: &'a V,
     me: String,
+    /// Our ACI's UUID bytes (the peer of "Note to Self").
+    me_uuid: [u8; 16],
     now_server_ms: u64,
     peers: HashMap<u64, Peer>,
-    chats: HashMap<u64, ChatTarget>,
+    chats: HashMap<u64, Peer>,
     /// Newest message ts per conversation in the current batch.
     last_ts: HashMap<String, u64>,
     /// Conversations the current batch created or changed (messages, names,
@@ -186,7 +214,8 @@ fn archive_err(e: BackupError) -> CoreError {
 /// returned (the caller reports them as `done`).
 ///
 /// Errors: a malformed archive (past its MAC) is `CoreError::Protocol` (end
-/// the transfer); storage errors are returned as they are (the state of the
+/// the transfer), after the frames read so far were committed as a last
+/// batch (module docs); storage errors are returned as they are (the state of the
 /// last committed batch stays for a resume).
 pub async fn import<V: ImportVault>(
     vault: &V,
@@ -199,6 +228,7 @@ pub async fn import<V: ImportVault>(
     let mut im = Importer {
         vault,
         me: own_aci.service_id_string(),
+        me_uuid: uuid::Uuid::from(*own_aci).into_bytes(),
         now_server_ms,
         peers: HashMap::new(),
         chats: HashMap::new(),
@@ -206,19 +236,45 @@ pub async fn import<V: ImportVault>(
         touched: BTreeSet::new(),
     };
     let mut pending = 0usize;
+    // Frames read (at or past `next_frame`) since the last commit.
+    let mut since_commit = 0u64;
+    // The first frame not yet handled by this run.
+    let mut next_index = state.next_frame;
     for next in frames {
         vault.pause().await;
-        let (index, frame) = next.map_err(archive_err)?;
-        let Frame::Item(frame) = frame else {
-            continue;
-        };
-        let Some(item) = frame.item else {
-            continue;
+        let (index, frame) = match next {
+            Ok(f) => f,
+            Err(e) => {
+                // Malformed past the MAC: finish this batch's records
+                // (module docs), then end.
+                if pending > 0 {
+                    state.next_frame = next_index;
+                    let touched = im.finish_batch().await?;
+                    save_state(vault.store(), state).await?;
+                    vault.commit().await?;
+                    vault.after_batch(&touched, true).await;
+                }
+                return Err(archive_err(e));
+            }
         };
         let write = index >= state.next_frame;
-        let outcome = im.frame(item, write).await?;
+        let outcome = match frame {
+            Frame::Item(frame) => match frame.item {
+                Some(item) => im.frame(item, write).await?,
+                None => Outcome::Silent,
+            },
+            Frame::Info(_) => Outcome::Silent,
+        };
         if !write {
             continue;
+        }
+        next_index = index + 1;
+        since_commit += 1;
+        if matches!(
+            outcome,
+            Outcome::Name | Outcome::Conversation | Outcome::Message
+        ) {
+            state.records_written = true;
         }
         let c = &mut state.counters;
         match outcome {
@@ -236,12 +292,13 @@ pub async fn import<V: ImportVault>(
             Outcome::Unsupported => c.skipped_unsupported += 1,
             Outcome::Invalid => c.skipped_invalid += 1,
         }
-        if pending >= IMPORT_BATCH {
-            state.next_frame = index + 1;
+        if pending >= IMPORT_BATCH || since_commit >= COMMIT_FRAMES {
+            state.next_frame = next_index;
             let touched = im.finish_batch().await?;
             save_state(vault.store(), state).await?;
             vault.commit().await?;
             pending = 0;
+            since_commit = 0;
             let (done, total) = progress(&state.counters);
             on_progress(done, total);
             vault.after_batch(&touched, false).await;
@@ -296,12 +353,14 @@ impl<V: ImportVault> Importer<'_, V> {
             Some(Destination::Self_(_)) => (Peer::Me, Outcome::Silent),
             Some(Destination::ReleaseNotes(_)) => (Peer::ReleaseNotes, Outcome::Silent),
             Some(Destination::Contact(c)) => match aci_of(&c) {
-                Some(aci) => {
-                    let aci = aci.service_id_string();
-                    if write && self.merge_contact(&aci, &c).await? {
-                        self.touched.insert(aci.clone());
+                Some(uuid) => {
+                    if write {
+                        let aci = aci_string(uuid);
+                        if self.merge_contact(&aci, &c).await? {
+                            self.touched.insert(aci);
+                        }
                     }
-                    (Peer::Contact(aci), Outcome::Name)
+                    (Peer::Contact(uuid), Outcome::Name)
                 }
                 // PNI- or phone-number-only contacts: no conversation id
                 // the live path would use.
@@ -312,11 +371,14 @@ impl<V: ImportVault> Importer<'_, V> {
                     self.peers.insert(r.id, Peer::Unsupported);
                     return Ok(Outcome::Invalid);
                 };
-                let id = group_conversation_id(&master_key);
-                if write && self.merge_group(&id, master_key, group_title(&g)).await? {
-                    self.touched.insert(id.clone());
+                let digest: [u8; 32] = Sha256::digest(master_key).into();
+                if write {
+                    let id = group_conversation_id_of(&digest);
+                    if self.merge_group(&id, master_key, group_title(&g)).await? {
+                        self.touched.insert(id);
+                    }
                 }
-                (Peer::Group(id), Outcome::Name)
+                (Peer::Group(Rc::new(digest)), Outcome::Name)
             }
             Some(Destination::DistributionList(_) | Destination::CallLink(_)) | None => {
                 (Peer::Unsupported, Outcome::Silent)
@@ -329,10 +391,12 @@ impl<V: ImportVault> Importer<'_, V> {
     /// Merge the archive's names into `contact/<aci>`; `true` if written.
     async fn merge_contact(&self, aci: &str, c: &proto::Contact) -> Result<bool, CoreError> {
         let _p = self.vault.persist_lock().lock().await;
-        // A record we cannot read (newer version, damaged) is left alone,
-        // as titles treat it: names never block the import.
-        let Ok(existing) = get_contact(self.store(), aci).await else {
-            return Ok(false);
+        // A record that does not decode (newer version, damaged) is left
+        // alone, as titles treat it: names never block the import. A
+        // storage error is an error.
+        let existing = match get_contact(self.store(), aci).await {
+            Err(CoreError::Decode(_)) => return Ok(false),
+            r => r?,
         };
         let mut merged = existing.clone().unwrap_or_default();
         let nickname = c.nickname.as_ref();
@@ -379,8 +443,9 @@ impl<V: ImportVault> Importer<'_, V> {
         title: Option<&str>,
     ) -> Result<bool, CoreError> {
         let _p = self.vault.persist_lock().lock().await;
-        let Ok(existing) = get_group(self.store(), id).await else {
-            return Ok(false);
+        let existing = match get_group(self.store(), id).await {
+            Err(CoreError::Decode(_)) => return Ok(false),
+            r => r?,
         };
         let mut merged = existing.clone().unwrap_or(GroupInfo {
             title: None,
@@ -400,70 +465,94 @@ impl<V: ImportVault> Importer<'_, V> {
             return Ok(Outcome::Invalid);
         }
         let target = match self.peers.get(&c.recipient_id) {
-            Some(Peer::Me) => ChatTarget::Conv {
-                id: self.me.clone(),
-                kind: ConversationKind::Direct,
-                peer: Some(self.me.clone()),
-            },
-            Some(Peer::Contact(aci)) => ChatTarget::Conv {
-                id: aci.clone(),
-                kind: ConversationKind::Direct,
-                peer: Some(aci.clone()),
-            },
-            Some(Peer::Group(id)) => ChatTarget::Conv {
-                id: id.clone(),
-                kind: ConversationKind::Group,
-                peer: None,
-            },
-            Some(Peer::ReleaseNotes) => ChatTarget::ReleaseNotes,
-            Some(Peer::Unsupported) => ChatTarget::Unsupported,
+            Some(Peer::Me) => Peer::Me,
+            Some(Peer::Contact(uuid)) => Peer::Contact(*uuid),
+            // The same digest, not a copy.
+            Some(Peer::Group(digest)) => Peer::Group(Rc::clone(digest)),
+            Some(Peer::ReleaseNotes) => Peer::ReleaseNotes,
+            Some(Peer::Unsupported) => Peer::Unsupported,
             None => {
-                self.chats.insert(c.id, ChatTarget::Unsupported);
+                self.chats.insert(c.id, Peer::Unsupported);
                 return Ok(Outcome::Invalid);
             }
         };
-        let outcome = match &target {
-            ChatTarget::Conv { id, kind, .. } => {
+        let outcome = match self.conversation_of(&target) {
+            Some((id, kind, _)) => {
                 if write
                     && self
-                        .create_conversation(id, *kind, c.expiration_timer_ms)
+                        .create_conversation(
+                            &id,
+                            kind,
+                            c.expiration_timer_ms,
+                            c.expire_timer_version,
+                        )
                         .await?
                 {
-                    self.touched.insert(id.clone());
+                    self.touched.insert(id);
                 }
                 Outcome::Conversation
             }
-            ChatTarget::ReleaseNotes | ChatTarget::Unsupported => Outcome::Silent,
+            None => Outcome::Silent,
         };
         self.chats.insert(c.id, target);
         Ok(outcome)
     }
 
+    /// The conversation a chat with `target` writes to: its id, kind and,
+    /// for a direct chat, the peer's UUID (the only author of its incoming
+    /// items). `None` for release notes and unsupported chats.
+    fn conversation_of(
+        &self,
+        target: &Peer,
+    ) -> Option<(String, ConversationKind, Option<[u8; 16]>)> {
+        match target {
+            Peer::Me => Some((
+                self.me.clone(),
+                ConversationKind::Direct,
+                Some(self.me_uuid),
+            )),
+            Peer::Contact(uuid) => Some((aci_string(*uuid), ConversationKind::Direct, Some(*uuid))),
+            Peer::Group(digest) => Some((
+                group_conversation_id_of(digest),
+                ConversationKind::Group,
+                None,
+            )),
+            Peer::ReleaseNotes | Peer::Unsupported => None,
+        }
+    }
+
     /// Store the conversation if it does not exist yet (its `title` is the
     /// fallback; the UI computes the shown one from the name records), with
-    /// the chat's disappearing timer (`expirationTimerMs`, whole seconds).
-    /// `true` if the conversation was written (created or timer adopted).
+    /// the chat's disappearing timer (`expirationTimerMs`, whole seconds)
+    /// and, for a direct chat, its `expireTimerVersion`. An existing
+    /// conversation takes the archive's timer by the rules of
+    /// [`crate::receive`] "Disappearing timers" ([`timer_order`]): a newer
+    /// or equal version replaces it; unversioned, it is adopted only when
+    /// the conversation knows none. `true` if the conversation was created or
+    /// its timer changed (what the UI shows).
     async fn create_conversation(
         &self,
         id: &str,
         kind: ConversationKind,
         expiration_timer_ms: Option<u64>,
+        expire_timer_version: u32,
     ) -> Result<bool, CoreError> {
         let expire_timer_s = expiration_timer_ms
             .map(|ms| u32::try_from(ms / 1000).unwrap_or(u32::MAX))
             .filter(|s| *s > 0);
-        let title = match kind {
-            ConversationKind::Direct => {
-                let contact = get_contact(self.store(), id).await.ok().flatten();
-                contact
-                    .as_ref()
-                    .and_then(names::contact_name)
-                    .unwrap_or_else(|| id.to_owned())
-            }
-            ConversationKind::Group => {
-                let group = get_group(self.store(), id).await.ok().flatten();
-                names::group_title(group.as_ref(), id)
-            }
+        // Group timers are not versioned (module docs of `receive`).
+        let version = match kind {
+            ConversationKind::Direct => expire_timer_version,
+            ConversationKind::Group => 0,
+        };
+        // An undecodable name record counts as absent; a storage error is
+        // returned.
+        let title = match names_of(self.store(), kind, id).await? {
+            Names::Contact(contact) => contact
+                .as_ref()
+                .and_then(names::contact_name)
+                .unwrap_or_else(|| id.to_owned()),
+            Names::Group(group) => names::group_title(group.as_ref(), id),
         };
         let c = Conversation {
             id: id.to_owned(),
@@ -473,35 +562,54 @@ impl<V: ImportVault> Importer<'_, V> {
             unread: 0,
             auto_keep: false,
             expire_timer_s,
+            expire_timer_version: version,
         };
         let written = self
             .store()
             .put_encoded_if_absent(NS_CONV, id, &encode_conversation(&c)?)
             .await?;
-        // Already there (a live message came first): it only adopts the
-        // archive's timer when it knows none.
-        if !written && expire_timer_s.is_some() {
-            let _p = self.vault.persist_lock().lock().await;
-            if let Some(mut conv) = get_conversation(self.store(), id).await?
-                && conv.expire_timer_s.is_none()
+        if written {
+            return Ok(true);
+        }
+        // Already there (a live message came first).
+        let _p = self.vault.persist_lock().lock().await;
+        let Some(mut conv) = get_conversation(self.store(), id).await? else {
+            return Ok(false);
+        };
+        let changed = match timer_order(conv.kind, conv.expire_timer_version, version) {
+            TimerOrder::Newer => {
+                let changed = conv.expire_timer_s != expire_timer_s;
+                conv.expire_timer_s = expire_timer_s;
+                conv.expire_timer_version = version;
+                // The version alone is written too, but touches nothing
+                // the UI shows.
+                put_conversation(self.store(), &conv).await?;
+                changed
+            }
+            TimerOrder::Unversioned
+                if conv.expire_timer_s.is_none() && expire_timer_s.is_some() =>
             {
                 conv.expire_timer_s = expire_timer_s;
                 put_conversation(self.store(), &conv).await?;
-                return Ok(true);
+                true
             }
-        }
-        Ok(written)
+            TimerOrder::Unversioned | TimerOrder::Stale => false,
+        };
+        Ok(changed)
     }
 
     async fn chat_item(&mut self, ci: proto::ChatItem) -> Result<Outcome, CoreError> {
         use proto::chat_item::{DirectionalDetails, Item};
-        let Some(target) = self.chats.get(&ci.chat_id).cloned() else {
+        let Some(target) = self.chats.get(&ci.chat_id) else {
             return Ok(Outcome::Invalid);
         };
         let (conv_id, kind, peer) = match target {
-            ChatTarget::Conv { id, kind, peer } => (id, kind, peer),
-            ChatTarget::ReleaseNotes => return Ok(Outcome::Silent),
-            ChatTarget::Unsupported => return Ok(Outcome::Unsupported),
+            Peer::ReleaseNotes => return Ok(Outcome::Silent),
+            Peer::Unsupported => return Ok(Outcome::Unsupported),
+            target => match self.conversation_of(target) {
+                Some(c) => c,
+                None => return Ok(Outcome::Unsupported),
+            },
         };
         let sm = match ci.item {
             Some(Item::StandardMessage(sm)) => sm,
@@ -523,17 +631,17 @@ impl<V: ImportVault> Importer<'_, V> {
         // latest. Its `dateReceived` likewise.
         let original = ci.revisions.first().filter(|r| r.date_sent != 0);
         let sent_ts = original.map_or(ci.date_sent, |r| r.date_sent);
-        let original_received = original.and_then(|r| match &r.directional_details {
-            Some(DirectionalDetails::Incoming(d)) if d.date_received != 0 => Some(d.date_received),
-            _ => None,
-        });
+        let original_received = original
+            .and_then(|r| date_received(r.directional_details.as_ref()))
+            .filter(|t| *t != 0);
+        let received = |own: u64| original_received.unwrap_or(if own == 0 { sent_ts } else { own });
         let (outgoing, sender, status, received_ts) = match &ci.directional_details {
             Some(DirectionalDetails::Incoming(d)) => {
                 let Some(Peer::Contact(author)) = self.peers.get(&ci.author_id) else {
                     return Ok(Outcome::Invalid);
                 };
                 // A direct chat's incoming messages come from its peer.
-                if kind == ConversationKind::Direct && peer.as_deref() != Some(author.as_str()) {
+                if kind == ConversationKind::Direct && peer != Some(*author) {
                     return Ok(Outcome::Invalid);
                 }
                 let status = if d.read {
@@ -541,20 +649,28 @@ impl<V: ImportVault> Importer<'_, V> {
                 } else {
                     MessageStatus::Received
                 };
-                let received = original_received.unwrap_or(if d.date_received == 0 {
-                    sent_ts
-                } else {
-                    d.date_received
-                });
-                (false, author.clone(), status, received)
+                (
+                    false,
+                    aci_string(*author),
+                    status,
+                    received(d.date_received),
+                )
             }
             Some(DirectionalDetails::Outgoing(d)) => {
                 if !matches!(self.peers.get(&ci.author_id), Some(Peer::Me)) {
                     return Ok(Outcome::Invalid);
                 }
-                (true, self.me.clone(), send_status(&d.send_status), sent_ts)
+                // `dateReceived`: when the phone got it (a sync message from
+                // another device of ours); backup.proto: "may be different
+                // from dateSent for sync messages".
+                let status = send_status(&d.send_status);
+                (true, self.me.clone(), status, received(d.date_received))
             }
-            Some(DirectionalDetails::Directionless(_)) | None => return Ok(Outcome::Invalid),
+            // Standard messages always have a direction.
+            Some(DirectionalDetails::Directionless(_)) => return Ok(Outcome::Invalid),
+            // Unset: a direction this version does not know (a newer
+            // exporter's oneof case decodes as unset).
+            None => return Ok(Outcome::Unsupported),
         };
         let expires_in_ms = ci.expires_in_ms.filter(|t| *t > 0);
         let expires_at = match (expires_in_ms, ci.expire_start_date.filter(|s| *s > 0)) {
@@ -644,10 +760,19 @@ impl<V: ImportVault> Importer<'_, V> {
     }
 }
 
-/// The contact's ACI, if it has a valid one.
-fn aci_of(c: &proto::Contact) -> Option<Aci> {
-    let bytes: [u8; 16] = c.aci.as_deref()?.try_into().ok()?;
-    Some(Aci::from_uuid_bytes(bytes))
+/// The UUID bytes of the contact's ACI, if it has a valid one.
+fn aci_of(c: &proto::Contact) -> Option<[u8; 16]> {
+    c.aci.as_deref()?.try_into().ok()
+}
+
+/// `dateReceived` of an incoming or outgoing item (0: unset).
+fn date_received(d: Option<&proto::chat_item::DirectionalDetails>) -> Option<u64> {
+    use proto::chat_item::DirectionalDetails as D;
+    match d? {
+        D::Incoming(d) => Some(d.date_received),
+        D::Outgoing(d) => Some(d.date_received),
+        D::Directionless(_) => None,
+    }
 }
 
 /// `snapshot.title` of a group.

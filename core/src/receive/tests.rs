@@ -13,6 +13,7 @@ use crate::model::{
 use crate::provision::{SystemRng, proto as sp};
 use crate::store::{MemoryBackend, crypto::TEST_PARAMS};
 use crate::stores::IdentityScope;
+use crate::testutil::FailKey;
 use futures::executor::block_on;
 use libsignal_protocol::{
     CiphertextMessage, DeviceId, GenericSignedPreKey, IdentityKeyPair, IdentityKeyStore, KeyPair,
@@ -353,6 +354,7 @@ fn text_message_creates_conversation_and_message() {
             unread: 1,
             auto_keep: false,
             expire_timer_s: None,
+            expire_timer_version: 0,
         };
         // Stored with the id as fallback title; shown as the shortened id.
         let mut shown = conv.clone();
@@ -1149,6 +1151,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
                 unread: 0,
                 auto_keep: false,
                 expire_timer_s: None,
+                expire_timer_version: 0,
             })
         );
     });
@@ -1170,6 +1173,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
             unread: 0,
             auto_keep: false,
             expire_timer_s: None,
+            expire_timer_version: 0,
         };
         put_conversation(&us.store, &conv).await.unwrap();
         let ts: Vec<u64> = (0..150).map(|i| T0 + i).collect();
@@ -2003,6 +2007,7 @@ fn conversation_title_computed_from_contact_record() {
             unread: 1,
             auto_keep: false,
             expire_timer_s: None,
+            expire_timer_version: 0,
         };
         put_conversation(&store, &conv).await.unwrap();
         let raw = |store: Rc<EncryptedStore<MemoryBackend>>, id: String| async move {
@@ -2055,6 +2060,7 @@ fn conversation_title_computed_from_contact_record() {
             unread: 0,
             auto_keep: false,
             expire_timer_s: None,
+            expire_timer_version: 0,
         };
         put_conversation(&store, &group).await.unwrap();
         let before = raw(store.clone(), gid.clone()).await;
@@ -2132,6 +2138,7 @@ fn bad_name_records_fall_back_and_never_block() {
                 unread: 0,
                 auto_keep: false,
                 expire_timer_s: None,
+                expire_timer_version: 0,
             },
         )
         .await
@@ -2180,6 +2187,157 @@ fn bad_name_records_fall_back_and_never_block() {
             assert_eq!(listed[0].title, format!("Group {}", &gid[2..10]));
             assert_eq!(listed[1].title, short);
         }
+    });
+}
+
+/// `us`'s receiver over a [`FailKey`] view of its backend.
+async fn fail_key_receiver(us: &Us) -> (FailKey, Rc<EncryptedStore<FailKey>>, Receiver<FailKey>) {
+    let fk = FailKey::new(us.backend.clone());
+    let store = Rc::new(EncryptedStore::unlock(fk.clone(), "pw").await.unwrap());
+    let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, us.identity, 1234);
+    let rx = Receiver::new(store.clone(), us.aci, OUR_DEVICE, stores, None)
+        .unwrap()
+        .with_trust_roots(vec![us.root.public_key]);
+    (fk, store, rx)
+}
+
+#[test]
+fn name_lookup_io_errors_surface() {
+    // Only an undecodable name record counts as absent
+    // (`bad_name_records_fall_back_and_never_block`); a storage outage
+    // while reading one is an error, in titles too.
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut names = ContactNames::default();
+        names.nickname_given = Some("Nick".into());
+        fk.capture_next_put();
+        put_contact(&store, &a.aci(), &names).await.unwrap();
+        assert!(matches!(
+            get_contact(&store, &a.aci()).await,
+            Err(CoreError::Storage(_))
+        ));
+
+        // New conversation: its stored title needs the record.
+        let r = rx
+            .handle(&send(&a, &us, &text("hi", T0), T0).await, T0)
+            .await;
+        assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
+        assert!(us.conversation(&a.aci()).await.is_none());
+
+        // Existing conversation: listing and titling fail too.
+        put_conversation(
+            &store,
+            &Conversation {
+                id: a.aci(),
+                kind: ConversationKind::Direct,
+                title: "stored".into(),
+                last_ts: 1,
+                unread: 0,
+                auto_keep: false,
+                expire_timer_s: None,
+                expire_timer_version: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let r = list_titled_conversations(&store).await;
+        assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
+        let conv = get_conversation(&store, &a.aci()).await.unwrap().unwrap();
+        assert!(matches!(
+            titled(&store, conv).await,
+            Err(CoreError::Storage(_))
+        ));
+
+        // Group records alike.
+        let gid = group_conversation_id(&[0x42; 32]);
+        fk.capture_next_put();
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Team".into()),
+                master_key: [0x42; 32],
+            },
+        )
+        .await
+        .unwrap();
+        let g = Conversation {
+            id: gid,
+            kind: ConversationKind::Group,
+            title: "Group".into(),
+            last_ts: 1,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+        };
+        assert!(matches!(
+            titled(&store, g).await,
+            Err(CoreError::Storage(_))
+        ));
+    });
+}
+
+#[test]
+fn name_record_read_once_per_message() {
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        fk.fail.set(false);
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut names = ContactNames::default();
+        names.nickname_given = Some("Nick".into());
+        fk.capture_next_put();
+        put_contact(&store, &a.aci(), &names).await.unwrap();
+        // New conversation: the record names both the stored fallback and
+        // the event's title, from one read.
+        let ev = rx
+            .handle(&send(&a, &us, &text("hi", T0), T0).await, T0)
+            .await
+            .unwrap();
+        assert_eq!(conv_updates(&ev)[0].title, "Nick");
+        assert_eq!(us.conversation(&a.aci()).await.unwrap().title, "Nick");
+        assert_eq!(fk.key_gets.get(), 1, "new conversation");
+        // Existing conversation: one read for the event's title.
+        rx.handle(&send(&a, &us, &text("2", T0 + 1), T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(fk.key_gets.get(), 2, "existing conversation");
+        // A timer change creating a conversation reads it once too.
+        let b = peer_with(
+            random_aci().service_id_string(),
+            1,
+            IdentityKeyPair::generate(&mut SystemRng),
+        )
+        .await;
+        establish(&b, &us, 1).await;
+        fk.capture_next_put();
+        put_contact(&store, &b.aci(), &names).await.unwrap();
+        fk.key_gets.set(0);
+        rx.handle(&send(&b, &us, &timer_update(T0, 60), T0).await, T0)
+            .await
+            .unwrap();
+        assert_eq!(fk.key_gets.get(), 1, "timer change, new conversation");
+    });
+}
+
+#[test]
+fn name_record_decode_errors_are_decode_not_storage() {
+    block_on(async {
+        let us = us().await;
+        us.store
+            .put_encoded(NS_CONTACT, "x", &[0xff; 40])
+            .await
+            .unwrap();
+        assert!(matches!(
+            get_contact(&us.store, "x").await,
+            Err(CoreError::Decode(_))
+        ));
+        let e = get_contact(&us.store, "x").await.unwrap_err();
+        assert!(e.to_string().starts_with("storage error: "), "{e}");
     });
 }
 
@@ -2508,5 +2666,436 @@ fn message_timer_adopted_when_conversation_has_none() {
             us.conversation(&bob).await.unwrap().expire_timer_s,
             Some(60)
         );
+    });
+}
+
+/// The history importer writing through this receiver: its store, locks
+/// and commit, as the live client wires it.
+struct ImportVia<'a>(&'a Receiver<MemoryBackend>);
+
+#[async_trait::async_trait(?Send)]
+impl crate::backup::import::ImportVault for ImportVia<'_> {
+    type Backend = MemoryBackend;
+    fn store(&self) -> &EncryptedStore<MemoryBackend> {
+        &self.0.store
+    }
+    fn persist_lock(&self) -> &Mutex<()> {
+        self.0.persist_lock()
+    }
+    fn commit_gate(&self) -> &Mutex<()> {
+        self.0.commit_gate()
+    }
+    async fn commit(&self) -> Result<(), CoreError> {
+        self.0.commit().await
+    }
+    async fn pause(&self) {}
+}
+
+/// Import first, then live updates for the same ids: a read receipt from
+/// the recipient upgrades the imported outgoing message, and our phone's
+/// read sync marks the imported unread incoming one read (unread back to
+/// 0). Each stays one copy, under its archive id.
+#[test]
+fn live_receipt_and_read_sync_update_imported_messages() {
+    use crate::backup::import::tests as fx;
+    use crate::backup::proto as bp;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let b = alice().await;
+        establish(&b, &us, 1).await;
+        let bob = b.aci();
+        let bob_uuid =
+            uuid::Uuid::from(Aci::parse_from_service_id_string(&bob).unwrap()).into_bytes();
+
+        // The archive: Bob's chat with our message at T0 (sent, not yet
+        // delivered) and his unread reply at T0 + 10.
+        let sent =
+            bp::chat_item::DirectionalDetails::Outgoing(bp::chat_item::OutgoingMessageDetails {
+                send_status: vec![bp::SendStatus {
+                    recipient_id: fx::R_BOB,
+                    timestamp: 0,
+                    delivery_status: Some(bp::send_status::DeliveryStatus::Sent(
+                        bp::send_status::Sent::default(),
+                    )),
+                }],
+                date_received: 0,
+            });
+        let frames = vec![
+            crate::backup::tests::info(),
+            fx::recipient(
+                fx::R_SELF,
+                bp::recipient::Destination::Self_(bp::Self_::default()),
+            ),
+            fx::contact(fx::R_BOB, bob_uuid, bp::Contact::default()),
+            fx::chat(fx::C_BOB, fx::R_BOB),
+            fx::item_frame(fx::chat_item(
+                fx::C_BOB,
+                fx::R_SELF,
+                T0,
+                sent,
+                bp::chat_item::Item::StandardMessage(fx::text("hi bob")),
+            )),
+            fx::item_frame(fx::chat_item(
+                fx::C_BOB,
+                fx::R_BOB,
+                T0 + 10,
+                fx::incoming(T0 + 11, false),
+                bp::chat_item::Item::StandardMessage(fx::text("hi back")),
+            )),
+        ];
+        let keys = crate::backup::derive_keys(&[7u8; 32], &us.aci).unwrap();
+        let archive = crate::backup::tests::make_archive(&keys, &frames);
+        let mut state = crate::backup::state::ImportState::new(
+            &[7u8; 32],
+            2,
+            zeroize::Zeroizing::new("archive".into()),
+        );
+        let it = crate::backup::frames(&archive, &keys).unwrap();
+        let c = crate::backup::import::import(
+            &ImportVia(&rx),
+            &us.aci,
+            it,
+            &mut state,
+            T0 + 100,
+            &|_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.messages, 2);
+        let out_id = format!("{}.{T0}", us.aci_str());
+        let in_id = format!("{bob}.{}", T0 + 10);
+        let status = |id: String| {
+            let us = &us;
+            let bob = bob.clone();
+            async move {
+                let msgs = us.messages(&bob).await;
+                assert_eq!(msgs.len(), 2, "one copy each");
+                msgs.into_iter().find(|m| m.id == id).unwrap().status
+            }
+        };
+        assert_eq!(status(out_id.clone()).await, MessageStatus::Sent);
+        assert_eq!(status(in_id.clone()).await, MessageStatus::Received);
+        assert_eq!(us.conversation(&bob).await.unwrap().unread, 1);
+
+        use sp::receipt_message::Type as R;
+        let ev = rx
+            .handle(
+                &send(&b, &us, &receipt(R::Read, &[T0]), T0 + 200).await,
+                T0 + 200,
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev)[0].id, out_id);
+        assert_eq!(status(out_id.clone()).await, MessageStatus::Read);
+
+        let c = sync(sp::SyncMessage {
+            read: vec![sp::sync_message::Read {
+                sender_aci: Some(bob.clone()),
+                timestamp: Some(T0 + 10),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let ev = rx
+            .handle(&send(&ph, &us, &c, T0 + 300).await, T0 + 300)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev)[0].id, in_id);
+        assert_eq!(status(in_id.clone()).await, MessageStatus::Read);
+        assert_eq!(us.conversation(&bob).await.unwrap().unread, 0);
+        assert_eq!(
+            rx.store.get::<String>(NS_MSGIDX, &out_id).await.unwrap(),
+            Some(bob.clone())
+        );
+    });
+}
+
+/// `content`'s DataMessage with `expireTimerVersion` `v` (`None`: absent).
+fn versioned(mut content: sp::Content, v: Option<u32>) -> sp::Content {
+    if let Some(sp::content::Content::DataMessage(dm)) = &mut content.content {
+        dm.expire_timer_version = v;
+    }
+    content
+}
+
+/// `content`'s DataMessage as a sent-sync transcript to `dest` at `ts`.
+fn sent_to(dest: &str, ts: u64, content: sp::Content) -> sp::Content {
+    let dm = match content.content {
+        Some(sp::content::Content::DataMessage(d)) => d,
+        _ => unreachable!(),
+    };
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+            destination_service_id: Some(dest.to_owned()),
+            timestamp: Some(ts),
+            message: Some(dm),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn timer_changes_ordered_by_version() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let timer = |c: Option<Conversation>| {
+            let c = c.unwrap();
+            (c.expire_timer_s, c.expire_timer_version)
+        };
+        let mut ts = T0;
+        let mut next = || {
+            ts += 1;
+            ts
+        };
+
+        // Version 2 sets the timer.
+        let t = next();
+        rx.handle(
+            &send(&a, &us, &versioned(timer_update(t, 60), Some(2)), t).await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&a.aci()).await), (Some(60), 2));
+
+        // Older, equal, and unversioned changes are ignored: timer-change
+        // messages, ordinary messages, and sent-sync transcripts.
+        let stale = [
+            versioned(timer_update(0, 600), Some(1)),
+            versioned(timer_update(0, 5), None),
+            versioned(timer_update(0, 0), Some(1)),
+            versioned(timed_text("old", 0, 9), Some(1)),
+            versioned(text("no timer, old", 0), Some(1)),
+            versioned(text("no timer, no version", 0), None),
+        ];
+        for (i, c) in stale.into_iter().enumerate() {
+            let t = next();
+            let mut c = c;
+            if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+                dm.timestamp = Some(t);
+            }
+            let from_phone = i % 2 == 1;
+            let env = if from_phone {
+                send(&ph, &us, &sent_to(&a.aci(), t, c), t).await
+            } else {
+                send(&a, &us, &c, t).await
+            };
+            let ev = rx.handle(&env, t).await.unwrap();
+            assert_eq!(
+                timer(us.conversation(&a.aci()).await),
+                (Some(60), 2),
+                "stale change {i}"
+            );
+            for cv in conv_updates(&ev) {
+                assert_eq!(cv.expire_timer_s, Some(60), "stale change {i}");
+            }
+        }
+
+        // An equal version applies the incoming value (Desktop's "expire
+        // version glare"): timer-change message, then ordinary message.
+        let t = next();
+        let ev = rx
+            .handle(
+                &send(&a, &us, &versioned(timer_update(t, 3_600), Some(2)), t).await,
+                t,
+            )
+            .await
+            .unwrap();
+        assert_eq!(conv_updates(&ev)[0].expire_timer_s, Some(3_600));
+        assert_eq!(timer(us.conversation(&a.aci()).await), (Some(3_600), 2));
+        let t = next();
+        rx.handle(
+            &send(&a, &us, &versioned(timed_text("same", t, 90), Some(2)), t).await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&a.aci()).await), (Some(90), 2));
+        // The same value again at the same version writes nothing.
+        let t = next();
+        let ev = rx
+            .handle(
+                &send(&a, &us, &versioned(timer_update(t, 90), Some(2)), t).await,
+                t,
+            )
+            .await
+            .unwrap();
+        assert!(conv_updates(&ev).is_empty(), "{ev:?}");
+
+        // A newer ordinary message (sent-sync) replaces the timer, also with
+        // "off".
+        let t = next();
+        rx.handle(
+            &send(
+                &ph,
+                &us,
+                &sent_to(&a.aci(), t, versioned(timed_text("new", t, 120), Some(4))),
+                t,
+            )
+            .await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&a.aci()).await), (Some(120), 4));
+        let t = next();
+        rx.handle(
+            &send(&a, &us, &versioned(text("off", t), Some(5)), t).await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&a.aci()).await), (None, 5));
+        // Version 5 "off" holds against an older "on".
+        let t = next();
+        rx.handle(
+            &send(&a, &us, &versioned(timer_update(t, 30), Some(4)), t).await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&a.aci()).await), (None, 5));
+        // A newer timer-change message applies.
+        let t = next();
+        let ev = rx
+            .handle(
+                &send(&a, &us, &versioned(timer_update(t, 30), Some(6)), t).await,
+                t,
+            )
+            .await
+            .unwrap();
+        assert_eq!(conv_updates(&ev)[0].expire_timer_s, Some(30));
+        assert_eq!(timer(us.conversation(&a.aci()).await), (Some(30), 6));
+
+        // A versioned "off" for a conversation not stored yet keeps its
+        // version: an older "on" arriving later is ignored.
+        let b = random_aci().service_id_string();
+        let t = next();
+        rx.handle(
+            &send(
+                &ph,
+                &us,
+                &sent_to(&b, t, versioned(timer_update(t, 0), Some(3))),
+                t,
+            )
+            .await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&b).await), (None, 3));
+        let t = next();
+        rx.handle(
+            &send(
+                &ph,
+                &us,
+                &sent_to(&b, t, versioned(timed_text("old", t, 60), Some(2))),
+                t,
+            )
+            .await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timer(us.conversation(&b).await), (None, 3));
+    });
+}
+
+#[test]
+fn group_timer_not_adopted_from_messages() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let group = |mut c: sp::Content| {
+            if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+                dm.group_v2 = Some(sp::GroupContextV2 {
+                    master_key: Some(vec![9; 32]),
+                    revision: Some(1),
+                    group_change: None,
+                });
+            }
+            c
+        };
+        let gid = group_conversation_id(&[9; 32]);
+        // An ordinary group message with a timer (versioned or not) does
+        // not set the group's timer.
+        rx.handle(
+            &send(&a, &us, &group(timed_text("poof", T0, 600)), T0).await,
+            T0,
+        )
+        .await
+        .unwrap();
+        let t = T0 + 1;
+        rx.handle(
+            &send(
+                &a,
+                &us,
+                &group(versioned(timed_text("poof", t, 600), Some(9))),
+                t,
+            )
+            .await,
+            t,
+        )
+        .await
+        .unwrap();
+        let conv = us.conversation(&gid).await.unwrap();
+        assert_eq!((conv.expire_timer_s, conv.expire_timer_version), (None, 0));
+        // The message itself still disappears.
+        assert!(
+            us.messages(&gid)
+                .await
+                .iter()
+                .all(|m| m.expires_in_ms == Some(600_000))
+        );
+        // Group timer-change messages are ignored, received or sent-sync,
+        // versioned or not (Desktop `handleDataMessage`: no timer handling
+        // with a GroupV2 context); group timers come from the archive.
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        for (i, (v, secs)) in [(Some(5), 60), (Some(1), 120), (None, 0), (None, 30)]
+            .into_iter()
+            .enumerate()
+        {
+            let t = T0 + 10 + i as u64;
+            let c = group(versioned(timer_update(t, secs), v));
+            let env = if i % 2 == 0 {
+                send(&a, &us, &c, t).await
+            } else {
+                send(&ph, &us, &sent_to(&a.aci(), t, c), t).await
+            };
+            let ev = rx.handle(&env, t).await.unwrap();
+            assert!(ev.is_empty(), "change {i}: {ev:?}");
+            let conv = us.conversation(&gid).await.unwrap();
+            assert_eq!(
+                (conv.expire_timer_s, conv.expire_timer_version),
+                (None, 0),
+                "change {i}"
+            );
+        }
+        // Nor do they create a group conversation.
+        let other = group_conversation_id(&[8; 32]);
+        let mut c = timer_update(T0 + 20, 60);
+        if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+            dm.group_v2 = Some(sp::GroupContextV2 {
+                master_key: Some(vec![8; 32]),
+                revision: Some(1),
+                group_change: None,
+            });
+        }
+        rx.handle(&send(&a, &us, &c, T0 + 20).await, T0 + 20)
+            .await
+            .unwrap();
+        assert!(us.conversation(&other).await.is_none());
     });
 }

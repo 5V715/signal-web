@@ -4,6 +4,7 @@
 // never derived from content.
 
 import type { AttachmentCode, AttachmentView, Conversation, HistoryProgress, Message, MessageStatus } from "../protocol.js";
+import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { linkify, safeText } from "./text.js";
 
@@ -116,6 +117,11 @@ export const MAX_TITLE_SHOWN = 200;
 // Zero-width and other invisible format characters that would hide a title (bidi
 // controls are left in: safeText shows them as visible ⟨U+XXXX⟩ labels).
 const INVISIBLE = /[\u200B-\u200D\u2060-\u2064\uFEFF\u00AD\u180E\u034F]/gu;
+// Characters that show nothing on their own: tag characters (U+E0000–E007F), the
+// Hangul fillers (U+3164, U+115F, U+FFA0) and the blank Braille pattern (U+2800). A
+// title of only these (and white space) reads as "Unknown"; next to visible text they
+// stay (tag characters complete flag emoji such as the Scottish flag).
+const BLANK = /[\u{E0000}-\u{E007F}\u3164\u115F\uFFA0\u2800]/gu;
 
 /**
  * A conversation title as shown: invisible characters removed, at most
@@ -123,19 +129,15 @@ const INVISIBLE = /[\u200B-\u200D\u2060-\u2064\uFEFF\u00AD\u180E\u034F]/gu;
  * still goes through safeText (escaping, bidi labels) wherever it is shown.
  */
 export function displayTitle(title: string): string {
-  const chars = Array.from(title.replace(INVISIBLE, ""));
-  const cut = chars.length > MAX_TITLE_SHOWN ? chars.slice(0, MAX_TITLE_SHOWN).join("") + "…" : chars.join("");
-  return cut.trim() === "" ? "Unknown" : cut;
+  const shown = title.replace(INVISIBLE, "");
+  if (shown.replace(BLANK, "").trim() === "") return "Unknown";
+  const chars = Array.from(shown);
+  return chars.length > MAX_TITLE_SHOWN ? chars.slice(0, MAX_TITLE_SHOWN).join("") + "…" : shown;
 }
 
 /** The longest wait for the phone's history, as whole minutes still left (at least 1). */
 export function waitMinutes(totalMs: number, elapsedMs: number): number {
   return Math.max(1, Math.ceil((totalMs - Math.max(0, elapsedMs)) / 60_000));
-}
-
-/** "12.3" (MiB, one decimal) for the download progress. */
-export function megabytes(bytes: number): string {
-  return (bytes / (1024 * 1024)).toFixed(1);
 }
 
 /** Fixed text per history failure code (null: network or storage, retried later). */
@@ -158,11 +160,12 @@ export function historyText(p: HistoryProgress, elapsedMs = 0): string {
     case "waiting":
       return `Waiting for your phone to send your history… (up to ${waitMinutes(p.total, elapsedMs)} min)`;
     case "downloading":
-      return `Downloading history (${megabytes(p.done)} MB)`;
+      return `Downloading history (${formatSize(p.done)})`;
     case "verifying":
       return "Checking history";
     case "importing":
-      return `Importing messages (${p.done} / ${p.total})`;
+      // The total grows while the archive is read: say so.
+      return `Importing messages (${p.done} / ${p.total} so far)`;
     case "done": {
       const notShown = Math.max(0, p.total - p.done);
       return `History imported: ${p.done} messages.` + (notShown > 0 ? ` ${notShown} items not shown.` : "");
@@ -242,6 +245,9 @@ export function imageType(contentType: string): ImageType | null {
   return IMAGE_TYPES.get(base) ?? null;
 }
 
+/** The vault's kept-media cap (core `KEPT_CAP_BYTES`, 1 GiB), for the cap message. */
+const KEPT_CAP_BYTES = 1024 ** 3;
+
 /** Fixed text per attachment error code (the core's text never reaches the UI). */
 export const ATTACHMENT_ERROR_TEXT: Readonly<Record<AttachmentCode, string>> = {
   gone: "No longer available",
@@ -249,7 +255,7 @@ export const ATTACHMENT_ERROR_TEXT: Readonly<Record<AttachmentCode, string>> = {
   network: "Couldn't load, retry",
   damaged: "Damaged attachment",
   tooLarge: "Too large to open here",
-  capReached: "Kept media full (1 GB). Remove kept media to keep more.",
+  capReached: `Kept media full (${formatSize(KEPT_CAP_BYTES)}). Remove kept media to keep more.`,
   unavailable: "Not available in transferred history",
   // The user's own cancel: the tile simply goes back to its normal state.
   cancelled: "",
@@ -257,16 +263,6 @@ export const ATTACHMENT_ERROR_TEXT: Readonly<Record<AttachmentCode, string>> = {
 
 /** Errors after which showing cannot succeed (no Show button). */
 const FINAL: ReadonlySet<AttachmentCode> = new Set<AttachmentCode>(["gone", "notFound", "damaged", "tooLarge", "unavailable"]);
-
-/** "512 B", "2.0 KB", "1.5 MB", "1.0 GB" (binary units). */
-export function formatSize(n: number): string {
-  if (n < 1024) return `${n} B`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let v = n / 1024;
-  let u = 0;
-  while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
-  return `${v.toFixed(1)} ${units[u]}`;
-}
 
 /** What the renderer knows about one attachment tile. */
 export interface TileView {

@@ -181,6 +181,12 @@ export type ViewUpdate =
   | { t: "messageRemoved"; convId: string; messageId: string }
   /** The answer to skipHistory / stopHistory: `ok` false means it did not happen. */
   | { t: "historyAction"; action: "skip" | "stop"; ok: boolean }
+  /**
+   * The history transfer no longer runs in this session although it did not finish
+   * (a refused skip ended it after the download had begun); its state is kept and
+   * the next unlock resumes it.
+   */
+  | { t: "historyHalted" }
   /** Automatic keeping stopped: the vault's media cap is reached. */
   | { t: "keepCapReached" }
   /** Shell-issued: the theme in effect. Sent on mount and on every change; never worker data. */
@@ -199,7 +205,7 @@ export type Channel = "release" | "ci-ephemeral";
 
 type Forwarded = Extract<ViewUpdate, {
   t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection" |
-    "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "historyAction";
+    "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "historyAction" | "historyHalted";
 }>;
 
 export type WorkerEvent =
@@ -554,6 +560,8 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const ok = bool(o, "ok");
       return action && ok !== null ? { t, action, ok } : null;
     }
+    case "historyHalted":
+      return exactKeys(o, []) ? { t } : null;
     default:
       return null;
   }
@@ -661,6 +669,34 @@ export function parseCoreHistoryImported(x: unknown): string[] | null {
     out.push(v);
   }
   return out;
+}
+
+/**
+ * Core `historyStatus()` JSON, strictly: exactly own data properties "running" (a
+ * boolean) and "progress" (null, or exactly "phase", "done", "total", "detail" as in
+ * historyProgress). Returns whether a transfer runs and the last phase (null: none
+ * yet); anything else: null. It never crosses to the shell.
+ */
+export function parseCoreHistoryStatus(x: unknown): { running: boolean; phase: HistoryPhase | null } | null {
+  const o = rec(x);
+  if (!o) return null;
+  const keys = Reflect.ownKeys(o);
+  if (keys.length !== 2 || !keys.includes("running") || !keys.includes("progress")) return null;
+  if (!keys.every((k) => "value" in (Object.getOwnPropertyDescriptor(o, k) as PropertyDescriptor))) return null;
+  const running = bool(o, "running");
+  if (running === null) return null;
+  const raw = own(o, "progress");
+  if (raw === null) return { running, phase: null };
+  const p = rec(raw);
+  if (!p) return null;
+  const fields = ["phase", "done", "total", "detail"];
+  const pk = Reflect.ownKeys(p);
+  if (pk.length !== fields.length || !fields.every((k) => pk.includes(k))) return null;
+  if (!fields.every((k) => "value" in (Object.getOwnPropertyDescriptor(p, k) as PropertyDescriptor))) return null;
+  const copy: Rec = { t: "historyProgress" };
+  for (const k of fields) copy[k] = own(p, k);
+  const progress = parseHistoryProgress(copy);
+  return progress ? { running, phase: progress.phase } : null;
 }
 
 export function parseWorkerEvent(x: unknown): WorkerEvent | null {

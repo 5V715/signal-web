@@ -101,6 +101,12 @@ struct World {
     /// When set, `GET /v1/keepalive` answers 200 with this
     /// `X-Signal-Timestamp` (Signal-Server stamps every response).
     keepalive_ts: Cell<Option<u64>>,
+    /// While set, `GET /v2/keys/<our own account>/*` answers this status
+    /// (500: a network error; 404: a protocol error) and a read sync to our
+    /// own devices fails.
+    own_keys_status: Cell<Option<u16>>,
+    /// The next this many own-key fetches answer this status (then normal).
+    own_keys_fail_next: Cell<(u16, usize)>,
 }
 
 impl World {
@@ -246,6 +252,14 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
         {
             let sid = &p["/v2/keys/".len()..p.len() - 2];
             (200, w.recipients.borrow()[sid].clone())
+        }
+        ("GET", p) if p.starts_with("/v2/keys/") && w.own_keys_status.get().is_some() => {
+            (w.own_keys_status.get().unwrap(), json!({}))
+        }
+        ("GET", p) if p.starts_with("/v2/keys/") && w.own_keys_fail_next.get().1 > 0 => {
+            let (status, n) = w.own_keys_fail_next.get();
+            w.own_keys_fail_next.set((status, n - 1));
+            (status, json!({}))
         }
         // Our own account: no other device registered.
         ("GET", p) if p.starts_with("/v2/keys/") => (
@@ -402,6 +416,9 @@ struct TestBackend {
     gate: Rc<Gate>,
     /// The next `put` of this physical key fails (once).
     fail_put: Rc<RefCell<Option<Vec<u8>>>>,
+    /// That failure is a vault protocol error (as `vault_err` maps
+    /// `ErrorKind::Protocol`), not a storage error.
+    fail_put_protocol: Rc<Cell<bool>>,
     /// Completed `flush` calls (vault commits in production).
     flushes: Rc<Cell<usize>>,
     /// `put`/`delete` (with the physical key) and `flush`, in order.
@@ -411,6 +428,8 @@ struct TestBackend {
     /// A scan of a prefix overlapping this one fails (and is counted).
     forbid_scan: Rc<RefCell<Option<Vec<u8>>>>,
     forbidden_scans: Rc<Cell<usize>>,
+    /// Every `get` of this physical key fails (a storage outage).
+    fail_get: Rc<RefCell<Option<Vec<u8>>>>,
 }
 
 #[derive(Default)]
@@ -474,6 +493,9 @@ impl TestBackend {
 impl KvBackend for TestBackend {
     async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
         self.before(k).await;
+        if self.fail_get.borrow().as_deref() == Some(k) {
+            return Err(CoreError::Storage("injected outage".into()));
+        }
         self.inner.get(k).await
     }
     async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
@@ -481,6 +503,9 @@ impl KvBackend for TestBackend {
         let fail = self.fail_put.borrow().as_deref() == Some(k);
         if fail {
             self.fail_put.borrow_mut().take();
+            if self.fail_put_protocol.get() {
+                return Err(CoreError::Protocol("protocol error: injected".into()));
+            }
             return Err(CoreError::Storage("injected failure".into()));
         }
         self.ops.borrow_mut().push(("put", k.to_vec()));
@@ -2372,6 +2397,7 @@ fn set_auto_keep_updates_conversation_and_enqueue_wakes_the_queue() {
         unread: 0,
         auto_keep: false,
         expire_timer_s: None,
+        expire_timer_version: 0,
     };
     pool.run_until(crate::receive::put_conversation(&store, &c))
         .unwrap();
@@ -2418,6 +2444,125 @@ fn set_auto_keep_updates_conversation_and_enqueue_wakes_the_queue() {
             .unwrap_err(),
         KeepFailure::NotFound
     );
+}
+
+/// Make every `get` of contact `aci`'s name record fail: write one and
+/// fail its physical key.
+fn fail_name_reads(pool: &mut LocalPool, e: &Env, client: &C, aci: &str) {
+    let store = client.store().unwrap();
+    let mut names = crate::model::ContactNames::default();
+    names.nickname_given = Some("Nick".into());
+    pool.run_until(crate::receive::put_contact(&store, aci, &names))
+        .unwrap();
+    let key = e
+        .backend
+        .ops
+        .borrow()
+        .iter()
+        .rev()
+        .find(|(op, _)| *op == "put")
+        .map(|(_, k)| k.clone())
+        .unwrap();
+    *e.backend.fail_get.borrow_mut() = Some(key);
+}
+
+#[test]
+fn set_auto_keep_committed_despite_title_outage_skips_only_the_event() {
+    let (mut pool, e) = env();
+    let (client, _ids, push, events) = auto_keep_setup(&mut pool, &e, KEPT_CAP_BYTES, &[]);
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 400, &[&sample(10, 1)]));
+    let conv = id.rsplit_once('.').unwrap().0.to_owned();
+    let c = crate::model::Conversation {
+        id: conv.clone(),
+        kind: crate::model::ConversationKind::Direct,
+        title: "x".into(),
+        last_ts: 400,
+        unread: 0,
+        auto_keep: false,
+        expire_timer_s: None,
+        expire_timer_version: 0,
+    };
+    pool.run_until(crate::receive::put_conversation(
+        &client.store().unwrap(),
+        &c,
+    ))
+    .unwrap();
+    fail_name_reads(&mut pool, &e, &client, &conv);
+    let before = events.borrow().len();
+    let flushes = e.backend.flushes.get();
+
+    // The change is committed and reported as done; only its event (which
+    // needs the title) is skipped.
+    pool.run_until(client.set_auto_keep(&conv, true)).unwrap();
+    assert!(e.backend.flushes.get() > flushes, "committed");
+    let store = client.store().unwrap();
+    let c = pool
+        .run_until(crate::receive::get_conversation(&store, &conv))
+        .unwrap()
+        .unwrap();
+    assert!(c.auto_keep);
+    assert!(
+        events.borrow()[before..]
+            .iter()
+            .all(|ev| ev["type"] != "conversationUpdated"),
+        "{:?}",
+        &events.borrow()[before..]
+    );
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn report_imported_counts_unreadable_titles_without_content() {
+    let (mut pool, e) = env();
+    let (client, _ids, push, events) = auto_keep_setup(&mut pool, &e, KEPT_CAP_BYTES, &[]);
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    let store = client.store().unwrap();
+    let ids = [
+        "11111111-2222-4333-8444-555555555555",
+        "22222222-2222-4333-8444-555555555555",
+    ];
+    for id in ids {
+        let c = crate::model::Conversation {
+            id: id.into(),
+            kind: crate::model::ConversationKind::Direct,
+            title: "x".into(),
+            last_ts: 1,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+        };
+        pool.run_until(crate::receive::put_conversation(&store, &c))
+            .unwrap();
+    }
+    fail_name_reads(&mut pool, &e, &client, ids[0]);
+    assert_eq!(client.title_read_failures(), 0);
+    let before = events.borrow().len();
+    let touched: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+    pool.run_until(
+        client
+            .inner
+            .report_imported(&client.session().unwrap(), &touched),
+    );
+    let ev = events.borrow()[before..].to_vec();
+    // The readable conversation is shown; the other is counted (no
+    // content: a number), never shown with a fallback title.
+    let updated: Vec<&Value> = ev
+        .iter()
+        .filter(|e| e["type"] == "conversationUpdated")
+        .map(|e| &e["conversation"]["id"])
+        .collect();
+    assert_eq!(updated, vec![&json!(ids[1])]);
+    let imported = ev.iter().find(|e| e["type"] == "historyImported").unwrap();
+    assert_eq!(imported["convIds"], json!([ids[1]]));
+    assert_eq!(client.title_read_failures(), 1);
+    // set_auto_keep's skipped event counts too.
+    pool.run_until(client.set_auto_keep(ids[0], true)).unwrap();
+    assert_eq!(client.title_read_failures(), 2);
+    pool.run_until(client.lock());
 }
 
 #[test]
@@ -2718,7 +2863,7 @@ async fn wait_on(
     client
         .inner
         .with_chat(CHAT_PATH, &headers, |chat| async move {
-            wait_for_archive(&chat, clock, &server, deadline, skip).await
+            wait_for_archive(&chat, clock, &server, deadline, async |_| Ok(()), skip).await
         })
         .await
 }
@@ -2848,7 +2993,7 @@ fn wait_rejects_a_malformed_locator() {
     ] {
         e.world.transfer.borrow_mut().push_back(transfer_json(bad));
         let (r, _) = run_wait(&mut pool, &e, &client);
-        assert!(matches!(r, Err(CoreError::Protocol(_))), "{r:?}");
+        assert!(matches!(r, Ok(TransferOutcome::Rejected)), "{r:?}");
     }
 }
 
@@ -2921,7 +3066,7 @@ fn state_persisted_before_download_and_skip_refused_after() {
         "state committed before the download"
     );
     let st = import_state(&mut pool, &client).expect("import/state");
-    assert_eq!(st.v, 1);
+    assert_eq!(st.v, 2);
     assert_eq!(st.cdn, 2);
     assert_eq!(st.cdn_key.as_str(), ARCHIVE_KEY);
     assert_eq!(st.ephemeral_backup_key, BACKUP_KEY);
@@ -3411,6 +3556,273 @@ fn stale_key_without_marker_is_cleared_without_a_wait() {
     pool.run_until(client.lock());
 }
 
+fn history_marker_record(pool: &mut LocalPool, client: &C) -> crate::backup::state::HistoryMarker {
+    let store = client.store().unwrap();
+    pool.run_until(crate::backup::state::load_marker(&store))
+        .unwrap()
+}
+
+/// An unreadable `import/requested` marker (unknown version, bad length)
+/// is stale like a missing one: it and the key are cleared without a wait,
+/// instead of failing the job in every session.
+#[test]
+fn corrupt_marker_is_cleared_with_the_stale_key() {
+    use crate::backup::state::HistoryMarker;
+    for bad in [&[7u8][..], &[2, 0, 0, 0][..], &[1, 1][..], &[][..]] {
+        let (mut pool, e) = env();
+        let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+        let store = client.store().unwrap();
+        pool.run_until(store.put_encoded("import", "requested", bad))
+            .unwrap();
+        pool.run_until(store.flush()).unwrap();
+        drop(store);
+        assert_eq!(
+            history_marker_record(&mut pool, &client),
+            HistoryMarker::Corrupt
+        );
+
+        let (sink, events) = events_sink();
+        let _done = spawn_run(&pool, client.connect(sink).unwrap());
+        pool.run_until_stalled();
+        assert!(
+            e.world.requests_to("GET", TRANSFER_PATH).is_empty(),
+            "no poll"
+        );
+        assert_eq!(stored_backup_key(&mut pool, &client), None, "key cleared");
+        assert_eq!(
+            history_marker_record(&mut pool, &client),
+            HistoryMarker::Absent,
+            "marker cleared"
+        );
+        assert!(
+            history_events(&events).is_empty(),
+            "{bad:?}: no progress events"
+        );
+        assert!(!client.history_status().running);
+        pool.run_until(client.lock());
+    }
+}
+
+/// A permanent 4xx from `transfer_archive` is a protocol failure; 429 and
+/// 5xx stay transient (network) so the caller backs off and polls again.
+#[test]
+fn wait_status_classes() {
+    for (status, permanent) in [
+        (400, true),
+        (401, true),
+        (403, true),
+        (410, true),
+        (429, false),
+        (500, false),
+        (502, false),
+        (503, false),
+    ] {
+        let (mut pool, e) = env();
+        let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+        e.world.transfer.borrow_mut().push_back((status, vec![]));
+        let (r, _) = run_wait(&mut pool, &e, &client);
+        if permanent {
+            assert!(
+                matches!(r, Ok(TransferOutcome::Rejected)),
+                "{status}: {r:?}"
+            );
+        } else {
+            assert!(matches!(r, Err(CoreError::Network(_))), "{status}: {r:?}");
+        }
+        pool.run_until(client.lock());
+    }
+}
+
+/// A 403 ends the job as a protocol failure: `failed` (no detail), the key
+/// and marker kept, and no new poll on reconnects or the 5-minute retry,
+/// only after an hour. A 429 keeps polling (backoff) without failing.
+#[test]
+fn permanent_4xx_pauses_the_wait_for_an_hour() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back((403, vec![]));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 1);
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert!(last["detail"].is_null(), "{last}");
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+    assert!(history_marker(&mut pool, &client));
+    // 59 minutes (reconnects included): no new poll.
+    for _ in 0..59 {
+        e.clock.advance(60_000);
+        pool.run_until_stalled();
+    }
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 1, "not retried");
+    // After an hour it polls again.
+    e.clock.advance(61_000);
+    pool.run_until_stalled();
+    let polls = w
+        .requests
+        .borrow()
+        .iter()
+        .filter(|r| r.0 == "GET" && r.1.starts_with("/v1/devices/transfer_archive?"))
+        .count();
+    assert_eq!(polls, 2, "polled again after an hour");
+    pool.run_until(client.lock());
+
+    // 429: backs off and polls again; the job does not fail.
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    w.transfer.borrow_mut().push_back((429, vec![]));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    e.clock.advance(1_000);
+    pool.run_until_stalled();
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 2, "polled again");
+    assert!(
+        !history_events(&events)
+            .iter()
+            .any(|e| e["phase"] == "failed"),
+        "{:?}",
+        history_events(&events)
+    );
+    assert!(client.history_status().running);
+    pool.run_until(client.lock());
+}
+
+/// A vault protocol error during the wait (here: committing the wait's
+/// start) pauses the job like any other vault or network trouble: it runs
+/// again after `HISTORY_RETRY_MS`, not after the 1 h of a rejected wait.
+#[test]
+fn vault_protocol_error_during_the_wait_pauses() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let store = client.store().unwrap();
+    let key = store.physical_key_for_test("import", "requested");
+    drop(store);
+    *e.backend.fail_put.borrow_mut() = Some(key);
+    e.backend.fail_put_protocol.set(true);
+    // The first answer brings server time: the start is committed (fails).
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(e.backend.fail_put.borrow().is_none(), "failure hit");
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 1);
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert!(last["detail"].is_null(), "{last}");
+    assert_eq!(stored_backup_key(&mut pool, &client), Some(BACKUP_KEY));
+    // Paused, not rejected: polls again within the 5-minute retry.
+    for _ in 0..6 {
+        e.clock.advance(60_000);
+        pool.run_until_stalled();
+    }
+    assert!(
+        w.requests_to("GET", TRANSFER_PATH).len() >= 2,
+        "retried before an hour"
+    );
+    pool.run_until(client.lock());
+}
+
+/// Past the wait's deadline (server time), a failure of the poll that is
+/// not a network error (a 403 or a malformed locator: `Rejected`; an
+/// unparseable answer: an error) still means "no archive came" (the
+/// `Err(_) | Ok(Rejected) if over` branch), never a paused job.
+#[test]
+fn failure_past_the_deadline_is_no_history() {
+    use crate::backup::transfer::WAIT_MS;
+    for (answer, rejected) in [
+        ((403, vec![]), true),
+        (transfer_json(json!({"cdn": 2})), true),
+        ((200, b"not json".to_vec()), false),
+    ] {
+        let (mut pool, e) = env();
+        let w = e.world.clone();
+        let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+        // Started 59 min before SERVER_NOW: the deadline is SERVER_NOW + 1 min;
+        // the answer comes 2 min later by server time.
+        let started = SERVER_NOW + 60_000 - WAIT_MS;
+        w.transfer_ts.set(Some(SERVER_NOW + 120_000));
+        w.transfer.borrow_mut().push_back(answer.clone());
+        let s = client.session().unwrap();
+        let skip = Signal::default();
+        let r = pool.run_until(client.inner.wait_archive(&s, Some(started), &skip));
+        assert_eq!(r.unwrap(), TransferOutcome::NoHistory);
+        // Before the deadline the same answer is a rejection or an error.
+        w.transfer_ts.set(Some(SERVER_NOW));
+        w.transfer.borrow_mut().push_back(answer);
+        let r = pool.run_until(client.inner.wait_archive(&s, Some(SERVER_NOW), &skip));
+        if rejected {
+            assert!(matches!(r, Ok(TransferOutcome::Rejected)), "{r:?}");
+        } else {
+            assert!(matches!(r, Err(CoreError::Protocol(_))), "{r:?}");
+        }
+        drop(s);
+        pool.run_until(client.lock());
+    }
+}
+
+/// A wait restarted in a new session keeps the deadline of the first one
+/// (its start is kept in the marker, V2), instead of a fresh hour.
+#[test]
+fn restarted_wait_keeps_the_original_deadline() {
+    use crate::backup::state::HistoryMarker;
+    use crate::backup::transfer::WAIT_MS;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    assert_eq!(
+        history_marker_record(&mut pool, &client),
+        HistoryMarker::Requested {
+            wait_started_ms: None
+        }
+    );
+    // The first answer brings server time: the wait starts at SERVER_NOW.
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(w.requests_to("GET", TRANSFER_PATH).len(), 2);
+    assert_eq!(
+        history_marker_record(&mut pool, &client),
+        HistoryMarker::Requested {
+            wait_started_ms: Some(SERVER_NOW)
+        }
+    );
+    pool.run_until(client.lock());
+
+    // Next session, 58 min later by server time: 2 min are left.
+    let client = reopen(&mut pool, &e);
+    w.transfer_ts.set(Some(SERVER_NOW + WAIT_MS - 120_000));
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(
+        w.requests_to("GET", "/v1/devices/transfer_archive?timeout=120")
+            .len(),
+        1,
+        "polls only for the 2 min left: {:?}",
+        w.requests
+            .borrow()
+            .iter()
+            .map(|r| r.1.clone())
+            .filter(|p| p.starts_with("/v1/devices/transfer"))
+            .collect::<Vec<_>>()
+    );
+    // The start is not moved.
+    assert_eq!(
+        history_marker_record(&mut pool, &client),
+        HistoryMarker::Requested {
+            wait_started_ms: Some(SERVER_NOW)
+        }
+    );
+    pool.run_until(client.lock());
+}
+
 /// I2: the browser clock jumping two hours ahead mid-wait never ends the
 /// wait (that would delete the key): the unanswered poll times out locally,
 /// a new socket polls again. Only Signal server time past the deadline
@@ -3568,6 +3980,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
                 unread: 0,
                 auto_keep: false,
                 expire_timer_s: Some(60),
+                expire_timer_version: 0,
             },
         )
         .await
@@ -3740,6 +4153,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
                 unread,
                 auto_keep: false,
                 expire_timer_s: Some(60),
+                expire_timer_version: 0,
             },
         )
         .await
@@ -3779,7 +4193,16 @@ fn mark_conversation_read_commits_once_and_syncs_own_devices() {
 
     pool.run_until(client.mark_conversation_read(&peer))
         .unwrap();
-    assert_eq!(e.backend.flushes.get(), flushes + 1, "one commit");
+    assert_eq!(
+        e.backend.flushes.get(),
+        flushes + 1,
+        "one commit: the read marks and the queued read syncs"
+    );
+    // The connection's read sync worker sends them, then empties the queue
+    // (one more commit).
+    pool.run_until_stalled();
+    assert_eq!(e.backend.flushes.get(), flushes + 2);
+    assert!(read_syncs(&mut pool, &client).is_empty());
     let msgs: Value = serde_json::from_str(
         &pool
             .run_until(client.messages(&peer, u64::MAX, 10))
@@ -3833,9 +4256,593 @@ fn mark_conversation_read_commits_once_and_syncs_own_devices() {
     events.borrow_mut().clear();
     pool.run_until(client.mark_conversation_read(&peer))
         .unwrap();
-    assert_eq!(e.backend.flushes.get(), flushes + 1);
+    pool.run_until_stalled();
+    assert_eq!(e.backend.flushes.get(), flushes + 2);
     assert_eq!(w.requests_to("GET", &own_keys).len(), key_fetches + 1);
     assert!(events.borrow().is_empty());
+    pool.run_until(client.lock());
+}
+
+/// The read syncs still queued in the vault (`client/read-sync`).
+fn read_syncs(pool: &mut LocalPool, client: &C) -> Vec<ReadSyncEntry> {
+    let store = client.store().unwrap();
+    pool.run_until(store.get_with(NS, K_READ_SYNC, ReadSyncQueue::decode))
+        .unwrap()
+        .unwrap_or_default()
+        .entries
+}
+
+#[test]
+fn failed_read_sync_is_retried_with_backoff_until_sent() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let (peer, ids) = put_unread(&mut pool, &client, 2);
+    let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    let fetches = || w.requests_to("GET", &own_keys).len();
+    w.own_keys_status.set(Some(500));
+    let before = fetches();
+
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 1, "tried at once");
+    let queued: Vec<(String, u64)> = read_syncs(&mut pool, &client)
+        .into_iter()
+        .map(|r| (r.author, r.ts))
+        .collect();
+    let want: Vec<(String, u64)> = ids
+        .iter()
+        .map(|id| {
+            let (author, ts) = id.rsplit_once('.').unwrap();
+            (author.to_string(), ts.parse().unwrap())
+        })
+        .collect();
+    assert_eq!(queued, want, "kept for a retry");
+
+    // Not before the backoff, then again after 5 s, 10 s.
+    e.clock.advance(READ_SYNC_RETRY_MIN_MS - 1);
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 1);
+    e.clock.advance(1);
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 2);
+    e.clock.advance(READ_SYNC_RETRY_MIN_MS);
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 2, "the delay doubled");
+    e.clock.advance(READ_SYNC_RETRY_MIN_MS);
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 3);
+    assert_eq!(read_syncs(&mut pool, &client).len(), 2);
+
+    // The server works again: the next retry sends and empties the queue,
+    // and nothing is sent after that.
+    w.own_keys_status.set(None);
+    e.clock.advance(4 * READ_SYNC_RETRY_MIN_MS);
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 4);
+    assert!(read_syncs(&mut pool, &client).is_empty());
+    e.clock.advance(READ_SYNC_RETRY_MAX_MS);
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 4);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn read_sync_chunk_failing_otherwise_is_dropped_after_five_tries_network_never() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    let fetches = || w.requests_to("GET", &own_keys).len();
+    // Backoff after failure n (1-based): 5 s << (n - 1).
+    let step = |pool: &mut LocalPool, n: u32| {
+        e.clock.advance(READ_SYNC_RETRY_MIN_MS << (n - 1));
+        pool.run_until_stalled();
+    };
+
+    // A protocol error (404 on our own keys): dropped after 5 tries, counted.
+    let (peer, _) = put_unread(&mut pool, &client, 2);
+    w.own_keys_status.set(Some(404));
+    let before = fetches();
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    pool.run_until_stalled();
+    for n in 1..READ_SYNC_MAX_ATTEMPTS {
+        assert_eq!(
+            read_syncs(&mut pool, &client).len(),
+            2,
+            "kept after {n} tries"
+        );
+        step(&mut pool, n);
+    }
+    assert_eq!(fetches(), before + READ_SYNC_MAX_ATTEMPTS as usize);
+    assert!(read_syncs(&mut pool, &client).is_empty(), "dropped");
+    assert_eq!(client.read_syncs_given_up(), 2);
+    e.clock.advance(READ_SYNC_RETRY_MAX_MS);
+    pool.run_until_stalled();
+    assert_eq!(
+        fetches(),
+        before + READ_SYNC_MAX_ATTEMPTS as usize,
+        "not tried again"
+    );
+
+    // A network error (500): never dropped.
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    w.own_keys_status.set(Some(500));
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    pool.run_until_stalled();
+    for n in 1..=READ_SYNC_MAX_ATTEMPTS + 2 {
+        step(&mut pool, n);
+    }
+    assert_eq!(read_syncs(&mut pool, &client).len(), 1);
+    assert_eq!(client.read_syncs_given_up(), 2);
+    w.own_keys_status.set(None);
+    e.clock.advance(READ_SYNC_RETRY_MAX_MS);
+    pool.run_until_stalled();
+    assert!(read_syncs(&mut pool, &client).is_empty());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn read_sync_chunk_refused_with_4xx_is_dropped_after_five_tries_429_never() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    let fetches = || w.requests_to("GET", &own_keys).len();
+    let step = |pool: &mut LocalPool, n: u32| {
+        e.clock.advance(READ_SYNC_RETRY_MIN_MS << (n - 1));
+        pool.run_until_stalled();
+    };
+
+    // 403 (mapped to a network error by the send path, but permanent):
+    // two chunks queued; the first is refused five times, dropped and
+    // counted, and the second goes out right after.
+    let n_reads = MAX_READS_PER_SYNC as u32 + 1;
+    let (peer, _) = put_unread(&mut pool, &client, n_reads);
+    w.own_keys_fail_next
+        .set((403, READ_SYNC_MAX_ATTEMPTS as usize));
+    let before = fetches();
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    pool.run_until_stalled();
+    for n in 1..READ_SYNC_MAX_ATTEMPTS {
+        assert_eq!(
+            read_syncs(&mut pool, &client).len(),
+            n_reads as usize,
+            "kept after {n} tries"
+        );
+        step(&mut pool, n);
+    }
+    assert_eq!(client.read_syncs_given_up(), MAX_READS_PER_SYNC as u64);
+    assert_eq!(
+        fetches(),
+        before + READ_SYNC_MAX_ATTEMPTS as usize + 1,
+        "the next chunk was sent at once"
+    );
+    assert!(read_syncs(&mut pool, &client).is_empty());
+
+    // 429 (rate limited): never dropped.
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    w.own_keys_status.set(Some(429));
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    pool.run_until_stalled();
+    for n in 1..=READ_SYNC_MAX_ATTEMPTS + 2 {
+        step(&mut pool, n);
+    }
+    assert_eq!(read_syncs(&mut pool, &client).len(), 1);
+    assert_eq!(client.read_syncs_given_up(), MAX_READS_PER_SYNC as u64);
+    w.own_keys_status.set(None);
+    e.clock.advance(READ_SYNC_RETRY_MAX_MS);
+    pool.run_until_stalled();
+    assert!(read_syncs(&mut pool, &client).is_empty());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn unreadable_read_sync_queue_leaves_no_read_marks_for_the_next_commit() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (peer, ids) = put_unread(&mut pool, &client, 1);
+    let store = client.store().unwrap();
+    let key = store.physical_key_for_test(NS, K_READ_SYNC);
+    *e.backend.fail_get.borrow_mut() = Some(key);
+    assert!(
+        pool.run_until(client.mark_conversation_read(&peer))
+            .is_err()
+    );
+    *e.backend.fail_get.borrow_mut() = None;
+    // The next commit (any writer) must not make read marks durable that
+    // have no read sync queued.
+    let session = client.session().unwrap();
+    pool.run_until(session.receiver.commit()).unwrap();
+    let m = pool
+        .run_until(crate::receive::get_message(&store, &peer, &ids[0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.status, crate::model::MessageStatus::Received);
+    assert!(read_syncs(&mut pool, &client).is_empty());
+    drop((store, session));
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn read_sync_queue_never_lands_in_a_wiped_store() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    let store = client.store().unwrap();
+    let key = store.physical_key_for_test(NS, K_READ_SYNC);
+    // Hold the queue's write (its 2nd access, after the read).
+    *e.backend.gate.watch.borrow_mut() = Some((key.clone(), 1));
+    let result = Rc::new(RefCell::new(None));
+    let (c2, p2, r2) = (client.clone(), peer.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.mark_conversation_read(&p2).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get());
+    // An unlink wipes the store meanwhile.
+    let session = client.session().unwrap();
+    let s2 = session.clone();
+    pool.spawner()
+        .spawn_local(async move { s2.receiver.wipe().await.unwrap() })
+        .unwrap();
+    pool.run_until_stalled();
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    assert!(result.borrow_mut().take().is_some());
+    assert!(
+        pool.run_until(e.backend.inner.get(&key)).unwrap().is_none(),
+        "no orphan read sync record"
+    );
+    // Once wiped, nothing more is written.
+    assert!(session.receiver.is_wiped());
+    assert!(
+        pool.run_until(client.mark_conversation_read(&peer))
+            .is_err()
+    );
+    assert!(pool.run_until(e.backend.inner.get(&key)).unwrap().is_none());
+    drop((store, session));
+}
+
+#[test]
+fn read_sync_strikes_add_up_across_reconnects() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    assert_eq!(read_syncs(&mut pool, &client).len(), 1);
+    w.own_keys_status.set(Some(403));
+    w.close_on_push_end.set(true);
+    let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    let (mut push_tx, push_rx) = mpsc::unbounded::<WebSocketRequestMessage>();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // One strike per connection: each drops well before the worker's own
+    // 5 s retry.
+    for strike in 1..READ_SYNC_MAX_ATTEMPTS {
+        assert_eq!(
+            read_syncs(&mut pool, &client).len(),
+            1,
+            "kept after {strike}"
+        );
+        let (tx, rx) = mpsc::unbounded();
+        *w.pushes.borrow_mut() = Some(rx);
+        drop(std::mem::replace(&mut push_tx, tx)); // the socket closes
+        pool.run_until_stalled();
+        e.clock.advance(1_000); // reconnect backoff
+        pool.run_until_stalled();
+    }
+    assert!(w.requests_to("GET", &own_keys).len() >= READ_SYNC_MAX_ATTEMPTS as usize);
+    assert!(
+        read_syncs(&mut pool, &client).is_empty(),
+        "dropped after {READ_SYNC_MAX_ATTEMPTS} strikes over reconnects"
+    );
+    assert_eq!(client.read_syncs_given_up(), 1);
+    drop(push_tx);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn read_syncs_dropped_at_the_cap_are_counted() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (peer, _) = put_unread(&mut pool, &client, 2);
+    let full = ReadSyncQueue {
+        entries: (0..crate::model::MAX_PENDING_READ_SYNCS as u64)
+            .map(|ts| ReadSyncEntry {
+                author: peer.clone(),
+                ts,
+            })
+            .collect(),
+    };
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            store
+                .put_encoded(NS, K_READ_SYNC, &full.encode().unwrap())
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    assert_eq!(client.read_syncs_dropped_full(), 0);
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    let q = read_syncs(&mut pool, &client);
+    assert_eq!(q.len(), crate::model::MAX_PENDING_READ_SYNCS);
+    assert_eq!(q[0].ts, 2, "the two oldest went");
+    assert_eq!(client.read_syncs_dropped_full(), 2);
+    pool.run_until(client.lock());
+}
+
+/// Ready after being polled `n` times (lets other futures of a join run).
+async fn yield_now(n: usize) {
+    let mut left = n;
+    futures::future::poll_fn(|cx| {
+        if left == 0 {
+            return std::task::Poll::Ready(());
+        }
+        left -= 1;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await;
+}
+
+#[test]
+fn read_marks_and_their_read_syncs_land_in_one_commit() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    let session = client.session().unwrap();
+    let queue_key = client
+        .store()
+        .unwrap()
+        .physical_key_for_test(NS, K_READ_SYNC);
+    e.backend.ops.borrow_mut().clear();
+    pool.run_until(async {
+        // The read sync lock is busy: the mark waits for it after staging
+        // the read marks. A commit attempted meanwhile must not make the
+        // marks durable without the queue entry.
+        let busy = session.read_sync_lock.lock().await;
+        let mark = client.mark_conversation_read(&peer);
+        let other = async {
+            yield_now(3).await;
+            session.receiver.commit().await.unwrap();
+        };
+        let release = async {
+            yield_now(20).await;
+            drop(busy);
+        };
+        let (r, (), ()) = futures::future::join3(mark, other, release).await;
+        r.unwrap();
+    });
+    let ops = e.backend.ops.borrow().clone();
+    let first_flush = ops.iter().position(|o| o.0 == "flush").unwrap();
+    assert!(
+        ops[..first_flush].iter().any(|o| o.0 == "put"),
+        "the read marks are in the first commit"
+    );
+    assert!(
+        ops[..first_flush]
+            .iter()
+            .any(|o| o.0 == "put" && o.1 == queue_key),
+        "and so is the queued read sync"
+    );
+    drop(session);
+    pool.run_until(client.lock());
+}
+
+/// Conversation `id` (direct) with `unread` unread messages, stored and
+/// committed.
+fn put_conv(pool: &mut LocalPool, client: &C, id: &str, unread: u32) {
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        crate::receive::put_conversation(
+            &store,
+            &crate::model::Conversation {
+                id: id.into(),
+                kind: crate::model::ConversationKind::Direct,
+                title: String::new(),
+                last_ts: T0,
+                unread,
+                auto_keep: false,
+                expire_timer_s: None,
+                expire_timer_version: 0,
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+    });
+}
+
+#[test]
+fn import_batch_report_never_overwrites_a_newer_live_update() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (x, y) = (
+        random_aci().service_id_string(),
+        random_aci().service_id_string(),
+    );
+    put_conv(&mut pool, &client, &x, 1);
+    put_conv(&mut pool, &client, &y, 1);
+    let (sink, events) = events_sink();
+    *client.inner.sink.borrow_mut() = Some(sink.clone());
+    let session = client.session().unwrap();
+    // The batch report has read X and waits on reading Y.
+    let y_key = client.store().unwrap().physical_key_for_test(NS_CONV, &y);
+    *e.backend.gate.watch.borrow_mut() = Some((y_key, 0));
+    let (c2, s2, touched) = (client.clone(), session.clone(), vec![x.clone(), y.clone()]);
+    pool.spawner()
+        .spawn_local(async move { c2.inner.report_imported(&s2, &touched).await })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get());
+    // A live message to X meanwhile: written under the persist lock,
+    // committed, then emitted (as the receive path does).
+    let (s3, x3, sink3) = (session.clone(), x.clone(), sink.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            let newer = {
+                let _p = s3.receiver.persist_lock().lock().await;
+                let mut c = crate::receive::get_conversation(&s3.store, &x3)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                c.unread = 7;
+                crate::receive::put_conversation(&s3.store, &c)
+                    .await
+                    .unwrap();
+                c
+            };
+            s3.receiver.commit().await.unwrap();
+            emit(
+                &sink3,
+                &Event::ConversationUpdated {
+                    conversation: newer,
+                },
+            );
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    let ev = events.borrow().clone();
+    let last_x = ev
+        .iter()
+        .rfind(|e| e["type"] == "conversationUpdated" && e["conversation"]["id"] == x.as_str())
+        .unwrap();
+    assert_eq!(last_x["conversation"]["unread"], 7, "the newest state last");
+    drop(session);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn import_batch_updates_reach_the_sink_together_before_history_imported() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let ids: Vec<String> = (0..3).map(|_| random_aci().service_id_string()).collect();
+    for id in &ids {
+        put_conv(&mut pool, &client, id, 0);
+    }
+    let (sink, events) = events_sink();
+    *client.inner.sink.borrow_mut() = Some(sink.clone());
+    let session = client.session().unwrap();
+    // Every store access yields; another emitter is busy meanwhile.
+    e.backend.yield_ops.set(true);
+    let other = random_aci().service_id_string();
+    let (c2, s2, touched) = (client.clone(), session.clone(), ids.clone());
+    let report = async move { c2.inner.report_imported(&s2, &touched).await };
+    let noise = async {
+        for _ in 0..50 {
+            emit(
+                &sink,
+                &Event::ConversationUpdated {
+                    conversation: crate::model::Conversation {
+                        id: other.clone(),
+                        kind: crate::model::ConversationKind::Direct,
+                        title: "x".into(),
+                        last_ts: 1,
+                        unread: 0,
+                        auto_keep: false,
+                        expire_timer_s: None,
+                        expire_timer_version: 0,
+                    },
+                },
+            );
+            yield_now(1).await;
+        }
+    };
+    pool.run_until(futures::future::join(report, noise));
+    e.backend.yield_ops.set(false);
+    let ev = events.borrow().clone();
+    let at: Vec<usize> = ev
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e["type"] == "conversationUpdated"
+                && ids.iter().any(|id| e["conversation"]["id"] == id.as_str())
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at.len(), 3);
+    assert!(
+        at.windows(2).all(|w| w[1] == w[0] + 1),
+        "contiguous: {at:?}"
+    );
+    assert_eq!(ev[at[2] + 1]["type"], "historyImported");
+    assert!(at[0] > 0, "the other emitter ran meanwhile");
+    drop(session);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn read_syncs_queued_offline_go_out_once_connected() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    // No connection yet: the sync waits in the vault.
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    pool.run_until_stalled();
+    assert_eq!(read_syncs(&mut pool, &client).len(), 1);
+    // The link's sync requests count as sent: only the read sync goes to
+    // our own devices.
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            store.put(NS, K_SYNC_PENDING, &false).await.unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    let before = w.requests_to("GET", &own_keys).len();
+
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(w.requests_to("GET", &own_keys).len(), before + 1);
+    assert!(read_syncs(&mut pool, &client).is_empty());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn unreadable_read_sync_queue_does_not_block_marking_read() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            store.put_encoded(NS, K_READ_SYNC, &[9, 0]).await.unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    assert_eq!(read_syncs(&mut pool, &client).len(), 1, "replaced");
     pool.run_until(client.lock());
 }
 
@@ -4438,6 +5445,70 @@ fn malformed_frame_after_committed_batches_is_partial() {
         "the committed batches stay"
     );
     pool.run_until(client.lock());
+}
+
+/// The detail of a transfer whose archive is `frames` and then a malformed
+/// frame (past the MAC).
+fn detail_after_corrupt_tail(frames: &[crate::backup::Frame]) -> Value {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let keys = crate::backup::derive_keys(&BACKUP_KEY, &phone.aci).unwrap();
+    let archive = crate::backup::tests::make_archive_with_tail(
+        &keys,
+        frames,
+        &[0xff, 0xff, 0xff, 0xff, 0x0f],
+    );
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/attachments/{ARCHIVE_KEY}"), (200, archive));
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(last["phase"], "failed");
+    assert!(import_state(&mut pool, &client).is_none());
+    pool.run_until(client.lock());
+    last["detail"].clone()
+}
+
+/// Fix round 1, I1: only the backup info (or only silent frames), then a
+/// malformed frame: nothing was imported, so "unverified", not "partial".
+#[test]
+fn malformed_frame_after_backup_info_is_unverified() {
+    let d = detail_after_corrupt_tail(&[crate::backup::tests::info()]);
+    assert_eq!(d, "unverified");
+    // More silent frames than one commit holds: their batch is committed
+    // (next_frame > 0), still no record.
+    let account = crate::backup::Frame::Item(Box::new(crate::backup::proto::Frame {
+        item: Some(crate::backup::proto::frame::Item::Account(
+            Default::default(),
+        )),
+    }));
+    let mut frames = vec![crate::backup::tests::info()];
+    let n = usize::try_from(crate::backup::import::COMMIT_FRAMES).unwrap() + 10;
+    frames.extend(std::iter::repeat_n(account, n));
+    assert_eq!(detail_after_corrupt_tail(&frames), "unverified");
+}
+
+/// Fix round 1, I1: a name record written, then a malformed frame:
+/// "partial".
+#[test]
+fn malformed_frame_after_names_is_partial() {
+    use crate::backup::import::tests as fx;
+    let frames = vec![
+        crate::backup::tests::info(),
+        fx::contact(
+            fx::R_BOB,
+            fx::BOB,
+            crate::backup::proto::Contact {
+                profile_given_name: Some("Bob".into()),
+                ..Default::default()
+            },
+        ),
+    ];
+    assert_eq!(detail_after_corrupt_tail(&frames), "partial");
 }
 
 /// R1: when the archive's buffer cannot be reserved, the transfer ends as

@@ -25,6 +25,40 @@
 //! requires. A separate persist lock (always taken after the identity lock)
 //! serializes the read-modify-write updates of shared conversation records.
 //!
+//! # Disappearing timers
+//!
+//! A conversation's timer (`Conversation.expire_timer_s`) changes through
+//! timer-change messages (`EXPIRATION_TIMER_UPDATE`, received or sent-sync),
+//! through the timer of a received or sent-sync message, and through the
+//! archive's `Chat.expirationTimerMs` ([`crate::backup::import`]).
+//!
+//! Ordering uses Signal's `expireTimerVersion`, stored with the timer
+//! (`Conversation.expire_timer_version`, record `V3`). Sources: the fields
+//! `DataMessage.expireTimerVersion` (23) next to `expireTimer`
+//! (`core/proto/SignalService.proto`) and `Chat.expireTimerVersion` (10)
+//! next to `expirationTimerMs` (`core/proto/Backup.proto`). libsignal's
+//! backup validator (`rust/message-backup/src/backup/chat.rs`,
+//! `MissingExpireTimerVersion`) rejects a chat that has a timer but version
+//! 0, so 0 means "no version". The comparison follows Signal-Desktop
+//! (`ts/models/conversations.preload.ts` `updateExpirationTimer`, at
+//! 9ba3cfac): a lower version than the local one is ignored; an equal one
+//! applies the incoming value ("expire version glare"); a higher one
+//! replaces timer and version ([`timer_order`]). Project rulings
+//! (history-minors task 3) on top: a missing version (old clients, 0)
+//! never beats a known one (Desktop applies it); with no version on either
+//! side the unversioned rules apply (a timer-change message sets the timer;
+//! a message's or the archive's timer is adopted only when none is known).
+//! Outgoing messages carry the stored version when known.
+//!
+//! Group timers live in the group state, not in messages: a message with a
+//! group context never changes the conversation's timer, timer-change
+//! messages (`EXPIRATION_TIMER_UPDATE`) included (Desktop
+//! `ts/messages/handleDataMessage.preload.ts`, at 9ba3cfac, handles timers
+//! only `if (!hasGroupV2Prop && ...)`). Group timers come only from the
+//! archive, unversioned (adopted when none is known). `Backup.proto`
+//! likewise separates `ExpirationTimerChatUpdate` ("For 1:1 chat updates
+//! only") from `GroupExpirationTimerUpdate`.
+//!
 //! # Storage (encrypted store namespaces)
 //!
 //! - `conv`: [`ConversationRecord`] by conversation id. Its `title` is set
@@ -241,7 +275,12 @@ pub async fn put_contact<B: KvBackend + Clone>(
 /// The conversation id of the group with `master_key`: `g:` +
 /// hex(SHA-256(master key)) (M1; not the zkgroup group id).
 pub fn group_conversation_id(master_key: &[u8; 32]) -> String {
-    format!("g:{}", hex(&Sha256::digest(master_key)))
+    group_conversation_id_of(&Sha256::digest(master_key).into())
+}
+
+/// [`group_conversation_id`] from the master key's SHA-256 `digest`.
+pub(crate) fn group_conversation_id_of(digest: &[u8; 32]) -> String {
+    format!("g:{}", hex(digest))
 }
 
 /// The stored [`GroupInfo`] of group conversation `conv_id`.
@@ -272,26 +311,61 @@ pub async fn put_group<B: KvBackend + Clone>(
         .await
 }
 
-/// `c` with the title the UI sees ([`names::conversation_title`] from its
-/// name record). The stored conversation is not touched. Titles are display
-/// only: a name record that cannot be read (store error, corrupt record,
-/// unknown version) counts as absent, so it never blocks receiving or
-/// listing.
-pub(crate) async fn titled<B: KvBackend + Clone>(
+/// `r` with an undecodable record ([`CoreError::Decode`]: damaged,
+/// unknown version) read as absent. For name records only: names are
+/// display-only and must never block receiving, listing or importing. Any
+/// other error (a storage outage) is returned.
+pub(crate) fn absent_if_undecodable<T>(
+    r: Result<Option<T>, CoreError>,
+) -> Result<Option<T>, CoreError> {
+    match r {
+        Err(CoreError::Decode(_)) => Ok(None),
+        r => r,
+    }
+}
+
+/// The name record of a conversation, read once ([`names_of`]).
+pub(crate) enum Names {
+    Contact(Option<ContactNames>),
+    Group(Option<GroupInfo>),
+}
+
+/// The name record of conversation `id` of `kind` (`contact/<id>` or
+/// `group/<id>`); an undecodable record counts as absent
+/// ([`absent_if_undecodable`]), a storage error is returned.
+pub(crate) async fn names_of<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
-    mut c: Conversation,
-) -> Conversation {
-    c.title = match c.kind {
+    kind: ConversationKind,
+    id: &str,
+) -> Result<Names, CoreError> {
+    Ok(match kind {
         ConversationKind::Direct => {
-            let contact = get_contact(store, &c.id).await.ok().flatten();
-            names::conversation_title(&c, contact.as_ref(), None)
+            Names::Contact(absent_if_undecodable(get_contact(store, id).await)?)
         }
-        ConversationKind::Group => {
-            let group = get_group(store, &c.id).await.ok().flatten();
-            names::conversation_title(&c, None, group.as_ref())
-        }
+        ConversationKind::Group => Names::Group(absent_if_undecodable(get_group(store, id).await)?),
+    })
+}
+
+/// `c` with the title the UI sees, from its already read name record.
+pub(crate) fn titled_with(mut c: Conversation, names: &Names) -> Conversation {
+    c.title = match names {
+        Names::Contact(contact) => names::conversation_title(&c, contact.as_ref(), None),
+        Names::Group(group) => names::conversation_title(&c, None, group.as_ref()),
     };
     c
+}
+
+/// `c` with the title the UI sees ([`names::conversation_title`] from its
+/// name record). The stored conversation is not touched. Titles are display
+/// only: a name record that does not decode (damaged, unknown version)
+/// counts as absent, so it never blocks receiving or listing; a storage
+/// error reading it is returned.
+pub(crate) async fn titled<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    c: Conversation,
+) -> Result<Conversation, CoreError> {
+    let names = names_of(store, c.kind, &c.id).await?;
+    Ok(titled_with(c, &names))
 }
 
 /// All stored conversations (unordered) with the titles the UI sees
@@ -301,7 +375,7 @@ pub(crate) async fn list_titled_conversations<B: KvBackend + Clone>(
 ) -> Result<Vec<Conversation>, CoreError> {
     let mut out = vec![];
     for c in list_conversations(store).await? {
-        out.push(titled(store, c).await);
+        out.push(titled(store, c).await?);
     }
     Ok(out)
 }
@@ -697,7 +771,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Err(wiped_err());
         }
         let target = Target::direct(message.conv_id.clone(), None);
-        self.store_message(&target, message).await
+        // Our own message carries the conversation's timer: no version.
+        self.store_message(&target, message, 0).await
     }
 
     /// The server rejected our credentials (401/403 on the authenticated
@@ -1152,7 +1227,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             if !self.first_delivery(d, client_ts).await? {
                 return Ok(vec![]);
             }
-            return self.set_expire_timer(&target, dm.expire_timer).await;
+            let version = dm.expire_timer_version.unwrap_or(0);
+            return self
+                .set_expire_timer(&target, dm.expire_timer, version)
+                .await;
         }
         let Some((body, attachments)) = Self::payload(&mut dm, client_ts) else {
             return Ok(vec![]);
@@ -1177,7 +1255,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             expires_in_ms: timer_ms(&dm),
             expires_at: None,
         };
-        self.store_message(&target, message).await
+        self.store_message(&target, message, dm.expire_timer_version.unwrap_or(0))
+            .await
     }
 
     async fn on_sync_message(
@@ -1245,7 +1324,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Ok(vec![]);
         }
         if timer_update {
-            return self.set_expire_timer(&target, dm.expire_timer).await;
+            let version = dm.expire_timer_version.unwrap_or(0);
+            return self
+                .set_expire_timer(&target, dm.expire_timer, version)
+                .await;
         }
         let me = self.our_aci_str();
         let expires_in_ms = timer_ms(dm);
@@ -1269,38 +1351,30 @@ impl<B: KvBackend + Clone> Receiver<B> {
             expires_in_ms,
             expires_at: expires_in_ms.zip(start).map(|(t, s)| s.saturating_add(t)),
         };
-        self.store_message(&target, message).await
+        let version = dm.expire_timer_version.unwrap_or(0);
+        self.store_message(&target, message, version).await
     }
 
-    /// The fallback title stored with a new conversation (the UI sees the
-    /// computed one, [`titled`]).
-    async fn title(&self, target: &Target) -> Result<String, CoreError> {
-        Ok(match target.kind {
-            // A name record that cannot be read counts as absent (as in
-            // `titled`).
-            ConversationKind::Group => {
-                let info = get_group(&self.store, &target.id).await.ok().flatten();
-                names::group_title(info.as_ref(), &target.id)
-            }
-            ConversationKind::Direct => {
-                match get_contact(&self.store, &target.id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .as_ref()
-                    .and_then(names::contact_name)
-                {
-                    Some(name) => name,
-                    None => target.e164.clone().unwrap_or_else(|| target.id.clone()),
-                }
-            }
-        })
+    /// The fallback title stored with a new conversation of `target` (the
+    /// UI sees the computed one, [`titled`]), from its name record `names`.
+    fn fallback_title(target: &Target, names: &Names) -> String {
+        match names {
+            Names::Group(info) => names::group_title(info.as_ref(), &target.id),
+            Names::Contact(contact) => match contact.as_ref().and_then(names::contact_name) {
+                Some(name) => name,
+                None => target.e164.clone().unwrap_or_else(|| target.id.clone()),
+            },
+        }
     }
 
+    /// Store `message` in `target`'s conversation. `timer_version`: the
+    /// message's `expireTimerVersion` (0: absent), for timer adoption
+    /// ([`adopt_message_timer`]).
     async fn store_message(
         &self,
         target: &Target,
         message: Message,
+        timer_version: u32,
     ) -> Result<Vec<Event>, CoreError> {
         if get_message(&self.store, &target.id, &message.id)
             .await?
@@ -1308,16 +1382,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         {
             return Ok(vec![]);
         }
-        let mut conv = self.conversation_for(target).await?;
-        // A conversation without a known timer adopts the message's (its
-        // timer was set before linking, or the change message was missed),
-        // so our replies carry it too.
-        if conv.expire_timer_s.is_none() {
-            conv.expire_timer_s = message
-                .expires_in_ms
-                .map(|t| u32::try_from(t / 1000).unwrap_or(u32::MAX))
-                .filter(|s| *s > 0);
-        }
+        let (mut conv, names) = self.conversation_for(target).await?;
+        let timer_s = message
+            .expires_in_ms
+            .map(|t| u32::try_from(t / 1000).unwrap_or(u32::MAX))
+            .filter(|s| *s > 0);
+        adopt_message_timer(&mut conv, timer_s, timer_version);
         // The message record goes last: its presence (checked above) means
         // "fully stored", so a redelivery after a failed write here redoes
         // the index and conversation instead of skipping them. (A failure of
@@ -1346,54 +1416,96 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 message: MessageView::from(&message),
             },
             Event::ConversationUpdated {
-                conversation: titled(&self.store, conv).await,
+                conversation: self.titled_event(conv, names).await?,
             },
         ])
     }
 
-    /// The stored conversation of `target`, or a new one (not stored yet).
-    async fn conversation_for(&self, target: &Target) -> Result<Conversation, CoreError> {
-        Ok(match get_conversation(&self.store, &target.id).await? {
-            Some(c) => c,
-            None => Conversation {
-                id: target.id.clone(),
-                kind: target.kind,
-                title: self.title(target).await?,
-                last_ts: 0,
-                unread: 0,
-                auto_keep: false,
-                expire_timer_s: None,
-            },
-        })
+    /// `conv` with the title the UI sees: from `names` when the caller
+    /// already read them (a new conversation), else read now.
+    async fn titled_event(
+        &self,
+        conv: Conversation,
+        names: Option<Names>,
+    ) -> Result<Conversation, CoreError> {
+        match names {
+            Some(n) => Ok(titled_with(conv, &n)),
+            None => titled(&self.store, conv).await,
+        }
+    }
+
+    /// The stored conversation of `target`, or a new one (not stored yet)
+    /// with the name record read for its fallback title (`Some` only for a
+    /// new conversation; reuse it for the title the UI sees).
+    async fn conversation_for(
+        &self,
+        target: &Target,
+    ) -> Result<(Conversation, Option<Names>), CoreError> {
+        if let Some(c) = get_conversation(&self.store, &target.id).await? {
+            return Ok((c, None));
+        }
+        let names = names_of(&self.store, target.kind, &target.id).await?;
+        let c = Conversation {
+            id: target.id.clone(),
+            kind: target.kind,
+            title: Self::fallback_title(target, &names),
+            last_ts: 0,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+        };
+        Ok((c, Some(names)))
     }
 
     /// A timer-change message: set the conversation's timer (`seconds`; 0
-    /// or absent = off), creating the conversation if needed. Nothing is
-    /// stored when it does not change.
+    /// or absent = off; `version`: its `expireTimerVersion`, 0 = absent),
+    /// creating the conversation if needed. A stale change
+    /// ([`timer_order`]) is ignored, and so is any change in a group
+    /// (module docs, "Disappearing timers"). Nothing is stored when nothing
+    /// changes; an unversioned "off" creates no conversation.
     async fn set_expire_timer(
         &self,
         target: &Target,
         seconds: Option<u32>,
+        version: u32,
     ) -> Result<Vec<Event>, CoreError> {
+        if target.kind == ConversationKind::Group {
+            return Ok(vec![]);
+        }
         let timer = seconds.filter(|s| *s > 0);
-        let exists = get_conversation(&self.store, &target.id).await?.is_some();
-        let mut conv = self.conversation_for(target).await?;
-        if conv.expire_timer_s == timer && (exists || timer.is_none()) {
+        let (mut conv, names) = self.conversation_for(target).await?;
+        let exists = names.is_none();
+        let newer = match timer_order(conv.kind, conv.expire_timer_version, version) {
+            TimerOrder::Stale => return Ok(vec![]),
+            TimerOrder::Newer => true,
+            TimerOrder::Unversioned => false,
+        };
+        let unchanged =
+            conv.expire_timer_s == timer && (!newer || conv.expire_timer_version == version);
+        if unchanged && (exists || (timer.is_none() && !newer)) {
             return Ok(vec![]);
         }
         conv.expire_timer_s = timer;
+        if newer {
+            conv.expire_timer_version = version;
+        }
         put_conversation(&self.store, &conv).await?;
         Ok(vec![Event::ConversationUpdated {
-            conversation: titled(&self.store, conv).await,
+            conversation: self.titled_event(conv, names).await?,
         }])
     }
 
     /// The disappearing-message timer of conversation `conv_id` (seconds;
-    /// `None`: off or no such conversation).
-    pub(crate) async fn expire_timer(&self, conv_id: &str) -> Result<Option<u32>, CoreError> {
+    /// `None`: off or no such conversation) and its `expireTimerVersion`
+    /// (0: unknown).
+    pub(crate) async fn expire_timer(
+        &self,
+        conv_id: &str,
+    ) -> Result<(Option<u32>, u32), CoreError> {
         Ok(get_conversation(&self.store, conv_id)
             .await?
-            .and_then(|c| c.expire_timer_s))
+            .map_or((None, 0), |c| (c.expire_timer_s, c.expire_timer_version)))
     }
 
     async fn load(&self, id: &str) -> Result<Option<(Conversation, Message)>, CoreError> {
@@ -1505,7 +1617,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         conv.unread = 0;
         put_conversation(&self.store, &conv).await?;
         events.push(Event::ConversationUpdated {
-            conversation: titled(&self.store, conv).await,
+            conversation: titled(&self.store, conv).await?,
         });
         Ok((events, reads))
     }
@@ -1532,7 +1644,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 message: message_view(&self.store, &msg).await?,
             },
             Event::ConversationUpdated {
-                conversation: titled(&self.store, conv).await,
+                conversation: titled(&self.store, conv).await?,
             },
         ])
     }
@@ -1544,6 +1656,57 @@ const EXPIRATION_TIMER_UPDATE: u32 = 2;
 /// Whether `dm` is a timer-change message.
 fn is_timer_update(dm: &sp::DataMessage) -> bool {
     dm.flags.unwrap_or(0) & EXPIRATION_TIMER_UPDATE != 0
+}
+
+/// How a timer change relates to a conversation's timer, by Signal's
+/// `expireTimerVersion` (see "Disappearing timers" in the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimerOrder {
+    /// A version at least the stored one (equal: "glare", the incoming
+    /// value wins): replaces timer and version.
+    Newer,
+    /// Neither side has a version (old clients, groups): the unversioned
+    /// rules apply.
+    Unversioned,
+    /// Lower, or absent against a known version: ignored.
+    Stale,
+}
+
+/// The order of a timer change with version `incoming` (0 = absent) against
+/// a conversation of `kind` whose timer has version `stored` (0 = unknown).
+/// Group timers are not versioned here: always [`TimerOrder::Unversioned`].
+pub(crate) fn timer_order(kind: ConversationKind, stored: u32, incoming: u32) -> TimerOrder {
+    match kind {
+        ConversationKind::Group => TimerOrder::Unversioned,
+        ConversationKind::Direct if incoming > 0 && incoming >= stored => TimerOrder::Newer,
+        ConversationKind::Direct if incoming == 0 && stored == 0 => TimerOrder::Unversioned,
+        ConversationKind::Direct => TimerOrder::Stale,
+    }
+}
+
+/// A received or sent-sync message's timer (`timer_s`, whole seconds,
+/// `None` = off) and its `expireTimerVersion` (`version`, 0 = absent)
+/// applied to `conv`: in a direct conversation, a newer or equal version
+/// replaces timer and version; unversioned, the message's timer is only
+/// adopted when the conversation knows none (set before linking, or the
+/// change message was missed), so our replies carry it too. Group timers
+/// come only from the archive.
+pub(crate) fn adopt_message_timer(conv: &mut Conversation, timer_s: Option<u32>, version: u32) {
+    if conv.kind == ConversationKind::Group {
+        return;
+    }
+    match timer_order(conv.kind, conv.expire_timer_version, version) {
+        TimerOrder::Newer => {
+            conv.expire_timer_s = timer_s;
+            conv.expire_timer_version = version;
+        }
+        TimerOrder::Unversioned => {
+            if conv.expire_timer_s.is_none() {
+                conv.expire_timer_s = timer_s;
+            }
+        }
+        TimerOrder::Stale => {}
+    }
 }
 
 /// The message's disappearing timer (ms), if any.

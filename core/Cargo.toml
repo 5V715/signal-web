@@ -27,6 +27,13 @@ sha2 = "0.10"
 sha1 = "0.10"
 base64 = "0.22"
 hkdf = "0.12"
+# The 0.13/0.11 line of hmac/hkdf/sha2 (already built for libsignal) wipes its
+# state on drop with `zeroize`: the HKDF PRK and HMAC ipad/opad states of the
+# history-archive keys and the plaintext-hash states of attachments. hmac 0.12,
+# hkdf 0.12 and sha2 0.10 have no such hook.
+hmac013 = { package = "hmac", version = "0.13", features = ["zeroize"] }
+hkdf013 = { package = "hkdf", version = "0.13" }
+sha2_011 = { package = "sha2", version = "0.11", features = ["zeroize"] }
 rand = "0.8"
 zeroize = "1"
 serde = { version = "1", features = ["derive"] }
