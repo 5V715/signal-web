@@ -2802,6 +2802,11 @@ where
                 emit(&sink, e);
             }
         }
+        // A title that could not be read: reported only now, after the
+        // committed removals' events are out.
+        if let Some(e) = swept.title_error {
+            return Err(e);
+        }
         Ok(true)
     }
 

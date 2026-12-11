@@ -1893,7 +1893,9 @@ fn imported_read_message_without_start_expires_via_pending_entry() {
     assert_eq!(keys(&vault), vec![format!("p.{id}")]);
 
     // The first sweep starts the timer at server time NOW.
-    let ev = block_on(crate::expiry::sweep(&vault.store, NOW)).unwrap();
+    let ev = block_on(crate::expiry::sweep(&vault.store, NOW))
+        .unwrap()
+        .events;
     assert!(ev.is_empty(), "{ev:?}");
     let m = msg(&vault, &sid(BOB), &id).unwrap();
     assert_eq!(m.expires_at, Some(NOW + 60_000));
@@ -1902,7 +1904,9 @@ fn imported_read_message_without_start_expires_via_pending_entry() {
     block_on(crate::expiry::sweep(&vault.store, NOW + 59_999)).unwrap();
     assert!(msg(&vault, &sid(BOB), &id).is_some());
     // Due: gone, with its index entries.
-    let ev = block_on(crate::expiry::sweep(&vault.store, NOW + 60_000)).unwrap();
+    let ev = block_on(crate::expiry::sweep(&vault.store, NOW + 60_000))
+        .unwrap()
+        .events;
     assert!(
         ev.iter().any(|e| matches!(e, crate::model::Event::MessageRemoved { message_id, .. } if *message_id == id)),
         "{ev:?}"

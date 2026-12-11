@@ -13,6 +13,7 @@ use crate::model::{
 use crate::provision::{SystemRng, proto as sp};
 use crate::store::{MemoryBackend, crypto::TEST_PARAMS};
 use crate::stores::IdentityScope;
+use crate::testutil::FailKey;
 use futures::executor::block_on;
 use libsignal_protocol::{
     CiphertextMessage, DeviceId, GenericSignedPreKey, IdentityKeyPair, IdentityKeyStore, KeyPair,
@@ -2187,65 +2188,6 @@ fn bad_name_records_fall_back_and_never_block() {
             assert_eq!(listed[1].title, short);
         }
     });
-}
-
-/// Backend that watches one physical key (that of the next `put` after
-/// [`FailKey::capture_next_put`]): counts its `get`s and, with `fail` set,
-/// fails them like a vault outage.
-#[derive(Clone)]
-struct FailKey {
-    inner: MemoryBackend,
-    capture: Rc<Cell<bool>>,
-    key: Rc<std::cell::RefCell<Option<Vec<u8>>>>,
-    fail: Rc<Cell<bool>>,
-    key_gets: Rc<Cell<usize>>,
-}
-
-impl FailKey {
-    fn new(inner: MemoryBackend) -> Self {
-        Self {
-            inner,
-            capture: Rc::new(Cell::new(false)),
-            key: Rc::default(),
-            fail: Rc::new(Cell::new(true)),
-            key_gets: Rc::new(Cell::new(0)),
-        }
-    }
-
-    fn capture_next_put(&self) {
-        self.capture.set(true);
-    }
-}
-
-#[async_trait(?Send)]
-impl KvBackend for FailKey {
-    async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
-        if self.key.borrow().as_deref() == Some(k) {
-            self.key_gets.set(self.key_gets.get() + 1);
-            if self.fail.get() {
-                return Err(CoreError::Storage("injected outage".into()));
-            }
-        }
-        self.inner.get(k).await
-    }
-    async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
-        if self.capture.replace(false) {
-            *self.key.borrow_mut() = Some(k.to_vec());
-        }
-        self.inner.put(k, v).await
-    }
-    async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
-        self.inner.put_if_absent(k, v).await
-    }
-    async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
-        self.inner.delete(k).await
-    }
-    async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
-        self.inner.scan_prefix(p).await
-    }
-    async fn clear(&self) -> Result<(), CoreError> {
-        self.inner.clear().await
-    }
 }
 
 /// `us`'s receiver over a [`FailKey`] view of its backend.

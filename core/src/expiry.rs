@@ -43,8 +43,7 @@ use crate::CoreError;
 use crate::attachment::MAX_ATTACHMENT_BYTES;
 use crate::chat::Clock;
 use crate::kept::{
-    self, KEPT_CHUNK_BYTES, KeptRecord, NS_KEEPQ, NS_KEPT, NS_KEPT_INDEX, attachment_id,
-    chunk_count, chunk_key,
+    self, KeptRecord, NS_KEEPQ, NS_KEPT, NS_KEPT_INDEX, attachment_id, chunk_count, chunk_key,
 };
 use crate::model::{Event, MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus};
 use crate::receive::{
@@ -238,6 +237,11 @@ pub(crate) struct Swept {
     pub chunks: Vec<String>,
     /// Pending timers started.
     pub started: usize,
+    /// A storage error reading a name record for a conversation's title.
+    /// It comes after every write of the sweep (they stand); that
+    /// conversation has no `ConversationUpdated` in `events`. Commit and
+    /// emit `events` first, then report it.
+    pub title_error: Option<CoreError>,
 }
 
 impl Swept {
@@ -248,15 +252,15 @@ impl Swept {
 
 /// Delete every message whose timer ran out by Signal server time
 /// `now_server_ms` (see the module docs); start pending timers. Writes are
-/// buffered (the caller commits). The caller holds the receiver's persist
-/// lock (conversation updates).
-pub async fn sweep<B: KvBackend + Clone>(
+/// buffered (the caller commits, then emits the events, then reports
+/// [`Swept::title_error`]). The caller holds the receiver's persist lock
+/// (conversation updates). Tests only: the client uses [`sweep_with`].
+#[cfg(test)]
+pub(crate) async fn sweep<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     now_server_ms: u64,
-) -> Result<Vec<Event>, CoreError> {
-    Ok(sweep_with(store, now_server_ms, KEPT_CHUNK_BYTES)
-        .await?
-        .events)
+) -> Result<Swept, CoreError> {
+    sweep_with(store, now_server_ms, kept::KEPT_CHUNK_BYTES).await
 }
 
 /// [`sweep`] with the kept chunk size (tests lower it).
@@ -317,6 +321,9 @@ pub(crate) async fn sweep_with<B: KvBackend + Clone>(
         }
         store.delete(NS_EXPIRY, &key).await?;
     }
+    // Every write first (unread fix-ups), then the titles: a storage error
+    // reading a name record must not lose the events of what was written.
+    let mut updated = Vec::with_capacity(convs.len());
     for (conv_id, unread) in convs {
         let Some(mut c) = get_conversation(store, &conv_id).await? else {
             continue;
@@ -325,9 +332,15 @@ pub(crate) async fn sweep_with<B: KvBackend + Clone>(
             c.unread = c.unread.saturating_sub(unread);
             put_conversation(store, &c).await?;
         }
-        out.events.push(Event::ConversationUpdated {
-            conversation: titled(store, c).await?,
-        });
+        updated.push(c);
+    }
+    for c in updated {
+        match titled(store, c).await {
+            Ok(conversation) => out.events.push(Event::ConversationUpdated { conversation }),
+            Err(e) => {
+                out.title_error.get_or_insert(e);
+            }
+        }
     }
     Ok(out)
 }
