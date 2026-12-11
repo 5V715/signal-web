@@ -889,7 +889,7 @@ fn outgoing_timer_starts_at_send() {
                 unread: 0,
                 auto_keep: false,
                 expire_timer_s: Some(60),
-                expire_timer_version: 0,
+                expire_timer_version: 7,
             },
         )
         .await
@@ -940,13 +940,20 @@ fn outgoing_timer_starts_at_send() {
         let remotes = us.server.remotes.borrow();
         let (_, c) = open(&us, &remotes[&bob], 1, &puts[0]).await;
         match &c.content {
-            Some(sp::content::Content::DataMessage(d)) => assert_eq!(d.expire_timer, Some(60)),
+            Some(sp::content::Content::DataMessage(d)) => {
+                assert_eq!(d.expire_timer, Some(60));
+                // The stored version goes with it, so an old timer never
+                // rolls back a newer one on the peer.
+                assert_eq!(d.expire_timer_version, Some(7));
+            }
             _ => unreachable!(),
         }
         let (_, c) = open(&us, &remotes[&us.aci_str()], 1, &puts[1]).await;
         let sent = sent_of(&c);
         assert_eq!(sent.expiration_start_timestamp, Some(server_now));
-        assert_eq!(sent.message.unwrap().expire_timer, Some(60));
+        let dm = sent.message.unwrap();
+        assert_eq!(dm.expire_timer, Some(60));
+        assert_eq!(dm.expire_timer_version, Some(7));
     });
 }
 
@@ -975,6 +982,18 @@ fn outgoing_timer_waits_for_server_time() {
         // No server time: never the local clock; the sweep starts it.
         let m = us.sender.send_text(&bob, "poof", T0).await.unwrap().message;
         assert_eq!((m.expires_in_ms, m.expires_at), (Some(60_000), None));
+        // Version 0 (unknown) is not sent.
+        {
+            let puts = us.server.accepted();
+            let remotes = us.server.remotes.borrow();
+            let (_, c) = open(&us, &remotes[&bob], 1, &puts[0]).await;
+            match &c.content {
+                Some(sp::content::Content::DataMessage(d)) => {
+                    assert_eq!((d.expire_timer, d.expire_timer_version), (Some(60), None));
+                }
+                _ => unreachable!(),
+            }
+        }
         assert_eq!(
             us.store
                 .get::<String>("expiry", &format!("p.{}", m.id))

@@ -1484,11 +1484,15 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// The disappearing-message timer of conversation `conv_id` (seconds;
-    /// `None`: off or no such conversation).
-    pub(crate) async fn expire_timer(&self, conv_id: &str) -> Result<Option<u32>, CoreError> {
+    /// `None`: off or no such conversation) and its `expireTimerVersion`
+    /// (0: unknown).
+    pub(crate) async fn expire_timer(
+        &self,
+        conv_id: &str,
+    ) -> Result<(Option<u32>, u32), CoreError> {
         Ok(get_conversation(&self.store, conv_id)
             .await?
-            .and_then(|c| c.expire_timer_s))
+            .map_or((None, 0), |c| (c.expire_timer_s, c.expire_timer_version)))
     }
 
     async fn load(&self, id: &str) -> Result<Option<(Conversation, Message)>, CoreError> {

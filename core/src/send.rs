@@ -349,12 +349,16 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Err(perr("message body too long"));
         }
         let dest_str = dest.service_id_string();
-        // The conversation's disappearing timer goes on the message.
-        let timer = self.receiver.expire_timer(&dest_str).await?;
+        // The conversation's disappearing timer goes on the message, with
+        // its version (when known): a peer that versions timers otherwise
+        // takes ours as unversioned and may roll a newer one back. The
+        // sync transcript carries the same `data`.
+        let (timer, version) = self.receiver.expire_timer(&dest_str).await?;
         let data = sp::DataMessage {
             body: Some(text.to_owned()),
             profile_key: Some(self.profile_key.to_vec()),
             expire_timer: timer,
+            expire_timer_version: Some(version).filter(|v| *v > 0),
             ..Default::default()
         };
         let mut message = Message {
