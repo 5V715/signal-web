@@ -85,7 +85,8 @@ pub enum MediaEntry {
         /// - imported pointers: the archive's
         ///   `LocatorInfo.transitTierUploadTimestamp`, as the exporting phone
         ///   recorded it;
-        /// - a pointer without one (0): the message's `received_ts`, which
+        /// - a pointer without one (0), or with one more than [`DAY_MS`]
+        ///   after the message's `received_ts`: that `received_ts`, which
         ///   is Signal server time for live incoming messages, the sending
         ///   device's send time for outgoing messages and sent-sync
         ///   transcripts, and the archive's `dateReceived` (the phone's
@@ -126,7 +127,9 @@ impl MediaEntry {
     /// The entry of attachment `a` of message `m`.
     pub fn of(m: &Message, a: &AttachmentRef) -> Self {
         Self::V1 {
-            upload_ts: if a.upload_ts == 0 {
+            // Sender-stamped: more than a day past the receipt it cannot
+            // be (and would keep the entry "newest" for ever).
+            upload_ts: if a.upload_ts == 0 || a.upload_ts > m.received_ts.saturating_add(DAY_MS) {
                 m.received_ts
             } else {
                 a.upload_ts
@@ -539,6 +542,25 @@ pub fn backlog(
         max_days: MEDIA_WINDOW_DAYS,
         damaged,
     }
+}
+
+/// The wasm `loadMedia` arguments (JS numbers): `days` an integer in
+/// 1..=[`MEDIA_WINDOW_DAYS`], `max_bytes` a finite, non-negative integer
+/// (above `u64::MAX` it saturates; the cap bounds it anyway). Anything else
+/// is an error.
+pub fn load_args(days: f64, max_bytes: f64) -> Result<(u32, u64), CoreError> {
+    let bad = |what: &str| CoreError::Protocol(format!("media load: bad {what}"));
+    if !days.is_finite()
+        || days.fract() != 0.0
+        || !(1.0..=f64::from(MEDIA_WINDOW_DAYS)).contains(&days)
+    {
+        return Err(bad("days"));
+    }
+    if !max_bytes.is_finite() || max_bytes.fract() != 0.0 || max_bytes < 0.0 {
+        return Err(bad("size"));
+    }
+    // Both checked above: exact (days) or saturating (max_bytes).
+    Ok((days as u32, max_bytes as u64))
 }
 
 /// At most this many attachments per bulk job (bounds the job record).

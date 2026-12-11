@@ -6137,3 +6137,195 @@ fn bulk_network_failure_waits_for_the_next_connection_then_counts_as_failed() {
         client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
     }
 }
+
+#[test]
+fn a_paused_job_does_not_hold_back_the_next_one() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let a = put_indexed(&mut pool, &e, &client, SERVER_NOW - 10, &[&sample(100, 1)]);
+    let a_path = format!("/attachments/k{}_0", SERVER_NOW - 10);
+    let a_blob = e
+        .world
+        .cdn
+        .borrow_mut()
+        .insert(a_path.clone(), (500, vec![]))
+        .unwrap();
+    let (push, events) = connect_with_pushes(&mut pool, &e, &client);
+    server_time(&client, &e, SERVER_NOW);
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    // Job A: a network failure pauses it on this connection.
+    pool.run_until(client.load_media(1, u64::MAX)).unwrap();
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 1);
+    assert!(!is_kept(&mut pool, &client, &a));
+    // Stop it; job B runs on the same connection.
+    pool.run_until(client.stop_media_load()).unwrap();
+    e.world.cdn.borrow_mut().insert(a_path, a_blob);
+    let b = put_indexed(&mut pool, &e, &client, SERVER_NOW - 5, &[&sample(80, 2)]);
+    assert_eq!(
+        pool.run_until(client.load_media(1, u64::MAX)).unwrap(),
+        LoadAnswer::Started {
+            total: 2,
+            bytes_total: 180
+        }
+    );
+    pool.run_until_stalled();
+    assert!(is_kept(&mut pool, &client, &a));
+    assert!(is_kept(&mut pool, &client, &b));
+    assert_eq!(cdn_opens(&e.world), 3);
+    assert_eq!(
+        media_events(&events).last().unwrap(),
+        &json!({"type": "mediaLoadDone", "kept": 2, "failed": 0})
+    );
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn damaged_kept_record_counts_against_the_cap() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(1_000, CHUNK);
+    let x = put_indexed(&mut pool, &e, &client, SERVER_NOW - 10, &[&sample(300, 1)]);
+    put_indexed(&mut pool, &e, &client, SERVER_NOW - 20, &[&sample(100, 2)]);
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            // x's record and one without an index entry do not decode.
+            store
+                .put_encoded(NS_KEPT_INDEX, &crate::kept::attachment_id(&x, 0), &[9])
+                .await
+                .unwrap();
+            store
+                .put_encoded(NS_KEPT_INDEX, "y.1.0", &[9])
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    server_time(&client, &e, SERVER_NOW);
+    let t = ready(pool.run_until(client.media_backlog()).unwrap());
+    // x counts as kept (300 bytes); y as the largest attachment.
+    assert_eq!((t.days[0].count, t.days[0].bytes), (1, 100));
+    assert_eq!(t.remaining_cap_bytes, 0);
+    client.set_kept_limits(u64::from(MAX_ATTACHMENT_BYTES) + 400, CHUNK);
+    let t = ready(pool.run_until(client.media_backlog()).unwrap());
+    assert_eq!(t.remaining_cap_bytes, 100);
+    assert_eq!(
+        pool.run_until(client.load_media(45, u64::MAX)).unwrap(),
+        LoadAnswer::Started {
+            total: 1,
+            bytes_total: 100
+        }
+    );
+}
+
+#[test]
+fn sweep_and_reset_empty_the_backlog() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let id = put_indexed(&mut pool, &e, &client, SERVER_NOW - 10, &[&sample(100, 1)]);
+    // Give it a timer that ran out (indexed for the sweep).
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            let mut m = find_message(&store, &id).await.unwrap().unwrap();
+            m.expires_in_ms = Some(1_000);
+            m.expires_at = Some(SERVER_NOW - 1);
+            put_conversation_for(&store, &m.conv_id).await;
+            crate::expiry::track(&store, &m).await.unwrap();
+            crate::receive::put_message(&store, &m).await.unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    let other = put_indexed(&mut pool, &e, &client, SERVER_NOW - 20, &[&sample(50, 2)]);
+    server_time(&client, &e, SERVER_NOW);
+    let total = |t: &MediaBacklog| t.days.iter().map(|d| d.count).sum::<u32>();
+    let t = ready(pool.run_until(client.media_backlog()).unwrap());
+    assert_eq!((total(&t), t.days[0].bytes), (2, 150));
+    let s = client.session().unwrap();
+    assert!(pool.run_until(client.inner.sweep_once(&s, true)).unwrap());
+    drop(s);
+    let t = ready(pool.run_until(client.media_backlog()).unwrap());
+    assert_eq!(
+        (total(&t), t.days[0].bytes),
+        (1, 50),
+        "the swept one is gone"
+    );
+    let _ = other;
+
+    pool.run_until(client.reset_data("RESET")).unwrap();
+    // Linked anew on the wiped vault: nothing left to count.
+    e.world.opens.borrow_mut().clear();
+    let (again, _phone) = pool.run_until(link(&e));
+    server_time(&again, &e, SERVER_NOW);
+    let t = ready(pool.run_until(again.media_backlog()).unwrap());
+    assert_eq!(total(&t), 0);
+    assert!(t.days.iter().all(|d| d.bytes == 0));
+}
+
+async fn put_conversation_for<B: KvBackend + Clone>(store: &EncryptedStore<B>, id: &str) {
+    crate::receive::put_conversation(
+        store,
+        &crate::model::Conversation {
+            id: id.to_owned(),
+            kind: crate::model::ConversationKind::Direct,
+            title: "Bob".into(),
+            last_ts: 1,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: Some(1),
+            expire_timer_version: 0,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[test]
+fn auto_keep_filling_the_cap_fails_the_job_item() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(300, CHUNK);
+    let (queued_msg, _) =
+        pool.run_until(store_with_attachments(&e, &client, 60, &[&sample(250, 1)]));
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            store
+                .put(NS_KEEPQ, &crate::kept::attachment_id(&queued_msg, 0), &())
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    let b = put_indexed(&mut pool, &e, &client, SERVER_NOW - 10, &[&sample(100, 2)]);
+    let (push, events) = connect_with_pushes(&mut pool, &e, &client);
+    server_time(&client, &e, SERVER_NOW);
+    // Selected while 300 bytes were free.
+    assert_eq!(
+        pool.run_until(client.load_media(45, u64::MAX)).unwrap(),
+        LoadAnswer::Started {
+            total: 1,
+            bytes_total: 100
+        }
+    );
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    assert!(is_kept(&mut pool, &client, &queued_msg));
+    assert!(!is_kept(&mut pool, &client, &b));
+    assert_eq!(cdn_opens(&e.world), 1, "refused before any download");
+    assert_eq!(
+        media_events(&events),
+        vec![
+            json!({"type": "mediaLoadProgress", "done": 0, "total": 1,
+                   "bytesDone": 0, "bytesTotal": 100, "failed": 0}),
+            json!({"type": "mediaLoadProgress", "done": 1, "total": 1,
+                   "bytesDone": 100, "bytesTotal": 100, "failed": 1}),
+            json!({"type": "mediaLoadDone", "kept": 0, "failed": 1}),
+        ]
+    );
+    assert!(job_items(&mut pool, &client).is_none());
+    pool.run_until(client.lock());
+}

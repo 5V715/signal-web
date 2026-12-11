@@ -114,7 +114,8 @@ export class Client {
    * "waitingForServerTime" | "alreadyRunning" | "nothingToLoad"}` (nothing written) or
    * `{"status":"started","total","bytesTotal"}`. Then `{"type":"mediaLoadProgress","done",
    * "total","bytesDone","bytesTotal","failed"}` per attachment and finally
-   * `{"type":"mediaLoadDone","kept","failed"}`. Rejects for days out of range or when locked.
+   * `{"type":"mediaLoadDone","kept","failed"}`. Rejects unless days is an integer in 1..45
+   * and maxBytes a finite non-negative integer, or when locked.
    */
   loadMedia(days: number, maxBytes: number): Promise<string>;
   /** Stop the media load (its job is deleted; kept media and auto-keep stay). */

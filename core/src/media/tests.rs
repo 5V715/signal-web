@@ -173,6 +173,21 @@ fn entry_of_attachment() {
     assert!(MediaEntry::of(&m, &cdn0).available());
     // No upload time: the message's receipt time.
     assert_eq!(MediaEntry::of(&m, &att(1, 0, true)).upload_ts(), T + 5);
+    // A sender's upload time more than a day after the receipt: the
+    // receipt time. Up to a day later it stands.
+    let day_later = T + 5 + DAY_MS;
+    assert_eq!(
+        MediaEntry::of(&m, &att(1, day_later, true)).upload_ts(),
+        day_later
+    );
+    assert_eq!(
+        MediaEntry::of(&m, &att(1, day_later + 1, true)).upload_ts(),
+        T + 5
+    );
+    assert_eq!(
+        MediaEntry::of(&m, &att(1, u64::MAX, true)).upload_ts(),
+        T + 5
+    );
     // Hostile sizes are kept whole.
     assert_eq!(
         MediaEntry::of(&m, &att(u32::MAX, T, true)).size(),
@@ -750,4 +765,26 @@ fn lenient_listing_skips_and_counts_damaged_entries() {
             "the strict listing fails"
         );
     });
+}
+
+#[test]
+fn load_args_accept_only_integers_in_range() {
+    assert_eq!(load_args(1.0, 0.0).unwrap(), (1, 0));
+    assert_eq!(load_args(45.0, 1e9).unwrap(), (45, 1_000_000_000));
+    assert_eq!(load_args(3.0, 1e30).unwrap(), (3, u64::MAX), "saturates");
+    for days in [
+        0.0,
+        46.0,
+        -1.0,
+        1.5,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        4_294_967_297.0, // u32 wrap-around of 1
+    ] {
+        assert!(load_args(days, 1.0).is_err(), "{days}");
+    }
+    for size in [-1.0, -0.5, 0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(load_args(1.0, size).is_err(), "{size}");
+    }
 }

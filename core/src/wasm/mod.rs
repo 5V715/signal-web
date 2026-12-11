@@ -354,14 +354,14 @@ impl JsClient {
     /// `{"status":"started","total","bytesTotal"}`. The connection then
     /// emits `{"type":"mediaLoadProgress","done","total","bytesDone",
     /// "bytesTotal","failed"}` per attachment and finally
-    /// `{"type":"mediaLoadDone","kept","failed"}`. Rejects for `days` out of
-    /// range, when locked or not linked.
+    /// `{"type":"mediaLoadDone","kept","failed"}`. Rejects unless `days` is
+    /// an integer in 1..=45 and `maxBytes` a finite, non-negative integer;
+    /// rejects when locked or not linked.
     #[wasm_bindgen(js_name = loadMedia)]
-    pub fn load_media(&self, days: u32, max_bytes: f64) -> Promise {
+    pub fn load_media(&self, days: f64, max_bytes: f64) -> Promise {
         let core = self.core.clone();
-        // `as` saturates; NaN and negatives are 0.
-        let max_bytes = max_bytes as u64;
         future_to_promise(async move {
+            let (days, max_bytes) = crate::media::load_args(days, max_bytes).map_err(js_err)?;
             let answer = core.load_media(days, max_bytes).await.map_err(js_err)?;
             json(&answer)
         })

@@ -1993,7 +1993,7 @@ where
         let s = self.session()?;
         self.ensure_media_index(&s).await?;
         let (entries, damaged) = media::list_entries_lenient(&s.store).await?;
-        let (kept, remaining) = self.kept_and_remaining(&s.store).await?;
+        let (kept, remaining) = self.kept_and_remaining(&s.store, &entries).await?;
         // Read only now: the listing may have taken a while.
         let Some(now) = self
             .inner
@@ -2029,7 +2029,7 @@ where
                 return Ok(LoadAnswer::AlreadyRunning);
             }
             let (entries, _) = media::list_entries_lenient(&s.store).await?;
-            let (kept, remaining) = self.kept_and_remaining(&s.store).await?;
+            let (kept, remaining) = self.kept_and_remaining(&s.store, &entries).await?;
             let Some(now) = self
                 .inner
                 .server_offset_ms
@@ -2102,15 +2102,27 @@ where
             .map(|(job, c)| BulkProgress::of(&job, &c)))
     }
 
-    /// The kept attachment ids and what is left under the cap.
+    /// The kept attachment ids and what is left under the cap. A
+    /// `kept-index` record that does not decode counts as kept, with the
+    /// size its media index entry declares (or [`MAX_ATTACHMENT_BYTES`]
+    /// without one): the conservative choice for the cap.
     async fn kept_and_remaining(
         &self,
         store: &EncryptedStore<B>,
+        entries: &[(String, media::MediaEntry)],
     ) -> Result<(HashSet<String>, u64), CoreError> {
-        let index = kept::list_index(store).await?;
-        let total = index
-            .iter()
-            .fold(0u64, |t, (_, r)| t.saturating_add(r.size()));
+        let index = store
+            .list_with(NS_KEPT_INDEX, |b| Ok(KeptRecord::decode(b).ok()))
+            .await?;
+        let declared = |id: &str| {
+            entries
+                .iter()
+                .find(|(k, _)| k == id)
+                .map_or(u64::from(MAX_ATTACHMENT_BYTES), |(_, e)| e.size())
+        };
+        let total = index.iter().fold(0u64, |t, (k, r)| {
+            t.saturating_add(r.as_ref().map_or_else(|| declared(k), KeptRecord::size))
+        });
         let remaining = self.inner.kept_cap.get().saturating_sub(total);
         Ok((index.into_iter().map(|(k, _)| k).collect(), remaining))
     }
@@ -3070,8 +3082,9 @@ where
         let mut started = false;
         // `Network` failures of this connection: retried on the next one.
         let mut skip = HashSet::new();
-        // The bulk job hit a network failure: resumed on the next connection.
-        let mut bulk_paused = false;
+        // The bulk job (its id) that hit a network failure: resumed on the
+        // next connection. Another job (after a Stop and a new load) runs.
+        let mut bulk_paused: Option<u64> = None;
         loop {
             let Some(Some(w)) = unless_stopped(wake.next(), ended).await else {
                 return;
@@ -3108,14 +3121,11 @@ where
         self: &Rc<Self>,
         sink: &EventSink,
         ended: &Signal,
-        paused: &mut bool,
+        paused: &mut Option<u64>,
     ) -> BulkStep {
         let stop = self.open_stop.borrow().clone();
         if stop.is_set() || ended.is_set() {
             return BulkStep::Stop;
-        }
-        if *paused {
-            return BulkStep::Idle;
         }
         // Read under the bulk lock, with the stop signal of this job: a
         // Stop after this point fires `halt`.
@@ -3134,6 +3144,10 @@ where
                 Ok(None) | Err(_) => return BulkStep::Idle,
             }
         };
+        // Paused by a network failure until the next connection.
+        if *paused == Some(job.job_id()) {
+            return BulkStep::Idle;
+        }
         let Ok(next) = usize::try_from(cursor.next) else {
             return BulkStep::Idle;
         };
@@ -3170,7 +3184,7 @@ where
             && step == BulkStep::Progressed
             && cursor.attempts.saturating_add(1) < BULK_MAX_ATTEMPTS
         {
-            *paused = true;
+            *paused = Some(job.job_id());
             return BulkStep::Idle;
         }
         step
