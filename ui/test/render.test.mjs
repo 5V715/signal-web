@@ -5,12 +5,13 @@ import { createHash } from "node:crypto";
 import { installDom, elements } from "./dom.mjs";
 import { XSS_PAYLOADS } from "./xss-corpus.mjs";
 
-let T, R, B, M, P;
+let T, R, B, M, P, Y;
 before(async () => {
   installDom();
   M = await import("../build/renderer/main.js");
   T = await import("../build/renderer/text.js");
   R = await import("../build/renderer/render.js");
+  Y = await import("../build/bytes.js");
   B = await import("../build/renderer-bundle.js");
   P = await import("../build/protocol.js");
 });
@@ -520,9 +521,25 @@ test("attachment tiles render names and captions as text", () => {
   const t = document.querySelector(".tile").textContent;
   assert.match(t, /640×480/);
   assert.match(t, /1\.5 MB/);
-  assert.equal(R.formatSize(512), "512 B");
-  assert.equal(R.formatSize(2048), "2.0 KB");
-  assert.equal(R.formatSize(1024 ** 3), "1.0 GB");
+});
+
+test("byte_labels_use_decimal_units_from_bytes", () => {
+  assert.equal(Y.formatSize(0), "0 B");
+  assert.equal(Y.formatSize(999), "999 B");
+  assert.equal(Y.formatSize(1000), "1.0 kB");
+  assert.equal(Y.formatSize(2048), "2.0 kB");
+  assert.equal(Y.formatSize(1_536_000), "1.5 MB");
+  assert.equal(Y.formatSize(2 * 1024 * 1024), "2.1 MB", "MiB-sized counts in decimal MB");
+  assert.equal(Y.formatSize(999_949), "999.9 kB");
+  assert.equal(Y.formatSize(999_950), "1.0 MB", "never 1000.0 kB");
+  assert.equal(Y.formatSize(1024 ** 3), "1.1 GB");
+  assert.equal(Y.formatSize(5e15), "5000.0 TB");
+  for (const bad of [-1, Number.NaN, Infinity]) assert.equal(Y.formatSize(bad), "0 B");
+  assert.equal(Y.formatSize(1500.9), "1.5 kB");
+  // The same rule in the history download line and the kept-media cap.
+  assert.equal(R.historyText({ t: "historyProgress", phase: "downloading", done: 2 * 1024 * 1024, total: 0, detail: null }),
+    `Downloading history (${Y.formatSize(2 * 1024 * 1024)})`);
+  assert.ok(R.ATTACHMENT_ERROR_TEXT.capReached.includes(`(${Y.formatSize(1024 ** 3)})`));
 });
 
 test("show creates one blob URL and close revokes it", () => {
@@ -978,7 +995,7 @@ const CODE_TEXT = {
   network: "Couldn't load, retry",
   damaged: "Damaged attachment",
   tooLarge: "Too large to open here",
-  capReached: "Kept media full (1 GB). Remove kept media to keep more.",
+  capReached: "Kept media full (1.1 GB). Remove kept media to keep more.",
 };
 
 test("error codes show fixed text", () => {
@@ -1196,10 +1213,11 @@ test("history_texts_per_phase", () => {
   assert.equal(R.historyText(HP("waiting", 0, 3_600_000)), "Waiting for your phone to send your history… (up to 60 min)");
   assert.equal(R.historyText(HP("waiting", 0, 3_600_000), 30 * 60_000 + 1), "Waiting for your phone to send your history… (up to 30 min)");
   assert.equal(R.historyText(HP("waiting", 0, 3_600_000), 99 * 60_000), "Waiting for your phone to send your history… (up to 1 min)");
-  assert.equal(R.historyText(HP("downloading", 0)), "Downloading history (0.0 MB)");
-  assert.equal(R.historyText(HP("downloading", 5 * 1024 * 1024 + 300 * 1024)), "Downloading history (5.3 MB)");
+  assert.equal(R.historyText(HP("downloading", 0)), "Downloading history (0 B)");
+  assert.equal(R.historyText(HP("downloading", 5_300_000)), "Downloading history (5.3 MB)");
+  assert.equal(R.historyText(HP("downloading", 5 * 1024 * 1024 + 300 * 1024)), "Downloading history (5.6 MB)");
   assert.equal(R.historyText(HP("verifying")), "Checking history");
-  assert.equal(R.historyText(HP("importing", 120, 130)), "Importing messages (120 / 130)");
+  assert.equal(R.historyText(HP("importing", 120, 130)), "Importing messages (120 / 130 so far)");
   assert.equal(R.historyText(HP("done", 1200, 1234)), "History imported: 1200 messages. 34 items not shown.");
   assert.equal(R.historyText(HP("done", 7, 7)), "History imported: 7 messages.");
   assert.equal(R.historyText(HP("failed", 0, 0, "no_history")), "Your phone sent no history.");
@@ -1216,9 +1234,9 @@ test("history_panel_shows_each_phase_with_the_right_button", () => {
   assert.ok(historyBox(document).hidden, "nothing to show yet");
   const cases = [
     [HP("waiting", 0, 3_600_000), "Waiting for your phone to send your history… (up to 60 min)", ["Skip history"]],
-    [HP("downloading", 2 * 1024 * 1024), "Downloading history (2.0 MB)", [STOP]],
+    [HP("downloading", 2_000_000), "Downloading history (2.0 MB)", [STOP]],
     [HP("verifying"), "Checking history", [STOP]],
-    [HP("importing", 3, 4), "Importing messages (3 / 4)", [STOP]],
+    [HP("importing", 3, 4), "Importing messages (3 / 4 so far)", [STOP]],
     [HP("done", 3, 4), "History imported: 3 messages. 1 items not shown.", ["Dismiss"]],
     [HP("failed", 0, 0, "relink"), "Your phone asked to link again.", ["Dismiss"]],
     [HP("failed"), "History import paused. It continues when you're online again.", ["Dismiss"]],
@@ -1250,6 +1268,29 @@ test("skip_waits_for_the_answer_and_shows_a_failure", () => {
   click(document, button(document, "Skip history"));
   h.apply({ t: "historyAction", action: "skip", ok: true });
   assert.ok(historyBox(document).hidden, "skipped: nothing more to show");
+});
+
+test("a_refused_skip_that_halted_the_transfer_leaves_no_stale_phase", () => {
+  const { h, document, sent } = chatsOnly();
+  h.apply(HP("waiting", 0, 3_600_000));
+  click(document, button(document, "Skip history"));
+  assert.deepEqual(sent.at(-1), { t: "skipHistory" });
+  // The wait ended with the archive just before the skip: the download begins,
+  // then the skip is refused and the transfer of this session is over.
+  h.apply(HP("downloading", 0));
+  h.apply({ t: "historyAction", action: "skip", ok: false });
+  h.apply({ t: "historyHalted" });
+  const box = historyBox(document);
+  assert.ok(!box.hidden);
+  assert.equal(box.querySelector(".history-text"), null, "no stale downloading line");
+  assert.equal(box.querySelector(".history-note").textContent,
+    "History could not be skipped: the download had already begun. It continues next time you unlock.");
+  assert.deepEqual([...box.querySelectorAll("button")].map((b) => b.textContent), ["Dismiss"], "no Stop for a job that is gone");
+  // Late progress of the ended job changes nothing.
+  h.apply(HP("downloading", 5_000_000));
+  assert.equal(historyBox(document).querySelector(".history-text"), null);
+  click(document, button(document, "Dismiss"));
+  assert.ok(historyBox(document).hidden);
 });
 
 test("stop_keeps_the_transfer_for_next_time", () => {
@@ -1313,6 +1354,20 @@ test("long_rtl_and_zero_width_names_render_escaped_and_bounded", () => {
   assert.ok(title.textContent.length <= R.MAX_TITLE_SHOWN + 20);
   assert.ok(!document.querySelector(".pane-head img"));
   assert.equal(R.displayTitle("Ann​a"), "Anna");
+});
+
+test("display_title_treats_blank_characters_as_invisible", () => {
+  for (const blank of ["\u{E0020}\u{E0041}\u{E007F}", "\u3164", "\u115F", "\uFFA0", "\u2800\u2800", " \u3164 \u2800 ",
+    "\u{E0000}", "\u200B\u3164", "\u3164".repeat(500)]) {
+    assert.equal(R.displayTitle(blank), "Unknown", JSON.stringify(blank));
+  }
+  // Next to visible text they stay (tag characters complete flag emoji).
+  const scotland = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}";
+  assert.equal(R.displayTitle(scotland), scotland);
+  assert.equal(R.displayTitle("Lena\u2800"), "Lena\u2800");
+  // Long blank-only or space-only titles are Unknown too, not a lone "…".
+  assert.equal(R.displayTitle(" ".repeat(500)), "Unknown");
+  assert.equal(R.displayTitle("a".repeat(300)), "a".repeat(R.MAX_TITLE_SHOWN) + "…");
 });
 
 test("removed_message_leaves_the_open_view", () => {

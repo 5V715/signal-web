@@ -1017,6 +1017,20 @@ test("history_events_and_removed_messages_reach_the_renderer", async () => {
   void env;
 });
 
+test("history_halted_reaches_the_renderer_and_ends_skipping", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  w.emit({ t: "historyProgress", phase: "waiting", done: 0, total: 3_600_000, detail: null });
+  w.emit({ t: "historyProgress", phase: "downloading", done: 0, total: 0, detail: null });
+  w.emit({ t: "historyAction", action: "skip", ok: false });
+  w.emit({ t: "historyHalted" });
+  w.emit({ t: "historyHalted", extra: 1 }); // dropped
+  assert.deepEqual(r.got.slice(-2), [{ t: "historyAction", action: "skip", ok: false }, { t: "historyHalted" }]);
+  // Nothing runs: no skip is forwarded until the worker reports a wait again.
+  w.sent.length = 0;
+  r.act({ t: "skipHistory" });
+  assert.deepEqual(w.sent, []);
+});
+
 // ---- fix round 1 ----
 
 const setVisibility = (env, v) => Object.defineProperty(env.doc, "visibilityState", { value: v, configurable: true });

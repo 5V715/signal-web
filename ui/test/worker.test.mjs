@@ -37,6 +37,8 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     setTheme: async (m) => { calls.push(["setTheme", m]); client.theme = m; },
     skipHistory: async () => { calls.push(["skipHistory"]); },
     stopHistory: async () => { calls.push(["stopHistory"]); },
+    status: { running: false, progress: null },
+    historyStatus: async () => { calls.push(["historyStatus"]); return JSON.stringify(client.status); },
     markConversationRead: async (c) => { calls.push(["markConversationRead", c]); },
     cancelAttachment: (m, i) => { calls.push(["cancelAttachment", m, i]); },
     resetData: async (c) => { calls.push(["resetData", c]); },
@@ -615,6 +617,42 @@ test("skip_and_stop_report_their_outcome_and_a_failed_skip_is_not_assumed", asyn
   core.client.stopHistory = async () => { throw new Error("locked"); };
   await h({ t: "stopHistory" });
   assert.deepEqual(out.at(-1), { t: "historyAction", action: "stop", ok: false });
+  assert.ok(!out.some((e) => e.t === "historyHalted"));
+});
+
+test("a_refused_skip_that_ended_the_transfer_reports_it_halted", async () => {
+  const { core, out, h } = await boot();
+  const progress = (phase) => ({ phase, done: 0, total: 0, detail: null });
+  core.client.skipHistory = async () => { throw new Error("history: only the wait for the phone can be skipped"); };
+  // The skip ended the wait just as the download began: nothing runs any more.
+  core.client.status = { running: false, progress: progress("downloading") };
+  let n = out.length;
+  await h({ t: "skipHistory" });
+  assert.deepEqual(out.slice(n), [{ t: "historyAction", action: "skip", ok: false }, { t: "historyHalted" }]);
+  // Still running (refused up front): its phase stands, no halt.
+  for (const [status, why] of [
+    [{ running: true, progress: progress("downloading") }, "running"],
+    [{ running: false, progress: progress("failed") }, "paused, not past the wait"],
+    [{ running: false, progress: progress("waiting") }, "waiting"],
+    [{ running: false, progress: null }, "nothing yet"],
+    [{ running: false, progress: { ...progress("importing"), extra: 1 } }, "malformed"],
+    ["not json", "unreadable"],
+  ]) {
+    core.client.status = status;
+    if (status === "not json") core.client.historyStatus = async () => "{";
+    n = out.length;
+    await h({ t: "skipHistory" });
+    assert.deepEqual(out.slice(n), [{ t: "historyAction", action: "skip", ok: false }], why);
+  }
+  core.client.historyStatus = async () => { throw new Error("locked"); };
+  n = out.length;
+  await h({ t: "skipHistory" });
+  assert.deepEqual(out.slice(n), [{ t: "historyAction", action: "skip", ok: false }], "status rejected");
+  // A successful skip never asks.
+  core.client.skipHistory = async () => {};
+  const asked = core.calls.filter((c) => c[0] === "historyStatus").length;
+  await h({ t: "skipHistory" });
+  assert.equal(core.calls.filter((c) => c[0] === "historyStatus").length, asked);
 });
 
 test("mark_read_and_cancel_reach_the_core", async () => {
@@ -697,6 +735,53 @@ test("history_imported_refreshes_the_open_conversation_only", async () => {
 test("history_imported_conversations_arrive_as_conversations", async () => {
   const { core, out } = await boot();
   const fresh = { id: "aci:new", kind: "direct", title: "Imported", lastTs: 9, unread: 1, autoKeep: false };
+  const n = out.length;
   core.emit({ type: "conversationUpdated", conversation: fresh });
-  assert.deepEqual(out.at(-1), { t: "conversations", items: [fresh] });
+  await Promise.resolve(); // posted at the latest in a microtask
+  assert.deepEqual(out.slice(n), [{ t: "conversations", items: [fresh] }]);
+});
+
+test("an_import_batch_posts_its_conversations_once_with_the_final_state", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "openConversation", convId: "aci:1" });
+  const c = (id, over = {}) => ({ id, kind: "direct", title: id, lastTs: 1, unread: 0, autoKeep: false, ...over });
+  const n = out.length;
+  // As the core emits a batch: the updates back to back, then historyImported.
+  for (let i = 0; i < 150; i++) core.emit({ type: "conversationUpdated", conversation: c(`aci:${i}`) });
+  core.emit({ type: "conversationUpdated", conversation: c("aci:7", { title: "newer", lastTs: 9 }) });
+  core.emit({ type: "historyImported", convIds: ["aci:1"] });
+  const posts = out.slice(n).filter((e) => e.t === "conversations");
+  assert.equal(posts.length, 1, "one post for the batch");
+  const items = posts[0].items;
+  assert.equal(items.length, 150, "every touched conversation");
+  assert.deepEqual(items.find((x) => x.id === "aci:7"), c("aci:7", { title: "newer", lastTs: 9 }), "its final state");
+  for (let i = 0; i < 3; i++) await tick();
+  // The open conversation's reload comes after the list.
+  const after = out.slice(n);
+  assert.ok(after.findIndex((e) => e.t === "messages") > after.findIndex((e) => e.t === "conversations"));
+  assert.equal(after.filter((e) => e.t === "conversations").length, 1, "nothing posted twice");
+});
+
+test("pending_conversation_updates_go_out_before_anything_else", async () => {
+  const { core, out } = await boot();
+  const n = out.length;
+  core.emit({ type: "conversationUpdated", conversation: conv });
+  core.emit({ type: "messageAdded", message: msg() });
+  core.emit({ type: "conversationUpdated", conversation: { ...conv, unread: 3 } });
+  await Promise.resolve();
+  assert.deepEqual(out.slice(n), [
+    { t: "conversations", items: [conv] },
+    { t: "messages", convId: "aci:1", items: [msg()], append: true },
+    { t: "conversations", items: [{ ...conv, unread: 3 }] },
+  ]);
+});
+
+test("pending_conversation_updates_of_a_locked_session_are_dropped", async () => {
+  const { core, out, h } = await boot();
+  core.emit({ type: "conversationUpdated", conversation: conv });
+  const locking = h({ t: "lock" });
+  await locking;
+  for (let i = 0; i < 3; i++) await tick();
+  const i = out.findIndex((e) => e.t === "state" && e.state === "pair" && out.indexOf(e) > 0);
+  assert.ok(!out.slice(i).some((e) => e.t === "conversations"), "nothing of the old session after the lock");
 });

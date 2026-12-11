@@ -4,7 +4,8 @@
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, parseConversation, parseCoreHistoryImported, parseMessage,
+  LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, parseConversation, parseCoreHistoryImported,
+  parseCoreHistoryStatus, parseMessage,
   parseShellCommand, parseWorkerEvent,
   type AttachmentCode, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
   type WorkerEvent,
@@ -43,6 +44,8 @@ export interface CoreClient {
   skipHistory(): Promise<void>;
   /** Stop this session's history work, keeping its state for the next unlock. */
   stopHistory(): Promise<void>;
+  /** JSON `{"running": bool, "progress": null | {phase, done, total, detail}}` (parseCoreHistoryStatus). */
+  historyStatus(): Promise<string>;
   /** Mark the conversation's unread incoming messages read (+ read sync to own devices). */
   markConversationRead(convId: string): Promise<void>;
   /** Cancel the open/keep of an attachment in progress (they reject with "cancelled"). */
@@ -167,6 +170,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   (data: unknown) => Promise<void> {
   // Validate our own output too: the shell would drop it anyway.
   const post = (e: WorkerEvent): void => {
+    // Conversation updates still pending go first: nothing overtakes them.
+    flushConversations();
     const ok = parseWorkerEvent(e);
     if (!ok) return;
     // Attachment bytes are moved, never copied (postMessage transfer list).
@@ -239,16 +244,52 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     }
   };
 
+  /**
+   * conversationUpdated events not posted yet: the latest state per conversation id,
+   * of generation `pendingGen`. Posted together as one "conversations" message (so
+   * the renderer rebuilds its list once, e.g. once per import batch, whose updates
+   * the core emits back to back) before anything else is posted and at the latest in
+   * a microtask: nothing is lost or reordered against the other posts.
+   */
+  let pendingConvs = new Map<string, Conversation>();
+  let pendingGen = 0;
+  let flushQueued = false;
+
+  const flushConversations = (): void => {
+    if (pendingConvs.size === 0) return;
+    const items = [...pendingConvs.values()];
+    const gen = pendingGen;
+    pendingConvs = new Map();
+    if (gen !== generation) return; // a locked session's updates are dropped
+    for (let i = 0; i < items.length; i += LIMITS.conversations) {
+      post({ t: "conversations", items: items.slice(i, i + LIMITS.conversations) });
+    }
+  };
+
+  const queueConversation = (gen: number, c: Conversation): void => {
+    if (pendingGen !== gen) pendingConvs = new Map();
+    pendingGen = gen;
+    pendingConvs.set(c.id, c);
+    if (flushQueued) return;
+    flushQueued = true;
+    queueMicrotask(() => {
+      flushQueued = false;
+      flushConversations();
+    });
+  };
+
   const onCoreEvent = (gen: number) => (json: string): void => {
     if (gen !== generation) return;
     const e = parseJson(json) as { type?: unknown; [k: string]: unknown } | null;
     if (!e || typeof e !== "object") return;
+    if (e.type === "conversationUpdated") {
+      const c = toConversation(e.conversation);
+      if (c) queueConversation(gen, c);
+      return;
+    }
+    // Any other event (historyImported ends an import batch) posts the pending updates.
+    flushConversations();
     switch (e.type) {
-      case "conversationUpdated": {
-        const c = toConversation(e.conversation);
-        if (c) post({ t: "conversations", items: [c] });
-        return;
-      }
       case "messageAdded":
       case "messageUpdated": {
         const m = toMessage(e.message);
@@ -300,6 +341,21 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       if (gen === generation && openConv?.id === convId) postMessages(convId, raw, false);
     } catch (e) {
       if (gen === generation) fail("core", e);
+    }
+  }
+
+  /**
+   * No history transfer runs although the last phase says one was past the wait
+   * (downloading, checking or importing): it ended unfinished, its state kept for
+   * the next unlock. An unreadable status counts as not halted.
+   */
+  async function historyHalted(c: CoreClient): Promise<boolean> {
+    try {
+      const s = parseCoreHistoryStatus(parseJson(await c.historyStatus()));
+      return s !== null && !s.running &&
+        (s.phase === "downloading" || s.phase === "verifying" || s.phase === "importing");
+    } catch {
+      return false;
     }
   }
 
@@ -600,7 +656,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         } catch {
           ok = false;
         }
-        if (gen === generation) post({ t: "historyAction", action, ok });
+        // A skip refused after it ended the wait (the download had just begun) also
+        // ended this session's transfer: its last phase is stale. Ask the core.
+        const halted = !ok && cmd.t === "skipHistory" && await historyHalted(c);
+        if (gen !== generation) return;
+        post({ t: "historyAction", action, ok });
+        if (halted) post({ t: "historyHalted" });
         return;
       }
       case "markRead": {
