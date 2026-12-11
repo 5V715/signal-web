@@ -366,8 +366,9 @@ fn record_layout(bytes: &[u8]) -> Layout {
     }
 }
 
+/// A record that does not decode ([`CoreError::Decode`]).
 fn record_err(what: &str, e: impl fmt::Display) -> CoreError {
-    CoreError::Storage(format!("{what} record: {e}"))
+    CoreError::Decode(format!("{what} record: {e}"))
 }
 
 fn unknown_version(what: &str, tag: u8) -> CoreError {
@@ -397,9 +398,10 @@ fn encode_tagged<T: Serialize>(
         }
     }
     let v = Tagged(tag, value);
-    let n = postcard::experimental::serialized_size(&v).map_err(|e| record_err(what, e))?;
+    let encode_err = |e: postcard::Error| CoreError::Storage(format!("{what} record: {e}"));
+    let n = postcard::experimental::serialized_size(&v).map_err(encode_err)?;
     let mut out = Zeroizing::new(vec![0u8; n]);
-    postcard::to_slice(&v, &mut out).map_err(|e| record_err(what, e))?;
+    postcard::to_slice(&v, &mut out).map_err(encode_err)?;
     Ok(out)
 }
 

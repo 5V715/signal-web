@@ -326,7 +326,7 @@ pub(crate) async fn sweep_with<B: KvBackend + Clone>(
             put_conversation(store, &c).await?;
         }
         out.events.push(Event::ConversationUpdated {
-            conversation: titled(store, c).await,
+            conversation: titled(store, c).await?,
         });
     }
     Ok(out)

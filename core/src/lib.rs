@@ -26,8 +26,17 @@ pub mod wasm;
 pub enum CoreError {
     #[error("bad passphrase")]
     BadPassphrase,
+    /// The store could not be read or written (an I/O or vault failure,
+    /// a record that fails authentication).
     #[error("storage error: {0}")]
     Storage(String),
+    /// A stored record was read but does not decode (damaged, unknown
+    /// version). Shown like [`Self::Storage`] (same text, so the UI sees
+    /// the same error); kept apart so that display-only lookups (names,
+    /// titles) can treat such a record as absent while a real storage
+    /// failure still surfaces.
+    #[error("storage error: {0}")]
+    Decode(String),
     #[error("protocol error: {0}")]
     Protocol(String),
     #[error("network error: {0}")]
@@ -48,6 +57,10 @@ mod tests {
         assert_eq!(
             CoreError::Storage("disk".into()).to_string(),
             "storage error: disk"
+        );
+        assert_eq!(
+            CoreError::Decode("contact record: x".into()).to_string(),
+            "storage error: contact record: x"
         );
     }
 

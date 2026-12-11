@@ -1789,8 +1789,12 @@ where
             .await
             .map_err(|_| KeepFailure::Network)?;
         // The title the UI sees; reading it cannot undo the committed change.
+        // A storage failure reading the name record is reported (the change
+        // is committed; repeating the call is harmless).
         let conv = match self.store() {
-            Ok(store) => titled(&store, conv).await,
+            Ok(store) => titled(&store, conv)
+                .await
+                .map_err(|_| KeepFailure::Network)?,
             Err(_) => conv,
         };
         let sink = self.inner.sink.borrow().clone();
@@ -2831,14 +2835,12 @@ where
         };
         let mut shown = Vec::with_capacity(touched.len());
         for id in touched {
-            // Unreadable or missing (a contact without a chat): nothing to show.
-            if let Ok(Some(c)) = get_conversation(store, id).await {
-                emit(
-                    &sink,
-                    &Event::ConversationUpdated {
-                        conversation: titled(store, c).await,
-                    },
-                );
+            // Unreadable or missing (a contact without a chat), or its name
+            // record unreadable: nothing to show (never a fallback title).
+            if let Ok(Some(c)) = get_conversation(store, id).await
+                && let Ok(c) = titled(store, c).await
+            {
+                emit(&sink, &Event::ConversationUpdated { conversation: c });
                 shown.push(id.clone());
             }
         }

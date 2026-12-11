@@ -277,26 +277,61 @@ pub async fn put_group<B: KvBackend + Clone>(
         .await
 }
 
-/// `c` with the title the UI sees ([`names::conversation_title`] from its
-/// name record). The stored conversation is not touched. Titles are display
-/// only: a name record that cannot be read (store error, corrupt record,
-/// unknown version) counts as absent, so it never blocks receiving or
-/// listing.
-pub(crate) async fn titled<B: KvBackend + Clone>(
+/// `r` with an undecodable record ([`CoreError::Decode`]: damaged,
+/// unknown version) read as absent. For name records only: names are
+/// display-only and must never block receiving, listing or importing. Any
+/// other error (a storage outage) is returned.
+pub(crate) fn absent_if_undecodable<T>(
+    r: Result<Option<T>, CoreError>,
+) -> Result<Option<T>, CoreError> {
+    match r {
+        Err(CoreError::Decode(_)) => Ok(None),
+        r => r,
+    }
+}
+
+/// The name record of a conversation, read once ([`names_of`]).
+pub(crate) enum Names {
+    Contact(Option<ContactNames>),
+    Group(Option<GroupInfo>),
+}
+
+/// The name record of conversation `id` of `kind` (`contact/<id>` or
+/// `group/<id>`); an undecodable record counts as absent
+/// ([`absent_if_undecodable`]), a storage error is returned.
+pub(crate) async fn names_of<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
-    mut c: Conversation,
-) -> Conversation {
-    c.title = match c.kind {
+    kind: ConversationKind,
+    id: &str,
+) -> Result<Names, CoreError> {
+    Ok(match kind {
         ConversationKind::Direct => {
-            let contact = get_contact(store, &c.id).await.ok().flatten();
-            names::conversation_title(&c, contact.as_ref(), None)
+            Names::Contact(absent_if_undecodable(get_contact(store, id).await)?)
         }
-        ConversationKind::Group => {
-            let group = get_group(store, &c.id).await.ok().flatten();
-            names::conversation_title(&c, None, group.as_ref())
-        }
+        ConversationKind::Group => Names::Group(absent_if_undecodable(get_group(store, id).await)?),
+    })
+}
+
+/// `c` with the title the UI sees, from its already read name record.
+pub(crate) fn titled_with(mut c: Conversation, names: &Names) -> Conversation {
+    c.title = match names {
+        Names::Contact(contact) => names::conversation_title(&c, contact.as_ref(), None),
+        Names::Group(group) => names::conversation_title(&c, None, group.as_ref()),
     };
     c
+}
+
+/// `c` with the title the UI sees ([`names::conversation_title`] from its
+/// name record). The stored conversation is not touched. Titles are display
+/// only: a name record that does not decode (damaged, unknown version)
+/// counts as absent, so it never blocks receiving or listing; a storage
+/// error reading it is returned.
+pub(crate) async fn titled<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    c: Conversation,
+) -> Result<Conversation, CoreError> {
+    let names = names_of(store, c.kind, &c.id).await?;
+    Ok(titled_with(c, &names))
 }
 
 /// All stored conversations (unordered) with the titles the UI sees
@@ -306,7 +341,7 @@ pub(crate) async fn list_titled_conversations<B: KvBackend + Clone>(
 ) -> Result<Vec<Conversation>, CoreError> {
     let mut out = vec![];
     for c in list_conversations(store).await? {
-        out.push(titled(store, c).await);
+        out.push(titled(store, c).await?);
     }
     Ok(out)
 }
@@ -1277,29 +1312,16 @@ impl<B: KvBackend + Clone> Receiver<B> {
         self.store_message(&target, message).await
     }
 
-    /// The fallback title stored with a new conversation (the UI sees the
-    /// computed one, [`titled`]).
-    async fn title(&self, target: &Target) -> Result<String, CoreError> {
-        Ok(match target.kind {
-            // A name record that cannot be read counts as absent (as in
-            // `titled`).
-            ConversationKind::Group => {
-                let info = get_group(&self.store, &target.id).await.ok().flatten();
-                names::group_title(info.as_ref(), &target.id)
-            }
-            ConversationKind::Direct => {
-                match get_contact(&self.store, &target.id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .as_ref()
-                    .and_then(names::contact_name)
-                {
-                    Some(name) => name,
-                    None => target.e164.clone().unwrap_or_else(|| target.id.clone()),
-                }
-            }
-        })
+    /// The fallback title stored with a new conversation of `target` (the
+    /// UI sees the computed one, [`titled`]), from its name record `names`.
+    fn fallback_title(target: &Target, names: &Names) -> String {
+        match names {
+            Names::Group(info) => names::group_title(info.as_ref(), &target.id),
+            Names::Contact(contact) => match contact.as_ref().and_then(names::contact_name) {
+                Some(name) => name,
+                None => target.e164.clone().unwrap_or_else(|| target.id.clone()),
+            },
+        }
     }
 
     async fn store_message(
@@ -1313,7 +1335,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         {
             return Ok(vec![]);
         }
-        let mut conv = self.conversation_for(target).await?;
+        let (mut conv, names) = self.conversation_for(target).await?;
         // A conversation without a known timer adopts the message's (its
         // timer was set before linking, or the change message was missed),
         // so our replies carry it too.
@@ -1351,25 +1373,45 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 message: MessageView::from(&message),
             },
             Event::ConversationUpdated {
-                conversation: titled(&self.store, conv).await,
+                conversation: self.titled_event(conv, names).await?,
             },
         ])
     }
 
-    /// The stored conversation of `target`, or a new one (not stored yet).
-    async fn conversation_for(&self, target: &Target) -> Result<Conversation, CoreError> {
-        Ok(match get_conversation(&self.store, &target.id).await? {
-            Some(c) => c,
-            None => Conversation {
-                id: target.id.clone(),
-                kind: target.kind,
-                title: self.title(target).await?,
-                last_ts: 0,
-                unread: 0,
-                auto_keep: false,
-                expire_timer_s: None,
-            },
-        })
+    /// `conv` with the title the UI sees: from `names` when the caller
+    /// already read them (a new conversation), else read now.
+    async fn titled_event(
+        &self,
+        conv: Conversation,
+        names: Option<Names>,
+    ) -> Result<Conversation, CoreError> {
+        match names {
+            Some(n) => Ok(titled_with(conv, &n)),
+            None => titled(&self.store, conv).await,
+        }
+    }
+
+    /// The stored conversation of `target`, or a new one (not stored yet)
+    /// with the name record read for its fallback title (`Some` only for a
+    /// new conversation; reuse it for the title the UI sees).
+    async fn conversation_for(
+        &self,
+        target: &Target,
+    ) -> Result<(Conversation, Option<Names>), CoreError> {
+        if let Some(c) = get_conversation(&self.store, &target.id).await? {
+            return Ok((c, None));
+        }
+        let names = names_of(&self.store, target.kind, &target.id).await?;
+        let c = Conversation {
+            id: target.id.clone(),
+            kind: target.kind,
+            title: Self::fallback_title(target, &names),
+            last_ts: 0,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+        };
+        Ok((c, Some(names)))
     }
 
     /// A timer-change message: set the conversation's timer (`seconds`; 0
@@ -1381,15 +1423,15 @@ impl<B: KvBackend + Clone> Receiver<B> {
         seconds: Option<u32>,
     ) -> Result<Vec<Event>, CoreError> {
         let timer = seconds.filter(|s| *s > 0);
-        let exists = get_conversation(&self.store, &target.id).await?.is_some();
-        let mut conv = self.conversation_for(target).await?;
+        let (mut conv, names) = self.conversation_for(target).await?;
+        let exists = names.is_none();
         if conv.expire_timer_s == timer && (exists || timer.is_none()) {
             return Ok(vec![]);
         }
         conv.expire_timer_s = timer;
         put_conversation(&self.store, &conv).await?;
         Ok(vec![Event::ConversationUpdated {
-            conversation: titled(&self.store, conv).await,
+            conversation: self.titled_event(conv, names).await?,
         }])
     }
 
@@ -1510,7 +1552,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         conv.unread = 0;
         put_conversation(&self.store, &conv).await?;
         events.push(Event::ConversationUpdated {
-            conversation: titled(&self.store, conv).await,
+            conversation: titled(&self.store, conv).await?,
         });
         Ok((events, reads))
     }
@@ -1537,7 +1579,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 message: message_view(&self.store, &msg).await?,
             },
             Event::ConversationUpdated {
-                conversation: titled(&self.store, conv).await,
+                conversation: titled(&self.store, conv).await?,
             },
         ])
     }

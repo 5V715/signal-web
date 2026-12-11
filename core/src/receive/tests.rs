@@ -2183,6 +2183,214 @@ fn bad_name_records_fall_back_and_never_block() {
     });
 }
 
+/// Backend that watches one physical key (that of the next `put` after
+/// [`FailKey::capture_next_put`]): counts its `get`s and, with `fail` set,
+/// fails them like a vault outage.
+#[derive(Clone)]
+struct FailKey {
+    inner: MemoryBackend,
+    capture: Rc<Cell<bool>>,
+    key: Rc<std::cell::RefCell<Option<Vec<u8>>>>,
+    fail: Rc<Cell<bool>>,
+    key_gets: Rc<Cell<usize>>,
+}
+
+impl FailKey {
+    fn new(inner: MemoryBackend) -> Self {
+        Self {
+            inner,
+            capture: Rc::new(Cell::new(false)),
+            key: Rc::default(),
+            fail: Rc::new(Cell::new(true)),
+            key_gets: Rc::new(Cell::new(0)),
+        }
+    }
+
+    fn capture_next_put(&self) {
+        self.capture.set(true);
+    }
+}
+
+#[async_trait(?Send)]
+impl KvBackend for FailKey {
+    async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        if self.key.borrow().as_deref() == Some(k) {
+            self.key_gets.set(self.key_gets.get() + 1);
+            if self.fail.get() {
+                return Err(CoreError::Storage("injected outage".into()));
+            }
+        }
+        self.inner.get(k).await
+    }
+    async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
+        if self.capture.replace(false) {
+            *self.key.borrow_mut() = Some(k.to_vec());
+        }
+        self.inner.put(k, v).await
+    }
+    async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
+        self.inner.put_if_absent(k, v).await
+    }
+    async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
+        self.inner.delete(k).await
+    }
+    async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+        self.inner.scan_prefix(p).await
+    }
+    async fn clear(&self) -> Result<(), CoreError> {
+        self.inner.clear().await
+    }
+}
+
+/// `us`'s receiver over a [`FailKey`] view of its backend.
+async fn fail_key_receiver(us: &Us) -> (FailKey, Rc<EncryptedStore<FailKey>>, Receiver<FailKey>) {
+    let fk = FailKey::new(us.backend.clone());
+    let store = Rc::new(EncryptedStore::unlock(fk.clone(), "pw").await.unwrap());
+    let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, us.identity, 1234);
+    let rx = Receiver::new(store.clone(), us.aci, OUR_DEVICE, stores, None)
+        .unwrap()
+        .with_trust_roots(vec![us.root.public_key]);
+    (fk, store, rx)
+}
+
+#[test]
+fn name_lookup_io_errors_surface() {
+    // Only an undecodable name record counts as absent
+    // (`bad_name_records_fall_back_and_never_block`); a storage outage
+    // while reading one is an error, in titles too.
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut names = ContactNames::default();
+        names.nickname_given = Some("Nick".into());
+        fk.capture_next_put();
+        put_contact(&store, &a.aci(), &names).await.unwrap();
+        assert!(matches!(
+            get_contact(&store, &a.aci()).await,
+            Err(CoreError::Storage(_))
+        ));
+
+        // New conversation: its stored title needs the record.
+        let r = rx
+            .handle(&send(&a, &us, &text("hi", T0), T0).await, T0)
+            .await;
+        assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
+        assert!(us.conversation(&a.aci()).await.is_none());
+
+        // Existing conversation: listing and titling fail too.
+        put_conversation(
+            &store,
+            &Conversation {
+                id: a.aci(),
+                kind: ConversationKind::Direct,
+                title: "stored".into(),
+                last_ts: 1,
+                unread: 0,
+                auto_keep: false,
+                expire_timer_s: None,
+            },
+        )
+        .await
+        .unwrap();
+        let r = list_titled_conversations(&store).await;
+        assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
+        let conv = get_conversation(&store, &a.aci()).await.unwrap().unwrap();
+        assert!(matches!(
+            titled(&store, conv).await,
+            Err(CoreError::Storage(_))
+        ));
+
+        // Group records alike.
+        let gid = group_conversation_id(&[0x42; 32]);
+        fk.capture_next_put();
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Team".into()),
+                master_key: [0x42; 32],
+            },
+        )
+        .await
+        .unwrap();
+        let g = Conversation {
+            id: gid,
+            kind: ConversationKind::Group,
+            title: "Group".into(),
+            last_ts: 1,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+        };
+        assert!(matches!(
+            titled(&store, g).await,
+            Err(CoreError::Storage(_))
+        ));
+    });
+}
+
+#[test]
+fn name_record_read_once_per_message() {
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        fk.fail.set(false);
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut names = ContactNames::default();
+        names.nickname_given = Some("Nick".into());
+        fk.capture_next_put();
+        put_contact(&store, &a.aci(), &names).await.unwrap();
+        // New conversation: the record names both the stored fallback and
+        // the event's title, from one read.
+        let ev = rx
+            .handle(&send(&a, &us, &text("hi", T0), T0).await, T0)
+            .await
+            .unwrap();
+        assert_eq!(conv_updates(&ev)[0].title, "Nick");
+        assert_eq!(us.conversation(&a.aci()).await.unwrap().title, "Nick");
+        assert_eq!(fk.key_gets.get(), 1, "new conversation");
+        // Existing conversation: one read for the event's title.
+        rx.handle(&send(&a, &us, &text("2", T0 + 1), T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(fk.key_gets.get(), 2, "existing conversation");
+        // A timer change creating a conversation reads it once too.
+        let b = peer_with(
+            random_aci().service_id_string(),
+            1,
+            IdentityKeyPair::generate(&mut SystemRng),
+        )
+        .await;
+        establish(&b, &us, 1).await;
+        fk.capture_next_put();
+        put_contact(&store, &b.aci(), &names).await.unwrap();
+        fk.key_gets.set(0);
+        rx.handle(&send(&b, &us, &timer_update(T0, 60), T0).await, T0)
+            .await
+            .unwrap();
+        assert_eq!(fk.key_gets.get(), 1, "timer change, new conversation");
+    });
+}
+
+#[test]
+fn name_record_decode_errors_are_decode_not_storage() {
+    block_on(async {
+        let us = us().await;
+        us.store
+            .put_encoded(NS_CONTACT, "x", &[0xff; 40])
+            .await
+            .unwrap();
+        assert!(matches!(
+            get_contact(&us.store, "x").await,
+            Err(CoreError::Decode(_))
+        ));
+        let e = get_contact(&us.store, "x").await.unwrap_err();
+        assert!(e.to_string().starts_with("storage error: "), "{e}");
+    });
+}
+
 #[test]
 fn name_records_are_bounded_when_stored() {
     block_on(async {

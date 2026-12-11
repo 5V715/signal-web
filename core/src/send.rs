@@ -202,6 +202,7 @@ fn with_note(e: CoreError, note: &str) -> CoreError {
         CoreError::Protocol(m) => CoreError::Protocol(format!("{m}; {note}")),
         CoreError::Network(m) => CoreError::Network(format!("{m}; {note}")),
         CoreError::Storage(m) => CoreError::Storage(format!("{m}; {note}")),
+        CoreError::Decode(m) => CoreError::Decode(format!("{m}; {note}")),
         e => e,
     }
 }

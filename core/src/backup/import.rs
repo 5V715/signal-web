@@ -105,8 +105,8 @@ use crate::model::{
 use crate::names;
 use crate::receive::{
     APPLICATION_OCTET_STREAM, DIGEST_LEN, MAX_BLUR_HASH_CHARS, MAX_BODY_BYTES,
-    MAX_CONTENT_TYPE_BYTES, NS_CONV, NS_MSGIDX, get_contact, get_conversation, get_group,
-    group_conversation_id_of, msg_ns, put_contact, put_conversation, put_group, shorten,
+    MAX_CONTENT_TYPE_BYTES, NS_CONV, NS_MSGIDX, Names, get_contact, get_conversation, get_group,
+    group_conversation_id_of, msg_ns, names_of, put_contact, put_conversation, put_group, shorten,
 };
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -390,10 +390,12 @@ impl<V: ImportVault> Importer<'_, V> {
     /// Merge the archive's names into `contact/<aci>`; `true` if written.
     async fn merge_contact(&self, aci: &str, c: &proto::Contact) -> Result<bool, CoreError> {
         let _p = self.vault.persist_lock().lock().await;
-        // A record we cannot read (newer version, damaged) is left alone,
-        // as titles treat it: names never block the import.
-        let Ok(existing) = get_contact(self.store(), aci).await else {
-            return Ok(false);
+        // A record that does not decode (newer version, damaged) is left
+        // alone, as titles treat it: names never block the import. A
+        // storage error is an error.
+        let existing = match get_contact(self.store(), aci).await {
+            Err(CoreError::Decode(_)) => return Ok(false),
+            r => r?,
         };
         let mut merged = existing.clone().unwrap_or_default();
         let nickname = c.nickname.as_ref();
@@ -440,8 +442,9 @@ impl<V: ImportVault> Importer<'_, V> {
         title: Option<&str>,
     ) -> Result<bool, CoreError> {
         let _p = self.vault.persist_lock().lock().await;
-        let Ok(existing) = get_group(self.store(), id).await else {
-            return Ok(false);
+        let existing = match get_group(self.store(), id).await {
+            Err(CoreError::Decode(_)) => return Ok(false),
+            r => r?,
         };
         let mut merged = existing.clone().unwrap_or(GroupInfo {
             title: None,
@@ -525,18 +528,14 @@ impl<V: ImportVault> Importer<'_, V> {
         let expire_timer_s = expiration_timer_ms
             .map(|ms| u32::try_from(ms / 1000).unwrap_or(u32::MAX))
             .filter(|s| *s > 0);
-        let title = match kind {
-            ConversationKind::Direct => {
-                let contact = get_contact(self.store(), id).await.ok().flatten();
-                contact
-                    .as_ref()
-                    .and_then(names::contact_name)
-                    .unwrap_or_else(|| id.to_owned())
-            }
-            ConversationKind::Group => {
-                let group = get_group(self.store(), id).await.ok().flatten();
-                names::group_title(group.as_ref(), id)
-            }
+        // An undecodable name record counts as absent; a storage error is
+        // returned.
+        let title = match names_of(self.store(), kind, id).await? {
+            Names::Contact(contact) => contact
+                .as_ref()
+                .and_then(names::contact_name)
+                .unwrap_or_else(|| id.to_owned()),
+            Names::Group(group) => names::group_title(group.as_ref(), id),
         };
         let c = Conversation {
             id: id.to_owned(),

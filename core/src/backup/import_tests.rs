@@ -54,6 +54,8 @@ struct Staged {
     /// with everything staged.
     crash_at_write: Rc<Cell<Option<usize>>>,
     write_calls: Rc<Cell<usize>>,
+    /// `get` of keys with this prefix fails (a storage outage).
+    fail_get_prefix: Rc<RefCell<Option<Vec<u8>>>>,
 }
 
 impl Staged {
@@ -153,6 +155,11 @@ impl Staged {
 impl KvBackend for Staged {
     async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
         self.alive()?;
+        if let Some(p) = self.fail_get_prefix.borrow().as_deref()
+            && k.starts_with(p)
+        {
+            return Err(CoreError::Storage("injected outage".into()));
+        }
         Ok(self.current(k))
     }
     async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
@@ -852,6 +859,39 @@ fn contact_merge_fills_only_empty_fields() {
         .unwrap()
         .unwrap();
     assert_eq!(g.title.as_deref(), Some("Our name"));
+}
+
+#[test]
+fn name_record_outage_fails_the_import() {
+    // An unreadable (undecodable) name record is left alone; a storage
+    // outage while reading one ends the import with the error (nothing is
+    // skipped silently). Contacts, groups, and the conversation title.
+    for ns in ["contact\0", "group\0"] {
+        let backend = Staged::default();
+        *backend.fail_get_prefix.borrow_mut() = Some(ns.as_bytes().to_vec());
+        let vault = TestVault::new(backend);
+        let r = run_with(&vault, &header(), &mut fresh_state(), NOW, &|_, _| {});
+        assert!(matches!(r, Err(CoreError::Storage(_))), "{ns}: {r:?}");
+    }
+    // Undecodable records: the import goes on and leaves them as they are.
+    let vault = TestVault::new(Staged::default());
+    let gid = group_conversation_id(&GROUP_KEY);
+    block_on(vault.store.put_encoded("contact", &sid(BOB), &[0xff; 40])).unwrap();
+    block_on(vault.store.put_encoded("group", &gid, &[0xff; 40])).unwrap();
+    block_on(vault.store.flush()).unwrap();
+    run(&vault, &header());
+    assert!(matches!(
+        block_on(get_contact(&vault.store, &sid(BOB))),
+        Err(CoreError::Decode(_))
+    ));
+    assert!(matches!(
+        block_on(get_group(&vault.store, &gid)),
+        Err(CoreError::Decode(_))
+    ));
+    let conv = block_on(get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.title, sid(BOB));
 }
 
 /// 998 messages + Bob's contact + his chat = 1000 records = 5 batches.
