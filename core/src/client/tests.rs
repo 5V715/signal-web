@@ -2500,6 +2500,54 @@ fn set_auto_keep_committed_despite_title_outage_skips_only_the_event() {
 }
 
 #[test]
+fn report_imported_counts_unreadable_titles_without_content() {
+    let (mut pool, e) = env();
+    let (client, _ids, push, events) = auto_keep_setup(&mut pool, &e, KEPT_CAP_BYTES, &[]);
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    let store = client.store().unwrap();
+    let ids = [
+        "11111111-2222-4333-8444-555555555555",
+        "22222222-2222-4333-8444-555555555555",
+    ];
+    for id in ids {
+        let c = crate::model::Conversation {
+            id: id.into(),
+            kind: crate::model::ConversationKind::Direct,
+            title: "x".into(),
+            last_ts: 1,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+        };
+        pool.run_until(crate::receive::put_conversation(&store, &c))
+            .unwrap();
+    }
+    fail_name_reads(&mut pool, &e, &client, ids[0]);
+    assert_eq!(client.title_read_failures(), 0);
+    let before = events.borrow().len();
+    let touched: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+    pool.run_until(client.inner.report_imported(&store, &touched));
+    let ev = events.borrow()[before..].to_vec();
+    // The readable conversation is shown; the other is counted (no
+    // content: a number), never shown with a fallback title.
+    let updated: Vec<&Value> = ev
+        .iter()
+        .filter(|e| e["type"] == "conversationUpdated")
+        .map(|e| &e["conversation"]["id"])
+        .collect();
+    assert_eq!(updated, vec![&json!(ids[1])]);
+    let imported = ev.iter().find(|e| e["type"] == "historyImported").unwrap();
+    assert_eq!(imported["convIds"], json!([ids[1]]));
+    assert_eq!(client.title_read_failures(), 1);
+    // set_auto_keep's skipped event counts too.
+    pool.run_until(client.set_auto_keep(ids[0], true)).unwrap();
+    assert_eq!(client.title_read_failures(), 2);
+    pool.run_until(client.lock());
+}
+
+#[test]
 fn connection_drop_stops_keep_queue_and_reconnects() {
     let (mut pool, e) = env();
     let (client, ids, push, _events) =

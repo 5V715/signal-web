@@ -1037,6 +1037,10 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     session: RefCell<Option<Rc<Session<B>>>>,
     chat: SharedChat,
     sink: RefCell<Option<EventSink>>,
+    /// `ConversationUpdated` events skipped because a stored record (the
+    /// conversation or its name record) could not be read: a count only,
+    /// never content ([`Client::title_read_failures`]).
+    title_failures: Cell<u64>,
     running: RefCell<Option<Running>>,
     /// Set while [`Client::start_linking`] runs; fired by `lock()` (and by
     /// dropping the last handle) to abandon the link.
@@ -1338,6 +1342,7 @@ where
             session: RefCell::new(None),
             chat: SharedChat::default(),
             sink: RefCell::new(None),
+            title_failures: Cell::new(0),
             running: RefCell::new(None),
             link_stop: RefCell::new(None),
             pair: RefCell::new(None),
@@ -1609,6 +1614,14 @@ where
         .boxed_local())
     }
 
+    /// How many conversation updates were not shown in this client's
+    /// lifetime because a stored record could not be read (storage
+    /// failures while titling after an import batch or an auto-keep
+    /// change). Content-free: a count, nothing is logged.
+    pub fn title_read_failures(&self) -> u64 {
+        self.inner.title_failures.get()
+    }
+
     /// Whether a history transfer runs now, and its last progress in this
     /// session (also emitted as [`Event::HistoryProgress`] to the
     /// [`Self::connect`] sink).
@@ -1796,6 +1809,9 @@ where
             Ok(store) => titled(&store, conv).await.ok(),
             Err(_) => Some(conv),
         };
+        if conv.is_none() {
+            self.inner.count_title_failure();
+        }
         let sink = self.inner.sink.borrow().clone();
         if let (Some(sink), Some(conv)) = (sink, conv) {
             emit(&sink, &Event::ConversationUpdated { conversation: conv });
@@ -2829,6 +2845,13 @@ where
         }
     }
 
+    /// Count one conversation update not shown for a read failure
+    /// ([`Client::title_read_failures`]).
+    fn count_title_failure(&self) {
+        self.title_failures
+            .set(self.title_failures.get().saturating_add(1));
+    }
+
     /// Emit [`Event::ConversationUpdated`] (titled) for each conversation an
     /// import batch touched that exists, then one [`Event::HistoryImported`]
     /// naming them. Called after the batch's commit.
@@ -2839,13 +2862,20 @@ where
         };
         let mut shown = Vec::with_capacity(touched.len());
         for id in touched {
-            // Unreadable or missing (a contact without a chat), or its name
-            // record unreadable: nothing to show (never a fallback title).
-            if let Ok(Some(c)) = get_conversation(store, id).await
-                && let Ok(c) = titled(store, c).await
-            {
-                emit(&sink, &Event::ConversationUpdated { conversation: c });
-                shown.push(id.clone());
+            // Missing (a contact without a chat): nothing to show. A record
+            // that cannot be read (the conversation or its name record):
+            // not shown either (never a fallback title), but counted.
+            let c = match get_conversation(store, id).await {
+                Ok(Some(c)) => titled(store, c).await,
+                Ok(None) => continue,
+                Err(e) => Err(e),
+            };
+            match c {
+                Ok(c) => {
+                    emit(&sink, &Event::ConversationUpdated { conversation: c });
+                    shown.push(id.clone());
+                }
+                Err(_) => self.count_title_failure(),
             }
         }
         if !shown.is_empty() {
