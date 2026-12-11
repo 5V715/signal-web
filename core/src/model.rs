@@ -37,6 +37,8 @@
 //! | `HistoryMarker` (`import/requested`) | `V1` (the byte 1) at link time; `V2` (+ wait start, server ms, u64 BE) once the wait starts | `V1`; anything else reads as `Corrupt` and is cleared with the stale key |
 //! | [`MediaEntry`](crate::media::MediaEntry) (namespace `media`, key = attachment id) | `V1` (`upload_ts`, `size`, `available`) | none (no M1 layout; unknown versions are errors) |
 //! | `BackfillMarker` (`media/_backfilled`, [`crate::media`]) | `V1` (the byte 1) | none; anything else counts as "not backfilled" (the backfill is idempotent and runs again) |
+//! | [`BulkJob`](crate::media::BulkJob) (`bulk-keep/job`) | `V1` (`job_id`, items: attachment id + size, newest first) | none (unknown versions are errors; the job is not worked until stopped) |
+//! | [`BulkCursor`](crate::media::BulkCursor) (`bulk-keep/cursor`) | `V1` (`job_id`, `next`, `kept`, `failed`, `bytes_done`, `attempts`) | none; a missing or undecodable one, or one of another `job_id`, reads as the job's start (kept items are then skipped without a download) |
 //!
 //! The legacy `contact` value is a postcard `String` (length varint, then
 //! that many UTF-8 bytes), so its first byte can be a version tag. It is
@@ -1225,6 +1227,30 @@ pub enum Event {
     HistoryImported {
         conv_ids: Vec<String>,
     },
+    /// Progress of the one-time media index backfill run by
+    /// `Client::media_backlog` (counts only).
+    MediaBackfillProgress {
+        conversations_done: u64,
+        conversations_total: u64,
+        messages_done: u64,
+    },
+    /// Progress of the bulk media load (`Client::load_media`): attachments
+    /// done (kept or failed) of `total`, their declared bytes, and how many
+    /// failed so far.
+    MediaLoadProgress {
+        done: u32,
+        total: u32,
+        bytes_done: u64,
+        bytes_total: u64,
+        failed: u32,
+    },
+    /// The bulk media load finished (its job is deleted): `kept` attachments
+    /// are in the vault (also those that already were), `failed` could not
+    /// be loaded (expired, gone, damaged, over the cap, deleted meanwhile).
+    MediaLoadDone {
+        kept: u32,
+        failed: u32,
+    },
 }
 
 /// Phase of the history transfer ([`Event::HistoryProgress`]).
@@ -1396,6 +1422,30 @@ mod tests {
         );
         assert_eq!(j(&Event::Unlinked), json!({"type": "unlinked"}));
         assert_eq!(j(&Event::KeepCapReached), json!({"type": "keepCapReached"}));
+        assert_eq!(
+            j(&Event::MediaBackfillProgress {
+                conversations_done: 1,
+                conversations_total: 2,
+                messages_done: 3
+            }),
+            json!({"type": "mediaBackfillProgress", "conversationsDone": 1,
+                   "conversationsTotal": 2, "messagesDone": 3})
+        );
+        assert_eq!(
+            j(&Event::MediaLoadProgress {
+                done: 1,
+                total: 2,
+                bytes_done: 3,
+                bytes_total: 4,
+                failed: 5
+            }),
+            json!({"type": "mediaLoadProgress", "done": 1, "total": 2,
+                   "bytesDone": 3, "bytesTotal": 4, "failed": 5})
+        );
+        assert_eq!(
+            j(&Event::MediaLoadDone { kept: 7, failed: 2 }),
+            json!({"type": "mediaLoadDone", "kept": 7, "failed": 2})
+        );
         assert_eq!(
             j(&Event::HistoryImported {
                 conv_ids: vec!["a".into(), "g:b".into()]

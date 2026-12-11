@@ -518,3 +518,236 @@ fn backfill_stops_after_a_wipe() {
     assert!(block_on(backfill(&vault, &|_| {})).is_err());
     assert!(vault.backend.gets.borrow().is_empty());
 }
+
+// ---- Backlog table and bulk job ----
+
+const NOW: u64 = T + 100 * DAY_MS;
+
+fn ids(items: &[BulkItem]) -> Vec<&str> {
+    items.iter().map(|i| i.id.as_str()).collect()
+}
+
+/// `(id, entry)` uploaded `age` ms before [`NOW`].
+fn aged(id: &str, age: u64, size: u64, available: bool) -> (String, MediaEntry) {
+    (id.into(), entry(NOW - age, size, available))
+}
+
+#[test]
+fn backlog_buckets_by_server_day_and_excludes_what_cannot_be_loaded() {
+    let entries = vec![
+        aged("a.1.0", 0, 10, true),                     // day 1
+        aged("a.2.0", DAY_MS - 1, 20, true),            // day 1
+        aged("a.3.0", DAY_MS, 30, true),                // day 2
+        aged("a.4.0", 44 * DAY_MS + 5, 40, true),       // day 45
+        aged("a.5.0", 45 * DAY_MS, 1_000, true),        // out of the window
+        aged("a.6.0", 2 * DAY_MS, 1_000, false),        // unavailable
+        aged("a.7.0", 3 * DAY_MS, 1_000, true),         // kept
+        aged("a.8.0", 3 * DAY_MS, u64::MAX, true),      // over the attachment limit
+        ("a.9.0".into(), entry(NOW + DAY_MS, 7, true)), // "future": just uploaded
+    ];
+    let kept: HashSet<String> = ["a.7.0".to_owned()].into();
+    let t = backlog(&entries, &kept, NOW, 500, 2);
+    assert_eq!(t.max_days, MEDIA_WINDOW_DAYS);
+    assert_eq!(t.days.len(), MEDIA_WINDOW_DAYS as usize);
+    assert_eq!(t.remaining_cap_bytes, 500);
+    assert_eq!(t.damaged, 2);
+    for (i, d) in t.days.iter().enumerate() {
+        assert_eq!(d.days_back, i as u32 + 1);
+    }
+    assert_eq!((t.days[0].count, t.days[0].bytes), (3, 37));
+    assert_eq!((t.days[1].count, t.days[1].bytes), (1, 30));
+    assert_eq!((t.days[44].count, t.days[44].bytes), (1, 40));
+    let rest: u32 = t.days[2..44].iter().map(|d| d.count).sum();
+    assert_eq!(rest, 0);
+    // The same entries a day later by server time: the oldest drops out.
+    let later = backlog(&entries, &kept, NOW + DAY_MS, 500, 0);
+    let counted: u32 = later.days.iter().map(|d| d.count).sum();
+    assert_eq!(counted, 4);
+}
+
+#[test]
+fn backlog_sums_never_overflow() {
+    let max = u64::from(crate::attachment::MAX_ATTACHMENT_BYTES);
+    let entries: Vec<_> = (0..1000)
+        .map(|i| aged(&format!("a.{i}.0"), 0, max, true))
+        .collect();
+    let t = backlog(&entries, &HashSet::new(), NOW, u64::MAX, 0);
+    assert_eq!(t.days[0].count, 1000);
+    assert_eq!(t.days[0].bytes, 1000 * max);
+    assert_eq!(t.remaining_cap_bytes, JS_MAX_SAFE);
+    let sel = select(&entries, &HashSet::new(), NOW, 1, u64::MAX);
+    assert_eq!(sel.len(), 1000);
+}
+
+#[test]
+fn select_is_newest_first_within_days_and_stops_at_the_limit() {
+    let entries = vec![
+        aged("old.0", 5 * DAY_MS, 10, true),
+        aged("new.0", 1, 30, true),
+        aged("mid.0", 2 * DAY_MS, 20, true),
+        aged("mid.1", 2 * DAY_MS, 5, true),
+        aged("gone.0", 3 * DAY_MS, 1, false),
+        aged("kept.0", 1, 1, true),
+    ];
+    let kept: HashSet<String> = ["kept.0".to_owned()].into();
+    let all = select(&entries, &kept, NOW, 45, u64::MAX);
+    assert_eq!(ids(&all), ["new.0", "mid.0", "mid.1", "old.0"]);
+    assert_eq!(
+        all.iter().map(|i| i.size).collect::<Vec<_>>(),
+        [30, 20, 5, 10]
+    );
+    // Days: only uploads less than `days` days old.
+    assert_eq!(
+        ids(&select(&entries, &kept, NOW, 3, u64::MAX)),
+        ["new.0", "mid.0", "mid.1"]
+    );
+    assert_eq!(ids(&select(&entries, &kept, NOW, 1, u64::MAX)), ["new.0"]);
+    // Out-of-range days are clamped (0 -> 1).
+    assert_eq!(ids(&select(&entries, &kept, NOW, 0, u64::MAX)), ["new.0"]);
+    // The limit: the first that does not fit ends the list (a prefix).
+    assert_eq!(
+        ids(&select(&entries, &kept, NOW, 45, 54)),
+        ["new.0", "mid.0"]
+    );
+    assert_eq!(
+        ids(&select(&entries, &kept, NOW, 45, 55)),
+        ["new.0", "mid.0", "mid.1"]
+    );
+    assert!(select(&entries, &kept, NOW, 45, 29).is_empty());
+}
+
+#[test]
+fn bulk_records_roundtrip_and_version_policy() {
+    let job = BulkJob::V1 {
+        job_id: 77,
+        items: vec![
+            BulkItem {
+                id: "secret-id.1.0".into(),
+                size: 5,
+            },
+            BulkItem {
+                id: "secret-id.2.1".into(),
+                size: u64::MAX,
+            },
+        ],
+    };
+    let bytes = job.encode().unwrap();
+    assert_eq!(bytes[0], 1);
+    assert_eq!(BulkJob::decode(&bytes).unwrap(), job);
+    assert_eq!(job.bytes_total(), u64::MAX);
+    let mut bad = bytes.to_vec();
+    bad[0] = 2;
+    assert!(BulkJob::decode(&bad).is_err());
+    let mut long = bytes.to_vec();
+    long.push(0);
+    assert!(BulkJob::decode(&long).is_err());
+    assert!(BulkJob::decode(&[]).is_err());
+    assert!(BulkJob::decode(&[40, 1, 2]).is_err(), "no M1 layout");
+    let dbg = format!("{job:?}");
+    assert!(!dbg.contains("secret"), "{dbg}");
+    assert!(dbg.contains("items: 2"), "{dbg}");
+
+    let c = BulkCursor {
+        job_id: 77,
+        next: 3,
+        kept: 2,
+        failed: 1,
+        bytes_done: 99,
+        attempts: 1,
+    };
+    let bytes = c.encode().unwrap();
+    assert_eq!(bytes[0], 1);
+    assert_eq!(BulkCursor::decode(&bytes).unwrap(), c);
+    let mut bad = bytes.to_vec();
+    bad[0] = 9;
+    assert!(BulkCursor::decode(&bad).is_err());
+    let mut long = bytes.to_vec();
+    long.push(0);
+    assert!(BulkCursor::decode(&long).is_err());
+
+    let p = BulkProgress::of(&job, &c);
+    assert_eq!(
+        (p.done, p.total, p.bytes_done, p.bytes_total, p.failed),
+        (2, 2, 99, JS_MAX_SAFE, 1),
+        "done never passes total; totals stay JS-safe"
+    );
+}
+
+#[test]
+fn job_cursor_falls_back_to_the_start() {
+    let vault = TestVault::new(Staged::default());
+    let store = &vault.store;
+    let job = BulkJob::V1 {
+        job_id: 5,
+        items: vec![BulkItem {
+            id: "x.1.0".into(),
+            size: 1,
+        }],
+    };
+    block_on(async {
+        assert!(load_job(store).await.unwrap().is_none());
+        assert!(!has_job(store).await.unwrap());
+        put_job(store, &job).await.unwrap();
+        let (j, c) = load_job(store).await.unwrap().unwrap();
+        assert_eq!(j, job);
+        assert_eq!(
+            c,
+            BulkCursor {
+                job_id: 5,
+                ..Default::default()
+            }
+        );
+        // A cursor of another job, or one that does not decode: the start.
+        let other = BulkCursor {
+            job_id: 6,
+            next: 1,
+            ..Default::default()
+        };
+        store
+            .put_encoded(NS_BULK, K_CURSOR, &other.encode().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(load_job(store).await.unwrap().unwrap().1.next, 0);
+        store.put_encoded(NS_BULK, K_CURSOR, &[7, 7]).await.unwrap();
+        assert_eq!(load_job(store).await.unwrap().unwrap().1.next, 0);
+        // A job that does not decode is an error, but exists.
+        store.put_encoded(NS_BULK, K_JOB, &[9]).await.unwrap();
+        assert!(load_job(store).await.is_err());
+        assert!(has_job(store).await.unwrap());
+        delete_job(store).await.unwrap();
+        assert!(!has_job(store).await.unwrap());
+        assert!(load_cursor(store).await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn lenient_listing_skips_and_counts_damaged_entries() {
+    let vault = TestVault::new(Staged::default());
+    let store = &vault.store;
+    block_on(async {
+        store
+            .put_encoded(NS_MEDIA, "a.1.0", &entry(1, 2, true).encode().unwrap())
+            .await
+            .unwrap();
+        store.put_encoded(NS_MEDIA, "a.2.0", &[9, 9]).await.unwrap();
+        store
+            .put_encoded(NS_MEDIA, "noindex", &entry(1, 2, true).encode().unwrap())
+            .await
+            .unwrap();
+        store
+            .put_encoded(
+                NS_MEDIA,
+                BACKFILLED_KEY,
+                &BackfillMarker::V1.encode().unwrap(),
+            )
+            .await
+            .unwrap();
+        let (entries, damaged) = list_entries_lenient(store).await.unwrap();
+        assert_eq!(entries, vec![("a.1.0".to_owned(), entry(1, 2, true))]);
+        assert_eq!(damaged, 2);
+        assert!(
+            list_entries(store).await.is_err(),
+            "the strict listing fails"
+        );
+    });
+}

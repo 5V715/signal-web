@@ -12,6 +12,19 @@
 //! - `media/_backfilled`: the backfill marker ([`backfill`]). Attachment ids
 //!   start with a service id and never with `_`; [`list_entries`] skips it.
 //!
+//! # Namespace `bulk-keep`
+//!
+//! - `bulk-keep/job`: [`BulkJob`], the media picker's load (see
+//!   [`crate::client::Client::load_media`]): the attachment ids to keep,
+//!   newest first, written once.
+//! - `bulk-keep/cursor`: [`BulkCursor`], how far the job is, rewritten
+//!   after every attachment.
+//!
+//! The picker's table ([`backlog`]) and selection ([`select`]) only use
+//! entries that are available, not kept, at most
+//! [`crate::attachment::MAX_ATTACHMENT_BYTES`], and uploaded less than
+//! [`MEDIA_WINDOW_DAYS`] before fresh Signal server time.
+//!
 //! # Consistency with the messages
 //!
 //! An entry is written in the same commit as its message: by the live
@@ -414,6 +427,407 @@ fn evict_conversation<B: KvBackend + Clone>(
     for m in msgs {
         store.evict(&ns, &m.id);
     }
+}
+
+// ---- The backlog table (media picker) ----
+
+/// How far back the picker reaches (days): Signal's transit tier keeps
+/// attachments this long after their upload.
+pub const MEDIA_WINDOW_DAYS: u32 = 45;
+/// One day (ms).
+pub const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// Largest integer a JS number holds exactly: byte totals handed to the UI
+/// never pass it.
+pub const JS_MAX_SAFE: u64 = (1 << 53) - 1;
+
+/// Every entry (attachment id, entry), unordered, with the number of
+/// entries that did not decode (skipped; a count only, never content). The
+/// marker is skipped.
+pub async fn list_entries_lenient<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<(Vec<(String, MediaEntry)>, u32), CoreError> {
+    let all = store
+        .list_with(NS_MEDIA, |b| Ok(MediaEntry::decode(b)))
+        .await?;
+    let mut damaged = 0u32;
+    let mut out = Vec::with_capacity(all.len());
+    for (k, e) in all {
+        if k == BACKFILLED_KEY {
+            continue;
+        }
+        match e {
+            Ok(e) if crate::kept::parse_attachment_id(&k).is_some() => out.push((k, e)),
+            _ => damaged = damaged.saturating_add(1),
+        }
+    }
+    Ok((out, damaged))
+}
+
+/// One day of the backlog: the not yet kept, still downloadable
+/// attachments uploaded `days_back - 1` to `days_back` days before server
+/// "now" (`days_back` from 1: day 1 is the last 24 hours).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DayBucket {
+    pub days_back: u32,
+    pub count: u32,
+    pub bytes: u64,
+}
+
+/// The picker's table ([`backlog`]): one [`DayBucket`] per day, `days_back`
+/// 1 to `max_days` in order (empty days included; not cumulative).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaBacklog {
+    pub days: Vec<DayBucket>,
+    /// [`crate::kept::KEPT_CAP_BYTES`] minus what is kept now.
+    pub remaining_cap_bytes: u64,
+    pub max_days: u32,
+    /// Index entries that did not decode and were skipped (a count only).
+    pub damaged: u32,
+}
+
+/// The age (ms) of an upload at server time `now`; an upload "in the
+/// future" (a sender's wrong clock) counts as just uploaded.
+fn age_ms(e: &MediaEntry, now: u64) -> u64 {
+    now.saturating_sub(e.upload_ts())
+}
+
+/// Whether `e` belongs in the picker: available, inside the window by
+/// server time `now`, not too large to keep, not kept.
+fn wanted(id: &str, e: &MediaEntry, kept: &HashSet<String>, now: u64) -> bool {
+    e.available()
+        && age_ms(e, now) < u64::from(MEDIA_WINDOW_DAYS) * DAY_MS
+        && e.size() <= u64::from(crate::attachment::MAX_ATTACHMENT_BYTES)
+        && !kept.contains(id)
+}
+
+/// The per-day table of `entries` at Signal server time `now` (never the
+/// browser clock), without the ids in `kept`. Sums saturate (and stay
+/// below [`JS_MAX_SAFE`]).
+pub fn backlog(
+    entries: &[(String, MediaEntry)],
+    kept: &HashSet<String>,
+    now: u64,
+    remaining_cap_bytes: u64,
+    damaged: u32,
+) -> MediaBacklog {
+    let mut days: Vec<DayBucket> = (1..=MEDIA_WINDOW_DAYS)
+        .map(|days_back| DayBucket {
+            days_back,
+            count: 0,
+            bytes: 0,
+        })
+        .collect();
+    for (id, e) in entries {
+        if !wanted(id, e, kept, now) {
+            continue;
+        }
+        // < MEDIA_WINDOW_DAYS by `wanted`.
+        let Some(b) = usize::try_from(age_ms(e, now) / DAY_MS)
+            .ok()
+            .and_then(|i| days.get_mut(i))
+        else {
+            continue;
+        };
+        b.count = b.count.saturating_add(1);
+        b.bytes = b.bytes.saturating_add(e.size()).min(JS_MAX_SAFE);
+    }
+    MediaBacklog {
+        days,
+        remaining_cap_bytes: remaining_cap_bytes.min(JS_MAX_SAFE),
+        max_days: MEDIA_WINDOW_DAYS,
+        damaged,
+    }
+}
+
+/// At most this many attachments per bulk job (bounds the job record).
+pub const MAX_BULK_ITEMS: usize = 10_000;
+
+/// The bulk job's attachments for "the last `days` days, at most
+/// `max_bytes`": the [`backlog`] entries uploaded less than `days` days
+/// (clamped to 1..=[`MEDIA_WINDOW_DAYS`]) before server time `now`, newest
+/// first (ties by id), as long as the running total stays within
+/// `max_bytes` (the first one that does not fit ends the list) and
+/// [`MAX_BULK_ITEMS`].
+pub fn select(
+    entries: &[(String, MediaEntry)],
+    kept: &HashSet<String>,
+    now: u64,
+    days: u32,
+    max_bytes: u64,
+) -> Vec<BulkItem> {
+    let days = days.clamp(1, MEDIA_WINDOW_DAYS);
+    let mut picked: Vec<(&String, &MediaEntry)> = entries
+        .iter()
+        .filter(|(id, e)| wanted(id, e, kept, now) && age_ms(e, now) < u64::from(days) * DAY_MS)
+        .map(|(id, e)| (id, e))
+        .collect();
+    picked.sort_by(|a, b| b.1.upload_ts().cmp(&a.1.upload_ts()).then(a.0.cmp(b.0)));
+    let mut total = 0u64;
+    let mut out = vec![];
+    for (id, e) in picked {
+        let Some(next) = total.checked_add(e.size()).filter(|t| *t <= max_bytes) else {
+            break;
+        };
+        if out.len() >= MAX_BULK_ITEMS {
+            break;
+        }
+        total = next;
+        out.push(BulkItem {
+            id: id.clone(),
+            size: e.size(),
+        });
+    }
+    out
+}
+
+// ---- The bulk keep job ----
+
+/// Namespace of the bulk keep job ("Load media from your history").
+pub(crate) const NS_BULK: &str = "bulk-keep";
+/// [`BulkJob`]: what to keep, in order.
+pub(crate) const K_JOB: &str = "job";
+/// [`BulkCursor`]: how far the job is (small, rewritten after every
+/// attachment, so the job's id list is written once).
+pub(crate) const K_CURSOR: &str = "cursor";
+
+/// One attachment of a bulk job. `Debug` redacts both fields.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkItem {
+    /// Attachment id (`<message id>.<index>`).
+    pub id: String,
+    /// Declared plaintext size (from the media index).
+    pub size: u64,
+}
+
+impl fmt::Debug for BulkItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BulkItem(<redacted>)")
+    }
+}
+
+/// `bulk-keep/job`. `V1`: postcard discriminant 1, then `job_id` (varint)
+/// and the items. Unknown versions and trailing bytes are errors (no M1
+/// layout). `Debug` prints only the number of items.
+#[derive(Clone, PartialEq, Eq)]
+pub enum BulkJob {
+    V1 {
+        /// Random; ties the [`BulkCursor`] to this job.
+        job_id: u64,
+        /// Newest first.
+        items: Vec<BulkItem>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct BulkJobV1 {
+    job_id: u64,
+    items: Vec<BulkItem>,
+}
+
+impl fmt::Debug for BulkJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::V1 { items, .. } = self;
+        f.debug_struct("BulkJob::V1")
+            .field("items", &items.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BulkJob {
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        let Self::V1 { job_id, items } = self;
+        encode_tagged(
+            "bulk job",
+            V1,
+            &BulkJobV1 {
+                job_id: *job_id,
+                items: items.clone(),
+            },
+        )
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        match record_layout(bytes) {
+            Layout::Version(V1) => {
+                let v: BulkJobV1 = exact("bulk job", &bytes[1..])?;
+                Ok(Self::V1 {
+                    job_id: v.job_id,
+                    items: v.items,
+                })
+            }
+            Layout::Version(tag) => Err(unknown_version("bulk job", tag)),
+            Layout::M1 => Err(record_err("bulk job", "not a versioned record")),
+        }
+    }
+
+    pub fn job_id(&self) -> u64 {
+        let Self::V1 { job_id, .. } = self;
+        *job_id
+    }
+
+    pub fn items(&self) -> &[BulkItem] {
+        let Self::V1 { items, .. } = self;
+        items
+    }
+
+    /// The sum of the items' sizes (saturating).
+    pub fn bytes_total(&self) -> u64 {
+        self.items()
+            .iter()
+            .fold(0u64, |t, i| t.saturating_add(i.size))
+    }
+}
+
+/// `bulk-keep/cursor`. `V1`: postcard discriminant 1, then the fields
+/// (varints). Unknown versions and trailing bytes are errors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BulkCursor {
+    /// The [`BulkJob`] this belongs to.
+    pub job_id: u64,
+    /// Items done (kept or failed); the next one to work.
+    pub next: u32,
+    pub kept: u32,
+    pub failed: u32,
+    /// Sum of the sizes of the items done.
+    pub bytes_done: u64,
+    /// Network failures of item `next` so far (across connections).
+    pub attempts: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BulkCursorV1 {
+    job_id: u64,
+    next: u32,
+    kept: u32,
+    failed: u32,
+    bytes_done: u64,
+    attempts: u32,
+}
+
+impl BulkCursor {
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        encode_tagged(
+            "bulk cursor",
+            V1,
+            &BulkCursorV1 {
+                job_id: self.job_id,
+                next: self.next,
+                kept: self.kept,
+                failed: self.failed,
+                bytes_done: self.bytes_done,
+                attempts: self.attempts,
+            },
+        )
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        match record_layout(bytes) {
+            Layout::Version(V1) => {
+                let v: BulkCursorV1 = exact("bulk cursor", &bytes[1..])?;
+                Ok(Self {
+                    job_id: v.job_id,
+                    next: v.next,
+                    kept: v.kept,
+                    failed: v.failed,
+                    bytes_done: v.bytes_done,
+                    attempts: v.attempts,
+                })
+            }
+            Layout::Version(tag) => Err(unknown_version("bulk cursor", tag)),
+            Layout::M1 => Err(record_err("bulk cursor", "not a versioned record")),
+        }
+    }
+}
+
+/// How far a bulk job is ([`crate::model::Event::MediaLoadProgress`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkProgress {
+    pub done: u32,
+    pub total: u32,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub failed: u32,
+}
+
+impl BulkProgress {
+    pub fn of(job: &BulkJob, c: &BulkCursor) -> Self {
+        let total = u32::try_from(job.items().len()).unwrap_or(u32::MAX);
+        Self {
+            done: c.next.min(total),
+            total,
+            bytes_done: c.bytes_done.min(JS_MAX_SAFE),
+            bytes_total: job.bytes_total().min(JS_MAX_SAFE),
+            failed: c.failed,
+        }
+    }
+
+    pub fn event(self) -> crate::model::Event {
+        crate::model::Event::MediaLoadProgress {
+            done: self.done,
+            total: self.total,
+            bytes_done: self.bytes_done,
+            bytes_total: self.bytes_total,
+            failed: self.failed,
+        }
+    }
+}
+
+/// The stored job and its cursor (a missing, damaged or foreign cursor
+/// reads as the job's start). `None`: no job.
+pub async fn load_job<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<Option<(BulkJob, BulkCursor)>, CoreError> {
+    let Some(job) = store.get_with(NS_BULK, K_JOB, BulkJob::decode).await? else {
+        return Ok(None);
+    };
+    // A cursor that does not decode starts over: the kept items are
+    // skipped without a download.
+    let cursor = store
+        .get_with(NS_BULK, K_CURSOR, |b| Ok(BulkCursor::decode(b).ok()))
+        .await?
+        .flatten()
+        .filter(|c| c.job_id == job.job_id())
+        .unwrap_or(BulkCursor {
+            job_id: job.job_id(),
+            ..Default::default()
+        });
+    Ok(Some((job, cursor)))
+}
+
+/// The stored cursor, if any.
+pub async fn load_cursor<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<Option<BulkCursor>, CoreError> {
+    store.get_with(NS_BULK, K_CURSOR, BulkCursor::decode).await
+}
+
+/// Whether a job record exists (decodable or not).
+pub async fn has_job<B: KvBackend + Clone>(store: &EncryptedStore<B>) -> Result<bool, CoreError> {
+    Ok(store.get_with(NS_BULK, K_JOB, |_| Ok(())).await?.is_some())
+}
+
+/// Buffer the job and its start cursor (the caller commits).
+pub(crate) async fn put_job<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    job: &BulkJob,
+) -> Result<(), CoreError> {
+    store.put_encoded(NS_BULK, K_JOB, &job.encode()?).await?;
+    let c = BulkCursor {
+        job_id: job.job_id(),
+        ..Default::default()
+    };
+    store.put_encoded(NS_BULK, K_CURSOR, &c.encode()?).await
+}
+
+/// Buffer the deletion of the job and its cursor (the caller commits).
+pub(crate) async fn delete_job<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<(), CoreError> {
+    store.delete(NS_BULK, K_JOB).await?;
+    store.delete(NS_BULK, K_CURSOR).await
 }
 
 #[cfg(test)]

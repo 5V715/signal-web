@@ -28,6 +28,11 @@ fn js_err(e: CoreError) -> JsValue {
     js_sys::Error::new(&e.to_string()).into()
 }
 
+fn json<T: serde::Serialize>(v: &T) -> Result<JsValue, JsValue> {
+    let s = serde_json::to_string(v).map_err(|e| js_err(CoreError::Protocol(e.to_string())))?;
+    Ok(JsValue::from_str(&s))
+}
+
 fn keep_err(f: KeepFailure) -> JsValue {
     js_sys::Error::new(f.code()).into()
 }
@@ -321,6 +326,67 @@ impl JsClient {
         future_to_promise(async move {
             core.set_auto_keep(&conv_id, on).await.map_err(keep_err)?;
             Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// The media picker's table: resolves with JSON, either
+    /// `{"status":"waitingForServerTime"}` (no fresh Signal server time yet;
+    /// ask again once connected) or `{"status":"ready","days":[{"daysBack",
+    /// "count","bytes"}, ...],"remainingCapBytes","maxDays","damaged"}`
+    /// (`days`: one entry per day, `daysBack` 1..=`maxDays` in order, not
+    /// cumulative). Runs the one-time media index backfill first, emitting
+    /// `{"type":"mediaBackfillProgress","conversationsDone",
+    /// "conversationsTotal","messagesDone"}` events. Rejects when locked or
+    /// not linked.
+    #[wasm_bindgen(js_name = mediaBacklog)]
+    pub fn media_backlog(&self) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let answer = core.media_backlog().await.map_err(js_err)?;
+            json(&answer)
+        })
+    }
+
+    /// Start loading the last `days` days (1..=45) of history media, newest
+    /// first, at most `maxBytes` (and never past the kept media cap).
+    /// Resolves with JSON `{"status": "waitingForServerTime" |
+    /// "alreadyRunning" | "nothingToLoad"}` (nothing written) or
+    /// `{"status":"started","total","bytesTotal"}`. The connection then
+    /// emits `{"type":"mediaLoadProgress","done","total","bytesDone",
+    /// "bytesTotal","failed"}` per attachment and finally
+    /// `{"type":"mediaLoadDone","kept","failed"}`. Rejects for `days` out of
+    /// range, when locked or not linked.
+    #[wasm_bindgen(js_name = loadMedia)]
+    pub fn load_media(&self, days: u32, max_bytes: f64) -> Promise {
+        let core = self.core.clone();
+        // `as` saturates; NaN and negatives are 0.
+        let max_bytes = max_bytes as u64;
+        future_to_promise(async move {
+            let answer = core.load_media(days, max_bytes).await.map_err(js_err)?;
+            json(&answer)
+        })
+    }
+
+    /// Stop the media load: its job is deleted; kept media stay and the
+    /// auto-keep queue is not touched. Resolves also when none runs.
+    #[wasm_bindgen(js_name = stopMediaLoad)]
+    pub fn stop_media_load(&self) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.stop_media_load().await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// JSON `null` (no media load) or `{"done","total","bytesDone",
+    /// "bytesTotal","failed"}` of the media load in progress (it resumes
+    /// after a reload).
+    #[wasm_bindgen(js_name = mediaLoadStatus)]
+    pub fn media_load_status(&self) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let status = core.media_load_status().await.map_err(js_err)?;
+            json(&status)
         })
     }
 

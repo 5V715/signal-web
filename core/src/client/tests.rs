@@ -4879,6 +4879,7 @@ fn reset_requires_exact_confirm_and_deletes_all_namespaces() {
         NS_KEPT_INDEX,
         NS_KEEPQ,
         crate::media::NS_MEDIA,
+        crate::media::NS_BULK,
         crate::backup::state::NS_IMPORT,
         NS_SETTINGS,
         NS,
@@ -4905,6 +4906,15 @@ fn reset_requires_exact_confirm_and_deletes_all_namespaces() {
                 )
                 .await
                 .unwrap();
+            crate::media::put_job(
+                &store,
+                &crate::media::BulkJob::V1 {
+                    job_id: 1,
+                    items: vec![],
+                },
+            )
+            .await
+            .unwrap();
             store.flush().await.unwrap();
         });
     }
@@ -5552,4 +5562,578 @@ fn archive_reservation_failure_ends_too_large() {
     assert_eq!(stored_backup_key(&mut pool, &client), None);
     assert!(!history_marker(&mut pool, &client));
     pool.run_until(client.lock());
+}
+
+// --- Media picker: backlog table and bulk keep job ---
+
+const DAY: u64 = crate::media::DAY_MS;
+
+/// [`store_with_attachments`] uploaded at `upload` (server time; also the
+/// message's timestamps), with its media index entries.
+fn put_indexed(pool: &mut LocalPool, e: &Env, client: &C, upload: u64, plains: &[&[u8]]) -> String {
+    let (id, _) = pool.run_until(store_with_attachments(e, client, upload, plains));
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        let m = find_message(&store, &id).await.unwrap().unwrap();
+        crate::media::put_for_message(&store, &m).await.unwrap();
+        store.flush().await.unwrap();
+    });
+    id
+}
+
+fn server_time(client: &C, e: &Env, now: u64) {
+    assert!(client.inner.server_offset_ms.observe(now, e.clock.now_ms()));
+}
+
+fn ready(a: BacklogAnswer) -> MediaBacklog {
+    match a {
+        BacklogAnswer::Ready(t) => t,
+        other => panic!("not ready: {other:?}"),
+    }
+}
+
+fn is_kept(pool: &mut LocalPool, client: &C, msg_id: &str) -> bool {
+    let aid = crate::kept::attachment_id(msg_id, 0);
+    pool.run_until(crate::kept::get_index(&client.store().unwrap(), &aid))
+        .unwrap()
+        .is_some()
+}
+
+fn job_items(pool: &mut LocalPool, client: &C) -> Option<Vec<String>> {
+    let store = client.store().unwrap();
+    pool.run_until(crate::media::load_job(&store))
+        .unwrap()
+        .map(|(j, _)| j.items().iter().map(|i| i.id.clone()).collect())
+}
+
+fn media_events(events: &RefCell<Vec<Value>>) -> Vec<Value> {
+    events
+        .borrow()
+        .iter()
+        .filter(|v| {
+            v["type"]
+                .as_str()
+                .is_some_and(|t| t == "mediaLoadProgress" || t == "mediaLoadDone")
+        })
+        .cloned()
+        .collect()
+}
+
+fn connect_with_pushes(
+    pool: &mut LocalPool,
+    e: &Env,
+    client: &C,
+) -> (
+    mpsc::UnboundedSender<WebSocketRequestMessage>,
+    Rc<RefCell<Vec<Value>>>,
+) {
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *e.world.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    (push_tx, events)
+}
+
+#[test]
+fn media_backlog_backfills_first_and_waits_for_server_time() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(10_000, CHUNK);
+    // A message stored before the index existed (with its conversation, so
+    // the backfill finds it), uploaded a day and a bit before server now.
+    let (legacy, _) = pool.run_until(store_with_attachments(
+        &e,
+        &client,
+        SERVER_NOW - DAY - 1_000,
+        &[&sample(300, 1)],
+    ));
+    let conv = legacy.rsplit_once('.').unwrap().0.to_owned();
+    put_conv(&mut pool, &client, &conv, 0);
+    // Indexed: one kept, one too old, one fresh.
+    let kept = put_indexed(&mut pool, &e, &client, SERVER_NOW - 10, &[&sample(200, 2)]);
+    pool.run_until(client.keep_attachment(&kept, 0)).unwrap();
+    put_indexed(
+        &mut pool,
+        &e,
+        &client,
+        SERVER_NOW - 45 * DAY,
+        &[&sample(50, 3)],
+    );
+    put_indexed(&mut pool, &e, &client, SERVER_NOW - 5, &[&sample(70, 4)]);
+    // A damaged entry is skipped and counted.
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            store
+                .put_encoded(crate::media::NS_MEDIA, "x.1.0", &[9])
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    // The browser clock is far ahead; no server time yet.
+    e.clock.advance(400 * DAY);
+    let store = client.store().unwrap();
+    assert!(!pool.run_until(crate::media::is_backfilled(&store)).unwrap());
+    assert_eq!(
+        pool.run_until(client.media_backlog()).unwrap(),
+        BacklogAnswer::WaitingForServerTime
+    );
+    // The backfill ran anyway.
+    assert!(pool.run_until(crate::media::is_backfilled(&store)).unwrap());
+    assert_eq!(
+        pool.run_until(client.load_media(45, u64::MAX)).unwrap(),
+        LoadAnswer::WaitingForServerTime
+    );
+    assert!(job_items(&mut pool, &client).is_none(), "nothing written");
+
+    server_time(&client, &e, SERVER_NOW);
+    let t = ready(pool.run_until(client.media_backlog()).unwrap());
+    assert_eq!((t.days[0].count, t.days[0].bytes), (1, 70));
+    assert_eq!((t.days[1].count, t.days[1].bytes), (1, 300));
+    assert_eq!(t.days.iter().map(|d| d.count).sum::<u32>(), 2);
+    assert_eq!(t.remaining_cap_bytes, 10_000 - 200);
+    assert_eq!(t.max_days, 45);
+    assert_eq!(t.damaged, 1);
+    let json = serde_json::to_value(BacklogAnswer::Ready(t)).unwrap();
+    assert_eq!(json["status"], "ready");
+    assert_eq!(
+        json["days"][1],
+        json!({"daysBack": 2, "count": 1, "bytes": 300})
+    );
+    assert_eq!(json["remainingCapBytes"], 9_800);
+    assert_eq!(
+        serde_json::to_value(BacklogAnswer::WaitingForServerTime).unwrap(),
+        json!({"status": "waitingForServerTime"})
+    );
+
+    // Stale server time (the local clock moved on without a timestamp).
+    e.clock.advance(crate::expiry::FRESH_MS + 1);
+    assert_eq!(
+        pool.run_until(client.media_backlog()).unwrap(),
+        BacklogAnswer::WaitingForServerTime
+    );
+}
+
+#[test]
+fn load_media_selects_newest_first_within_size_and_cap() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(1_000, CHUNK);
+    let kept = put_indexed(&mut pool, &e, &client, SERVER_NOW - 1, &[&sample(400, 1)]);
+    pool.run_until(client.keep_attachment(&kept, 0)).unwrap();
+    // Remaining cap: 600.
+    let a = put_indexed(&mut pool, &e, &client, SERVER_NOW - 10, &[&sample(300, 2)]);
+    let b = put_indexed(
+        &mut pool,
+        &e,
+        &client,
+        SERVER_NOW - 2 * DAY,
+        &[&sample(200, 3)],
+    );
+    let c = put_indexed(
+        &mut pool,
+        &e,
+        &client,
+        SERVER_NOW - 3 * DAY,
+        &[&sample(200, 4)],
+    );
+    let d = put_indexed(
+        &mut pool,
+        &e,
+        &client,
+        SERVER_NOW - 4 * DAY,
+        &[&sample(50, 5)],
+    );
+    server_time(&client, &e, SERVER_NOW);
+    for days in [0, 46, u32::MAX] {
+        assert!(pool.run_until(client.load_media(days, 1)).is_err());
+    }
+    assert_eq!(
+        pool.run_until(client.load_media(45, 299)).unwrap(),
+        LoadAnswer::NothingToLoad
+    );
+    assert!(job_items(&mut pool, &client).is_none());
+    // Within the size: newest first, the first that does not fit ends it.
+    let aid = |m: &str| crate::kept::attachment_id(m, 0);
+    assert_eq!(
+        pool.run_until(client.load_media(45, 550)).unwrap(),
+        LoadAnswer::Started {
+            total: 2,
+            bytes_total: 500
+        }
+    );
+    assert_eq!(job_items(&mut pool, &client).unwrap(), [aid(&a), aid(&b)]);
+    assert_eq!(
+        pool.run_until(client.load_media(45, 550)).unwrap(),
+        LoadAnswer::AlreadyRunning
+    );
+    pool.run_until(client.stop_media_load()).unwrap();
+    // A size above the remaining cap: the cap wins (600, not 750).
+    assert_eq!(
+        pool.run_until(client.load_media(45, u64::MAX)).unwrap(),
+        LoadAnswer::Started {
+            total: 2,
+            bytes_total: 500
+        }
+    );
+    pool.run_until(client.stop_media_load()).unwrap();
+    // Days: only the last 3 days (a, b), whatever the size.
+    client.set_kept_limits(u64::MAX, CHUNK);
+    assert_eq!(
+        pool.run_until(client.load_media(3, u64::MAX)).unwrap(),
+        LoadAnswer::Started {
+            total: 2,
+            bytes_total: 500
+        }
+    );
+    pool.run_until(client.stop_media_load()).unwrap();
+    pool.run_until(client.load_media(45, u64::MAX)).unwrap();
+    assert_eq!(
+        job_items(&mut pool, &client).unwrap(),
+        [aid(&a), aid(&b), aid(&c), aid(&d)]
+    );
+    assert_eq!(
+        pool.run_until(client.media_load_status()).unwrap(),
+        Some(BulkProgress {
+            done: 0,
+            total: 4,
+            bytes_done: 0,
+            bytes_total: 750,
+            failed: 0
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(LoadAnswer::Started {
+            total: 4,
+            bytes_total: 750
+        })
+        .unwrap(),
+        json!({"status": "started", "total": 4, "bytesTotal": 750})
+    );
+}
+
+#[test]
+fn bulk_job_is_worked_on_the_connection_after_the_auto_keep_queue() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    // An auto-keep entry (not in the media index).
+    let (queued_msg, _) =
+        pool.run_until(store_with_attachments(&e, &client, 50, &[&sample(120, 9)]));
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            store
+                .put(NS_KEEPQ, &crate::kept::attachment_id(&queued_msg, 0), &())
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    let b1 = put_indexed(&mut pool, &e, &client, SERVER_NOW - 10, &[&sample(250, 1)]);
+    let b2 = put_indexed(&mut pool, &e, &client, SERVER_NOW - 20, &[&sample(150, 2)]);
+    let b3 = put_indexed(&mut pool, &e, &client, SERVER_NOW - 30, &[&sample(100, 3)]);
+    // b2 expired on the CDN (still "available" in the index).
+    e.world
+        .cdn
+        .borrow_mut()
+        .remove(&format!("/attachments/k{}_0", SERVER_NOW - 20));
+
+    let (push, events) = connect_with_pushes(&mut pool, &e, &client);
+    server_time(&client, &e, SERVER_NOW);
+    assert_eq!(
+        pool.run_until(client.load_media(45, u64::MAX)).unwrap(),
+        LoadAnswer::Started {
+            total: 3,
+            bytes_total: 500
+        }
+    );
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 0, "not before the server's queue");
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+
+    let paths = e.world.cdn_paths.borrow().clone();
+    let p = |ts: u64| format!("/attachments/k{ts}_0");
+    assert_eq!(
+        paths,
+        [
+            p(50),
+            p(SERVER_NOW - 10),
+            p(SERVER_NOW - 20),
+            p(SERVER_NOW - 30)
+        ],
+        "auto-keep first, then the job newest first"
+    );
+    assert!(is_kept(&mut pool, &client, &queued_msg));
+    assert!(is_kept(&mut pool, &client, &b1));
+    assert!(!is_kept(&mut pool, &client, &b2));
+    assert!(is_kept(&mut pool, &client, &b3));
+    assert_eq!(queued(&mut pool, &client), 0);
+    assert!(job_items(&mut pool, &client).is_none(), "job deleted");
+    assert_eq!(pool.run_until(client.media_load_status()).unwrap(), None);
+    // The expired one stays in the index (counted as failed).
+    let store = client.store().unwrap();
+    let entries = pool.run_until(crate::media::list_entries(&store)).unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|(k, _)| *k == crate::kept::attachment_id(&b2, 0))
+    );
+    let prog = |done: u32, bytes: u64, failed: u32| {
+        json!({"type": "mediaLoadProgress", "done": done, "total": 3,
+               "bytesDone": bytes, "bytesTotal": 500, "failed": failed})
+    };
+    assert_eq!(
+        media_events(&events),
+        vec![
+            prog(0, 0, 0),
+            prog(1, 250, 0),
+            prog(2, 400, 1),
+            prog(3, 500, 1),
+            json!({"type": "mediaLoadDone", "kept": 2, "failed": 1}),
+        ]
+    );
+    // The table no longer counts the kept ones.
+    server_time(&client, &e, SERVER_NOW);
+    let t = ready(pool.run_until(client.media_backlog()).unwrap());
+    assert_eq!((t.days[0].count, t.days[0].bytes), (1, 150));
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn stop_deletes_only_the_job() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    // Kept before (CDN open #1).
+    let kept = put_indexed(&mut pool, &e, &client, SERVER_NOW - 5, &[&sample(100, 1)]);
+    pool.run_until(client.keep_attachment(&kept, 0)).unwrap();
+    // An auto-keep entry whose download fails (CDN open #2): it stays.
+    let (queued_msg, _) =
+        pool.run_until(store_with_attachments(&e, &client, 60, &[&sample(90, 2)]));
+    e.world
+        .cdn
+        .borrow_mut()
+        .insert("/attachments/k60_0".into(), (500, vec![]));
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            store
+                .put(NS_KEEPQ, &crate::kept::attachment_id(&queued_msg, 0), &())
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    let b1 = put_indexed(&mut pool, &e, &client, SERVER_NOW - 10, &[&sample(950, 3)]);
+    // The job's download (CDN open #3) never answers.
+    let world = Rc::downgrade(&e.world);
+    *e.world.cdn_open_hook.borrow_mut() = Some(Box::new(move || {
+        let w = world.upgrade().unwrap();
+        if cdn_opens(&w) == 3 {
+            *w.cdn_gate.borrow_mut() = Some(Rc::new(Gate::default()));
+        }
+    }));
+
+    let (push, events) = connect_with_pushes(&mut pool, &e, &client);
+    server_time(&client, &e, SERVER_NOW);
+    assert_eq!(
+        pool.run_until(client.load_media(45, u64::MAX)).unwrap(),
+        LoadAnswer::Started {
+            total: 1,
+            bytes_total: 950
+        }
+    );
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 3);
+    assert_eq!(queued(&mut pool, &client), 1);
+
+    // Stop while the job's download runs (the keep lock is held): the
+    // download is dropped, the job deleted.
+    pool.run_until(client.stop_media_load()).unwrap();
+    pool.run_until_stalled();
+    assert_eq!(e.world.cdn_closed.get(), 1, "download dropped");
+    assert!(job_items(&mut pool, &client).is_none());
+    assert!(!is_kept(&mut pool, &client, &b1));
+    let chunk0 = kept_key(
+        &client,
+        "kept",
+        &crate::kept::chunk_key(&crate::kept::attachment_id(&b1, 0), 0),
+    );
+    assert!(!raw_has(&e, &chunk0));
+    // Kept media and the auto-keep queue are untouched.
+    assert!(is_kept(&mut pool, &client, &kept));
+    assert_eq!(queued(&mut pool, &client), 1);
+    assert!(
+        media_events(&events)
+            .iter()
+            .all(|v| v["type"] == "mediaLoadProgress"),
+        "no done event after a stop"
+    );
+    // Stop again: nothing to do. A new job can start.
+    pool.run_until(client.stop_media_load()).unwrap();
+    *e.world.cdn_gate.borrow_mut() = None;
+    *e.world.cdn_open_hook.borrow_mut() = None;
+    assert_eq!(
+        pool.run_until(client.load_media(45, u64::MAX)).unwrap(),
+        LoadAnswer::Started {
+            total: 1,
+            bytes_total: 950
+        }
+    );
+    pool.run_until_stalled();
+    assert!(is_kept(&mut pool, &client, &b1));
+    assert!(job_items(&mut pool, &client).is_none());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn stop_before_the_queue_leaves_auto_keep_alone() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let (queued_msg, _) =
+        pool.run_until(store_with_attachments(&e, &client, 60, &[&sample(90, 2)]));
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            store
+                .put(NS_KEEPQ, &crate::kept::attachment_id(&queued_msg, 0), &())
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    put_indexed(&mut pool, &e, &client, SERVER_NOW - 10, &[&sample(100, 3)]);
+    let (push, _events) = connect_with_pushes(&mut pool, &e, &client);
+    server_time(&client, &e, SERVER_NOW);
+    pool.run_until(client.load_media(45, u64::MAX)).unwrap();
+    pool.run_until(client.stop_media_load()).unwrap();
+    assert_eq!(queued(&mut pool, &client), 1);
+    // The auto-keep queue still runs.
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    assert_eq!(cdn_opens(&e.world), 1);
+    assert!(is_kept(&mut pool, &client, &queued_msg));
+    assert_eq!(queued(&mut pool, &client), 0);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn bulk_job_resumes_after_reload() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let b1 = put_indexed(&mut pool, &e, &client, SERVER_NOW - 10, &[&sample(100, 1)]);
+    let b2 = put_indexed(&mut pool, &e, &client, SERVER_NOW - 20, &[&sample(200, 2)]);
+    // Written offline; worked by the next connection.
+    server_time(&client, &e, SERVER_NOW);
+    pool.run_until(client.load_media(45, u64::MAX)).unwrap();
+    // The second download never answers.
+    let world = Rc::downgrade(&e.world);
+    *e.world.cdn_open_hook.borrow_mut() = Some(Box::new(move || {
+        let w = world.upgrade().unwrap();
+        if cdn_opens(&w) == 2 {
+            *w.cdn_gate.borrow_mut() = Some(Rc::new(Gate::default()));
+        }
+    }));
+    let (push, _events) = connect_with_pushes(&mut pool, &e, &client);
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    assert!(is_kept(&mut pool, &client, &b1));
+    assert_eq!(cdn_opens(&e.world), 2);
+    // Reload: lock, unlock.
+    pool.run_until(client.lock());
+    *e.world.cdn_gate.borrow_mut() = None;
+    *e.world.cdn_open_hook.borrow_mut() = None;
+    let again = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    again.set_test_roots(e.roots());
+    again.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    assert_eq!(
+        pool.run_until(again.media_load_status()).unwrap(),
+        Some(BulkProgress {
+            done: 1,
+            total: 2,
+            bytes_done: 100,
+            bytes_total: 300,
+            failed: 0
+        }),
+        "the cursor survived"
+    );
+    let (push, events) = connect_with_pushes(&mut pool, &e, &again);
+    queue_empty(&push, 2);
+    pool.run_until_stalled();
+    assert!(is_kept(&mut pool, &again, &b2));
+    assert_eq!(cdn_opens(&e.world), 3, "only the second one again");
+    assert_eq!(
+        media_events(&events),
+        vec![
+            json!({"type": "mediaLoadProgress", "done": 2, "total": 2,
+                   "bytesDone": 300, "bytesTotal": 300, "failed": 0}),
+            json!({"type": "mediaLoadDone", "kept": 2, "failed": 0}),
+        ]
+    );
+    assert!(job_items(&mut pool, &again).is_none());
+    pool.run_until(again.lock());
+}
+
+#[test]
+fn bulk_network_failure_waits_for_the_next_connection_then_counts_as_failed() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let b1 = put_indexed(&mut pool, &e, &client, SERVER_NOW - 10, &[&sample(100, 1)]);
+    let b2 = put_indexed(&mut pool, &e, &client, SERVER_NOW - 20, &[&sample(100, 2)]);
+    let path = format!("/attachments/k{}_0", SERVER_NOW - 10);
+    e.world.cdn.borrow_mut().insert(path, (500, vec![]));
+    server_time(&client, &e, SERVER_NOW);
+    pool.run_until(client.load_media(45, u64::MAX)).unwrap();
+    let mut client = client;
+    for attempt in 1..=BULK_MAX_ATTEMPTS {
+        let (push, events) = connect_with_pushes(&mut pool, &e, &client);
+        queue_empty(&push, u64::from(attempt));
+        pool.run_until_stalled();
+        queue_empty(&push, 100 + u64::from(attempt));
+        pool.run_until_stalled();
+        if attempt < BULK_MAX_ATTEMPTS {
+            assert_eq!(
+                cdn_opens(&e.world),
+                attempt as usize,
+                "one try per connection"
+            );
+            assert!(!is_kept(&mut pool, &client, &b2), "the job waits");
+        } else {
+            // Counted as failed; the job goes on at once.
+            assert_eq!(cdn_opens(&e.world), attempt as usize + 1);
+            assert!(!is_kept(&mut pool, &client, &b1));
+            assert!(is_kept(&mut pool, &client, &b2));
+            assert_eq!(
+                media_events(&events).last().unwrap(),
+                &json!({"type": "mediaLoadDone", "kept": 1, "failed": 1})
+            );
+            assert!(job_items(&mut pool, &client).is_none());
+        }
+        pool.run_until(client.lock());
+        client = pool
+            .run_until(Client::unlock(
+                e.backend.clone(),
+                e.factory.clone(),
+                e.clock.clone(),
+                PASS,
+            ))
+            .unwrap();
+        client.set_test_roots(e.roots());
+        client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    }
 }

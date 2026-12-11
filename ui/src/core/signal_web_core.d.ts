@@ -99,6 +99,31 @@ export class Client {
    * session. Rejects like keepAttachment ("notFound": no such conversation).
    */
   setAutoKeep(convId: string, on: boolean): Promise<void>;
+  /**
+   * The media picker's table, as JSON: `{"status":"waitingForServerTime"}` (no fresh Signal
+   * server time yet; ask again once connected) or `{"status":"ready","days":[{"daysBack",
+   * "count","bytes"}],"remainingCapBytes","maxDays","damaged"}` (one entry per day, daysBack
+   * 1..maxDays in order, not cumulative). Runs the one-time media index backfill first,
+   * emitting `{"type":"mediaBackfillProgress","conversationsDone","conversationsTotal",
+   * "messagesDone"}`. Rejects when locked or not linked.
+   */
+  mediaBacklog(): Promise<string>;
+  /**
+   * Start loading the last `days` days (1..45) of history media, newest first, at most
+   * `maxBytes` (never past the kept media cap). Resolves with JSON `{"status":
+   * "waitingForServerTime" | "alreadyRunning" | "nothingToLoad"}` (nothing written) or
+   * `{"status":"started","total","bytesTotal"}`. Then `{"type":"mediaLoadProgress","done",
+   * "total","bytesDone","bytesTotal","failed"}` per attachment and finally
+   * `{"type":"mediaLoadDone","kept","failed"}`. Rejects for days out of range or when locked.
+   */
+  loadMedia(days: number, maxBytes: number): Promise<string>;
+  /** Stop the media load (its job is deleted; kept media and auto-keep stay). */
+  stopMediaLoad(): Promise<void>;
+  /**
+   * JSON `null` or `{"done","total","bytesDone","bytesTotal","failed"}` of the media load in
+   * progress (it resumes after a reload).
+   */
+  mediaLoadStatus(): Promise<string>;
   /** The theme choice ("dark" when none was set or an earlier build stored "system"). */
   getTheme(): Promise<"light" | "dark">;
   /** Store the theme choice in the vault; rejects for any other string or when locked. */
