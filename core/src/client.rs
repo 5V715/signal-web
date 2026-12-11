@@ -172,7 +172,11 @@
 //! committed before [`Event::MediaLoadProgress`]; the last one deletes the
 //! job and emits [`Event::MediaLoadDone`]. A network failure pauses the
 //! job until the next connection; after `BULK_MAX_ATTEMPTS` connections it
-//! counts as failed. [`Client::stop_media_load`] abandons the attachment in
+//! counts as failed. A `Gone` attachment (expired on the CDN) also gets its
+//! media index entry marked unavailable, in the cursor's commit, so the
+//! table never offers it again. The keep's cap check uses a cached kept
+//! total (`Inner::kept_total`, under the keep lock), so a job lists
+//! `kept-index` about once, not per attachment. [`Client::stop_media_load`] abandons the attachment in
 //! progress (its partial copy is deleted) and deletes the job; kept media
 //! and the auto-keep queue (`keepq`) are never touched. A job survives a
 //! reload and is resumed by the next connection; a reset wipes it.
@@ -1158,6 +1162,14 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     /// One media index backfill at a time ([`Client::media_backlog`]).
     /// Taken with no other lock held.
     backfill_lock: futures::lock::Mutex<()>,
+    /// The kept total ([`kept::read_index`] over all of `kept-index`) as
+    /// the keep path last knew it, so a keep's cap check does not list the
+    /// index each time. Set (`Some`) only under the keep lock, by a keep
+    /// that listed the index or committed its own record; anything else
+    /// that changes `kept-index` (unkeep, sweep, reset, a failed keep's
+    /// cleanup of a damaged record) and every new connection or session
+    /// clears it (`None`: list again).
+    kept_total: Cell<Option<u64>>,
     #[cfg(test)]
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
@@ -1184,6 +1196,7 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         *self.history_halt.borrow_mut() = Rc::default();
         self.server_offset_ms.clear();
         *self.keep_wake.borrow_mut() = None;
+        self.kept_total.set(None);
     }
 
     /// Forget every decrypted attachment and end every open in progress:
@@ -1507,6 +1520,7 @@ where
             bulk_lock: futures::lock::Mutex::new(()),
             bulk_stop: RefCell::default(),
             backfill_lock: futures::lock::Mutex::new(()),
+            kept_total: Cell::new(None),
             #[cfg(test)]
             roots: RefCell::new(None),
         });
@@ -1987,11 +2001,16 @@ where
     /// never ran it (reported as [`Event::MediaBackfillProgress`] to the
     /// [`Self::connect`] sink). Needs fresh Signal server time; without it
     /// the answer is [`BacklogAnswer::WaitingForServerTime`] (ask again once
-    /// connected). Index entries that do not decode are skipped and counted
+    /// connected), given before any listing. Index entries that do not decode are skipped and counted
     /// ([`MediaBacklog::damaged`]). Fails when locked or not linked.
     pub async fn media_backlog(&self) -> Result<BacklogAnswer, CoreError> {
         let s = self.session()?;
+        // Once per vault: then a single read of its marker.
         self.ensure_media_index(&s).await?;
+        // No listing while waiting (the dialog asks again every few seconds).
+        if !self.has_fresh_server_time() {
+            return Ok(BacklogAnswer::WaitingForServerTime);
+        }
         let (entries, damaged) = media::list_entries_lenient(&s.store).await?;
         let (kept, remaining) = self.kept_and_remaining(&s.store).await?;
         // Read only now: the listing may have taken a while.
@@ -2027,6 +2046,9 @@ where
             let _b = self.inner.bulk_lock.lock().await;
             if media::has_job(&s.store).await? {
                 return Ok(LoadAnswer::AlreadyRunning);
+            }
+            if !self.has_fresh_server_time() {
+                return Ok(LoadAnswer::WaitingForServerTime);
             }
             let (entries, _) = media::list_entries_lenient(&s.store).await?;
             let (kept, remaining) = self.kept_and_remaining(&s.store).await?;
@@ -2100,6 +2122,14 @@ where
         Ok(media::load_job(&s.store)
             .await?
             .map(|(job, c)| BulkProgress::of(&job, &c)))
+    }
+
+    /// Whether fresh Signal server time is known now.
+    fn has_fresh_server_time(&self) -> bool {
+        self.inner
+            .server_offset_ms
+            .fresh_now_ms(self.inner.clock.now_ms())
+            .is_some()
     }
 
     /// The kept attachment ids (damaged records included: they are not
@@ -2315,6 +2345,7 @@ where
         }
         let wiped = {
             let _keeping = self.inner.keep_lock.lock().await;
+            self.inner.kept_total.set(None);
             let session = self.inner.session.borrow().clone();
             match session {
                 Some(s) => s.receiver.wipe().await,
@@ -2409,6 +2440,9 @@ enum BulkStep {
 enum BulkOutcome {
     Kept,
     Failed,
+    /// Failed with `Gone` (expired or deleted on the CDN): its media index
+    /// entry is marked unavailable.
+    Gone,
     /// A network failure: tried again on the next connection, counted as
     /// failed after [`BULK_MAX_ATTEMPTS`].
     Retry,
@@ -2856,12 +2890,17 @@ where
         {
             let store = self.store().map_err(|_| KeepFailure::NotFound)?;
             // A record that does not decode is no copy: rewritten.
-            let existing = kept::get_index_lenient(&store, &id).await;
+            let existing = store
+                .get_with(NS_KEPT_INDEX, &id, |b| Ok(KeptRecord::decode(b).ok()))
+                .await;
             if stop.is_set() {
                 return Err(KeepFailure::NotFound);
             }
-            if existing.map_err(|_| KeepFailure::Network)?.is_some() {
-                return Ok(());
+            match existing.map_err(|_| KeepFailure::Network)? {
+                Some(Some(_)) => return Ok(()),
+                // Its size is in the cached total: list again.
+                Some(None) => self.kept_total.set(None),
+                None => {}
             }
         }
         let result = self
@@ -2907,16 +2946,27 @@ where
         if declared > u64::from(MAX_ATTACHMENT_BYTES) {
             return Err(KeepFailure::TooLarge);
         }
-        {
-            let store = self.store().map_err(|_| KeepFailure::NotFound)?;
-            // Damaged records of other attachments count at their declared
-            // size; this attachment's own (if damaged) is rewritten.
-            let total = kept::read_index(&store, Some(id)).await;
-            check()?;
-            let total = total.map_err(|_| KeepFailure::Network)?.total;
-            if total.saturating_add(declared) > self.kept_cap.get() {
-                return Err(KeepFailure::CapReached);
+        // The kept total of the other attachments. Damaged records of
+        // other attachments count at their declared size; this
+        // attachment's own (if damaged; then the cache was cleared) is
+        // rewritten. Listed only when the cache is unknown.
+        let total = match self.kept_total.get() {
+            Some(t) => t,
+            None => {
+                let store = self.store().map_err(|_| KeepFailure::NotFound)?;
+                let listed = kept::read_index(&store, Some(id)).await;
+                check()?;
+                let listed = listed.map_err(|_| KeepFailure::Network)?;
+                // Exact for all of the index only if `id` has no record.
+                if !listed.damaged.contains(id) && !listed.kept.contains(id) {
+                    self.kept_total.set(Some(listed.total));
+                }
+                listed.total
             }
+        };
+        check()?;
+        if total.saturating_add(declared) > self.kept_cap.get() {
+            return Err(KeepFailure::CapReached);
         }
         // No store handle is held during the download.
         let opened = unless_stopped(self.open(msg_id, index), cancel).await;
@@ -2954,9 +3004,12 @@ where
             sha256: Sha256::digest(bytes).into(),
             content_type: opened.content_type.clone(),
         };
+        let new_total = total.saturating_add(bytes.len() as u64);
         drop(opened);
         check()?;
         let rec = rec.encode().map_err(|_| KeepFailure::Network)?;
+        // Unknown until the record is committed.
+        self.kept_total.set(None);
         store
             .put_encoded(NS_KEPT_INDEX, id, &rec)
             .await
@@ -2973,7 +3026,9 @@ where
             }
         })
         .await
-        .map_err(|_| KeepFailure::Network)
+        .map_err(|_| KeepFailure::Network)?;
+        self.kept_total.set(Some(new_total));
+        Ok(())
     }
 
     /// See [`Client::unkeep_attachment`].
@@ -2997,6 +3052,7 @@ where
             Some(KeptRecord::V1 { chunks, .. }) => chunks,
             None => 0,
         };
+        self.kept_total.set(None);
         // The index goes first: a crash after it leaves only chunks, which
         // the next keep or unkeep cleans up.
         store
@@ -3151,6 +3207,7 @@ where
             return self.update_bulk(&job, cursor, None, sink).await;
         };
         let size = item.size;
+        let item_id = item.id.clone();
         let outcome = match kept::parse_attachment_id(&item.id) {
             None => BulkOutcome::Failed,
             Some((msg_id, index)) => {
@@ -3165,6 +3222,8 @@ where
                 match r {
                     Ok(()) => BulkOutcome::Kept,
                     Err(KeepFailure::Network) => BulkOutcome::Retry,
+                    // Expired or deleted on the CDN: never offered again.
+                    Err(KeepFailure::Gone) => BulkOutcome::Gone,
                     // Gone or expired, damaged, too large, unavailable, over
                     // the cap, or its message was deleted meanwhile.
                     Err(_) => BulkOutcome::Failed,
@@ -3172,7 +3231,7 @@ where
             }
         };
         let step = self
-            .update_bulk(&job, cursor, Some((outcome, size)), sink)
+            .update_bulk(&job, cursor, Some((outcome, &item_id, size)), sink)
             .await;
         // Not counted as failed yet: tried again on the next connection.
         if outcome == BulkOutcome::Retry
@@ -3220,7 +3279,7 @@ where
         &self,
         job: &BulkJob,
         mut c: BulkCursor,
-        done: Option<(BulkOutcome, u64)>,
+        done: Option<(BulkOutcome, &str, u64)>,
         sink: &EventSink,
     ) -> BulkStep {
         let s = self.session.borrow().clone();
@@ -3236,7 +3295,8 @@ where
             Err(_) => return BulkStep::Stop,
         }
         let total = u32::try_from(job.items().len()).unwrap_or(u32::MAX);
-        if let Some((outcome, size)) = done {
+        let mut gone: Option<&str> = None;
+        if let Some((outcome, id, size)) = done {
             let advance = match outcome {
                 BulkOutcome::Kept => {
                     c.kept = c.kept.saturating_add(1);
@@ -3244,6 +3304,11 @@ where
                 }
                 BulkOutcome::Failed => {
                     c.failed = c.failed.saturating_add(1);
+                    true
+                }
+                BulkOutcome::Gone => {
+                    c.failed = c.failed.saturating_add(1);
+                    gone = Some(id);
                     true
                 }
                 BulkOutcome::Retry => {
@@ -3267,6 +3332,23 @@ where
             let _p = s.receiver.persist_lock().lock().await;
             if s.receiver.is_wiped() {
                 return Err(locked());
+            }
+            // A gone attachment's index entry: no longer available (in the
+            // cursor's commit; an entry deleted with its message stays
+            // deleted).
+            if let Some(id) = gone
+                && let Some(media::MediaEntry::V1 {
+                    upload_ts, size, ..
+                }) = media::get_entry(&s.store, id).await?
+            {
+                let e = media::MediaEntry::V1 {
+                    upload_ts,
+                    size,
+                    available: false,
+                };
+                s.store
+                    .put_encoded(media::NS_MEDIA, id, &e.encode()?)
+                    .await?;
             }
             if finished {
                 media::delete_job(&s.store).await
@@ -3390,7 +3472,12 @@ where
             let Some(now) = self.server_offset_ms.fresh_now_ms(self.clock.now_ms()) else {
                 return Ok(false);
             };
-            expiry::sweep_with(&s.store, now, self.kept_chunk.get()).await?
+            let swept = expiry::sweep_with(&s.store, now, self.kept_chunk.get()).await;
+            // Kept media of deleted messages may have gone.
+            if swept.as_ref().map_or(true, |w| !w.is_empty()) {
+                self.kept_total.set(None);
+            }
+            swept?
         };
         if swept.is_empty() {
             return Ok(true);
@@ -4060,6 +4147,8 @@ where
             Some(Ok(c)) => c,
         };
         self.connections.bump();
+        // Another session of this vault may have kept or unkept meanwhile.
+        self.kept_total.set(None);
         let Some(incoming) = chat.incoming() else {
             return Conn::Dropped { connected: true };
         };

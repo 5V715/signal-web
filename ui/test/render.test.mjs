@@ -1953,3 +1953,43 @@ test("media_dialog_keeps_focus_inside_and_returns_it", () => {
     f.restore();
   }
 });
+
+test("media_pick_size_at_a_day_boundary_equal_to_the_cap_is_not_capped", () => {
+  // Cumulative 100, 300, 350; remaining cap 300 = the end of day 2.
+  const t = mtable([[1, 100], [1, 200], [1, 50]], 300);
+  assert.deepEqual(R.mediaPickSize(t, 300), { days: 2, count: 2, periodBytes: 300, maxBytes: 300, capped: false, tooSmall: false });
+  assert.deepEqual(R.mediaPickSize(t, R.sizeAt(R.SIZE_STEPS, R.mediaSizeMax(t))), R.mediaPickSize(t, 300), "the slider's end");
+  // Not at a boundary: still the capped pick.
+  const u = mtable([[1, 100], [1, 250], [1, 50]], 300);
+  assert.deepEqual(R.mediaPickSize(u, 300), { days: 2, count: 2, periodBytes: 350, maxBytes: 300, capped: true, tooSmall: false });
+  // A cap of 0 stays the capped pick.
+  assert.equal(R.mediaPickSize(mtable([[1, 10]], 0), 0).capped, true);
+});
+
+test("media_load_from_the_days_slider_sends_the_remaining_cap", () => {
+  const t = mtable([[2, 100], [0, 0], [3, 250], [1, 50]], 300);
+  assert.equal(R.mediaLoadBytes(t, R.mediaPickDays(t, 1), true), 300);
+  assert.equal(R.mediaLoadBytes(t, R.mediaPickSize(t, 120), false), 100);
+  const m = mediaRenderer();
+  m.click(button(m.document, "Media"));
+  m.h.apply(mready(t));
+  // Days only: the period, up to the remaining cap (new media cannot crowd it out).
+  m.slide(m.days(), 1);
+  assert.deepEqual(m.outs(), ["2 attachments · 100 B", "100 B"]);
+  m.click(m.load());
+  assert.deepEqual(mediaRequests(m.sent).at(-1), { t: "loadMedia", days: 1, maxBytes: 300 });
+  // A size pick sends exactly that size.
+  const n = mediaRenderer();
+  n.click(button(n.document, "Media"));
+  n.h.apply(mready(t));
+  n.slide(n.size(), R.sizePos(120, 300));
+  assert.equal(n.days().value, "2");
+  n.click(n.load());
+  assert.deepEqual(mediaRequests(n.sent).at(-1), { t: "loadMedia", days: 2, maxBytes: 100 });
+  // The initial pick (all days) counts as a days pick.
+  const o = mediaRenderer();
+  o.click(button(o.document, "Media"));
+  o.h.apply(mready(mtable([[1, 10], [1, 20]], 1000)));
+  o.click(o.load());
+  assert.deepEqual(mediaRequests(o.sent).at(-1), { t: "loadMedia", days: 2, maxBytes: 1000 });
+});

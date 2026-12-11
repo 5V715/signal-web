@@ -469,15 +469,22 @@ export function mediaPickDays(t: MediaTable, days: number): MediaPick {
  * is at most `size`, and the size shown (and sent) is exactly that total. Below the
  * newest day's total nothing fits: day 1, 0 bytes, `tooSmall`. At or above the
  * remaining cap, when the whole window does not fit in it: the capped pick (the first
- * day whose total exceeds the cap, maxBytes = the cap), as the days slider gives it.
+ * day whose total exceeds the cap, maxBytes = the cap), as the days slider gives it;
+ * but when a day's cumulative total equals the cap exactly, those days fit whole (that
+ * day, maxBytes = the cap, not capped).
  */
-export function mediaPickSize(t: MediaTable, size: number): MediaPick {
+export function mediaPickSize(t: MediaTable, chosen: number): MediaPick {
+  let size = chosen;
   const { count, bytes } = mediaCumulative(t);
   const cap = t.remainingCapBytes;
   if (size >= cap && (bytes[t.days.length] ?? 0) > cap) {
     let c = 1;
     while (c < t.days.length && (bytes[c] ?? 0) <= cap) c++;
-    return { days: c, count: count[c] ?? 0, periodBytes: bytes[c] ?? 0, maxBytes: cap, capped: true, tooSmall: false };
+    // A day boundary exactly at the cap: the days up to it fit whole (normal pick below).
+    if (!(cap > 0 && (bytes[c - 1] ?? 0) === cap)) {
+      return { days: c, count: count[c] ?? 0, periodBytes: bytes[c] ?? 0, maxBytes: cap, capped: true, tooSmall: false };
+    }
+    size = cap;
   }
   let d = 0;
   for (let i = 1; i <= t.days.length; i++) if ((bytes[i] ?? 0) <= size) d = i;
@@ -485,6 +492,16 @@ export function mediaPickSize(t: MediaTable, size: number): MediaPick {
     return { days: 1, count: count[1] ?? 0, periodBytes: bytes[1] ?? 0, maxBytes: 0, capped: false, tooSmall: true };
   }
   return { days: d, count: count[d] ?? 0, periodBytes: bytes[d] ?? 0, maxBytes: bytes[d] ?? 0, capped: false, tooSmall: false };
+}
+
+/**
+ * The `maxBytes` that Load sends for `pick`. A pick from the days slider means "these
+ * days": it sends the remaining cap, so media that arrived after the table was counted
+ * does not push the period's oldest items out of the newest-first selection. A pick from
+ * the size slider sends exactly the chosen size.
+ */
+export function mediaLoadBytes(t: MediaTable, pick: MediaPick, fromDays: boolean): number {
+  return fromDays ? t.remainingCapBytes : pick.maxBytes;
 }
 
 /** Positions of the size slider (0..SIZE_STEPS, mapped linearly onto 0..mediaSizeMax). */

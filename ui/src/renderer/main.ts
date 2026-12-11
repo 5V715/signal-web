@@ -16,7 +16,7 @@ import {
 } from "../protocol.js";
 import {
   ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, displayTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
-  mediaDaysLabel, mediaDoneText, mediaPeriodText, mediaPickDays, mediaPickSize, mediaProgressText, mediaSizeMax,
+  mediaDaysLabel, mediaDoneText, mediaPeriodText, mediaLoadBytes, mediaPickDays, mediaPickSize, mediaProgressText, mediaSizeMax,
   mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon,
   type MediaPick, type MediaTable, type TileView,
 } from "./render.js";
@@ -706,6 +706,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     note: string | null;
     /** Retries asked for while waiting for Signal's time (capped at MEDIA_RETRIES). */
     retries: number;
+    /** The pick came from the days slider (or is the initial one), not the size slider. */
+    fromDays?: boolean | undefined;
     /** Live controls of the ready phase. */
     days?: HTMLInputElement | undefined; size?: HTMLInputElement | undefined;
     daysLabel?: HTMLElement | undefined; daysOut?: HTMLElement | undefined; sizeOut?: HTMLElement | undefined;
@@ -763,12 +765,12 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     load.setAttribute("type", "button");
     load.addEventListener("click", () => {
       const d = mediaDialog;
-      if (!d || d.phase !== "ready" || !d.pick || d.pick.maxBytes <= 0) return;
+      if (!d || d.phase !== "ready" || !d.pick || !d.table || d.pick.maxBytes <= 0) return;
       d.phase = "starting";
       d.note = null;
       st.mediaStopped = false;
       renderMediaDialog();
-      send({ t: "loadMedia", days: d.pick.days, maxBytes: d.pick.maxBytes });
+      send({ t: "loadMedia", days: d.pick.days, maxBytes: mediaLoadBytes(d.table, d.pick, d.fromDays !== false) });
     });
     row.append(notNow, load);
     box.append(title, body, row);
@@ -869,6 +871,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       const cur = mediaDialog;
       if (!cur || cur.phase !== "ready" || !cur.table) return;
       cur.pick = mediaPickDays(cur.table, Number(days.value));
+      cur.fromDays = true;
       cur.note = null;
       if (cur.size) cur.size.value = String(sizePos(cur.pick.maxBytes, mediaSizeMax(cur.table)));
       refreshMediaReadouts();
@@ -893,6 +896,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       if (!cur || cur.phase !== "ready" || !cur.table) return;
       // The thumb stays where the user put it; the days snap, the readout is exact.
       cur.pick = mediaPickSize(cur.table, sizeAt(Number(size.value), mediaSizeMax(cur.table)));
+      cur.fromDays = false;
       cur.note = null;
       if (cur.days) cur.days.value = String(cur.pick.days);
       refreshMediaReadouts();
@@ -902,7 +906,10 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const noteEl = el("p", "media-note", "", doc);
     noteEl.setAttribute("role", "status");
     out.push(daysField, sizeField, capNote, el("p", "media-note", mediaWindowText(t.maxDays), doc), noteEl);
-    if (!d.pick) d.pick = mediaPickDays(t, t.maxDays);
+    if (!d.pick) {
+      d.pick = mediaPickDays(t, t.maxDays);
+      d.fromDays = true;
+    }
     days.value = String(d.pick.days);
     size.value = String(sizePos(d.pick.maxBytes, max));
     Object.assign(d, { days, size, daysLabel, daysOut, sizeOut, capNote, noteEl });
