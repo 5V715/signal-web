@@ -2053,7 +2053,7 @@ where
     /// keep runs, so nothing writes after the wipe. The wipe clears the
     /// whole signal-web store: conversations (`conv`), messages (`msg/*`,
     /// `msgidx`), names (`contact`, `group`), kept media (`kept`,
-    /// `kept-index`, `keepq`), the history transfer (`import`), settings
+    /// `kept-index`, `keepq`), the media index (`media`), the history transfer (`import`), settings
     /// (theme), timers, and the account and protocol session records. Old
     /// data leaves the vault and its replicas at the vault's next
     /// compaction. Signal is not told: the user removes the old linked

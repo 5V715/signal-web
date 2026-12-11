@@ -33,34 +33,34 @@ use crate::store::{EncryptedStore, KvBackend};
 type Map<V> = Rc<RefCell<BTreeMap<Vec<u8>, V>>>;
 
 #[derive(Clone, Default)]
-struct Staged {
-    committed: Map<Vec<u8>>,
+pub(crate) struct Staged {
+    pub(crate) committed: Map<Vec<u8>>,
     /// Uncommitted writes (`None` = delete).
-    staged: Map<Option<Vec<u8>>>,
-    commits: Rc<Cell<usize>>,
+    pub(crate) staged: Map<Option<Vec<u8>>>,
+    pub(crate) commits: Rc<Cell<usize>>,
     /// Fail this commit (1-based): its writes are lost and the session is
     /// dead (every later call fails), like a vault session whose commit
     /// did not happen.
-    fail_commit: Rc<Cell<Option<usize>>>,
-    dead: Rc<Cell<bool>>,
+    pub(crate) fail_commit: Rc<Cell<Option<usize>>>,
+    pub(crate) dead: Rc<Cell<bool>>,
     /// Keys of every effective write (put, put-if-absent that wrote,
     /// delete), in order.
-    writes: Rc<RefCell<Vec<Vec<u8>>>>,
+    pub(crate) writes: Rc<RefCell<Vec<Vec<u8>>>>,
     /// When set, a "live" commit lands right after every write unless this
     /// gate (the receiver's commit gate) is held: the worst interleaving of
     /// the live receiver's commits with the importer's writes.
-    live_gate: Rc<RefCell<Option<Rc<Mutex<()>>>>>,
+    pub(crate) live_gate: Rc<RefCell<Option<Rc<Mutex<()>>>>>,
     /// The session dies at this (1-based) `put`/`delete`, which is lost
     /// with everything staged.
-    crash_at_write: Rc<Cell<Option<usize>>>,
-    write_calls: Rc<Cell<usize>>,
+    pub(crate) crash_at_write: Rc<Cell<Option<usize>>>,
+    pub(crate) write_calls: Rc<Cell<usize>>,
     /// `get` of keys with this prefix fails (a storage outage).
-    fail_get_prefix: Rc<RefCell<Option<Vec<u8>>>>,
+    pub(crate) fail_get_prefix: Rc<RefCell<Option<Vec<u8>>>>,
 }
 
 impl Staged {
     /// A new session over the committed data only (a reload).
-    fn reopen(&self) -> Self {
+    pub(crate) fn reopen(&self) -> Self {
         Self {
             committed: self.committed.clone(),
             ..Self::default()
@@ -109,7 +109,7 @@ impl Staged {
     }
 
     /// The session dies now: what is staged is lost.
-    fn crash(&self) {
+    pub(crate) fn crash(&self) {
         self.staged.borrow_mut().clear();
         self.dead.set(true);
     }
@@ -131,7 +131,7 @@ impl Staged {
 
     /// Effective writes whose key starts with `prefix` (`ns\0` in a
     /// transparent store).
-    fn writes_to(&self, ns: &str) -> usize {
+    pub(crate) fn writes_to(&self, ns: &str) -> usize {
         let mut prefix = ns.as_bytes().to_vec();
         prefix.push(0);
         self.writes
@@ -141,7 +141,7 @@ impl Staged {
             .count()
     }
 
-    fn data_writes(&self) -> Vec<String> {
+    pub(crate) fn data_writes(&self) -> Vec<String> {
         self.writes
             .borrow()
             .iter()
@@ -209,26 +209,26 @@ impl KvBackend for Staged {
     }
 }
 
-struct TestVault {
-    store: EncryptedStore<Staged>,
-    backend: Staged,
-    lock: Mutex<()>,
-    gate: Rc<Mutex<()>>,
-    pauses: Cell<u64>,
+pub(crate) struct TestVault {
+    pub(crate) store: EncryptedStore<Staged>,
+    pub(crate) backend: Staged,
+    pub(crate) lock: Mutex<()>,
+    pub(crate) gate: Rc<Mutex<()>>,
+    pub(crate) pauses: Cell<u64>,
     /// The importer's own commits so far.
-    import_commits: Cell<usize>,
+    pub(crate) import_commits: Cell<usize>,
     /// The session dies at this (1-based) importer commit, before it lands.
-    crash_at_import_commit: Cell<Option<usize>>,
+    pub(crate) crash_at_import_commit: Cell<Option<usize>>,
     /// Every `after_batch` call: (touched conversations, last).
-    batches: RefCell<Vec<(Vec<String>, bool)>>,
+    pub(crate) batches: RefCell<Vec<(Vec<String>, bool)>>,
     /// At this pause (1-based), a live copy lands as the receiver stores
     /// one: under the commit gate and the persist lock, `msgidx`, the
     /// conversation (`unread` +1 if incoming and not read), the message.
-    live_at: RefCell<Option<(u64, Message)>>,
+    pub(crate) live_at: RefCell<Option<(u64, Message)>>,
 }
 
 impl TestVault {
-    fn new(backend: Staged) -> Self {
+    pub(crate) fn new(backend: Staged) -> Self {
         Self {
             store: EncryptedStore::transparent(backend.clone()),
             backend,
@@ -243,7 +243,7 @@ impl TestVault {
     }
 
     /// Live commits land after every write the commit gate allows.
-    fn with_live_commits(self) -> Self {
+    pub(crate) fn with_live_commits(self) -> Self {
         *self.backend.live_gate.borrow_mut() = Some(self.gate.clone());
         self
     }
@@ -2295,4 +2295,184 @@ fn group_entries_share_one_digest() {
         group_conversation_id(&GROUP_KEY)
     );
     assert!(std::mem::size_of::<(u64, Peer)>() <= 32);
+}
+
+// --- Media index ---
+
+/// The media index entries stored for `vault`'s messages, sorted.
+fn media_entries(vault: &TestVault) -> Vec<(String, crate::media::MediaEntry)> {
+    let mut e = block_on(crate::media::list_entries(&vault.store)).unwrap();
+    e.sort_by(|a, b| a.0.cmp(&b.0));
+    e
+}
+
+/// The entries `msgs` should have, sorted.
+fn media_of(msgs: &[Message]) -> Vec<(String, crate::media::MediaEntry)> {
+    let mut e: Vec<_> = msgs
+        .iter()
+        .flat_map(|m| {
+            (0u32..)
+                .zip(&m.attachments)
+                .map(|(i, a)| {
+                    (
+                        crate::kept::attachment_id(&m.id, i),
+                        crate::media::MediaEntry::of(m, a),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    e.sort_by(|a, b| a.0.cmp(&b.0));
+    e
+}
+
+#[test]
+fn imported_attachments_are_indexed_unavailable_ones_too() {
+    use crate::media::MediaEntry;
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    let pointers = vec![
+        pointer(None),
+        pointer(Some(locator(2, "abc"))),
+        pointer(Some(locator(7, "abc"))),
+    ];
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        NOW - 10,
+        incoming(NOW, true),
+        with_attachments("", pointers),
+    )));
+    f.push(from_bob(NOW - 5, "text only"));
+    run(&vault, &f);
+    let id = format!("{}.{}", sid(BOB), NOW - 10);
+    let e = media_entries(&vault);
+    let at = |i| crate::kept::attachment_id(&id, i);
+    assert_eq!(
+        e,
+        vec![
+            // No locator: no size (it is in the locator) and the receipt
+            // time.
+            (
+                at(0),
+                MediaEntry::V1 {
+                    upload_ts: NOW,
+                    size: 0,
+                    available: false
+                }
+            ),
+            (
+                at(1),
+                MediaEntry::V1 {
+                    upload_ts: NOW - 5,
+                    size: 1234,
+                    available: true
+                }
+            ),
+            // An unusable locator: kept without one.
+            (
+                at(2),
+                MediaEntry::V1 {
+                    upload_ts: NOW,
+                    size: 1234,
+                    available: false
+                }
+            ),
+        ]
+    );
+}
+
+#[test]
+fn live_copy_keeps_its_media_entries() {
+    let vault = TestVault::new(Staged::default());
+    let ts = NOW - 5000;
+    let mut frames = header();
+    frames.push(item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        ts,
+        incoming(ts + 1, true),
+        with_attachments("", vec![pointer(Some(locator(2, "abc")))]),
+    )));
+    // Stored live first (with its entry, a different upload time).
+    let id = format!("{}.{ts}", sid(BOB));
+    let mut m = Message {
+        id: id.clone(),
+        conv_id: sid(BOB),
+        sender: sid(BOB),
+        ts,
+        body: String::new(),
+        outgoing: false,
+        status: MessageStatus::Read,
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+    };
+    let imported = {
+        let probe = TestVault::new(Staged::default());
+        run(&probe, &frames);
+        msg(&probe, &sid(BOB), &id).unwrap()
+    };
+    m.attachments = imported.attachments.clone();
+    m.attachments[0].upload_ts = NOW - 1;
+    block_on(async {
+        vault.store.put("msgidx", &id, &sid(BOB)).await.unwrap();
+        crate::media::put_for_message(&vault.store, &m)
+            .await
+            .unwrap();
+        put_message(&vault.store, &m).await.unwrap();
+        vault.store.flush().await.unwrap();
+    });
+    run(&vault, &frames);
+    assert_eq!(media_entries(&vault), media_of(&[m]));
+}
+
+/// The live receiver commits after every write the commit gate allows, and
+/// the session dies at write `k` (every `k`): what is committed never has
+/// a message without its media entries or an entry without its message,
+/// and the resumed import indexes every message.
+#[test]
+fn media_entries_commit_with_their_messages() {
+    let mut f = header();
+    let n = 30u64;
+    for i in 0..n {
+        let ts = NOW - 100_000 + i;
+        let pointers = (0..(i % 3)).map(|_| pointer(Some(locator(2, "abc"))));
+        f.push(item_frame(chat_item(
+            C_BOB,
+            R_BOB,
+            ts,
+            incoming(ts + 1, true),
+            with_attachments("m", pointers.collect()),
+        )));
+    }
+    let probe = TestVault::new(Staged::default()).with_live_commits();
+    run(&probe, &f);
+    let all = block_on(list_messages(&probe.store, &sid(BOB))).unwrap();
+    assert_eq!(all.len() as u64, n);
+    let want = media_of(&all);
+    assert_eq!(want.len(), 30);
+    assert_eq!(media_entries(&probe), want);
+    let total = probe.backend.write_calls.get();
+    for crash_at in 1..=total {
+        let backend = Staged::default();
+        backend.crash_at_write.set(Some(crash_at));
+        let vault = TestVault::new(backend.clone()).with_live_commits();
+        let r = run_with(&vault, &f, &mut fresh_state(), NOW, &|_, _| {});
+        assert!(r.is_err(), "crash at write {crash_at}");
+
+        let vault = TestVault::new(backend.reopen());
+        let stored = block_on(list_messages(&vault.store, &sid(BOB))).unwrap();
+        assert_eq!(
+            media_entries(&vault),
+            media_of(&stored),
+            "crash at write {crash_at}"
+        );
+        let mut state = block_on(load_state(&vault.store))
+            .unwrap()
+            .unwrap_or_else(fresh_state);
+        run_with(&vault, &f, &mut state, NOW, &|_, _| {}).unwrap();
+        assert_eq!(media_entries(&vault), want, "crash at write {crash_at}");
+    }
 }

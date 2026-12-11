@@ -4878,6 +4878,7 @@ fn reset_requires_exact_confirm_and_deletes_all_namespaces() {
         NS_KEPT,
         NS_KEPT_INDEX,
         NS_KEEPQ,
+        crate::media::NS_MEDIA,
         crate::backup::state::NS_IMPORT,
         NS_SETTINGS,
         NS,
@@ -4890,6 +4891,20 @@ fn reset_requires_exact_confirm_and_deletes_all_namespaces() {
             store.put(NS_KEPT, "k", &1u8).await.unwrap();
             store.put(NS_KEPT_INDEX, "k", &1u8).await.unwrap();
             store.put(NS_KEEPQ, "k", &1u8).await.unwrap();
+            store
+                .put_encoded(
+                    crate::media::NS_MEDIA,
+                    "k",
+                    &crate::media::MediaEntry::V1 {
+                        upload_ts: 1,
+                        size: 1,
+                        available: true,
+                    }
+                    .encode()
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
             store.flush().await.unwrap();
         });
     }

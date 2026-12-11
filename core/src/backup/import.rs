@@ -98,6 +98,7 @@ use super::{BackupError, Frame, FrameIter};
 use crate::CoreError;
 use crate::cdn::cdn_location;
 use crate::expiry;
+use crate::media;
 use crate::model::{
     AttachmentRef, ContactNames, Conversation, ConversationKind, GroupInfo, Integrity,
     MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, encode_conversation, encode_message,
@@ -731,6 +732,10 @@ impl<V: ImportVault> Importer<'_, V> {
                 }
             }
             if written {
+                // The media index entries, in the message's commit (the
+                // gate is held). Only for the copy written here: a stored
+                // copy has its own.
+                media::put_for_message(self.store(), &message).await?;
                 self.touched.insert(conv_id.clone());
             }
         }

@@ -29,8 +29,8 @@
 //! Compares against Signal server time only, never the local clock (a wrong
 //! browser clock must not wipe the vault). Deleting a message removes, in
 //! this order (a commit in between leaves a state the next sweep finishes):
-//! its auto-keep queue entries, kept media (index entries and chunks) and
-//! `msgidx` entry, then the message record (with its attachment pointers),
+//! its auto-keep queue entries, kept media (index entries and chunks), media
+//! index entries ([`crate::media`]) and `msgidx` entry, then the message record (with its attachment pointers),
 //! then the index entry. The client runs it once server time is known, every
 //! [`SWEEP_INTERVAL_MS`] while connected and during a history import (after
 //! its first and last batch, and at most every [`SWEEP_INTERVAL_MS`] of
@@ -45,6 +45,7 @@ use crate::chat::Clock;
 use crate::kept::{
     self, KeptRecord, NS_KEEPQ, NS_KEPT, NS_KEPT_INDEX, attachment_id, chunk_count, chunk_key,
 };
+use crate::media;
 use crate::model::{Event, MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus};
 use crate::receive::{
     NS_MSGIDX, get_conversation, get_message, msg_ns, put_conversation, put_message, titled,
@@ -373,6 +374,7 @@ async fn remove<B: KvBackend + Clone>(
             out.chunks.push(key);
         }
     }
+    media::delete_for_message(store, m).await?;
     store.delete(NS_MSGIDX, &m.id).await?;
     store.delete(&msg_ns(&m.conv_id), &m.id).await
 }

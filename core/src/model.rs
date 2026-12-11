@@ -35,6 +35,8 @@
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V2` (adds `records_written`) | `V1` (`records_written = next_frame > 0`) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
 //! | `HistoryMarker` (`import/requested`) | `V1` (the byte 1) at link time; `V2` (+ wait start, server ms, u64 BE) once the wait starts | `V1`; anything else reads as `Corrupt` and is cleared with the stale key |
+//! | [`MediaEntry`](crate::media::MediaEntry) (namespace `media`, key = attachment id) | `V1` (`upload_ts`, `size`, `available`) | none (no M1 layout; unknown versions are errors) |
+//! | `BackfillMarker` (`media/_backfilled`, [`crate::media`]) | `V1` (the byte 1) | none; anything else counts as "not backfilled" (the backfill is idempotent and runs again) |
 //!
 //! The legacy `contact` value is a postcard `String` (length varint, then
 //! that many UTF-8 bytes), so its first byte can be a version tag. It is
@@ -419,7 +421,7 @@ pub enum ConversationRecord {
 }
 
 /// Version tag of `V1` records (postcard discriminant 1).
-const V1: u8 = 1;
+pub(crate) const V1: u8 = 1;
 /// Version tag of `V2` records (postcard discriminant 2).
 const V2: u8 = 2;
 /// Version tag of `V3` records (postcard discriminant 3).
@@ -430,7 +432,7 @@ const VERSION_TAGS: std::ops::RangeInclusive<u8> = 1..=31;
 
 /// How a stored record is laid out, by its first byte.
 #[derive(Debug, PartialEq, Eq)]
-enum Layout {
+pub(crate) enum Layout {
     /// A version-tagged record (the tag).
     Version(u8),
     /// M1: a bare struct.
@@ -438,7 +440,7 @@ enum Layout {
 }
 
 /// The one place that decides between versioned and M1 records.
-fn record_layout(bytes: &[u8]) -> Layout {
+pub(crate) fn record_layout(bytes: &[u8]) -> Layout {
     match bytes.first() {
         Some(&b) if VERSION_TAGS.contains(&b) => Layout::Version(b),
         _ => Layout::M1,
@@ -446,16 +448,16 @@ fn record_layout(bytes: &[u8]) -> Layout {
 }
 
 /// A record that does not decode ([`CoreError::Decode`]).
-fn record_err(what: &str, e: impl fmt::Display) -> CoreError {
+pub(crate) fn record_err(what: &str, e: impl fmt::Display) -> CoreError {
     CoreError::Decode(format!("{what} record: {e}"))
 }
 
-fn unknown_version(what: &str, tag: u8) -> CoreError {
+pub(crate) fn unknown_version(what: &str, tag: u8) -> CoreError {
     record_err(what, format!("unknown record version {tag}"))
 }
 
 /// Postcard-decode all of `bytes` (trailing bytes are an error).
-fn exact<'a, T: Deserialize<'a>>(what: &str, bytes: &'a [u8]) -> Result<T, CoreError> {
+pub(crate) fn exact<'a, T: Deserialize<'a>>(what: &str, bytes: &'a [u8]) -> Result<T, CoreError> {
     let (v, rest) = postcard::take_from_bytes(bytes).map_err(|e| record_err(what, e))?;
     if !rest.is_empty() {
         return Err(record_err(what, "trailing bytes"));
@@ -465,7 +467,7 @@ fn exact<'a, T: Deserialize<'a>>(what: &str, bytes: &'a [u8]) -> Result<T, CoreE
 
 /// Version `tag` + `value` as postcard bytes, in an exact-size zeroizing
 /// buffer.
-fn encode_tagged<T: Serialize>(
+pub(crate) fn encode_tagged<T: Serialize>(
     what: &str,
     tag: u8,
     value: &T,

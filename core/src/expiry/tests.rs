@@ -395,3 +395,37 @@ fn sweep_title_outage_keeps_events_and_unread_fixups() {
         }
     });
 }
+
+/// A swept message's media index entries go with it, in the same buffered
+/// writes (the caller's one commit); other messages keep theirs.
+#[test]
+fn sweep_deletes_media_index_entries_with_the_message() {
+    block_on(async {
+        let backend = MemoryBackend::new();
+        let s = EncryptedStore::create_with(backend.clone(), "pw", TEST_PARAMS)
+            .await
+            .unwrap();
+        conversation(&s, 0).await;
+        let mut gone = message(NOW - DAY, MessageStatus::Read, Some((DAY, Some(NOW - 1))));
+        gone.attachments = vec![attachment(250), attachment(50)];
+        let mut alive = message(NOW - 10, MessageStatus::Read, Some((DAY, Some(NOW + 1))));
+        alive.attachments = vec![attachment(70)];
+        for m in [&gone, &alive] {
+            media::put_for_message(&s, m).await.unwrap();
+            put(&s, m).await;
+        }
+        let flushes = backend.flush_count();
+        let out = sweep_with(&s, NOW, CHUNK).await.unwrap();
+        assert_eq!(out.removed, vec![gone.id.clone()]);
+        assert_eq!(backend.flush_count(), flushes, "the caller commits");
+        let entries = media::list_entries(&s).await.unwrap();
+        assert_eq!(
+            entries,
+            vec![(
+                attachment_id(&alive.id, 0),
+                media::MediaEntry::of(&alive, &alive.attachments[0])
+            )]
+        );
+        assert_eq!(get_message(&s, PEER, &gone.id).await.unwrap(), None);
+    });
+}
