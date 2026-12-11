@@ -72,7 +72,6 @@ export const MAX_ATTACHMENTS_IN_FLIGHT = 4;
 /** How long a save's blob URL lives after the click (Firefox and Safari need a moment). */
 export const SAVE_REVOKE_MS = 1000;
 
-
 /** Longest saved file name (code points). */
 export const MAX_FILE_NAME = 120;
 

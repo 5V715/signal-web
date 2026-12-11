@@ -245,10 +245,10 @@ export function imageType(contentType: string): ImageType | null {
   return IMAGE_TYPES.get(base) ?? null;
 }
 
-/** Fixed text per attachment error code (the core's text never reaches the UI). */
 /** The vault's kept-media cap (core `KEPT_CAP_BYTES`, 1 GiB), for the cap message. */
 const KEPT_CAP_BYTES = 1024 ** 3;
 
+/** Fixed text per attachment error code (the core's text never reaches the UI). */
 export const ATTACHMENT_ERROR_TEXT: Readonly<Record<AttachmentCode, string>> = {
   gone: "No longer available",
   notFound: "No longer available",
@@ -263,7 +263,6 @@ export const ATTACHMENT_ERROR_TEXT: Readonly<Record<AttachmentCode, string>> = {
 
 /** Errors after which showing cannot succeed (no Show button). */
 const FINAL: ReadonlySet<AttachmentCode> = new Set<AttachmentCode>(["gone", "notFound", "damaged", "tooLarge", "unavailable"]);
-
 
 /** What the renderer knows about one attachment tile. */
 export interface TileView {
