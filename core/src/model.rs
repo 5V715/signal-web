@@ -33,6 +33,7 @@
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V1` | none |
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V2` (adds `records_written`) | `V1` (`records_written = next_frame > 0`) |
+//! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
 //! | `HistoryMarker` (`import/requested`) | `V1` (the byte 1) at link time; `V2` (+ wait start, server ms, u64 BE) once the wait starts | `V1`; anything else reads as `Corrupt` and is cleared with the stale key |
 //!
 //! The legacy `contact` value is a postcard `String` (length varint, then
@@ -1089,6 +1090,84 @@ impl ThemeRecord {
     }
 }
 
+/// Most read syncs [`ReadSyncQueue`] holds; when full, the oldest are
+/// dropped (the phone then starts those timers only when it reads them
+/// itself).
+pub const MAX_PENDING_READ_SYNCS: usize = 2_000;
+/// Longest author service id a [`ReadSyncQueue`] entry may hold (an ACI
+/// service id string is 36 characters).
+pub const MAX_READ_SYNC_AUTHOR: usize = 64;
+
+/// One read sync still to send to our own devices: the author's ACI service
+/// id string and the message's sent timestamp. `Debug` redacts the author.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadSyncEntry {
+    pub author: String,
+    pub ts: u64,
+}
+
+impl fmt::Debug for ReadSyncEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadSyncEntry")
+            .field("author", &"<redacted>")
+            .field("ts", &self.ts)
+            .finish()
+    }
+}
+
+/// Read syncs not yet delivered (`client/read-sync`), oldest first. `V1`
+/// is postcard discriminant 1 followed by the entry list. There is no M1
+/// layout: any other first byte, an unknown version, trailing bytes, more
+/// than [`MAX_PENDING_READ_SYNCS`] entries or an author longer than
+/// [`MAX_READ_SYNC_AUTHOR`] are errors.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadSyncQueue {
+    pub entries: Vec<ReadSyncEntry>,
+}
+
+impl ReadSyncQueue {
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        encode_tagged("read sync", V1, &self.entries)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let entries: Vec<ReadSyncEntry> = match record_layout(bytes) {
+            Layout::Version(V1) => exact("read sync", &bytes[1..])?,
+            Layout::Version(tag) => return Err(unknown_version("read sync", tag)),
+            Layout::M1 => return Err(record_err("read sync", "not a versioned record")),
+        };
+        if entries.len() > MAX_PENDING_READ_SYNCS
+            || entries
+                .iter()
+                .any(|e| e.author.is_empty() || e.author.len() > MAX_READ_SYNC_AUTHOR)
+        {
+            return Err(record_err("read sync", "out of bounds"));
+        }
+        Ok(Self { entries })
+    }
+
+    /// Append `add` (entries already queued are not added twice), then drop
+    /// the oldest entries over [`MAX_PENDING_READ_SYNCS`]. Entries with an
+    /// empty or too long author are ignored.
+    pub fn push(&mut self, add: impl IntoIterator<Item = ReadSyncEntry>) {
+        for e in add {
+            if e.author.is_empty() || e.author.len() > MAX_READ_SYNC_AUTHOR {
+                continue;
+            }
+            if !self.entries.contains(&e) {
+                self.entries.push(e);
+            }
+        }
+        let over = self.entries.len().saturating_sub(MAX_PENDING_READ_SYNCS);
+        self.entries.drain(..over);
+    }
+
+    /// Remove every entry in `sent`.
+    pub fn remove(&mut self, sent: &[ReadSyncEntry]) {
+        self.entries.retain(|e| !sent.contains(e));
+    }
+}
+
 /// What the receive pipeline reports to the UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -2080,5 +2159,80 @@ mod tests {
             std::ptr::addr_of!((*p).key).read()
         };
         assert_eq!(key, [0u8; 64]);
+    }
+
+    fn rs(author: &str, ts: u64) -> ReadSyncEntry {
+        ReadSyncEntry {
+            author: author.into(),
+            ts,
+        }
+    }
+
+    #[test]
+    fn read_sync_queue_roundtrips_as_v1() {
+        let q = ReadSyncQueue {
+            entries: vec![rs("a", 1), rs("b", 2)],
+        };
+        let bytes = q.encode().unwrap();
+        assert_eq!(bytes[0], V1);
+        assert_eq!(ReadSyncQueue::decode(&bytes).unwrap(), q);
+        let empty = ReadSyncQueue::default().encode().unwrap();
+        assert_eq!(&empty[..], &[V1, 0]);
+        assert_eq!(
+            ReadSyncQueue::decode(&empty).unwrap(),
+            ReadSyncQueue::default()
+        );
+    }
+
+    #[test]
+    fn read_sync_queue_rejects_other_layouts_and_out_of_bounds() {
+        let good = ReadSyncQueue {
+            entries: vec![rs("a", 1)],
+        }
+        .encode()
+        .unwrap();
+        let mut v2 = good.to_vec();
+        v2[0] = V2;
+        assert!(matches!(
+            ReadSyncQueue::decode(&v2),
+            Err(CoreError::Decode(_))
+        ));
+        let mut trailing = good.to_vec();
+        trailing.push(0);
+        assert!(ReadSyncQueue::decode(&trailing).is_err());
+        assert!(ReadSyncQueue::decode(&[40, 0]).is_err(), "no M1 layout");
+        assert!(ReadSyncQueue::decode(&[]).is_err());
+        let long =
+            encode_tagged("t", V1, &vec![rs(&"x".repeat(MAX_READ_SYNC_AUTHOR + 1), 1)]).unwrap();
+        assert!(ReadSyncQueue::decode(&long).is_err());
+        let empty_author = encode_tagged("t", V1, &vec![rs("", 1)]).unwrap();
+        assert!(ReadSyncQueue::decode(&empty_author).is_err());
+        let many: Vec<_> = (0..=MAX_PENDING_READ_SYNCS as u64)
+            .map(|i| rs("a", i))
+            .collect();
+        assert!(ReadSyncQueue::decode(&encode_tagged("t", V1, &many).unwrap()).is_err());
+    }
+
+    #[test]
+    fn read_sync_queue_push_dedups_caps_and_drops_oldest() {
+        let mut q = ReadSyncQueue::default();
+        q.push([rs("a", 1), rs("a", 1), rs("", 2), rs(&"x".repeat(65), 3)]);
+        assert_eq!(q.entries, vec![rs("a", 1)]);
+        q.push((2..=MAX_PENDING_READ_SYNCS as u64 + 1).map(|i| rs("a", i)));
+        assert_eq!(q.entries.len(), MAX_PENDING_READ_SYNCS);
+        assert_eq!(q.entries[0], rs("a", 2), "the oldest went");
+        assert_eq!(
+            q.entries.last(),
+            Some(&rs("a", MAX_PENDING_READ_SYNCS as u64 + 1))
+        );
+        q.remove(&[rs("a", 2), rs("zz", 9)]);
+        assert_eq!(q.entries[0], rs("a", 3));
+    }
+
+    #[test]
+    fn read_sync_entry_debug_redacts_author() {
+        let d = format!("{:?}", rs("PNI:secret", 7));
+        assert!(!d.contains("secret"));
+        assert!(d.contains('7'));
     }
 }

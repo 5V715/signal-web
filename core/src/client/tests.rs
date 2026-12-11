@@ -101,6 +101,9 @@ struct World {
     /// When set, `GET /v1/keepalive` answers 200 with this
     /// `X-Signal-Timestamp` (Signal-Server stamps every response).
     keepalive_ts: Cell<Option<u64>>,
+    /// While set, `GET /v2/keys/<our own account>/*` answers 500 (a read
+    /// sync to our own devices fails).
+    fail_own_keys: Cell<bool>,
 }
 
 impl World {
@@ -247,6 +250,7 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
             let sid = &p["/v2/keys/".len()..p.len() - 2];
             (200, w.recipients.borrow()[sid].clone())
         }
+        ("GET", p) if p.starts_with("/v2/keys/") && w.fail_own_keys.get() => (500, json!({})),
         // Our own account: no other device registered.
         ("GET", p) if p.starts_with("/v2/keys/") => (
             200,
@@ -4175,7 +4179,16 @@ fn mark_conversation_read_commits_once_and_syncs_own_devices() {
 
     pool.run_until(client.mark_conversation_read(&peer))
         .unwrap();
-    assert_eq!(e.backend.flushes.get(), flushes + 1, "one commit");
+    assert_eq!(
+        e.backend.flushes.get(),
+        flushes + 1,
+        "one commit: the read marks and the queued read syncs"
+    );
+    // The connection's read sync worker sends them, then empties the queue
+    // (one more commit).
+    pool.run_until_stalled();
+    assert_eq!(e.backend.flushes.get(), flushes + 2);
+    assert!(read_syncs(&mut pool, &client).is_empty());
     let msgs: Value = serde_json::from_str(
         &pool
             .run_until(client.messages(&peer, u64::MAX, 10))
@@ -4229,9 +4242,127 @@ fn mark_conversation_read_commits_once_and_syncs_own_devices() {
     events.borrow_mut().clear();
     pool.run_until(client.mark_conversation_read(&peer))
         .unwrap();
-    assert_eq!(e.backend.flushes.get(), flushes + 1);
+    pool.run_until_stalled();
+    assert_eq!(e.backend.flushes.get(), flushes + 2);
     assert_eq!(w.requests_to("GET", &own_keys).len(), key_fetches + 1);
     assert!(events.borrow().is_empty());
+    pool.run_until(client.lock());
+}
+
+/// The read syncs still queued in the vault (`client/read-sync`).
+fn read_syncs(pool: &mut LocalPool, client: &C) -> Vec<ReadSyncEntry> {
+    let store = client.store().unwrap();
+    pool.run_until(store.get_with(NS, K_READ_SYNC, ReadSyncQueue::decode))
+        .unwrap()
+        .unwrap_or_default()
+        .entries
+}
+
+#[test]
+fn failed_read_sync_is_retried_with_backoff_until_sent() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let (peer, ids) = put_unread(&mut pool, &client, 2);
+    let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    let fetches = || w.requests_to("GET", &own_keys).len();
+    w.fail_own_keys.set(true);
+    let before = fetches();
+
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 1, "tried at once");
+    let queued: Vec<(String, u64)> = read_syncs(&mut pool, &client)
+        .into_iter()
+        .map(|r| (r.author, r.ts))
+        .collect();
+    let want: Vec<(String, u64)> = ids
+        .iter()
+        .map(|id| {
+            let (author, ts) = id.rsplit_once('.').unwrap();
+            (author.to_string(), ts.parse().unwrap())
+        })
+        .collect();
+    assert_eq!(queued, want, "kept for a retry");
+
+    // Not before the backoff, then again after 5 s, 10 s.
+    e.clock.advance(READ_SYNC_RETRY_MIN_MS - 1);
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 1);
+    e.clock.advance(1);
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 2);
+    e.clock.advance(READ_SYNC_RETRY_MIN_MS);
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 2, "the delay doubled");
+    e.clock.advance(READ_SYNC_RETRY_MIN_MS);
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 3);
+    assert_eq!(read_syncs(&mut pool, &client).len(), 2);
+
+    // The server works again: the next retry sends and empties the queue,
+    // and nothing is sent after that.
+    w.fail_own_keys.set(false);
+    e.clock.advance(4 * READ_SYNC_RETRY_MIN_MS);
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 4);
+    assert!(read_syncs(&mut pool, &client).is_empty());
+    e.clock.advance(READ_SYNC_RETRY_MAX_MS);
+    pool.run_until_stalled();
+    assert_eq!(fetches(), before + 4);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn read_syncs_queued_offline_go_out_once_connected() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    // No connection yet: the sync waits in the vault.
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    pool.run_until_stalled();
+    assert_eq!(read_syncs(&mut pool, &client).len(), 1);
+    // The link's sync requests count as sent: only the read sync goes to
+    // our own devices.
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            store.put(NS, K_SYNC_PENDING, &false).await.unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    let before = w.requests_to("GET", &own_keys).len();
+
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(w.requests_to("GET", &own_keys).len(), before + 1);
+    assert!(read_syncs(&mut pool, &client).is_empty());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn unreadable_read_sync_queue_does_not_block_marking_read() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            store.put_encoded(NS, K_READ_SYNC, &[9, 0]).await.unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    assert_eq!(read_syncs(&mut pool, &client).len(), 1, "replaced");
     pool.run_until(client.lock());
 }
 

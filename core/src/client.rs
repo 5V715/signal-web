@@ -181,13 +181,14 @@ use crate::kept::{
 };
 use crate::model::{
     AttachmentRef, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
-    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView, ThemeMode, ThemeRecord,
+    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView, ReadSyncEntry, ReadSyncQueue, ThemeMode,
+    ThemeRecord,
 };
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
 use crate::receive::{
     Receiver, find_message, get_conversation, list_messages, list_titled_conversations, titled,
 };
-use crate::send::{Requester, Sender};
+use crate::send::{MAX_READS_PER_SYNC, Requester, Sender};
 use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
 use async_trait::async_trait;
@@ -227,6 +228,13 @@ const QUEUE_EMPTY: &str = r#"{"type":"queueEmpty"}"#;
 pub(crate) const NS: &str = "client";
 pub(crate) const K_ACCOUNT: &str = "account";
 const K_SYNC_PENDING: &str = "sync-pending";
+/// Read syncs still to send ([`ReadSyncQueue`]).
+const K_READ_SYNC: &str = "read-sync";
+/// First retry of a failed read sync; doubles per failure up to
+/// [`READ_SYNC_RETRY_MAX_MS`]. A new connection, or newly queued reads,
+/// try at once.
+const READ_SYNC_RETRY_MIN_MS: u64 = 5_000;
+const READ_SYNC_RETRY_MAX_MS: u64 = 5 * 60_000;
 /// UI settings in the encrypted store (no secrets, but only ever in the vault).
 const NS_SETTINGS: &str = "settings";
 /// [`ThemeRecord`].
@@ -644,6 +652,9 @@ struct Session<B: KvBackend + Clone> {
     upload_locks: [futures::lock::Mutex<()>; 2],
     /// [`Event::KeepCapReached`] was emitted in this session.
     cap_noticed: Cell<bool>,
+    /// Serializes changes to the pending read syncs (`client/read-sync`):
+    /// from reading the record to its commit.
+    read_sync_lock: futures::lock::Mutex<()>,
 }
 
 impl<B: KvBackend + Clone> Session<B> {
@@ -698,6 +709,7 @@ impl<B: KvBackend + Clone> Session<B> {
             sender,
             upload_locks: Default::default(),
             cap_noticed: Cell::new(false),
+            read_sync_lock: futures::lock::Mutex::new(()),
         })
     }
 
@@ -1085,6 +1097,8 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     history_halt: RefCell<Rc<Signal>>,
     /// Established chat connections (a paused history job waits for one).
     connections: Pulse,
+    /// Bumped when read syncs were queued: the read sync worker tries at once.
+    read_sync_wake: Pulse,
     /// Signal server time from the chat connection (history import expiry
     /// now; the timer sweep later).
     server_offset_ms: Rc<ServerTime>,
@@ -1234,6 +1248,32 @@ impl Drop for FireOnDrop {
     }
 }
 
+/// The pending read syncs; none stored: empty. A record that does not
+/// decode is dropped (read as empty, replaced by the next write): those
+/// syncs are lost, the reads themselves are not.
+async fn load_read_syncs<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<ReadSyncQueue, CoreError> {
+    match store.get_with(NS, K_READ_SYNC, ReadSyncQueue::decode).await {
+        Ok(q) => Ok(q.unwrap_or_default()),
+        Err(CoreError::Decode(_)) => Ok(ReadSyncQueue::default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Stage `q` as the pending read syncs (deleted when empty); the caller
+/// commits.
+async fn store_read_syncs<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    q: &ReadSyncQueue,
+) -> Result<(), CoreError> {
+    if q.entries.is_empty() {
+        store.delete(NS, K_READ_SYNC).await
+    } else {
+        store.put_encoded(NS, K_READ_SYNC, &q.encode()?).await
+    }
+}
+
 fn emit(sink: &EventSink, e: &Event) {
     sink(serde_json::to_string(e).expect("events serialize"));
 }
@@ -1358,6 +1398,7 @@ where
             history_no_key: Cell::new(false),
             history_halt: RefCell::default(),
             connections: Pulse::default(),
+            read_sync_wake: Pulse::default(),
             server_offset_ms: Rc::default(),
             #[cfg(test)]
             roots: RefCell::new(None),
@@ -1908,9 +1949,13 @@ where
     /// to the `connect` sink. Then our own devices get a read sync
     /// ([`Sender::send_read_sync`]: author and sent timestamp of each), so
     /// the phone starts the same timers. No read receipt goes to the
-    /// senders. `Ok` also when nothing was unread. A failed read sync is
-    /// not an error: the messages stay read here (like a failed sync
-    /// transcript of a send).
+    /// senders. `Ok` also when nothing was unread. The read syncs are
+    /// queued in the vault (`client/read-sync`, [`ReadSyncQueue`]) in the
+    /// same commit as the read marks, and sent by the connection's read
+    /// sync worker, which retries failures with backoff and on every
+    /// reconnect until they went out (a repeated read sync is harmless:
+    /// Signal's read syncs are idempotent). A failed read sync is not an
+    /// error here: the messages stay read.
     pub async fn mark_conversation_read(&self, conv_id: &str) -> Result<(), CoreError> {
         let session = self.session()?;
         let local_now = self.inner.clock.now_ms();
@@ -1922,14 +1967,24 @@ where
         if events.is_empty() {
             return Ok(());
         }
-        session.receiver.commit().await?;
+        {
+            let _queue = session.read_sync_lock.lock().await;
+            let mut q = load_read_syncs(&session.store).await?;
+            // Only ACI authors get a read sync (`send_read_sync` skips others).
+            q.push(reads.into_iter().filter_map(|(author, ts)| {
+                Aci::parse_from_service_id_string(&author)?;
+                Some(ReadSyncEntry { author, ts })
+            }));
+            store_read_syncs(&session.store, &q).await?;
+            session.receiver.commit().await?;
+        }
         let sink = self.inner.sink.borrow().clone();
         if let Some(sink) = sink {
             for e in &events {
                 emit(&sink, e);
             }
         }
-        let _ = session.sender.send_read_sync(&reads, local_now).await;
+        self.inner.read_sync_wake.bump();
         Ok(())
     }
 
@@ -2845,6 +2900,62 @@ where
         }
     }
 
+    /// Send the queued read syncs while the connection is up (`ended` not
+    /// fired): at once when it starts and whenever reads are queued; after
+    /// a failure again after [`READ_SYNC_RETRY_MIN_MS`], doubling up to
+    /// [`READ_SYNC_RETRY_MAX_MS`].
+    async fn read_sync_worker(&self, s: &Session<B>, ended: &Signal) {
+        let mut failures = 0u32;
+        loop {
+            let seen = self.read_sync_wake.count();
+            // Reads queued while this ran bumped the wake: tried again at once.
+            let retry_ms = match self.flush_read_syncs(s).await {
+                Ok(()) => {
+                    failures = 0;
+                    None
+                }
+                Err(_) => {
+                    let ms =
+                        (READ_SYNC_RETRY_MIN_MS << failures.min(10)).min(READ_SYNC_RETRY_MAX_MS);
+                    failures = failures.saturating_add(1);
+                    Some(ms)
+                }
+            };
+            let woken = self.read_sync_wake.after(seen);
+            let later = async {
+                match retry_ms {
+                    Some(ms) => self.clock.sleep_ms(ms).await,
+                    None => futures::future::pending::<()>().await,
+                }
+            };
+            pin_mut!(woken, later);
+            if unless_stopped(select(woken, later), ended).await.is_none() {
+                return;
+            }
+        }
+    }
+
+    /// Send the queued read syncs, [`MAX_READS_PER_SYNC`] per message, oldest
+    /// first; each sent chunk leaves the queue (committed). Stops at the
+    /// first failure (its entries stay queued).
+    async fn flush_read_syncs(&self, s: &Session<B>) -> Result<(), CoreError> {
+        let pending = {
+            let _queue = s.read_sync_lock.lock().await;
+            load_read_syncs(&s.store).await?.entries
+        };
+        for chunk in pending.chunks(MAX_READS_PER_SYNC) {
+            let reads: Vec<(String, u64)> =
+                chunk.iter().map(|e| (e.author.clone(), e.ts)).collect();
+            s.sender.send_read_sync(&reads, self.clock.now_ms()).await?;
+            let _queue = s.read_sync_lock.lock().await;
+            let mut q = load_read_syncs(&s.store).await?;
+            q.remove(chunk);
+            store_read_syncs(&s.store, &q).await?;
+            s.receiver.commit().await?;
+        }
+        Ok(())
+    }
+
     /// Count one conversation update not shown for a read failure
     /// ([`Client::title_read_failures`]).
     fn count_title_failure(&self) {
@@ -2854,13 +2965,16 @@ where
 
     /// Emit [`Event::ConversationUpdated`] (titled) for each conversation an
     /// import batch touched that exists, then one [`Event::HistoryImported`]
-    /// naming them. Called after the batch's commit.
+    /// naming them. Called after the batch's commit. All are read first and
+    /// then emitted back to back (no await in between), so the UI sees the
+    /// batch's updates together and can post them as one.
     async fn report_imported(&self, store: &EncryptedStore<B>, touched: &[String]) {
         let sink = self.sink.borrow().clone();
         let Some(sink) = sink else {
             return;
         };
         let mut shown = Vec::with_capacity(touched.len());
+        let mut updated = Vec::with_capacity(touched.len());
         for id in touched {
             // Missing (a contact without a chat): nothing to show. A record
             // that cannot be read (the conversation or its name record):
@@ -2872,11 +2986,14 @@ where
             };
             match c {
                 Ok(c) => {
-                    emit(&sink, &Event::ConversationUpdated { conversation: c });
+                    updated.push(c);
                     shown.push(id.clone());
                 }
                 Err(_) => self.count_title_failure(),
             }
+        }
+        for conversation in updated {
+            emit(&sink, &Event::ConversationUpdated { conversation });
         }
         if !shown.is_empty() {
             emit(&sink, &Event::HistoryImported { conv_ids: shown });
@@ -3375,7 +3492,7 @@ where
         let served = Signal::default();
         let (wake_tx, wake_rx) = mpsc::unbounded();
         let tasks = async {
-            futures::future::join4(
+            futures::future::join5(
                 self.after_connect(s, &chat),
                 async {
                     self.serve(s, &chat, incoming, sink, wake_tx).await;
@@ -3383,6 +3500,7 @@ where
                 },
                 self.keep_worker(s, wake_rx, sink, &served),
                 self.sweeper(s, &served),
+                self.read_sync_worker(s, &served),
             )
             .await;
             finished.fire();
