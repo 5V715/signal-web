@@ -105,6 +105,8 @@ struct World {
     /// (500: a network error; 404: a protocol error) and a read sync to our
     /// own devices fails.
     own_keys_status: Cell<Option<u16>>,
+    /// The next this many own-key fetches answer this status (then normal).
+    own_keys_fail_next: Cell<(u16, usize)>,
 }
 
 impl World {
@@ -253,6 +255,11 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
         }
         ("GET", p) if p.starts_with("/v2/keys/") && w.own_keys_status.get().is_some() => {
             (w.own_keys_status.get().unwrap(), json!({}))
+        }
+        ("GET", p) if p.starts_with("/v2/keys/") && w.own_keys_fail_next.get().1 > 0 => {
+            let (status, n) = w.own_keys_fail_next.get();
+            w.own_keys_fail_next.set((status, n - 1));
+            (status, json!({}))
         }
         // Our own account: no other device registered.
         ("GET", p) if p.starts_with("/v2/keys/") => (
@@ -4377,6 +4384,66 @@ fn read_sync_chunk_failing_otherwise_is_dropped_after_five_tries_network_never()
     }
     assert_eq!(read_syncs(&mut pool, &client).len(), 1);
     assert_eq!(client.read_syncs_given_up(), 2);
+    w.own_keys_status.set(None);
+    e.clock.advance(READ_SYNC_RETRY_MAX_MS);
+    pool.run_until_stalled();
+    assert!(read_syncs(&mut pool, &client).is_empty());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn read_sync_chunk_refused_with_4xx_is_dropped_after_five_tries_429_never() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    let fetches = || w.requests_to("GET", &own_keys).len();
+    let step = |pool: &mut LocalPool, n: u32| {
+        e.clock.advance(READ_SYNC_RETRY_MIN_MS << (n - 1));
+        pool.run_until_stalled();
+    };
+
+    // 403 (mapped to a network error by the send path, but permanent):
+    // two chunks queued; the first is refused five times, dropped and
+    // counted, and the second goes out right after.
+    let n_reads = MAX_READS_PER_SYNC as u32 + 1;
+    let (peer, _) = put_unread(&mut pool, &client, n_reads);
+    w.own_keys_fail_next
+        .set((403, READ_SYNC_MAX_ATTEMPTS as usize));
+    let before = fetches();
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    pool.run_until_stalled();
+    for n in 1..READ_SYNC_MAX_ATTEMPTS {
+        assert_eq!(
+            read_syncs(&mut pool, &client).len(),
+            n_reads as usize,
+            "kept after {n} tries"
+        );
+        step(&mut pool, n);
+    }
+    assert_eq!(client.read_syncs_given_up(), MAX_READS_PER_SYNC as u64);
+    assert_eq!(
+        fetches(),
+        before + READ_SYNC_MAX_ATTEMPTS as usize + 1,
+        "the next chunk was sent at once"
+    );
+    assert!(read_syncs(&mut pool, &client).is_empty());
+
+    // 429 (rate limited): never dropped.
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    w.own_keys_status.set(Some(429));
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    pool.run_until_stalled();
+    for n in 1..=READ_SYNC_MAX_ATTEMPTS + 2 {
+        step(&mut pool, n);
+    }
+    assert_eq!(read_syncs(&mut pool, &client).len(), 1);
+    assert_eq!(client.read_syncs_given_up(), MAX_READS_PER_SYNC as u64);
     w.own_keys_status.set(None);
     e.clock.advance(READ_SYNC_RETRY_MAX_MS);
     pool.run_until_stalled();

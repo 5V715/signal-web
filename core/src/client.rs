@@ -235,8 +235,9 @@ const K_READ_SYNC: &str = "read-sync";
 /// try at once.
 const READ_SYNC_RETRY_MIN_MS: u64 = 5_000;
 const READ_SYNC_RETRY_MAX_MS: u64 = 5 * 60_000;
-/// Failures in a row (other than network or storage errors) after which a
-/// chunk of read syncs is dropped ([`Client::read_syncs_given_up`]).
+/// Permanent failures in a row (HTTP 4xx other than 408/429, or errors
+/// other than network or storage errors) after which a chunk of read syncs
+/// is dropped ([`Client::read_syncs_given_up`]).
 const READ_SYNC_MAX_ATTEMPTS: u32 = 5;
 /// UI settings in the encrypted store (no secrets, but only ever in the vault).
 const NS_SETTINGS: &str = "settings";
@@ -1678,8 +1679,9 @@ where
     }
 
     /// Read syncs dropped in this client's lifetime after their message
-    /// failed [`READ_SYNC_MAX_ATTEMPTS`] times in a row with an error that
-    /// is neither a network nor a storage error. Content-free.
+    /// failed [`READ_SYNC_MAX_ATTEMPTS`] times in a row permanently (an HTTP
+    /// 4xx other than 408/429, or an error that is neither a network nor a
+    /// storage error). Content-free.
     pub fn read_syncs_given_up(&self) -> u64 {
         self.inner.read_syncs_given_up.get()
     }
@@ -2973,8 +2975,10 @@ where
     /// Send the queued read syncs, [`MAX_READS_PER_SYNC`] per message, oldest
     /// first; each sent chunk leaves the queue (committed). Stops at the
     /// first failure (its entries stay queued). A chunk that failed
-    /// [`READ_SYNC_MAX_ATTEMPTS`] times in a row with anything but a network
-    /// or storage error (which can pass) is dropped and counted
+    /// [`READ_SYNC_MAX_ATTEMPTS`] times in a row permanently (an HTTP 4xx
+    /// other than 408/429, or an error that is neither a network nor a
+    /// storage error; see [`crate::send::ReadSyncFailure::is_permanent`]) is
+    /// dropped and counted
     /// ([`Client::read_syncs_given_up`]), so it cannot block the queue;
     /// `head` tracks the failing chunk (its first entry, failures so far).
     async fn flush_read_syncs(
@@ -2989,10 +2993,15 @@ where
         for chunk in pending.chunks(MAX_READS_PER_SYNC) {
             let reads: Vec<(String, u64)> =
                 chunk.iter().map(|e| (e.author.clone(), e.ts)).collect();
-            match s.sender.send_read_sync(&reads, self.clock.now_ms()).await {
+            match s
+                .sender
+                .send_read_sync_reporting(&reads, self.clock.now_ms())
+                .await
+            {
                 Ok(()) => *head = None,
-                Err(e @ (CoreError::Network(_) | CoreError::Storage(_))) => return Err(e),
-                Err(e) => {
+                Err(f) if !f.is_permanent() => return Err(f.error),
+                Err(f) => {
+                    let e = f.error;
                     let first = &chunk[0];
                     let n = match head.take() {
                         Some((f, n)) if &f == first => n + 1,

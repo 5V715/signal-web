@@ -289,6 +289,33 @@ pub struct Sender<B: KvBackend + Clone, R: Requester> {
     /// Signal server time: disappearing timers of sent messages start at
     /// send time by it (unknown: at the next sweep).
     server_time: Rc<ServerTime>,
+    /// HTTP status of the last unexpected answer (a send or pre-key fetch
+    /// mapped to [`CoreError::Network`]). Content-free; read by
+    /// [`Self::send_read_sync_reporting`] under the ACI lock, which every
+    /// send holds, so it belongs to that send.
+    last_http_status: Cell<Option<u16>>,
+}
+
+/// A failed [`Sender::send_read_sync_reporting`]: the error, and the HTTP
+/// status behind it when it was an unexpected server answer (the error
+/// itself says only "network" for those).
+#[derive(Debug)]
+pub struct ReadSyncFailure {
+    pub error: CoreError,
+    pub http_status: Option<u16>,
+}
+
+impl ReadSyncFailure {
+    /// Whether trying again cannot help: an HTTP 4xx other than 408
+    /// (timeout) and 429 (rate limit), or any error that is neither a
+    /// network nor a storage error (those can pass).
+    pub fn is_permanent(&self) -> bool {
+        match self.http_status {
+            Some(s) if (400..500).contains(&s) => s != 408 && s != 429,
+            Some(_) => false,
+            None => !matches!(self.error, CoreError::Network(_) | CoreError::Storage(_)),
+        }
+    }
 }
 
 impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
@@ -311,6 +338,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             profile_key,
             last_ts: Cell::new(0),
             server_time: Rc::default(),
+            last_http_status: Cell::new(None),
         })
     }
 
@@ -500,6 +528,23 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         reads: &[(String, u64)],
         now_ms: u64,
     ) -> Result<(), CoreError> {
+        self.send_read_sync_reporting(reads, now_ms)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    /// [`Self::send_read_sync`], with the HTTP status of an unexpected
+    /// server answer kept apart ([`ReadSyncFailure`]) so the read sync
+    /// queue can tell a permanent refusal from a passing failure.
+    pub async fn send_read_sync_reporting(
+        &self,
+        reads: &[(String, u64)],
+        now_ms: u64,
+    ) -> Result<(), ReadSyncFailure> {
+        let fail = |error| ReadSyncFailure {
+            error,
+            http_status: None,
+        };
         let entries: Vec<sp::sync_message::Read> = reads
             .iter()
             .filter_map(|(author, ts)| {
@@ -524,12 +569,20 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             };
             let _guard = self.receiver.aci_lock().lock().await;
             if self.receiver.is_wiped() {
-                return Err(CoreError::Storage("store wiped (unlinked)".into()));
+                return Err(fail(CoreError::Storage("store wiped (unlinked)".into())));
             }
             let ts = now_ms.max(self.last_ts.get() + 1);
             self.last_ts.set(ts);
             let own = self.our_name();
-            self.send_to(&own, &content, ts, now_ms, true).await?;
+            // Set only by this send while the ACI lock is held.
+            self.last_http_status.set(None);
+            if let Err(error) = self.send_to(&own, &content, ts, now_ms, true).await {
+                let http_status = match error {
+                    CoreError::Network(_) => self.last_http_status.get(),
+                    _ => None,
+                };
+                return Err(ReadSyncFailure { error, http_status });
+            }
         }
         Ok(())
     }
@@ -596,7 +649,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                         resp.status
                     )));
                 }
-                s => return Err(CoreError::Network(format!("send failed: HTTP {s}"))),
+                s => {
+                    self.last_http_status.set(Some(s));
+                    return Err(CoreError::Network(format!("send failed: HTTP {s}")));
+                }
             }
         }
         unreachable!("loop returns on both attempts")
@@ -644,6 +700,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             404 if device.is_some() => return Ok(()),
             404 => return Err(perr("recipient not found")),
             s => {
+                self.last_http_status.set(Some(s));
                 return Err(CoreError::Network(format!(
                     "pre-key fetch failed: HTTP {s}"
                 )));

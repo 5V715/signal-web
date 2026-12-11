@@ -1058,3 +1058,19 @@ fn read_sync_without_reads_sends_nothing() {
         assert!(us.server.accepted().is_empty());
     });
 }
+
+#[test]
+fn read_sync_failure_is_permanent_only_for_refusals() {
+    use crate::send::ReadSyncFailure;
+    let f = |error: CoreError, http_status| ReadSyncFailure { error, http_status };
+    let net = || CoreError::Network("x".into());
+    for s in [400, 401, 403, 404, 413, 499] {
+        assert!(f(net(), Some(s)).is_permanent(), "{s}");
+    }
+    for s in [408, 429, 500, 503] {
+        assert!(!f(net(), Some(s)).is_permanent(), "{s}");
+    }
+    assert!(!f(net(), None).is_permanent());
+    assert!(!f(CoreError::Storage("x".into()), None).is_permanent());
+    assert!(f(CoreError::Protocol("x".into()), None).is_permanent());
+}
