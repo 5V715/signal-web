@@ -467,10 +467,18 @@ export function mediaPickDays(t: MediaTable, days: number): MediaPick {
 /**
  * Size moved to `size` bytes: the days snap to the furthest day whose cumulative total
  * is at most `size`, and the size shown (and sent) is exactly that total. Below the
- * newest day's total nothing fits: day 1, 0 bytes, `tooSmall`.
+ * newest day's total nothing fits: day 1, 0 bytes, `tooSmall`. At or above the
+ * remaining cap, when the whole window does not fit in it: the capped pick (the first
+ * day whose total exceeds the cap, maxBytes = the cap), as the days slider gives it.
  */
 export function mediaPickSize(t: MediaTable, size: number): MediaPick {
   const { count, bytes } = mediaCumulative(t);
+  const cap = t.remainingCapBytes;
+  if (size >= cap && (bytes[t.days.length] ?? 0) > cap) {
+    let c = 1;
+    while (c < t.days.length && (bytes[c] ?? 0) <= cap) c++;
+    return { days: c, count: count[c] ?? 0, periodBytes: bytes[c] ?? 0, maxBytes: cap, capped: true, tooSmall: false };
+  }
   let d = 0;
   for (let i = 1; i <= t.days.length; i++) if ((bytes[i] ?? 0) <= size) d = i;
   if (d === 0) {
@@ -532,8 +540,8 @@ export function mediaWindowText(maxDays: number): string {
 }
 
 /** The note when the remaining storage cap cuts the period's total down. */
-export function mediaCapText(): string {
-  return `Limited by the ${formatSize(KEPT_CAP_BYTES)} storage cap`;
+export function mediaCapText(remainingBytes: number): string {
+  return `Limited by the storage cap (${formatSize(remainingBytes)} of ${formatSize(KEPT_CAP_BYTES)} left)`;
 }
 
 /** The days slider's label: "Last N days". */

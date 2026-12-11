@@ -72,6 +72,13 @@ back (days) or how much (size), seeing what that means before starting.
    entry, progress and Stop. Strict parsers for the new messages; texts through the existing
    escaping; decimal bytes rule.
 
+## Implementation calls
+
+- **Settings entry point** (implementation call, Task 3): there is no separate settings
+  screen, so the "in settings at any time" entry is a "Media" button in the chat-list
+  header next to Theme/Reset/Lock (aria-label "Load media from your history"). It opens
+  the same dialog as the card after the history import.
+
 ## Left to the builder
 
 Backfill mechanics and batch size; exact slider step behaviour; layout within the existing style.

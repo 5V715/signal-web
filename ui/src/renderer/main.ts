@@ -713,6 +713,13 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   }
   let mediaDialog: MediaDialog | null = null;
   let mediaTimer: number | null = null;
+  /** A mediaBacklog request was sent and its answer has not arrived (retries wait for it). */
+  let backlogInFlight = false;
+
+  function askBacklog(): void {
+    backlogInFlight = true;
+    send({ t: "mediaBacklog" });
+  }
 
   function stopMediaTimer(): void {
     if (mediaTimer !== null) win.clearInterval?.(mediaTimer);
@@ -727,8 +734,10 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       stopMediaTimer();
       return;
     }
+    // Only one counted retry per answer: a request still in flight is not asked again.
+    if (backlogInFlight) return;
     d.retries++;
-    send({ t: "mediaBacklog" });
+    askBacklog();
     if (d.retries >= MEDIA_RETRIES) {
       stopMediaTimer();
       renderMediaDialog();
@@ -786,7 +795,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     mediaDialog = { phase: "counting", node: overlay, body, load, table: null, pick: null, backfill: null, note: null, retries: 0 };
     renderMediaDialog();
     notNow.focus?.();
-    send({ t: "mediaBacklog" });
+    askBacklog();
   }
 
   /** Close the dialog; `refocus`: the user closed it (focus back to the settings entry). */
@@ -911,7 +920,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       d.sizeOut.textContent = formatSize(p.maxBytes);
       d.days?.setAttribute("aria-valuetext", `${mediaDaysLabel(p.days)}: ${mediaPeriodText(p)}`);
       d.size?.setAttribute("aria-valuetext", formatSize(p.maxBytes));
-      const cap = p.capped ? mediaCapText() : p.tooSmall ? MEDIA_TEXT.tooSmall : "";
+      const cap = p.capped ? mediaCapText(d.table?.remainingCapBytes ?? 0) : p.tooSmall ? MEDIA_TEXT.tooSmall : "";
       d.capNote.textContent = cap;
       d.capNote.hidden = cap === "";
     }
@@ -1290,6 +1299,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     st.mediaStopping = false;
     st.mediaNote = null;
     st.mediaStopped = false;
+    backlogInFlight = false;
     stopCountdown();
     st.linkStatus = "idle";
     st.connection = "connecting";
@@ -1299,6 +1309,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
 
   function show(screen: Screen): void {
     closeMediaDialog(false);
+    // The shell forgets requests in flight off the chats screen.
+    if (screen !== "chats") backlogInFlight = false;
     revokeAll();
     tileEls.clear();
     st.screen = screen;
@@ -1499,6 +1511,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         if (u.state === "online") retryMediaBacklog();
         return;
       case "mediaBacklog": {
+        backlogInFlight = false;
         const d = mediaDialog;
         if (!d || (d.phase !== "counting" && d.phase !== "backfill" && d.phase !== "waiting")) return;
         if (u.status === "waiting") {
