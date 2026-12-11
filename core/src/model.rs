@@ -55,7 +55,8 @@ pub enum ConversationKind {
     Group,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `Debug` redacts the title (a name or phone number).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Conversation {
     /// Direct: the peer's ACI service id string. Group (M1): `g:` + hex of
@@ -226,20 +227,86 @@ impl fmt::Debug for AttachmentRef {
             .field("integrity", &self.integrity)
             .field("size", &self.size)
             .field("content_type", &self.content_type)
-            .field("file_name", &self.file_name)
+            .field("file_name", &presence(&self.file_name))
             .field("width", &self.width)
             .field("height", &self.height)
-            .field("blur_hash", &self.blur_hash)
-            .field("caption", &self.caption)
+            .field("blur_hash", &presence(&self.blur_hash))
+            .field("caption", &presence(&self.caption))
             .field("upload_ts", &self.upload_ts)
             .field("flags", &self.flags)
             .finish()
     }
 }
 
+impl fmt::Debug for Conversation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Conversation")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("title", &"<redacted>")
+            .field("last_ts", &self.last_ts)
+            .field("unread", &self.unread)
+            .field("auto_keep", &self.auto_keep)
+            .field("expire_timer_s", &self.expire_timer_s)
+            .field("expire_timer_version", &self.expire_timer_version)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Message")
+            .field("id", &self.id)
+            .field("conv_id", &self.conv_id)
+            .field("sender", &self.sender)
+            .field("ts", &self.ts)
+            .field("body", &"<redacted>")
+            .field("outgoing", &self.outgoing)
+            .field("status", &self.status)
+            .field("received_ts", &self.received_ts)
+            .field("attachments", &self.attachments)
+            .field("expires_in_ms", &self.expires_in_ms)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl fmt::Debug for AttachmentView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttachmentView")
+            .field("index", &self.index)
+            .field("content_type", &self.content_type)
+            .field("file_name", &presence(&self.file_name))
+            .field("size", &self.size)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("blur_hash", &presence(&self.blur_hash))
+            .field("caption", &presence(&self.caption))
+            .field("kept", &self.kept)
+            .finish()
+    }
+}
+
+impl fmt::Debug for MessageView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageView")
+            .field("id", &self.id)
+            .field("conv_id", &self.conv_id)
+            .field("sender", &self.sender)
+            .field("ts", &self.ts)
+            .field("body", &"<redacted>")
+            .field("outgoing", &self.outgoing)
+            .field("status", &self.status)
+            .field("attachments", &self.attachments)
+            .finish()
+    }
+}
+
 /// A stored message. Persisted only, through [`encode_message`]; the UI gets
 /// a [`MessageView`]. No `Serialize` on purpose (see the module docs).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+/// `Debug` redacts the body (and the attachments' names, captions and
+/// blur hashes, see [`AttachmentRef`]).
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct Message {
     /// `<author service id>.<sent timestamp>` (Signal identifies messages by
     /// author and sent timestamp; receipts and read syncs reference them so).
@@ -267,7 +334,8 @@ pub struct Message {
 
 /// What the UI sees of an attachment: preview metadata, no key, digest or
 /// CDN location. `index` is its position in [`Message::attachments`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `Debug` redacts file name, caption and blur hash.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentView {
     pub index: u32,
@@ -285,8 +353,8 @@ pub struct AttachmentView {
 }
 
 /// A [`Message`] as the UI sees it (JSON, camelCase): the M1 fields plus
-/// attachment views.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// attachment views. `Debug` redacts the body.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageView {
     pub id: String,
@@ -1950,6 +2018,53 @@ mod tests {
         assert!(dbg.contains("key: \"<redacted>\""), "{dbg}");
         for secret in ["cdnkeyvalue", "987654321", "digest: ["] {
             assert!(!dbg.contains(secret), "{secret} in {dbg}");
+        }
+    }
+
+    #[test]
+    fn content_debug_is_redacted() {
+        // Message (body, attachment file names, captions, blur hashes),
+        // its UI view, and Conversation (title: a name or phone number).
+        let mut m = message(vec![attachment(3)]);
+        m.body = "secret body".into();
+        let view = MessageView::from(&m);
+        let conv = Conversation {
+            id: "11111111-2222-4333-8444-555555555555".into(),
+            kind: ConversationKind::Direct,
+            title: "+4930123456 Secret Name".into(),
+            last_ts: 1,
+            unread: 2,
+            auto_keep: false,
+            expire_timer_s: Some(60),
+            expire_timer_version: 3,
+        };
+        let ev = Event::ConversationUpdated {
+            conversation: conv.clone(),
+        };
+        let added = Event::MessageAdded {
+            message: view.clone(),
+        };
+        let dbg = format!("{m:?} {m:#?} {view:?} {conv:?} {conv:#?} {ev:?} {added:?}");
+        for secret in [
+            "secret body",
+            "photo.jpg",
+            "look",
+            "LEHV6nWB2yk8",
+            "4930123456",
+            "Secret Name",
+        ] {
+            assert!(!dbg.contains(secret), "{secret} in {dbg}");
+        }
+        // Ids, kinds, counters and timers stay (they carry no content).
+        for kept in [
+            "11111111-2222-4333-8444-555555555555",
+            "unread: 2",
+            "expire_timer_s: Some(60)",
+            "expire_timer_version: 3",
+            "file_name: Some(\"<redacted>\")",
+            "content_type: \"image/jpeg\"",
+        ] {
+            assert!(dbg.contains(kept), "{kept} missing in {dbg}");
         }
     }
 
