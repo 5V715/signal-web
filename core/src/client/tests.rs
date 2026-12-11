@@ -414,6 +414,8 @@ struct TestBackend {
     /// A scan of a prefix overlapping this one fails (and is counted).
     forbid_scan: Rc<RefCell<Option<Vec<u8>>>>,
     forbidden_scans: Rc<Cell<usize>>,
+    /// Every `get` of this physical key fails (a storage outage).
+    fail_get: Rc<RefCell<Option<Vec<u8>>>>,
 }
 
 #[derive(Default)]
@@ -477,6 +479,9 @@ impl TestBackend {
 impl KvBackend for TestBackend {
     async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
         self.before(k).await;
+        if self.fail_get.borrow().as_deref() == Some(k) {
+            return Err(CoreError::Storage("injected outage".into()));
+        }
         self.inner.get(k).await
     }
     async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
@@ -2425,6 +2430,73 @@ fn set_auto_keep_updates_conversation_and_enqueue_wakes_the_queue() {
             .unwrap_err(),
         KeepFailure::NotFound
     );
+}
+
+/// Make every `get` of contact `aci`'s name record fail: write one and
+/// fail its physical key.
+fn fail_name_reads(pool: &mut LocalPool, e: &Env, client: &C, aci: &str) {
+    let store = client.store().unwrap();
+    let mut names = crate::model::ContactNames::default();
+    names.nickname_given = Some("Nick".into());
+    pool.run_until(crate::receive::put_contact(&store, aci, &names))
+        .unwrap();
+    let key = e
+        .backend
+        .ops
+        .borrow()
+        .iter()
+        .rev()
+        .find(|(op, _)| *op == "put")
+        .map(|(_, k)| k.clone())
+        .unwrap();
+    *e.backend.fail_get.borrow_mut() = Some(key);
+}
+
+#[test]
+fn set_auto_keep_committed_despite_title_outage_skips_only_the_event() {
+    let (mut pool, e) = env();
+    let (client, _ids, push, events) = auto_keep_setup(&mut pool, &e, KEPT_CAP_BYTES, &[]);
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 400, &[&sample(10, 1)]));
+    let conv = id.rsplit_once('.').unwrap().0.to_owned();
+    let c = crate::model::Conversation {
+        id: conv.clone(),
+        kind: crate::model::ConversationKind::Direct,
+        title: "x".into(),
+        last_ts: 400,
+        unread: 0,
+        auto_keep: false,
+        expire_timer_s: None,
+        expire_timer_version: 0,
+    };
+    pool.run_until(crate::receive::put_conversation(
+        &client.store().unwrap(),
+        &c,
+    ))
+    .unwrap();
+    fail_name_reads(&mut pool, &e, &client, &conv);
+    let before = events.borrow().len();
+    let flushes = e.backend.flushes.get();
+
+    // The change is committed and reported as done; only its event (which
+    // needs the title) is skipped.
+    pool.run_until(client.set_auto_keep(&conv, true)).unwrap();
+    assert!(e.backend.flushes.get() > flushes, "committed");
+    let store = client.store().unwrap();
+    let c = pool
+        .run_until(crate::receive::get_conversation(&store, &conv))
+        .unwrap()
+        .unwrap();
+    assert!(c.auto_keep);
+    assert!(
+        events.borrow()[before..]
+            .iter()
+            .all(|ev| ev["type"] != "conversationUpdated"),
+        "{:?}",
+        &events.borrow()[before..]
+    );
+    pool.run_until(client.lock());
 }
 
 #[test]

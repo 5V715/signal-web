@@ -1789,16 +1789,15 @@ where
             .await
             .map_err(|_| KeepFailure::Network)?;
         // The title the UI sees; reading it cannot undo the committed change.
-        // A storage failure reading the name record is reported (the change
-        // is committed; repeating the call is harmless).
+        // If its name record cannot be read (a storage failure), the change
+        // stands and is reported as done; only the event is skipped (never
+        // a fallback title).
         let conv = match self.store() {
-            Ok(store) => titled(&store, conv)
-                .await
-                .map_err(|_| KeepFailure::Network)?,
-            Err(_) => conv,
+            Ok(store) => titled(&store, conv).await.ok(),
+            Err(_) => Some(conv),
         };
         let sink = self.inner.sink.borrow().clone();
-        if let Some(sink) = sink {
+        if let (Some(sink), Some(conv)) = (sink, conv) {
             emit(&sink, &Event::ConversationUpdated { conversation: conv });
         }
         Ok(())
