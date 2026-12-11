@@ -4452,6 +4452,117 @@ fn read_sync_chunk_refused_with_4xx_is_dropped_after_five_tries_429_never() {
 }
 
 #[test]
+fn unreadable_read_sync_queue_leaves_no_read_marks_for_the_next_commit() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (peer, ids) = put_unread(&mut pool, &client, 1);
+    let store = client.store().unwrap();
+    let key = store.physical_key_for_test(NS, K_READ_SYNC);
+    *e.backend.fail_get.borrow_mut() = Some(key);
+    assert!(
+        pool.run_until(client.mark_conversation_read(&peer))
+            .is_err()
+    );
+    *e.backend.fail_get.borrow_mut() = None;
+    // The next commit (any writer) must not make read marks durable that
+    // have no read sync queued.
+    let session = client.session().unwrap();
+    pool.run_until(session.receiver.commit()).unwrap();
+    let m = pool
+        .run_until(crate::receive::get_message(&store, &peer, &ids[0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.status, crate::model::MessageStatus::Received);
+    assert!(read_syncs(&mut pool, &client).is_empty());
+    drop((store, session));
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn read_sync_queue_never_lands_in_a_wiped_store() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    let store = client.store().unwrap();
+    let key = store.physical_key_for_test(NS, K_READ_SYNC);
+    // Hold the queue's write (its 2nd access, after the read).
+    *e.backend.gate.watch.borrow_mut() = Some((key.clone(), 1));
+    let result = Rc::new(RefCell::new(None));
+    let (c2, p2, r2) = (client.clone(), peer.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.mark_conversation_read(&p2).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get());
+    // An unlink wipes the store meanwhile.
+    let session = client.session().unwrap();
+    let s2 = session.clone();
+    pool.spawner()
+        .spawn_local(async move { s2.receiver.wipe().await.unwrap() })
+        .unwrap();
+    pool.run_until_stalled();
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    assert!(result.borrow_mut().take().is_some());
+    assert!(
+        pool.run_until(e.backend.inner.get(&key)).unwrap().is_none(),
+        "no orphan read sync record"
+    );
+    // Once wiped, nothing more is written.
+    assert!(session.receiver.is_wiped());
+    assert!(
+        pool.run_until(client.mark_conversation_read(&peer))
+            .is_err()
+    );
+    assert!(pool.run_until(e.backend.inner.get(&key)).unwrap().is_none());
+    drop((store, session));
+}
+
+#[test]
+fn read_sync_strikes_add_up_across_reconnects() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    assert_eq!(read_syncs(&mut pool, &client).len(), 1);
+    w.own_keys_status.set(Some(403));
+    w.close_on_push_end.set(true);
+    let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    let (mut push_tx, push_rx) = mpsc::unbounded::<WebSocketRequestMessage>();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    // One strike per connection: each drops well before the worker's own
+    // 5 s retry.
+    for strike in 1..READ_SYNC_MAX_ATTEMPTS {
+        assert_eq!(
+            read_syncs(&mut pool, &client).len(),
+            1,
+            "kept after {strike}"
+        );
+        let (tx, rx) = mpsc::unbounded();
+        *w.pushes.borrow_mut() = Some(rx);
+        drop(std::mem::replace(&mut push_tx, tx)); // the socket closes
+        pool.run_until_stalled();
+        e.clock.advance(1_000); // reconnect backoff
+        pool.run_until_stalled();
+    }
+    assert!(w.requests_to("GET", &own_keys).len() >= READ_SYNC_MAX_ATTEMPTS as usize);
+    assert!(
+        read_syncs(&mut pool, &client).is_empty(),
+        "dropped after {READ_SYNC_MAX_ATTEMPTS} strikes over reconnects"
+    );
+    assert_eq!(client.read_syncs_given_up(), 1);
+    drop(push_tx);
+    pool.run_until(client.lock());
+}
+
+#[test]
 fn read_syncs_dropped_at_the_cap_are_counted() {
     let (mut pool, e) = env();
     let (client, _phone) = pool.run_until(link(&e));

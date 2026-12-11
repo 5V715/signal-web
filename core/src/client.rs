@@ -659,6 +659,10 @@ struct Session<B: KvBackend + Clone> {
     /// Serializes changes to the pending read syncs (`client/read-sync`):
     /// from reading the record to its commit.
     read_sync_lock: futures::lock::Mutex<()>,
+    /// The head chunk of read syncs that keeps failing permanently (its
+    /// first entry) and its failures in a row, for the whole session (a
+    /// reconnect does not reset it).
+    read_sync_strikes: Cell<Option<(ReadSyncEntry, u32)>>,
 }
 
 impl<B: KvBackend + Clone> Session<B> {
@@ -714,6 +718,7 @@ impl<B: KvBackend + Clone> Session<B> {
             upload_locks: Default::default(),
             cap_noticed: Cell::new(false),
             read_sync_lock: futures::lock::Mutex::new(()),
+            read_sync_strikes: Cell::new(None),
         })
     }
 
@@ -1265,6 +1270,21 @@ async fn load_read_syncs<B: KvBackend + Clone>(
         Err(CoreError::Decode(_)) => Ok(ReadSyncQueue::default()),
         Err(e) => Err(e),
     }
+}
+
+/// [`store_read_syncs`] unless the store was wiped (unlinked): checked and
+/// written under the persist lock, which [`Receiver::wipe`] takes, so the
+/// record never lands in a cleared store. The caller holds the commit gate
+/// and the read sync lock (taken before the persist lock) and commits.
+async fn store_read_syncs_unless_wiped<B: KvBackend + Clone>(
+    s: &Session<B>,
+    q: &ReadSyncQueue,
+) -> Result<(), CoreError> {
+    let _p = s.receiver.persist_lock().lock().await;
+    if s.receiver.is_wiped() {
+        return Err(CoreError::Storage("store wiped (unlinked)".into()));
+    }
+    store_read_syncs(&s.store, q).await
 }
 
 /// Stage `q` as the pending read syncs (deleted when empty); the caller
@@ -1986,9 +2006,13 @@ where
         let events = {
             // The read marks and their queued read syncs land in one commit:
             // no other commit can start between them (commit gate, then the
-            // persist lock inside `mark_conversation_read_here`, then the
-            // read sync lock; the documented order).
+            // read sync lock, then the persist lock inside
+            // `mark_conversation_read_here`). The queue is read before any
+            // mark is staged, so a failed read leaves nothing behind for the
+            // next commit.
             let _gate = session.receiver.commit_gate().lock().await;
+            let _queue = session.read_sync_lock.lock().await;
+            let mut q = load_read_syncs(&session.store).await?;
             let (events, reads) = session
                 .receiver
                 .mark_conversation_read_here(conv_id, now)
@@ -1996,14 +2020,12 @@ where
             if events.is_empty() {
                 return Ok(());
             }
-            let _queue = session.read_sync_lock.lock().await;
-            let mut q = load_read_syncs(&session.store).await?;
             // Only ACI authors get a read sync (`send_read_sync` skips others).
             let dropped = q.push(reads.into_iter().filter_map(|(author, ts)| {
                 Aci::parse_from_service_id_string(&author)?;
                 Some(ReadSyncEntry { author, ts })
             }));
-            store_read_syncs(&session.store, &q).await?;
+            store_read_syncs_unless_wiped(&session, &q).await?;
             // `Receiver::commit` with the gate already held.
             session.store.flush().await?;
             self.inner.read_syncs_dropped_full.set(
@@ -2942,11 +2964,10 @@ where
     /// [`READ_SYNC_RETRY_MAX_MS`].
     async fn read_sync_worker(&self, s: &Session<B>, ended: &Signal) {
         let mut failures = 0u32;
-        let mut head = None;
         loop {
             let seen = self.read_sync_wake.count();
             // Reads queued while this ran bumped the wake: tried again at once.
-            let retry_ms = match self.flush_read_syncs(s, &mut head).await {
+            let retry_ms = match self.flush_read_syncs(s).await {
                 Ok(()) => {
                     failures = 0;
                     None
@@ -2979,13 +3000,11 @@ where
     /// other than 408/429, or an error that is neither a network nor a
     /// storage error; see [`crate::send::ReadSyncFailure::is_permanent`]) is
     /// dropped and counted
-    /// ([`Client::read_syncs_given_up`]), so it cannot block the queue;
-    /// `head` tracks the failing chunk (its first entry, failures so far).
-    async fn flush_read_syncs(
-        &self,
-        s: &Session<B>,
-        head: &mut Option<(ReadSyncEntry, u32)>,
-    ) -> Result<(), CoreError> {
+    /// ([`Client::read_syncs_given_up`]), so it cannot block the queue. The
+    /// strikes are counted per session (`Session::read_sync_strikes`), across
+    /// reconnects.
+    async fn flush_read_syncs(&self, s: &Session<B>) -> Result<(), CoreError> {
+        let head = &s.read_sync_strikes;
         let pending = {
             let _queue = s.read_sync_lock.lock().await;
             load_read_syncs(&s.store).await?.entries
@@ -2998,7 +3017,7 @@ where
                 .send_read_sync_reporting(&reads, self.clock.now_ms())
                 .await
             {
-                Ok(()) => *head = None,
+                Ok(()) => head.set(None),
                 Err(f) if !f.is_permanent() => return Err(f.error),
                 Err(f) => {
                     let e = f.error;
@@ -3008,7 +3027,7 @@ where
                         _ => 1,
                     };
                     if n < READ_SYNC_MAX_ATTEMPTS {
-                        *head = Some((first.clone(), n));
+                        head.set(Some((first.clone(), n)));
                         return Err(e);
                     }
                     self.read_syncs_given_up.set(
@@ -3023,7 +3042,7 @@ where
             let _queue = s.read_sync_lock.lock().await;
             let mut q = load_read_syncs(&s.store).await?;
             q.remove(chunk);
-            store_read_syncs(&s.store, &q).await?;
+            store_read_syncs_unless_wiped(s, &q).await?;
             // `Receiver::commit` with the gate already held.
             s.store.flush().await?;
         }
