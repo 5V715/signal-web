@@ -1147,9 +1147,9 @@ impl ReadSyncQueue {
     }
 
     /// Append `add` (entries already queued are not added twice), then drop
-    /// the oldest entries over [`MAX_PENDING_READ_SYNCS`]. Entries with an
-    /// empty or too long author are ignored.
-    pub fn push(&mut self, add: impl IntoIterator<Item = ReadSyncEntry>) {
+    /// the oldest entries over [`MAX_PENDING_READ_SYNCS`]; returns how many
+    /// were dropped. Entries with an empty or too long author are ignored.
+    pub fn push(&mut self, add: impl IntoIterator<Item = ReadSyncEntry>) -> usize {
         for e in add {
             if e.author.is_empty() || e.author.len() > MAX_READ_SYNC_AUTHOR {
                 continue;
@@ -1160,6 +1160,7 @@ impl ReadSyncQueue {
         }
         let over = self.entries.len().saturating_sub(MAX_PENDING_READ_SYNCS);
         self.entries.drain(..over);
+        over
     }
 
     /// Remove every entry in `sent`.
@@ -2216,9 +2217,16 @@ mod tests {
     #[test]
     fn read_sync_queue_push_dedups_caps_and_drops_oldest() {
         let mut q = ReadSyncQueue::default();
-        q.push([rs("a", 1), rs("a", 1), rs("", 2), rs(&"x".repeat(65), 3)]);
+        assert_eq!(
+            q.push([rs("a", 1), rs("a", 1), rs("", 2), rs(&"x".repeat(65), 3)]),
+            0
+        );
         assert_eq!(q.entries, vec![rs("a", 1)]);
-        q.push((2..=MAX_PENDING_READ_SYNCS as u64 + 1).map(|i| rs("a", i)));
+        assert_eq!(
+            q.push((2..=MAX_PENDING_READ_SYNCS as u64 + 1).map(|i| rs("a", i))),
+            1,
+            "one dropped"
+        );
         assert_eq!(q.entries.len(), MAX_PENDING_READ_SYNCS);
         assert_eq!(q.entries[0], rs("a", 2), "the oldest went");
         assert_eq!(

@@ -101,9 +101,10 @@ struct World {
     /// When set, `GET /v1/keepalive` answers 200 with this
     /// `X-Signal-Timestamp` (Signal-Server stamps every response).
     keepalive_ts: Cell<Option<u64>>,
-    /// While set, `GET /v2/keys/<our own account>/*` answers 500 (a read
-    /// sync to our own devices fails).
-    fail_own_keys: Cell<bool>,
+    /// While set, `GET /v2/keys/<our own account>/*` answers this status
+    /// (500: a network error; 404: a protocol error) and a read sync to our
+    /// own devices fails.
+    own_keys_status: Cell<Option<u16>>,
 }
 
 impl World {
@@ -250,7 +251,9 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
             let sid = &p["/v2/keys/".len()..p.len() - 2];
             (200, w.recipients.borrow()[sid].clone())
         }
-        ("GET", p) if p.starts_with("/v2/keys/") && w.fail_own_keys.get() => (500, json!({})),
+        ("GET", p) if p.starts_with("/v2/keys/") && w.own_keys_status.get().is_some() => {
+            (w.own_keys_status.get().unwrap(), json!({}))
+        }
         // Our own account: no other device registered.
         ("GET", p) if p.starts_with("/v2/keys/") => (
             200,
@@ -2532,7 +2535,11 @@ fn report_imported_counts_unreadable_titles_without_content() {
     assert_eq!(client.title_read_failures(), 0);
     let before = events.borrow().len();
     let touched: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
-    pool.run_until(client.inner.report_imported(&store, &touched));
+    pool.run_until(
+        client
+            .inner
+            .report_imported(&client.session().unwrap(), &touched),
+    );
     let ev = events.borrow()[before..].to_vec();
     // The readable conversation is shown; the other is counted (no
     // content: a number), never shown with a fallback title.
@@ -4269,7 +4276,7 @@ fn failed_read_sync_is_retried_with_backoff_until_sent() {
     let (peer, ids) = put_unread(&mut pool, &client, 2);
     let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
     let fetches = || w.requests_to("GET", &own_keys).len();
-    w.fail_own_keys.set(true);
+    w.own_keys_status.set(Some(500));
     let before = fetches();
 
     pool.run_until(client.mark_conversation_read(&peer))
@@ -4306,7 +4313,7 @@ fn failed_read_sync_is_retried_with_backoff_until_sent() {
 
     // The server works again: the next retry sends and empties the queue,
     // and nothing is sent after that.
-    w.fail_own_keys.set(false);
+    w.own_keys_status.set(None);
     e.clock.advance(4 * READ_SYNC_RETRY_MIN_MS);
     pool.run_until_stalled();
     assert_eq!(fetches(), before + 4);
@@ -4314,6 +4321,301 @@ fn failed_read_sync_is_retried_with_backoff_until_sent() {
     e.clock.advance(READ_SYNC_RETRY_MAX_MS);
     pool.run_until_stalled();
     assert_eq!(fetches(), before + 4);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn read_sync_chunk_failing_otherwise_is_dropped_after_five_tries_network_never() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    let fetches = || w.requests_to("GET", &own_keys).len();
+    // Backoff after failure n (1-based): 5 s << (n - 1).
+    let step = |pool: &mut LocalPool, n: u32| {
+        e.clock.advance(READ_SYNC_RETRY_MIN_MS << (n - 1));
+        pool.run_until_stalled();
+    };
+
+    // A protocol error (404 on our own keys): dropped after 5 tries, counted.
+    let (peer, _) = put_unread(&mut pool, &client, 2);
+    w.own_keys_status.set(Some(404));
+    let before = fetches();
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    pool.run_until_stalled();
+    for n in 1..READ_SYNC_MAX_ATTEMPTS {
+        assert_eq!(
+            read_syncs(&mut pool, &client).len(),
+            2,
+            "kept after {n} tries"
+        );
+        step(&mut pool, n);
+    }
+    assert_eq!(fetches(), before + READ_SYNC_MAX_ATTEMPTS as usize);
+    assert!(read_syncs(&mut pool, &client).is_empty(), "dropped");
+    assert_eq!(client.read_syncs_given_up(), 2);
+    e.clock.advance(READ_SYNC_RETRY_MAX_MS);
+    pool.run_until_stalled();
+    assert_eq!(
+        fetches(),
+        before + READ_SYNC_MAX_ATTEMPTS as usize,
+        "not tried again"
+    );
+
+    // A network error (500): never dropped.
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    w.own_keys_status.set(Some(500));
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    pool.run_until_stalled();
+    for n in 1..=READ_SYNC_MAX_ATTEMPTS + 2 {
+        step(&mut pool, n);
+    }
+    assert_eq!(read_syncs(&mut pool, &client).len(), 1);
+    assert_eq!(client.read_syncs_given_up(), 2);
+    w.own_keys_status.set(None);
+    e.clock.advance(READ_SYNC_RETRY_MAX_MS);
+    pool.run_until_stalled();
+    assert!(read_syncs(&mut pool, &client).is_empty());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn read_syncs_dropped_at_the_cap_are_counted() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (peer, _) = put_unread(&mut pool, &client, 2);
+    let full = ReadSyncQueue {
+        entries: (0..crate::model::MAX_PENDING_READ_SYNCS as u64)
+            .map(|ts| ReadSyncEntry {
+                author: peer.clone(),
+                ts,
+            })
+            .collect(),
+    };
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            store
+                .put_encoded(NS, K_READ_SYNC, &full.encode().unwrap())
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    assert_eq!(client.read_syncs_dropped_full(), 0);
+    pool.run_until(client.mark_conversation_read(&peer))
+        .unwrap();
+    let q = read_syncs(&mut pool, &client);
+    assert_eq!(q.len(), crate::model::MAX_PENDING_READ_SYNCS);
+    assert_eq!(q[0].ts, 2, "the two oldest went");
+    assert_eq!(client.read_syncs_dropped_full(), 2);
+    pool.run_until(client.lock());
+}
+
+/// Ready after being polled `n` times (lets other futures of a join run).
+async fn yield_now(n: usize) {
+    let mut left = n;
+    futures::future::poll_fn(|cx| {
+        if left == 0 {
+            return std::task::Poll::Ready(());
+        }
+        left -= 1;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await;
+}
+
+#[test]
+fn read_marks_and_their_read_syncs_land_in_one_commit() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (peer, _) = put_unread(&mut pool, &client, 1);
+    let session = client.session().unwrap();
+    let queue_key = client
+        .store()
+        .unwrap()
+        .physical_key_for_test(NS, K_READ_SYNC);
+    e.backend.ops.borrow_mut().clear();
+    pool.run_until(async {
+        // The read sync lock is busy: the mark waits for it after staging
+        // the read marks. A commit attempted meanwhile must not make the
+        // marks durable without the queue entry.
+        let busy = session.read_sync_lock.lock().await;
+        let mark = client.mark_conversation_read(&peer);
+        let other = async {
+            yield_now(3).await;
+            session.receiver.commit().await.unwrap();
+        };
+        let release = async {
+            yield_now(20).await;
+            drop(busy);
+        };
+        let (r, (), ()) = futures::future::join3(mark, other, release).await;
+        r.unwrap();
+    });
+    let ops = e.backend.ops.borrow().clone();
+    let first_flush = ops.iter().position(|o| o.0 == "flush").unwrap();
+    assert!(
+        ops[..first_flush].iter().any(|o| o.0 == "put"),
+        "the read marks are in the first commit"
+    );
+    assert!(
+        ops[..first_flush]
+            .iter()
+            .any(|o| o.0 == "put" && o.1 == queue_key),
+        "and so is the queued read sync"
+    );
+    drop(session);
+    pool.run_until(client.lock());
+}
+
+/// Conversation `id` (direct) with `unread` unread messages, stored and
+/// committed.
+fn put_conv(pool: &mut LocalPool, client: &C, id: &str, unread: u32) {
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        crate::receive::put_conversation(
+            &store,
+            &crate::model::Conversation {
+                id: id.into(),
+                kind: crate::model::ConversationKind::Direct,
+                title: String::new(),
+                last_ts: T0,
+                unread,
+                auto_keep: false,
+                expire_timer_s: None,
+                expire_timer_version: 0,
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+    });
+}
+
+#[test]
+fn import_batch_report_never_overwrites_a_newer_live_update() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (x, y) = (
+        random_aci().service_id_string(),
+        random_aci().service_id_string(),
+    );
+    put_conv(&mut pool, &client, &x, 1);
+    put_conv(&mut pool, &client, &y, 1);
+    let (sink, events) = events_sink();
+    *client.inner.sink.borrow_mut() = Some(sink.clone());
+    let session = client.session().unwrap();
+    // The batch report has read X and waits on reading Y.
+    let y_key = client.store().unwrap().physical_key_for_test(NS_CONV, &y);
+    *e.backend.gate.watch.borrow_mut() = Some((y_key, 0));
+    let (c2, s2, touched) = (client.clone(), session.clone(), vec![x.clone(), y.clone()]);
+    pool.spawner()
+        .spawn_local(async move { c2.inner.report_imported(&s2, &touched).await })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get());
+    // A live message to X meanwhile: written under the persist lock,
+    // committed, then emitted (as the receive path does).
+    let (s3, x3, sink3) = (session.clone(), x.clone(), sink.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            let newer = {
+                let _p = s3.receiver.persist_lock().lock().await;
+                let mut c = crate::receive::get_conversation(&s3.store, &x3)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                c.unread = 7;
+                crate::receive::put_conversation(&s3.store, &c)
+                    .await
+                    .unwrap();
+                c
+            };
+            s3.receiver.commit().await.unwrap();
+            emit(
+                &sink3,
+                &Event::ConversationUpdated {
+                    conversation: newer,
+                },
+            );
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    let ev = events.borrow().clone();
+    let last_x = ev
+        .iter()
+        .rfind(|e| e["type"] == "conversationUpdated" && e["conversation"]["id"] == x.as_str())
+        .unwrap();
+    assert_eq!(last_x["conversation"]["unread"], 7, "the newest state last");
+    drop(session);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn import_batch_updates_reach_the_sink_together_before_history_imported() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let ids: Vec<String> = (0..3).map(|_| random_aci().service_id_string()).collect();
+    for id in &ids {
+        put_conv(&mut pool, &client, id, 0);
+    }
+    let (sink, events) = events_sink();
+    *client.inner.sink.borrow_mut() = Some(sink.clone());
+    let session = client.session().unwrap();
+    // Every store access yields; another emitter is busy meanwhile.
+    e.backend.yield_ops.set(true);
+    let other = random_aci().service_id_string();
+    let (c2, s2, touched) = (client.clone(), session.clone(), ids.clone());
+    let report = async move { c2.inner.report_imported(&s2, &touched).await };
+    let noise = async {
+        for _ in 0..50 {
+            emit(
+                &sink,
+                &Event::ConversationUpdated {
+                    conversation: crate::model::Conversation {
+                        id: other.clone(),
+                        kind: crate::model::ConversationKind::Direct,
+                        title: "x".into(),
+                        last_ts: 1,
+                        unread: 0,
+                        auto_keep: false,
+                        expire_timer_s: None,
+                        expire_timer_version: 0,
+                    },
+                },
+            );
+            yield_now(1).await;
+        }
+    };
+    pool.run_until(futures::future::join(report, noise));
+    e.backend.yield_ops.set(false);
+    let ev = events.borrow().clone();
+    let at: Vec<usize> = ev
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e["type"] == "conversationUpdated"
+                && ids.iter().any(|id| e["conversation"]["id"] == id.as_str())
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at.len(), 3);
+    assert!(
+        at.windows(2).all(|w| w[1] == w[0] + 1),
+        "contiguous: {at:?}"
+    );
+    assert_eq!(ev[at[2] + 1]["type"], "historyImported");
+    assert!(at[0] > 0, "the other emitter ran meanwhile");
+    drop(session);
     pool.run_until(client.lock());
 }
 

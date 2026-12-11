@@ -235,6 +235,9 @@ const K_READ_SYNC: &str = "read-sync";
 /// try at once.
 const READ_SYNC_RETRY_MIN_MS: u64 = 5_000;
 const READ_SYNC_RETRY_MAX_MS: u64 = 5 * 60_000;
+/// Failures in a row (other than network or storage errors) after which a
+/// chunk of read syncs is dropped ([`Client::read_syncs_given_up`]).
+const READ_SYNC_MAX_ATTEMPTS: u32 = 5;
 /// UI settings in the encrypted store (no secrets, but only ever in the vault).
 const NS_SETTINGS: &str = "settings";
 /// [`ThemeRecord`].
@@ -1016,9 +1019,7 @@ where
     }
     async fn after_batch(&self, touched: &[String], last: bool) {
         // Show the batch's conversations now, not at the next unlock.
-        self.inner
-            .report_imported(&self.session.store, touched)
-            .await;
+        self.inner.report_imported(self.session, touched).await;
         // Throttled by server time (no fresh time: the sweep would not run
         // anyway); the connection's own sweeper runs meanwhile.
         let Some(now) = self
@@ -1099,6 +1100,10 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     connections: Pulse,
     /// Bumped when read syncs were queued: the read sync worker tries at once.
     read_sync_wake: Pulse,
+    /// Read syncs dropped because the queue was full ([`Client::read_syncs_dropped_full`]).
+    read_syncs_dropped_full: Cell<u64>,
+    /// Read syncs dropped after repeated failures ([`Client::read_syncs_given_up`]).
+    read_syncs_given_up: Cell<u64>,
     /// Signal server time from the chat connection (history import expiry
     /// now; the timer sweep later).
     server_offset_ms: Rc<ServerTime>,
@@ -1399,6 +1404,8 @@ where
             history_halt: RefCell::default(),
             connections: Pulse::default(),
             read_sync_wake: Pulse::default(),
+            read_syncs_dropped_full: Cell::new(0),
+            read_syncs_given_up: Cell::new(0),
             server_offset_ms: Rc::default(),
             #[cfg(test)]
             roots: RefCell::new(None),
@@ -1661,6 +1668,20 @@ where
     /// change). Content-free: a count, nothing is logged.
     pub fn title_read_failures(&self) -> u64 {
         self.inner.title_failures.get()
+    }
+
+    /// Read syncs dropped in this client's lifetime because the queue was
+    /// full ([`crate::model::MAX_PENDING_READ_SYNCS`]; the oldest go).
+    /// Content-free: a count, nothing is logged.
+    pub fn read_syncs_dropped_full(&self) -> u64 {
+        self.inner.read_syncs_dropped_full.get()
+    }
+
+    /// Read syncs dropped in this client's lifetime after their message
+    /// failed [`READ_SYNC_MAX_ATTEMPTS`] times in a row with an error that
+    /// is neither a network nor a storage error. Content-free.
+    pub fn read_syncs_given_up(&self) -> u64 {
+        self.inner.read_syncs_given_up.get()
     }
 
     /// Whether a history transfer runs now, and its last progress in this
@@ -1960,24 +1981,37 @@ where
         let session = self.session()?;
         let local_now = self.inner.clock.now_ms();
         let now = self.inner.server_offset_ms.fresh_now_ms(local_now);
-        let (events, reads) = session
-            .receiver
-            .mark_conversation_read_here(conv_id, now)
-            .await?;
-        if events.is_empty() {
-            return Ok(());
-        }
-        {
+        let events = {
+            // The read marks and their queued read syncs land in one commit:
+            // no other commit can start between them (commit gate, then the
+            // persist lock inside `mark_conversation_read_here`, then the
+            // read sync lock; the documented order).
+            let _gate = session.receiver.commit_gate().lock().await;
+            let (events, reads) = session
+                .receiver
+                .mark_conversation_read_here(conv_id, now)
+                .await?;
+            if events.is_empty() {
+                return Ok(());
+            }
             let _queue = session.read_sync_lock.lock().await;
             let mut q = load_read_syncs(&session.store).await?;
             // Only ACI authors get a read sync (`send_read_sync` skips others).
-            q.push(reads.into_iter().filter_map(|(author, ts)| {
+            let dropped = q.push(reads.into_iter().filter_map(|(author, ts)| {
                 Aci::parse_from_service_id_string(&author)?;
                 Some(ReadSyncEntry { author, ts })
             }));
             store_read_syncs(&session.store, &q).await?;
-            session.receiver.commit().await?;
-        }
+            // `Receiver::commit` with the gate already held.
+            session.store.flush().await?;
+            self.inner.read_syncs_dropped_full.set(
+                self.inner
+                    .read_syncs_dropped_full
+                    .get()
+                    .saturating_add(dropped as u64),
+            );
+            events
+        };
         let sink = self.inner.sink.borrow().clone();
         if let Some(sink) = sink {
             for e in &events {
@@ -2906,10 +2940,11 @@ where
     /// [`READ_SYNC_RETRY_MAX_MS`].
     async fn read_sync_worker(&self, s: &Session<B>, ended: &Signal) {
         let mut failures = 0u32;
+        let mut head = None;
         loop {
             let seen = self.read_sync_wake.count();
             // Reads queued while this ran bumped the wake: tried again at once.
-            let retry_ms = match self.flush_read_syncs(s).await {
+            let retry_ms = match self.flush_read_syncs(s, &mut head).await {
                 Ok(()) => {
                     failures = 0;
                     None
@@ -2937,8 +2972,16 @@ where
 
     /// Send the queued read syncs, [`MAX_READS_PER_SYNC`] per message, oldest
     /// first; each sent chunk leaves the queue (committed). Stops at the
-    /// first failure (its entries stay queued).
-    async fn flush_read_syncs(&self, s: &Session<B>) -> Result<(), CoreError> {
+    /// first failure (its entries stay queued). A chunk that failed
+    /// [`READ_SYNC_MAX_ATTEMPTS`] times in a row with anything but a network
+    /// or storage error (which can pass) is dropped and counted
+    /// ([`Client::read_syncs_given_up`]), so it cannot block the queue;
+    /// `head` tracks the failing chunk (its first entry, failures so far).
+    async fn flush_read_syncs(
+        &self,
+        s: &Session<B>,
+        head: &mut Option<(ReadSyncEntry, u32)>,
+    ) -> Result<(), CoreError> {
         let pending = {
             let _queue = s.read_sync_lock.lock().await;
             load_read_syncs(&s.store).await?.entries
@@ -2946,12 +2989,34 @@ where
         for chunk in pending.chunks(MAX_READS_PER_SYNC) {
             let reads: Vec<(String, u64)> =
                 chunk.iter().map(|e| (e.author.clone(), e.ts)).collect();
-            s.sender.send_read_sync(&reads, self.clock.now_ms()).await?;
+            match s.sender.send_read_sync(&reads, self.clock.now_ms()).await {
+                Ok(()) => *head = None,
+                Err(e @ (CoreError::Network(_) | CoreError::Storage(_))) => return Err(e),
+                Err(e) => {
+                    let first = &chunk[0];
+                    let n = match head.take() {
+                        Some((f, n)) if &f == first => n + 1,
+                        _ => 1,
+                    };
+                    if n < READ_SYNC_MAX_ATTEMPTS {
+                        *head = Some((first.clone(), n));
+                        return Err(e);
+                    }
+                    self.read_syncs_given_up.set(
+                        self.read_syncs_given_up
+                            .get()
+                            .saturating_add(chunk.len() as u64),
+                    );
+                }
+            }
+            // Gate before the read sync lock (as in `mark_conversation_read`).
+            let _gate = s.receiver.commit_gate().lock().await;
             let _queue = s.read_sync_lock.lock().await;
             let mut q = load_read_syncs(&s.store).await?;
             q.remove(chunk);
             store_read_syncs(&s.store, &q).await?;
-            s.receiver.commit().await?;
+            // `Receiver::commit` with the gate already held.
+            s.store.flush().await?;
         }
         Ok(())
     }
@@ -2968,11 +3033,18 @@ where
     /// naming them. Called after the batch's commit. All are read first and
     /// then emitted back to back (no await in between), so the UI sees the
     /// batch's updates together and can post them as one.
-    async fn report_imported(&self, store: &EncryptedStore<B>, touched: &[String]) {
+    async fn report_imported(&self, s: &Session<B>, touched: &[String]) {
+        let store = &s.store;
         let sink = self.sink.borrow().clone();
         let Some(sink) = sink else {
             return;
         };
+        // Held from the first read to the last emit: a live update of one of
+        // these conversations (written under this lock) lands before the
+        // reads or after the emits, never between, so the last update the UI
+        // sees for each is the newest. Never held across a commit; no commit
+        // gate is taken while holding it.
+        let _p = s.receiver.persist_lock().lock().await;
         let mut shown = Vec::with_capacity(touched.len());
         let mut updated = Vec::with_capacity(touched.len());
         for id in touched {
