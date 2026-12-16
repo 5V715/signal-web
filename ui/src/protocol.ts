@@ -158,7 +158,7 @@ export interface HistoryProgress {
 }
 /** How many days of history to import; null = everything. */
 export type HistoryDays = 7 | 45 | 365 | null;
-export const HISTORY_DAYS_DEFAULT = 45;
+export const HISTORY_DAYS_DEFAULT = 45 satisfies HistoryDays;
 export type ErrorCode = "failed";
 
 /** One day of the media picker's table (core `DayBucket`; not cumulative). */

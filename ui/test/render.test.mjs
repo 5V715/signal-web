@@ -1343,7 +1343,9 @@ test("link_screen_offers_the_history_window_with_45_days_by_default", () => {
   assert.deepEqual(opts.map((o) => o.textContent), ["7 days", "45 days", "1 year", "Everything"]);
   assert.deepEqual(opts.map((o) => o.value), ["7", "45", "365", "all"]);
   assert.equal(sel.value, "45");
-  assert.ok(document.querySelector(".card").textContent.includes("To import more later you have to link again."));
+  const note = document.querySelector("#history-days-note");
+  assert.equal(note.textContent, "To import more later you have to link again.");
+  assert.equal(sel.getAttribute("aria-describedby"), "history-days-note");
   // Under the checkbox, before the steps.
   const check = document.querySelector("#with-history").parentElement;
   assert.ok(check.nextElementSibling.contains(sel));

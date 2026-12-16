@@ -9,8 +9,8 @@
 // type="button" with click handlers; Enter is handled by keydown.
 
 import {
-  parseViewUpdate,
-  type AttachmentView, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
+  HISTORY_DAYS_DEFAULT, parseViewUpdate,
+  type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
   type MediaLoadProgress, type MediaLoadState, type Message, type Notice,
   type RendererAction, type Screen, type ThemeMode, type ViewUpdate,
 } from "../protocol.js";
@@ -107,6 +107,14 @@ interface PairView {
 }
 
 const PAIR_START: Readonly<PairView> = Object.freeze({ stage: "connect", sas: null, reason: "failed", decision: "none" });
+
+/** The "History to import" presets: option value, label, days sent (null: everything). */
+const HISTORY_PRESETS: readonly { value: string; label: string; days: HistoryDays }[] = [
+  { value: "7", label: "7 days", days: 7 },
+  { value: "45", label: "45 days", days: 45 },
+  { value: "365", label: "1 year", days: 365 },
+  { value: "all", label: "Everything", days: null },
+];
 
 /** What the renderer needs from its window: the message event and its parent. */
 export interface RendererWindow {
@@ -509,14 +517,16 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     daysLabel.setAttribute("for", "history-days");
     const days = el("select", "", "", doc);
     days.id = "history-days";
-    const presets = [["7", "7 days"], ["45", "45 days"], ["365", "1 year"], ["all", "Everything"]] as const;
-    for (const [value, text] of presets) {
-      const opt = el("option", "", text, doc);
-      opt.value = value;
-      opt.selected = value === "45";
+    for (const p of HISTORY_PRESETS) {
+      const opt = el("option", "", p.label, doc);
+      opt.value = p.value;
+      opt.selected = p.days === HISTORY_DAYS_DEFAULT;
       days.appendChild(opt);
     }
-    daysField.append(daysLabel, days, el("span", "muted small", "To import more later you have to link again.", doc));
+    days.setAttribute("aria-describedby", "history-days-note");
+    const daysNote = el("span", "muted small", "To import more later you have to link again.", doc);
+    daysNote.id = "history-days-note";
+    daysField.append(daysLabel, days, daysNote);
     left.appendChild(daysField);
     withHistory.addEventListener("change", refreshLink);
     const ol = el("ol", "steps", "", doc);
@@ -546,7 +556,9 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       st.qr = null;
       refreshLink();
       const h = withHistory.checked;
-      const historyDays = days.value === "7" ? 7 : days.value === "365" ? 365 : days.value === "all" ? null : 45;
+      // Not `??`: a preset's null (everything) is a choice, not a missing value.
+      const preset = HISTORY_PRESETS.find((p) => p.value === days.value);
+      const historyDays = preset ? preset.days : HISTORY_DAYS_DEFAULT;
       send(deviceName ? { t: "startLinking", deviceName, withHistory: h, historyDays }
         : { t: "startLinking", withHistory: h, historyDays });
     });
