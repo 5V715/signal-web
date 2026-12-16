@@ -1215,8 +1215,10 @@ pub enum Event {
     /// `total` by phase: waiting 0 / the longest wait (ms); downloading the
     /// bytes received / 0 while it runs (then the archive size twice);
     /// importing and done the messages / messages + skipped items. `older`
-    /// (done only): chat items sent before the chosen window's cutoff, not
-    /// imported and not in `total`; the key is present only when > 0.
+    /// (done only): chat items of any kind (also ones that would otherwise
+    /// count as unsupported or invalid) sent before the chosen window's
+    /// cutoff, not imported and not in `total`; the key is present only
+    /// when > 0.
     HistoryProgress {
         phase: HistoryPhase,
         done: u64,

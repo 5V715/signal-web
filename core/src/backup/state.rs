@@ -86,6 +86,25 @@ pub enum HistoryWindow {
     Days(u32),
 }
 
+/// The error of every window check ([`HistoryWindow::from_days`],
+/// [`HistoryWindow::days_from_js`]): fixed text, no input echoed.
+const WINDOW_ERROR: &str = "history window must be 7, 45 or 365 days";
+
+fn window_error() -> CoreError {
+    CoreError::Protocol(WINDOW_ERROR.into())
+}
+
+/// The JS `windowDays` argument as the wasm boundary sees it, without
+/// coercion: `null`/`undefined`, a JS number (`typeof` "number", NaN
+/// included), or any other value (a string such as `"45"`, a boolean, an
+/// object), which is rejected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum JsWindowDays {
+    Absent,
+    Number(f64),
+    Other,
+}
+
 impl HistoryWindow {
     /// The only windows offered (and accepted): 7 days, 45 days, 1 year.
     pub const PRESET_DAYS: [u32; 3] = [7, 45, 365];
@@ -96,25 +115,24 @@ impl HistoryWindow {
         match days {
             None => Ok(Self::Everything),
             Some(d) if Self::PRESET_DAYS.contains(&d) => Ok(Self::Days(d)),
-            Some(_) => Err(CoreError::Protocol(
-                "history window must be 7, 45 or 365 days".into(),
-            )),
+            Some(_) => Err(window_error()),
         }
     }
 
     /// The JS `windowDays` argument (a number, or null/undefined for
-    /// everything) as days: an integer exactly 7, 45 or 365, else an error
-    /// (no rounding: 45.5, NaN, infinities, negatives are rejected).
-    pub fn days_from_js(days: Option<f64>) -> Result<Option<u32>, CoreError> {
-        let Some(d) = days else {
-            return Ok(None);
+    /// everything) as days: a number exactly 7, 45 or 365, else an error
+    /// (no rounding: 45.5, NaN, infinities, negatives are rejected; so is
+    /// anything that is not a JS number, such as the string `"45"`).
+    pub fn days_from_js(arg: JsWindowDays) -> Result<Option<u32>, CoreError> {
+        let d = match arg {
+            JsWindowDays::Absent => return Ok(None),
+            JsWindowDays::Number(d) => d,
+            JsWindowDays::Other => return Err(window_error()),
         };
         let preset = Self::PRESET_DAYS
             .into_iter()
             .find(|p| f64::from(*p) == d)
-            .ok_or_else(|| {
-                CoreError::Protocol("history window must be 7, 45 or 365 days".into())
-            })?;
+            .ok_or_else(window_error)?;
         Ok(Some(preset))
     }
 
@@ -750,15 +768,36 @@ mod tests {
         );
     }
 
+    /// Both window checks fail with the one fixed message.
+    #[test]
+    fn window_errors_share_one_message() {
+        let msg = |e: CoreError| match e {
+            CoreError::Protocol(m) => m,
+            other => panic!("{other:?}"),
+        };
+        let a = msg(HistoryWindow::from_days(Some(8)).unwrap_err());
+        let b = msg(HistoryWindow::days_from_js(JsWindowDays::Number(8.0)).unwrap_err());
+        let c = msg(HistoryWindow::days_from_js(JsWindowDays::Other).unwrap_err());
+        assert_eq!(a, WINDOW_ERROR);
+        assert_eq!(b, WINDOW_ERROR);
+        assert_eq!(c, WINDOW_ERROR);
+    }
+
     #[test]
     fn js_window_days_are_exact_presets() {
-        assert_eq!(HistoryWindow::days_from_js(None).unwrap(), None);
+        assert_eq!(
+            HistoryWindow::days_from_js(JsWindowDays::Absent).unwrap(),
+            None
+        );
         for d in [7.0, 45.0, 365.0] {
             assert_eq!(
-                HistoryWindow::days_from_js(Some(d)).unwrap(),
+                HistoryWindow::days_from_js(JsWindowDays::Number(d)).unwrap(),
                 Some(d as u32)
             );
         }
+        // Not a JS number (a string "45", a boolean, an object): rejected,
+        // never coerced.
+        assert!(HistoryWindow::days_from_js(JsWindowDays::Other).is_err());
         for d in [
             0.0,
             -7.0,
@@ -772,7 +811,10 @@ mod tests {
             f64::NEG_INFINITY,
             -0.0,
         ] {
-            assert!(HistoryWindow::days_from_js(Some(d)).is_err(), "{d}");
+            assert!(
+                HistoryWindow::days_from_js(JsWindowDays::Number(d)).is_err(),
+                "{d}"
+            );
         }
     }
 

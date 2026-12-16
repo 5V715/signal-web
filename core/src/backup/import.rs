@@ -39,8 +39,9 @@
 //! own and two relay round trips under it (`msgidx` put-if-absent, `msg`
 //! read); a batch now takes a few prefetch round trips (at most
 //! [`crate::store::PREFETCH_IN_FLIGHT`] reads in flight) and its commit.
-//! An eviction counted between the prefetch and the gate makes the
-//! importer prefetch again before it writes; should an entry still be
+//! An eviction counted between the prefetch and the moment the gate and
+//! then the persist lock are both held (either wait can yield) makes the
+//! importer let both go and prefetch again before it writes; should an entry still be
 //! gone, the read under the gate asks the vault: slower, still correct. Under the gate every read
 //! comes before the batch's first write, so a read that fails leaves
 //! nothing of the batch buffered for a live commit.
@@ -59,16 +60,20 @@
 //!
 //! `import/state` carries the window the user chose and its cutoff, fixed
 //! from Signal server time when the import starts and stored before the
-//! first frame ([`ImportState::begin`]); a resume reuses it. A standard
-//! message sent before the cutoff is decoded in memory and counted as
-//! `skipped_out_of_window`, with no write. "Sent" is the message's original
-//! send time (for an edited message the oldest revision's, which is also
-//! its id), so an old message edited recently stays out, like the live
-//! copy would be dated. Recipients, names, groups and chats are imported
-//! whatever their age; a chat without messages in the window stays empty.
-//! Other chat items, and standard messages without a send time, are
-//! counted as before (unsupported, invalid), whatever their age; an old
-//! message is out of window before it could count as expired or invalid.
+//! first frame ([`ImportState::begin`]); a resume reuses it. A chat item
+//! sent before the cutoff is decoded in memory and counted as
+//! `skipped_out_of_window`, with no write. "Sent" is a standard message's
+//! original send time (for an edited message the oldest revision's, which
+//! is also its id), so an old message edited recently stays out, like the
+//! live copy would be dated; for any other item its own `dateSent`. The
+//! window is judged before anything else about the item: an old item of a
+//! type we do not show, in a chat that is unknown or not addressable, or
+//! malformed, is out of window, not unsupported or invalid (and an old
+//! message is out of window before it could count as expired). Only items
+//! without a send time (0) are classified as before, whatever the window;
+//! release notes stay silent. Recipients, names, groups and chats are
+//! imported whatever their age; a chat without messages in the window
+//! stays empty.
 //!
 //! # Events
 //!
@@ -114,8 +119,8 @@
 //! and standard messages (text and attachments; quotes, reactions, link
 //! previews, body ranges and edit history are dropped). Other chat items are
 //! counted as unsupported, malformed ones as invalid, already expired ones
-//! (Signal server time) as expired, ones sent before the window's cutoff as
-//! out of window. The self recipient, release notes and
+//! (Signal server time) as expired; any chat item sent before the window's
+//! cutoff counts as out of window instead. The self recipient, release notes and
 //! frames that are not chat items (settings, sticker packs, call log,
 //! notification profiles, chat folders) are skipped without a count.
 //!
@@ -159,7 +164,7 @@ pub const IMPORT_BATCH: usize = 200;
 /// [`IMPORT_BATCH`] records (runs of skipped items).
 pub const COMMIT_FRAMES: u64 = 5000;
 /// Prefetch rounds per batch at most when evictions keep interleaving
-/// ([`Importer::prefetch_then_gate`]).
+/// ([`Importer::prefetch_then_lock`]).
 const PREFETCH_TRIES: u32 = 3;
 /// Recipients and chats the importer keeps in its id maps; an archive with
 /// more is cut off there (later ones count as invalid).
@@ -676,7 +681,25 @@ impl<'a, V: ImportVault> Importer<'a, V> {
 
     async fn chat_item(&mut self, ci: proto::ChatItem) -> Result<Outcome, CoreError> {
         use proto::chat_item::{DirectionalDetails, Item};
-        let Some(target) = self.chats.get(&ci.chat_id) else {
+        let target = self.chats.get(&ci.chat_id);
+        if matches!(target, Some(Peer::ReleaseNotes)) {
+            return Ok(Outcome::Silent);
+        }
+        // The window comes first (module docs): an item with a send time
+        // before the cutoff is out of window whatever else it is (type
+        // not shown, chat unknown or not addressable, malformed). Its send
+        // time: for a standard message the original's (an edited one's
+        // oldest revision, see below), else its own. No write.
+        let standard = matches!(ci.item, Some(Item::StandardMessage(_)));
+        let original = ci
+            .revisions
+            .first()
+            .filter(|r| standard && r.date_sent != 0);
+        let sent_ts = original.map_or(ci.date_sent, |r| r.date_sent);
+        if sent_ts != 0 && self.cutoff_ms.is_some_and(|cutoff| sent_ts < cutoff) {
+            return Ok(Outcome::OutOfWindow);
+        }
+        let Some(target) = target else {
             return Ok(Outcome::Invalid);
         };
         let (conv_id, kind, peer) = match target {
@@ -703,15 +726,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         // "Latest revision", revisions 1000 "Original message", 2000).
         // Signal identifies the message by its original send time (edits,
         // receipts and deletes refer to it, and the live copy carries it),
-        // so id and ts come from the oldest revision; the body is the
-        // latest. Its `dateReceived` likewise.
-        let original = ci.revisions.first().filter(|r| r.date_sent != 0);
-        let sent_ts = original.map_or(ci.date_sent, |r| r.date_sent);
-        // The window: by the original send time (module docs), before the
-        // direction, expiry and payload are looked at. No write.
-        if self.cutoff_ms.is_some_and(|cutoff| sent_ts < cutoff) {
-            return Ok(Outcome::OutOfWindow);
-        }
+        // so id and ts come from the oldest revision (`original` and
+        // `sent_ts` above); the body is the latest. Its `dateReceived`
+        // likewise.
         let original_received = original
             .and_then(|r| date_received(r.directional_details.as_ref()))
             .filter(|t| *t != 0);
@@ -795,8 +812,8 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         end: End,
     ) -> Result<Vec<String>, CoreError> {
         let staged = std::mem::take(&mut self.staged);
-        let gate = self.prefetch_then_gate(&staged, end).await?;
-        self.write_batch(&staged, end).await?;
+        let (gate, persist) = self.prefetch_then_lock(&staged, end).await?;
+        self.write_batch(&staged, end, persist).await?;
         match end {
             End::Save => save_state(self.store(), state).await?,
             End::Clear => clear_state(self.store()).await?,
@@ -806,27 +823,32 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         Ok(std::mem::take(&mut self.touched).into_iter().collect())
     }
 
-    /// Prefetch, then take the commit gate. Waiting for the gate yields, so
-    /// a prefetched entry may have been evicted meanwhile: if the backend
-    /// counted any eviction since the prefetch began, the gate is let go
-    /// and the keys prefetched again (entries still cached are answered
-    /// locally, the evicted ones in one round) before trying again, at most
+    /// Prefetch, then take the commit gate and the persist lock (in that
+    /// order) for [`Self::write_batch`]. Waiting for either lock yields,
+    /// so a prefetched entry may have been evicted meanwhile: the
+    /// backend's eviction count is taken before the prefetch and compared
+    /// once both locks are held; if it moved, both are let go and the keys
+    /// prefetched again (entries still cached are answered locally, the
+    /// evicted ones in one round) before trying again, at most
     /// [`PREFETCH_TRIES`] times. After that the batch goes on: a read under
-    /// the gate then asks the vault, slower but correct.
-    async fn prefetch_then_gate(
+    /// the gate then asks the vault, slower but correct. No relay round
+    /// trip is made while either lock is held here.
+    async fn prefetch_then_lock(
         &self,
         staged: &[Message],
         end: End,
-    ) -> Result<MutexGuard<'a, ()>, CoreError> {
+    ) -> Result<(MutexGuard<'a, ()>, MutexGuard<'a, ()>), CoreError> {
         let vault: &'a V = self.vault;
         let mut tries = 1;
         loop {
             let before = self.store().evictions();
             self.prefetch(staged, end).await?;
             let gate = vault.commit_gate().lock().await;
+            let persist = vault.persist_lock().lock().await;
             if self.store().evictions() == before || tries >= PREFETCH_TRIES {
-                return Ok(gate);
+                return Ok((gate, persist));
             }
+            drop(persist);
             drop(gate);
             tries += 1;
         }
@@ -857,8 +879,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
     }
 
     /// Write the staged messages, their unread counts and `last_ts` (the
-    /// caller holds the commit gate; the persist lock is taken here for the
-    /// conversations' read-modify-write).
+    /// caller holds the commit gate and hands over the persist lock,
+    /// `persist`, for the conversations' read-modify-write; it is let go
+    /// on return, before `import/state` and the commit).
     ///
     /// Every read comes first, every write after: after the prefetch the
     /// reads are answered from the cache, but should one have to ask the
@@ -872,8 +895,13 @@ impl<'a, V: ImportVault> Importer<'a, V> {
     /// once. An unread incoming message raises its conversation's `unread`,
     /// once per message written here. A conversation's `last_ts` only
     /// grows; each changed conversation is written once.
-    async fn write_batch(&mut self, staged: &[Message], end: End) -> Result<(), CoreError> {
-        let _p = self.vault.persist_lock().lock().await;
+    async fn write_batch(
+        &mut self,
+        staged: &[Message],
+        end: End,
+        persist: MutexGuard<'a, ()>,
+    ) -> Result<(), CoreError> {
+        let _p = persist;
         // Reads.
         let mut stored = Vec::with_capacity(staged.len());
         for m in staged {

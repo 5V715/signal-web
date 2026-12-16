@@ -339,6 +339,10 @@ pub(crate) struct TestVault {
     /// persist lock.
     pub(crate) wipe_at: Cell<Option<u64>>,
     pub(crate) wiped: Cell<bool>,
+    /// The next `n` times the persist lock is asked for while the commit
+    /// gate is held, these keys are evicted first (as if another task
+    /// evicted them while the importer waited for the persist lock).
+    pub(crate) evict_at_persist_under_gate: RefCell<(usize, Vec<Vec<u8>>)>,
 }
 
 impl TestVault {
@@ -358,6 +362,7 @@ impl TestVault {
             sweep_at: RefCell::new(None),
             wipe_at: Cell::new(None),
             wiped: Cell::new(false),
+            evict_at_persist_under_gate: RefCell::new((0, vec![])),
         }
     }
 
@@ -375,6 +380,20 @@ impl ImportVault for TestVault {
         &self.store
     }
     fn persist_lock(&self) -> &Mutex<()> {
+        if self.gate.try_lock().is_none() {
+            let evict = {
+                let mut e = self.evict_at_persist_under_gate.borrow_mut();
+                if e.0 > 0 {
+                    e.0 -= 1;
+                    e.1.clone()
+                } else {
+                    vec![]
+                }
+            };
+            for k in evict {
+                self.backend.evict(&k);
+            }
+        }
         &self.lock
     }
     fn commit_gate(&self) -> &Mutex<()> {
@@ -2766,6 +2785,60 @@ fn edited_message_judged_by_original_send_time() {
     assert!(msgidx(&vault, &format!("{}.{}", sid(BOB), NOW - 1_000)).is_none());
 }
 
+/// Every chat item with a send time is judged by the window first, not
+/// only standard messages: an old item of a type we do not show, an old
+/// item in a chat we cannot address and an old item in an unknown chat
+/// are counted as out of window (not in the total), while the same items
+/// inside the window count as unsupported / invalid as before. An item
+/// without a send time keeps its classification; release notes stay
+/// silent whatever their age.
+#[test]
+fn window_applies_to_every_chat_item_with_a_send_time() {
+    use proto::chat_item::Item;
+    let vault = TestVault::new(Staged::default());
+    let cutoff = NOW - 7 * DAY_MS;
+    let mut f = header();
+    let item = |chat: u64, author: u64, ts: u64, it: Item| {
+        item_frame(chat_item(chat, author, ts, incoming(NOW, true), it))
+    };
+    let sticker = || Item::StickerMessage(Default::default());
+    let std_msg = || Item::StandardMessage(text("x"));
+    // Out of window: old non-standard item, old item with no item at all,
+    // old item in an unaddressable chat, old item in an unknown chat.
+    f.push(item(C_BOB, R_BOB, cutoff - 1, sticker()));
+    let mut empty = chat_item(C_BOB, R_BOB, cutoff - 2, incoming(NOW, true), sticker());
+    empty.item = None;
+    f.push(item_frame(empty));
+    f.push(item(C_PNI_ONLY, R_PNI_ONLY, cutoff - 3, std_msg()));
+    f.push(item(999, R_BOB, cutoff - 4, std_msg()));
+    // A standard message without a top-level time whose original
+    // revision is old: out of window by the original.
+    let mut no_top = chat_item(C_BOB, R_BOB, 0, incoming(NOW, true), std_msg());
+    no_top.revisions = vec![proto::ChatItem {
+        date_sent: cutoff - 5,
+        ..chat_item(C_BOB, R_BOB, cutoff - 5, incoming(NOW, true), std_msg())
+    }];
+    f.push(item_frame(no_top));
+    // Release notes: silent, however old.
+    f.push(item(C_NOTES, R_NOTES, cutoff - 6, std_msg()));
+    // Inside the window: as before.
+    f.push(item(C_BOB, R_BOB, cutoff + 1, sticker()));
+    f.push(item(C_PNI_ONLY, R_PNI_ONLY, cutoff + 2, std_msg()));
+    f.push(item(999, R_BOB, cutoff + 3, std_msg()));
+    // No send time at all: invalid (standard), unsupported (other).
+    f.push(item(C_BOB, R_BOB, 0, std_msg()));
+    f.push(item(C_BOB, R_BOB, 0, sticker()));
+    let mut state = window_state(HistoryWindow::Days(7));
+    let c = run_with(&vault, &f, &mut state, NOW, &|_, _| {}).unwrap();
+    assert_eq!(c.skipped_out_of_window, 5);
+    assert_eq!(c.skipped_unsupported, 3);
+    assert_eq!(c.skipped_invalid, 2);
+    assert_eq!(c.messages, 0);
+    // Older items are not in the total.
+    assert_eq!(progress(&c), (0, 5));
+    assert_eq!(vault.backend.writes_to("msgidx"), 0);
+}
+
 /// RF1: a resumed import uses the stored cutoff, never one recomputed from
 /// the later server time of the resume.
 #[test]
@@ -3079,6 +3152,28 @@ fn eviction_before_the_gate_is_prefetched_again() {
     assert_eq!(backend.prefetched.get(), 6 + 1 + 1);
     assert_eq!(backend.prefetch_rounds.get(), 2);
     assert_eq!(ids_of(&vault, &sid(BOB)).len(), 3);
+}
+
+/// An entry evicted after the importer took the gate, while it waits for
+/// the persist lock (the wait can yield): the evictions are compared again
+/// once both locks are held, so it lets both go and prefetches again
+/// instead of reading from the vault under the gate.
+#[test]
+fn eviction_while_waiting_for_the_persist_lock_is_prefetched_again() {
+    let f = bob_frames((0..3u64).map(|i| NOW - 1_000 + i));
+    let backend = Staged::default().with_cache();
+    let gone = format!("msgidx\0{}.{}", sid(BOB), NOW - 999).into_bytes();
+    let vault = TestVault::new(backend.clone());
+    *vault.evict_at_persist_under_gate.borrow_mut() = (1, vec![gone]);
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 3);
+    assert_eq!(vault.evict_at_persist_under_gate.borrow().0, 0, "evicted");
+    assert_eq!(backend.rpcs_under_gate.get(), 0);
+    // 6 keys and the account in one round, then the evicted key again.
+    assert_eq!(backend.prefetched.get(), 6 + 1 + 1);
+    assert_eq!(backend.prefetch_rounds.get(), 2);
+    assert_eq!(ids_of(&vault, &sid(BOB)).len(), 3);
+    assert_eq!(unread_of(&vault, &sid(BOB)), 3);
 }
 
 /// Evictions that keep coming: after `PREFETCH_TRIES` prefetches the batch

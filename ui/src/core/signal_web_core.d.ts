@@ -41,10 +41,10 @@ export class Client {
    * `{"type":"historyProgress","phase","done","total","detail"}` events: phase "waiting" |
    * "downloading" | "verifying" | "importing" | "done" | "failed"; detail null or one of
    * "no_history" | "relink" | "expired" | "unverified" | "too_large" | "partial". A "done"
-   * event also has `"older"` (messages sent before the window, not imported, not in total)
-   * when that count is > 0. `windowDays`: how much history to import, null or undefined =
-   * everything, else a number that is exactly 7, 45 or 365 (no rounding); anything else rejects
-   * before linking starts.
+   * event also has `"older"` (chat items of any kind sent before the window, not imported, not
+   * in total) when that count is > 0. `windowDays`: how much history to import, null or
+   * undefined = everything, else a number that is exactly 7, 45 or 365 (no rounding); anything
+   * else, a string such as "45" included, rejects before linking starts.
    */
   startLinking(
     deviceName: string,
