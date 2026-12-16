@@ -78,6 +78,11 @@ pub(crate) struct Staged {
     pub(crate) prefetched: Rc<Cell<usize>>,
     /// The receiver's commit gate, to tell round trips under it.
     pub(crate) gate: Rc<RefCell<Option<Rc<Mutex<()>>>>>,
+    /// `evict` calls so far ([`KvBackend::evictions`]).
+    pub(crate) evictions: Rc<Cell<u64>>,
+    /// After each of the next `n` prefetches, these keys are evicted (as
+    /// if another task evicted them before the importer got the gate).
+    pub(crate) evict_after_prefetch: Rc<RefCell<(usize, Vec<Vec<u8>>)>>,
 }
 
 impl Staged {
@@ -265,26 +270,46 @@ impl KvBackend for Staged {
         self.commit_now()
     }
     fn evict(&self, k: &[u8]) {
+        self.evictions.set(self.evictions.get() + 1);
         self.evicted.borrow_mut().push(k.to_vec());
         if let Some(known) = self.cache.borrow_mut().as_mut() {
             known.remove(k);
         }
     }
+    fn evictions(&self) -> u64 {
+        self.evictions.get()
+    }
     async fn prefetch(&self, keys: &[Vec<u8>]) -> Result<(), CoreError> {
         self.alive()?;
-        let mut cache = self.cache.borrow_mut();
-        let Some(known) = cache.as_mut() else {
-            return Ok(());
-        };
-        let mut asked = 0;
-        for k in keys {
-            if known.insert(k.clone()) {
-                asked += 1;
+        {
+            let mut cache = self.cache.borrow_mut();
+            let Some(known) = cache.as_mut() else {
+                return Ok(());
+            };
+            let mut asked: usize = 0;
+            for k in keys {
+                if known.insert(k.clone()) {
+                    asked += 1;
+                }
             }
-        }
-        if asked > 0 {
-            self.prefetch_rounds.set(self.prefetch_rounds.get() + 1);
+            // At most PREFETCH_IN_FLIGHT reads in flight: one round trip
+            // per such group of keys the cache did not know.
+            let rounds = asked.div_ceil(crate::store::PREFETCH_IN_FLIGHT);
+            self.prefetch_rounds
+                .set(self.prefetch_rounds.get() + rounds);
             self.prefetched.set(self.prefetched.get() + asked);
+        }
+        let evict = {
+            let mut e = self.evict_after_prefetch.borrow_mut();
+            if e.0 > 0 {
+                e.0 -= 1;
+                e.1.clone()
+            } else {
+                vec![]
+            }
+        };
+        for k in evict {
+            self.evict(&k);
         }
         Ok(())
     }
@@ -2932,9 +2957,9 @@ fn live_copy_during_batch_keeps_status_and_one_copy() {
 }
 
 /// The round trips of a batch, with the vault client's RAM cache
-/// modelled: the batch's reads are prefetched together (one round trip),
-/// nothing goes to the relay while the commit gate is held, and the batch
-/// commits once. Before (one commit-gated write per message), the same
+/// modelled: the batch's reads are prefetched, at most
+/// `PREFETCH_IN_FLIGHT` (64) in flight, nothing goes to the relay while the
+/// commit gate is held, and the batch commits once. Before (one commit-gated write per message), the same
 /// 398 messages took 796 single round trips under the gate (2 per message:
 /// `msgidx` put-if-absent, `msg` read) and 799 in all, measured on
 /// af07b2a with this model.
@@ -2953,16 +2978,19 @@ fn batch_round_trips_are_prefetched_not_per_message() {
     // Outside the gate, as before: Bob's contact record (the name merge)
     // and his conversation (`create_conversation`'s put-if-absent).
     assert_eq!(b.rpcs.get(), 2);
-    // Two batches of messages (one prefetch each), and the last batch's
-    // prefetch of the account record.
-    assert_eq!(b.prefetch_rounds.get(), 3);
-    // msgidx + msg per message, the conversation per batch, the account.
+    // Prefetched: msgidx + msg per message, and the account for the last
+    // batch. Bob's conversation is not among them: created in this
+    // session, the cache knows it already.
     assert_eq!(b.prefetched.get(), 2 * 398 + 1);
+    // In groups of 64: batch one 400 keys (7 rounds), batch two 396 (7),
+    // the last batch the account (1).
+    assert_eq!(crate::store::PREFETCH_IN_FLIGHT, 64);
+    assert_eq!(b.prefetch_rounds.get(), 7 + 7 + 1);
     // One commit per batch: 2 full batches and the last.
     assert_eq!(vault.import_commits.get(), 3);
     // Sequential round trips besides the commits: 799 before; now 2
-    // single calls and 3 prefetches.
-    assert_eq!(b.rpcs.get() + b.prefetch_rounds.get(), 5);
+    // single calls and 15 prefetch rounds.
+    assert_eq!(b.rpcs.get() + b.prefetch_rounds.get(), 17);
 
     // A re-import finds everything in the cache already (same session):
     // no prefetch round trip, nothing written.
@@ -2998,4 +3026,76 @@ fn failed_read_under_the_gate_buffers_nothing_of_the_batch() {
     assert!(!has("msg/"));
     assert!(!has("media\0"));
     assert_eq!(backend.writes_to("msgidx"), 0);
+}
+
+/// An id the archive carries twice within one batch is written once: one
+/// message, one `msgidx` entry, one expiry entry (of the first copy), one
+/// unread count.
+#[test]
+fn duplicate_id_within_a_batch_is_written_once() {
+    let vault = TestVault::new(Staged::default());
+    let ts = NOW - 1_000;
+    let dup = |start: u64| {
+        let mut ci = chat_item(
+            C_BOB,
+            R_BOB,
+            ts,
+            incoming(ts + 1, false),
+            proto::chat_item::Item::StandardMessage(text("copy")),
+        );
+        ci.expire_start_date = Some(start);
+        ci.expires_in_ms = Some(DAY_MS);
+        item_frame(ci)
+    };
+    let mut f = bob_frames([]);
+    f.push(dup(NOW - 500));
+    f.push(dup(NOW - 400));
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 2, "both frames counted, as before");
+    let stored = block_on(list_messages(&vault.store, &sid(BOB))).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].expires_at, Some(NOW - 500 + DAY_MS), "first copy");
+    assert_eq!(vault.backend.writes_to("msgidx"), 1);
+    assert_eq!(vault.backend.writes_to(&format!("msg/{}", sid(BOB))), 1);
+    assert_eq!(vault.backend.writes_to("expiry"), 1, "no stale timer entry");
+    assert_eq!(unread_of(&vault, &sid(BOB)), 1);
+}
+
+/// A prefetched entry evicted before the importer gets the gate: it lets
+/// the gate go and prefetches again (only the evicted key goes to the
+/// vault), so nothing takes a relay round trip under the gate.
+#[test]
+fn eviction_before_the_gate_is_prefetched_again() {
+    let f = bob_frames((0..3u64).map(|i| NOW - 1_000 + i));
+    let backend = Staged::default().with_cache();
+    let gone = format!("msgidx\0{}.{}", sid(BOB), NOW - 999).into_bytes();
+    *backend.evict_after_prefetch.borrow_mut() = (1, vec![gone]);
+    let vault = TestVault::new(backend.clone());
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 3);
+    assert_eq!(backend.rpcs_under_gate.get(), 0);
+    // The only (last) batch: 6 keys and the account in one round, then
+    // the evicted key again in a second.
+    assert_eq!(backend.prefetched.get(), 6 + 1 + 1);
+    assert_eq!(backend.prefetch_rounds.get(), 2);
+    assert_eq!(ids_of(&vault, &sid(BOB)).len(), 3);
+}
+
+/// Evictions that keep coming: after `PREFETCH_TRIES` prefetches the batch
+/// goes on and the read asks the vault under the gate (correct, slower).
+#[test]
+fn endless_evictions_fall_back_to_reads_under_the_gate() {
+    let f = bob_frames([NOW - 1_000]);
+    let backend = Staged::default().with_cache();
+    let gone = format!("msgidx\0{}.{}", sid(BOB), NOW - 1_000).into_bytes();
+    *backend.evict_after_prefetch.borrow_mut() = (usize::MAX, vec![gone]);
+    let vault = TestVault::new(backend.clone());
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 1);
+    // The only (last) batch: three prefetches, each followed by the
+    // eviction, then the one read under the gate.
+    assert_eq!(backend.prefetch_rounds.get(), 3);
+    assert_eq!(backend.rpcs_under_gate.get(), 1);
+    assert_eq!(ids_of(&vault, &sid(BOB)).len(), 1);
+    assert_eq!(unread_of(&vault, &sid(BOB)), 1);
 }

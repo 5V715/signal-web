@@ -29,8 +29,7 @@
 //! are read. At the end of the batch the importer first loads every record
 //! the batch's writes will read (`msgidx` and `msg` entries, the
 //! conversations, at the end the account) into the vault client's cache,
-//! all reads in flight together ([`EncryptedStore::prefetch`], about one
-//! round trip), holding no lock. Then it takes the receiver's commit gate
+//! the reads pipelined ([`EncryptedStore::prefetch`]), holding no lock. Then it takes the receiver's commit gate
 //! and, without another relay round trip, writes each message (index,
 //! expiry entries, the record, its media index entries), the unread counts,
 //! `last_ts`, and `import/state`, and commits once
@@ -38,9 +37,11 @@
 //! live or ours, can flush part of a batch's messages, and a live envelope
 //! waits at most for one batch. Before, every message took the gate on its
 //! own and two relay round trips under it (`msgidx` put-if-absent, `msg`
-//! read); a batch now takes one prefetch round trip and its commit. Should
-//! a cache entry have gone in between (an eviction), the read under the
-//! gate asks the vault: slower, still correct. Under the gate every read
+//! read); a batch now takes a few prefetch round trips (at most
+//! [`crate::store::PREFETCH_IN_FLIGHT`] reads in flight) and its commit.
+//! An eviction counted between the prefetch and the gate makes the
+//! importer prefetch again before it writes; should an entry still be
+//! gone, the read under the gate asks the vault: slower, still correct. Under the gate every read
 //! comes before the batch's first write, so a read that fails leaves
 //! nothing of the batch buffered for a live commit.
 //!
@@ -123,7 +124,7 @@
 //! fields as on the live receive path). Nothing here logs, and no error
 //! carries archive content.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use async_trait::async_trait;
@@ -157,6 +158,9 @@ pub const IMPORT_BATCH: usize = 200;
 /// Frames per vault commit at most, also when they write fewer than
 /// [`IMPORT_BATCH`] records (runs of skipped items).
 pub const COMMIT_FRAMES: u64 = 5000;
+/// Prefetch rounds per batch at most when evictions keep interleaving
+/// ([`Importer::prefetch_then_gate`]).
+const PREFETCH_TRIES: u32 = 3;
 /// Recipients and chats the importer keeps in its id maps; an archive with
 /// more is cut off there (later ones count as invalid).
 pub const MAX_IDS: usize = 200_000;
@@ -389,7 +393,7 @@ pub fn progress(c: &ImportCounters) -> (u64, u64) {
     (c.messages, c.messages.saturating_add(skipped))
 }
 
-impl<V: ImportVault> Importer<'_, V> {
+impl<'a, V: ImportVault> Importer<'a, V> {
     fn store(&self) -> &EncryptedStore<V::Backend> {
         self.vault.store()
     }
@@ -791,8 +795,7 @@ impl<V: ImportVault> Importer<'_, V> {
         end: End,
     ) -> Result<Vec<String>, CoreError> {
         let staged = std::mem::take(&mut self.staged);
-        self.prefetch(&staged, end).await?;
-        let gate = self.vault.commit_gate().lock().await;
+        let gate = self.prefetch_then_gate(&staged, end).await?;
         self.write_batch(&staged, end).await?;
         match end {
             End::Save => save_state(self.store(), state).await?,
@@ -801,6 +804,32 @@ impl<V: ImportVault> Importer<'_, V> {
         self.vault.commit_held(&gate).await?;
         drop(gate);
         Ok(std::mem::take(&mut self.touched).into_iter().collect())
+    }
+
+    /// Prefetch, then take the commit gate. Waiting for the gate yields, so
+    /// a prefetched entry may have been evicted meanwhile: if the backend
+    /// counted any eviction since the prefetch began, the gate is let go
+    /// and the keys prefetched again (entries still cached are answered
+    /// locally, the evicted ones in one round) before trying again, at most
+    /// [`PREFETCH_TRIES`] times. After that the batch goes on: a read under
+    /// the gate then asks the vault, slower but correct.
+    async fn prefetch_then_gate(
+        &self,
+        staged: &[Message],
+        end: End,
+    ) -> Result<MutexGuard<'a, ()>, CoreError> {
+        let vault: &'a V = self.vault;
+        let mut tries = 1;
+        loop {
+            let before = self.store().evictions();
+            self.prefetch(staged, end).await?;
+            let gate = vault.commit_gate().lock().await;
+            if self.store().evictions() == before || tries >= PREFETCH_TRIES {
+                return Ok(gate);
+            }
+            drop(gate);
+            tries += 1;
+        }
     }
 
     /// Load every record [`Self::write_batch`] reads into the vault
@@ -869,7 +898,14 @@ impl<V: ImportVault> Importer<'_, V> {
         }
         // Writes.
         let mut changed: BTreeSet<String> = BTreeSet::new();
+        // An id the archive carries twice in this batch: the first copy is
+        // written, the repeat is skipped (no second expiry entry, no
+        // second count), as a repeat in a later batch finds it stored.
+        let mut handled: HashSet<&str> = HashSet::new();
         for (message, stored) in staged.iter().zip(stored) {
+            if !handled.insert(&message.id) {
+                continue;
+            }
             let conv_id = &message.conv_id;
             self.store()
                 .put_if_absent(NS_MSGIDX, &message.id, conv_id)

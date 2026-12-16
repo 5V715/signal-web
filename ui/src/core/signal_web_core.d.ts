@@ -43,7 +43,8 @@ export class Client {
    * "no_history" | "relink" | "expired" | "unverified" | "too_large" | "partial". A "done"
    * event also has `"older"` (messages sent before the window, not imported, not in total)
    * when that count is > 0. `windowDays`: how much history to import, null or undefined =
-   * everything, else exactly 7, 45 or 365; anything else rejects before linking starts.
+   * everything, else a number that is exactly 7, 45 or 365 (no rounding); anything else rejects
+   * before linking starts.
    */
   startLinking(
     deviceName: string,

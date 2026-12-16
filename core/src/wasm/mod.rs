@@ -148,18 +148,21 @@ impl JsClient {
     /// transfer (`backup5`); it then runs inside `connect` and reports
     /// `{"type":"historyProgress",...}` events (see `historyStatus`).
     /// `windowDays`: how much history to import, `null`/`undefined` =
-    /// everything, else exactly 7, 45 or 365 (anything else rejects before
-    /// linking starts).
+    /// everything, else a number that is exactly 7, 45 or 365 (no rounding;
+    /// anything else, NaN included, rejects before linking starts).
     #[wasm_bindgen(js_name = startLinking)]
     pub fn start_linking(
         &self,
         device_name: String,
         with_history: bool,
-        window_days: Option<u32>,
+        window_days: Option<f64>,
         on_url: Function,
     ) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
+            // A JS number: an exact preset integer, else a rejection.
+            let window_days =
+                crate::backup::state::HistoryWindow::days_from_js(window_days).map_err(js_err)?;
             let cb = |url: &str| {
                 let _ = on_url.call1(&JsValue::NULL, &JsValue::from_str(url));
             };

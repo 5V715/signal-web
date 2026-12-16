@@ -770,3 +770,24 @@ fn prefetch_fills_the_cache_for_local_answers() {
         Some(&b"3"[..])
     );
 }
+
+/// More keys than `PREFETCH_IN_FLIGHT`: all are answered and cached; each
+/// `evict` and the re-evictions after a commit are counted.
+#[test]
+fn prefetch_bounded_in_flight_and_evictions_counted() {
+    let mut v = venv();
+    let (c, _seen) = v.pair();
+    let backend = c.remote_backend().unwrap();
+    let kv = VaultKv::new(backend.clone());
+    let keys: Vec<Vec<u8>> = (0..150).map(|i| format!("p\0{i}").into_bytes()).collect();
+    assert!(keys.len() > crate::store::PREFETCH_IN_FLIGHT * 2);
+    let (cached, _) = backend.sizes();
+    run(&mut v.pool, &v.st, kv.prefetch(&keys)).unwrap();
+    assert_eq!(backend.sizes().0, cached + 150);
+    assert_eq!(kv.evictions(), 0);
+    kv.evict(b"p\x000");
+    assert_eq!(kv.evictions(), 1);
+    run(&mut v.pool, &v.st, kv.put(b"p\x00x", b"1")).unwrap();
+    run(&mut v.pool, &v.st, kv.flush()).unwrap();
+    assert_eq!(kv.evictions(), 2, "re-evicted after the commit");
+}

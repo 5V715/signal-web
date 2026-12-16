@@ -12,9 +12,10 @@
 //! next commit at the latest.
 
 use super::KvBackend;
+use super::kv::PREFETCH_IN_FLIGHT;
 use crate::CoreError;
 use async_trait::async_trait;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use vault_client::{ClientError, ErrorKind, RemoteBackend};
@@ -37,6 +38,8 @@ pub struct VaultKv {
     remote: RemoteBackend,
     /// Keys evicted since the last successful flush (see the module docs).
     evicted: Rc<RefCell<BTreeSet<Vec<u8>>>>,
+    /// Every eviction so far ([`KvBackend::evictions`]).
+    evictions: Rc<Cell<u64>>,
 }
 
 impl VaultKv {
@@ -44,6 +47,7 @@ impl VaultKv {
         Self {
             remote,
             evicted: Rc::default(),
+            evictions: Rc::default(),
         }
     }
 
@@ -79,28 +83,36 @@ impl KvBackend for VaultKv {
         // No await from here on: nothing can start a flush or stage a write
         // before these evictions ran.
         let keys = std::mem::take(&mut *self.evicted.borrow_mut());
+        if !keys.is_empty() {
+            self.evictions.set(self.evictions.get() + 1);
+        }
         for k in keys {
             self.remote.evict(&k);
         }
         Ok(())
     }
     fn evict(&self, k: &[u8]) {
+        self.evictions.set(self.evictions.get() + 1);
         self.remote.evict(k);
         self.evicted.borrow_mut().insert(k.to_vec());
     }
-    /// One `get` per key, all in flight together (the vault channel
-    /// pipelines them: about one round trip). Each answer lands in the
-    /// client's cache (known keys are answered from it without a call);
-    /// the copies returned here are wiped.
+    /// One `get` per key, at most [`PREFETCH_IN_FLIGHT`] in flight (the
+    /// vault channel pipelines them). Each answer lands in the client's
+    /// cache (known keys are answered from it without a call); the copies
+    /// returned here are wiped.
     async fn prefetch(&self, keys: &[Vec<u8>]) -> Result<(), CoreError> {
-        let gets = keys.iter().map(|k| self.remote.get(k));
-        for v in futures::future::try_join_all(gets)
+        use futures::stream::{self, StreamExt, TryStreamExt};
+        stream::iter(keys.iter().map(|k| self.remote.get(k)))
+            .buffer_unordered(PREFETCH_IN_FLIGHT)
+            .map_err(vault_err)
+            .try_for_each(|v| {
+                drop(v.map(zeroize::Zeroizing::new));
+                futures::future::ready(Ok(()))
+            })
             .await
-            .map_err(vault_err)?
-        {
-            drop(v.map(zeroize::Zeroizing::new));
-        }
-        Ok(())
+    }
+    fn evictions(&self) -> u64 {
+        self.evictions.get()
     }
 }
 

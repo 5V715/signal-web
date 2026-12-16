@@ -33,7 +33,7 @@ pub mod vault;
 
 use crate::CoreError;
 use crypto::{KdfParams, Key, SubKeys};
-pub use kv::{KvBackend, MemoryBackend};
+pub use kv::{KvBackend, MemoryBackend, PREFETCH_IN_FLIGHT};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use vault::{VaultKv, vault_err};
 use zeroize::Zeroizing;
@@ -401,6 +401,11 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
             .map(|(ns, key)| self.physical_key(ns, key))
             .collect::<Result<Vec<_>, _>>()?;
         self.backend.prefetch(&pks).await
+    }
+
+    /// [`KvBackend::evictions`] of the backend.
+    pub fn evictions(&self) -> u64 {
+        self.backend.evictions()
     }
 
     /// Make earlier writes durable (a vault commit for the remote backend;

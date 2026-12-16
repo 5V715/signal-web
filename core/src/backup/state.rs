@@ -102,6 +102,22 @@ impl HistoryWindow {
         }
     }
 
+    /// The JS `windowDays` argument (a number, or null/undefined for
+    /// everything) as days: an integer exactly 7, 45 or 365, else an error
+    /// (no rounding: 45.5, NaN, infinities, negatives are rejected).
+    pub fn days_from_js(days: Option<f64>) -> Result<Option<u32>, CoreError> {
+        let Some(d) = days else {
+            return Ok(None);
+        };
+        let preset = Self::PRESET_DAYS
+            .into_iter()
+            .find(|p| f64::from(*p) == d)
+            .ok_or_else(|| {
+                CoreError::Protocol("history window must be 7, 45 or 365 days".into())
+            })?;
+        Ok(Some(preset))
+    }
+
     /// `None` = everything.
     pub fn days(self) -> Option<u32> {
         match self {
@@ -732,6 +748,32 @@ mod tests {
             HistoryWindow::Days(45).cutoff_ms(50 * DAY_MS),
             Some(5 * DAY_MS)
         );
+    }
+
+    #[test]
+    fn js_window_days_are_exact_presets() {
+        assert_eq!(HistoryWindow::days_from_js(None).unwrap(), None);
+        for d in [7.0, 45.0, 365.0] {
+            assert_eq!(
+                HistoryWindow::days_from_js(Some(d)).unwrap(),
+                Some(d as u32)
+            );
+        }
+        for d in [
+            0.0,
+            -7.0,
+            7.5,
+            44.999_999,
+            45.000_001,
+            364.0,
+            1e300,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.0,
+        ] {
+            assert!(HistoryWindow::days_from_js(Some(d)).is_err(), "{d}");
+        }
     }
 
     #[test]
