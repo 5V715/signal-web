@@ -1,0 +1,4 @@
+rust: success
+wasm: failure
+web: failure
+image-smoke: skipped
