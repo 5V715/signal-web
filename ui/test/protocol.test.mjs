@@ -131,9 +131,10 @@ test("view_updates_validate", () => {
 test("shell_commands_validate", () => {
   assert.deepEqual(parseShellCommand({ t: "pair", x: 1 }), { t: "pair" });
   assert.equal(parseShellCommand({ t: "unlock", passphrase: "p", create: false }), null);
-  assert.deepEqual(parseShellCommand({ t: "startLinking", deviceName: "d", withHistory: true }),
-    { t: "startLinking", deviceName: "d", withHistory: true });
-  assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d" }), null, "withHistory is required");
+  assert.deepEqual(parseShellCommand({ t: "startLinking", deviceName: "d", withHistory: true, historyDays: 45 }),
+    { t: "startLinking", deviceName: "d", withHistory: true, historyDays: 45 });
+  assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d", historyDays: 45 }), null, "withHistory is required");
+  assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d", withHistory: true }), null, "historyDays is required");
   assert.equal(parseShellCommand({ t: "unlock", passphrase: "p" }), null);
   assert.equal(parseShellCommand({ t: "openLink", url: "https://x/" }), null);
 });
@@ -468,9 +469,58 @@ test("start_linking_is_strict_too", () => {
   const getter = { t: "startLinking", get withHistory() { return true; } };
   assert.equal(parseRendererAction(getter), null, "accessor");
   // Shell command: both keys required, nothing else.
-  assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d", withHistory: true, extra: 1 }), null);
-  assert.equal(parseShellCommand({ t: "startLinking", withHistory: true }), null);
+  assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d", withHistory: true, historyDays: 45, extra: 1 }), null);
+  assert.equal(parseShellCommand({ t: "startLinking", withHistory: true, historyDays: 45 }), null);
   assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d" }), null);
+});
+
+const BAD_DAYS = [0, 1, 30, 44, 46, 90, 364, 366, 45.5, -45, "45", "7", NaN, Infinity, true, false, {}, [45], undefined];
+
+test("start_linking_history_days_is_strict", () => {
+  // Renderer action: optional, exactly 7 | 45 | 365 | null (null: everything).
+  for (const historyDays of [7, 45, 365, null]) {
+    const ok = { t: "startLinking", withHistory: true, historyDays };
+    assert.deepEqual(parseRendererAction(ok), ok);
+    const full = { t: "startLinking", deviceName: "d", withHistory: false, historyDays };
+    assert.deepEqual(parseRendererAction(full), full);
+  }
+  assert.deepEqual(parseRendererAction({ t: "startLinking", historyDays: 7 }), { t: "startLinking", historyDays: 7 });
+  for (const historyDays of BAD_DAYS) {
+    assert.equal(parseRendererAction({ t: "startLinking", withHistory: true, historyDays }), null, String(historyDays));
+  }
+  assert.equal(parseRendererAction({ t: "startLinking", get historyDays() { return 45; } }), null, "accessor");
+  assert.equal(parseRendererAction({ t: "startLinking", windowDays: 45 }), null, "only the historyDays name");
+  // Shell command: required, same values.
+  for (const historyDays of [7, 45, 365, null]) {
+    const ok = { t: "startLinking", deviceName: "d", withHistory: true, historyDays };
+    assert.deepEqual(parseShellCommand(ok), ok);
+  }
+  for (const historyDays of BAD_DAYS) {
+    assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d", withHistory: true, historyDays }), null, String(historyDays));
+  }
+  assert.equal(parseShellCommand({ t: "startLinking", deviceName: "d", withHistory: true, get historyDays() { return 45; } }), null);
+});
+
+test("history_progress_older_count_only_on_done_and_positive", () => {
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    for (const older of [1, 12345, Number.MAX_SAFE_INTEGER]) {
+      assert.deepEqual(parse(hp({ phase: "done", older })), hp({ phase: "done", older }));
+    }
+    assert.deepEqual(parse(hp({ phase: "done" })), hp({ phase: "done" }), "absent: none skipped");
+    for (const older of [0, -1, 1.5, "3", null, NaN, Number.MAX_SAFE_INTEGER + 1, true]) {
+      assert.equal(parse(hp({ phase: "done", older })), null, String(older));
+    }
+    for (const phase of ["waiting", "downloading", "verifying", "importing", "failed"]) {
+      assert.equal(parse(hp({ phase, older: 3 })), null, phase);
+    }
+    assert.equal(parse({ t: "historyProgress", phase: "done", done: 1, total: 1, detail: null, get older() { return 2; } }), null);
+  }
+  const p = (phase, over = {}) => ({ phase, done: 1, total: 2, detail: null, ...over });
+  assert.deepEqual(parseCoreHistoryStatus({ running: false, progress: p("done", { older: 9 }) }), { running: false, phase: "done" });
+  for (const bad of [p("done", { older: 0 }), p("done", { older: -1 }), p("done", { older: "9" }), p("importing", { older: 9 }),
+    p("done", { older: 9, extra: 1 }), { ...p("done"), get older() { return 9; } }]) {
+    assert.equal(parseCoreHistoryStatus({ running: false, progress: bad }), null, JSON.stringify(bad));
+  }
 });
 
 test("core_history_imported_is_parsed_strictly", () => {

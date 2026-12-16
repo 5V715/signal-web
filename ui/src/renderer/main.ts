@@ -185,6 +185,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement;
     themeToggle?: HTMLButtonElement; history?: HTMLElement; withHistory?: HTMLInputElement;
+    historyDays?: HTMLSelectElement;
     media?: HTMLElement; mediaEntry?: HTMLButtonElement;
   } = {};
 
@@ -502,6 +503,22 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     checkLabel.setAttribute("for", "with-history");
     check.append(withHistory, checkLabel);
     left.appendChild(check);
+    // How much history to import: fixed presets (the archive has no index to preview).
+    const daysField = el("div", "field", "", doc);
+    const daysLabel = el("label", "", "History to import", doc);
+    daysLabel.setAttribute("for", "history-days");
+    const days = el("select", "", "", doc);
+    days.id = "history-days";
+    const presets = [["7", "7 days"], ["45", "45 days"], ["365", "1 year"], ["all", "Everything"]] as const;
+    for (const [value, text] of presets) {
+      const opt = el("option", "", text, doc);
+      opt.value = value;
+      opt.selected = value === "45";
+      days.appendChild(opt);
+    }
+    daysField.append(daysLabel, days, el("span", "muted small", "To import more later you have to link again.", doc));
+    left.appendChild(daysField);
+    withHistory.addEventListener("change", refreshLink);
     const ol = el("ol", "steps", "", doc);
     for (const s of ["Open Signal on your phone.", "Go to Settings → Linked devices.",
       "Tap “Link new device” and scan this code."]) ol.appendChild(el("li", "", s, doc));
@@ -529,11 +546,13 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       st.qr = null;
       refreshLink();
       const h = withHistory.checked;
-      send(deviceName ? { t: "startLinking", deviceName, withHistory: h } : { t: "startLinking", withHistory: h });
+      const historyDays = days.value === "7" ? 7 : days.value === "365" ? 365 : days.value === "all" ? null : 45;
+      send(deviceName ? { t: "startLinking", deviceName, withHistory: h, historyDays }
+        : { t: "startLinking", withHistory: h, historyDays });
     });
     right.append(qrBox, el("span", "muted small", "The code is generated locally and never leaves this device unencrypted.", doc), btn);
     sec.append(left, right);
-    ui = { qrBox, linkStatus: status, linkBtn: btn, withHistory };
+    ui = { qrBox, linkStatus: status, linkBtn: btn, withHistory, historyDays: days };
     refreshLink();
     return sec;
   }
@@ -550,6 +569,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     ui.linkBtn.disabled = st.linkStatus === "waiting";
     // The choice goes with the code: fixed while a code is shown.
     if (ui.withHistory) ui.withHistory.disabled = st.linkStatus === "waiting";
+    // The window only applies with history.
+    if (ui.historyDays) ui.historyDays.disabled = st.linkStatus === "waiting" || !ui.withHistory?.checked;
   }
 
   // ---- chats ---------------------------------------------------------------

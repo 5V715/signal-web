@@ -77,8 +77,11 @@ export type RendererAction =
   | { t: "confirmSas" }
   /** Compare screen: the codes differ or the phone shows none ("Cancel"). */
   | { t: "cancelPairing" }
-  /** `withHistory`: the "Transfer message history" choice (absent: on). */
-  | { t: "startLinking"; deviceName?: string; withHistory?: boolean }
+  /**
+   * `withHistory`: the "Transfer message history" choice (absent: on). `historyDays`: the
+   * "History to import" window, null = everything (absent: the 45-day default).
+   */
+  | { t: "startLinking"; deviceName?: string; withHistory?: boolean; historyDays?: HistoryDays }
   /** End the wait for the phone's history and drop the transfer (waiting phase only). */
   | { t: "skipHistory" }
   /** Stop the history work of this session; it continues after the next unlock. */
@@ -150,7 +153,12 @@ export interface HistoryProgress {
   done: number;
   total: number;
   detail: HistoryDetail | null;
+  /** "done" only, and only when > 0: messages before the chosen window, not imported. */
+  older?: number;
 }
+/** How many days of history to import; null = everything. */
+export type HistoryDays = 7 | 45 | 365 | null;
+export const HISTORY_DAYS_DEFAULT = 45;
 export type ErrorCode = "failed";
 
 /** One day of the media picker's table (core `DayBucket`; not cumulative). */
@@ -276,7 +284,7 @@ export type ShellCommand =
   | { t: "pair" }
   | { t: "confirmSas" }
   | { t: "cancelPairing" }
-  | { t: "startLinking"; deviceName: string; withHistory: boolean }
+  | { t: "startLinking"; deviceName: string; withHistory: boolean; historyDays: HistoryDays }
   | { t: "skipHistory" }
   | { t: "stopHistory" }
   /** Only ever with the exact confirmation text the user typed. */
@@ -428,14 +436,27 @@ function exactKeys(o: Rec, keys: readonly string[], optional: readonly string[] 
 }
 
 function parseHistoryProgress(o: Rec): HistoryProgress | null {
-  if (!exactKeys(o, ["phase", "done", "total", "detail"])) return null;
+  if (!exactKeys(o, ["phase", "done", "total", "detail"], ["older"])) return null;
   const phase = oneOf(o, "phase", HISTORY_PHASES);
   const done = ts(o, "done");
   const total = ts(o, "total");
   const d = own(o, "detail");
   const detail = d === null ? null : oneOf(o, "detail", HISTORY_DETAILS);
   if (phase === null || done === null || total === null || (d !== null && detail === null)) return null;
-  return { t: "historyProgress", phase, done, total, detail };
+  const out: HistoryProgress = { t: "historyProgress", phase, done, total, detail };
+  if (Reflect.ownKeys(o).includes("older")) {
+    // Only on "done" and only > 0 (the core leaves it out otherwise).
+    const older = own(o, "older");
+    if (phase !== "done" || typeof older !== "number" || !Number.isSafeInteger(older) || older <= 0) return null;
+    out.older = older;
+  }
+  return out;
+}
+
+/** Exactly 7, 45, 365 or null (everything); undefined for anything else. */
+function historyDays(o: Rec, k: string): HistoryDays | undefined {
+  const v = own(o, k);
+  return v === null || v === 7 || v === 45 || v === 365 ? v : undefined;
 }
 /**
  * Strict shape check for core JSON (no "t"): the own keys of `o` are exactly `keys`,
@@ -747,11 +768,16 @@ export function parseRendererAction(x: unknown): RendererAction | null {
     case "cancelPairing":
       return { t };
     case "startLinking": {
-      if (!exactKeys(o, [], ["deviceName", "withHistory"])) return null;
+      if (!exactKeys(o, [], ["deviceName", "withHistory", "historyDays"])) return null;
       const raw = own(o, "deviceName");
       const h = own(o, "withHistory");
       if (h !== undefined && typeof h !== "boolean") return null;
-      const out: { t: "startLinking"; deviceName?: string; withHistory?: boolean } = { t };
+      const out: { t: "startLinking"; deviceName?: string; withHistory?: boolean; historyDays?: HistoryDays } = { t };
+      if (Reflect.ownKeys(o).includes("historyDays")) {
+        const days = historyDays(o, "historyDays");
+        if (days === undefined) return null;
+        out.historyDays = days;
+      }
       if (raw !== undefined) {
         const deviceName = str(o, "deviceName", LIMITS.deviceName);
         if (!deviceName) return null;
@@ -832,9 +858,9 @@ export function parseCoreHistoryImported(x: unknown): string[] | null {
 
 /**
  * Core `historyStatus()` JSON, strictly: exactly own data properties "running" (a
- * boolean) and "progress" (null, or exactly "phase", "done", "total", "detail" as in
- * historyProgress). Returns whether a transfer runs and the last phase (null: none
- * yet); anything else: null. It never crosses to the shell.
+ * boolean) and "progress" (null, or exactly "phase", "done", "total", "detail" and, on
+ * "done" only, an "older" count > 0, as in historyProgress). Returns whether a transfer
+ * runs and the last phase (null: none yet); anything else: null. It never crosses to the shell.
  */
 export function parseCoreHistoryStatus(x: unknown): { running: boolean; phase: HistoryPhase | null } | null {
   const o = rec(x);
@@ -848,8 +874,8 @@ export function parseCoreHistoryStatus(x: unknown): { running: boolean; phase: H
   if (raw === null) return { running, phase: null };
   const p = rec(raw);
   if (!p) return null;
-  const fields = ["phase", "done", "total", "detail"];
   const pk = Reflect.ownKeys(p);
+  const fields = pk.includes("older") ? ["phase", "done", "total", "detail", "older"] : ["phase", "done", "total", "detail"];
   if (pk.length !== fields.length || !fields.every((k) => pk.includes(k))) return null;
   if (!fields.every((k) => "value" in (Object.getOwnPropertyDescriptor(p, k) as PropertyDescriptor))) return null;
   const copy: Rec = { t: "historyProgress" };
@@ -928,10 +954,11 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
     case "cancelPairing":
       return { t };
     case "startLinking": {
-      if (!exactKeys(o, ["deviceName", "withHistory"])) return null;
+      if (!exactKeys(o, ["deviceName", "withHistory", "historyDays"])) return null;
       const deviceName = str(o, "deviceName", LIMITS.deviceName);
       const withHistory = bool(o, "withHistory");
-      return deviceName && withHistory !== null ? { t, deviceName, withHistory } : null;
+      const days = historyDays(o, "historyDays");
+      return deviceName && withHistory !== null && days !== undefined ? { t, deviceName, withHistory, historyDays: days } : null;
     }
     case "skipHistory":
     case "stopHistory":

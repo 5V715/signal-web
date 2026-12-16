@@ -50,6 +50,10 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
   height: 44px; border: 1px solid var(--border-strong); border-radius: 10px; padding: 0 12px; font-size: 15px;
   background: var(--surface);
 }
+.field select {
+  height: 44px; border: 1px solid var(--border-strong); border-radius: 10px; padding: 0 12px; font-size: 15px;
+  background: var(--surface); color: var(--text);
+}
 .error { margin: 0; font-size: 13px; color: var(--danger); }
 .error:empty { display: none; }
 .primary {
