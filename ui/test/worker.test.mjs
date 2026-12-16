@@ -16,7 +16,7 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
   const links = [];
   const client = {
     isLinked: async () => linked,
-    startLinking: (name, withHistory, cb) => { calls.push(["startLinking", name, withHistory]); onUrl = cb; return new Promise((res, rej) => { finishLink = { res, rej }; links.push(finishLink); }); },
+    startLinking: (name, withHistory, historyDays, cb) => { calls.push(["startLinking", name, withHistory, historyDays]); onUrl = cb; return new Promise((res, rej) => { finishLink = { res, rej }; links.push(finishLink); }); },
     connect: async (cb) => { calls.push(["connect"]); onEvent = cb; },
     conversations: async () => JSON.stringify([conv, { bogus: true }]),
     messages: async (c, b, l) => { calls.push(["messages", c, b, l]); return JSON.stringify([msg(), msg({ id: "x", convId: "other" })]); },
@@ -271,9 +271,9 @@ test("oversized_body_is_truncated_not_dropped", async () => {
 test("linking_shows_qr_then_chats", async () => {
   const { core, out, h } = await boot({ linked: false });
   assert.deepEqual(out.slice(-2), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }]);
-  const p = h({ t: "startLinking", deviceName: "signal-web (Test)", withHistory: false });
+  const p = h({ t: "startLinking", deviceName: "signal-web (Test)", withHistory: false, historyDays: 45 });
   await tick();
-  assert.deepEqual(core.calls.at(-1), ["startLinking", "signal-web (Test)", false]);
+  assert.deepEqual(core.calls.at(-1), ["startLinking", "signal-web (Test)", false, 45]);
   assert.deepEqual(out.at(-1), { t: "linkStatus", status: "waiting" });
   core.scan("sgnl://linkdevice?uuid=x&pub_key=y");
   await tick();
@@ -283,7 +283,7 @@ test("linking_shows_qr_then_chats", async () => {
   assert.equal(qr.modules.length, 21);
   assert.equal(qr.modules[0][1], true);
   assert.ok(!JSON.stringify(out).includes("sgnl://"), "link URL stays in the worker");
-  await h({ t: "startLinking", deviceName: "again", withHistory: false }); // concurrent: ignored
+  await h({ t: "startLinking", deviceName: "again", withHistory: false, historyDays: 45 }); // concurrent: ignored
   assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 1);
   core.finishLink();
   await p;
@@ -292,7 +292,7 @@ test("linking_shows_qr_then_chats", async () => {
 
 test("linking_failure_is_reported", async () => {
   const { core, out, h } = await boot({ linked: false });
-  const p = h({ t: "startLinking", deviceName: "d", withHistory: false });
+  const p = h({ t: "startLinking", deviceName: "d", withHistory: false, historyDays: 45 });
   await tick();
   core.failLink("timeout");
   await p;
@@ -362,7 +362,7 @@ test("lock_during_pairing_cancels_it", async () => {
 
 test("lock_during_linking_then_retry_can_link_again", async () => {
   const { core, out, h } = await boot({ linked: false });
-  const first = h({ t: "startLinking", deviceName: "d", withHistory: false });
+  const first = h({ t: "startLinking", deviceName: "d", withHistory: false, historyDays: 45 });
   await tick();
   core.scan("sgnl://linkdevice?uuid=x&pub_key=y");
   await tick();
@@ -371,7 +371,7 @@ test("lock_during_linking_then_retry_can_link_again", async () => {
   await h({ t: "pair" });
   for (let i = 0; i < 4; i++) await tick();
   assert.deepEqual(out.slice(-2), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }]);
-  const second = h({ t: "startLinking", deviceName: "d", withHistory: false });
+  const second = h({ t: "startLinking", deviceName: "d", withHistory: false, historyDays: 45 });
   await tick();
   assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 2, "re-pair can link");
   assert.deepEqual(out.at(-1), { t: "linkStatus", status: "waiting" });
@@ -379,7 +379,7 @@ test("lock_during_linking_then_retry_can_link_again", async () => {
   core.links[0].rej(new Error("locked"));
   await first;
   assert.ok(!out.some((e) => e.t === "error"), "stale failure not reported");
-  await h({ t: "startLinking", deviceName: "again", withHistory: false });
+  await h({ t: "startLinking", deviceName: "again", withHistory: false, historyDays: 45 });
   assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 2, "new link still in progress");
   core.links[1].res();
   await second;
@@ -597,6 +597,10 @@ test("history_progress_and_message_removed_are_forwarded_with_fixed_fields", asy
   assert.deepEqual(out.at(-1), { t: "historyProgress", phase: "downloading", done: 1048576, total: 0, detail: null });
   core.emit({ type: "historyProgress", phase: "failed", done: 0, total: 0, detail: "unverified" });
   assert.deepEqual(out.at(-1), { t: "historyProgress", phase: "failed", done: 0, total: 0, detail: "unverified" });
+  core.emit({ type: "historyProgress", phase: "done", done: 5, total: 6, detail: null, older: 1234 });
+  assert.deepEqual(out.at(-1), { t: "historyProgress", phase: "done", done: 5, total: 6, detail: null, older: 1234 });
+  core.emit({ type: "historyProgress", phase: "done", done: 5, total: 6, detail: null });
+  assert.deepEqual(out.at(-1), { t: "historyProgress", phase: "done", done: 5, total: 6, detail: null });
   core.emit({ type: "messageRemoved", convId: "aci:1", messageId: "a.1" });
   assert.deepEqual(out.at(-1), { t: "messageRemoved", convId: "aci:1", messageId: "a.1" });
   const n = out.length;
@@ -604,6 +608,8 @@ test("history_progress_and_message_removed_are_forwarded_with_fixed_fields", asy
     { type: "historyProgress", phase: "done", done: 1, total: 1, detail: "<b>free text</b>" },
     { type: "historyProgress", phase: "exploded", done: 1, total: 1, detail: null },
     { type: "historyProgress", phase: "done", done: -1, total: 1, detail: null },
+    { type: "historyProgress", phase: "done", done: 1, total: 1, detail: null, older: 0 },
+    { type: "historyProgress", phase: "importing", done: 1, total: 1, detail: null, older: 2 },
     { type: "messageRemoved", convId: "aci:1" },
   ]) core.emit(bad);
   assert.equal(out.length, n, "malformed core events never cross");
@@ -611,10 +617,19 @@ test("history_progress_and_message_removed_are_forwarded_with_fixed_fields", asy
 
 test("linking_passes_the_history_choice", async () => {
   const { core, h } = await boot({ linked: false });
-  void h({ t: "startLinking", deviceName: "d", withHistory: true });
+  void h({ t: "startLinking", deviceName: "d", withHistory: true, historyDays: 45 });
   await tick();
-  assert.deepEqual(core.calls.filter((c) => c[0] === "startLinking").at(-1), ["startLinking", "d", true]);
+  assert.deepEqual(core.calls.filter((c) => c[0] === "startLinking").at(-1), ["startLinking", "d", true, 45]);
 });
+
+for (const historyDays of [7, 365, null]) {
+  test(`linking_passes_the_history_window_${historyDays}_in_third_position`, async () => {
+    const { core, h } = await boot({ linked: false });
+    void h({ t: "startLinking", deviceName: "d", withHistory: true, historyDays });
+    await tick();
+    assert.deepEqual(core.calls.filter((c) => c[0] === "startLinking").at(-1), ["startLinking", "d", true, historyDays]);
+  });
+}
 
 test("skip_and_stop_report_their_outcome_and_a_failed_skip_is_not_assumed", async () => {
   const { core, out, h } = await boot();

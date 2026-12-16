@@ -10,13 +10,13 @@ use std::rc::Rc;
 
 use async_trait::async_trait;
 use futures::executor::block_on;
-use futures::lock::Mutex;
+use futures::lock::{Mutex, MutexGuard};
 use libsignal_core::Aci;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::backup::state::{ImportCounters, ImportState, load_state};
+use crate::backup::state::{DAY_MS, HistoryWindow, ImportCounters, ImportState, load_state};
 use crate::backup::tests::{info, make_archive};
 use crate::backup::{BackupKeys, Frame, derive_keys, frames, proto};
 use crate::model::{
@@ -62,6 +62,27 @@ pub(crate) struct Staged {
     pub(crate) put_if_absent_calls: Rc<Cell<usize>>,
     /// Keys passed to `evict`, in order.
     pub(crate) evicted: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// The vault client's RAM cache, modelled (`with_cache`): the keys
+    /// whose value (or absence) the client knows. A `get` or
+    /// `put_if_absent` of a known key is answered locally; any other is a
+    /// relay round trip (counted in `rpcs`). `None`: no model.
+    pub(crate) cache: Rc<RefCell<Option<std::collections::BTreeSet<Vec<u8>>>>>,
+    /// Relay round trips of single `get` / `put_if_absent` calls (cache
+    /// model only).
+    pub(crate) rpcs: Rc<Cell<usize>>,
+    /// Those of `rpcs` made while the commit gate (`gate`) was held.
+    pub(crate) rpcs_under_gate: Rc<Cell<usize>>,
+    /// `prefetch` calls that asked the vault (all their keys in flight
+    /// together: one round trip each), and the keys they asked for.
+    pub(crate) prefetch_rounds: Rc<Cell<usize>>,
+    pub(crate) prefetched: Rc<Cell<usize>>,
+    /// The receiver's commit gate, to tell round trips under it.
+    pub(crate) gate: Rc<RefCell<Option<Rc<Mutex<()>>>>>,
+    /// `evict` calls so far ([`KvBackend::evictions`]).
+    pub(crate) evictions: Rc<Cell<u64>>,
+    /// After each of the next `n` prefetches, these keys are evicted (as
+    /// if another task evicted them before the importer got the gate).
+    pub(crate) evict_after_prefetch: Rc<RefCell<(usize, Vec<Vec<u8>>)>>,
 }
 
 impl Staged {
@@ -70,6 +91,34 @@ impl Staged {
         Self {
             committed: self.committed.clone(),
             ..Self::default()
+        }
+    }
+
+    /// Model the vault client's RAM cache (see `cache`), starting empty.
+    pub(crate) fn with_cache(self) -> Self {
+        *self.cache.borrow_mut() = Some(Default::default());
+        self
+    }
+
+    /// A read of `k`: a round trip unless the modelled cache knows it.
+    fn read_point(&self, k: &[u8]) {
+        let mut cache = self.cache.borrow_mut();
+        let Some(known) = cache.as_mut() else {
+            return;
+        };
+        if known.insert(k.to_vec()) {
+            self.rpcs.set(self.rpcs.get() + 1);
+            let gate = self.gate.borrow().clone();
+            if gate.is_some_and(|g| g.try_lock().is_none()) {
+                self.rpcs_under_gate.set(self.rpcs_under_gate.get() + 1);
+            }
+        }
+    }
+
+    /// A write of `k`: the client knows it from now on.
+    fn known(&self, k: &[u8]) {
+        if let Some(known) = self.cache.borrow_mut().as_mut() {
+            known.insert(k.to_vec());
         }
     }
 
@@ -161,6 +210,7 @@ impl Staged {
 impl KvBackend for Staged {
     async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
         self.alive()?;
+        self.read_point(k);
         self.gets.borrow_mut().push(k.to_vec());
         if let Some(p) = self.fail_get_prefix.borrow().as_deref()
             && k.starts_with(p)
@@ -172,6 +222,7 @@ impl KvBackend for Staged {
     async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
         self.alive()?;
         self.write_point()?;
+        self.known(k);
         self.writes.borrow_mut().push(k.to_vec());
         self.staged
             .borrow_mut()
@@ -181,6 +232,7 @@ impl KvBackend for Staged {
     }
     async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
         self.alive()?;
+        self.read_point(k);
         self.put_if_absent_calls
             .set(self.put_if_absent_calls.get() + 1);
         if self.current(k).is_some() {
@@ -192,6 +244,7 @@ impl KvBackend for Staged {
     async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
         self.alive()?;
         self.write_point()?;
+        self.known(k);
         if self.current(k).is_some() {
             self.writes.borrow_mut().push(k.to_vec());
         }
@@ -217,7 +270,48 @@ impl KvBackend for Staged {
         self.commit_now()
     }
     fn evict(&self, k: &[u8]) {
+        self.evictions.set(self.evictions.get() + 1);
         self.evicted.borrow_mut().push(k.to_vec());
+        if let Some(known) = self.cache.borrow_mut().as_mut() {
+            known.remove(k);
+        }
+    }
+    fn evictions(&self) -> u64 {
+        self.evictions.get()
+    }
+    async fn prefetch(&self, keys: &[Vec<u8>]) -> Result<(), CoreError> {
+        self.alive()?;
+        {
+            let mut cache = self.cache.borrow_mut();
+            let Some(known) = cache.as_mut() else {
+                return Ok(());
+            };
+            let mut asked: usize = 0;
+            for k in keys {
+                if known.insert(k.clone()) {
+                    asked += 1;
+                }
+            }
+            // At most PREFETCH_IN_FLIGHT reads in flight: one round trip
+            // per such group of keys the cache did not know.
+            let rounds = asked.div_ceil(crate::store::PREFETCH_IN_FLIGHT);
+            self.prefetch_rounds
+                .set(self.prefetch_rounds.get() + rounds);
+            self.prefetched.set(self.prefetched.get() + asked);
+        }
+        let evict = {
+            let mut e = self.evict_after_prefetch.borrow_mut();
+            if e.0 > 0 {
+                e.0 -= 1;
+                e.1.clone()
+            } else {
+                vec![]
+            }
+        };
+        for k in evict {
+            self.evict(&k);
+        }
+        Ok(())
     }
 }
 
@@ -245,15 +339,21 @@ pub(crate) struct TestVault {
     /// persist lock.
     pub(crate) wipe_at: Cell<Option<u64>>,
     pub(crate) wiped: Cell<bool>,
+    /// The next `n` times the persist lock is asked for while the commit
+    /// gate is held, these keys are evicted first (as if another task
+    /// evicted them while the importer waited for the persist lock).
+    pub(crate) evict_at_persist_under_gate: RefCell<(usize, Vec<Vec<u8>>)>,
 }
 
 impl TestVault {
     pub(crate) fn new(backend: Staged) -> Self {
+        let gate = Rc::new(Mutex::new(()));
+        *backend.gate.borrow_mut() = Some(gate.clone());
         Self {
             store: EncryptedStore::transparent(backend.clone()),
             backend,
             lock: Mutex::new(()),
-            gate: Rc::new(Mutex::new(())),
+            gate,
             pauses: Cell::new(0),
             import_commits: Cell::new(0),
             crash_at_import_commit: Cell::new(None),
@@ -262,6 +362,7 @@ impl TestVault {
             sweep_at: RefCell::new(None),
             wipe_at: Cell::new(None),
             wiped: Cell::new(false),
+            evict_at_persist_under_gate: RefCell::new((0, vec![])),
         }
     }
 
@@ -279,6 +380,20 @@ impl ImportVault for TestVault {
         &self.store
     }
     fn persist_lock(&self) -> &Mutex<()> {
+        if self.gate.try_lock().is_none() {
+            let evict = {
+                let mut e = self.evict_at_persist_under_gate.borrow_mut();
+                if e.0 > 0 {
+                    e.0 -= 1;
+                    e.1.clone()
+                } else {
+                    vec![]
+                }
+            };
+            for k in evict {
+                self.backend.evict(&k);
+            }
+        }
         &self.lock
     }
     fn commit_gate(&self) -> &Mutex<()> {
@@ -289,6 +404,23 @@ impl ImportVault for TestVault {
         // commit gate (the receiver's commit takes the gate).
         assert!(self.lock.try_lock().is_some(), "commit under persist lock");
         let _gate = self.gate.try_lock().expect("commit under the commit gate");
+        let n = self.import_commits.get() + 1;
+        self.import_commits.set(n);
+        if self.crash_at_import_commit.get() == Some(n) {
+            self.backend.crash();
+            return Err(CoreError::Storage("crashed".into()));
+        }
+        self.store.flush().await
+    }
+    async fn commit_held(&self, gate: &MutexGuard<'_, ()>) -> Result<(), CoreError> {
+        // The batch commit: under the commit gate (held by the caller),
+        // never under the persist lock.
+        let _ = gate;
+        assert!(self.lock.try_lock().is_some(), "commit under persist lock");
+        assert!(
+            self.gate.try_lock().is_none(),
+            "batch commit without the gate"
+        );
         let n = self.import_commits.get() + 1;
         self.import_commits.set(n);
         if self.crash_at_import_commit.get() == Some(n) {
@@ -381,7 +513,11 @@ fn keys() -> BackupKeys {
 }
 
 fn fresh_state() -> ImportState {
-    ImportState::new(&[7u8; 32], 2, Zeroizing::new("archive".into()))
+    window_state(HistoryWindow::Everything)
+}
+
+fn window_state(window: HistoryWindow) -> ImportState {
+    ImportState::new(&[7u8; 32], 2, Zeroizing::new("archive".into()), window)
 }
 
 pub(crate) fn frame(item: proto::frame::Item) -> Frame {
@@ -2318,8 +2454,10 @@ fn group_entries_share_one_digest() {
         me: sid(ME),
         me_uuid: ME,
         now_server_ms: NOW,
+        cutoff_ms: None,
         peers: HashMap::new(),
         chats: HashMap::new(),
+        staged: Vec::new(),
         last_ts: HashMap::new(),
         touched: BTreeSet::new(),
     };
@@ -2521,4 +2659,538 @@ fn media_entries_commit_with_their_messages() {
         run_with(&vault, &f, &mut state, NOW, &|_, _| {}).unwrap();
         assert_eq!(media_entries(&vault), want, "crash at write {crash_at}");
     }
+}
+
+// --- History window and batched writes ---
+
+/// Incoming unread text from Bob sent at `ts`.
+fn unread_bob_at(ts: u64) -> Frame {
+    item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        ts,
+        incoming(ts + 1, false),
+        proto::chat_item::Item::StandardMessage(text("unread")),
+    ))
+}
+
+/// Bob's contact and chat (2 records), then `ts` as unread messages.
+fn bob_frames(ts: impl IntoIterator<Item = u64>) -> Vec<Frame> {
+    use proto::recipient::Destination;
+    let mut f = vec![
+        info(),
+        recipient(R_SELF, Destination::Self_(proto::Self_::default())),
+        contact(R_BOB, BOB, proto::Contact::default()),
+        chat(C_BOB, R_BOB),
+    ];
+    f.extend(ts.into_iter().map(unread_bob_at));
+    f
+}
+
+fn ids_of(vault: &TestVault, conv: &str) -> Vec<u64> {
+    let mut ts: Vec<u64> = block_on(list_messages(&vault.store, conv))
+        .unwrap()
+        .iter()
+        .map(|m| m.ts)
+        .collect();
+    ts.sort_unstable();
+    ts
+}
+
+/// Messages sent before the cutoff (server time − window) are counted and
+/// skipped without any write; names, groups and chats are imported in
+/// full, so a chat with only old messages is there, empty. The cutoff is
+/// stored and committed before the first frame.
+#[test]
+fn window_skips_old_messages_without_writes() {
+    let vault = TestVault::new(Staged::default());
+    let cutoff = NOW - 45 * DAY_MS;
+    let mut f = header();
+    f.push(from_bob(cutoff - 1, "too old"));
+    f.push(from_bob(cutoff, "just inside"));
+    f.push(from_bob(NOW - 5_000, "recent"));
+    // The group's only message is old: its chat stays, empty.
+    f.push(item_frame(chat_item(
+        C_GROUP,
+        R_BOB,
+        cutoff - 10 * DAY_MS,
+        incoming(cutoff, true),
+        proto::chat_item::Item::StandardMessage(text("old group message")),
+    )));
+    let mut state = window_state(HistoryWindow::Days(45));
+    let c = run_with(&vault, &f, &mut state, NOW, &|_, _| {}).unwrap();
+    assert_eq!(state.cutoff_ms, Some(cutoff));
+    assert_eq!(c.messages, 2);
+    assert_eq!(c.skipped_out_of_window, 2);
+    assert_eq!((c.skipped_expired, c.skipped_invalid), (0, 0));
+    // Not in the progress total.
+    assert_eq!(progress(&c), (2, 2 + c.skipped_unsupported));
+    assert_eq!(ids_of(&vault, &sid(BOB)), vec![cutoff, NOW - 5_000]);
+    assert!(msgidx(&vault, &format!("{}.{}", sid(BOB), cutoff - 1)).is_none());
+    let gid = group_conversation_id(&GROUP_KEY);
+    assert!(
+        block_on(get_conversation(&vault.store, &gid))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        block_on(list_messages(&vault.store, &gid))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        block_on(get_contact(&vault.store, &sid(BOB)))
+            .unwrap()
+            .is_some()
+    );
+    assert!(block_on(get_group(&vault.store, &gid)).unwrap().is_some());
+    // No write for any old message: msgidx, msg, expiry, media.
+    assert_eq!(vault.backend.writes_to("msgidx"), 2);
+    assert_eq!(vault.backend.writes_to(&format!("msg/{gid}")), 0);
+    // The very first commit is the cutoff, before any record.
+    let first = vault.backend.writes.borrow()[0].clone();
+    assert_eq!(first, b"import\0state".to_vec());
+}
+
+/// RF2: an edited message is judged by its original send time (the
+/// message id time), not its latest revision's: an old original edited
+/// inside the window stays out; one sent inside stays in.
+#[test]
+fn edited_message_judged_by_original_send_time() {
+    let vault = TestVault::new(Staged::default());
+    let cutoff = NOW - 7 * DAY_MS;
+    let mut f = header();
+    // Original before the cutoff, latest revision well inside.
+    f.push(edited(
+        cutoff - 10,
+        NOW - 1_000,
+        incoming(NOW - 900, true),
+        R_BOB,
+    ));
+    // Original inside: imported under its original id.
+    f.push(edited(
+        cutoff + 10,
+        NOW - 500,
+        incoming(NOW - 400, true),
+        R_BOB,
+    ));
+    let mut state = window_state(HistoryWindow::Days(7));
+    let c = run_with(&vault, &f, &mut state, NOW, &|_, _| {}).unwrap();
+    assert_eq!((c.messages, c.skipped_out_of_window), (1, 1));
+    let msgs = block_on(list_messages(&vault.store, &sid(BOB))).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].id, format!("{}.{}", sid(BOB), cutoff + 10));
+    assert_eq!(msgs[0].body, "latest revision");
+    assert!(msgidx(&vault, &format!("{}.{}", sid(BOB), cutoff - 10)).is_none());
+    assert!(msgidx(&vault, &format!("{}.{}", sid(BOB), NOW - 1_000)).is_none());
+}
+
+/// Every chat item with a send time is judged by the window first, not
+/// only standard messages: an old item of a type we do not show, an old
+/// item in a chat we cannot address and an old item in an unknown chat
+/// are counted as out of window (not in the total), while the same items
+/// inside the window count as unsupported / invalid as before. An item
+/// without a send time keeps its classification; release notes stay
+/// silent whatever their age.
+#[test]
+fn window_applies_to_every_chat_item_with_a_send_time() {
+    use proto::chat_item::Item;
+    let vault = TestVault::new(Staged::default());
+    let cutoff = NOW - 7 * DAY_MS;
+    let mut f = header();
+    let item = |chat: u64, author: u64, ts: u64, it: Item| {
+        item_frame(chat_item(chat, author, ts, incoming(NOW, true), it))
+    };
+    let sticker = || Item::StickerMessage(Default::default());
+    let std_msg = || Item::StandardMessage(text("x"));
+    // Out of window: old non-standard item, old item with no item at all,
+    // old item in an unaddressable chat, old item in an unknown chat.
+    f.push(item(C_BOB, R_BOB, cutoff - 1, sticker()));
+    let mut empty = chat_item(C_BOB, R_BOB, cutoff - 2, incoming(NOW, true), sticker());
+    empty.item = None;
+    f.push(item_frame(empty));
+    f.push(item(C_PNI_ONLY, R_PNI_ONLY, cutoff - 3, std_msg()));
+    f.push(item(999, R_BOB, cutoff - 4, std_msg()));
+    // A standard message without a top-level time whose original
+    // revision is old: out of window by the original.
+    let mut no_top = chat_item(C_BOB, R_BOB, 0, incoming(NOW, true), std_msg());
+    no_top.revisions = vec![proto::ChatItem {
+        date_sent: cutoff - 5,
+        ..chat_item(C_BOB, R_BOB, cutoff - 5, incoming(NOW, true), std_msg())
+    }];
+    f.push(item_frame(no_top));
+    // Release notes: silent, however old.
+    f.push(item(C_NOTES, R_NOTES, cutoff - 6, std_msg()));
+    // Inside the window: as before.
+    f.push(item(C_BOB, R_BOB, cutoff + 1, sticker()));
+    f.push(item(C_PNI_ONLY, R_PNI_ONLY, cutoff + 2, std_msg()));
+    f.push(item(999, R_BOB, cutoff + 3, std_msg()));
+    // No send time at all: invalid (standard), unsupported (other).
+    f.push(item(C_BOB, R_BOB, 0, std_msg()));
+    f.push(item(C_BOB, R_BOB, 0, sticker()));
+    let mut state = window_state(HistoryWindow::Days(7));
+    let c = run_with(&vault, &f, &mut state, NOW, &|_, _| {}).unwrap();
+    assert_eq!(c.skipped_out_of_window, 5);
+    assert_eq!(c.skipped_unsupported, 3);
+    assert_eq!(c.skipped_invalid, 2);
+    assert_eq!(c.messages, 0);
+    // Older items are not in the total.
+    assert_eq!(progress(&c), (0, 5));
+    assert_eq!(vault.backend.writes_to("msgidx"), 0);
+}
+
+/// RF1: a resumed import uses the stored cutoff, never one recomputed from
+/// the later server time of the resume.
+#[test]
+fn resume_uses_the_stored_cutoff() {
+    let cutoff = NOW - 45 * DAY_MS;
+    // 20 messages before the cutoff, then 600 inside it at NOW but
+    // outside a cutoff recomputed 30 days later.
+    let old = (0..20).map(|i| cutoff - 1_000 + i);
+    let inside = (0..600).map(|i| NOW - 40 * DAY_MS + i);
+    let f = bob_frames(old.chain(inside));
+
+    // Commits: 1 the cutoff, 2 batch one (200 records), 3 fails.
+    let backend = Staged::default();
+    backend.fail_commit.set(Some(3));
+    let vault = TestVault::new(backend.clone());
+    let mut state = window_state(HistoryWindow::Days(45));
+    let r = run_with(&vault, &f, &mut state, NOW, &|_, _| {});
+    assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
+
+    let vault = TestVault::new(backend.reopen());
+    let mut state = block_on(load_state(&vault.store)).unwrap().expect("state");
+    assert_eq!(state.window, HistoryWindow::Days(45));
+    assert_eq!(state.cutoff_ms, Some(cutoff));
+    assert_eq!(state.counters.skipped_out_of_window, 20);
+    assert_eq!(state.counters.messages, 198);
+    // 30 days later by server time.
+    let later = NOW + 30 * DAY_MS;
+    let c = run_with(&vault, &f, &mut state, later, &|_, _| {}).unwrap();
+    assert_eq!(state.cutoff_ms, Some(cutoff), "not recomputed");
+    assert_eq!((c.messages, c.skipped_out_of_window), (600, 20));
+    assert_eq!(ids_of(&vault, &sid(BOB)).len(), 600);
+    assert_eq!(unread_of(&vault, &sid(BOB)), 600);
+}
+
+/// A crash before the first batch, right after the cutoff was committed:
+/// the resume keeps that cutoff too.
+#[test]
+fn cutoff_is_durable_before_the_first_batch() {
+    let cutoff = NOW - 7 * DAY_MS;
+    let f = bob_frames([cutoff - 1, cutoff + 1, NOW - 1]);
+    let backend = Staged::default();
+    let vault = TestVault::new(backend.clone());
+    // Commit 1 is the cutoff; the session dies at the batch's commit.
+    vault.crash_at_import_commit.set(Some(2));
+    let mut state = window_state(HistoryWindow::Days(7));
+    assert!(run_with(&vault, &f, &mut state, NOW, &|_, _| {}).is_err());
+    let vault = TestVault::new(backend.reopen());
+    let mut state = block_on(load_state(&vault.store)).unwrap().expect("state");
+    assert_eq!(state.cutoff_ms, Some(cutoff));
+    assert_eq!(state.next_frame, 0);
+    let c = run_with(&vault, &f, &mut state, NOW + 3 * DAY_MS, &|_, _| {}).unwrap();
+    assert_eq!((c.messages, c.skipped_out_of_window), (2, 1));
+    assert_eq!(ids_of(&vault, &sid(BOB)), vec![cutoff + 1, NOW - 1]);
+}
+
+/// RF5: a state written before the window existed (V2) resumes with no
+/// cutoff: everything is imported, and no cutoff is committed.
+#[test]
+fn pre_window_state_resumes_with_no_cutoff() {
+    let body = (
+        [7u8; 32],
+        2u32,
+        "archive",
+        <[u8; 32]>::from(Sha256::digest(b"archive")),
+        0u64,
+        (0u64, 0u64, 0u64, 0u64, 0u64),
+        false,
+    );
+    let mut v2 = vec![2u8];
+    v2.extend(postcard::to_allocvec(&body).unwrap());
+    let mut state = ImportState::decode(&v2).unwrap();
+    assert_eq!(
+        (state.window, state.cutoff_ms),
+        (HistoryWindow::Everything, None)
+    );
+    let vault = TestVault::new(Staged::default());
+    let f = bob_frames([NOW - 3_000 * DAY_MS, NOW - 1]);
+    let c = run_with(&vault, &f, &mut state, NOW, &|_, _| {}).unwrap();
+    assert_eq!((c.messages, c.skipped_out_of_window), (2, 0));
+    assert_eq!(state.cutoff_ms, None);
+    // Only the final commit: no cutoff commit for "everything".
+    assert_eq!(vault.import_commits.get(), 1);
+}
+
+/// RF3 with a window: a live commit lands after every write the commit
+/// gate allows, and the session dies at write `k` (every `k`, over two
+/// batches with out-of-window items between) or at each importer commit. What is committed never has
+/// a message without its count or index; the resumed import stores each
+/// message once with exact unread and skip counts.
+#[test]
+fn crash_at_every_write_with_window_keeps_counts_exact() {
+    let cutoff = NOW - 7 * DAY_MS;
+    let ts: Vec<u64> = (0..230u64)
+        .flat_map(|i| {
+            let inside = NOW - 6 * DAY_MS + i;
+            if i % 10 == 0 {
+                vec![cutoff - 1_000 + i, inside]
+            } else {
+                vec![inside]
+            }
+        })
+        .collect();
+    let f = bob_frames(ts);
+    let fresh = || window_state(HistoryWindow::Days(7));
+    let probe = TestVault::new(Staged::default()).with_live_commits();
+    run_with(&probe, &f, &mut fresh(), NOW, &|_, _| {}).unwrap();
+    let total = probe.backend.write_calls.get();
+    let check = |backend: &Staged, what: &str| {
+        let vault = TestVault::new(backend.reopen());
+        let stored = block_on(list_messages(&vault.store, &sid(BOB))).unwrap();
+        if let Some(c) = block_on(get_conversation(&vault.store, &sid(BOB))).unwrap() {
+            assert_eq!(c.unread as usize, stored.len(), "{what}");
+        }
+        for m in &stored {
+            assert_eq!(msgidx(&vault, &m.id), Some(sid(BOB)), "{what}");
+        }
+        // Resumed days later: the stored cutoff still decides. Without a
+        // durable state (the cutoff's own commit was lost) nothing was
+        // imported yet and the import starts over, with a new cutoff.
+        let (mut state, now) = match block_on(load_state(&vault.store)).unwrap() {
+            Some(state) => {
+                assert_eq!(state.cutoff_ms, Some(cutoff), "{what}");
+                (state, NOW + 3 * DAY_MS)
+            }
+            None => (fresh(), NOW),
+        };
+        let c = run_with(&vault, &f, &mut state, now, &|_, _| {}).unwrap();
+        assert_eq!((c.messages, c.skipped_out_of_window), (230, 23), "{what}");
+        let stored = block_on(list_messages(&vault.store, &sid(BOB))).unwrap();
+        assert_eq!(stored.len(), 230, "{what}");
+        assert_eq!(unread_of(&vault, &sid(BOB)), 230, "{what}");
+    };
+    for crash_at in 1..=total {
+        let backend = Staged::default();
+        backend.crash_at_write.set(Some(crash_at));
+        let vault = TestVault::new(backend.clone()).with_live_commits();
+        let r = run_with(&vault, &f, &mut fresh(), NOW, &|_, _| {});
+        assert!(r.is_err(), "crash at write {crash_at}");
+        check(&backend, &format!("crash at write {crash_at}"));
+    }
+    // The importer's own commits (cutoff, one full batch, the last), each
+    // lost.
+    assert_eq!(probe.import_commits.get(), 3);
+    for k in 1..=3 {
+        let backend = Staged::default();
+        let vault = TestVault::new(backend.clone()).with_live_commits();
+        vault.crash_at_import_commit.set(Some(k));
+        let r = run_with(&vault, &f, &mut fresh(), NOW, &|_, _| {});
+        assert!(r.is_err(), "crash at import commit {k}");
+        check(&backend, &format!("crash at import commit {k}"));
+    }
+}
+
+/// RF4 for a whole batch: live envelopes wanting to commit while the batch
+/// is written find the gate held, so none lands between the batch's
+/// messages and its commit; a live copy of a batch message stored before
+/// the batch is written keeps its status and is the only copy.
+#[test]
+fn live_copy_during_batch_keeps_status_and_one_copy() {
+    let vault = TestVault::new(Staged::default()).with_live_commits();
+    let f = bob_frames((0..250u64).map(|i| NOW - 10_000 + i));
+    // Message 210 (in the second batch) arrives live, read, while the
+    // second batch is being read.
+    let ts = NOW - 10_000 + 210;
+    let id = format!("{}.{ts}", sid(BOB));
+    let live = Message {
+        id: id.clone(),
+        conv_id: sid(BOB),
+        sender: sid(BOB),
+        ts,
+        body: "live copy".into(),
+        outgoing: false,
+        status: MessageStatus::Read,
+        received_ts: ts + 5,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+    };
+    // Pauses: one per frame; frame 4 is the first message.
+    *vault.live_at.borrow_mut() = Some((4 + 205 + 1, live.clone()));
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 250);
+    assert_eq!(msg(&vault, &sid(BOB), &id).unwrap(), live);
+    assert_eq!(ids_of(&vault, &sid(BOB)).len(), 250);
+    assert_eq!(unread_of(&vault, &sid(BOB)), 249);
+    // Every commit of the batch's messages carried all of them: after
+    // the run, nothing is left uncommitted.
+    assert!(vault.backend.staged.borrow().is_empty());
+}
+
+/// The round trips of a batch, with the vault client's RAM cache
+/// modelled: the batch's reads are prefetched, at most
+/// `PREFETCH_IN_FLIGHT` (64) in flight, nothing goes to the relay while the
+/// commit gate is held, and the batch commits once. Before (one commit-gated write per message), the same
+/// 398 messages took 796 single round trips under the gate (2 per message:
+/// `msgidx` put-if-absent, `msg` read) and 799 in all, measured on
+/// af07b2a with this model.
+#[test]
+fn batch_round_trips_are_prefetched_not_per_message() {
+    let f = bob_frames((0..398u64).map(|i| NOW - 100_000 + i));
+    let vault = TestVault::new(Staged::default().with_cache());
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 398);
+    let b = &vault.backend;
+    assert_eq!(
+        b.rpcs_under_gate.get(),
+        0,
+        "no relay round trip under the gate"
+    );
+    // Outside the gate, as before: Bob's contact record (the name merge)
+    // and his conversation (`create_conversation`'s put-if-absent).
+    assert_eq!(b.rpcs.get(), 2);
+    // Prefetched: msgidx + msg per message, and the account for the last
+    // batch. Bob's conversation is not among them: created in this
+    // session, the cache knows it already.
+    assert_eq!(b.prefetched.get(), 2 * 398 + 1);
+    // In groups of 64: batch one 400 keys (7 rounds), batch two 396 (7),
+    // the last batch the account (1).
+    assert_eq!(crate::store::PREFETCH_IN_FLIGHT, 64);
+    assert_eq!(b.prefetch_rounds.get(), 7 + 7 + 1);
+    // One commit per batch: 2 full batches and the last.
+    assert_eq!(vault.import_commits.get(), 3);
+    // Sequential round trips besides the commits: 799 before; now 2
+    // single calls and 15 prefetch rounds.
+    assert_eq!(b.rpcs.get() + b.prefetch_rounds.get(), 17);
+
+    // A re-import finds everything in the cache already (same session):
+    // no prefetch round trip, nothing written.
+    b.writes.borrow_mut().clear();
+    let again = run(&vault, &f);
+    assert_eq!(again, c);
+    assert_eq!(b.rpcs_under_gate.get(), 0);
+    assert_eq!(b.data_writes(), Vec::<String>::new());
+}
+
+/// A read under the gate that fails (an evicted cache entry the vault
+/// then cannot answer) comes before any of the batch's writes: nothing of
+/// the batch is left buffered for a live commit to flush.
+#[test]
+fn failed_read_under_the_gate_buffers_nothing_of_the_batch() {
+    let backend = Staged::default();
+    let vault = TestVault::new(backend.clone()).with_live_commits();
+    // Conversations are created with put-if-absent (no `get`); the batch
+    // reads Bob's conversation under the gate for unread and `last_ts`.
+    *backend.fail_get_prefix.borrow_mut() = Some(b"conv\0".to_vec());
+    let f = bob_frames((0..5u64).map(|i| NOW - 1_000 + i));
+    let r = run_with(&vault, &f, &mut fresh_state(), NOW, &|_, _| {});
+    assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
+    let has = |prefix: &str| {
+        backend
+            .staged
+            .borrow()
+            .keys()
+            .chain(backend.committed.borrow().keys())
+            .any(|k| k.starts_with(prefix.as_bytes()))
+    };
+    assert!(!has("msgidx\0"));
+    assert!(!has("msg/"));
+    assert!(!has("media\0"));
+    assert_eq!(backend.writes_to("msgidx"), 0);
+}
+
+/// An id the archive carries twice within one batch is written once: one
+/// message, one `msgidx` entry, one expiry entry (of the first copy), one
+/// unread count.
+#[test]
+fn duplicate_id_within_a_batch_is_written_once() {
+    let vault = TestVault::new(Staged::default());
+    let ts = NOW - 1_000;
+    let dup = |start: u64| {
+        let mut ci = chat_item(
+            C_BOB,
+            R_BOB,
+            ts,
+            incoming(ts + 1, false),
+            proto::chat_item::Item::StandardMessage(text("copy")),
+        );
+        ci.expire_start_date = Some(start);
+        ci.expires_in_ms = Some(DAY_MS);
+        item_frame(ci)
+    };
+    let mut f = bob_frames([]);
+    f.push(dup(NOW - 500));
+    f.push(dup(NOW - 400));
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 2, "both frames counted, as before");
+    let stored = block_on(list_messages(&vault.store, &sid(BOB))).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].expires_at, Some(NOW - 500 + DAY_MS), "first copy");
+    assert_eq!(vault.backend.writes_to("msgidx"), 1);
+    assert_eq!(vault.backend.writes_to(&format!("msg/{}", sid(BOB))), 1);
+    assert_eq!(vault.backend.writes_to("expiry"), 1, "no stale timer entry");
+    assert_eq!(unread_of(&vault, &sid(BOB)), 1);
+}
+
+/// A prefetched entry evicted before the importer gets the gate: it lets
+/// the gate go and prefetches again (only the evicted key goes to the
+/// vault), so nothing takes a relay round trip under the gate.
+#[test]
+fn eviction_before_the_gate_is_prefetched_again() {
+    let f = bob_frames((0..3u64).map(|i| NOW - 1_000 + i));
+    let backend = Staged::default().with_cache();
+    let gone = format!("msgidx\0{}.{}", sid(BOB), NOW - 999).into_bytes();
+    *backend.evict_after_prefetch.borrow_mut() = (1, vec![gone]);
+    let vault = TestVault::new(backend.clone());
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 3);
+    assert_eq!(backend.rpcs_under_gate.get(), 0);
+    // The only (last) batch: 6 keys and the account in one round, then
+    // the evicted key again in a second.
+    assert_eq!(backend.prefetched.get(), 6 + 1 + 1);
+    assert_eq!(backend.prefetch_rounds.get(), 2);
+    assert_eq!(ids_of(&vault, &sid(BOB)).len(), 3);
+}
+
+/// An entry evicted after the importer took the gate, while it waits for
+/// the persist lock (the wait can yield): the evictions are compared again
+/// once both locks are held, so it lets both go and prefetches again
+/// instead of reading from the vault under the gate.
+#[test]
+fn eviction_while_waiting_for_the_persist_lock_is_prefetched_again() {
+    let f = bob_frames((0..3u64).map(|i| NOW - 1_000 + i));
+    let backend = Staged::default().with_cache();
+    let gone = format!("msgidx\0{}.{}", sid(BOB), NOW - 999).into_bytes();
+    let vault = TestVault::new(backend.clone());
+    *vault.evict_at_persist_under_gate.borrow_mut() = (1, vec![gone]);
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 3);
+    assert_eq!(vault.evict_at_persist_under_gate.borrow().0, 0, "evicted");
+    assert_eq!(backend.rpcs_under_gate.get(), 0);
+    // 6 keys and the account in one round, then the evicted key again.
+    assert_eq!(backend.prefetched.get(), 6 + 1 + 1);
+    assert_eq!(backend.prefetch_rounds.get(), 2);
+    assert_eq!(ids_of(&vault, &sid(BOB)).len(), 3);
+    assert_eq!(unread_of(&vault, &sid(BOB)), 3);
+}
+
+/// Evictions that keep coming: after `PREFETCH_TRIES` prefetches the batch
+/// goes on and the read asks the vault under the gate (correct, slower).
+#[test]
+fn endless_evictions_fall_back_to_reads_under_the_gate() {
+    let f = bob_frames([NOW - 1_000]);
+    let backend = Staged::default().with_cache();
+    let gone = format!("msgidx\0{}.{}", sid(BOB), NOW - 1_000).into_bytes();
+    *backend.evict_after_prefetch.borrow_mut() = (usize::MAX, vec![gone]);
+    let vault = TestVault::new(backend.clone());
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 1);
+    // The only (last) batch: three prefetches, each followed by the
+    // eviction, then the one read under the gate.
+    assert_eq!(backend.prefetch_rounds.get(), 3);
+    assert_eq!(backend.rpcs_under_gate.get(), 1);
+    assert_eq!(ids_of(&vault, &sid(BOB)).len(), 1);
+    assert_eq!(unread_of(&vault, &sid(BOB)), 1);
 }

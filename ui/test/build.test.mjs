@@ -154,7 +154,7 @@ test("renderer_draws_qr", async () => {
     await tick();
     r.document.querySelector(".card button.secondary").dispatchEvent(new r.window.Event("click"));
     await tick();
-    assert.deepEqual(r.actions.at(-1), { t: "startLinking", deviceName: "signal-web", withHistory: true });
+    assert.deepEqual(r.actions.at(-1), { t: "startLinking", deviceName: "signal-web", withHistory: true, historyDays: 45 });
     const modules = Array.from({ length: 25 }, (_, y) => Array.from({ length: 25 }, (_, x) => x === y));
     r.ch.port1.postMessage({ t: "qr", size: 25, modules });
     await tick();

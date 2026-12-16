@@ -40,12 +40,22 @@ export class Client {
    * phone's history transfer ("backup5"); it then runs inside connect() and emits
    * `{"type":"historyProgress","phase","done","total","detail"}` events: phase "waiting" |
    * "downloading" | "verifying" | "importing" | "done" | "failed"; detail null or one of
-   * "no_history" | "relink" | "expired" | "unverified".
+   * "no_history" | "relink" | "expired" | "unverified" | "too_large" | "partial". A "done"
+   * event also has `"older"` (chat items of any kind sent before the window, not imported, not
+   * in total) when that count is > 0. `windowDays`: how much history to import, null or
+   * undefined = everything, else a number that is exactly 7, 45 or 365 (no rounding); anything
+   * else, a string such as "45" included, rejects before linking starts.
    */
-  startLinking(deviceName: string, withHistory: boolean, onUrl: (url: string) => void): Promise<void>;
+  startLinking(
+    deviceName: string,
+    withHistory: boolean,
+    windowDays: number | null | undefined,
+    onUrl: (url: string) => void,
+  ): Promise<void>;
   /**
    * JSON `{"running": boolean, "progress": null | {"phase", "done", "total", "detail"}}`:
-   * whether a history transfer runs and its last progress in this session.
+   * whether a history transfer runs and its last progress in this session ("progress" of a
+   * "done" step also has "older" when > 0, as in historyProgress).
    */
   historyStatus(): Promise<string>;
   /** End the history transfer and delete its vault state and key; rejects when locked. */

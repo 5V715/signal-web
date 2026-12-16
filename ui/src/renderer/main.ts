@@ -9,8 +9,8 @@
 // type="button" with click handlers; Enter is handled by keydown.
 
 import {
-  parseViewUpdate,
-  type AttachmentView, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
+  HISTORY_DAYS_DEFAULT, parseViewUpdate,
+  type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
   type MediaLoadProgress, type MediaLoadState, type Message, type Notice,
   type RendererAction, type Screen, type ThemeMode, type ViewUpdate,
 } from "../protocol.js";
@@ -108,6 +108,14 @@ interface PairView {
 
 const PAIR_START: Readonly<PairView> = Object.freeze({ stage: "connect", sas: null, reason: "failed", decision: "none" });
 
+/** The "History to import" presets: option value, label, days sent (null: everything). */
+const HISTORY_PRESETS: readonly { value: string; label: string; days: HistoryDays }[] = [
+  { value: "7", label: "7 days", days: 7 },
+  { value: "45", label: "45 days", days: 45 },
+  { value: "365", label: "1 year", days: 365 },
+  { value: "all", label: "Everything", days: null },
+];
+
 /** What the renderer needs from its window: the message event and its parent. */
 export interface RendererWindow {
   parent: unknown;
@@ -185,6 +193,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement;
     themeToggle?: HTMLButtonElement; history?: HTMLElement; withHistory?: HTMLInputElement;
+    historyDays?: HTMLSelectElement;
     media?: HTMLElement; mediaEntry?: HTMLButtonElement;
   } = {};
 
@@ -502,6 +511,24 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     checkLabel.setAttribute("for", "with-history");
     check.append(withHistory, checkLabel);
     left.appendChild(check);
+    // How much history to import: fixed presets (the archive has no index to preview).
+    const daysField = el("div", "field", "", doc);
+    const daysLabel = el("label", "", "History to import", doc);
+    daysLabel.setAttribute("for", "history-days");
+    const days = el("select", "", "", doc);
+    days.id = "history-days";
+    for (const p of HISTORY_PRESETS) {
+      const opt = el("option", "", p.label, doc);
+      opt.value = p.value;
+      opt.selected = p.days === HISTORY_DAYS_DEFAULT;
+      days.appendChild(opt);
+    }
+    days.setAttribute("aria-describedby", "history-days-note");
+    const daysNote = el("span", "muted small", "To import more later you have to link again.", doc);
+    daysNote.id = "history-days-note";
+    daysField.append(daysLabel, days, daysNote);
+    left.appendChild(daysField);
+    withHistory.addEventListener("change", refreshLink);
     const ol = el("ol", "steps", "", doc);
     for (const s of ["Open Signal on your phone.", "Go to Settings → Linked devices.",
       "Tap “Link new device” and scan this code."]) ol.appendChild(el("li", "", s, doc));
@@ -529,11 +556,15 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       st.qr = null;
       refreshLink();
       const h = withHistory.checked;
-      send(deviceName ? { t: "startLinking", deviceName, withHistory: h } : { t: "startLinking", withHistory: h });
+      // Not `??`: a preset's null (everything) is a choice, not a missing value.
+      const preset = HISTORY_PRESETS.find((p) => p.value === days.value);
+      const historyDays = preset ? preset.days : HISTORY_DAYS_DEFAULT;
+      send(deviceName ? { t: "startLinking", deviceName, withHistory: h, historyDays }
+        : { t: "startLinking", withHistory: h, historyDays });
     });
     right.append(qrBox, el("span", "muted small", "The code is generated locally and never leaves this device unencrypted.", doc), btn);
     sec.append(left, right);
-    ui = { qrBox, linkStatus: status, linkBtn: btn, withHistory };
+    ui = { qrBox, linkStatus: status, linkBtn: btn, withHistory, historyDays: days };
     refreshLink();
     return sec;
   }
@@ -550,6 +581,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     ui.linkBtn.disabled = st.linkStatus === "waiting";
     // The choice goes with the code: fixed while a code is shown.
     if (ui.withHistory) ui.withHistory.disabled = st.linkStatus === "waiting";
+    // The window only applies with history.
+    if (ui.historyDays) ui.historyDays.disabled = st.linkStatus === "waiting" || !ui.withHistory?.checked;
   }
 
   // ---- chats ---------------------------------------------------------------

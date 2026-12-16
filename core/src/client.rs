@@ -197,8 +197,8 @@ use crate::attachment::{
 };
 use crate::backup::import::{self, ImportVault};
 use crate::backup::state::{
-    HistoryMarker, ImportState, clear_state, load_marker, load_state, mark_requested,
-    mark_wait_started, save_state,
+    HistoryMarker, HistoryWindow, ImportCounters, ImportState, clear_state, load_marker,
+    load_state, mark_requested, mark_wait_started, save_state,
 };
 use crate::backup::transfer::{TransferOutcome, WAIT_MS, wait_for_archive};
 use crate::backup::{FrameIter, MAX_ARCHIVE_BYTES, derive_keys, verify_archive_yielding};
@@ -1053,6 +1053,9 @@ where
     async fn commit(&self) -> Result<(), CoreError> {
         self.session.receiver.commit().await
     }
+    async fn commit_held(&self, gate: &futures::lock::MutexGuard<'_, ()>) -> Result<(), CoreError> {
+        self.session.receiver.commit_held(gate).await
+    }
     async fn pause(&self) {
         self.pacer.pause().await;
     }
@@ -1628,7 +1631,10 @@ where
     /// With `with_history` the URL lists the `backup5` capability and the
     /// phone's transfer key is kept in the vault; the transfer itself (wait,
     /// download, verify, import) runs inside the [`Self::connect`] future
-    /// (see [`Self::history_status`]).
+    /// (see [`Self::history_status`]). `window_days`: how much history to
+    /// import, `None` = everything, else 7, 45 or 365 days (anything else is
+    /// rejected before linking starts); kept with the request in the vault
+    /// (`import/requested`).
     ///
     /// [`Self::lock`] abandons it at any point (`Err`): the provisioning
     /// socket closes, so a later scan of the shown QR links nothing, and the
@@ -1637,8 +1643,10 @@ where
         &self,
         device_name: &str,
         with_history: bool,
+        window_days: Option<u32>,
         on_url: &dyn Fn(&str),
     ) -> Result<(), CoreError> {
+        let window = HistoryWindow::from_days(window_days)?;
         if self.inner.store.borrow().is_none() {
             return Err(locked());
         }
@@ -1651,7 +1659,7 @@ where
         let stop = Rc::new(Signal::default());
         *self.inner.link_stop.borrow_mut() = Some(stop.clone());
         let _guard = LinkingGuard(&self.inner.link_stop, stop.clone());
-        unless_stopped(self.link(device_name, with_history, on_url), &stop)
+        unless_stopped(self.link(device_name, with_history, window, on_url), &stop)
             .await
             .unwrap_or_else(|| Err(locked()))
     }
@@ -1660,6 +1668,7 @@ where
         &self,
         device_name: &str,
         with_history: bool,
+        window: HistoryWindow,
         on_url: &dyn Fn(&str),
     ) -> Result<(), CoreError> {
         let inner = &self.inner;
@@ -1692,7 +1701,7 @@ where
         let device_id = check_link_response(&data, resp)?;
 
         let stored = StoredAccount::new(&data, &keys, device_id, with_history);
-        persist_link(&store, &data, &keys, &stored).await?;
+        persist_link(&store, &data, &keys, &stored, window).await?;
         let session = Rc::new(Session::new(
             store.clone(),
             &stored,
@@ -2529,6 +2538,7 @@ async fn persist_link<B: KvBackend + Clone>(
     data: &ProvisionData,
     keys: &LinkKeys,
     account: &StoredAccount,
+    window: HistoryWindow,
 ) -> Result<(), CoreError> {
     let mut sets = vec![(
         IdentityScope::Aci,
@@ -2562,7 +2572,7 @@ async fn persist_link<B: KvBackend + Clone>(
     // Linked with history (the key is only stored then): the history job
     // waits for the archive only with this marker.
     if account.ephemeral_backup_key.is_some() {
-        mark_requested(store).await?;
+        mark_requested(store, window).await?;
     }
     // Last: the account's presence means "linked".
     store.put(NS, K_ACCOUNT, account).await?;
@@ -3680,12 +3690,29 @@ where
         total: u64,
         detail: Option<HistoryDetail>,
     ) {
-        let p = HistoryProgress {
+        self.history_emit(HistoryProgress {
             phase,
             done,
             total,
+            older: 0,
             detail,
-        };
+        });
+    }
+
+    /// Record and emit the import's `done` step for its final `counters`
+    /// (with the items outside the window).
+    fn history_done(&self, counters: &ImportCounters) {
+        let (done, total) = import::progress(counters);
+        self.history_emit(HistoryProgress {
+            phase: HistoryPhase::Done,
+            done,
+            total,
+            older: counters.skipped_out_of_window,
+            detail: None,
+        });
+    }
+
+    fn history_emit(&self, p: HistoryProgress) {
         self.history_progress.set(Some(p));
         let sink = self.sink.borrow().clone();
         if let Some(sink) = sink {
@@ -3769,8 +3796,11 @@ where
                 else {
                     return Ok(());
                 };
-                let wait_started_ms = match load_marker(&store).await? {
-                    HistoryMarker::Requested { wait_started_ms } => wait_started_ms,
+                let (wait_started_ms, window) = match load_marker(&store).await? {
+                    HistoryMarker::Requested {
+                        wait_started_ms,
+                        window,
+                    } => (wait_started_ms, window),
                     // A key without the "linked with history" marker (stored
                     // by builds before the marker existed), or with one that
                     // cannot be read: stale. Delete both silently (an
@@ -3785,9 +3815,10 @@ where
                 drop(store);
                 // `total`: the longest wait (ms), for the UI's "up to N min".
                 self.history_step(HistoryPhase::Waiting, 0, WAIT_MS, None);
-                match self.wait_archive(s, wait_started_ms, skip).await? {
+                match self.wait_archive(s, wait_started_ms, window, skip).await? {
                     TransferOutcome::Archive { cdn, key: cdn_key } => {
-                        let state = ImportState::new(&key, cdn, cdn_key);
+                        // The cutoff is fixed when the import starts.
+                        let state = ImportState::new(&key, cdn, cdn_key, window);
                         drop(key);
                         // Durable before the download starts, so a reload
                         // resumes with this locator.
@@ -3901,8 +3932,7 @@ where
         .await
         {
             Ok(counters) => {
-                let (done, total) = import::progress(&counters);
-                self.history_step(HistoryPhase::Done, done, total, None);
+                self.history_done(&counters);
                 Ok(())
             }
             // A malformed frame (past the MAC): final. Records written so
@@ -3937,17 +3967,19 @@ where
     /// ends the wait, since that deletes the key). The deadline is
     /// [`WAIT_MS`] after `wait_started_ms` (from the marker) when an earlier
     /// run already started the wait; else the start is taken now and
-    /// committed to the marker (V2) before the first poll that counts.
+    /// committed to the marker (V3, keeping the requested `window`) before
+    /// the first poll that counts.
     async fn wait_archive(
         &self,
         s: &Session<B>,
         wait_started_ms: Option<u64>,
+        window: HistoryWindow,
         skip: &Signal,
     ) -> Result<TransferOutcome, CoreError> {
         let deadline = Cell::new(wait_started_ms.map(|t| t.saturating_add(WAIT_MS)));
         let started = async |start: u64| -> Result<(), CoreError> {
             let store = self.store()?;
-            mark_wait_started(&store, start).await?;
+            mark_wait_started(&store, window, start).await?;
             self.commit_then(&store, || {}).await
         };
         let mut backoff = Backoff::new();

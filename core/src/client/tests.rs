@@ -675,6 +675,16 @@ async fn link_with(
     with_history: bool,
     backup_key: Option<[u8; 32]>,
 ) -> (C, Phone, String) {
+    link_with_window(e, with_history, backup_key, None).await
+}
+
+/// [`link_with`], asking for `window_days` of history.
+async fn link_with_window(
+    e: &Env,
+    with_history: bool,
+    backup_key: Option<[u8; 32]>,
+    window_days: Option<u32>,
+) -> (C, Phone, String) {
     let mut phone = Phone::new();
     phone.backup_key = backup_key;
     *e.world.our_identity.borrow_mut() =
@@ -695,7 +705,7 @@ async fn link_with(
         tx.unbounded_send(phone.envelope_for(u)).unwrap();
     };
     client
-        .start_linking("My Browser", with_history, &on_url)
+        .start_linking("My Browser", with_history, window_days, &on_url)
         .await
         .unwrap();
     // provisioning, link (unauthenticated), key upload (authenticated)
@@ -1167,7 +1177,7 @@ fn lock_during_linking_never_leaves_a_session() {
         let (c, r) = (client.clone(), result.clone());
         pool.spawner()
             .spawn_local(async move {
-                *r.borrow_mut() = Some(c.start_linking("x", false, &on_url).await);
+                *r.borrow_mut() = Some(c.start_linking("x", false, None, &on_url).await);
             })
             .unwrap();
         pool.run_until_stalled();
@@ -1288,7 +1298,7 @@ fn lock_while_qr_shown_cancels_linking() {
     pool.spawner()
         .spawn_local(async move {
             let on_url = |s: &str| *u.borrow_mut() = Some(s.to_owned());
-            *r.borrow_mut() = Some(c.start_linking("x", false, &on_url).await);
+            *r.borrow_mut() = Some(c.start_linking("x", false, None, &on_url).await);
         })
         .unwrap();
     pool.run_until_stalled();
@@ -3066,7 +3076,7 @@ fn state_persisted_before_download_and_skip_refused_after() {
         "state committed before the download"
     );
     let st = import_state(&mut pool, &client).expect("import/state");
-    assert_eq!(st.v, 2);
+    assert_eq!(st.v, 3);
     assert_eq!(st.cdn, 2);
     assert_eq!(st.cdn_key.as_str(), ARCHIVE_KEY);
     assert_eq!(st.ephemeral_backup_key, BACKUP_KEY);
@@ -3262,6 +3272,92 @@ fn push_timestamp(tx: &mpsc::UnboundedSender<WebSocketRequestMessage>, ts: u64) 
 fn archive_with(phone: &Phone, frames: &[crate::backup::Frame]) -> Vec<u8> {
     let keys = crate::backup::derive_keys(&BACKUP_KEY, &phone.aci).unwrap();
     crate::backup::tests::make_archive(&keys, frames)
+}
+
+/// The window chosen at link time travels in the marker (V3) into the
+/// import: messages sent before Signal server time − 45 days are not
+/// imported, and the done step counts them as `older`.
+#[test]
+fn window_from_linking_skips_older_messages() {
+    use crate::backup::import::tests as fx;
+    use crate::backup::state::{DAY_MS, HistoryMarker, HistoryWindow};
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with_window(&e, true, Some(BACKUP_KEY), Some(45)));
+    assert_eq!(
+        history_marker_record(&mut pool, &client),
+        HistoryMarker::Requested {
+            wait_started_ms: None,
+            window: HistoryWindow::Days(45),
+        }
+    );
+    let mut frames = fx::header();
+    frames.push(fx::from_bob(SERVER_NOW - 46 * DAY_MS, "too old"));
+    frames.push(fx::from_bob(SERVER_NOW - 44 * DAY_MS, "inside"));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let last = history_events(&events).pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "historyProgress", "phase": "done", "done": 1, "total": 1,
+               "older": 1, "detail": null})
+    );
+    let status = serde_json::to_value(client.history_status()).unwrap();
+    assert_eq!(status["progress"]["older"], 1);
+    let bob = fx::sid(fx::BOB);
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&bob, u64::MAX, 10)).unwrap())
+            .unwrap();
+    let bodies: Vec<&str> = msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(bodies, vec!["inside"]);
+    pool.run_until(client.lock());
+}
+
+/// Starting the wait rewrites the marker with its start and keeps the
+/// requested window.
+#[test]
+fn wait_start_keeps_the_window_in_the_marker() {
+    use crate::backup::state::{HistoryMarker, HistoryWindow};
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone, _) = pool.run_until(link_with_window(&e, true, Some(BACKUP_KEY), Some(7)));
+    w.transfer.borrow_mut().push_back((204, vec![]));
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert_eq!(
+        history_marker_record(&mut pool, &client),
+        HistoryMarker::Requested {
+            wait_started_ms: Some(SERVER_NOW),
+            window: HistoryWindow::Days(7),
+        }
+    );
+    pool.run_until(client.lock());
+}
+
+/// Only the presets are accepted; anything else rejects before linking
+/// starts (no socket opened).
+#[test]
+fn start_linking_rejects_a_window_that_is_no_preset() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    for days in [0, 1, 30, 44, 46, 366] {
+        let r = pool.run_until(client.start_linking("x", true, Some(days), &|_| {}));
+        assert!(matches!(r, Err(CoreError::Protocol(_))), "{days}: {r:?}");
+    }
+    assert!(e.world.opens.borrow().is_empty());
+    assert!(!client.is_linked());
 }
 
 #[test]
@@ -3733,6 +3829,7 @@ fn vault_protocol_error_during_the_wait_pauses() {
 /// `Err(_) | Ok(Rejected) if over` branch), never a paused job.
 #[test]
 fn failure_past_the_deadline_is_no_history() {
+    use crate::backup::state::HistoryWindow::Everything;
     use crate::backup::transfer::WAIT_MS;
     for (answer, rejected) in [
         ((403, vec![]), true),
@@ -3749,12 +3846,20 @@ fn failure_past_the_deadline_is_no_history() {
         w.transfer.borrow_mut().push_back(answer.clone());
         let s = client.session().unwrap();
         let skip = Signal::default();
-        let r = pool.run_until(client.inner.wait_archive(&s, Some(started), &skip));
+        let r = pool.run_until(
+            client
+                .inner
+                .wait_archive(&s, Some(started), Everything, &skip),
+        );
         assert_eq!(r.unwrap(), TransferOutcome::NoHistory);
         // Before the deadline the same answer is a rejection or an error.
         w.transfer_ts.set(Some(SERVER_NOW));
         w.transfer.borrow_mut().push_back(answer);
-        let r = pool.run_until(client.inner.wait_archive(&s, Some(SERVER_NOW), &skip));
+        let r = pool.run_until(
+            client
+                .inner
+                .wait_archive(&s, Some(SERVER_NOW), Everything, &skip),
+        );
         if rejected {
             assert!(matches!(r, Ok(TransferOutcome::Rejected)), "{r:?}");
         } else {
@@ -3769,7 +3874,7 @@ fn failure_past_the_deadline_is_no_history() {
 /// (its start is kept in the marker, V2), instead of a fresh hour.
 #[test]
 fn restarted_wait_keeps_the_original_deadline() {
-    use crate::backup::state::HistoryMarker;
+    use crate::backup::state::{HistoryMarker, HistoryWindow};
     use crate::backup::transfer::WAIT_MS;
     let (mut pool, e) = env();
     let w = e.world.clone();
@@ -3777,7 +3882,8 @@ fn restarted_wait_keeps_the_original_deadline() {
     assert_eq!(
         history_marker_record(&mut pool, &client),
         HistoryMarker::Requested {
-            wait_started_ms: None
+            wait_started_ms: None,
+            window: HistoryWindow::Everything,
         }
     );
     // The first answer brings server time: the wait starts at SERVER_NOW.
@@ -3789,7 +3895,8 @@ fn restarted_wait_keeps_the_original_deadline() {
     assert_eq!(
         history_marker_record(&mut pool, &client),
         HistoryMarker::Requested {
-            wait_started_ms: Some(SERVER_NOW)
+            wait_started_ms: Some(SERVER_NOW),
+            window: HistoryWindow::Everything,
         }
     );
     pool.run_until(client.lock());
@@ -3817,7 +3924,8 @@ fn restarted_wait_keeps_the_original_deadline() {
     assert_eq!(
         history_marker_record(&mut pool, &client),
         HistoryMarker::Requested {
-            wait_started_ms: Some(SERVER_NOW)
+            wait_started_ms: Some(SERVER_NOW),
+            window: HistoryWindow::Everything,
         }
     );
     pool.run_until(client.lock());
@@ -5162,7 +5270,12 @@ fn unfetchable_stored_locator_ends_unverified_not_paused() {
     let (mut pool, e) = env();
     let (client, _phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
     // A damaged record: a key the CDN path refuses.
-    let st = ImportState::new(&BACKUP_KEY, 2, Zeroizing::new("../etc".into()));
+    let st = ImportState::new(
+        &BACKUP_KEY,
+        2,
+        Zeroizing::new("../etc".into()),
+        crate::backup::state::HistoryWindow::Everything,
+    );
     {
         let store = client.store().unwrap();
         pool.run_until(async {

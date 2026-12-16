@@ -119,7 +119,7 @@ use crate::stores::ProtocolStores;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use futures::lock::Mutex;
+use futures::lock::{Mutex, MutexGuard};
 use libsignal_core::{Aci, Pni, ServiceId};
 use libsignal_protocol::{
     CiphertextMessageType, DeviceId, Direction, IdentityChange, IdentityKey, IdentityKeyPair,
@@ -699,6 +699,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// Callers may hold the identity locks, never the persist lock.
     pub(crate) async fn commit(&self) -> Result<(), CoreError> {
         let _gate = self.commit_gate.lock().await;
+        self.store.flush().await
+    }
+
+    /// [`Self::commit`] for a caller that already holds the commit gate
+    /// (`_gate`: its guard; the history importer's batch, whose writes and
+    /// commit form one unit). Never under the persist lock.
+    pub(crate) async fn commit_held(&self, _gate: &MutexGuard<'_, ()>) -> Result<(), CoreError> {
         self.store.flush().await
     }
 

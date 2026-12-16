@@ -8,7 +8,7 @@
 // provides the browser implementation.
 
 import {
-  RESET_CONFIRM, parseRendererAction, parseWorkerEvent,
+  HISTORY_DAYS_DEFAULT, RESET_CONFIRM, parseRendererAction, parseWorkerEvent,
   type BuildRefusal, type Notice, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
@@ -477,7 +477,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       case "startLinking":
         if (screen === "link") {
-          toWorker({ t: "startLinking", deviceName: a.deviceName ?? env.deviceName, withHistory: a.withHistory ?? true });
+          // Absent: the default window; null (everything) is a choice, not absent.
+          toWorker({
+            t: "startLinking", deviceName: a.deviceName ?? env.deviceName, withHistory: a.withHistory ?? true,
+            historyDays: a.historyDays === undefined ? HISTORY_DAYS_DEFAULT : a.historyDays,
+          });
         }
         return;
       case "skipHistory":

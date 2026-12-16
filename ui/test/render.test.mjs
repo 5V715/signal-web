@@ -1220,6 +1220,10 @@ test("history_texts_per_phase", () => {
   assert.equal(R.historyText(HP("importing", 120, 130)), "Importing messages (120 / 130 so far)");
   assert.equal(R.historyText(HP("done", 1200, 1234)), "History imported: 1200 messages. 34 items not shown.");
   assert.equal(R.historyText(HP("done", 7, 7)), "History imported: 7 messages.");
+  assert.equal(R.historyText({ ...HP("done", 1200, 1234), older: 5000 }),
+    "History imported: 1200 messages. 34 items not shown. 5000 older messages not imported.");
+  assert.equal(R.historyText({ ...HP("done", 7, 7), older: 1 }), "History imported: 7 messages. 1 older message not imported.");
+  assert.equal(R.historyText({ ...HP("done", 7, 7), older: 0 }), "History imported: 7 messages.");
   assert.equal(R.historyText(HP("failed", 0, 0, "no_history")), "Your phone sent no history.");
   assert.equal(R.historyText(HP("failed", 0, 0, "relink")), "Your phone asked to link again.");
   assert.equal(R.historyText(HP("failed", 0, 0, "expired")), "History is no longer available.");
@@ -1327,6 +1331,51 @@ test("link_screen_offers_history_transfer_checked_by_default", () => {
   box.checked = false;
   click(document, document.querySelector(".card button.secondary"));
   assert.equal(sent.at(-1).withHistory, false);
+});
+
+test("link_screen_offers_the_history_window_with_45_days_by_default", () => {
+  const { h, document, sent } = rendererWithPort();
+  h.apply({ t: "screen", screen: "link" });
+  const sel = document.querySelector("#history-days");
+  assert.equal(sel.tagName, "SELECT");
+  assert.equal(document.querySelector("label[for=history-days]").textContent, "History to import");
+  const opts = [...sel.querySelectorAll("option")];
+  assert.deepEqual(opts.map((o) => o.textContent), ["7 days", "45 days", "1 year", "Everything"]);
+  assert.deepEqual(opts.map((o) => o.value), ["7", "45", "365", "all"]);
+  assert.equal(sel.value, "45");
+  const note = document.querySelector("#history-days-note");
+  assert.equal(note.textContent, "To import more later you have to link again.");
+  assert.equal(sel.getAttribute("aria-describedby"), "history-days-note");
+  // Under the checkbox, before the steps.
+  const check = document.querySelector("#with-history").parentElement;
+  assert.ok(check.nextElementSibling.contains(sel));
+  assert.equal(sel.disabled, false);
+  click(document, document.querySelector(".card button.secondary"));
+  assert.equal(sent.at(-1).historyDays, 45);
+  assert.equal(sel.disabled, true, "fixed while a code is shown");
+  h.apply({ t: "linkStatus", status: "error" });
+  assert.equal(sel.disabled, false);
+  for (const [v, days] of [["7", 7], ["365", 365], ["all", null]]) {
+    sel.querySelector(`option[value="${v}"]`).selected = true;
+    sel.dispatchEvent(new document.defaultView.Event("change"));
+    click(document, document.querySelector(".card button.secondary"));
+    assert.equal(sent.at(-1).historyDays, days, v);
+    h.apply({ t: "linkStatus", status: "error" });
+  }
+  // Without history the window does not apply: disabled.
+  const box = document.querySelector("#with-history");
+  box.checked = false;
+  box.dispatchEvent(new document.defaultView.Event("change"));
+  assert.equal(sel.disabled, true);
+  box.checked = true;
+  box.dispatchEvent(new document.defaultView.Event("change"));
+  assert.equal(sel.disabled, false);
+});
+
+test("done_line_shows_older_messages_not_imported", () => {
+  const { h, document } = chatsOnly();
+  h.apply({ t: "historyProgress", phase: "done", done: 7, total: 7, detail: null, older: 3 });
+  assert.ok(historyBox(document).textContent.includes("History imported: 7 messages. 3 older messages not imported."));
 });
 
 // ---- names, removed messages, read, media ----

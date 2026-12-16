@@ -27,7 +27,27 @@ pub trait KvBackend {
     /// vault's RAM cache); the stored value is untouched. Local backends
     /// keep no copy, so the default does nothing.
     fn evict(&self, _k: &[u8]) {}
+    /// Load `keys` into the in-memory copy, if the backend keeps one, so
+    /// that later reads and `put_if_absent`s of them are answered locally
+    /// (the vault: at most [`PREFETCH_IN_FLIGHT`] reads in flight at once,
+    /// so about `keys / PREFETCH_IN_FLIGHT` round trips). Local backends
+    /// answer every read locally anyway: the default does nothing.
+    async fn prefetch(&self, _keys: &[Vec<u8>]) -> Result<(), CoreError> {
+        Ok(())
+    }
+    /// A count of evictions from the in-memory copy so far (every `evict`
+    /// and every eviction the backend does on its own). Unchanged between
+    /// two reads means nothing prefetched in between has left it. Local
+    /// backends keep no copy: always 0.
+    fn evictions(&self) -> u64 {
+        0
+    }
 }
+
+/// Most reads one [`KvBackend::prefetch`] keeps in flight (the relay and
+/// mailbox limits on pipelined requests are not specified; `flush` already
+/// pipelines a whole commit, this stays well below that).
+pub const PREFETCH_IN_FLIGHT: usize = 64;
 
 /// In-memory backend for tests. Cloning yields another handle to the same data
 /// (like a cheap IndexedDB connection), so tests can keep inspecting it.

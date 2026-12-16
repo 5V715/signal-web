@@ -147,19 +147,36 @@ impl JsClient {
     /// once linked. With `withHistory` the QR offers the phone's history
     /// transfer (`backup5`); it then runs inside `connect` and reports
     /// `{"type":"historyProgress",...}` events (see `historyStatus`).
+    /// `windowDays`: how much history to import, `null`/`undefined` =
+    /// everything, else a number that is exactly 7, 45 or 365 (no rounding;
+    /// anything else, NaN or a string such as `"45"` included, rejects
+    /// before linking starts). Taken as a `JsValue` so that wasm-bindgen
+    /// does not coerce a non-number to a number.
     #[wasm_bindgen(js_name = startLinking)]
     pub fn start_linking(
         &self,
         device_name: String,
         with_history: bool,
+        window_days: JsValue,
         on_url: Function,
     ) -> Promise {
+        use crate::backup::state::{HistoryWindow, JsWindowDays};
+        // `as_f64` is `Some` only for a JS number (no coercion).
+        let arg = if window_days.is_null() || window_days.is_undefined() {
+            JsWindowDays::Absent
+        } else if let Some(n) = window_days.as_f64() {
+            JsWindowDays::Number(n)
+        } else {
+            JsWindowDays::Other
+        };
         let core = self.core.clone();
         future_to_promise(async move {
+            // An exact preset, else a rejection.
+            let window_days = HistoryWindow::days_from_js(arg).map_err(js_err)?;
             let cb = |url: &str| {
                 let _ = on_url.call1(&JsValue::NULL, &JsValue::from_str(url));
             };
-            core.start_linking(&device_name, with_history, &cb)
+            core.start_linking(&device_name, with_history, window_days, &cb)
                 .await
                 .map_err(js_err)?;
             Ok(JsValue::UNDEFINED)
@@ -168,7 +185,8 @@ impl JsClient {
 
     /// JSON `{"running": bool, "progress": null | {"phase", "done", "total",
     /// "detail"}}`: whether a history transfer runs and its last progress in
-    /// this session.
+    /// this session ("progress" of a "done" step also has "older" when > 0,
+    /// as in `historyProgress`).
     #[wasm_bindgen(js_name = historyStatus)]
     pub fn history_status(&self) -> Promise {
         let status = self.core.history_status();

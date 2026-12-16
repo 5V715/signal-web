@@ -198,7 +198,18 @@ test("invalid_actions_are_dropped_by_the_shell", async () => {
   r.act({ t: "retryPair" });
   assert.equal(w.sent.length, 3);
   r.act({ t: "startLinking" });
-  assert.deepEqual(w.sent.at(-1), { t: "startLinking", deviceName: "signal-web (Test)", withHistory: true });
+  assert.deepEqual(w.sent.at(-1), { t: "startLinking", deviceName: "signal-web (Test)", withHistory: true, historyDays: 45 });
+  // The window choice passes through; absent means the 45-day default, null (everything) stays null.
+  for (const historyDays of [7, 365, null]) {
+    r.act({ t: "startLinking", withHistory: true, historyDays });
+    assert.deepEqual(w.sent.at(-1), { t: "startLinking", deviceName: "signal-web (Test)", withHistory: true, historyDays });
+  }
+  // A bad value drops the whole action: nothing is sent (not passed, defaulted or coerced).
+  for (const historyDays of [46, "45", 45.5, 0, false]) {
+    const n = w.sent.length;
+    r.act({ t: "startLinking", withHistory: true, historyDays });
+    assert.equal(w.sent.length, n, String(historyDays));
+  }
 });
 
 test("invalid_worker_events_are_dropped", async () => {

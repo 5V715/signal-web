@@ -157,7 +157,7 @@ async fn link_vault(e: &Env, client: &VC) -> Phone {
         tx.unbounded_send(phone.envelope_for(u)).unwrap();
     };
     client
-        .start_linking("My Browser", false, &on_url)
+        .start_linking("My Browser", false, None, &on_url)
         .await
         .unwrap();
     phone
@@ -730,4 +730,64 @@ fn eviction_blocked_by_staged_writes_is_retried_after_the_commit() {
         run(&mut v.pool, &v.st, kv.get(b"t\0a")).unwrap().as_deref(),
         Some(&b"1"[..])
     );
+}
+
+/// `VaultKv::prefetch` over the real vault: the answers (values and
+/// absences) land in vault-client's cache, so a later `put_if_absent` of a
+/// prefetched key is answered locally (buffered as a dirty write, not
+/// staged at the vault) and reads see the values.
+#[test]
+fn prefetch_fills_the_cache_for_local_answers() {
+    let mut v = venv();
+    let (c, _seen) = v.pair();
+    let backend = c.remote_backend().unwrap();
+    let kv = VaultKv::new(backend.clone());
+    run(&mut v.pool, &v.st, kv.put(b"t\0a", b"1")).unwrap();
+    run(&mut v.pool, &v.st, kv.put(b"t\0b", b"2")).unwrap();
+    run(&mut v.pool, &v.st, kv.flush()).unwrap();
+    kv.evict(b"t\0a");
+    kv.evict(b"t\0b");
+    let (cached, dirty) = backend.sizes();
+    let keys = [b"t\0a".to_vec(), b"t\0b".to_vec(), b"t\0c".to_vec()];
+    run(&mut v.pool, &v.st, kv.prefetch(&keys)).unwrap();
+    assert_eq!(
+        backend.sizes(),
+        (cached + 3, dirty),
+        "two values, one absence"
+    );
+    // Known absent: written locally (dirty), no vault-side staging.
+    assert!(run(&mut v.pool, &v.st, kv.put_if_absent(b"t\0c", b"3")).unwrap());
+    assert_eq!(backend.sizes(), (cached + 3, dirty + 1));
+    // Known present: refused locally.
+    assert!(!run(&mut v.pool, &v.st, kv.put_if_absent(b"t\0a", b"x")).unwrap());
+    assert_eq!(
+        run(&mut v.pool, &v.st, kv.get(b"t\0b")).unwrap().as_deref(),
+        Some(&b"2"[..])
+    );
+    run(&mut v.pool, &v.st, kv.flush()).unwrap();
+    assert_eq!(
+        run(&mut v.pool, &v.st, kv.get(b"t\0c")).unwrap().as_deref(),
+        Some(&b"3"[..])
+    );
+}
+
+/// More keys than `PREFETCH_IN_FLIGHT`: all are answered and cached; each
+/// `evict` and the re-evictions after a commit are counted.
+#[test]
+fn prefetch_bounded_in_flight_and_evictions_counted() {
+    let mut v = venv();
+    let (c, _seen) = v.pair();
+    let backend = c.remote_backend().unwrap();
+    let kv = VaultKv::new(backend.clone());
+    let keys: Vec<Vec<u8>> = (0..150).map(|i| format!("p\0{i}").into_bytes()).collect();
+    assert!(keys.len() > crate::store::PREFETCH_IN_FLIGHT * 2);
+    let (cached, _) = backend.sizes();
+    run(&mut v.pool, &v.st, kv.prefetch(&keys)).unwrap();
+    assert_eq!(backend.sizes().0, cached + 150);
+    assert_eq!(kv.evictions(), 0);
+    kv.evict(b"p\x000");
+    assert_eq!(kv.evictions(), 1);
+    run(&mut v.pool, &v.st, kv.put(b"p\x00x", b"1")).unwrap();
+    run(&mut v.pool, &v.st, kv.flush()).unwrap();
+    assert_eq!(kv.evictions(), 2, "re-evicted after the commit");
 }

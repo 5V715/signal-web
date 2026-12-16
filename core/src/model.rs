@@ -32,9 +32,9 @@
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V1` | none |
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
-//! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V2` (adds `records_written`) | `V1` (`records_written = next_frame > 0`) |
+//! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
-//! | `HistoryMarker` (`import/requested`) | `V1` (the byte 1) at link time; `V2` (+ wait start, server ms, u64 BE) once the wait starts | `V1`; anything else reads as `Corrupt` and is cleared with the stale key |
+//! | `HistoryMarker` (`import/requested`) | `V3`: the byte 3, the window (days u32 BE, 0 = everything) at link time; + wait start (server ms, u64 BE) once the wait starts | `V2` (the byte 2 + wait start), `V1` (the byte 1), both window everything; anything else (also a window that is no preset) reads as `Corrupt` and is cleared with the stale key |
 //! | [`MediaEntry`](crate::media::MediaEntry) (namespace `media`, key = attachment id) | `V1` (`upload_ts`, `size`, `available`) | none (no M1 layout; unknown versions are errors) |
 //! | `BackfillMarker` (`media/_backfilled`, [`crate::media`]) | `V1` (the byte 1) | none; anything else counts as "not backfilled" (the backfill is idempotent and runs again) |
 //! | [`BulkJob`](crate::media::BulkJob) (`bulk-keep/job`) | `V1` (`job_id`, items: attachment id + size, newest first) | none (unknown versions are errors; the job is not worked until stopped) |
@@ -1214,11 +1214,17 @@ pub enum Event {
     /// one of the fixed [`HistoryDetail`] codes, never content. `done` /
     /// `total` by phase: waiting 0 / the longest wait (ms); downloading the
     /// bytes received / 0 while it runs (then the archive size twice);
-    /// importing and done the messages / messages + skipped items.
+    /// importing and done the messages / messages + skipped items. `older`
+    /// (done only): chat items of any kind (also ones that would otherwise
+    /// count as unsupported or invalid) sent before the chosen window's
+    /// cutoff, not imported and not in `total`; the key is present only
+    /// when > 0.
     HistoryProgress {
         phase: HistoryPhase,
         done: u64,
         total: u64,
+        #[serde(skip_serializing_if = "is_zero")]
+        older: u64,
         detail: Option<HistoryDetail>,
     },
     /// A history import batch was committed and changed these conversations
@@ -1293,7 +1299,14 @@ pub struct HistoryProgress {
     pub phase: HistoryPhase,
     pub done: u64,
     pub total: u64,
+    /// See [`Event::HistoryProgress`] (serialized only when > 0).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub older: u64,
     pub detail: Option<HistoryDetail>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl HistoryProgress {
@@ -1302,6 +1315,7 @@ impl HistoryProgress {
             phase: self.phase,
             done: self.done,
             total: self.total,
+            older: self.older,
             detail: self.detail,
         }
     }
@@ -1457,9 +1471,20 @@ mod tests {
                 phase: HistoryPhase::Failed,
                 done: 1,
                 total: 2,
+                older: 0,
                 detail: Some(HistoryDetail::NoHistory),
             }),
             json!({"type": "historyProgress", "phase": "failed", "done": 1, "total": 2, "detail": "no_history"})
+        );
+        assert_eq!(
+            j(&Event::HistoryProgress {
+                phase: HistoryPhase::Done,
+                done: 1,
+                total: 2,
+                older: 7,
+                detail: None,
+            }),
+            json!({"type": "historyProgress", "phase": "done", "done": 1, "total": 2, "older": 7, "detail": null})
         );
         for (d, s) in [
             (HistoryDetail::NoHistory, "no_history"),

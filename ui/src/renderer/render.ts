@@ -170,7 +170,9 @@ export function historyText(p: HistoryProgress, elapsedMs = 0): string {
       return `Importing messages (${p.done} / ${p.total} so far)`;
     case "done": {
       const notShown = Math.max(0, p.total - p.done);
-      return `History imported: ${p.done} messages.` + (notShown > 0 ? ` ${notShown} items not shown.` : "");
+      const older = p.older ?? 0;
+      return `History imported: ${p.done} messages.` + (notShown > 0 ? ` ${notShown} items not shown.` : "") +
+        (older > 0 ? ` ${older} older ${older === 1 ? "message" : "messages"} not imported.` : "");
     }
     case "failed":
       return HISTORY_FAILED_TEXT[p.detail ?? "none"];

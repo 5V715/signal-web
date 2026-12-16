@@ -14,7 +14,8 @@ import {
 /** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
 export interface CoreClient {
   isLinked(): Promise<boolean>;
-  startLinking(deviceName: string, withHistory: boolean, onUrl: (url: string) => void): Promise<void>;
+  /** `historyDays`: 7, 45 or 365, null = everything (ignored without history). */
+  startLinking(deviceName: string, withHistory: boolean, historyDays: number | null, onUrl: (url: string) => void): Promise<void>;
   connect(onEvent: (json: string) => void): Promise<void>;
   conversations(): Promise<string>;
   messages(convId: string, beforeTs: number, limit: number): Promise<string>;
@@ -312,7 +313,9 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         return;
       case "historyProgress":
         // Fixed fields only; the parser drops anything else.
-        post({ t: "historyProgress", phase: e.phase, done: e.done, total: e.total, detail: e.detail } as WorkerEvent);
+        post((!Object.hasOwn(e, "older")
+          ? { t: "historyProgress", phase: e.phase, done: e.done, total: e.total, detail: e.detail }
+          : { t: "historyProgress", phase: e.phase, done: e.done, total: e.total, detail: e.detail, older: e.older }) as WorkerEvent);
         return;
       case "messageRemoved":
         post({ t: "messageRemoved", convId: e.convId, messageId: e.messageId } as WorkerEvent);
@@ -580,7 +583,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         linkingGen = gen;
         post({ t: "linkStatus", status: "waiting" });
         try {
-          await c.startLinking(cmd.deviceName, cmd.withHistory, (url) => {
+          await c.startLinking(cmd.deviceName, cmd.withHistory, cmd.historyDays, (url) => {
             core.qrMatrix(url).then(
               (q) => { if (gen === generation) post({ t: "qr", size: q.size, modules: qrRows(q.size, q.modules) }); },
               (e) => { if (gen === generation) fail("link", e); },
