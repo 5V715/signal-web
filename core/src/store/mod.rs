@@ -393,6 +393,16 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         }
     }
 
+    /// Load the records at `keys` (namespace, key) into the backend's
+    /// in-memory copy (see [`KvBackend::prefetch`]); nothing is decoded.
+    pub async fn prefetch(&self, keys: &[(&str, &str)]) -> Result<(), CoreError> {
+        let pks = keys
+            .iter()
+            .map(|(ns, key)| self.physical_key(ns, key))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.backend.prefetch(&pks).await
+    }
+
     /// Make earlier writes durable (a vault commit for the remote backend;
     /// local backends write through).
     pub async fn flush(&self) -> Result<(), CoreError> {

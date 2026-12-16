@@ -16,20 +16,58 @@
 //! conversation), which later frames refer to. The last batch commits
 //! together with [`clear_state`].
 //!
-//! The live receiver may commit while a batch is half written (its commit
-//! flushes everything buffered). That is harmless: every write is
+//! Name records and conversations are written as their frames are read;
+//! the live receiver may commit while they are half written (its commit
+//! flushes everything buffered). That is harmless: those writes are
 //! idempotent (below), and the counters live in `import/state`, which is
 //! only ever written together with its `next_frame`, so a redone batch
 //! counts exactly as the first try did.
+//!
+//! # Messages: staged, then written under the commit gate
+//!
+//! A batch's messages are only decoded and kept in memory while its frames
+//! are read. At the end of the batch the importer first loads every record
+//! the batch's writes will read (`msgidx` and `msg` entries, the
+//! conversations, at the end the account) into the vault client's cache,
+//! all reads in flight together ([`EncryptedStore::prefetch`], about one
+//! round trip), holding no lock. Then it takes the receiver's commit gate
+//! and, without another relay round trip, writes each message (index,
+//! expiry entries, the record, its media index entries), the unread counts,
+//! `last_ts`, and `import/state`, and commits once
+//! ([`ImportVault::commit_held`]) before it lets go of the gate. No commit,
+//! live or ours, can flush part of a batch's messages, and a live envelope
+//! waits at most for one batch. Before, every message took the gate on its
+//! own and two relay round trips under it (`msgidx` put-if-absent, `msg`
+//! read); a batch now takes one prefetch round trip and its commit. Should
+//! a cache entry have gone in between (an eviction), the read under the
+//! gate asks the vault: slower, still correct. Under the gate every read
+//! comes before the batch's first write, so a read that fails leaves
+//! nothing of the batch buffered for a live commit.
 //!
 //! # Unread counts
 //!
 //! An imported unread message and its `+1` on the conversation's `unread`
 //! are written under the receiver's commit gate (as the live receiver
-//! handles one envelope), so no commit can make the message durable without
-//! its count, or the count without the message. A redone batch finds the
-//! message stored and never counts it again: after a crash at any point,
-//! `unread` matches the stored unread messages, as on the live path.
+//! handles one envelope) and committed with the batch, so no commit can
+//! make the message durable without its count, or the count without the
+//! message. A redone batch finds the message stored and never counts it
+//! again: after a crash at any point, `unread` matches the stored unread
+//! messages, as on the live path.
+//!
+//! # History window
+//!
+//! `import/state` carries the window the user chose and its cutoff, fixed
+//! from Signal server time when the import starts and stored before the
+//! first frame ([`ImportState::begin`]); a resume reuses it. A standard
+//! message sent before the cutoff is decoded in memory and counted as
+//! `skipped_out_of_window`, with no write. "Sent" is the message's original
+//! send time (for an edited message the oldest revision's, which is also
+//! its id), so an old message edited recently stays out, like the live
+//! copy would be dated. Recipients, names, groups and chats are imported
+//! whatever their age; a chat without messages in the window stays empty.
+//! Other chat items, and standard messages without a send time, are
+//! counted as before (unsupported, invalid), whatever their age; an old
+//! message is out of window before it could count as expired or invalid.
 //!
 //! # Events
 //!
@@ -75,7 +113,8 @@
 //! and standard messages (text and attachments; quotes, reactions, link
 //! previews, body ranges and edit history are dropped). Other chat items are
 //! counted as unsupported, malformed ones as invalid, already expired ones
-//! (Signal server time) as expired. The self recipient, release notes and
+//! (Signal server time) as expired, ones sent before the window's cutoff as
+//! out of window. The self recipient, release notes and
 //! frames that are not chat items (settings, sticker packs, call log,
 //! notification profiles, chat folders) are skipped without a count.
 //!
@@ -88,7 +127,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use async_trait::async_trait;
-use futures::lock::Mutex;
+use futures::lock::{Mutex, MutexGuard};
 use libsignal_core::Aci;
 use sha2::{Digest, Sha256};
 
@@ -97,6 +136,7 @@ use super::state::{ImportCounters, ImportState, clear_state, save_state};
 use super::{BackupError, Frame, FrameIter};
 use crate::CoreError;
 use crate::cdn::cdn_location;
+use crate::client::{K_ACCOUNT, NS as NS_CLIENT};
 use crate::expiry;
 use crate::media;
 use crate::model::{
@@ -137,6 +177,10 @@ pub trait ImportVault {
     /// Make the buffered writes durable (a vault commit, through the
     /// receiver's commit gate).
     async fn commit(&self) -> Result<(), CoreError>;
+    /// [`Self::commit`] while the caller holds the commit gate (`gate` is
+    /// its guard): the batch's writes and their commit form one unit. Never
+    /// called under [`Self::persist_lock`].
+    async fn commit_held(&self, gate: &MutexGuard<'_, ()>) -> Result<(), CoreError>;
     /// Called once per frame: lets a single-threaded executor run other
     /// work now and then (the implementation decides how often).
     async fn pause(&self);
@@ -183,13 +227,16 @@ enum Outcome {
     Name,
     /// A conversation written or found present.
     Conversation,
-    /// A message written or found present.
+    /// A message staged for the batch (written, or found present, when the
+    /// batch is committed).
     Message,
     /// Nothing to write, nothing to count.
     Silent,
     Expired,
     Unsupported,
     Invalid,
+    /// Sent before the window's cutoff.
+    OutOfWindow,
 }
 
 struct Importer<'a, V: ImportVault> {
@@ -198,8 +245,12 @@ struct Importer<'a, V: ImportVault> {
     /// Our ACI's UUID bytes (the peer of "Note to Self").
     me_uuid: [u8; 16],
     now_server_ms: u64,
+    /// Chat items sent before this (Signal server time) are skipped.
+    cutoff_ms: Option<u64>,
     peers: HashMap<u64, Peer>,
     chats: HashMap<u64, Peer>,
+    /// The current batch's messages, written when it is committed.
+    staged: Vec<Message>,
     /// Newest message ts per conversation in the current batch.
     last_ts: HashMap<String, u64>,
     /// Conversations the current batch created or changed (messages, names,
@@ -214,11 +265,13 @@ fn archive_err(e: BackupError) -> CoreError {
 
 /// Import `frames` (a verified archive) into the vault, continuing after
 /// `state.next_frame`, with `now_server_ms` (Signal server time) deciding
-/// what has already expired. After each committed batch but the last,
-/// `on_progress(done, total)` reports [`progress`] (messages imported so
-/// far; those plus the skipped items). On success `import/state` and the
-/// transfer key are deleted in the last commit and the final counters
-/// returned (the caller reports them as `done`).
+/// what has already expired and, when the import starts, the window's
+/// cutoff ([`ImportState::begin`]: stored and committed before the first
+/// frame; a resumed state keeps its cutoff). After each committed batch but
+/// the last, `on_progress(done, total)` reports [`progress`] (messages
+/// imported so far; those plus the skipped items). On success
+/// `import/state` and the transfer key are deleted in the last commit and
+/// the final counters returned (the caller reports them as `done`).
 ///
 /// Errors: a malformed archive (past its MAC) is `CoreError::Protocol` (end
 /// the transfer), after the frames read so far were committed as a last
@@ -232,13 +285,20 @@ pub async fn import<V: ImportVault>(
     now_server_ms: u64,
     on_progress: &dyn Fn(u64, u64),
 ) -> Result<ImportCounters, CoreError> {
+    if state.begin(now_server_ms) {
+        // Durable before any frame: a resume uses this cutoff.
+        save_state(vault.store(), state).await?;
+        vault.commit().await?;
+    }
     let mut im = Importer {
         vault,
         me: own_aci.service_id_string(),
         me_uuid: uuid::Uuid::from(*own_aci).into_bytes(),
         now_server_ms,
+        cutoff_ms: state.cutoff_ms,
         peers: HashMap::new(),
         chats: HashMap::new(),
+        staged: Vec::new(),
         last_ts: HashMap::new(),
         touched: BTreeSet::new(),
     };
@@ -256,9 +316,7 @@ pub async fn import<V: ImportVault>(
                 // (module docs), then end.
                 if pending > 0 {
                     state.next_frame = next_index;
-                    let touched = im.finish_batch().await?;
-                    save_state(vault.store(), state).await?;
-                    vault.commit().await?;
+                    let touched = im.commit_batch(state, End::Save).await?;
                     vault.after_batch(&touched, true).await;
                 }
                 return Err(archive_err(e));
@@ -298,12 +356,11 @@ pub async fn import<V: ImportVault>(
             Outcome::Expired => c.skipped_expired += 1,
             Outcome::Unsupported => c.skipped_unsupported += 1,
             Outcome::Invalid => c.skipped_invalid += 1,
+            Outcome::OutOfWindow => c.skipped_out_of_window += 1,
         }
         if pending >= IMPORT_BATCH || since_commit >= COMMIT_FRAMES {
             state.next_frame = next_index;
-            let touched = im.finish_batch().await?;
-            save_state(vault.store(), state).await?;
-            vault.commit().await?;
+            let touched = im.commit_batch(state, End::Save).await?;
             pending = 0;
             since_commit = 0;
             let (done, total) = progress(&state.counters);
@@ -311,14 +368,22 @@ pub async fn import<V: ImportVault>(
             vault.after_batch(&touched, false).await;
         }
     }
-    let touched = im.finish_batch().await?;
-    clear_state(vault.store()).await?;
-    vault.commit().await?;
+    let touched = im.commit_batch(state, End::Clear).await?;
     vault.after_batch(&touched, true).await;
     Ok(state.counters)
 }
 
-/// `(messages, messages + skipped)`.
+/// How a batch ends: `import/state` saved (more to come) or deleted with
+/// the transfer key (the last batch).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    Save,
+    Clear,
+}
+
+/// `(messages, messages + skipped)`. Items outside the window are not in
+/// the total (the user chose not to import them; see
+/// [`ImportCounters::skipped_out_of_window`]).
 pub fn progress(c: &ImportCounters) -> (u64, u64) {
     let skipped = c.skipped_expired + c.skipped_unsupported + c.skipped_invalid;
     (c.messages, c.messages.saturating_add(skipped))
@@ -638,6 +703,11 @@ impl<V: ImportVault> Importer<'_, V> {
         // latest. Its `dateReceived` likewise.
         let original = ci.revisions.first().filter(|r| r.date_sent != 0);
         let sent_ts = original.map_or(ci.date_sent, |r| r.date_sent);
+        // The window: by the original send time (module docs), before the
+        // direction, expiry and payload are looked at. No write.
+        if self.cutoff_ms.is_some_and(|cutoff| sent_ts < cutoff) {
+            return Ok(Outcome::OutOfWindow);
+        }
         let original_received = original
             .and_then(|r| date_received(r.directional_details.as_ref()))
             .filter(|t| *t != 0);
@@ -703,71 +773,148 @@ impl<V: ImportVault> Importer<'_, V> {
             expires_in_ms,
             expires_at,
         };
-        // One message and its unread count become durable together: no
-        // commit (live or ours) starts while the gate is held, as while the
-        // live receiver handles an envelope.
-        let _gate = self.vault.commit_gate().lock().await;
-        // As the live path: index first, message last (its presence means
-        // "stored"). Both put-if-absent: a stored message is never replaced.
-        self.store()
-            .put_if_absent(NS_MSGIDX, &message.id, &conv_id)
-            .await?;
-        // A stored copy (live) wins and keeps its own timer entries. Else
-        // the timer is indexed before the message is written; should a
-        // live copy land in between, the sweep drops the then stale entry,
-        // and a pending entry of that copy is never deleted here.
-        let stored = self
-            .store()
-            .get_with(&msg_ns(&conv_id), &message.id, |_| Ok(()))
-            .await?
-            .is_some();
-        if !stored {
-            expiry::track_new(self.store(), &message).await?;
-            let written = self
-                .store()
-                .put_encoded_if_absent(&msg_ns(&conv_id), &message.id, &encode_message(&message)?)
-                .await?;
-            // Unread on the phone: counted, so opening the chat marks it
-            // read here (and syncs that). Read ones are imported as Read.
-            // Counted with the write, under the same gate (module docs).
-            if written && !message.outgoing && message.status == MessageStatus::Received {
-                let _p = self.vault.persist_lock().lock().await;
-                if let Some(mut c) = get_conversation(self.store(), &conv_id).await? {
-                    c.unread = c.unread.saturating_add(1);
-                    put_conversation(self.store(), &c).await?;
-                }
-            }
-            if written {
-                // The media index entries, in the message's commit (the
-                // gate is held). Only for the copy written here: a stored
-                // copy has its own.
-                media::put_for_message(self.store(), &message).await?;
-                self.touched.insert(conv_id.clone());
-            }
-        }
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);
+        // Written with its batch ([`Self::commit_batch`]).
+        self.staged.push(message);
         Ok(Outcome::Message)
     }
 
-    /// Raise `last_ts` of the conversations this batch wrote to. Returns
-    /// the conversations the batch touched (sorted), and starts the next
-    /// batch's set.
-    async fn finish_batch(&mut self) -> Result<Vec<String>, CoreError> {
-        let updates: Vec<(String, u64)> = self.last_ts.drain().collect();
-        if !updates.is_empty() {
-            let _p = self.vault.persist_lock().lock().await;
-            for (id, ts) in updates {
-                if let Some(mut c) = get_conversation(self.store(), &id).await?
-                    && c.last_ts < ts
-                {
-                    c.last_ts = ts;
-                    put_conversation(self.store(), &c).await?;
-                    self.touched.insert(id);
-                }
+    /// End the batch: prefetch what its writes read (no lock held), then
+    /// under the commit gate write the staged messages, the unread counts,
+    /// `last_ts` and `import/state` (or delete it, `End::Clear`), and
+    /// commit once before the gate is let go (module docs). Returns the
+    /// conversations the batch touched (sorted) and starts the next batch.
+    async fn commit_batch(
+        &mut self,
+        state: &ImportState,
+        end: End,
+    ) -> Result<Vec<String>, CoreError> {
+        let staged = std::mem::take(&mut self.staged);
+        self.prefetch(&staged, end).await?;
+        let gate = self.vault.commit_gate().lock().await;
+        self.write_batch(&staged, end).await?;
+        match end {
+            End::Save => save_state(self.store(), state).await?,
+            End::Clear => clear_state(self.store()).await?,
+        }
+        self.vault.commit_held(&gate).await?;
+        drop(gate);
+        Ok(std::mem::take(&mut self.touched).into_iter().collect())
+    }
+
+    /// Load every record [`Self::write_batch`] reads into the vault
+    /// client's cache, in one go: each staged message's `msgidx` and `msg`
+    /// entries, the conversations of the batch and, for the last batch,
+    /// the account (whose transfer key [`clear_state`] deletes).
+    async fn prefetch(&self, staged: &[Message], end: End) -> Result<(), CoreError> {
+        let ns: Vec<String> = staged.iter().map(|m| msg_ns(&m.conv_id)).collect();
+        let mut keys: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for (m, ns) in staged.iter().zip(&ns) {
+            keys.insert((NS_MSGIDX, &m.id));
+            keys.insert((ns, &m.id));
+        }
+        for id in self.last_ts.keys() {
+            keys.insert((NS_CONV, id));
+        }
+        if end == End::Clear {
+            keys.insert((NS_CLIENT, K_ACCOUNT));
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<(&str, &str)> = keys.into_iter().collect();
+        self.store().prefetch(&keys).await
+    }
+
+    /// Write the staged messages, their unread counts and `last_ts` (the
+    /// caller holds the commit gate; the persist lock is taken here for the
+    /// conversations' read-modify-write).
+    ///
+    /// Every read comes first, every write after: after the prefetch the
+    /// reads are answered from the cache, but should one have to ask the
+    /// vault and fail, nothing of the batch is buffered yet for a later
+    /// live commit to flush. The writes then only fail with the session
+    /// (which commits nothing more).
+    ///
+    /// As the live path: index first, message last (its presence means
+    /// "stored"); both put-if-absent, so a stored message (live, or an
+    /// earlier run) is never replaced, and an archive duplicate is written
+    /// once. An unread incoming message raises its conversation's `unread`,
+    /// once per message written here. A conversation's `last_ts` only
+    /// grows; each changed conversation is written once.
+    async fn write_batch(&mut self, staged: &[Message], end: End) -> Result<(), CoreError> {
+        let _p = self.vault.persist_lock().lock().await;
+        // Reads.
+        let mut stored = Vec::with_capacity(staged.len());
+        for m in staged {
+            self.store().get_with(NS_MSGIDX, &m.id, |_| Ok(())).await?;
+            let s = self
+                .store()
+                .get_with(&msg_ns(&m.conv_id), &m.id, |_| Ok(()))
+                .await?;
+            stored.push(s.is_some());
+        }
+        let mut convs: HashMap<String, Conversation> = HashMap::new();
+        for id in self.last_ts.keys() {
+            if let Some(c) = get_conversation(self.store(), id).await? {
+                convs.insert(id.clone(), c);
             }
         }
-        Ok(std::mem::take(&mut self.touched).into_iter().collect())
+        if end == End::Clear {
+            // Read by `clear_state` after this.
+            self.store()
+                .get_with(NS_CLIENT, K_ACCOUNT, |_| Ok(()))
+                .await?;
+        }
+        // Writes.
+        let mut changed: BTreeSet<String> = BTreeSet::new();
+        for (message, stored) in staged.iter().zip(stored) {
+            let conv_id = &message.conv_id;
+            self.store()
+                .put_if_absent(NS_MSGIDX, &message.id, conv_id)
+                .await?;
+            // A stored copy (live) wins and keeps its own timer entries.
+            // Else the timer is indexed before the message is written; the
+            // gate keeps a live copy from landing in between.
+            if stored {
+                continue;
+            }
+            expiry::track_new(self.store(), message).await?;
+            let written = self
+                .store()
+                .put_encoded_if_absent(&msg_ns(conv_id), &message.id, &encode_message(message)?)
+                .await?;
+            if !written {
+                continue;
+            }
+            // Unread on the phone: counted, so opening the chat marks it
+            // read here (and syncs that). Read ones are imported as Read.
+            if !message.outgoing
+                && message.status == MessageStatus::Received
+                && let Some(c) = convs.get_mut(conv_id)
+            {
+                c.unread = c.unread.saturating_add(1);
+                changed.insert(conv_id.clone());
+            }
+            // The media index entries, in the message's commit. Only for
+            // the copy written here: a stored copy has its own.
+            media::put_for_message(self.store(), message).await?;
+            self.touched.insert(conv_id.clone());
+        }
+        for (id, ts) in self.last_ts.drain() {
+            if let Some(c) = convs.get_mut(&id)
+                && c.last_ts < ts
+            {
+                c.last_ts = ts;
+                changed.insert(id.clone());
+                self.touched.insert(id);
+            }
+        }
+        for id in changed {
+            put_conversation(self.store(), &convs[&id]).await?;
+        }
+        Ok(())
     }
 }
 

@@ -147,11 +147,15 @@ impl JsClient {
     /// once linked. With `withHistory` the QR offers the phone's history
     /// transfer (`backup5`); it then runs inside `connect` and reports
     /// `{"type":"historyProgress",...}` events (see `historyStatus`).
+    /// `windowDays`: how much history to import, `null`/`undefined` =
+    /// everything, else exactly 7, 45 or 365 (anything else rejects before
+    /// linking starts).
     #[wasm_bindgen(js_name = startLinking)]
     pub fn start_linking(
         &self,
         device_name: String,
         with_history: bool,
+        window_days: Option<u32>,
         on_url: Function,
     ) -> Promise {
         let core = self.core.clone();
@@ -159,7 +163,7 @@ impl JsClient {
             let cb = |url: &str| {
                 let _ = on_url.call1(&JsValue::NULL, &JsValue::from_str(url));
             };
-            core.start_linking(&device_name, with_history, &cb)
+            core.start_linking(&device_name, with_history, window_days, &cb)
                 .await
                 .map_err(js_err)?;
             Ok(JsValue::UNDEFINED)

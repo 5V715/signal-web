@@ -2784,6 +2784,9 @@ impl crate::backup::import::ImportVault for ImportVia<'_> {
     async fn commit(&self) -> Result<(), CoreError> {
         self.0.commit().await
     }
+    async fn commit_held(&self, gate: &futures::lock::MutexGuard<'_, ()>) -> Result<(), CoreError> {
+        self.0.commit_held(gate).await
+    }
     async fn pause(&self) {}
 }
 
@@ -2848,6 +2851,7 @@ fn live_receipt_and_read_sync_update_imported_messages() {
             &[7u8; 32],
             2,
             zeroize::Zeroizing::new("archive".into()),
+            crate::backup::state::HistoryWindow::Everything,
         );
         let it = crate::backup::frames(&archive, &keys).unwrap();
         let c = crate::backup::import::import(

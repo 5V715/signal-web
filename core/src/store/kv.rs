@@ -27,6 +27,14 @@ pub trait KvBackend {
     /// vault's RAM cache); the stored value is untouched. Local backends
     /// keep no copy, so the default does nothing.
     fn evict(&self, _k: &[u8]) {}
+    /// Load `keys` into the in-memory copy, if the backend keeps one, so
+    /// that later reads and `put_if_absent`s of them are answered locally
+    /// (the vault: all reads in flight at once, about one round trip).
+    /// Local backends answer every read locally anyway: the default does
+    /// nothing.
+    async fn prefetch(&self, _keys: &[Vec<u8>]) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 /// In-memory backend for tests. Cloning yields another handle to the same data

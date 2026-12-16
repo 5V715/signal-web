@@ -88,6 +88,20 @@ impl KvBackend for VaultKv {
         self.remote.evict(k);
         self.evicted.borrow_mut().insert(k.to_vec());
     }
+    /// One `get` per key, all in flight together (the vault channel
+    /// pipelines them: about one round trip). Each answer lands in the
+    /// client's cache (known keys are answered from it without a call);
+    /// the copies returned here are wiped.
+    async fn prefetch(&self, keys: &[Vec<u8>]) -> Result<(), CoreError> {
+        let gets = keys.iter().map(|k| self.remote.get(k));
+        for v in futures::future::try_join_all(gets)
+            .await
+            .map_err(vault_err)?
+        {
+            drop(v.map(zeroize::Zeroizing::new));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
