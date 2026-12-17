@@ -37,6 +37,8 @@ export interface CoreClient {
   keepAttachment(msgId: string, index: number): Promise<void>;
   unkeepAttachment(msgId: string, index: number): Promise<void>;
   setAutoKeep(convId: string, on: boolean): Promise<void>;
+  /** Refresh a group's state if stale: "fetched" | "fresh"; rejects with a fixed string. */
+  refreshGroup(convId: string): Promise<string>;
   /** The theme choice: "light" or "dark" ("dark" when none was set; anything else reads as dark). */
   getTheme(): Promise<string>;
   /** Store the theme choice in the vault. */
@@ -712,6 +714,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (!c) return;
         // Best effort: the next open or message tries again.
         await c.markConversationRead(cmd.convId).catch(() => {});
+        return;
+      }
+      case "refreshGroup": {
+        const c = client;
+        if (!c) return;
+        // Best effort: a fetched state arrives as "conversationUpdated"; a failure (no
+        // server time yet, offline) is retried by the next open, message or send.
+        await c.refreshGroup(cmd.convId).catch(() => {});
         return;
       }
       case "cancelAttachment": {

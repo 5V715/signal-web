@@ -659,3 +659,13 @@ test("core_media_answers_are_parsed_strictly", () => {
     Object.assign(Object.create({ failed: 0 }), { done: 1, total: 2, bytesDone: 3, bytesTotal: 4 }),
   ]) assert.equal(parseCoreMediaLoadStatus(bad), null, JSON.stringify(bad));
 });
+
+test("refresh_group_validates_at_every_hop", () => {
+  assert.deepEqual(parseRendererAction({ t: "refreshGroup", convId: "g:abc" }), { t: "refreshGroup", convId: "g:abc" });
+  assert.deepEqual(parseShellCommand({ t: "refreshGroup", convId: "g:abc" }), { t: "refreshGroup", convId: "g:abc" });
+  for (const bad of [{ t: "refreshGroup" }, { t: "refreshGroup", convId: "" }, { t: "refreshGroup", convId: 1 },
+    { t: "refreshGroup", convId: "g:abc", reason: "opened" }, { t: "refreshGroup", convId: "x".repeat(LIMITS.id + 1) }]) {
+    assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+    assert.equal(parseShellCommand(bad), null, JSON.stringify(bad));
+  }
+});

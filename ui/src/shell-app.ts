@@ -126,6 +126,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   const known = new Set<string>();
   const groups = new Set<string>(); // M1 cannot send to these
   let openConv: string | null = null;
+  // The open group may have its state refreshed once per open (a renderer cannot
+  // make the core fetch repeatedly).
+  let refreshAllowed = false;
   // Messages of the open conversation the renderer was given: id -> file name per
   // attachment index. Attachment actions may only name these.
   const shownMsgs = new Map<string, Map<number, string | null>>();
@@ -153,6 +156,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     known.clear();
     groups.clear();
     openConv = null;
+    refreshAllowed = false;
     shownMsgs.clear();
     pendingSaves.clear();
     pendingViews.clear();
@@ -508,8 +512,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "openConversation":
         if (screen !== "chats" || !known.has(a.id)) return;
         openConv = a.id;
+        refreshAllowed = groups.has(a.id);
         shownMsgs.clear(); // the renderer shows only this conversation's messages now
         toWorker({ t: "openConversation", convId: a.id });
+        return;
+      case "refreshGroup":
+        if (screen !== "chats" || a.convId !== openConv || !groups.has(a.convId) || !refreshAllowed) return;
+        refreshAllowed = false;
+        toWorker({ t: "refreshGroup", convId: a.convId });
         return;
       case "loadMore":
         if (screen === "chats" && a.convId === openConv) toWorker({ t: "loadMore", convId: a.convId, before: a.before });
