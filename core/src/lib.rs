@@ -15,6 +15,7 @@ pub mod net;
 pub mod provision;
 pub mod receive;
 pub mod send;
+pub mod spike_zkgroup;
 pub mod store;
 pub mod stores;
 #[cfg(test)]
