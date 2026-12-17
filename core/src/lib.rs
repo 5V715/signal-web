@@ -7,6 +7,7 @@ pub mod cdn;
 pub mod chat;
 pub mod client;
 pub mod expiry;
+pub mod groups;
 pub mod kept;
 pub mod media;
 pub mod model;
@@ -99,15 +100,27 @@ mod tests {
             }),
             ..Default::default()
         };
+        let group = sp::GroupResponse {
+            group: Some(sp::Group {
+                title: b"secret title".to_vec(),
+                members: vec![sp::Member {
+                    user_id: vec![0xab; 65],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            group_send_endorsements_response: vec![0xab; 8],
+        };
         let all = format!(
-            "{dm:?} {dm:#?} {content:?} {frame:?} {frame:#?} {:?} {ws:?}",
-            frame.item
+            "{dm:?} {dm:#?} {content:?} {frame:?} {frame:#?} {:?} {ws:?} {group:?} {group:#?} {:?}",
+            frame.item, group.group
         );
         for secret in ["secret", "Secret", "4242", "4930123456", "171", "ab"] {
             assert!(!all.contains(secret), "{secret} in {all}");
         }
         assert_eq!(format!("{dm:?}"), "DataMessage { .. }");
         assert_eq!(format!("{frame:?}"), "Frame { .. }");
+        assert_eq!(format!("{group:?}"), "GroupResponse { .. }");
         assert_eq!(format!("{:?}", frame.item), "Some(Item { .. })");
         // Enumerations keep their variant names (no content).
         assert_eq!(format!("{:?}", sp::envelope::Type::Unknown), "UNKNOWN");

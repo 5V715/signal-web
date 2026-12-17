@@ -327,6 +327,199 @@ Desktop and Android both use libsignal 0.108.8, the same minor line as our v0.10
   phone's capability already covers the account (INFERRED: reading needs no capability
   on our device; Desktop reads regardless).
 
+### 2.6 Group sending
+
+Verified 2026-12-17 for the group-sending design
+(`docs/superpowers/specs/2026-12-17-group-send-design.md`). Revisions used in this section
+(newer than the table at the top; line numbers are at these revisions):
+
+| Short name | Repo | Revision |
+|---|---|---|
+| `Desktop` | signalapp/Signal-Desktop | `main` @ `2ad75a9d` (2026-12-17), `8.42.0-alpha.1`, uses libsignal-client 0.109.3 |
+| `Server` | signalapp/Signal-Server | `main` @ `31b8eca7` (2026-12-17), tag `v20261217.0.1` |
+| `Storage` | signalapp/storage-service (serves storage.signal.org, incl. `/v2/groups`) | `main` @ `0073461a` (2026-12-16), tag `20261216.0.0` |
+| `libsignal` | signalapp/libsignal | tag `v0.108.1` (`8bb22ec0`), as above |
+
+#### 2.6.1 Server public params: CONFIRMED
+
+- Desktop `config/production.json` L12 `serverPublicParams` (base64). Pinned verbatim in
+  `core/src/groups/params.rs` (`SERVER_PUBLIC_PARAMS_B64`). It decodes as zkgroup
+  `ServerPublicParams` at v0.108.1 (libsignal `rust/zkgroup/src/api/server_params.rs`
+  L51-73; `zkgroup::deserialize` rejects trailing bytes, `common/serialization.rs` L22-36)
+  and re-serializes to the same bytes (test `groups::params::tests::pinned_params_decode`).
+- The same params verify group auth credentials (`receive`, below) and are the root key
+  for endorsements (`AsRef<ServerRootPublicKey>`, server_params.rs L75-79).
+
+#### 2.6.2 Group auth credential response: CONFIRMED (with a §2.3 addendum, see 2.6.12)
+
+- Server `.../controllers/CertificateController.java` L98-144 returns
+  `GroupCredentials(credentials, callLinkAuthCredentials, pni)` (Server
+  `.../entities/GroupCredentials.java` L12-18): `credentials[]` =
+  `{credential: byte[] (JSON base64), redemptionTime: long (epoch seconds)}`, one per day of
+  the range; `pni` is the raw UUID (no `PNI:` prefix) and **nullable** (account without a
+  PNI; then the credential is issued with a salt-derived "false PNI", L128-133).
+- Range rules (Server `.../auth/RedemptionRange.java` L21, L49-78): both bounds UTC-day
+  aligned, start no earlier than yesterday, end no later than today + 8 days, span at most
+  7 days; otherwise 400. Server time decides "today".
+- Desktop: request today .. today + 6 days (`ts/services/groupCredentialFetcher.preload.ts`
+  L337-361), read `pni`, `credentials[].credential` (base64), `credentials[].redemptionTime`
+  (seconds) (L205-209; type `ts/textsecure/WebAPI.preload.ts` L941-944, L1066-1070);
+  warns if `pni` differs from the local PNI (L211-221); picks the credential whose
+  `redemptionTime` equals today (L124-136).
+- Receive: `AuthCredentialWithPniResponse::new(bytes)` (only version byte 3 = Zkc exists)
+  then `.receive(&server_public_params, aci, pni, redemption_time_seconds)`; without a PNI
+  `.receive_without_pni(…, salt, …)` (libsignal
+  `rust/zkgroup/src/api/auth/auth_credential_with_pni.rs` L29-111; `…/zkc.rs` L83-111).
+  `present(public_params, group_secret_params, randomness)` (L56-70) gives the presentation
+  used in the Basic auth of 2.6.3.
+
+#### 2.6.3 `GET /v2/groups` access: CONFIRMED (403 when not a member), **DIFFERS in detail**
+
+- Storage `.../auth/GroupUserAuthenticator.java` L35-55: Basic auth
+  `hex(groupPublicParams):hex(presentation)`; a presentation that fails to decode or verify
+  yields no user, so the request is rejected as unauthenticated (401; INFERRED from
+  Dropwizard's default; Desktop treats 401 as "temporal credential failure",
+  `ts/groups.preload.ts` L265, L3843-3847, L3890-3894).
+- Storage `.../controllers/GroupsController.java` L142-164 (`getGroup`):
+  - group does not exist: **404**;
+  - we are a full member **or a member pending profile key (invited)**: **200** with
+    `GroupResponse.group`;
+  - `group_send_endorsements_response` is set **only for full members of a group that is
+    not terminated** (L154-158); invited members get none;
+  - anyone else: **403**. This includes **members pending admin approval (requesting to
+    join)**, not only removed members.
+- Requesting-to-join is visible only through `GET /v2/groups/join/` with an empty invite
+  password: allowed for pending-admin-approval members (Storage GroupsController
+  L166-200, returns `GroupJoinInfo`; 423 if terminated). Desktop on a 403 from the state
+  fetch tries exactly that, and treats 403/404 there as "left the group"
+  (`ts/groups.preload.ts` L3895-3920, `updateGroupViaPreJoinInfo` L3934-3990).
+- Membership is matched by ACI **or PNI** ciphertext (Storage `.../groups/GroupAuth.java`
+  L79-95, `GroupUser.isMember`).
+
+#### 2.6.4 `Member.role`: CONFIRMED
+
+- `UNKNOWN = 0; DEFAULT = 1; ADMINISTRATOR = 2` (Desktop `protos/Groups.proto` L24-28).
+- Desktop accepts only DEFAULT and ADMINISTRATOR and fails the state decryption otherwise
+  (`ts/groups.preload.ts` L6490-6494, L7640-7645).
+
+#### 2.6.5 Disappearing timer: CONFIRMED
+
+- `Group.disappearingMessagesTimer` (bytes, field 4; Groups.proto L80) decrypts with
+  `GroupSecretParams::decrypt_blob_with_padding` to `GroupAttributeBlob` with
+  `disappearingMessagesDuration` (uint32, field 3; Groups.proto L93-100), in **seconds**.
+  Absent or empty bytes = no timer. Desktop `ts/groups.preload.ts` L7436-7452 (decrypt;
+  on failure the timer is cleared, not fatal), L6232-6242 (seconds → `expireTimer`).
+  Desktop's `decryptBlob` is the padding variant (libsignal
+  `node/ts/zkgroup/groups/ClientZkGroupCipher.ts` L82-83 →
+  `rust/bridge/shared/src/zkgroup.rs` L155-160 → `group_params.rs` L212-230).
+
+#### 2.6.6 `announcementsOnly`: CONFIRMED
+
+- `Group.announcements_only` (bool, field 12; Groups.proto L87). Enforced by clients only:
+  Desktop hides the composer for non-admins (`ts/components/conversation/ConversationHeader.dom.tsx`
+  L986) and **drops** incoming messages from non-admin senders in such groups
+  (`ts/messages/handleDataMessage.preload.ts` L384-391). So a non-admin send would be
+  discarded by recipients; refusing it locally (spec C3) matches.
+- Also present: `Group.terminated` (bool, field 14; Groups.proto L89). Not in the spec:
+  a terminated group returns state but no endorsements (2.6.3); Desktop skips the
+  endorsement refresh for it (`ts/util/groupSendEndorsements.preload.ts` L398-403) and
+  drops typing there (`ts/models/conversations.preload.ts` L6220-6222).
+
+#### 2.6.7 Endorsement expiry: CONFIRMED
+
+- Issued by Storage with expiration = (now + 1 day) truncated to a UTC day boundary,
+  plus one more day if that leaves less than 6 h (Storage GroupsController L739-777;
+  defaults `.../configuration/GroupConfiguration.java` L25-26). So endorsements live
+  6 h to 30 h.
+- Client validation on receive (libsignal `rust/zkgroup/src/api/endorsement_expiration.rs`
+  L22-44, called from `group_send_endorsement.rs` L142-153): expiration must be
+  day-aligned, at least 2 h and at most 7 days after `now`, else
+  `ZkGroupVerificationFailure`.
+- The chat server rejects a token once `now > expiration` (`group_send_endorsement.rs`
+  L538-546).
+- Desktop refreshes the group state when the stored endorsements expire within 2 h, or more
+  than 2 days out (`ts/util/groupSendEndorsements.preload.ts` L121-156, L326-345, L363-410).
+  The spec's "refresh under 2 h" matches.
+
+#### 2.6.8 Endorsement API: CONFIRMED
+
+- `GroupSendEndorsementsResponse` (deserialize) → `receive_with_service_ids(members, now,
+  &group_secret_params, &server_public_params)`; the member list includes ourselves and the
+  result keeps its order (libsignal `group_send_endorsement.rs` L208-228;
+  `receive_with_service_ids_single_threaded` L160 avoids rayon). Then
+  `GroupSendEndorsement::combine` (L421), `remove` (L451), `to_token(group_secret_params)`
+  (L466), `into_full_token(expiration)` (L502).
+- Desktop combines all members' endorsements except our own for the multi-recipient
+  token, and builds a single-member token for key fetches
+  (`ts/util/groupSendEndorsements.preload.ts` L35-120, L203-320).
+- Storage issues endorsements over **all full members** (`Group.members`, Storage
+  GroupsController L740-757).
+
+#### 2.6.9 Sender certificate and sealed 1:1 send: CONFIRMED
+
+- `GET /v1/certificate/delivery[?includeE164=false]`, authenticated, →
+  `{certificate: base64}` (Server CertificateController L78-96, default
+  `includeE164=true`; `.../entities/DeliveryCertificate.java` L13-17; Desktop
+  WebAPI L843, L2052-2065).
+- `PUT /v1/messages/{serviceId}` on the unauthenticated socket with `Unidentified-Access-Key`
+  (base64 of 16 bytes) or `Group-Send-Token` (base64 of the serialized
+  `GroupSendFullToken`), never both and never with a story (Server
+  `.../controllers/MessageController.java` L163-215; libsignal `rust/net/chat/src/ws.rs`
+  L36-62, `ws/messages.rs` L125-219; Desktop WebAPI L486-520, L4041-4092). Access key =
+  `ProfileKey::derive_access_key` (libsignal `zkgroup/src/api/profiles/profile_key.rs`
+  L67-80, `ACCESS_KEY_LEN = 16` constants.rs L51). Envelope type 6 (UnidentifiedSender).
+  Desktop appends `?story=false`; libsignal omits the parameter (server default false).
+  Responses: 401 bad/missing auth, 404 unknown recipient, 409/410 device mismatch.
+
+#### 2.6.10 Multi-recipient send: CONFIRMED
+
+- `PUT /v1/messages/multi_recipient?ts=&online=&urgent=` on the unauthenticated socket,
+  `Content-Type: application/vnd.signal-messenger.mrm`, header `Group-Send-Token` (full
+  token over **all recipients in the payload**), body from
+  `sealed_sender_multi_recipient_encrypt` (libsignal `ws/messages.rs` L29-31, L85-98,
+  L221-300; Server MessageController L434-552). Without a token (non-story): 401
+  (L529-531); an access key is no longer accepted there.
+- 409/410: JSON array of `{uuid, devices: {missingDevices, extraDevices | staleDevices}}`
+  (libsignal `ws/messages.rs` L548-600).
+- With a token, unknown recipients do **not** give 404: the server answers 200 with
+  `uuids404` listing them (Server MessageController L536-552;
+  `.../entities/SendMultiRecipientMessageResponse.java` L17-21; Desktop marks them
+  unregistered, `ts/util/sendToGroup.preload.ts` L552-566).
+
+#### 2.6.11 Desktop group-send flow: CONFIRMED
+
+`ts/util/sendToGroup.preload.ts`:
+- sender key info created with a fresh distribution id, reset when older than the expire
+  duration, at most **90 days** (L315-339, L861-882);
+- reset when a member left (a removed device belongs to a non-member) (L427-438);
+- distribution message (SKDM) to devices new to the sender key (L416-425, L440-490);
+- fewer than 2 sender-key recipients → per-member sends (L410-414, fallback L208-228);
+- 401 (`IncorrectSenderKeyAuthError`) or 404 (`UnknownRecipientError`) from
+  multi_recipient → per-member sends (L89-92, L658-663, L885-897); 409/410 → fix devices
+  and retry (L665-676).
+- Pre-keys of members: unauthenticated, access key first, then a single-member group send
+  token (`fetchKeysForServiceId` L1386-1440; `ts/textsecure/getKeysForServiceId.preload.ts`
+  L95-139). **Desktop then falls back to the authenticated fetch** (L137) if both are
+  rejected; signal-web's C1 deliberately does not. Server: `GET /v2/keys/{id}/{device}`
+  accepts `Unidentified-Access-Key` or `Group-Send-Token` without account auth; the token
+  must cover exactly the target, and combining it with other auth is a 400 (Server
+  `.../controllers/KeysController.java` L326-372). libsignal v0.108.1 has no client for this
+  endpoint (Desktop's 0.109.3 does).
+
+#### 2.6.12 Addendum to §2.3
+
+- `zkcCredential=true` is **no longer read** by the server: it always issues Zkc
+  credentials (Server CertificateController L98-140). Desktop still sends it with
+  `v101=true` (WebAPI L4781-4800); `v101` affects only call-link credentials (L106-107,
+  L138-140). Harmless; send neither or both.
+- Line numbers in Desktop `protos/Groups.proto` moved: `Group` is L73-91 (adds
+  `announcements_only` 12, `members_banned` 13, `terminated` 14), `GroupAttributeBlob`
+  L93-100, `GroupResponse` L294-297. WebAPI: `getGroup` L5107-5125, auth string
+  L4772-4779. Content unchanged.
+- WASM build of zkgroup: builds for wasm32 in a throwaway spike (2026-12-17); CI is the
+  gate. zkgroup uses rayon (`rust/zkgroup/Cargo.toml` L22, L36); prefer the
+  `_single_threaded` receive in the browser.
+
 ---
 
 ## Design deltas
