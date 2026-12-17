@@ -87,9 +87,13 @@ impl TestGroup {
         }
     }
 
-    fn pending(&self, aci: Aci) -> proto::MemberPendingProfileKey {
+    fn pending(&self, id: impl Into<ServiceId>) -> proto::MemberPendingProfileKey {
         proto::MemberPendingProfileKey {
-            member: Some(self.member(aci, false)),
+            member: Some(proto::Member {
+                user_id: self.user_id(id),
+                role: proto::member::Role::Default as i32,
+                ..Default::default()
+            }),
             added_by_user_id: Vec::new(),
             timestamp: 0,
         }
@@ -178,6 +182,16 @@ impl TransportFactory for FakeFactory {
 /// Fetches `tg`'s group as `our_aci` from a fake storage server that
 /// answers `response` (raw HTTP). Returns the result and the request head.
 fn run(tg: &TestGroup, our_aci: Aci, response: Vec<u8>) -> (Result<GroupState, CoreError>, String) {
+    run_as(tg, our_aci, None, response)
+}
+
+/// [`run`] with our PNI.
+fn run_as(
+    tg: &TestGroup,
+    our_aci: Aci,
+    our_pni: Option<Pni>,
+    response: Vec<u8>,
+) -> (Result<GroupState, CoreError>, String) {
     let pki: Pki = make_pki(STORAGE_HOST);
     let mut pool = LocalPool::new();
     let (c, s) = pipe();
@@ -205,6 +219,7 @@ fn run(tg: &TestGroup, our_aci: Aci, response: Vec<u8>) -> (Result<GroupState, C
         &credential,
         NOW,
         our_aci,
+        our_pni,
     ));
     assert_eq!(*factory.opened.borrow(), [STORAGE_HOST]);
     let head = seen.borrow().clone();
@@ -410,6 +425,7 @@ fn decode_response(
         &tg.public(),
         now_secs,
         our_aci,
+        None,
     )
 }
 
@@ -570,4 +586,60 @@ fn absent_or_undecryptable_title_and_timer_are_none() {
     let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
     assert_eq!(st.title, None);
     assert_eq!(st.timer_secs, None);
+}
+
+#[test]
+fn pni_invite_is_pending() {
+    let tg = TestGroup::new();
+    let (me, a) = (random_aci(), random_aci());
+    let pni = Pni::from_uuid_bytes(rand::random());
+    let mut group = tg.group(&[(a, true)]);
+    group.members_pending_profile_key = vec![tg.pending(pni)];
+    let resp = response_bytes(group, Vec::new());
+    let st = run_as(&tg, me, Some(pni), resp.clone()).0.unwrap();
+    assert_eq!(st.our_status, MembershipStatus::Pending);
+    // Without our PNI (or with another one) the invite is not ours.
+    let st = run_as(&tg, me, None, resp.clone()).0.unwrap();
+    assert_eq!(st.our_status, MembershipStatus::NotMember);
+    let other = Pni::from_uuid_bytes(rand::random());
+    let st = run_as(&tg, me, Some(other), resp).0.unwrap();
+    assert_eq!(st.our_status, MembershipStatus::NotMember);
+}
+
+#[test]
+fn too_many_members_rejects_before_decryption() {
+    use crate::groups::state::MAX_LIST_ENTRIES;
+    assert_eq!(MAX_LIST_ENTRIES, 1001);
+    let tg = TestGroup::new();
+    let me = random_aci();
+    // Garbage ids: a decryption attempt would fail with another message.
+    let junk = || proto::Member {
+        user_id: vec![9; 8],
+        role: proto::member::Role::Default as i32,
+        ..Default::default()
+    };
+    let n = MAX_LIST_ENTRIES + 1;
+    let expect_cap = |group: proto::Group| match run(&tg, me, response_bytes(group, Vec::new())).0 {
+        Err(CoreError::Protocol(m)) => assert!(m.contains("too many members"), "{m}"),
+        other => panic!("{other:?}"),
+    };
+    let mut g = tg.group(&[(me, false)]);
+    g.members = (0..n).map(|_| junk()).collect();
+    expect_cap(g);
+    let mut g = tg.group(&[(me, false)]);
+    g.members_pending_profile_key = (0..n)
+        .map(|_| proto::MemberPendingProfileKey {
+            member: Some(junk()),
+            ..Default::default()
+        })
+        .collect();
+    expect_cap(g);
+    let mut g = tg.group(&[(me, false)]);
+    g.members_pending_admin_approval = (0..n)
+        .map(|_| proto::MemberPendingAdminApproval::default())
+        .collect();
+    expect_cap(g);
+    let mut g = tg.group(&[(me, false)]);
+    g.members_banned = (0..n).map(|_| proto::MemberBanned::default()).collect();
+    expect_cap(g);
 }

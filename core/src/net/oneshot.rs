@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! One HTTPS response over a relay-tunnel transport, shared by the CDN
+//! download ([`crate::cdn`]) and the group state fetch
+//! ([`crate::groups::fetch`]).
+//!
+//! [`read_response`] flushes pending TLS output, reads from the transport
+//! (an idle timeout bounds each wait), feeds TLS in bounded chunks and the
+//! plaintext to a [`ResponseParser`] until one response is complete. A
+//! tunnel or TLS close before that is an error (truncation is never a
+//! response). Decrypted plaintext chunks are held in zeroized buffers.
+//! Every error is a [`CoreError::Network`] with the caller's fixed labels
+//! ([`Labels`]): never response bytes.
+
+use futures::FutureExt;
+use zeroize::Zeroizing;
+
+use crate::CoreError;
+use crate::chat::{Clock, Transport};
+use crate::net::http::{Response, ResponseParser};
+use crate::net::tls::TlsStream;
+
+/// Largest ciphertext fed to TLS per `feed_network`, so plaintext stays bounded.
+const FEED_CHUNK: usize = 256 * 1024;
+
+/// Fixed error texts of one caller: `"{prefix}: {msg}"`.
+#[derive(Clone, Copy)]
+pub(crate) struct Labels {
+    pub prefix: &'static str,
+    /// Message of an idle timeout.
+    pub idle: &'static str,
+    /// Message of a passed [`Hooks::deadline`].
+    pub deadline: &'static str,
+}
+
+impl Labels {
+    pub(crate) fn err(&self, msg: &str) -> CoreError {
+        CoreError::Network(format!("{}: {msg}", self.prefix))
+    }
+}
+
+/// A deadline hook: a local clock time (ms), or none yet.
+pub(crate) type DeadlineFn<'a> = &'a dyn Fn(&ResponseParser) -> Option<u64>;
+
+/// Optional callbacks of [`read_response`].
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Hooks<'a> {
+    /// Called after each plaintext piece with the response bytes (head and
+    /// body) received so far.
+    pub on_bytes: Option<&'a dyn Fn(u64)>,
+    /// May name a local clock time (ms) past which arriving bytes end the
+    /// read with [`Labels::deadline`] (a stall ends it via the idle timeout).
+    pub deadline: Option<DeadlineFn<'a>>,
+}
+
+/// Write out what TLS has queued.
+pub(crate) async fn flush<T: Transport>(
+    tls: &mut TlsStream,
+    transport: &T,
+) -> Result<(), CoreError> {
+    let out = tls.take_network();
+    if out.is_empty() {
+        return Ok(());
+    }
+    transport.send(&out).await
+}
+
+/// `transport.recv()`, failing after `idle_ms` without bytes.
+async fn recv_idle<T: Transport, C: Clock>(
+    transport: &T,
+    clock: &C,
+    idle_ms: u64,
+    labels: &Labels,
+) -> Result<Option<Vec<u8>>, CoreError> {
+    let recv = transport.recv().fuse();
+    let idle = clock.sleep_ms(idle_ms).fuse();
+    futures::pin_mut!(recv, idle);
+    futures::select_biased! {
+        r = recv => r,
+        _ = idle => Err(labels.err(labels.idle)),
+    }
+}
+
+/// Read one response (see the module docs); each wait for bytes is bounded
+/// by `idle_ms`.
+pub(crate) async fn read_response<T: Transport, C: Clock>(
+    tls: &mut TlsStream,
+    transport: &T,
+    clock: &C,
+    parser: &mut ResponseParser,
+    idle_ms: u64,
+    labels: &Labels,
+    hooks: Hooks<'_>,
+) -> Result<Response, CoreError> {
+    let mut received: u64 = 0;
+    loop {
+        flush(tls, transport).await?;
+        let Some(data) = recv_idle(transport, clock, idle_ms, labels).await? else {
+            // Plaintext still buffered before the EOF may finish the
+            // response; otherwise read_app reports truncation.
+            tls.feed_eof()?;
+            let plain = Zeroizing::new(tls.read_app()?);
+            if !plain.is_empty()
+                && let Some(r) = parser.push(&plain)?
+            {
+                return Ok(r);
+            }
+            tls.read_app()?;
+            return Err(labels.err("tunnel closed before the response was complete"));
+        };
+        for chunk in data.chunks(FEED_CHUNK) {
+            tls.feed_network(chunk)?;
+            let plain = Zeroizing::new(tls.read_app()?);
+            if plain.is_empty() {
+                continue;
+            }
+            received = received.saturating_add(plain.len() as u64);
+            if let Some(f) = hooks.on_bytes {
+                f(received);
+            }
+            if let Some(r) = parser.push(&plain)? {
+                return Ok(r);
+            }
+            if let Some(deadline) = hooks.deadline
+                && deadline(parser).is_some_and(|d| clock.now_ms() > d)
+            {
+                return Err(labels.err(labels.deadline));
+            }
+        }
+        if tls.is_closed() {
+            return Err(labels.err("server closed before the response was complete"));
+        }
+    }
+}

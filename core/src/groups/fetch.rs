@@ -29,7 +29,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures::FutureExt;
-use libsignal_core::Aci;
+use libsignal_core::{Aci, Pni};
 use prost::Message;
 use rand_core09::RngCore;
 use zeroize::Zeroizing;
@@ -38,11 +38,12 @@ use zkgroup::auth::AuthCredentialWithPni;
 use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 
 use crate::CoreError;
-use crate::chat::{Clock, Transport};
+use crate::chat::Clock;
 use crate::client::{TransportFactory, USER_AGENT};
 use crate::groups::params::server_public_params;
 use crate::groups::state::{self, GroupState};
 use crate::net::http::{Request, Response, ResponseParser};
+use crate::net::oneshot::{Hooks, Labels, flush, read_response};
 use crate::net::tls::{Roots, TlsStream, roots_for_host};
 use crate::provision::{SystemRng, proto};
 
@@ -59,8 +60,12 @@ pub const FETCH_TIMEOUT_MS: u64 = 60_000;
 pub const IDLE_TIMEOUT_MS: u64 = 30_000;
 /// Body cap for non-200 answers (read, then discarded).
 const ERROR_BODY_LIMIT: u64 = 64 * 1024;
-/// Largest ciphertext fed to TLS per `feed_network`.
-const FEED_CHUNK: usize = 256 * 1024;
+/// Error texts of the shared response reader.
+const LABELS: Labels = Labels {
+    prefix: "group state",
+    idle: "idle timeout",
+    deadline: "timed out",
+};
 
 fn net(msg: &str) -> CoreError {
     CoreError::Network(format!("group state: {msg}"))
@@ -68,7 +73,13 @@ fn net(msg: &str) -> CoreError {
 
 /// Fetch and decode the state of the group with `master_key` as `our_aci`
 /// (see the module docs). `credential` is today's auth credential;
-/// `now_secs` is the current server time in seconds.
+/// `now_secs` is the current server time in seconds; `our_pni`, when
+/// known, also counts as us among invited members (the server matches
+/// membership by ACI or PNI, §2.6.3).
+///
+/// This makes a relay round trip: it must not be called while holding the
+/// gate (lock order keep → aci → gate → read-sync → persist; only a commit
+/// may go to the relay under the gate).
 pub async fn fetch_group<F: TransportFactory, C: Clock>(
     factory: &F,
     clock: &C,
@@ -76,6 +87,7 @@ pub async fn fetch_group<F: TransportFactory, C: Clock>(
     credential: &AuthCredentialWithPni,
     now_secs: u64,
     our_aci: Aci,
+    our_pni: Option<Pni>,
 ) -> Result<GroupState, CoreError> {
     let roots = roots_for_host(STORAGE_HOST).ok_or_else(|| net("no roots for host"))?;
     fetch_group_with(
@@ -87,6 +99,7 @@ pub async fn fetch_group<F: TransportFactory, C: Clock>(
         credential,
         now_secs,
         our_aci,
+        our_pni,
     )
     .await
 }
@@ -107,6 +120,7 @@ pub(crate) async fn fetch_group_with<F: TransportFactory, C: Clock>(
     credential: &AuthCredentialWithPni,
     now_secs: u64,
     our_aci: Aci,
+    our_pni: Option<Pni>,
 ) -> Result<GroupState, CoreError> {
     let request = {
         let secret = secret_params(master_key);
@@ -135,7 +149,15 @@ pub(crate) async fn fetch_group_with<F: TransportFactory, C: Clock>(
     let endorsements = Zeroizing::new(parsed.group_send_endorsements_response);
     let group = parsed.group.ok_or_else(|| perr("response without group"))?;
     let secret = secret_params(master_key);
-    state::decode(group, &endorsements, &secret, params, now_secs, our_aci)
+    state::decode(
+        group,
+        &endorsements,
+        &secret,
+        params,
+        now_secs,
+        our_aci,
+        our_pni,
+    )
 }
 
 fn perr(msg: &str) -> CoreError {
@@ -197,14 +219,6 @@ fn encode_request(auth: &str) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     encoded.map_err(|_| net("invalid request"))
 }
 
-async fn flush<T: Transport>(tls: &mut TlsStream, transport: &T) -> Result<(), CoreError> {
-    let out = tls.take_network();
-    if out.is_empty() {
-        return Ok(());
-    }
-    transport.send(&out).await
-}
-
 /// Send `request` on a fresh transport and read one response.
 async fn exchange<F: TransportFactory, C: Clock>(
     factory: &F,
@@ -216,60 +230,20 @@ async fn exchange<F: TransportFactory, C: Clock>(
     tls.write_app(request)?;
     let transport = factory.open(STORAGE_HOST).await?;
     let mut parser = ResponseParser::with_body_limits(MAX_GROUP_RESPONSE_BYTES, ERROR_BODY_LIMIT);
-    let resp = read_response(&mut tls, &transport, clock, &mut parser).await?;
+    let resp = read_response(
+        &mut tls,
+        &transport,
+        clock,
+        &mut parser,
+        IDLE_TIMEOUT_MS,
+        &LABELS,
+        Hooks::default(),
+    )
+    .await?;
     // Best effort: the response is complete.
     tls.send_close_notify();
     let _ = flush(&mut tls, &transport).await;
     Ok(resp)
-}
-
-/// `transport.recv()`, failing after [`IDLE_TIMEOUT_MS`] without bytes.
-async fn recv_idle<T: Transport, C: Clock>(
-    transport: &T,
-    clock: &C,
-) -> Result<Option<Vec<u8>>, CoreError> {
-    let recv = transport.recv().fuse();
-    let idle = clock.sleep_ms(IDLE_TIMEOUT_MS).fuse();
-    futures::pin_mut!(recv, idle);
-    futures::select_biased! {
-        r = recv => r,
-        _ = idle => Err(net("idle timeout")),
-    }
-}
-
-async fn read_response<T: Transport, C: Clock>(
-    tls: &mut TlsStream,
-    transport: &T,
-    clock: &C,
-    parser: &mut ResponseParser,
-) -> Result<Response, CoreError> {
-    loop {
-        flush(tls, transport).await?;
-        let Some(data) = recv_idle(transport, clock).await? else {
-            tls.feed_eof()?;
-            let plain = Zeroizing::new(tls.read_app()?);
-            if !plain.is_empty()
-                && let Some(r) = parser.push(&plain)?
-            {
-                return Ok(r);
-            }
-            tls.read_app()?;
-            return Err(net("tunnel closed before the response was complete"));
-        };
-        for chunk in data.chunks(FEED_CHUNK) {
-            tls.feed_network(chunk)?;
-            let plain = Zeroizing::new(tls.read_app()?);
-            if plain.is_empty() {
-                continue;
-            }
-            if let Some(r) = parser.push(&plain)? {
-                return Ok(r);
-            }
-        }
-        if tls.is_closed() {
-            return Err(net("server closed before the response was complete"));
-        }
-    }
 }
 
 #[cfg(test)]

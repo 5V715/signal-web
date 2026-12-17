@@ -9,7 +9,10 @@
 //!   a member that does not decrypt, is not an ACI, appears twice or has a
 //!   role other than DEFAULT/ADMINISTRATOR (§2.6.4) rejects the whole state.
 //!   Invited members (`membersPendingProfileKey`) are decrypted the same way
-//!   (a failure rejects too) but only decide whether *we* are pending.
+//!   (a failure rejects too) but only decide whether *we* (our ACI or PNI)
+//!   are pending.
+//! - Any member list (full, invited, requesting, banned) over
+//!   [`MAX_LIST_ENTRIES`] rejects the state before any decryption.
 //! - Title and disappearing timer are `decrypt_blob_with_padding` →
 //!   `GroupAttributeBlob`. Absent, undecryptable or wrong-variant blobs are
 //!   `None` (as Desktop, §2.6.5: the server could omit them anyway).
@@ -29,7 +32,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use libsignal_core::{Aci, ServiceId};
+use libsignal_core::{Aci, Pni, ServiceId};
 use prost::Message;
 use zeroize::Zeroizing;
 use zkgroup::groups::{GroupSecretParams, GroupSendEndorsementsResponse, UuidCiphertext};
@@ -123,6 +126,10 @@ impl fmt::Debug for GroupState {
     }
 }
 
+/// Most entries accepted in each member list (full, invited, requesting,
+/// banned) of a state; more rejects it before any decryption.
+pub const MAX_LIST_ENTRIES: usize = 1001;
+
 fn perr(msg: &str) -> CoreError {
     CoreError::Protocol(format!("group state: {msg}"))
 }
@@ -151,7 +158,8 @@ fn attribute(
 
 /// Decode `group` (see the module docs). `endorsements` is the raw
 /// `group_send_endorsements_response` (empty = absent), verified against
-/// `server` at `now_secs` (server time).
+/// `server` at `now_secs` (server time). An invited entry for `our_aci`
+/// or `our_pni` makes us [`MembershipStatus::Pending`].
 pub(crate) fn decode(
     group: proto::Group,
     endorsements: &[u8],
@@ -159,7 +167,15 @@ pub(crate) fn decode(
     server: &ServerPublicParams,
     now_secs: u64,
     our_aci: Aci,
+    our_pni: Option<Pni>,
 ) -> Result<GroupState, CoreError> {
+    if group.members.len() > MAX_LIST_ENTRIES
+        || group.members_pending_profile_key.len() > MAX_LIST_ENTRIES
+        || group.members_pending_admin_approval.len() > MAX_LIST_ENTRIES
+        || group.members_banned.len() > MAX_LIST_ENTRIES
+    {
+        return Err(perr("too many members"));
+    }
     if !group.public_key.is_empty()
         && group.public_key != zkgroup::serialize(&secret.get_public_params())
     {
@@ -185,10 +201,12 @@ pub(crate) fn decode(
     drop(seen);
 
     let ours = ServiceId::from(our_aci);
+    let our_pni = our_pni.map(ServiceId::from);
     let mut pending = false;
     for p in &group.members_pending_profile_key {
         let m = p.member.as_ref().ok_or_else(|| perr("malformed invite"))?;
-        if decrypt_member(secret, &m.user_id)? == ours {
+        let id = decrypt_member(secret, &m.user_id)?;
+        if id == ours || Some(id) == our_pni {
             pending = true;
         }
     }

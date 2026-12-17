@@ -30,10 +30,11 @@
 //! is never cut off by a fixed total time.
 
 use crate::CoreError;
-use crate::chat::{Clock, Transport};
+use crate::chat::Clock;
 use crate::client::{TransportFactory, USER_AGENT};
 use crate::model::AttachmentRef;
 use crate::net::http::{Request, Response, ResponseParser};
+use crate::net::oneshot::{Hooks, Labels, flush, read_response};
 use crate::net::tls::{Roots, TlsStream, roots_for_host};
 use futures::FutureExt;
 
@@ -59,8 +60,12 @@ pub fn archive_deadline_ms(len: u64) -> u64 {
 const MAX_CDN_KEY_LEN: usize = 256;
 /// Body cap for non-2xx answers (their bodies are read, then discarded).
 const ERROR_BODY_LIMIT: u64 = 64 * 1024;
-/// Largest ciphertext fed to TLS per `feed_network`, so plaintext stays bounded.
-const FEED_CHUNK: usize = 256 * 1024;
+/// Error texts of the shared response reader.
+const LABELS: Labels = Labels {
+    prefix: "cdn",
+    idle: "no data from the CDN (idle timeout)",
+    deadline: "download timed out",
+};
 
 /// Outcome of a CDN download.
 #[derive(Debug, PartialEq, Eq)]
@@ -285,14 +290,6 @@ async fn download_timed<F: TransportFactory, C: Clock>(
     }
 }
 
-async fn flush<T: Transport>(tls: &mut TlsStream, transport: &T) -> Result<(), CoreError> {
-    let out = tls.take_network();
-    if out.is_empty() {
-        return Ok(());
-    }
-    transport.send(&out).await
-}
-
 async fn download_inner<F: TransportFactory, C: Clock>(
     factory: &F,
     clock: &C,
@@ -341,8 +338,12 @@ async fn download_inner<F: TransportFactory, C: Clock>(
         &transport,
         clock,
         &mut parser,
-        on_bytes,
-        &deadline,
+        IDLE_TIMEOUT_MS,
+        &LABELS,
+        Hooks {
+            on_bytes: Some(on_bytes),
+            deadline: Some(&deadline),
+        },
     )
     .await
     {
@@ -355,68 +356,6 @@ async fn download_inner<F: TransportFactory, C: Clock>(
     tls.send_close_notify();
     let _ = flush(&mut tls, &transport).await;
     classify(resp, cdn_number)
-}
-
-/// `transport.recv()`, failing after [`IDLE_TIMEOUT_MS`] without bytes.
-async fn recv_idle<T: Transport, C: Clock>(
-    transport: &T,
-    clock: &C,
-) -> Result<Option<Vec<u8>>, CoreError> {
-    let recv = transport.recv().fuse();
-    let idle = clock.sleep_ms(IDLE_TIMEOUT_MS).fuse();
-    futures::pin_mut!(recv, idle);
-    futures::select_biased! {
-        r = recv => r,
-        _ = idle => Err(net("no data from the CDN (idle timeout)")),
-    }
-}
-
-/// Read one response. `deadline(parser)` may name a local clock time (ms)
-/// past which arriving bytes end the download as timed out (a stall ends it
-/// through the idle timeout).
-async fn read_response<T: Transport, C: Clock>(
-    tls: &mut TlsStream,
-    transport: &T,
-    clock: &C,
-    parser: &mut ResponseParser,
-    on_bytes: &dyn Fn(u64),
-    deadline: &dyn Fn(&ResponseParser) -> Option<u64>,
-) -> Result<Response, CoreError> {
-    let mut received: u64 = 0;
-    loop {
-        flush(tls, transport).await?;
-        let Some(data) = recv_idle(transport, clock).await? else {
-            // Plaintext still buffered before the EOF may finish the
-            // response; otherwise read_app reports truncation.
-            tls.feed_eof()?;
-            let plain = tls.read_app()?;
-            if !plain.is_empty()
-                && let Some(r) = parser.push(&plain)?
-            {
-                return Ok(r);
-            }
-            tls.read_app()?;
-            return Err(net("tunnel closed before the response was complete"));
-        };
-        for chunk in data.chunks(FEED_CHUNK) {
-            tls.feed_network(chunk)?;
-            let plain = tls.read_app()?;
-            if plain.is_empty() {
-                continue;
-            }
-            received = received.saturating_add(plain.len() as u64);
-            on_bytes(received);
-            if let Some(r) = parser.push(&plain)? {
-                return Ok(r);
-            }
-            if deadline(parser).is_some_and(|d| clock.now_ms() > d) {
-                return Err(net("download timed out"));
-            }
-        }
-        if tls.is_closed() {
-            return Err(net("server closed before the response was complete"));
-        }
-    }
 }
 
 fn classify(resp: Response, cdn_number: u32) -> Result<Download, CoreError> {
