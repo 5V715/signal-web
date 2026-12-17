@@ -1,0 +1,22 @@
+++ grep -oE 'github\.com/5V715/vault", rev = "[0-9a-f]{40}"' Cargo.toml
+++ grep -oE '[0-9a-f]{40}'
+++ sort -u
++ rev=81bd792010a70dd7cd78e749957a93b8f4c73cfb
+++ printf '%s\n' 81bd792010a70dd7cd78e749957a93b8f4c73cfb
+++ grep -c .
++ test 1 = 1
+++ grep -c 'github\.com/5V715/vault", rev = ' Cargo.toml
++ test 5 = 5
+++ grep -c '^source = "git+https://github.com/5V715/vault?rev=81bd792010a70dd7cd78e749957a93b8f4c73cfb#81bd792010a70dd7cd78e749957a93b8f4c73cfb"$' Cargo.lock
++ test 5 = 5
++ grep -vF rev=81bd792010a70dd7cd78e749957a93b8f4c73cfb#81bd792010a70dd7cd78e749957a93b8f4c73cfb
++ grep '^source = "git+https://github.com/5V715/vault' Cargo.lock
++ cargo fmt --check
++ cargo clippy --workspace --all-targets --locked -- -D warnings
+    Updating crates.io index
+    Updating crates.io index
+    Updating git repository `https://github.com/signalapp/libsignal`
+    Updating git repository `https://github.com/5V715/vault`
+    Updating git repository `https://github.com/signalapp/SparsePostQuantumRatchet.git`
+error: cannot update the lock file /home/runner/work/signal-web/signal-web/Cargo.lock because --locked was passed to prevent this
+help: to generate the lock file without accessing the network, remove the --locked flag and use --offline instead.
