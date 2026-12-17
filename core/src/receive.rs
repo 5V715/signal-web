@@ -332,8 +332,10 @@ pub async fn put_group<B: KvBackend + Clone>(
 /// Apply a fetched group timer (`secs`; `None` = off) to the stored
 /// conversation `conv_id`, beside [`Receiver::set_expire_timer`]: group
 /// timers come from the group state, so `expire_timer_version` is left as
-/// it is. No conversation is created. `true` if the record changed
-/// (buffered; the caller holds the persist lock and commits).
+/// it is. No conversation is created. `true` if the timer is now in effect
+/// (the group conversation exists; written only when it changed; buffered,
+/// the caller holds the persist lock and commits), `false` if there is no
+/// such group conversation.
 pub(crate) async fn apply_group_timer<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     conv_id: &str,
@@ -342,12 +344,14 @@ pub(crate) async fn apply_group_timer<B: KvBackend + Clone>(
     let Some(mut conv) = get_conversation(store, conv_id).await? else {
         return Ok(false);
     };
-    let timer = secs.filter(|s| *s > 0);
-    if conv.kind != ConversationKind::Group || conv.expire_timer_s == timer {
+    if conv.kind != ConversationKind::Group {
         return Ok(false);
     }
-    conv.expire_timer_s = timer;
-    put_conversation(store, &conv).await?;
+    let timer = secs.filter(|s| *s > 0);
+    if conv.expire_timer_s != timer {
+        conv.expire_timer_s = timer;
+        put_conversation(store, &conv).await?;
+    }
     Ok(true)
 }
 

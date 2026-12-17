@@ -587,9 +587,6 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         Ok(())
     }
 
-    /// Encrypt `content` for every device of `sid` and deliver it, handling
-    /// 409/410 with one retry. `own` = `sid` is our account: skip this device,
-    /// and having no other device is fine.
     /// Test hook: deliver any `content` to `sid` as [`Self::send_text`]
     /// does (a test peer's group messages).
     #[cfg(test)]
@@ -602,6 +599,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         self.send_to(sid, content, ts, ts, false).await
     }
 
+    /// Encrypt `content` for every device of `sid` and deliver it, handling
+    /// 409/410 with one retry. `own` = `sid` is our account: skip this device,
+    /// and having no other device is fine.
     async fn send_to(
         &self,
         sid: &str,

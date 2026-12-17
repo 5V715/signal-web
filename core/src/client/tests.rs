@@ -6914,3 +6914,113 @@ fn refresh_errors_are_fixed_strings() {
         assert!(REFRESH_ERRORS.contains(&refresh_error_text(&e)));
     }
 }
+
+#[test]
+fn concurrent_group_refreshes_share_one_credential_request() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (_push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(
+        client
+            .inner
+            .server_offset_ms
+            .observe(T0 + 1_000, e.clock.now_ms())
+    );
+    let store = client.store().unwrap();
+    let mut gids = vec![];
+    for i in 0..10u8 {
+        let key = [0x70 + i; 32];
+        gids.push(crate::receive::group_conversation_id(&key));
+        pool.run_until(crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: None,
+                master_key: key,
+                state: None,
+            },
+        ))
+        .unwrap();
+    }
+    pool.run_until(store.flush()).unwrap();
+    drop(store);
+    let errors = Rc::new(Cell::new(0));
+    for gid in gids {
+        let (client, errors) = (client.clone(), errors.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                if client.refresh_group(&gid).await.is_err() {
+                    errors.set(errors.get() + 1);
+                }
+            })
+            .unwrap();
+    }
+    pool.run_until_stalled();
+    let auth = w
+        .requests
+        .borrow()
+        .iter()
+        .filter(|r| r.1.starts_with("/v1/certificate/auth/group?"))
+        .count();
+    // One credential fetch for all of them (the fake server refuses it, so
+    // every refresh fails, and none asks again).
+    assert_eq!(auth, 1);
+    assert_eq!(errors.get(), 10);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn capped_runner_keeps_at_most_four_in_flight() {
+    let mut pool = LocalPool::new();
+    let current = Rc::new(Cell::new(0usize));
+    let max = Rc::new(Cell::new(0usize));
+    let started = Rc::new(Cell::new(0usize));
+    let mut releases = vec![];
+    let mut holds = vec![];
+    for _ in 0..10 {
+        let (tx, rx) = futures::channel::oneshot::channel::<()>();
+        releases.push(tx);
+        holds.push(rx);
+    }
+    let done = Rc::new(Cell::new(false));
+    {
+        let (current, max, started, done) =
+            (current.clone(), max.clone(), started.clone(), done.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                run_capped(
+                    futures::stream::iter(holds),
+                    GROUP_REFRESH_CONCURRENCY,
+                    |hold| {
+                        let (current, max, started) =
+                            (current.clone(), max.clone(), started.clone());
+                        async move {
+                            started.set(started.get() + 1);
+                            current.set(current.get() + 1);
+                            max.set(max.get().max(current.get()));
+                            let _ = hold.await;
+                            current.set(current.get() - 1);
+                        }
+                    },
+                )
+                .await;
+                done.set(true);
+            })
+            .unwrap();
+    }
+    pool.run_until_stalled();
+    assert_eq!(GROUP_REFRESH_CONCURRENCY, 4);
+    assert_eq!(started.get(), 4);
+    for (i, tx) in releases.into_iter().enumerate() {
+        tx.send(()).unwrap();
+        pool.run_until_stalled();
+        assert_eq!(started.get(), (i + 5).min(10), "after release {i}");
+        assert!(current.get() <= 4);
+    }
+    assert_eq!(max.get(), 4);
+    assert!(done.get());
+}

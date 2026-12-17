@@ -239,7 +239,7 @@ use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
 use async_trait::async_trait;
 use futures::channel::mpsc;
-use futures::future::{Either, LocalBoxFuture, Shared, select};
+use futures::future::{Either, LocalBoxFuture, Shared, WeakShared, select};
 use futures::{FutureExt, StreamExt, pin_mut};
 use libsignal_core::{Aci, Pni};
 use libsignal_protocol::{
@@ -530,6 +530,44 @@ fn not_linked() -> CoreError {
     CoreError::Protocol("not linked".into())
 }
 
+/// Most `RevisionSeen` group refreshes the connection's group worker runs
+/// at once (the rest wait in its queue).
+const GROUP_REFRESH_CONCURRENCY: usize = 4;
+
+/// Run `work` for each item of `items`, at most `limit` at once, until
+/// `items` ends and every started item finished. Items beyond the limit
+/// stay in `items` until a slot frees.
+async fn run_capped<T, Fut: Future<Output = ()>>(
+    mut items: impl futures::Stream<Item = T> + Unpin,
+    limit: usize,
+    mut work: impl FnMut(T) -> Fut,
+) {
+    let mut running = futures::stream::FuturesUnordered::new();
+    let mut open = true;
+    while open || !running.is_empty() {
+        if !open || running.len() >= limit {
+            running.next().await;
+            continue;
+        }
+        if running.is_empty() {
+            match items.next().await {
+                Some(item) => running.push(work(item)),
+                None => open = false,
+            }
+            continue;
+        }
+        let next = match select(items.next(), running.next()).await {
+            Either::Left((next, _)) => Some(next),
+            Either::Right(_) => None,
+        };
+        match next {
+            Some(Some(item)) => running.push(work(item)),
+            Some(None) => open = false,
+            None => {}
+        }
+    }
+}
+
 /// The fixed strings a failed [`Client::refresh_group`] may show (the wasm
 /// API rejects with exactly these).
 pub const REFRESH_ERRORS: [&str; 7] = [
@@ -716,9 +754,18 @@ impl Requester for SharedChat {
 /// auth credential and the storage-service fetch through the client's
 /// [`TransportFactory`], and the event sink. Weak, so a session never keeps
 /// its client alive.
-struct ClientGroupEnv<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone>(
-    Weak<Inner<B, F, C>>,
-);
+///
+/// Today's credential is single-flight: refreshes running at once share
+/// one `credential_for_today` (one request when the day is missing; its
+/// failure is shared too), then each reads the stored credential (never
+/// cached in memory: it does not zeroize).
+struct ClientGroupEnv<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
+    inner: Weak<Inner<B, F, C>>,
+    credential: RefCell<Option<WeakShared<CredentialFlight>>>,
+}
+
+/// The shared "make sure today's credential is stored" step.
+type CredentialFlight = LocalBoxFuture<'static, Result<(), Rc<CoreError>>>;
 
 impl<B, F, C> ClientGroupEnv<B, F, C>
 where
@@ -727,7 +774,46 @@ where
     C: Clock + Clone + 'static,
 {
     fn shared(inner: &Rc<Inner<B, F, C>>) -> Rc<dyn GroupEnv<B>> {
-        Rc::new(Self(Rc::downgrade(inner)))
+        Rc::new(Self {
+            inner: Rc::downgrade(inner),
+            credential: RefCell::new(None),
+        })
+    }
+
+    /// The running credential step, or a new one for `store`.
+    fn credential_flight(
+        &self,
+        inner: &Rc<Inner<B, F, C>>,
+        store: Rc<EncryptedStore<B>>,
+        aci: Aci,
+        pni: Option<Pni>,
+    ) -> Shared<CredentialFlight> {
+        let running = self
+            .credential
+            .borrow()
+            .as_ref()
+            .and_then(WeakShared::upgrade);
+        if let Some(f) = running {
+            return f;
+        }
+        let inner = inner.clone();
+        let flight = async move {
+            crate::groups::auth::credential_for_today(
+                &store,
+                &inner.chat,
+                &inner.server_offset_ms,
+                &inner.clock,
+                aci,
+                pni,
+            )
+            .await
+            .map(drop)
+            .map_err(Rc::new)
+        }
+        .boxed_local()
+        .shared();
+        *self.credential.borrow_mut() = flight.downgrade();
+        flight
     }
 }
 
@@ -739,7 +825,7 @@ where
     C: Clock + Clone + 'static,
 {
     fn server_now_ms(&self) -> Option<u64> {
-        let inner = self.0.upgrade()?;
+        let inner = self.inner.upgrade()?;
         inner.server_offset_ms.fresh_now_ms(inner.clock.now_ms())
     }
 
@@ -751,7 +837,7 @@ where
         master_key: &[u8; 32],
         now_secs: u64,
     ) -> Result<GroupState, CoreError> {
-        let inner = self.0.upgrade().ok_or_else(locked)?;
+        let inner = self.inner.upgrade().ok_or_else(locked)?;
         // A lock (or a new session) since the refresh started: no network,
         // and nothing written to the old store.
         let current = |inner: &Inner<B, F, C>| {
@@ -761,9 +847,20 @@ where
                 .as_ref()
                 .is_some_and(|s| std::ptr::eq(&**s, store))
         };
-        if !current(&inner) {
+        let Some(shared_store) = inner
+            .store
+            .borrow()
+            .clone()
+            .filter(|s| std::ptr::eq(&**s, store))
+        else {
             return Err(locked());
-        }
+        };
+        // One request for all refreshes running now; a shared failure
+        // fails them all without asking again.
+        self.credential_flight(&inner, shared_store, aci, pni)
+            .await
+            .map_err(|e| crate::groups::refresh::copy_err(&e))?;
+        // Stored now: read (and verified) from the vault, no request.
         let credential = crate::groups::auth::credential_for_today(
             store,
             &inner.chat,
@@ -790,14 +887,14 @@ where
     }
 
     fn emit(&self, event: &Event) {
-        let sink = self.0.upgrade().and_then(|i| i.sink.borrow().clone());
+        let sink = self.inner.upgrade().and_then(|i| i.sink.borrow().clone());
         if let Some(sink) = sink {
             emit(&sink, event);
         }
     }
 
     fn title_failed(&self) {
-        if let Some(inner) = self.0.upgrade() {
+        if let Some(inner) = self.inner.upgrade() {
             inner.count_title_failure();
         }
     }
@@ -3710,24 +3807,16 @@ where
         mut seen: mpsc::UnboundedReceiver<(String, u32)>,
         ended: &Signal,
     ) {
-        let work = async {
-            let mut running = futures::stream::FuturesUnordered::new();
-            loop {
-                futures::select! {
-                    next = seen.next() => match next {
-                        Some((conv_id, revision)) => running.push(async move {
-                            let _ = s
-                                .groups
-                                .refresh(&conv_id, RefreshReason::RevisionSeen(revision))
-                                .await;
-                        }),
-                        None => break,
-                    },
-                    () = running.select_next_some() => {}
-                }
-            }
-            while running.next().await.is_some() {}
-        };
+        let work = run_capped(
+            &mut seen,
+            GROUP_REFRESH_CONCURRENCY,
+            |(conv_id, revision)| async move {
+                let _ = s
+                    .groups
+                    .refresh(&conv_id, RefreshReason::RevisionSeen(revision))
+                    .await;
+            },
+        );
         unless_stopped(work, ended).await;
     }
 

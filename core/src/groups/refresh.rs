@@ -30,9 +30,13 @@
 //! error; [`RefreshOutcome::Fresh`] when the first fetched nothing). The map
 //! holds only weak handles: when every caller dropped its refresh, the work
 //! is dropped too (no guard is ever left held by an unpolled future), and
-//! the next caller starts anew. Entries leave the map when the work ends.
-//! A `RevisionSeen` caller that joined a run which found the state fresh
-//! (for another reason) checks once more for its own reason.
+//! the next caller starts anew. Entries leave the map when the work ends;
+//! dead ones (every caller dropped them) are pruned on the next lookup or
+//! insert. A joined run decided for its own reason, so a joiner checks
+//! once more for its own: always after `Fresh` (memory, backoff or the
+//! revision may have skipped the first, which need not apply to the
+//! joiner), and after a fetch for a `RevisionSeen` (its revision may be
+//! above the fetched one). Only one re-check per call.
 //!
 //! # Store and apply
 //!
@@ -41,7 +45,9 @@
 //! (lock order keep → aci → gate → read-sync → persist): the conversation's
 //! timer is applied (when the state's revision is above the stored
 //! `timer_revision`, or on the first fetch; never from a `NotMember` state,
-//! which carries no timer), then the group record is written as `V2` with
+//! which carries no timer; `timer_revision` advances only when the group
+//! conversation exists, so a conversation that appears later still gets
+//! the timer), then the group record is written as `V2` with
 //! the state (members, title, timer, endorsements, `fetched_at` = the
 //! server time of the fetch) and the archive title kept. The timer goes
 //! first so that an interrupted refresh at worst applies it again later.
@@ -156,7 +162,7 @@ struct Inner<B: KvBackend + Clone> {
 
 /// `e` again (`CoreError` is not `Clone`; a shared result is handed to
 /// every waiter).
-fn copy_err(e: &CoreError) -> CoreError {
+pub(crate) fn copy_err(e: &CoreError) -> CoreError {
     match e {
         CoreError::BadPassphrase => CoreError::BadPassphrase,
         CoreError::Storage(s) => CoreError::Storage(s.clone()),
@@ -236,28 +242,34 @@ impl<B: KvBackend + Clone + 'static> GroupRefresher<B> {
         conv_id: &str,
         reason: RefreshReason,
     ) -> Result<RefreshOutcome, CoreError> {
+        // A joined run decided for its own reason. Checked once more for
+        // ours: after `Fresh` always (its reason may have skipped for
+        // causes that do not apply to ours: memory, backoff, revision),
+        // after a fetch only for a revision seen (it may be above the
+        // fetched one; memory and backoff still apply).
         let mut rechecked = false;
+        let mut joined_fetch = false;
         loop {
-            let running = self
-                .inner
-                .in_flight
-                .borrow()
-                .get(conv_id)
-                .and_then(WeakShared::upgrade);
-            let Some(work) = running else { break };
-            return match work.await {
-                // Another reason found the state fresh: a revision seen is
-                // checked once more on its own terms.
-                Ok(RefreshOutcome::Fresh)
-                    if matches!(reason, RefreshReason::RevisionSeen(_)) && !rechecked =>
-                {
-                    rechecked = true;
-                    continue;
+            let running = {
+                let mut map = self.inner.in_flight.borrow_mut();
+                let running = map.get(conv_id).and_then(WeakShared::upgrade);
+                if running.is_none() {
+                    map.remove(conv_id);
                 }
-                Ok(RefreshOutcome::Fresh) => Ok(RefreshOutcome::Fresh),
-                Ok(_) => Ok(RefreshOutcome::Joined),
-                Err(e) => Err(copy_err(&e)),
+                running
             };
+            let Some(work) = running else { break };
+            let fetched = work.await.map_err(|e| copy_err(&e))? != RefreshOutcome::Fresh;
+            joined_fetch |= fetched;
+            if !rechecked && (!fetched || matches!(reason, RefreshReason::RevisionSeen(_))) {
+                rechecked = true;
+                continue;
+            }
+            return Ok(if joined_fetch {
+                RefreshOutcome::Joined
+            } else {
+                RefreshOutcome::Fresh
+            });
         }
         let inner = self.inner.clone();
         let id = conv_id.to_owned();
@@ -269,12 +281,17 @@ impl<B: KvBackend + Clone + 'static> GroupRefresher<B> {
         .boxed_local()
         .shared();
         if let Some(weak) = work.downgrade() {
-            self.inner
-                .in_flight
-                .borrow_mut()
-                .insert(conv_id.to_owned(), weak);
+            let mut map = self.inner.in_flight.borrow_mut();
+            // Entries of runs every caller dropped are dead: pruned here.
+            map.retain(|_, w| w.upgrade().is_some());
+            map.insert(conv_id.to_owned(), weak);
         }
-        work.await.map_err(|e| copy_err(&e))
+        let outcome = work.await.map_err(|e| copy_err(&e))?;
+        Ok(if joined_fetch && outcome == RefreshOutcome::Fresh {
+            RefreshOutcome::Joined
+        } else {
+            outcome
+        })
     }
 
     /// Test hook: conversations with a refresh in the map.
@@ -366,11 +383,7 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
             let previous = current.as_ref().and_then(|g| g.state.as_ref());
             let apply_timer = fetched.our_status != MembershipStatus::NotMember
                 && previous.is_none_or(|p| fetched.revision > p.timer_revision);
-            let timer_revision = if apply_timer {
-                fetched.revision
-            } else {
-                previous.map_or(0, |p| p.timer_revision)
-            };
+            let mut timer_revision = previous.map_or(0, |p| p.timer_revision);
             let title = current.as_ref().and_then(|g| g.title.clone());
             // NotMember carries nothing: the last known revision and server
             // title stay, so the chat stays recognisable and only a newer
@@ -379,8 +392,10 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
                 .filter(|_| fetched.our_status == MembershipStatus::NotMember)
                 .map(|p| (p.revision, p.server_title.clone()));
             drop(current);
-            if apply_timer {
-                apply_group_timer(&self.store, conv_id, fetched.timer_secs).await?;
+            // Marked applied only when it was (the conversation exists);
+            // otherwise the next fetch tries again.
+            if apply_timer && apply_group_timer(&self.store, conv_id, fetched.timer_secs).await? {
+                timer_revision = fetched.revision;
             }
             let mut state = stored(fetched, now_secs, timer_revision);
             if let Some((revision, server_title)) = kept {

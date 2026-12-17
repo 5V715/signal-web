@@ -788,3 +788,166 @@ fn failed_title_read_counts() {
         assert_eq!(f.env.title_failures.get(), 1);
     });
 }
+
+/// The slot of [`HoldGet`]'s next held read.
+type HoldSlot = Rc<RefCell<Option<oneshot::Receiver<()>>>>;
+
+/// A fixture whose next store read can be held ([`HoldGet`]).
+fn held_fixture(pool: &mut LocalPool, state: StoredGroupState) -> (Rc<Fixture<HoldGet>>, HoldSlot) {
+    let backend = HoldGet {
+        inner: MemoryBackend::new(),
+        hold: Rc::default(),
+    };
+    let hold = backend.hold.clone();
+    let f = pool.run_until(fixture_on(
+        backend,
+        Some(state),
+        Some(Pni::from_uuid_bytes([3; 16])),
+        || {},
+    ));
+    (Rc::new(f), hold)
+}
+
+/// Spawn one refresh per reason (in order); their outcomes land in the
+/// returned list as they finish.
+fn spawn_refreshes<B: KvBackend + Clone + 'static>(
+    pool: &LocalPool,
+    f: &Rc<Fixture<B>>,
+    reasons: &[RefreshReason],
+) -> Rc<RefCell<Vec<(RefreshReason, RefreshOutcome)>>> {
+    let results = Rc::new(RefCell::new(vec![]));
+    for &reason in reasons {
+        let (f, results) = (f.clone(), results.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                let r = f.refresh(reason).await.unwrap();
+                results.borrow_mut().push((reason, r));
+            })
+            .unwrap();
+    }
+    results
+}
+
+#[test]
+fn joined_fresh_rechecks_for_every_reason() {
+    // Opened on a stale state, and BeforeSend on expiring endorsements,
+    // join a RevisionSeen run that is skipped (backoff): they still fetch.
+    let t1 = FETCHED + STALE_AFTER_SECS;
+    let mut fresh_but_expiring = state();
+    fresh_but_expiring.fetched_at_secs = t1;
+    fresh_but_expiring
+        .endorsements
+        .as_mut()
+        .unwrap()
+        .expiration_secs = t1 + 60 + 3600;
+    for (s, reason) in [
+        (state(), RefreshReason::Opened),
+        (fresh_but_expiring, RefreshReason::BeforeSend),
+    ] {
+        let mut pool = LocalPool::new();
+        let (f, hold) = held_fixture(&mut pool, s);
+        // A failed fetch starts the RevisionSeen backoff.
+        f.at(t1);
+        f.answer(Err(CoreError::Network("group state: HTTP 500".into())));
+        assert!(
+            pool.run_until(f.refresh(RefreshReason::RevisionSeen(8)))
+                .is_err()
+        );
+        f.at(t1 + 60);
+        let (release, held) = oneshot::channel();
+        *hold.borrow_mut() = Some(held);
+        let results = spawn_refreshes(&pool, &f, &[RefreshReason::RevisionSeen(9), reason]);
+        pool.run_until_stalled();
+        assert_eq!(f.groups.in_flight(), 1, "{reason:?} joined");
+        f.answer(Ok(fetched(9, None)));
+        release.send(()).unwrap();
+        pool.run_until_stalled();
+        assert_eq!(
+            *results.borrow(),
+            vec![
+                (RefreshReason::RevisionSeen(9), RefreshOutcome::Fresh),
+                (reason, RefreshOutcome::Fetched)
+            ],
+            "{reason:?}"
+        );
+        assert_eq!(fetches(&f), 2, "{reason:?}");
+    }
+}
+
+#[test]
+fn revision_seen_joiner_after_lower_fetch_rechecks() {
+    let mut pool = LocalPool::new();
+    let f = Rc::new(pool.run_until(fixture(Some(state()))));
+    f.at(FETCHED + STALE_AFTER_SECS);
+    let (release, held) = oneshot::channel();
+    *f.env.hold.borrow_mut() = Some(held);
+    // Opened fetches revision 8 while a message announced revision 10.
+    let results = spawn_refreshes(
+        &pool,
+        &f,
+        &[RefreshReason::Opened, RefreshReason::RevisionSeen(10)],
+    );
+    pool.run_until_stalled();
+    assert_eq!(fetches(&f), 1);
+    f.answer(Ok(fetched(8, None)));
+    f.answer(Ok(fetched(10, None)));
+    release.send(()).unwrap();
+    pool.run_until_stalled();
+    assert_eq!(
+        *results.borrow(),
+        vec![
+            (RefreshReason::Opened, RefreshOutcome::Fetched),
+            (RefreshReason::RevisionSeen(10), RefreshOutcome::Fetched)
+        ]
+    );
+    assert_eq!(fetches(&f), 2);
+    assert_eq!(pool.run_until(f.stored()).revision, 10);
+}
+
+#[test]
+fn timer_revision_waits_for_the_conversation() {
+    block_on(async {
+        let f = fixture(None).await;
+        let conv = f.conv().await;
+        f.store
+            .delete(crate::receive::NS_CONV, &f.gid)
+            .await
+            .unwrap();
+        f.at(FETCHED);
+        f.answer(Ok(fetched(3, Some(60))));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        // No conversation yet: the timer is not applied, nor marked so.
+        assert_eq!(f.stored().await.timer_revision, 0);
+        // The conversation appears (e.g. the first message); the next fetch
+        // at the same revision applies the server timer.
+        put_conversation(&f.store, &conv).await.unwrap();
+        f.at(FETCHED + STALE_AFTER_SECS);
+        f.answer(Ok(fetched(3, Some(60))));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(f.conv().await.expire_timer_s, Some(60));
+        assert_eq!(f.stored().await.timer_revision, 3);
+    });
+}
+
+#[test]
+fn dead_in_flight_entries_are_pruned() {
+    let mut pool = LocalPool::new();
+    let f = Rc::new(pool.run_until(fixture(None)));
+    f.at(FETCHED);
+    let (_release, held) = oneshot::channel::<()>();
+    *f.env.hold.borrow_mut() = Some(held);
+    f.answer(Ok(fetched(1, None)));
+    {
+        let fut = f.refresh(RefreshReason::Opened);
+        futures::pin_mut!(fut);
+        assert!(
+            pool.run_until(futures::future::poll_fn(|cx| std::task::Poll::Ready(
+                fut.as_mut().poll(cx).is_pending()
+            )))
+        );
+    }
+    // Dropped by its only caller: the map entry is dead; any later
+    // refresh (here of another, unknown group) prunes it.
+    let _ = pool.run_until(f.groups.refresh("g:00", RefreshReason::Opened));
+    assert_eq!(f.groups.in_flight(), 0);
+}
