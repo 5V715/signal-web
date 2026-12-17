@@ -1203,7 +1203,10 @@ pub const SECONDS_PER_DAY: u64 = 86_400;
 /// `AuthCredentialWithPniResponse` it came as. The bytes are zeroized on
 /// drop and redacted in `Debug`; no `Serialize` (only
 /// [`GroupAuthRecord::encode`]).
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+/// No `PartialEq` outside tests: credential bytes are never compared in
+/// production (that comparison would not be constant-time).
+#[derive(Clone, Deserialize)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct GroupAuthEntry {
     pub redemption_day_secs: u64,
     pub credential: Vec<u8>,
@@ -1231,7 +1234,8 @@ impl fmt::Debug for GroupAuthEntry {
 /// [`MAX_GROUP_AUTH_ENTRIES`] entries, days that are not UTC-day aligned or
 /// not strictly ascending, and empty or longer than
 /// [`MAX_GROUP_AUTH_CREDENTIAL`] credentials are errors.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct GroupAuthRecord {
     pub entries: Vec<GroupAuthEntry>,
 }

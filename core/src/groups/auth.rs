@@ -10,13 +10,15 @@
 //! namespace `groupauth`, key `current`). Only when it has no entry for
 //! today (or today's entry no longer verifies for our ACI/PNI) is
 //! `GET /v1/certificate/auth/group` asked for today .. today + 6 days
-//! (7 daily credentials; the server allows a span of at most 7 days).
+//! (7 daily credentials; the server allows a span of at most 7 days). The
+//! `zkcCredential` parameter is not sent: the server no longer reads it
+//! (fact sheet §2.6.12).
 //!
 //! Every credential of a response is verified against the pinned
 //! `serverPublicParams` ([`server_public_params`]) for our ACI and PNI and
-//! its redemption day. A response whose `pni` is not ours, that lacks
-//! today, has days outside the requested range, or has any credential that
-//! fails verification is rejected whole: nothing of it is stored or used.
+//! its redemption day. A response whose `pni` is not ours, that does not
+//! hold exactly the 7 requested days (each once), or has any credential
+//! that fails verification is rejected whole: nothing of it is stored or used.
 //!
 //! Errors never carry credential bytes, ids or response bodies. The
 //! deserialized zkgroup credential does not zeroize on drop, so it is never
@@ -143,7 +145,7 @@ async fn credential_for_today_with<B: KvBackend + Clone>(
 
     let end = today + (RANGE_DAYS - 1) * SECONDS_PER_DAY;
     let path = format!(
-        "/v1/certificate/auth/group?redemptionStartSeconds={today}&redemptionEndSeconds={end}&zkcCredential=true"
+        "/v1/certificate/auth/group?redemptionStartSeconds={today}&redemptionEndSeconds={end}"
     );
     let resp = chat.request("GET", &path, vec![], None).await?;
     let status = resp.status;
@@ -164,19 +166,15 @@ async fn credential_for_today_with<B: KvBackend + Clone>(
         _ => return Err(perr("PNI does not match the account")),
     }
 
+    // Exactly the requested days, each once, in any order.
     let mut creds = parsed.credentials;
-    if creds.is_empty() || creds.len() > MAX_GROUP_AUTH_ENTRIES {
-        return Err(perr("unexpected number of credentials"));
-    }
     creds.sort_by_key(|c| c.redemption_time);
-    if creds
-        .windows(2)
-        .any(|w| w[0].redemption_time == w[1].redemption_time)
-        || creds.iter().any(|c| {
-            c.redemption_time % SECONDS_PER_DAY != 0 || !(today..=end).contains(&c.redemption_time)
-        })
-        || creds[0].redemption_time != today
-    {
+    let days_match = creds.len() == RANGE_DAYS as usize
+        && creds
+            .iter()
+            .zip((0..RANGE_DAYS).map(|i| today + i * SECONDS_PER_DAY))
+            .all(|(c, day)| c.redemption_time == day);
+    if !days_match {
         return Err(perr("redemption days do not match the request"));
     }
 

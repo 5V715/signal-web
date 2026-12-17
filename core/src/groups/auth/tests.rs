@@ -46,6 +46,13 @@ enum Answer {
     WithoutFirstDay,
     /// The last requested day replaced by the day after the range.
     ExtraDayAfterRange,
+    /// No credential for the last requested day (6 credentials, today
+    /// included).
+    WithoutLastDay,
+    /// The last requested day replaced by a second credential for today.
+    DuplicateToday,
+    /// This body, status 200.
+    Raw(&'static str),
     /// `pni` is null.
     NullPni,
     /// This HTTP status, empty body.
@@ -89,6 +96,7 @@ impl FakeServer {
         let (status, body) = match answer {
             Answer::Status(s) => (s, Vec::new()),
             Answer::Garbage => (200, br#"{"credentials":"nope","pni":null}"#.to_vec()),
+            Answer::Raw(body) => (200, body.as_bytes().to_vec()),
             _ => (200, self.credentials_json(path, answer)),
         };
         Response {
@@ -115,6 +123,13 @@ impl FakeServer {
         let mut days: Vec<u64> = (start..=end).step_by(SECONDS_PER_DAY as usize).collect();
         if answer == Answer::WithoutFirstDay {
             days.remove(0);
+        }
+        if answer == Answer::WithoutLastDay {
+            days.pop();
+        }
+        if answer == Answer::DuplicateToday {
+            days.pop();
+            days.push(start);
         }
         if answer == Answer::ExtraDayAfterRange {
             days.pop();
@@ -238,7 +253,7 @@ impl Env {
 
     fn expected_path(day: u64) -> String {
         format!(
-            "/v1/certificate/auth/group?redemptionStartSeconds={day}&redemptionEndSeconds={}&zkcCredential=true",
+            "/v1/certificate/auth/group?redemptionStartSeconds={day}&redemptionEndSeconds={}",
             day + 6 * SECONDS_PER_DAY
         )
     }
@@ -265,10 +280,35 @@ impl Env {
     }
 }
 
-/// The returned credential presents for a group: it really is usable.
-fn assert_presents(env: &Env, c: &AuthCredentialWithPni) {
+/// The returned credential presents for a group, and the issuing server
+/// accepts that presentation at server time `now_ms` for the day `day`.
+fn assert_presents(env: &Env, c: &AuthCredentialWithPni, now_ms: u64, day: u64) {
     let group = zkgroup::groups::GroupSecretParams::generate(rand::random());
-    let _ = c.present(&env.params, &group, rand::random());
+    let presentation = c.present(&env.params, &group, rand::random());
+    assert_eq!(
+        presentation.get_redemption_time(),
+        Timestamp::from_epoch_seconds(day)
+    );
+    env.server
+        .secret
+        .verify_auth_credential_presentation(
+            group.get_public_params(),
+            &presentation,
+            Timestamp::from_epoch_seconds(now_ms / 1000),
+        )
+        .expect("the issuing server accepts the presentation");
+    // Not for another group.
+    let other = zkgroup::groups::GroupSecretParams::generate(rand::random());
+    assert!(
+        env.server
+            .secret
+            .verify_auth_credential_presentation(
+                other.get_public_params(),
+                &presentation,
+                Timestamp::from_epoch_seconds(now_ms / 1000),
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -276,11 +316,12 @@ fn fetches_once_per_week_window() {
     let env = Env::new();
     let today = day_of(T0);
     let c = env.call().unwrap();
-    assert_presents(&env, &c);
+    assert_presents(&env, &c, T0, today);
     assert_eq!(env.paths(), vec![Env::expected_path(today)]);
     // The same day again: from the vault.
     env.set_server_now(T0 + 3_600_000);
-    env.call().unwrap();
+    let c = env.call().unwrap();
+    assert_presents(&env, &c, T0 + 3_600_000, today);
     assert_eq!(env.paths().len(), 1);
     // All 7 days are stored, verified, ascending.
     let rec = env.stored().unwrap();
@@ -350,6 +391,49 @@ fn rejects_day_outside_requested_range() {
     let env = Env::new();
     env.server.answer.set(Answer::ExtraDayAfterRange);
     env.assert_rejected("redemption days");
+}
+
+#[test]
+fn rejects_fewer_than_the_requested_days() {
+    let env = Env::new();
+    env.server.answer.set(Answer::WithoutLastDay);
+    env.assert_rejected("redemption days");
+}
+
+#[test]
+fn rejects_duplicate_day() {
+    let env = Env::new();
+    env.server.answer.set(Answer::DuplicateToday);
+    env.assert_rejected("redemption days");
+}
+
+#[test]
+fn strict_parse_rejects_mistyped_and_missing_fields() {
+    for body in [
+        // redemptionTime as a string.
+        r#"{"credentials":[{"credential":"AwAA","redemptionTime":"1800000000"}],"pni":null}"#,
+        // redemptionTime negative.
+        r#"{"credentials":[{"credential":"AwAA","redemptionTime":-86400}],"pni":null}"#,
+        // credentials missing.
+        r#"{"callLinkAuthCredentials":[],"pni":"00000000-0000-0000-0000-000000000000"}"#,
+        // credential missing.
+        r#"{"credentials":[{"redemptionTime":86400}],"pni":null}"#,
+        // credential mistyped.
+        r#"{"credentials":[{"credential":3,"redemptionTime":86400}],"pni":null}"#,
+    ] {
+        let env = Env::new();
+        env.server.answer.set(Answer::Raw(body));
+        env.assert_rejected("malformed response");
+    }
+}
+
+#[test]
+fn missing_pni_key_rejects_via_pni_check() {
+    let env = Env::new();
+    env.server.answer.set(Answer::Raw(
+        r#"{"credentials":[{"credential":"AwAA","redemptionTime":86400}],"callLinkAuthCredentials":[]}"#,
+    ));
+    env.assert_rejected("PNI does not match");
 }
 
 #[test]
