@@ -350,13 +350,14 @@ Verified 2026-12-17 for the group-sending design
 - The same params verify group auth credentials (`receive`, below) and are the root key
   for endorsements (`AsRef<ServerRootPublicKey>`, server_params.rs L75-79).
 
-#### 2.6.2 Group auth credential response: CONFIRMED (with a §2.3 addendum, see 2.6.12)
+#### 2.6.2 Group auth credential response: CONFIRMED, **DIFFERS in detail** (see also 2.6.12)
 
 - Server `.../controllers/CertificateController.java` L98-144 returns
   `GroupCredentials(credentials, callLinkAuthCredentials, pni)` (Server
   `.../entities/GroupCredentials.java` L12-18): `credentials[]` =
   `{credential: byte[] (JSON base64), redemptionTime: long (epoch seconds)}`, one per day of
-  the range; `pni` is the raw UUID (no `PNI:` prefix) and **nullable** (account without a
+  the range.
+- **DIFFERS:** `pni` is the raw UUID (no `PNI:` prefix) and **nullable** (account without a
   PNI; then the credential is issued with a salt-derived "false PNI", L128-133).
 - Range rules (Server `.../auth/RedemptionRange.java` L21, L49-78): both bounds UTC-day
   aligned, start no earlier than yesterday, end no later than today + 8 days, span at most
@@ -382,13 +383,13 @@ Verified 2026-12-17 for the group-sending design
   `ts/groups.preload.ts` L265, L3843-3847, L3890-3894).
 - Storage `.../controllers/GroupsController.java` L142-164 (`getGroup`):
   - group does not exist: **404**;
-  - we are a full member **or a member pending profile key (invited)**: **200** with
+  - **DIFFERS:** we are a full member **or a member pending profile key (invited)**: **200** with
     `GroupResponse.group`;
-  - `group_send_endorsements_response` is set **only for full members of a group that is
+  - **DIFFERS:** `group_send_endorsements_response` is set **only for full members of a group that is
     not terminated** (L154-158); invited members get none;
-  - anyone else: **403**. This includes **members pending admin approval (requesting to
+  - **DIFFERS:** anyone else: **403**. This includes **members pending admin approval (requesting to
     join)**, not only removed members.
-- Requesting-to-join is visible only through `GET /v2/groups/join/` with an empty invite
+- **DIFFERS:** requesting-to-join is visible only through `GET /v2/groups/join/` with an empty invite
   password: allowed for pending-admin-approval members (Storage GroupsController
   L166-200, returns `GroupJoinInfo`; 423 if terminated). Desktop on a 403 from the state
   fetch tries exactly that, and treats 403/404 there as "left the group"
@@ -413,14 +414,14 @@ Verified 2026-12-17 for the group-sending design
   `node/ts/zkgroup/groups/ClientZkGroupCipher.ts` L82-83 →
   `rust/bridge/shared/src/zkgroup.rs` L155-160 → `group_params.rs` L212-230).
 
-#### 2.6.6 `announcementsOnly`: CONFIRMED
+#### 2.6.6 `announcementsOnly`: CONFIRMED, **DIFFERS in detail**
 
 - `Group.announcements_only` (bool, field 12; Groups.proto L87). Enforced by clients only:
   Desktop hides the composer for non-admins (`ts/components/conversation/ConversationHeader.dom.tsx`
   L986) and **drops** incoming messages from non-admin senders in such groups
   (`ts/messages/handleDataMessage.preload.ts` L384-391). So a non-admin send would be
   discarded by recipients; refusing it locally (spec C3) matches.
-- Also present: `Group.terminated` (bool, field 14; Groups.proto L89). Not in the spec:
+- **DIFFERS** (new state): `Group.terminated` (bool, field 14; Groups.proto L89). Not in the spec:
   a terminated group returns state but no endorsements (2.6.3); Desktop skips the
   endorsement refresh for it (`ts/util/groupSendEndorsements.preload.ts` L398-403) and
   drops typing there (`ts/models/conversations.preload.ts` L6220-6222).
@@ -455,7 +456,7 @@ Verified 2026-12-17 for the group-sending design
 - Storage issues endorsements over **all full members** (`Group.members`, Storage
   GroupsController L740-757).
 
-#### 2.6.9 Sender certificate and sealed 1:1 send: CONFIRMED
+#### 2.6.9 Sender certificate and sealed 1:1 send: CONFIRMED, **DIFFERS in detail**
 
 - `GET /v1/certificate/delivery[?includeE164=false]`, authenticated, →
   `{certificate: base64}` (Server CertificateController L78-96, default
@@ -468,10 +469,11 @@ Verified 2026-12-17 for the group-sending design
   L36-62, `ws/messages.rs` L125-219; Desktop WebAPI L486-520, L4041-4092). Access key =
   `ProfileKey::derive_access_key` (libsignal `zkgroup/src/api/profiles/profile_key.rs`
   L67-80, `ACCESS_KEY_LEN = 16` constants.rs L51). Envelope type 6 (UnidentifiedSender).
-  Desktop appends `?story=false`; libsignal omits the parameter (server default false).
   Responses: 401 bad/missing auth, 404 unknown recipient, 409/410 device mismatch.
+- **DIFFERS** (minor): Desktop appends `?story=false`; libsignal omits the parameter
+  (server default false). Both work.
 
-#### 2.6.10 Multi-recipient send: CONFIRMED
+#### 2.6.10 Multi-recipient send: CONFIRMED, **DIFFERS in detail**
 
 - `PUT /v1/messages/multi_recipient?ts=&online=&urgent=` on the unauthenticated socket,
   `Content-Type: application/vnd.signal-messenger.mrm`, header `Group-Send-Token` (full
@@ -481,12 +483,12 @@ Verified 2026-12-17 for the group-sending design
   (L529-531); an access key is no longer accepted there.
 - 409/410: JSON array of `{uuid, devices: {missingDevices, extraDevices | staleDevices}}`
   (libsignal `ws/messages.rs` L548-600).
-- With a token, unknown recipients do **not** give 404: the server answers 200 with
+- **DIFFERS:** with a token, unknown recipients do **not** give 404: the server answers 200 with
   `uuids404` listing them (Server MessageController L536-552;
   `.../entities/SendMultiRecipientMessageResponse.java` L17-21; Desktop marks them
   unregistered, `ts/util/sendToGroup.preload.ts` L552-566).
 
-#### 2.6.11 Desktop group-send flow: CONFIRMED
+#### 2.6.11 Desktop group-send flow: CONFIRMED, **DIFFERS in detail**
 
 `ts/util/sendToGroup.preload.ts`:
 - sender key info created with a fresh distribution id, reset when older than the expire
@@ -495,24 +497,26 @@ Verified 2026-12-17 for the group-sending design
 - distribution message (SKDM) to devices new to the sender key (L416-425, L440-490);
 - fewer than 2 sender-key recipients → per-member sends (L410-414, fallback L208-228);
 - 401 (`IncorrectSenderKeyAuthError`) or 404 (`UnknownRecipientError`) from
-  multi_recipient → per-member sends (L89-92, L658-663, L885-897); 409/410 → fix devices
-  and retry (L665-676).
+  multi_recipient → per-member sends (L89-92, L658-663, L885-897; with a token the 404
+  no longer occurs, see 2.6.10); 409/410 → fix devices and retry (L665-676).
 - Pre-keys of members: unauthenticated, access key first, then a single-member group send
   token (`fetchKeysForServiceId` L1386-1440; `ts/textsecure/getKeysForServiceId.preload.ts`
-  L95-139). **Desktop then falls back to the authenticated fetch** (L137) if both are
-  rejected; signal-web's C1 deliberately does not. Server: `GET /v2/keys/{id}/{device}`
+  L95-139).
+- **DIFFERS:** Desktop then falls back to the authenticated fetch (L137) if both are
+  rejected; signal-web's C1 deliberately does not.
+- Server: `GET /v2/keys/{id}/{device}`
   accepts `Unidentified-Access-Key` or `Group-Send-Token` without account auth; the token
   must cover exactly the target, and combining it with other auth is a 400 (Server
   `.../controllers/KeysController.java` L326-372). libsignal v0.108.1 has no client for this
   endpoint (Desktop's 0.109.3 does).
 
-#### 2.6.12 Addendum to §2.3
+#### 2.6.12 Addendum to §2.3: CONFIRMED, **DIFFERS in detail**
 
-- `zkcCredential=true` is **no longer read** by the server: it always issues Zkc
+- **DIFFERS:** `zkcCredential=true` is **no longer read** by the server: it always issues Zkc
   credentials (Server CertificateController L98-140). Desktop still sends it with
   `v101=true` (WebAPI L4781-4800); `v101` affects only call-link credentials (L106-107,
   L138-140). Harmless; send neither or both.
-- Line numbers in Desktop `protos/Groups.proto` moved: `Group` is L73-91 (adds
+- **DIFFERS** (citations only): line numbers in Desktop `protos/Groups.proto` moved: `Group` is L73-91 (adds
   `announcements_only` 12, `members_banned` 13, `terminated` 14), `GroupAttributeBlob`
   L93-100, `GroupResponse` L294-297. WebAPI: `getGroup` L5107-5125, auth string
   L4772-4779. Content unchanged.
