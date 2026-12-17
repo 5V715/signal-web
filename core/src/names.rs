@@ -47,9 +47,14 @@ pub fn contact_name(c: &ContactNames) -> Option<String> {
         .or_else(|| full_name(c.e164.as_deref(), None))
 }
 
-/// The group's title, or `None` if it has none.
+/// The group's title, or `None` if it has none: the server's title once
+/// the group state was fetched and has one (it wins over archive and sync
+/// titles), else the stored `title`.
 pub fn group_name(g: &GroupInfo) -> Option<String> {
-    full_name(g.title.as_deref(), None)
+    g.state
+        .as_ref()
+        .and_then(|s| full_name(s.server_title.as_deref(), None))
+        .or_else(|| full_name(g.title.as_deref(), None))
 }
 
 /// The first [`SHORT_ID_CHARS`] chars of `id` after `prefix` (or of `id`).
@@ -165,12 +170,14 @@ mod tests {
             let g = GroupInfo {
                 title: title.map(str::to_owned),
                 master_key: [1; 32],
+                state: None,
             };
             assert_eq!(group_title(Some(&g), &id), "Group ab12ab12", "{title:?}");
         }
         let g = GroupInfo {
             title: Some("Family".into()),
             master_key: [1; 32],
+            state: None,
         };
         assert_eq!(group_title(Some(&g), &id), "Family");
     }
@@ -257,6 +264,7 @@ mod tests {
         let info = GroupInfo {
             title: Some("Team".into()),
             master_key: [2; 32],
+            state: None,
         };
         assert_eq!(conversation_title(&g, Some(&c), None), "Group cdcdcdcd");
         assert_eq!(conversation_title(&g, None, Some(&info)), "Team");

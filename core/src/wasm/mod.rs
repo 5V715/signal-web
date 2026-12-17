@@ -4,8 +4,9 @@
 //!
 //! Every export returns a `Promise`; failures reject with a JS `Error`
 //! carrying the [`CoreError`] message (which never contains key material),
-//! except `openAttachment`, `keepAttachment`, `unkeepAttachment` and
-//! `setAutoKeep`, whose `Error` message is only a fixed code.
+//! except `openAttachment`, `keepAttachment`, `unkeepAttachment`,
+//! `setAutoKeep` and `refreshGroup`, whose `Error` message is only a fixed
+//! code or string.
 //! Data crosses as JSON strings (see [`crate::client::Client`]).
 
 mod transport;
@@ -13,7 +14,10 @@ mod transport;
 pub use transport::{WebClock, WsFactory, WsTransport};
 
 use crate::CoreError;
-use crate::client::{AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState};
+use crate::client::{
+    AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState, refresh_error_text,
+};
+use crate::groups::refresh::RefreshOutcome;
 use crate::model::ThemeMode;
 use crate::store::VaultKv;
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
@@ -344,6 +348,26 @@ impl JsClient {
         future_to_promise(async move {
             core.set_auto_keep(&conv_id, on).await.map_err(keep_err)?;
             Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// The UI opened group chat `convId`: refresh its group state from the
+    /// storage service when missing or stale (one fetch in flight per
+    /// group). Resolves `"fetched"` (also when it awaited a fetch already
+    /// running) or `"fresh"`; a fetched state is reported as
+    /// `conversationUpdated`. Rejects with a fixed string only
+    /// (`client::REFRESH_ERRORS`), never ids, titles or keys.
+    #[wasm_bindgen(js_name = refreshGroup)]
+    pub fn refresh_group(&self, conv_id: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            match core.refresh_group(&conv_id).await {
+                Ok(RefreshOutcome::Fresh) => Ok(JsValue::from_str("fresh")),
+                Ok(RefreshOutcome::Fetched | RefreshOutcome::Joined) => {
+                    Ok(JsValue::from_str("fetched"))
+                }
+                Err(e) => Err(js_sys::Error::new(refresh_error_text(&e)).into()),
+            }
         })
     }
 

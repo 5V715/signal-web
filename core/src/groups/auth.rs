@@ -51,10 +51,6 @@ pub const K_GROUP_AUTH: &str = "current";
 /// without a PNI (before any request), without fresh server time, on a
 /// storage error, a failed request, a non-200 answer or a rejected
 /// response.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by the group state fetch (next task)")
-)]
 pub(crate) async fn credential_for_today<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     chat: &impl Requester,

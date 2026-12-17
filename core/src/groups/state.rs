@@ -71,7 +71,10 @@ impl fmt::Debug for GroupMember {
     }
 }
 
-/// Verified group send endorsements of one response.
+/// Verified group send endorsements of one response. No `PartialEq`
+/// outside tests (endorsement bytes are never compared in production).
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Endorsements {
     /// When all of them expire (server-issued, day-aligned; seconds).
     pub expiration_secs: u64,

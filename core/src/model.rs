@@ -30,7 +30,7 @@
 //! | [`MessageRecord`] (`msg/<conv id>`) | `V2`: + `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`] | `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
-//! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V1` | none |
+//! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V2`: + `state` ([`StoredGroupState`], the fetched group state, or none) | `V1` (`state: None`: a group without fetched state) |
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
@@ -49,6 +49,8 @@
 //! (tag + 8 `Option` tags). A later contact version must keep that property.
 
 use crate::CoreError;
+use crate::groups::state::{Endorsements, MAX_LIST_ENTRIES, MembershipStatus};
+use libsignal_core::Aci;
 use serde::{Deserialize, Serialize, Serializer};
 use std::fmt;
 use zeroize::Zeroize;
@@ -496,8 +498,9 @@ pub(crate) fn encode_tagged<T: Serialize>(
 /// tests).
 mod persist {
     use super::{
-        AttachmentRef, ContactNames, Conversation, ConversationKind, GroupAuthEntry, GroupInfo,
-        Integrity, Message, MessageStatus, key64,
+        Aci, AttachmentRef, ContactNames, Conversation, ConversationKind, Endorsements,
+        GroupAuthEntry, GroupInfo, Integrity, MembershipStatus, Message, MessageStatus,
+        StoredGroupState, Zeroizing, key64,
     };
     use serde::{Deserialize, Serialize};
 
@@ -681,17 +684,193 @@ mod persist {
         }
     }
 
-    #[derive(Serialize)]
-    pub struct GroupV1<'a> {
-        title: Option<&'a str>,
-        master_key: &'a [u8; 32],
+    /// `V1` group layout (read only; earlier builds wrote it).
+    #[derive(Deserialize)]
+    pub struct GroupV1In {
+        title: Option<String>,
+        master_key: [u8; 32],
     }
 
-    impl<'a> From<&'a GroupInfo> for GroupV1<'a> {
+    impl Drop for GroupV1In {
+        fn drop(&mut self) {
+            zeroize::Zeroize::zeroize(&mut self.master_key);
+        }
+    }
+
+    impl From<GroupV1In> for GroupInfo {
+        fn from(mut g: GroupV1In) -> Self {
+            Self {
+                title: g.title.take(),
+                master_key: g.master_key,
+                state: None,
+            }
+        }
+    }
+
+    /// Our standing, as stored (field order and variants pinned).
+    #[derive(Serialize, Deserialize)]
+    enum StatusV1 {
+        Member { admin: bool },
+        Pending,
+        NotMember,
+    }
+
+    impl From<MembershipStatus> for StatusV1 {
+        fn from(s: MembershipStatus) -> Self {
+            match s {
+                MembershipStatus::Member { admin } => Self::Member { admin },
+                MembershipStatus::Pending => Self::Pending,
+                MembershipStatus::NotMember => Self::NotMember,
+            }
+        }
+    }
+
+    impl From<StatusV1> for MembershipStatus {
+        fn from(s: StatusV1) -> Self {
+            match s {
+                StatusV1::Member { admin } => Self::Member { admin },
+                StatusV1::Pending => Self::Pending,
+                StatusV1::NotMember => Self::NotMember,
+            }
+        }
+    }
+
+    fn aci_bytes(aci: &Aci) -> [u8; 16] {
+        uuid::Uuid::from(*aci).into_bytes()
+    }
+
+    /// `V2` group layout (written). Field order = [`GroupV2In`].
+    #[derive(Serialize)]
+    pub struct GroupV2<'a> {
+        title: Option<&'a str>,
+        master_key: &'a [u8; 32],
+        state: Option<StateV1<'a>>,
+    }
+
+    #[derive(Serialize)]
+    struct StateV1<'a> {
+        revision: u32,
+        server_title: Option<&'a str>,
+        timer_secs: Option<u32>,
+        announcements_only: bool,
+        terminated: bool,
+        members: Vec<([u8; 16], bool)>,
+        our_status: StatusV1,
+        endorsements: Option<EndorsementsV1<'a>>,
+        fetched_at_secs: u64,
+        timer_revision: u32,
+    }
+
+    #[derive(Serialize)]
+    struct EndorsementsV1<'a> {
+        expiration_secs: u64,
+        per_member: Vec<([u8; 16], &'a [u8])>,
+    }
+
+    impl<'a> From<&'a GroupInfo> for GroupV2<'a> {
         fn from(g: &'a GroupInfo) -> Self {
             Self {
                 title: g.title.as_deref(),
                 master_key: &g.master_key,
+                state: g.state.as_ref().map(|s| StateV1 {
+                    revision: s.revision,
+                    server_title: s.server_title.as_deref(),
+                    timer_secs: s.timer_secs,
+                    announcements_only: s.announcements_only,
+                    terminated: s.terminated,
+                    members: s
+                        .members
+                        .iter()
+                        .map(|(a, admin)| (aci_bytes(a), *admin))
+                        .collect(),
+                    our_status: s.our_status.into(),
+                    endorsements: s.endorsements.as_ref().map(|e| EndorsementsV1 {
+                        expiration_secs: e.expiration_secs,
+                        per_member: e
+                            .per_member
+                            .iter()
+                            .map(|(a, b)| (aci_bytes(a), &b[..]))
+                            .collect(),
+                    }),
+                    fetched_at_secs: s.fetched_at_secs,
+                    timer_revision: s.timer_revision,
+                }),
+            }
+        }
+    }
+
+    /// Bytes that are zeroized on drop, also when decoding fails midway.
+    struct SecretBytes(Zeroizing<Vec<u8>>);
+
+    impl<'de> Deserialize<'de> for SecretBytes {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            Vec::<u8>::deserialize(d).map(|v| Self(Zeroizing::new(v)))
+        }
+    }
+
+    /// `V2` group layout (read).
+    #[derive(Deserialize)]
+    pub struct GroupV2In {
+        title: Option<String>,
+        master_key: [u8; 32],
+        state: Option<StateV1In>,
+    }
+
+    impl Drop for GroupV2In {
+        fn drop(&mut self) {
+            zeroize::Zeroize::zeroize(&mut self.master_key);
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct StateV1In {
+        revision: u32,
+        server_title: Option<String>,
+        timer_secs: Option<u32>,
+        announcements_only: bool,
+        terminated: bool,
+        members: Vec<([u8; 16], bool)>,
+        our_status: StatusV1,
+        endorsements: Option<EndorsementsV1In>,
+        fetched_at_secs: u64,
+        timer_revision: u32,
+    }
+
+    #[derive(Deserialize)]
+    struct EndorsementsV1In {
+        expiration_secs: u64,
+        per_member: Vec<([u8; 16], SecretBytes)>,
+    }
+
+    impl From<GroupV2In> for GroupInfo {
+        fn from(mut g: GroupV2In) -> Self {
+            let state = g.state.take().map(|s| StoredGroupState {
+                revision: s.revision,
+                server_title: s.server_title,
+                timer_secs: s.timer_secs,
+                announcements_only: s.announcements_only,
+                terminated: s.terminated,
+                members: s
+                    .members
+                    .into_iter()
+                    .map(|(a, admin)| (Aci::from_uuid_bytes(a), admin))
+                    .collect(),
+                our_status: s.our_status.into(),
+                endorsements: s.endorsements.map(|e| Endorsements {
+                    expiration_secs: e.expiration_secs,
+                    per_member: e
+                        .per_member
+                        .into_iter()
+                        .map(|(a, b)| (Aci::from_uuid_bytes(a), b.0))
+                        .collect(),
+                }),
+                fetched_at_secs: s.fetched_at_secs,
+                timer_revision: s.timer_revision,
+            });
+            Self {
+                title: g.title.take(),
+                master_key: g.master_key,
+                state,
             }
         }
     }
@@ -985,15 +1164,23 @@ impl fmt::Debug for ContactNames {
 }
 
 /// A group's name and key (`group` namespace, key = the conversation id
-/// `g:` + hex(SHA-256(master key)); record `V1`, no legacy layout).
+/// `g:` + hex(SHA-256(master key)); record `V2`, `V1` still decoded as
+/// `state: None`; no legacy layout).
+///
+/// `title` comes from the archive (or sync); `state` from the storage
+/// service ([`crate::groups::refresh`]). The shown title is the server's
+/// once fetched ([`crate::names::group_name`]).
 ///
 /// No `Serialize` (only [`encode_group`]); the master key is zeroized on
-/// drop (same caveats as [`AttachmentRef`]); key and title are redacted in
-/// `Debug`.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+/// drop (same caveats as [`AttachmentRef`]); key, title and state are
+/// redacted in `Debug`. No `PartialEq` outside tests (key and endorsement
+/// bytes are never compared in production).
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct GroupInfo {
     pub title: Option<String>,
     pub master_key: [u8; 32],
+    pub state: Option<StoredGroupState>,
 }
 
 impl Drop for GroupInfo {
@@ -1007,6 +1194,71 @@ impl fmt::Debug for GroupInfo {
         f.debug_struct("GroupInfo")
             .field("title", &presence(&self.title))
             .field("master_key", &"<redacted>")
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+/// Longest stored endorsement (a compressed `GroupSendEndorsement` is a few
+/// dozen bytes).
+pub const MAX_ENDORSEMENT_BYTES: usize = 256;
+
+/// The group state fetched from the storage service, as stored in
+/// [`GroupInfo`] (`V2`). Times are Signal server time (seconds), never the
+/// browser clock. A `NotMember` state has no members and no endorsements
+/// (the chat stays readable).
+///
+/// Member ids, title and endorsements are redacted in `Debug`; the
+/// endorsement bytes are zeroized on drop ([`Endorsements`]).
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub struct StoredGroupState {
+    /// `Group.version` of the fetched state.
+    pub revision: u32,
+    /// The decrypted server title (bounded, [`crate::names::bound`]).
+    pub server_title: Option<String>,
+    /// The group's disappearing timer (seconds); `None` = off.
+    pub timer_secs: Option<u32>,
+    pub announcements_only: bool,
+    pub terminated: bool,
+    /// Full members (ACI, administrator), in the server's order.
+    pub members: Vec<(Aci, bool)>,
+    pub our_status: MembershipStatus,
+    pub endorsements: Option<Endorsements>,
+    /// When it was fetched (server time, seconds).
+    pub fetched_at_secs: u64,
+    /// The revision whose timer was last applied to the conversation.
+    pub timer_revision: u32,
+}
+
+impl StoredGroupState {
+    fn in_bounds(&self) -> bool {
+        self.members.len() <= MAX_LIST_ENTRIES
+            && self.endorsements.as_ref().is_none_or(|e| {
+                e.per_member.len() <= MAX_LIST_ENTRIES
+                    && e.per_member
+                        .iter()
+                        .all(|(_, b)| !b.is_empty() && b.len() <= MAX_ENDORSEMENT_BYTES)
+            })
+    }
+}
+
+impl fmt::Debug for StoredGroupState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredGroupState")
+            .field("revision", &self.revision)
+            .field("server_title", &presence(&self.server_title))
+            .field("timer_secs", &self.timer_secs)
+            .field("announcements_only", &self.announcements_only)
+            .field("terminated", &self.terminated)
+            .field(
+                "members",
+                &format_args!("<{} redacted>", self.members.len()),
+            )
+            .field("our_status", &self.our_status)
+            .field("endorsements", &self.endorsements)
+            .field("fetched_at_secs", &self.fetched_at_secs)
+            .field("timer_revision", &self.timer_revision)
             .finish()
     }
 }
@@ -1033,19 +1285,30 @@ pub fn decode_contact(bytes: &[u8]) -> Result<ContactNames, CoreError> {
     }
 }
 
-/// `GroupInfo` record `V1` as stored bytes (postcard).
+/// `GroupInfo` record `V2` as stored bytes (postcard). A state out of
+/// bounds (too many members or endorsements, an empty or oversized
+/// endorsement) is an error.
 pub fn encode_group(g: &GroupInfo) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    encode_tagged("group", V1, &persist::GroupV1::from(g))
+    if g.state.as_ref().is_some_and(|s| !s.in_bounds()) {
+        return Err(CoreError::Storage("group record: out of bounds".into()));
+    }
+    encode_tagged("group", V2, &persist::GroupV2::from(g))
 }
 
-/// Decode a stored `group` record (`V1` only).
+/// Decode a stored `group` record (`V2`; `V1` as `state: None`). Trailing
+/// bytes, unknown versions and a state out of bounds are errors.
 pub fn decode_group(bytes: &[u8]) -> Result<GroupInfo, CoreError> {
     const WHAT: &str = "group";
-    match record_layout(bytes) {
-        Layout::Version(V1) => exact(WHAT, &bytes[1..]),
-        Layout::Version(tag) => Err(unknown_version(WHAT, tag)),
-        Layout::M1 => Err(record_err(WHAT, "not a versioned record")),
+    let g: GroupInfo = match record_layout(bytes) {
+        Layout::Version(V2) => exact::<persist::GroupV2In>(WHAT, &bytes[1..])?.into(),
+        Layout::Version(V1) => exact::<persist::GroupV1In>(WHAT, &bytes[1..])?.into(),
+        Layout::Version(tag) => return Err(unknown_version(WHAT, tag)),
+        Layout::M1 => return Err(record_err(WHAT, "not a versioned record")),
+    };
+    if g.state.as_ref().is_some_and(|s| !s.in_bounds()) {
+        return Err(record_err(WHAT, "out of bounds"));
     }
+    Ok(g)
 }
 
 /// The UI theme setting (`settings/theme`, [`ThemeRecord`]). Holds no
@@ -1892,6 +2155,7 @@ mod tests {
         let g = GroupInfo {
             title: Some("Secret Team".into()),
             master_key: [3; 32],
+            state: None,
         };
         let dbg = format!("{g:?}");
         assert!(!dbg.contains("Secret"), "{dbg}");
@@ -1931,28 +2195,93 @@ mod tests {
         assert_eq!(key, Some([0u8; 32]));
     }
 
+    use crate::testutil::sample_group_state as sample_state;
+
+    /// `V1` group bytes as earlier builds wrote them: tag 1, title, key.
+    fn group_v1_bytes(title: Option<&str>, key: [u8; 32]) -> Vec<u8> {
+        let mut b = vec![1u8];
+        b.extend(postcard::to_allocvec(&(title, key)).unwrap());
+        b
+    }
+
     #[test]
-    fn group_record_roundtrip() {
-        for title in [Some("Family".to_string()), None] {
-            let g = GroupInfo {
-                title,
-                master_key: [0xa7; 32],
-            };
-            let bytes = encode_group(&g).unwrap();
-            assert_eq!(bytes[0], 1);
-            assert_eq!(decode_group(&bytes).unwrap(), g);
-            let mut b = bytes.to_vec();
-            b[0] = 2;
-            assert!(decode_group(&b).is_err());
+    fn group_v1_decodes_without_state() {
+        for title in [Some("Family"), None] {
+            let bytes = group_v1_bytes(title, [0xa7; 32]);
+            let g = decode_group(&bytes).unwrap();
+            assert_eq!(g.title.as_deref(), title);
+            assert_eq!(g.master_key, [0xa7; 32]);
+            assert!(g.state.is_none());
+            // Strict: trailing or missing bytes are errors.
+            let mut long = bytes.clone();
+            long.push(0);
+            assert!(decode_group(&long).is_err());
             assert!(decode_group(&bytes[..bytes.len() - 1]).is_err());
-            let dbg = format!("{g:?}");
-            assert!(dbg.contains("master_key: \"<redacted>\""), "{dbg}");
-            assert!(!dbg.contains("167"), "{dbg}");
+        }
+    }
+
+    #[test]
+    fn group_v2_roundtrip_trailing_rejected() {
+        for state in [Some(sample_state()), None] {
+            for title in [Some("Family".to_string()), None] {
+                let g = GroupInfo {
+                    title,
+                    master_key: [0xa7; 32],
+                    state: state.clone(),
+                };
+                let bytes = encode_group(&g).unwrap();
+                assert_eq!(bytes[0], 2, "written as V2");
+                assert_eq!(decode_group(&bytes).unwrap(), g);
+                let mut b = bytes.to_vec();
+                b.push(0);
+                assert!(decode_group(&b).is_err(), "trailing byte");
+                assert!(decode_group(&bytes[..bytes.len() - 1]).is_err());
+                b = bytes.to_vec();
+                b[0] = 3;
+                assert!(decode_group(&b).is_err(), "unknown version");
+                let dbg = format!("{g:?}");
+                assert!(dbg.contains("master_key: \"<redacted>\""), "{dbg}");
+                for secret in ["167", "Family", "Server Secret", "1111", "94"] {
+                    assert!(!dbg.contains(secret), "{secret} in {dbg}");
+                }
+            }
         }
         assert!(decode_group(&[]).is_err());
+        // Every state variant survives.
+        for status in [
+            MembershipStatus::Member { admin: false },
+            MembershipStatus::Pending,
+            MembershipStatus::NotMember,
+        ] {
+            let mut s = sample_state();
+            s.our_status = status;
+            s.endorsements = None;
+            s.server_title = None;
+            s.timer_secs = None;
+            let g = GroupInfo {
+                title: None,
+                master_key: [1; 32],
+                state: Some(s),
+            };
+            assert_eq!(decode_group(&encode_group(&g).unwrap()).unwrap(), g);
+        }
+        // Out of bounds: an empty endorsement is neither written nor read.
+        let mut s = sample_state();
+        s.endorsements.as_mut().unwrap().per_member[0].1 = Zeroizing::new(vec![]);
+        let g = GroupInfo {
+            title: None,
+            master_key: [1; 32],
+            state: Some(s),
+        };
+        assert!(encode_group(&g).is_err());
+    }
+
+    #[test]
+    fn group_record_key_zeroized() {
         let mut slot = std::mem::ManuallyDrop::new(GroupInfo {
             title: None,
             master_key: [0xa7; 32],
+            state: None,
         });
         let p: *mut GroupInfo = &mut *slot;
         // SAFETY: as in `attachment_key_is_zeroized_on_drop`.

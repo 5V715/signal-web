@@ -531,6 +531,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         let mut merged = existing.clone().unwrap_or(GroupInfo {
             title: None,
             master_key,
+            state: None,
         });
         fill(&mut merged.title, title);
         let bounded = |g: &GroupInfo| g.title.as_deref().map(names::bound);
