@@ -20,6 +20,12 @@
 //! hold exactly the 7 requested days (each once), or has any credential
 //! that fails verification is rejected whole: nothing of it is stored or used.
 //!
+//! The record is written without the commit gate or the persist lock, on
+//! purpose: it is one key, replaced whole (no read-modify-write), so the
+//! next commit makes it durable whoever makes it. Two refreshes running at
+//! once (different groups) may both miss today's entry and both fetch; the
+//! last write wins, both sets being valid.
+//!
 //! Errors never carry credential bytes, ids or response bodies. The
 //! deserialized zkgroup credential does not zeroize on drop, so it is never
 //! cached: it is returned to the caller, who keeps it only for the request.

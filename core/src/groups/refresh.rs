@@ -11,7 +11,12 @@
 //!   endorsements expire in under [`ENDORSEMENT_MARGIN_SECS`].
 //! - [`RefreshReason::RevisionSeen`]`(r)` (a received group message carried
 //!   revision `r`) fetches when `r` is above the stored revision (or there is
-//!   no state).
+//!   no state), with memory against remote-triggered fetch storms (a fake
+//!   high revision, a made-up master key, a group we left): never twice for
+//!   the same or a lower `r` in a session (success or failure), and not for
+//!   [`BACKOFF_SECS`] of server time after any failed fetch of that group
+//!   (without server time: not at all). `Opened` and `BeforeSend` ignore
+//!   both.
 //!
 //! All times are Signal server time (`GroupEnv::server_now_ms`: fresh
 //! `ServerTime`), never the browser clock. Without fresh
@@ -26,6 +31,8 @@
 //! holds only weak handles: when every caller dropped its refresh, the work
 //! is dropped too (no guard is ever left held by an unpolled future), and
 //! the next caller starts anew. Entries leave the map when the work ends.
+//! A `RevisionSeen` caller that joined a run which found the state fresh
+//! (for another reason) checks once more for its own reason.
 //!
 //! # Store and apply
 //!
@@ -43,8 +50,9 @@
 //!
 //! A failed credential or fetch stores nothing: the previous state stays.
 //! A `NotMember` answer (403) is stored like any state (no members, no
-//! endorsements, revision 0), so the chat stays readable; later `Opened`
-//! refreshes follow the 24 h rule, a higher `RevisionSeen` still fetches.
+//! endorsements), keeping the last known revision and server title, so the
+//! chat stays readable and recognisable; later `Opened` refreshes follow
+//! the 24 h rule, a higher `RevisionSeen` still fetches (once).
 //!
 //! Errors are fixed strings (no ids, titles or keys).
 
@@ -71,6 +79,9 @@ use crate::store::{EncryptedStore, KvBackend};
 pub const STALE_AFTER_SECS: u64 = 24 * 60 * 60;
 /// Endorsements expiring sooner than this (server time) are fetched again.
 pub const ENDORSEMENT_MARGIN_SECS: u64 = 2 * 60 * 60;
+/// After a failed fetch, no `RevisionSeen` fetch of that group for this
+/// long (server time).
+pub const BACKOFF_SECS: u64 = 10 * 60;
 
 /// Why a refresh is asked for (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +125,8 @@ pub(crate) trait GroupEnv<B: KvBackend + Clone> {
     ) -> Result<GroupState, CoreError>;
     /// Report `event` to the UI (dropped when none listens).
     fn emit(&self, event: &Event);
+    /// A conversation could not be read for its event (counted, no content).
+    fn title_failed(&self);
 }
 
 type WorkFuture = LocalBoxFuture<'static, Result<RefreshOutcome, Rc<CoreError>>>;
@@ -133,6 +146,12 @@ struct Inner<B: KvBackend + Clone> {
     pni: Option<Pni>,
     /// Weak: see the module docs ("One in flight").
     in_flight: RefCell<HashMap<String, WeakShared<WorkFuture>>>,
+    /// The highest revision a `RevisionSeen` fetch was attempted for, per
+    /// conversation (success or failure); lower or equal ones are skipped.
+    attempted: RefCell<HashMap<String, u32>>,
+    /// Server time (s) of the last failed fetch per conversation: no
+    /// `RevisionSeen` fetch for [`BACKOFF_SECS`] after it.
+    failed_at: RefCell<HashMap<String, u64>>,
 }
 
 /// `e` again (`CoreError` is not `Clone`; a shared result is handed to
@@ -202,6 +221,8 @@ impl<B: KvBackend + Clone + 'static> GroupRefresher<B> {
                 aci,
                 pni,
                 in_flight: RefCell::default(),
+                attempted: RefCell::default(),
+                failed_at: RefCell::default(),
             }),
         }
     }
@@ -215,14 +236,24 @@ impl<B: KvBackend + Clone + 'static> GroupRefresher<B> {
         conv_id: &str,
         reason: RefreshReason,
     ) -> Result<RefreshOutcome, CoreError> {
-        let running = self
-            .inner
-            .in_flight
-            .borrow()
-            .get(conv_id)
-            .and_then(WeakShared::upgrade);
-        if let Some(work) = running {
+        let mut rechecked = false;
+        loop {
+            let running = self
+                .inner
+                .in_flight
+                .borrow()
+                .get(conv_id)
+                .and_then(WeakShared::upgrade);
+            let Some(work) = running else { break };
             return match work.await {
+                // Another reason found the state fresh: a revision seen is
+                // checked once more on its own terms.
+                Ok(RefreshOutcome::Fresh)
+                    if matches!(reason, RefreshReason::RevisionSeen(_)) && !rechecked =>
+                {
+                    rechecked = true;
+                    continue;
+                }
                 Ok(RefreshOutcome::Fresh) => Ok(RefreshOutcome::Fresh),
                 Ok(_) => Ok(RefreshOutcome::Joined),
                 Err(e) => Err(copy_err(&e)),
@@ -261,11 +292,29 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
         let Some(group) = get_group(&self.store, conv_id).await? else {
             return Err(perr("unknown group"));
         };
+        if let RefreshReason::RevisionSeen(r) = reason
+            && self
+                .attempted
+                .borrow()
+                .get(conv_id)
+                .is_some_and(|a| r <= *a)
+        {
+            return Ok(RefreshOutcome::Fresh);
+        }
         let now_secs = match (&group.state, self.env.server_now_ms()) {
             (_, Some(ms)) => ms / 1000,
             (Some(_), None) => return Ok(RefreshOutcome::Fresh),
             (None, None) => return Err(perr("no server time")),
         };
+        if matches!(reason, RefreshReason::RevisionSeen(_))
+            && self
+                .failed_at
+                .borrow()
+                .get(conv_id)
+                .is_some_and(|t| now_secs < t.saturating_add(BACKOFF_SECS))
+        {
+            return Ok(RefreshOutcome::Fresh);
+        }
         if group
             .state
             .as_ref()
@@ -275,11 +324,34 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
         }
         let master_key = Zeroizing::new(group.master_key);
         drop(group);
+        if let RefreshReason::RevisionSeen(r) = reason {
+            let mut attempted = self.attempted.borrow_mut();
+            let a = attempted.entry(conv_id.to_owned()).or_insert(r);
+            *a = (*a).max(r);
+        }
+        let result = self.fetch_and_store(conv_id, &master_key, now_secs).await;
+        match &result {
+            Ok(_) => self.failed_at.borrow_mut().remove(conv_id),
+            Err(_) => self
+                .failed_at
+                .borrow_mut()
+                .insert(conv_id.to_owned(), now_secs),
+        };
+        result
+    }
 
+    /// Fetch (no lock held), then store and commit under gate -> persist,
+    /// then report the conversation.
+    async fn fetch_and_store(
+        &self,
+        conv_id: &str,
+        master_key: &[u8; 32],
+        now_secs: u64,
+    ) -> Result<RefreshOutcome, CoreError> {
         // Network, with no lock held.
         let fetched = self
             .env
-            .fetch(&self.store, self.aci, self.pni, &master_key, now_secs)
+            .fetch(&self.store, self.aci, self.pni, master_key, now_secs)
             .await?;
 
         let gate = self.receiver.commit_gate().lock().await;
@@ -300,26 +372,41 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
                 previous.map_or(0, |p| p.timer_revision)
             };
             let title = current.as_ref().and_then(|g| g.title.clone());
+            // NotMember carries nothing: the last known revision and server
+            // title stay, so the chat stays recognisable and only a newer
+            // revision fetches again.
+            let kept = previous
+                .filter(|_| fetched.our_status == MembershipStatus::NotMember)
+                .map(|p| (p.revision, p.server_title.clone()));
             drop(current);
             if apply_timer {
                 apply_group_timer(&self.store, conv_id, fetched.timer_secs).await?;
             }
+            let mut state = stored(fetched, now_secs, timer_revision);
+            if let Some((revision, server_title)) = kept {
+                state.revision = revision;
+                state.server_title = server_title;
+            }
             let record = GroupInfo {
                 title,
                 master_key: *master_key,
-                state: Some(stored(fetched, now_secs, timer_revision)),
+                state: Some(state),
             };
             put_group(&self.store, &record).await?;
         }
         self.receiver.commit_held(&gate).await?;
         drop(gate);
 
-        // Display only: a failed read skips the event, not the refresh.
-        if let Ok(Some(conv)) = get_conversation(&self.store, conv_id).await
-            && let Ok(conv) = titled(&self.store, conv).await
-        {
-            self.env
-                .emit(&Event::ConversationUpdated { conversation: conv });
+        // Display only: a failed read skips the event (counted), not the
+        // refresh.
+        let conv = match get_conversation(&self.store, conv_id).await {
+            Ok(Some(conv)) => titled(&self.store, conv).await.map(Some),
+            other => other,
+        };
+        match conv {
+            Ok(Some(conversation)) => self.env.emit(&Event::ConversationUpdated { conversation }),
+            Ok(None) => {}
+            Err(_) => self.env.title_failed(),
         }
         Ok(RefreshOutcome::Fetched)
     }

@@ -795,6 +795,12 @@ where
             emit(&sink, event);
         }
     }
+
+    fn title_failed(&self) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.count_title_failure();
+        }
+    }
 }
 
 /// Everything bound to an unlocked, linked account.

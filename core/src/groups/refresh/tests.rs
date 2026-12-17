@@ -23,11 +23,8 @@ use std::collections::VecDeque;
 const FETCHED: u64 = 1_800_000_000;
 const KEY: [u8; 32] = [0x44; 32];
 
-type Store = Rc<EncryptedStore<MemoryBackend>>;
-
 /// The fake client side: server time, canned storage-service answers.
-#[derive(Default)]
-struct Env {
+struct Env<B: KvBackend + Clone> {
     /// Fresh server time (ms).
     now_ms: Cell<Option<u64>>,
     answers: RefCell<VecDeque<Result<GroupState, CoreError>>>,
@@ -35,8 +32,24 @@ struct Env {
     /// When set, a fetch waits for it.
     hold: RefCell<Option<oneshot::Receiver<()>>>,
     events: RefCell<Vec<Event>>,
-    receiver: RefCell<Option<Rc<Receiver<MemoryBackend>>>>,
+    title_failures: Cell<usize>,
+    receiver: RefCell<Option<Rc<Receiver<B>>>>,
     time: crate::expiry::ServerTime,
+}
+
+impl<B: KvBackend + Clone> Default for Env<B> {
+    fn default() -> Self {
+        Self {
+            now_ms: Cell::default(),
+            answers: RefCell::default(),
+            fetches: Cell::default(),
+            hold: RefCell::default(),
+            events: RefCell::default(),
+            title_failures: Cell::default(),
+            receiver: RefCell::default(),
+            time: Default::default(),
+        }
+    }
 }
 
 /// A chat that must never be asked (no PNI fails before any request).
@@ -56,14 +69,14 @@ impl crate::send::Requester for NoChat {
 }
 
 #[async_trait(?Send)]
-impl GroupEnv<MemoryBackend> for Env {
+impl<B: KvBackend + Clone + 'static> GroupEnv<B> for Env<B> {
     fn server_now_ms(&self) -> Option<u64> {
         self.now_ms.get()
     }
 
     async fn fetch(
         &self,
-        store: &EncryptedStore<MemoryBackend>,
+        store: &EncryptedStore<B>,
         aci: Aci,
         pni: Option<Pni>,
         _master_key: &[u8; 32],
@@ -98,16 +111,20 @@ impl GroupEnv<MemoryBackend> for Env {
     fn emit(&self, event: &Event) {
         self.events.borrow_mut().push(event.clone());
     }
+
+    fn title_failed(&self) {
+        self.title_failures.set(self.title_failures.get() + 1);
+    }
 }
 
-struct Fixture {
-    store: Store,
-    env: Rc<Env>,
-    groups: GroupRefresher<MemoryBackend>,
+struct Fixture<B: KvBackend + Clone + 'static = MemoryBackend> {
+    store: Rc<EncryptedStore<B>>,
+    env: Rc<Env<B>>,
+    groups: GroupRefresher<B>,
     gid: String,
 }
 
-impl Fixture {
+impl<B: KvBackend + Clone + 'static> Fixture<B> {
     async fn group(&self) -> GroupInfo {
         get_group(&self.store, &self.gid).await.unwrap().unwrap()
     }
@@ -180,8 +197,19 @@ fn fetched(revision: u32, timer: Option<u32>) -> GroupState {
 }
 
 async fn fixture_with(state: Option<StoredGroupState>, pni: Option<Pni>) -> Fixture {
-    let store: Store = Rc::new(
-        EncryptedStore::create_with(MemoryBackend::new(), "pw", TEST_PARAMS)
+    fixture_on(MemoryBackend::new(), state, pni, || {}).await
+}
+
+/// A fixture over `backend`; `before_conv` runs right before the group
+/// conversation is stored (to capture its key).
+async fn fixture_on<B: KvBackend + Clone + 'static>(
+    backend: B,
+    state: Option<StoredGroupState>,
+    pni: Option<Pni>,
+    before_conv: impl FnOnce(),
+) -> Fixture<B> {
+    let store = Rc::new(
+        EncryptedStore::create_with(backend, "pw", TEST_PARAMS)
             .await
             .unwrap(),
     );
@@ -202,6 +230,7 @@ async fn fixture_with(state: Option<StoredGroupState>, pni: Option<Pni>) -> Fixt
     )
     .await
     .unwrap();
+    before_conv();
     put_conversation(
         &store,
         &Conversation {
@@ -462,14 +491,16 @@ fn not_member_stored_and_chat_readable() {
         assert_eq!(s.our_status, MembershipStatus::NotMember);
         assert!(s.members.is_empty());
         assert!(s.endorsements.is_none());
-        assert_eq!(s.server_title, None);
+        // Recognisable: the last server title and revision are kept.
+        assert_eq!(s.server_title.as_deref(), Some("Server Secret Title"));
+        assert_eq!(s.revision, 7);
         // The timer is not touched by a state that carries none.
         assert_eq!(s.timer_revision, 7);
         assert_eq!(f.conv().await.expire_timer_s, Some(600));
-        // Readable: listed, titled from the archive.
+        // Readable: listed, with its last title.
         let listed = list_titled_conversations(&f.store).await.unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].title, "Archive");
+        assert_eq!(listed[0].title, "Server Secret Title");
         // No retry storm: opening again within 24 h fetches nothing.
         f.at(FETCHED + STALE_AFTER_SECS + 60);
         assert_eq!(
@@ -567,5 +598,193 @@ fn missing_state_or_group_errors_without_fetch() {
             f.refresh(RefreshReason::RevisionSeen(0)).await.unwrap(),
             RefreshOutcome::Fetched
         );
+    });
+}
+
+/// Fetches made so far.
+fn fetches<B: KvBackend + Clone + 'static>(f: &Fixture<B>) -> usize {
+    f.env.fetches.get()
+}
+
+#[test]
+fn fake_high_revision_fetches_once() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        f.at(FETCHED + 60);
+        f.answer(Ok(fetched(9, None)));
+        for _ in 0..3 {
+            f.refresh(RefreshReason::RevisionSeen(u32::MAX))
+                .await
+                .unwrap();
+        }
+        assert_eq!(fetches(&f), 1);
+        assert_eq!(f.stored().await.revision, 9);
+        // Opened is not affected (24 h rule only).
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+    });
+}
+
+#[test]
+fn failing_fetch_backs_off_revision_seen() {
+    block_on(async {
+        // No state (e.g. a made-up master key: every fetch fails).
+        let f = fixture(None).await;
+        let fail = || Err(CoreError::Network("group state: HTTP 404".into()));
+        f.at(FETCHED);
+        f.answer(fail());
+        for r in 1..=5u32 {
+            let _ = f.refresh(RefreshReason::RevisionSeen(r)).await;
+        }
+        assert_eq!(fetches(&f), 1, "one fetch within the backoff");
+        f.at(FETCHED + BACKOFF_SECS - 1);
+        let _ = f.refresh(RefreshReason::RevisionSeen(6)).await;
+        assert_eq!(fetches(&f), 1);
+        f.at(FETCHED + BACKOFF_SECS);
+        f.answer(fail());
+        let _ = f.refresh(RefreshReason::RevisionSeen(7)).await;
+        assert_eq!(fetches(&f), 2, "again after the backoff");
+        // The same revision is never tried twice.
+        f.at(FETCHED + 3 * BACKOFF_SECS);
+        let _ = f.refresh(RefreshReason::RevisionSeen(7)).await;
+        assert_eq!(fetches(&f), 2);
+        // Without server time: skipped, no fetch.
+        f.env.now_ms.set(None);
+        assert!(f.refresh(RefreshReason::RevisionSeen(99)).await.is_err());
+        assert_eq!(fetches(&f), 2);
+        // Opened ignores the backoff.
+        f.at(FETCHED + 3 * BACKOFF_SECS + 1);
+        f.answer(fail());
+        let _ = f.refresh(RefreshReason::RevisionSeen(100)).await;
+        assert_eq!(fetches(&f), 3);
+        f.answer(Ok(fetched(4, None)));
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(fetches(&f), 4);
+    });
+}
+
+#[test]
+fn not_member_revision_seen_fetches_once() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        f.at(FETCHED + 60);
+        f.answer(Ok(GroupState::default()));
+        for _ in 0..4 {
+            f.refresh(RefreshReason::RevisionSeen(8)).await.unwrap();
+        }
+        assert_eq!(fetches(&f), 1);
+        let s = f.stored().await;
+        assert_eq!(s.our_status, MembershipStatus::NotMember);
+        assert_eq!(s.revision, 7);
+        // Lower or equal revisions (the kept one) never fetch.
+        f.refresh(RefreshReason::RevisionSeen(7)).await.unwrap();
+        assert_eq!(fetches(&f), 1);
+    });
+}
+
+/// A backend whose next `get` waits for a release (a slow vault read).
+#[derive(Clone)]
+struct HoldGet {
+    inner: MemoryBackend,
+    hold: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+}
+
+#[async_trait(?Send)]
+impl KvBackend for HoldGet {
+    async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        let hold = self.hold.borrow_mut().take();
+        if let Some(h) = hold {
+            let _ = h.await;
+        }
+        self.inner.get(k).await
+    }
+    async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
+        self.inner.put(k, v).await
+    }
+    async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
+        self.inner.put_if_absent(k, v).await
+    }
+    async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
+        self.inner.delete(k).await
+    }
+    async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+        self.inner.scan_prefix(p).await
+    }
+    async fn clear(&self) -> Result<(), CoreError> {
+        self.inner.clear().await
+    }
+}
+
+#[test]
+fn revision_seen_joiner_rechecks_after_fresh() {
+    let mut pool = LocalPool::new();
+    let backend = HoldGet {
+        inner: MemoryBackend::new(),
+        hold: Rc::default(),
+    };
+    let hold = backend.hold.clone();
+    let f = Rc::new(pool.run_until(fixture_on(
+        backend,
+        Some(state()),
+        Some(Pni::from_uuid_bytes([3; 16])),
+        || {},
+    )));
+    f.at(FETCHED + 60);
+    // The Opened run waits on its read; the RevisionSeen caller joins it.
+    let (release, held) = oneshot::channel();
+    *hold.borrow_mut() = Some(held);
+    let results = Rc::new(RefCell::new(vec![]));
+    for reason in [RefreshReason::Opened, RefreshReason::RevisionSeen(8)] {
+        let (f, results) = (f.clone(), results.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                let r = f.refresh(reason).await.unwrap();
+                results.borrow_mut().push(r);
+            })
+            .unwrap();
+    }
+    pool.run_until_stalled();
+    assert_eq!(f.groups.in_flight(), 1);
+    assert!(results.borrow().is_empty());
+    f.answer(Ok(fetched(8, None)));
+    release.send(()).unwrap();
+    pool.run_until_stalled();
+    // Opened found the state fresh; the joiner's own reason still fetched.
+    assert_eq!(
+        *results.borrow(),
+        vec![RefreshOutcome::Fresh, RefreshOutcome::Fetched]
+    );
+    assert_eq!(fetches(&f), 1);
+}
+
+#[test]
+fn failed_title_read_counts() {
+    block_on(async {
+        let backend = crate::testutil::FailKey::new(MemoryBackend::new());
+        backend.fail.set(false);
+        let fk = backend.clone();
+        let f = fixture_on(
+            backend,
+            Some(state()),
+            Some(Pni::from_uuid_bytes([3; 16])),
+            || fk.capture_next_put(),
+        )
+        .await;
+        f.at(FETCHED + 60);
+        // NotMember: no timer applied, so the conversation is read only
+        // for the event.
+        f.answer(Ok(GroupState::default()));
+        fk.fail.set(true);
+        assert_eq!(
+            f.refresh(RefreshReason::RevisionSeen(8)).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert!(f.env.events.borrow().is_empty());
+        assert_eq!(f.env.title_failures.get(), 1);
     });
 }

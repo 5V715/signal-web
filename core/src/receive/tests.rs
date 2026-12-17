@@ -3416,3 +3416,33 @@ fn revision_bump_scheduled_after_commit() {
         assert_eq!(rx.take_revisions_seen(), vec![(gid, 12)]);
     });
 }
+
+#[test]
+fn dropped_group_message_notes_nothing() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let key = [0x34; 32];
+        let gid = group_conversation_id(&key);
+        // A timer update whose timestamps do not match is dropped: no
+        // record, no revision note.
+        let t = T0 + 5;
+        rx.handle(
+            &send(&a, &us, &in_group(timer_update(t + 1, 60), key, 3), t).await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert!(get_group(&us.store, &gid).await.unwrap().is_none());
+        assert!(rx.take_revisions_seen().is_empty());
+        // A redelivered (duplicate) message notes nothing either.
+        let t = T0 + 6;
+        let env = send(&a, &us, &in_group(text("x", t), key, 4), t).await;
+        rx.handle(&env, t).await.unwrap();
+        assert_eq!(rx.take_revisions_seen(), vec![(gid.clone(), 4)]);
+        rx.handle(&env, t).await.unwrap();
+        assert!(rx.take_revisions_seen().is_empty());
+    });
+}

@@ -776,6 +776,16 @@ impl<B: KvBackend + Clone> Receiver<B> {
         std::mem::take(&mut *self.revisions_seen.borrow_mut())
     }
 
+    /// [`Self::note_group`] for `dm`'s group, if it has one. Called only
+    /// once the message passed the receive checks (timestamp, target, first
+    /// delivery): a dropped message notes nothing.
+    async fn note_group_of(&self, dm: &sp::DataMessage) -> Result<(), CoreError> {
+        match &dm.group_v2 {
+            Some(ctx) => self.note_group(ctx).await,
+            None => Ok(()),
+        }
+    }
+
     /// A message of group `ctx` arrived (caller holds the persist lock): an
     /// unknown group gets its record (key only, so it can be fetched); a
     /// revision above the stored state's, or any revision without state,
@@ -1323,9 +1333,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut dm: sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
-        if let Some(ctx) = &dm.group_v2 {
-            self.note_group(ctx).await?;
-        }
         if is_timer_update(&dm) {
             // No content is stored from it (this also wipes any pointer key).
             let _ = Self::payload(&mut dm, client_ts);
@@ -1339,6 +1346,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             if !self.first_delivery(d, client_ts).await? {
                 return Ok(vec![]);
             }
+            self.note_group_of(&dm).await?;
             let version = dm.expire_timer_version.unwrap_or(0);
             return self
                 .set_expire_timer(&target, dm.expire_timer, version)
@@ -1353,6 +1361,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if !self.first_delivery(d, client_ts).await? {
             return Ok(vec![]);
         }
+        self.note_group_of(&dm).await?;
         let message = Message {
             id: format!("{}.{client_ts}", d.sender),
             conv_id: target.id.clone(),
@@ -1414,9 +1423,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let (Some(dm), Some(ts)) = (sent.message.as_mut(), sent.timestamp) else {
             return Ok(vec![]);
         };
-        if let Some(ctx) = &dm.group_v2 {
-            self.note_group(ctx).await?;
-        }
         let timer_update = is_timer_update(dm);
         let payload = Self::payload(dm, ts);
         if timer_update && (ts == 0 || dm.timestamp != Some(ts)) {
@@ -1438,6 +1444,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if !self.first_delivery(d, client_ts).await? {
             return Ok(vec![]);
         }
+        self.note_group_of(dm).await?;
         if timer_update {
             let version = dm.expire_timer_version.unwrap_or(0);
             return self
