@@ -181,6 +181,17 @@
 //! and the auto-keep queue (`keepq`) are never touched. A job survives a
 //! reload and is resumed by the next connection; a reset wipes it.
 //!
+//! # Group state ([`Client::refresh_group`])
+//!
+//! Rules and layout: [`crate::groups::refresh`]. The session's refresher
+//! fetches through the client's [`TransportFactory`] with today's group
+//! auth credential, at fresh Signal server time only. Triggers here: the UI
+//! opening a group chat ([`Client::refresh_group`]) and, after each
+//! committed batch of envelopes, every group whose messages carried a
+//! higher revision (the connection's group worker; refreshes cut off with
+//! the connection are dropped). The network runs with no lock held; the
+//! store write takes the commit gate, then the persist lock.
+//!
 //! Locks: the bulk job lock (`Inner::bulk_lock`) and the backfill lock are
 //! taken with no other lock held and are never taken under the keep lock;
 //! under them only the persist lock and then (after releasing it) the
@@ -207,6 +218,8 @@ use crate::chat::{
     Backoff, Chat, ChatDriver, ChatEvent, Clock, IncomingRequest, IncomingStream, Transport,
 };
 use crate::expiry::{self, SWEEP_INTERVAL_MS, ServerTime};
+use crate::groups::refresh::{GroupEnv, GroupRefresher, RefreshOutcome, RefreshReason};
+use crate::groups::state::GroupState;
 use crate::kept::{
     self, KEPT_CAP_BYTES, KEPT_CHUNK_BYTES, KEPT_CHUNKS_PER_FLUSH, KeptRecord, NS_KEEPQ, NS_KEPT,
     NS_KEPT_INDEX, attachment_id, chunk_count, chunk_key,
@@ -226,7 +239,7 @@ use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
 use async_trait::async_trait;
 use futures::channel::mpsc;
-use futures::future::{Either, LocalBoxFuture, Shared, select};
+use futures::future::{Either, LocalBoxFuture, Shared, WeakShared, select};
 use futures::{FutureExt, StreamExt, pin_mut};
 use libsignal_core::{Aci, Pni};
 use libsignal_protocol::{
@@ -239,7 +252,7 @@ use sha2_011::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::task::{Poll, Waker};
 use vault_client::{
     MailboxFactory, RemoteBackend, SessionCallbacks, SessionOptions, SessionState, VaultSession,
@@ -517,6 +530,71 @@ fn not_linked() -> CoreError {
     CoreError::Protocol("not linked".into())
 }
 
+/// Most `RevisionSeen` group refreshes the connection's group worker runs
+/// at once (the rest wait in its queue).
+const GROUP_REFRESH_CONCURRENCY: usize = 4;
+
+/// Run `work` for each item of `items`, at most `limit` at once, until
+/// `items` ends and every started item finished. Items beyond the limit
+/// stay in `items` until a slot frees.
+async fn run_capped<T, Fut: Future<Output = ()>>(
+    mut items: impl futures::Stream<Item = T> + Unpin,
+    limit: usize,
+    mut work: impl FnMut(T) -> Fut,
+) {
+    let mut running = futures::stream::FuturesUnordered::new();
+    let mut open = true;
+    while open || !running.is_empty() {
+        if !open || running.len() >= limit {
+            running.next().await;
+            continue;
+        }
+        if running.is_empty() {
+            match items.next().await {
+                Some(item) => running.push(work(item)),
+                None => open = false,
+            }
+            continue;
+        }
+        let next = match select(items.next(), running.next()).await {
+            Either::Left((next, _)) => Some(next),
+            Either::Right(_) => None,
+        };
+        match next {
+            Some(Some(item)) => running.push(work(item)),
+            Some(None) => open = false,
+            None => {}
+        }
+    }
+}
+
+/// The fixed strings a failed [`Client::refresh_group`] may show (the wasm
+/// API rejects with exactly these).
+pub const REFRESH_ERRORS: [&str; 7] = [
+    "locked",
+    "not linked",
+    "group state: unknown group",
+    "group state: no server time",
+    "group state unavailable: no PNI",
+    "group state unavailable: no server time",
+    "group state: refresh failed",
+];
+
+/// The UI's text for a failed [`Client::refresh_group`]: one of
+/// [`REFRESH_ERRORS`], never anything taken from the error itself beyond
+/// picking one of them.
+pub fn refresh_error_text(e: &CoreError) -> &'static str {
+    let text = match e {
+        CoreError::Storage(m) | CoreError::Protocol(m) => m.as_str(),
+        _ => "",
+    };
+    REFRESH_ERRORS
+        .iter()
+        .copied()
+        .find(|t| *t == text)
+        .unwrap_or("group state: refresh failed")
+}
+
 /// The persisted account (the encrypted store holds it; secrets are wiped
 /// from memory on drop).
 ///
@@ -672,6 +750,156 @@ impl Requester for SharedChat {
     }
 }
 
+/// The client side of group state refreshes: fresh server time, today's
+/// auth credential and the storage-service fetch through the client's
+/// [`TransportFactory`], and the event sink. Weak, so a session never keeps
+/// its client alive.
+///
+/// Today's credential is single-flight: refreshes running at once share
+/// one `credential_for_today` (one request when the day is missing; its
+/// failure is shared too), then each reads the stored credential (never
+/// cached in memory: it does not zeroize).
+struct ClientGroupEnv<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
+    inner: Weak<Inner<B, F, C>>,
+    credential: RefCell<Option<WeakShared<CredentialFlight>>>,
+}
+
+/// The shared "make sure today's credential is stored" step.
+type CredentialFlight = LocalBoxFuture<'static, Result<(), Rc<CoreError>>>;
+
+impl<B, F, C> ClientGroupEnv<B, F, C>
+where
+    B: KvBackend + Clone + 'static,
+    F: TransportFactory + 'static,
+    C: Clock + Clone + 'static,
+{
+    fn shared(inner: &Rc<Inner<B, F, C>>) -> Rc<dyn GroupEnv<B>> {
+        Rc::new(Self {
+            inner: Rc::downgrade(inner),
+            credential: RefCell::new(None),
+        })
+    }
+
+    /// The running credential step, or a new one for `store`.
+    fn credential_flight(
+        &self,
+        inner: &Rc<Inner<B, F, C>>,
+        store: Rc<EncryptedStore<B>>,
+        aci: Aci,
+        pni: Option<Pni>,
+    ) -> Shared<CredentialFlight> {
+        let running = self
+            .credential
+            .borrow()
+            .as_ref()
+            .and_then(WeakShared::upgrade);
+        if let Some(f) = running {
+            return f;
+        }
+        let inner = inner.clone();
+        let flight = async move {
+            crate::groups::auth::credential_for_today(
+                &store,
+                &inner.chat,
+                &inner.server_offset_ms,
+                &inner.clock,
+                aci,
+                pni,
+            )
+            .await
+            .map(drop)
+            .map_err(Rc::new)
+        }
+        .boxed_local()
+        .shared();
+        *self.credential.borrow_mut() = flight.downgrade();
+        flight
+    }
+}
+
+#[async_trait(?Send)]
+impl<B, F, C> GroupEnv<B> for ClientGroupEnv<B, F, C>
+where
+    B: KvBackend + Clone + 'static,
+    F: TransportFactory + 'static,
+    C: Clock + Clone + 'static,
+{
+    fn server_now_ms(&self) -> Option<u64> {
+        let inner = self.inner.upgrade()?;
+        inner.server_offset_ms.fresh_now_ms(inner.clock.now_ms())
+    }
+
+    async fn fetch(
+        &self,
+        store: &EncryptedStore<B>,
+        aci: Aci,
+        pni: Option<Pni>,
+        master_key: &[u8; 32],
+        now_secs: u64,
+    ) -> Result<GroupState, CoreError> {
+        let inner = self.inner.upgrade().ok_or_else(locked)?;
+        // A lock (or a new session) since the refresh started: no network,
+        // and nothing written to the old store.
+        let current = |inner: &Inner<B, F, C>| {
+            inner
+                .store
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| std::ptr::eq(&**s, store))
+        };
+        let Some(shared_store) = inner
+            .store
+            .borrow()
+            .clone()
+            .filter(|s| std::ptr::eq(&**s, store))
+        else {
+            return Err(locked());
+        };
+        // One request for all refreshes running now; a shared failure
+        // fails them all without asking again.
+        self.credential_flight(&inner, shared_store, aci, pni)
+            .await
+            .map_err(|e| crate::groups::refresh::copy_err(&e))?;
+        // Stored now: read (and verified) from the vault, no request.
+        let credential = crate::groups::auth::credential_for_today(
+            store,
+            &inner.chat,
+            &inner.server_offset_ms,
+            &inner.clock,
+            aci,
+            pni,
+        )
+        .await?;
+        let state = crate::groups::fetch::fetch_group(
+            &inner.factory,
+            &inner.clock,
+            master_key,
+            &credential,
+            now_secs,
+            aci,
+            pni,
+        )
+        .await?;
+        if !current(&inner) {
+            return Err(locked());
+        }
+        Ok(state)
+    }
+
+    fn emit(&self, event: &Event) {
+        let sink = self.inner.upgrade().and_then(|i| i.sink.borrow().clone());
+        if let Some(sink) = sink {
+            emit(&sink, event);
+        }
+    }
+
+    fn title_failed(&self) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.count_title_failure();
+        }
+    }
+}
+
 /// Everything bound to an unlocked, linked account.
 struct Session<B: KvBackend + Clone> {
     store: Rc<EncryptedStore<B>>,
@@ -696,14 +924,17 @@ struct Session<B: KvBackend + Clone> {
     /// first entry) and its failures in a row, for the whole session (a
     /// reconnect does not reset it).
     read_sync_strikes: Cell<Option<(ReadSyncEntry, u32)>>,
+    /// Group state refreshes of this account ([`crate::groups::refresh`]).
+    groups: GroupRefresher<B>,
 }
 
-impl<B: KvBackend + Clone> Session<B> {
+impl<B: KvBackend + Clone + 'static> Session<B> {
     fn new(
         store: Rc<EncryptedStore<B>>,
         stored: &StoredAccount,
         chat: SharedChat,
         server_time: Rc<ServerTime>,
+        group_env: Rc<dyn GroupEnv<B>>,
     ) -> Result<Self, CoreError> {
         let account = stored.account()?;
         let aci_identity = identity(&stored.aci_identity)?;
@@ -738,6 +969,13 @@ impl<B: KvBackend + Clone> Session<B> {
             chat,
         )?
         .with_server_time(server_time);
+        let groups = GroupRefresher::new(
+            store.clone(),
+            receiver.clone(),
+            group_env,
+            account.aci,
+            account.pni,
+        );
         Ok(Self {
             store,
             has_aep: account.account_entropy_pool.is_some(),
@@ -752,9 +990,12 @@ impl<B: KvBackend + Clone> Session<B> {
             cap_noticed: Cell::new(false),
             read_sync_lock: futures::lock::Mutex::new(()),
             read_sync_strikes: Cell::new(None),
+            groups,
         })
     }
+}
 
+impl<B: KvBackend + Clone> Session<B> {
     fn identity_for(
         &self,
         kind: IdentityKind,
@@ -1604,6 +1845,7 @@ where
                 &stored,
                 client.inner.chat.clone(),
                 client.inner.server_offset_ms.clone(),
+                ClientGroupEnv::shared(&client.inner),
             )?;
             *client.inner.session.borrow_mut() = Some(Rc::new(session));
         }
@@ -1707,6 +1949,7 @@ where
             &stored,
             inner.chat.clone(),
             inner.server_offset_ms.clone(),
+            ClientGroupEnv::shared(inner),
         )?);
         // `lock()` while linking: the link is stored, but stay locked. No
         // await between this check and the assignment, so a lock cannot
@@ -2264,6 +2507,18 @@ where
             }
         }
         Ok(())
+    }
+
+    /// The UI opened group chat `conv_id`: refresh its group state if it is
+    /// missing or stale ([`crate::groups::refresh`], reason `Opened`; one
+    /// fetch in flight per group). `Fetched` (also when it awaited a fetch
+    /// already running: `Joined`) or `Fresh`; a fetched state is committed
+    /// and reported as `ConversationUpdated`. Fails when locked or not
+    /// linked, for an unknown group, without server time and no state, or
+    /// when the credential or fetch failed (the previous state stays).
+    pub async fn refresh_group(&self, conv_id: &str) -> Result<RefreshOutcome, CoreError> {
+        let s = self.session()?;
+        s.groups.refresh(conv_id, RefreshReason::Opened).await
     }
 
     /// The user saw conversation `conv_id` (opened, or new messages while
@@ -3540,6 +3795,31 @@ where
         }
     }
 
+    /// Refresh the groups whose messages carried a higher revision
+    /// (`RevisionSeen`, queued by `serve` after each commit), concurrently,
+    /// while the connection is up (`ended` not fired). Failures are dropped:
+    /// the next message, open or send asks again. A refresh cut off by the
+    /// end of the connection is dropped with it (its writes, if any, are
+    /// committed by the next commit; see [`crate::groups::refresh`]).
+    async fn group_worker(
+        &self,
+        s: &Session<B>,
+        mut seen: mpsc::UnboundedReceiver<(String, u32)>,
+        ended: &Signal,
+    ) {
+        let work = run_capped(
+            &mut seen,
+            GROUP_REFRESH_CONCURRENCY,
+            |(conv_id, revision)| async move {
+                let _ = s
+                    .groups
+                    .refresh(&conv_id, RefreshReason::RevisionSeen(revision))
+                    .await;
+            },
+        );
+        unless_stopped(work, ended).await;
+    }
+
     /// Send the queued read syncs while the connection is up (`ended` not
     /// fired): at once when it starts and whenever reads are queued; after
     /// a failure again after [`READ_SYNC_RETRY_MIN_MS`], doubling up to
@@ -4198,18 +4478,23 @@ where
         let served = Signal::default();
         let (wake_tx, wake_rx) = mpsc::unbounded();
         *self.keep_wake.borrow_mut() = Some(wake_tx.clone());
+        let (groups_tx, groups_rx) = mpsc::unbounded();
         let tasks = async {
-            futures::future::join5(
-                self.after_connect(s, &chat),
-                async {
-                    self.serve(s, &chat, incoming, sink, wake_tx).await;
-                    // The worker's wake-ups end with this connection.
-                    *self.keep_wake.borrow_mut() = None;
-                    served.fire();
-                },
-                self.keep_worker(s, wake_rx, sink, &served),
-                self.sweeper(s, &served),
-                self.read_sync_worker(s, &served),
+            futures::future::join(
+                futures::future::join5(
+                    self.after_connect(s, &chat),
+                    async {
+                        self.serve(s, &chat, incoming, sink, wake_tx, groups_tx)
+                            .await;
+                        // The worker's wake-ups end with this connection.
+                        *self.keep_wake.borrow_mut() = None;
+                        served.fire();
+                    },
+                    self.keep_worker(s, wake_rx, sink, &served),
+                    self.sweeper(s, &served),
+                    self.read_sync_worker(s, &served),
+                ),
+                self.group_worker(s, groups_rx, &served),
             )
             .await;
             finished.fire();
@@ -4286,6 +4571,7 @@ where
         mut incoming: IncomingStream,
         sink: &EventSink,
         wake: mpsc::UnboundedSender<KeepWake>,
+        group_revisions: mpsc::UnboundedSender<(String, u32)>,
     ) {
         let mut carry: Option<IncomingRequest> = None;
         loop {
@@ -4346,6 +4632,11 @@ where
                 }
                 if s.receiver.take_keep_enqueued() {
                     let _ = wake.unbounded_send(KeepWake::Enqueued);
+                }
+                // Higher group revisions seen: refreshed only now, after
+                // the commit, by the group worker (never inside `handle`).
+                for seen in s.receiver.take_revisions_seen() {
+                    let _ = group_revisions.unbounded_send(seen);
                 }
                 for e in &events {
                     emit(sink, e);
@@ -4580,7 +4871,7 @@ where
     /// can still end the session after this ran, so it must leave no data
     /// behind. Anything that writes (pre-key refresh, ...) runs after
     /// `Active`, from `connect`/`start_linking`.
-    async fn activate(&self, backend: RemoteBackend) -> Result<(), String> {
+    async fn activate(self: &Rc<Self>, backend: RemoteBackend) -> Result<(), String> {
         let store = Rc::new(EncryptedStore::transparent(VaultKv::new(backend)));
         *self.store.borrow_mut() = Some(store.clone());
         match store.get::<StoredAccount>(NS, K_ACCOUNT).await {
@@ -4589,6 +4880,7 @@ where
                 &stored,
                 self.chat.clone(),
                 self.server_offset_ms.clone(),
+                ClientGroupEnv::shared(self),
             ) {
                 Ok(session) => *self.session.borrow_mut() = Some(Rc::new(session)),
                 Err(e) => return Err(format!("stored account unusable: {e}")),

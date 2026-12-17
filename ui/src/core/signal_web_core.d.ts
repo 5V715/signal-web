@@ -110,6 +110,13 @@ export class Client {
    */
   setAutoKeep(convId: string, on: boolean): Promise<void>;
   /**
+   * The UI opened group chat `convId`: refresh its group state from the storage service
+   * when missing or stale (one fetch in flight per group). Resolves "fetched" (a
+   * "conversationUpdated" event carries the new title and timer) or "fresh". Rejects with
+   * an Error whose message is a fixed string only (no ids, titles or keys).
+   */
+  refreshGroup(convId: string): Promise<string>;
+  /**
    * The media picker's table, as JSON: `{"status":"waitingForServerTime"}` (no fresh Signal
    * server time yet; ask again once connected) or `{"status":"ready","days":[{"daysBack",
    * "count","bytes"}],"remainingCapBytes","maxDays","damaged"}` (one entry per day, daysBack

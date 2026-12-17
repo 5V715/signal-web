@@ -2042,3 +2042,26 @@ test("media_load_from_the_days_slider_sends_the_remaining_cap", () => {
   o.click(o.load());
   assert.deepEqual(mediaRequests(o.sent).at(-1), { t: "loadMedia", days: 2, maxBytes: 1000 });
 });
+
+test("opening_a_group_chat_asks_for_a_refresh_once", () => {
+  const r = rendererWithPort();
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [
+    { id: "g:abc", kind: "group", title: "Team", lastTs: 2, unread: 0, autoKeep: false },
+    { id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0, autoKeep: false },
+  ] });
+  const rowFor = (title) => elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(title));
+  const refreshes = () => r.sent.filter((a) => a.t === "refreshGroup");
+  click(r.document, rowFor("Team"));
+  assert.deepEqual(r.sent.slice(-2), [{ t: "openConversation", id: "g:abc" }, { t: "refreshGroup", convId: "g:abc" }]);
+  // Re-renders and a click on the open chat send nothing more.
+  r.h.apply({ t: "conversations", items: [{ id: "g:abc", kind: "group", title: "Team (server)", lastTs: 3, unread: 0, autoKeep: false }] });
+  r.h.apply({ t: "messages", convId: "g:abc", append: false, items: [] });
+  click(r.document, rowFor("Team (server)"));
+  assert.equal(refreshes().length, 1);
+  // A direct chat asks for none; opening the group again asks again.
+  click(r.document, rowFor("Lena"));
+  assert.equal(refreshes().length, 1);
+  click(r.document, rowFor("Team (server)"));
+  assert.equal(refreshes().length, 2);
+});

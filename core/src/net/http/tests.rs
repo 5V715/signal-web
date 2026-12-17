@@ -37,6 +37,25 @@ fn encodes_request() {
 }
 
 #[test]
+fn encode_allocates_exactly_once() {
+    // A large credential header (as the group state's presentation): the
+    // output must be sized exactly, so no reallocation leaves copies of it.
+    let secret = "a".repeat(5000);
+    let r = req(
+        "GET",
+        "/v2/groups",
+        &[("Host", "storage.signal.org"), ("Authorization", &secret)],
+    );
+    let out = r.encode().unwrap();
+    assert_eq!(out.capacity(), out.len());
+    let mut p = req("PUT", "/x", &[("Authorization", &secret)]);
+    p.body = vec![7; 3000];
+    let out = p.encode().unwrap();
+    assert_eq!(out.capacity(), out.len());
+    assert!(out.ends_with(&[7; 3000]));
+}
+
+#[test]
 fn rejects_header_injection() {
     for bad in ["a\r\nX: y", "a\nb", "a\rb", "a\0b"] {
         assert!(req(bad, "/", &[]).encode().is_err(), "method {bad:?}");

@@ -54,8 +54,11 @@
 //! group context never changes the conversation's timer, timer-change
 //! messages (`EXPIRATION_TIMER_UPDATE`) included (Desktop
 //! `ts/messages/handleDataMessage.preload.ts`, at 9ba3cfac, handles timers
-//! only `if (!hasGroupV2Prop && ...)`). Group timers come only from the
-//! archive, unversioned (adopted when none is known). `Backup.proto`
+//! only `if (!hasGroupV2Prop && ...)`). Group timers come from the
+//! archive, unversioned (adopted when none is known), and from the fetched
+//! group state (`apply_group_timer`, once per group revision,
+//! [`crate::groups::refresh`]); `expire_timer_version` is never changed by
+//! the latter. `Backup.proto`
 //! likewise separates `ExpirationTimerChatUpdate` ("For 1:1 chat updates
 //! only") from `GroupExpirationTimerUpdate`.
 //!
@@ -96,7 +99,12 @@
 //!   display name of M1/M2a; [`get_contact`] / [`put_contact`]).
 //! - `group`: group conversation id (`g:` + hex(SHA-256(master key)),
 //!   [`group_conversation_id`]) -> [`GroupInfo`] ([`get_group`] /
-//!   [`put_group`]).
+//!   [`put_group`], a preserving write: the fetched state survives writes
+//!   without one). A message of an unknown group stores its record (key
+//!   only); a message whose `GroupContextV2.revision` is above the stored
+//!   state's (or of a group without state) is noted in memory
+//!   (`Receiver::take_revisions_seen`) and refreshed by the client after
+//!   the envelope's commit, never inside `handle`.
 
 use crate::CoreError;
 use crate::account::Account;
@@ -294,24 +302,57 @@ pub async fn get_group<B: KvBackend + Clone>(
     store.get_with(NS_GROUP, conv_id, decode_group).await
 }
 
-/// Store `g` (as `V1`) under its conversation id
-/// ([`group_conversation_id`] of its master key), the title bounded
+/// Store `g` (as `V2`) under its conversation id
+/// ([`group_conversation_id`] of its master key), the titles bounded
 /// ([`names::bound`]) first.
+///
+/// A preserving write: when `g.state` is `None` (the archive, a received
+/// message), the state already stored is kept, so a write that knows
+/// nothing of the fetched state never drops it. A stored record that does
+/// not decode is replaced. Callers hold the persist lock (read-modify-write).
 pub async fn put_group<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     g: &GroupInfo,
 ) -> Result<(), CoreError> {
+    let id = group_conversation_id(&g.master_key);
     let mut b = g.clone();
+    if b.state.is_none() {
+        b.state = absent_if_undecodable(get_group(store, &id).await)?
+            .and_then(|mut old| old.state.take());
+    }
     if let Some(t) = b.title.as_mut() {
         *t = names::bound(t);
     }
-    store
-        .put_encoded(
-            NS_GROUP,
-            &group_conversation_id(&b.master_key),
-            &encode_group(&b)?,
-        )
-        .await
+    if let Some(t) = b.state.as_mut().and_then(|s| s.server_title.as_mut()) {
+        *t = names::bound(t);
+    }
+    store.put_encoded(NS_GROUP, &id, &encode_group(&b)?).await
+}
+
+/// Apply a fetched group timer (`secs`; `None` = off) to the stored
+/// conversation `conv_id`, beside [`Receiver::set_expire_timer`]: group
+/// timers come from the group state, so `expire_timer_version` is left as
+/// it is. No conversation is created. `true` if the timer is now in effect
+/// (the group conversation exists; written only when it changed; buffered,
+/// the caller holds the persist lock and commits), `false` if there is no
+/// such group conversation.
+pub(crate) async fn apply_group_timer<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv_id: &str,
+    secs: Option<u32>,
+) -> Result<bool, CoreError> {
+    let Some(mut conv) = get_conversation(store, conv_id).await? else {
+        return Ok(false);
+    };
+    if conv.kind != ConversationKind::Group {
+        return Ok(false);
+    }
+    let timer = secs.filter(|s| *s > 0);
+    if conv.expire_timer_s != timer {
+        conv.expire_timer_s = timer;
+        put_conversation(store, &conv).await?;
+    }
+    Ok(true)
 }
 
 /// `r` with an undecodable record ([`CoreError::Decode`]: damaged,
@@ -589,6 +630,11 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// An attachment was queued for auto-keep since the last
     /// [`Self::take_keep_enqueued`].
     keep_enqueued: Cell<bool>,
+    /// Group conversations whose messages carried a revision above the
+    /// stored state's (or that have no state yet), with the highest such
+    /// revision, since the last [`Self::take_revisions_seen`]. In memory
+    /// only; the client refreshes them after the envelopes' commit.
+    revisions_seen: RefCell<Vec<(String, u32)>>,
 }
 
 pub(crate) fn wiped_err() -> CoreError {
@@ -646,6 +692,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             wiped: Cell::new(false),
             last_prune_ms: Cell::new(None),
             keep_enqueued: Cell::new(false),
+            revisions_seen: RefCell::new(vec![]),
         })
     }
 
@@ -723,6 +770,72 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// the last call (the flag is cleared).
     pub(crate) fn take_keep_enqueued(&self) -> bool {
         self.keep_enqueued.replace(false)
+    }
+
+    /// The group conversations to refresh because a message carried a
+    /// higher revision (see `revisions_seen`); the list is cleared. Call
+    /// after the envelopes' commit: no network work runs inside
+    /// [`Self::handle`].
+    pub(crate) fn take_revisions_seen(&self) -> Vec<(String, u32)> {
+        std::mem::take(&mut *self.revisions_seen.borrow_mut())
+    }
+
+    /// [`Self::note_group`] for `dm`'s group, if it has one. Called only
+    /// once the message passed the receive checks (timestamp, target, first
+    /// delivery): a dropped message notes nothing.
+    async fn note_group_of(&self, dm: &sp::DataMessage) -> Result<(), CoreError> {
+        match &dm.group_v2 {
+            Some(ctx) => self.note_group(ctx).await,
+            None => Ok(()),
+        }
+    }
+
+    /// A message of group `ctx` arrived (caller holds the persist lock): an
+    /// unknown group gets its record (key only, so it can be fetched); a
+    /// revision above the stored state's, or any revision without state,
+    /// is noted for [`Self::take_revisions_seen`]. A malformed context or
+    /// an undecodable record is skipped (receiving never fails on it).
+    async fn note_group(&self, ctx: &sp::GroupContextV2) -> Result<(), CoreError> {
+        let Some(key) = ctx
+            .master_key
+            .as_deref()
+            .and_then(|k| <&[u8; 32]>::try_from(k).ok())
+        else {
+            return Ok(());
+        };
+        let id = group_conversation_id(key);
+        let stored = match get_group(&self.store, &id).await {
+            Err(CoreError::Decode(_)) => return Ok(()),
+            r => r?,
+        };
+        let stored_revision = match &stored {
+            None => {
+                put_group(
+                    &self.store,
+                    &GroupInfo {
+                        title: None,
+                        master_key: *key,
+                        state: None,
+                    },
+                )
+                .await?;
+                None
+            }
+            Some(g) => g.state.as_ref().map(|s| s.revision),
+        };
+        drop(stored);
+        let Some(revision) = ctx.revision else {
+            return Ok(());
+        };
+        if stored_revision.is_some_and(|r| revision <= r) {
+            return Ok(());
+        }
+        let mut seen = self.revisions_seen.borrow_mut();
+        match seen.iter_mut().find(|(c, _)| *c == id) {
+            Some((_, r)) => *r = (*r).max(revision),
+            None => seen.push((id, revision)),
+        }
+        Ok(())
     }
 
     /// Test hook: as if an incoming message had queued attachments.
@@ -1237,6 +1350,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             if !self.first_delivery(d, client_ts).await? {
                 return Ok(vec![]);
             }
+            self.note_group_of(&dm).await?;
             let version = dm.expire_timer_version.unwrap_or(0);
             return self
                 .set_expire_timer(&target, dm.expire_timer, version)
@@ -1251,6 +1365,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if !self.first_delivery(d, client_ts).await? {
             return Ok(vec![]);
         }
+        self.note_group_of(&dm).await?;
         let message = Message {
             id: format!("{}.{client_ts}", d.sender),
             conv_id: target.id.clone(),
@@ -1333,6 +1448,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if !self.first_delivery(d, client_ts).await? {
             return Ok(vec![]);
         }
+        self.note_group_of(dm).await?;
         if timer_update {
             let version = dm.expire_timer_version.unwrap_or(0);
             return self

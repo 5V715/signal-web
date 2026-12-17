@@ -1018,6 +1018,7 @@ fn contact_merge_fills_only_empty_fields() {
             &crate::model::encode_group(&GroupInfo {
                 title: Some("Our name".into()),
                 master_key: GROUP_KEY,
+                state: None,
             })
             .unwrap(),
         ),
@@ -1041,6 +1042,39 @@ fn contact_merge_fills_only_empty_fields() {
         .unwrap()
         .unwrap();
     assert_eq!(g.title.as_deref(), Some("Our name"));
+}
+
+#[test]
+fn put_group_preserves_fetched_state_on_import() {
+    // The group was fetched before the archive arrived: the import fills
+    // the archive title and keeps the fetched state (and the server title
+    // still wins).
+    let vault = TestVault::new(Staged::default());
+    let state = crate::testutil::sample_group_state();
+    block_on(
+        vault.store.put_encoded(
+            "group",
+            &group_conversation_id(&GROUP_KEY),
+            &crate::model::encode_group(&GroupInfo {
+                title: None,
+                master_key: GROUP_KEY,
+                state: Some(state.clone()),
+            })
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    block_on(vault.store.flush()).unwrap();
+    run(&vault, &header());
+    let g = block_on(get_group(&vault.store, &group_conversation_id(&GROUP_KEY)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(g.title.as_deref(), Some("Family"));
+    assert_eq!(g.state, Some(state));
+    assert_eq!(
+        crate::names::group_name(&g).as_deref(),
+        Some("Server Secret Title")
+    );
 }
 
 #[test]

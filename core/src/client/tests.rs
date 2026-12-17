@@ -801,6 +801,45 @@ impl Alice {
     /// Encrypt `text` to our device with the keys the client uploaded and
     /// return the server push (`PUT /api/v1/message`).
     async fn message_to(&self, w: &World, phone: &Phone, text: &str, ts: u64) -> Vec<u8> {
+        self.prepare_keys(w, phone);
+        let to = phone.aci.service_id_string();
+        self.sender.send_text(&to, text, ts).await.unwrap();
+        self.pushed(phone, ts)
+    }
+
+    /// [`Self::message_to`] for a text in the group with `key` at `revision`.
+    async fn group_message_to(
+        &self,
+        w: &World,
+        phone: &Phone,
+        key: [u8; 32],
+        revision: u32,
+        ts: u64,
+    ) -> Vec<u8> {
+        self.prepare_keys(w, phone);
+        let content = sp::Content {
+            content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+                body: Some("group hello".into()),
+                timestamp: Some(ts),
+                group_v2: Some(sp::GroupContextV2 {
+                    master_key: Some(key.to_vec()),
+                    revision: Some(revision),
+                    group_change: None,
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let to = phone.aci.service_id_string();
+        self.sender
+            .send_content_for_test(&to, &content, ts)
+            .await
+            .unwrap();
+        self.pushed(phone, ts)
+    }
+
+    /// Our device's pre-keys as the client uploaded them.
+    fn prepare_keys(&self, w: &World, phone: &Phone) {
         let link: Value =
             serde_json::from_slice(&w.requests_to("PUT", "/v1/devices/link")[0].1).unwrap();
         let upload: Value =
@@ -815,8 +854,11 @@ impl Alice {
                 "pqPreKey": upload["pqPreKeys"][0],
             }],
         });
+    }
+
+    /// The server push of the message just sent.
+    fn pushed(&self, phone: &Phone, ts: u64) -> Vec<u8> {
         let to = phone.aci.service_id_string();
-        self.sender.send_text(&to, text, ts).await.unwrap();
         let put = self.net.borrow_mut().put.take().unwrap();
         let m = &put["messages"][0];
         assert_eq!(m["destinationDeviceId"], OUR_DEVICE);
@@ -6728,4 +6770,257 @@ fn keep_cap_stays_exact_after_a_sweep_and_a_reconnect() {
         KeepFailure::CapReached
     );
     pool.run_until(client.lock());
+}
+
+// ---- Group state refresh ----
+
+#[test]
+fn refresh_group_needs_a_known_group_and_server_time() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let r = pool.run_until(client.refresh_group("g:00"));
+    assert!(
+        matches!(&r, Err(CoreError::Protocol(m)) if m == "group state: unknown group"),
+        "{r:?}"
+    );
+    let key = [0x55; 32];
+    let gid = crate::receive::group_conversation_id(&key);
+    let store = client.store().unwrap();
+    let put = |state| {
+        let store = store.clone();
+        async move {
+            crate::receive::put_group(
+                &store,
+                &crate::model::GroupInfo {
+                    title: None,
+                    master_key: key,
+                    state,
+                },
+            )
+            .await
+            .unwrap();
+            store.flush().await.unwrap();
+        }
+    };
+    // No state and no server time yet (not connected): nothing fetched.
+    pool.run_until(put(None));
+    let r = pool.run_until(client.refresh_group(&gid));
+    assert!(
+        matches!(&r, Err(CoreError::Protocol(m)) if m == "group state: no server time"),
+        "{r:?}"
+    );
+    // A stored state without server time counts as fresh.
+    pool.run_until(put(Some(crate::testutil::sample_group_state())));
+    assert_eq!(
+        pool.run_until(client.refresh_group(&gid)).unwrap(),
+        RefreshOutcome::Fresh
+    );
+    assert!(
+        e.world
+            .requests
+            .borrow()
+            .iter()
+            .all(|r| !r.1.starts_with("/v1/certificate/auth/group"))
+    );
+    drop(store);
+    pool.run_until(client.lock());
+    assert!(pool.run_until(client.refresh_group(&gid)).is_err());
+}
+
+#[test]
+fn revision_bump_refreshes_after_commit() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    let alice = pool.run_until(Alice::new());
+    let key = [0x66; 32];
+    let gid = crate::receive::group_conversation_id(&key);
+    let ts = T0 + 10;
+    let env_bytes = pool.run_until(alice.group_message_to(&w, &phone, key, 4, ts));
+    let auth_requests = |w: &World| {
+        w.requests
+            .borrow()
+            .iter()
+            .filter(|r| r.0 == "GET" && r.1.starts_with("/v1/certificate/auth/group?"))
+            .count()
+    };
+    assert_eq!(auth_requests(&w), 0);
+    push_tx
+        .unbounded_send(WebSocketRequestMessage {
+            verb: Some("PUT".into()),
+            path: Some("/api/v1/message".into()),
+            body: Some(env_bytes),
+            headers: vec![format!("X-Signal-Timestamp:{}", T0 + 20)],
+            id: Some(1),
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(w.acks.borrow().contains(&(1, 200)));
+    assert!(
+        events
+            .borrow()
+            .iter()
+            .any(|e| e["type"] == "messageAdded" && e["message"]["convId"] == gid.as_str())
+    );
+    // After the envelope's commit the group (new: key only, revision 4
+    // above "no state") was refreshed: today's credential was asked for.
+    // The fake server answers 404, so nothing is stored.
+    assert_eq!(auth_requests(&w), 1);
+    let reopened = pool
+        .run_until(EncryptedStore::unlock(e.backend.clone(), PASS))
+        .unwrap();
+    let g = pool
+        .run_until(crate::receive::get_group(&reopened, &gid))
+        .unwrap()
+        .unwrap();
+    assert_eq!(g.master_key, key);
+    assert!(g.state.is_none());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn refresh_errors_are_fixed_strings() {
+    for (e, want) in [
+        (CoreError::Storage("locked".into()), "locked"),
+        (CoreError::Protocol("not linked".into()), "not linked"),
+        (
+            CoreError::Protocol("group state unavailable: no PNI".into()),
+            "group state unavailable: no PNI",
+        ),
+        (
+            CoreError::Protocol("group state: no server time".into()),
+            "group state: no server time",
+        ),
+        (
+            CoreError::Network("group state: HTTP 500".into()),
+            "group state: refresh failed",
+        ),
+        (
+            CoreError::Storage("vault said: something".into()),
+            "group state: refresh failed",
+        ),
+        (
+            CoreError::Protocol("group state: endorsement verification failed".into()),
+            "group state: refresh failed",
+        ),
+    ] {
+        assert_eq!(refresh_error_text(&e), want, "{e:?}");
+        assert!(REFRESH_ERRORS.contains(&refresh_error_text(&e)));
+    }
+}
+
+#[test]
+fn concurrent_group_refreshes_share_one_credential_request() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (_push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(
+        client
+            .inner
+            .server_offset_ms
+            .observe(T0 + 1_000, e.clock.now_ms())
+    );
+    let store = client.store().unwrap();
+    let mut gids = vec![];
+    for i in 0..10u8 {
+        let key = [0x70 + i; 32];
+        gids.push(crate::receive::group_conversation_id(&key));
+        pool.run_until(crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: None,
+                master_key: key,
+                state: None,
+            },
+        ))
+        .unwrap();
+    }
+    pool.run_until(store.flush()).unwrap();
+    drop(store);
+    let errors = Rc::new(Cell::new(0));
+    for gid in gids {
+        let (client, errors) = (client.clone(), errors.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                if client.refresh_group(&gid).await.is_err() {
+                    errors.set(errors.get() + 1);
+                }
+            })
+            .unwrap();
+    }
+    pool.run_until_stalled();
+    let auth = w
+        .requests
+        .borrow()
+        .iter()
+        .filter(|r| r.1.starts_with("/v1/certificate/auth/group?"))
+        .count();
+    // One credential fetch for all of them (the fake server refuses it, so
+    // every refresh fails, and none asks again).
+    assert_eq!(auth, 1);
+    assert_eq!(errors.get(), 10);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn capped_runner_keeps_at_most_four_in_flight() {
+    let mut pool = LocalPool::new();
+    let current = Rc::new(Cell::new(0usize));
+    let max = Rc::new(Cell::new(0usize));
+    let started = Rc::new(Cell::new(0usize));
+    let mut releases = vec![];
+    let mut holds = vec![];
+    for _ in 0..10 {
+        let (tx, rx) = futures::channel::oneshot::channel::<()>();
+        releases.push(tx);
+        holds.push(rx);
+    }
+    let done = Rc::new(Cell::new(false));
+    {
+        let (current, max, started, done) =
+            (current.clone(), max.clone(), started.clone(), done.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                run_capped(
+                    futures::stream::iter(holds),
+                    GROUP_REFRESH_CONCURRENCY,
+                    |hold| {
+                        let (current, max, started) =
+                            (current.clone(), max.clone(), started.clone());
+                        async move {
+                            started.set(started.get() + 1);
+                            current.set(current.get() + 1);
+                            max.set(max.get().max(current.get()));
+                            let _ = hold.await;
+                            current.set(current.get() - 1);
+                        }
+                    },
+                )
+                .await;
+                done.set(true);
+            })
+            .unwrap();
+    }
+    pool.run_until_stalled();
+    assert_eq!(GROUP_REFRESH_CONCURRENCY, 4);
+    assert_eq!(started.get(), 4);
+    for (i, tx) in releases.into_iter().enumerate() {
+        tx.send(()).unwrap();
+        pool.run_until_stalled();
+        assert_eq!(started.get(), (i + 5).min(10), "after release {i}");
+        assert!(current.get() <= 4);
+    }
+    assert_eq!(max.get(), 4);
+    assert!(done.get());
 }

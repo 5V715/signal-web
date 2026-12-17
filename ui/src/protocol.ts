@@ -98,6 +98,8 @@ export type RendererAction =
   | { t: "keepAttachment"; msgId: string; index: number }
   | { t: "unkeepAttachment"; msgId: string; index: number }
   | { t: "setAutoKeep"; convId: string; on: boolean }
+  /** A group chat was opened: refresh its group state if stale (once per open). */
+  | { t: "refreshGroup"; convId: string }
   /** Save attachment `index` to a file; the shell does the save, the bytes never reach the renderer. */
   | { t: "saveAttachment"; msgId: string; index: number }
   /** Store a theme choice (chats screen); the shell answers with a "theme" update. */
@@ -299,6 +301,7 @@ export type ShellCommand =
   | { t: "keepAttachment"; msgId: string; index: number }
   | { t: "unkeepAttachment"; msgId: string; index: number }
   | { t: "setAutoKeep"; convId: string; on: boolean }
+  | { t: "refreshGroup"; convId: string }
   | { t: "setTheme"; mode: ThemeMode }
   | { t: "mediaBacklog" }
   | { t: "loadMedia"; days: number; maxBytes: number }
@@ -814,6 +817,11 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       const on = bool(o, "on");
       return convId && on !== null ? { t, convId, on } : null;
     }
+    case "refreshGroup": {
+      if (!exactKeys(o, ["convId"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      return convId ? { t, convId } : null;
+    }
     case "setTheme": {
       const mode = oneOf(o, "mode", THEME_MODES);
       return mode ? { t, mode } : null;
@@ -1006,6 +1014,11 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       const convId = str(o, "convId", LIMITS.id);
       const on = bool(o, "on");
       return convId && on !== null ? { t, convId, on } : null;
+    }
+    case "refreshGroup": {
+      if (!exactKeys(o, ["convId"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      return convId ? { t, convId } : null;
     }
     case "setTheme": {
       const mode = oneOf(o, "mode", THEME_MODES);

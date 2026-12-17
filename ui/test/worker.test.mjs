@@ -32,6 +32,7 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     keepAttachment: async (m, i) => { calls.push(["keepAttachment", m, i]); },
     unkeepAttachment: async (m, i) => { calls.push(["unkeepAttachment", m, i]); },
     setAutoKeep: async (c, on) => { calls.push(["setAutoKeep", c, on]); },
+    refreshGroup: async (c) => { calls.push(["refreshGroup", c]); return "fetched"; },
     theme: "dark",
     getTheme: async () => { calls.push(["getTheme"]); return client.theme; },
     setTheme: async (m) => { calls.push(["setTheme", m]); client.theme = m; },
@@ -943,4 +944,16 @@ test("media_answers_after_lock_are_dropped", async () => {
   finish(JSON.stringify(READY));
   await pending;
   assert.ok(!out.some((e) => e.t === "mediaBacklog"));
+});
+
+test("refresh_group_is_forwarded_and_failures_stay_quiet", async () => {
+  const { core, out, h } = await boot();
+  const n = out.length;
+  await h({ t: "refreshGroup", convId: "g:abc" });
+  assert.deepEqual(core.calls.at(-1), ["refreshGroup", "g:abc"]);
+  assert.equal(out.length, n, "a fetched state arrives as a conversation update");
+  // Best effort: a failure (no server time yet, offline) is not shown.
+  core.client.refreshGroup = async () => { throw new Error("group state: no server time"); };
+  await h({ t: "refreshGroup", convId: "g:abc" });
+  assert.equal(out.length, n);
 });

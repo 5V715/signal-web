@@ -1114,6 +1114,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     st.msgs.clear();
     const c = st.convs.get(id);
     send({ t: "openConversation", id });
+    // A group's state (members, title, timer) is refreshed when stale; once per open.
+    if (c?.kind === "group") send({ t: "refreshGroup", convId: id });
     // Opened by the user, so seen: the core marks it read (with a read sync).
     if (c && c.unread > 0 && visible()) send({ t: "markRead", convId: id });
     if (c) st.convs.set(id, { ...c, unread: 0 });

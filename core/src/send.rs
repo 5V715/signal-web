@@ -65,7 +65,7 @@ const PADDING_BLOCK: usize = 80;
 pub const MAX_READS_PER_SYNC: usize = 100;
 
 /// The server sends unpadded base64; tolerate either.
-const LENIENT_B64: GeneralPurpose = GeneralPurpose::new(
+pub(crate) const LENIENT_B64: GeneralPurpose = GeneralPurpose::new(
     &STANDARD_ALPHABET,
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
@@ -585,6 +585,18 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             }
         }
         Ok(())
+    }
+
+    /// Test hook: deliver any `content` to `sid` as [`Self::send_text`]
+    /// does (a test peer's group messages).
+    #[cfg(test)]
+    pub(crate) async fn send_content_for_test(
+        &self,
+        sid: &str,
+        content: &sp::Content,
+        ts: u64,
+    ) -> Result<(), CoreError> {
+        self.send_to(sid, content, ts, ts, false).await
     }
 
     /// Encrypt `content` for every device of `sid` and deliver it, handling

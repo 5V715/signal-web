@@ -2163,6 +2163,7 @@ fn conversation_title_computed_from_contact_record() {
         let info = GroupInfo {
             title: Some("Book club".into()),
             master_key: mk,
+            state: None,
         };
         put_group(&store, &info).await.unwrap();
         assert_eq!(get_group(&store, &gid).await.unwrap(), Some(info));
@@ -2247,9 +2248,10 @@ fn bad_name_records_fall_back_and_never_block() {
         let g = GroupInfo {
             title: Some("Team".into()),
             master_key: [0x42; 32],
+            state: None,
         };
         let mut gtag2 = crate::model::encode_group(&g).unwrap().to_vec();
-        gtag2[0] = 2;
+        gtag2[0] = 3;
         let bad: [(Vec<u8>, Vec<u8>); 2] = [(vec![0xff; 40], vec![0xff; 40]), (tag2, gtag2)];
         for (i, (contact, group)) in bad.into_iter().enumerate() {
             us.store
@@ -2355,6 +2357,7 @@ fn name_lookup_io_errors_surface() {
             &GroupInfo {
                 title: Some("Team".into()),
                 master_key: [0x42; 32],
+                state: None,
             },
         )
         .await
@@ -2470,6 +2473,7 @@ fn name_records_are_bounded_when_stored() {
         let g = GroupInfo {
             title: Some(long),
             master_key: [9; 32],
+            state: None,
         };
         put_group(&store, &g).await.unwrap();
         let got = get_group(&store, &group_conversation_id(&[9; 32]))
@@ -3197,5 +3201,248 @@ fn group_timer_not_adopted_from_messages() {
             .await
             .unwrap();
         assert!(us.conversation(&other).await.is_none());
+    });
+}
+
+#[test]
+fn put_group_preserves_fetched_state() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let key = [0x31; 32];
+        let gid = group_conversation_id(&key);
+        let fetched = GroupInfo {
+            title: None,
+            master_key: key,
+            state: Some(crate::testutil::sample_group_state()),
+        };
+        put_group(&store, &fetched).await.unwrap();
+        // A write without state (the archive, a received message) keeps it.
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Archive title".into()),
+                master_key: key,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        let got = get_group(&store, &gid).await.unwrap().unwrap();
+        assert_eq!(got.title.as_deref(), Some("Archive title"));
+        assert_eq!(got.state, fetched.state);
+        // A write with state replaces it.
+        let mut newer = crate::testutil::sample_group_state();
+        newer.revision = 9;
+        put_group(
+            &store,
+            &GroupInfo {
+                title: None,
+                master_key: key,
+                state: Some(newer.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        let got = get_group(&store, &gid).await.unwrap().unwrap();
+        assert_eq!(got.state, Some(newer));
+        assert_eq!(got.title, None);
+    });
+}
+
+#[test]
+fn server_title_wins() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let key = [0x32; 32];
+        let gid = group_conversation_id(&key);
+        put_conversation(
+            &store,
+            &Conversation {
+                id: gid.clone(),
+                kind: ConversationKind::Group,
+                title: "Stored".into(),
+                last_ts: 1,
+                unread: 0,
+                auto_keep: false,
+                expire_timer_s: None,
+                expire_timer_version: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let title = |store: Rc<EncryptedStore<MemoryBackend>>| async move {
+            list_titled_conversations(&store).await.unwrap()[0]
+                .title
+                .clone()
+        };
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Archive".into()),
+                master_key: key,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(title(store.clone()).await, "Archive");
+        // Fetched with a server title: it wins.
+        let mut state = crate::testutil::sample_group_state();
+        state.server_title = Some("Server".into());
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Archive".into()),
+                master_key: key,
+                state: Some(state.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(title(store.clone()).await, "Server");
+        // A later archive title does not replace it.
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Sync".into()),
+                master_key: key,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(title(store.clone()).await, "Server");
+        // Fetched without a server title: the archive title stays.
+        state.server_title = None;
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Archive".into()),
+                master_key: key,
+                state: Some(state),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(title(store.clone()).await, "Archive");
+    });
+}
+
+/// `c` as a message of the group with `key` at `revision`.
+fn in_group(mut c: sp::Content, key: [u8; 32], revision: u32) -> sp::Content {
+    if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+        dm.group_v2 = Some(sp::GroupContextV2 {
+            master_key: Some(key.to_vec()),
+            revision: Some(revision),
+            group_change: None,
+        });
+    }
+    c
+}
+
+#[test]
+fn revision_bump_scheduled_after_commit() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let key = [0x33; 32];
+        let gid = group_conversation_id(&key);
+        assert!(rx.take_revisions_seen().is_empty());
+
+        // An unknown group: its record is created (key only) and the
+        // revision noted; nothing is fetched inside `handle`.
+        rx.handle(
+            &send(&a, &us, &in_group(text("a", T0), key, 3), T0).await,
+            T0,
+        )
+        .await
+        .unwrap();
+        let g = get_group(&us.store, &gid).await.unwrap().unwrap();
+        assert_eq!((g.title.as_deref(), g.state.is_none()), (None, true));
+        assert_eq!(g.master_key, key);
+        assert_eq!(rx.take_revisions_seen(), vec![(gid.clone(), 3)]);
+        // Drained.
+        assert!(rx.take_revisions_seen().is_empty());
+
+        // With fetched state at revision 7: lower or equal revisions are
+        // not noted, a higher one is (once per conversation, the highest).
+        let mut state = crate::testutil::sample_group_state();
+        state.revision = 7;
+        put_group(
+            &us.store,
+            &GroupInfo {
+                title: Some("Kept".into()),
+                master_key: key,
+                state: Some(state.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        for (i, rev) in [5u32, 7].into_iter().enumerate() {
+            let t = T0 + 1 + i as u64;
+            rx.handle(
+                &send(&a, &us, &in_group(text("b", t), key, rev), t).await,
+                t,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(rx.take_revisions_seen().is_empty());
+        for (i, rev) in [8u32, 9, 8].into_iter().enumerate() {
+            let t = T0 + 10 + i as u64;
+            rx.handle(
+                &send(&a, &us, &in_group(text("c", t), key, rev), t).await,
+                t,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(rx.take_revisions_seen(), vec![(gid.clone(), 9)]);
+        // The stored record (title, state) is untouched by receiving.
+        let g = get_group(&us.store, &gid).await.unwrap().unwrap();
+        assert_eq!(g.title.as_deref(), Some("Kept"));
+        assert_eq!(g.state, Some(state));
+
+        // Group changes without a body (timer updates) count too.
+        let t = T0 + 20;
+        rx.handle(
+            &send(&a, &us, &in_group(timer_update(t, 60), key, 12), t).await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.take_revisions_seen(), vec![(gid, 12)]);
+    });
+}
+
+#[test]
+fn dropped_group_message_notes_nothing() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let key = [0x34; 32];
+        let gid = group_conversation_id(&key);
+        // A timer update whose timestamps do not match is dropped: no
+        // record, no revision note.
+        let t = T0 + 5;
+        rx.handle(
+            &send(&a, &us, &in_group(timer_update(t + 1, 60), key, 3), t).await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert!(get_group(&us.store, &gid).await.unwrap().is_none());
+        assert!(rx.take_revisions_seen().is_empty());
+        // A redelivered (duplicate) message notes nothing either.
+        let t = T0 + 6;
+        let env = send(&a, &us, &in_group(text("x", t), key, 4), t).await;
+        rx.handle(&env, t).await.unwrap();
+        assert_eq!(rx.take_revisions_seen(), vec![(gid.clone(), 4)]);
+        rx.handle(&env, t).await.unwrap();
+        assert!(rx.take_revisions_seen().is_empty());
     });
 }

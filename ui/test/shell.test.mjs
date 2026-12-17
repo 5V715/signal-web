@@ -382,6 +382,41 @@ test("send_to_a_group_is_dropped_in_m1", async () => {
   assert.deepEqual(w.sent, [{ t: "openConversation", convId: "g:abc" }]);
 });
 
+test("refresh_group_is_forwarded_once_per_open_group", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "conversations", items: [
+    { id: "g:abc", kind: "group", title: "Team", lastTs: 1, unread: 0, autoKeep: false },
+    { id: "c", kind: "direct", title: "Lena", lastTs: 2, unread: 0, autoKeep: false },
+  ] });
+  // Not open, unknown, a direct chat, malformed: dropped.
+  r.act({ t: "refreshGroup", convId: "g:abc" });
+  r.act({ t: "refreshGroup", convId: "g:zzz" });
+  r.act({ t: "openConversation", id: "c" });
+  r.act({ t: "refreshGroup", convId: "c" });
+  r.act({ t: "openConversation", id: "g:abc" });
+  r.act({ t: "refreshGroup", convId: "g:abc", extra: 1 });
+  r.act({ t: "refreshGroup", convId: "g:abc" });
+  // Once per open: a repeat is dropped until the group is opened again.
+  r.act({ t: "refreshGroup", convId: "g:abc" });
+  assert.deepEqual(w.sent, [
+    { t: "openConversation", convId: "c" }, { t: "openConversation", convId: "g:abc" },
+    { t: "refreshGroup", convId: "g:abc" },
+  ]);
+  w.sent.length = 0;
+  r.act({ t: "openConversation", id: "g:abc" });
+  r.act({ t: "refreshGroup", convId: "g:abc" });
+  assert.deepEqual(w.sent, [{ t: "openConversation", convId: "g:abc" }, { t: "refreshGroup", convId: "g:abc" }]);
+  // Not after a lock.
+  w.sent.length = 0;
+  w.emit({ t: "state", state: "pair" });
+  env.renderers.at(-1).act({ t: "refreshGroup", convId: "g:abc" });
+  assert.deepEqual(w.sent, []);
+});
+
 test("disconnect_returns_to_pair_screen_and_clears_state_in_the_shell", async () => {
   const env = fakeEnv();
   await S.startShell(env);
