@@ -65,7 +65,7 @@ const PADDING_BLOCK: usize = 80;
 pub const MAX_READS_PER_SYNC: usize = 100;
 
 /// The server sends unpadded base64; tolerate either.
-const LENIENT_B64: GeneralPurpose = GeneralPurpose::new(
+pub(crate) const LENIENT_B64: GeneralPurpose = GeneralPurpose::new(
     &STANDARD_ALPHABET,
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );

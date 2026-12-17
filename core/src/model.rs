@@ -34,6 +34,7 @@
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
+//! | [`GroupAuthRecord`] (namespace `groupauth`, key `current`) | `V1` (verified credentials: redemption day secs + credential response bytes) | none (unknown versions are errors; the credentials are refetched) |
 //! | `HistoryMarker` (`import/requested`) | `V3`: the byte 3, the window (days u32 BE, 0 = everything) at link time; + wait start (server ms, u64 BE) once the wait starts | `V2` (the byte 2 + wait start), `V1` (the byte 1), both window everything; anything else (also a window that is no preset) reads as `Corrupt` and is cleared with the stale key |
 //! | [`MediaEntry`](crate::media::MediaEntry) (namespace `media`, key = attachment id) | `V1` (`upload_ts`, `size`, `available`) | none (no M1 layout; unknown versions are errors) |
 //! | `BackfillMarker` (`media/_backfilled`, [`crate::media`]) | `V1` (the byte 1) | none; anything else counts as "not backfilled" (the backfill is idempotent and runs again) |
@@ -495,8 +496,8 @@ pub(crate) fn encode_tagged<T: Serialize>(
 /// tests).
 mod persist {
     use super::{
-        AttachmentRef, ContactNames, Conversation, ConversationKind, GroupInfo, Integrity, Message,
-        MessageStatus, key64,
+        AttachmentRef, ContactNames, Conversation, ConversationKind, GroupAuthEntry, GroupInfo,
+        Integrity, Message, MessageStatus, key64,
     };
     use serde::{Deserialize, Serialize};
 
@@ -661,6 +662,21 @@ mod persist {
                 profile_family: c.profile_family.as_deref(),
                 e164: c.e164.as_deref(),
                 profile_key: c.profile_key.as_ref(),
+            }
+        }
+    }
+
+    #[derive(Serialize)]
+    pub struct GroupAuthEntryV1<'a> {
+        redemption_day_secs: u64,
+        credential: &'a [u8],
+    }
+
+    impl<'a> From<&'a GroupAuthEntry> for GroupAuthEntryV1<'a> {
+        fn from(e: &'a GroupAuthEntry) -> Self {
+            Self {
+                redemption_day_secs: e.redemption_day_secs,
+                credential: &e.credential,
             }
         }
     }
@@ -1170,6 +1186,101 @@ impl ReadSyncQueue {
     /// Remove every entry in `sent`.
     pub fn remove(&mut self, sent: &[ReadSyncEntry]) {
         self.entries.retain(|e| !sent.contains(e));
+    }
+}
+
+/// Most group auth credentials a [`GroupAuthRecord`] holds: one per day of
+/// the requested range (today .. today + 6 days).
+pub const MAX_GROUP_AUTH_ENTRIES: usize = 7;
+/// Longest stored group auth credential response (a Zkc
+/// `AuthCredentialWithPniResponse` is a few hundred bytes).
+pub const MAX_GROUP_AUTH_CREDENTIAL: usize = 2048;
+/// Seconds per UTC day: redemption times are day-aligned.
+pub const SECONDS_PER_DAY: u64 = 86_400;
+
+/// One verified group auth credential (`GroupAuthRecord`): its redemption
+/// day (epoch seconds, UTC-day aligned) and the serialized
+/// `AuthCredentialWithPniResponse` it came as. The bytes are zeroized on
+/// drop and redacted in `Debug`; no `Serialize` (only
+/// [`GroupAuthRecord::encode`]).
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct GroupAuthEntry {
+    pub redemption_day_secs: u64,
+    pub credential: Vec<u8>,
+}
+
+impl Drop for GroupAuthEntry {
+    fn drop(&mut self) {
+        self.credential.zeroize();
+    }
+}
+
+impl fmt::Debug for GroupAuthEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupAuthEntry")
+            .field("redemption_day_secs", &self.redemption_day_secs)
+            .field("credential", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The verified group auth credentials (namespace `groupauth`, key
+/// `current`), by ascending redemption day. `V1` is postcard discriminant 1
+/// followed by the entry list. There is no M1 layout: any other first
+/// byte, an unknown version, trailing bytes, more than
+/// [`MAX_GROUP_AUTH_ENTRIES`] entries, days that are not UTC-day aligned or
+/// not strictly ascending, and empty or longer than
+/// [`MAX_GROUP_AUTH_CREDENTIAL`] credentials are errors.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupAuthRecord {
+    pub entries: Vec<GroupAuthEntry>,
+}
+
+impl GroupAuthRecord {
+    const WHAT: &str = "group auth";
+
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if !self.in_bounds() {
+            return Err(CoreError::Storage(format!(
+                "{} record: out of bounds",
+                Self::WHAT
+            )));
+        }
+        let v: Vec<persist::GroupAuthEntryV1<'_>> = self.entries.iter().map(Into::into).collect();
+        encode_tagged(Self::WHAT, V1, &v)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let entries: Vec<GroupAuthEntry> = match record_layout(bytes) {
+            Layout::Version(V1) => exact(Self::WHAT, &bytes[1..])?,
+            Layout::Version(tag) => return Err(unknown_version(Self::WHAT, tag)),
+            Layout::M1 => return Err(record_err(Self::WHAT, "not a versioned record")),
+        };
+        let r = Self { entries };
+        if !r.in_bounds() {
+            return Err(record_err(Self::WHAT, "out of bounds"));
+        }
+        Ok(r)
+    }
+
+    fn in_bounds(&self) -> bool {
+        self.entries.len() <= MAX_GROUP_AUTH_ENTRIES
+            && self.entries.iter().all(|e| {
+                e.redemption_day_secs % SECONDS_PER_DAY == 0
+                    && !e.credential.is_empty()
+                    && e.credential.len() <= MAX_GROUP_AUTH_CREDENTIAL
+            })
+            && self
+                .entries
+                .windows(2)
+                .all(|w| w[0].redemption_day_secs < w[1].redemption_day_secs)
+    }
+
+    /// The entry for the UTC day starting at `day_secs`, if any.
+    pub fn for_day(&self, day_secs: u64) -> Option<&GroupAuthEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.redemption_day_secs == day_secs)
     }
 }
 
