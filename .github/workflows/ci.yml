@@ -78,6 +78,7 @@ jobs:
             # Includes vault-client (feature wasm) and vault-proto from the pinned rev.
             cargo check --locked -p signal-web-core --target wasm32-unknown-unknown
             wasm-pack build core --target web --release
+            echo "wasm-size: $(stat -c %s core/pkg/signal_web_core_bg.wasm)"
             # Real release bundle with a throwaway key: layout, import graph
             # (incl. wasm-bindgen snippets/), signed headers, sign + verify.
             mkdir -p "$RUNNER_TEMP/k"
