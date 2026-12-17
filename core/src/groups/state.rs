@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Decoded group state (fact sheet §2.3, §2.6.3–2.6.8).
+//!
+//! [`decode`] turns the `Group` of a `GET /v2/groups` answer into a
+//! [`GroupState`] with the group's own secret params:
+//!
+//! - Full members (`Group.members`) are decrypted with `decrypt_service_id`;
+//!   a member that does not decrypt, is not an ACI, appears twice or has a
+//!   role other than DEFAULT/ADMINISTRATOR (§2.6.4) rejects the whole state.
+//!   Invited members (`membersPendingProfileKey`) are decrypted the same way
+//!   (a failure rejects too) but only decide whether *we* are pending.
+//! - Title and disappearing timer are `decrypt_blob_with_padding` →
+//!   `GroupAttributeBlob`. Absent, undecryptable or wrong-variant blobs are
+//!   `None` (as Desktop, §2.6.5: the server could omit them anyway).
+//! - `Group.publicKey`, when set, must equal our group public params.
+//! - Endorsements (`group_send_endorsements_response`) are verified with
+//!   `receive_with_service_ids_single_threaded` over the full members in
+//!   member order (ourselves included), at the caller's server time. A
+//!   failed check (bad signature, other member set, expiry out of range)
+//!   rejects the whole state: unverified endorsements are never used. Only
+//!   the compressed serialized endorsements are kept, in [`Zeroizing`]
+//!   buffers, our own entry excluded. An absent response is `None`.
+//!
+//! Errors are fixed strings: no ids, titles, keys or response bytes. The
+//! `Debug` of every type here redacts member ids, the title and the
+//! endorsements.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use libsignal_core::{Aci, ServiceId};
+use prost::Message;
+use zeroize::Zeroizing;
+use zkgroup::groups::{GroupSecretParams, GroupSendEndorsementsResponse, UuidCiphertext};
+use zkgroup::{ServerPublicParams, Timestamp};
+
+use crate::CoreError;
+use crate::provision::proto;
+
+/// Our standing in a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MembershipStatus {
+    /// A full member (an administrator or not).
+    Member { admin: bool },
+    /// Invited (pending profile key): the state is readable, sending is not
+    /// possible yet.
+    Pending,
+    /// Removed, requesting to join, or never a member (the server answers
+    /// 403 to all of them, §2.6.3).
+    #[default]
+    NotMember,
+}
+
+/// A full member of a group.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GroupMember {
+    pub aci: Aci,
+    pub admin: bool,
+}
+
+impl fmt::Debug for GroupMember {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupMember")
+            .field("aci", &"<redacted>")
+            .field("admin", &self.admin)
+            .finish()
+    }
+}
+
+/// Verified group send endorsements of one response.
+pub struct Endorsements {
+    /// When all of them expire (server-issued, day-aligned; seconds).
+    pub expiration_secs: u64,
+    /// Every full member but ourselves, in member order, with its
+    /// serialized compressed `GroupSendEndorsement`.
+    pub per_member: Vec<(Aci, Zeroizing<Vec<u8>>)>,
+}
+
+impl fmt::Debug for Endorsements {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Endorsements")
+            .field("expiration_secs", &self.expiration_secs)
+            .field(
+                "per_member",
+                &format_args!("<{} redacted>", self.per_member.len()),
+            )
+            .finish()
+    }
+}
+
+/// A group's state as fetched from the storage service.
+#[derive(Default)]
+pub struct GroupState {
+    /// `Group.version`.
+    pub revision: u32,
+    pub title: Option<String>,
+    /// Disappearing-messages timer in seconds; `None` when off.
+    pub timer_secs: Option<u32>,
+    pub announcements_only: bool,
+    pub terminated: bool,
+    /// Full members, in the server's order.
+    pub members: Vec<GroupMember>,
+    pub our_status: MembershipStatus,
+    pub endorsements: Option<Endorsements>,
+}
+
+impl fmt::Debug for GroupState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupState")
+            .field("revision", &self.revision)
+            .field("title", &self.title.as_ref().map(|_| "<redacted>"))
+            .field("timer_secs", &self.timer_secs)
+            .field("announcements_only", &self.announcements_only)
+            .field("terminated", &self.terminated)
+            .field(
+                "members",
+                &format_args!("<{} redacted>", self.members.len()),
+            )
+            .field("our_status", &self.our_status)
+            .field("endorsements", &self.endorsements)
+            .finish()
+    }
+}
+
+fn perr(msg: &str) -> CoreError {
+    CoreError::Protocol(format!("group state: {msg}"))
+}
+
+/// Decrypt one serialized `UuidCiphertext` of this group.
+fn decrypt_member(secret: &GroupSecretParams, user_id: &[u8]) -> Result<ServiceId, CoreError> {
+    let ct: UuidCiphertext =
+        zkgroup::deserialize(user_id).map_err(|_| perr("undecryptable member"))?;
+    secret
+        .decrypt_service_id(ct)
+        .map_err(|_| perr("undecryptable member"))
+}
+
+/// The content of an encrypted `GroupAttributeBlob`, or `None` when absent
+/// or undecryptable. The plaintext lives only in a zeroized buffer.
+fn attribute(
+    secret: &GroupSecretParams,
+    blob: &[u8],
+) -> Option<proto::group_attribute_blob::Content> {
+    if blob.is_empty() {
+        return None;
+    }
+    let plain = Zeroizing::new(secret.decrypt_blob_with_padding(blob).ok()?);
+    proto::GroupAttributeBlob::decode(&plain[..]).ok()?.content
+}
+
+/// Decode `group` (see the module docs). `endorsements` is the raw
+/// `group_send_endorsements_response` (empty = absent), verified against
+/// `server` at `now_secs` (server time).
+pub(crate) fn decode(
+    group: proto::Group,
+    endorsements: &[u8],
+    secret: &GroupSecretParams,
+    server: &ServerPublicParams,
+    now_secs: u64,
+    our_aci: Aci,
+) -> Result<GroupState, CoreError> {
+    if !group.public_key.is_empty()
+        && group.public_key != zkgroup::serialize(&secret.get_public_params())
+    {
+        return Err(perr("group key mismatch"));
+    }
+
+    let mut seen = HashSet::with_capacity(group.members.len());
+    let mut members = Vec::with_capacity(group.members.len());
+    for m in &group.members {
+        let ServiceId::Aci(aci) = decrypt_member(secret, &m.user_id)? else {
+            return Err(perr("member is not an ACI"));
+        };
+        let admin = match proto::member::Role::try_from(m.role) {
+            Ok(proto::member::Role::Default) => false,
+            Ok(proto::member::Role::Administrator) => true,
+            _ => return Err(perr("unknown member role")),
+        };
+        if !seen.insert(aci) {
+            return Err(perr("duplicate member"));
+        }
+        members.push(GroupMember { aci, admin });
+    }
+    drop(seen);
+
+    let ours = ServiceId::from(our_aci);
+    let mut pending = false;
+    for p in &group.members_pending_profile_key {
+        let m = p.member.as_ref().ok_or_else(|| perr("malformed invite"))?;
+        if decrypt_member(secret, &m.user_id)? == ours {
+            pending = true;
+        }
+    }
+
+    let our_status = match members.iter().find(|m| m.aci == our_aci) {
+        Some(m) => MembershipStatus::Member { admin: m.admin },
+        None if pending => MembershipStatus::Pending,
+        None => MembershipStatus::NotMember,
+    };
+
+    let title = match attribute(secret, &group.title) {
+        Some(proto::group_attribute_blob::Content::Title(t)) if !t.is_empty() => Some(t),
+        _ => None,
+    };
+    let timer_secs = match attribute(secret, &group.disappearing_messages_timer) {
+        Some(proto::group_attribute_blob::Content::DisappearingMessagesDuration(d)) if d > 0 => {
+            Some(d)
+        }
+        _ => None,
+    };
+
+    let endorsements = if endorsements.is_empty() {
+        None
+    } else {
+        Some(receive_endorsements(
+            endorsements,
+            &members,
+            secret,
+            server,
+            now_secs,
+            our_aci,
+        )?)
+    };
+
+    Ok(GroupState {
+        revision: group.version,
+        title,
+        timer_secs,
+        announcements_only: group.announcements_only,
+        terminated: group.terminated,
+        members,
+        our_status,
+        endorsements,
+    })
+}
+
+/// Verify a serialized `GroupSendEndorsementsResponse` for `members` (in
+/// order, ourselves included) and keep everyone's but ours.
+fn receive_endorsements(
+    bytes: &[u8],
+    members: &[GroupMember],
+    secret: &GroupSecretParams,
+    server: &ServerPublicParams,
+    now_secs: u64,
+    our_aci: Aci,
+) -> Result<Endorsements, CoreError> {
+    let resp: GroupSendEndorsementsResponse =
+        zkgroup::deserialize(bytes).map_err(|_| perr("malformed endorsements"))?;
+    let expiration_secs = resp.expiration().epoch_seconds();
+    // Single-threaded: wasm has no threads; one code path on all targets.
+    let received = resp
+        .receive_with_service_ids_single_threaded(
+            members.iter().map(|m| ServiceId::from(m.aci)),
+            Timestamp::from_epoch_seconds(now_secs),
+            secret,
+            server,
+        )
+        .map_err(|_| perr("endorsement verification failed"))?;
+    if received.len() != members.len() {
+        return Err(perr("endorsement verification failed"));
+    }
+    let per_member = members
+        .iter()
+        .zip(&received)
+        .filter(|(m, _)| m.aci != our_aci)
+        .map(|(m, r)| (m.aci, Zeroizing::new(zkgroup::serialize(&r.compressed))))
+        .collect();
+    Ok(Endorsements {
+        expiration_secs,
+        per_member,
+    })
+}
