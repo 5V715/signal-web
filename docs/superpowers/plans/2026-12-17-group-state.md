@@ -25,7 +25,7 @@
 
 ## Review Focus
 
-1. Removed from a group (403 from `GET /v2/groups`): state stored as `Removed`, chat still readable, no retry storm (next try only on the next trigger).
+1. Removed from a group or only requesting (403 from `GET /v2/groups`): state stored as `NotMember`, chat still readable, no retry storm (next try only on the next trigger).
 2. Account without a PNI: credential receive impossible → group state "unavailable" error, nothing stored, no crash, receiving unaffected.
 3. A history import (or receive path) writing a `GroupInfo` after state was fetched must not wipe the fetched state (members, revision, endorsements, server title).
 4. An endorsement response that fails verification, or a member list that fails to decrypt: whole fetch rejected, previous state kept.
@@ -89,21 +89,21 @@
 **Interfaces:**
 - Consumes: `credential_for_today`, `server_public_params()`.
 - Produces:
-  - `groups::state::GroupState { revision: u32, title: Option<String>, timer_secs: Option<u32>, announcements_only: bool, members: Vec<GroupMember>, our_status: MembershipStatus, endorsements: Option<Endorsements> }` (the `Debug` redacts members, title and endorsements).
+  - `groups::state::GroupState { revision: u32, title: Option<String>, timer_secs: Option<u32>, announcements_only: bool, terminated: bool, members: Vec<GroupMember>, our_status: MembershipStatus, endorsements: Option<Endorsements> }` (the `Debug` redacts members, title and endorsements).
   - `GroupMember { aci: Aci, admin: bool }` (full members only).
-  - `MembershipStatus { Member { admin: bool }, Pending, Requesting, Removed }`.
+  - `MembershipStatus { Member { admin: bool }, Pending, NotMember }` (ruling after Task 1: the server answers 403 both to removed members and to requesters, so they are one status).
   - `Endorsements { expiration_secs: u64, per_member: Vec<(Aci, Vec<u8>)> }`, with each serialized `GroupSendEndorsement` (compressed) and our own entry excluded.
-  - `groups::fetch::fetch_group<F: TransportFactory, C: Clock>(factory, clock, master_key: &[u8; 32], credential: &AuthCredentialWithPni, now_secs: u64, our_aci: Aci) -> Result<GroupState, CoreError>`. It sends Basic auth `hex(groupPublicParams):hex(presentation)` (spec §2.3). 403 → `Ok(GroupState{ our_status: Removed, .. default })`. Any other non-200 → `CoreError::Network`. A body over 2 MiB → error.
+  - `groups::fetch::fetch_group<F: TransportFactory, C: Clock>(factory, clock, master_key: &[u8; 32], credential: &AuthCredentialWithPni, now_secs: u64, our_aci: Aci) -> Result<GroupState, CoreError>`. It sends Basic auth `hex(groupPublicParams):hex(presentation)` (spec §2.3). 403 → `Ok(GroupState{ our_status: NotMember, .. default })`. Any other non-200 → `CoreError::Network`. A body over 2 MiB → error.
   - Decode rules:
     - Title and timer come from `decrypt_blob_with_padding` → `GroupAttributeBlob`.
     - Members come from `decrypt_service_id` (a member that fails to decrypt rejects the whole state).
-    - Our status: in `members` → Member, in `membersPendingProfileKey` → Pending, in `membersPendingAdminApproval` → Requesting.
+    - Our status: in `members` → Member, in `membersPendingProfileKey` → Pending (the server returns 200 without endorsements). `Group.terminated` (field 14) → `terminated`.
     - Endorsements: `GroupSendEndorsementsResponse::receive_with_service_ids` over the full members in member order. If verification fails, the whole fetch fails. If the response is absent, `None`.
 
 - [ ] **Step 1: Tests**, with a fake transport serving a `GroupResponse` built by a test server (`ServerSecretParams`, `GroupSecretParams` encryption, `GroupSendEndorsementsResponse::issue`):
   - `decodes_members_title_timer_revision`.
-  - `our_status_member_pending_requesting`: 3 fixtures.
-  - `forbidden_is_removed` (403).
+  - `our_status_member_and_pending`: 2 fixtures, plus `terminated_flag_decoded`.
+  - `forbidden_is_not_member` (403).
   - `bad_endorsements_reject_whole_fetch`.
   - `undecryptable_member_rejects`.
   - `oversized_body_rejected`.
@@ -124,7 +124,7 @@
 **Interfaces:**
 - Consumes: Tasks 2–3.
 - Produces:
-  - **The V2 record:** `GroupInfo { title, master_key, state: Option<StoredGroupState> }` (V2). `StoredGroupState { revision, server_title: Option<String>, timer_secs, announcements_only, members: Vec<(Aci, bool)>, our_status, endorsements: Option<Endorsements>, fetched_at_secs: u64, timer_revision: u32 }`. V1 decodes as `state: None`.
+  - **The V2 record:** `GroupInfo { title, master_key, state: Option<StoredGroupState> }` (V2). `StoredGroupState { revision, server_title: Option<String>, timer_secs, announcements_only, terminated, members: Vec<(Aci, bool)>, our_status, endorsements: Option<Endorsements>, fetched_at_secs: u64, timer_revision: u32 }`. V1 decodes as `state: None`.
   - **Preserving writes:** `put_group(store, g)` keeps an existing stored `state` when `g.state` is `None` (preserving write; Review Focus 3).
   - **Title rule:** the display title is `state.server_title` when the state exists, else `title`.
   - **Refresh:** `groups::refresh::GroupRefresher::refresh(&self, conv_id: &str, reason: RefreshReason) -> Result<RefreshOutcome, CoreError>`, with `RefreshReason { Opened, RevisionSeen(u32), BeforeSend }` and `RefreshOutcome { Fetched, Fresh, Joined /* awaited an in-flight fetch */ }`.
@@ -149,7 +149,7 @@
   - `revision_seen_lower_does_not_fetch`.
   - `concurrent_refresh_single_fetch` (Review Focus 5).
   - `failed_fetch_keeps_state`.
-  - `removed_stored_and_chat_readable` (Review Focus 1).
+  - `not_member_stored_and_chat_readable` (Review Focus 1).
   - `no_pni_unavailable_nothing_stored` (Review Focus 2).
   - `revision_bump_scheduled_after_commit`.
   - UI: the protocol parser accepts and rejects `refreshGroup`, and opening a group chat sends it once.

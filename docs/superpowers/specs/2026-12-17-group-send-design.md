@@ -116,11 +116,11 @@ still to write up and check against the server:
   (already on the 0.2.0 list).
 - **C3. States where sending is impossible**, enforced in core and shown in the UI in place
   of the composer:
-  - removed from the group (fetch answers 403): "You're no longer in this group." The
-    chat stays readable.
+  - not a member (fetch answers 403; per signal-facts §2.6 that covers both removed
+    members and requesters): "You're not a member of this group." The chat stays readable.
   - announcement-only group and we are not an admin: "Only admins can send messages."
   - pending (invited, not joined): "Accept the invite on your phone to send messages."
-  - requesting to join: "Waiting for an admin to approve you."
+  - the group was ended by an admin (`Group.terminated`): "This group has ended."
   The core rejects a send in any of these states without contacting the server.
 
 ## Approaches considered
