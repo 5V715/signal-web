@@ -79,8 +79,12 @@ rustls-pki-types = { version = "1", features = ["web"] }
 
 [dev-dependencies]
 futures = { version = "0.3", features = ["executor"] }
-rcgen = "0.14"
 rand09 = { package = "rand", version = "0.9" }
+
+# Native-only test dependencies (servers, sockets, tokio): kept off wasm32 so the
+# browser test (tests/wasm_zkgroup.rs) builds for wasm32-unknown-unknown.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rcgen = "0.14"
 # Test vectors for the history-archive key derivation (libsignal's own BackupKey).
 libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.1" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -94,6 +98,12 @@ vault-container.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+
+# The browser test (tests/wasm_zkgroup.rs): headless Chrome via
+# wasm-bindgen-test-runner. Exactly the version paired with wasm-bindgen 0.2.130
+# (it pins wasm-bindgen, js-sys and wasm-bindgen-futures with `=`).
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "=0.3.80"
 
 # Rust >= 1.87 emits bulk-memory/sign-ext/nontrapping-fptoint/reference-types by
 # default; wasm-pack's bundled wasm-opt may predate some of them, so it is not

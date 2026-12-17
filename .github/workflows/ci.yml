@@ -78,6 +78,8 @@ jobs:
             # Includes vault-client (feature wasm) and vault-proto from the pinned rev.
             cargo check --locked -p signal-web-core --target wasm32-unknown-unknown
             wasm-pack build core --target web --release
+            # Release wasm size (uncompressed), compared by hand across commits.
+            echo "wasm-size: $(stat -c %s core/pkg/signal_web_core_bg.wasm)"
             # Real release bundle with a throwaway key: layout, import graph
             # (incl. wasm-bindgen snippets/), signed headers, sign + verify.
             mkdir -p "$RUNNER_TEMP/k"
@@ -94,6 +96,26 @@ jobs:
             find "$RUNNER_TEMP/dist" -type f | sort
             BUNDLE_E2E=1 node --test 'scripts/test/*.test.mjs'
           } 2>&1 | tee logs/wasm.log
+      # core/tests/wasm_zkgroup.rs in headless Chrome: zkgroup (group secret
+      # params, auth credential presentation, group send endorsements) on
+      # wasm32. Plain `cargo test` with wasm-bindgen-test-runner (installed
+      # above with the pinned wasm-bindgen-cli) rather than `wasm-pack test`,
+      # which would also build the lib's unit tests (native-only) for wasm32.
+      # The runner image's own Chrome and chromedriver; nothing is downloaded.
+      - name: zkgroup in browser
+        shell: bash
+        run: |
+          set -eo pipefail
+          {
+            set -ex
+            test -x "$CHROMEWEBDRIVER/chromedriver"
+            "$CHROMEWEBDRIVER/chromedriver" --version
+            google-chrome --version
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+              CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" \
+              WASM_BINDGEN_TEST_TIMEOUT=300 \
+              cargo test --locked --release -p signal-web-core --target wasm32-unknown-unknown --test wasm_zkgroup
+          } 2>&1 | tee -a logs/wasm.log
       - name: stage the signed bundle and its public key (never the private key)
         shell: bash
         run: |
