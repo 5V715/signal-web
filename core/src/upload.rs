@@ -813,7 +813,7 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
     /// or the end of its stream) with nothing received fails the request
     /// at once (a browser keeps `bufferedAmount` after a close, so the
     /// buffer alone would only look stalled). `cancel` is polled each
-    /// step; a buffer that does not shrink for [`IDLE_TIMEOUT_MS`] fails
+    /// step; a buffer that does not shrink for [`IDLE_TIMEOUT_MS`] (local clock) fails
     /// the request (retried like a lost connection).
     async fn drain<T: Transport>(
         &self,
@@ -823,7 +823,9 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
         end: u64,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, Fail> {
         let mut left = transport.buffered();
-        let mut stalled = 0u64;
+        // When the buffer last shrank, on the uploader's local clock (a
+        // clamped timer may sleep far longer than a step).
+        let mut moved_at = self.clock.now_ms();
         loop {
             // Anything already received comes first.
             while let Some(r) = transport.recv().now_or_never() {
@@ -839,7 +841,7 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
                 return Ok(None);
             }
             self.cancelled()?;
-            if stalled >= IDLE_TIMEOUT_MS {
+            if self.clock.now_ms().saturating_sub(moved_at) >= IDLE_TIMEOUT_MS {
                 return Err(Fail::Retry);
             }
             {
@@ -857,11 +859,9 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
                 }
             }
             let now = transport.buffered();
-            stalled = if now < left {
-                0
-            } else {
-                stalled + DRAIN_STEP_MS
-            };
+            if now < left {
+                moved_at = self.clock.now_ms();
+            }
             left = now;
         }
     }

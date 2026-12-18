@@ -824,6 +824,22 @@ fn run_upload_on(
     cancel_after_ms: Option<u64>,
     rate: Option<u64>,
 ) -> Run {
+    run_upload_clamped(form, ct, chunk, setup, cancel_at, cancel_after_ms, rate, 0)
+}
+
+/// [`run_upload_on`] with a clock whose every sleep lasts at least
+/// `min_sleep_ms` (a clamped browser timer).
+#[allow(clippy::too_many_arguments)]
+fn run_upload_clamped(
+    form: &UploadForm,
+    ct: &[u8],
+    chunk: usize,
+    setup: impl FnOnce(&mut Cdn),
+    cancel_at: Option<u64>,
+    cancel_after_ms: Option<u64>,
+    rate: Option<u64>,
+    min_sleep_ms: u64,
+) -> Run {
     let host = if form.cdn == 2 {
         "cdn2.signal.org"
     } else {
@@ -835,6 +851,7 @@ fn run_upload_on(
     setup(&mut c);
     let cdn = Rc::new(RefCell::new(c));
     let clock = AutoClock::default();
+    clock.1.set(min_sleep_ms);
     let link = rate.map(|r| Link::new(&clock, r));
     let factory = Factory {
         spawner: pool.spawner(),
@@ -1745,4 +1762,26 @@ fn close_mid_body_on_a_slow_link_retries_without_the_idle_wait() {
         // for the dead socket would add 30 s.
         assert!(r.slept_ms < 15_000, "cdn{cdn}: {} ms", r.slept_ms);
     }
+}
+
+#[test]
+fn a_stall_is_measured_on_the_clock_not_in_steps() {
+    // Timers clamped to 1 s (a throttled worker): a stalled link still
+    // gives up after about the idle timeout per attempt, not after 3000
+    // clamped 10 ms steps (50 min) each.
+    let (_, _, enc) = blob(1_500_000);
+    let r = run_upload_clamped(
+        &form(2),
+        &enc.ciphertext,
+        1024 * 1024,
+        |_| {},
+        None,
+        None,
+        Some(0),
+        1000,
+    );
+    let e = r.result.as_ref().unwrap_err();
+    assert_eq!(e.to_string(), "network error: upload: upload failed");
+    // 10 stalls of ~31 s plus clamped back-offs (~380 s).
+    assert!(r.slept_ms < 1_500_000, "{} ms", r.slept_ms);
 }
