@@ -467,6 +467,11 @@ pub(crate) struct Cdn {
     /// cdn3: this many PATCHes keep only half their body yet answer 204
     /// without `Upload-Offset`.
     pub(crate) patch_no_offset: usize,
+    /// A body request (cdn2 PUT, cdn3 creation) that covers this absolute
+    /// offset is answered 2xx (cdn3: without `Upload-Offset`) once the
+    /// bytes before it arrived, keeping only those, before the rest of
+    /// the body; then the connection is dropped. Once.
+    pub(crate) early_ok_at: Option<usize>,
     /// cdn3: status answered to the next creation right after its head,
     /// without reading the body (then the connection is dropped).
     pub(crate) fail_next_create: Option<u16>,
@@ -578,6 +583,27 @@ async fn read_body(s: &mut FakeServer, cdn: &Rc<RefCell<Cdn>>, start: usize, len
     true
 }
 
+/// [`Cdn::early_ok_at`] for a body of `len` bytes at `start`: true when
+/// it answered (`status`, no other header) and the request is over.
+async fn early_ok(
+    s: &mut FakeServer,
+    cdn: &Rc<RefCell<Cdn>>,
+    start: usize,
+    len: usize,
+    status: u16,
+) -> bool {
+    let at = match cdn.borrow().early_ok_at {
+        Some(at) if at > start && at < start + len => at,
+        _ => return false,
+    };
+    cdn.borrow_mut().early_ok_at = None;
+    if let Some(part) = s.read_exact(at - start).await {
+        cdn.borrow_mut().stored.extend_from_slice(&part);
+        respond(s, status, &[]);
+    }
+    true
+}
+
 fn content_length(head: &str) -> usize {
     header(head, "content-length").map_or(0, |v| v.parse().unwrap())
 }
@@ -663,6 +689,9 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
                     respond(&mut s, st, &[]);
                     return;
                 }
+                if early_ok(&mut s, &cdn, a, len, 200).await {
+                    return;
+                }
                 if !read_body(&mut s, &cdn, a, len).await {
                     return; // cut: `s` drops
                 }
@@ -708,6 +737,9 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
                 c.stored.clear();
             }
             let len = content_length(&head);
+            if early_ok(&mut s, &cdn, 0, len, 201).await {
+                return;
+            }
             if !read_body(&mut s, &cdn, 0, len).await {
                 let mut c = cdn.borrow_mut();
                 if c.uncreate_on_cut {
@@ -1812,4 +1844,31 @@ fn a_stall_is_measured_on_the_clock_not_in_steps() {
     assert_eq!(e.to_string(), "network error: upload: upload failed");
     // 10 stalls of ~31 s plus clamped back-offs (~380 s).
     assert!(r.slept_ms < 1_500_000, "{} ms", r.slept_ms);
+}
+
+#[test]
+fn an_early_2xx_before_the_body_is_out_is_not_completion() {
+    for cdn in [2, 3] {
+        let (plain, key, enc) = blob(1_500_000);
+        // cdn2: inside the last of two chunks; cdn3: inside the creation.
+        let at = if cdn == 2 { 1_200_000 } else { 400_000 };
+        let r = run_upload_on(
+            &form(cdn),
+            &enc.ciphertext,
+            1024 * 1024,
+            |c| c.early_ok_at = Some(at),
+            None,
+            None,
+            Some(SLOW),
+        );
+        // Verified (offset query / HEAD), resumed, complete.
+        assert_uploaded(&r, &plain, &key, &enc);
+        assert_flow(&r);
+        let k = kinds(&r);
+        if cdn == 2 {
+            assert_eq!(count(&r, "PUT"), 4, "{k:?}"); // 2 chunks, query, rest
+        } else {
+            assert_eq!((count(&r, "HEAD"), count(&r, "PATCH")), (1, 1), "{k:?}");
+        }
+    }
 }

@@ -41,7 +41,8 @@
 //! fails the request. While it waits the upload also reads: an answer
 //! that comes before the body is out (an early 413 or refusal) ends the
 //! writing and is handled at once (413: too large; another refusal:
-//! fatal), and a transport that closes with nothing received fails the
+//! fatal; a 2xx for a body not all written is never completion: the
+//! offset is asked as after a failure), and a transport that closes with nothing received fails the
 //! request at once ([`Transport::is_open`]; a browser keeps
 //! `bufferedAmount` after a close). So at most [`BUFFER_HIGH`] and a piece are ever
 //! queued (never the blob), and the idle timeout measures the CDN, not
@@ -769,6 +770,9 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
         if early.is_none() {
             early = self.drain(&mut tls, &transport, 0, offset + sent).await?;
         }
+        // Whether the answer came before the whole body was out (not all
+        // written, or some still in the send buffer).
+        let cut_short = early.is_some() && (sent < body.len() as u64 || transport.buffered() > 0);
         let mut parser = if head_request {
             ResponseParser::for_head()
         } else {
@@ -793,6 +797,12 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
         }
         if resp.status == 413 {
             return Err(Fail::TooLarge);
+        }
+        if cut_short && (200..300).contains(&resp.status) {
+            // A success for a body that was not all sent is never taken
+            // as completion: the caller asks where the server stands
+            // (cdn2 offset query, cdn3 HEAD) and resumes from there.
+            return Err(Fail::Retry);
         }
         Ok(resp)
     }
