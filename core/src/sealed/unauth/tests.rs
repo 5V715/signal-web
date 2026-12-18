@@ -558,3 +558,96 @@ fn prekeys_unauth_parses_strictly() {
         1
     );
 }
+
+// ---- retry rule: one reconnect before the write; after it, GET only ----
+
+fn spawn_request(
+    pool: &LocalPool,
+    chat: &Rc<UnauthChat>,
+    verb: &'static str,
+) -> Rc<RefCell<Option<Result<Response, CoreError>>>> {
+    let out = Rc::new(RefCell::new(None));
+    let (c, o) = (chat.clone(), out.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *o.borrow_mut() = Some(c.request(verb, "/x", vec![], Some(vec![1])).await);
+        })
+        .unwrap();
+    out
+}
+
+#[test]
+fn put_whose_socket_drops_mid_request_is_not_resent() {
+    // The socket ends after the request was handed to it.
+    let mut pool = LocalPool::new();
+    let net = Net::new();
+    net.hang.set(true);
+    let chat = Rc::new(UnauthChat::new(connector(&net)));
+    let out = spawn_request(&pool, &chat, "PUT");
+    pool.run_until_stalled();
+    net.kill(0);
+    pool.run_until_stalled();
+    assert!(is_unavailable(out.borrow().as_ref().unwrap()));
+    assert_eq!(net.conns_used(), vec![0], "no second request");
+    assert_eq!(net.connects.get(), 1, "no reconnect");
+
+    // The request fails on the socket at once: no second request either.
+    let net = Net::new();
+    net.broken.borrow_mut().insert(0);
+    let chat = UnauthChat::new(connector(&net));
+    let r = block_on(chat.request("PUT", "/x", vec![], Some(vec![1])));
+    assert!(is_unavailable(&r));
+    assert_eq!(net.conns_used(), vec![0]);
+    assert_eq!(net.connects.get(), 1);
+}
+
+#[test]
+fn get_whose_socket_drops_mid_request_is_retried_once() {
+    let mut pool = LocalPool::new();
+    let net = Net::new();
+    net.hang.set(true);
+    let chat = Rc::new(UnauthChat::new(connector(&net)));
+    let out = spawn_request(&pool, &chat, "GET");
+    pool.run_until_stalled();
+    net.kill(0);
+    pool.run_until_stalled();
+    assert_eq!(net.conns_used(), vec![0, 1], "one retry");
+    net.kill(1);
+    pool.run_until_stalled();
+    assert!(is_unavailable(out.borrow().as_ref().unwrap()));
+    assert_eq!(net.conns_used(), vec![0, 1], "only one");
+}
+
+#[test]
+fn idle_socket_closed_by_server_is_replaced_before_use() {
+    // A PUT never goes out on a socket that already ended.
+    let net = Net::new();
+    let chat = UnauthChat::new(connector(&net));
+    get(&chat).unwrap();
+    net.kill(0);
+    let r = block_on(chat.request("PUT", "/x", vec![], Some(vec![1]))).unwrap();
+    assert_eq!(r.body, vec![1]);
+    assert_eq!(net.conns_used(), vec![0, 1]);
+    assert!(chat.is_open());
+
+    // The replacement does not use up the retry: a GET whose fresh socket
+    // fails still gets its one reconnect.
+    let net = Net::new();
+    let chat = UnauthChat::new(connector(&net));
+    get(&chat).unwrap();
+    net.kill(0);
+    net.broken.borrow_mut().insert(1);
+    assert_eq!(get(&chat).unwrap().body, vec![2]);
+    assert_eq!(net.conns_used(), vec![0, 1, 2]);
+    assert_eq!(net.connects.get(), 3);
+
+    // Nor for a connect failure before a PUT.
+    let net = Net::new();
+    let chat = UnauthChat::new(connector(&net));
+    get(&chat).unwrap();
+    net.kill(0);
+    net.fail_connects.set(1);
+    let r = block_on(chat.request("PUT", "/x", vec![], Some(vec![1]))).unwrap();
+    assert_eq!(r.body, vec![2]);
+    assert_eq!(net.conns_used(), vec![0, 2]);
+}

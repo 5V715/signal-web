@@ -7,22 +7,32 @@
 //! the WebSocket upgrade to `/v1/websocket/` on the chat host has no
 //! `Authorization` (nor any other auth) header; each request carries its
 //! own access header instead (an access key or a group send token, see
-//! [`UnauthAccess`]). It connects on its first request, reuses the socket
-//! while it is open, and on a connection-level failure (the socket cannot
-//! be opened, drops, or a request on it fails or times out) reconnects
-//! once per request, then fails with
-//! `CoreError::Network("unauthenticated socket unavailable")`. An HTTP
-//! answer, whatever its status, is not a connection failure: it is
-//! returned to the caller.
+//! [`UnauthAccess`]). It connects on its first request and reuses the
+//! socket while it is open.
+//!
+//! Retry rule (per request; every give-up is
+//! `CoreError::Network("unauthenticated socket unavailable")`):
+//! - Before reuse, the idle socket's driver is polled once; a socket that
+//!   already ended (closed by the server while idle) is replaced by a fresh
+//!   one. Nothing was written: this costs no retry.
+//! - A failure before the request was written (the connect fails) gets one
+//!   retry.
+//! - A failure after the request was handed to the socket (it drops, the
+//!   request fails or times out) may mean the server already has it: only
+//!   a `GET` is sent again (once, on a fresh socket, if the retry is
+//!   unused); any other verb fails at once, so a sealed `PUT` is never
+//!   delivered twice.
+//! - An HTTP answer, whatever its status, is not a connection failure: it
+//!   is returned to the caller and the socket is kept.
 //!
 //! The socket is pumped only while a request runs: requests are serialized
 //! (an async mutex held for the whole request, connect included), and the
 //! request polls the connection's driver next to its own answer. An idle
-//! socket the server closed in the meantime is noticed by the next request
-//! (the driver ends, the request fails) and counts as that request's
-//! connection failure. Lock order: callers hold the ACI lock (sends do) and
-//! never the commit gate, the read-sync or persist lock: this lock is taken
-//! after the ACI lock and network runs under it.
+//! socket the server closed in the meantime is noticed when the next
+//! request polls its driver before use (see the retry rule); one that dies
+//! unnoticed fails that request as above. Lock order: callers hold the ACI
+//! lock (sends do) and never the commit gate, the read-sync or persist
+//! lock: this lock is taken after the ACI lock and network runs under it.
 //!
 //! [`UnauthChat::close`] (called on lock, logout and unlink, from the
 //! client's teardown) drops the idle socket, aborts a request in flight
@@ -48,7 +58,7 @@ use crate::send::{Requester, parse_bundles};
 use async_trait::async_trait;
 use futures::channel::oneshot;
 use futures::future::{Either, Fuse, FusedFuture, LocalBoxFuture, select};
-use futures::pin_mut;
+use futures::{FutureExt, pin_mut};
 use libsignal_core::ServiceId;
 use libsignal_protocol::{DeviceId, PreKeyBundle};
 use std::cell::{Cell, RefCell};
@@ -136,8 +146,8 @@ impl UnauthChat {
         r
     }
 
-    /// The request on the idle socket or a fresh one; one reconnect after a
-    /// connection-level failure.
+    /// The request on the idle socket or a fresh one, by the retry rule of
+    /// the module docs.
     async fn attempts(
         &self,
         verb: &str,
@@ -145,13 +155,27 @@ impl UnauthChat {
         headers: &[String],
         body: Option<Vec<u8>>,
     ) -> Result<Response, CoreError> {
-        for _ in 0..2 {
+        // The one retry of this request.
+        let mut retried = false;
+        loop {
+            // An idle socket whose driver already ended (closed by the
+            // server meanwhile) is replaced before anything is written;
+            // that costs no retry.
             let idle = self.idle.borrow_mut().take();
-            let conn = match idle {
+            let live = idle.and_then(|mut c| {
+                let ended = c.driver.is_terminated() || (&mut c.driver).now_or_never().is_some();
+                (!ended).then_some(c)
+            });
+            let conn = match live {
                 Some(c) => c,
                 None => match (self.connect)().await {
                     Ok(c) => c,
-                    Err(_) => continue,
+                    // Nothing written yet: retry once.
+                    Err(_) if !retried => {
+                        retried = true;
+                        continue;
+                    }
+                    Err(_) => return Err(unavailable()),
                 },
             };
             if self.closed.get() {
@@ -172,11 +196,15 @@ impl UnauthChat {
                     }
                     return Ok(resp);
                 }
-                // Connection-level: drop this socket.
-                Err(_) => continue,
+                // Failed after the request was handed to the socket: it may
+                // have been delivered. Only a GET is sent again (once); a
+                // PUT (a sealed send) must never arrive twice.
+                Err(_) if verb == "GET" && !retried => {
+                    retried = true;
+                }
+                Err(_) => return Err(unavailable()),
             }
         }
-        Err(unavailable())
     }
 }
 
