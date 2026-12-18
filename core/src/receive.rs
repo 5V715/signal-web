@@ -96,7 +96,9 @@
 //! - `pending`/`contacts`: the contact-sync `AttachmentPointer` (protobuf
 //!   bytes; carries the attachment key) for download in M2.
 //! - `contact`: ACI -> [`ContactNames`] (`V1`, or the legacy plain-string
-//!   display name of M1/M2a; [`get_contact`] / [`put_contact`]).
+//!   display name of M1/M2a; [`get_contact`] / [`put_contact`]). A data
+//!   message's 32-byte `profileKey` is stored as its authenticated sender's
+//!   `profile_key` when it differs (never ours, never another contact's).
 //! - `group`: group conversation id (`g:` + hex(SHA-256(master key)),
 //!   [`group_conversation_id`]) -> [`GroupInfo`] ([`get_group`] /
 //!   [`put_group`], a preserving write: the fetched state survives writes
@@ -1337,6 +1339,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut dm: sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
+        if let Some(key) = dm.profile_key.take().map(Zeroizing::new) {
+            self.learn_profile_key(&d.sender, &key).await?;
+        }
         if is_timer_update(&dm) {
             // No content is stored from it (this also wipes any pointer key).
             let _ = Self::payload(&mut dm, client_ts);
@@ -1382,6 +1387,33 @@ impl<B: KvBackend + Clone> Receiver<B> {
         };
         self.store_message(&target, message, dm.expire_timer_version.unwrap_or(0))
             .await
+    }
+
+    /// Store `key` as `sender`'s profile key (`ContactNames.profile_key`)
+    /// if it is exactly 32 bytes and differs from the stored one. `sender`
+    /// is the envelope's authenticated sender (the decrypted ACI), never a
+    /// contact named inside the message; our own key (our other devices
+    /// send it too) is skipped. Anything else, and a contact record that
+    /// does not decode (kept as is, like the archive import does), is
+    /// ignored silently: the message is still handled. Written in this
+    /// envelope's commit (the persist lock is held by the caller).
+    async fn learn_profile_key(&self, sender: &str, key: &[u8]) -> Result<(), CoreError> {
+        let Ok(key) = <&[u8; 32]>::try_from(key) else {
+            return Ok(());
+        };
+        if sender == self.our_aci_str() {
+            return Ok(());
+        }
+        let existing = match get_contact(&self.store, sender).await {
+            Err(CoreError::Decode(_)) => return Ok(()),
+            r => r?,
+        };
+        if existing.as_ref().and_then(|c| c.profile_key.as_ref()) == Some(key) {
+            return Ok(());
+        }
+        let mut contact = existing.unwrap_or_default();
+        contact.profile_key = Some(*key);
+        put_contact(&self.store, sender, &contact).await
     }
 
     async fn on_sync_message(

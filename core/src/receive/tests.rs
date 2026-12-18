@@ -3446,3 +3446,200 @@ fn dropped_group_message_notes_nothing() {
         assert!(rx.take_revisions_seen().is_empty());
     });
 }
+
+/// `c` (a data message) carrying `key` as its `profileKey`.
+fn with_profile_key(mut c: sp::Content, key: &[u8]) -> sp::Content {
+    if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+        dm.profile_key = Some(key.to_vec());
+    }
+    c
+}
+
+async fn stored_profile_key(us: &Us, aci: &str) -> Option<[u8; 32]> {
+    get_contact(&us.store, aci)
+        .await
+        .unwrap()
+        .and_then(|c| c.profile_key)
+}
+
+#[test]
+fn profile_key_learned_from_data_message() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut names = ContactNames::default();
+        names.nickname_given = Some("Nick".into());
+        put_contact(&us.store, &a.aci(), &names).await.unwrap();
+
+        // 1:1.
+        let c = with_profile_key(text("hi", T0), &[7; 32]);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        assert_eq!(added(&ev).len(), 1, "message still stored");
+        let stored = get_contact(&us.store, &a.aci()).await.unwrap().unwrap();
+        assert_eq!(stored.profile_key, Some([7; 32]));
+        assert_eq!(stored.nickname_given.as_deref(), Some("Nick"), "names kept");
+
+        // Group: a rotated key replaces the stored one.
+        let c = with_profile_key(in_group(text("g", T0 + 1), [9; 32], 1), &[8; 32]);
+        let ev = rx
+            .handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(added(&ev).len(), 1);
+        assert_eq!(stored_profile_key(&us, &a.aci()).await, Some([8; 32]));
+
+        // A profile key update (no body) from a contact without a record.
+        let b = peer_with(
+            random_aci().service_id_string(),
+            1,
+            IdentityKeyPair::generate(&mut SystemRng),
+        )
+        .await;
+        establish(&b, &us, 1).await;
+        let c = with_profile_key(data(None, T0 + 2, vec![]), &[6; 32]);
+        rx.handle(&send(&b, &us, &c, T0 + 2).await, T0 + 2)
+            .await
+            .unwrap();
+        assert_eq!(stored_profile_key(&us, &b.aci()).await, Some([6; 32]));
+    });
+}
+
+#[test]
+fn profile_key_learned_from_sealed_sender() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let cert = certs(&us.root, &a, T0 + 1_000_000);
+        let c = with_profile_key(text("sealed", T0), &[5; 32]);
+        let ct = sealed(&a, &us, &cert, &c).await;
+        let ty = sp::envelope::Type::UnidentifiedSender as i32;
+        let ev = rx
+            .handle(&envelope(None, &us, ty, ct, T0), T0)
+            .await
+            .unwrap();
+        assert_eq!(added(&ev).len(), 1);
+        assert_eq!(stored_profile_key(&us, &a.aci()).await, Some([5; 32]));
+    });
+}
+
+#[test]
+fn profile_key_wrong_length_ignored_message_kept() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        for (i, len) in [0usize, 16, 31, 33, 64].into_iter().enumerate() {
+            let ts = T0 + i as u64;
+            let c = with_profile_key(text("hi", ts), &vec![7; len]);
+            let ev = rx.handle(&send(&a, &us, &c, ts).await, ts).await.unwrap();
+            assert_eq!(added(&ev).len(), 1, "message kept ({len} bytes)");
+            assert!(
+                !ev.iter()
+                    .any(|e| matches!(e, Event::DecryptionError { .. })),
+                "no error ({len} bytes)"
+            );
+            assert!(
+                get_contact(&us.store, &a.aci()).await.unwrap().is_none(),
+                "nothing written ({len} bytes)"
+            );
+        }
+        assert_eq!(us.messages(&a.aci()).await.len(), 5);
+
+        // A stored key is not touched by a malformed one.
+        let mut names = ContactNames::default();
+        names.profile_key = Some([1; 32]);
+        put_contact(&us.store, &a.aci(), &names).await.unwrap();
+        let c = with_profile_key(text("x", T0 + 10), &[2; 31]);
+        rx.handle(&send(&a, &us, &c, T0 + 10).await, T0 + 10)
+            .await
+            .unwrap();
+        assert_eq!(stored_profile_key(&us, &a.aci()).await, Some([1; 32]));
+    });
+}
+
+#[test]
+fn profile_key_only_for_sender() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let mut names = ContactNames::default();
+        names.profile_key = Some([1; 32]);
+        put_contact(&us.store, &bob, &names).await.unwrap();
+
+        // From Alice, in a 1:1 and a group: only Alice's record changes.
+        let c = with_profile_key(text("hi", T0), &[7; 32]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let c = with_profile_key(in_group(text("g", T0 + 1), [9; 32], 1), &[8; 32]);
+        rx.handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(stored_profile_key(&us, &bob).await, Some([1; 32]));
+        assert_eq!(stored_profile_key(&us, &a.aci()).await, Some([8; 32]));
+
+        // Our own key (from our phone: a data message, and a sent transcript
+        // to Bob) is never stored, for us or for the transcript's recipient.
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let c = with_profile_key(text("self", T0 + 2), &[3; 32]);
+        rx.handle(&send(&ph, &us, &c, T0 + 2).await, T0 + 2)
+            .await
+            .unwrap();
+        let c = sent_to(
+            &bob,
+            T0 + 3,
+            with_profile_key(text("to bob", T0 + 3), &[3; 32]),
+        );
+        let ev = rx
+            .handle(&send(&ph, &us, &c, T0 + 3).await, T0 + 3)
+            .await
+            .unwrap();
+        assert_eq!(added(&ev).len(), 1, "transcript still stored");
+        assert!(
+            get_contact(&us.store, &us.aci_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(stored_profile_key(&us, &bob).await, Some([1; 32]));
+        assert_eq!(stored_profile_key(&us, &a.aci()).await, Some([8; 32]));
+    });
+}
+
+#[test]
+fn unchanged_profile_key_no_write() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut names = ContactNames::default();
+        names.system_given = Some("Al".into());
+        names.profile_key = Some([7; 32]);
+        put_contact(&us.store, &a.aci(), &names).await.unwrap();
+        let pk = us.store.physical_key_for_test("contact", &a.aci());
+        let raw = || async { us.backend.get(&pk).await.unwrap().unwrap() };
+        let before = raw().await;
+
+        let c = with_profile_key(text("hi", T0), &[7; 32]);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        assert_eq!(added(&ev).len(), 1);
+        assert_eq!(raw().await, before, "same key: no write");
+
+        let c = with_profile_key(text("hi", T0 + 1), &[4; 32]);
+        rx.handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_ne!(raw().await, before, "new key: written");
+        let stored = get_contact(&us.store, &a.aci()).await.unwrap().unwrap();
+        assert_eq!(stored.profile_key, Some([4; 32]));
+        assert_eq!(stored.system_given.as_deref(), Some("Al"));
+    });
+}
