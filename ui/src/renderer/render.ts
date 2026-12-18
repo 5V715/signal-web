@@ -72,12 +72,23 @@ export const SEND_STATE_TEXT: Readonly<Record<Exclude<SendState, "ok">, string>>
   ended: "This group has ended.",
 });
 
+/**
+ * The send state of conversation `c`: a direct chat always sends; a group as the core
+ * says. Fails closed: an unknown conversation, or a group without a state, is "loading".
+ */
+export function sendStateOf(c: Conversation | undefined): SendState {
+  if (!c) return "loading";
+  return c.kind === "group" ? (c.sendState ?? "loading") : "ok";
+}
+
 /** "Not delivered to N" status of an outgoing group message, as the renderer shows it. */
 export interface NotDeliveredView {
   /** The names list is open. */
   open: boolean;
   /** A retry of this message runs: its Retry button is disabled. */
   retrying: boolean;
+  /** The group may send (sendState "ok"): only then is Retry shown. */
+  canRetry: boolean;
   toggle(): void;
   retry(): void;
 }
@@ -88,7 +99,8 @@ export function notDeliveredText(n: number): string {
 
 /**
  * The not-delivered status of `m` (only with m.notDelivered > 0): a toggle "Not delivered
- * to N" that opens the names (text only; the rest as a count), and a Retry button.
+ * to N" that opens the names (text only; the rest as a count), and a Retry button while the
+ * group may send.
  */
 export function renderNotDelivered(m: Message, v: NotDeliveredView, doc: Document = document): HTMLDivElement {
   const n = m.notDelivered ?? 0;
@@ -98,12 +110,15 @@ export function renderNotDelivered(m: Message, v: NotDeliveredView, doc: Documen
   status.setAttribute("type", "button");
   status.setAttribute("aria-expanded", v.open ? "true" : "false");
   status.addEventListener("click", () => v.toggle());
-  const retry = el("button", "secondary small", "Retry", doc);
-  retry.setAttribute("type", "button");
-  retry.disabled = v.retrying;
-  if (v.retrying) retry.setAttribute("aria-busy", "true");
-  retry.addEventListener("click", () => { if (!retry.disabled) v.retry(); });
-  box.append(status, retry);
+  box.append(status);
+  if (v.canRetry) {
+    const retry = el("button", "secondary small", "Retry", doc);
+    retry.setAttribute("type", "button");
+    retry.disabled = v.retrying;
+    if (v.retrying) retry.setAttribute("aria-busy", "true");
+    retry.addEventListener("click", () => { if (!retry.disabled) v.retry(); });
+    box.append(retry);
+  }
   if (v.open) {
     const list = el("div", "nd-names small", "", doc);
     list.setAttribute("role", "list");

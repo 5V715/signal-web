@@ -19,7 +19,7 @@ import {
   ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, displayTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
   mediaDaysLabel, mediaDoneText, mediaPeriodText, mediaLoadBytes, mediaPickDays, mediaPickSize, mediaProgressText, mediaSizeMax,
   mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon,
-  SEND_STATE_TEXT, type MediaPick, type MediaTable, type TileView,
+  SEND_STATE_TEXT, sendStateOf, type MediaPick, type MediaTable, type TileView,
 } from "./render.js";
 import { formatSize } from "../bytes.js";
 import { safeText } from "./text.js";
@@ -1197,10 +1197,6 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     refreshMessages(true);
   }
 
-  /** The send state of conversation `c`: a direct chat always sends; a group as the core says. */
-  const sendStateOf = (c: Conversation | undefined): NonNullable<Conversation["sendState"]> =>
-    c?.kind === "group" ? (c.sendState ?? "loading") : "ok";
-
   /**
    * The composer of `convId`, or for a group that may not send (yet) its fixed line in
    * place of it: "Loading group…", "Can't load this group" with a Retry, or a C3 line.
@@ -1251,6 +1247,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const next = composerFor(st.current, cur);
     ui.composer.replaceWith(next);
     ui.composer = next;
+    refreshMessages(false); // Retry is offered only while the group may send
   }
 
   /** The header toggle shows the conversation's autoKeep (the core's word, never optimistic). */
@@ -1338,13 +1335,15 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     return {
       open: st.ndOpen.has(id),
       retrying: st.retrying.has(id),
+      canRetry: sendStateOf(st.convs.get(convId)) === "ok",
       toggle: () => {
         if (st.current !== convId) return;
         if (!st.ndOpen.delete(id)) st.ndOpen.add(id);
         refreshMessages(false);
       },
       retry: () => {
-        if (st.current !== convId || st.retrying.has(id) || !st.msgs.has(id)) return;
+        if (st.current !== convId || st.retrying.has(id) || !st.msgs.has(id) ||
+          sendStateOf(st.convs.get(convId)) !== "ok") return;
         st.retrying.add(id);
         refreshMessages(false);
         send({ t: "retryGroupSend", convId, messageId: id });

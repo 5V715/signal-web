@@ -2184,3 +2184,32 @@ test("opening_a_group_chat_asks_for_a_refresh_once", () => {
   click(r.document, rowFor("Team (server)"));
   assert.equal(refreshes().length, 2);
 });
+
+test("send_state_fails_closed_for_an_unknown_conversation", () => {
+  assert.equal(R.sendStateOf(undefined), "loading");
+  assert.equal(R.sendStateOf({ id: "aci:1", kind: "direct", title: "L", lastTs: 1, unread: 0, autoKeep: false }), "ok");
+  assert.equal(R.sendStateOf({ id: "g:a", kind: "group", title: "T", lastTs: 1, unread: 0, autoKeep: false }), "loading");
+  assert.equal(R.sendStateOf({ id: "g:a", kind: "group", title: "T", lastTs: 1, unread: 0, autoKeep: false, sendState: "ended" }), "ended");
+});
+
+test("retry_is_offered_only_while_the_group_may_send", () => {
+  const r = groupChat("ok");
+  const conv = (sendState) => ({ t: "conversations", items: [
+    { id: "g:abc", kind: "group", title: "Team", lastTs: 2, unread: 0, autoKeep: false, sendState }] });
+  r.h.apply({ t: "messages", convId: "g:abc", append: false, items: [ndMsg()] });
+  const retry = () => button(r.document, "Retry");
+  assert.ok(retry(), "Retry while ok");
+  for (const s of ["loading", "not-member", "admins-only", "pending", "ended"]) {
+    r.h.apply(conv(s));
+    assert.equal(retry(), undefined, `no Retry while ${s}`);
+    assert.ok(r.els().some((e) => e.tagName === "BUTTON" && e.textContent === "Not delivered to 2"), "status stays");
+  }
+  r.h.apply(conv("unavailable"));
+  // Only the composer line's Retry (refreshGroup), not the message's.
+  const n = r.sent.length;
+  r.click(retry());
+  assert.deepEqual(r.sent.slice(n), [{ t: "refreshGroup", convId: "g:abc" }]);
+  r.h.apply(conv("ok"));
+  r.click(retry());
+  assert.deepEqual(r.sent.at(-1), { t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+});

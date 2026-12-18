@@ -531,8 +531,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (screen === "chats" && a.convId === openConv) toWorker({ t: "loadMore", convId: a.convId, before: a.before });
         return;
       case "retryGroupSend": {
-        // Only a shown message of the open group, one retry per message at a time.
-        if (screen !== "chats" || a.convId !== openConv || !groups.has(a.convId) || !shownMsgs.has(a.messageId) ||
+        // Only a shown message of the open group while it may send ("ok"), one retry per
+        // message at a time (the core checks C3 again).
+        if (screen !== "chats" || a.convId !== openConv || groups.get(a.convId) !== "ok" || !shownMsgs.has(a.messageId) ||
           retrying.has(a.messageId)) return;
         if (!takeSendToken()) {
           renderer?.post({ t: "error", where: "send", code: "failed", message: "sending too fast, retry dropped" });

@@ -767,10 +767,14 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       return status ? { t, status } : null;
     }
     case "error": {
+      // Strict: a C3 refusal code only for a send, and with no text (the renderer has it).
+      if (!exactKeys(o, ["where", "code", "message"])) return null;
       const where = oneOf(o, "where", WHERES);
       const code = oneOf(o, "code", CODES);
       const message = str(o, "message", LIMITS.message, 0);
-      return where && code && message !== null ? { t, where, code, message } : null;
+      if (!where || !code || message === null) return null;
+      if (isSendRefusal(code) && (where !== "send" || message !== "")) return null;
+      return { t, where, code, message };
     }
     case "identityChanged": {
       const convId = str(o, "convId", LIMITS.id);

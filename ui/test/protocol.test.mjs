@@ -751,3 +751,19 @@ test("send_refusal_error_codes_cross_with_an_empty_message", () => {
   }
   assert.equal(parseViewUpdate({ t: "error", where: "send", code: "not a member", message: "" }), null);
 });
+
+test("error_updates_are_strict_and_refusals_only_for_sends", () => {
+  const ok = { t: "error", where: "core", code: "failed", message: "x" };
+  assert.deepEqual(parseViewUpdate(ok), ok);
+  assert.deepEqual(parseWorkerEvent(ok), ok);
+  for (const bad of [
+    { ...ok, extra: 1 }, { t: "error", where: "core", code: "failed" },
+    { t: "error", where: "core", code: "not-member", message: "" },
+    { t: "error", where: "link", code: "ended", message: "" },
+    { t: "error", where: "send", code: "pending", message: "not empty" },
+    Object.assign(Object.create({ message: "" }), { t: "error", where: "send", code: "ended" }),
+  ]) {
+    assert.equal(parseViewUpdate(bad), null, JSON.stringify(bad));
+    assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
+  }
+});

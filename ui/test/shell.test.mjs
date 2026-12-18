@@ -1259,3 +1259,25 @@ test("media_events_reach_the_renderer_and_malformed_ones_do_not", async () => {
   w.emit({ t: "mediaLoadDone", kept: 1, failed: 1, extra: 1 });
   assert.deepEqual(r.got.slice(n), good);
 });
+
+test("retry_group_send_only_while_the_group_may_send", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "conversations", items: [group("ok")] });
+  const m = { id: "me.5", convId: "g:abc", sender: "me", ts: 5, body: "hi", outgoing: true, status: "sent", attachments: [],
+    notDelivered: 1, notDeliveredNames: ["Unknown member"] };
+  r.act({ t: "openConversation", id: "g:abc" });
+  w.emit({ t: "messages", convId: "g:abc", append: false, items: [m] });
+  w.sent.length = 0;
+  for (const s of ["loading", "unavailable", "not-member", "admins-only", "pending", "ended"]) {
+    w.emit({ t: "conversations", items: [group(s)] });
+    r.act({ t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+  }
+  assert.deepEqual(w.sent.filter((c) => c.t === "retryGroupSend"), []);
+  w.emit({ t: "conversations", items: [group("ok")] });
+  r.act({ t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+  assert.deepEqual(w.sent.at(-1), { t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+});

@@ -2571,6 +2571,9 @@ where
             }
         }
         // The not-delivered members by name only (no ids), as in the events.
+        // Locked (no store): the result carries the count but no names, and
+        // the UI's strict parser drops that message (the session is gone
+        // anyway; events were emitted with names before the lock).
         let view = MessageView::from(&out.message);
         let view = match self.store() {
             Ok(store) => crate::receive::with_member_names(&store, &out.message, view).await,
