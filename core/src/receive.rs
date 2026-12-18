@@ -1003,6 +1003,89 @@ impl<B: KvBackend + Clone> Receiver<B> {
         Ok((msg, vec![event]))
     }
 
+    /// Replace the stored outgoing `Failed` message `message.id` of
+    /// `message.conv_id` with `message` (a resend of an attachment message
+    /// that reuses its id and timestamp): its media index entries are
+    /// written again with it. A disappearing timer that already started
+    /// on the stored message is kept (its sweep entry stays valid).
+    /// Buffered; commit to make it durable. A missing message, or one that
+    /// is not an outgoing `Failed` one of ours with that timestamp, is an
+    /// error (nothing written). The stored message and its
+    /// `MessageUpdated` event (with the `kept` flags).
+    pub(crate) async fn replace_outgoing(
+        &self,
+        mut message: Message,
+    ) -> Result<(Message, Vec<Event>), CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let old = get_message(&self.store, &message.conv_id, &message.id)
+            .await?
+            .filter(|m| {
+                m.outgoing
+                    && m.status == MessageStatus::Failed
+                    && m.sender == message.sender
+                    && m.ts == message.ts
+            })
+            .ok_or_else(|| CoreError::Storage("message not found".into()))?;
+        if old.expires_at.is_some() {
+            message.expires_in_ms = old.expires_in_ms;
+            message.expires_at = old.expires_at;
+        }
+        drop(old);
+        expiry::track(&self.store, &message).await?;
+        media::put_for_message(&self.store, &message).await?;
+        put_message(&self.store, &message).await?;
+        let event = Event::MessageUpdated {
+            message: message_view(&self.store, &message).await?,
+        };
+        Ok((message, vec![event]))
+    }
+
+    /// Mark the stored outgoing message `id` of `conv_id` not kept for
+    /// `reason` (its own copy is not in the vault). Buffered; commit to make it
+    /// durable. The updated message and its `MessageUpdated` event.
+    pub(crate) async fn set_not_kept(
+        &self,
+        conv_id: &str,
+        id: &str,
+        reason: crate::model::NotKept,
+    ) -> Result<(Message, Vec<Event>), CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let mut msg = get_message(&self.store, conv_id, id)
+            .await?
+            .filter(|m| m.outgoing)
+            .ok_or_else(|| CoreError::Storage("message not found".into()))?;
+        msg.not_kept = Some(reason);
+        put_message(&self.store, &msg).await?;
+        let event = Event::MessageUpdated {
+            message: message_view(&self.store, &msg).await?,
+        };
+        Ok((msg, vec![event]))
+    }
+
+    /// A kept copy of the stored message `id` of `conv_id` exists now:
+    /// clear its `not_kept` reason. Buffered; commit to make it durable.
+    /// Whether it changed (`false`: no such message, or none was set).
+    pub(crate) async fn clear_not_kept(&self, conv_id: &str, id: &str) -> Result<bool, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let Some(mut msg) = get_message(&self.store, conv_id, id).await? else {
+            return Ok(false);
+        };
+        if msg.not_kept.take().is_none() {
+            return Ok(false);
+        }
+        put_message(&self.store, &msg).await?;
+        Ok(true)
+    }
+
     /// The server rejected our credentials (401/403 on the authenticated
     /// socket): wipe the local store and report [`Event::Unlinked`]. Waits for
     /// an in-flight [`handle`](Self::handle); every later call fails.
@@ -1488,6 +1571,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             expires_in_ms: timer_ms(&dm),
             expires_at: None,
             not_delivered: vec![],
+            not_kept: None,
         };
         self.store_message(&target, message, dm.expire_timer_version.unwrap_or(0))
             .await
@@ -1620,6 +1704,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             expires_in_ms,
             expires_at: expires_in_ms.zip(start).map(|(t, s)| s.saturating_add(t)),
             not_delivered: vec![],
+            not_kept: None,
         };
         let version = dm.expire_timer_version.unwrap_or(0);
         self.store_message(&target, message, version).await
@@ -2026,7 +2111,7 @@ fn shorten_to(body: &str, max: usize) -> String {
 /// ([`cdn_location`]), or a content type over [`MAX_CONTENT_TYPE_BYTES`].
 /// Oversized blobs are kept (shown as "too large" when opened). Empty
 /// strings count as absent.
-fn attachment_ref(p: &sp::AttachmentPointer) -> Option<AttachmentRef> {
+pub(crate) fn attachment_ref(p: &sp::AttachmentPointer) -> Option<AttachmentRef> {
     use sp::attachment_pointer::AttachmentIdentifier as Id;
     let key: [u8; 64] = p.key.as_deref()?.try_into().ok()?;
     let mut r = AttachmentRef {

@@ -125,6 +125,17 @@ impl Transport for WsTransport {
     async fn recv(&self) -> Result<Option<Vec<u8>>, CoreError> {
         Ok(self.rx.lock().await.next().await)
     }
+
+    /// `bufferedAmount`: bytes `send` queued that the browser has not yet
+    /// handed to the network (updated between event-loop tasks).
+    fn buffered(&self) -> u64 {
+        u64::from(self.ws.buffered_amount())
+    }
+
+    /// `readyState == OPEN` (a closed socket keeps its `bufferedAmount`).
+    fn is_open(&self) -> bool {
+        self.ws.ready_state() == WebSocket::OPEN
+    }
 }
 
 /// Opens tunnels through one relay.

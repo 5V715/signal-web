@@ -227,15 +227,16 @@ use crate::kept::{
 use crate::media::{self, BackfillProgress, BulkCursor, BulkJob, BulkProgress, MediaBacklog};
 use crate::model::{
     AttachmentRef, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
-    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageView, ReadSyncEntry, ReadSyncQueue, ThemeMode,
-    ThemeRecord,
+    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, MessageView, NotKept, ReadSyncEntry,
+    ReadSyncQueue, ThemeMode, ThemeRecord,
 };
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
 use crate::receive::{
     Receiver, find_message, get_conversation, list_messages, list_titled_conversations, titled,
 };
 use crate::sealed::unauth::{UnauthChat, UnauthConn};
-use crate::send::{MAX_READS_PER_SYNC, Requester, Sender};
+use crate::send::attachment::Uploader;
+use crate::send::{MAX_READS_PER_SYNC, OutgoingAttachment, Requester, Sender};
 use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
 use async_trait::async_trait;
@@ -597,10 +598,25 @@ pub fn refresh_error_text(e: &CoreError) -> &'static str {
 }
 
 /// The fixed code of a C3 refusal of [`Client::send_text`] /
-/// [`Client::retry_group_send`] (decided from the stored group state,
-/// without contacting the server): `not-member`, `admins-only`, `pending`
-/// or `ended`. `None` for any other error (it keeps its own text).
+/// [`Client::retry_group_send`] / [`Client::send_attachment`] (decided from
+/// the stored group state, without contacting the server): `not-member`,
+/// `admins-only`, `pending` or `ended`; for an attachment also
+/// `too-large` (over the send cap, or a 413) and `cancelled`. `None` for
+/// any other error (it keeps its own text).
 pub fn send_error_code(e: &CoreError) -> Option<&'static str> {
+    // A note appended after "; " (a failed status record) keeps the code.
+    let head = |m: &str| m.split("; ").next().unwrap_or_default().to_owned();
+    let e = &match e {
+        CoreError::Protocol(m) => CoreError::Protocol(head(m)),
+        CoreError::Network(m) => CoreError::Network(head(m)),
+        _ => return None,
+    };
+    if crate::upload::is_too_large(e) {
+        return Some("too-large");
+    }
+    if crate::upload::is_cancelled(e) {
+        return Some("cancelled");
+    }
     let CoreError::Protocol(m) = e else {
         return None;
     };
@@ -610,6 +626,87 @@ pub fn send_error_code(e: &CoreError) -> Option<&'static str> {
         "pending" => Some("pending"),
         "group ended" => Some("ended"),
         _ => None,
+    }
+}
+
+/// [`Client::send_attachment_json`] refused: another upload of the same
+/// conversation is still running.
+pub const ERR_UPLOAD_IN_PROGRESS: &str = "upload in progress";
+
+/// The note on a failed attachment send whose `Failed` record could not
+/// be saved (see [`Client::send_attachment`]).
+const NOTE_NOT_SAVED: &str = "the failed message could not be saved";
+
+/// Protocol refusals of an attachment send that cross to the UI as is
+/// (fixed texts that carry no data).
+const ATTACHMENT_SEND_TEXTS: [&str; 6] = [
+    ERR_UPLOAD_IN_PROGRESS,
+    "retry in progress",
+    "nothing to retry",
+    "bad conversation id",
+    "message body too long",
+    "empty attachment",
+];
+
+/// Every text [`attachment_send_error_text`] can give (before the note);
+/// `bad dimensions` is the wasm layer's own. The UI's parser accepts
+/// exactly these.
+pub const ATTACHMENT_SEND_ERRORS: [&str; 16] = [
+    "not-member",
+    "admins-only",
+    "pending",
+    "ended",
+    "too-large",
+    "cancelled",
+    ERR_UPLOAD_IN_PROGRESS,
+    "retry in progress",
+    "nothing to retry",
+    "bad conversation id",
+    "message body too long",
+    "empty attachment",
+    "network",
+    "locked",
+    "identity changed",
+    "send failed",
+];
+
+/// The UI's text for a failed [`Client::send_attachment_json`], one of
+/// [`ATTACHMENT_SEND_ERRORS`]: a code of [`send_error_code`]; a fixed
+/// refusal text; `network` for any network or transport failure (upload,
+/// CDN, chat socket); `locked` for a locked, unlinked or wiped client (or
+/// rejected credentials); `identity changed`; else `send failed`. With
+/// `; the failed message could not be saved` when that note is on the
+/// error. Never anything taken from the error beyond picking one of them
+/// (no URL, host, file name or key can cross).
+pub fn attachment_send_error_text(e: &CoreError) -> String {
+    let (m, noted) = match e {
+        CoreError::Protocol(m)
+        | CoreError::Network(m)
+        | CoreError::Storage(m)
+        | CoreError::Decode(m) => (
+            m.split("; ").next().unwrap_or_default(),
+            m.split("; ").skip(1).any(|n| n == NOTE_NOT_SAVED),
+        ),
+        _ => ("", false),
+    };
+    let text = match (send_error_code(e), e) {
+        (Some(code), _) => code,
+        (None, CoreError::Network(_)) => "network",
+        (None, CoreError::AuthFailed(_)) => "locked",
+        (None, CoreError::Storage(_)) if m == "locked" || m == "store wiped (unlinked)" => "locked",
+        (None, CoreError::Protocol(_)) if m == "not linked" => "locked",
+        (None, CoreError::Protocol(_)) if m == "identity changed" => "identity changed",
+        (None, CoreError::Protocol(_)) => ATTACHMENT_SEND_TEXTS
+            .iter()
+            .copied()
+            .find(|t| *t == m)
+            .unwrap_or("send failed"),
+        _ => "send failed",
+    };
+    if noted {
+        format!("{text}; {NOTE_NOT_SAVED}")
+    } else {
+        text.to_owned()
     }
 }
 
@@ -1405,6 +1502,10 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     /// attachment id, with the number of users (see
     /// [`Client::cancel_attachment`]).
     attachment_cancels: RefCell<HashMap<String, (Rc<Signal>, usize)>>,
+    /// The cancel flag of each conversation's running attachment upload
+    /// ([`Client::send_attachment_json`], at most one per conversation),
+    /// by normalized conversation id.
+    upload_slots: RefCell<HashMap<String, Rc<Cell<bool>>>>,
     /// Linked with history, but the phone sent no transfer key: reported as
     /// "no history" by the first connection.
     history_no_key: Cell<bool>,
@@ -1459,6 +1560,11 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
 
     /// Drop every key-bearing handle (zeroized when the last one goes).
     fn teardown(&self) {
+        // Running attachment uploads stop at their next poll (spec C1: a
+        // lock aborts the upload; its message stays "Not sent").
+        for flag in self.upload_slots.borrow().values() {
+            flag.set(true);
+        }
         self.chat.set(None);
         // An `Rc<Session>` may outlive the session (a call in flight): its
         // unauthenticated socket closes now all the same.
@@ -1548,6 +1654,53 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
             }
         }
         cdn::download(&self.factory, &self.clock, r, max_bytes).await
+    }
+}
+
+/// The client's attachment [`Uploader`]: [`crate::upload::upload`] through
+/// its transport factory (the relay tunnel) and clock.
+struct ClientUploader<'a, B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone>(
+    &'a Inner<B, F, C>,
+);
+
+#[async_trait(?Send)]
+impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Uploader
+    for ClientUploader<'_, B, F, C>
+{
+    async fn upload(
+        &self,
+        form: &crate::upload::UploadForm,
+        ciphertext: &[u8],
+        progress: &dyn Fn(u64),
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), CoreError> {
+        let inner = self.0;
+        #[cfg(test)]
+        {
+            let roots = inner.roots.borrow().clone();
+            if let Some(roots) = roots {
+                return crate::upload::upload_with_roots(
+                    &inner.factory,
+                    &inner.clock,
+                    form,
+                    ciphertext,
+                    progress,
+                    cancel,
+                    roots,
+                    crate::upload::CDN2_CHUNK,
+                )
+                .await;
+            }
+        }
+        crate::upload::upload(
+            &inner.factory,
+            &inner.clock,
+            form,
+            ciphertext,
+            progress,
+            cancel,
+        )
+        .await
     }
 }
 
@@ -1734,6 +1887,43 @@ impl Drop for CancelShare<'_> {
     }
 }
 
+/// A conversation's attachment upload slot ([`Inner::upload_slots`]) and
+/// its cancel flag; freed when dropped.
+pub(crate) struct UploadSlot<'a> {
+    map: &'a RefCell<HashMap<String, Rc<Cell<bool>>>>,
+    key: String,
+    cancelled: Rc<Cell<bool>>,
+}
+
+impl<'a> UploadSlot<'a> {
+    /// `None` when an upload of conversation `key` already runs.
+    fn take(map: &'a RefCell<HashMap<String, Rc<Cell<bool>>>>, key: String) -> Option<Self> {
+        let mut m = map.borrow_mut();
+        if m.contains_key(&key) {
+            return None;
+        }
+        let cancelled = Rc::new(Cell::new(false));
+        m.insert(key.clone(), cancelled.clone());
+        drop(m);
+        Some(Self {
+            map,
+            key,
+            cancelled,
+        })
+    }
+}
+
+impl Drop for UploadSlot<'_> {
+    fn drop(&mut self) {
+        let mut m = self.map.borrow_mut();
+        if m.get(&self.key)
+            .is_some_and(|c| Rc::ptr_eq(c, &self.cancelled))
+        {
+            m.remove(&self.key);
+        }
+    }
+}
+
 /// Clears [`Inner::link_stop`] when linking ends (if it is still ours).
 struct LinkingGuard<'a>(&'a RefCell<Option<Rc<Signal>>>, Rc<Signal>);
 
@@ -1788,6 +1978,7 @@ where
             history: RefCell::new(None),
             history_progress: Cell::new(None),
             attachment_cancels: RefCell::default(),
+            upload_slots: RefCell::default(),
             history_no_key: Cell::new(false),
             history_halt: RefCell::default(),
             connections: Pulse::default(),
@@ -2550,13 +2741,307 @@ where
             .await)
     }
 
-    /// Commit a send's writes, emit its events, and its result JSON.
-    async fn sent_json(
+    /// Send `att` to `conv_id` (a contact or a group) with `caption` as the
+    /// message text ([`crate::send::Sender::send_attachment`]: sniffed type,
+    /// fresh key, upload with no lock held, the pointer through the 1:1 or
+    /// group path with the sync transcript). `progress(n)`: encrypted bytes
+    /// that left the relay socket's send buffer (the blob's length only
+    /// once the CDN confirmed the upload); `cancel`: polled during the
+    /// upload and once after it (once it returns true nothing is sent and
+    /// the message is stored `Failed`); after that the send completes and
+    /// `cancel` is not asked again.
+    /// `retry_of`: the `Failed` message to send again (same id and
+    /// timestamp; a group message whose upload succeeded is resent from its
+    /// stored pointer, without an upload).
+    ///
+    /// Commits and emits the send's events like [`Self::send_text`]. After
+    /// a successful send of uploaded bytes the plaintext is kept as the
+    /// message's own copy (kept media `<msg id>.0`, emitting
+    /// `MessageUpdated`); over the kept media cap it is not kept and the
+    /// message is marked not kept, `full` (C3: nothing is evicted). A failed
+    /// keep for any other reason marks it `noCopy`. The returned outcome
+    /// carries the message as stored last. Errors: as the send paths. The
+    /// message is stored `Failed` and committed before the upload starts
+    /// (spec C1) and replaced by the send; a lock or a new session during
+    /// the upload cancels it (nothing is sent, the record stays "Not
+    /// sent"). A failure after the checks leaves that record committed
+    /// before the error is returned.
+    pub async fn send_attachment(
+        &self,
+        conv_id: &str,
+        att: OutgoingAttachment,
+        caption: Option<&str>,
+        retry_of: Option<&str>,
+        progress: impl Fn(u64),
+        cancel: impl Fn() -> bool,
+    ) -> Result<crate::send::SendOutcome, CoreError> {
+        self.send_attachment_in(conv_id, att, caption, retry_of, progress, cancel, None)
+            .await
+            .map(|(out, _)| out)
+    }
+
+    /// [`Self::send_attachment`] holding the conversation's upload `slot`
+    /// (if any) until the send is committed: it is freed before the own
+    /// copy is kept. With whether the message is stored (false: delivered,
+    /// but its pending record vanished meanwhile, see
+    /// [`crate::send::attachment::AttachmentSend::stored`]).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_attachment_in(
+        &self,
+        conv_id: &str,
+        att: OutgoingAttachment,
+        caption: Option<&str>,
+        retry_of: Option<&str>,
+        progress: impl Fn(u64),
+        cancel: impl Fn() -> bool,
+        slot: Option<UploadSlot<'_>>,
+    ) -> Result<(crate::send::SendOutcome, bool), CoreError> {
+        let session = self.session()?;
+        let clock = self.inner.clock.clone();
+        let now_ms = move || clock.now_ms();
+        let uploader = ClientUploader(&self.inner);
+        // A lock (or a new session) during the upload cancels it: polled
+        // by the upload and checked once after it, before anything is sent.
+        let current = || {
+            self.inner
+                .session
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| Rc::ptr_eq(s, &session))
+        };
+        let cancel = || cancel() || !current();
+        let ctx = crate::send::attachment::UploadCtx {
+            uploader: &uploader,
+            progress: &progress,
+            cancel: &cancel,
+            now_ms: &now_ms,
+        };
+        let sent = session
+            .sender
+            .send_attachment(conv_id, &att, caption, retry_of, &ctx)
+            .await;
+        let sent = match sent {
+            Ok(s) => s,
+            Err(f) => {
+                // A `Failed` record is durable before the error is
+                // reported, and the UI gets its events; a failed commit
+                // is noted on the error (never dropped).
+                match session.receiver.commit().await {
+                    Ok(()) => {
+                        let sink = self.inner.sink.borrow().clone();
+                        if let Some(sink) = sink {
+                            for e in &f.events {
+                                emit(&sink, e);
+                            }
+                        }
+                        return Err(f.error);
+                    }
+                    Err(_) if f.recorded => {
+                        return Err(crate::send::with_note(f.error, NOTE_NOT_SAVED));
+                    }
+                    Err(_) => return Err(f.error),
+                }
+            }
+        };
+        let stored = sent.stored;
+        Ok((
+            self.finish_attachment_send(&session, sent, att, slot).await,
+            stored,
+        ))
+    }
+
+    /// [`Self::send_attachment`] for the JS API: at most one upload per
+    /// conversation (a second one while it runs fails with
+    /// [`ERR_UPLOAD_IN_PROGRESS`] before anything is checked, encrypted or
+    /// stored; the conversation is free again once the send is committed,
+    /// before the own copy is kept), cancelled by
+    /// [`Self::cancel_attachment_send`] of that conversation. `progress(sent, total)`: encrypted bytes sent of the
+    /// blob's exact length (as [`Self::send_attachment`]). Resolves with the JSON of
+    /// [`Self::send_text`] (`notDelivered` a count for a group, `null`
+    /// for a direct conversation; `message` is `null` when the message was
+    /// delivered but its record had meanwhile been removed by its
+    /// disappearing timer); errors as [`Self::send_attachment`]
+    /// (for the UI: [`attachment_send_error_text`]).
+    pub async fn send_attachment_json(
+        &self,
+        conv_id: &str,
+        att: OutgoingAttachment,
+        caption: Option<&str>,
+        retry_of: Option<&str>,
+        progress: impl Fn(u64, u64),
+    ) -> Result<String, CoreError> {
+        let key = crate::send::attachment::normalized_conv(conv_id)?;
+        let slot = UploadSlot::take(&self.inner.upload_slots, key)
+            .ok_or_else(|| perr(ERR_UPLOAD_IN_PROGRESS))?;
+        let total = u32::try_from(att.bytes.len())
+            .map(crate::attachment::encrypted_len)
+            .unwrap_or(u64::MAX);
+        let cancelled = slot.cancelled.clone();
+        // The slot is freed once the send is committed, before the own copy
+        // is kept (or with the error).
+        let out = self
+            .send_attachment_in(
+                conv_id,
+                att,
+                caption,
+                retry_of,
+                |sent| progress(sent, total),
+                move || cancelled.get(),
+                Some(slot),
+            )
+            .await?;
+        let (out, stored) = out;
+        let not_delivered = conv_id
+            .starts_with("g:")
+            .then_some(out.message.not_delivered.len());
+        if !stored {
+            // Delivered, but its record vanished (its disappearing timer
+            // ran out during the upload): no message for the UI to show.
+            return Ok(serde_json::json!({
+                "message": null,
+                "syncOk": out.sync_ok,
+                "persistError": null,
+                "notDelivered": not_delivered,
+            })
+            .to_string());
+        }
+        Ok(self.result_json(&out, not_delivered).await)
+    }
+
+    /// Cancel the running [`Self::send_attachment_json`] upload of
+    /// conversation `conv_id`: it fails with `cancelled`, nothing is sent
+    /// and the message is stored `Failed`. Does nothing when none runs (a
+    /// later send is not affected).
+    pub fn cancel_attachment_send(&self, conv_id: &str) {
+        let Ok(key) = crate::send::attachment::normalized_conv(conv_id) else {
+            return;
+        };
+        if let Some(flag) = self.inner.upload_slots.borrow().get(&key) {
+            flag.set(true);
+        }
+    }
+
+    /// Test hook: hold conversation `conv_id`'s upload slot as a running
+    /// upload would.
+    #[cfg(test)]
+    pub(crate) fn take_upload_slot_for_test(&self, conv_id: &str) -> Option<UploadSlot<'_>> {
+        let key = crate::send::attachment::normalized_conv(conv_id).ok()?;
+        UploadSlot::take(&self.inner.upload_slots, key)
+    }
+
+    /// After a delivered attachment send: commit and emit, free the upload
+    /// `slot`, then keep the own copy (uploaded bytes) or mark the message
+    /// `not_kept`.
+    async fn finish_attachment_send(
         &self,
         session: &Session<B>,
-        mut out: crate::send::SendOutcome,
-        not_delivered: Option<usize>,
-    ) -> String {
+        sent: crate::send::attachment::AttachmentSend,
+        att: OutgoingAttachment,
+        slot: Option<UploadSlot<'_>>,
+    ) -> crate::send::SendOutcome {
+        let mut out = sent.outcome;
+        self.commit_and_emit(session, &mut out).await;
+        drop(slot);
+        if !sent.stored {
+            // Delivered, no record (it vanished): nothing to keep or mark.
+            return out;
+        }
+        let delivered = out.persist_error.is_none()
+            && out.message.status == MessageStatus::Sent
+            && out.message.attachments.len() == 1;
+        if delivered && sent.uploaded {
+            self.keep_own_copy(session, &mut out, att).await;
+        } else if delivered && out.message.not_kept.is_none() {
+            // A group retry from the stored pointer (no bytes here): if
+            // no own copy was kept at the first send (nobody got it
+            // then), say so instead of leaving it silently unkept.
+            let kept = match self.store() {
+                Ok(store) => {
+                    let id = attachment_id(&out.message.id, 0);
+                    matches!(kept::get_index(&store, &id).await, Ok(Some(_)))
+                }
+                Err(_) => true,
+            };
+            if !kept {
+                self.mark_not_kept(session, &mut out, NotKept::NoCopy).await;
+            }
+        }
+        out
+    }
+
+    /// Test hook: [`Self::finish_attachment_send`] of `sent` (a send that
+    /// did not run through this client's network).
+    #[cfg(test)]
+    pub(crate) async fn finish_attachment_send_for_test(
+        &self,
+        sent: crate::send::attachment::AttachmentSend,
+        att: OutgoingAttachment,
+    ) -> crate::send::SendOutcome {
+        let session = self.session().unwrap();
+        self.finish_attachment_send(&session, sent, att, None).await
+    }
+
+    /// Mark the message of `out` not kept for `reason`, commit, emit its
+    /// update.
+    async fn mark_not_kept(
+        &self,
+        session: &Session<B>,
+        out: &mut crate::send::SendOutcome,
+        reason: NotKept,
+    ) {
+        let marked = session
+            .receiver
+            .set_not_kept(&out.message.conv_id, &out.message.id, reason)
+            .await;
+        let Ok((message, events)) = marked else {
+            return;
+        };
+        if session.receiver.commit().await.is_err() {
+            return;
+        }
+        out.message = message;
+        let sink = self.inner.sink.borrow().clone();
+        if let Some(sink) = sink {
+            for e in &events {
+                emit(&sink, e);
+            }
+        }
+    }
+
+    /// Keep `att` as the own copy of the message just sent in `out`
+    /// (attachment 0); over the kept media cap mark it `not_kept` instead.
+    async fn keep_own_copy(
+        &self,
+        session: &Session<B>,
+        out: &mut crate::send::SendOutcome,
+        mut att: OutgoingAttachment,
+    ) {
+        let content_type = out.message.attachments[0].content_type.clone();
+        let given = Opened {
+            bytes: Rc::new(std::mem::take(&mut att.bytes)),
+            content_type,
+        };
+        drop(att);
+        let msg_id = out.message.id.clone();
+        let share = CancelShare::new(&self.inner.attachment_cancels, attachment_id(&msg_id, 0));
+        let r = self
+            .inner
+            .keep_given(&msg_id, 0, &share.signal, given)
+            .await;
+        drop(share);
+        match r {
+            Ok(()) => {}
+            Err(KeepFailure::CapReached) => {
+                self.mark_not_kept(session, out, NotKept::Full).await;
+            }
+            // Any other failed keep: no local copy (never "storage full").
+            Err(_) => self.mark_not_kept(session, out, NotKept::NoCopy).await,
+        }
+    }
+
+    /// Commit a send's writes and emit its events (none if storing failed;
+    /// a failed commit is reported as `persist_error`).
+    async fn commit_and_emit(&self, session: &Session<B>, out: &mut crate::send::SendOutcome) {
         // Durable in the vault before success is reported. The message already
         // went out, so a failed commit is reported like a failed local write.
         if let Err(e) = session.receiver.commit().await {
@@ -2570,14 +3055,40 @@ where
                 emit(&sink, e);
             }
         }
+    }
+
+    /// Commit a send's writes, emit its events, and its result JSON.
+    async fn sent_json(
+        &self,
+        session: &Session<B>,
+        mut out: crate::send::SendOutcome,
+        not_delivered: Option<usize>,
+    ) -> String {
+        self.commit_and_emit(session, &mut out).await;
+        self.result_json(&out, not_delivered).await
+    }
+
+    /// The result JSON of a send already committed and emitted:
+    /// `{"message", "syncOk", "persistError", "notDelivered"}`.
+    async fn result_json(
+        &self,
+        out: &crate::send::SendOutcome,
+        not_delivered: Option<usize>,
+    ) -> String {
         // The not-delivered members by name only (no ids), as in the events.
         // Locked (no store): the result carries the count but no names, and
         // the UI's strict parser drops that message (the session is gone
         // anyway; events were emitted with names before the lock).
-        let view = MessageView::from(&out.message);
+        // With its `kept` flags (a sent attachment's own copy).
         let view = match self.store() {
-            Ok(store) => crate::receive::with_member_names(&store, &out.message, view).await,
-            Err(_) => view,
+            Ok(store) => match kept::message_view(&store, &out.message).await {
+                Ok(view) => view,
+                Err(_) => {
+                    let view = MessageView::from(&out.message);
+                    crate::receive::with_member_names(&store, &out.message, view).await
+                }
+            },
+            Err(_) => MessageView::from(&out.message),
         };
         serde_json::json!({
             "message": view,
@@ -3264,6 +3775,29 @@ where
         index: u32,
         cancel: &Signal,
     ) -> Result<(), KeepFailure> {
+        self.keep_from(msg_id, index, cancel, None).await
+    }
+
+    /// [`Self::keep_with`] of plaintext already at hand (`given`: the bytes
+    /// of a sent attachment, never downloaded), through the same cap
+    /// check, chunk writes and cleanup.
+    async fn keep_given(
+        self: &Rc<Self>,
+        msg_id: &str,
+        index: u32,
+        cancel: &Signal,
+        given: Opened,
+    ) -> Result<(), KeepFailure> {
+        self.keep_from(msg_id, index, cancel, Some(given)).await
+    }
+
+    async fn keep_from(
+        self: &Rc<Self>,
+        msg_id: &str,
+        index: u32,
+        cancel: &Signal,
+        given: Option<Opened>,
+    ) -> Result<(), KeepFailure> {
         let stop = self.open_stop.borrow().clone();
         let Some(_keeping) = unless_stopped(self.keep_lock.lock(), cancel).await else {
             return Err(KeepFailure::Network);
@@ -3273,6 +3807,13 @@ where
         }
         let (msg, i) = self.find_attachment(msg_id, index, &stop).await?;
         let declared = u64::from(msg.attachments[i].size);
+        // Given bytes must be exactly the attachment's.
+        if given
+            .as_ref()
+            .is_some_and(|g| g.bytes.len() as u64 != declared)
+        {
+            return Err(KeepFailure::Damaged);
+        }
         let id = attachment_id(msg_id, index);
         {
             let store = self.store().map_err(|_| KeepFailure::NotFound)?;
@@ -3284,14 +3825,22 @@ where
                 return Err(KeepFailure::NotFound);
             }
             match existing.map_err(|_| KeepFailure::Network)? {
-                Some(Some(_)) => return Ok(()),
+                Some(Some(_)) => {
+                    drop(store);
+                    if self.clear_not_kept(&msg).await
+                        && let Ok(store) = self.store()
+                    {
+                        self.message_updated(&store, &msg).await;
+                    }
+                    return Ok(());
+                }
                 // Its size is in the cached total: list again.
                 Some(None) => self.kept_total.set(None),
                 None => {}
             }
         }
         let result = self
-            .keep_absent(msg_id, index, &id, declared, &stop, cancel)
+            .keep_absent(msg_id, index, &id, declared, &stop, cancel, given)
             .await;
         if result.is_err() && !stop.is_set() {
             let cleaned = match self.store() {
@@ -3302,16 +3851,32 @@ where
                 let _ = self.delete_chunks(&id, declared, 0, &stop).await;
             }
         }
-        if result.is_ok()
-            && let Ok(store) = self.store()
-        {
-            self.message_updated(&store, &msg).await;
+        if result.is_ok() {
+            self.clear_not_kept(&msg).await;
+            if let Ok(store) = self.store() {
+                self.message_updated(&store, &msg).await;
+            }
         }
         result
     }
 
-    /// The keep of `id` whose index entry is absent: cap, download, chunks,
-    /// index entry.
+    /// A kept copy of `msg` exists now: clear its `not_kept` reason and
+    /// commit (the caller emits `MessageUpdated`). Whether it changed.
+    async fn clear_not_kept(&self, msg: &Message) -> bool {
+        if msg.not_kept.is_none() {
+            return false;
+        }
+        let session = self.session.borrow().clone();
+        let Some(s) = session else { return false };
+        match s.receiver.clear_not_kept(&msg.conv_id, &msg.id).await {
+            Ok(true) => s.receiver.commit().await.is_ok(),
+            _ => false,
+        }
+    }
+
+    /// The keep of `id` whose index entry is absent: cap, download (unless
+    /// `given`), chunks, index entry.
+    #[allow(clippy::too_many_arguments)]
     async fn keep_absent(
         self: &Rc<Self>,
         msg_id: &str,
@@ -3320,6 +3885,7 @@ where
         declared: u64,
         stop: &Signal,
         cancel: &Signal,
+        given: Option<Opened>,
     ) -> Result<(), KeepFailure> {
         let check = || {
             if stop.is_set() {
@@ -3355,10 +3921,15 @@ where
         if total.saturating_add(declared) > self.kept_cap.get() {
             return Err(KeepFailure::CapReached);
         }
-        // No store handle is held during the download.
-        let opened = unless_stopped(self.open(msg_id, index), cancel).await;
-        check()?;
-        let opened = opened.ok_or(KeepFailure::Network)??;
+        let opened = match given {
+            Some(g) => g,
+            None => {
+                // No store handle is held during the download.
+                let opened = unless_stopped(self.open(msg_id, index), cancel).await;
+                check()?;
+                opened.ok_or(KeepFailure::Network)??
+            }
+        };
         let store = self.store().map_err(|_| KeepFailure::NotFound)?;
         let bytes = &opened.bytes[..];
         let chunk = self.kept_chunk.get().max(1);

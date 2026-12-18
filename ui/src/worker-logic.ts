@@ -4,10 +4,10 @@
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
+  ATTACHMENT_SEND_ERRORS, LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
-  parseShellCommand, parseWorkerEvent,
-  type AttachmentCode, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
+  parseShellCommand, parseWorkerEvent, rejectedSendBuffer,
+  type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
   type WorkerEvent,
 } from "./protocol.js";
 
@@ -26,6 +26,18 @@ export interface CoreClient {
   sendText(convId: string, text: string): Promise<string>;
   /** Resend a group message to the members it did not reach; resolves and rejects like sendText. */
   retryGroupSend(convId: string, messageId: string): Promise<string>;
+  /**
+   * Send a file; resolves like sendText. The core copies `bytes` and zero-fills them before
+   * returning. `onProgress(sent, total)`: encrypted bytes the CDN confirmed. At most one per
+   * conversation. Rejects with a fixed string only: a C3 code as sendText, "too-large",
+   * "cancelled", "upload in progress", "network", "locked", "identity changed", another of
+   * ATTACHMENT_SEND_ERRORS, or "send failed"; optionally with "; the failed message could
+   * not be saved".
+   */
+  sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
+    caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void): Promise<string>;
+  /** Cancel the running upload of `convId`'s attachment send (it rejects with "cancelled"). */
+  cancelAttachmentSend(convId: string): void;
   lock(): Promise<void>;
   /** The user saw the same code on the phone; rejects before the code was shown. */
   confirmSas(): Promise<void>;
@@ -100,6 +112,9 @@ const DEVICE_NAME = "signal-web (browser)";
 
 export const PAGE_SIZE = 50;
 
+/** At most one attachmentProgress per send in this interval (ms); the last step always crosses. */
+export const PROGRESS_INTERVAL_MS = 100;
+
 /** Core close reason text -> the fixed set the UI has text for. */
 export function closeReason(reason: string | undefined): CloseReason {
   if (reason === undefined) return "failed";
@@ -118,6 +133,53 @@ function errMessage(e: unknown): string {
 const ATTACHMENT_CODES: readonly string[] = [
   "gone", "network", "damaged", "tooLarge", "notFound", "capReached", "unavailable", "cancelled",
 ];
+
+/** A send went out but could not be stored in the vault (fixed text; the core's error never crosses). */
+export const NOT_SAVED_LOCALLY = "sent, but could not be saved locally";
+
+/** The note on a failed attachment send whose failed record could not be saved. */
+const NOTE_NOT_SAVED = "the failed message could not be saved";
+
+/**
+ * The core's fixed texts of a failed text send or group retry that cross as they are
+ * (core: send paths' protocol errors). Anything else is mapped to a fixed text.
+ */
+const SEND_FAILURE_TEXTS: readonly string[] = [
+  "nothing to retry", "message body too long", "empty message", "bad conversation id",
+  "group state unavailable", "unknown group", "identity changed", "recipient not found",
+];
+
+/**
+ * Core rejection of sendText / retryGroupSend (not a C3 refusal) -> a fixed text: one of
+ * SEND_FAILURE_TEXTS, "network error", "locked" or "send failed", with "; " + NOTE_NOT_SAVED
+ * when the core could not record the failed message. Nothing of the error's own text
+ * (a host, a file name, a storage detail) crosses.
+ */
+export function sendFailureText(e: unknown): string {
+  const m = e instanceof Error ? e.message : "";
+  const [full = "", ...notes] = m.split("; ");
+  const noted = notes.some((n) => n.startsWith("also failed to record status"));
+  const kind = /^(protocol|network|storage) error: /.exec(full);
+  const head = kind ? full.slice(kind[0].length) : full;
+  let text = "send failed";
+  if (kind?.[1] === "network") text = "network error";
+  else if (/^authentication rejected \(HTTP \d{3}\)$/.test(full)) text = "locked";
+  else if (kind?.[1] === "storage" && (head === "locked" || head === "store wiped (unlinked)")) text = "locked";
+  else if (kind?.[1] !== "storage" && head === "not linked") text = "locked";
+  else if (kind?.[1] !== "storage" && SEND_FAILURE_TEXTS.includes(head)) text = head;
+  return noted ? `${text}; ${NOTE_NOT_SAVED}` : text;
+}
+
+/**
+ * Core rejection of sendAttachment -> its fixed code and whether the failed record could
+ * not be saved. Anything else (a panic, an unknown text) is "send failed".
+ */
+export function attachmentSendError(e: unknown): { error: AttachmentSendError; notSaved: boolean } {
+  const m = e instanceof Error ? e.message : "";
+  const [head = "", ...notes] = m.split("; ");
+  const error = (ATTACHMENT_SEND_ERRORS as readonly string[]).includes(head) ? head as AttachmentSendError : "send failed";
+  return { error, notSaved: notes.includes(NOTE_NOT_SAVED) };
+}
 
 /**
  * Core rejection -> attachment error code. Anything else (core text, a panic) never
@@ -199,12 +261,21 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     const message = errMessage(e);
     post({ t: "error", where, code: "failed", message });
   };
-  /** A failed send or retry: a C3 refusal as its code (the renderer has the text), else as fail. */
+  /**
+   * A failed send or retry: a C3 refusal as its code (the renderer has the text), else a
+   * fixed text (sendFailureText): the core's rejection text never crosses.
+   */
   const failSend = (e: unknown): void => {
     const m = e instanceof Error ? e.message : undefined;
     if (m !== undefined && isSendRefusal(m)) post({ t: "error", where: "send", code: m, message: "" });
-    else fail("send", e);
+    else post({ t: "error", where: "send", code: "failed", message: sendFailureText(e) });
   };
+
+  /**
+   * When each conversation's attachment send last posted progress (one upload per
+   * conversation runs); cleared when its send is done or failed.
+   */
+  const progressAt = new Map<string, number>();
 
   let client: CoreClient | null = null;
   /** The client between `pair()` and "active": the one a code decision goes to. */
@@ -212,6 +283,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let starting = false;
   let lockRequested = false; // lock arrived while pairing was starting: honour it once the handle exists
   let generation = 0; // bumps on lock/unlink: late results of an old client are dropped
+  /** A new generation: everything of the old session's sends is forgotten. Returns it. */
+  const bumpGeneration = (): number => {
+    progressAt.clear();
+    return ++generation;
+  };
   // Generation whose client is linking (null: none). A link abandoned by
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
@@ -238,7 +314,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (client === c) client = null;
     themeSetting = "dark";
     if (pairing === c) pairing = null;
-    generation++;
+    bumpGeneration();
     linkingGen = null;
     // Clear the screen first: the lock can take seconds (goodbye, loop teardown).
     postClosed(reason);
@@ -530,7 +606,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         starting = true;
         lockRequested = false;
         abortReason = "locked";
-        const gen = ++generation;
+        const gen = bumpGeneration();
         let ready!: { res: () => void; rej: (e: Error) => void };
         const active = new Promise<void>((res, rej) => { ready = { res, rej }; });
         rejectPair = ready.rej;
@@ -562,7 +638,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                   // The vault session ended: cache and keys are gone.
                   client = null;
                   themeSetting = "dark";
-                  generation++;
+                  bumpGeneration();
                   linkingGen = null;
                   c.free?.();
                   postClosed(closeReason(reason));
@@ -579,7 +655,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (gen !== generation) return;
         if (lockRequested) {
           lockRequested = false;
-          generation++;
+          bumpGeneration();
           await c.lock().catch(() => {});
           c.free?.();
           postClosed(abortReason);
@@ -594,7 +670,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
             // Denied, cancelled or failed before the vault approved.
             client = null;
             themeSetting = "dark";
-            generation++;
+            bumpGeneration();
             c.free?.();
             postClosed(closeReason(e instanceof Error ? e.message : undefined));
           }
@@ -674,7 +750,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           const m = toMessage(out.message);
           if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
           if (typeof out.persistError === "string" && out.persistError) {
-            fail("send", "sent, but could not be saved locally: " + out.persistError);
+            fail("send", NOT_SAVED_LOCALLY);
           }
         } catch (e) {
           if (gen === generation) failSend(e);
@@ -694,13 +770,72 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           const m = out ? toMessage(out.message) : null;
           if (m && m.convId === cmd.convId) post({ t: "messages", convId: m.convId, items: [m], append: false });
           if (out && typeof out.persistError === "string" && out.persistError) {
-            fail("send", "sent, but could not be saved locally: " + out.persistError);
+            fail("send", NOT_SAVED_LOCALLY);
           }
         } catch (e) {
           if (gen !== generation) return;
           failSend(e);
         }
         post(done);
+        return;
+      }
+      case "sendAttachment": {
+        const c = client;
+        // The file's buffer is taken out of the command: once the core has its copy (or
+        // none will) it is zero-filled and no reference to it stays here, so that it is
+        // collected while the send runs (memory rule: the core holds the file meanwhile).
+        let bytes: ArrayBuffer | null = cmd.bytes;
+        (cmd as { bytes: ArrayBuffer | null }).bytes = null;
+        const wipe = (): void => {
+          if (bytes) new Uint8Array(bytes).fill(0);
+          bytes = null;
+        };
+        if (!c || !bytes) { wipe(); return; }
+        const gen = generation;
+        const convId = cmd.convId;
+        const onProgress = (sent: number, total: number): void => {
+          if (gen !== generation) return;
+          const now = Date.now();
+          const last = progressAt.get(convId);
+          if (sent !== total && last !== undefined && now - last < PROGRESS_INTERVAL_MS) return;
+          progressAt.set(convId, now);
+          post({ t: "attachmentProgress", convId, sent, total });
+        };
+        let out: { message?: unknown; persistError?: unknown } | null;
+        try {
+          let pending: Promise<string>;
+          try {
+            pending = c.sendAttachment(convId, new Uint8Array(bytes), cmd.fileName, cmd.width, cmd.height,
+              cmd.caption, cmd.retryOf, onProgress);
+          } finally {
+            wipe();
+          }
+          out = parseJson(await pending) as { message?: unknown; persistError?: unknown } | null;
+        } catch (e) {
+          if (gen !== generation) return;
+          const f = attachmentSendError(e);
+          // A refused second send must not reset the running upload's throttle.
+          if (f.error !== "upload in progress") progressAt.delete(convId);
+          post({ t: "attachmentSendFailed", convId, error: f.error, notSaved: f.notSaved });
+          return;
+        }
+        if (gen !== generation) return;
+        progressAt.delete(convId);
+        const m = out ? toMessage(out.message) : null;
+        if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
+        // The core's storage text never crosses: only whether it could not be saved.
+        const notSaved = !!out && typeof out.persistError === "string" && out.persistError !== "";
+        post({ t: "attachmentSendDone", convId, notSaved });
+        return;
+      }
+      case "cancelAttachmentSend": {
+        const c = client;
+        if (!c) return;
+        try {
+          c.cancelAttachmentSend(cmd.convId);
+        } catch {
+          // Nothing ran: nothing to cancel.
+        }
         return;
       }
       case "openAttachment": {
@@ -895,6 +1030,15 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
 
   return async (data: unknown) => {
     const cmd = parseShellCommand(data);
-    if (cmd) await handle(cmd);
+    if (cmd) {
+      // The raw message is not held while the command runs (a file send's buffer must
+      // be collectable once the core has its copy).
+      data = undefined;
+      await handle(cmd);
+    } else {
+      // A refused file send: its plaintext does not stay here either.
+      const refused = rejectedSendBuffer(data);
+      if (refused) new Uint8Array(refused).fill(0);
+    }
   };
 }

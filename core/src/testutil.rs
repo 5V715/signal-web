@@ -195,6 +195,28 @@ impl FakeServer {
         }
     }
 
+    /// Like [`Self::read_http_head`], but `None` when the client goes away.
+    pub(crate) async fn try_read_http_head(&mut self) -> Option<String> {
+        loop {
+            if let Some(p) = self.plain.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head: Vec<u8> = self.plain.drain(..p + 4).collect();
+                return Some(String::from_utf8(head).unwrap());
+            }
+            if !self.fill().await {
+                return None;
+            }
+        }
+    }
+
+    /// The next `n` plaintext bytes from the client; `None` if it goes away
+    /// first.
+    pub(crate) async fn read_exact(&mut self, n: usize) -> Option<Vec<u8>> {
+        if !self.need(n).await {
+            return None;
+        }
+        Some(self.plain.drain(..n).collect())
+    }
+
     /// Payload of the next masked client data frame; None on close/EOF.
     pub(crate) async fn read_ws(&mut self) -> Option<Vec<u8>> {
         if !self.need(2).await {
@@ -234,6 +256,12 @@ impl FakeServer {
             self.conn.writer().write_all(chunk).unwrap();
             self.flush();
         }
+    }
+
+    /// Queue a TLS close_notify (sent with the next flush or release).
+    pub(crate) fn close_notify(&mut self) {
+        self.conn.send_close_notify();
+        self.flush();
     }
 
     /// Start collecting server output instead of sending it.

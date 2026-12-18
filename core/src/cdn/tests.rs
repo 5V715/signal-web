@@ -620,3 +620,22 @@ fn slow_archive_download_gets_a_deadline_scaled_by_its_length() {
     pool.run_until_stalled();
     expect_timeout(&out, "download timed out");
 }
+
+#[test]
+fn attachment_deadline_scales() {
+    let mib: u64 = 1024 * 1024;
+    assert_eq!(attachment_deadline_ms(100), DOWNLOAD_TIMEOUT_MS);
+    assert_eq!(attachment_deadline_ms(mib), DOWNLOAD_TIMEOUT_MS);
+    let max = crate::attachment::max_ciphertext_len(crate::attachment::MAX_ATTACHMENT_BYTES);
+    assert_eq!(
+        attachment_deadline_ms(max),
+        max * 1000 / ARCHIVE_MIN_BYTES_PER_S
+    );
+    assert!(attachment_deadline_ms(max) > DOWNLOAD_TIMEOUT_MS);
+    let mut prev = 0;
+    for len in [0, 1, mib, 10 * mib, max, u64::MAX] {
+        let d = attachment_deadline_ms(len);
+        assert!(d >= prev);
+        prev = d;
+    }
+}

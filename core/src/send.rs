@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Send pipeline (1:1 text, sealed when possible, else identified; group
-//! texts in [`group`], always sealed).
+//! texts in [`group`], always sealed; attachments in [`attachment`], which
+//! upload, then send their pointer through these same paths).
 //!
 //! [`Sender::send_text`] builds `Content{DataMessage}`, pads it like Signal
 //! Desktop (`padMessage`), encrypts it for each device of the recipient
@@ -64,7 +65,7 @@
 use crate::CoreError;
 use crate::chat::{Chat, Response};
 use crate::expiry::{self, ServerTime};
-use crate::model::{Event, Message, MessageStatus};
+use crate::model::{AttachmentRef, Event, Message, MessageStatus};
 use crate::provision::{SystemRng, proto as sp};
 use crate::receive::Receiver;
 use crate::sealed::access::{UnauthAccess, access_key};
@@ -273,7 +274,7 @@ impl Mismatch {
 }
 
 /// Append context to an error without changing its kind.
-fn with_note(e: CoreError, note: &str) -> CoreError {
+pub(crate) fn with_note(e: CoreError, note: &str) -> CoreError {
     match e {
         CoreError::Protocol(m) => CoreError::Protocol(format!("{m}; {note}")),
         CoreError::Network(m) => CoreError::Network(format!("{m}; {note}")),
@@ -376,6 +377,54 @@ pub struct SendOutcome {
     pub persist_error: Option<String>,
 }
 
+/// A failed send (crate-internal paths): the error, the UI events of
+/// storing the message `Failed` (empty when none was stored or storing
+/// failed), and whether a `Failed` record was written or attempted.
+pub(crate) struct SendFailure {
+    pub(crate) error: CoreError,
+    pub(crate) events: Vec<Event>,
+    pub(crate) recorded: bool,
+}
+
+impl From<CoreError> for SendFailure {
+    fn from(error: CoreError) -> Self {
+        Self {
+            error,
+            events: vec![],
+            recorded: false,
+        }
+    }
+}
+
+impl std::fmt::Debug for SendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendFailure")
+            .field("error", &self.error)
+            .field("events", &self.events.len())
+            .field("recorded", &self.recorded)
+            .finish()
+    }
+}
+
+impl SendFailure {
+    /// `error` after storing the message `Failed` gave `stored` (its
+    /// events, or the storage error, noted on `error`).
+    pub(crate) fn recorded(error: CoreError, stored: Result<Vec<Event>, CoreError>) -> Self {
+        match stored {
+            Ok(events) => Self {
+                error,
+                events,
+                recorded: true,
+            },
+            Err(pe) => Self {
+                error: with_note(error, &format!("also failed to record status: {pe}")),
+                events: vec![],
+                recorded: true,
+            },
+        }
+    }
+}
+
 pub struct Sender<B: KvBackend + Clone, R: Requester> {
     receiver: Rc<Receiver<B>>,
     stores: ProtocolStores<B>,
@@ -412,6 +461,9 @@ pub struct Sender<B: KvBackend + Clone, R: Requester> {
     /// One group send at a time per group, from the refresh to
     /// `record_holders` ([`group`]); entries leave when unused.
     group_send_locks: RefCell<HashMap<String, Rc<futures::lock::Mutex<()>>>>,
+    /// Attachment messages with a retry in progress (conversation and
+    /// message id): a second retry of one is refused ([`attachment`]).
+    retries_in_progress: RefCell<HashSet<String>>,
     /// Test seam: recording the sender key holders fails.
     #[cfg(test)]
     pub(crate) fail_record_holders: Cell<bool>,
@@ -477,6 +529,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             cert_failed_at: Cell::new(None),
             groups: None,
             group_send_locks: RefCell::default(),
+            retries_in_progress: RefCell::default(),
             #[cfg(test)]
             fail_record_holders: Cell::new(false),
         })
@@ -528,10 +581,27 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 .await
                 .map(SendOutcome::from);
         }
+        self.send_direct(conv_id, text, vec![], now_ms, None)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    /// [`Self::send_text`] to a direct conversation, of `body` (may be
+    /// empty) with `attachments` (pointers to uploaded blobs, sent as
+    /// stored). `retry`: the stored `Failed` message this send replaces,
+    /// with its id and timestamp (an attachment message sent again).
+    pub(crate) async fn send_direct(
+        &self,
+        conv_id: &str,
+        body: &str,
+        attachments: Vec<AttachmentRef>,
+        now_ms: u64,
+        retry: Option<&Message>,
+    ) -> Result<SendOutcome, SendFailure> {
         let dest = ServiceId::parse_from_service_id_string(conv_id)
             .ok_or_else(|| perr("bad conversation id"))?;
-        if text.len() > MAX_BODY_BYTES {
-            return Err(perr("message body too long"));
+        if body.len() > MAX_BODY_BYTES {
+            return Err(perr("message body too long").into());
         }
         let dest_str = dest.service_id_string();
         // The conversation's disappearing timer goes on the message, with
@@ -540,7 +610,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // sync transcript carries the same `data`.
         let (timer, version) = self.receiver.expire_timer(&dest_str).await?;
         let data = sp::DataMessage {
-            body: Some(text.to_owned()),
+            body: Some(body.to_owned()).filter(|b| !b.is_empty()),
+            attachments: attachment::pointers(&attachments),
             profile_key: Some(self.profile_key.to_vec()),
             expire_timer: timer,
             expire_timer_version: Some(version).filter(|v| *v > 0),
@@ -551,67 +622,72 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             conv_id: dest_str.clone(),
             sender: self.our_name(),
             ts: 0,
-            body: text.to_owned(),
+            body: body.to_owned(),
             outgoing: true,
             status: MessageStatus::Sent,
             received_ts: 0,
-            attachments: vec![],
+            attachments,
             expires_in_ms: timer.map(|t| u64::from(t) * 1000),
             expires_at: None,
             not_delivered: vec![],
+            not_kept: None,
         };
 
         let _guard = self.receiver.aci_lock().lock().await;
         if self.receiver.is_wiped() {
-            return Err(CoreError::Storage("store wiped (unlinked)".into()));
+            return Err(CoreError::Storage("store wiped (unlinked)".into()).into());
         }
 
-        // Strictly increasing sent timestamp (also the message id).
-        let ts = now_ms.max(self.last_ts.get() + 1);
-        self.last_ts.set(ts);
+        // Strictly increasing sent timestamp (also the message id); a
+        // resend keeps the replaced message's.
+        let ts = match retry {
+            Some(r) => r.ts,
+            None => {
+                let ts = now_ms.max(self.last_ts.get() + 1);
+                self.last_ts.set(ts);
+                ts
+            }
+        };
         message.ts = ts;
         // Outgoing: received when sent.
         message.received_ts = ts;
         message.id = format!("{}.{ts}", self.our_name());
         let mut data = data;
         data.timestamp = Some(ts);
+        // Key material (our profile key, attachment keys) is wiped on drop.
+        let content = group::WipedContent::data(data);
 
         let note_to_self = dest_str == self.our_name();
         let delivered = if note_to_self {
             Ok(false)
         } else {
-            let content = sp::Content {
-                content: Some(sp::content::Content::DataMessage(data.clone())),
-                ..Default::default()
-            };
-            self.deliver(&dest, &dest_str, &content, ts, now_ms).await
+            self.deliver(&dest, &dest_str, &content.0, ts, now_ms).await
         };
         // Outgoing timers start at send time (Signal server time; the send
         // just refreshed it). Unknown: the next sweep starts it.
         if let Some(at) = self.server_time.fresh_now_ms(now_ms) {
             expiry::start_timer(&mut message, at);
         }
+        let replace = retry.is_some();
         let sealed = match delivered {
             Ok(sealed) => sealed,
             // Nothing was sent: leave no trace, the UI shows the change.
-            Err(e) if is_identity_changed(&e) => return Err(e),
+            Err(e) if is_identity_changed(&e) => return Err(e.into()),
             Err(e) => {
                 message.status = MessageStatus::Failed;
                 // Keep the original error if recording the failure fails too.
-                return Err(match self.receiver.persist_outgoing(message).await {
-                    Ok(_) => e,
-                    Err(pe) => with_note(e, &format!("also failed to record status: {pe}")),
-                });
+                let stored = self.persist_direct(message, replace).await;
+                return Err(SendFailure::recorded(e, stored.map(|(_, ev)| ev)));
             }
         };
 
         let padding = sync_padding();
-        let sync = sp::Content {
+        let sync = group::WipedContent(sp::Content {
             content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
                 content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
                     destination_service_id: Some(dest_str.clone()),
-                    timestamp: Some(now_ms),
-                    message: Some(data),
+                    timestamp: Some(ts),
+                    message: content.data_message().cloned(),
                     expiration_start_timestamp: message
                         .expires_at
                         .zip(message.expires_in_ms)
@@ -629,21 +705,40 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 ..Default::default()
             })),
             ..Default::default()
-        };
+        });
+        drop(content);
         // A failed transcript does not fail the send; it is reported.
         let own = self.our_name();
-        let sync_ok = self.send_to(&own, &sync, ts, now_ms, true).await.is_ok();
+        let sync_ok = self.send_to(&own, &sync.0, ts, now_ms, true).await.is_ok();
+        drop(sync);
 
-        let (events, persist_error) = match self.receiver.persist_outgoing(message.clone()).await {
-            Ok(ev) => (ev, None),
-            Err(e) => (vec![], Some(e.to_string())),
-        };
+        let (message, events, persist_error) =
+            match self.persist_direct(message.clone(), replace).await {
+                Ok((m, ev)) => (m, ev, None),
+                Err(e) => (message, vec![], Some(e.to_string())),
+            };
         Ok(SendOutcome {
             message,
             sync_ok,
             events,
             persist_error,
         })
+    }
+
+    /// Store a direct send's message: new, or replacing the `Failed` one
+    /// it resends (`replace`). The stored message and its events. Caller
+    /// holds the ACI lock.
+    async fn persist_direct(
+        &self,
+        message: Message,
+        replace: bool,
+    ) -> Result<(Message, Vec<Event>), CoreError> {
+        if replace {
+            self.receiver.replace_outgoing(message).await
+        } else {
+            let events = self.receiver.persist_outgoing(message.clone()).await?;
+            Ok((message, events))
+        }
     }
 
     /// Ask our other devices (the primary) for a sync of `kind` (Desktop
@@ -1301,7 +1396,9 @@ fn is_identity_changed(e: &CoreError) -> bool {
     matches!(e, CoreError::Protocol(m) if m == "identity changed")
 }
 
+pub(crate) mod attachment;
 pub(crate) mod group;
+pub use attachment::OutgoingAttachment;
 pub use group::GroupSendOutcome;
 
 #[cfg(test)]

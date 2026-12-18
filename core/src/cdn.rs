@@ -20,7 +20,7 @@
 //! Callers cannot pick the host, path or cdn number: [`download`] derives all
 //! three from the pointer via [`cdn_location`]. A stalled CDN or relay cannot
 //! hang a download: no bytes for [`IDLE_TIMEOUT_MS`] or a total time over
-//! [`DOWNLOAD_TIMEOUT_MS`] is a [`CoreError::Network`].
+//! [`attachment_deadline_ms`] is a [`CoreError::Network`].
 //!
 //! History archives ([`download_archive`]) may be larger than any attachment
 //! (up to [`crate::backup::MAX_ARCHIVE_BYTES`]): their 200 body is parsed
@@ -55,6 +55,16 @@ pub const ARCHIVE_MIN_BYTES_PER_S: u64 = 256_000 / 8;
 /// [`ARCHIVE_MIN_BYTES_PER_S`]. The idle timeout still applies.
 pub fn archive_deadline_ms(len: u64) -> u64 {
     ARCHIVE_DOWNLOAD_BASE_MS.saturating_add(len.saturating_mul(1000) / ARCHIVE_MIN_BYTES_PER_S)
+}
+
+/// Deadline (ms from the start) of an attachment download whose body is at
+/// most `len` bytes (`len` is the ciphertext upper bound,
+/// `max_ciphertext_len`): never below [`DOWNLOAD_TIMEOUT_MS`], and scaled by
+/// `len` at [`ARCHIVE_MIN_BYTES_PER_S`] (no archive base) so a 100 MiB
+/// attachment on a slow but moving link is not cut off. The idle timeout
+/// still applies.
+pub fn attachment_deadline_ms(len: u64) -> u64 {
+    DOWNLOAD_TIMEOUT_MS.max(len.saturating_mul(1000) / ARCHIVE_MIN_BYTES_PER_S)
 }
 /// Largest `cdnKey` accepted (the server issues 20-character keys).
 const MAX_CDN_KEY_LEN: usize = 256;
@@ -227,7 +237,7 @@ pub async fn download<F: TransportFactory, C: Clock>(
         },
         max_bytes,
         roots,
-        DOWNLOAD_TIMEOUT_MS,
+        attachment_deadline_ms(max_bytes),
         &|_| {},
     )
     .await
@@ -254,7 +264,7 @@ pub(crate) async fn download_with_roots<F: TransportFactory, C: Clock>(
         },
         max_bytes,
         roots,
-        DOWNLOAD_TIMEOUT_MS,
+        attachment_deadline_ms(max_bytes),
         &|_| {},
     )
     .await

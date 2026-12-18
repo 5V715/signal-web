@@ -1281,3 +1281,17 @@ test("retry_group_send_only_while_the_group_may_send", async () => {
   r.act({ t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
   assert.deepEqual(w.sent.at(-1), { t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
 });
+
+test("attachment_sends_have_no_renderer_path_yet", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  w.sent.length = 0;
+  r.act({ t: "sendAttachment", convId: "c", bytes: new ArrayBuffer(4), fileName: null, width: 0, height: 0,
+    caption: null, retryOf: null });
+  r.act({ t: "cancelAttachmentSend", convId: "c" });
+  assert.deepEqual(w.sent, []);
+  const n = r.got.length;
+  w.emit({ t: "attachmentProgress", convId: "c", sent: 1, total: 2 });
+  w.emit({ t: "attachmentSendDone", convId: "c", notSaved: false });
+  w.emit({ t: "attachmentSendFailed", convId: "c", error: "network", notSaved: false });
+  assert.equal(r.got.length, n, "progress, done and failed are not forwarded");
+});

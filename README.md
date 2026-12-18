@@ -23,10 +23,10 @@ History import: tick "Transfer message history" when linking to import the phone
 - **Opened on demand.** Nothing is downloaded until you open it. The core
   fetches it from Signal's CDN through the relay tunnel; digest, MAC and
   decryption are checked in WASM. The CDN hosts are verified against Signal's own
-  root only. A download times out after 120 s overall or 30 s without data.
+  root only. A download times out after 120 s (longer for large attachments, scaled by size) or 30 s without data.
 - **Shown or saved.** Images (JPEG, PNG, GIF, WebP) are shown in the chat; any
   file, images included, can be saved (each save asks for confirmation in the
-  page itself, a shell dialog, and the file name is sanitized). Up to 50 MiB per
+  page itself, a shell dialog, and the file name is sanitized). Up to 100 MiB per
   attachment. At most 32 attachments per message are kept; more are dropped.
 - **Cache.** Opened media are cached in memory (32 MiB). Locking clears the cache
   and cancels open downloads.

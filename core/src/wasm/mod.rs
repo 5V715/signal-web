@@ -6,8 +6,9 @@
 //! carrying the [`CoreError`] message (which never contains key material),
 //! except `openAttachment`, `keepAttachment`, `unkeepAttachment`,
 //! `setAutoKeep` and `refreshGroup`, whose `Error` message is only a fixed
-//! code or string, and `sendText` / `retryGroupSend`, whose C3 refusals are
-//! fixed codes.
+//! code or string, `sendText` / `retryGroupSend`, whose C3 refusals are
+//! fixed codes, and `sendAttachment`, whose every rejection is a fixed
+//! string ([`attachment_send_error_text`]).
 //! Data crosses as JSON strings (see [`crate::client::Client`]).
 
 mod transport;
@@ -15,17 +16,20 @@ mod transport;
 pub use transport::{WebClock, WsFactory, WsTransport};
 
 use crate::CoreError;
+use crate::attachment::MAX_SEND_PLAINTEXT_BYTES;
 use crate::client::{
     AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState,
-    refresh_error_text, send_error_code,
+    attachment_send_error_text, refresh_error_text, send_error_code,
 };
 use crate::groups::refresh::RefreshOutcome;
 use crate::model::ThemeMode;
+use crate::send::OutgoingAttachment;
 use crate::store::VaultKv;
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
+use zeroize::Zeroizing;
 
 /// The only store of the browser build: the vault, over the relay mailbox.
 type Core = Client<VaultKv, WsFactory, WebClock>;
@@ -300,6 +304,103 @@ impl JsClient {
                 .map_err(send_err)?;
             Ok(JsValue::from_str(&json))
         })
+    }
+
+    /// Send a file to `convId` (a contact or a group) with `caption` as the
+    /// message text: the core sniffs its type (the caller's is never
+    /// trusted), encrypts, uploads and sends it, then keeps its own copy.
+    /// `bytes` (1 to 102,224,512 bytes: the largest file whose encrypted
+    /// size fits the 100 MiB upload cap) is copied into wiped memory and
+    /// the caller's buffer is zero-filled before this returns, whatever
+    /// the outcome. `fileName`: `null` or the name (dropped for images and
+    /// videos, cleaned otherwise); `width`/`height`: integers 0..=65535
+    /// (0: unknown). `retryOf`: the id of a `Failed` direct message to send
+    /// again (a group message whose upload succeeded goes through
+    /// `retryGroupSend`). `onProgress(sent, total)`: encrypted bytes of the
+    /// blob's size that left the relay socket's send buffer (`total` only
+    /// once the CDN confirmed the upload). At most one upload per
+    /// conversation; `cancelAttachmentSend(convId)` cancels it while the
+    /// upload runs (after the upload the send completes; a cancel then is
+    /// ignored). Resolves like `sendText` (`message` is `null` when the
+    /// message was delivered but its disappearing timer removed it during
+    /// the upload).
+    /// Rejects with an `Error` whose message is a fixed string only: a C3
+    /// code as `sendText`, `too-large`, `cancelled`, `upload in progress`,
+    /// `network`, `locked`, `identity changed`, `bad dimensions`, another
+    /// of `client::ATTACHMENT_SEND_ERRORS`, or `send failed` (never a URL,
+    /// a name or a key), optionally with `; the failed message could not be
+    /// saved`.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = sendAttachment)]
+    pub fn send_attachment(
+        &self,
+        conv_id: String,
+        bytes: Uint8Array,
+        file_name: Option<String>,
+        width: f64,
+        height: f64,
+        caption: Option<String>,
+        retry_of: Option<String>,
+        on_progress: Function,
+    ) -> Promise {
+        // Copied and wiped now, before the promise exists.
+        let len = bytes.length();
+        let plain = (len > 0 && len <= MAX_SEND_PLAINTEXT_BYTES).then(|| {
+            let mut v = Zeroizing::new(vec![0u8; len as usize]);
+            bytes.copy_to(&mut v[..]);
+            v
+        });
+        bytes.fill(0, 0, len);
+        drop(bytes);
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let fail = |t: &str| JsValue::from(js_sys::Error::new(t));
+            let plain = plain.ok_or_else(|| {
+                fail(if len == 0 {
+                    "empty attachment"
+                } else {
+                    "too-large"
+                })
+            })?;
+            let dim = |v: f64| {
+                (v.fract() == 0.0 && (0.0..=65535.0).contains(&v))
+                    .then_some(v as u32)
+                    .ok_or_else(|| fail("bad dimensions"))
+            };
+            let att = OutgoingAttachment {
+                bytes: plain,
+                file_name,
+                width: dim(width)?,
+                height: dim(height)?,
+            };
+            let progress = |sent: u64, total: u64| {
+                // A throwing UI callback must not break the send.
+                let _ = on_progress.call2(
+                    &JsValue::NULL,
+                    &JsValue::from_f64(sent as f64),
+                    &JsValue::from_f64(total as f64),
+                );
+            };
+            let json = core
+                .send_attachment_json(
+                    &conv_id,
+                    att,
+                    caption.as_deref(),
+                    retry_of.as_deref(),
+                    progress,
+                )
+                .await
+                .map_err(|e| fail(&attachment_send_error_text(&e)))?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// Cancel the running `sendAttachment` upload of `convId`: it rejects
+    /// with `cancelled`, nothing is sent and the message is stored
+    /// `Failed`. Does nothing when none runs.
+    #[wasm_bindgen(js_name = cancelAttachmentSend)]
+    pub fn cancel_attachment_send(&self, conv_id: String) {
+        self.core.cancel_attachment_send(&conv_id);
     }
 
     /// Decrypt attachment `index` of message `msgId` (fetching it if needed):

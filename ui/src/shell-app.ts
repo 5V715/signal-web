@@ -698,6 +698,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         retrying.delete(e.messageId);
         renderer?.post(e);
         return;
+      case "attachmentProgress":
+      case "attachmentSendDone":
+      case "attachmentSendFailed":
+        // No renderer path for attachment sends yet: dropped.
+        return;
       case "pairOffer":
         if (screen === "pair") renderer?.post(e);
         return;
