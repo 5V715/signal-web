@@ -85,6 +85,12 @@
 //! network in between. Order: group send → keep → aci → gate → read-sync →
 //! persist.
 //!
+//! The send uses the group state read after its refresh, before the ACI
+//! lock is taken. A state stored in that window (a `RevisionSeen` refresh
+//! from an incoming message, which does not take the send lock) is not
+//! seen by this send: a member removed then still gets this one message,
+//! and the next send rotates the sender key (the same window as Desktop).
+//!
 //! Errors are fixed strings: no member ids, tokens, keys, titles.
 
 use std::collections::{HashMap, HashSet};
@@ -1144,7 +1150,15 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     ctx.identity_untrusted(m);
                 }
             }
-            let eligible = trusted;
+            // A member the stored endorsements do not cover cannot be in
+            // the token: not delivered (the rest still get it).
+            let (endorsed, unendorsed): (Vec<_>, Vec<_>) = trusted
+                .into_iter()
+                .partition(|(m, _)| ctx.endorsements.per_member.iter().any(|(a, _)| a == m));
+            for (m, _) in unendorsed {
+                ctx.fail(m);
+            }
+            let eligible = endorsed;
             let members: Vec<Aci> = eligible.iter().map(|(m, _)| *m).collect();
             if members.len() < 2 {
                 return Ok(Fanout::PerMember { members });

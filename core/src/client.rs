@@ -3919,8 +3919,12 @@ where
 
     /// Refresh the groups whose messages carried a higher revision
     /// (`RevisionSeen`, queued by `serve` after each commit), concurrently,
-    /// while the connection is up (`ended` not fired). Failures are dropped:
-    /// the next message, open or send asks again. A refresh cut off by the
+    /// while the connection is up (`ended` not fired). Failures are dropped,
+    /// but the revision stays noted as seen: the next open or send fetches
+    /// the state first (`BeforeSend` and `Opened` fetch while a newer
+    /// revision than the stored one was seen; no backoff for them). Another
+    /// message with a still higher revision asks again (the same or a
+    /// lower one does not, and not within the backoff). A refresh cut off by the
     /// end of the connection is dropped with it (its writes, if any, are
     /// committed by the next commit; see [`crate::groups::refresh`]).
     async fn group_worker(

@@ -35,7 +35,7 @@
 
 ## Review Focus
 
-1. A member removed between the last refresh and the send: the BeforeSend refresh drops them, and the sender key rotates, so the removed member's devices can't read new messages.
+1. A member removed between the last refresh and the send: the BeforeSend refresh (it fetches when the stored state is older than 5 minutes or a newer revision was seen, even if that revision's own fetch failed) drops them, and the sender key rotates, so the removed member's devices can't read new messages.
 2. A member with a new device (409 on multi_recipient): the new device gets our sender key (a distribution message) and the message, in one retry. No duplicate to the old devices.
 3. Endorsements expire during a long-open chat: the send refreshes and uses fresh tokens; a stale token is never sent.
 4. Some members fail (an unauthenticated key fetch rejected, or `uuids404`): the message is "Not delivered to N". Retry reaches only those N, with the same timestamp, and the others get no duplicate.

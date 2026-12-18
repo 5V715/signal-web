@@ -1603,3 +1603,154 @@ fn retry_refuses_expired_message() {
         );
     });
 }
+
+/// The storage service for a real [`GroupRefresher`]: canned answers,
+/// counted.
+struct StateServer {
+    time: Rc<ServerTime>,
+    answers: RefCell<VecDeque<Result<crate::groups::state::GroupState, CoreError>>>,
+    fetches: Cell<usize>,
+}
+
+#[async_trait(?Send)]
+impl crate::groups::refresh::GroupEnv<MemoryBackend> for StateServer {
+    fn server_now_ms(&self) -> Option<u64> {
+        self.time.fresh_now_ms(T0)
+    }
+
+    async fn fetch(
+        &self,
+        _store: &EncryptedStore<MemoryBackend>,
+        _aci: Aci,
+        _pni: Option<libsignal_core::Pni>,
+        _master_key: &[u8; 32],
+        _now_secs: u64,
+    ) -> Result<crate::groups::state::GroupState, CoreError> {
+        self.fetches.set(self.fetches.get() + 1);
+        self.answers.borrow_mut().pop_front().expect("an answer")
+    }
+
+    fn emit(&self, _event: &Event) {}
+
+    fn title_failed(&self) {}
+}
+
+/// The server's state of `w`'s group at `revision` with `others` and us.
+fn server_state(w: &World, revision: u32, others: &[Aci]) -> crate::groups::state::GroupState {
+    let s = w.state(others);
+    crate::groups::state::GroupState {
+        revision,
+        title: None,
+        timer_secs: s.timer_secs,
+        announcements_only: false,
+        terminated: false,
+        members: s
+            .members
+            .iter()
+            .map(|(aci, admin)| crate::groups::state::GroupMember {
+                aci: *aci,
+                admin: *admin,
+            })
+            .collect(),
+        our_status: s.our_status,
+        endorsements: s.endorsements,
+    }
+}
+
+#[test]
+fn removed_member_after_failed_revision_fetch_gets_nothing() {
+    block_on(async {
+        let w = world(3, &[1]).await;
+        w.send("all three", T0).await.unwrap();
+        let first = w.skdm_puts();
+        assert_eq!(first.len(), 3);
+        // A real refresher and a sender using it.
+        let server = Rc::new(StateServer {
+            time: w.us.time.clone().unwrap(),
+            answers: RefCell::default(),
+            fetches: Cell::new(0),
+        });
+        let groups = crate::groups::refresh::GroupRefresher::new(
+            w.us.store.clone(),
+            w.rx.clone(),
+            server.clone(),
+            w.us.aci,
+            None,
+        );
+        let sender = Sender::new(
+            w.rx.clone(),
+            w.us.stores.clone(),
+            w.us.aci,
+            OUR_DEVICE,
+            PROFILE_KEY,
+            FakeChat(w.us.server.clone()),
+        )
+        .unwrap()
+        .with_server_time(w.us.time.clone().unwrap())
+        .with_unauth(Rc::new(GroupUnauth(w.gs.clone())))
+        .with_groups(Rc::new(groups.clone()));
+        // Member 2 is removed (revision 4); our fetch for it fails.
+        server
+            .answers
+            .borrow_mut()
+            .push_back(Err(CoreError::Network("group state: HTTP 500".into())));
+        assert!(
+            groups
+                .refresh(
+                    &w.conv,
+                    crate::groups::refresh::RefreshReason::RevisionSeen(4)
+                )
+                .await
+                .is_err()
+        );
+        // The next send, seconds later, fetches the new state first.
+        server
+            .answers
+            .borrow_mut()
+            .push_back(Ok(server_state(&w, 4, &w.others[..2])));
+        let out = sender
+            .send_group_text(&w.conv, "two left", T0 + 10)
+            .await
+            .unwrap();
+        assert_eq!(server.fetches.get(), 2, "BeforeSend fetched");
+        assert!(out.not_delivered.is_empty());
+        // Rotated: both remaining members get a new key, member 2 nothing.
+        let puts = w.skdm_puts();
+        assert_eq!(puts.len(), 5);
+        assert!(
+            puts[3..].iter().all(|p| p.sid != w.sid(2)),
+            "no SKDM to member 2"
+        );
+        let old = skdm_of(&w, first.iter().find(|p| p.sid == w.sid(0)).unwrap()).await;
+        let new = skdm_of(&w, puts[3..].iter().find(|p| p.sid == w.sid(0)).unwrap()).await;
+        assert_ne!(old.chain_id().unwrap(), new.chain_id().unwrap(), "rotated");
+        assert_eq!(
+            want_acis(&w.multi().last().unwrap().recipients),
+            want_acis(&w.others[..2]),
+            "no payload entry for member 2"
+        );
+    });
+}
+
+#[test]
+fn member_without_endorsement_not_delivered() {
+    block_on(async {
+        let w = world(3, &[1]).await;
+        w.send("all three", T0).await.unwrap();
+        // The stored endorsements lack member 2 (all hold the key already).
+        let mut s = w.state(&w.others);
+        s.endorsements
+            .as_mut()
+            .unwrap()
+            .per_member
+            .retain(|(a, _)| *a != w.others[2]);
+        w.refresh.next.borrow_mut().push_back(s);
+        let out = w.send("two endorsed", T0 + 10).await.unwrap();
+        assert_eq!(out.not_delivered, vec![w.others[2]]);
+        assert_eq!(out.message.status, MessageStatus::Sent);
+        let m = w.multi().last().unwrap().clone();
+        assert_eq!(m.status, 200);
+        assert!(m.token_ok);
+        assert_eq!(want_acis(&m.recipients), want_acis(&w.others[..2]));
+    });
+}
