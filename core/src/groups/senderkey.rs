@@ -26,6 +26,22 @@
 //! send itself happens outside the gate). Times are Signal server time
 //! (seconds) supplied by the caller, never the browser clock.
 //!
+//! Every reset changes the record's key epoch; [`record_holders`] only
+//! records holders for the epoch its plan was made with, so a send that
+//! raced a reset never marks devices as holding the new key.
+//!
+//! If the sender key delete succeeds but the state write fails and the
+//! reset condition then disappears (the departed member is back), the
+//! holders still list devices that only had the deleted key: libsignal
+//! creates a fresh key on the next send and those devices get no
+//! distribution message for it, so they cannot decrypt (an availability
+//! failure, never reuse of the old key; the retry path or the next reset
+//! recovers).
+//!
+//! Follow-up (not handled here): old libsignal sender keys orphaned by a
+//! replaced damaged record, and `groupsk` records of removed groups, are
+//! never deleted.
+//!
 //! Errors are fixed strings: no ids, devices or distribution ids.
 
 use std::collections::HashSet;
@@ -53,12 +69,16 @@ pub(crate) const MAX_KEY_AGE_SECS: u64 = 90 * 86_400;
 pub(crate) const MAX_FUTURE_SKEW_SECS: u64 = 86_400;
 
 /// What a group send needs from the sender key state: the distribution id
-/// to encrypt with, and the member devices that need a distribution
-/// message (SKDM) first. `Debug` is redacted.
+/// to encrypt with, the member devices that need a distribution message
+/// (SKDM) first, and the key epoch to pass to [`record_holders`]. `Debug`
+/// is redacted. The distribution id is a plain `Uuid` (not zeroized): it
+/// is an identifier sent in the clear in every SKDM and sender key
+/// message, not key material.
 #[cfg_attr(not(test), expect(dead_code))]
 pub(crate) struct SenderKeyPlan {
     pub(crate) distribution_id: Uuid,
     pub(crate) needs_key: Vec<(Aci, Vec<u32>)>,
+    pub(crate) epoch: u64,
 }
 
 impl std::fmt::Debug for SenderKeyPlan {
@@ -82,6 +102,16 @@ fn new_distribution_id() -> [u8; 16] {
     let mut b = [0u8; 16];
     SystemRng.fill_bytes(&mut b);
     *uuid::Builder::from_random_bytes(b).as_uuid().as_bytes()
+}
+
+/// `members` without duplicates, in order.
+fn dedup(members: &[Aci]) -> Vec<Aci> {
+    let mut seen = HashSet::with_capacity(members.len());
+    members
+        .iter()
+        .copied()
+        .filter(|a| seen.insert(*a))
+        .collect()
 }
 
 fn check_members(members: &[Aci]) -> Result<(), CoreError> {
@@ -157,6 +187,9 @@ pub(crate) async fn prepare<B: KvBackend + Clone>(
             let r = GroupSenderKeyRecord {
                 distribution_id: new_distribution_id(),
                 created_at_secs: now_secs,
+                // Random start: a record recreated after damage never
+                // matches the epoch of a plan made before.
+                key_epoch: SystemRng.next_u64(),
                 members_at_last_send: Vec::new(),
                 holders: Vec::new(),
             };
@@ -176,7 +209,10 @@ pub(crate) async fn prepare<B: KvBackend + Clone>(
                     .delete_sender_key(our_address, Uuid::from_bytes(r.distribution_id))
                     .await?;
                 r.created_at_secs = now_secs;
+                r.key_epoch = r.key_epoch.wrapping_add(1);
                 r.holders.clear();
+                // The departure is consumed by this reset.
+                r.members_at_last_send = dedup(members);
                 save(stores, conv_id, &r).await?;
             }
             r
@@ -207,14 +243,20 @@ pub(crate) async fn prepare<B: KvBackend + Clone>(
     Ok(SenderKeyPlan {
         distribution_id: Uuid::from_bytes(record.distribution_id),
         needs_key,
+        epoch: record.key_epoch,
     })
 }
 
-/// After a send to `members` of `conv_id`: add the `delivered` devices
-/// (they received the distribution message or already held the key) to
-/// the holders, drop holders that are no longer members and remember
-/// `members` as the members at our last send. Fails if [`prepare`] did not
-/// create the state.
+/// After a send to `members` of `conv_id` with the plan of key `epoch`:
+/// add the `delivered` member devices (they received the distribution
+/// message or already held the key) to the holders and remember `members`
+/// as the members at our last send. Members that left (in the stored list,
+/// not in `members`) stay listed with their holder entries, so the next
+/// [`prepare`] still resets the key; only a reset forgets them.
+///
+/// Returns `Ok(false)` and writes nothing when the key epoch changed since
+/// the plan (another send reset the key: the devices got the old key).
+/// Fails if [`prepare`] did not create the state.
 ///
 /// Call under gate → persist after the send; makes no network calls.
 #[cfg_attr(not(test), expect(dead_code))]
@@ -223,7 +265,8 @@ pub(crate) async fn record_holders<B: KvBackend + Clone>(
     conv_id: &str,
     delivered: &[(Aci, Vec<u32>)],
     members: &[Aci],
-) -> Result<(), CoreError> {
+    epoch: u64,
+) -> Result<bool, CoreError> {
     check_members(members)?;
     check_devices(delivered)?;
     let Some(mut record) = stores
@@ -233,16 +276,26 @@ pub(crate) async fn record_holders<B: KvBackend + Clone>(
     else {
         return Err(err("no state"));
     };
-
-    let mut unique: Vec<Aci> = Vec::with_capacity(members.len());
-    let mut member_set = HashSet::with_capacity(members.len());
-    for a in members {
-        if member_set.insert(*a) {
-            unique.push(*a);
-        }
+    if record.key_epoch != epoch {
+        // The key was reset since the plan: these devices got the old key.
+        return Ok(false);
     }
 
-    record.holders.retain(|(a, _)| member_set.contains(a));
+    let member_set: HashSet<&Aci> = members.iter().collect();
+    // Members that left stay listed (with their holder entries) until the
+    // next prepare resets the key; they go first so a truncation to the
+    // bound never drops that evidence (only current members, which costs
+    // at most an extra distribution message).
+    let mut listed: Vec<Aci> = record
+        .members_at_last_send
+        .iter()
+        .filter(|a| !member_set.contains(a))
+        .copied()
+        .collect();
+    listed.extend(dedup(members));
+    listed.truncate(MAX_LIST_ENTRIES);
+    let keep: HashSet<Aci> = listed.iter().copied().collect();
+
     for (aci, ids) in delivered {
         if !member_set.contains(aci) || ids.is_empty() {
             continue;
@@ -264,8 +317,10 @@ pub(crate) async fn record_holders<B: KvBackend + Clone>(
             return Err(err("invalid devices"));
         }
     }
-    record.members_at_last_send = unique;
-    save(stores, conv_id, &record).await
+    record.holders.retain(|(a, _)| keep.contains(a));
+    record.members_at_last_send = listed;
+    save(stores, conv_id, &record).await?;
+    Ok(true)
 }
 
 #[cfg(test)]

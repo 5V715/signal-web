@@ -55,6 +55,21 @@ async fn create_key(s: &ProtocolStores<MemoryBackend>, id: Uuid) {
         .unwrap();
 }
 
+/// `record_holders` with the current epoch (as after a send of the
+/// latest plan); asserts it was written.
+async fn holders(
+    s: &ProtocolStores<MemoryBackend>,
+    delivered: &[(Aci, Vec<u32>)],
+    members: &[Aci],
+) {
+    let epoch = record(s).await.key_epoch;
+    assert!(
+        record_holders(s, CONV, delivered, members, epoch)
+            .await
+            .unwrap()
+    );
+}
+
 async fn has_key(s: &ProtocolStores<MemoryBackend>, id: Uuid) -> bool {
     let mut s = s.clone();
     s.load_sender_key(&our(), id).await.unwrap().is_some()
@@ -97,7 +112,7 @@ fn rotates_after_90_days() {
         let plan = prepare(&s, CONV, &our(), &m, &d, T0).await.unwrap();
         let id = plan.distribution_id;
         create_key(&s, id).await;
-        record_holders(&s, CONV, &d, &m).await.unwrap();
+        holders(&s, &d, &m).await;
 
         // One second short of 90 days: kept.
         let p = prepare(&s, CONV, &our(), &m, &d, T0 + 90 * DAY - 1)
@@ -129,7 +144,7 @@ fn rotates_when_member_left() {
             .unwrap()
             .distribution_id;
         create_key(&s, id).await;
-        record_holders(&s, CONV, &d, &all).await.unwrap();
+        holders(&s, &d, &all).await;
 
         // A member joining does not reset: only the new member needs the key.
         let joined = [aci(1), aci(2), aci(3), aci(4)];
@@ -140,9 +155,7 @@ fn rotates_when_member_left() {
             .unwrap();
         assert_eq!(p.needs_key, vec![(aci(4), vec![1])]);
         assert!(has_key(&s, id).await);
-        record_holders(&s, CONV, &p.needs_key, &joined)
-            .await
-            .unwrap();
+        holders(&s, &p.needs_key, &joined).await;
 
         // aci(2) left: reset; every remaining member device needs the new key.
         let left = [aci(1), aci(3), aci(4)];
@@ -157,7 +170,7 @@ fn rotates_when_member_left() {
 
         // Nobody left since the reset send: no second reset.
         create_key(&s, id).await;
-        record_holders(&s, CONV, &d_left, &left).await.unwrap();
+        holders(&s, &d_left, &left).await;
         let p = prepare(&s, CONV, &our(), &left, &d_left, T0 + 3)
             .await
             .unwrap();
@@ -173,7 +186,7 @@ fn new_device_needs_key_old_devices_dont() {
         let m = [aci(1), aci(2)];
         let d = vec![(aci(1), vec![1]), (aci(2), vec![1, 3])];
         prepare(&s, CONV, &our(), &m, &d, T0).await.unwrap();
-        record_holders(&s, CONV, &d, &m).await.unwrap();
+        holders(&s, &d, &m).await;
 
         // aci(1) linked device 2; a non-member's devices are ignored;
         // duplicate devices are listed once.
@@ -186,9 +199,7 @@ fn new_device_needs_key_old_devices_dont() {
         assert_eq!(p.needs_key, vec![(aci(1), vec![2])]);
 
         // Only delivered devices become holders.
-        record_holders(&s, CONV, &[(aci(1), vec![2])], &m)
-            .await
-            .unwrap();
+        holders(&s, &[(aci(1), vec![2])], &m).await;
         let p = prepare(&s, CONV, &our(), &m, &d2, T0 + 2).await.unwrap();
         assert!(p.needs_key.is_empty());
         let r = record(&s).await;
@@ -207,7 +218,7 @@ fn rotation_clears_holders_and_deletes_key() {
             .unwrap()
             .distribution_id;
         create_key(&s, id).await;
-        record_holders(&s, CONV, &d, &m).await.unwrap();
+        holders(&s, &d, &m).await;
         assert_eq!(record(&s).await.holders.len(), 2);
 
         let p = prepare(&s, CONV, &our(), &m, &d, T0 + 100 * DAY)
@@ -223,12 +234,72 @@ fn rotation_clears_holders_and_deletes_key() {
         create_key(&s, id).await;
         assert!(has_key(&s, id).await);
 
-        // record_holders drops holders that left, without needing a reset
-        // first (prepare resets on the next send).
-        record_holders(&s, CONV, &d, &[aci(1)]).await.unwrap();
+        // A rotation bumps the epoch.
+        assert_eq!(p.epoch, r.key_epoch);
+    });
+}
+
+#[test]
+fn record_holders_keeps_departed_member_evidence() {
+    block_on(async {
+        let s = stores().await;
+        let both = [aci(1), aci(2)];
+        let d = vec![(aci(1), vec![1]), (aci(2), vec![1])];
+        let id = prepare(&s, CONV, &our(), &both, &d, T0)
+            .await
+            .unwrap()
+            .distribution_id;
+        create_key(&s, id).await;
+        holders(&s, &d, &both).await;
+
+        // aci(2) left between prepare and record_holders: neither the
+        // departed member nor its holder entry is forgotten.
+        holders(&s, &[(aci(1), vec![1])], &[aci(1)]).await;
         let r = record(&s).await;
-        assert_eq!(r.holders, vec![(aci(1), vec![1])]);
+        assert!(r.members_at_last_send.contains(&aci(2)));
+        assert!(r.holders.iter().any(|(a, _)| *a == aci(2)));
+
+        // So the next prepare rotates, and consumes the evidence once.
+        let p = prepare(&s, CONV, &our(), &[aci(1)], &d[..1], T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(p.needs_key, vec![(aci(1), vec![1])]);
+        assert!(!has_key(&s, id).await);
+        let r = record(&s).await;
         assert_eq!(r.members_at_last_send, vec![aci(1)]);
+        assert!(r.holders.is_empty());
+        create_key(&s, id).await;
+        holders(&s, &d[..1], &[aci(1)]).await;
+        let p = prepare(&s, CONV, &our(), &[aci(1)], &d[..1], T0 + 2)
+            .await
+            .unwrap();
+        assert!(p.needs_key.is_empty());
+        assert!(has_key(&s, id).await);
+    });
+}
+
+#[test]
+fn stale_epoch_holders_not_recorded() {
+    block_on(async {
+        let s = stores().await;
+        let m = [aci(1), aci(2)];
+        let d = vec![(aci(1), vec![1]), (aci(2), vec![1])];
+        let a = prepare(&s, CONV, &our(), &m, &d, T0).await.unwrap();
+        // Plan B rotates (90 days) before A's send is recorded.
+        let b = prepare(&s, CONV, &our(), &m, &d, T0 + 90 * DAY)
+            .await
+            .unwrap();
+        assert_ne!(a.epoch, b.epoch);
+        let written = record_holders(&s, CONV, &d, &m, a.epoch).await.unwrap();
+        assert!(!written);
+        assert!(record(&s).await.holders.is_empty());
+        let p = prepare(&s, CONV, &our(), &m, &d, T0 + 90 * DAY + 1)
+            .await
+            .unwrap();
+        assert_eq!(p.needs_key, d);
+        // B's epoch is current.
+        assert!(record_holders(&s, CONV, &d, &m, b.epoch).await.unwrap());
+        assert_eq!(record(&s).await.holders, d);
     });
 }
 
@@ -239,6 +310,7 @@ fn record_v1_roundtrip_trailing_rejected() {
         created_at_secs: T0,
         members_at_last_send: vec![aci(1), aci(2)],
         holders: vec![(aci(1), vec![1, 2])],
+        key_epoch: 7,
     };
     let bytes = rec.encode().unwrap();
     assert_eq!(bytes[0], 1);
@@ -279,6 +351,7 @@ fn record_v1_roundtrip_trailing_rejected() {
         &(
             rec.distribution_id,
             T0,
+            7u64,
             (0..1002u32)
                 .map(|i| uuid::Uuid::from(big_aci(i)).into_bytes())
                 .collect::<Vec<_>>(),
@@ -293,6 +366,7 @@ fn record_v1_roundtrip_trailing_rejected() {
         &(
             rec.distribution_id,
             T0,
+            7u64,
             vec![[1u8; 16]],
             vec![([1u8; 16], (1..=129u32).collect::<Vec<_>>())],
         ),
@@ -307,6 +381,7 @@ fn record_v1_roundtrip_trailing_rejected() {
     let plan = SenderKeyPlan {
         distribution_id: Uuid::from_bytes(rec.distribution_id),
         needs_key: vec![(aci(1), vec![1])],
+        epoch: 7,
     };
     let dbg = format!("{plan:?}");
     assert!(!dbg.contains(&plan.distribution_id.to_string()));
@@ -332,7 +407,7 @@ fn uses_server_time() {
             .unwrap()
             .distribution_id;
         create_key(&s, id).await;
-        record_holders(&s, CONV, &d, &m).await.unwrap();
+        holders(&s, &d, &m).await;
         let p = prepare(&s, CONV, &our(), &m, &d, T0 + 89 * DAY)
             .await
             .unwrap();
@@ -382,6 +457,6 @@ fn invalid_input_rejected() {
         let many: Vec<Aci> = (0..1002u32).map(big_aci).collect();
         assert!(prepare(&s, CONV, &our(), &many, &[], T0).await.is_err());
         // record_holders needs the state prepare creates.
-        assert!(record_holders(&s, CONV, &[], &m).await.is_err());
+        assert!(record_holders(&s, CONV, &[], &m, 0).await.is_err());
     });
 }

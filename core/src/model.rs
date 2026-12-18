@@ -37,7 +37,7 @@
 //! | [`GroupAuthRecord`] (namespace `groupauth`, key `current`) | `V1` (verified credentials: redemption day secs + credential response bytes) | none (unknown versions are errors; the credentials are refetched) |
 //! | [`SenderCertRecord`] (namespace `sendercert`, key `current`) | `V1` (the verified serialized sender certificate) | none (unknown versions are errors; the certificate is refetched) |
 //! | `HistoryMarker` (`import/requested`) | `V3`: the byte 3, the window (days u32 BE, 0 = everything) at link time; + wait start (server ms, u64 BE) once the wait starts | `V2` (the byte 2 + wait start), `V1` (the byte 1), both window everything; anything else (also a window that is no preset) reads as `Corrupt` and is cleared with the stale key |
-//! | [`GroupSenderKeyRecord`] (namespace `groupsk`, key = conversation id `g:<hex>`) | `V1` (distribution id, key creation time, members at last send, devices holding the current key) | none (unknown versions are errors; an undecodable record is replaced by a fresh one with a new distribution id) |
+//! | [`GroupSenderKeyRecord`] (namespace `groupsk`, key = conversation id `g:<hex>`) | `V1` (distribution id, key creation time, key epoch, members at last send, devices holding the current key) | none (unknown versions are errors; an undecodable record is replaced by a fresh one with a new distribution id) |
 //! | [`MediaEntry`](crate::media::MediaEntry) (namespace `media`, key = attachment id) | `V1` (`upload_ts`, `size`, `available`) | none (no M1 layout; unknown versions are errors) |
 //! | `BackfillMarker` (`media/_backfilled`, [`crate::media`]) | `V1` (the byte 1) | none; anything else counts as "not backfilled" (the backfill is idempotent and runs again) |
 //! | [`BulkJob`](crate::media::BulkJob) (`bulk-keep/job`) | `V1` (`job_id`, items: attachment id + size, newest first) | none (unknown versions are errors; the job is not worked until stopped) |
@@ -1627,11 +1627,14 @@ pub const MAX_DEVICE_ID: u32 = 127;
 /// Our sender key state for one group (namespace `groupsk`, key = the
 /// conversation id `g:<hex>`): the group's distribution id (a random v4
 /// UUID, kept across rotations), when the current key was created (server
-/// time, seconds), the members at our last send to the group, and the
-/// member devices (ACI, device ids) that received the current key.
+/// time, seconds), the key epoch (changes on every rotation), the members
+/// at our last send to the group (plus members that left since, until the
+/// next rotation), and the member devices (ACI, device ids) that received
+/// the current key.
 ///
 /// `V1` is postcard discriminant 1 followed by `(distribution id bytes,
-/// created_at_secs, [member ACI bytes], [(holder ACI bytes, [device id])])`.
+/// created_at_secs, key_epoch, [member ACI bytes], [(holder ACI bytes,
+/// [device id])])`.
 /// There is no M1 layout: any other first byte, an unknown version,
 /// trailing bytes, a distribution id that is not a v4 UUID, more than
 /// [`MAX_LIST_ENTRIES`] members or holders, duplicate members, holders or
@@ -1647,6 +1650,7 @@ pub const MAX_DEVICE_ID: u32 = 127;
 pub struct GroupSenderKeyRecord {
     pub distribution_id: [u8; 16],
     pub created_at_secs: u64,
+    pub key_epoch: u64,
     pub members_at_last_send: Vec<Aci>,
     pub holders: Vec<(Aci, Vec<u32>)>,
 }
@@ -1662,6 +1666,7 @@ impl fmt::Debug for GroupSenderKeyRecord {
         f.debug_struct("GroupSenderKeyRecord")
             .field("distribution_id", &"<redacted>")
             .field("created_at_secs", &self.created_at_secs)
+            .field("key_epoch", &self.key_epoch)
             .field(
                 "members_at_last_send",
                 &format_args!("<{} redacted>", self.members_at_last_send.len()),
@@ -1674,7 +1679,7 @@ impl fmt::Debug for GroupSenderKeyRecord {
     }
 }
 
-type GroupSenderKeyV1In = ([u8; 16], u64, Vec<[u8; 16]>, Vec<([u8; 16], Vec<u32>)>);
+type GroupSenderKeyV1In = ([u8; 16], u64, u64, Vec<[u8; 16]>, Vec<([u8; 16], Vec<u32>)>);
 
 impl GroupSenderKeyRecord {
     const WHAT: &str = "group sender key";
@@ -1696,6 +1701,7 @@ impl GroupSenderKeyRecord {
         let v = (
             &self.distribution_id,
             self.created_at_secs,
+            self.key_epoch,
             members,
             holders,
         );
@@ -1703,7 +1709,7 @@ impl GroupSenderKeyRecord {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        let (mut distribution_id, created_at_secs, members, holders): GroupSenderKeyV1In =
+        let (mut distribution_id, created_at_secs, key_epoch, members, holders): GroupSenderKeyV1In =
             match record_layout(bytes) {
                 Layout::Version(V1) => exact(Self::WHAT, &bytes[1..])?,
                 Layout::Version(tag) => return Err(unknown_version(Self::WHAT, tag)),
@@ -1712,6 +1718,7 @@ impl GroupSenderKeyRecord {
         let r = Self {
             distribution_id,
             created_at_secs,
+            key_epoch,
             members_at_last_send: members.into_iter().map(Aci::from_uuid_bytes).collect(),
             holders: holders
                 .into_iter()
