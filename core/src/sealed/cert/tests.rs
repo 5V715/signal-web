@@ -52,11 +52,17 @@ impl Issuer {
         }
     }
 
-    /// A serialized sender certificate for `aci`/`device`, expiring at
-    /// `expires_ms`.
-    fn issue(&self, aci: Aci, device: DeviceId, e164: Option<&str>, expires_ms: u64) -> Vec<u8> {
+    /// A serialized sender certificate for `aci`/`device`/`identity`,
+    /// expiring at `expires_ms`.
+    fn issue(
+        &self,
+        aci: Aci,
+        device: DeviceId,
+        identity: IdentityKey,
+        e164: Option<&str>,
+        expires_ms: u64,
+    ) -> Vec<u8> {
         let mut rng = SystemRng;
-        let identity = IdentityKeyPair::generate(&mut rng);
         SenderCertificate::new(
             aci.service_id_string(),
             e164.map(str::to_owned),
@@ -96,6 +102,7 @@ struct FakeServer {
     other: Issuer,
     aci: Cell<Aci>,
     device: Cell<DeviceId>,
+    identity: Cell<IdentityKey>,
     expires_ms: Cell<u64>,
     answer: Cell<Answer>,
     paths: RefCell<Vec<String>>,
@@ -104,14 +111,15 @@ struct FakeServer {
 impl FakeServer {
     fn answer(&self) -> Response {
         let (aci, dev, exp) = (self.aci.get(), self.device.get(), self.expires_ms.get());
+        let id = self.identity.get();
         let (status, body) = match self.answer.get() {
             Answer::Status(s) => (s, Vec::new()),
             Answer::Raw(b) => (200, b.as_bytes().to_vec()),
             a => {
                 let cert = match a {
-                    Answer::OtherRoot => self.other.issue(aci, dev, None, exp),
-                    Answer::WithE164 => self.issuer.issue(aci, dev, Some("+4930123456"), exp),
-                    _ => self.issuer.issue(aci, dev, None, exp),
+                    Answer::OtherRoot => self.other.issue(aci, dev, id, None, exp),
+                    Answer::WithE164 => self.issuer.issue(aci, dev, id, Some("+4930123456"), exp),
+                    _ => self.issuer.issue(aci, dev, id, None, exp),
                 };
                 let b64 = if a == Answer::Unpadded {
                     STANDARD_NO_PAD.encode(&cert)
@@ -157,16 +165,22 @@ struct Env {
     clock: FakeClock,
     aci: Aci,
     device: DeviceId,
+    identity: IdentityKey,
+}
+
+fn random_identity() -> IdentityKey {
+    *IdentityKeyPair::generate(&mut SystemRng).identity_key()
 }
 
 impl Env {
     fn new() -> Self {
-        let (aci, dev) = (random_aci(), device(3));
+        let (aci, dev, identity) = (random_aci(), device(3), random_identity());
         let server = Rc::new(FakeServer {
             issuer: Issuer::new(),
             other: Issuer::new(),
             aci: Cell::new(aci),
             device: Cell::new(dev),
+            identity: Cell::new(identity),
             expires_ms: Cell::new(T0 + 7 * DAY_MS),
             answer: Cell::new(Answer::Normal),
             paths: RefCell::new(Vec::new()),
@@ -186,6 +200,7 @@ impl Env {
             clock: FakeClock::default(),
             aci,
             device: dev,
+            identity,
         };
         env.set_server_now(T0);
         env
@@ -205,6 +220,7 @@ impl Env {
             &self.clock,
             self.aci,
             self.device,
+            &self.identity,
         ))
     }
 
@@ -233,6 +249,7 @@ impl Env {
     fn assert_ours_and_stored(&self, c: &SenderCertificate) {
         assert_eq!(c.sender_uuid().unwrap(), self.aci.service_id_string());
         assert_eq!(c.sender_device_id().unwrap(), self.device);
+        assert_eq!(c.key().unwrap(), *self.identity.public_key());
         assert_eq!(
             self.stored().unwrap().certificate,
             c.serialized().unwrap().to_vec()
@@ -324,7 +341,7 @@ fn rejects_wrong_signer_in_store() {
     let foreign = env
         .server
         .other
-        .issue(env.aci, env.device, None, T0 + 7 * DAY_MS);
+        .issue(env.aci, env.device, env.identity, None, T0 + 7 * DAY_MS);
     env.put_cert(foreign);
     let c = env.call().unwrap();
     assert_eq!(
@@ -345,15 +362,20 @@ fn rejects_other_account_or_device() {
     let env = Env::new();
     env.server.device.set(device(4));
     env.assert_rejected("not ours");
-    // Stored for another account or device (Review Focus 2): refetched.
-    for other_account in [true, false] {
+    // Fetched for our account and device, but another identity key.
+    let env = Env::new();
+    env.server.identity.set(random_identity());
+    env.assert_rejected("not ours");
+    // Stored for another account, device or identity key (Review Focus 2):
+    // refetched.
+    for which in 0..3 {
         let env = Env::new();
-        let (aci, dev) = if other_account {
-            (random_aci(), env.device)
-        } else {
-            (env.aci, device(4))
+        let (aci, dev, id) = match which {
+            0 => (random_aci(), env.device, env.identity),
+            1 => (env.aci, device(4), env.identity),
+            _ => (env.aci, env.device, random_identity()),
         };
-        let other = env.server.issuer.issue(aci, dev, None, T0 + 7 * DAY_MS);
+        let other = env.server.issuer.issue(aci, dev, id, None, T0 + 7 * DAY_MS);
         env.put_cert(other);
         let c = env.call().unwrap();
         assert_eq!(env.paths().len(), 1);
@@ -382,7 +404,14 @@ fn no_server_time_no_request() {
     let env = Env::new();
     let time = ServerTime::default();
     let e = block_on(sender_certificate_with(
-        &env.roots, &env.store, &env.chat, &time, &env.clock, env.aci, env.device,
+        &env.roots,
+        &env.store,
+        &env.chat,
+        &time,
+        &env.clock,
+        env.aci,
+        env.device,
+        &env.identity,
     ))
     .map(|_| ())
     .unwrap_err();
@@ -499,7 +528,13 @@ fn production_roots_reject_test_certificates() {
     let env = Env::new();
     assert_eq!(crate::receive::production_trust_roots().unwrap().len(), 2);
     let e = block_on(sender_certificate(
-        &env.store, &env.chat, &env.time, &env.clock, env.aci, env.device,
+        &env.store,
+        &env.chat,
+        &env.time,
+        &env.clock,
+        env.aci,
+        env.device,
+        &env.identity,
     ))
     .map(|_| ())
     .unwrap_err();

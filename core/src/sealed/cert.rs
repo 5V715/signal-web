@@ -5,7 +5,8 @@
 //! carries inside its encryption, so the recipient learns the sender and
 //! the server does not.
 //!
-//! [`sender_certificate`] returns the certificate from the vault
+//! [`sender_certificate`]`(store, chat, time, clock, aci, device, identity)`
+//! returns the certificate from the vault
 //! ([`SenderCertRecord`], namespace `sendercert`, key `current`) while it
 //! still verifies, is ours and expires more than [`REUSE_MARGIN_MS`] after
 //! Signal *server* time ([`ServerTime`]; the local clock never decides).
@@ -15,7 +16,8 @@
 //!
 //! A certificate is used only if it verifies against the trust roots
 //! (libsignal `validate_with_trust_roots`, at server now: signer chain and
-//! expiry) and its sender is our ACI and our device id. A fetched
+//! expiry) and its sender is ours: our ACI, our device id and our identity
+//! key (`identity`, the account's ACI identity key). A fetched
 //! certificate that fails any check is rejected: nothing of it is stored or
 //! used. The stored bytes are verified again on every use, so a record
 //! that is stale, foreign, damaged or of an unknown version counts as
@@ -33,11 +35,13 @@
 //! Errors are fixed strings: they never carry certificate bytes, ids, the
 //! E164 or response bodies. libsignal's `SenderCertificate` does not
 //! zeroize on drop, so it is never cached: it is returned to the caller,
-//! who keeps it only for the send.
+//! who keeps it only for the send. Callers must never format the returned
+//! certificate with `{:?}`: libsignal's `Debug` shows the sender ACI and
+//! any E164.
 
 use base64::Engine as _;
 use libsignal_core::Aci;
-use libsignal_protocol::{DeviceId, PublicKey, SenderCertificate, Timestamp};
+use libsignal_protocol::{DeviceId, IdentityKey, PublicKey, SenderCertificate, Timestamp};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -84,14 +88,16 @@ pub(crate) async fn sender_certificate<B: KvBackend + Clone>(
     clock: &impl Clock,
     aci: Aci,
     device: DeviceId,
+    identity: &IdentityKey,
 ) -> Result<SenderCertificate, CoreError> {
     // The pinned roots are constants: their decoding cannot fail in a
     // correct build; still never a panic, and a fixed string.
     let roots = production_trust_roots().map_err(|_| perr("trust roots unavailable"))?;
-    sender_certificate_with(&roots, store, chat, time, clock, aci, device).await
+    sender_certificate_with(&roots, store, chat, time, clock, aci, device, identity).await
 }
 
 /// [`sender_certificate`] against `roots` (tests use their own trust root).
+#[allow(clippy::too_many_arguments)]
 async fn sender_certificate_with<B: KvBackend + Clone>(
     roots: &[PublicKey],
     store: &EncryptedStore<B>,
@@ -100,6 +106,7 @@ async fn sender_certificate_with<B: KvBackend + Clone>(
     clock: &impl Clock,
     aci: Aci,
     device: DeviceId,
+    identity: &IdentityKey,
 ) -> Result<SenderCertificate, CoreError> {
     // "Now" is decided once, by server time only.
     let Some(now_ms) = time.fresh_now_ms(clock.now_ms()) else {
@@ -117,7 +124,7 @@ async fn sender_certificate_with<B: KvBackend + Clone>(
         Err(e) => return Err(e),
     };
     if let Some(rec) = stored.as_ref()
-        && let Ok(cert) = verify(roots, &rec.certificate, aci, device, now_ms)
+        && let Ok(cert) = verify(roots, &rec.certificate, aci, device, identity, now_ms)
         && expires_after(&cert, now_ms.saturating_add(REUSE_MARGIN_MS))
     {
         return Ok(cert);
@@ -143,7 +150,7 @@ async fn sender_certificate_with<B: KvBackend + Clone>(
     );
     drop(parsed);
 
-    let cert = verify(roots, &bytes, aci, device, now_ms)?;
+    let cert = verify(roots, &bytes, aci, device, identity, now_ms)?;
     // A fresh certificate that verifies is used even when it expires
     // within the reuse margin (it is then fetched again next time).
     let record = SenderCertRecord {
@@ -163,12 +170,13 @@ fn expires_after(cert: &SenderCertificate, ms: u64) -> bool {
 
 /// Parse a serialized sender certificate and accept it only if it chains
 /// to one of `roots`, is unexpired at server time `now_ms`, and names our
-/// ACI and device as its sender.
+/// ACI, device and identity key as its sender.
 fn verify(
     roots: &[PublicKey],
     bytes: &[u8],
     aci: Aci,
     device: DeviceId,
+    identity: &IdentityKey,
     now_ms: u64,
 ) -> Result<SenderCertificate, CoreError> {
     if bytes.is_empty() || bytes.len() > MAX_SENDER_CERTIFICATE {
@@ -189,7 +197,9 @@ fn verify(
         .and_then(Aci::parse_from_service_id_string)
         == Some(aci);
     let device_is_us = cert.sender_device_id().ok() == Some(device);
-    if !(sender_is_us && device_is_us) {
+    // A public key (not secret): a plain comparison is fine.
+    let key_is_us = cert.key().is_ok_and(|k| k == *identity.public_key());
+    if !(sender_is_us && device_is_us && key_is_us) {
         return Err(perr("certificate is not ours"));
     }
     Ok(cert)
