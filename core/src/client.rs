@@ -596,6 +596,23 @@ pub fn refresh_error_text(e: &CoreError) -> &'static str {
         .unwrap_or("group state: refresh failed")
 }
 
+/// The fixed code of a C3 refusal of [`Client::send_text`] /
+/// [`Client::retry_group_send`] (decided from the stored group state,
+/// without contacting the server): `not-member`, `admins-only`, `pending`
+/// or `ended`. `None` for any other error (it keeps its own text).
+pub fn send_error_code(e: &CoreError) -> Option<&'static str> {
+    let CoreError::Protocol(m) = e else {
+        return None;
+    };
+    match m.as_str() {
+        "not a member" => Some("not-member"),
+        "admins only" => Some("admins-only"),
+        "pending" => Some("pending"),
+        "group ended" => Some("ended"),
+        _ => None,
+    }
+}
+
 /// The persisted account (the encrypted store holds it; secrets are wiped
 /// from memory on drop).
 ///
@@ -2183,7 +2200,15 @@ where
         } else {
             HashSet::new()
         };
-        let views: Vec<MessageView> = msgs.iter().map(|m| kept::view_with(m, &kept)).collect();
+        let mut views: Vec<MessageView> = Vec::with_capacity(msgs.len());
+        for m in &msgs {
+            let v = kept::view_with(m, &kept);
+            views.push(if m.not_delivered.is_empty() {
+                v
+            } else {
+                crate::receive::with_member_names(&store, m, v).await
+            });
+        }
         serde_json::to_string(&views).map_err(storage)
     }
 
@@ -2545,8 +2570,14 @@ where
                 emit(&sink, e);
             }
         }
+        // The not-delivered members by name only (no ids), as in the events.
+        let view = MessageView::from(&out.message);
+        let view = match self.store() {
+            Ok(store) => crate::receive::with_member_names(&store, &out.message, view).await,
+            Err(_) => view,
+        };
         serde_json::json!({
-            "message": MessageView::from(&out.message),
+            "message": view,
             "syncOk": out.sync_ok,
             "persistError": out.persist_error,
             "notDelivered": not_delivered,

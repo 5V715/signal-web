@@ -392,13 +392,53 @@ pub(crate) async fn names_of<B: KvBackend + Clone>(
     })
 }
 
-/// `c` with the title the UI sees, from its already read name record.
+/// `c` with the title the UI sees, from its already read name record, and
+/// for a group its [`SendState`](crate::model::SendState) from the stored
+/// group state ([`crate::model::send_state`]; no record or no state yet:
+/// loading). Every conversation the UI gets passes here.
 pub(crate) fn titled_with(mut c: Conversation, names: &Names) -> Conversation {
-    c.title = match names {
-        Names::Contact(contact) => names::conversation_title(&c, contact.as_ref(), None),
-        Names::Group(group) => names::conversation_title(&c, None, group.as_ref()),
-    };
+    match names {
+        Names::Contact(contact) => {
+            c.title = names::conversation_title(&c, contact.as_ref(), None);
+            c.send_state = None;
+        }
+        Names::Group(group) => {
+            c.title = names::conversation_title(&c, None, group.as_ref());
+            c.send_state = (c.kind == ConversationKind::Group)
+                .then(|| crate::model::send_state(group.as_ref().and_then(|g| g.state.as_ref())));
+        }
+    }
     c
+}
+
+/// `v` (the view of `m`) with the display names of the first
+/// [`MAX_NOT_DELIVERED_NAMES`](crate::model::MAX_NOT_DELIVERED_NAMES)
+/// members that did not get `m` ([`names::member_name`]). Display only: a
+/// contact record that cannot be read counts as absent ("Unknown member"),
+/// so it never blocks a view. No ids are put in the view.
+pub(crate) async fn with_member_names<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+    mut v: MessageView,
+) -> MessageView {
+    let mut out = Vec::with_capacity(
+        m.not_delivered
+            .len()
+            .min(crate::model::MAX_NOT_DELIVERED_NAMES),
+    );
+    for aci in m
+        .not_delivered
+        .iter()
+        .take(crate::model::MAX_NOT_DELIVERED_NAMES)
+    {
+        let contact = get_contact(store, &aci.service_id_string())
+            .await
+            .ok()
+            .flatten();
+        out.push(names::member_name(contact.as_ref()));
+    }
+    v.not_delivered_names = out;
+    v
 }
 
 /// `c` with the title the UI sees ([`names::conversation_title`] from its
@@ -1645,7 +1685,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             // A message stored only now has nothing kept: keeping needs
             // the stored message, so `kept` is false for all attachments.
             Event::MessageAdded {
-                message: MessageView::from(&message),
+                message: with_member_names(&self.store, &message, MessageView::from(&message))
+                    .await,
             },
             Event::ConversationUpdated {
                 conversation: self.titled_event(conv, names).await?,
@@ -1686,6 +1727,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         Ok((c, Some(names)))
     }

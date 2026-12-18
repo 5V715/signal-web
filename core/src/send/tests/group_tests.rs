@@ -1092,6 +1092,46 @@ fn partial_failure_stored_not_delivered() {
 }
 
 #[test]
+fn not_delivered_events_carry_names_only() {
+    block_on(async {
+        let w = world(3, &[1]).await;
+        let mut c = crate::model::ContactNames::default();
+        c.profile_given = Some("Bea".into());
+        crate::receive::put_contact(&w.us.store, &w.others[1].service_id_string(), &c)
+            .await
+            .unwrap();
+        w.gs.keys_denied.borrow_mut().insert(w.sid(1));
+        w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+        let out = w.send("partial", T0).await.unwrap();
+        assert_eq!(out.not_delivered, vec![w.others[1], w.others[2]]);
+        let view = |events: &[Event]| {
+            events
+                .iter()
+                .find_map(|e| match e {
+                    Event::MessageAdded { message } | Event::MessageUpdated { message } => {
+                        Some(message.clone())
+                    }
+                    _ => None,
+                })
+                .expect("a message event")
+        };
+        let v = view(&out.events);
+        assert_eq!(v.not_delivered, 2);
+        assert_eq!(v.not_delivered_names, vec!["Bea", "Unknown member"]);
+        let json = serde_json::to_string(&v).unwrap();
+        for a in &w.others {
+            assert!(!json.contains(&a.service_id_string()), "an id crossed");
+        }
+        // The retry's update: still names only.
+        w.gs.keys_denied.borrow_mut().remove(&w.sid(1));
+        let r = w.retry(&out.message.id, T0 + 60_000).await.unwrap();
+        let v = view(&r.events);
+        assert_eq!(v.not_delivered, 1);
+        assert_eq!(v.not_delivered_names, vec!["Unknown member"]);
+    });
+}
+
+#[test]
 fn all_failed_is_failed() {
     block_on(async {
         let w = world(2, &[1]).await;

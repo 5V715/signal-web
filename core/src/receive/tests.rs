@@ -356,6 +356,7 @@ fn text_message_creates_conversation_and_message() {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         // Stored with the id as fallback title; shown as the shortened id.
         let mut shown = conv.clone();
@@ -1155,6 +1156,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
                 auto_keep: false,
                 expire_timer_s: None,
                 expire_timer_version: 0,
+                send_state: None,
             })
         );
     });
@@ -1177,6 +1179,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         put_conversation(&us.store, &conv).await.unwrap();
         let ts: Vec<u64> = (0..150).map(|i| T0 + i).collect();
@@ -2110,6 +2113,7 @@ fn conversation_title_computed_from_contact_record() {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         put_conversation(&store, &conv).await.unwrap();
         let raw = |store: Rc<EncryptedStore<MemoryBackend>>, id: String| async move {
@@ -2163,6 +2167,7 @@ fn conversation_title_computed_from_contact_record() {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         put_conversation(&store, &group).await.unwrap();
         let before = raw(store.clone(), gid.clone()).await;
@@ -2242,6 +2247,7 @@ fn bad_name_records_fall_back_and_never_block() {
                 auto_keep: false,
                 expire_timer_s: None,
                 expire_timer_version: 0,
+                send_state: None,
             },
         )
         .await
@@ -2343,6 +2349,7 @@ fn name_lookup_io_errors_surface() {
                 auto_keep: false,
                 expire_timer_s: None,
                 expire_timer_version: 0,
+                send_state: None,
             },
         )
         .await
@@ -2377,6 +2384,7 @@ fn name_lookup_io_errors_surface() {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         assert!(matches!(
             titled(&store, g).await,
@@ -3272,6 +3280,7 @@ fn server_title_wins() {
                 auto_keep: false,
                 expire_timer_s: None,
                 expire_timer_version: 0,
+                send_state: None,
             },
         )
         .await

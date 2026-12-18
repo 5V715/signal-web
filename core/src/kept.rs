@@ -231,7 +231,8 @@ pub(crate) fn view_with(m: &Message, kept: &HashSet<String>) -> MessageView {
 }
 
 /// `m` as the UI sees it, with `kept` looked up per attachment (one index
-/// read each; for single messages, see [`kept_ids`] for many).
+/// read each; for single messages, see [`kept_ids`] for many) and the
+/// not-delivered member names ([`crate::receive::with_member_names`]).
 pub(crate) async fn message_view<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
@@ -243,7 +244,7 @@ pub(crate) async fn message_view<B: KvBackend + Clone>(
             .await?
             .is_some();
     }
-    Ok(v)
+    Ok(crate::receive::with_member_names(store, m, v).await)
 }
 
 #[cfg(test)]

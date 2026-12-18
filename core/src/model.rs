@@ -90,6 +90,46 @@ pub struct Conversation {
     /// the record (`V3`); the UI never sees it.
     #[serde(skip)]
     pub expire_timer_version: u32,
+    /// Groups: whether we may send ([`send_state`] of the stored group
+    /// state), set where the UI gets the conversation (with its title,
+    /// [`crate::receive::titled`]); `None` for direct conversations and in
+    /// the stored record. Never persisted (no record layout carries it).
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub send_state: Option<SendState>,
+}
+
+/// Whether the composer of a group conversation may send (constraint C3,
+/// the same rules [`crate::send`] enforces before contacting the server).
+/// `unavailable` (the state could not be fetched) is the worker's own
+/// state: the core shows `loading` until a state exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SendState {
+    Ok,
+    Loading,
+    NotMember,
+    AdminsOnly,
+    Pending,
+    Ended,
+}
+
+/// The [`SendState`] of a group from its stored state (`None`: not fetched
+/// yet). Precedence: ended > not a member > pending > admins only > ok.
+pub fn send_state(state: Option<&StoredGroupState>) -> SendState {
+    let Some(s) = state else {
+        return SendState::Loading;
+    };
+    if s.terminated {
+        return SendState::Ended;
+    }
+    match s.our_status {
+        MembershipStatus::NotMember => SendState::NotMember,
+        MembershipStatus::Pending => SendState::Pending,
+        MembershipStatus::Member { admin } if s.announcements_only && !admin => {
+            SendState::AdminsOnly
+        }
+        MembershipStatus::Member { .. } => SendState::Ok,
+    }
 }
 
 /// Delivery state. Incoming: `Received` -> `Read`. Outgoing: `Sent` ->
@@ -259,6 +299,7 @@ impl fmt::Debug for Conversation {
             .field("auto_keep", &self.auto_keep)
             .field("expire_timer_s", &self.expire_timer_s)
             .field("expire_timer_version", &self.expire_timer_version)
+            .field("send_state", &self.send_state)
             .finish()
     }
 }
@@ -312,6 +353,11 @@ impl fmt::Debug for MessageView {
             .field("outgoing", &self.outgoing)
             .field("status", &self.status)
             .field("attachments", &self.attachments)
+            .field("not_delivered", &self.not_delivered)
+            .field(
+                "not_delivered_names",
+                &format_args!("<{} redacted>", self.not_delivered_names.len()),
+            )
             .finish()
     }
 }
@@ -385,6 +431,25 @@ pub struct MessageView {
     pub outgoing: bool,
     pub status: MessageStatus,
     pub attachments: Vec<AttachmentView>,
+    /// Outgoing group messages: how many members did not get it
+    /// ([`Message::not_delivered`]); left out of the JSON when 0.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub not_delivered: u32,
+    /// Display names of the first [`MAX_NOT_DELIVERED_NAMES`] of them, in
+    /// order ([`crate::names::member_name`]: "Unknown member" without a
+    /// name; never ids). [`MessageView::from`] leaves it empty; the views
+    /// the UI gets fill it ([`crate::receive::with_member_names`]). Left out
+    /// of the JSON when empty. `Debug` shows only the count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_delivered_names: Vec<String>,
+}
+
+/// Most not-delivered member names a [`MessageView`] carries; the UI shows
+/// the rest as a count.
+pub const MAX_NOT_DELIVERED_NAMES: usize = 50;
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 impl From<&Message> for MessageView {
@@ -414,6 +479,8 @@ impl From<&Message> for MessageView {
                     kept: false,
                 })
                 .collect(),
+            not_delivered: u32::try_from(m.not_delivered.len()).unwrap_or(u32::MAX),
+            not_delivered_names: vec![],
         }
     }
 }
@@ -569,6 +636,7 @@ mod persist {
                 auto_keep: c.auto_keep,
                 expire_timer_s: c.expire_timer_s,
                 expire_timer_version: c.expire_timer_version,
+                send_state: None,
             }
         }
     }
@@ -917,6 +985,7 @@ mod v1 {
                 auto_keep: c.auto_keep,
                 expire_timer_s: None,
                 expire_timer_version: 0,
+                send_state: None,
             }
         }
     }
@@ -1125,6 +1194,7 @@ impl ConversationRecord {
                     auto_keep: false,
                     expire_timer_s: None,
                     expire_timer_version: 0,
+                    send_state: None,
                 })
             }),
         }
@@ -1969,6 +2039,10 @@ mod tests {
     use base64::Engine as _;
     use serde_json::{Value, json};
 
+    fn jv<T: Serialize>(v: &T) -> Value {
+        serde_json::to_value(v).unwrap()
+    }
+
     fn j(e: &Event) -> Value {
         serde_json::to_value(e).unwrap()
     }
@@ -2014,6 +2088,124 @@ mod tests {
     }
 
     #[test]
+    fn send_state_precedence() {
+        use crate::testutil::sample_group_state;
+        assert_eq!(send_state(None), SendState::Loading);
+        let mut s = sample_group_state();
+        s.our_status = MembershipStatus::Member { admin: false };
+        s.announcements_only = false;
+        s.terminated = false;
+        assert_eq!(send_state(Some(&s)), SendState::Ok);
+        s.announcements_only = true;
+        assert_eq!(send_state(Some(&s)), SendState::AdminsOnly);
+        s.our_status = MembershipStatus::Member { admin: true };
+        assert_eq!(send_state(Some(&s)), SendState::Ok);
+        s.our_status = MembershipStatus::Pending;
+        assert_eq!(send_state(Some(&s)), SendState::Pending);
+        s.our_status = MembershipStatus::NotMember;
+        assert_eq!(send_state(Some(&s)), SendState::NotMember);
+        // Ended wins over everything.
+        s.terminated = true;
+        assert_eq!(send_state(Some(&s)), SendState::Ended);
+        s.our_status = MembershipStatus::Member { admin: false };
+        assert_eq!(send_state(Some(&s)), SendState::Ended);
+        // Not a member wins over pending's neighbours (announcements).
+        s.terminated = false;
+        s.our_status = MembershipStatus::NotMember;
+        assert_eq!(send_state(Some(&s)), SendState::NotMember);
+        s.our_status = MembershipStatus::Pending;
+        assert_eq!(send_state(Some(&s)), SendState::Pending);
+        let codes: Vec<serde_json::Value> = [
+            SendState::Ok,
+            SendState::Loading,
+            SendState::NotMember,
+            SendState::AdminsOnly,
+            SendState::Pending,
+            SendState::Ended,
+        ]
+        .iter()
+        .map(|s| serde_json::to_value(s).unwrap())
+        .collect();
+        assert_eq!(
+            codes,
+            vec![
+                json!("ok"),
+                json!("loading"),
+                json!("not-member"),
+                json!("admins-only"),
+                json!("pending"),
+                json!("ended")
+            ]
+        );
+    }
+
+    #[test]
+    fn conversation_json_send_state_only_when_set() {
+        let mut c = Conversation {
+            id: "g:00".into(),
+            kind: ConversationKind::Group,
+            title: "t".into(),
+            last_ts: 5,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+            send_state: Some(SendState::AdminsOnly),
+        };
+        assert_eq!(jv(&c)["sendState"], json!("admins-only"));
+        // Never read back from JSON (display only).
+        let back: Conversation = serde_json::from_value(jv(&c)).unwrap();
+        assert_eq!(back.send_state, None);
+        c.send_state = None;
+        assert!(jv(&c).get("sendState").is_none());
+        // Not part of any record.
+        let mut stored = c.clone();
+        stored.send_state = Some(SendState::Ok);
+        let decoded = decode_conversation(&encode_conversation(&stored).unwrap()).unwrap();
+        assert_eq!(decoded.send_state, None);
+    }
+
+    #[test]
+    fn message_view_not_delivered_count_and_redacted_names() {
+        let aci = Aci::from_uuid_bytes([0x42; 16]);
+        let m = Message {
+            id: "a.1".into(),
+            conv_id: "g:00".into(),
+            sender: "a".into(),
+            ts: 1,
+            body: "hi".into(),
+            outgoing: true,
+            status: MessageStatus::Sent,
+            received_ts: 1,
+            attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
+            not_delivered: vec![aci, aci],
+        };
+        let mut v = MessageView::from(&m);
+        assert_eq!(v.not_delivered, 2);
+        assert!(v.not_delivered_names.is_empty());
+        v.not_delivered_names = vec!["Secret Name".into(), "Unknown member".into()];
+        let out = jv(&v);
+        assert_eq!(out["notDelivered"], json!(2));
+        assert_eq!(
+            out["notDeliveredNames"],
+            json!(["Secret Name", "Unknown member"])
+        );
+        // No ids cross.
+        assert!(!out.to_string().contains(&aci.service_id_string()));
+        let dbg = format!("{v:?}");
+        assert!(!dbg.contains("Secret Name"), "{dbg}");
+        assert!(dbg.contains("<2 redacted>"), "{dbg}");
+        // Nothing to report: both left out.
+        let mut none = m.clone();
+        none.not_delivered.clear();
+        let out = jv(&MessageView::from(&none));
+        assert!(out.get("notDelivered").is_none());
+        assert!(out.get("notDeliveredNames").is_none());
+    }
+
+    #[test]
     fn events_serialize_with_type_tag_and_camel_case() {
         let message = Message {
             id: "a.1".into(),
@@ -2046,6 +2238,7 @@ mod tests {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         assert_eq!(
             j(&Event::ConversationUpdated { conversation }),
@@ -2667,6 +2860,7 @@ mod tests {
                     auto_keep: false,
                     expire_timer_s: None,
                     expire_timer_version: 0,
+                    send_state: None,
                 }
             );
         }
@@ -2718,6 +2912,7 @@ mod tests {
             auto_keep: true,
             expire_timer_s: Some(86_400),
             expire_timer_version: 7,
+            send_state: None,
         };
         let bytes = encode_conversation(&c).unwrap();
         assert_eq!(bytes[0], 3, "V3");
@@ -2785,6 +2980,7 @@ mod tests {
             auto_keep: true,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         assert_eq!(
             ConversationRecord::decode(&bytes).unwrap(),
@@ -2851,6 +3047,7 @@ mod tests {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         })
         .unwrap();
         for tag in 2..=31u8 {
@@ -2958,6 +3155,7 @@ mod tests {
             auto_keep: false,
             expire_timer_s: Some(60),
             expire_timer_version: 3,
+            send_state: None,
         };
         let ev = Event::ConversationUpdated {
             conversation: conv.clone(),

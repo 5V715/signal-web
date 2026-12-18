@@ -6,7 +6,8 @@
 //! carrying the [`CoreError`] message (which never contains key material),
 //! except `openAttachment`, `keepAttachment`, `unkeepAttachment`,
 //! `setAutoKeep` and `refreshGroup`, whose `Error` message is only a fixed
-//! code or string.
+//! code or string, and `sendText` / `retryGroupSend`, whose C3 refusals are
+//! fixed codes.
 //! Data crosses as JSON strings (see [`crate::client::Client`]).
 
 mod transport;
@@ -15,7 +16,8 @@ pub use transport::{WebClock, WsFactory, WsTransport};
 
 use crate::CoreError;
 use crate::client::{
-    AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState, refresh_error_text,
+    AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState,
+    refresh_error_text, send_error_code,
 };
 use crate::groups::refresh::RefreshOutcome;
 use crate::model::ThemeMode;
@@ -35,6 +37,15 @@ fn js_err(e: CoreError) -> JsValue {
 fn json<T: serde::Serialize>(v: &T) -> Result<JsValue, JsValue> {
     let s = serde_json::to_string(v).map_err(|e| js_err(CoreError::Protocol(e.to_string())))?;
     Ok(JsValue::from_str(&s))
+}
+
+/// A failed send or retry: a C3 refusal as its fixed code
+/// ([`send_error_code`]), anything else as before ([`js_err`]).
+fn send_err(e: CoreError) -> JsValue {
+    match send_error_code(&e) {
+        Some(code) => js_sys::Error::new(code).into(),
+        None => js_err(e),
+    }
 }
 
 fn keep_err(f: KeepFailure) -> JsValue {
@@ -262,12 +273,31 @@ impl JsClient {
         })
     }
 
-    /// Send a text; resolves with `{"message","syncOk","persistError"}` JSON.
+    /// Send a text; resolves with `{"message","syncOk","persistError",
+    /// "notDelivered"}` JSON (`notDelivered`: a count for a group, `null`
+    /// for a direct conversation; no member ids). A group send refused by
+    /// C3 rejects with an `Error` whose message is exactly `not-member`,
+    /// `admins-only`, `pending` or `ended`; other failures keep their text.
     #[wasm_bindgen(js_name = sendText)]
     pub fn send_text(&self, conv_id: String, text: String) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
-            let json = core.send_text(&conv_id, &text).await.map_err(js_err)?;
+            let json = core.send_text(&conv_id, &text).await.map_err(send_err)?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// Resend group message `messageId` of `convId` to the members it did
+    /// not reach; resolves and rejects like `sendText` (`nothing to retry`
+    /// when there is nothing left to resend).
+    #[wasm_bindgen(js_name = retryGroupSend)]
+    pub fn retry_group_send(&self, conv_id: String, message_id: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let json = core
+                .retry_group_send(&conv_id, &message_id)
+                .await
+                .map_err(send_err)?;
             Ok(JsValue::from_str(&json))
         })
     }

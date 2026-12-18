@@ -73,6 +73,17 @@ pub fn display_name(contact: Option<&ContactNames>, service_id: &str) -> String 
         .unwrap_or_else(|| short(service_id, "PNI:"))
 }
 
+/// What a group member without a name is shown as (never its id).
+pub const UNKNOWN_MEMBER: &str = "Unknown member";
+
+/// Display name of a group member: [`contact_name`] of its record, else
+/// [`UNKNOWN_MEMBER`] (no shortened id: member ids never reach the UI).
+pub fn member_name(contact: Option<&ContactNames>) -> String {
+    contact
+        .and_then(contact_name)
+        .unwrap_or_else(|| UNKNOWN_MEMBER.to_owned())
+}
+
 /// Title of group conversation `conv_id` (`g:<hex>`): [`group_name`], else
 /// `Group ` + the first 8 hex chars (as stored titles of new groups read).
 pub fn group_title(info: Option<&GroupInfo>, conv_id: &str) -> String {
@@ -104,6 +115,18 @@ pub fn conversation_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_names_never_show_ids() {
+        assert_eq!(member_name(None), UNKNOWN_MEMBER);
+        assert_eq!(UNKNOWN_MEMBER, "Unknown member");
+        // A record without any name: unknown, not a shortened id.
+        assert_eq!(member_name(Some(&ContactNames::default())), UNKNOWN_MEMBER);
+        let c = names([None, None, None, None, Some("Pro"), None, None]);
+        assert_eq!(member_name(Some(&c)), "Pro");
+        let c = names([Some("Nick"), None, None, None, Some("Pro"), None, None]);
+        assert_eq!(member_name(Some(&c)), "Nick");
+    }
 
     const ACI: &str = "11111111-2222-4333-8444-555555555555";
 
@@ -232,6 +255,7 @@ mod tests {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         assert_eq!(conversation_title(&conv, None, None), "+4930123456");
         let mut c = ContactNames::default();
@@ -260,6 +284,7 @@ mod tests {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         let info = GroupInfo {
             title: Some("Team".into()),
