@@ -234,6 +234,7 @@ use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, pro
 use crate::receive::{
     Receiver, find_message, get_conversation, list_messages, list_titled_conversations, titled,
 };
+use crate::sealed::unauth::{UnauthChat, UnauthConn};
 use crate::send::{MAX_READS_PER_SYNC, Requester, Sender};
 use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
@@ -926,6 +927,9 @@ struct Session<B: KvBackend + Clone> {
     read_sync_strikes: Cell<Option<(ReadSyncEntry, u32)>>,
     /// Group state refreshes of this account ([`crate::groups::refresh`]).
     groups: GroupRefresher<B>,
+    /// The unauthenticated chat of this account (sealed sender): connects
+    /// on first use, closed by [`Inner::teardown`].
+    unauth: UnauthChat,
 }
 
 impl<B: KvBackend + Clone + 'static> Session<B> {
@@ -935,6 +939,7 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
         chat: SharedChat,
         server_time: Rc<ServerTime>,
         group_env: Rc<dyn GroupEnv<B>>,
+        unauth: UnauthChat,
     ) -> Result<Self, CoreError> {
         let account = stored.account()?;
         let aci_identity = identity(&stored.aci_identity)?;
@@ -991,6 +996,7 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             read_sync_lock: futures::lock::Mutex::new(()),
             read_sync_strikes: Cell::new(None),
             groups,
+            unauth,
         })
     }
 }
@@ -1431,7 +1437,13 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
     /// Drop every key-bearing handle (zeroized when the last one goes).
     fn teardown(&self) {
         self.chat.set(None);
-        *self.session.borrow_mut() = None;
+        // An `Rc<Session>` may outlive the session (a call in flight): its
+        // unauthenticated socket closes now all the same.
+        let session = self.session.borrow_mut().take();
+        if let Some(s) = &session {
+            s.unauth.close();
+        }
+        drop(session);
         *self.store.borrow_mut() = None;
         *self.sink.borrow_mut() = None;
         self.clear_open_cache();
@@ -1846,6 +1858,7 @@ where
                 client.inner.chat.clone(),
                 client.inner.server_offset_ms.clone(),
                 ClientGroupEnv::shared(&client.inner),
+                client.inner.unauth_chat(),
             )?;
             *client.inner.session.borrow_mut() = Some(Rc::new(session));
         }
@@ -1950,6 +1963,7 @@ where
             inner.chat.clone(),
             inner.server_offset_ms.clone(),
             ClientGroupEnv::shared(inner),
+            inner.unauth_chat(),
         )?);
         // `lock()` while linking: the link is stored, but stay locked. No
         // await between this check and the assignment, so a lock cannot
@@ -2959,6 +2973,27 @@ where
 {
     fn store(&self) -> Result<Rc<EncryptedStore<B>>, CoreError> {
         self.store.borrow().clone().ok_or_else(locked)
+    }
+
+    /// The unauthenticated chat of a new session ([`UnauthChat`]): the
+    /// chat host, [`CHAT_PATH`], through the client's
+    /// [`TransportFactory`] like the authenticated chat, with the user
+    /// agent only (no auth header of any kind), within the handshake
+    /// timeout.
+    fn unauth_chat(self: &Rc<Self>) -> UnauthChat {
+        let weak = Rc::downgrade(self);
+        UnauthChat::new(Box::new(move || {
+            let weak = weak.clone();
+            async move {
+                let inner = weak.upgrade().ok_or_else(locked)?;
+                let (chat, driver) = inner.open_chat(CHAT_PATH, &base_headers()).await?;
+                Ok(UnauthConn {
+                    chat: Box::new(chat),
+                    driver: driver.run().map(drop).boxed_local().fuse(),
+                })
+            }
+            .boxed_local()
+        }))
     }
 
     /// Make buffered writes durable, then run `after` before any other
@@ -4881,6 +4916,7 @@ where
                 self.chat.clone(),
                 self.server_offset_ms.clone(),
                 ClientGroupEnv::shared(self),
+                self.unauth_chat(),
             ) {
                 Ok(session) => *self.session.borrow_mut() = Some(Rc::new(session)),
                 Err(e) => return Err(format!("stored account unusable: {e}")),

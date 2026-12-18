@@ -1074,3 +1074,120 @@ fn read_sync_failure_is_permanent_only_for_refusals() {
     assert!(!f(CoreError::Storage("x".into()), None).is_permanent());
     assert!(f(CoreError::Protocol("x".into()), None).is_permanent());
 }
+
+/// (verb, path, headers, body) of a request.
+type SeenRequest = (String, String, Vec<String>, Option<Vec<u8>>);
+
+/// Answers every `GET /v2/keys/…` with the same body (a fixed fixture, so
+/// two fetches see the same pre-keys) and records what it was asked.
+struct CannedKeys {
+    body: Vec<u8>,
+    seen: RefCell<Vec<SeenRequest>>,
+}
+
+#[async_trait(?Send)]
+impl Requester for CannedKeys {
+    async fn request(
+        &self,
+        verb: &str,
+        path: &str,
+        headers: Vec<String>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Response, CoreError> {
+        self.seen
+            .borrow_mut()
+            .push((verb.into(), path.into(), headers, body));
+        ok(200, self.body.clone())
+    }
+}
+
+/// A sender of a fresh account of our own on `chat`.
+async fn sender_on<R: Requester>(chat: R) -> (S, Sender<MemoryBackend, R>) {
+    let store = new_store().await;
+    let identity = IdentityKeyPair::generate(&mut SystemRng);
+    let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, 1234);
+    let aci = random_aci();
+    let receiver = Rc::new(Receiver::new(store, aci, OUR_DEVICE, stores.clone(), None).unwrap());
+    let sender = Sender::new(receiver, stores.clone(), aci, OUR_DEVICE, PROFILE_KEY, chat).unwrap();
+    (stores, sender)
+}
+
+#[test]
+fn bundle_parsing_shared_with_authenticated_fetch() {
+    use crate::sealed::access::UnauthAccess;
+    use crate::sealed::unauth::fetch_prekeys_unauth;
+    use libsignal_protocol::SessionStore;
+    use zeroize::Zeroizing;
+    block_on(async {
+        let bob = Remote::new(&[1, 3]).await;
+        let bob_aci = random_aci();
+        let sid = bob_aci.service_id_string();
+        let body = bob.keys_json(None).to_string().into_bytes();
+        let now = systime(T0);
+        let canned = |body: &[u8]| CannedKeys {
+            body: body.to_vec(),
+            seen: RefCell::default(),
+        };
+
+        // The authenticated fetch: unchanged on the wire (no header, no body).
+        let (auth_stores, auth) = sender_on(canned(&body)).await;
+        auth.fetch_bundles(&sid, None, None, now).await.unwrap();
+        assert_eq!(
+            *auth.chat.seen.borrow(),
+            vec![("GET".to_owned(), format!("/v2/keys/{sid}/*"), vec![], None)]
+        );
+
+        // The unauthenticated fetch of the same fixture, processed by the
+        // shared step.
+        let unauth_chat = canned(&body);
+        let access = UnauthAccess::AccessKey(Zeroizing::new([7u8; 16]));
+        let bundles = fetch_prekeys_unauth(&unauth_chat, &ServiceId::from(bob_aci), "*", &access)
+            .await
+            .unwrap();
+        let parsed = parse_bundles(&body, |_| Ok(true)).unwrap();
+        assert_eq!(bundles.len(), parsed.len());
+        for (a, b) in bundles.iter().zip(&parsed) {
+            assert_eq!(a.device_id().unwrap(), b.device_id().unwrap());
+            assert_eq!(a.registration_id().unwrap(), b.registration_id().unwrap());
+            assert_eq!(a.pre_key_id().unwrap(), b.pre_key_id().unwrap());
+            assert_eq!(
+                a.signed_pre_key_id().unwrap(),
+                b.signed_pre_key_id().unwrap()
+            );
+            assert_eq!(a.kyber_pre_key_id().unwrap(), b.kyber_pre_key_id().unwrap());
+            assert_eq!(a.identity_key().unwrap(), b.identity_key().unwrap());
+        }
+        let (unauth_stores, unauth) = sender_on(canned(b"")).await;
+        unauth.process_bundles(&sid, &bundles, now).await.unwrap();
+        assert!(unauth.chat.seen.borrow().is_empty());
+
+        // Same sessions.
+        let devices = |s: &S| {
+            let s = s.clone();
+            let sid = sid.clone();
+            async move { s.usable_session_devices(&sid, now).await.unwrap() }
+        };
+        let want: Vec<DeviceId> = [1u32, 3].map(|d| DeviceId::try_from(d).unwrap()).into();
+        assert_eq!(devices(&auth_stores).await, want);
+        assert_eq!(devices(&unauth_stores).await, want);
+        for d in want {
+            let addr = ProtocolAddress::new(sid.clone(), d);
+            let a = auth_stores.load_session(&addr).await.unwrap().unwrap();
+            let b = unauth_stores.load_session(&addr).await.unwrap().unwrap();
+            assert_eq!(a.remote_registration_id().unwrap(), 1000 + u32::from(d));
+            assert_eq!(
+                a.remote_registration_id().unwrap(),
+                b.remote_registration_id().unwrap()
+            );
+            assert_eq!(
+                a.remote_identity_key_bytes().unwrap(),
+                b.remote_identity_key_bytes().unwrap()
+            );
+            assert_eq!(a.session_version().unwrap(), b.session_version().unwrap());
+            assert_eq!(
+                auth_stores.get_identity(&addr).await.unwrap(),
+                unauth_stores.get_identity(&addr).await.unwrap()
+            );
+        }
+    });
+}

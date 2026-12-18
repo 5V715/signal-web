@@ -251,6 +251,28 @@ fn bundle_for(identity: IdentityKey, d: &DeviceKeys) -> Result<PreKeyBundle, Cor
     .map_err(|e| bad("bundle", e))
 }
 
+/// Parse a `GET /v2/keys/{serviceId}/{device|*}` answer (strict: typed
+/// JSON fields, base64 lenient on padding) into the bundles of the devices
+/// `keep` selects (called with each device id in answer order; an `Err`
+/// fails the parse). Shared by the authenticated and the unauthenticated
+/// fetch.
+pub(crate) fn parse_bundles(
+    body: &[u8],
+    mut keep: impl FnMut(u32) -> Result<bool, CoreError>,
+) -> Result<Vec<PreKeyBundle>, CoreError> {
+    let keys: KeysResponse =
+        serde_json::from_slice(body).map_err(|e| perr(format!("bad pre-key response: {e}")))?;
+    let identity = IdentityKey::decode(&b64(&keys.identity_key)?)
+        .map_err(|e| perr(format!("bad identity key: {e}")))?;
+    let mut bundles = vec![];
+    for d in &keys.devices {
+        if keep(d.device_id)? {
+            bundles.push(bundle_for(identity, d)?);
+        }
+    }
+    Ok(bundles)
+}
+
 /// One element of the `messages` array of `PUT /v1/messages/{serviceId}`.
 struct Outgoing {
     ty: u8,
@@ -718,22 +740,33 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 )));
             }
         }
-        let keys: KeysResponse = serde_json::from_slice(&resp.body)
-            .map_err(|e| perr(format!("bad pre-key response: {e}")))?;
-        let identity = IdentityKey::decode(&b64(&keys.identity_key)?)
-            .map_err(|e| perr(format!("bad identity key: {e}")))?;
-        for d in &keys.devices {
-            if device.is_some_and(|w| w != d.device_id) || skip == Some(device_id(d.device_id)?) {
-                continue;
-            }
-            let bundle = bundle_for(identity, d)?;
-            let remote = ProtocolAddress::new(sid.to_owned(), device_id(d.device_id)?);
+        let bundles = parse_bundles(&resp.body, |d| {
+            Ok(!(device.is_some_and(|w| w != d) || skip == Some(device_id(d)?)))
+        })?;
+        self.process_bundles(sid, &bundles, now).await
+    }
+
+    /// Build sessions with `sid`'s devices from `bundles` (from
+    /// [`parse_bundles`]; signatures and identity trust are checked by
+    /// libsignal). Shared by the authenticated and the unauthenticated
+    /// pre-key fetch.
+    pub(crate) async fn process_bundles(
+        &self,
+        sid: &str,
+        bundles: &[PreKeyBundle],
+        now: SystemTime,
+    ) -> Result<(), CoreError> {
+        for bundle in bundles {
+            let device = bundle
+                .device_id()
+                .map_err(|e| proto_err("pre-key bundle", e))?;
+            let remote = ProtocolAddress::new(sid.to_owned(), device);
             process_prekey_bundle(
                 &remote,
                 &self.local(),
                 &mut self.stores.clone(),
                 &mut self.stores.clone(),
-                &bundle,
+                bundle,
                 now,
                 &mut SystemRng,
             )
