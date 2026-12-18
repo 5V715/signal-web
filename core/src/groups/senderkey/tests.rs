@@ -311,6 +311,7 @@ fn record_v1_roundtrip_trailing_rejected() {
         members_at_last_send: vec![aci(1), aci(2)],
         holders: vec![(aci(1), vec![1, 2])],
         key_epoch: 7,
+        rotate_pending: true,
     };
     let bytes = rec.encode().unwrap();
     assert_eq!(bytes[0], 1);
@@ -319,6 +320,18 @@ fn record_v1_roundtrip_trailing_rejected() {
     let mut trailing = bytes.to_vec();
     trailing.push(0);
     assert!(GroupSenderKeyRecord::decode(&trailing).is_err());
+    // rotate_pending is the byte after the epoch varint (7): only 0/1.
+    let flag = 1 + 16 + postcard::to_allocvec(&T0).unwrap().len() + 1;
+    assert_eq!(bytes[flag], 1);
+    let mut bad_bool = bytes.to_vec();
+    bad_bool[flag] = 2;
+    assert!(GroupSenderKeyRecord::decode(&bad_bool).is_err());
+    let mut off = rec.clone();
+    off.rotate_pending = false;
+    assert_eq!(
+        GroupSenderKeyRecord::decode(&off.encode().unwrap()).unwrap(),
+        off
+    );
     let mut v2 = bytes.to_vec();
     v2[0] = 2;
     assert!(GroupSenderKeyRecord::decode(&v2).is_err());
@@ -352,6 +365,7 @@ fn record_v1_roundtrip_trailing_rejected() {
             rec.distribution_id,
             T0,
             7u64,
+            false,
             (0..1002u32)
                 .map(|i| uuid::Uuid::from(big_aci(i)).into_bytes())
                 .collect::<Vec<_>>(),
@@ -367,6 +381,7 @@ fn record_v1_roundtrip_trailing_rejected() {
             rec.distribution_id,
             T0,
             7u64,
+            false,
             vec![[1u8; 16]],
             vec![([1u8; 16], (1..=129u32).collect::<Vec<_>>())],
         ),
@@ -458,5 +473,49 @@ fn invalid_input_rejected() {
         assert!(prepare(&s, CONV, &our(), &many, &[], T0).await.is_err());
         // record_holders needs the state prepare creates.
         assert!(record_holders(&s, CONV, &[], &m, 0).await.is_err());
+    });
+}
+
+#[test]
+fn overflow_sets_rotate_pending_never_truncates() {
+    block_on(async {
+        let s = stores().await;
+        let old: Vec<Aci> = (0..1001u32).map(big_aci).collect();
+        let id = prepare(&s, CONV, &our(), &old, &[], T0)
+            .await
+            .unwrap()
+            .distribution_id;
+        create_key(&s, id).await;
+        holders(&s, &[(big_aci(5), vec![1])], &old).await;
+
+        // big_aci(0) left and big_aci(5000) joined between prepare and the
+        // record: departed + current = 1002 entries.
+        let mut new: Vec<Aci> = (1..1001u32).map(big_aci).collect();
+        new.push(big_aci(5000));
+        holders(&s, &[(big_aci(7), vec![1])], &new).await;
+        let r = record(&s).await;
+        assert!(r.rotate_pending);
+        assert_eq!(r.members_at_last_send, new);
+        assert_eq!(
+            r.holders,
+            vec![(big_aci(5), vec![1]), (big_aci(7), vec![1])]
+        );
+
+        // Nobody in the stored list left, yet the next prepare rotates
+        // (the departure was not recorded) and clears the flag.
+        let p = prepare(&s, CONV, &our(), &new, &[(big_aci(5), vec![1])], T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(p.needs_key, vec![(big_aci(5), vec![1])]);
+        assert!(!has_key(&s, id).await);
+        let r = record(&s).await;
+        assert!(!r.rotate_pending);
+        assert!(r.holders.is_empty());
+        assert_eq!(r.created_at_secs, T0 + 1);
+
+        // Once only.
+        create_key(&s, id).await;
+        prepare(&s, CONV, &our(), &new, &[], T0 + 2).await.unwrap();
+        assert!(has_key(&s, id).await);
     });
 }

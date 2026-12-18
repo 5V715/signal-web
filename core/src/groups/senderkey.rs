@@ -12,7 +12,8 @@
 //! - it is [`MAX_KEY_AGE_SECS`] (90 days) old or older by server time, or
 //!   was created more than [`MAX_FUTURE_SKEW_SECS`] after server now;
 //! - a member left since our last send to the group (an ACI of
-//!   `members_at_last_send` is not in the current members). A member
+//!   `members_at_last_send` is not in the current members), or a departure
+//!   could not be listed within the bound (`rotate_pending`). A member
 //!   joining does not reset the key: the new member only gets the
 //!   distribution message.
 //!
@@ -190,6 +191,7 @@ pub(crate) async fn prepare<B: KvBackend + Clone>(
                 // Random start: a record recreated after damage never
                 // matches the epoch of a plan made before.
                 key_epoch: SystemRng.next_u64(),
+                rotate_pending: false,
                 members_at_last_send: Vec::new(),
                 holders: Vec::new(),
             };
@@ -203,7 +205,7 @@ pub(crate) async fn prepare<B: KvBackend + Clone>(
                 .members_at_last_send
                 .iter()
                 .any(|a| !member_set.contains(a));
-            if too_old || member_left {
+            if too_old || member_left || r.rotate_pending {
                 // Key first: an interrupted reset is repeated next time.
                 stores
                     .delete_sender_key(our_address, Uuid::from_bytes(r.distribution_id))
@@ -211,6 +213,7 @@ pub(crate) async fn prepare<B: KvBackend + Clone>(
                 r.created_at_secs = now_secs;
                 r.key_epoch = r.key_epoch.wrapping_add(1);
                 r.holders.clear();
+                r.rotate_pending = false;
                 // The departure is consumed by this reset.
                 r.members_at_last_send = dedup(members);
                 save(stores, conv_id, &r).await?;
@@ -252,7 +255,9 @@ pub(crate) async fn prepare<B: KvBackend + Clone>(
 /// message or already held the key) to the holders and remember `members`
 /// as the members at our last send. Members that left (in the stored list,
 /// not in `members`) stay listed with their holder entries, so the next
-/// [`prepare`] still resets the key; only a reset forgets them.
+/// [`prepare`] still resets the key; only a reset forgets them. If they
+/// and `members` together exceed the bound, only `members` (and their
+/// holders) are kept and `rotate_pending` makes the next [`prepare`] reset.
 ///
 /// Returns `Ok(false)` and writes nothing when the key epoch changed since
 /// the plan (another send reset the key: the devices got the old key).
@@ -283,17 +288,21 @@ pub(crate) async fn record_holders<B: KvBackend + Clone>(
 
     let member_set: HashSet<&Aci> = members.iter().collect();
     // Members that left stay listed (with their holder entries) until the
-    // next prepare resets the key; they go first so a truncation to the
-    // bound never drops that evidence (only current members, which costs
-    // at most an extra distribution message).
+    // next prepare resets the key. Nothing is ever truncated: if departed
+    // and current members do not fit the bound, only the current members
+    // are kept and the next prepare resets the key regardless.
+    let current = dedup(members);
     let mut listed: Vec<Aci> = record
         .members_at_last_send
         .iter()
         .filter(|a| !member_set.contains(a))
         .copied()
         .collect();
-    listed.extend(dedup(members));
-    listed.truncate(MAX_LIST_ENTRIES);
+    if listed.len() + current.len() > MAX_LIST_ENTRIES {
+        record.rotate_pending = true;
+        listed.clear();
+    }
+    listed.extend(current);
     let keep: HashSet<Aci> = listed.iter().copied().collect();
 
     for (aci, ids) in delivered {
