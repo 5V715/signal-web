@@ -13,9 +13,9 @@
 ## Global Constraints
 
 - Maximum security; vault-only persistence; no key, digest, upload URL, file name or content in logs, errors or `Debug`; key material zeroized on drop.
-- Limit 100 MiB plaintext for send **and** receive/keep (O1): `MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024`. Kept total cap stays 1 GiB.
+- Limit (O1, refined after facts §2.7): receive/keep cap `MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024` plaintext. **Send** cap: the *encrypted, padded* size must be ≤ 100 MiB (`MAX_UPLOAD_CIPHERTEXT_BYTES = 100 * 1024 * 1024`, as Desktop checks it), i.e. plaintext up to about 97.5 MiB; checked before encryption from `padded_len`. A 413 from the server maps to "too large". Kept total cap stays 1 GiB.
 - Memory: a 100 MiB file needs at most about 3× its size at peak; encryption runs in chunks.
-- Upload only to hosts in the relay allowlist (`relay/src/config.rs`: chat, cdn, cdn2, cdn3, storage .signal.org). Any other host in an upload slot or a `Location` rejects the send.
+- Upload only to hosts in the relay allowlist. Per facts §2.7 (hosts inferred, enforced at run time): https, port 443, no userinfo; cdn2 uploads exactly to `cdn2.signal.org` (form URL, form `host` header, and the session `Location` resolved against the request URL); cdn3 exactly to `cdn3.signal.org`. Any other host rejects the send before a byte leaves.
 - C4: if `GET /v4/attachments/form/upload` cannot go over the existing chat socket (authenticated or unauthenticated), **stop and report BLOCKED**. No new client gets built.
 - Server time for `uploadTimestamp`; never the browser clock.
 - Lock order keep → aci → gate → read-sync → persist; the upload is never done under the gate.
@@ -28,7 +28,7 @@
 1. A connection drop in the middle of an upload: the upload resumes from the server's offset and the attachment is not corrupted (digest still matches).
 2. An upload slot or a `Location` pointing at a host outside the allowlist (or plain http): the send fails before any byte leaves for that host.
 3. Cancel during upload: no message is sent, the message is stored as `Failed`, no plaintext is kept, and no further network writes happen.
-4. A file of exactly 100 MiB is accepted; 100 MiB + 1 byte is rejected before encryption, on send and on receive.
+4. Send: the largest plaintext whose encrypted size is ≤ 100 MiB is accepted, one byte more is rejected before encryption; receive: exactly 100 MiB plaintext accepted, +1 rejected.
 5. Our own device copy (sync transcript) carries the same pointer, and the stored sent message renders through the same path as a received attachment.
 
 ---
