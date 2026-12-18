@@ -35,6 +35,7 @@
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
 //! | [`GroupAuthRecord`] (namespace `groupauth`, key `current`) | `V1` (verified credentials: redemption day secs + credential response bytes) | none (unknown versions are errors; the credentials are refetched) |
+//! | [`SenderCertRecord`] (namespace `sendercert`, key `current`) | `V1` (the verified serialized sender certificate) | none (unknown versions are errors; the certificate is refetched) |
 //! | `HistoryMarker` (`import/requested`) | `V3`: the byte 3, the window (days u32 BE, 0 = everything) at link time; + wait start (server ms, u64 BE) once the wait starts | `V2` (the byte 2 + wait start), `V1` (the byte 1), both window everything; anything else (also a window that is no preset) reads as `Corrupt` and is cleared with the stale key |
 //! | [`MediaEntry`](crate::media::MediaEntry) (namespace `media`, key = attachment id) | `V1` (`upload_ts`, `size`, `available`) | none (no M1 layout; unknown versions are errors) |
 //! | `BackfillMarker` (`media/_backfilled`, [`crate::media`]) | `V1` (the byte 1) | none; anything else counts as "not backfilled" (the backfill is idempotent and runs again) |
@@ -1548,6 +1549,72 @@ impl GroupAuthRecord {
         self.entries
             .iter()
             .find(|e| e.redemption_day_secs == day_secs)
+    }
+}
+
+/// Longest stored sender certificate (a serialized libsignal
+/// `SenderCertificate` with its embedded server certificate is a few
+/// hundred bytes).
+pub const MAX_SENDER_CERTIFICATE: usize = 4096;
+
+/// Our verified sender certificate (namespace `sendercert`, key `current`):
+/// the serialized `SenderCertificate` as the server sent it. `V1` is
+/// postcard discriminant 1 followed by the bytes (length varint + bytes).
+/// There is no M1 layout: any other first byte, an unknown version,
+/// trailing bytes and empty or longer than [`MAX_SENDER_CERTIFICATE`]
+/// certificates are errors. The bytes are zeroized on drop and redacted in
+/// `Debug`; no `Serialize` (only [`SenderCertRecord::encode`]). The record
+/// is only a cache: its certificate is verified again on every use.
+/// No `PartialEq` outside tests (no non-constant-time comparison of the
+/// bytes in production).
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub struct SenderCertRecord {
+    pub certificate: Vec<u8>,
+}
+
+impl Drop for SenderCertRecord {
+    fn drop(&mut self) {
+        self.certificate.zeroize();
+    }
+}
+
+impl fmt::Debug for SenderCertRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SenderCertRecord")
+            .field("certificate", &"<redacted>")
+            .finish()
+    }
+}
+
+impl SenderCertRecord {
+    const WHAT: &str = "sender certificate";
+
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if !self.in_bounds() {
+            return Err(CoreError::Storage(format!(
+                "{} record: out of bounds",
+                Self::WHAT
+            )));
+        }
+        encode_tagged(Self::WHAT, V1, &self.certificate.as_slice())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let certificate: Vec<u8> = match record_layout(bytes) {
+            Layout::Version(V1) => exact(Self::WHAT, &bytes[1..])?,
+            Layout::Version(tag) => return Err(unknown_version(Self::WHAT, tag)),
+            Layout::M1 => return Err(record_err(Self::WHAT, "not a versioned record")),
+        };
+        let r = Self { certificate };
+        if !r.in_bounds() {
+            return Err(record_err(Self::WHAT, "out of bounds"));
+        }
+        Ok(r)
+    }
+
+    fn in_bounds(&self) -> bool {
+        !self.certificate.is_empty() && self.certificate.len() <= MAX_SENDER_CERTIFICATE
     }
 }
 

@@ -94,7 +94,7 @@ struct CredentialJson {
 }
 
 /// A base64 string that is zeroized on drop.
-struct SecretB64(Zeroizing<String>);
+pub(crate) struct SecretB64(pub(crate) Zeroizing<String>);
 
 impl<'de> Deserialize<'de> for SecretB64 {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {

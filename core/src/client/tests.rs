@@ -107,6 +107,9 @@ struct World {
     own_keys_status: Cell<Option<u16>>,
     /// The next this many own-key fetches answer this status (then normal).
     own_keys_fail_next: Cell<(u16, usize)>,
+    /// Chat sockets without an `Authorization` header (link, sealed
+    /// sender) whose client side went away.
+    unauth_ended: Cell<usize>,
 }
 
 impl World {
@@ -174,7 +177,11 @@ async fn server(w: Rc<World>, mut s: FakeServer) {
         provisioning(w, s).await;
     } else {
         assert!(head.starts_with("GET /v1/websocket/ HTTP/1.1"), "{head}");
-        chat_socket(w, s, head).await;
+        let authed = header(&head, "authorization").is_some();
+        chat_socket(w.clone(), s, head).await;
+        if !authed {
+            w.unauth_ended.set(w.unauth_ended.get() + 1);
+        }
     }
 }
 
@@ -7023,4 +7030,106 @@ fn capped_runner_keeps_at_most_four_in_flight() {
     }
     assert_eq!(max.get(), 4);
     assert!(done.get());
+}
+
+/// A request on the session's unauthenticated chat.
+fn unauth_get(
+    pool: &mut LocalPool,
+    s: &Session<TestBackend>,
+    path: &str,
+) -> Result<crate::chat::Response, CoreError> {
+    pool.run_until(s.unauth.request(
+        "GET",
+        path,
+        vec!["Unidentified-Access-Key:AAAAAAAAAAAAAAAAAAAAAA==".into()],
+        None,
+    ))
+}
+
+#[test]
+fn unauth_connect_has_no_auth_header() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let s = client.session().unwrap();
+    let (opens, heads) = (w.opens.borrow().len(), w.heads.borrow().len());
+    assert!(!s.unauth.is_open(), "connects on first use only");
+    let path = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+
+    assert_eq!(unauth_get(&mut pool, &s, &path).unwrap().status, 200);
+    let new_opens = w.opens.borrow()[opens..].to_vec();
+    assert_eq!(new_opens.len(), 1);
+    assert_eq!(
+        new_opens[0].0, CHAT_HOST,
+        "same host (and relay) as the chat"
+    );
+    let new_heads = w.heads.borrow()[heads..].to_vec();
+    assert_eq!(new_heads.len(), 1);
+    let head = &new_heads[0];
+    assert!(head.starts_with("GET /v1/websocket/ HTTP/1.1"), "{head}");
+    for name in [
+        "authorization",
+        "x-signal-receive-stories",
+        "unidentified-access-key",
+        "group-send-token",
+        "cookie",
+    ] {
+        assert!(header(head, name).is_none(), "{name} on the upgrade");
+    }
+    assert_eq!(header(head, "user-agent").as_deref(), Some(USER_AGENT));
+    // The access header travels on the request only.
+    let reqs = w.requests_to("GET", &path);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].0,
+        vec!["Unidentified-Access-Key:AAAAAAAAAAAAAAAAAAAAAA==".to_owned()]
+    );
+
+    // The open socket is reused.
+    assert!(s.unauth.is_open());
+    assert_eq!(unauth_get(&mut pool, &s, &path).unwrap().status, 200);
+    assert_eq!(w.opens.borrow().len(), opens + 1);
+    assert_eq!(w.requests_to("GET", &path).len(), 2);
+}
+
+#[test]
+fn closed_on_lock() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let s = client.session().unwrap();
+    let path = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    unauth_get(&mut pool, &s, &path).unwrap();
+    let ended = w.unauth_ended.get();
+
+    pool.run_until(client.lock());
+    pool.run_until_stalled();
+    assert!(!s.unauth.is_open());
+    assert_eq!(w.unauth_ended.get(), ended + 1, "socket closed on lock");
+    // A session handle that outlived the lock connects no more.
+    let opens = w.opens.borrow().len();
+    let err = unauth_get(&mut pool, &s, &path).unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Network(m) if m == "unauthenticated socket unavailable"),
+        "{err:?}"
+    );
+    assert_eq!(w.opens.borrow().len(), opens);
+    drop(s);
+
+    // A new unlock gets a fresh one.
+    let client = reopen(&mut pool, &e);
+    let s = client.session().unwrap();
+    assert!(!s.unauth.is_open());
+    unauth_get(&mut pool, &s, &path).unwrap();
+    assert_eq!(w.opens.borrow().len(), opens + 1);
+
+    // Unlinked (401 on the authenticated socket): closed too.
+    let ended = w.unauth_ended.get();
+    w.reject_auth.set(Some(401));
+    let (sink, _events) = events_sink();
+    let done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(done.get());
+    assert!(!s.unauth.is_open());
+    assert_eq!(w.unauth_ended.get(), ended + 1, "socket closed on unlink");
 }

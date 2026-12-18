@@ -96,7 +96,9 @@
 //! - `pending`/`contacts`: the contact-sync `AttachmentPointer` (protobuf
 //!   bytes; carries the attachment key) for download in M2.
 //! - `contact`: ACI -> [`ContactNames`] (`V1`, or the legacy plain-string
-//!   display name of M1/M2a; [`get_contact`] / [`put_contact`]).
+//!   display name of M1/M2a; [`get_contact`] / [`put_contact`]). A data
+//!   message's 32-byte `profileKey` is stored as its authenticated sender's
+//!   `profile_key` when it differs (never ours, never another contact's).
 //! - `group`: group conversation id (`g:` + hex(SHA-256(master key)),
 //!   [`group_conversation_id`]) -> [`GroupInfo`] ([`get_group`] /
 //!   [`put_group`], a preserving write: the fetched state survives writes
@@ -436,7 +438,7 @@ pub(crate) async fn list_conversations<B: KvBackend + Clone>(
         .collect())
 }
 
-fn production_trust_roots() -> Result<Vec<PublicKey>, CoreError> {
+pub(crate) fn production_trust_roots() -> Result<Vec<PublicKey>, CoreError> {
     SERVER_TRUST_ROOTS
         .iter()
         .map(|b| {
@@ -708,9 +710,22 @@ impl<B: KvBackend + Clone> Receiver<B> {
 
     /// Test-only: replace the sealed-sender trust roots.
     #[cfg(test)]
-    fn with_trust_roots(mut self, roots: Vec<PublicKey>) -> Self {
+    pub(crate) fn with_trust_roots(mut self, roots: Vec<PublicKey>) -> Self {
         self.trust_roots = roots;
         self
+    }
+
+    /// The sealed-sender trust roots: incoming certificates are validated
+    /// against them, and so is our own sender certificate before a sealed
+    /// send uses it.
+    pub(crate) fn trust_roots(&self) -> &[PublicKey] {
+        &self.trust_roots
+    }
+
+    /// The account's encrypted store (the sealed send reads contacts and
+    /// the sender certificate record from it).
+    pub(crate) fn store(&self) -> &EncryptedStore<B> {
+        &self.store
     }
 
     fn our_aci_str(&self) -> String {
@@ -1337,6 +1352,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut dm: sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
+        if let Some(key) = take_profile_key(&mut dm) {
+            self.learn_profile_key(&d.sender, &key).await?;
+        }
         if is_timer_update(&dm) {
             // No content is stored from it (this also wipes any pointer key).
             let _ = Self::payload(&mut dm, client_ts);
@@ -1384,6 +1402,38 @@ impl<B: KvBackend + Clone> Receiver<B> {
             .await
     }
 
+    /// Store `key` as `sender`'s profile key (`ContactNames.profile_key`)
+    /// if it is exactly 32 bytes and differs from the stored one. `sender`
+    /// is the envelope's authenticated sender (the decrypted ACI), never a
+    /// contact named inside the message; our own key (our other devices
+    /// send it too) is skipped. Anything else, and a contact record that
+    /// does not decode (kept as is, like the archive import does), is
+    /// ignored silently: the message is still handled. Written in this
+    /// envelope's commit (the persist lock is held by the caller).
+    ///
+    /// Called before the timestamp, dedupe and payload checks on purpose:
+    /// profile key updates carry no body. So a late, out-of-order message
+    /// can restore an older key; the sealed send's 401 rule corrects that
+    /// (one identified resend, the key marked stale for the session).
+    async fn learn_profile_key(&self, sender: &str, key: &[u8]) -> Result<(), CoreError> {
+        let Ok(key) = <&[u8; 32]>::try_from(key) else {
+            return Ok(());
+        };
+        if sender == self.our_aci_str() {
+            return Ok(());
+        }
+        let existing = match get_contact(&self.store, sender).await {
+            Err(CoreError::Decode(_)) => return Ok(()),
+            r => r?,
+        };
+        if existing.as_ref().and_then(|c| c.profile_key.as_ref()) == Some(key) {
+            return Ok(());
+        }
+        let mut contact = existing.unwrap_or_default();
+        contact.profile_key = Some(*key);
+        put_contact(&self.store, sender, &contact).await
+    }
+
     async fn on_sync_message(
         &self,
         d: &Decrypted,
@@ -1424,6 +1474,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut sent: sp::sync_message::Sent,
     ) -> Result<Vec<Event>, CoreError> {
+        // Our own profile key (never stored from a transcript): wiped on drop.
+        let _own_key = sent.message.as_mut().and_then(take_profile_key);
         let (Some(dm), Some(ts)) = (sent.message.as_mut(), sent.timestamp) else {
             return Ok(vec![]);
         };
@@ -1780,6 +1832,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
 
 /// `DataMessage.Flags.EXPIRATION_TIMER_UPDATE`.
 const EXPIRATION_TIMER_UPDATE: u32 = 2;
+
+/// Move `dm.profileKey` out into [`Zeroizing`] (wiped on drop), leaving
+/// `None` behind.
+fn take_profile_key(dm: &mut sp::DataMessage) -> Option<Zeroizing<Vec<u8>>> {
+    dm.profile_key.take().map(Zeroizing::new)
+}
 
 /// Whether `dm` is a timer-change message.
 fn is_timer_update(dm: &sp::DataMessage) -> bool {
