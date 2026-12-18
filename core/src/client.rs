@@ -969,6 +969,13 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
         let unauth = Rc::new(unauth);
         // The sender's set of stale access keys lives as long as this
         // session (dropped on lock, logout and unlink).
+        let groups = GroupRefresher::new(
+            store.clone(),
+            receiver.clone(),
+            group_env,
+            account.aci,
+            account.pni,
+        );
         let sender = Sender::new(
             receiver.clone(),
             aci_stores.clone(),
@@ -978,14 +985,8 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             chat,
         )?
         .with_server_time(server_time)
-        .with_unauth(unauth.clone());
-        let groups = GroupRefresher::new(
-            store.clone(),
-            receiver.clone(),
-            group_env,
-            account.aci,
-            account.pni,
-        );
+        .with_unauth(unauth.clone())
+        .with_groups(Rc::new(groups.clone()));
         Ok(Self {
             store,
             has_aep: account.account_entropy_pool.is_some(),
@@ -2478,13 +2479,24 @@ where
     }
 
     /// Send a text; emits the resulting events to the `connect` sink and
-    /// returns `{"message", "syncOk", "persistError"}`.
+    /// returns `{"message", "syncOk", "persistError", "notDelivered"}`
+    /// (`notDelivered`: for a group, how many members did not get it;
+    /// `null` for a direct conversation).
     pub async fn send_text(&self, conv_id: &str, text: &str) -> Result<String, CoreError> {
         let session = self.session()?;
-        let mut out = session
-            .sender
-            .send_text(conv_id, text, self.inner.clock.now_ms())
-            .await?;
+        let now_ms = self.inner.clock.now_ms();
+        // Groups: always sealed (`crate::send::group`); the members that did
+        // not get it are counted for the UI (Task 4 stores them).
+        let (mut out, not_delivered) = if conv_id.starts_with("g:") {
+            let g = session
+                .sender
+                .send_group_text(conv_id, text, now_ms)
+                .await?;
+            let n = g.not_delivered.len();
+            (crate::send::SendOutcome::from(g), Some(n))
+        } else {
+            (session.sender.send_text(conv_id, text, now_ms).await?, None)
+        };
         // Durable in the vault before success is reported. The message already
         // went out, so a failed commit is reported like a failed local write.
         if let Err(e) = session.receiver.commit().await {
@@ -2502,6 +2514,7 @@ where
             "message": MessageView::from(&out.message),
             "syncOk": out.sync_ok,
             "persistError": out.persist_error,
+            "notDelivered": not_delivered,
         })
         .to_string())
     }

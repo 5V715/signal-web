@@ -75,7 +75,6 @@ pub(crate) const MAX_FUTURE_SKEW_SECS: u64 = 86_400;
 /// is redacted. The distribution id is a plain `Uuid` (not zeroized): it
 /// is an identifier sent in the clear in every SKDM and sender key
 /// message, not key material.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) struct SenderKeyPlan {
     pub(crate) distribution_id: Uuid,
     pub(crate) needs_key: Vec<(Aci, Vec<u32>)>,
@@ -170,7 +169,6 @@ async fn save<B: KvBackend + Clone>(
 /// (see the module docs); both write the vault.
 ///
 /// Call under gate → persist; makes no network calls.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) async fn prepare<B: KvBackend + Clone>(
     stores: &ProtocolStores<B>,
     conv_id: &str,
@@ -264,7 +262,6 @@ pub(crate) async fn prepare<B: KvBackend + Clone>(
 /// Fails if [`prepare`] did not create the state.
 ///
 /// Call under gate → persist after the send; makes no network calls.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) async fn record_holders<B: KvBackend + Clone>(
     stores: &ProtocolStores<B>,
     conv_id: &str,

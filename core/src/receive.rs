@@ -913,6 +913,25 @@ impl<B: KvBackend + Clone> Receiver<B> {
         self.store_message(&target, message, 0).await
     }
 
+    /// [`Self::persist_outgoing`] for a message to group conversation
+    /// `message.conv_id` (its conversation created on demand; the timer is
+    /// the group's, no version).
+    pub(crate) async fn persist_outgoing_group(
+        &self,
+        message: Message,
+    ) -> Result<Vec<Event>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let target = Target {
+            id: message.conv_id.clone(),
+            kind: ConversationKind::Group,
+            e164: None,
+        };
+        self.store_message(&target, message, 0).await
+    }
+
     /// The server rejected our credentials (401/403 on the authenticated
     /// socket): wipe the local store and report [`Event::Unlinked`]. Waits for
     /// an in-flight [`handle`](Self::handle); every later call fails.

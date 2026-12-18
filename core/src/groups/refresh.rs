@@ -144,6 +144,15 @@ pub(crate) struct GroupRefresher<B: KvBackend + Clone> {
     inner: Rc<Inner<B>>,
 }
 
+impl<B: KvBackend + Clone> Clone for GroupRefresher<B> {
+    /// Another handle to the same refresher (same in-flight map).
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
 struct Inner<B: KvBackend + Clone> {
     store: Rc<EncryptedStore<B>>,
     receiver: Rc<Receiver<B>>,

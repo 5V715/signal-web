@@ -43,6 +43,12 @@ impl GroupSendTokenBytes {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// The serialized token as a wiped buffer (for
+    /// [`crate::sealed::access::UnauthAccess::GroupSendToken`]).
+    pub(crate) fn into_zeroizing(self) -> Zeroizing<Vec<u8>> {
+        self.0
+    }
 }
 
 impl std::fmt::Debug for GroupSendTokenBytes {
@@ -63,7 +69,6 @@ fn unavailable() -> CoreError {
 /// Every recipient must be in `endorsements` (each at most once, at least
 /// one). `now_secs` is server time; endorsements expiring at or before
 /// `now_secs + 3600` give "group state unavailable".
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn full_token(
     master_key: &[u8; 32],
     endorsements: &Endorsements,
@@ -103,7 +108,6 @@ pub(crate) fn full_token(
 }
 
 /// [`full_token`] for one member (a per-member sealed send).
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn member_token(
     master_key: &[u8; 32],
     endorsements: &Endorsements,

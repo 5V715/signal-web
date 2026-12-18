@@ -134,7 +134,6 @@ impl<B: KvBackend + Clone> ProtocolStores<B> {
 
     /// The vault this identity's records live in (for records next to the
     /// protocol stores, e.g. the group sender key state).
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn vault(&self) -> &EncryptedStore<B> {
         &self.store
     }
@@ -143,7 +142,6 @@ impl<B: KvBackend + Clone> ProtocolStores<B> {
     /// rotation: libsignal creates a fresh key on the next
     /// `create_sender_key_distribution_message`). Deleting an absent record
     /// is not an error.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) async fn delete_sender_key(
         &self,
         sender: &ProtocolAddress,
@@ -228,6 +226,45 @@ impl<B: KvBackend + Clone> ProtocolStores<B> {
             }
         }
         out.sort_by_key(|d| u32::from(*d));
+        Ok(out)
+    }
+
+    /// [`Self::usable_session_devices`] for every name in `names` with one
+    /// listing of the sessions (a group send asks for many members).
+    /// Names without a usable session are absent from the map.
+    pub(crate) async fn usable_session_devices_of(
+        &self,
+        names: &std::collections::HashSet<String>,
+        now: SystemTime,
+    ) -> Result<std::collections::HashMap<String, Vec<DeviceId>>> {
+        let mut out: std::collections::HashMap<String, Vec<DeviceId>> = Default::default();
+        for (k, bytes) in self
+            .store
+            .list::<Vec<u8>>(&self.ns("session"))
+            .await
+            .map_err(st)?
+        {
+            let Some((n, device)) = k.rsplit_once('.') else {
+                continue;
+            };
+            if !names.contains(n) {
+                continue;
+            }
+            let Some(id) = device
+                .parse::<u32>()
+                .ok()
+                .and_then(|d| DeviceId::try_from(d).ok())
+            else {
+                continue;
+            };
+            let record = SessionRecord::deserialize(&bytes).map_err(|_| bad("session"))?;
+            if record.has_usable_sender_chain(now, SessionUsabilityRequirements::all())? {
+                out.entry(n.to_owned()).or_default().push(id);
+            }
+        }
+        for v in out.values_mut() {
+            v.sort_by_key(|d| u32::from(*d));
+        }
         Ok(out)
     }
 
