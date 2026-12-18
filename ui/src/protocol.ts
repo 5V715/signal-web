@@ -378,7 +378,8 @@ export type ShellCommand =
   | { t: "loadMedia"; days: number; maxBytes: number }
   | { t: "stopMediaLoad" }
   /**
-   * Send a file (`bytes` transferred, never copied; zero-filled once the core has its copy).
+   * Send a file (`bytes` transferred, never copied; zero-filled and no longer referenced by
+   * the worker once the core has its copy).
    * `retryOf`: a failed direct message to send again. Not reachable from the renderer yet.
    */
   | {
