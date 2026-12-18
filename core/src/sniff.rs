@@ -61,7 +61,8 @@ fn ftyp(bytes: &[u8]) -> Option<&'static str> {
     }
     let major: [u8; 4] = bytes[8..12].try_into().ok()?;
     // bytes[12..16] is the minor version.
-    let compatible = bytes[16..size].chunks_exact(4);
+    // Whole 4-byte brands only (`size - 16` is a multiple of 4 anyway).
+    let compatible = bytes[16..size].as_chunks::<4>().0.iter().map(|b| &b[..]);
     let brands = std::iter::once(&major[..]).chain(compatible);
     let mut found = None::<&'static str>;
     for b in brands {

@@ -129,7 +129,11 @@ pub fn encrypt_attachment(
         chunk[..plain_end - pos].copy_from_slice(&plaintext[pos..plain_end]);
         chunk[plain_end - pos..zero_end - pos].fill(0);
         chunk[zero_end - pos..].fill(pad);
-        for block in chunk.chunks_exact_mut(16) {
+        // `ENCRYPT_CHUNK` and `body_len` are multiples of the AES block, so
+        // every chunk is whole blocks.
+        let (blocks, rest) = chunk.as_chunks_mut::<16>();
+        debug_assert!(rest.is_empty());
+        for block in blocks {
             enc.encrypt_block_mut(block.into());
         }
         hmac.update(chunk);
