@@ -258,6 +258,12 @@ impl FakeServer {
         }
     }
 
+    /// Queue a TLS close_notify (sent with the next flush or release).
+    pub(crate) fn close_notify(&mut self) {
+        self.conn.send_close_notify();
+        self.flush();
+    }
+
     /// Start collecting server output instead of sending it.
     pub(crate) fn hold(&mut self) {
         self.hold = Some(Vec::new());

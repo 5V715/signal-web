@@ -891,10 +891,19 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
         let Ok(Some(data)) = r else {
             return Err(Fail::Retry);
         };
-        let mut plain = Zeroizing::new(Vec::new());
+        // Decrypted pieces are joined into one buffer of the exact size:
+        // no growing buffer leaves unwiped copies behind.
+        let mut pieces: Vec<Zeroizing<Vec<u8>>> = Vec::new();
         for chunk in data.chunks(FEED_CHUNK) {
             tls.feed_network(chunk).map_err(|_| Fail::Retry)?;
-            plain.extend_from_slice(&Zeroizing::new(tls.read_app().map_err(|_| Fail::Retry)?));
+            let piece = Zeroizing::new(tls.read_app().map_err(|_| Fail::Retry)?);
+            if !piece.is_empty() {
+                pieces.push(piece);
+            }
+        }
+        let mut plain = Zeroizing::new(Vec::with_capacity(pieces.iter().map(|p| p.len()).sum()));
+        for p in &pieces {
+            plain.extend_from_slice(p);
         }
         if !plain.is_empty() {
             Ok(Some(plain))
