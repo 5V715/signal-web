@@ -544,6 +544,8 @@ struct Run {
     opened: Vec<String>,
     progress: Vec<u64>,
     late_writes: usize,
+    /// Total back-off slept.
+    slept_ms: u64,
 }
 
 fn form(cdn: u32) -> UploadForm {
@@ -572,6 +574,19 @@ fn run_upload(
     setup: impl FnOnce(&mut Cdn),
     cancel_at: Option<u64>,
 ) -> Run {
+    run_upload_ex(form, ct, chunk, setup, cancel_at, false)
+}
+
+/// `cancel_on_sleep`: cancel as soon as the clock has moved (that is,
+/// during the first back-off).
+fn run_upload_ex(
+    form: &UploadForm,
+    ct: &[u8],
+    chunk: usize,
+    setup: impl FnOnce(&mut Cdn),
+    cancel_at: Option<u64>,
+    cancel_on_sleep: bool,
+) -> Run {
     let host = if form.cdn == 2 {
         "cdn2.signal.org"
     } else {
@@ -598,11 +613,17 @@ fn run_upload(
             cancelled.set(true);
         }
     };
-    let is_cancelled = || factory.cancelled.get();
+    let clock = AutoClock::default();
+    let is_cancelled = || {
+        if cancel_on_sleep && clock.now_ms() > 0 {
+            factory.cancelled.set(true);
+        }
+        factory.cancelled.get()
+    };
     let roots = Roots::Custom(vec![pki.ca_der.clone()]);
     let result = pool.run_until(upload_with_roots(
         &factory,
-        &AutoClock::default(),
+        &clock,
         form,
         ct,
         &on_progress,
@@ -620,6 +641,7 @@ fn run_upload(
         opened,
         progress: progress.into_inner(),
         late_writes,
+        slept_ms: clock.now_ms(),
     }
 }
 
@@ -1005,4 +1027,164 @@ fn cdn3_recreates_when_creation_never_arrived() {
     let log = &r.cdn.borrow().log;
     let kinds: Vec<&str> = log.iter().map(|h| h.split(' ').next().unwrap()).collect();
     assert_eq!(kinds, ["POST", "HEAD", "POST"]);
+}
+
+// ------------------------------------------------------ fix round 1
+
+fn kinds(r: &Run) -> Vec<String> {
+    r.cdn
+        .borrow()
+        .log
+        .iter()
+        .map(|h| h.split(' ').next().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn cdn3_recreates_at_most_once() {
+    let (_, _, enc) = blob(5000);
+    let r = run_upload(
+        &form(3),
+        &enc.ciphertext,
+        CHUNK,
+        |c| {
+            for _ in 0..20 {
+                c.cuts.push(Cut {
+                    at: 100,
+                    persist: 0,
+                });
+            }
+            c.uncreate_on_cut = true;
+        },
+        None,
+    );
+    let e = r.result.as_ref().unwrap_err();
+    assert_eq!(e.to_string(), "network error: upload: upload failed");
+    assert_eq!(kinds(&r), ["POST", "HEAD", "POST", "HEAD"]);
+    // Cut creation, the re-creation path, cut creation: three back-offs.
+    assert_eq!(r.slept_ms, 1000 + 2000 + 4000);
+}
+
+#[test]
+fn cancel_during_backoff_is_prompt() {
+    let (_, _, enc) = blob(600_000);
+    for cdn in [2, 3] {
+        let r = run_upload_ex(
+            &form(cdn),
+            &enc.ciphertext,
+            CHUNK,
+            |c| {
+                c.cuts.push(Cut {
+                    at: 1000,
+                    persist: 0,
+                })
+            },
+            None,
+            true,
+        );
+        let e = r.result.as_ref().unwrap_err();
+        assert!(is_cancelled(e), "cdn{cdn}: {e:?}");
+        assert!(
+            r.slept_ms <= BACKOFF_STEP_MS,
+            "cdn{cdn}: slept {}",
+            r.slept_ms
+        );
+        let expected = if cdn == 2 { 2 } else { 1 };
+        assert_eq!(r.opened.len(), expected, "cdn{cdn}: no further connection");
+    }
+}
+
+#[test]
+fn failure_budget_resets_on_progress() {
+    let (plain, key, enc) = blob(900_000);
+    // 15 drops, each after the server kept 20,000 more bytes: more than
+    // MAX_ATTEMPTS failures in total, never more than one in a row.
+    for cdn in [2, 3] {
+        let r = run_upload(
+            &form(cdn),
+            &enc.ciphertext,
+            CHUNK,
+            |c| {
+                for i in 1..=15 {
+                    c.cuts.push(Cut {
+                        at: i * 20_000 + 500,
+                        persist: i * 20_000,
+                    });
+                }
+            },
+            None,
+        );
+        assert_uploaded(&r, &plain, &key, &enc);
+    }
+}
+
+#[test]
+fn request_ceiling_per_upload() {
+    let (_, _, enc) = blob(900_000);
+    // Progress after every drop, but too many drops: the ceiling ends it.
+    for cdn in [2, 3] {
+        let r = run_upload(
+            &form(cdn),
+            &enc.ciphertext,
+            CHUNK,
+            |c| {
+                for i in 1..=60 {
+                    c.cuts.push(Cut {
+                        at: i * 10_000 + 500,
+                        persist: i * 10_000,
+                    });
+                }
+            },
+            None,
+        );
+        let e = r.result.as_ref().unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "network error: upload: upload failed",
+            "cdn{cdn}"
+        );
+        assert_eq!(r.cdn.borrow().log.len() as u32, MAX_REQUESTS, "cdn{cdn}");
+    }
+}
+
+#[test]
+fn cdn3_location_shape() {
+    assert_rejected(
+        &cdn3_json().replace("/attachments\"", "/attachments?x=1\""),
+        "cdn3 query",
+    );
+    assert_rejected(
+        &cdn3_json().replace("/attachments\"", "/attachments/\""),
+        "cdn3 trailing slash",
+    );
+    // cdn2 keeps its signed query.
+    assert!(form_of(&chat(200, &cdn2_json())).is_ok());
+}
+
+#[test]
+fn production_entry_point_checks_cancel_first() {
+    // `upload` (Signal roots, 8 MiB chunks) shares every rule with the
+    // test entry point; cancelled up front it opens nothing.
+    let (_, _, enc) = blob(1000);
+    let pool = LocalPool::new();
+    let factory = Factory {
+        spawner: pool.spawner(),
+        pki: make_pki("cdn2.signal.org"),
+        cdn: Rc::new(RefCell::new(Cdn::new(enc.ciphertext.len()))),
+        opened: RefCell::default(),
+        cancelled: Rc::default(),
+        late_writes: Rc::default(),
+    };
+    let e = futures::executor::block_on(upload(
+        &factory,
+        &AutoClock::default(),
+        &form(2),
+        &enc.ciphertext,
+        &|_| {},
+        &|| true,
+    ))
+    .unwrap_err();
+    assert!(is_cancelled(&e));
+    assert!(factory.opened.borrow().is_empty());
+    assert_eq!(CDN2_CHUNK % (256 * 1024), 0);
 }

@@ -71,6 +71,7 @@ pub(crate) async fn flush<T: Transport>(
 /// (rustls holds at most 1 MiB of plaintext until then, so a large request
 /// body can only be streamed afterwards). Each wait for bytes is bounded by
 /// `idle_ms`; a tunnel close is an error.
+#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) async fn handshake<T: Transport, C: Clock>(
     tls: &mut TlsStream,
     transport: &T,

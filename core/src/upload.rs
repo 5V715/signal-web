@@ -23,16 +23,20 @@
 //!   blob). After a failure: `HEAD <url>/<key>` → `Upload-Offset`, then
 //!   `PATCH` from there (`Upload-Offset`, no `Upload-Length`, no checksum).
 //!   A creation the server never confirmed and that `HEAD` cannot find is
-//!   sent again.
+//!   sent again, once per upload. The location has no query and no
+//!   trailing `/`; the key is appended to its path.
 //!
 //! Every request opens a fresh TLS connection (Signal roots only, via
 //! [`roots_for_host`]) with `Connection: close`, after its host was checked
 //! against the form's host; the handshake completes before the request is
 //! written and the body is streamed in [`WRITE_PIECE`] pieces. `cancel` is
 //! polled before every connection and every piece: once it returns true no
-//! further byte is written. At most [`MAX_ATTEMPTS`] requests may fail
-//! (connection loss, 429, 5xx) per upload, with a short back-off between
-//! them; the whole upload is bounded by [`upload_deadline_ms`].
+//! further byte is written. At most [`MAX_ATTEMPTS`] requests in a row may
+//! fail (connection loss, 429, 5xx, no progress); the run resets whenever
+//! the server-confirmed offset advances. Back-off between failures is
+//! slept in short steps that poll `cancel`. An upload makes at most
+//! [`MAX_REQUESTS`] requests in all, and is bounded by
+//! [`upload_deadline_ms`].
 //!
 //! Errors are fixed strings (never a key, header, URL, status line or
 //! body); a 413 anywhere is [`ERR_TOO_LARGE`] ([`is_too_large`]), a cancel
@@ -53,16 +57,16 @@ use serde::Deserialize;
 use std::cell::Cell;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Failed requests allowed per upload (Desktop retries cdn2 10 times).
-pub const MAX_ATTEMPTS: u32 = 10;
+/// Consecutive failed requests allowed (Desktop retries cdn2 10 times).
+pub(crate) const MAX_ATTEMPTS: u32 = 10;
 /// Longest wait for the next bytes from the tunnel.
-pub const IDLE_TIMEOUT_MS: u64 = 30_000;
+pub(crate) const IDLE_TIMEOUT_MS: u64 = 30_000;
 /// Fixed part of [`upload_deadline_ms`].
-pub const UPLOAD_BASE_MS: u64 = 10 * 60_000;
+pub(crate) const UPLOAD_BASE_MS: u64 = 10 * 60_000;
 /// Error text of a 413 (or a blob over [`MAX_UPLOAD_CIPHERTEXT_BYTES`]).
-pub const ERR_TOO_LARGE: &str = "upload: attachment is too large";
+pub(crate) const ERR_TOO_LARGE: &str = "upload: attachment is too large";
 /// Error text of a cancelled upload.
-pub const ERR_CANCELLED: &str = "upload: cancelled";
+pub(crate) const ERR_CANCELLED: &str = "upload: cancelled";
 
 /// Bytes per cdn2 `PUT` (a multiple of 256 KiB, as GCS requires for every
 /// chunk but the last).
@@ -77,6 +81,10 @@ const ANSWER_BODY_LIMIT: u64 = 64 * 1024;
 const MAX_FORM_HEADERS: usize = 16;
 const MAX_HEADER_NAME: usize = 64;
 const MAX_HEADER_VALUE: usize = 8 * 1024;
+/// Back-off is slept in steps of at most this, polling `cancel` between.
+const BACKOFF_STEP_MS: u64 = 250;
+/// Requests allowed per upload, however much progress each makes.
+pub(crate) const MAX_REQUESTS: u32 = 50;
 /// Longest back-off between attempts.
 const MAX_BACKOFF_MS: u64 = 16_000;
 /// Headers this module sets itself, or that change framing: never taken
@@ -124,30 +132,30 @@ fn too_large() -> CoreError {
 }
 
 /// Whether `e` is the "too large" failure (a 413, or over the send cap).
-pub fn is_too_large(e: &CoreError) -> bool {
+pub(crate) fn is_too_large(e: &CoreError) -> bool {
     matches!(e, CoreError::Network(m) if m == ERR_TOO_LARGE)
 }
 
 /// Whether `e` is a cancelled upload.
-pub fn is_cancelled(e: &CoreError) -> bool {
+pub(crate) fn is_cancelled(e: &CoreError) -> bool {
     matches!(e, CoreError::Network(m) if m == ERR_CANCELLED)
 }
 
 /// Deadline (ms from the start) of an upload of `len` bytes:
 /// [`UPLOAD_BASE_MS`] plus `len` at 256 kbit/s. The idle timeout still
 /// applies to every wait.
-pub fn upload_deadline_ms(len: u64) -> u64 {
+pub(crate) fn upload_deadline_ms(len: u64) -> u64 {
     UPLOAD_BASE_MS.saturating_add(len.saturating_mul(1000) / ARCHIVE_MIN_BYTES_PER_S)
 }
 
 /// An upload slot (fact sheet §2.7.2). `Debug` shows only `cdn`; the key,
 /// the headers (a bearer token on cdn3) and the signed location are wiped
 /// on drop.
-pub struct UploadForm {
-    pub cdn: u32,
-    pub key: String,
-    pub headers: Vec<(String, String)>,
-    pub location: String,
+pub(crate) struct UploadForm {
+    pub(crate) cdn: u32,
+    pub(crate) key: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) location: String,
 }
 
 impl std::fmt::Debug for UploadForm {
@@ -278,12 +286,16 @@ fn parse_url(url: &str, host: &'static str) -> Option<Target> {
     if name != host {
         return None;
     }
-    let path = match path.chars().next() {
+    // The path is a credential (signed URL): temporaries are wiped.
+    let mut path = Zeroizing::new(match path.chars().next() {
         None => "/".to_string(),
         Some('?') => format!("/{path}"),
         _ => path.to_string(),
-    };
-    valid_path(&path).then_some(Target { host, path })
+    });
+    valid_path(&path).then(|| Target {
+        host,
+        path: std::mem::take(&mut *path),
+    })
 }
 
 /// Resolves a `Location` against the request target (RFC 3986 §5.2 for
@@ -292,7 +304,7 @@ fn parse_url(url: &str, host: &'static str) -> Option<Target> {
 /// holds the result to `host`.
 fn resolve_location(loc: &str, base: &Target) -> Option<Target> {
     if loc.starts_with("//") {
-        return parse_url(&format!("https:{loc}"), base.host);
+        return parse_url(&Zeroizing::new(format!("https:{loc}")), base.host);
     }
     if loc.starts_with('/') {
         return valid_path(loc).then(|| Target {
@@ -330,6 +342,11 @@ fn check_form(form: &UploadForm) -> Result<Target, CoreError> {
         return Err(bad_form("malformed key"));
     }
     let target = parse_url(&form.location, host).ok_or_else(|| bad_form("location refused"))?;
+    // The TUS resume URL is `<location>/<key>` (§2.7.5): a query or a
+    // trailing `/` would make it something else.
+    if form.cdn == 3 && (target.path.contains('?') || target.path.ends_with('/')) {
+        return Err(bad_form("location refused"));
+    }
     if form.headers.len() > MAX_FORM_HEADERS {
         return Err(bad_form("too many headers"));
     }
@@ -373,7 +390,7 @@ fn check_form(form: &UploadForm) -> Result<Target, CoreError> {
 /// over the authenticated chat socket (§2.7.1) and validates it (see the
 /// module docs). Zero or over [`MAX_UPLOAD_CIPHERTEXT_BYTES`] fails before
 /// any request (the latter as [`ERR_TOO_LARGE`]); 413 is [`ERR_TOO_LARGE`].
-pub async fn request_form(
+pub(crate) async fn request_form(
     chat: &(impl Requester + ?Sized),
     upload_length: u64,
 ) -> Result<UploadForm, CoreError> {
@@ -411,7 +428,7 @@ pub async fn request_form(
 /// the module docs). `progress(n)` reports blob bytes sent, strictly
 /// increasing; it reaches the blob length only once the CDN confirmed the
 /// upload. `cancel` is polled before every write.
-pub async fn upload<F: TransportFactory, C: Clock>(
+pub(crate) async fn upload<F: TransportFactory, C: Clock>(
     factory: &F,
     clock: &C,
     form: &UploadForm,
@@ -479,6 +496,8 @@ async fn upload_timed<F: TransportFactory, C: Clock>(
         reported: Cell::new(0),
         cancel,
         failures: Cell::new(0),
+        confirmed: Cell::new(0),
+        requests: Cell::new(0),
     };
     let work = async {
         if form.cdn == 2 {
@@ -529,7 +548,12 @@ struct Uploader<'a, F, C> {
     progress: &'a dyn Fn(u64),
     reported: Cell<u64>,
     cancel: &'a dyn Fn() -> bool,
+    /// Failed requests since the server-confirmed offset last advanced.
     failures: Cell<u32>,
+    /// Highest offset the server confirmed.
+    confirmed: Cell<u64>,
+    /// Requests made (see [`MAX_REQUESTS`]).
+    requests: Cell<u32>,
 }
 
 /// A response status that may be retried.
@@ -580,17 +604,32 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
         }
     }
 
-    /// Counts a failed request; fails the upload once [`MAX_ATTEMPTS`]
-    /// requests failed, else waits a back-off.
+    /// The server confirmed `offset` bytes: progress resets the run of
+    /// consecutive failures.
+    fn confirm(&self, offset: u64) {
+        if offset > self.confirmed.get() {
+            self.confirmed.set(offset);
+            self.failures.set(0);
+        }
+    }
+
+    /// Counts a failed request; fails the upload after [`MAX_ATTEMPTS`]
+    /// consecutive failures, else waits a back-off (in steps of
+    /// [`BACKOFF_STEP_MS`], polling `cancel`).
     async fn failed(&self) -> Result<(), Fail> {
         let n = self.failures.get() + 1;
         self.failures.set(n);
         if n >= MAX_ATTEMPTS {
             return Err(Fail::Retry);
         }
-        let backoff = (1000u64 << (n - 1).min(4)).min(MAX_BACKOFF_MS);
-        self.clock.sleep_ms(backoff).await;
-        Ok(())
+        let mut left = (1000u64 << (n - 1).min(4)).min(MAX_BACKOFF_MS);
+        while left > 0 {
+            self.cancelled()?;
+            let step = left.min(BACKOFF_STEP_MS);
+            self.clock.sleep_ms(step).await;
+            left -= step;
+        }
+        self.cancelled()
     }
 
     /// One request on a fresh connection: `method` to `target` with
@@ -606,6 +645,11 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
         offset: u64,
     ) -> Result<Response, Fail> {
         self.cancelled()?;
+        let n = self.requests.get();
+        if n >= MAX_REQUESTS {
+            return Err(Fail::Fatal("upload: upload failed"));
+        }
+        self.requests.set(n + 1);
         // Re-checked for every request, whatever produced the target.
         if target.host != self.host {
             return Err(Fail::Fatal("upload: refusing a host outside the form"));
@@ -714,11 +758,14 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
             .collect();
         let session = loop {
             match self.exchange(start, "POST", &form_headers, &[], 0).await {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    let loc = single(&resp, "location")?
-                        .ok_or(Fail::Fatal("upload: session URL refused"))?;
-                    break resolve_location(loc, start)
-                        .ok_or(Fail::Fatal("upload: session URL refused"))?;
+                Ok(mut resp) if (200..300).contains(&resp.status) => {
+                    let session =
+                        single(&resp, "location")?.and_then(|loc| resolve_location(loc, start));
+                    // The session URL is a credential.
+                    for (_, v) in &mut resp.headers {
+                        v.zeroize();
+                    }
+                    break session.ok_or(Fail::Fatal("upload: session URL refused"))?;
                 }
                 Ok(resp) if retryable(resp.status) => {}
                 Ok(_) => return Err(Fail::Fatal("upload: upload refused")),
@@ -742,6 +789,7 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
                         200 | 201 => return Ok(()),
                         308 => {
                             offset = persisted(&resp, total)?;
+                            self.confirm(offset);
                             query = offset == total;
                             if query {
                                 // Everything persisted, not yet final:
@@ -777,6 +825,7 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
                         }
                         let stalled = next <= offset;
                         offset = next;
+                        self.confirm(offset);
                         query = offset == total;
                         if stalled || query {
                             self.failed().await?;
@@ -809,12 +858,17 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
         let mut create_headers = base.clone();
         create_headers.push(("Upload-Length", &total_s));
         create_headers.push(("Content-Type", "application/offset+octet-stream"));
-        let resume_url = Zeroizing::new(format!("{}/{}", form.location, form.key));
-        let resume = parse_url(&resume_url, self.host)
-            .ok_or(Fail::Fatal("upload: refusing a host outside the form"))?;
+        // `create.path` has no query and no trailing `/` (check_form),
+        // the key is `[A-Za-z0-9_-]+`.
+        let resume = Target {
+            host: create.host,
+            path: format!("{}/{}", create.path, form.key),
+        };
 
         // Whether the server confirmed the upload resource exists.
         let mut confirmed = false;
+        // A creation is sent again at most once per upload.
+        let mut recreated = false;
         let mut need_create = true;
         loop {
             if need_create {
@@ -822,8 +876,10 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
                     Ok(resp) if (200..300).contains(&resp.status) => {
                         confirmed = true;
                         need_create = false;
-                        if upload_offset(&resp, total)?.is_none_or(|o| o == total) {
-                            return Ok(());
+                        match upload_offset(&resp, total)? {
+                            None => return Ok(()),
+                            Some(o) if o == total => return Ok(()),
+                            Some(o) => self.confirm(o),
                         }
                         continue;
                     }
@@ -840,15 +896,23 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
             let offset = match self.exchange(&resume, "HEAD", &base, &[], 0).await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     confirmed = true;
-                    upload_offset(&resp, total)?
-                        .ok_or(Fail::Fatal("upload: malformed CDN answer"))?
+                    let o = upload_offset(&resp, total)?
+                        .ok_or(Fail::Fatal("upload: malformed CDN answer"))?;
+                    self.confirm(o);
+                    o
                 }
                 Ok(resp) if matches!(resp.status, 404 | 410) => {
                     if confirmed {
                         return Err(Fail::Fatal("upload: upload session expired"));
                     }
-                    // The creation never arrived: send it again.
+                    if recreated {
+                        return Err(Fail::Retry);
+                    }
+                    // The creation never arrived: send it again (once; a
+                    // failure like any other).
+                    recreated = true;
                     need_create = true;
+                    self.failed().await?;
                     continue;
                 }
                 Ok(resp) if retryable(resp.status) => {
@@ -872,8 +936,10 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
             let body = &ct[offset as usize..];
             match self.exchange(&resume, "PATCH", &patch, body, offset).await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
-                    if upload_offset(&resp, total)?.is_none_or(|o| o == total) {
-                        return Ok(());
+                    match upload_offset(&resp, total)? {
+                        None => return Ok(()),
+                        Some(o) if o == total => return Ok(()),
+                        Some(o) => self.confirm(o),
                     }
                 }
                 Ok(resp) if matches!(resp.status, 404 | 410) => {
