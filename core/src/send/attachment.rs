@@ -36,7 +36,12 @@
 //! events are held back. So a lock, reload or crash during the upload
 //! leaves the message "Not sent" (the bytes are gone then). The send
 //! replaces that record (same id and timestamp), and the UI hears of the
-//! message once, in its final state. A failure or cancel before the send
+//! message once, in its final state. If that replace fails after the
+//! delivery, the held placeholder events are dropped: a record that
+//! vanished (its disappearing timer ran out during the upload) means
+//! delivered with no record ([`AttachmentSend::stored`] false); any other
+//! failure is reported as [`ERR_SENT_NOT_SAVED`], and the vault may keep
+//! the `Failed` record of the delivered message. A failure or cancel before the send
 //! (form, upload, cancel, or the client's lock: see
 //! [`crate::client::Client::send_attachment`]), and a send refused before
 //! it stored anything (an identity change, a group refusal that came with
@@ -150,7 +155,16 @@ pub(crate) struct AttachmentSend {
     /// `outcome.message` (false for a group retry of a stored pointer):
     /// only then may they be kept as its own copy.
     pub(crate) uploaded: bool,
+    /// The message is stored: false when it was delivered but its pending
+    /// record had vanished meanwhile (its disappearing timer ran out), so
+    /// there is nothing to show or keep.
+    pub(crate) stored: bool,
 }
+
+/// `persist_error` of a delivered attachment send whose pending `Failed`
+/// record could not be replaced (fixed text; the vault may keep that
+/// `Failed` record for the delivered message).
+pub(crate) const ERR_SENT_NOT_SAVED: &str = "the sent message could not be saved";
 
 /// The file name sent for a file of `content_type`: none for images and
 /// videos; otherwise the last path component (after `/` or `\`), without
@@ -295,13 +309,24 @@ fn placeholder(meta: &Meta) -> AttachmentRef {
     }
 }
 
+/// Whether `events` carry a message event of message `id`.
+fn has_message_event(events: &[Event], id: &str) -> bool {
+    events.iter().any(|e| {
+        matches!(e, Event::MessageAdded { message } | Event::MessageUpdated { message }
+            if message.id == id)
+    })
+}
+
 /// The UI events of a send that replaced its pending `Failed` record `id`
 /// (whose events, `pending`, were held back): `pending` with its message
 /// event (`MessageAdded` for a new message, `MessageUpdated` for a retry)
 /// carrying the message as the send stored it, then the send's other
 /// events. The UI hears of the message once, in its final state. If the
-/// send stored nothing, `pending` as it was (the record is durable).
-fn merge_events(pending: Vec<Event>, sent: Vec<Event>, id: &str) -> Vec<Event> {
+/// send stored nothing: with `keep_pending` (the send failed; the
+/// `Failed` record is durable) `pending` as it was, else (delivered, the
+/// record not replaced) `pending` without its message event, so the UI
+/// never shows a "Not sent" for a delivered message.
+fn merge_events(pending: Vec<Event>, sent: Vec<Event>, id: &str, keep_pending: bool) -> Vec<Event> {
     let is_ours = |m: &crate::model::MessageView| m.id == id;
     let mut last = None;
     let mut rest = Vec::with_capacity(sent.len());
@@ -315,8 +340,14 @@ fn merge_events(pending: Vec<Event>, sent: Vec<Event>, id: &str) -> Vec<Event> {
             other => rest.push(other),
         }
     }
+    let drop_pending = last.is_none() && !keep_pending;
     let mut out: Vec<Event> = pending
         .into_iter()
+        .filter(|e| {
+            !(drop_pending
+                && matches!(e, Event::MessageAdded { message } | Event::MessageUpdated { message }
+                    if is_ours(message)))
+        })
         .map(|e| match (e, &last) {
             (Event::MessageAdded { message }, Some(m)) if is_ours(&message) => {
                 Event::MessageAdded { message: m.clone() }
@@ -394,6 +425,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Ok(AttachmentSend {
                 outcome: g.into(),
                 uploaded: false,
+                stored: true,
             });
         }
         // Only a failed attachment message is sent again this way.
@@ -474,14 +506,33 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         };
         match sent {
             Ok(mut outcome) => {
-                outcome.events = merge_events(pending_events, outcome.events, &pending.id);
+                let mut stored = true;
+                if outcome.persist_error.is_some()
+                    && !has_message_event(&outcome.events, &pending.id)
+                {
+                    // Delivered, but the pending record was not replaced:
+                    // gone (its timer ran out during the upload) means
+                    // delivered with no record; otherwise the vault keeps
+                    // the `Failed` record and the caller hears "not saved".
+                    let left =
+                        crate::receive::get_message(self.receiver.store(), &conv, &pending.id)
+                            .await;
+                    if matches!(left, Ok(None)) {
+                        outcome.persist_error = None;
+                        stored = false;
+                    } else {
+                        outcome.persist_error = Some(ERR_SENT_NOT_SAVED.into());
+                    }
+                }
+                outcome.events = merge_events(pending_events, outcome.events, &pending.id, false);
                 Ok(AttachmentSend {
                     outcome,
                     uploaded: true,
+                    stored,
                 })
             }
             Err(mut f) if f.recorded => {
-                f.events = merge_events(pending_events, f.events, &pending.id);
+                f.events = merge_events(pending_events, f.events, &pending.id, true);
                 Err(f)
             }
             // Refused or failed before anything was stored (an identity

@@ -106,7 +106,8 @@ export class Client {
    * again (group messages whose upload succeeded: retryGroupSend). `onProgress(sent, total)`:
    * encrypted bytes of the blob's size that left the relay socket's send buffer (`total`
    * only once the CDN confirmed the upload). At most one upload per conversation
-   * (cancelAttachmentSend cancels it while it uploads). Resolves like sendText; rejects with an
+   * (cancelAttachmentSend cancels it while it uploads). Resolves like sendText ("message" is
+   * null when the message was delivered but its disappearing timer removed it meanwhile); rejects with an
    * Error whose message is a fixed string only: a C3 code as sendText, "too-large",
    * "cancelled", "upload in progress", "network", "locked", "identity changed", another of
    * ATTACHMENT_SEND_ERRORS (protocol.ts), or "send failed"; optionally followed by

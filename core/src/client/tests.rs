@@ -7751,6 +7751,7 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
             persist_error: None,
         },
         uploaded: false,
+        stored: true,
     };
     let out = pool.run_until(client.finish_attachment_send_for_test(sent, outgoing(vec![1, 2, 3])));
     assert_eq!(out.message.not_kept, Some(NotKept::NoCopy));
@@ -7804,6 +7805,7 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
             persist_error: None,
         },
         uploaded: false,
+        stored: true,
     };
     let out = pool.run_until(client.finish_attachment_send_for_test(sent, outgoing(vec![1])));
     assert_eq!(out.message.not_kept, None);
@@ -8351,4 +8353,98 @@ fn the_upload_slot_is_free_while_the_own_copy_is_kept() {
     let b: Value = serde_json::from_str(&b.unwrap()).unwrap();
     assert_eq!(a["message"]["attachments"][0]["kept"], true);
     assert_eq!(b["message"]["status"], "sent");
+}
+
+// ---- The pending record cannot be replaced after delivery ----
+
+/// Start a send of a PNG to our own account, pause it mid-upload and
+/// return it with the pending message's id.
+#[allow(clippy::type_complexity)]
+fn paused_send<'a>(
+    pool: &mut LocalPool,
+    client: &'a C,
+    me: &'a str,
+    progressed: &'a Cell<bool>,
+) -> (
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CoreError>> + 'a>>,
+    String,
+) {
+    let mut fut: std::pin::Pin<Box<dyn std::future::Future<Output = _>>> = Box::pin(
+        client.send_attachment_json(me, outgoing(png_file(600, 41)), None, None, |_, _| {
+            progressed.set(true)
+        }),
+    );
+    run_until_flag(pool, &mut fut, progressed);
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(me, u64::MAX, 10)).unwrap()).unwrap();
+    let id = msgs[0]["id"].as_str().unwrap().to_owned();
+    (fut, id)
+}
+
+#[test]
+fn a_pending_record_gone_during_the_upload_is_sent_without_a_record() {
+    // Its disappearing timer ran out (the sweep removed it) mid-upload.
+    let (mut pool, e) = env();
+    let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let before = events.borrow().len();
+    let progressed = Cell::new(false);
+    let (fut, id) = paused_send(&mut pool, &client, &me, &progressed);
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        store
+            .delete(&crate::receive::msg_ns(&me), &id)
+            .await
+            .unwrap();
+        store.delete(crate::receive::NS_MSGIDX, &id).await.unwrap();
+        store.flush().await.unwrap();
+    });
+    let json = pool.run_until(fut).unwrap();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    // Delivered: no error, and no message for the UI to show again.
+    assert_eq!(v["persistError"], Value::Null, "{v}");
+    assert_eq!(v["message"], Value::Null, "{v}");
+    let ev: Vec<Value> = events.borrow()[before..].to_vec();
+    assert!(
+        !ev.iter().any(|e| e["message"]["id"] == id.as_str()),
+        "{ev:?}"
+    );
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    assert!(msgs.as_array().unwrap().is_empty(), "{msgs:?}");
+    // No own copy of a message that is gone.
+    assert!(
+        pool.run_until(store.list_with(crate::kept::NS_KEPT_INDEX, |_| Ok(())))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_replace_that_fails_after_delivery_reports_not_saved_only() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let before = events.borrow().len();
+    let progressed = Cell::new(false);
+    let (fut, id) = paused_send(&mut pool, &client, &me, &progressed);
+    // The write of the sent record fails.
+    *e.backend.fail_put.borrow_mut() = Some(kept_key(&client, &crate::receive::msg_ns(&me), &id));
+    let json = pool.run_until(fut).unwrap();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["message"]["status"], "sent", "{v}");
+    assert_eq!(
+        v["persistError"], "the sent message could not be saved",
+        "{v}"
+    );
+    // The UI never hears of the held "Not sent" placeholder.
+    let ev: Vec<Value> = events.borrow()[before..].to_vec();
+    assert!(
+        !ev.iter().any(|e| e["message"]["status"] == "failed"),
+        "{ev:?}"
+    );
+    // Documented: the vault keeps the Failed record of a delivered message.
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    assert_eq!(msgs[0]["status"], "failed");
 }

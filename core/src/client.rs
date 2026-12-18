@@ -2777,11 +2777,14 @@ where
     ) -> Result<crate::send::SendOutcome, CoreError> {
         self.send_attachment_in(conv_id, att, caption, retry_of, progress, cancel, None)
             .await
+            .map(|(out, _)| out)
     }
 
     /// [`Self::send_attachment`] holding the conversation's upload `slot`
     /// (if any) until the send is committed: it is freed before the own
-    /// copy is kept.
+    /// copy is kept. With whether the message is stored (false: delivered,
+    /// but its pending record vanished meanwhile, see
+    /// [`crate::send::attachment::AttachmentSend::stored`]).
     #[allow(clippy::too_many_arguments)]
     async fn send_attachment_in(
         &self,
@@ -2792,7 +2795,7 @@ where
         progress: impl Fn(u64),
         cancel: impl Fn() -> bool,
         slot: Option<UploadSlot<'_>>,
-    ) -> Result<crate::send::SendOutcome, CoreError> {
+    ) -> Result<(crate::send::SendOutcome, bool), CoreError> {
         let session = self.session()?;
         let clock = self.inner.clock.clone();
         let now_ms = move || clock.now_ms();
@@ -2840,7 +2843,11 @@ where
                 }
             }
         };
-        Ok(self.finish_attachment_send(&session, sent, att, slot).await)
+        let stored = sent.stored;
+        Ok((
+            self.finish_attachment_send(&session, sent, att, slot).await,
+            stored,
+        ))
     }
 
     /// [`Self::send_attachment`] for the JS API: at most one upload per
@@ -2851,7 +2858,9 @@ where
     /// [`Self::cancel_attachment_send`] of that conversation. `progress(sent, total)`: encrypted bytes sent of the
     /// blob's exact length (as [`Self::send_attachment`]). Resolves with the JSON of
     /// [`Self::send_text`] (`notDelivered` a count for a group, `null`
-    /// for a direct conversation); errors as [`Self::send_attachment`]
+    /// for a direct conversation; `message` is `null` when the message was
+    /// delivered but its record had meanwhile been removed by its
+    /// disappearing timer); errors as [`Self::send_attachment`]
     /// (for the UI: [`attachment_send_error_text`]).
     pub async fn send_attachment_json(
         &self,
@@ -2881,9 +2890,21 @@ where
                 Some(slot),
             )
             .await?;
+        let (out, stored) = out;
         let not_delivered = conv_id
             .starts_with("g:")
             .then_some(out.message.not_delivered.len());
+        if !stored {
+            // Delivered, but its record vanished (its disappearing timer
+            // ran out during the upload): no message for the UI to show.
+            return Ok(serde_json::json!({
+                "message": null,
+                "syncOk": out.sync_ok,
+                "persistError": null,
+                "notDelivered": not_delivered,
+            })
+            .to_string());
+        }
         Ok(self.result_json(&out, not_delivered).await)
     }
 
@@ -2921,6 +2942,10 @@ where
         let mut out = sent.outcome;
         self.commit_and_emit(session, &mut out).await;
         drop(slot);
+        if !sent.stored {
+            // Delivered, no record (it vanished): nothing to keep or mark.
+            return out;
+        }
         let delivered = out.persist_error.is_none()
             && out.message.status == MessageStatus::Sent
             && out.message.attachments.len() == 1;

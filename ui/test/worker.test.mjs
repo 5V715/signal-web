@@ -1348,3 +1348,15 @@ test("send_attachment_lets_the_file_buffer_go_once_the_core_has_its_copy", async
   await done;
   assert.deepEqual(out.at(-1), { t: "attachmentSendDone", convId: "aci:1", notSaved: false });
 });
+
+test("send_attachment_without_a_message_reports_done_only", async () => {
+  // Delivered, but its disappearing timer removed it meanwhile: nothing to show.
+  const { core, out, h } = await boot();
+  const sends = sendFake(core);
+  const done = h(sendCmd());
+  await tick();
+  const n = out.length;
+  sends[0].settle.res(JSON.stringify({ message: null, syncOk: true, persistError: null, notDelivered: null }));
+  await done;
+  assert.deepEqual(out.slice(n), [{ t: "attachmentSendDone", convId: "aci:1", notSaved: false }]);
+});

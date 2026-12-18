@@ -321,7 +321,9 @@ impl JsClient {
     /// once the CDN confirmed the upload). At most one upload per
     /// conversation; `cancelAttachmentSend(convId)` cancels it while the
     /// upload runs (after the upload the send completes; a cancel then is
-    /// ignored). Resolves like `sendText`.
+    /// ignored). Resolves like `sendText` (`message` is `null` when the
+    /// message was delivered but its disappearing timer removed it during
+    /// the upload).
     /// Rejects with an `Error` whose message is a fixed string only: a C3
     /// code as `sendText`, `too-large`, `cancelled`, `upload in progress`,
     /// `network`, `locked`, `identity changed`, `bad dimensions`, another
