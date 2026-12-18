@@ -141,6 +141,36 @@ export const NOT_SAVED_LOCALLY = "sent, but could not be saved locally";
 const NOTE_NOT_SAVED = "the failed message could not be saved";
 
 /**
+ * The core's fixed texts of a failed text send or group retry that cross as they are
+ * (core: send paths' protocol errors). Anything else is mapped to a fixed text.
+ */
+const SEND_FAILURE_TEXTS: readonly string[] = [
+  "nothing to retry", "message body too long", "empty message", "bad conversation id",
+  "group state unavailable", "unknown group", "identity changed", "recipient not found",
+];
+
+/**
+ * Core rejection of sendText / retryGroupSend (not a C3 refusal) -> a fixed text: one of
+ * SEND_FAILURE_TEXTS, "network error", "locked" or "send failed", with "; " + NOTE_NOT_SAVED
+ * when the core could not record the failed message. Nothing of the error's own text
+ * (a host, a file name, a storage detail) crosses.
+ */
+export function sendFailureText(e: unknown): string {
+  const m = e instanceof Error ? e.message : "";
+  const [full = "", ...notes] = m.split("; ");
+  const noted = notes.some((n) => n.startsWith("also failed to record status"));
+  const kind = /^(protocol|network|storage) error: /.exec(full);
+  const head = kind ? full.slice(kind[0].length) : full;
+  let text = "send failed";
+  if (kind?.[1] === "network") text = "network error";
+  else if (/^authentication rejected \(HTTP \d{3}\)$/.test(full)) text = "locked";
+  else if (kind?.[1] === "storage" && (head === "locked" || head === "store wiped (unlinked)")) text = "locked";
+  else if (kind?.[1] !== "storage" && head === "not linked") text = "locked";
+  else if (kind?.[1] !== "storage" && SEND_FAILURE_TEXTS.includes(head)) text = head;
+  return noted ? `${text}; ${NOTE_NOT_SAVED}` : text;
+}
+
+/**
  * Core rejection of sendAttachment -> its fixed code and whether the failed record could
  * not be saved. Anything else (a panic, an unknown text) is "send failed".
  */
@@ -231,11 +261,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     const message = errMessage(e);
     post({ t: "error", where, code: "failed", message });
   };
-  /** A failed send or retry: a C3 refusal as its code (the renderer has the text), else as fail. */
+  /**
+   * A failed send or retry: a C3 refusal as its code (the renderer has the text), else a
+   * fixed text (sendFailureText): the core's rejection text never crosses.
+   */
   const failSend = (e: unknown): void => {
     const m = e instanceof Error ? e.message : undefined;
     if (m !== undefined && isSendRefusal(m)) post({ t: "error", where: "send", code: m, message: "" });
-    else fail("send", e);
+    else post({ t: "error", where: "send", code: "failed", message: sendFailureText(e) });
   };
 
   /**
@@ -748,10 +781,16 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       }
       case "sendAttachment": {
         const c = client;
-        const bytes = cmd.bytes;
-        // No plaintext stays in this compartment once the core has its copy (or none will).
-        const wipe = (): void => { new Uint8Array(bytes).fill(0); };
-        if (!c) { wipe(); return; }
+        // The file's buffer is taken out of the command: once the core has its copy (or
+        // none will) it is zero-filled and no reference to it stays here, so that it is
+        // collected while the send runs (memory rule: the core holds the file meanwhile).
+        let bytes: ArrayBuffer | null = cmd.bytes;
+        (cmd as { bytes: ArrayBuffer | null }).bytes = null;
+        const wipe = (): void => {
+          if (bytes) new Uint8Array(bytes).fill(0);
+          bytes = null;
+        };
+        if (!c || !bytes) { wipe(); return; }
         const gen = generation;
         const convId = cmd.convId;
         const onProgress = (sent: number, total: number): void => {
@@ -991,8 +1030,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
 
   return async (data: unknown) => {
     const cmd = parseShellCommand(data);
-    if (cmd) await handle(cmd);
-    else {
+    if (cmd) {
+      // The raw message is not held while the command runs (a file send's buffer must
+      // be collectable once the core has its copy).
+      data = undefined;
+      await handle(cmd);
+    } else {
       // A refused file send: its plaintext does not stay here either.
       const refused = rejectedSendBuffer(data);
       if (refused) new Uint8Array(refused).fill(0);

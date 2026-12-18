@@ -970,7 +970,7 @@ test("send_refusals_cross_as_fixed_codes", async () => {
     await h({ t: "sendText", convId: "g:abc", text: "hi" });
     assert.deepEqual(out.at(-1), { t: "error", where: "send", code, message: "" });
   }
-  // Anything else keeps its text (and code "failed").
+  // A known fixed text keeps it (with code "failed").
   core.client.sendText = async () => { throw new Error("group state unavailable"); };
   await h({ t: "sendText", convId: "g:abc", text: "hi" });
   assert.deepEqual(out.at(-1), { t: "error", where: "send", code: "failed", message: "group state unavailable" });
@@ -1271,4 +1271,80 @@ test("lock_clears_the_progress_throttle", async () => {
   await tick();
   sends.at(-1).onProgress(2, 1000);
   assert.deepEqual(out.filter((e) => e.t === "attachmentProgress").map((e) => e.sent), [1, 2]);
+});
+
+test("send_rejection_text_never_crosses", async () => {
+  const { core, out, h } = await boot();
+  const failed = (message) => ({ t: "error", where: "send", code: "failed", message });
+  const cases = [
+    // The core's own fixed texts, as it words them, cross as the text.
+    ["protocol error: nothing to retry", failed("nothing to retry")],
+    ["protocol error: message body too long", failed("message body too long")],
+    ["protocol error: group state unavailable", failed("group state unavailable")],
+    ["protocol error: identity changed", failed("identity changed")],
+    ["protocol error: nothing to retry; also failed to record status: storage error: vault k=1",
+      failed("nothing to retry; the failed message could not be saved")],
+    // Network and session failures: one fixed text each.
+    ["network error: tls: host cdn2.signal.org secret-plan.pdf", failed("network error")],
+    ["storage error: locked", failed("locked")],
+    ["protocol error: not linked", failed("locked")],
+    ["authentication rejected (HTTP 403)", failed("locked")],
+    // Anything else: one fixed text, never the error's own.
+    ["protocol error: https://cdn2.signal.org/attachments/abc?k=1", failed("send failed")],
+    ["storage error: secret-plan.pdf", failed("send failed")],
+    ["protocol error: nothing to retry!", failed("send failed")],
+    ["RuntimeError: unreachable executed", failed("send failed")],
+  ];
+  for (const [rejection, want] of cases) {
+    core.client.sendText = async () => { throw new Error(rejection); };
+    await h({ t: "sendText", convId: "aci:1", text: "hi" });
+    assert.deepEqual(out.at(-1), want, rejection);
+    core.client.retryGroupSend = async () => { throw new Error(rejection); };
+    await h({ t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+    assert.deepEqual(out.at(-2), want, rejection);
+  }
+  // Not even a thrown non-Error.
+  core.client.sendText = async () => { throw "secret-plan.pdf"; };
+  await h({ t: "sendText", convId: "aci:1", text: "hi" });
+  assert.deepEqual(out.at(-1), failed("send failed"));
+  const all = JSON.stringify(out);
+  for (const bit of ["cdn2", "https:", "secret-plan", "k=1", "tls", "HTTP 403", "RuntimeError"]) {
+    assert.ok(!all.includes(bit), bit);
+  }
+});
+
+test("send_attachment_lets_the_file_buffer_go_once_the_core_has_its_copy", async () => {
+  const v8 = await import("node:v8");
+  const vm = await import("node:vm");
+  v8.setFlagsFromString("--expose-gc");
+  const gc = vm.runInNewContext("gc");
+  const { core, out, h } = await boot();
+  // A core that copies the bytes and keeps no reference to the caller's buffer.
+  let settle;
+  core.client.sendAttachment = (convId, bytes) => {
+    core.calls.push(["sendAttachment", convId, Uint8Array.from(bytes)]);
+    return new Promise((res) => { settle = res; });
+  };
+  let ref;
+  const start = () => {
+    const bytes = new ArrayBuffer(1024 * 1024);
+    ref = new WeakRef(bytes);
+    return h(sendCmd({ bytes }));
+  };
+  const done = start();
+  for (let i = 0; i < 3; i++) await tick();
+  assert.ok(core.calls.some((c) => c[0] === "sendAttachment"));
+  // The send is still running: the worker must not hold the (wiped) buffer meanwhile.
+  // (deref() keeps its target alive until the job ends: never called before a gc() in
+  // the same job.)
+  for (let i = 0; i < 3; i++) {
+    await tick();
+    gc();
+  }
+  await tick();
+  assert.equal(ref.deref(), undefined, "the worker still holds the file's buffer during the send");
+  settle(JSON.stringify({ message: msg({ id: "me.9", outgoing: true, status: "sent" }), syncOk: true,
+    persistError: null, notDelivered: null }));
+  await done;
+  assert.deepEqual(out.at(-1), { t: "attachmentSendDone", convId: "aci:1", notSaved: false });
 });
