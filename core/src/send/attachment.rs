@@ -15,7 +15,7 @@
 //! 4. **Upload form** over the authenticated chat, then the **upload**
 //!    ([`Uploader`]), both with no lock held (never under the commit gate
 //!    or the ACI lock). `cancel` is polled by the upload and checked again
-//!    after it.
+//!    after it; a cancel after that check is ignored (the send completes).
 //! 5. **Pointer**: `cdnNumber`/`cdnKey` from the form, key, digest,
 //!    plaintext size, content type, file name, width/height (images and
 //!    videos only), `uploadTimestamp` = Signal server time (omitted when
@@ -122,7 +122,9 @@ pub(crate) trait Uploader {
 }
 
 /// The upload side of one [`Sender::send_attachment`]: the uploader,
-/// progress (blob bytes confirmed), cancel (polled), and the local clock
+/// progress (blob bytes sent, see [`upload::upload`]), cancel (polled
+/// during the upload and once after it, never during the send), and the
+/// local clock
 /// (the send's timestamp after the upload; server time is derived from
 /// it, never taken as such).
 pub(crate) struct UploadCtx<'a> {
@@ -470,7 +472,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         up.uploader
             .upload(&form, &enc.ciphertext, up.progress, up.cancel)
             .await?;
-        // A cancel after the last byte still wins: nothing is sent.
+        // A cancel after the last byte still wins: nothing is sent. This
+        // is the last look: from here on the send completes and a cancel
+        // is ignored (documented for the UI).
         if (up.cancel)() {
             return Err(upload::cancelled());
         }

@@ -316,9 +316,12 @@ impl JsClient {
     /// videos, cleaned otherwise); `width`/`height`: integers 0..=65535
     /// (0: unknown). `retryOf`: the id of a `Failed` direct message to send
     /// again (a group message whose upload succeeded goes through
-    /// `retryGroupSend`). `onProgress(sent, total)`: encrypted bytes the CDN
-    /// confirmed of the blob's size. At most one upload per conversation;
-    /// `cancelAttachmentSend(convId)` cancels it. Resolves like `sendText`.
+    /// `retryGroupSend`). `onProgress(sent, total)`: encrypted bytes of the
+    /// blob's size that left the relay socket's send buffer (`total` only
+    /// once the CDN confirmed the upload). At most one upload per
+    /// conversation; `cancelAttachmentSend(convId)` cancels it while the
+    /// upload runs (after the upload the send completes; a cancel then is
+    /// ignored). Resolves like `sendText`.
     /// Rejects with an `Error` whose message is a fixed string only: a C3
     /// code as `sendText`, `too-large`, `cancelled`, `upload in progress`,
     /// `network`, `locked`, `identity changed`, `bad dimensions`, another

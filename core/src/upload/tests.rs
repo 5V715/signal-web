@@ -221,11 +221,97 @@ impl Clock for AutoClock {
     }
 }
 
-/// A transport that counts writes made after `cancelled` was set.
+/// A transport that counts writes made after `cancelled` was set, and
+/// with a [`Link`] models a browser WebSocket's send buffer.
 pub(crate) struct Counting {
     inner: Pipe,
     cancelled: Rc<Cell<bool>>,
     late_writes: Rc<Cell<usize>>,
+    link: Option<Rc<Link>>,
+    /// Bytes accepted by `send` that have not drained into `inner` yet.
+    queue: RefCell<Vec<u8>>,
+    /// Simulated time (ms) up to which `queue` has drained.
+    drained_at: Cell<u64>,
+}
+
+/// A slow link behind a send buffer (a WebSocket's `bufferedAmount`):
+/// bytes `send` accepts reach the server only as simulated time passes,
+/// at `rate` bytes per ms. Time is the [`AutoClock`]'s, which moves only
+/// while the uploader sleeps. Records what the tests assert.
+#[derive(Default)]
+pub(crate) struct Link {
+    clock: Rc<Cell<u64>>,
+    rate: u64,
+    /// Bytes that reached the server, over every connection.
+    pub(crate) drained: Cell<u64>,
+    /// Largest send buffer seen right after a `send`.
+    pub(crate) max_buffered: Cell<u64>,
+    /// Largest buffer still queued when the uploader began waiting for an
+    /// answer (`recv`: its idle timer starts). The fake then lets it drain
+    /// at once, so a test never hangs.
+    pub(crate) max_queued_at_recv: Cell<u64>,
+    /// Progress reports above the bytes that had reached the server.
+    pub(crate) early_progress: RefCell<Vec<(u64, u64)>>,
+    /// Transports open now, and the most open at once.
+    alive: Cell<usize>,
+    pub(crate) max_alive: Cell<usize>,
+}
+
+impl Link {
+    pub(crate) fn new(clock: &AutoClock, rate: u64) -> Rc<Self> {
+        Rc::new(Self {
+            clock: clock.0.clone(),
+            rate,
+            ..Self::default()
+        })
+    }
+}
+
+impl Counting {
+    fn new(inner: Pipe, f: &Factory) -> Self {
+        if let Some(l) = &f.link {
+            l.alive.set(l.alive.get() + 1);
+            l.max_alive.set(l.max_alive.get().max(l.alive.get()));
+        }
+        Self {
+            inner,
+            cancelled: f.cancelled.clone(),
+            late_writes: f.late_writes.clone(),
+            drained_at: Cell::new(f.link.as_ref().map_or(0, |l| l.clock.get())),
+            link: f.link.clone(),
+            queue: RefCell::default(),
+        }
+    }
+
+    /// Moves what the link carried since the last call to the server.
+    fn drain(&self, all: bool) {
+        let Some(l) = &self.link else { return };
+        let now = l.clock.get();
+        let budget = (now - self.drained_at.get()).saturating_mul(l.rate);
+        self.drained_at.set(now);
+        let mut q = self.queue.borrow_mut();
+        let n = if all {
+            q.len()
+        } else {
+            (budget.min(q.len() as u64)) as usize
+        };
+        if n == 0 {
+            return;
+        }
+        let out: Vec<u8> = q.drain(..n).collect();
+        drop(q);
+        l.drained.set(l.drained.get() + n as u64);
+        // The server side may already be gone: a closed pipe is fine.
+        let _ = self.inner.send(&out).now_or_never();
+    }
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        if let Some(l) = &self.link {
+            l.alive.set(l.alive.get() - 1);
+        }
+    }
 }
 
 #[async_trait(?Send)]
@@ -234,10 +320,27 @@ impl Transport for Counting {
         if self.cancelled.get() {
             self.late_writes.set(self.late_writes.get() + 1);
         }
-        self.inner.send(data).await
+        let Some(l) = &self.link else {
+            return self.inner.send(data).await;
+        };
+        self.drain(false);
+        self.queue.borrow_mut().extend_from_slice(data);
+        let b = self.queue.borrow().len() as u64;
+        l.max_buffered.set(l.max_buffered.get().max(b));
+        Ok(())
     }
     async fn recv(&self) -> Result<Option<Vec<u8>>, CoreError> {
+        if let Some(l) = &self.link {
+            self.drain(false);
+            let q = self.queue.borrow().len() as u64;
+            l.max_queued_at_recv.set(l.max_queued_at_recv.get().max(q));
+            self.drain(true);
+        }
         self.inner.recv().await
+    }
+    fn buffered(&self) -> u64 {
+        self.drain(false);
+        self.queue.borrow().len() as u64
     }
 }
 
@@ -288,6 +391,9 @@ pub(crate) struct Factory {
     opened: RefCell<Vec<String>>,
     cancelled: Rc<Cell<bool>>,
     late_writes: Rc<Cell<usize>>,
+    /// A modelled send buffer for every transport (none: sends go out at
+    /// once).
+    link: Option<Rc<Link>>,
 }
 
 #[async_trait(?Send)]
@@ -301,11 +407,7 @@ impl TransportFactory for Factory {
         self.spawner
             .spawn_local(async move { serve(pki, s, cdn).await })
             .unwrap();
-        Ok(Counting {
-            inner: c,
-            cancelled: self.cancelled.clone(),
-            late_writes: self.late_writes.clone(),
-        })
+        Ok(Counting::new(c, self))
     }
 }
 
@@ -323,6 +425,7 @@ pub(crate) fn fake_cdn(spawner: LocalSpawner, host: &str) -> (Factory, Rc<RefCel
         opened: RefCell::default(),
         cancelled: Rc::default(),
         late_writes: Rc::default(),
+        link: None,
     };
     (factory, cdn, roots)
 }
@@ -571,6 +674,8 @@ struct Run {
     late_writes: usize,
     /// Total back-off slept.
     slept_ms: u64,
+    /// The modelled link, if any.
+    link: Option<Rc<Link>>,
 }
 
 fn form(cdn: u32) -> UploadForm {
@@ -612,6 +717,29 @@ fn run_upload_ex(
     cancel_at: Option<u64>,
     cancel_on_sleep: bool,
 ) -> Run {
+    run_upload_on(
+        form,
+        ct,
+        chunk,
+        setup,
+        cancel_at,
+        cancel_on_sleep.then_some(1),
+        None,
+    )
+}
+
+/// The general harness: `cancel_after_ms`: cancel once the clock reached
+/// this; `rate`: model a send buffer draining at this many bytes per ms
+/// ([`Link`]); progress is checked against what drained.
+fn run_upload_on(
+    form: &UploadForm,
+    ct: &[u8],
+    chunk: usize,
+    setup: impl FnOnce(&mut Cdn),
+    cancel_at: Option<u64>,
+    cancel_after_ms: Option<u64>,
+    rate: Option<u64>,
+) -> Run {
     let host = if form.cdn == 2 {
         "cdn2.signal.org"
     } else {
@@ -622,6 +750,8 @@ fn run_upload_ex(
     let mut c = Cdn::new(ct.len());
     setup(&mut c);
     let cdn = Rc::new(RefCell::new(c));
+    let clock = AutoClock::default();
+    let link = rate.map(|r| Link::new(&clock, r));
     let factory = Factory {
         spawner: pool.spawner(),
         pki: pki.clone(),
@@ -629,18 +759,23 @@ fn run_upload_ex(
         opened: RefCell::default(),
         cancelled: Rc::default(),
         late_writes: Rc::default(),
+        link: link.clone(),
     };
     let progress = RefCell::new(Vec::new());
     let cancelled = factory.cancelled.clone();
     let on_progress = |n: u64| {
         progress.borrow_mut().push(n);
+        if let Some(l) = &link
+            && n > l.drained.get()
+        {
+            l.early_progress.borrow_mut().push((n, l.drained.get()));
+        }
         if cancel_at.is_some_and(|at| n >= at) {
             cancelled.set(true);
         }
     };
-    let clock = AutoClock::default();
     let is_cancelled = || {
-        if cancel_on_sleep && clock.now_ms() > 0 {
+        if cancel_after_ms.is_some_and(|t| clock.now_ms() >= t) {
             factory.cancelled.set(true);
         }
         factory.cancelled.get()
@@ -667,6 +802,7 @@ fn run_upload_ex(
         progress: progress.into_inner(),
         late_writes,
         slept_ms: clock.now_ms(),
+        link,
     }
 }
 
@@ -952,6 +1088,7 @@ fn cancel_before_start_opens_nothing() {
         opened: RefCell::default(),
         cancelled: Rc::default(),
         late_writes: Rc::default(),
+        link: None,
     };
     let e = futures::executor::block_on(upload_with_roots(
         &factory,
@@ -1199,6 +1336,7 @@ fn production_entry_point_checks_cancel_first() {
         opened: RefCell::default(),
         cancelled: Rc::default(),
         late_writes: Rc::default(),
+        link: None,
     };
     let e = futures::executor::block_on(upload(
         &factory,
@@ -1212,4 +1350,161 @@ fn production_entry_point_checks_cancel_first() {
     assert!(is_cancelled(&e));
     assert!(factory.opened.borrow().is_empty());
     assert_eq!(CDN2_CHUNK % (256 * 1024), 0);
+}
+
+// ------------------------------------------- flow control (send buffer)
+
+/// 200 bytes per ms: 1.6 Mbit/s, below the ~2.2 Mbit/s at which a 8 MiB
+/// chunk queued at once would outlast the idle timeout.
+const SLOW: u64 = 200;
+/// What may sit in the send buffer when the uploader starts waiting for
+/// an answer: the handshake's small flights, never body bytes.
+const QUEUED_AT_RECV_MAX: u64 = 16 * 1024;
+
+/// The flow-control properties of a finished run on a [`Link`].
+fn assert_flow(r: &Run) {
+    let l = r.link.as_ref().expect("a link");
+    assert!(
+        l.max_queued_at_recv.get() <= QUEUED_AT_RECV_MAX,
+        "an answer was awaited with {} bytes still queued",
+        l.max_queued_at_recv.get()
+    );
+    assert!(
+        l.early_progress.borrow().is_empty(),
+        "progress ahead of the link (reported, drained): {:?}",
+        &l.early_progress.borrow()[..l.early_progress.borrow().len().min(4)]
+    );
+    // At most the threshold, one piece and its TLS framing (and a
+    // request head) are ever queued.
+    assert!(
+        l.max_buffered.get() <= (BUFFER_HIGH + WRITE_PIECE + 4096) as u64,
+        "send buffer grew to {}",
+        l.max_buffered.get()
+    );
+    assert!(l.max_alive.get() <= 1, "two transports open at once");
+    assert!(r.progress.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[test]
+fn slow_link_cdn2_multi_chunk_completes() {
+    let (plain, key, enc) = blob(2_500_000);
+    let r = run_upload_on(
+        &form(2),
+        &enc.ciphertext,
+        1024 * 1024,
+        |_| {},
+        None,
+        None,
+        Some(SLOW),
+    );
+    assert_uploaded(&r, &plain, &key, &enc);
+    assert_flow(&r);
+    // Three PUTs; progress moved in many small steps as bytes drained.
+    let puts = r
+        .cdn
+        .borrow()
+        .log
+        .iter()
+        .filter(|h| h.starts_with("PUT "))
+        .count();
+    assert_eq!(puts, 3);
+    assert!(r.progress.len() > 50, "{} reports", r.progress.len());
+    assert_eq!(
+        r.progress.last().copied(),
+        Some(enc.ciphertext.len() as u64)
+    );
+}
+
+#[test]
+fn slow_link_cdn3_completes_without_queueing_the_blob() {
+    let (plain, key, enc) = blob(2_500_000);
+    let r = run_upload_on(
+        &form(3),
+        &enc.ciphertext,
+        CHUNK,
+        |_| {},
+        None,
+        None,
+        Some(SLOW),
+    );
+    assert_uploaded(&r, &plain, &key, &enc);
+    assert_flow(&r);
+    assert!(r.progress.len() > 50, "{} reports", r.progress.len());
+}
+
+#[test]
+fn slow_link_resume_closes_the_old_transport_first() {
+    for cdn in [2, 3] {
+        let (plain, key, enc) = blob(1_500_000);
+        let r = run_upload_on(
+            &form(cdn),
+            &enc.ciphertext,
+            1024 * 1024,
+            |c| {
+                c.cuts.push(Cut {
+                    at: 700_000,
+                    persist: 600_000,
+                })
+            },
+            None,
+            None,
+            Some(SLOW),
+        );
+        assert_uploaded(&r, &plain, &key, &enc);
+        assert_flow(&r);
+    }
+}
+
+#[test]
+fn cancel_while_the_body_drains_stops_writes() {
+    for cdn in [2, 3] {
+        let (_, _, enc) = blob(1_500_000);
+        // 2 s in, about 400 KB have drained: mid-body.
+        let r = run_upload_on(
+            &form(cdn),
+            &enc.ciphertext,
+            1024 * 1024,
+            |_| {},
+            None,
+            Some(2_000),
+            Some(SLOW),
+        );
+        let e = r.result.as_ref().unwrap_err();
+        assert!(is_cancelled(e), "cdn{cdn}: {e:?}");
+        assert_eq!(r.late_writes, 0, "cdn{cdn}: writes after cancel");
+        assert!(!r.cdn.borrow().complete);
+        // Stopped within one poll step of the cancel.
+        assert!(
+            r.slept_ms <= 2_000 + DRAIN_STEP_MS,
+            "cdn{cdn}: {}",
+            r.slept_ms
+        );
+        assert_flow(&r);
+    }
+}
+
+#[test]
+fn stalled_link_fails_instead_of_hanging() {
+    for cdn in [2, 3] {
+        let (_, _, enc) = blob(1_500_000);
+        let r = run_upload_on(
+            &form(cdn),
+            &enc.ciphertext,
+            1024 * 1024,
+            |_| {},
+            None,
+            None,
+            Some(0),
+        );
+        let e = r.result.as_ref().unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "network error: upload: upload failed",
+            "cdn{cdn}"
+        );
+        assert!(!r.cdn.borrow().complete);
+        let l = r.link.as_ref().unwrap();
+        assert!(l.max_alive.get() <= 1);
+        assert!(l.max_buffered.get() <= (BUFFER_HIGH + WRITE_PIECE + 4096) as u64);
+    }
 }

@@ -29,9 +29,19 @@
 //! Every request opens a fresh TLS connection (Signal roots only, via
 //! [`roots_for_host`]) with `Connection: close`, after its host was checked
 //! against the form's host; the handshake completes before the request is
-//! written and the body is streamed in [`WRITE_PIECE`] pieces. `cancel` is
-//! polled before every connection and every piece: once it returns true no
-//! further byte is written. At most [`MAX_ATTEMPTS`] requests in a row may
+//! written and the body is streamed in [`WRITE_PIECE`] pieces with
+//! backpressure: after each piece the upload waits (in [`DRAIN_STEP_MS`]
+//! sleeps) until at most [`BUFFER_HIGH`] bytes are left in the transport's
+//! send buffer ([`Transport::buffered`], a WebSocket's `bufferedAmount`),
+//! and the answer is awaited (its idle timeout started) only once the
+//! buffer is empty. A buffer that does not shrink for [`IDLE_TIMEOUT_MS`]
+//! fails the request. So at most [`BUFFER_HIGH`] and a piece are ever
+//! queued (never the blob), and the idle timeout measures the CDN, not
+//! the link. A failed request's transport is dropped (closed) before the
+//! back-off; what it still had queued (at most that bound) may yet drain
+//! into its dead connection. `cancel` is polled before every connection,
+//! every piece and every drain step: once it returns true no further byte
+//! is written. At most [`MAX_ATTEMPTS`] requests in a row may
 //! fail (connection loss, 429, 5xx, no progress); the run resets whenever
 //! the server-confirmed offset advances. Back-off between failures is
 //! slept in short steps that poll `cancel`. An upload makes at most
@@ -46,7 +56,7 @@
 use crate::CoreError;
 use crate::attachment::MAX_UPLOAD_CIPHERTEXT_BYTES;
 use crate::cdn::{ARCHIVE_MIN_BYTES_PER_S, CDN_HOSTS, valid_cdn_key};
-use crate::chat::Clock;
+use crate::chat::{Clock, Transport};
 use crate::client::{TransportFactory, USER_AGENT};
 use crate::net::http::{Request, Response, ResponseParser};
 use crate::net::oneshot::{Hooks, Labels, flush, handshake, read_response};
@@ -73,6 +83,11 @@ pub(crate) const ERR_CANCELLED: &str = "upload: cancelled";
 pub(crate) const CDN2_CHUNK: usize = 8 * 1024 * 1024;
 /// Body bytes written (and `cancel` polled) per step.
 const WRITE_PIECE: usize = 64 * 1024;
+/// Most bytes left in the transport's send buffer ([`Transport::buffered`])
+/// before the next piece is written.
+const BUFFER_HIGH: usize = 512 * 1024;
+/// Poll step while waiting for the send buffer to drain.
+const DRAIN_STEP_MS: u64 = 10;
 /// Cap of the form's JSON.
 const FORM_BODY_LIMIT: usize = 64 * 1024;
 /// Body cap of every CDN answer (they are read, then discarded).
@@ -430,9 +445,12 @@ pub(crate) async fn request_form(
 }
 
 /// Uploads `ciphertext` (the whole blob) to the slot `form` describes (see
-/// the module docs). `progress(n)` reports blob bytes sent, strictly
-/// increasing; it reaches the blob length only once the CDN confirmed the
-/// upload. `cancel` is polled before every write.
+/// the module docs). `progress(n)` reports blob bytes that left the
+/// transport's send buffer (written and drained to the network, that is
+/// to the relay; not yet confirmed by the CDN), strictly increasing; it
+/// reaches the blob length only once the CDN confirmed the upload. Bytes
+/// resent after a failure are not counted twice. `cancel` is polled
+/// before every write and while the send buffer drains.
 pub(crate) async fn upload<F: TransportFactory, C: Clock>(
     factory: &F,
     clock: &C,
@@ -593,7 +611,8 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
         }
     }
 
-    /// Reports `n` bytes sent, held below the total until the CDN confirms.
+    /// Reports `n` blob bytes drained, held below the total until the CDN
+    /// confirms.
     fn report(&self, n: u64) {
         let n = n.min(self.total - 1);
         if n > self.reported.get() {
@@ -718,8 +737,12 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
             tls.write_app(piece).map_err(|_| Fail::Retry)?;
             flush(&mut tls, &transport).await.map_err(|_| Fail::Retry)?;
             sent += piece.len() as u64;
-            self.report(offset + sent);
+            self.drain(&transport, BUFFER_HIGH as u64, offset + sent)
+                .await?;
         }
+        // The answer's idle timer starts only once the whole request is
+        // out: until then the wait is the link's, bounded by the drain.
+        self.drain(&transport, 0, offset + sent).await?;
         let mut parser = if head_request {
             ResponseParser::for_head()
         } else {
@@ -745,6 +768,38 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
             return Err(Fail::TooLarge);
         }
         Ok(resp)
+    }
+
+    /// Waits until at most `limit` bytes are left in `transport`'s send
+    /// buffer ([`Transport::buffered`]), polling every [`DRAIN_STEP_MS`],
+    /// and reports `end` (the blob offset written up to) minus what is
+    /// still buffered as sent. A browser updates `bufferedAmount` only
+    /// between event-loop tasks, so the buffer can only shrink while this
+    /// sleeps: the writes above never run ahead by more than `limit` and
+    /// a piece, and every wait lets the worker handle a cancel. `cancel`
+    /// is polled each step; a buffer that does not shrink for
+    /// [`IDLE_TIMEOUT_MS`] fails the request (retried like a lost
+    /// connection).
+    async fn drain<T: Transport>(&self, transport: &T, limit: u64, end: u64) -> Result<(), Fail> {
+        let mut left = transport.buffered();
+        let mut stalled = 0u64;
+        while left > limit {
+            self.cancelled()?;
+            if stalled >= IDLE_TIMEOUT_MS {
+                return Err(Fail::Retry);
+            }
+            self.clock.sleep_ms(DRAIN_STEP_MS).await;
+            let now = transport.buffered();
+            stalled = if now < left {
+                0
+            } else {
+                stalled + DRAIN_STEP_MS
+            };
+            left = now;
+            self.report(end.saturating_sub(left));
+        }
+        self.report(end.saturating_sub(left));
+        Ok(())
     }
 
     // ------------------------------------------------------------ cdn2

@@ -332,8 +332,9 @@ export type WorkerEvent =
   /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
   | (AttachmentBytes & { purpose: AttachmentPurpose })
   /**
-   * Upload progress of the attachment send of `convId`: encrypted bytes the CDN confirmed of
-   * `total`. Throttled by the worker; not forwarded to the renderer yet.
+   * Upload progress of the attachment send of `convId`: encrypted bytes of `total` that left
+   * the relay socket's send buffer (`total` only once the CDN confirmed the upload).
+   * Throttled by the worker; not forwarded to the renderer yet.
    */
   | { t: "attachmentProgress"; convId: string; sent: number; total: number }
   /**
@@ -384,7 +385,10 @@ export type ShellCommand =
     t: "sendAttachment"; convId: string; bytes: ArrayBuffer; fileName: string | null; width: number; height: number;
     caption: string | null; retryOf: string | null;
   }
-  /** Cancel the running upload of conversation `convId`'s attachment send. */
+  /**
+   * Cancel the running upload of conversation `convId`'s attachment send. Acts only during
+   * the upload: once it finished the send completes and the cancel is ignored.
+   */
   | { t: "cancelAttachmentSend"; convId: string };
 
 /** What the user types to confirm a reset (core `RESET_CONFIRM`). */

@@ -34,6 +34,13 @@ pub trait Transport {
     async fn send(&self, data: &[u8]) -> Result<(), CoreError>;
     /// `None` means the tunnel is closed.
     async fn recv(&self) -> Result<Option<Vec<u8>>, CoreError>;
+    /// Bytes `send` accepted that have not yet gone out to the network
+    /// (a browser WebSocket's `bufferedAmount`). A transport whose `send`
+    /// completes only once its bytes are out has none (the default). Used
+    /// for backpressure by the attachment upload ([`crate::upload`]).
+    fn buffered(&self) -> u64 {
+        0
+    }
 }
 
 /// Time source; injectable so timers are testable and wasm-friendly.

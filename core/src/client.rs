@@ -2740,8 +2740,11 @@ where
     /// message text ([`crate::send::Sender::send_attachment`]: sniffed type,
     /// fresh key, upload with no lock held, the pointer through the 1:1 or
     /// group path with the sync transcript). `progress(n)`: encrypted bytes
-    /// the CDN confirmed; `cancel`: polled during the upload (once it
-    /// returns true nothing is sent and the message is stored `Failed`).
+    /// that left the relay socket's send buffer (the blob's length only
+    /// once the CDN confirmed the upload); `cancel`: polled during the
+    /// upload and once after it (once it returns true nothing is sent and
+    /// the message is stored `Failed`); after that the send completes and
+    /// `cancel` is not asked again.
     /// `retry_of`: the `Failed` message to send again (same id and
     /// timestamp; a group message whose upload succeeded is resent from its
     /// stored pointer, without an upload).
@@ -2808,8 +2811,8 @@ where
     /// conversation (a second one while it runs fails with
     /// [`ERR_UPLOAD_IN_PROGRESS`] before anything is checked, encrypted or
     /// stored), cancelled by [`Self::cancel_attachment_send`] of that
-    /// conversation. `progress(sent, total)`: encrypted bytes the CDN
-    /// confirmed of the blob's exact length. Resolves with the JSON of
+    /// conversation. `progress(sent, total)`: encrypted bytes sent of the
+    /// blob's exact length (as [`Self::send_attachment`]). Resolves with the JSON of
     /// [`Self::send_text`] (`notDelivered` a count for a group, `null`
     /// for a direct conversation); errors as [`Self::send_attachment`]
     /// (for the UI: [`attachment_send_error_text`]).
