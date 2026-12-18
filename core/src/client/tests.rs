@@ -8298,3 +8298,57 @@ fn lock_cancels_every_running_upload() {
     pool.run_until(client.lock());
     assert!(a.cancelled.get() && b.cancelled.get());
 }
+
+#[test]
+fn the_upload_slot_is_free_while_the_own_copy_is_kept() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let p1 = Cell::new(false);
+    let mut first = Box::pin(client.send_attachment_json(
+        &me,
+        outgoing(png_file(950, 31)),
+        None,
+        None,
+        |_, _| p1.set(true),
+    ));
+    run_until_flag(&mut pool, &mut first, &p1);
+    // The pending record names the message: hold its first kept chunk.
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    let id = msgs[0]["id"].as_str().unwrap().to_owned();
+    let aid = crate::kept::attachment_id(&id, 0);
+    let held = kept_key(&client, "kept", &crate::kept::chunk_key(&aid, 0));
+    *e.backend.gate.watch.borrow_mut() = Some((held, 0));
+    run_until_flag(&mut pool, &mut first, &e.backend.gate.held);
+
+    // Sent, keeping its own copy: a second send to the conversation is
+    // not refused with "upload in progress".
+    let p2 = Cell::new(false);
+    let mut second = Box::pin(client.send_attachment_json(
+        &me,
+        outgoing(png_file(300, 32)),
+        None,
+        None,
+        |_, _| p2.set(true),
+    ));
+    let early = pool.run_until(futures::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(r) = second.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(r));
+        }
+        if p2.get() {
+            std::task::Poll::Ready(None)
+        } else {
+            std::task::Poll::Pending
+        }
+    }));
+    if let Some(r) = early {
+        panic!("the second send ended before uploading: {r:?}");
+    }
+    e.backend.gate.release();
+    let (a, b) = pool.run_until(futures::future::join(first, second));
+    let a: Value = serde_json::from_str(&a.unwrap()).unwrap();
+    let b: Value = serde_json::from_str(&b.unwrap()).unwrap();
+    assert_eq!(a["message"]["attachments"][0]["kept"], true);
+    assert_eq!(b["message"]["status"], "sent");
+}

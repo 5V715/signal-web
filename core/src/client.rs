@@ -2775,6 +2775,24 @@ where
         progress: impl Fn(u64),
         cancel: impl Fn() -> bool,
     ) -> Result<crate::send::SendOutcome, CoreError> {
+        self.send_attachment_in(conv_id, att, caption, retry_of, progress, cancel, None)
+            .await
+    }
+
+    /// [`Self::send_attachment`] holding the conversation's upload `slot`
+    /// (if any) until the send is committed: it is freed before the own
+    /// copy is kept.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_attachment_in(
+        &self,
+        conv_id: &str,
+        att: OutgoingAttachment,
+        caption: Option<&str>,
+        retry_of: Option<&str>,
+        progress: impl Fn(u64),
+        cancel: impl Fn() -> bool,
+        slot: Option<UploadSlot<'_>>,
+    ) -> Result<crate::send::SendOutcome, CoreError> {
         let session = self.session()?;
         let clock = self.inner.clock.clone();
         let now_ms = move || clock.now_ms();
@@ -2822,14 +2840,15 @@ where
                 }
             }
         };
-        Ok(self.finish_attachment_send(&session, sent, att).await)
+        Ok(self.finish_attachment_send(&session, sent, att, slot).await)
     }
 
     /// [`Self::send_attachment`] for the JS API: at most one upload per
     /// conversation (a second one while it runs fails with
     /// [`ERR_UPLOAD_IN_PROGRESS`] before anything is checked, encrypted or
-    /// stored), cancelled by [`Self::cancel_attachment_send`] of that
-    /// conversation. `progress(sent, total)`: encrypted bytes sent of the
+    /// stored; the conversation is free again once the send is committed,
+    /// before the own copy is kept), cancelled by
+    /// [`Self::cancel_attachment_send`] of that conversation. `progress(sent, total)`: encrypted bytes sent of the
     /// blob's exact length (as [`Self::send_attachment`]). Resolves with the JSON of
     /// [`Self::send_text`] (`notDelivered` a count for a group, `null`
     /// for a direct conversation); errors as [`Self::send_attachment`]
@@ -2849,18 +2868,19 @@ where
             .map(crate::attachment::encrypted_len)
             .unwrap_or(u64::MAX);
         let cancelled = slot.cancelled.clone();
+        // The slot is freed once the send is committed, before the own copy
+        // is kept (or with the error).
         let out = self
-            .send_attachment(
+            .send_attachment_in(
                 conv_id,
                 att,
                 caption,
                 retry_of,
                 |sent| progress(sent, total),
                 move || cancelled.get(),
+                Some(slot),
             )
-            .await;
-        drop(slot);
-        let out = out?;
+            .await?;
         let not_delivered = conv_id
             .starts_with("g:")
             .then_some(out.message.not_delivered.len());
@@ -2888,16 +2908,19 @@ where
         UploadSlot::take(&self.inner.upload_slots, key)
     }
 
-    /// After a delivered attachment send: commit and emit, then keep the
-    /// own copy (uploaded bytes) or mark the message `not_kept`.
+    /// After a delivered attachment send: commit and emit, free the upload
+    /// `slot`, then keep the own copy (uploaded bytes) or mark the message
+    /// `not_kept`.
     async fn finish_attachment_send(
         &self,
         session: &Session<B>,
         sent: crate::send::attachment::AttachmentSend,
         att: OutgoingAttachment,
+        slot: Option<UploadSlot<'_>>,
     ) -> crate::send::SendOutcome {
         let mut out = sent.outcome;
         self.commit_and_emit(session, &mut out).await;
+        drop(slot);
         let delivered = out.persist_error.is_none()
             && out.message.status == MessageStatus::Sent
             && out.message.attachments.len() == 1;
@@ -2930,7 +2953,7 @@ where
         att: OutgoingAttachment,
     ) -> crate::send::SendOutcome {
         let session = self.session().unwrap();
-        self.finish_attachment_send(&session, sent, att).await
+        self.finish_attachment_send(&session, sent, att, None).await
     }
 
     /// Mark the message of `out` not kept for `reason`, commit, emit its
