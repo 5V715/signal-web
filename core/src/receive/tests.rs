@@ -345,7 +345,7 @@ fn text_message_creates_conversation_and_message() {
             expires_in_ms: None,
             expires_at: None,
             not_delivered: vec![],
-            not_kept: false,
+            not_kept: None,
         };
         assert_eq!(m[0], MessageView::from(&expected));
         let conv = Conversation {
@@ -473,7 +473,7 @@ fn sync_sent_is_stored_outgoing() {
             expires_in_ms: None,
             expires_at: None,
             not_delivered: vec![],
-            not_kept: false,
+            not_kept: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         let conv = us.conversation(&bob).await.unwrap();
@@ -1199,7 +1199,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 expires_in_ms: None,
                 expires_at: None,
                 not_delivered: vec![],
-                not_kept: false,
+                not_kept: None,
             };
             put_message(&us.store, &m).await.unwrap();
             us.store.put("msgidx", &m.id, &b.aci()).await.unwrap();
@@ -1349,7 +1349,7 @@ fn attachment_only_message_is_stored() {
             expires_in_ms: None,
             expires_at: None,
             not_delivered: vec![],
-            not_kept: false,
+            not_kept: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&a.aci()).await, vec![expected]);
@@ -1582,7 +1582,7 @@ fn sent_sync_keeps_attachments() {
             expires_in_ms: None,
             expires_at: None,
             not_delivered: vec![],
-            not_kept: false,
+            not_kept: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&bob).await, vec![expected]);

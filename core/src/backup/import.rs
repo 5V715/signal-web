@@ -796,7 +796,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             expires_in_ms,
             expires_at,
             not_delivered: vec![],
-            not_kept: false,
+            not_kept: None,
         };
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);

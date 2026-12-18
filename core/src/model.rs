@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V4`: the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (bool) | `V3` (`not_kept` false), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V4`: the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error) | `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V2`: + `state` ([`StoredGroupState`], the fetched group state, or none) | `V1` (`state: None`: a group without fetched state) |
@@ -401,13 +401,12 @@ pub struct Message {
     /// skipped by `Message`'s `Deserialize`, the `V3` record appends it.
     #[serde(skip)]
     pub not_delivered: Vec<Aci>,
-    /// Outgoing attachment messages: our own copy of the attachment was
-    /// not kept because the kept media cap was reached (C3: nothing is
-    /// evicted; the UI says "Not kept on this device (storage full)").
-    /// False otherwise (and for records older than `V4`). Not part of the
-    /// `V2` layout: the `V4` record appends it.
+    /// Outgoing attachment messages: why our own copy of the attachment
+    /// is not kept ([`NotKept`]); `None` otherwise (and for records older
+    /// than `V4`). Not part of the `V2` layout: the `V4` record appends it
+    /// as a reason byte.
     #[serde(skip)]
-    pub not_kept: bool,
+    pub not_kept: Option<NotKept>,
 }
 
 /// What the UI sees of an attachment: preview metadata, no key, digest or
@@ -454,10 +453,11 @@ pub struct MessageView {
     /// of the JSON when empty. `Debug` shows only the count.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_delivered_names: Vec<String>,
-    /// Our own copy of a sent attachment was not kept (kept media cap,
-    /// [`Message::not_kept`]); left out of the JSON when false.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub not_kept: bool,
+    /// Why our own copy of a sent attachment is not kept
+    /// ([`Message::not_kept`]: `"full"` or `"noCopy"`); left out of the
+    /// JSON when it is kept or there is none to keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_kept: Option<NotKept>,
 }
 
 /// Most not-delivered member names a [`MessageView`] carries; the UI shows
@@ -468,8 +468,37 @@ fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
 
-fn is_false(b: &bool) -> bool {
-    !*b
+/// Why the own copy of a sent attachment is not kept on this device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NotKept {
+    /// The kept media cap was reached (C3: nothing is evicted). The UI
+    /// says "Not kept on this device (storage full)".
+    Full,
+    /// No local copy: a group retry resent the stored pointer without the
+    /// bytes, or the keep failed for another reason.
+    NoCopy,
+}
+
+impl NotKept {
+    /// The `V4` reason byte (0 = kept, or nothing to keep).
+    fn to_byte(r: Option<Self>) -> u8 {
+        match r {
+            None => 0,
+            Some(Self::Full) => 1,
+            Some(Self::NoCopy) => 2,
+        }
+    }
+
+    /// The reason of a `V4` byte; any other value is `Err`.
+    fn from_byte(b: u8) -> Result<Option<Self>, ()> {
+        match b {
+            0 => Ok(None),
+            1 => Ok(Some(Self::Full)),
+            2 => Ok(Some(Self::NoCopy)),
+            _ => Err(()),
+        }
+    }
 }
 
 impl From<&Message> for MessageView {
@@ -1093,7 +1122,7 @@ mod v1 {
                 expires_in_ms: None,
                 expires_at: None,
                 not_delivered: vec![],
-                not_kept: false,
+                not_kept: None,
             }
         }
     }
@@ -1142,7 +1171,11 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     encode_tagged(
         "message",
         V4,
-        &(persist::MessageV2::from(m), not_delivered, m.not_kept),
+        &(
+            persist::MessageV2::from(m),
+            not_delivered,
+            NotKept::to_byte(m.not_kept),
+        ),
     )
 }
 
@@ -1160,12 +1193,13 @@ impl MessageRecord {
         match record_layout(bytes) {
             Layout::Version(V4) => {
                 let (mut m, nd, not_kept) =
-                    exact::<(Message, Vec<[u8; 16]>, bool)>(WHAT, &bytes[1..])?;
+                    exact::<(Message, Vec<[u8; 16]>, u8)>(WHAT, &bytes[1..])?;
                 if nd.len() > MAX_LIST_ENTRIES {
                     return Err(record_err(WHAT, "too many entries"));
                 }
                 m.not_delivered = nd.into_iter().map(Aci::from_uuid_bytes).collect();
-                m.not_kept = not_kept;
+                m.not_kept = NotKept::from_byte(not_kept)
+                    .map_err(|()| record_err(WHAT, "bad not-kept reason"))?;
                 Ok(Self::V4(m))
             }
             Layout::Version(V3) => {
@@ -1195,7 +1229,7 @@ impl MessageRecord {
                     expires_in_ms: None,
                     expires_at: None,
                     not_delivered: vec![],
-                    not_kept: false,
+                    not_kept: None,
                 })
             }),
         }
@@ -2124,7 +2158,7 @@ mod tests {
             expires_in_ms: None,
             expires_at: None,
             not_delivered: vec![],
-            not_kept: false,
+            not_kept: None,
         }
     }
 
@@ -2222,7 +2256,7 @@ mod tests {
             expires_in_ms: None,
             expires_at: None,
             not_delivered: vec![aci, aci],
-            not_kept: false,
+            not_kept: None,
         };
         let mut v = MessageView::from(&m);
         assert_eq!(v.not_delivered, 2);
@@ -2262,7 +2296,7 @@ mod tests {
             expires_in_ms: None,
             expires_at: None,
             not_delivered: vec![],
-            not_kept: false,
+            not_kept: None,
         };
         assert_eq!(
             j(&Event::MessageAdded {
@@ -2604,7 +2638,7 @@ mod tests {
         );
 
         // V3 = the V2 payload + the list (still decoded, `not_kept`
-        // false).
+        // none).
         let a = Aci::from_uuid_bytes([0xa1; 16]);
         let b = Aci::from_uuid_bytes([0xb2; 16]);
         m.not_delivered = vec![a, b];
@@ -2627,15 +2661,24 @@ mod tests {
             MessageRecord::decode(&v4).unwrap(),
             MessageRecord::V4(m.clone())
         );
-        m.not_kept = true;
-        let kept_flag = encode_message(&m).unwrap();
-        assert_eq!(*kept_flag.last().unwrap(), 1);
-        assert_eq!(decode_message(&kept_flag).unwrap(), m);
-        let mut bad = kept_flag.to_vec();
-        *bad.last_mut().unwrap() = 2;
-        assert!(decode_message(&bad).is_err(), "strict bool");
-        assert!(format!("{m:?}").contains("not_kept: true"));
-        m.not_kept = false;
+        assert_eq!(*v4.last().unwrap(), 0);
+        for (reason, byte, json) in [(NotKept::Full, 1, "full"), (NotKept::NoCopy, 2, "noCopy")] {
+            m.not_kept = Some(reason);
+            let b = encode_message(&m).unwrap();
+            assert_eq!(*b.last().unwrap(), byte);
+            assert_eq!(decode_message(&b).unwrap(), m);
+            let view = serde_json::to_value(MessageView::from(&m)).unwrap();
+            assert_eq!(view["notKept"], json);
+            let mut bad = b.to_vec();
+            for wrong in [3u8, 0x80, 0xff] {
+                *bad.last_mut().unwrap() = wrong;
+                assert!(decode_message(&bad).is_err(), "strict reason {wrong}");
+            }
+        }
+        assert!(format!("{m:?}").contains("not_kept: Some(NoCopy)"));
+        m.not_kept = None;
+        let view = serde_json::to_value(MessageView::from(&m)).unwrap();
+        assert!(view.get("notKept").is_none());
         let v3 = v4;
         let mut cut = v3.to_vec();
         cut.pop();
@@ -2657,8 +2700,7 @@ mod tests {
         let big =
             encode_tagged("message", V3, &(persist::MessageV2::from(&m), over.clone())).unwrap();
         assert!(decode_message(&big).is_err());
-        let big =
-            encode_tagged("message", V4, &(persist::MessageV2::from(&m), over, false)).unwrap();
+        let big = encode_tagged("message", V4, &(persist::MessageV2::from(&m), over, 0u8)).unwrap();
         assert!(decode_message(&big).is_err());
         m.not_delivered = vec![a; MAX_LIST_ENTRIES];
         assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
@@ -2903,7 +2945,7 @@ mod tests {
                 expires_in_ms: None,
                 expires_at: None,
                 not_delivered: vec![],
-                not_kept: false,
+                not_kept: None,
             }
         );
 
@@ -2970,9 +3012,9 @@ mod tests {
         // writes what `Message`'s Deserialize reads) + an empty list +
         // `not_kept`.
         assert_eq!(
-            exact::<(Message, Vec<[u8; 16]>, bool)>("message", &bytes[1..]).unwrap(),
-            (m.clone(), vec![], false),
-            "payload is a plain Message, the list and the flag"
+            exact::<(Message, Vec<[u8; 16]>, u8)>("message", &bytes[1..]).unwrap(),
+            (m.clone(), vec![], 0),
+            "payload is a plain Message, the list and the reason byte"
         );
 
         let c = Conversation {

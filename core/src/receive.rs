@@ -1043,13 +1043,14 @@ impl<B: KvBackend + Clone> Receiver<B> {
         Ok((message, vec![event]))
     }
 
-    /// Mark the stored outgoing message `id` of `conv_id` `not_kept` (its
-    /// own copy was over the kept media cap). Buffered; commit to make it
+    /// Mark the stored outgoing message `id` of `conv_id` not kept for
+    /// `reason` (its own copy is not in the vault). Buffered; commit to make it
     /// durable. The updated message and its `MessageUpdated` event.
     pub(crate) async fn set_not_kept(
         &self,
         conv_id: &str,
         id: &str,
+        reason: crate::model::NotKept,
     ) -> Result<(Message, Vec<Event>), CoreError> {
         let _p = self.persist_lock.lock().await;
         if self.wiped.get() {
@@ -1059,7 +1060,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             .await?
             .filter(|m| m.outgoing)
             .ok_or_else(|| CoreError::Storage("message not found".into()))?;
-        msg.not_kept = true;
+        msg.not_kept = Some(reason);
         put_message(&self.store, &msg).await?;
         let event = Event::MessageUpdated {
             message: message_view(&self.store, &msg).await?,
@@ -1552,7 +1553,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             expires_in_ms: timer_ms(&dm),
             expires_at: None,
             not_delivered: vec![],
-            not_kept: false,
+            not_kept: None,
         };
         self.store_message(&target, message, dm.expire_timer_version.unwrap_or(0))
             .await
@@ -1685,7 +1686,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             expires_in_ms,
             expires_at: expires_in_ms.zip(start).map(|(t, s)| s.saturating_add(t)),
             not_delivered: vec![],
-            not_kept: false,
+            not_kept: None,
         };
         let version = dm.expire_timer_version.unwrap_or(0);
         self.store_message(&target, message, version).await

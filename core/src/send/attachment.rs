@@ -230,6 +230,17 @@ pub(crate) fn wipe_pointer(p: &mut sp::AttachmentPointer) {
     }
 }
 
+/// `conv_id` as the send paths store it: a group id as given, a contact's
+/// service id in its canonical form (`bad conversation id` if it is none).
+fn normalized_conv(conv_id: &str) -> Result<String, CoreError> {
+    if conv_id.starts_with("g:") {
+        return Ok(conv_id.to_owned());
+    }
+    ServiceId::parse_from_service_id_string(conv_id)
+        .map(|s| s.service_id_string())
+        .ok_or_else(|| perr("bad conversation id"))
+}
+
 /// A message id (of a conversation) with a retry in progress; removed
 /// from the set when dropped.
 struct RetryGuard<'a> {
@@ -294,15 +305,17 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         retry_of: Option<&str>,
         up: &UploadCtx<'_>,
     ) -> Result<AttachmentSend, SendFailure> {
-        // One retry of a message at a time (in memory, this session).
+        let conv = normalized_conv(conv_id)?;
+        // One retry of a message at a time (in memory, this session),
+        // keyed by the conversation id as the send path spells it.
         let _retrying = match retry_of {
             Some(id) => Some(
-                RetryGuard::take(&self.retries_in_progress, conv_id, id)
+                RetryGuard::take(&self.retries_in_progress, &conv, id)
                     .ok_or_else(|| perr("retry in progress"))?,
             ),
             None => None,
         };
-        self.send_attachment_unguarded(conv_id, att, caption, retry_of, up)
+        self.send_attachment_unguarded(&conv, att, caption, retry_of, up)
             .await
     }
 
@@ -319,13 +332,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Err(perr("message body too long").into());
         }
         let is_group = conv_id.starts_with("g:");
-        let conv = if is_group {
-            conv_id.to_owned()
-        } else {
-            ServiceId::parse_from_service_id_string(conv_id)
-                .ok_or_else(|| perr("bad conversation id"))?
-                .service_id_string()
-        };
+        let conv = normalized_conv(conv_id)?;
         let retry = match retry_of {
             Some(id) => Some(self.own_outgoing(&conv, id).await?),
             None => None,
@@ -512,7 +519,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             expires_in_ms: timer.map(|t| u64::from(t) * 1000),
             expires_at: None,
             not_delivered: vec![],
-            not_kept: false,
+            not_kept: None,
         };
         if let Some(at) = self.server_time.fresh_now_ms(now_ms) {
             expiry::start_timer(&mut message, at);

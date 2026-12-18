@@ -1586,7 +1586,7 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         expires_in_ms: None,
         expires_at: None,
         not_delivered: vec![],
-        not_kept: false,
+        not_kept: None,
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
     crate::receive::put_message(&store, &m).await.unwrap();
@@ -4192,7 +4192,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
         expires_in_ms: Some(60_000),
         expires_at: Some(expires_at),
         not_delivered: vec![],
-        not_kept: false,
+        not_kept: None,
     };
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -4354,7 +4354,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
             expires_in_ms: Some(60_000),
             expires_at: None,
             not_delivered: vec![],
-            not_kept: false,
+            not_kept: None,
         })
         .collect();
     msgs.push(Message {
@@ -4370,7 +4370,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
         expires_in_ms: None,
         expires_at: None,
         not_delivered: vec![],
-        not_kept: false,
+        not_kept: None,
     });
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -7234,7 +7234,7 @@ fn retry_group_send_nothing_to_retry() {
 
 // ---- Group composer state and not-delivered names (UI views) ----
 
-use crate::model::{Conversation, ConversationKind, MessageStatus};
+use crate::model::{Conversation, ConversationKind, MessageStatus, NotKept};
 
 fn group_conv(id: &str) -> Conversation {
     Conversation {
@@ -7386,7 +7386,7 @@ fn messages_show_not_delivered_names_never_ids() {
         expires_in_ms: None,
         expires_at: None,
         not_delivered: not_delivered.clone(),
-        not_kept: false,
+        not_kept: None,
     };
     pool.run_until(async {
         let mut c = crate::model::ContactNames::default();
@@ -7505,7 +7505,7 @@ fn kept_copy_stored() {
         .unwrap();
     assert_eq!(out.message.status, MessageStatus::Sent);
     assert!(out.persist_error.is_none());
-    assert!(!out.message.not_kept);
+    assert_eq!(out.message.not_kept, None);
     assert_eq!(out.message.body, "mine");
     // The CDN got the encrypted file; the stored pointer opens it.
     let r = out.message.attachments[0].clone();
@@ -7582,13 +7582,13 @@ fn over_cap_sets_not_kept_and_evicts_nothing() {
         ))
         .unwrap();
     assert_eq!(out.message.status, MessageStatus::Sent);
-    assert!(out.message.not_kept);
+    assert_eq!(out.message.not_kept, Some(NotKept::Full));
     let store = client.store().unwrap();
     let stored = pool
         .run_until(crate::receive::get_message(&store, &me, &out.message.id))
         .unwrap()
         .unwrap();
-    assert!(stored.not_kept);
+    assert_eq!(stored.not_kept, Some(NotKept::Full));
     let new_id = crate::kept::attachment_id(&out.message.id, 0);
     assert!(
         pool.run_until(crate::kept::get_index(&store, &new_id))
@@ -7617,11 +7617,11 @@ fn over_cap_sets_not_kept_and_evicts_nothing() {
 
     let msgs: Value =
         serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
-    assert_eq!(msgs[0]["notKept"], true);
+    assert_eq!(msgs[0]["notKept"], "full");
     assert_eq!(msgs[0]["attachments"][0]["kept"], false);
     assert!(events.borrow().iter().any(|e| e["type"] == "messageUpdated"
         && e["message"]["id"] == out.message.id.as_str()
-        && e["message"]["notKept"] == true));
+        && e["message"]["notKept"] == "full"));
 }
 
 #[test]
@@ -7733,7 +7733,7 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
         expires_in_ms: None,
         expires_at: None,
         not_delivered: vec![],
-        not_kept: false,
+        not_kept: None,
     };
     pool.run_until(async {
         store.put("msgidx", &m.id, &conv).await.unwrap();
@@ -7749,12 +7749,12 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
         uploaded: false,
     };
     let out = pool.run_until(client.finish_attachment_send_for_test(sent, outgoing(vec![1, 2, 3])));
-    assert!(out.message.not_kept);
+    assert_eq!(out.message.not_kept, Some(NotKept::NoCopy));
     let stored = pool
         .run_until(crate::receive::get_message(&store, &conv, &m.id))
         .unwrap()
         .unwrap();
-    assert!(stored.not_kept);
+    assert_eq!(stored.not_kept, Some(NotKept::NoCopy));
     // The given bytes were not kept.
     let aid = crate::kept::attachment_id(&m.id, 0);
     assert!(
@@ -7766,7 +7766,7 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
         events
             .borrow()
             .iter()
-            .any(|e| e["type"] == "messageUpdated" && e["message"]["notKept"] == true)
+            .any(|e| e["type"] == "messageUpdated" && e["message"]["notKept"] == "noCopy")
     );
 
     // Already kept at the first send: left alone.
@@ -7802,5 +7802,5 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
         uploaded: false,
     };
     let out = pool.run_until(client.finish_attachment_send_for_test(sent, outgoing(vec![1])));
-    assert!(!out.message.not_kept);
+    assert_eq!(out.message.not_kept, None);
 }

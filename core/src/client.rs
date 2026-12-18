@@ -227,8 +227,8 @@ use crate::kept::{
 use crate::media::{self, BackfillProgress, BulkCursor, BulkJob, BulkProgress, MediaBacklog};
 use crate::model::{
     AttachmentRef, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
-    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, MessageView, ReadSyncEntry, ReadSyncQueue,
-    ThemeMode, ThemeRecord,
+    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, MessageView, NotKept, ReadSyncEntry,
+    ReadSyncQueue, ThemeMode, ThemeRecord,
 };
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
 use crate::receive::{
@@ -2627,8 +2627,8 @@ where
     /// a successful send of uploaded bytes the plaintext is kept as the
     /// message's own copy (kept media `<msg id>.0`, emitting
     /// `MessageUpdated`); over the kept media cap it is not kept and the
-    /// message is marked `not_kept` (C3: nothing is evicted). A failed keep
-    /// for any other reason only leaves it not kept. The returned outcome
+    /// message is marked not kept, `full` (C3: nothing is evicted). A failed
+    /// keep for any other reason marks it `noCopy`. The returned outcome
     /// carries the message as stored last. Errors: as the send paths; a
     /// failure after the checks stores the message `Failed` (committed)
     /// before the error is returned.
@@ -2699,7 +2699,7 @@ where
             && out.message.attachments.len() == 1;
         if delivered && sent.uploaded {
             self.keep_own_copy(session, &mut out, att).await;
-        } else if delivered && !out.message.not_kept {
+        } else if delivered && out.message.not_kept.is_none() {
             // A group retry from the stored pointer (no bytes here): if
             // no own copy was kept at the first send (nobody got it
             // then), say so instead of leaving it silently unkept.
@@ -2711,7 +2711,7 @@ where
                 Err(_) => true,
             };
             if !kept {
-                self.mark_not_kept(session, &mut out).await;
+                self.mark_not_kept(session, &mut out, NotKept::NoCopy).await;
             }
         }
         out
@@ -2729,11 +2729,17 @@ where
         self.finish_attachment_send(&session, sent, att).await
     }
 
-    /// Mark the message of `out` `not_kept`, commit, emit its update.
-    async fn mark_not_kept(&self, session: &Session<B>, out: &mut crate::send::SendOutcome) {
+    /// Mark the message of `out` not kept for `reason`, commit, emit its
+    /// update.
+    async fn mark_not_kept(
+        &self,
+        session: &Session<B>,
+        out: &mut crate::send::SendOutcome,
+        reason: NotKept,
+    ) {
         let marked = session
             .receiver
-            .set_not_kept(&out.message.conv_id, &out.message.id)
+            .set_not_kept(&out.message.conv_id, &out.message.id, reason)
             .await;
         let Ok((message, events)) = marked else {
             return;
@@ -2771,8 +2777,13 @@ where
             .keep_given(&msg_id, 0, &share.signal, given)
             .await;
         drop(share);
-        if matches!(r, Err(KeepFailure::CapReached)) {
-            self.mark_not_kept(session, out).await;
+        match r {
+            Ok(()) => {}
+            Err(KeepFailure::CapReached) => {
+                self.mark_not_kept(session, out, NotKept::Full).await;
+            }
+            // Any other failed keep: no local copy (never "storage full").
+            Err(_) => self.mark_not_kept(session, out, NotKept::NoCopy).await,
         }
     }
 

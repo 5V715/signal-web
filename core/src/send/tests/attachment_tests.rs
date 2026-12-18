@@ -399,7 +399,7 @@ fn cancel_mid_upload_stores_failed_no_kept() {
         assert_eq!(m.attachments[0].key, [0; 64]);
         assert_eq!(m.attachments[0].content_type, "image/png");
         assert_eq!(m.attachments[0].size, 700_000);
-        assert!(!m.not_kept);
+        assert_eq!(m.not_kept, None);
         // No plaintext anywhere in the vault: nothing kept.
         for ns in [crate::kept::NS_KEPT, crate::kept::NS_KEPT_INDEX] {
             assert!(us.store.list_with(ns, |_| Ok(())).await.unwrap().is_empty());
@@ -1005,4 +1005,67 @@ fn pointer_wipe_covers_key_digest_and_cdn_key() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn retry_guard_uses_normalized_conversation_id() {
+    let mut pool = LocalPool::new();
+    let us = pool.run_until(us_ahead());
+    let up = CdnUp::new(&pool, us.sender.receiver.clone());
+    let bob = bob_name();
+    let bob_upper = bob.to_uppercase();
+    assert_ne!(bob, bob_upper);
+    pool.run_until(async {
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        up.cdn.borrow_mut().fail_next_body = Some(404);
+        let a = att(png(800), None, 1, 1);
+        send_with(&us.sender, &up, &bob, &a, None, None, NOW, &|| false)
+            .await
+            .unwrap_err();
+        let id = crate::receive::list_messages(&us.store, &bob)
+            .await
+            .unwrap()[0]
+            .id
+            .clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let gated = GatedUp {
+            gate: RefCell::new(Some(rx)),
+            calls: Cell::new(0),
+        };
+        let first = send_with(
+            &us.sender,
+            &gated,
+            &bob,
+            &a,
+            None,
+            Some(&id),
+            NOW + 1,
+            &|| false,
+        );
+        // The same conversation spelled differently is the same retry.
+        let second = async {
+            let r = send_with(
+                &us.sender,
+                &gated,
+                &bob_upper,
+                &a,
+                None,
+                Some(&id),
+                NOW + 2,
+                &|| false,
+            )
+            .await;
+            let _ = tx.send(());
+            r
+        };
+        let (first, second) = futures::join!(first, second);
+        let e = second.unwrap_err();
+        assert!(
+            matches!(&e, CoreError::Protocol(m) if m == "retry in progress"),
+            "{e:?}"
+        );
+        assert_eq!(gated.calls.get(), 1);
+        assert_eq!(first.unwrap().outcome.message.status, MessageStatus::Sent);
+        assert!(us.sender.retries_in_progress.borrow().is_empty());
+    });
 }
