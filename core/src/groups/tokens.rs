@@ -16,7 +16,12 @@
 //! Errors are fixed strings: no ids, keys, endorsements or tokens. Only the
 //! recipients' endorsements are deserialized; the derived group secret
 //! params live only for the call, and the token is returned in a
-//! [`Zeroizing`] buffer.
+//! [`GroupSendTokenBytes`] ([`Zeroizing`] buffer, redacted `Debug`).
+//!
+//! zkgroup's `Copy` types (`GroupMasterKey`, `GroupSecretParams`, the
+//! endorsements and tokens) do not implement `Zeroize`, so their stack
+//! copies cannot be wiped; their lifetimes are kept to this call. Tokens
+//! are short-lived bearer values (valid until the endorsements expire).
 
 use std::collections::HashSet;
 
@@ -27,6 +32,24 @@ use zkgroup::groups::{GroupMasterKey, GroupSecretParams, GroupSendEndorsement};
 
 use super::state::Endorsements;
 use crate::CoreError;
+
+/// A serialized `GroupSendFullToken`: a bearer credential, wiped on drop,
+/// never printed (no `Display`, no `Serialize`, redacted `Debug`).
+pub(crate) struct GroupSendTokenBytes(Zeroizing<Vec<u8>>);
+
+impl GroupSendTokenBytes {
+    /// The serialized token, for the `Group-Send-Token` header.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for GroupSendTokenBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GroupSendTokenBytes(<redacted>)")
+    }
+}
 
 /// Endorsements must outlive server time by more than this (seconds).
 const MIN_REMAINING_SECS: u64 = 3600;
@@ -46,7 +69,7 @@ pub(crate) fn full_token(
     endorsements: &Endorsements,
     recipients: &[Aci],
     now_secs: u64,
-) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+) -> Result<GroupSendTokenBytes, CoreError> {
     if endorsements.expiration_secs <= now_secs.saturating_add(MIN_REMAINING_SECS) {
         return Err(unavailable());
     }
@@ -74,7 +97,9 @@ pub(crate) fn full_token(
         combined.to_token(params)
     };
     let full = token.into_full_token(Timestamp::from_epoch_seconds(endorsements.expiration_secs));
-    Ok(Zeroizing::new(zkgroup::serialize(&full)))
+    Ok(GroupSendTokenBytes(Zeroizing::new(zkgroup::serialize(
+        &full,
+    ))))
 }
 
 /// [`full_token`] for one member (a per-member sealed send).
@@ -84,7 +109,7 @@ pub(crate) fn member_token(
     endorsements: &Endorsements,
     member: Aci,
     now_secs: u64,
-) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+) -> Result<GroupSendTokenBytes, CoreError> {
     full_token(master_key, endorsements, &[member], now_secs)
 }
 
@@ -156,8 +181,8 @@ mod tests {
         }
     }
 
-    fn verifies(token: &[u8], ids: &[Aci], key: &GroupSendDerivedKeyPair) -> bool {
-        let t: GroupSendFullToken = zkgroup::deserialize(token).expect("token");
+    fn verifies(token: &GroupSendTokenBytes, ids: &[Aci], key: &GroupSendDerivedKeyPair) -> bool {
+        let t: GroupSendFullToken = zkgroup::deserialize(token.as_bytes()).expect("token");
         t.verify(
             ids.iter().map(|&a| ServiceId::from(a)),
             Timestamp::from_epoch_seconds(NOW),
@@ -266,7 +291,7 @@ mod tests {
                     assert!(!text.contains(&id.service_id_string()), "{text}");
                 }
                 assert!(!text.contains(&hex(&f.master_key)), "{text}");
-                assert!(!text.contains(&hex(&token)), "{text}");
+                assert!(!text.contains(&hex(token.as_bytes())), "{text}");
                 assert!(!text.contains(&hex(&endorsement)), "{text}");
                 assert!(
                     !text.contains(&format!("{:?}", &f.master_key[..4])),
@@ -279,5 +304,19 @@ mod tests {
         for id in &f.others {
             assert!(!dbg.contains(&uuid::Uuid::from(*id).to_string()), "{dbg}");
         }
+    }
+
+    #[test]
+    fn token_debug_shows_no_bytes() {
+        let f = fixture(2);
+        let token = full_token(&f.master_key, &f.endorsements, &f.others, NOW).expect("token");
+        let dbg = format!("{token:?}");
+        assert_eq!(dbg, "GroupSendTokenBytes(<redacted>)");
+        assert!(
+            !dbg.contains(&format!("{:?}", &token.as_bytes()[..4])),
+            "{dbg}"
+        );
+        let wrapped = format!("{:?}", Ok::<_, CoreError>(&token));
+        assert_eq!(wrapped, "Ok(GroupSendTokenBytes(<redacted>))");
     }
 }
