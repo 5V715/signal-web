@@ -157,7 +157,10 @@ pub(super) async fn send_with(
         cancel,
         now_ms: &now_ms,
     };
-    sender.send_attachment(conv, a, caption, retry, &ctx).await
+    sender
+        .send_attachment(conv, a, caption, retry, &ctx)
+        .await
+        .map_err(|f| f.error)
 }
 
 /// [`sealed_us_with`] whose server time runs [`SERVER_AHEAD`] ahead.
@@ -376,7 +379,8 @@ fn cancel_mid_upload_stores_failed_no_kept() {
             .sender
             .send_attachment(&bob, &a, Some("never"), None, &ctx)
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .error;
         assert!(crate::upload::is_cancelled(&e), "{e:?}");
         assert!(!up.cdn.borrow().complete);
         // Nothing sent, to anybody.
@@ -810,4 +814,195 @@ fn bad_input_is_refused_before_anything() {
         assert_eq!(up.calls.get(), 0);
         assert!(us.server.form_gets.borrow().is_empty());
     });
+}
+
+#[test]
+fn identity_change_after_upload_stores_failed_for_retry() {
+    let mut pool = LocalPool::new();
+    let us = pool.run_until(us_ahead());
+    let up = CdnUp::new(&pool, us.sender.receiver.clone());
+    let bob = bob_name();
+    pool.run_until(async {
+        // No profile key: identified, and we know another identity key.
+        add_bob(&us, &bob, &[1], None).await;
+        let other = IdentityKeyPair::generate(&mut SystemRng);
+        let mut stores = us.stores.clone();
+        let addr = ProtocolAddress::new(bob.clone(), DeviceId::try_from(1u32).unwrap());
+        stores
+            .save_identity(&addr, other.identity_key())
+            .await
+            .unwrap();
+        let a = att(png(1500), None, 2, 2);
+        let now_ms = || NOW;
+        let progress = |_n: u64| {};
+        let ctx = UploadCtx {
+            uploader: &up,
+            progress: &progress,
+            cancel: &|| false,
+            now_ms: &now_ms,
+        };
+        let f = us
+            .sender
+            .send_attachment(&bob, &a, Some("hi"), None, &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&f.error, CoreError::Protocol(m) if m == "identity changed"),
+            "{f:?}"
+        );
+        assert!(f.recorded);
+        assert!(matches!(&f.events[..], [Event::MessageAdded { .. }, ..]));
+        assert_eq!(up.calls.get(), 1);
+        assert!(auth_puts_to(&us, &bob).is_empty(), "nothing sent");
+        let msgs = crate::receive::list_messages(&us.store, &bob)
+            .await
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        let m = &msgs[0];
+        assert_eq!(m.status, MessageStatus::Failed);
+        assert!(m.attachments[0].is_unavailable());
+        assert_eq!(m.attachments[0].key, [0; 64]);
+        // Once the new identity is accepted, a retry sends the same file.
+        stores
+            .save_identity(
+                &addr,
+                us.server.remotes.borrow()[&bob].identity.identity_key(),
+            )
+            .await
+            .unwrap();
+        let out = send_with(
+            &us.sender,
+            &up,
+            &bob,
+            &a,
+            Some("hi"),
+            Some(&m.id),
+            NOW + 5,
+            &|| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.outcome.message.id, m.id);
+        assert_eq!(out.outcome.message.status, MessageStatus::Sent);
+    });
+}
+
+/// An uploader that waits for a signal before it accepts the blob.
+struct GatedUp {
+    gate: RefCell<Option<futures::channel::oneshot::Receiver<()>>>,
+    calls: Cell<usize>,
+}
+
+#[async_trait(?Send)]
+impl Uploader for GatedUp {
+    async fn upload(
+        &self,
+        _form: &UploadForm,
+        _ciphertext: &[u8],
+        _progress: &dyn Fn(u64),
+        _cancel: &dyn Fn() -> bool,
+    ) -> Result<(), CoreError> {
+        self.calls.set(self.calls.get() + 1);
+        let gate = self.gate.borrow_mut().take();
+        if let Some(g) = gate {
+            let _ = g.await;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn concurrent_retry_of_one_message_is_refused() {
+    let mut pool = LocalPool::new();
+    let us = pool.run_until(us_ahead());
+    let up = CdnUp::new(&pool, us.sender.receiver.clone());
+    let bob = bob_name();
+    pool.run_until(async {
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        up.cdn.borrow_mut().fail_next_body = Some(404);
+        let a = att(png(800), None, 1, 1);
+        send_with(&us.sender, &up, &bob, &a, None, None, NOW, &|| false)
+            .await
+            .unwrap_err();
+        let id = crate::receive::list_messages(&us.store, &bob)
+            .await
+            .unwrap()[0]
+            .id
+            .clone();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let gated = GatedUp {
+            gate: RefCell::new(Some(rx)),
+            calls: Cell::new(0),
+        };
+        let first = send_with(
+            &us.sender,
+            &gated,
+            &bob,
+            &a,
+            None,
+            Some(&id),
+            NOW + 1,
+            &|| false,
+        );
+        let second = async {
+            let r = send_with(
+                &us.sender,
+                &gated,
+                &bob,
+                &a,
+                None,
+                Some(&id),
+                NOW + 2,
+                &|| false,
+            )
+            .await;
+            let _ = tx.send(());
+            r
+        };
+        let (first, second) = futures::join!(first, second);
+        let e = second.unwrap_err();
+        assert!(
+            matches!(&e, CoreError::Protocol(m) if m == "retry in progress"),
+            "{e:?}"
+        );
+        assert_eq!(gated.calls.get(), 1, "the second never uploaded");
+        assert_eq!(first.unwrap().outcome.message.status, MessageStatus::Sent);
+        // Done: the guard is gone (the message is sent, so nothing to retry).
+        let e = send_with(
+            &us.sender,
+            &gated,
+            &bob,
+            &a,
+            None,
+            Some(&id),
+            NOW + 3,
+            &|| false,
+        )
+        .await
+        .unwrap_err();
+        assert!(not_found_err(&e), "{e:?}");
+        assert!(us.sender.retries_in_progress.borrow().is_empty());
+    });
+}
+
+#[test]
+fn pointer_wipe_covers_key_digest_and_cdn_key() {
+    let mut p = sp::AttachmentPointer {
+        attachment_identifier: Some(sp::attachment_pointer::AttachmentIdentifier::CdnKey(
+            KEY.into(),
+        )),
+        key: Some(vec![7; 64]),
+        digest: Some(vec![8; 32]),
+        ..Default::default()
+    };
+    crate::send::attachment::wipe_pointer(&mut p);
+    assert!(p.key.unwrap().iter().all(|b| *b == 0));
+    assert!(p.digest.unwrap().iter().all(|b| *b == 0));
+    match p.attachment_identifier {
+        Some(sp::attachment_pointer::AttachmentIdentifier::CdnKey(k)) => {
+            assert!(!k.contains(KEY), "cdn key wiped")
+        }
+        other => panic!("{other:?}"),
+    }
 }

@@ -30,9 +30,12 @@
 //!    sync transcript carries the same `DataMessage`, so the same pointer.
 //!
 //! A failure or cancel after the checks and before the send (form, upload,
-//! cancel) stores the message `Failed` with a placeholder attachment (type,
-//! size, name, no CDN locator: it opens as unavailable) and returns the
-//! error; nothing is sent. A failed send stores it `Failed` as the text
+//! cancel), and a send refused before it stored anything (an identity
+//! change, a group refusal that came with the refresh), stores the message
+//! `Failed` with a placeholder attachment (type, size, name, no key, no CDN
+//! locator: it opens as unavailable) and returns the error with its UI
+//! events; nothing is sent. A second retry of a message while one runs is
+//! refused with `retry in progress` before any upload. A failed send stores it `Failed` as the text
 //! paths do. No plaintext is ever stored here (C1): the caller keeps its
 //! own copy after a successful send ([`AttachmentSend::uploaded`]).
 //!
@@ -45,11 +48,11 @@
 //! message's id and timestamp and replaces its record. Anything else is
 //! `nothing to retry`.
 
-use super::{MAX_BODY_BYTES, Requester, SendOutcome, Sender, perr};
+use super::{MAX_BODY_BYTES, Requester, SendFailure, SendOutcome, Sender, perr};
 use crate::CoreError;
 use crate::attachment::{MAX_UPLOAD_CIPHERTEXT_BYTES, encrypt_attachment, fits_upload};
 use crate::expiry;
-use crate::model::{AttachmentRef, Integrity, Message, MessageStatus};
+use crate::model::{AttachmentRef, Event, Integrity, Message, MessageStatus};
 use crate::provision::{SystemRng, proto as sp};
 use crate::receive::APPLICATION_OCTET_STREAM;
 use crate::sniff::{is_visual_media, sniff};
@@ -58,6 +61,8 @@ use crate::upload::{self, UploadForm};
 use async_trait::async_trait;
 use libsignal_core::ServiceId;
 use rand_core09::RngCore;
+use std::cell::RefCell;
+use std::collections::HashSet;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Longest file name sent (bytes, UTF-8).
@@ -210,13 +215,41 @@ pub(crate) fn pointer_of(r: &AttachmentRef) -> sp::AttachmentPointer {
     }
 }
 
-/// Wipe the key and digest of a pointer built here.
-fn wipe_pointer(p: &mut sp::AttachmentPointer) {
+/// Wipe the key, digest and CDN key of a pointer.
+pub(crate) fn wipe_pointer(p: &mut sp::AttachmentPointer) {
     if let Some(k) = p.key.as_mut() {
         k.zeroize();
     }
     if let Some(d) = p.digest.as_mut() {
         d.zeroize();
+    }
+    if let Some(sp::attachment_pointer::AttachmentIdentifier::CdnKey(k)) =
+        p.attachment_identifier.as_mut()
+    {
+        k.zeroize();
+    }
+}
+
+/// A message id (of a conversation) with a retry in progress; removed
+/// from the set when dropped.
+struct RetryGuard<'a> {
+    set: &'a RefCell<HashSet<String>>,
+    key: String,
+}
+
+impl<'a> RetryGuard<'a> {
+    /// `None` when a retry of `id` in `conv` is already running.
+    fn take(set: &'a RefCell<HashSet<String>>, conv: &str, id: &str) -> Option<Self> {
+        let key = format!("{conv}\u{0}{id}");
+        let fresh = set.borrow_mut().insert(key.clone());
+        // Built only when inserted: a dropped guard removes its key.
+        fresh.then(|| Self { set, key })
+    }
+}
+
+impl Drop for RetryGuard<'_> {
+    fn drop(&mut self) {
+        self.set.borrow_mut().remove(&self.key);
     }
 }
 
@@ -260,10 +293,30 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         caption: Option<&str>,
         retry_of: Option<&str>,
         up: &UploadCtx<'_>,
-    ) -> Result<AttachmentSend, CoreError> {
+    ) -> Result<AttachmentSend, SendFailure> {
+        // One retry of a message at a time (in memory, this session).
+        let _retrying = match retry_of {
+            Some(id) => Some(
+                RetryGuard::take(&self.retries_in_progress, conv_id, id)
+                    .ok_or_else(|| perr("retry in progress"))?,
+            ),
+            None => None,
+        };
+        self.send_attachment_unguarded(conv_id, att, caption, retry_of, up)
+            .await
+    }
+
+    async fn send_attachment_unguarded(
+        &self,
+        conv_id: &str,
+        att: &OutgoingAttachment,
+        caption: Option<&str>,
+        retry_of: Option<&str>,
+        up: &UploadCtx<'_>,
+    ) -> Result<AttachmentSend, SendFailure> {
         let caption = caption.unwrap_or_default();
         if caption.len() > MAX_BODY_BYTES {
-            return Err(perr("message body too long"));
+            return Err(perr("message body too long").into());
         }
         let is_group = conv_id.starts_with("g:");
         let conv = if is_group {
@@ -295,14 +348,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             .as_ref()
             .is_some_and(|r| r.status != MessageStatus::Failed || r.attachments.len() != 1)
         {
-            return Err(perr("nothing to retry"));
+            return Err(perr("nothing to retry").into());
         }
         let size = u32::try_from(att.bytes.len())
             .ok()
             .filter(|&n| fits_upload(n))
             .ok_or_else(upload::too_large)?;
         if size == 0 {
-            return Err(perr("empty attachment"));
+            return Err(perr("empty attachment").into());
         }
         if is_group {
             self.group_precheck(&conv).await?;
@@ -318,22 +371,19 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         };
 
         let uploaded = self.encrypt_and_upload(&att.bytes, up).await;
-        let (key, digest, form) = match uploaded {
+        let (key, digest, mut form) = match uploaded {
             Ok(u) => u,
             Err(e) => {
                 let stored = self
                     .store_failed(&conv, caption, &meta, retry.as_ref(), (up.now_ms)())
                     .await;
-                return Err(match stored {
-                    Ok(()) => e,
-                    Err(pe) => super::with_note(e, &format!("also failed to record status: {pe}")),
-                });
+                return Err(SendFailure::recorded(e, stored));
             }
         };
         let now_ms = (up.now_ms)();
         let mut pointer = sp::AttachmentPointer {
             attachment_identifier: Some(sp::attachment_pointer::AttachmentIdentifier::CdnKey(
-                form.key.clone(),
+                std::mem::take(&mut form.key),
             )),
             cdn_number: Some(form.cdn),
             content_type: Some(content_type.to_owned()),
@@ -353,18 +403,31 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         let stored = crate::receive::attachment_ref(&pointer);
         wipe_pointer(&mut pointer);
         let stored = stored.ok_or_else(|| perr("attachment pointer rejected"))?;
-        let outcome = if is_group {
+        let sent = if is_group {
             self.send_group_message(&conv, caption, vec![stored], now_ms, retry.as_ref())
-                .await?
-                .into()
+                .await
+                .map(Into::into)
         } else {
             self.send_direct(&conv, caption, vec![stored], now_ms, retry.as_ref())
-                .await?
+                .await
         };
-        Ok(AttachmentSend {
-            outcome,
-            uploaded: true,
-        })
+        match sent {
+            Ok(outcome) => Ok(AttachmentSend {
+                outcome,
+                uploaded: true,
+            }),
+            Err(f) if f.recorded => Err(f),
+            // Refused or failed before anything was stored (an identity
+            // change, a group refusal that came with the refresh): stored
+            // `Failed` with the placeholder (no key, no locator), so the
+            // user can retry with the same file.
+            Err(f) => {
+                let stored = self
+                    .store_failed(&conv, caption, &meta, retry.as_ref(), (up.now_ms)())
+                    .await;
+                Err(SendFailure::recorded(f.error, stored))
+            }
+        }
     }
 
     /// The stored outgoing message `id` of ours in `conv`, or `nothing to
@@ -417,7 +480,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         meta: &Meta,
         retry: Option<&Message>,
         now_ms: u64,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<Event>, CoreError> {
         let is_group = conv.starts_with("g:");
         let timer = if is_group {
             self.group_timer(conv).await?
@@ -455,12 +518,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             expiry::start_timer(&mut message, at);
         }
         if retry.is_some() {
-            self.receiver.replace_outgoing(message).await?;
+            Ok(self.receiver.replace_outgoing(message).await?.1)
         } else if is_group {
-            self.receiver.persist_outgoing_group(message).await?;
+            self.receiver.persist_outgoing_group(message).await
         } else {
-            self.receiver.persist_outgoing(message).await?;
+            self.receiver.persist_outgoing(message).await
         }
-        Ok(())
     }
 }

@@ -274,7 +274,7 @@ impl Mismatch {
 }
 
 /// Append context to an error without changing its kind.
-fn with_note(e: CoreError, note: &str) -> CoreError {
+pub(crate) fn with_note(e: CoreError, note: &str) -> CoreError {
     match e {
         CoreError::Protocol(m) => CoreError::Protocol(format!("{m}; {note}")),
         CoreError::Network(m) => CoreError::Network(format!("{m}; {note}")),
@@ -377,6 +377,54 @@ pub struct SendOutcome {
     pub persist_error: Option<String>,
 }
 
+/// A failed send (crate-internal paths): the error, the UI events of
+/// storing the message `Failed` (empty when none was stored or storing
+/// failed), and whether a `Failed` record was written or attempted.
+pub(crate) struct SendFailure {
+    pub(crate) error: CoreError,
+    pub(crate) events: Vec<Event>,
+    pub(crate) recorded: bool,
+}
+
+impl From<CoreError> for SendFailure {
+    fn from(error: CoreError) -> Self {
+        Self {
+            error,
+            events: vec![],
+            recorded: false,
+        }
+    }
+}
+
+impl std::fmt::Debug for SendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendFailure")
+            .field("error", &self.error)
+            .field("events", &self.events.len())
+            .field("recorded", &self.recorded)
+            .finish()
+    }
+}
+
+impl SendFailure {
+    /// `error` after storing the message `Failed` gave `stored` (its
+    /// events, or the storage error, noted on `error`).
+    pub(crate) fn recorded(error: CoreError, stored: Result<Vec<Event>, CoreError>) -> Self {
+        match stored {
+            Ok(events) => Self {
+                error,
+                events,
+                recorded: true,
+            },
+            Err(pe) => Self {
+                error: with_note(error, &format!("also failed to record status: {pe}")),
+                events: vec![],
+                recorded: true,
+            },
+        }
+    }
+}
+
 pub struct Sender<B: KvBackend + Clone, R: Requester> {
     receiver: Rc<Receiver<B>>,
     stores: ProtocolStores<B>,
@@ -413,6 +461,9 @@ pub struct Sender<B: KvBackend + Clone, R: Requester> {
     /// One group send at a time per group, from the refresh to
     /// `record_holders` ([`group`]); entries leave when unused.
     group_send_locks: RefCell<HashMap<String, Rc<futures::lock::Mutex<()>>>>,
+    /// Attachment messages with a retry in progress (conversation and
+    /// message id): a second retry of one is refused ([`attachment`]).
+    retries_in_progress: RefCell<HashSet<String>>,
     /// Test seam: recording the sender key holders fails.
     #[cfg(test)]
     pub(crate) fail_record_holders: Cell<bool>,
@@ -478,6 +529,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             cert_failed_at: Cell::new(None),
             groups: None,
             group_send_locks: RefCell::default(),
+            retries_in_progress: RefCell::default(),
             #[cfg(test)]
             fail_record_holders: Cell::new(false),
         })
@@ -529,7 +581,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 .await
                 .map(SendOutcome::from);
         }
-        self.send_direct(conv_id, text, vec![], now_ms, None).await
+        self.send_direct(conv_id, text, vec![], now_ms, None)
+            .await
+            .map_err(|f| f.error)
     }
 
     /// [`Self::send_text`] to a direct conversation, of `body` (may be
@@ -543,11 +597,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         attachments: Vec<AttachmentRef>,
         now_ms: u64,
         retry: Option<&Message>,
-    ) -> Result<SendOutcome, CoreError> {
+    ) -> Result<SendOutcome, SendFailure> {
         let dest = ServiceId::parse_from_service_id_string(conv_id)
             .ok_or_else(|| perr("bad conversation id"))?;
         if body.len() > MAX_BODY_BYTES {
-            return Err(perr("message body too long"));
+            return Err(perr("message body too long").into());
         }
         let dest_str = dest.service_id_string();
         // The conversation's disappearing timer goes on the message, with
@@ -581,7 +635,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
 
         let _guard = self.receiver.aci_lock().lock().await;
         if self.receiver.is_wiped() {
-            return Err(CoreError::Storage("store wiped (unlinked)".into()));
+            return Err(CoreError::Storage("store wiped (unlinked)".into()).into());
         }
 
         // Strictly increasing sent timestamp (also the message id); a
@@ -618,14 +672,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         let sealed = match delivered {
             Ok(sealed) => sealed,
             // Nothing was sent: leave no trace, the UI shows the change.
-            Err(e) if is_identity_changed(&e) => return Err(e),
+            Err(e) if is_identity_changed(&e) => return Err(e.into()),
             Err(e) => {
                 message.status = MessageStatus::Failed;
                 // Keep the original error if recording the failure fails too.
-                return Err(match self.persist_direct(message, replace).await {
-                    Ok(_) => e,
-                    Err(pe) => with_note(e, &format!("also failed to record status: {pe}")),
-                });
+                let stored = self.persist_direct(message, replace).await;
+                return Err(SendFailure::recorded(e, stored.map(|(_, ev)| ev)));
             }
         };
 

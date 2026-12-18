@@ -493,6 +493,8 @@ struct TestBackend {
     forbidden_scans: Rc<Cell<usize>>,
     /// Every `get` of this physical key fails (a storage outage).
     fail_get: Rc<RefCell<Option<Vec<u8>>>>,
+    /// Every `flush` (a vault commit) fails while set.
+    fail_flush: Rc<Cell<bool>>,
 }
 
 #[derive(Default)]
@@ -601,6 +603,9 @@ impl KvBackend for TestBackend {
         self.inner.clear().await
     }
     async fn flush(&self) -> Result<(), CoreError> {
+        if self.fail_flush.get() {
+            return Err(CoreError::Storage("injected commit failure".into()));
+        }
         self.flushes.set(self.flushes.get() + 1);
         self.ops.borrow_mut().push(("flush", vec![]));
         Ok(())
@@ -7655,4 +7660,147 @@ fn cancelled_send_stores_failed_and_keeps_nothing() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn failed_send_emits_its_record_and_notes_a_failed_commit() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let before = events.borrow().len();
+    pool.run_until(client.send_attachment(
+        &me,
+        outgoing(png_file(300, 4)),
+        None,
+        None,
+        |_| {},
+        || true,
+    ))
+    .unwrap_err();
+    let ev: Vec<Value> = events.borrow()[before..].to_vec();
+    assert!(
+        ev.iter()
+            .any(|e| e["type"] == "messageAdded" && e["message"]["status"] == "failed"),
+        "{ev:?}"
+    );
+
+    // The commit fails: the error says so, no event claims a stored record.
+    e.backend.fail_flush.set(true);
+    let before = events.borrow().len();
+    let err = pool
+        .run_until(client.send_attachment(
+            &me,
+            outgoing(png_file(300, 5)),
+            None,
+            None,
+            |_| {},
+            || true,
+        ))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("the failed message could not be saved"),
+        "{err}"
+    );
+    assert_eq!(
+        send_error_code(&err),
+        Some("cancelled"),
+        "the code survives the note"
+    );
+    assert_eq!(events.borrow().len(), before);
+    e.backend.fail_flush.set(false);
+}
+
+#[test]
+fn group_retry_without_own_copy_is_marked_not_kept() {
+    let (mut pool, e) = env();
+    let (client, _phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    // A group attachment message nobody got at first, now delivered by a
+    // retry of its stored pointer (no bytes at hand).
+    let (_, refs) = pool.run_until(store_with_attachments(&e, &client, 9, &[&sample(200, 6)]));
+    let conv = "g:0011".to_owned();
+    let store = client.store().unwrap();
+    let mut m = Message {
+        id: "me.42".into(),
+        conv_id: conv.clone(),
+        sender: "me".into(),
+        ts: 42,
+        body: String::new(),
+        outgoing: true,
+        status: MessageStatus::Sent,
+        received_ts: 42,
+        attachments: refs,
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![],
+        not_kept: false,
+    };
+    pool.run_until(async {
+        store.put("msgidx", &m.id, &conv).await.unwrap();
+        crate::receive::put_message(&store, &m).await.unwrap();
+    });
+    let sent = crate::send::attachment::AttachmentSend {
+        outcome: crate::send::SendOutcome {
+            message: m.clone(),
+            sync_ok: true,
+            events: vec![],
+            persist_error: None,
+        },
+        uploaded: false,
+    };
+    let out = pool.run_until(client.finish_attachment_send_for_test(sent, outgoing(vec![1, 2, 3])));
+    assert!(out.message.not_kept);
+    let stored = pool
+        .run_until(crate::receive::get_message(&store, &conv, &m.id))
+        .unwrap()
+        .unwrap();
+    assert!(stored.not_kept);
+    // The given bytes were not kept.
+    let aid = crate::kept::attachment_id(&m.id, 0);
+    assert!(
+        pool.run_until(crate::kept::get_index(&store, &aid))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        events
+            .borrow()
+            .iter()
+            .any(|e| e["type"] == "messageUpdated" && e["message"]["notKept"] == true)
+    );
+
+    // Already kept at the first send: left alone.
+    m.id = "me.43".into();
+    m.ts = 43;
+    pool.run_until(async {
+        store.put("msgidx", &m.id, &conv).await.unwrap();
+        crate::receive::put_message(&store, &m).await.unwrap();
+        let rec = crate::kept::KeptRecord::V1 {
+            size: 200,
+            chunks: 2,
+            sha256: [0; 32],
+            content_type: "x".into(),
+        }
+        .encode()
+        .unwrap();
+        store
+            .put_encoded(
+                crate::kept::NS_KEPT_INDEX,
+                &crate::kept::attachment_id(&m.id, 0),
+                &rec,
+            )
+            .await
+            .unwrap();
+    });
+    let sent = crate::send::attachment::AttachmentSend {
+        outcome: crate::send::SendOutcome {
+            message: m.clone(),
+            sync_ok: true,
+            events: vec![],
+            persist_error: None,
+        },
+        uploaded: false,
+    };
+    let out = pool.run_until(client.finish_attachment_send_for_test(sent, outgoing(vec![1])));
+    assert!(!out.message.not_kept);
 }

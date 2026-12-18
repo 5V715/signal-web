@@ -230,7 +230,7 @@ pub struct AttachmentRef {
     pub cdn_number: u32,
     /// CDN 0 locator (legacy numeric id).
     pub cdn_id: Option<u64>,
-    /// CDN 2/3 locator.
+    /// CDN 2/3 locator. Zeroized on drop.
     pub cdn_key: Option<String>,
     /// AES-256 key ‖ HMAC-SHA256 key. Zeroized on drop.
     #[serde(deserialize_with = "key64::deserialize")]
@@ -254,6 +254,9 @@ pub struct AttachmentRef {
 impl Drop for AttachmentRef {
     fn drop(&mut self) {
         self.key.zeroize();
+        if let Some(k) = self.cdn_key.as_mut() {
+            k.zeroize();
+        }
     }
 }
 

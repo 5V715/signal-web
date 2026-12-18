@@ -109,8 +109,8 @@ use zeroize::{Zeroize, Zeroizing};
 use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 
 use super::{
-    MAX_BODY_BYTES, Mismatch, Requester, SendOutcome, Sender, device_id, padded_plaintext, perr,
-    proto_err, store_err, systime, with_note,
+    MAX_BODY_BYTES, Mismatch, Requester, SendFailure, SendOutcome, Sender, device_id,
+    padded_plaintext, perr, proto_err, store_err, systime, with_note,
 };
 use crate::CoreError;
 use crate::expiry;
@@ -232,7 +232,7 @@ fn endorsements_ok(state: &StoredGroupState, now_secs: u64) -> bool {
 }
 
 /// Wipe the key material of a `Content` once it is encoded (the master
-/// key, our profile key, attachment keys and digests, a distribution
+/// key, our profile key, attachment keys, digests and CDN keys, a distribution
 /// message's chain key), also in a sync transcript's message.
 fn wipe_content(c: &mut sp::Content) {
     fn wipe_data(dm: &mut sp::DataMessage) {
@@ -243,12 +243,7 @@ fn wipe_content(c: &mut sp::Content) {
             k.zeroize();
         }
         for a in &mut dm.attachments {
-            if let Some(k) = a.key.as_mut() {
-                k.zeroize();
-            }
-            if let Some(d) = a.digest.as_mut() {
-                d.zeroize();
-            }
+            super::attachment::wipe_pointer(a);
         }
     }
     if let Some(b) = c.sender_key_distribution_message.as_mut() {
@@ -489,6 +484,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         }
         self.send_group_message(conv_id, text, vec![], now_ms, None)
             .await
+            .map_err(|f| f.error)
     }
 
     /// [`Self::send_group_text`] of `body` (may be empty) with
@@ -502,7 +498,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         attachments: Vec<AttachmentRef>,
         now_ms: u64,
         retry: Option<&Message>,
-    ) -> Result<GroupSendOutcome, CoreError> {
+    ) -> Result<GroupSendOutcome, SendFailure> {
         let lock = self.group_lock(conv_id);
         let result = {
             let _one = lock.lock().await;
@@ -687,7 +683,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         attachments: Vec<AttachmentRef>,
         now_ms: u64,
         retry: Option<&Message>,
-    ) -> Result<GroupSendOutcome, CoreError> {
+    ) -> Result<GroupSendOutcome, SendFailure> {
         let (group, now_secs) = self.ready_group(conv_id, now_ms).await?;
         let state = group.state.as_ref().ok_or_else(state_unavailable)?;
         let endorsements = state.endorsements.as_ref().ok_or_else(state_unavailable)?;
@@ -696,7 +692,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
 
         let _guard = self.receiver.aci_lock().lock().await;
         if self.receiver.is_wiped() {
-            return Err(crate::receive::wiped_err());
+            return Err(crate::receive::wiped_err().into());
         }
         let cert = self.group_cert(&recipients, now_ms).await?;
 
@@ -757,12 +753,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 // reach them.
                 message.status = MessageStatus::Failed;
                 message.not_delivered = not_delivered;
-                return Err(
-                    match self.persist_group_send(message, retry.is_some()).await {
-                        Ok(_) => e,
-                        Err(pe) => with_note(e, &format!("also failed to record status: {pe}")),
-                    },
-                );
+                let stored = self.persist_group_send(message, retry.is_some()).await;
+                return Err(SendFailure::recorded(e, stored.map(|(_, ev)| ev)));
             }
         };
         let delivered: Vec<Aci> = recipients

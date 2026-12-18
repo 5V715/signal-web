@@ -604,6 +604,13 @@ pub fn refresh_error_text(e: &CoreError) -> &'static str {
 /// `too-large` (over the send cap, or a 413) and `cancelled`. `None` for
 /// any other error (it keeps its own text).
 pub fn send_error_code(e: &CoreError) -> Option<&'static str> {
+    // A note appended after "; " (a failed status record) keeps the code.
+    let head = |m: &str| m.split("; ").next().unwrap_or_default().to_owned();
+    let e = &match e {
+        CoreError::Protocol(m) => CoreError::Protocol(head(m)),
+        CoreError::Network(m) => CoreError::Network(head(m)),
+        _ => return None,
+    };
     if crate::upload::is_too_large(e) {
         return Some("too-large");
     }
@@ -2650,23 +2657,97 @@ where
             .await;
         let sent = match sent {
             Ok(s) => s,
-            Err(e) => {
-                // A `Failed` record (if one was written) is durable before
-                // the error is reported.
-                let _ = session.receiver.commit().await;
-                return Err(e);
+            Err(f) => {
+                // A `Failed` record is durable before the error is
+                // reported, and the UI gets its events; a failed commit
+                // is noted on the error (never dropped).
+                match session.receiver.commit().await {
+                    Ok(()) => {
+                        let sink = self.inner.sink.borrow().clone();
+                        if let Some(sink) = sink {
+                            for e in &f.events {
+                                emit(&sink, e);
+                            }
+                        }
+                        return Err(f.error);
+                    }
+                    Err(_) if f.recorded => {
+                        return Err(crate::send::with_note(
+                            f.error,
+                            "the failed message could not be saved",
+                        ));
+                    }
+                    Err(_) => return Err(f.error),
+                }
             }
         };
+        Ok(self.finish_attachment_send(&session, sent, att).await)
+    }
+
+    /// After a delivered attachment send: commit and emit, then keep the
+    /// own copy (uploaded bytes) or mark the message `not_kept`.
+    async fn finish_attachment_send(
+        &self,
+        session: &Session<B>,
+        sent: crate::send::attachment::AttachmentSend,
+        att: OutgoingAttachment,
+    ) -> crate::send::SendOutcome {
         let mut out = sent.outcome;
-        self.commit_and_emit(&session, &mut out).await;
-        let keep = sent.uploaded
-            && out.persist_error.is_none()
+        self.commit_and_emit(session, &mut out).await;
+        let delivered = out.persist_error.is_none()
             && out.message.status == MessageStatus::Sent
             && out.message.attachments.len() == 1;
-        if keep {
-            self.keep_own_copy(&session, &mut out, att).await;
+        if delivered && sent.uploaded {
+            self.keep_own_copy(session, &mut out, att).await;
+        } else if delivered && !out.message.not_kept {
+            // A group retry from the stored pointer (no bytes here): if
+            // no own copy was kept at the first send (nobody got it
+            // then), say so instead of leaving it silently unkept.
+            let kept = match self.store() {
+                Ok(store) => {
+                    let id = attachment_id(&out.message.id, 0);
+                    matches!(kept::get_index(&store, &id).await, Ok(Some(_)))
+                }
+                Err(_) => true,
+            };
+            if !kept {
+                self.mark_not_kept(session, &mut out).await;
+            }
         }
-        Ok(out)
+        out
+    }
+
+    /// Test hook: [`Self::finish_attachment_send`] of `sent` (a send that
+    /// did not run through this client's network).
+    #[cfg(test)]
+    pub(crate) async fn finish_attachment_send_for_test(
+        &self,
+        sent: crate::send::attachment::AttachmentSend,
+        att: OutgoingAttachment,
+    ) -> crate::send::SendOutcome {
+        let session = self.session().unwrap();
+        self.finish_attachment_send(&session, sent, att).await
+    }
+
+    /// Mark the message of `out` `not_kept`, commit, emit its update.
+    async fn mark_not_kept(&self, session: &Session<B>, out: &mut crate::send::SendOutcome) {
+        let marked = session
+            .receiver
+            .set_not_kept(&out.message.conv_id, &out.message.id)
+            .await;
+        let Ok((message, events)) = marked else {
+            return;
+        };
+        if session.receiver.commit().await.is_err() {
+            return;
+        }
+        out.message = message;
+        let sink = self.inner.sink.borrow().clone();
+        if let Some(sink) = sink {
+            for e in &events {
+                emit(&sink, e);
+            }
+        }
     }
 
     /// Keep `att` as the own copy of the message just sent in `out`
@@ -2690,25 +2771,8 @@ where
             .keep_given(&msg_id, 0, &share.signal, given)
             .await;
         drop(share);
-        if !matches!(r, Err(KeepFailure::CapReached)) {
-            return;
-        }
-        let marked = session
-            .receiver
-            .set_not_kept(&out.message.conv_id, &msg_id)
-            .await;
-        let Ok((message, events)) = marked else {
-            return;
-        };
-        if session.receiver.commit().await.is_err() {
-            return;
-        }
-        out.message = message;
-        let sink = self.inner.sink.borrow().clone();
-        if let Some(sink) = sink {
-            for e in &events {
-                emit(&sink, e);
-            }
+        if matches!(r, Err(KeepFailure::CapReached)) {
+            self.mark_not_kept(session, out).await;
         }
     }
 

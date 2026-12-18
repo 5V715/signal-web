@@ -1963,3 +1963,33 @@ fn group_c3_refusal_before_upload() {
         assert!(stored_messages(&w).await.is_empty());
     });
 }
+
+#[test]
+fn group_refusal_after_upload_stores_failed_for_retry() {
+    let mut pool = LocalPool::new();
+    let w = pool.run_until(world(2, &[1]));
+    let up = CdnUp::new(&pool, w.rx.clone());
+    pool.run_until(async {
+        // The refresh shows the group ended (the stored state still
+        // allowed sending, so the upload ran).
+        let mut ended = w.state(&w.others);
+        ended.terminated = true;
+        w.refresh.next.borrow_mut().push_back(ended);
+        let a = att(png(900), None, 3, 3);
+        let e = send_with(&w.sender, &up, &w.conv, &a, Some("late"), None, T0, &|| {
+            false
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(perr_text(&e), "group ended");
+        assert_eq!(up.calls.get(), 1);
+        assert!(w.multi().is_empty() && w.skdm_puts().is_empty());
+        let msgs = stored_messages(&w).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].status, MessageStatus::Failed);
+        assert_eq!(msgs[0].body, "late");
+        assert!(msgs[0].attachments[0].is_unavailable());
+        assert_eq!(msgs[0].attachments[0].key, [0; 64]);
+        assert!(msgs[0].not_delivered.is_empty());
+    });
+}
