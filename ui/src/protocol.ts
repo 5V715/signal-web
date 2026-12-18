@@ -26,6 +26,14 @@ export type MessageStatus = "received" | "sent" | "delivered" | "read" | "failed
  */
 export type ThemeMode = "light" | "dark";
 
+/**
+ * Whether a group chat may send (core `SendState`, constraint C3). "unavailable" is the
+ * worker's: the group state could not be fetched and none is stored.
+ */
+export type SendState = "ok" | "loading" | "unavailable" | "not-member" | "admins-only" | "pending" | "ended";
+/** The C3 refusals of a group send (the core's fixed codes). */
+export type SendRefusal = "not-member" | "admins-only" | "pending" | "ended";
+
 /** Mirrors core/src/model.rs `Conversation` (JSON, camelCase). */
 export interface Conversation {
   id: string;
@@ -35,6 +43,8 @@ export interface Conversation {
   unread: number;
   /** Keep this conversation's media automatically. */
   autoKeep: boolean;
+  /** Groups only (always set for them): whether the composer may send. */
+  sendState?: SendState;
 }
 
 /**
@@ -65,6 +75,13 @@ export interface Message {
   outgoing: boolean;
   status: MessageStatus;
   attachments: AttachmentView[];
+  /**
+   * Outgoing group messages only, both or neither: how many members did not get it, and
+   * the display names of the first LIMITS.notDeliveredNames of them (never ids;
+   * "Unknown member" without a name). The rest is shown as a count.
+   */
+  notDelivered?: number;
+  notDeliveredNames?: string[];
 }
 
 export type RendererAction =
@@ -100,6 +117,8 @@ export type RendererAction =
   | { t: "setAutoKeep"; convId: string; on: boolean }
   /** A group chat was opened: refresh its group state if stale (once per open). */
   | { t: "refreshGroup"; convId: string }
+  /** Resend group message `messageId` to the members it did not reach ("Retry"). */
+  | { t: "retryGroupSend"; convId: string; messageId: string }
   /** Save attachment `index` to a file; the shell does the save, the bytes never reach the renderer. */
   | { t: "saveAttachment"; msgId: string; index: number }
   /** Store a theme choice (chats screen); the shell answers with a "theme" update. */
@@ -161,7 +180,8 @@ export interface HistoryProgress {
 /** How many days of history to import; null = everything. */
 export type HistoryDays = 7 | 45 | 365 | null;
 export const HISTORY_DAYS_DEFAULT = 45 satisfies HistoryDays;
-export type ErrorCode = "failed";
+/** "failed": `message` says why; a C3 refusal: fixed text in the renderer (message empty). */
+export type ErrorCode = "failed" | SendRefusal;
 
 /** One day of the media picker's table (core `DayBucket`; not cumulative). */
 export interface MediaDay {
@@ -252,7 +272,9 @@ export type ViewUpdate =
   | MediaLoadProgress
   /** The media load finished: attachments kept and those that could not be loaded. */
   | { t: "mediaLoadDone"; kept: number; failed: number }
-  | { t: "mediaLoadState"; state: MediaLoadState };
+  | { t: "mediaLoadState"; state: MediaLoadState }
+  /** A retryGroupSend finished (its result came as "messages" or "error" first). */
+  | { t: "retryDone"; convId: string; messageId: string };
 
 /**
  * "unlinked": the primary removed this device; the local store was wiped.
@@ -268,7 +290,7 @@ export type Channel = "release" | "ci-ephemeral";
 type Forwarded = Extract<ViewUpdate, {
   t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection" |
     "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "historyAction" | "historyHalted" |
-    "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState";
+    "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState" | "retryDone";
 }>;
 
 export type WorkerEvent =
@@ -302,6 +324,7 @@ export type ShellCommand =
   | { t: "unkeepAttachment"; msgId: string; index: number }
   | { t: "setAutoKeep"; convId: string; on: boolean }
   | { t: "refreshGroup"; convId: string }
+  | { t: "retryGroupSend"; convId: string; messageId: string }
   | { t: "setTheme"; mode: ThemeMode }
   | { t: "mediaBacklog" }
   | { t: "loadMedia"; days: number; maxBytes: number }
@@ -330,6 +353,12 @@ export const LIMITS = Object.freeze({
   qrMax: 177,
   /** Days of the media picker (core `MEDIA_WINDOW_DAYS`: Signal's CDN window). */
   mediaDays: 45,
+  /** Not-delivered members of a message (core `MAX_LIST_ENTRIES`). */
+  notDelivered: 1001,
+  /** Not-delivered member names a message carries (core `MAX_NOT_DELIVERED_NAMES`). */
+  notDeliveredNames: 50,
+  /** A member name in UTF-16 code units (the core keeps 256 chars). */
+  memberName: 512,
 });
 
 const MAX_TS = Number.MAX_SAFE_INTEGER;
@@ -412,7 +441,14 @@ const CLOSE_REASONS = ["terminated", "denied", "locked", "failed", "wrongApp"] a
 const PAIR_PROGRESS = ["pairing", "awaitingApproval"] as const;
 const STATUSES = ["received", "sent", "delivered", "read", "failed"] as const;
 const WHERES = ["link", "send", "core"] as const;
-const CODES = ["failed"] as const;
+const SEND_REFUSALS = ["not-member", "admins-only", "pending", "ended"] as const;
+const CODES = ["failed", ...SEND_REFUSALS] as const;
+const SEND_STATES = ["ok", "loading", "unavailable", "not-member", "admins-only", "pending", "ended"] as const;
+
+/** Whether `code` is a C3 refusal of a group send. */
+export function isSendRefusal(code: string): code is SendRefusal {
+  return (SEND_REFUSALS as readonly string[]).includes(code);
+}
 const NOTICES = ["unlinked", "reset", "resetFailed"] as const;
 const CHANNELS = ["release", "ci-ephemeral"] as const;
 const ATTACHMENT_CODES = [
@@ -572,9 +608,32 @@ function hex64(o: Rec, k: string): string | null {
   return typeof v === "string" && /^[0-9a-f]{64}$/.test(v) ? v : null;
 }
 
+/**
+ * Strict shape check without "t" (core JSON and the types built from it): the own keys
+ * of `o` are every key of `keys` and any of `optional`, all data properties, no symbols.
+ */
+function shapeKeys(o: Rec, keys: readonly string[], optional: readonly string[] = []): boolean {
+  const own = Reflect.ownKeys(o);
+  return own.every((k) => typeof k === "string" && (keys.includes(k) || optional.includes(k)) &&
+    "value" in (Object.getOwnPropertyDescriptor(o, k) as PropertyDescriptor)) &&
+    keys.every((k) => own.includes(k));
+}
+
+const CONVERSATION_KEYS = ["id", "kind", "title", "lastTs", "unread", "autoKeep"] as const;
+/** `expireTimerS`: the core's timer (not shown; dropped here). */
+const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState"] as const;
+const MESSAGE_KEYS = ["id", "convId", "sender", "ts", "body", "outgoing", "status", "attachments"] as const;
+const MESSAGE_OPTIONAL = ["notDelivered", "notDeliveredNames"] as const;
+
+/**
+ * Strict: exactly the known keys. A group carries a sendState, a direct chat none;
+ * expireTimerS (null or a count) is accepted and dropped.
+ */
 export function parseConversation(x: unknown): Conversation | null {
   const o = rec(x);
-  if (!o) return null;
+  if (!o || !shapeKeys(o, CONVERSATION_KEYS, CONVERSATION_OPTIONAL)) return null;
+  const keys = Reflect.ownKeys(o);
+  if (keys.includes("expireTimerS") && own(o, "expireTimerS") !== null && ts(o, "expireTimerS") === null) return null;
   const id = str(o, "id", LIMITS.id);
   const kind = oneOf(o, "kind", ["direct", "group"] as const);
   const title = str(o, "title", LIMITS.title, 0);
@@ -583,7 +642,27 @@ export function parseConversation(x: unknown): Conversation | null {
   const autoKeep = bool(o, "autoKeep");
   if (id === null || kind === null || title === null || lastTs === null || unread === null ||
     autoKeep === null) return null;
-  return { id, kind, title, lastTs, unread, autoKeep };
+  if (kind === "direct") return keys.includes("sendState") ? null : { id, kind, title, lastTs, unread, autoKeep };
+  const sendState = oneOf(o, "sendState", SEND_STATES);
+  return sendState ? { id, kind, title, lastTs, unread, autoKeep, sendState } : null;
+}
+
+/**
+ * A message's not-delivered fields: both absent (undefined), or `notDelivered` an integer
+ * 1..LIMITS.notDelivered on an outgoing message with exactly min(notDelivered,
+ * LIMITS.notDeliveredNames) names of 1..LIMITS.memberName code units. Anything else: null.
+ */
+function notDeliveredOf(o: Rec, outgoing: boolean): { n: number; names: string[] } | undefined | null {
+  const keys = Reflect.ownKeys(o);
+  const hasN = keys.includes("notDelivered");
+  if (hasN !== keys.includes("notDeliveredNames")) return null;
+  if (!hasN) return undefined;
+  const n = ts(o, "notDelivered");
+  if (!outgoing || n === null || n < 1 || n > LIMITS.notDelivered) return null;
+  const names = list(o, "notDeliveredNames", LIMITS.notDeliveredNames, (v) =>
+    typeof v === "string" && v.length >= 1 && v.length <= LIMITS.memberName ? v : null);
+  if (names === null || names.length !== Math.min(n, LIMITS.notDeliveredNames)) return null;
+  return { n, names };
 }
 
 export function parseAttachmentView(x: unknown): AttachmentView | null {
@@ -603,9 +682,10 @@ export function parseAttachmentView(x: unknown): AttachmentView | null {
   return { index, contentType, fileName, size, width, height, blurHash, caption, kept };
 }
 
+/** Strict: exactly the known keys (the not-delivered pair only as notDeliveredOf allows). */
 export function parseMessage(x: unknown): Message | null {
   const o = rec(x);
-  if (!o) return null;
+  if (!o || !shapeKeys(o, MESSAGE_KEYS, MESSAGE_OPTIONAL)) return null;
   const id = str(o, "id", LIMITS.id);
   const convId = str(o, "convId", LIMITS.id);
   const sender = str(o, "sender", LIMITS.id, 0);
@@ -616,7 +696,14 @@ export function parseMessage(x: unknown): Message | null {
   const attachments = list(o, "attachments", LIMITS.attachments, parseAttachmentView);
   if (id === null || convId === null || sender === null || t === null || body === null ||
     outgoing === null || status === null || attachments === null) return null;
-  return { id, convId, sender, ts: t, body, outgoing, status, attachments };
+  const nd = notDeliveredOf(o, outgoing);
+  if (nd === null) return null;
+  const m: Message = { id, convId, sender, ts: t, body, outgoing, status, attachments };
+  if (nd) {
+    m.notDelivered = nd.n;
+    m.notDeliveredNames = nd.names;
+  }
+  return m;
 }
 
 /** Exactly 6 ASCII digits (no other digits, no whitespace, no trailing newline). */
@@ -737,9 +824,21 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const state = oneOf(o, "state", MEDIA_LOAD_STATES);
       return state ? { t, state } : null;
     }
+    case "retryDone": {
+      const r = retryRef(o);
+      return r ? { t, ...r } : null;
+    }
     default:
       return null;
   }
+}
+
+/** Exactly "t", `convId` and `messageId` (both 1..LIMITS.id code units). */
+function retryRef(o: Rec): { convId: string; messageId: string } | null {
+  if (!exactKeys(o, ["convId", "messageId"])) return null;
+  const convId = str(o, "convId", LIMITS.id);
+  const messageId = str(o, "messageId", LIMITS.id);
+  return convId && messageId ? { convId, messageId } : null;
 }
 
 /** renderer -> shell. Anything else is dropped (null). */
@@ -821,6 +920,10 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       if (!exactKeys(o, ["convId"])) return null;
       const convId = str(o, "convId", LIMITS.id);
       return convId ? { t, convId } : null;
+    }
+    case "retryGroupSend": {
+      const r = retryRef(o);
+      return r ? { t, ...r } : null;
     }
     case "setTheme": {
       const mode = oneOf(o, "mode", THEME_MODES);
@@ -1019,6 +1122,10 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       if (!exactKeys(o, ["convId"])) return null;
       const convId = str(o, "convId", LIMITS.id);
       return convId ? { t, convId } : null;
+    }
+    case "retryGroupSend": {
+      const r = retryRef(o);
+      return r ? { t, ...r } : null;
     }
     case "setTheme": {
       const mode = oneOf(o, "mode", THEME_MODES);

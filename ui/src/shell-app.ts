@@ -10,7 +10,7 @@
 import {
   HISTORY_DAYS_DEFAULT, RESET_CONFIRM, parseRendererAction, parseWorkerEvent,
   type BuildRefusal, type Notice, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
-  type ViewUpdate, type WorkerEvent,
+  type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
 
@@ -124,11 +124,16 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // Renderer actions naming any other id are dropped, so a compromised
   // renderer cannot send to (or read) an arbitrary service id.
   const known = new Set<string>();
-  const groups = new Set<string>(); // M1 cannot send to these
+  // Group chats and whether each may send (the worker's sendState): a send is only
+  // forwarded to a group whose state is "ok" (the core checks it once more).
+  const groups = new Map<string, SendState>();
   let openConv: string | null = null;
-  // The open group may have its state refreshed once per open (a renderer cannot
-  // make the core fetch repeatedly).
+  // The open group may have its state refreshed once per open, and once more each time
+  // the worker reports it "unavailable" (its Retry); a renderer cannot make the core
+  // fetch repeatedly.
   let refreshAllowed = false;
+  // Group messages with a retryGroupSend forwarded and not answered yet (retryDone).
+  const retrying = new Set<string>();
   // Messages of the open conversation the renderer was given: id -> file name per
   // attachment index. Attachment actions may only name these.
   const shownMsgs = new Map<string, Map<number, string | null>>();
@@ -155,6 +160,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     historyPhase = null;
     known.clear();
     groups.clear();
+    retrying.clear();
     openConv = null;
     refreshAllowed = false;
     shownMsgs.clear();
@@ -524,8 +530,22 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "loadMore":
         if (screen === "chats" && a.convId === openConv) toWorker({ t: "loadMore", convId: a.convId, before: a.before });
         return;
+      case "retryGroupSend": {
+        // Only a shown message of the open group, one retry per message at a time.
+        if (screen !== "chats" || a.convId !== openConv || !groups.has(a.convId) || !shownMsgs.has(a.messageId) ||
+          retrying.has(a.messageId)) return;
+        if (!takeSendToken()) {
+          renderer?.post({ t: "error", where: "send", code: "failed", message: "sending too fast, retry dropped" });
+          renderer?.post({ t: "retryDone", convId: a.convId, messageId: a.messageId });
+          return;
+        }
+        retrying.add(a.messageId);
+        toWorker({ t: "retryGroupSend", convId: a.convId, messageId: a.messageId });
+        return;
+      }
       case "sendText":
-        if (screen !== "chats" || a.convId !== openConv || groups.has(a.convId)) return;
+        if (screen !== "chats" || a.convId !== openConv) return;
+        if (groups.has(a.convId) && groups.get(a.convId) !== "ok") return;
         if (!takeSendToken()) {
           renderer?.post({ t: "error", where: "send", code: "failed", message: "sending too fast, message dropped" });
           return;
@@ -664,9 +684,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "conversations":
         for (const c of e.items) {
           known.add(c.id);
-          if (c.kind === "group") groups.add(c.id);
-          else groups.delete(c.id);
+          if (c.kind === "group") {
+            const state = c.sendState ?? "loading";
+            // Newly unavailable: the open group may be refreshed once more (its Retry).
+            if (state === "unavailable" && groups.get(c.id) !== "unavailable" && c.id === openConv) refreshAllowed = true;
+            groups.set(c.id, state);
+          } else groups.delete(c.id);
         }
+        renderer?.post(e);
+        return;
+      case "retryDone":
+        retrying.delete(e.messageId);
         renderer?.post(e);
         return;
       case "pairOffer":

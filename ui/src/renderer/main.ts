@@ -13,12 +13,13 @@ import {
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
   type MediaLoadProgress, type MediaLoadState, type Message, type Notice,
   type RendererAction, type Screen, type ThemeMode, type ViewUpdate,
+  isSendRefusal,
 } from "../protocol.js";
 import {
   ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, displayTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
   mediaDaysLabel, mediaDoneText, mediaPeriodText, mediaLoadBytes, mediaPickDays, mediaPickSize, mediaProgressText, mediaSizeMax,
   mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon,
-  type MediaPick, type MediaTable, type TileView,
+  SEND_STATE_TEXT, type MediaPick, type MediaTable, type TileView,
 } from "./render.js";
 import { formatSize } from "../bytes.js";
 import { safeText } from "./text.js";
@@ -80,6 +81,10 @@ interface RendererState {
   mediaNote: string | null;
   /** Stop succeeded: progress still in flight from that job is ignored until the next Load. */
   mediaStopped: boolean;
+  /** Messages of the open conversation with a Retry running (until "retryDone"). */
+  retrying: Set<string>;
+  /** Messages of the open conversation whose not-delivered names are shown. */
+  ndOpen: Set<string>;
 }
 
 /** Shown in the history panel during these phases: "Stop for now". */
@@ -174,6 +179,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark",
     history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
     media: null, mediaStopping: false, mediaNote: null, mediaStopped: false,
+    retrying: new Set(), ndOpen: new Set(),
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
@@ -191,7 +197,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     footer?: HTMLElement; notice?: HTMLElement; pairBody?: HTMLElement;
     qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
     list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
-    autoKeep?: HTMLButtonElement; capNotice?: HTMLElement;
+    autoKeep?: HTMLButtonElement; capNotice?: HTMLElement; composer?: HTMLElement;
     themeToggle?: HTMLButtonElement; history?: HTMLElement; withHistory?: HTMLInputElement;
     historyDays?: HTMLSelectElement;
     media?: HTMLElement; mediaEntry?: HTMLButtonElement;
@@ -1112,6 +1118,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     revokeAll();
     st.current = id;
     st.msgs.clear();
+    st.retrying.clear();
+    st.ndOpen.clear();
     const c = st.convs.get(id);
     send({ t: "openConversation", id });
     // A group's state (members, title, timer) is refreshed when stale; once per open.
@@ -1183,14 +1191,35 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     msgSection.setAttribute("aria-label", "Messages");
     msgSection.setAttribute("aria-live", "polite");
     parts.push(msgSection);
-    if (c?.kind === "group") {
-      // M1 cannot send to groups (the core rejects group ids): no composer.
-      const hint = el("div", "composer muted small", "Sending to groups arrives in a later version.", doc);
-      hint.setAttribute("role", "note");
-      parts.push(hint);
-      ui.pane.replaceChildren(...parts);
-      refreshMessages(true);
-      return;
+    ui.composer = composerFor(convId, c);
+    parts.push(ui.composer);
+    ui.pane.replaceChildren(...parts);
+    refreshMessages(true);
+  }
+
+  /** The send state of conversation `c`: a direct chat always sends; a group as the core says. */
+  const sendStateOf = (c: Conversation | undefined): NonNullable<Conversation["sendState"]> =>
+    c?.kind === "group" ? (c.sendState ?? "loading") : "ok";
+
+  /**
+   * The composer of `convId`, or for a group that may not send (yet) its fixed line in
+   * place of it: "Loading group…", "Can't load this group" with a Retry, or a C3 line.
+   */
+  function composerFor(convId: string, c: Conversation | undefined): HTMLElement {
+    const state = sendStateOf(c);
+    if (state !== "ok") {
+      const line = el("div", "composer state muted small", "", doc);
+      line.setAttribute("role", "status");
+      line.appendChild(el("span", "grow", SEND_STATE_TEXT[state], doc));
+      if (state === "unavailable") {
+        const retry = el("button", "secondary small", "Retry", doc);
+        retry.setAttribute("type", "button");
+        retry.addEventListener("click", () => {
+          if (st.current === convId) send({ t: "refreshGroup", convId });
+        });
+        line.appendChild(retry);
+      }
+      return line;
     }
     const form = el("div", "composer", "", doc);
     const ta = el("textarea", "", "", doc);
@@ -1203,7 +1232,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     sendBtn.setAttribute("aria-label", "Send");
     const submit = (): void => {
       const text = ta.value;
-      if (!text.trim()) return;
+      if (!text.trim() || sendStateOf(st.convs.get(convId)) !== "ok") return;
       ta.value = "";
       send({ t: "sendText", convId, text });
     };
@@ -1212,9 +1241,16 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
     });
     form.append(ta, sendBtn);
-    parts.push(form);
-    ui.pane.replaceChildren(...parts);
-    refreshMessages(true);
+    return form;
+  }
+
+  /** Swap the open chat's composer when its send state changed (a draft survives ok -> ok). */
+  function refreshComposer(prev: Conversation | undefined): void {
+    const cur = st.current ? st.convs.get(st.current) : undefined;
+    if (!ui.composer || !st.current || !cur || sendStateOf(prev) === sendStateOf(cur)) return;
+    const next = composerFor(st.current, cur);
+    ui.composer.replaceWith(next);
+    ui.composer = next;
   }
 
   /** The header toggle shows the conversation's autoKeep (the core's word, never optimistic). */
@@ -1296,6 +1332,26 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     old.parentNode.replaceChild(tileFor(found.m, found.a), old);
   }
 
+  /** The not-delivered status handlers of message `m` of `convId` (open state, Retry). */
+  function notDeliveredFor(convId: string, m: Message) {
+    const id = m.id;
+    return {
+      open: st.ndOpen.has(id),
+      retrying: st.retrying.has(id),
+      toggle: () => {
+        if (st.current !== convId) return;
+        if (!st.ndOpen.delete(id)) st.ndOpen.add(id);
+        refreshMessages(false);
+      },
+      retry: () => {
+        if (st.current !== convId || st.retrying.has(id) || !st.msgs.has(id)) return;
+        st.retrying.add(id);
+        refreshMessages(false);
+        send({ t: "retryGroupSend", convId, messageId: id });
+      },
+    };
+  }
+
   function refreshMessages(scrollToEnd: boolean): void {
     if (!msgSection || !st.current) return;
     const convId = st.current;
@@ -1309,7 +1365,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       nodes.push(more);
     }
     tileEls.clear();
-    for (const m of msgs) nodes.push(renderMessage(m, openLink, doc, (a) => tileFor(m, a)));
+    for (const m of msgs) nodes.push(renderMessage(m, openLink, doc, (a) => tileFor(m, a), notDeliveredFor(convId, m)));
     msgSection.replaceChildren(...nodes);
     if (scrollToEnd) msgSection.scrollTop = msgSection.scrollHeight;
   }
@@ -1328,6 +1384,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     st.capNotice = "none";
     st.convs.clear();
     st.msgs.clear();
+    st.retrying.clear();
+    st.ndOpen.clear();
     st.safety.clear();
     st.current = null;
     st.search = "";
@@ -1433,6 +1491,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
           const prev = st.convs.get(c.id);
           st.convs.set(c.id, c.id === st.current ? { ...c, unread: 0 } : c);
           if (prev && c.id === st.current && prev.title !== c.title) refreshPane();
+          else if (c.id === st.current) refreshComposer(prev);
         }
         refreshAutoKeep();
         refreshList();
@@ -1597,6 +1656,9 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       case "mediaLoadState":
         applyMediaState(u.state);
         return;
+      case "retryDone":
+        if (u.convId === st.current && st.retrying.delete(u.messageId)) refreshMessages(false);
+        return;
       case "error":
         if (u.where === "link") {
           st.linkStatus = "error";
@@ -1604,7 +1666,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         } else if (msgSection) {
           const note = el("div", "note err", "", doc);
           note.setAttribute("role", "alert");
-          note.append(doc.createTextNode(u.where === "send" ? "Message not sent: " : "Error: "), safeText(u.message, doc));
+          const text = u.where === "send" && isSendRefusal(u.code) ? SEND_STATE_TEXT[u.code] : u.message;
+          note.append(doc.createTextNode(u.where === "send" ? "Message not sent: " : "Error: "), safeText(text, doc));
           msgSection.appendChild(note);
         }
         return;

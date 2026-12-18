@@ -370,16 +370,91 @@ test("unlinked_shows_notice_on_the_fresh_pair_screen", async () => {
   assert.equal(env.renderers.at(-1).got.filter((u) => u.t === "notice").length, 1);
 });
 
-test("send_to_a_group_is_dropped_in_m1", async () => {
+const group = (sendState) => ({ id: "g:abc", kind: "group", title: "Team", lastTs: 1, unread: 0, autoKeep: false, sendState });
+
+test("send_to_a_group_is_forwarded_only_when_its_state_is_ok", async () => {
   const env = fakeEnv();
   await S.startShell(env);
   const [w] = env.workers;
   const [r] = env.renderers;
   w.emit({ t: "state", state: "chats" });
-  w.emit({ t: "conversations", items: [{ id: "g:abc", kind: "group", title: "Team", lastTs: 1, unread: 0, autoKeep: false }] });
+  w.emit({ t: "conversations", items: [group("loading")] });
   r.act({ t: "openConversation", id: "g:abc" });
-  r.act({ t: "sendText", convId: "g:abc", text: "hi" });
+  for (const s of ["loading", "unavailable", "not-member", "admins-only", "pending", "ended"]) {
+    w.emit({ t: "conversations", items: [group(s)] });
+    r.act({ t: "sendText", convId: "g:abc", text: "hi" });
+  }
   assert.deepEqual(w.sent, [{ t: "openConversation", convId: "g:abc" }]);
+  w.emit({ t: "conversations", items: [group("ok")] });
+  r.act({ t: "sendText", convId: "g:abc", text: "hi" });
+  assert.deepEqual(w.sent.at(-1), { t: "sendText", convId: "g:abc", text: "hi" });
+  // A group without a sendState is malformed: dropped by the parser, never "ok".
+  w.emit({ t: "conversations", items: [{ ...group("ok"), sendState: undefined }] });
+  w.emit({ t: "conversations", items: [group("pending")] });
+  r.act({ t: "sendText", convId: "g:abc", text: "again" });
+  assert.equal(w.sent.filter((c) => c.t === "sendText").length, 1);
+});
+
+test("an_unavailable_group_may_be_refreshed_once_more_per_report", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "conversations", items: [group("loading")] });
+  r.act({ t: "openConversation", id: "g:abc" });
+  r.act({ t: "refreshGroup", convId: "g:abc" });
+  r.act({ t: "refreshGroup", convId: "g:abc" });
+  const refreshes = () => w.sent.filter((c) => c.t === "refreshGroup").length;
+  assert.equal(refreshes(), 1);
+  // The refresh failed: one Retry.
+  w.emit({ t: "conversations", items: [group("unavailable")] });
+  r.act({ t: "refreshGroup", convId: "g:abc" });
+  r.act({ t: "refreshGroup", convId: "g:abc" });
+  assert.equal(refreshes(), 2);
+  // The same report again does not re-arm it; a new failure (after "loading") does.
+  w.emit({ t: "conversations", items: [group("unavailable")] });
+  r.act({ t: "refreshGroup", convId: "g:abc" });
+  assert.equal(refreshes(), 2);
+  w.emit({ t: "conversations", items: [group("loading")] });
+  w.emit({ t: "conversations", items: [group("unavailable")] });
+  r.act({ t: "refreshGroup", convId: "g:abc" });
+  assert.equal(refreshes(), 3);
+});
+
+test("retry_group_send_only_for_shown_messages_one_at_a_time", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "conversations", items: [group("ok"), { id: "c", kind: "direct", title: "Lena", lastTs: 2, unread: 0, autoKeep: false }] });
+  const m = { id: "me.5", convId: "g:abc", sender: "me", ts: 5, body: "hi", outgoing: true, status: "sent", attachments: [],
+    notDelivered: 1, notDeliveredNames: ["Unknown member"] };
+  r.act({ t: "openConversation", id: "g:abc" });
+  w.emit({ t: "messages", convId: "g:abc", append: false, items: [m] });
+  w.sent.length = 0;
+  // Unknown message, other conversation, malformed: dropped.
+  r.act({ t: "retryGroupSend", convId: "g:abc", messageId: "nope.1" });
+  r.act({ t: "retryGroupSend", convId: "c", messageId: "me.5" });
+  r.act({ t: "retryGroupSend", convId: "g:abc", messageId: "me.5", extra: 1 });
+  r.act({ t: "retryGroupSend", convId: "g:abc" });
+  assert.deepEqual(w.sent, []);
+  r.act({ t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+  r.act({ t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+  assert.deepEqual(w.sent, [{ t: "retryGroupSend", convId: "g:abc", messageId: "me.5" }]);
+  // Answered: forwarded to the renderer, and a new retry may go.
+  w.emit({ t: "retryDone", convId: "g:abc", messageId: "me.5" });
+  assert.deepEqual(r.got.at(-1), { t: "retryDone", convId: "g:abc", messageId: "me.5" });
+  r.act({ t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+  assert.equal(w.sent.length, 2);
+  // Not a direct chat's message.
+  r.act({ t: "openConversation", id: "c" });
+  const { notDelivered: _n, notDeliveredNames: _names, ...plain } = m;
+  w.emit({ t: "messages", convId: "c", append: false, items: [{ ...plain, id: "me.9", convId: "c" }] });
+  assert.deepEqual(r.got.at(-1).items.map((x) => x.id), ["me.9"]);
+  r.act({ t: "retryGroupSend", convId: "c", messageId: "me.9" });
+  assert.equal(w.sent.filter((c) => c.t === "retryGroupSend").length, 2);
 });
 
 test("refresh_group_is_forwarded_once_per_open_group", async () => {
@@ -389,7 +464,7 @@ test("refresh_group_is_forwarded_once_per_open_group", async () => {
   const [r] = env.renderers;
   w.emit({ t: "state", state: "chats" });
   w.emit({ t: "conversations", items: [
-    { id: "g:abc", kind: "group", title: "Team", lastTs: 1, unread: 0, autoKeep: false },
+    { id: "g:abc", kind: "group", title: "Team", lastTs: 1, unread: 0, autoKeep: false, sendState: "loading" },
     { id: "c", kind: "direct", title: "Lena", lastTs: 2, unread: 0, autoKeep: false },
   ] });
   // Not open, unknown, a direct chat, malformed: dropped.

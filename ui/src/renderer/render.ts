@@ -5,6 +5,7 @@
 
 import type {
   AttachmentCode, AttachmentView, Conversation, HistoryProgress, MediaDay, MediaLoadProgress, Message, MessageStatus,
+  SendState,
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
@@ -61,6 +62,65 @@ const STATUS_LABEL: Record<MessageStatus, string> = {
   received: "", sent: "Sent", delivered: "Delivered", read: "Read", failed: "Not delivered",
 };
 
+/** What a group chat shows in place of the composer, per sendState (constraint C3). */
+export const SEND_STATE_TEXT: Readonly<Record<Exclude<SendState, "ok">, string>> = Object.freeze({
+  loading: "Loading group…",
+  unavailable: "Can't load this group",
+  "not-member": "You're not a member of this group.",
+  "admins-only": "Only admins can send messages.",
+  pending: "Accept the invite on your phone to send messages.",
+  ended: "This group has ended.",
+});
+
+/** "Not delivered to N" status of an outgoing group message, as the renderer shows it. */
+export interface NotDeliveredView {
+  /** The names list is open. */
+  open: boolean;
+  /** A retry of this message runs: its Retry button is disabled. */
+  retrying: boolean;
+  toggle(): void;
+  retry(): void;
+}
+
+export function notDeliveredText(n: number): string {
+  return `Not delivered to ${n}`;
+}
+
+/**
+ * The not-delivered status of `m` (only with m.notDelivered > 0): a toggle "Not delivered
+ * to N" that opens the names (text only; the rest as a count), and a Retry button.
+ */
+export function renderNotDelivered(m: Message, v: NotDeliveredView, doc: Document = document): HTMLDivElement {
+  const n = m.notDelivered ?? 0;
+  const names = m.notDeliveredNames ?? [];
+  const box = el("div", "not-delivered", "", doc);
+  const status = el("button", "link small", notDeliveredText(n), doc);
+  status.setAttribute("type", "button");
+  status.setAttribute("aria-expanded", v.open ? "true" : "false");
+  status.addEventListener("click", () => v.toggle());
+  const retry = el("button", "secondary small", "Retry", doc);
+  retry.setAttribute("type", "button");
+  retry.disabled = v.retrying;
+  if (v.retrying) retry.setAttribute("aria-busy", "true");
+  retry.addEventListener("click", () => { if (!retry.disabled) v.retry(); });
+  box.append(status, retry);
+  if (v.open) {
+    const list = el("div", "nd-names small", "", doc);
+    list.setAttribute("role", "list");
+    for (const name of names) {
+      const item = el("div", "nd-name", "", doc);
+      item.setAttribute("role", "listitem");
+      item.setAttribute("dir", "auto");
+      item.appendChild(safeText(name, doc));
+      list.appendChild(item);
+    }
+    const rest = n - names.length;
+    if (rest > 0) list.appendChild(el("div", "nd-name muted", `and ${rest} more`, doc));
+    box.appendChild(list);
+  }
+  return box;
+}
+
 export function formatTime(ts: number, now = Date.now()): string {
   const d = new Date(ts);
   const n = new Date(now);
@@ -76,7 +136,7 @@ export function formatTime(ts: number, now = Date.now()): string {
  */
 export function renderMessage(
   m: Message, onOpenLink: (url: string) => void, doc: Document = document,
-  tile?: (a: AttachmentView) => HTMLElement,
+  tile?: (a: AttachmentView) => HTMLElement, notDelivered?: NotDeliveredView,
 ): HTMLDivElement {
   const wrap = el("div", m.outgoing ? "msg out" : "msg in", "", doc);
   const bubble = el("div", m.status === "failed" ? "bubble failed" : "bubble", "", doc);
@@ -91,9 +151,12 @@ export function renderMessage(
     for (const n of linkify(m.body, onOpenLink, doc)) body.appendChild(n);
     bubble.appendChild(body);
   }
-  const label = STATUS_LABEL[m.status];
+  const nd = m.outgoing && (m.notDelivered ?? 0) > 0;
+  // "Not delivered to N" replaces a bare "Not delivered" (everybody failed).
+  const label = nd && m.status === "failed" ? "" : STATUS_LABEL[m.status];
   const meta = el("div", "meta", formatTime(m.ts) + (m.outgoing && label ? " · " + label : ""), doc);
   bubble.appendChild(meta);
+  if (nd && notDelivered) bubble.appendChild(renderNotDelivered(m, notDelivered, doc));
   wrap.appendChild(bubble);
   return wrap;
 }
