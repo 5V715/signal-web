@@ -336,11 +336,17 @@ export type WorkerEvent =
    * `total`. Throttled by the worker; not forwarded to the renderer yet.
    */
   | { t: "attachmentProgress"; convId: string; sent: number; total: number }
-  /** The attachment send of `convId` finished: the message was sent (its result came as "messages"). */
-  | { t: "attachmentSendDone"; convId: string }
+  /**
+   * The attachment send of `convId` finished: the message was sent (its result came as
+   * "messages"). `notSaved`: sent, but it could not be saved in the vault (the core's error
+   * text never crosses). Not forwarded to the renderer yet.
+   */
+  | { t: "attachmentSendDone"; convId: string; notSaved: boolean }
   /**
    * The attachment send of `convId` failed with a fixed code; `notSaved`: its failed record
    * could not be saved either. Not forwarded to the renderer yet.
+   * "upload in progress" means this send was refused while another upload for the same
+   * convId is still running: PR 2 must treat it as "refused", not as that upload failing.
    */
   | { t: "attachmentSendFailed"; convId: string; error: AttachmentSendError; notSaved: boolean }
   | Forwarded;
@@ -1136,9 +1142,10 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     return { t, convId, sent, total };
   }
   if (t === "attachmentSendDone") {
-    if (!exactKeys(o, ["convId"])) return null;
+    if (!exactKeys(o, ["convId", "notSaved"])) return null;
     const convId = str(o, "convId", LIMITS.id);
-    return convId ? { t, convId } : null;
+    const notSaved = bool(o, "notSaved");
+    return convId && notSaved !== null ? { t, convId, notSaved } : null;
   }
   if (t === "attachmentSendFailed") {
     if (!exactKeys(o, ["convId", "error", "notSaved"])) return null;

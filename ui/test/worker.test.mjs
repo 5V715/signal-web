@@ -1091,7 +1091,7 @@ test("send_attachment_passes_arguments_in_order_and_forwards_progress", async ()
   await done;
   assert.deepEqual(out.slice(-2), [
     { t: "messages", convId: "aci:1", items: [result.message], append: true },
-    { t: "attachmentSendDone", convId: "aci:1" },
+    { t: "attachmentSendDone", convId: "aci:1", notSaved: false },
   ]);
 });
 
@@ -1147,7 +1147,7 @@ test("send_attachment_failures_cross_as_fixed_codes_with_the_conversation", asyn
   await tick();
   sends[i].settle.res("not json");
   await done;
-  assert.deepEqual(out.at(-1), { t: "attachmentSendDone", convId: "aci:1" });
+  assert.deepEqual(out.at(-1), { t: "attachmentSendDone", convId: "aci:1", notSaved: false });
 });
 
 test("send_attachment_done_or_failed_clears_the_progress_throttle", async () => {
@@ -1232,4 +1232,43 @@ test("invalid_send_attachment_commands_never_reach_the_core", async () => {
     { t: "cancelAttachmentSend", convId: "aci:1", extra: 1 },
   ]) await h(bad);
   assert.equal(core.calls.length, n);
+});
+
+test("persist_error_text_never_crosses", async () => {
+  const { core, out, h } = await boot();
+  const sends = sendFake(core);
+  const hostile = "storage error: https://cdn2.signal.org/attachments/abc?k=1 secret-plan.pdf";
+  const result = (id) => JSON.stringify({ message: msg({ id, outgoing: true, status: "sent" }), syncOk: true,
+    persistError: hostile, notDelivered: null });
+  // Attachment send: a flag on the done event, no text.
+  const done = h(sendCmd());
+  await tick();
+  sends[0].settle.res(result("me.1"));
+  await done;
+  assert.deepEqual(out.at(-1), { t: "attachmentSendDone", convId: "aci:1", notSaved: true });
+  // Text and group retry: the fixed text only.
+  core.client.sendText = async () => result("me.2");
+  await h({ t: "sendText", convId: "aci:1", text: "hi" });
+  assert.deepEqual(out.at(-1), { t: "error", where: "send", code: "failed", message: "sent, but could not be saved locally" });
+  core.client.retryGroupSend = async () => result("me.3");
+  await h({ t: "retryGroupSend", convId: "aci:1", messageId: "me.3" });
+  assert.ok(out.some((e) => e.t === "error" && e.message === "sent, but could not be saved locally"));
+  const all = JSON.stringify(out);
+  for (const bit of ["cdn2", "https:", "secret-plan", "storage error", "k=1"]) assert.ok(!all.includes(bit), bit);
+});
+
+test("lock_clears_the_progress_throttle", async () => {
+  const { core, out, h } = await boot();
+  const sends = sendFake(core);
+  void h(sendCmd());
+  await tick();
+  sends[0].onProgress(1, 1000);
+  // Locked mid-upload: the old send's result is dropped (no done/failed), and its throttle with it.
+  await h({ t: "lock" });
+  await h({ t: "pair" });
+  for (let i = 0; i < 6; i++) await tick();
+  void h(sendCmd());
+  await tick();
+  sends.at(-1).onProgress(2, 1000);
+  assert.deepEqual(out.filter((e) => e.t === "attachmentProgress").map((e) => e.sent), [1, 2]);
 });

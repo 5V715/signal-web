@@ -876,9 +876,12 @@ test("message_not_kept_accepts_exactly_its_two_reasons", () => {
 
 test("attachment_send_done_and_failed_events_are_strict_and_not_forwarded", async () => {
   const { ATTACHMENT_SEND_ERRORS } = await import("../build/protocol.js");
-  const done = { t: "attachmentSendDone", convId: "aci:1" };
+  const done = { t: "attachmentSendDone", convId: "aci:1", notSaved: false };
   assert.deepEqual(parseWorkerEvent(done), done);
-  for (const bad of [{ ...done, x: 1 }, { t: "attachmentSendDone" }, { ...done, convId: "" }, { ...done, convId: 1 }]) {
+  assert.deepEqual(parseWorkerEvent({ ...done, notSaved: true }), { ...done, notSaved: true });
+  for (const bad of [{ ...done, x: 1 }, { t: "attachmentSendDone" }, { ...done, convId: "" }, { ...done, convId: 1 },
+    { t: "attachmentSendDone", convId: "aci:1" }, { ...done, notSaved: "disk full" }, { ...done, notSaved: 1 },
+    { ...done, persistError: "x" }]) {
     assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
   }
   const failed = { t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false };

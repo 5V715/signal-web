@@ -134,6 +134,9 @@ const ATTACHMENT_CODES: readonly string[] = [
   "gone", "network", "damaged", "tooLarge", "notFound", "capReached", "unavailable", "cancelled",
 ];
 
+/** A send went out but could not be stored in the vault (fixed text; the core's error never crosses). */
+export const NOT_SAVED_LOCALLY = "sent, but could not be saved locally";
+
 /** The note on a failed attachment send whose failed record could not be saved. */
 const NOTE_NOT_SAVED = "the failed message could not be saved";
 
@@ -247,6 +250,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let starting = false;
   let lockRequested = false; // lock arrived while pairing was starting: honour it once the handle exists
   let generation = 0; // bumps on lock/unlink: late results of an old client are dropped
+  /** A new generation: everything of the old session's sends is forgotten. Returns it. */
+  const bumpGeneration = (): number => {
+    progressAt.clear();
+    return ++generation;
+  };
   // Generation whose client is linking (null: none). A link abandoned by
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
@@ -273,7 +281,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (client === c) client = null;
     themeSetting = "dark";
     if (pairing === c) pairing = null;
-    generation++;
+    bumpGeneration();
     linkingGen = null;
     // Clear the screen first: the lock can take seconds (goodbye, loop teardown).
     postClosed(reason);
@@ -565,7 +573,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         starting = true;
         lockRequested = false;
         abortReason = "locked";
-        const gen = ++generation;
+        const gen = bumpGeneration();
         let ready!: { res: () => void; rej: (e: Error) => void };
         const active = new Promise<void>((res, rej) => { ready = { res, rej }; });
         rejectPair = ready.rej;
@@ -597,7 +605,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                   // The vault session ended: cache and keys are gone.
                   client = null;
                   themeSetting = "dark";
-                  generation++;
+                  bumpGeneration();
                   linkingGen = null;
                   c.free?.();
                   postClosed(closeReason(reason));
@@ -614,7 +622,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (gen !== generation) return;
         if (lockRequested) {
           lockRequested = false;
-          generation++;
+          bumpGeneration();
           await c.lock().catch(() => {});
           c.free?.();
           postClosed(abortReason);
@@ -629,7 +637,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
             // Denied, cancelled or failed before the vault approved.
             client = null;
             themeSetting = "dark";
-            generation++;
+            bumpGeneration();
             c.free?.();
             postClosed(closeReason(e instanceof Error ? e.message : undefined));
           }
@@ -709,7 +717,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           const m = toMessage(out.message);
           if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
           if (typeof out.persistError === "string" && out.persistError) {
-            fail("send", "sent, but could not be saved locally: " + out.persistError);
+            fail("send", NOT_SAVED_LOCALLY);
           }
         } catch (e) {
           if (gen === generation) failSend(e);
@@ -729,7 +737,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           const m = out ? toMessage(out.message) : null;
           if (m && m.convId === cmd.convId) post({ t: "messages", convId: m.convId, items: [m], append: false });
           if (out && typeof out.persistError === "string" && out.persistError) {
-            fail("send", "sent, but could not be saved locally: " + out.persistError);
+            fail("send", NOT_SAVED_LOCALLY);
           }
         } catch (e) {
           if (gen !== generation) return;
@@ -776,10 +784,9 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         progressAt.delete(convId);
         const m = out ? toMessage(out.message) : null;
         if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
-        if (out && typeof out.persistError === "string" && out.persistError) {
-          fail("send", "sent, but could not be saved locally: " + out.persistError);
-        }
-        post({ t: "attachmentSendDone", convId });
+        // The core's storage text never crosses: only whether it could not be saved.
+        const notSaved = !!out && typeof out.persistError === "string" && out.persistError !== "";
+        post({ t: "attachmentSendDone", convId, notSaved });
         return;
       }
       case "cancelAttachmentSend": {
