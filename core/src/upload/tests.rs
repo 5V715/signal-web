@@ -370,6 +370,9 @@ pub(crate) struct Cdn {
     pub(crate) fail_next_body: Option<u16>,
     /// cdn3: a cut creation leaves no upload resource behind.
     pub(crate) uncreate_on_cut: bool,
+    /// cdn3: this many PATCHes keep only half their body yet answer 204
+    /// without `Upload-Offset`.
+    pub(crate) patch_no_offset: usize,
     /// Protocol violations seen (asserted empty by the tests).
     pub(crate) violations: Vec<String>,
 }
@@ -654,6 +657,14 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
             }
             let len = content_length(&head);
             if !read_body(&mut s, &cdn, off, len).await {
+                return;
+            }
+            if cdn.borrow().patch_no_offset > 0 {
+                let mut c = cdn.borrow_mut();
+                c.patch_no_offset -= 1;
+                c.stored.truncate(off + len / 2);
+                drop(c);
+                respond(&mut s, 204, &[]);
                 return;
             }
             let n = cdn.borrow().stored.len();
@@ -1551,4 +1562,29 @@ fn certificate_failure_is_not_retried() {
         assert_eq!(factory.opened().len(), 1, "cdn{cdn}: retried");
         assert_eq!(clock.now_ms(), 0, "cdn{cdn}: backed off");
     }
+}
+
+#[test]
+fn cdn3_patch_without_offset_is_not_completion() {
+    let (plain, key, enc) = blob(600_000);
+    // The creation is cut; the PATCH that follows answers 2xx without
+    // Upload-Offset although the server kept only part of it.
+    let r = run_upload(
+        &form(3),
+        &enc.ciphertext,
+        CHUNK,
+        |c| {
+            c.cuts.push(Cut {
+                at: 200_000,
+                persist: 150_000,
+            });
+            c.patch_no_offset = 1;
+        },
+        None,
+    );
+    assert_uploaded(&r, &plain, &key, &enc);
+    // HEAD, PATCH (no offset), HEAD again, PATCH.
+    let k = kinds(&r);
+    assert_eq!(k.iter().filter(|m| *m == "PATCH").count(), 2, "{k:?}");
+    assert_eq!(k.iter().filter(|m| *m == "HEAD").count(), 2, "{k:?}");
 }

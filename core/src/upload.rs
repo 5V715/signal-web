@@ -22,6 +22,9 @@
 //!   headers, the form's `Upload-Metadata` as given, `Upload-Length` and the
 //!   blob). After a failure: `HEAD <url>/<key>` → `Upload-Offset`, then
 //!   `PATCH` from there (`Upload-Offset`, no `Upload-Length`, no checksum).
+//!   A `PATCH` completes the upload only when its 2xx answer carries
+//!   `Upload-Offset` equal to the blob length; otherwise `HEAD` asks again
+//!   (a creation's 2xx without it counts as complete, as Desktop).
 //!   A creation the server never confirmed and that `HEAD` cannot find is
 //!   sent again, once per upload. The location has no query and no
 //!   trailing `/`; the key is appended to its path.
@@ -1004,13 +1007,14 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
             patch.push(("Content-Type", "application/offset+octet-stream"));
             let body = &ct[offset as usize..];
             match self.exchange(&resume, "PATCH", &patch, body, offset).await {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    match upload_offset(&resp, total)? {
-                        None => return Ok(()),
-                        Some(o) if o == total => return Ok(()),
-                        Some(o) => self.confirm(o),
-                    }
-                }
+                // Complete only with `Upload-Offset` = the total; without
+                // it (or short) the next HEAD says where the server stands.
+                Ok(resp) if (200..300).contains(&resp.status) => match upload_offset(&resp, total)?
+                {
+                    Some(o) if o == total => return Ok(()),
+                    Some(o) => self.confirm(o),
+                    None => {}
+                },
                 Ok(resp) if matches!(resp.status, 404 | 410) => {
                     return Err(Fail::Fatal("upload: upload session expired"));
                 }

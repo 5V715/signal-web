@@ -397,3 +397,26 @@ fn encrypted_attachment_debug_is_redacted() {
         )
     );
 }
+
+#[test]
+fn exactly_the_receive_cap_passes_the_size_checks() {
+    // A blob of a MAX_ATTACHMENT_BYTES plaintext, at its exact length,
+    // is within the download bound...
+    let exact = encrypted_len(MAX_ATTACHMENT_BYTES);
+    assert_eq!(exact, 107_335_792);
+    assert!(exact <= max_ciphertext_len(MAX_ATTACHMENT_BYTES));
+    // ...and decrypt_attachment takes it with size == the cap past the
+    // size check and the length bound: what fails is the digest (these
+    // bytes are not a real blob), never "too large".
+    let key = [0u8; 64];
+    let blob = vec![0u8; exact as usize];
+    assert_eq!(
+        decrypt_attachment(&blob, &key, &ed(&[0; 32]), MAX_ATTACHMENT_BYTES).unwrap_err(),
+        AttachmentError::Damaged
+    );
+    // One byte more of size is too large, before any hashing.
+    assert_eq!(
+        decrypt_attachment(&blob, &key, &ed(&[0; 32]), MAX_ATTACHMENT_BYTES + 1).unwrap_err(),
+        AttachmentError::TooLarge
+    );
+}
