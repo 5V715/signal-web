@@ -25,6 +25,9 @@ pub(crate) const ACCESS_KEY_LEN: usize = 16;
 /// profile key (a `Copy` type without zeroize) is wiped before returning.
 #[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn access_key(profile_key: &[u8; 32]) -> Zeroizing<[u8; ACCESS_KEY_LEN]> {
+    // `create` takes the bytes by value: that temporary copy may remain on
+    // the stack, which zkgroup's API makes unavoidable. The struct's copy
+    // is wiped below.
     let mut pk = ProfileKey::create(*profile_key);
     let key = Zeroizing::new(pk.derive_access_key());
     pk.bytes.zeroize();

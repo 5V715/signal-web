@@ -3643,3 +3643,20 @@ fn unchanged_profile_key_no_write() {
         assert_eq!(stored.system_given.as_deref(), Some("Al"));
     });
 }
+
+#[test]
+fn profile_key_is_taken_into_zeroizing() {
+    fn zeroizing(_: &zeroize::Zeroizing<Vec<u8>>) {}
+    let mut dm = sp::DataMessage {
+        profile_key: Some(vec![3; 32]),
+        ..Default::default()
+    };
+    let key = take_profile_key(&mut dm).unwrap();
+    zeroizing(&key);
+    assert_eq!(&key[..], &[3; 32]);
+    assert!(
+        dm.profile_key.is_none(),
+        "no plain copy left in the message"
+    );
+    assert!(take_profile_key(&mut dm).is_none());
+}

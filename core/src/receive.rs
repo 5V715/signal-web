@@ -1339,7 +1339,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut dm: sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
-        if let Some(key) = dm.profile_key.take().map(Zeroizing::new) {
+        if let Some(key) = take_profile_key(&mut dm) {
             self.learn_profile_key(&d.sender, &key).await?;
         }
         if is_timer_update(&dm) {
@@ -1397,6 +1397,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// does not decode (kept as is, like the archive import does), is
     /// ignored silently: the message is still handled. Written in this
     /// envelope's commit (the persist lock is held by the caller).
+    ///
+    /// Called before the timestamp, dedupe and payload checks on purpose:
+    /// profile key updates carry no body. So a late, out-of-order message
+    /// can restore an older key; the sealed send's 401 rule corrects that
+    /// (one identified resend, the key marked stale for the session).
     async fn learn_profile_key(&self, sender: &str, key: &[u8]) -> Result<(), CoreError> {
         let Ok(key) = <&[u8; 32]>::try_from(key) else {
             return Ok(());
@@ -1456,6 +1461,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut sent: sp::sync_message::Sent,
     ) -> Result<Vec<Event>, CoreError> {
+        // Our own profile key (never stored from a transcript): wiped on drop.
+        let _own_key = sent.message.as_mut().and_then(take_profile_key);
         let (Some(dm), Some(ts)) = (sent.message.as_mut(), sent.timestamp) else {
             return Ok(vec![]);
         };
@@ -1814,6 +1821,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
 const EXPIRATION_TIMER_UPDATE: u32 = 2;
 
 /// Whether `dm` is a timer-change message.
+/// Move `dm.profileKey` out into [`Zeroizing`] (wiped on drop), leaving
+/// `None` behind.
+fn take_profile_key(dm: &mut sp::DataMessage) -> Option<Zeroizing<Vec<u8>>> {
+    dm.profile_key.take().map(Zeroizing::new)
+}
+
 fn is_timer_update(dm: &sp::DataMessage) -> bool {
     dm.flags.unwrap_or(0) & EXPIRATION_TIMER_UPDATE != 0
 }
