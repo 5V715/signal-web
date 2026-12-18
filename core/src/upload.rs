@@ -552,8 +552,9 @@ async fn upload_timed<F: TransportFactory, C: Clock>(
 
 /// Why one request did not give a usable answer.
 enum Fail {
-    /// Connection lost, idle timeout, TLS failure, 429 or 5xx: may be
-    /// retried (each counts against [`MAX_ATTEMPTS`]).
+    /// Connection lost, idle timeout, TLS failure (other than a refused
+    /// certificate, which is fatal), 429 or 5xx: may be retried (each
+    /// counts against [`MAX_ATTEMPTS`]).
     Retry,
     Cancelled,
     TooLarge,
@@ -727,7 +728,15 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
             .map_err(|_| Fail::Retry)?;
         handshake(&mut tls, &transport, self.clock, IDLE_TIMEOUT_MS, &LABELS)
             .await
-            .map_err(|_| Fail::Retry)?;
+            .map_err(|_| {
+                // A certificate that does not verify will not verify on
+                // the next attempt either.
+                if tls.certificate_rejected() {
+                    Fail::Fatal("upload: CDN certificate refused")
+                } else {
+                    Fail::Retry
+                }
+            })?;
         self.cancelled()?;
         tls.write_app(&head).map_err(|_| Fail::Retry)?;
         flush(&mut tls, &transport).await.map_err(|_| Fail::Retry)?;

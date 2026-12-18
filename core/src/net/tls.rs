@@ -120,6 +120,8 @@ pub struct TlsStream {
     eof: bool,
     /// Sticky failure; once set every operation errors.
     failed: Option<String>,
+    /// The failure was the server's certificate failing verification.
+    cert_rejected: bool,
     /// Truncation (EOF without close_notify) to report after buffered data.
     truncated: bool,
     /// Peer's close_notify has been processed (plaintext may still be pending).
@@ -152,6 +154,7 @@ impl TlsStream {
             conn,
             eof: false,
             failed: None,
+            cert_rejected: false,
             truncated: false,
             peer_closed: false,
             local_closed: false,
@@ -215,6 +218,7 @@ impl TlsStream {
                 Err(e) => return Err(self.fail(e)),
             };
             if let Err(e) = self.conn.process_new_packets() {
+                self.cert_rejected |= matches!(e, rustls::Error::InvalidCertificate(_));
                 // rustls has queued the alert; take_network() still returns it.
                 return Err(self.fail(e));
             }
@@ -288,6 +292,12 @@ impl TlsStream {
     pub fn send_close_notify(&mut self) {
         self.local_closed = true;
         self.conn.send_close_notify();
+    }
+
+    /// Whether the stream failed because the server's certificate did not
+    /// verify (wrong root, name, validity): a retry cannot help.
+    pub fn certificate_rejected(&self) -> bool {
+        self.cert_rejected
     }
 
     pub fn is_handshaking(&self) -> bool {

@@ -1508,3 +1508,47 @@ fn stalled_link_fails_instead_of_hanging() {
         assert!(l.max_buffered.get() <= (BUFFER_HIGH + WRITE_PIECE + 4096) as u64);
     }
 }
+
+#[test]
+fn certificate_failure_is_not_retried() {
+    for cdn in [2, 3] {
+        let host = if cdn == 2 {
+            "cdn2.signal.org"
+        } else {
+            "cdn3.signal.org"
+        };
+        let (_, _, enc) = blob(1000);
+        let mut pool = LocalPool::new();
+        let factory = Factory {
+            spawner: pool.spawner(),
+            pki: make_pki(host),
+            cdn: Rc::new(RefCell::new(Cdn::new(enc.ciphertext.len()))),
+            opened: RefCell::default(),
+            cancelled: Rc::default(),
+            late_writes: Rc::default(),
+            link: None,
+        };
+        // Verified against another CA: the server's certificate is refused.
+        let other = Roots::Custom(vec![make_pki(host).ca_der.clone()]);
+        let clock = AutoClock::default();
+        let e = pool
+            .run_until(upload_with_roots(
+                &factory,
+                &clock,
+                &form(cdn),
+                &enc.ciphertext,
+                &|_| {},
+                &|| false,
+                other,
+                CHUNK,
+            ))
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "network error: upload: CDN certificate refused",
+            "cdn{cdn}"
+        );
+        assert_eq!(factory.opened().len(), 1, "cdn{cdn}: retried");
+        assert_eq!(clock.now_ms(), 0, "cdn{cdn}: backed off");
+    }
+}
