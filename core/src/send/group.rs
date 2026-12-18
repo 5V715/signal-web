@@ -17,7 +17,7 @@
 //!    backoff); none, or no unauthenticated chat: `sealed sender
 //!    unavailable`, nothing is sent.
 //! 4. **Recipients**: the full members but our own ACI (our devices get
-//!    the sync transcript, Task 4). Devices come from existing sessions;
+//!    the sync transcript, step 8). Devices come from existing sessions;
 //!    a member without any gets its pre-keys from the unauthenticated
 //!    `GET /v2/keys/{aci}/*` with that member's group send token (C1:
 //!    never the authenticated fetch). A failure marks the member not
@@ -41,19 +41,37 @@
 //!    member a distribution message, then the payload is rebuilt from the
 //!    same sender key message and sent once more. A second 409/410: the
 //!    members it names are not delivered and the rest go the per-member
-//!    path. Fewer than two eligible members, 401 or 404: the per-member
-//!    path (Task 4; until then the send fails). Any other status fails the
-//!    send.
+//!    path. Fewer than two eligible members (then no sender key at all),
+//!    401 or 404: the per-member path. Any other status fails the send.
+//!    **Per-member path**: the padded `Content { DataMessage }` sealed 1:1
+//!    ([`Sender::send_sealed_to`]) to each member, encrypted per device
+//!    session, with that member's own token; a member without sessions
+//!    gets its pre-keys from the unauthenticated fetch with that token.
+//!    Any failure (401 included) marks the member not delivered: never an
+//!    identified send.
 //!    Before each payload, a member whose session identity is no longer
 //!    trusted for sending is left out (not delivered, listed in
 //!    [`GroupSendOutcome::identity_changed`]).
 //! 7. [`senderkey::record_holders`] under gate → persist, after the
 //!    network: devices that got this send's distribution message, and the
 //!    devices of members a successful payload reached.
+//! 8. **Sync transcript** (once anybody got it, or the group is only us):
+//!    authenticated, to our other devices, `SyncMessage.Sent { timestamp,
+//!    message (groupV2 set), no destinationServiceId, unidentifiedStatus:
+//!    each delivered member with unidentified = true }`. Its failure is
+//!    reported ([`GroupSendOutcome::sync_ok`]), the message stays.
 //!
 //! The message is stored `Sent` (`Failed` if no member got it, or on an
-//! error after the send started); the members that did not get it are
-//! returned in [`GroupSendOutcome::not_delivered`] (Task 4 stores them).
+//! error after the send started), with the members that did not get it
+//! (identity changes included) in [`Message::not_delivered`].
+//!
+//! **Retry** ([`Sender::retry_group`]): the stored message (same timestamp
+//! and body; timer and revision from the current state) to its
+//! not-delivered members still in the group (members who left are dropped
+//! from the list), through steps 1-8 (the sender key state keeps the full
+//! member list); the list and status are updated (`Failed` becomes `Sent`
+//! once anybody got it) and the transcript (`isRecipientUpdate`) lists the
+//! newly delivered members.
 //!
 //! # Locks
 //!
@@ -122,19 +140,20 @@ impl<B: KvBackend + Clone + 'static> GroupStateRefresh for GroupRefresher<B> {
     }
 }
 
-/// Result of a [`Sender::send_group_text`] that reached the network.
+/// Result of a [`Sender::send_group_text`] or [`Sender::retry_group`]
+/// that reached the network.
 /// `Debug` shows no member ids.
 pub struct GroupSendOutcome {
     /// The sent timestamp (also the message id's suffix).
     pub ts: u64,
-    /// Members that did not get the message (Task 4 stores and retries
-    /// them).
+    /// Members that did not get the message (stored with it; a retry
+    /// resends to them).
     pub not_delivered: Vec<Aci>,
     /// The members of `not_delivered` left out because their identity key
     /// changed (the UI shows the safety-number change).
     pub identity_changed: Vec<Aci>,
-    /// The sync transcript to our devices went out. Always false until
-    /// Task 4 sends one.
+    /// The sync transcript to our devices went out (false when nobody got
+    /// the message, so none was sent).
     pub sync_ok: bool,
     /// The stored message (`Sent`, or `Failed` when no member got it).
     pub message: Message,
@@ -205,18 +224,30 @@ fn endorsements_ok(state: &StoredGroupState, now_secs: u64) -> bool {
 }
 
 /// Wipe the key material of a `Content` once it is encoded (the master
-/// key, our profile key, a distribution message's chain key).
+/// key, our profile key, a distribution message's chain key), also in a
+/// sync transcript's message.
 fn wipe_content(c: &mut sp::Content) {
-    if let Some(b) = c.sender_key_distribution_message.as_mut() {
-        b.zeroize();
-    }
-    if let Some(sp::content::Content::DataMessage(dm)) = c.content.as_mut() {
+    fn wipe_data(dm: &mut sp::DataMessage) {
         if let Some(k) = dm.profile_key.as_mut() {
             k.zeroize();
         }
         if let Some(k) = dm.group_v2.as_mut().and_then(|g| g.master_key.as_mut()) {
             k.zeroize();
         }
+    }
+    if let Some(b) = c.sender_key_distribution_message.as_mut() {
+        b.zeroize();
+    }
+    match c.content.as_mut() {
+        Some(sp::content::Content::DataMessage(dm)) => wipe_data(dm),
+        Some(sp::content::Content::SyncMessage(sm)) => {
+            if let Some(sp::sync_message::Content::Sent(sent)) = sm.content.as_mut()
+                && let Some(dm) = sent.message.as_mut()
+            {
+                wipe_data(dm);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -249,8 +280,22 @@ enum Fanout {
     /// The payload was accepted; these members (with the payload's
     /// devices) got it.
     Sent { delivered: Vec<(Aci, Vec<u32>)> },
-    /// Send to each of these members separately (Task 4).
+    /// Send to each of these members separately, sealed with its own
+    /// token ([`Sender::send_per_member`]).
     PerMember { members: Vec<Aci> },
+}
+
+/// Who a group send (or retry) goes to.
+struct GroupTarget<'a> {
+    conv_id: &'a str,
+    group: &'a GroupInfo,
+    endorsements: &'a Endorsements,
+    now_secs: u64,
+    /// The full members but us (the sender key's member list).
+    members: &'a [Aci],
+    /// Who gets this message: `members` for a send, the not-delivered
+    /// members still in the group for a retry.
+    targets: &'a [Aci],
 }
 
 /// One group send's inputs and running results.
@@ -389,23 +434,59 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if text.len() > MAX_BODY_BYTES {
             return Err(perr("message body too long"));
         }
-        let lock = self
-            .group_send_locks
-            .borrow_mut()
-            .entry(conv_id.to_owned())
-            .or_default()
-            .clone();
+        let lock = self.group_lock(conv_id);
         let result = {
             let _one = lock.lock().await;
             self.send_group_serialized(conv_id, text, now_ms).await
         };
+        self.release_group_lock(conv_id, lock);
+        result
+    }
+
+    /// Resend the stored outgoing group message `message_id` of `conv_id`
+    /// to its not-delivered members (module docs, "Retry"): the same
+    /// message (timestamp, body), with the group's current timer and
+    /// revision, to the not-delivered members still in the group (the
+    /// others are dropped from the list), through the same rules as a send
+    /// (C3, refresh, tokens, distribution messages, multi-recipient or
+    /// per-member). The stored list and status are updated; the newly
+    /// delivered members get a sync transcript to our devices.
+    ///
+    /// `nothing to retry` when there is no such outgoing message or its
+    /// list is empty; refusals and errors leave the stored message as it
+    /// was.
+    pub async fn retry_group(
+        &self,
+        conv_id: &str,
+        message_id: &str,
+        now_ms: u64,
+    ) -> Result<GroupSendOutcome, CoreError> {
+        let lock = self.group_lock(conv_id);
+        let result = {
+            let _one = lock.lock().await;
+            self.retry_group_serialized(conv_id, message_id, now_ms)
+                .await
+        };
+        self.release_group_lock(conv_id, lock);
+        result
+    }
+
+    /// The send lock of group `conv_id` (taken with no other lock held).
+    fn group_lock(&self, conv_id: &str) -> Rc<futures::lock::Mutex<()>> {
+        self.group_send_locks
+            .borrow_mut()
+            .entry(conv_id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    /// Done with `lock`: unused (only the map holds it), it is gone.
+    fn release_group_lock(&self, conv_id: &str, lock: Rc<futures::lock::Mutex<()>>) {
         drop(lock);
-        // Unused (only the map holds it): gone.
         let mut locks = self.group_send_locks.borrow_mut();
         if locks.get(conv_id).is_some_and(|l| Rc::strong_count(l) == 1) {
             locks.remove(conv_id);
         }
-        result
     }
 
     async fn load_group(&self, conv_id: &str) -> Result<GroupInfo, CoreError> {
@@ -414,13 +495,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             .ok_or_else(|| perr("unknown group"))
     }
 
-    /// [`Self::send_group_text`] under the group's send lock.
-    async fn send_group_serialized(
-        &self,
-        conv_id: &str,
-        text: &str,
-        now_ms: u64,
-    ) -> Result<GroupSendOutcome, CoreError> {
+    /// Steps 1-2 of the module docs: C3 on the stored state, the
+    /// `BeforeSend` refresh (twice if the endorsements are short), C3
+    /// again. The refreshed group and server time (seconds).
+    async fn ready_group(&self, conv_id: &str, now_ms: u64) -> Result<(GroupInfo, u64), CoreError> {
         // C3 before any network, on what we know.
         if let Some(s) = &self.load_group(conv_id).await?.state {
             check_c3(s)?;
@@ -428,7 +506,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         let groups = self.groups.clone().ok_or_else(state_unavailable)?;
         // BeforeSend, then once more if the endorsements are still short.
         let mut refreshes = 0;
-        let (group, now_secs) = loop {
+        loop {
             groups.before_send(conv_id).await?;
             refreshes += 1;
             let group = self.load_group(conv_id).await?;
@@ -440,37 +518,86 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 .ok_or_else(state_unavailable)?
                 / 1000;
             if endorsements_ok(state, now_secs) {
-                break (group, now_secs);
+                return Ok((group, now_secs));
             }
             if refreshes == 2 {
                 return Err(state_unavailable());
             }
-        };
-        let state = group.state.as_ref().ok_or_else(state_unavailable)?;
-        let endorsements = state.endorsements.as_ref().ok_or_else(state_unavailable)?;
+        }
+    }
+
+    /// The full members of `state` but us, each once.
+    fn others(&self, state: &StoredGroupState) -> Vec<Aci> {
         let mut seen = HashSet::new();
-        let recipients: Vec<Aci> = state
+        state
             .members
             .iter()
             .map(|(a, _)| *a)
             .filter(|a| *a != self.our_aci && seen.insert(*a))
-            .collect();
+            .collect()
+    }
+
+    /// Our sender certificate for a send to `recipients` (none needed for
+    /// nobody). Caller holds the ACI lock.
+    async fn group_cert(
+        &self,
+        recipients: &[Aci],
+        now_ms: u64,
+    ) -> Result<Option<SenderCertificate>, CoreError> {
+        if recipients.is_empty() {
+            return Ok(None);
+        }
+        if self.unauth.is_none() {
+            return Err(sealed_unavailable());
+        }
+        self.sender_cert(now_ms)
+            .await
+            .map(Some)
+            .ok_or_else(sealed_unavailable)
+    }
+
+    /// The group `DataMessage` (body, sent timestamp, the group's timer,
+    /// our profile key, `groupV2 { masterKey, revision }`).
+    fn group_data(
+        &self,
+        body: &str,
+        ts: u64,
+        timer: Option<u32>,
+        group: &GroupInfo,
+        revision: u32,
+    ) -> WipedContent {
+        WipedContent::data(sp::DataMessage {
+            body: Some(body.to_owned()),
+            profile_key: Some(self.profile_key.to_vec()),
+            timestamp: Some(ts),
+            expire_timer: timer,
+            group_v2: Some(sp::GroupContextV2 {
+                master_key: Some(group.master_key.to_vec()),
+                revision: Some(revision),
+                group_change: None,
+            }),
+            ..Default::default()
+        })
+    }
+
+    /// [`Self::send_group_text`] under the group's send lock.
+    async fn send_group_serialized(
+        &self,
+        conv_id: &str,
+        text: &str,
+        now_ms: u64,
+    ) -> Result<GroupSendOutcome, CoreError> {
+        let (group, now_secs) = self.ready_group(conv_id, now_ms).await?;
+        let state = group.state.as_ref().ok_or_else(state_unavailable)?;
+        let endorsements = state.endorsements.as_ref().ok_or_else(state_unavailable)?;
+        let recipients = self.others(state);
         let timer = state.timer_secs.filter(|t| *t > 0);
 
-        let unauth = self.unauth.clone();
         let _guard = self.receiver.aci_lock().lock().await;
         if self.receiver.is_wiped() {
             return Err(crate::receive::wiped_err());
         }
-        let cert = match &unauth {
-            Some(_) if !recipients.is_empty() => Some(
-                self.sender_cert(now_ms)
-                    .await
-                    .ok_or_else(sealed_unavailable)?,
-            ),
-            None if !recipients.is_empty() => return Err(sealed_unavailable()),
-            _ => None,
-        };
+        let cert = self.group_cert(&recipients, now_ms).await?;
 
         let ts = now_ms.max(self.last_ts.get() + 1);
         // Distribution messages get their own timestamp.
@@ -488,55 +615,21 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             attachments: vec![],
             expires_in_ms: timer.map(|t| u64::from(t) * 1000),
             expires_at: None,
+            not_delivered: vec![],
         };
-        let data = WipedContent::data(sp::DataMessage {
-            body: Some(text.to_owned()),
-            profile_key: Some(self.profile_key.to_vec()),
-            timestamp: Some(ts),
-            expire_timer: timer,
-            group_v2: Some(sp::GroupContextV2 {
-                master_key: Some(group.master_key.to_vec()),
-                revision: Some(state.revision),
-                group_change: None,
-            }),
-            ..Default::default()
-        });
+        let data = self.group_data(text, ts, timer, &group, state.revision);
 
-        let (outcome, holders_error) = match (unauth.as_deref(), cert.as_ref()) {
-            (Some(unauth), Some(cert)) => {
-                let mut ctx = Ctx {
-                    conv_id,
-                    master_key: &group.master_key,
-                    endorsements,
-                    now_secs,
-                    unauth,
-                    cert,
-                    not_delivered: vec![],
-                    skdm_got: HashMap::new(),
-                    identity_changed: vec![],
-                };
-                let r = self
-                    .fanout(&mut ctx, &recipients, data, ts, skdm_ts, now_ms)
-                    .await;
-                let r = match r {
-                    Ok((Fanout::PerMember { members }, holders)) => self
-                        .send_per_member(&mut ctx, &members)
-                        .await
-                        .map(|()| holders),
-                    Ok((Fanout::Sent { .. }, holders)) => Ok(holders),
-                    Err(e) => Err(e),
-                };
-                match r {
-                    Ok(holders) => (Ok((ctx.not_delivered, ctx.identity_changed)), holders),
-                    Err(e) => (Err(e), None),
-                }
-            }
-            // Nobody to send to (only us in the group).
-            _ => {
-                drop(data);
-                (Ok((vec![], vec![])), None)
-            }
+        let target = GroupTarget {
+            conv_id,
+            group: &group,
+            endorsements,
+            now_secs,
+            members: &recipients,
+            targets: &recipients,
         };
+        let (outcome, holders_error) = self
+            .deliver_group(&target, cert.as_ref(), &data, ts, skdm_ts, now_ms)
+            .await;
         if let Some(at) = self.server_time.fresh_now_ms(now_ms) {
             expiry::start_timer(&mut message, at);
         }
@@ -550,9 +643,24 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 });
             }
         };
-        if !recipients.is_empty() && recipients.iter().all(|m| not_delivered.contains(m)) {
+        let delivered: Vec<Aci> = recipients
+            .iter()
+            .filter(|m| !not_delivered.contains(m))
+            .copied()
+            .collect();
+        if !recipients.is_empty() && delivered.is_empty() {
             message.status = MessageStatus::Failed;
         }
+        message.not_delivered = not_delivered.clone();
+        // The transcript to our devices once anybody has it (or the group
+        // is only us). Its failure leaves the message as it is.
+        let sync_ok = if recipients.is_empty() || !delivered.is_empty() {
+            self.group_sync(&data, &message, &delivered, false, now_ms)
+                .await
+        } else {
+            false
+        };
+        drop(data);
         let (events, mut persist_error) =
             match self.receiver.persist_outgoing_group(message.clone()).await {
                 Ok(ev) => (ev, None),
@@ -565,20 +673,219 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             ts,
             not_delivered,
             identity_changed,
-            sync_ok: false,
+            sync_ok,
             message,
             events,
             persist_error,
         })
     }
 
+    /// [`Self::retry_group`] under the group's send lock.
+    async fn retry_group_serialized(
+        &self,
+        conv_id: &str,
+        message_id: &str,
+        now_ms: u64,
+    ) -> Result<GroupSendOutcome, CoreError> {
+        let nothing = || perr("nothing to retry");
+        if !conv_id.starts_with("g:") {
+            return Err(nothing());
+        }
+        let stored = crate::receive::get_message(self.receiver.store(), conv_id, message_id)
+            .await?
+            .ok_or_else(nothing)?;
+        if !stored.outgoing || stored.sender != self.our_name() || stored.not_delivered.is_empty() {
+            return Err(nothing());
+        }
+        let (group, now_secs) = self.ready_group(conv_id, now_ms).await?;
+        let state = group.state.as_ref().ok_or_else(state_unavailable)?;
+        let endorsements = state.endorsements.as_ref().ok_or_else(state_unavailable)?;
+        let members = self.others(state);
+        // Members who left since are dropped, not sent to.
+        let mut seen = HashSet::new();
+        let targets: Vec<Aci> = stored
+            .not_delivered
+            .iter()
+            .filter(|m| members.contains(m) && seen.insert(**m))
+            .copied()
+            .collect();
+        let timer = state.timer_secs.filter(|t| *t > 0);
+
+        let _guard = self.receiver.aci_lock().lock().await;
+        if self.receiver.is_wiped() {
+            return Err(crate::receive::wiped_err());
+        }
+        let cert = self.group_cert(&targets, now_ms).await?;
+        let ts = stored.ts;
+        // The distribution messages get a fresh timestamp.
+        let skdm_ts = now_ms.max(self.last_ts.get() + 1);
+        self.last_ts.set(skdm_ts);
+        let data = self.group_data(&stored.body, ts, timer, &group, state.revision);
+
+        let target = GroupTarget {
+            conv_id,
+            group: &group,
+            endorsements,
+            now_secs,
+            members: &members,
+            targets: &targets,
+        };
+        let (outcome, holders_error) = self
+            .deliver_group(&target, cert.as_ref(), &data, ts, skdm_ts, now_ms)
+            .await;
+        // An error leaves the stored message as it was.
+        let (still, identity_changed) = outcome?;
+        let delivered: Vec<Aci> = targets
+            .iter()
+            .filter(|m| !still.contains(m))
+            .copied()
+            .collect();
+        let mut message = stored;
+        message.not_delivered = still.clone();
+        if !delivered.is_empty() && message.status == MessageStatus::Failed {
+            message.status = MessageStatus::Sent;
+        }
+        let sync_ok = if delivered.is_empty() {
+            false
+        } else {
+            self.group_sync(&data, &message, &delivered, true, now_ms)
+                .await
+        };
+        drop(data);
+        let (message, events, mut persist_error) = match self
+            .receiver
+            .update_outgoing_group(conv_id, message_id, still.clone(), !delivered.is_empty())
+            .await
+        {
+            Ok((m, ev)) => (m, ev, None),
+            Err(e) => (message, vec![], Some(e.to_string())),
+        };
+        if persist_error.is_none() {
+            persist_error = holders_error;
+        }
+        Ok(GroupSendOutcome {
+            ts,
+            not_delivered: still,
+            identity_changed,
+            sync_ok,
+            message,
+            events,
+            persist_error,
+        })
+    }
+
+    /// Send `data` (sent timestamp `ts`) to `t.targets`: steps 3-7 of the
+    /// module docs, then the per-member path where it applies. The members
+    /// that did not get it (with those whose identity changed), and the
+    /// sender key holders' write error. Caller holds the ACI lock.
+    async fn deliver_group(
+        &self,
+        t: &GroupTarget<'_>,
+        cert: Option<&SenderCertificate>,
+        data: &WipedContent,
+        ts: u64,
+        skdm_ts: u64,
+        now_ms: u64,
+    ) -> (Result<(Vec<Aci>, Vec<Aci>), CoreError>, Option<String>) {
+        let unauth = self.unauth.clone();
+        let (Some(unauth), Some(cert)) = (unauth.as_deref(), cert) else {
+            // Nobody to send to (only us in the group).
+            return (Ok((vec![], vec![])), None);
+        };
+        let plain = match data.plaintext() {
+            Ok(p) => p,
+            Err(e) => return (Err(e), None),
+        };
+        let mut ctx = Ctx {
+            conv_id: t.conv_id,
+            master_key: &t.group.master_key,
+            endorsements: t.endorsements,
+            now_secs: t.now_secs,
+            unauth,
+            cert,
+            not_delivered: vec![],
+            skdm_got: HashMap::new(),
+            identity_changed: vec![],
+        };
+        let r = self
+            .fanout(&mut ctx, t.members, t.targets, &plain, ts, skdm_ts, now_ms)
+            .await;
+        let r = match r {
+            Ok((Fanout::PerMember { members }, holders)) => self
+                .send_per_member(&mut ctx, &members, &plain, ts, now_ms)
+                .await
+                .map(|()| holders),
+            Ok((Fanout::Sent { .. }, holders)) => Ok(holders),
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(holders) => (Ok((ctx.not_delivered, ctx.identity_changed)), holders),
+            Err(e) => (Err(e), None),
+        }
+    }
+
+    /// The authenticated sync transcript of `data` to our other devices:
+    /// `SyncMessage.Sent { timestamp = ts, message (groupV2 set), no
+    /// destination, unidentifiedStatus: each of `delivered` with
+    /// unidentified = true }` (`isRecipientUpdate` for a retry). Whether
+    /// it went out. Caller holds the ACI lock.
+    async fn group_sync(
+        &self,
+        data: &WipedContent,
+        message: &Message,
+        delivered: &[Aci],
+        recipient_update: bool,
+        now_ms: u64,
+    ) -> bool {
+        let Some(sp::content::Content::DataMessage(dm)) = data.0.content.as_ref() else {
+            return false;
+        };
+        let sync = WipedContent(sp::Content {
+            content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+                content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                    destination_service_id: None,
+                    timestamp: Some(message.ts),
+                    message: Some(dm.clone()),
+                    expiration_start_timestamp: message
+                        .expires_at
+                        .zip(message.expires_in_ms)
+                        .map(|(at, t)| at.saturating_sub(t)),
+                    unidentified_status: delivered
+                        .iter()
+                        .map(|m| sp::sync_message::sent::UnidentifiedDeliveryStatus {
+                            destination_service_id: Some(m.service_id_string()),
+                            unidentified: Some(true),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    is_recipient_update: recipient_update.then_some(true),
+                    ..Default::default()
+                })),
+                padding: Some(super::sync_padding()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let own = self.our_name();
+        self.send_to(&own, &sync.0, message.ts, now_ms, true)
+            .await
+            .is_ok()
+    }
+
     /// Steps 4-7 of the module docs. Returns how the send ended and, when
     /// recording the sender key holders failed, that error's text.
+    ///
+    /// `members` are the group's (for the sender key state), `recipients`
+    /// who gets this message (all of `members`, or a retry's subset);
+    /// `plain` is the padded `Content { DataMessage }`. Fewer than two
+    /// reachable recipients: the per-member path at once (no sender key).
+    #[allow(clippy::too_many_arguments)]
     async fn fanout(
         &self,
         ctx: &mut Ctx<'_>,
+        members: &[Aci],
         recipients: &[Aci],
-        data: WipedContent,
+        plain: &[u8],
         ts: u64,
         skdm_ts: u64,
         now_ms: u64,
@@ -597,6 +904,17 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             .filter(|m| !ctx.failed(m))
             .filter_map(|m| devices.get(m).map(|d| (*m, d.clone())))
             .collect();
+        if planned.len() < 2 {
+            // No multi-recipient send, so no sender key: the members
+            // without devices are not delivered.
+            for m in recipients {
+                if !devices.contains_key(m) {
+                    ctx.fail(*m);
+                }
+            }
+            let members = planned.into_iter().map(|(m, _)| m).collect();
+            return Ok((Fanout::PerMember { members }, None));
+        }
 
         let plan = {
             let _gate = self.receiver.commit_gate().lock().await;
@@ -605,14 +923,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 &self.stores,
                 ctx.conv_id,
                 &self.local(),
-                recipients,
+                members,
                 &planned,
                 ctx.now_secs,
             )
             .await?
         };
         let result = self
-            .fanout_planned(ctx, recipients, &plan, data, ts, skdm_ts, now)
+            .fanout_planned(ctx, recipients, &plan, plain, ts, skdm_ts, now)
             .await;
 
         // Holders: whoever got the distribution message, and the devices of
@@ -636,7 +954,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         let recorded = {
             let _gate = self.receiver.commit_gate().lock().await;
             let _p = self.receiver.persist_lock().lock().await;
-            senderkey::record_holders(&self.stores, ctx.conv_id, &holders, recipients, plan.epoch)
+            senderkey::record_holders(&self.stores, ctx.conv_id, &holders, members, plan.epoch)
                 .await
         };
         let holders_error = recorded
@@ -651,7 +969,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         ctx: &mut Ctx<'_>,
         recipients: &[Aci],
         plan: &senderkey::SenderKeyPlan,
-        data: WipedContent,
+        plain: &[u8],
         ts: u64,
         skdm_ts: u64,
         now: SystemTime,
@@ -684,18 +1002,15 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         }
 
         // One sender key message; a retry re-wraps the same one.
-        let plain = data.plaintext()?;
-        drop(data);
         let skm = group_encrypt(
             &mut self.stores.clone(),
             &self.local(),
             plan.distribution_id,
-            &plain,
+            plain,
             &mut SystemRng,
         )
         .await
         .map_err(|e| proto_err("group encrypt", e))?;
-        drop(plain);
         let group_id =
             GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*ctx.master_key))
                 .get_group_identifier();
@@ -749,10 +1064,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     let missing = match parse_uuids404(&resp.body, &members) {
                         Ok(m) => m,
                         // Malformed answer: unknown who got it, so,
-                        // conservatively, none counts as delivered. Task 4's
-                        // per-member resend may then deliver a duplicate to
-                        // members that did get it (same timestamp: the
-                        // recipients' dedupe drops it).
+                        // conservatively, none counts as delivered (a retry
+                        // may then deliver a duplicate to members that did
+                        // get it; same timestamp: the recipients' dedupe
+                        // drops it).
                         Err(_) => members.clone(),
                     };
                     for m in &missing {
@@ -794,19 +1109,53 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         unreachable!("loop returns on the second attempt")
     }
 
-    /// Per-member sealed sends with each member's token (Task 4). Until
-    /// then the group send fails: never an identified send.
-    ///
-    /// Task 4: every member this path cannot reach must be added to
-    /// `ctx.not_delivered` (and returned in
-    /// [`GroupSendOutcome::not_delivered`]), on every per-member path
-    /// (fewer than two eligible, 401/404, a second 409/410); an `Err` here
-    /// stores the whole message `Failed`.
-    async fn send_per_member(&self, _ctx: &mut Ctx<'_>, members: &[Aci]) -> Result<(), CoreError> {
-        if members.is_empty() {
-            return Ok(());
+    /// The per-member path: `plain` (the padded `Content { DataMessage }`,
+    /// encrypted per device session) to each of `members`, sealed 1:1
+    /// ([`Self::send_sealed_to`]) with that member's own token and the
+    /// envelope timestamp `ts`. A member without sessions gets its
+    /// pre-keys from the unauthenticated fetch with the same token. A
+    /// member whose session identity is no longer trusted is left out
+    /// (`identity_changed`); any failure (401 included) marks the member
+    /// not delivered. Never an identified send.
+    async fn send_per_member(
+        &self,
+        ctx: &mut Ctx<'_>,
+        members: &[Aci],
+        plain: &[u8],
+        ts: u64,
+        now_ms: u64,
+    ) -> Result<(), CoreError> {
+        let now = systime(now_ms);
+        for m in members {
+            if ctx.failed(m) {
+                continue;
+            }
+            let devices = self
+                .member_devices(&[*m], now)
+                .await?
+                .remove(m)
+                .unwrap_or_default();
+            if !devices.is_empty() && !self.identity_trusted(*m, &devices).await? {
+                ctx.fail(*m);
+                if !ctx.identity_changed.contains(m) {
+                    ctx.identity_changed.push(*m);
+                }
+                continue;
+            }
+            let Ok(access) = ctx.member_access(*m) else {
+                ctx.fail(*m);
+                continue;
+            };
+            let sid = ServiceId::from(*m);
+            if self
+                .send_sealed_to(ctx.unauth, &sid, plain, &access, ctx.cert, ts)
+                .await
+                .is_err()
+            {
+                ctx.fail(*m);
+            }
         }
-        Err(perr("group send: per-member path not available"))
+        Ok(())
     }
 
     /// Whether every session of `m` in `devices` has a remote identity we

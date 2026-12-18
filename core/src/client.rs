@@ -2486,8 +2486,8 @@ where
         let session = self.session()?;
         let now_ms = self.inner.clock.now_ms();
         // Groups: always sealed (`crate::send::group`); the members that did
-        // not get it are counted for the UI (Task 4 stores them).
-        let (mut out, not_delivered) = if conv_id.starts_with("g:") {
+        // not get it are stored, and counted for the UI (no ids).
+        let (out, not_delivered) = if conv_id.starts_with("g:") {
             let g = session
                 .sender
                 .send_group_text(conv_id, text, now_ms)
@@ -2497,6 +2497,39 @@ where
         } else {
             (session.sender.send_text(conv_id, text, now_ms).await?, None)
         };
+        Ok(self.sent_json(&session, out, not_delivered).await)
+    }
+
+    /// Resend the outgoing group message `message_id` of group `conv_id`
+    /// to the members it did not reach ([`crate::send::Sender::retry_group`]: same
+    /// message and timestamp; members who left are dropped). The same
+    /// JSON as [`Self::send_text`] for a group (`notDelivered`: how many
+    /// still did not get it; no ids). `nothing to retry` when there is no
+    /// such message or nobody is left to reach.
+    pub async fn retry_group_send(
+        &self,
+        conv_id: &str,
+        message_id: &str,
+    ) -> Result<String, CoreError> {
+        let session = self.session()?;
+        let now_ms = self.inner.clock.now_ms();
+        let g = session
+            .sender
+            .retry_group(conv_id, message_id, now_ms)
+            .await?;
+        let n = g.not_delivered.len();
+        Ok(self
+            .sent_json(&session, crate::send::SendOutcome::from(g), Some(n))
+            .await)
+    }
+
+    /// Commit a send's writes, emit its events, and its result JSON.
+    async fn sent_json(
+        &self,
+        session: &Session<B>,
+        mut out: crate::send::SendOutcome,
+        not_delivered: Option<usize>,
+    ) -> String {
         // Durable in the vault before success is reported. The message already
         // went out, so a failed commit is reported like a failed local write.
         if let Err(e) = session.receiver.commit().await {
@@ -2510,13 +2543,13 @@ where
                 emit(&sink, e);
             }
         }
-        Ok(serde_json::json!({
+        serde_json::json!({
             "message": MessageView::from(&out.message),
             "syncOk": out.sync_ok,
             "persistError": out.persist_error,
             "notDelivered": not_delivered,
         })
-        .to_string())
+        .to_string()
     }
 
     /// The incoming message `msg_id` was read on this device: mark it read

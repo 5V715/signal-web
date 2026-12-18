@@ -1524,6 +1524,7 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         attachments,
         expires_in_ms: None,
         expires_at: None,
+        not_delivered: vec![],
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
     crate::receive::put_message(&store, &m).await.unwrap();
@@ -4125,6 +4126,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
         attachments: vec![],
         expires_in_ms: Some(60_000),
         expires_at: Some(expires_at),
+        not_delivered: vec![],
     };
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -4284,6 +4286,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
             attachments: vec![],
             expires_in_ms: Some(60_000),
             expires_at: None,
+            not_delivered: vec![],
         })
         .collect();
     msgs.push(Message {
@@ -4298,6 +4301,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
         attachments: vec![],
         expires_in_ms: None,
         expires_at: None,
+        not_delivered: vec![],
     });
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -7132,4 +7136,25 @@ fn closed_on_lock() {
     assert!(done.get());
     assert!(!s.unauth.is_open());
     assert_eq!(w.unauth_ended.get(), ended + 1, "socket closed on unlink");
+}
+
+// ---- Group send retry ----
+
+#[test]
+fn retry_group_send_nothing_to_retry() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    // Not a group, unknown message: refused before any request.
+    for (conv, id) in [("g:00", "nope.1"), ("not-a-group", "x.1")] {
+        let r = pool.run_until(client.retry_group_send(conv, id));
+        assert!(
+            matches!(&r, Err(CoreError::Protocol(m)) if m == "nothing to retry"),
+            "{r:?}"
+        );
+    }
+    pool.run_until(client.lock());
+    assert!(
+        pool.run_until(client.retry_group_send("g:00", "x.1"))
+            .is_err()
+    );
 }

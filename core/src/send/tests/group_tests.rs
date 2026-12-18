@@ -53,6 +53,8 @@ struct GroupServer {
     multi_script: RefCell<VecDeque<(u16, String)>>,
     /// Members whose pre-key fetch is refused (401).
     keys_denied: RefCell<HashSet<String>>,
+    /// Members whose sealed 1:1 PUTs are refused (401).
+    single_denied: RefCell<HashSet<String>>,
     /// The sender's receiver: requests check its commit gate and persist
     /// lock are free.
     rx: RefCell<Option<Rc<Receiver<MemoryBackend>>>>,
@@ -221,13 +223,14 @@ impl Requester for GroupUnauth {
             .map(|(d, _)| *d)
             .filter(|d| !sent.contains(&u64::from(*d)))
             .collect();
-        let (status, resp) = if !g.token_ok(&headers, &[aci]) {
-            (401, String::new())
-        } else if !missing.is_empty() {
-            (409, json!({"missingDevices": missing}).to_string())
-        } else {
-            (200, "{}".to_owned())
-        };
+        let (status, resp) =
+            if !g.token_ok(&headers, &[aci]) || g.single_denied.borrow().contains(&sid) {
+                (401, String::new())
+            } else if !missing.is_empty() {
+                (409, json!({"missingDevices": missing}).to_string())
+            } else {
+                (200, "{}".to_owned())
+            };
         let put = Put {
             sid,
             status,
@@ -461,6 +464,7 @@ async fn world(n: usize, devices: &[u32]) -> World {
         log: RefCell::default(),
         multi_script: RefCell::default(),
         keys_denied: RefCell::default(),
+        single_denied: RefCell::default(),
         rx: RefCell::default(),
         under_lock: Cell::new(false),
     });
@@ -513,7 +517,83 @@ async fn world(n: usize, devices: &[u32]) -> World {
         others,
     };
     w.store_state(w.state(&w.others.clone())).await;
+    // Our primary phone: it gets the sync transcripts.
+    with_phone(&w.us).await;
     w
+}
+
+impl World {
+    async fn retry(&self, id: &str, at: u64) -> Result<crate::send::GroupSendOutcome, CoreError> {
+        self.sender.retry_group(&self.conv, id, at).await
+    }
+
+    async fn stored(&self, id: &str) -> Message {
+        crate::receive::get_message(&self.us.store, &self.conv, id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Accepted sealed 1:1 PUTs to member `i`, from index `from` on.
+    fn singles_to(&self, i: usize, from: usize) -> Vec<Put> {
+        self.skdm_puts()[from..]
+            .iter()
+            .filter(|p| p.sid == self.sid(i) && p.status == 200)
+            .cloned()
+            .collect()
+    }
+
+    /// The `Content` of a sealed 1:1 PUT for `device` of its member.
+    async fn open_single(&self, p: &Put, device: u32) -> sp::Content {
+        let remotes = self.us.server.remotes.borrow();
+        let (sender, _, c) = open_sealed(&self.us, &remotes[&p.sid], device, p).await;
+        assert_eq!(sender, self.us.aci_str());
+        c
+    }
+
+    /// Accepted sync transcripts to our own account.
+    fn syncs(&self) -> Vec<Put> {
+        auth_puts_to(&self.us, &self.us.aci_str())
+            .into_iter()
+            .filter(|p| p.status == 200)
+            .collect()
+    }
+
+    /// Never an identified request about a member: the authenticated
+    /// socket only carried our own sync transcripts (and our key fetch).
+    fn assert_never_identified_to_members(&self) {
+        let own = self.us.aci_str();
+        for p in self.us.server.puts.borrow().iter() {
+            assert_eq!(p.sid, own, "identified PUT to a member");
+        }
+        for g in self.us.server.gets.borrow().iter() {
+            assert!(
+                g.starts_with(&format!("/v2/keys/{own}/")),
+                "identified GET {g}"
+            );
+        }
+        for (_, _, headers) in self.gs.reqs.borrow().iter() {
+            let auth: Vec<&String> = headers
+                .iter()
+                .filter(|h| !h.starts_with("content-type:"))
+                .collect();
+            assert_eq!(auth.len(), 1);
+            assert!(auth[0].starts_with("Group-Send-Token:"));
+        }
+    }
+}
+
+/// The group text of a 1:1 `Content` (body, timestamp, groupV2).
+fn group_text(c: &sp::Content) -> (String, u64, sp::GroupContextV2) {
+    let Some(sp::content::Content::DataMessage(d)) = &c.content else {
+        panic!("not a data message");
+    };
+    assert!(c.sender_key_distribution_message.is_none());
+    (
+        d.body.clone().unwrap(),
+        d.timestamp.unwrap(),
+        d.group_v2.clone().unwrap(),
+    )
 }
 
 fn perr_text(e: &CoreError) -> &str {
@@ -899,36 +979,334 @@ fn second_mismatch_marks_members_not_delivered() {
             .push_back((409, body.clone()));
         w.gs.multi_script.borrow_mut().push_back((409, body));
         // Member 1's device 5 does not exist: its fetch gives no bundle, the
-        // retry is refused again. The rest go per-member (Task 4): until
-        // then the send fails and the message is stored Failed.
-        let e = w.send("second", T0 + 10).await.unwrap_err();
-        assert_eq!(perr_text(&e), "group send: per-member path not available");
+        // retry is refused again. Member 1 is not delivered; the rest go
+        // the per-member path.
+        let singles = w.skdm_puts().len();
+        let out = w.send("second", T0 + 10).await.unwrap();
+        assert_eq!(out.not_delivered, vec![w.others[1]]);
+        assert_eq!(out.message.status, MessageStatus::Sent);
         assert_eq!(w.multi().len(), 3);
-        let stored = stored_messages(&w).await;
-        let second = stored.iter().find(|m| m.body == "second").unwrap();
-        assert_eq!(second.status, MessageStatus::Failed);
+        for i in [0, 2] {
+            let p = w.singles_to(i, singles);
+            assert_eq!(p.len(), 1, "member {i}");
+            assert!(w.gs.token_ok(&p[0].headers, &[w.others[i]]));
+            assert_eq!(group_text(&w.open_single(&p[0], 1).await).0, "second");
+        }
+        // Member 1 got at most the distribution message of the fix.
+        for p in w.singles_to(1, singles) {
+            assert!(w.open_single(&p, 1).await.content.is_none());
+        }
+        let stored = w.stored(&out.message.id).await;
+        assert_eq!(stored.not_delivered, vec![w.others[1]]);
+        w.assert_never_identified_to_members();
     });
 }
 
 #[test]
-fn fewer_than_two_or_401_use_the_per_member_path() {
+fn one_recipient_uses_member_token_never_multi_never_identified() {
     block_on(async {
-        // One other member: no multi-recipient send.
-        let w = world(1, &[1]).await;
-        let e = w.send("hi", T0).await.unwrap_err();
-        assert_eq!(perr_text(&e), "group send: per-member path not available");
-        assert!(w.multi().is_empty());
+        let w = world(1, &[1, 2]).await;
+        let out = w.send("just us two", T0).await.unwrap();
+        assert!(out.not_delivered.is_empty());
+        assert_eq!(out.message.status, MessageStatus::Sent);
+        assert!(w.multi().is_empty(), "no multi-recipient send");
+        // One sealed 1:1 PUT with the member's own token, for both of its
+        // devices: the group text itself (no distribution message).
+        let puts = w.skdm_puts();
+        assert_eq!(puts.len(), 1);
+        let p = &puts[0];
+        assert_eq!(p.status, 200);
+        assert!(w.gs.token_ok(&p.headers, &[w.others[0]]));
+        assert_eq!(devices_of(p), vec![1, 2]);
+        assert_eq!(p.body["timestamp"], out.ts);
+        // Both devices store it in the group (`read` checks the
+        // conversation, i.e. the master key).
+        assert_eq!(w.read(0, 1).await, vec!["just us two".to_owned()]);
+        assert_eq!(w.read(0, 2).await, vec!["just us two".to_owned()]);
+        // Its keys came from the unauthenticated fetch with its token.
+        let get =
+            w.gs.reqs
+                .borrow()
+                .iter()
+                .find(|(v, _, _)| v == "GET")
+                .cloned()
+                .unwrap();
+        assert!(w.gs.token_ok(&get.2, &[w.others[0]]));
+        w.assert_never_identified_to_members();
 
-        let w = world(2, &[1]).await;
+        // Refused (401): not delivered, Failed, and still never identified.
+        w.gs.single_denied.borrow_mut().insert(w.sid(0));
+        let out = w.send("refused", T0 + 10).await.unwrap();
+        assert_eq!(out.not_delivered, vec![w.others[0]]);
+        assert_eq!(out.message.status, MessageStatus::Failed);
+        w.assert_never_identified_to_members();
+    });
+}
+
+#[test]
+fn multi_401_falls_back_per_member_sealed() {
+    block_on(async {
+        let w = world(3, &[1]).await;
         w.gs.multi_script
             .borrow_mut()
             .push_back((401, String::new()));
-        let e = w.send("hi", T0).await.unwrap_err();
-        assert_eq!(perr_text(&e), "group send: per-member path not available");
+        // Member 2 refuses its sealed 1:1 send too: not delivered.
+        w.gs.single_denied.borrow_mut().insert(w.sid(2));
+        let out = w.send("fallback", T0).await.unwrap();
         assert_eq!(w.multi().len(), 1);
-        // Never identified.
-        assert!(w.us.server.puts.borrow().is_empty());
-        assert!(w.us.server.gets.borrow().is_empty());
+        assert_eq!(out.not_delivered, vec![w.others[2]]);
+        assert_eq!(out.message.status, MessageStatus::Sent);
+        for i in 0..2 {
+            // The distribution message, then the text with the message's
+            // timestamp: both sealed with the member's own token.
+            let puts = w.singles_to(i, 0);
+            assert_eq!(puts.len(), 2, "member {i}");
+            for p in &puts {
+                assert!(w.gs.token_ok(&p.headers, &[w.others[i]]), "member token");
+            }
+            assert_eq!(puts[1].body["timestamp"], out.ts);
+            assert_eq!(w.read(i, 1).await, vec!["fallback".to_owned()]);
+        }
+        w.assert_never_identified_to_members();
+    });
+}
+
+#[test]
+fn partial_failure_stored_not_delivered() {
+    block_on(async {
+        let w = world(3, &[1]).await;
+        w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+        let out = w.send("partial", T0).await.unwrap();
+        assert_eq!(out.not_delivered, vec![w.others[2]]);
+        let stored = w.stored(&out.message.id).await;
+        assert_eq!(stored.status, MessageStatus::Sent);
+        assert_eq!(stored.not_delivered, vec![w.others[2]]);
+        assert_eq!(out.message.not_delivered, vec![w.others[2]]);
+        // Everybody got it: an empty list.
+        w.gs.keys_denied.borrow_mut().clear();
+        let out = w.send("all", T0 + 10).await.unwrap();
+        let stored = w.stored(&out.message.id).await;
+        assert_eq!(stored.status, MessageStatus::Sent);
+        assert!(stored.not_delivered.is_empty());
+    });
+}
+
+#[test]
+fn all_failed_is_failed() {
+    block_on(async {
+        let w = world(2, &[1]).await;
+        for i in 0..2 {
+            w.gs.keys_denied.borrow_mut().insert(w.sid(i));
+        }
+        let out = w.send("nobody", T0).await.unwrap();
+        assert_eq!(want_acis(&out.not_delivered), want_acis(&w.others));
+        assert_eq!(out.message.status, MessageStatus::Failed);
+        let stored = w.stored(&out.message.id).await;
+        assert_eq!(stored.status, MessageStatus::Failed);
+        assert_eq!(want_acis(&stored.not_delivered), want_acis(&w.others));
+        // Nobody got it: no transcript to our devices.
+        assert!(!out.sync_ok);
+        assert!(w.syncs().is_empty());
+    });
+}
+
+#[test]
+fn retry_reaches_only_not_delivered_same_timestamp() {
+    block_on(async {
+        let w = world(4, &[1]).await;
+        // Members 2 and 3 cannot be reached at first.
+        for i in [2, 3] {
+            w.gs.keys_denied.borrow_mut().insert(w.sid(i));
+        }
+        let out = w.send("hello", T0).await.unwrap();
+        assert_eq!(want_acis(&out.not_delivered), want_acis(&w.others[2..]));
+        let id = out.message.id.clone();
+        w.gs.keys_denied.borrow_mut().clear();
+        let multis = w.multi().len();
+        let singles = w.skdm_puts().len();
+        let refreshes = w.refresh.calls.get();
+
+        let r = w.retry(&id, T0 + 60_000).await.unwrap();
+        assert_eq!(r.ts, out.ts);
+        assert!(r.not_delivered.is_empty());
+        assert_eq!(r.message.status, MessageStatus::Sent);
+        assert_eq!(w.refresh.calls.get(), refreshes + 1, "BeforeSend refresh");
+        // Two targets: one multi-recipient send, to exactly them, with the
+        // original timestamp and a token over exactly them.
+        let m = w.multi()[multis..].to_vec();
+        assert_eq!(m.len(), 1);
+        assert_eq!(want_acis(&m[0].recipients), want_acis(&w.others[2..]));
+        assert!(m[0].token_ok);
+        assert!(m[0].path.contains(&format!("ts={}&", out.ts)));
+        // Distribution messages only to the new targets.
+        for i in 0..2 {
+            assert!(w.singles_to(i, singles).is_empty(), "member {i}");
+        }
+        for i in 2..4 {
+            assert_eq!(w.read(i, 1).await, vec!["hello".to_owned()], "member {i}");
+        }
+        // Members 0 and 1 got it once.
+        assert_eq!(w.read(0, 1).await, vec!["hello".to_owned()]);
+        let stored = w.stored(&id).await;
+        assert!(stored.not_delivered.is_empty());
+        assert_eq!(stored.status, MessageStatus::Sent);
+        assert_eq!((stored.ts, stored.body.as_str()), (out.ts, "hello"));
+        assert_eq!(stored_messages(&w).await.len(), 1, "no new message");
+        // Nothing left: refused without a request.
+        let reqs = w.gs.reqs.borrow().len();
+        let e = w.retry(&id, T0 + 70_000).await.unwrap_err();
+        assert_eq!(perr_text(&e), "nothing to retry");
+        assert_eq!(w.gs.reqs.borrow().len(), reqs);
+        w.assert_never_identified_to_members();
+    });
+}
+
+#[test]
+fn retry_one_member_per_member_and_drops_members_who_left() {
+    block_on(async {
+        let w = world(3, &[1]).await;
+        for i in [1, 2] {
+            w.gs.keys_denied.borrow_mut().insert(w.sid(i));
+        }
+        let out = w.send("hi", T0).await.unwrap();
+        assert_eq!(out.message.status, MessageStatus::Sent);
+        w.gs.keys_denied.borrow_mut().clear();
+        // Member 2 left since.
+        w.refresh
+            .next
+            .borrow_mut()
+            .push_back(w.state(&w.others[..2]));
+        let multis = w.multi().len();
+        let singles = w.skdm_puts().len();
+        let r = w.retry(&out.message.id, T0 + 60_000).await.unwrap();
+        assert!(r.not_delivered.is_empty());
+        // One target: per-member, sealed with its token, same timestamp.
+        assert_eq!(w.multi().len(), multis);
+        let p = w.singles_to(1, singles);
+        assert_eq!(p.len(), 1);
+        assert!(w.gs.token_ok(&p[0].headers, &[w.others[1]]));
+        assert_eq!(p[0].body["timestamp"], out.ts);
+        let (body, ts, g) = group_text(&w.open_single(&p[0], 1).await);
+        assert_eq!((body.as_str(), ts), ("hi", out.ts));
+        assert_eq!(g.revision, Some(3));
+        // The member who left is dropped from the list, never contacted.
+        assert!(w.singles_to(2, singles).is_empty());
+        let sid2 = w.sid(2);
+        assert!(
+            !w.gs
+                .reqs
+                .borrow()
+                .iter()
+                .any(|(_, path, _)| path.starts_with("/v1/") && path.contains(&sid2)),
+        );
+        assert!(w.stored(&out.message.id).await.not_delivered.is_empty());
+
+        // Still refused: kept, and the status stays.
+        let w = world(2, &[1]).await;
+        w.gs.keys_denied.borrow_mut().insert(w.sid(1));
+        let out = w.send("x", T0).await.unwrap();
+        let r = w.retry(&out.message.id, T0 + 60_000).await.unwrap();
+        assert_eq!(r.not_delivered, vec![w.others[1]]);
+        let stored = w.stored(&out.message.id).await;
+        assert_eq!(stored.not_delivered, vec![w.others[1]]);
+        assert_eq!(stored.status, MessageStatus::Sent);
+    });
+}
+
+#[test]
+fn retry_refusals() {
+    block_on(async {
+        let w = world(2, &[1]).await;
+        let out = w.send("fine", T0).await.unwrap();
+        // Nothing to retry: delivered to all, or unknown.
+        for id in [out.message.id.as_str(), "nope.1"] {
+            let e = w.retry(id, T0 + 10).await.unwrap_err();
+            assert_eq!(perr_text(&e), "nothing to retry");
+        }
+        // C3 refuses before any request; the list stays.
+        w.gs.multi_script
+            .borrow_mut()
+            .push_back((200, json!({"uuids404": [w.sid(1)]}).to_string()));
+        let out = w.send("again", T0 + 20).await.unwrap();
+        let mut s = w.state(&w.others);
+        s.terminated = true;
+        w.store_state(s).await;
+        let reqs = w.gs.reqs.borrow().len();
+        let e = w.retry(&out.message.id, T0 + 30).await.unwrap_err();
+        assert_eq!(perr_text(&e), "group ended");
+        assert_eq!(w.gs.reqs.borrow().len(), reqs);
+        assert_eq!(
+            w.stored(&out.message.id).await.not_delivered,
+            vec![w.others[1]]
+        );
+    });
+}
+
+#[test]
+fn sync_transcript_groupv2_and_unidentified_status() {
+    block_on(async {
+        let w = world(3, &[1]).await;
+        w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+        let out = w.send("to the group", T0).await.unwrap();
+        assert!(out.sync_ok);
+        let syncs = w.syncs();
+        assert_eq!(syncs.len(), 1);
+        let own = w.us.aci_str();
+        // Authenticated, to our phone only.
+        assert_eq!(syncs[0].headers, vec!["content-type:application/json"]);
+        assert_eq!(devices_of(&syncs[0]), vec![1]);
+        let sent = {
+            let remotes = w.us.server.remotes.borrow();
+            sent_of(&open(&w.us, &remotes[&own], 1, &syncs[0]).await.1)
+        };
+        assert_eq!(sent.destination_service_id, None);
+        assert_eq!(sent.timestamp, Some(out.ts));
+        let dm = sent.message.unwrap();
+        assert_eq!(dm.body.as_deref(), Some("to the group"));
+        assert_eq!(dm.timestamp, Some(out.ts));
+        assert_eq!(dm.expire_timer, Some(600));
+        let g = dm.group_v2.unwrap();
+        assert_eq!(g.master_key.as_deref(), Some(&w.master_key[..]));
+        assert_eq!(g.revision, Some(3));
+        let mut listed: Vec<Aci> = sent
+            .unidentified_status
+            .iter()
+            .map(|s| {
+                assert_eq!(s.unidentified, Some(true));
+                Aci::parse_from_service_id_string(s.destination_service_id.as_deref().unwrap())
+                    .unwrap()
+            })
+            .collect();
+        listed.sort();
+        assert_eq!(listed, want_acis(&w.others[..2]), "delivered members only");
+
+        // A retry: a transcript for the newly delivered member.
+        w.gs.keys_denied.borrow_mut().clear();
+        let r = w.retry(&out.message.id, T0 + 60_000).await.unwrap();
+        assert!(r.sync_ok);
+        let syncs = w.syncs();
+        assert_eq!(syncs.len(), 2);
+        let sent = {
+            let remotes = w.us.server.remotes.borrow();
+            sent_of(&open(&w.us, &remotes[&own], 1, &syncs[1]).await.1)
+        };
+        assert_eq!(sent.timestamp, Some(out.ts));
+        assert_eq!(sent.destination_service_id, None);
+        assert!(sent.message.unwrap().group_v2.is_some());
+        assert_eq!(sent.unidentified_status.len(), 1);
+        assert_eq!(
+            sent.unidentified_status[0]
+                .destination_service_id
+                .as_deref(),
+            Some(w.sid(2).as_str())
+        );
+        assert_eq!(sent.unidentified_status[0].unidentified, Some(true));
+
+        // A failed transcript does not change the message.
+        w.us.server.script(500, json!({}));
+        let out = w.send("sync fails", T0 + 120_000).await.unwrap();
+        assert!(!out.sync_ok);
+        assert_eq!(w.stored(&out.message.id).await.status, MessageStatus::Sent);
     });
 }
 
@@ -990,18 +1368,10 @@ fn never_identified() {
         w.send("one", T0).await.unwrap();
         add_device(&w, 0, 3).await;
         w.send("two", T0 + 10).await.unwrap();
-        assert!(w.us.server.puts.borrow().is_empty(), "no /v1/messages");
-        assert!(w.us.server.gets.borrow().is_empty(), "no /v2/keys");
         // Every unauthenticated request carries exactly one group send
-        // token and nothing else auth-related.
-        for (_, _, headers) in w.gs.reqs.borrow().iter() {
-            let auth: Vec<&String> = headers
-                .iter()
-                .filter(|h| !h.starts_with("content-type:"))
-                .collect();
-            assert_eq!(auth.len(), 1);
-            assert!(auth[0].starts_with("Group-Send-Token:"));
-        }
+        // token and nothing else auth-related; nothing identified but our
+        // own transcripts.
+        w.assert_never_identified_to_members();
     });
 }
 
@@ -1099,6 +1469,11 @@ fn changed_identity_member_excluded_from_payload() {
         assert_eq!(out.not_delivered, vec![w.others[0]]);
         assert_eq!(out.identity_changed, vec![w.others[0]]);
         assert_eq!(out.message.status, MessageStatus::Sent);
+        assert_eq!(
+            w.stored(&out.message.id).await.not_delivered,
+            vec![w.others[0]],
+            "stored with the not-delivered members"
+        );
         let m = w.multi().last().unwrap().clone();
         assert_eq!(m.status, 200);
         assert_eq!(want_acis(&m.recipients), want_acis(&w.others[1..]));

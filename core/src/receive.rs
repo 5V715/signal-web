@@ -932,6 +932,37 @@ impl<B: KvBackend + Clone> Receiver<B> {
         self.store_message(&target, message, 0).await
     }
 
+    /// After a group retry: the stored outgoing message `id` of `conv_id`
+    /// gets `not_delivered`; a `Failed` one becomes `Sent` when
+    /// `delivered_some` (other statuses stay: receipts may have moved it
+    /// on). Buffered; commit to make it durable. The updated message and
+    /// its `MessageUpdated` event.
+    pub(crate) async fn update_outgoing_group(
+        &self,
+        conv_id: &str,
+        id: &str,
+        not_delivered: Vec<Aci>,
+        delivered_some: bool,
+    ) -> Result<(Message, Vec<Event>), CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let mut msg = get_message(&self.store, conv_id, id)
+            .await?
+            .filter(|m| m.outgoing)
+            .ok_or_else(|| CoreError::Storage("message not found".into()))?;
+        msg.not_delivered = not_delivered;
+        if delivered_some && msg.status == MessageStatus::Failed {
+            msg.status = MessageStatus::Sent;
+        }
+        put_message(&self.store, &msg).await?;
+        let event = Event::MessageUpdated {
+            message: message_view(&self.store, &msg).await?,
+        };
+        Ok((msg, vec![event]))
+    }
+
     /// The server rejected our credentials (401/403 on the authenticated
     /// socket): wipe the local store and report [`Event::Unlinked`]. Waits for
     /// an in-flight [`handle`](Self::handle); every later call fails.
@@ -1416,6 +1447,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             // Starts when read (on any device).
             expires_in_ms: timer_ms(&dm),
             expires_at: None,
+            not_delivered: vec![],
         };
         self.store_message(&target, message, dm.expire_timer_version.unwrap_or(0))
             .await
@@ -1547,6 +1579,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             attachments,
             expires_in_ms,
             expires_at: expires_in_ms.zip(start).map(|(t, s)| s.saturating_add(t)),
+            not_delivered: vec![],
         };
         let version = dm.expire_timer_version.unwrap_or(0);
         self.store_message(&target, message, version).await

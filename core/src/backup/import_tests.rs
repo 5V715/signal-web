@@ -979,6 +979,7 @@ fn live_message_not_overwritten() {
         attachments: vec![],
         expires_in_ms: None,
         expires_at: None,
+        not_delivered: vec![],
     };
     block_on(put_message(&vault.store, &live)).unwrap();
     block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
@@ -1593,6 +1594,7 @@ fn edited_message_and_live_original_stay_one() {
         attachments: vec![],
         expires_in_ms: None,
         expires_at: None,
+        not_delivered: vec![],
     };
     block_on(put_message(&vault.store, &live)).unwrap();
     block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
@@ -1814,6 +1816,7 @@ fn import_keeps_pending_timer_of_live_copy() {
         attachments: vec![],
         expires_in_ms: Some(60_000),
         expires_at: None,
+        not_delivered: vec![],
     };
     block_on(crate::expiry::track(&vault.store, &live)).unwrap();
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -2064,6 +2067,7 @@ fn live_copy_landing_mid_batch_wins_and_counts_once() {
         attachments: vec![],
         expires_in_ms: None,
         expires_at: None,
+        not_delivered: vec![],
     };
     // Pauses are 1-based, one per frame before it is handled.
     *vault.live_at.borrow_mut() = Some(((first + 2 + 1) as u64, live.clone()));
@@ -2626,6 +2630,7 @@ fn live_copy_keeps_its_media_entries() {
         attachments: vec![],
         expires_in_ms: None,
         expires_at: None,
+        not_delivered: vec![],
     };
     let imported = {
         let probe = TestVault::new(Staged::default());
@@ -3050,6 +3055,7 @@ fn live_copy_during_batch_keeps_status_and_one_copy() {
         attachments: vec![],
         expires_in_ms: None,
         expires_at: None,
+        not_delivered: vec![],
     };
     // Pauses: one per frame; frame 4 is the first message.
     *vault.live_at.borrow_mut() = Some((4 + 205 + 1, live.clone()));

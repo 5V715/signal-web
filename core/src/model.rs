@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V2`: + `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`] | `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V3`: the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) | `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V2`: + `state` ([`StoredGroupState`], the fetched group state, or none) | `V1` (`state: None`: a group without fetched state) |
@@ -277,6 +277,10 @@ impl fmt::Debug for Message {
             .field("attachments", &self.attachments)
             .field("expires_in_ms", &self.expires_in_ms)
             .field("expires_at", &self.expires_at)
+            .field(
+                "not_delivered",
+                &format_args!("<{} redacted>", self.not_delivered.len()),
+            )
             .finish()
     }
 }
@@ -340,6 +344,12 @@ pub struct Message {
     /// When the message expires (ms, Signal server time); `None` until the
     /// timer has started.
     pub expires_at: Option<u64>,
+    /// Outgoing group messages: the members that did not get it (a retry
+    /// resends to them), at most [`MAX_LIST_ENTRIES`]. Empty otherwise
+    /// (and for records older than `V3`). Not part of the `V2` layout:
+    /// skipped by `Message`'s `Deserialize`, the `V3` record appends it.
+    #[serde(skip)]
+    pub not_delivered: Vec<Aci>,
 }
 
 /// What the UI sees of an attachment: preview metadata, no key, digest or
@@ -416,6 +426,7 @@ impl From<&Message> for MessageView {
 pub enum MessageRecord {
     V1(Message),
     V2(Message),
+    V3(Message),
 }
 
 /// A decoded [`Conversation`] record (`conv` namespace); `V1` and M1
@@ -988,6 +999,7 @@ mod v1 {
                     .collect(),
                 expires_in_ms: None,
                 expires_at: None,
+                not_delivered: vec![],
             }
         }
     }
@@ -1019,9 +1031,21 @@ mod m1 {
     }
 }
 
-/// `MessageRecord::V2(m)` as stored bytes (postcard).
+/// `MessageRecord::V3(m)` as stored bytes (postcard): the `V2` payload,
+/// then `not_delivered` as 16-byte ACIs. More than [`MAX_LIST_ENTRIES`]
+/// of them is an error.
 pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    encode_tagged("message", V2, &persist::MessageV2::from(m))
+    if m.not_delivered.len() > MAX_LIST_ENTRIES {
+        return Err(CoreError::Storage(
+            "message record: too many entries".into(),
+        ));
+    }
+    let not_delivered: Vec<[u8; 16]> = m
+        .not_delivered
+        .iter()
+        .map(|a| uuid::Uuid::from(*a).into_bytes())
+        .collect();
+    encode_tagged("message", V3, &(persist::MessageV2::from(m), not_delivered))
 }
 
 /// `ConversationRecord::V3(c)` as stored bytes (postcard).
@@ -1030,11 +1054,20 @@ pub fn encode_conversation(c: &Conversation) -> Result<Zeroizing<Vec<u8>>, CoreE
 }
 
 impl MessageRecord {
-    /// Decode a stored message record (`V2`; `V1` and M1 converted, as
-    /// `V1`).
+    /// Decode a stored message record (`V3`; `V2` with no `not_delivered`;
+    /// `V1` and M1 converted, as `V1`). A `V3` list over
+    /// [`MAX_LIST_ENTRIES`] is an error.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
         const WHAT: &str = "message";
         match record_layout(bytes) {
+            Layout::Version(V3) => {
+                let (mut m, nd) = exact::<(Message, Vec<[u8; 16]>)>(WHAT, &bytes[1..])?;
+                if nd.len() > MAX_LIST_ENTRIES {
+                    return Err(record_err(WHAT, "too many entries"));
+                }
+                m.not_delivered = nd.into_iter().map(Aci::from_uuid_bytes).collect();
+                Ok(Self::V3(m))
+            }
             Layout::Version(V2) => exact(WHAT, &bytes[1..]).map(Self::V2),
             Layout::Version(V1) => {
                 exact::<v1::Message>(WHAT, &bytes[1..]).map(|m| Self::V1(m.into()))
@@ -1053,6 +1086,7 @@ impl MessageRecord {
                     attachments: vec![],
                     expires_in_ms: None,
                     expires_at: None,
+                    not_delivered: vec![],
                 })
             }),
         }
@@ -1061,7 +1095,7 @@ impl MessageRecord {
     /// The message, in the current form.
     pub fn into_message(self) -> Message {
         match self {
-            Self::V1(m) | Self::V2(m) => m,
+            Self::V1(m) | Self::V2(m) | Self::V3(m) => m,
         }
     }
 }
@@ -1975,6 +2009,7 @@ mod tests {
             attachments,
             expires_in_ms: None,
             expires_at: None,
+            not_delivered: vec![],
         }
     }
 
@@ -1992,6 +2027,7 @@ mod tests {
             attachments: vec![],
             expires_in_ms: None,
             expires_at: None,
+            not_delivered: vec![],
         };
         assert_eq!(
             j(&Event::MessageAdded {
@@ -2238,9 +2274,9 @@ mod tests {
             ("old", MessageStatus::Read, 1_700_000_000_123)
         );
         assert_eq!(decode_message(&bytes).unwrap(), m);
-        // Rewriting it gives a V2 record with the same content.
+        // Rewriting it gives a V3 record with the same content.
         let again = encode_message(&m).unwrap();
-        assert_eq!(again[0], 2);
+        assert_eq!(again[0], 3);
         assert_eq!(decode_message(&again).unwrap(), m);
         // Corrupt V1 records still fail.
         assert!(decode_message(&bytes[..bytes.len() - 1]).is_err());
@@ -2293,10 +2329,10 @@ mod tests {
         m.expires_in_ms = Some(86_400_000);
         m.expires_at = Some(1_700_086_400_000);
         let bytes = encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 2, "V2 tag");
+        assert_eq!(bytes[0], 3, "V3 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V2(m.clone())
+            MessageRecord::V3(m.clone())
         );
         // Timer started or not, both directions.
         m.expires_at = None;
@@ -2308,6 +2344,67 @@ mod tests {
         let mut cut = bytes.to_vec();
         cut.pop();
         assert!(decode_message(&cut).is_err());
+    }
+
+    #[test]
+    fn old_message_records_decode() {
+        let mut m = message(vec![attachment(3)]);
+        m.outgoing = true;
+        m.status = MessageStatus::Sent;
+        m.expires_in_ms = Some(600_000);
+        // A V2 record (before group sends): decodes with no
+        // `not_delivered`.
+        let v2 = encode_tagged("message", V2, &persist::MessageV2::from(&m)).unwrap();
+        assert_eq!(
+            MessageRecord::decode(&v2).unwrap(),
+            MessageRecord::V2(m.clone())
+        );
+        // V1 and M1 records too (covered above): `not_delivered` empty.
+        assert!(
+            decode_message(&v1_bytes(&v1_message(vec![])))
+                .unwrap()
+                .not_delivered
+                .is_empty()
+        );
+
+        // Written as V3 = the V2 payload + the list.
+        let a = Aci::from_uuid_bytes([0xa1; 16]);
+        let b = Aci::from_uuid_bytes([0xb2; 16]);
+        m.not_delivered = vec![a, b];
+        let v3 = encode_message(&m).unwrap();
+        assert_eq!(v3[0], 3, "V3 tag");
+        assert_eq!(&v3[1..v2.len()], &v2[1..], "V2 payload first");
+        assert_eq!(
+            MessageRecord::decode(&v3).unwrap(),
+            MessageRecord::V3(m.clone())
+        );
+        let mut cut = v3.to_vec();
+        cut.pop();
+        assert!(decode_message(&cut).is_err());
+        let mut trailing = v3.to_vec();
+        trailing.push(0);
+        assert!(decode_message(&trailing).is_err());
+        // Rewriting a V2 record gives V3 with an empty list.
+        let old = decode_message(&v2).unwrap();
+        let again = encode_message(&old).unwrap();
+        assert_eq!(again[0], 3);
+        assert!(decode_message(&again).unwrap().not_delivered.is_empty());
+
+        // Bounded: at most MAX_LIST_ENTRIES, written or read.
+        m.not_delivered = vec![a; MAX_LIST_ENTRIES + 1];
+        assert!(encode_message(&m).is_err());
+        let over: Vec<[u8; 16]> = vec![[0xa1; 16]; MAX_LIST_ENTRIES + 1];
+        m.not_delivered.clear();
+        let big = encode_tagged("message", V3, &(persist::MessageV2::from(&m), over)).unwrap();
+        assert!(decode_message(&big).is_err());
+        m.not_delivered = vec![a; MAX_LIST_ENTRIES];
+        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+
+        // Debug shows a count, never the ids.
+        m.not_delivered = vec![a, b];
+        let dbg = format!("{m:?}");
+        assert!(dbg.contains("not_delivered: <2 redacted>"), "{dbg}");
+        assert!(!dbg.contains(&a.service_id_string()), "{dbg}");
     }
 
     #[test]
@@ -2542,6 +2639,7 @@ mod tests {
                 attachments: vec![],
                 expires_in_ms: None,
                 expires_at: None,
+                not_delivered: vec![],
             }
         );
 
@@ -2596,19 +2694,19 @@ mod tests {
     fn v1_roundtrip() {
         let m = message(vec![attachment(1), attachment(2)]);
         let bytes = encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 2, "postcard discriminant of V2");
-        assert_eq!(record_layout(&bytes), Layout::Version(2));
+        assert_eq!(bytes[0], 3, "postcard discriminant of V3");
+        assert_eq!(record_layout(&bytes), Layout::Version(3));
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V2(m.clone())
+            MessageRecord::V3(m.clone())
         );
         assert_eq!(decode_message(&bytes).unwrap(), m);
-        // V2 = tag + the fields in declaration order (the private mirror
-        // writes what `Message`'s Deserialize reads).
+        // V3 = tag + the fields in declaration order (the private mirror
+        // writes what `Message`'s Deserialize reads) + an empty list.
         assert_eq!(
-            exact::<Message>("message", &bytes[1..]).unwrap(),
-            m,
-            "payload is a plain Message"
+            exact::<(Message, Vec<[u8; 16]>)>("message", &bytes[1..]).unwrap(),
+            (m.clone(), vec![]),
+            "payload is a plain Message and the list"
         );
 
         let c = Conversation {
@@ -2756,7 +2854,7 @@ mod tests {
         })
         .unwrap();
         for tag in 2..=31u8 {
-            if tag > 2 {
+            if tag > 3 {
                 let mut b = m.to_vec();
                 b[0] = tag;
                 let e = decode_message(&b).unwrap_err().to_string();

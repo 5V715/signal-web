@@ -794,6 +794,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             attachments,
             expires_in_ms,
             expires_at,
+            not_delivered: vec![],
         };
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);

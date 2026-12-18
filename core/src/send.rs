@@ -558,6 +558,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             attachments: vec![],
             expires_in_ms: timer.map(|t| u64::from(t) * 1000),
             expires_at: None,
+            not_delivered: vec![],
         };
 
         let _guard = self.receiver.aci_lock().lock().await;

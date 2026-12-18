@@ -52,6 +52,7 @@ fn message(ts: u64, status: MessageStatus, expires: Option<(u64, Option<u64>)>) 
         attachments: vec![],
         expires_in_ms: expires.map(|(t, _)| t),
         expires_at: expires.and_then(|(_, at)| at),
+        not_delivered: vec![],
     }
 }
 
