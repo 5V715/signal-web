@@ -22,6 +22,11 @@
 //! state is written: an interrupted reset is repeated on the next
 //! [`prepare`], never leaves the old key in use with cleared holders.
 //!
+//! [`prepare`] puts the current members on record (`members_at_last_send`)
+//! in the same write, before any distribution message leaves (the send's
+//! write-ahead commit makes it durable), so a removal is detected even if
+//! [`record_holders`] never runs.
+//!
 //! Both [`prepare`] and [`record_holders`] write the vault: callers hold
 //! gate → persist around them and make no network calls in between (the
 //! send itself happens outside the gate). Times are Signal server time
@@ -190,7 +195,8 @@ pub(crate) async fn prepare<B: KvBackend + Clone>(
                 // matches the epoch of a plan made before.
                 key_epoch: SystemRng.next_u64(),
                 rotate_pending: false,
-                members_at_last_send: Vec::new(),
+                // On record before any distribution message leaves.
+                members_at_last_send: dedup(members),
                 holders: Vec::new(),
             };
             save(stores, conv_id, &r).await?;
@@ -215,6 +221,17 @@ pub(crate) async fn prepare<B: KvBackend + Clone>(
                 // The departure is consumed by this reset.
                 r.members_at_last_send = dedup(members);
                 save(stores, conv_id, &r).await?;
+            } else {
+                // Record joiners now, before any distribution message
+                // leaves: a later removal is then detected even if
+                // `record_holders` never runs (crash, failed write). No
+                // member left here, so the stored list ∪ `members` is
+                // `members` itself and always within the bound.
+                let current = dedup(members);
+                if r.members_at_last_send != current {
+                    r.members_at_last_send = current;
+                    save(stores, conv_id, &r).await?;
+                }
             }
             r
         }

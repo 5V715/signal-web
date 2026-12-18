@@ -1039,3 +1039,71 @@ fn upload_not_under_gate() {
         assert!(w.rx.commit_gate().try_lock().is_some());
     });
 }
+
+#[test]
+fn members_recorded_before_skdm_survive_a_failed_holder_record() {
+    block_on(async {
+        let w = world(3, &[1]).await;
+        // The distribution messages go out; recording the holders fails.
+        w.sender.fail_record_holders.set(true);
+        let out = w.send("all three", T0).await.unwrap();
+        assert_eq!(
+            out.persist_error.as_deref(),
+            Some("sender key holders not recorded")
+        );
+        let first = w.skdm_puts();
+        assert_eq!(first.len(), 3);
+        w.sender.fail_record_holders.set(false);
+
+        // Member 2 is removed: the next send still rotates the key.
+        w.refresh
+            .next
+            .borrow_mut()
+            .push_back(w.state(&w.others[..2]));
+        w.send("two left", T0 + 10).await.unwrap();
+        let puts = w.skdm_puts();
+        assert_eq!(puts.len(), 5);
+        assert!(
+            puts[3..].iter().all(|p| p.sid != w.sid(2)),
+            "no SKDM to the removed member"
+        );
+        let old = skdm_of(&w, first.iter().find(|p| p.sid == w.sid(0)).unwrap()).await;
+        let new = skdm_of(&w, puts[3..].iter().find(|p| p.sid == w.sid(0)).unwrap()).await;
+        assert_ne!(
+            old.chain_id().unwrap(),
+            new.chain_id().unwrap(),
+            "new chain"
+        );
+        assert_eq!(
+            want_acis(&w.multi().last().unwrap().recipients),
+            want_acis(&w.others[..2])
+        );
+    });
+}
+
+#[test]
+fn changed_identity_member_excluded_from_payload() {
+    block_on(async {
+        let w = world(3, &[1, 2]).await;
+        w.send("one", T0).await.unwrap();
+        // Member 0's identity changed (we learned a new key; the session
+        // still has the old one).
+        let new_key = IdentityKeyPair::generate(&mut SystemRng);
+        let addr = ProtocolAddress::new(w.sid(0), DeviceId::try_from(1).unwrap());
+        w.us.stores
+            .clone()
+            .save_identity(&addr, new_key.identity_key())
+            .await
+            .unwrap();
+        let out = w.send("two", T0 + 10).await.unwrap();
+        assert_eq!(out.not_delivered, vec![w.others[0]]);
+        assert_eq!(out.identity_changed, vec![w.others[0]]);
+        assert_eq!(out.message.status, MessageStatus::Sent);
+        let m = w.multi().last().unwrap().clone();
+        assert_eq!(m.status, 200);
+        assert_eq!(want_acis(&m.recipients), want_acis(&w.others[1..]));
+        assert!(m.token_ok, "token over the remaining members");
+        assert!(!w.gs.token_ok(&m.headers, &w.others));
+        assert_eq!(w.read(1, 2).await, vec!["one".to_owned(), "two".to_owned()]);
+    });
+}

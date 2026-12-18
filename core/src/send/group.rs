@@ -44,6 +44,9 @@
 //!    path. Fewer than two eligible members, 401 or 404: the per-member
 //!    path (Task 4; until then the send fails). Any other status fails the
 //!    send.
+//!    Before each payload, a member whose session identity is no longer
+//!    trusted for sending is left out (not delivered, listed in
+//!    [`GroupSendOutcome::identity_changed`]).
 //! 7. [`senderkey::record_holders`] under gate → persist, after the
 //!    network: devices that got this send's distribution message, and the
 //!    devices of members a successful payload reached.
@@ -71,9 +74,9 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use libsignal_core::{Aci, ServiceId};
 use libsignal_protocol::{
-    CiphertextMessageType, ContentHint, ProtocolAddress, SenderCertificate, SessionRecord,
-    SessionStore, UnidentifiedSenderMessageContent, create_sender_key_distribution_message,
-    group_encrypt, sealed_sender_multi_recipient_encrypt,
+    CiphertextMessageType, ContentHint, Direction, IdentityKey, IdentityKeyStore, ProtocolAddress,
+    SenderCertificate, SessionRecord, SessionStore, UnidentifiedSenderMessageContent,
+    create_sender_key_distribution_message, group_encrypt, sealed_sender_multi_recipient_encrypt,
 };
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
@@ -127,6 +130,9 @@ pub struct GroupSendOutcome {
     /// Members that did not get the message (Task 4 stores and retries
     /// them).
     pub not_delivered: Vec<Aci>,
+    /// The members of `not_delivered` left out because their identity key
+    /// changed (the UI shows the safety-number change).
+    pub identity_changed: Vec<Aci>,
     /// The sync transcript to our devices went out. Always false until
     /// Task 4 sends one.
     pub sync_ok: bool,
@@ -145,6 +151,10 @@ impl std::fmt::Debug for GroupSendOutcome {
             .field(
                 "not_delivered",
                 &format_args!("<{} redacted>", self.not_delivered.len()),
+            )
+            .field(
+                "identity_changed",
+                &format_args!("<{} redacted>", self.identity_changed.len()),
             )
             .field("sync_ok", &self.sync_ok)
             .field("status", &self.message.status)
@@ -255,6 +265,9 @@ struct Ctx<'a> {
     not_delivered: Vec<Aci>,
     /// Devices that got this send's distribution message, per member.
     skdm_got: HashMap<Aci, Vec<u32>>,
+    /// Members (also in `not_delivered`) left out because a session's
+    /// identity key is no longer trusted for sending.
+    identity_changed: Vec<Aci>,
 }
 
 impl Ctx<'_> {
@@ -500,6 +513,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     cert,
                     not_delivered: vec![],
                     skdm_got: HashMap::new(),
+                    identity_changed: vec![],
                 };
                 let r = self
                     .fanout(&mut ctx, &recipients, data, ts, skdm_ts, now_ms)
@@ -513,20 +527,20 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     Err(e) => Err(e),
                 };
                 match r {
-                    Ok(holders) => (Ok(ctx.not_delivered), holders),
+                    Ok(holders) => (Ok((ctx.not_delivered, ctx.identity_changed)), holders),
                     Err(e) => (Err(e), None),
                 }
             }
             // Nobody to send to (only us in the group).
             _ => {
                 drop(data);
-                (Ok(vec![]), None)
+                (Ok((vec![], vec![])), None)
             }
         };
         if let Some(at) = self.server_time.fresh_now_ms(now_ms) {
             expiry::start_timer(&mut message, at);
         }
-        let not_delivered = match outcome {
+        let (not_delivered, identity_changed) = match outcome {
             Ok(n) => n,
             Err(e) => {
                 message.status = MessageStatus::Failed;
@@ -550,6 +564,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         Ok(GroupSendOutcome {
             ts,
             not_delivered,
+            identity_changed,
             sync_ok: false,
             message,
             events,
@@ -614,6 +629,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             }
         }
         let holders: Vec<(Aci, Vec<u32>)> = holders.into_iter().collect();
+        #[cfg(test)]
+        if self.fail_record_holders.get() {
+            return result.map(|f| (f, Some("sender key holders not recorded".to_owned())));
+        }
         let recorded = {
             let _gate = self.receiver.commit_gate().lock().await;
             let _p = self.receiver.persist_lock().lock().await;
@@ -701,6 +720,21 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     _ => ctx.fail(*m),
                 }
             }
+            // As 1:1 sends (and Desktop): a member whose session identity
+            // is no longer trusted for sending is left out of the payload
+            // (and so of the token).
+            let mut trusted = Vec::with_capacity(eligible.len());
+            for (m, ds) in eligible {
+                if self.identity_trusted(m, &ds).await? {
+                    trusted.push((m, ds));
+                } else {
+                    ctx.fail(m);
+                    if !ctx.identity_changed.contains(&m) {
+                        ctx.identity_changed.push(m);
+                    }
+                }
+            }
+            let eligible = trusted;
             let members: Vec<Aci> = eligible.iter().map(|(m, _)| *m).collect();
             if members.len() < 2 {
                 return Ok(Fanout::PerMember { members });
@@ -714,7 +748,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 200 => {
                     let missing = match parse_uuids404(&resp.body, &members) {
                         Ok(m) => m,
-                        // Unknown who got it: none counts as delivered.
+                        // Malformed answer: unknown who got it, so,
+                        // conservatively, none counts as delivered. Task 4's
+                        // per-member resend may then deliver a duplicate to
+                        // members that did get it (same timestamp: the
+                        // recipients' dedupe drops it).
                         Err(_) => members.clone(),
                     };
                     for m in &missing {
@@ -758,11 +796,52 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
 
     /// Per-member sealed sends with each member's token (Task 4). Until
     /// then the group send fails: never an identified send.
+    ///
+    /// Task 4: every member this path cannot reach must be added to
+    /// `ctx.not_delivered` (and returned in
+    /// [`GroupSendOutcome::not_delivered`]), on every per-member path
+    /// (fewer than two eligible, 401/404, a second 409/410); an `Err` here
+    /// stores the whole message `Failed`.
     async fn send_per_member(&self, _ctx: &mut Ctx<'_>, members: &[Aci]) -> Result<(), CoreError> {
         if members.is_empty() {
             return Ok(());
         }
         Err(perr("group send: per-member path not available"))
+    }
+
+    /// Whether every session of `m` in `devices` has a remote identity we
+    /// trust for sending (`is_trusted_identity`, `Direction::Sending`). A
+    /// session without one counts as untrusted.
+    async fn identity_trusted(&self, m: Aci, devices: &[u32]) -> Result<bool, CoreError> {
+        let name = m.service_id_string();
+        for d in devices {
+            let addr = ProtocolAddress::new(name.clone(), device_id(*d)?);
+            let Some(session) = self
+                .stores
+                .load_session(&addr)
+                .await
+                .map_err(store_err("session lookup"))?
+            else {
+                return Ok(false);
+            };
+            let Some(key) = session
+                .remote_identity_key_bytes()
+                .ok()
+                .flatten()
+                .and_then(|b| IdentityKey::decode(&b).ok())
+            else {
+                return Ok(false);
+            };
+            if !self
+                .stores
+                .is_trusted_identity(&addr, &key, Direction::Sending)
+                .await
+                .map_err(store_err("identity lookup"))?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Usable session devices of `members`, by member (members without

@@ -519,3 +519,37 @@ fn overflow_sets_rotate_pending_never_truncates() {
         assert!(has_key(&s, id).await);
     });
 }
+
+#[test]
+fn prepare_records_members_before_any_send() {
+    block_on(async {
+        let s = stores().await;
+        let all = [aci(1), aci(2), aci(3)];
+        let d = vec![(aci(1), vec![1]), (aci(2), vec![1]), (aci(3), vec![1])];
+        let id = prepare(&s, CONV, &our(), &all, &d, T0)
+            .await
+            .unwrap()
+            .distribution_id;
+        // The members are on record from prepare on (before any SKDM).
+        assert_eq!(record(&s).await.members_at_last_send, all.to_vec());
+        // The distribution messages went out, record_holders never ran
+        // (crash, failed write).
+        create_key(&s, id).await;
+
+        // A joiner is recorded by the next prepare too (no reset).
+        let joined = [aci(1), aci(2), aci(3), aci(4)];
+        let p = prepare(&s, CONV, &our(), &joined, &d, T0 + 1)
+            .await
+            .unwrap();
+        assert!(has_key(&s, id).await);
+        assert_eq!(record(&s).await.members_at_last_send, joined.to_vec());
+        let epoch = p.epoch;
+
+        // aci(3) left: the next prepare rotates anyway.
+        let left = [aci(1), aci(2), aci(4)];
+        let p = prepare(&s, CONV, &our(), &left, &d, T0 + 2).await.unwrap();
+        assert!(!has_key(&s, id).await);
+        assert_ne!(p.epoch, epoch);
+        assert_eq!(record(&s).await.members_at_last_send, left.to_vec());
+    });
+}

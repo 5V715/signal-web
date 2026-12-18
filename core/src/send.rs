@@ -412,6 +412,9 @@ pub struct Sender<B: KvBackend + Clone, R: Requester> {
     /// One group send at a time per group, from the refresh to
     /// `record_holders` ([`group`]); entries leave when unused.
     group_send_locks: RefCell<HashMap<String, Rc<futures::lock::Mutex<()>>>>,
+    /// Test seam: recording the sender key holders fails.
+    #[cfg(test)]
+    pub(crate) fail_record_holders: Cell<bool>,
 }
 
 /// A fixed "now" for [`sender_certificate`]: the send's clock reading
@@ -474,6 +477,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             cert_failed_at: Cell::new(None),
             groups: None,
             group_send_locks: RefCell::default(),
+            #[cfg(test)]
+            fail_record_holders: Cell::new(false),
         })
     }
 
