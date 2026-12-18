@@ -1820,13 +1820,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
 /// `DataMessage.Flags.EXPIRATION_TIMER_UPDATE`.
 const EXPIRATION_TIMER_UPDATE: u32 = 2;
 
-/// Whether `dm` is a timer-change message.
 /// Move `dm.profileKey` out into [`Zeroizing`] (wiped on drop), leaving
 /// `None` behind.
 fn take_profile_key(dm: &mut sp::DataMessage) -> Option<Zeroizing<Vec<u8>>> {
     dm.profile_key.take().map(Zeroizing::new)
 }
 
+/// Whether `dm` is a timer-change message.
 fn is_timer_update(dm: &sp::DataMessage) -> bool {
     dm.flags.unwrap_or(0) & EXPIRATION_TIMER_UPDATE != 0
 }
