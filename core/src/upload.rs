@@ -771,8 +771,12 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
             early = self.drain(&mut tls, &transport, 0, offset + sent).await?;
         }
         // Whether the answer came before the whole body was out (not all
-        // written, or some still in the send buffer).
-        let cut_short = early.is_some() && (sent < body.len() as u64 || transport.buffered() > 0);
+        // written, or some still in the send buffer). A request without a
+        // body is not affected (a stale buffered count must not restart a
+        // cdn2 session).
+        let cut_short = early.is_some()
+            && !body.is_empty()
+            && (sent < body.len() as u64 || transport.buffered() > 0);
         let mut parser = if head_request {
             ResponseParser::for_head()
         } else {
