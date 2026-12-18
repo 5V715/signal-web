@@ -1,0 +1,1086 @@
++ docker buildx build --progress=plain --platform linux/amd64 --load --build-arg VERSION=2d82331e7a6823d7518c4da24cf26a19b1d9ba46 --build-arg BUNDLE_SIGNER=ci-ephemeral -t signal-web:smoke .
+#0 building with "builder-9312d4d7-6e66-43af-b169-484bedd1ec3b" instance using docker-container driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 6.75kB done
+#1 DONE 0.0s
+
+#2 resolve image config for docker-image://docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+#2 ...
+
+#3 [auth] docker/dockerfile:pull token for registry-1.docker.io
+#3 DONE 0.0s
+
+#2 resolve image config for docker-image://docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+#2 DONE 0.8s
+
+#4 docker-image://docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+#4 resolve docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183 done
+#4 sha256:03f648a05b5780c2a0e4b43c93eb1838c6b9b32131b25f4199f42a788d106315 15.19MB / 15.19MB 0.2s
+#4 sha256:03f648a05b5780c2a0e4b43c93eb1838c6b9b32131b25f4199f42a788d106315 15.19MB / 15.19MB 0.2s done
+#4 extracting sha256:03f648a05b5780c2a0e4b43c93eb1838c6b9b32131b25f4199f42a788d106315 0.1s done
+#4 DONE 0.3s
+
+#5 [auth] library/rust:pull token for registry-1.docker.io
+#5 DONE 0.0s
+
+#6 [internal] load metadata for docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#6 DONE 0.6s
+
+#7 [internal] load .dockerignore
+#7 transferring context: 374B done
+#7 DONE 0.0s
+
+#8 [internal] load build context
+#8 transferring context: 8.12MB 0.0s done
+#8 DONE 0.0s
+
+#9 [verified 1/5] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#9 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 done
+#9 sha256:db1d5603818e4025d8c8e4b5578914535e7e3466d860768e69f957f49fc5fac8 27.26MB / 64.43MB 0.2s
+#9 sha256:db1d5603818e4025d8c8e4b5578914535e7e3466d860768e69f957f49fc5fac8 55.57MB / 64.43MB 0.3s
+#9 sha256:16f99974ee2154a209b36d515ee28c49644c2bba76ade544ca97f173be610954 0B / 224.08MB 0.2s
+#9 sha256:bdae095a5e1967682906bd4de72089b39695c9f840e0639c2cae2c959288ec67 0B / 23.87MB 0.2s
+#9 sha256:0db1ede1885b185de542c8de726f000ae4285b7f766859ee4e398a0c5ae4f430 0B / 211.88MB 0.2s
+#9 sha256:db1d5603818e4025d8c8e4b5578914535e7e3466d860768e69f957f49fc5fac8 64.43MB / 64.43MB 0.5s
+#9 sha256:16f99974ee2154a209b36d515ee28c49644c2bba76ade544ca97f173be610954 47.19MB / 224.08MB 0.3s
+#9 sha256:bdae095a5e1967682906bd4de72089b39695c9f840e0639c2cae2c959288ec67 23.87MB / 23.87MB 0.3s
+#9 sha256:0db1ede1885b185de542c8de726f000ae4285b7f766859ee4e398a0c5ae4f430 127.93MB / 211.88MB 0.5s
+#9 sha256:16f99974ee2154a209b36d515ee28c49644c2bba76ade544ca97f173be610954 117.44MB / 224.08MB 0.5s
+#9 sha256:bdae095a5e1967682906bd4de72089b39695c9f840e0639c2cae2c959288ec67 23.87MB / 23.87MB 0.4s done
+#9 sha256:16f99974ee2154a209b36d515ee28c49644c2bba76ade544ca97f173be610954 185.60MB / 224.08MB 0.6s
+#9 sha256:0db1ede1885b185de542c8de726f000ae4285b7f766859ee4e398a0c5ae4f430 209.72MB / 211.88MB 0.6s
+#9 sha256:16f99974ee2154a209b36d515ee28c49644c2bba76ade544ca97f173be610954 224.08MB / 224.08MB 0.8s
+#9 sha256:1e6e7ca511b93bafc42241ad75a24d3a61d0ff7191dfcd2337b8c61b142d978b 24.12MB / 48.53MB 0.2s
+#9 sha256:1e6e7ca511b93bafc42241ad75a24d3a61d0ff7191dfcd2337b8c61b142d978b 48.53MB / 48.53MB 0.3s
+#9 sha256:db1d5603818e4025d8c8e4b5578914535e7e3466d860768e69f957f49fc5fac8 64.43MB / 64.43MB 1.5s done
+#9 sha256:1e6e7ca511b93bafc42241ad75a24d3a61d0ff7191dfcd2337b8c61b142d978b 48.53MB / 48.53MB 1.2s done
+#9 sha256:16f99974ee2154a209b36d515ee28c49644c2bba76ade544ca97f173be610954 224.08MB / 224.08MB 3.2s done
+#9 sha256:0db1ede1885b185de542c8de726f000ae4285b7f766859ee4e398a0c5ae4f430 211.88MB / 211.88MB 3.2s done
+#9 extracting sha256:1e6e7ca511b93bafc42241ad75a24d3a61d0ff7191dfcd2337b8c61b142d978b
+#9 extracting sha256:1e6e7ca511b93bafc42241ad75a24d3a61d0ff7191dfcd2337b8c61b142d978b 0.7s done
+#9 DONE 3.9s
+
+#9 [verified 1/5] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#9 extracting sha256:bdae095a5e1967682906bd4de72089b39695c9f840e0639c2cae2c959288ec67
+#9 extracting sha256:bdae095a5e1967682906bd4de72089b39695c9f840e0639c2cae2c959288ec67 0.3s done
+#9 DONE 4.2s
+
+#9 [verified 1/5] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#9 extracting sha256:db1d5603818e4025d8c8e4b5578914535e7e3466d860768e69f957f49fc5fac8
+#9 extracting sha256:db1d5603818e4025d8c8e4b5578914535e7e3466d860768e69f957f49fc5fac8 0.9s done
+#9 DONE 5.2s
+
+#9 [verified 1/5] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#9 extracting sha256:0db1ede1885b185de542c8de726f000ae4285b7f766859ee4e398a0c5ae4f430
+#9 extracting sha256:0db1ede1885b185de542c8de726f000ae4285b7f766859ee4e398a0c5ae4f430 2.5s done
+#9 DONE 7.7s
+
+#9 [verified 1/5] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#9 extracting sha256:16f99974ee2154a209b36d515ee28c49644c2bba76ade544ca97f173be610954
+#9 extracting sha256:16f99974ee2154a209b36d515ee28c49644c2bba76ade544ca97f173be610954 2.0s done
+#9 DONE 9.7s
+
+#10 [toolchain 2/8] COPY tools/release-requirements.txt /tmp/release-requirements.txt
+#10 DONE 8.9s
+
+#11 [toolchain 3/8] RUN apt-get update  && apt-get install -y --no-install-recommends python3-venv file  && rm -rf /var/lib/apt/lists/*  && python3 -m venv /opt/zig  && /opt/zig/bin/pip install --no-cache-dir --require-hashes --only-binary :all: -r /tmp/release-requirements.txt
+#11 0.081 Get:1 http://deb.debian.org/debian bookworm InRelease [151 kB]
+#11 0.108 Get:2 http://deb.debian.org/debian bookworm-updates InRelease [55.4 kB]
+#11 0.118 Get:3 http://deb.debian.org/debian-security bookworm-security InRelease [34.8 kB]
+#11 0.156 Get:4 http://deb.debian.org/debian bookworm/main amd64 Packages [8790 kB]
+#11 0.217 Get:5 http://deb.debian.org/debian bookworm-updates/main amd64 Packages [6924 B]
+#11 0.237 Get:6 http://deb.debian.org/debian-security bookworm-security/main amd64 Packages [395 kB]
+#11 0.788 Fetched 9434 kB in 1s (12.9 MB/s)
+#11 0.788 Reading package lists...
+#11 1.081 Reading package lists...
+#11 1.356 Building dependency tree...
+#11 1.435 Reading state information...
+#11 1.507 file is already the newest version (1:5.44-3).
+#11 1.507 The following additional packages will be installed:
+#11 1.507   python3-pip-whl python3-setuptools-whl python3.11-venv
+#11 1.542 The following NEW packages will be installed:
+#11 1.542   python3-pip-whl python3-setuptools-whl python3-venv python3.11-venv
+#11 1.585 0 upgraded, 4 newly installed, 0 to remove and 49 not upgraded.
+#11 1.585 Need to get 2836 kB of archives.
+#11 1.585 After this operation, 3171 kB of additional disk space will be used.
+#11 1.585 Get:1 http://deb.debian.org/debian bookworm/main amd64 python3-pip-whl all 23.0.1+dfsg-1 [1717 kB]
+#11 1.641 Get:2 http://deb.debian.org/debian bookworm/main amd64 python3-setuptools-whl all 66.1.1-1+deb12u2 [1112 kB]
+#11 1.646 Get:3 http://deb.debian.org/debian-security bookworm-security/main amd64 python3.11-venv amd64 3.11.2-6+deb12u9 [5896 B]
+#11 1.646 Get:4 http://deb.debian.org/debian bookworm/main amd64 python3-venv amd64 3.11.2-1+b1 [1200 B]
+#11 1.730 debconf: delaying package configuration, since apt-utils is not installed
+#11 1.752 Fetched 2836 kB in 0s (27.9 MB/s)
+#11 1.763 Selecting previously unselected package python3-pip-whl.
+#11 1.763 (Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 23260 files and directories currently installed.)
+#11 1.776 Preparing to unpack .../python3-pip-whl_23.0.1+dfsg-1_all.deb ...
+#11 1.777 Unpacking python3-pip-whl (23.0.1+dfsg-1) ...
+#11 1.846 Selecting previously unselected package python3-setuptools-whl.
+#11 1.848 Preparing to unpack .../python3-setuptools-whl_66.1.1-1+deb12u2_all.deb ...
+#11 1.849 Unpacking python3-setuptools-whl (66.1.1-1+deb12u2) ...
+#11 1.895 Selecting previously unselected package python3.11-venv.
+#11 1.897 Preparing to unpack .../python3.11-venv_3.11.2-6+deb12u9_amd64.deb ...
+#11 1.898 Unpacking python3.11-venv (3.11.2-6+deb12u9) ...
+#11 1.919 Selecting previously unselected package python3-venv.
+#11 1.921 Preparing to unpack .../python3-venv_3.11.2-1+b1_amd64.deb ...
+#11 1.921 Unpacking python3-venv (3.11.2-1+b1) ...
+#11 1.939 Setting up python3-setuptools-whl (66.1.1-1+deb12u2) ...
+#11 1.941 Setting up python3-pip-whl (23.0.1+dfsg-1) ...
+#11 1.942 Setting up python3.11-venv (3.11.2-6+deb12u9) ...
+#11 1.971 Setting up python3-venv (3.11.2-1+b1) ...
+#11 4.049 Collecting cargo-zigbuild==0.24.1
+#11 4.098   Downloading cargo_zigbuild-0.24.1-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl (1.7 MB)
+#11 4.131      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 1.7/1.7 MB 53.5 MB/s eta 0:00:00
+#11 4.149 Collecting ziglang==0.16.0
+#11 4.153   Downloading ziglang-0.16.0-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl (97.9 MB)
+#11 4.588      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 97.9/97.9 MB 250.3 MB/s eta 0:00:00
+#11 4.791 Installing collected packages: ziglang, cargo-zigbuild
+#11 7.376 Successfully installed cargo-zigbuild-0.24.1 ziglang-0.16.0
+#11 DONE 10.1s
+
+#12 [toolchain 4/8] WORKDIR /src
+#12 DONE 0.1s
+
+#13 [toolchain 5/8] COPY Cargo.toml Cargo.lock ./
+#13 DONE 0.0s
+
+#14 [toolchain 6/8] COPY relay relay
+#14 DONE 0.0s
+
+#15 [toolchain 7/8] COPY tools/signer tools/signer
+#15 DONE 0.0s
+
+#16 [toolchain 8/8] RUN pkgs() { awk '/^name = /{n=$3} /^version = /{v=$3} /^source = /{print n, v, $3}' "$1" | sort -u; }  && cp Cargo.lock /tmp/Cargo.lock.committed  && sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml  && grep -q '^members = \["tools/signer", "relay"\]$' Cargo.toml  && cargo fetch  && test -n "$(pkgs Cargo.lock)"  && ! comm -13 <(pkgs /tmp/Cargo.lock.committed) <(pkgs Cargo.lock) | grep .  && grep -q 'github.com/5V715/vault?rev=' Cargo.lock
+#16 0.056 warning: unused workspace dependency `vault-client`
+#16 0.056   --> Cargo.toml:16:1
+#16 0.056    |
+#16 0.056 16 | vault-client = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb" }
+#16 0.056    | ^^^^^^^^^^^^
+#16 0.056    |
+#16 0.056    = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+#16 0.056 help: consider removing the workspace dependency `vault-client`
+#16 0.056 warning: unused workspace dependency `vault-container`
+#16 0.056   --> Cargo.toml:19:1
+#16 0.056    |
+#16 0.056 19 | vault-container = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = fal...
+#16 0.056    | ^^^^^^^^^^^^^^^
+#16 0.056    |
+#16 0.056 help: consider removing the workspace dependency `vault-container`
+#16 0.056 warning: unused workspace dependency `vault-server`
+#16 0.056   --> Cargo.toml:18:1
+#16 0.056    |
+#16 0.056 18 | vault-server = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = false }
+#16 0.056    | ^^^^^^^^^^^^
+#16 0.056    |
+#16 0.056 help: consider removing the workspace dependency `vault-server`
+#16 0.056 warning: workspace (manifest) generated 3 warnings
+#16 0.060     Updating crates.io index
+#16 0.061     Updating git repository `https://github.com/5V715/vault`
+#16 1.077  Downloading crates ...
+#16 1.123   Downloaded subtle v2.6.1
+#16 1.124   Downloaded windows-link v0.2.1
+#16 1.125   Downloaded tokio-macros v2.7.2
+#16 1.126   Downloaded cfg-if v1.0.5
+#16 1.128   Downloaded errno v0.3.15
+#16 1.130   Downloaded thread_local v1.1.10
+#16 1.131   Downloaded socket2 v0.6.5
+#16 1.133   Downloaded signal-hook-registry v1.4.8
+#16 1.134   Downloaded zmij v1.0.23
+#16 1.136   Downloaded opaque-debug v0.3.1
+#16 1.137   Downloaded cobs v0.3.0
+#16 1.139   Downloaded mio v1.2.5
+#16 1.145   Downloaded lazy_static v1.5.1
+#16 1.147   Downloaded hyper-util v0.1.21
+#16 1.154   Downloaded thiserror v2.0.21
+#16 1.162   Downloaded digest v0.10.7
+#16 1.164   Downloaded pin-project-lite v0.2.17
+#16 1.170   Downloaded futures-task v0.3.34
+#16 1.172   Downloaded futures-core v0.3.34
+#16 1.173   Downloaded version_check v0.9.5
+#16 1.174   Downloaded hash32 v0.2.1
+#16 1.176   Downloaded rustc_version v0.4.1
+#16 1.177   Downloaded ed25519 v2.2.3
+#16 1.179   Downloaded crypto-common v0.1.7
+#16 1.180   Downloaded futures-sink v0.3.34
+#16 1.181   Downloaded zeroize v1.9.2
+#16 1.182   Downloaded regex-automata v0.4.18
+#16 1.195   Downloaded tokio-tungstenite v0.30.0
+#16 1.197   Downloaded chacha20 v0.9.1
+#16 1.199   Downloaded http-body v1.1.0
+#16 1.200   Downloaded unicode-ident v1.0.27
+#16 1.202   Downloaded wasm-bindgen-macro v0.2.130
+#16 1.203   Downloaded polyval v0.6.2
+#16 1.205   Downloaded cpufeatures v0.3.1
+#16 1.206   Downloaded signature v2.2.0
+#16 1.208   Downloaded thiserror-impl v2.0.21
+#16 1.209   Downloaded getrandom v0.2.17
+#16 1.212   Downloaded slab v0.4.12
+#16 1.213   Downloaded critical-section v1.2.0
+#16 1.215   Downloaded quote v1.0.47
+#16 1.217   Downloaded postcard v1.1.3
+#16 1.220   Downloaded spin v0.9.9
+#16 1.222   Downloaded hmac v0.12.1
+#16 1.224   Downloaded nu-ansi-term v0.50.3
+#16 1.226   Downloaded fastrand v2.5.0
+#16 1.227   Downloaded rand_core v0.6.4
+#16 1.229   Downloaded rustversion v1.0.23
+#16 1.231   Downloaded digest v0.11.3
+#16 1.234   Downloaded itoa v1.0.19
+#16 1.235   Downloaded pkcs8 v0.10.2
+#16 1.238   Downloaded const-oid v0.9.6
+#16 1.240   Downloaded ctr v0.9.2
+#16 1.242   Downloaded tracing-core v0.1.36
+#16 1.244   Downloaded generic-array v0.14.7
+#16 1.246   Downloaded wasi v0.11.1+wasi-snapshot-preview1
+#16 1.247   Downloaded const-oid v0.10.3
+#16 1.250   Downloaded atomic-waker v1.1.2
+#16 1.251   Downloaded wasm-bindgen v0.2.130
+#16 1.254   Downloaded log v0.4.35
+#16 1.256   Downloaded r-efi v6.0.0
+#16 1.261   Downloaded sha1 v0.11.0
+#16 1.263   Downloaded rand_chacha v0.3.1
+#16 1.264   Downloaded serde_core v1.0.229
+#16 1.266   Downloaded scopeguard v1.2.0
+#16 1.268   Downloaded proc-macro2 v1.0.107
+#16 1.271   Downloaded chacha20poly1305 v0.10.1
+#16 1.272   Downloaded hex v0.4.3
+#16 1.274   Downloaded httpdate v1.0.3
+#16 1.275   Downloaded ppv-lite86 v0.2.21
+#16 1.276   Downloaded base64ct v1.8.3
+#16 1.279   Downloaded embedded-io v0.6.1
+#16 1.280   Downloaded matchers v0.2.0
+#16 1.281   Downloaded spki v0.7.3
+#16 1.283   Downloaded smallvec v1.16.6
+#16 1.284   Downloaded tempfile v3.27.0
+#16 1.287   Downloaded rand v0.8.8
+#16 1.290   Downloaded inout v0.1.4
+#16 1.291   Downloaded http-body-util v0.1.5
+#16 1.293   Downloaded bitflags v2.13.2
+#16 1.298   Downloaded der v0.7.10
+#16 1.303   Downloaded poly1305 v0.8.0
+#16 1.305   Downloaded sharded-slab v0.1.7
+#16 1.309   Downloaded ed25519-dalek v2.2.0
+#16 1.312   Downloaded wasm-bindgen-shared v0.2.130
+#16 1.313   Downloaded block-buffer v0.10.4
+#16 1.314   Downloaded universal-hash v0.5.1
+#16 1.315   Downloaded ghash v0.5.1
+#16 1.316   Downloaded stable_deref_trait v1.2.1
+#16 1.317   Downloaded block-buffer v0.12.1
+#16 1.318   Downloaded serde v1.0.229
+#16 1.321   Downloaded embedded-io v0.4.0
+#16 1.323   Downloaded httparse v1.10.1
+#16 1.325   Downloaded aead v0.5.2
+#16 1.326   Downloaded atomic-polyfill v1.0.3
+#16 1.328   Downloaded data-encoding v2.11.1
+#16 1.329   Downloaded memchr v2.8.3
+#16 1.334   Downloaded serde_json v1.0.154
+#16 1.341   Downloaded zerocopy v0.8.63
+#16 1.368   Downloaded curve25519-dalek-derive v0.1.1
+#16 1.369   Downloaded zerocopy-derive v0.8.63
+#16 1.381   Downloaded cpufeatures v0.2.17
+#16 1.382   Downloaded crypto-common v0.2.2
+#16 1.384   Downloaded hyper v1.12.0
+#16 1.390   Downloaded tracing-subscriber v0.3.23
+#16 1.398   Downloaded aho-corasick v1.1.5
+#16 1.403   Downloaded sha2 v0.10.9
+#16 1.405   Downloaded typenum v1.20.1
+#16 1.408   Downloaded cipher v0.4.4
+#16 1.410   Downloaded blake2 v0.10.6
+#16 1.412   Downloaded byteorder v1.5.0
+#16 1.414   Downloaded tracing-attributes v0.1.31
+#16 1.416   Downloaded hybrid-array v0.4.15
+#16 1.418   Downloaded rand_core v0.10.1
+#16 1.420   Downloaded chacha20 v0.10.2
+#16 1.422   Downloaded bumpalo v3.20.4
+#16 1.424   Downloaded once_cell v1.21.4
+#16 1.427   Downloaded js-sys v0.3.107
+#16 1.430   Downloaded semver v1.0.28
+#16 1.432   Downloaded serde_derive v1.0.229
+#16 1.435   Downloaded lock_api v0.4.14
+#16 1.436   Downloaded wasm-bindgen-macro-support v0.2.130
+#16 1.438   Downloaded base64 v0.22.1
+#16 1.442   Downloaded tungstenite v0.30.0
+#16 1.445   Downloaded aes-gcm v0.10.3
+#16 1.448   Downloaded heapless v0.7.17
+#16 1.451   Downloaded getrandom v0.4.3
+#16 1.455   Downloaded bytes v1.12.2
+#16 1.458   Downloaded rand v0.10.4
+#16 1.462   Downloaded http v1.5.0
+#16 1.465   Downloaded regex-syntax v0.8.11
+#16 1.471   Downloaded futures-util v0.3.34
+#16 1.484   Downloaded aes v0.8.4
+#16 1.488   Downloaded rustix v1.1.6
+#16 1.515   Downloaded hkdf v0.12.4
+#16 1.517   Downloaded syn v3.0.10
+#16 1.527   Downloaded curve25519-dalek v4.1.3
+#16 1.534   Downloaded syn v2.0.119
+#16 1.544   Downloaded fiat-crypto v0.2.9
+#16 1.551   Downloaded tracing v0.1.44
+#16 1.565   Downloaded snow v0.9.6
+#16 1.574   Downloaded libc v0.2.191
+#16 1.621   Downloaded tokio v1.54.1
+#16 1.667   Downloaded linux-raw-sys v0.12.1
+#16 1.720   Downloaded windows-sys v0.61.2
+#16 DONE 2.9s
+
+#17 [signer 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-host,sharing=locked     cargo build --offline --release -p signer  && install -m 0755 target/release/signer /usr/local/bin/signer
+#17 0.123 warning: unused workspace dependency `vault-client`
+#17 0.123   --> Cargo.toml:16:1
+#17 0.123    |
+#17 0.123 16 | vault-client = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb" }
+#17 0.123    | ^^^^^^^^^^^^
+#17 0.123    |
+#17 0.123    = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+#17 0.123 help: consider removing the workspace dependency `vault-client`
+#17 0.123 warning: unused workspace dependency `vault-container`
+#17 0.123   --> Cargo.toml:19:1
+#17 0.123    |
+#17 0.123 19 | vault-container = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = fal...
+#17 0.123    | ^^^^^^^^^^^^^^^
+#17 0.123    |
+#17 0.123 help: consider removing the workspace dependency `vault-container`
+#17 0.123 warning: unused workspace dependency `vault-server`
+#17 0.123   --> Cargo.toml:18:1
+#17 0.123    |
+#17 0.123 18 | vault-server = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = false }
+#17 0.123    | ^^^^^^^^^^^^
+#17 0.123    |
+#17 0.123 help: consider removing the workspace dependency `vault-server`
+#17 0.123 warning: workspace (manifest) generated 3 warnings
+#17 0.183 warning: profile package spec `argon2` in profile `dev` did not match any packages
+#17 0.183 warning: profile package spec `poksho` in profile `dev` did not match any packages
+#17 0.183 
+#17 0.183 help: a package with a similar name exists: `tokio`
+#17 0.183 warning: profile package spec `zkcredential` in profile `dev` did not match any packages
+#17 0.183 warning: profile package spec `zkgroup` in profile `dev` did not match any packages
+#17 0.183 warning: profile package spec `argon2` in profile `test` did not match any packages
+#17 0.183 warning: profile package spec `poksho` in profile `test` did not match any packages
+#17 0.183 
+#17 0.183 help: a package with a similar name exists: `tokio`
+#17 0.183 warning: profile package spec `zkcredential` in profile `test` did not match any packages
+#17 0.183 warning: profile package spec `zkgroup` in profile `test` did not match any packages
+#17 0.192    Compiling proc-macro2 v1.0.107
+#17 0.194    Compiling version_check v0.9.5
+#17 0.194    Compiling quote v1.0.47
+#17 0.194    Compiling unicode-ident v1.0.27
+#17 0.259    Compiling libc v0.2.191
+#17 0.330    Compiling cfg-if v1.0.5
+#17 0.366    Compiling generic-array v0.14.7
+#17 0.376    Compiling typenum v1.20.1
+#17 0.460    Compiling zerocopy v0.8.63
+#17 0.658    Compiling semver v1.0.28
+#17 1.037    Compiling rustc_version v0.4.1
+#17 1.201    Compiling curve25519-dalek v4.1.3
+#17 1.345    Compiling syn v2.0.119
+#17 1.470    Compiling getrandom v0.2.17
+#17 1.660    Compiling rand_core v0.6.4
+#17 1.694    Compiling crypto-common v0.1.7
+#17 1.795    Compiling block-buffer v0.10.4
+#17 1.817    Compiling serde_core v1.0.229
+#17 1.882    Compiling digest v0.10.7
+#17 2.000    Compiling zmij v1.0.23
+#17 2.034    Compiling cpufeatures v0.2.17
+#17 2.165    Compiling syn v3.0.10
+#17 2.172    Compiling subtle v2.6.1
+#17 2.309    Compiling zeroize v1.9.2
+#17 2.500    Compiling serde_json v1.0.154
+#17 2.635    Compiling thiserror v2.0.21
+#17 2.909    Compiling signature v2.2.0
+#17 3.072    Compiling ed25519 v2.2.3
+#17 4.538    Compiling thiserror-impl v2.0.21
+#17 5.378    Compiling curve25519-dalek-derive v0.1.1
+#17 5.416    Compiling ppv-lite86 v0.2.21
+#17 6.074    Compiling rand_chacha v0.3.1
+#17 6.208    Compiling sha2 v0.10.9
+#17 6.686    Compiling memchr v2.8.3
+#17 6.737    Compiling itoa v1.0.19
+#17 7.013    Compiling rand v0.8.8
+#17 7.389    Compiling ed25519-dalek v2.2.0
+#17 8.187    Compiling base64 v0.22.1
+#17 8.293    Compiling hex v0.4.3
+#17 ...
+
+#18 [relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/amd64,sharing=locked     set -eu;     case "linux/amd64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       *) echo "unsupported TARGETPLATFORM linux/amd64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#18 0.149 info: downloading component rust-std
+#18 3.731 warning: unused workspace dependency `vault-client`
+#18 3.731   --> Cargo.toml:16:1
+#18 3.731    |
+#18 3.731 16 | vault-client = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb" }
+#18 3.731    | ^^^^^^^^^^^^
+#18 3.731    |
+#18 3.731    = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+#18 3.731 help: consider removing the workspace dependency `vault-client`
+#18 3.732 warning: unused workspace dependency `vault-container`
+#18 3.732   --> Cargo.toml:19:1
+#18 3.732    |
+#18 3.732 19 | vault-container = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = fal...
+#18 3.732    | ^^^^^^^^^^^^^^^
+#18 3.732    |
+#18 3.732 help: consider removing the workspace dependency `vault-container`
+#18 3.732 warning: unused workspace dependency `vault-server`
+#18 3.732   --> Cargo.toml:18:1
+#18 3.732    |
+#18 3.732 18 | vault-server = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = false }
+#18 3.732    | ^^^^^^^^^^^^
+#18 3.732    |
+#18 3.732 help: consider removing the workspace dependency `vault-server`
+#18 3.732 warning: workspace (manifest) generated 3 warnings
+#18 3.883 warning: profile package spec `argon2` in profile `dev` did not match any packages
+#18 3.884 warning: profile package spec `poksho` in profile `dev` did not match any packages
+#18 3.885 
+#18 3.885 help: a package with a similar name exists: `tokio`
+#18 3.885 warning: profile package spec `zkcredential` in profile `dev` did not match any packages
+#18 3.885 warning: profile package spec `zkgroup` in profile `dev` did not match any packages
+#18 3.886 warning: profile package spec `argon2` in profile `test` did not match any packages
+#18 3.886 warning: profile package spec `poksho` in profile `test` did not match any packages
+#18 3.886 
+#18 3.886 help: a package with a similar name exists: `tokio`
+#18 3.886 warning: profile package spec `zkcredential` in profile `test` did not match any packages
+#18 3.887 warning: profile package spec `zkgroup` in profile `test` did not match any packages
+#18 3.917    Compiling libc v0.2.191
+#18 3.918    Compiling cfg-if v1.0.5
+#18 3.920    Compiling typenum v1.20.1
+#18 3.923    Compiling proc-macro2 v1.0.107
+#18 3.958    Compiling unicode-ident v1.0.27
+#18 4.084    Compiling quote v1.0.47
+#18 4.383    Compiling version_check v0.9.5
+#18 4.770    Compiling generic-array v0.14.7
+#18 5.326    Compiling syn v3.0.10
+#18 5.365    Compiling subtle v2.6.1
+#18 5.592    Compiling semver v1.0.28
+#18 5.798    Compiling getrandom v0.2.17
+#18 5.842    Compiling cpufeatures v0.2.17
+#18 5.923    Compiling rustc_version v0.4.1
+#18 5.959    Compiling zeroize v1.9.2
+#18 6.086    Compiling rand_core v0.6.4
+#18 6.139    Compiling bytes v1.12.2
+#18 6.263    Compiling itoa v1.0.19
+#18 6.469    Compiling crypto-common v0.1.7
+#18 6.470    Compiling pin-project-lite v0.2.17
+#18 6.546    Compiling inout v0.1.4
+#18 6.629    Compiling syn v2.0.119
+#18 6.671    Compiling thiserror v2.0.21
+#18 6.907    Compiling http v1.5.0
+#18 7.082    Compiling cipher v0.4.4
+#18 7.366    Compiling universal-hash v0.5.1
+#18 7.528    Compiling block-buffer v0.10.4
+#18 7.688    Compiling hybrid-array v0.4.15
+#18 8.299    Compiling serde_core v1.0.229
+#18 8.519    Compiling opaque-debug v0.3.1
+#18 8.553    Compiling httparse v1.10.1
+#18 8.571    Compiling digest v0.10.7
+#18 8.737    Compiling errno v0.3.15
+#18 8.749    Compiling futures-core v0.3.34
+#18 8.822    Compiling rand_core v0.10.1
+#18 8.835    Compiling getrandom v0.4.3
+#18 ...
+
+#17 [signer 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-host,sharing=locked     cargo build --offline --release -p signer  && install -m 0755 target/release/signer /usr/local/bin/signer
+#17 8.945    Compiling signer v0.1.0 (/src/tools/signer)
+#17 ...
+
+#18 [relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/amd64,sharing=locked     set -eu;     case "linux/amd64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       *) echo "unsupported TARGETPLATFORM linux/amd64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#18 8.958    Compiling cpufeatures v0.3.1
+#18 9.015    Compiling signal-hook-registry v1.4.8
+#18 9.504    Compiling crypto-common v0.2.2
+#18 10.15    Compiling thiserror-impl v2.0.21
+#18 10.67    Compiling tokio-macros v2.7.2
+#18 11.20    Compiling block-buffer v0.12.1
+#18 11.31    Compiling socket2 v0.6.5
+#18 11.38    Compiling mio v1.2.5
+#18 11.58    Compiling scopeguard v1.2.0
+#18 11.64    Compiling const-oid v0.10.3
+#18 11.78    Compiling serde v1.0.229
+#18 11.81    Compiling digest v0.11.3
+#18 11.82    Compiling tokio v1.54.1
+#18 11.91    Compiling lock_api v0.4.14
+#18 11.99    Compiling serde_derive v1.0.229
+#18 12.11    Compiling chacha20 v0.10.2
+#18 12.21    Compiling polyval v0.6.2
+#18 12.31    Compiling http-body v1.1.0
+#18 12.34    Compiling aead v0.5.2
+#18 12.41    Compiling curve25519-dalek v4.1.3
+#18 12.42    Compiling heapless v0.7.17
+#18 12.54    Compiling byteorder v1.5.0
+#18 12.62    Compiling once_cell v1.21.4
+#18 12.68    Compiling hash32 v0.2.1
+#18 12.79    Compiling tracing-core v0.1.36
+#18 12.91    Compiling ghash v0.5.1
+#18 12.97    Compiling rand v0.10.4
+#18 13.71    Compiling tracing-attributes v0.1.31
+#18 13.81    Compiling curve25519-dalek-derive v0.1.1
+#18 14.20    Compiling spin v0.9.9
+#18 14.32    Compiling sha1 v0.11.0
+#18 14.51    Compiling poly1305 v0.8.0
+#18 14.63    Compiling chacha20 v0.9.1
+#18 14.87    Compiling aes v0.8.4
+#18 14.92    Compiling ctr v0.9.2
+#18 ...
+
+#17 [signer 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-host,sharing=locked     cargo build --offline --release -p signer  && install -m 0755 target/release/signer /usr/local/bin/signer
+#17 15.06     Finished `release` profile [optimized] target(s) in 14.94s
+#17 DONE 16.5s
+
+#18 [relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/amd64,sharing=locked     set -eu;     case "linux/amd64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       *) echo "unsupported TARGETPLATFORM linux/amd64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#18 15.10    Compiling snow v0.9.6
+#18 15.20    Compiling smallvec v1.16.6
+#18 15.26    Compiling slab v0.4.12
+#18 15.35    Compiling regex-syntax v0.8.11
+#18 15.37    Compiling stable_deref_trait v1.2.1
+#18 15.38    Compiling httpdate v1.0.3
+#18 15.40    Compiling futures-task v0.3.34
+#18 15.47    Compiling atomic-waker v1.1.2
+#18 15.52    Compiling futures-sink v0.3.34
+#18 15.53    Compiling zmij v1.0.23
+#18 15.56    Compiling log v0.4.35
+#18 15.63    Compiling data-encoding v2.11.1
+#18 15.73    Compiling futures-util v0.3.34
+#18 ...
+
+#19 [verified 2/5] COPY --from=signer /usr/local/bin/signer /usr/local/bin/signer
+#19 DONE 0.1s
+
+#20 [verified 3/5] COPY keys/release.pub /release.pub
+#20 DONE 0.0s
+
+#21 [verified 4/5] COPY dist /dist
+#21 DONE 0.1s
+
+#22 [verified 5/5] RUN signer verify /dist /release.pub  && test -f /dist/manifest.sig  && chmod -R a+rX,go-w /dist
+#22 0.144 OK
+#22 DONE 0.3s
+
+#18 [relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/amd64,sharing=locked     set -eu;     case "linux/amd64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       *) echo "unsupported TARGETPLATFORM linux/amd64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#18 16.85    Compiling hyper v1.12.0
+#18 17.85    Compiling regex-automata v0.4.18
+#18 18.16    Compiling tungstenite v0.30.0
+#18 18.90    Compiling aes-gcm v0.10.3
+#18 19.02    Compiling chacha20poly1305 v0.10.1
+#18 19.08    Compiling tracing v0.1.44
+#18 19.37    Compiling cobs v0.3.0
+#18 19.46    Compiling blake2 v0.10.6
+#18 19.53    Compiling sha2 v0.10.9
+#18 19.71    Compiling hmac v0.12.1
+#18 19.77    Compiling lazy_static v1.5.1
+#18 19.81    Compiling serde_json v1.0.154
+#18 19.90    Compiling sharded-slab v0.1.7
+#18 20.30    Compiling hkdf v0.12.4
+#18 20.37    Compiling matchers v0.2.0
+#18 20.44    Compiling postcard v1.1.3
+#18 20.51    Compiling tokio-tungstenite v0.30.0
+#18 20.64    Compiling hyper-util v0.1.21
+#18 20.75    Compiling http-body-util v0.1.5
+#18 20.87    Compiling thread_local v1.1.10
+#18 20.94    Compiling nu-ansi-term v0.50.3
+#18 20.96    Compiling memchr v2.8.3
+#18 21.01    Compiling base64 v0.22.1
+#18 21.18    Compiling vault-proto v0.1.0 (https://github.com/5V715/vault?rev=81bd792010a70dd7cd78e749957a93b8f4c73cfb#81bd7920)
+#18 21.24    Compiling tracing-subscriber v0.3.23
+#18 22.25    Compiling vault-mailbox v0.1.0 (https://github.com/5V715/vault?rev=81bd792010a70dd7cd78e749957a93b8f4c73cfb#81bd7920)
+#18 22.54    Compiling relay v0.1.0 (/src/relay)
+#18 56.84     Finished `release` profile [optimized] target(s) in 53.11s
+#18 56.86 /relay: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped
+#18 DONE 57.2s
+
+#23 [stage-4 1/2] COPY --from=relay /relay /relay
+#23 DONE 0.0s
+
+#24 [stage-4 2/2] COPY --from=verified /dist /srv/signal-web
+#24 DONE 0.1s
+
+#25 exporting to oci image format
+#25 exporting layers
+#25 exporting layers 0.2s done
+#25 exporting manifest sha256:d65d7c6f6734195690a24179be48a6ef296e2d5eee917ecb87e2f595f96f7c01 done
+#25 exporting config sha256:2b31e31a298876791c2555dc2d8c2bce155af00721c7f972fb194c3028300371 done
+#25 sending tarball 0.1s done
+#25 DONE 0.3s
+
+#26 importing to docker
+#26 DONE 0.0s
+++ docker image inspect signal-web:smoke --format '{{.Config.User}}'
++ test 65532:65532 = 65532:65532
+++ docker image inspect signal-web:smoke --format '{{json .Config.Entrypoint}}'
++ test '["/relay"]' = '["/relay"]'
+++ docker image inspect signal-web:smoke --format '{{index .Config.Labels "dev.silas.signal-web.bundle-signer"}}'
++ test ci-ephemeral = ci-ephemeral
++ docker image inspect signal-web:smoke --format '{{json .Config.Labels}}'
+{"dev.silas.signal-web.bundle-signer":"ci-ephemeral","org.opencontainers.image.description":"Browser Signal client: signed web bundle, WebSocket-to-TCP relay and vault mailbox","org.opencontainers.image.licenses":"AGPL-3.0-only","org.opencontainers.image.source":"https://github.com/5V715/signal-web","org.opencontainers.image.title":"signal-web","org.opencontainers.image.url":"https://github.com/5V715/signal-web","org.opencontainers.image.version":"2d82331e7a6823d7518c4da24cf26a19b1d9ba46"}
++ set +e
++ docker run --rm --read-only signal-web:smoke
++ code=2
++ docker run --rm --read-only -e RELAY_ALLOWED_ORIGINS=http://signal.example signal-web:smoke
++ bad=2
++ set -e
++ cat logs/no-origin.txt logs/bad-origin.txt
+config error: RELAY_ALLOWED_ORIGINS is required: set it to the page origin(s) this relay serves, comma-separated, e.g. RELAY_ALLOWED_ORIGINS=https://signal.example.org (https, or http only for localhost, 127.0.0.1 and [::1]); no origin is allowed otherwise
+config error: invalid RELAY_ALLOWED_ORIGINS entry "http://signal.example": invalid origin: http is only allowed for localhost, 127.0.0.1 and [::1]
++ test 2 = 2
++ grep -q 'RELAY_ALLOWED_ORIGINS is required' logs/no-origin.txt
++ test 2 = 2
++ grep -q 'invalid RELAY_ALLOWED_ORIGINS entry' logs/bad-origin.txt
++ docker run -d --name smoke --read-only --cap-drop ALL --security-opt no-new-privileges -p 127.0.0.1:8080:8080 -e RELAY_ALLOWED_ORIGINS=https://signal.example -e RELAY_TRUST_PROXY=true signal-web:smoke
+d7115514b0b695e1db21fa2ff576309259e79c35827c07a0891d0fea29bc8ded
+++ seq 1 50
++ for _ in $(seq 1 50)
++ curl -fsS -o /dev/null http://127.0.0.1:8080/healthz
++ break
++ docker logs smoke
+[2m2026-12-18T15:52:18.708886Z[0m [32m INFO[0m [2mrelay[0m[2m:[0m relay listening [3maddr[0m[2m=[0m0.0.0.0:8080 [3mallowed_origins[0m[2m=[0m["https://signal.example"]
++ docker logs smoke
++ grep -qF '["https://signal.example"]'
+++ docker inspect smoke --format '{{.HostConfig.ReadonlyRootfs}}'
++ test true = true
++ docker top smoke -o pid,uid,comm
+PID                 UID                 COMMAND
+6540                65532               relay
+++ docker top smoke -o pid,uid
+++ tail -n +2
+++ awk '{ print $2 }'
+++ sort -u
++ test 65532 = 65532
++ node scripts/image-smoke.mjs --base http://127.0.0.1:8080 --dist dist --pub keys/release.pub --origin https://signal.example --channel ci-ephemeral
+ok   GET / is the signed index.html with the signed headers
+ok   manifest.sig verifies over manifest.json with the key pinned in sw.js
+ok   every manifest file is served byte for byte
+ok   no dotfiles, traversal or writes
+ok   /healthz
+ok   /tunnel and /mailbox refuse a foreign or missing Origin
+ok   the listed Origin may not tunnel to an unlisted host (nothing is dialled)
+ok   a browser (listed Origin) and a vault (no Origin) exchange frames over /mailbox
+all checks passed
+++ docker inspect smoke --format '{{.State.Running}}'
++ test true = true
++ docker logs smoke
+[2m2026-12-18T15:52:18.708886Z[0m [32m INFO[0m [2mrelay[0m[2m:[0m relay listening [3maddr[0m[2m=[0m0.0.0.0:8080 [3mallowed_origins[0m[2m=[0m["https://signal.example"]
+[2m2026-12-18T15:52:19.196946Z[0m [32m INFO[0m [2mrelay[0m[2m:[0m tunnel refused: target not allowed [3mhost[0m[2m=[0mexample.org [3mport[0m[2m=[0m443
+[2m2026-12-18T15:52:19.197548Z[0m [32m INFO[0m [2mvault_mailbox[0m[2m:[0m mailbox open
+[2m2026-12-18T15:52:19.198071Z[0m [32m INFO[0m [2mvault_mailbox[0m[2m:[0m mailbox open
++ docker rm -f smoke
+smoke
++ scripts/check-image-files.sh signal-web:smoke dist
+image holds 23 files: relay and the bundle, nothing else
++ docker buildx build --progress=plain --platform linux/arm64,linux/arm/v7 --build-arg BUNDLE_SIGNER=ci-ephemeral --output type=cacheonly .
+#0 building with "builder-9312d4d7-6e66-43af-b169-484bedd1ec3b" instance using docker-container driver
+
+#1 [internal] load build definition from Dockerfile
+#1 DONE 0.0s
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 6.75kB done
+#1 DONE 0.0s
+
+#2 resolve image config for docker-image://docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+#2 DONE 0.0s
+
+#3 docker-image://docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+#3 resolve docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183 done
+#3 CACHED
+
+#4 [linux/amd64 internal] load metadata for docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 DONE 0.0s
+
+#5 [internal] load .dockerignore
+#5 transferring context: 374B done
+#5 DONE 0.0s
+
+#6 [linux/amd64 verified 1/5] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#6 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 done
+#6 DONE 0.0s
+
+#7 [internal] load build context
+#7 transferring context: 1.67kB done
+#7 DONE 0.0s
+
+#8 [linux/amd64 toolchain 5/8] COPY Cargo.toml Cargo.lock ./
+#8 CACHED
+
+#9 [linux/amd64 toolchain 7/8] COPY tools/signer tools/signer
+#9 CACHED
+
+#10 [linux/amd64 toolchain 2/8] COPY tools/release-requirements.txt /tmp/release-requirements.txt
+#10 CACHED
+
+#11 [linux/amd64 toolchain 6/8] COPY relay relay
+#11 CACHED
+
+#12 [linux/amd64 toolchain 4/8] WORKDIR /src
+#12 CACHED
+
+#13 [linux/amd64 toolchain 3/8] RUN apt-get update  && apt-get install -y --no-install-recommends python3-venv file  && rm -rf /var/lib/apt/lists/*  && python3 -m venv /opt/zig  && /opt/zig/bin/pip install --no-cache-dir --require-hashes --only-binary :all: -r /tmp/release-requirements.txt
+#13 CACHED
+
+#14 [linux/amd64 toolchain 8/8] RUN pkgs() { awk '/^name = /{n=$3} /^version = /{v=$3} /^source = /{print n, v, $3}' "$1" | sort -u; }  && cp Cargo.lock /tmp/Cargo.lock.committed  && sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml  && grep -q '^members = \["tools/signer", "relay"\]$' Cargo.toml  && cargo fetch  && test -n "$(pkgs Cargo.lock)"  && ! comm -13 <(pkgs /tmp/Cargo.lock.committed) <(pkgs Cargo.lock) | grep .  && grep -q 'github.com/5V715/vault?rev=' Cargo.lock
+#14 CACHED
+
+#15 [linux/amd64->arm64 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm64,sharing=locked     set -eu;     case "linux/arm64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       *) echo "unsupported TARGETPLATFORM linux/arm64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#15 0.092 info: downloading component rust-std
+#15 2.274 warning: unused workspace dependency `vault-client`
+#15 2.274   --> Cargo.toml:16:1
+#15 2.274    |
+#15 2.274 16 | vault-client = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb" }
+#15 2.274    | ^^^^^^^^^^^^
+#15 2.274    |
+#15 2.274    = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+#15 2.274 help: consider removing the workspace dependency `vault-client`
+#15 2.274 warning: unused workspace dependency `vault-container`
+#15 2.274   --> Cargo.toml:19:1
+#15 2.274    |
+#15 2.274 19 | vault-container = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = fal...
+#15 2.274    | ^^^^^^^^^^^^^^^
+#15 2.274    |
+#15 2.274 help: consider removing the workspace dependency `vault-container`
+#15 2.274 warning: unused workspace dependency `vault-server`
+#15 2.274   --> Cargo.toml:18:1
+#15 2.274    |
+#15 2.274 18 | vault-server = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = false }
+#15 2.274    | ^^^^^^^^^^^^
+#15 2.274    |
+#15 2.274 help: consider removing the workspace dependency `vault-server`
+#15 2.274 warning: workspace (manifest) generated 3 warnings
+#15 2.355 warning: profile package spec `argon2` in profile `dev` did not match any packages
+#15 2.355 warning: profile package spec `poksho` in profile `dev` did not match any packages
+#15 2.355 
+#15 2.355 help: a package with a similar name exists: `tokio`
+#15 2.355 warning: profile package spec `zkcredential` in profile `dev` did not match any packages
+#15 2.355 warning: profile package spec `zkgroup` in profile `dev` did not match any packages
+#15 2.355 warning: profile package spec `argon2` in profile `test` did not match any packages
+#15 2.355 warning: profile package spec `poksho` in profile `test` did not match any packages
+#15 2.355 
+#15 2.355 help: a package with a similar name exists: `tokio`
+#15 2.355 warning: profile package spec `zkcredential` in profile `test` did not match any packages
+#15 2.355 warning: profile package spec `zkgroup` in profile `test` did not match any packages
+#15 2.376    Compiling libc v0.2.191
+#15 2.376    Compiling cfg-if v1.0.5
+#15 2.378    Compiling typenum v1.20.1
+#15 2.378    Compiling version_check v0.9.5
+#15 2.406    Compiling proc-macro2 v1.0.107
+#15 2.569    Compiling generic-array v0.14.7
+#15 2.662    Compiling quote v1.0.47
+#15 2.706    Compiling unicode-ident v1.0.27
+#15 2.932    Compiling subtle v2.6.1
+#15 3.061    Compiling semver v1.0.28
+#15 3.433    Compiling rustc_version v0.4.1
+#15 3.705    Compiling syn v3.0.10
+#15 3.731    Compiling bytes v1.12.2
+#15 3.992    Compiling getrandom v0.2.17
+#15 4.281    Compiling rand_core v0.6.4
+#15 4.299    Compiling itoa v1.0.19
+#15 4.452    Compiling crypto-common v0.1.7
+#15 4.472    Compiling zeroize v1.9.2
+#15 4.507    Compiling pin-project-lite v0.2.17
+#15 4.543    Compiling inout v0.1.4
+#15 4.611    Compiling thiserror v2.0.21
+#15 4.780    Compiling cipher v0.4.4
+#15 4.967    Compiling http v1.5.0
+#15 5.017    Compiling universal-hash v0.5.1
+#15 5.146    Compiling block-buffer v0.10.4
+#15 5.181    Compiling cpufeatures v0.2.17
+#15 5.261    Compiling hybrid-array v0.4.15
+#15 5.298    Compiling serde_core v1.0.229
+#15 5.663    Compiling opaque-debug v0.3.1
+#15 5.733    Compiling httparse v1.10.1
+#15 6.111    Compiling digest v0.10.7
+#15 6.137    Compiling errno v0.3.15
+#15 6.219    Compiling futures-core v0.3.34
+#15 6.366    Compiling getrandom v0.4.3
+#15 6.391    Compiling rand_core v0.10.1
+#15 6.627    Compiling signal-hook-registry v1.4.8
+#15 7.190    Compiling crypto-common v0.2.2
+#15 7.465    Compiling block-buffer v0.12.1
+#15 7.749    Compiling socket2 v0.6.5
+#15 8.398    Compiling mio v1.2.5
+#15 8.574    Compiling const-oid v0.10.3
+#15 8.856    Compiling serde v1.0.229
+#15 8.976    Compiling digest v0.11.3
+#15 ...
+
+#16 [linux/amd64->arm/v7 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v7,sharing=locked     set -eu;     case "linux/arm/v7" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v7 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#16 0.093 info: downloading component rust-std
+#16 2.530 warning: unused workspace dependency `vault-client`
+#16 2.530   --> Cargo.toml:16:1
+#16 2.530    |
+#16 2.530 16 | vault-client = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb" }
+#16 2.530    | ^^^^^^^^^^^^
+#16 2.530    |
+#16 2.530    = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+#16 2.531 help: consider removing the workspace dependency `vault-client`
+#16 2.531 warning: unused workspace dependency `vault-container`
+#16 2.531   --> Cargo.toml:19:1
+#16 2.531    |
+#16 2.531 19 | vault-container = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = fal...
+#16 2.531    | ^^^^^^^^^^^^^^^
+#16 2.531    |
+#16 2.531 help: consider removing the workspace dependency `vault-container`
+#16 2.531 warning: unused workspace dependency `vault-server`
+#16 2.531   --> Cargo.toml:18:1
+#16 2.531    |
+#16 2.531 18 | vault-server = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = false }
+#16 2.531    | ^^^^^^^^^^^^
+#16 2.531    |
+#16 2.532 help: consider removing the workspace dependency `vault-server`
+#16 2.532 warning: workspace (manifest) generated 3 warnings
+#16 2.654 warning: profile package spec `argon2` in profile `dev` did not match any packages
+#16 2.655 warning: profile package spec `poksho` in profile `dev` did not match any packages
+#16 2.655 
+#16 2.655 help: a package with a similar name exists: `tokio`
+#16 2.655 warning: profile package spec `zkcredential` in profile `dev` did not match any packages
+#16 2.656 warning: profile package spec `zkgroup` in profile `dev` did not match any packages
+#16 2.656 warning: profile package spec `argon2` in profile `test` did not match any packages
+#16 2.656 warning: profile package spec `poksho` in profile `test` did not match any packages
+#16 2.656 
+#16 2.656 help: a package with a similar name exists: `tokio`
+#16 2.656 warning: profile package spec `zkcredential` in profile `test` did not match any packages
+#16 2.656 warning: profile package spec `zkgroup` in profile `test` did not match any packages
+#16 2.683    Compiling libc v0.2.191
+#16 2.683    Compiling cfg-if v1.0.5
+#16 2.683    Compiling typenum v1.20.1
+#16 2.683    Compiling version_check v0.9.5
+#16 2.743    Compiling proc-macro2 v1.0.107
+#16 3.063    Compiling generic-array v0.14.7
+#16 3.151    Compiling unicode-ident v1.0.27
+#16 3.267    Compiling quote v1.0.47
+#16 3.526    Compiling subtle v2.6.1
+#16 3.615    Compiling semver v1.0.28
+#16 4.216    Compiling rustc_version v0.4.1
+#16 4.333    Compiling syn v3.0.10
+#16 4.444    Compiling zeroize v1.9.2
+#16 4.535    Compiling pin-project-lite v0.2.17
+#16 4.576    Compiling bytes v1.12.2
+#16 4.591    Compiling itoa v1.0.19
+#16 4.810    Compiling inout v0.1.4
+#16 4.935    Compiling getrandom v0.2.17
+#16 4.963    Compiling thiserror v2.0.21
+#16 5.162    Compiling rand_core v0.6.4
+#16 5.336    Compiling http v1.5.0
+#16 5.428    Compiling crypto-common v0.1.7
+#16 5.435    Compiling block-buffer v0.10.4
+#16 5.503    Compiling cipher v0.4.4
+#16 5.530    Compiling universal-hash v0.5.1
+#16 5.637    Compiling hybrid-array v0.4.15
+#16 5.721    Compiling httparse v1.10.1
+#16 6.006    Compiling serde_core v1.0.229
+#16 6.256    Compiling opaque-debug v0.3.1
+#16 6.310    Compiling digest v0.10.7
+#16 6.337    Compiling errno v0.3.15
+#16 6.477    Compiling getrandom v0.4.3
+#16 6.528    Compiling futures-core v0.3.34
+#16 6.658    Compiling rand_core v0.10.1
+#16 6.689    Compiling signal-hook-registry v1.4.8
+#16 7.391    Compiling crypto-common v0.2.2
+#16 8.137    Compiling block-buffer v0.12.1
+#16 8.364    Compiling socket2 v0.6.5
+#16 8.920    Compiling mio v1.2.5
+#16 9.184    Compiling thiserror-impl v2.0.21
+#16 9.226    Compiling tokio-macros v2.7.2
+#16 ...
+
+#15 [linux/amd64->arm64 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm64,sharing=locked     set -eu;     case "linux/arm64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       *) echo "unsupported TARGETPLATFORM linux/arm64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#15 9.210    Compiling chacha20 v0.10.2
+#15 9.253    Compiling http-body v1.1.0
+#15 9.402    Compiling polyval v0.6.2
+#15 9.474    Compiling aead v0.5.2
+#15 9.576    Compiling cpufeatures v0.3.1
+#15 9.653    Compiling curve25519-dalek v4.1.3
+#15 9.665    Compiling heapless v0.7.17
+#15 9.802    Compiling syn v2.0.119
+#15 9.809    Compiling byteorder v1.5.0
+#15 9.872    Compiling once_cell v1.21.4
+#15 9.953    Compiling thiserror-impl v2.0.21
+#15 10.02    Compiling tokio-macros v2.7.2
+#15 10.15    Compiling serde_derive v1.0.229
+#15 10.65    Compiling tokio v1.54.1
+#15 11.88    Compiling tracing-core v0.1.36
+#15 12.97    Compiling hash32 v0.2.1
+#15 13.28    Compiling sha1 v0.11.0
+#15 13.70    Compiling ghash v0.5.1
+#15 13.82    Compiling rand v0.10.4
+#15 15.09    Compiling poly1305 v0.8.0
+#15 15.18    Compiling aes v0.8.4
+#15 15.40    Compiling chacha20 v0.9.1
+#15 15.58    Compiling ctr v0.9.2
+#15 15.85    Compiling snow v0.9.6
+#15 15.90    Compiling log v0.4.35
+#15 16.06    Compiling data-encoding v2.11.1
+#15 16.16    Compiling regex-syntax v0.8.11
+#15 16.75    Compiling tracing-attributes v0.1.31
+#15 18.10    Compiling slab v0.4.12
+#15 18.32    Compiling httpdate v1.0.3
+#15 18.60    Compiling stable_deref_trait v1.2.1
+#15 18.66    Compiling atomic-waker v1.1.2
+#15 18.73    Compiling smallvec v1.16.6
+#15 18.81    Compiling futures-sink v0.3.34
+#15 18.90    Compiling futures-task v0.3.34
+#15 19.06    Compiling zmij v1.0.23
+#15 19.11    Compiling hyper v1.12.0
+#15 19.36    Compiling futures-util v0.3.34
+#15 ...
+
+#16 [linux/amd64->arm/v7 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v7,sharing=locked     set -eu;     case "linux/arm/v7" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v7 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#16 9.670    Compiling serde v1.0.229
+#16 9.783    Compiling const-oid v0.10.3
+#16 9.943    Compiling digest v0.11.3
+#16 10.01    Compiling tokio v1.54.1
+#16 10.17    Compiling serde_derive v1.0.229
+#16 10.87    Compiling http-body v1.1.0
+#16 10.94    Compiling chacha20 v0.10.2
+#16 11.10    Compiling polyval v0.6.2
+#16 11.22    Compiling aead v0.5.2
+#16 11.25    Compiling heapless v0.7.17
+#16 11.40    Compiling curve25519-dalek v4.1.3
+#16 11.47    Compiling syn v2.0.119
+#16 11.66    Compiling once_cell v1.21.4
+#16 11.98    Compiling byteorder v1.5.0
+#16 12.25    Compiling hash32 v0.2.1
+#16 12.41    Compiling tracing-core v0.1.36
+#16 13.31    Compiling rand v0.10.4
+#16 14.51    Compiling ghash v0.5.1
+#16 14.62    Compiling sha1 v0.11.0
+#16 14.99    Compiling poly1305 v0.8.0
+#16 15.32    Compiling ctr v0.9.2
+#16 15.42    Compiling aes v0.8.4
+#16 15.56    Compiling chacha20 v0.9.1
+#16 15.74    Compiling snow v0.9.6
+#16 15.93    Compiling slab v0.4.12
+#16 16.11    Compiling zmij v1.0.23
+#16 16.15    Compiling httpdate v1.0.3
+#16 16.38    Compiling log v0.4.35
+#16 16.53    Compiling data-encoding v2.11.1
+#16 16.62    Compiling atomic-waker v1.1.2
+#16 16.73    Compiling regex-syntax v0.8.11
+#16 18.37    Compiling tracing-attributes v0.1.31
+#16 19.09    Compiling smallvec v1.16.6
+#16 19.42    Compiling futures-task v0.3.34
+#16 19.59    Compiling futures-sink v0.3.34
+#16 19.60    Compiling stable_deref_trait v1.2.1
+#16 19.71    Compiling futures-util v0.3.34
+#16 20.71    Compiling tracing v0.1.44
+#16 21.12    Compiling hyper v1.12.0
+#16 ...
+
+#15 [linux/amd64->arm64 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm64,sharing=locked     set -eu;     case "linux/arm64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       *) echo "unsupported TARGETPLATFORM linux/arm64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#15 22.18    Compiling regex-automata v0.4.18
+#15 22.47    Compiling tracing v0.1.44
+#15 22.80    Compiling tungstenite v0.30.0
+#15 23.33    Compiling aes-gcm v0.10.3
+#15 23.34    Compiling chacha20poly1305 v0.10.1
+#15 23.59    Compiling cobs v0.3.0
+#15 23.77    Compiling sha2 v0.10.9
+#15 24.52    Compiling hmac v0.12.1
+#15 24.72    Compiling blake2 v0.10.6
+#15 25.29    Compiling serde_json v1.0.154
+#15 25.43    Compiling lazy_static v1.5.1
+#15 25.55    Compiling sharded-slab v0.1.7
+#15 25.59    Compiling hkdf v0.12.4
+#15 25.71    Compiling tokio-tungstenite v0.30.0
+#15 25.94    Compiling postcard v1.1.3
+#15 26.12    Compiling matchers v0.2.0
+#15 26.21    Compiling hyper-util v0.1.21
+#15 26.43    Compiling http-body-util v0.1.5
+#15 26.68    Compiling thread_local v1.1.10
+#15 26.72    Compiling memchr v2.8.3
+#15 26.89    Compiling nu-ansi-term v0.50.3
+#15 27.38    Compiling base64 v0.22.1
+#15 27.50    Compiling tracing-subscriber v0.3.23
+#15 27.96    Compiling vault-proto v0.1.0 (https://github.com/5V715/vault?rev=81bd792010a70dd7cd78e749957a93b8f4c73cfb#81bd7920)
+#15 29.86    Compiling vault-mailbox v0.1.0 (https://github.com/5V715/vault?rev=81bd792010a70dd7cd78e749957a93b8f4c73cfb#81bd7920)
+#15 31.03    Compiling relay v0.1.0 (/src/relay)
+#15 ...
+
+#16 [linux/amd64->arm/v7 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v7,sharing=locked     set -eu;     case "linux/arm/v7" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v7 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#16 22.59    Compiling regex-automata v0.4.18
+#16 23.27    Compiling tungstenite v0.30.0
+#16 23.79    Compiling aes-gcm v0.10.3
+#16 23.90    Compiling chacha20poly1305 v0.10.1
+#16 24.05    Compiling cobs v0.3.0
+#16 24.25    Compiling hmac v0.12.1
+#16 24.39    Compiling sha2 v0.10.9
+#16 25.19    Compiling blake2 v0.10.6
+#16 25.62    Compiling lazy_static v1.5.1
+#16 25.66    Compiling serde_json v1.0.154
+#16 25.77    Compiling sharded-slab v0.1.7
+#16 25.89    Compiling matchers v0.2.0
+#16 26.30    Compiling tokio-tungstenite v0.30.0
+#16 26.53    Compiling hkdf v0.12.4
+#16 26.63    Compiling postcard v1.1.3
+#16 27.03    Compiling hyper-util v0.1.21
+#16 27.10    Compiling http-body-util v0.1.5
+#16 27.24    Compiling thread_local v1.1.10
+#16 27.54    Compiling base64 v0.22.1
+#16 27.65    Compiling memchr v2.8.3
+#16 27.67    Compiling nu-ansi-term v0.50.3
+#16 27.89    Compiling vault-proto v0.1.0 (https://github.com/5V715/vault?rev=81bd792010a70dd7cd78e749957a93b8f4c73cfb#81bd7920)
+#16 28.09    Compiling tracing-subscriber v0.3.23
+#16 30.82    Compiling vault-mailbox v0.1.0 (https://github.com/5V715/vault?rev=81bd792010a70dd7cd78e749957a93b8f4c73cfb#81bd7920)
+#16 31.31    Compiling relay v0.1.0 (/src/relay)
+#16 ...
+
+#15 [linux/amd64->arm64 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm64,sharing=locked     set -eu;     case "linux/arm64" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       *) echo "unsupported TARGETPLATFORM linux/arm64 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#15 73.74     Finished `release` profile [optimized] target(s) in 1m 11s
+#15 73.76 /relay: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, stripped
+#15 DONE 74.5s
+
+#16 [linux/amd64->arm/v7 relay 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-linux/arm/v7,sharing=locked     set -eu;     case "linux/arm/v7" in       linux/amd64)  target=x86_64-unknown-linux-musl ;;       linux/arm64)  target=aarch64-unknown-linux-musl ;;       linux/arm/v7) target=armv7-unknown-linux-musleabihf ;;       *) echo "unsupported TARGETPLATFORM linux/arm/v7 (see the header of this Dockerfile)" >&2; exit 1 ;;     esac;     rustup target add "$target";     cargo zigbuild --offline --release -p relay --target "$target";     install -m 0755 "target/$target/release/relay" /relay;     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
+#16 74.33     Finished `release` profile [optimized] target(s) in 1m 11s
+#16 74.35 /relay: ELF 32-bit LSB executable, ARM, EABI5 version 1 (SYSV), statically linked, stripped
+#16 DONE 74.5s
+
+#17 [linux/amd64 signer 1/1] RUN --mount=type=cache,target=/src/target,id=signal-web-target-host,sharing=locked     cargo build --offline --release -p signer  && install -m 0755 target/release/signer /usr/local/bin/signer
+#17 CACHED
+
+#18 [linux/amd64 verified 4/5] COPY dist /dist
+#18 CACHED
+
+#19 [linux/amd64 verified 2/5] COPY --from=signer /usr/local/bin/signer /usr/local/bin/signer
+#19 CACHED
+
+#20 [linux/amd64 verified 3/5] COPY keys/release.pub /release.pub
+#20 CACHED
+
+#21 [linux/amd64 verified 5/5] RUN signer verify /dist /release.pub  && test -f /dist/manifest.sig  && chmod -R a+rX,go-w /dist
+#21 CACHED
+
+#22 [linux/arm/v7 stage-4 1/2] COPY --from=relay /relay /relay
+#22 DONE 0.0s
+
+#23 [linux/arm64 stage-4 1/2] COPY --from=relay /relay /relay
+#23 DONE 0.0s
+
+#24 [linux/arm/v7 stage-4 2/2] COPY --from=verified /dist /srv/signal-web
+#24 DONE 0.1s
+
+#25 [linux/arm64 stage-4 2/2] COPY --from=verified /dist /srv/signal-web
+#25 DONE 0.1s
++ echo tampered
++ docker buildx build --progress=plain --platform linux/amd64 -t signal-web:bad .
++ tail -n 30 tamper.log
+
+#15 [toolchain 6/8] COPY relay relay
+#15 CACHED
+
+#16 [toolchain 5/8] COPY Cargo.toml Cargo.lock ./
+#16 CACHED
+
+#17 [verified 3/5] COPY keys/release.pub /release.pub
+#17 CACHED
+
+#18 [verified 4/5] COPY dist /dist
+#18 DONE 0.0s
+
+#19 [verified 5/5] RUN signer verify /dist /release.pub  && test -f /dist/manifest.sig  && chmod -R a+rX,go-w /dist
+#19 0.053 error: verification failed: hash mismatch: index.html
+#19 ERROR: process "/bin/sh -c signer verify /dist /release.pub  && test -f /dist/manifest.sig  && chmod -R a+rX,go-w /dist" did not complete successfully: exit code: 1
+------
+ > [verified 5/5] RUN signer verify /dist /release.pub  && test -f /dist/manifest.sig  && chmod -R a+rX,go-w /dist:
+0.053 error: verification failed: hash mismatch: index.html
+------
+WARNING: No output specified with docker-container driver. Build result will only remain in the build cache. To push result image into registry use --push or to load image into docker use --load
+Dockerfile:83
+--------------------
+  82 |     COPY dist /dist
+  83 | >>> RUN signer verify /dist /release.pub \
+  84 | >>>  && test -f /dist/manifest.sig \
+  85 | >>>  && chmod -R a+rX,go-w /dist
+  86 |     
+--------------------
+ERROR: failed to build: failed to solve: process "/bin/sh -c signer verify /dist /release.pub  && test -f /dist/manifest.sig  && chmod -R a+rX,go-w /dist" did not complete successfully: exit code: 1
++ grep -q 'verification failed: hash mismatch: index.html' tamper.log
