@@ -524,6 +524,199 @@ Verified 2026-12-17 for the group-sending design
   gate. zkgroup uses rayon (`rust/zkgroup/Cargo.toml` L22, L36); prefer the
   `_single_threaded` receive in the browser.
 
+### 2.7 Attachment upload
+
+Verified 2026-12-18 for the attachment-sending design
+(`docs/superpowers/specs/2026-12-17-attachment-send-design.md`, "Protocol facts", C4).
+Revisions used in this section (line numbers are at these revisions):
+
+| Short name | Repo | Revision |
+|---|---|---|
+| `Desktop` | signalapp/Signal-Desktop | `main` @ `2ad75a9d` (2026-12-17), `8.42.0-alpha.1` |
+| `Server` | signalapp/Signal-Server | `main` @ `31b8eca7` (2026-12-17), tag `v20261217.0.1` |
+| `Android` | signalapp/Signal-Android | `main` @ `a5642218` (2026-12-17), tag `v8.40.1` |
+| `libsignal` | signalapp/libsignal | tag `v0.108.1` (`8bb22ec0`), as above |
+
+Server paths are under `service/src/main/java/org/whispersystems/textsecuregcm/`; Android
+`CdnApi.kt` and `SignalRestClient.kt` are under `lib/network/src/main/java/org/signal/network/`.
+
+#### 2.7.1 Upload form: which socket answers it: CONFIRMED, **DIFFERS in detail**
+
+- `GET /v4/attachments/form/upload?uploadLength=<ciphertext bytes>`, **authenticated**
+  (`@Auth AuthenticatedDevice`), answered over the **authenticated chat websocket**.
+  - Server `controllers/AttachmentControllerV4.java` L48, L82-133. The controller is in
+    `commonControllers` (`WhisperServerService.java` L1308-1313), which are registered on both
+    the REST and the websocket Jersey environments (L1356-1359).
+  - libsignal v0.108.1 `rust/net/chat/src/ws/messages.rs` L425-469: `get_upload_form` is a
+    method of the **authenticated** chat API (`api/messages.rs` L215-218), sent as a websocket
+    `GET` with no extra headers (test L1295-1320 expects exactly
+    `/v4/attachments/form/upload?uploadLength=12345`). There is no unauthenticated variant
+    for transit attachments (the unauthenticated `get_upload_form` in `ws/backups.rs` L46 is
+    the backup-tier form, not this one).
+  - Desktop `getAttachmentUploadForm` uses `socketManager.getAuthenticatedApi()` and
+    libsignal's `chat.getUploadForm({uploadSize})` (WebAPI L4553-4569). Android does the same
+    on its authenticated websocket (`api/AttachmentApi.kt` L23-35, `AuthMessagesService.getUploadForm`).
+  - signal-web: the core's authenticated `Chat` already sends arbitrary websocket requests
+    (`core/src/send.rs` `Requester::request`, used for `GET /v1/certificate/delivery`).
+    **C4 is satisfied: no new client is needed.**
+- **DIFFERS:** `uploadLength` is **required** (`@QueryParam("uploadLength") @Positive long`,
+  L103-104); a missing or zero value is a 400. The design's description omitted it. Desktop
+  passes the **ciphertext** size (`uploadAttachment.preload.ts` L267-269,
+  `encrypted.ciphertextSize`).
+- Responses: 200 with the form; 400 bad `uploadLength`; **413** when
+  `uploadLength > maxAttachmentUploadSizeInBytes` (L95-96, L108-110; libsignal maps 413 to
+  `UploadTooLarge`, messages.rs L448-455); 429 with `Retry-After` (count limiter, then a bytes
+  limiter charged with `uploadLength`, L97-99, L112-121).
+- **DIFFERS** (citations only): the design cited the Desktop path at WebAPI L832; that line
+  is only the unused path table entry. The live call is L4553-4569 (through libsignal).
+
+#### 2.7.2 Form response JSON: CONFIRMED
+
+- `{"cdn": int, "key": string, "headers": {string: string}, "signedUploadLocation": string}`
+  (Server `entities/AttachmentDescriptorV3.java` L11-24; libsignal `ws.rs` L66-82 parses
+  exactly these four, `headers` as a JSON object; Desktop type WebAPI L1133-1138).
+- `cdn` is **2 or 3** only, chosen per account by the `cdn3` experiment
+  (AttachmentControllerV4 L76-79, L129-132; `attachments/AttachmentUtil.java` L15-19 for
+  `key`: URL-safe base64 of 15 random bytes, see 1.1).
+- cdn2 (`attachments/GcsAttachmentGenerator.java` L33-51; `gcp/CanonicalRequestGenerator.java`
+  L38-67): `signedUploadLocation = "https://" + domain + pathPrefix + "/" + urlencode(key) +
+  "?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=…&X-Goog-Date=…&X-Goog-Expires=90000&X-Goog-SignedHeaders=host%3Bx-goog-content-length-range%3Bx-goog-resumable&X-Goog-Signature=…"`
+  (a V4 signed URL valid 25 h). `headers = {host: domain, x-goog-content-length-range:
+  "1,<uploadLength>", x-goog-resumable: "start"}`. All three headers are **signed**, so the
+  request must carry them unchanged, and the `Host` must equal `domain`.
+- cdn3 (`attachments/TusAttachmentGenerator.java` L31-42): `signedUploadLocation = tusUri +
+  "/attachments"`; `headers = {Authorization: "Bearer <JWT>", Upload-Metadata: "filename
+  <base64(key)>"}`. The JWT carries the key and a max-length claim = `uploadLength`, and is
+  valid at least 7 days (`TusConfiguration.java` L16-30).
+
+#### 2.7.3 Upload hosts: INFERRED inside the allowlist (production values are not in source)
+
+- The production values of `gcpAttachments.domain` (cdn2) and `tus.uploadUri` (cdn3) are
+  deployment config; the public sample has placeholders only (Server `service/config/sample.yml`
+  L234-242; wired at `WhisperServerService.java` L948-952, L973). The server's code puts
+  exactly that configured host into `signedUploadLocation` (2.7.2). So **no source states the
+  production host**; it is inferred from the clients:
+- **cdn2 `signedUploadLocation` → `cdn2.signal.org`** (INFERRED):
+  - Android sends every request of a cdn2 upload to its configured CDN 2 base URL
+    (`https://cdn2.signal.org`, see 1.1): for an absolute URL from the server it keeps only
+    path and query and puts them on the pinned base host "so traffic stays on our
+    cert-pinned endpoints" (`rest/SignalRestClient.kt` L410-418, L481-504; `CdnApi.kt`
+    L72-76). It also drops the form's `host` header (`CdnApi.kt` L57, L444-446). Because
+    `host` is a signed header (2.7.2), Android's direct uploads only verify if
+    `domain == cdn2.signal.org`.
+  - Desktop POSTs to `signedUploadLocation` as given, with the form headers, and with
+    `ca: certificateAuthority` (WebAPI L4571-4594). Desktop's patched node-fetch passes `ca`
+    to its TLS socket (`patches/node-fetch@3.3.2.patch`, `request.ca`;
+    `ts/util/createHTTPSAgent.node.ts` L84-89), and Node's `ca` **replaces** the public
+    roots. So the host must serve a certificate under Signal's private root (1.8), which a
+    Google host (e.g. `storage.googleapis.com`) does not.
+- **cdn2 resumable session `Location` → `cdn2.signal.org`** (INFERRED):
+  - Desktop PUTs to the `Location` value as given, again with the Signal CA only (WebAPI
+    L4597-4605, L4621-4639, L4650-4664). A Google-hosted session URL would fail Desktop's
+    TLS check on every upload.
+  - Android never connects to the `Location` host at all: it grafts the path and query
+    (incl. `upload_id`) onto `cdn2.signal.org` (SignalRestClient L481-504; `CdnApi.kt`
+    L178-186, L309-315). That this works shows `cdn2.signal.org` serves the session.
+  - Not checked live: the workspace proxy refuses CONNECT to `*.signal.org` (see 1.8).
+- **cdn3 `signedUploadLocation` → `cdn3.signal.org`** (INFERRED): Desktop asserts that every
+  TUS request goes to the same origin as `signedUploadLocation` and uses the Signal CA
+  (WebAPI L3562-3601, origin check L3568, L3575); Android grafts it onto its CDN 3 base URL,
+  `https://cdn3.signal.org` (`CdnApi.kt` L116-121, L198-210, L331-337). The path shape
+  `/upload/attachments` appears in Desktop's helper (`ts/util/uploads/uploads.node.ts` L37;
+  that helper is not on the attachment path).
+- **No host outside the relay allowlist** (`relay/src/config.rs` L8-14) is used by either
+  client. Not BLOCKED. Because the hosts are inferred, the core must **enforce** them at run
+  time (the design's anti-goal already says so): for cdn2 the URL host and the form's
+  `host` header must both be `cdn2.signal.org`; for cdn3 the URL host must be
+  `cdn3.signal.org`; scheme `https`, port 443 (or none), no userinfo; a `Location` must
+  resolve (a relative reference against the request URL, RFC 3986) to
+  `https://cdn2.signal.org/...`.
+  Anything else fails the send before a byte goes out. Android's grafting is a possible
+  fallback only if the owner wants it; it is not needed by the facts above.
+
+#### 2.7.4 cdn2 (GCS resumable): CONFIRMED, **DIFFERS** between Desktop and Android
+
+- Start: `POST signedUploadLocation` with the three form headers, empty body. Answer 2xx
+  with `Location` = session URL (Desktop WebAPI L4580-4598; Android `CdnApi.kt` L56-90, which
+  also sets `Content-Type: application/octet-stream`, `Content-Length: 0`; 400 invalid, 413
+  too large, 429 rate limited).
+- Upload: `PUT <Location>` with the ciphertext and `Content-Range`; **no** form headers on
+  the PUTs (Desktop L4621-4639 sends only `Content-Range`; Android L178-186).
+  - 200/201 = complete; **308** = accepted but incomplete, `Range: bytes=0-N` = persisted
+    bytes (inclusive), absent = nothing persisted (Android L187-196, L360-374).
+- Offset query (resume): `PUT <Location>` with `Content-Range: bytes */<total>` and an
+  empty body → 308 with `Range` as above, or 2xx when already complete; **404/410** = the
+  session is gone, restart with a new form (Desktop L4650-4675; Android L309-328).
+- **DIFFERS:** Desktop sends `Content-Range: bytes <start>-*/<total>` (WebAPI L4633), an
+  open-ended form; Android sends the standard `bytes <start>-<end>/<total>` (`CdnApi.kt`
+  L185). Use Android's form.
+- **DIFFERS:** from `Range: bytes=0-N` Desktop resumes at `N` (WebAPI L4669-4672), Android
+  at `N + 1` (`CdnApi.kt` L362-374, "inclusive"). `N + 1` is the next unsent byte; use it.
+- Desktop retries at most 10 times (L4607-4612, L4678); Android caps by job retries.
+
+#### 2.7.5 cdn3 (TUS 1.0.0): CONFIRMED, **DIFFERS** between Desktop and Android
+
+- Creation with upload: `POST signedUploadLocation` with the form headers
+  (`Authorization`, `Upload-Metadata`) plus `Tus-Resumable: 1.0.0`, `Upload-Length: <total>`,
+  `Content-Type: application/offset+octet-stream`, body = ciphertext. 2xx = done (Desktop
+  `ts/util/uploads/tusProtocol.node.ts` L86-150, called from `uploadAttachment.preload.ts`
+  L318-330 with `fileName = form.key`; Android `CdnApi.kt` L105-125, success carries
+  `Upload-Offset`).
+- Resume URL: `signedUploadLocation + "/" + key` (Desktop tusProtocol L182, L249; Android
+  `CdnApi.kt` L93-97). No `Location` header is used.
+- Offset: `HEAD <resume URL>` with the form headers and `Tus-Resumable: 1.0.0` →
+  `Upload-Offset` (missing or non-numeric = error) (Desktop L163-208; Android L331-354:
+  offset must be within `0..total`, 5xx retry, other 4xx = upload unusable).
+- Resume: `PATCH <resume URL>` with the form headers, `Tus-Resumable: 1.0.0`,
+  `Upload-Offset: <offset>`, `Content-Type: application/offset+octet-stream`, body from
+  that offset; 2xx (Desktop L217-277; Android L198-210, L427-438). Errors (Android L416-425):
+  400 invalid, 404/410 gone, 413 too large, 415 checksum mismatch, 429 rate limited.
+- **DIFFERS:** Android also sends `Upload-Length` on the PATCH and may send
+  `x-signal-checksum-sha256` (`CdnApi.kt` L43, L111-115, L204-207); Desktop sends neither for
+  attachments. Both optional.
+- **DIFFERS:** Desktop overrides the form's `Upload-Metadata` with its own `filename
+  base64(key)` (tusProtocol L128-130), which is the same value the server put in the form.
+  Send the form's value.
+- Desktop: 3 resume attempts with Fibonacci back-off (tusProtocol L20, L344-414).
+
+#### 2.7.6 `incrementalMac` / `chunkSize` for receivers: CONFIRMED (not needed)
+
+- Desktop computes them only for `video/mp4` (`ts/types/MIME.std.ts` L55-57,
+  `uploadAttachment.preload.ts` L89-95) and sets them to null otherwise (L215-216). Receivers
+  validate them only when both are present (1.5). Omitting them is valid for every type.
+
+#### 2.7.7 Pointer fields Desktop sets for a sent attachment: CONFIRMED, **DIFFERS in detail**
+
+- Desktop `uploadAttachment.preload.ts` L154-234 (proto `protos/SignalService.proto`
+  L925-963): `cdnKey` (= form `key`), `cdnNumber` (= form `cdn`), `key` (64 random bytes,
+  L78), `size` (**plaintext** size), `digest`, `contentType`, `uploadTimestamp`, and when
+  present `clientUuid`, `fileName`, `flags`, `width`, `height`, `caption`, `blurHash`,
+  `audioWaveform`, `audioDurationSeconds`, `incrementalMac`/`chunkSize` (2.7.6);
+  `thumbnail` null. (`plaintextHash` is Desktop-local, not a proto field.)
+- `fileName` is **stripped for images and videos** (L188-203).
+- **DIFFERS:** Desktop takes `uploadTimestamp` from the local clock (`Date.now()`, L79). Our
+  constraint (server time) is stricter; receivers use the value only as an age hint.
+
+#### 2.7.8 Attachment size limit: CONFIRMED, **DIFFERS** (limit is on ciphertext)
+
+- Server: the form rejects `uploadLength > attachments.maxAttachmentUploadSizeInBytes` with
+  413 (AttachmentControllerV4 L108-110; `configuration/AttachmentsConfiguration.java` L9-12).
+  The production value is deployment config, not in source; GCS and TUS then enforce
+  `uploadLength` itself (`x-goog-content-length-range: 1,<uploadLength>`, JWT max-length
+  claim, 2.7.2).
+- **DIFFERS:** Desktop applies `global.attachments.maxBytes` (fallback 100 MiB) to the
+  **padded ciphertext** size, not the plaintext: `isAttachmentTooLarge` compares
+  `getAttachmentCiphertextSize(plaintext)` with the limit (`ts/types/AttachmentSize.std.ts`
+  L38-52, L99-126; caller `ts/util/processAttachment.preload.ts` L91-101; size formula
+  `ts/util/AttachmentCrypto.std.ts` L9-41, `logPadSize.std.ts` L4-9).
+- Consequence for O1: a 100 MiB plaintext pads to 107,335,738 bytes and encrypts to
+  107,335,792 bytes (about 102.4 MiB). With a 100 MiB ciphertext limit the largest
+  sendable plaintext is 102,224,512 bytes (about 97.5 MiB) (computed with Desktop's
+  formula). If the server limit equals Desktop's fallback, **a 100 MiB plaintext gets 413**.
+  The send check should compare the padded ciphertext size with the limit, and a 413 must
+  surface as "too large". Receiving 100 MiB plaintext is unaffected (Desktop's receive
+  limit is 1.25 × the send limit, 1.9).
+
 ---
 
 ## Design deltas
