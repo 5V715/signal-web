@@ -206,9 +206,14 @@ fn form_debug_is_redacted() {
 /// executor (other tasks, such as a fake server, run meanwhile), moving
 /// the clock by at least the time asked (the second field: a minimum, as
 /// a clamped browser timer); longer ones (idle timeout, overall
-/// deadline) never end.
+/// deadline) never end. The third field is the modelled send buffer of
+/// a [`Link`] once the request head was written: an idle-length wait
+/// (the uploader awaiting an answer) that starts with any of it still
+/// queued fails the test at once (it would otherwise hang: nothing
+/// drains while the clock stands, and the server answers only after the
+/// body). Handshake flights are not counted (they go out at once).
 #[derive(Clone, Default)]
-pub(crate) struct AutoClock(Rc<Cell<u64>>, Rc<Cell<u64>>);
+pub(crate) struct AutoClock(Rc<Cell<u64>>, Rc<Cell<u64>>, Rc<Cell<u64>>);
 
 #[async_trait(?Send)]
 impl Clock for AutoClock {
@@ -231,6 +236,11 @@ impl Clock for AutoClock {
             .await;
             return;
         }
+        let queued = self.2.get();
+        assert!(
+            queued == 0,
+            "an answer was awaited with {queued} bytes still queued"
+        );
         futures::future::poll_fn(|_| Poll::<()>::Pending).await
     }
 }
@@ -267,6 +277,9 @@ const SMALL_FLIGHT: usize = 16 * 1024;
 #[derive(Default)]
 pub(crate) struct Link {
     clock: Rc<Cell<u64>>,
+    /// The open connection's queued bytes once its request head was
+    /// written (0 before), as the clock sees them.
+    queued: Rc<Cell<u64>>,
     rate: u64,
     /// Bytes that reached the server, over every connection.
     pub(crate) drained: Cell<u64>,
@@ -286,6 +299,7 @@ impl Link {
     pub(crate) fn new(clock: &AutoClock, rate: u64) -> Rc<Self> {
         Rc::new(Self {
             clock: clock.0.clone(),
+            queued: clock.2.clone(),
             rate,
             ..Self::default()
         })
@@ -308,6 +322,15 @@ impl Counting {
             closed: Cell::new(false),
             head_sends: RefCell::default(),
             drained_conn: Cell::new(0),
+        }
+    }
+
+    /// What is queued, once the request head is among it.
+    fn queued_after_head(&self) -> u64 {
+        if self.head_sends.borrow().len() < 3 {
+            0
+        } else {
+            self.queue.borrow().len() as u64
         }
     }
 
@@ -342,6 +365,7 @@ impl Counting {
             return;
         }
         self.queue.borrow_mut().drain(..n);
+        l.queued.set(self.queued_after_head());
         l.drained.set(l.drained.get() + n as u64);
         let conn = self.drained_conn.get() + n as u64;
         self.drained_conn.set(conn);
@@ -356,6 +380,7 @@ impl Drop for Counting {
     fn drop(&mut self) {
         if let Some(l) = &self.link {
             l.alive.set(l.alive.get() - 1);
+            l.queued.set(0);
         }
     }
 }
@@ -384,13 +409,16 @@ impl Transport for Counting {
         }
         self.queue.borrow_mut().extend_from_slice(data);
         let b = self.queue.borrow().len() as u64;
+        l.queued.set(self.queued_after_head());
         l.max_buffered.set(l.max_buffered.get().max(b));
         Ok(())
     }
     async fn recv(&self) -> Result<Option<Vec<u8>>, CoreError> {
         if self.link.is_some() {
             self.drain(false);
-            if self.queue.borrow().len() <= SMALL_FLIGHT {
+            // Handshake flights only: once the request head was written,
+            // what is queued drains at the link's pace.
+            if self.head_sends.borrow().len() < 3 && self.queue.borrow().len() <= SMALL_FLIGHT {
                 self.drain(true);
             }
         }
