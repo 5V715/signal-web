@@ -538,7 +538,7 @@ Revisions used in this section (line numbers are at these revisions):
 | `libsignal` | signalapp/libsignal | tag `v0.108.1` (`8bb22ec0`), as above |
 
 Server paths are under `service/src/main/java/org/whispersystems/textsecuregcm/`; Android
-`CdnApi.kt` and `SignalRestClient.kt` are under `lib/network/src/main/java/org/signal/network/`.
+`api/CdnApi.kt` and `rest/SignalRestClient.kt` are under `lib/network/src/main/java/org/signal/network/`.
 
 #### 2.7.1 Upload form: which socket answers it: CONFIRMED, **DIFFERS in detail**
 
@@ -646,7 +646,9 @@ Server paths are under `service/src/main/java/org/whispersystems/textsecuregcm/`
     bytes (inclusive), absent = nothing persisted (Android L187-196, L360-374).
 - Offset query (resume): `PUT <Location>` with `Content-Range: bytes */<total>` and an
   empty body → 308 with `Range` as above, or 2xx when already complete; **404/410** = the
-  session is gone, restart with a new form (Desktop L4650-4675; Android L309-328).
+  session is gone, restart with a new form (Android L309-328). Desktop sends the same query
+  (WebAPI L4650-4675) but `strictAssert`s status 308 (L4666) and treats any other status as
+  fatal.
 - **DIFFERS:** Desktop sends `Content-Range: bytes <start>-*/<total>` (WebAPI L4633), an
   open-ended form; Android sends the standard `bytes <start>-<end>/<total>` (`CdnApi.kt`
   L185). Use Android's form.
@@ -708,7 +710,10 @@ Server paths are under `service/src/main/java/org/whispersystems/textsecuregcm/`
   **padded ciphertext** size, not the plaintext: `isAttachmentTooLarge` compares
   `getAttachmentCiphertextSize(plaintext)` with the limit (`ts/types/AttachmentSize.std.ts`
   L38-52, L99-126; caller `ts/util/processAttachment.preload.ts` L91-101; size formula
-  `ts/util/AttachmentCrypto.std.ts` L9-41, `logPadSize.std.ts` L4-9).
+  `ts/util/AttachmentCrypto.std.ts` L9-41, `logPadSize.std.ts` L4-9). For videos Desktop
+  uses `global.videoAttachments.transcodeTargetBytes` instead (fallback also 100 MiB,
+  `getMaximumOutgoingVideoSize` L25-36, selected in `getAttachmentSizeLimit` L100-111), with
+  the same ciphertext comparison.
 - Consequence for O1: a 100 MiB plaintext pads to 107,335,738 bytes and encrypts to
   107,335,792 bytes (about 102.4 MiB). With a 100 MiB ciphertext limit the largest
   sendable plaintext is 102,224,512 bytes (about 97.5 MiB) (computed with Desktop's
