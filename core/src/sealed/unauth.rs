@@ -229,9 +229,8 @@ impl Requester for UnauthChat {
 /// account is `Protocol("recipient not found")`, a single device that no
 /// longer exists gives no bundle. Any other non-200 is a fixed
 /// `Network` error.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) async fn fetch_prekeys_unauth(
-    chat: &impl Requester,
+    chat: &(impl Requester + ?Sized),
     sid: &ServiceId,
     which: &str,
     access: &UnauthAccess,

@@ -710,9 +710,22 @@ impl<B: KvBackend + Clone> Receiver<B> {
 
     /// Test-only: replace the sealed-sender trust roots.
     #[cfg(test)]
-    fn with_trust_roots(mut self, roots: Vec<PublicKey>) -> Self {
+    pub(crate) fn with_trust_roots(mut self, roots: Vec<PublicKey>) -> Self {
         self.trust_roots = roots;
         self
+    }
+
+    /// The sealed-sender trust roots: incoming certificates are validated
+    /// against them, and so is our own sender certificate before a sealed
+    /// send uses it.
+    pub(crate) fn trust_roots(&self) -> &[PublicKey] {
+        &self.trust_roots
+    }
+
+    /// The account's encrypted store (the sealed send reads contacts and
+    /// the sender certificate record from it).
+    pub(crate) fn store(&self) -> &EncryptedStore<B> {
+        &self.store
     }
 
     fn our_aci_str(&self) -> String {

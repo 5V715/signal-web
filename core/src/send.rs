@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Send pipeline (M1: 1:1 text, identified, no sealed sender).
+//! Send pipeline (1:1 text, sealed when possible, else identified).
 //!
 //! [`Sender::send_text`] builds `Content{DataMessage}`, pads it like Signal
 //! Desktop (`padMessage`), encrypts it for each device of the recipient
@@ -11,6 +11,30 @@
 //!
 //! Mirrors Signal-Desktop `OutgoingMessage.preload.ts`, `SendMessage` and
 //! `WebAPI.sendMessagesLegacy` / `getKeysForServiceId`.
+//!
+//! # Sealed sender (1:1)
+//!
+//! A text to a contact goes sealed ([`Sender::send_sealed_to`]: envelope
+//! type 6 on the unauthenticated socket, with the contact's access key,
+//! signal-facts §2.6.9) when all of these hold: the session has an
+//! unauthenticated chat, the contact's profile key is known, its access
+//! key was not marked stale in this session, Signal server time is fresh
+//! and our sender certificate is available ([`crate::sealed::cert`]).
+//! Otherwise the identified path is used, as before. Failure rules:
+//!
+//! - 401 (wrong access key, from the send or its unauthenticated pre-key
+//!   fetch): the contact's access key is marked stale for the session (an
+//!   in-memory set on the [`Sender`], gone with the session) and the
+//!   message is sent identified, once.
+//! - Any other failure of the sealed send (the unauthenticated socket is
+//!   unavailable, an unexpected HTTP status such as 404, a device mismatch
+//!   that persists) fails the send like an identified failure: the message
+//!   is stored `Failed`; there is no identified resend.
+//! - The certificate is unavailable (no server time, a failed fetch or
+//!   verification): identified send (never decided on the browser clock).
+//!
+//! The sync transcript to our own devices stays authenticated; its
+//! `unidentified_status` says whether the recipient got it sealed.
 //!
 //! # Concurrency
 //!
@@ -37,6 +61,9 @@ use crate::expiry::{self, ServerTime};
 use crate::model::{Event, Message, MessageStatus};
 use crate::provision::{SystemRng, proto as sp};
 use crate::receive::Receiver;
+use crate::sealed::access::{UnauthAccess, access_key};
+use crate::sealed::cert::sender_certificate_with;
+use crate::sealed::unauth::fetch_prekeys_unauth;
 use crate::store::KvBackend;
 use crate::stores::ProtocolStores;
 use async_trait::async_trait;
@@ -46,20 +73,25 @@ use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
 use libsignal_core::{Aci, ServiceId};
 use libsignal_protocol::{
-    CiphertextMessageType, DeviceId, IdentityKey, PreKeyBundle, ProtocolAddress, PublicKey,
-    SignalProtocolError, kem, message_encrypt, process_prekey_bundle,
+    CiphertextMessageType, DeviceId, IdentityKey, IdentityKeyStore, PreKeyBundle, ProtocolAddress,
+    PublicKey, SenderCertificate, SignalProtocolError, kem, message_encrypt, process_prekey_bundle,
+    sealed_sender_encrypt,
 };
 use prost::Message as _;
 use rand_core09::RngCore;
 use serde::Deserialize;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
+use zeroize::Zeroizing;
 
 /// Desktop `MAX_MESSAGE_BODY_BYTE_LENGTH`; longer text must be an attachment.
 const MAX_BODY_BYTES: usize = 2048;
 /// Desktop `PADDING_BLOCK`.
 const PADDING_BLOCK: usize = 80;
+/// Envelope type of a sealed sender message (`Envelope.Type.UNIDENTIFIED_SENDER`).
+const ENVELOPE_UNIDENTIFIED_SENDER: u8 = 6;
 /// Entries per `SyncMessage.Read` (the receiving side reads at most as many
 /// per envelope, see `receive.rs` `MAX_RECEIPTS_PER_ENVELOPE`).
 pub const MAX_READS_PER_SYNC: usize = 100;
@@ -316,6 +348,25 @@ pub struct Sender<B: KvBackend + Clone, R: Requester> {
     /// [`Self::send_read_sync_reporting`] under the ACI lock, which every
     /// send holds, so it belongs to that send.
     last_http_status: Cell<Option<u16>>,
+    /// The session's unauthenticated chat (sealed sends); `None`: every
+    /// send is identified.
+    unauth: Option<Rc<dyn Requester>>,
+    /// Contacts (service id strings) whose access key the server rejected
+    /// (401) in this session: they get identified sends until the session
+    /// ends (lock, logout, unlink drop it). Never persisted or shown.
+    stale_access: RefCell<HashSet<String>>,
+}
+
+/// A fixed "now" for [`sender_certificate_with`]: the send's clock reading
+/// (local time, turned into server time there; never used as such).
+struct At(u64);
+
+#[async_trait(?Send)]
+impl crate::chat::Clock for At {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
+    async fn sleep_ms(&self, _ms: u64) {}
 }
 
 /// A failed [`Sender::send_read_sync_reporting`]: the error, and the HTTP
@@ -361,12 +412,22 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             last_ts: Cell::new(0),
             server_time: Rc::default(),
             last_http_status: Cell::new(None),
+            unauth: None,
+            stale_access: RefCell::default(),
         })
     }
 
-    /// Use `t` (the client's server time) to start disappearing timers.
+    /// Use `t` (the client's server time) to start disappearing timers and
+    /// to judge sender certificate expiry.
     pub(crate) fn with_server_time(mut self, t: Rc<ServerTime>) -> Self {
         self.server_time = t;
+        self
+    }
+
+    /// Send 1:1 texts sealed on `unauth` (the session's unauthenticated
+    /// chat) when the module's conditions hold.
+    pub(crate) fn with_unauth(mut self, unauth: Rc<dyn Requester>) -> Self {
+        self.unauth = Some(unauth);
         self
     }
 
@@ -442,21 +503,21 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
 
         let note_to_self = dest_str == self.our_name();
         let delivered = if note_to_self {
-            Ok(())
+            Ok(false)
         } else {
             let content = sp::Content {
                 content: Some(sp::content::Content::DataMessage(data.clone())),
                 ..Default::default()
             };
-            self.send_to(&dest_str, &content, ts, now_ms, false).await
+            self.deliver(&dest, &dest_str, &content, ts, now_ms).await
         };
         // Outgoing timers start at send time (Signal server time; the send
         // just refreshed it). Unknown: the next sweep starts it.
         if let Some(at) = self.server_time.fresh_now_ms(now_ms) {
             expiry::start_timer(&mut message, at);
         }
-        match delivered {
-            Ok(()) => {}
+        let sealed = match delivered {
+            Ok(sealed) => sealed,
             // Nothing was sent: leave no trace, the UI shows the change.
             Err(e) if is_identity_changed(&e) => return Err(e),
             Err(e) => {
@@ -467,7 +528,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     Err(pe) => with_note(e, &format!("also failed to record status: {pe}")),
                 });
             }
-        }
+        };
 
         let padding = sync_padding();
         let sync = sp::Content {
@@ -482,7 +543,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                         .map(|(at, t)| at.saturating_sub(t)),
                     unidentified_status: vec![sp::sync_message::sent::UnidentifiedDeliveryStatus {
                         destination_service_id: Some(dest_str),
-                        unidentified: Some(false),
+                        // What actually happened: sealed only if the sealed
+                        // send was delivered.
+                        unidentified: Some(sealed),
                         ..Default::default()
                     }],
                     ..Default::default()
@@ -658,23 +721,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             match resp.status {
                 200 | 204 => return Ok(()),
                 409 | 410 if attempt == 0 => {
-                    let m: Mismatch = serde_json::from_slice::<Mismatch>(&resp.body)
-                        .unwrap_or_default()
-                        .validated()?;
-                    let conn = |d: &u32| skip.is_none_or(|s| u32::from(s) != *d);
-                    if resp.status == 409 {
-                        for d in m.extra_devices.iter().filter(|d| conn(d)) {
-                            self.archive(sid, *d).await?;
-                        }
-                        for d in m.missing_devices.iter().filter(|d| conn(d)) {
-                            self.fetch_bundles(sid, Some(*d), skip, now).await?;
-                        }
-                    } else {
-                        for d in m.stale_devices.iter().filter(|d| conn(d)) {
-                            self.archive(sid, *d).await?;
-                            self.fetch_bundles(sid, Some(*d), skip, now).await?;
-                        }
-                    }
+                    self.fix_devices(sid, &resp, skip, now, &KeySource::Authenticated)
+                        .await?;
                     devices = self.known_devices(sid, skip, now).await?;
                 }
                 409 | 410 => {
@@ -690,6 +738,258 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             }
         }
         unreachable!("loop returns on both attempts")
+    }
+
+    /// Deliver a 1:1 `content` to `dest` (`dest_str`): sealed when the
+    /// module's conditions hold, else identified. `Ok(true)`: it went
+    /// sealed. On a 401 of the sealed send the contact's access key is
+    /// marked stale and the identified send runs once; any other sealed
+    /// failure is returned as is (no identified resend).
+    async fn deliver(
+        &self,
+        dest: &ServiceId,
+        dest_str: &str,
+        content: &sp::Content,
+        ts: u64,
+        now_ms: u64,
+    ) -> Result<bool, CoreError> {
+        if let Some(unauth) = self.unauth.as_deref()
+            && let Some((access, cert)) = self.sealed_inputs(dest_str, now_ms).await
+        {
+            let plaintext = Zeroizing::new(pad(content.encode_to_vec()));
+            // `ts` (the sent timestamp) is the envelope timestamp, as the
+            // identified PUT carries it.
+            match self
+                .send_sealed_to(unauth, dest, &plaintext, &access, &cert, ts)
+                .await
+            {
+                Ok(()) => return Ok(true),
+                Err(CoreError::AuthFailed(_)) => {
+                    self.stale_access.borrow_mut().insert(dest_str.to_owned());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.send_to(dest_str, content, ts, now_ms, false)
+            .await
+            .map(|()| false)
+    }
+
+    /// The access key and our sender certificate for a sealed send to
+    /// `dest_str`, or `None` (identified send): its access key is stale in
+    /// this session, server time is not fresh, no profile key is known (or
+    /// the contact record cannot be read), or the certificate is
+    /// unavailable (its error is dropped: identified is today's path).
+    async fn sealed_inputs(
+        &self,
+        dest_str: &str,
+        now_ms: u64,
+    ) -> Option<(UnauthAccess, SenderCertificate)> {
+        if self.stale_access.borrow().contains(dest_str) {
+            return None;
+        }
+        // Never the local clock: no fresh server time, no sealed send.
+        self.server_time.fresh_now_ms(now_ms)?;
+        let store = self.receiver.store();
+        let access = {
+            // `ContactNames` wipes its profile key on drop.
+            let contact = crate::receive::get_contact(store, dest_str)
+                .await
+                .ok()
+                .flatten()?;
+            UnauthAccess::AccessKey(access_key(contact.profile_key.as_ref()?))
+        };
+        let identity = self.stores.get_identity_key_pair().await.ok()?;
+        let cert = sender_certificate_with(
+            self.receiver.trust_roots(),
+            store,
+            &self.chat,
+            &self.server_time,
+            &At(now_ms),
+            self.our_aci,
+            self.device,
+            identity.identity_key(),
+        )
+        .await
+        .ok()?;
+        Some((access, cert))
+    }
+
+    /// Sealed sender send (signal-facts §2.6.9): encrypt `content` (a
+    /// padded `Content`) for every device of `recipient` with
+    /// `sealed_sender_encrypt` under `cert`, then `PUT /v1/messages/{sid}`
+    /// on `unauth` with `access`'s header (and no other auth), every
+    /// message envelope type 6. Sessions come from the store, missing ones
+    /// from [`fetch_prekeys_unauth`] with the same `access` (never the
+    /// authenticated fetch). 409/410 as in [`Self::send_to`], one retry.
+    /// `now_ms` is the message's sent timestamp (the envelope timestamp)
+    /// and the clock for libsignal.
+    ///
+    /// 401 (of the send or a pre-key fetch) is `CoreError::AuthFailed`;
+    /// any other unexpected status is `Network("send failed: HTTP n")`, as
+    /// in the identified send (404 included). Errors carry no ids, keys or
+    /// bodies. Callers hold the ACI lock; the ratchet is committed before
+    /// the ciphertext leaves, as in [`Self::send_to`]. The unauthenticated
+    /// socket never sends a `PUT` twice.
+    pub(crate) async fn send_sealed_to(
+        &self,
+        unauth: &dyn Requester,
+        recipient: &ServiceId,
+        content: &[u8],
+        access: &UnauthAccess,
+        cert: &SenderCertificate,
+        now_ms: u64,
+    ) -> Result<(), CoreError> {
+        let sid = recipient.service_id_string();
+        let now = systime(now_ms);
+        // Our own account: never this device (sync transcripts are
+        // authenticated anyway).
+        let skip = (sid == self.our_name()).then_some(self.device);
+        let src = KeySource::Unauthenticated {
+            chat: unauth,
+            recipient,
+            access,
+        };
+
+        let mut devices = self.known_devices(&sid, skip, now).await?;
+        if devices.is_empty() {
+            self.fetch_from(&src, &sid, None, skip, now).await?;
+            devices = self.known_devices(&sid, skip, now).await?;
+        }
+        for attempt in 0..2 {
+            if devices.is_empty() {
+                return Err(perr("recipient has no devices"));
+            }
+            let msgs = self.seal_all(&sid, &devices, content, cert, now).await?;
+            // Write-ahead, as in `send_to`.
+            self.receiver.commit().await?;
+            let resp = self
+                .put_on(unauth, &sid, &msgs, now_ms, Some(access))
+                .await?;
+            match resp.status {
+                200 | 204 => return Ok(()),
+                401 => return Err(CoreError::AuthFailed(401)),
+                409 | 410 if attempt == 0 => {
+                    self.fix_devices(&sid, &resp, skip, now, &src).await?;
+                    devices = self.known_devices(&sid, skip, now).await?;
+                }
+                409 | 410 => {
+                    return Err(perr(format!(
+                        "device mismatch persists after retry ({})",
+                        resp.status
+                    )));
+                }
+                s => {
+                    self.last_http_status.set(Some(s));
+                    return Err(CoreError::Network(format!("send failed: HTTP {s}")));
+                }
+            }
+        }
+        unreachable!("loop returns on both attempts")
+    }
+
+    /// Apply a 409/410 answer (`resp`) for `sid`: archive extra and stale
+    /// sessions, fetch keys for missing and stale devices from `src`.
+    /// `skip` (our own device) is never touched.
+    async fn fix_devices(
+        &self,
+        sid: &str,
+        resp: &Response,
+        skip: Option<DeviceId>,
+        now: SystemTime,
+        src: &KeySource<'_>,
+    ) -> Result<(), CoreError> {
+        let m: Mismatch = serde_json::from_slice::<Mismatch>(&resp.body)
+            .unwrap_or_default()
+            .validated()?;
+        let conn = |d: &u32| skip.is_none_or(|s| u32::from(s) != *d);
+        if resp.status == 409 {
+            for d in m.extra_devices.iter().filter(|d| conn(d)) {
+                self.archive(sid, *d).await?;
+            }
+            for d in m.missing_devices.iter().filter(|d| conn(d)) {
+                self.fetch_from(src, sid, Some(*d), skip, now).await?;
+            }
+        } else {
+            for d in m.stale_devices.iter().filter(|d| conn(d)) {
+                self.archive(sid, *d).await?;
+                self.fetch_from(src, sid, Some(*d), skip, now).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetch `sid`'s pre-keys (one device or all) from `src` and build
+    /// sessions, never for `skip`.
+    async fn fetch_from(
+        &self,
+        src: &KeySource<'_>,
+        sid: &str,
+        device: Option<u32>,
+        skip: Option<DeviceId>,
+        now: SystemTime,
+    ) -> Result<(), CoreError> {
+        match src {
+            KeySource::Authenticated => self.fetch_bundles(sid, device, skip, now).await,
+            KeySource::Unauthenticated {
+                chat,
+                recipient,
+                access,
+            } => {
+                let which = device.map_or("*".to_owned(), |d| d.to_string());
+                let mut bundles = vec![];
+                for b in fetch_prekeys_unauth(*chat, recipient, &which, access).await? {
+                    let d = b.device_id().map_err(|_| perr("bad pre-key bundle"))?;
+                    if Some(d) != skip {
+                        bundles.push(b);
+                    }
+                }
+                self.process_bundles(sid, &bundles, now).await
+            }
+        }
+    }
+
+    /// `sealed_sender_encrypt` of `plaintext` under `cert` for each device;
+    /// envelope type 6. Errors are fixed strings (an untrusted identity is
+    /// its own error, as in [`Self::encrypt_all`]).
+    async fn seal_all(
+        &self,
+        sid: &str,
+        devices: &[DeviceId],
+        plaintext: &[u8],
+        cert: &SenderCertificate,
+        now: SystemTime,
+    ) -> Result<Vec<Outgoing>, CoreError> {
+        let mut out = vec![];
+        for d in devices {
+            let remote = ProtocolAddress::new(sid.to_owned(), *d);
+            let ct = sealed_sender_encrypt(
+                &remote,
+                cert,
+                plaintext,
+                &mut self.stores.clone(),
+                &mut self.stores.clone(),
+                now,
+                &mut SystemRng,
+            )
+            .await
+            .map_err(|e| match e {
+                SignalProtocolError::UntrustedIdentity(_) => identity_changed(),
+                _ => perr("sealed encrypt failed"),
+            })?;
+            let registration_id = self
+                .stores
+                .load_session_registration_id(&remote)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            out.push(Outgoing {
+                ty: ENVELOPE_UNIDENTIFIED_SENDER,
+                device: u32::from(*d),
+                registration_id,
+                content: ct,
+            });
+        }
+        Ok(out)
     }
 
     async fn known_devices(
@@ -819,6 +1119,19 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     }
 
     async fn put(&self, sid: &str, msgs: &[Outgoing], ts: u64) -> Result<Response, CoreError> {
+        self.put_on(&self.chat, sid, msgs, ts, None).await
+    }
+
+    /// `PUT /v1/messages/{sid}` on `chat`, with `access`'s header when
+    /// given (the unauthenticated socket).
+    async fn put_on(
+        &self,
+        chat: &dyn Requester,
+        sid: &str,
+        msgs: &[Outgoing],
+        ts: u64,
+        access: Option<&UnauthAccess>,
+    ) -> Result<Response, CoreError> {
         let body = serde_json::json!({
             "messages": msgs.iter().map(|m| serde_json::json!({
                 "type": m.ty,
@@ -830,15 +1143,34 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             "online": false,
             "urgent": true,
         });
-        self.chat
-            .request(
-                "PUT",
-                &format!("/v1/messages/{sid}"),
-                vec!["content-type:application/json".into()],
-                Some(body.to_string().into_bytes()),
-            )
-            .await
+        let mut headers = vec!["content-type:application/json".to_owned()];
+        if let Some(access) = access {
+            // Wiped here; the copy handed to the chat layer is not (see
+            // `sealed::unauth`).
+            let (name, value) = access.header();
+            let header = Zeroizing::new(format!("{name}:{}", value.as_str()));
+            headers.push((*header).clone());
+        }
+        chat.request(
+            "PUT",
+            &format!("/v1/messages/{sid}"),
+            headers,
+            Some(body.to_string().into_bytes()),
+        )
+        .await
     }
+}
+
+/// Where the pre-keys of missing devices come from: the authenticated
+/// fetch (identified sends), or the unauthenticated fetch with the send's
+/// own credential (sealed sends; never the authenticated one).
+enum KeySource<'a> {
+    Authenticated,
+    Unauthenticated {
+        chat: &'a dyn Requester,
+        recipient: &'a ServiceId,
+        access: &'a UnauthAccess,
+    },
 }
 
 /// Desktop `padSyncMessage`: 1..=512 random bytes.

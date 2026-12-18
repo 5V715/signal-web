@@ -927,9 +927,10 @@ struct Session<B: KvBackend + Clone> {
     read_sync_strikes: Cell<Option<(ReadSyncEntry, u32)>>,
     /// Group state refreshes of this account ([`crate::groups::refresh`]).
     groups: GroupRefresher<B>,
-    /// The unauthenticated chat of this account (sealed sender): connects
-    /// on first use, closed by [`Inner::teardown`].
-    unauth: UnauthChat,
+    /// The unauthenticated chat of this account (sealed sender; shared
+    /// with the sender): connects on first use, closed by
+    /// [`Inner::teardown`].
+    unauth: Rc<UnauthChat>,
 }
 
 impl<B: KvBackend + Clone + 'static> Session<B> {
@@ -965,6 +966,9 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             aci_stores.clone(),
             pni_stores.clone(),
         )?);
+        let unauth = Rc::new(unauth);
+        // The sender's set of stale access keys lives as long as this
+        // session (dropped on lock, logout and unlink).
         let sender = Sender::new(
             receiver.clone(),
             aci_stores.clone(),
@@ -973,7 +977,8 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             account.profile_key,
             chat,
         )?
-        .with_server_time(server_time);
+        .with_server_time(server_time)
+        .with_unauth(unauth.clone());
         let groups = GroupRefresher::new(
             store.clone(),
             receiver.clone(),

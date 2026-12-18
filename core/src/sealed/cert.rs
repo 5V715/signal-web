@@ -96,9 +96,10 @@ pub(crate) async fn sender_certificate<B: KvBackend + Clone>(
     sender_certificate_with(&roots, store, chat, time, clock, aci, device, identity).await
 }
 
-/// [`sender_certificate`] against `roots` (tests use their own trust root).
+/// [`sender_certificate`] against `roots` (the sealed send passes the
+/// receiver's trust roots, which are the production roots outside tests).
 #[allow(clippy::too_many_arguments)]
-async fn sender_certificate_with<B: KvBackend + Clone>(
+pub(crate) async fn sender_certificate_with<B: KvBackend + Clone>(
     roots: &[PublicKey],
     store: &EncryptedStore<B>,
     chat: &impl Requester,

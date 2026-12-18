@@ -12,6 +12,7 @@ use super::*;
 use crate::account::generate_prekeys;
 use crate::model::{Event, MessageStatus};
 use crate::provision::{SystemRng, proto as sp};
+use crate::sealed::access::access_key;
 use crate::store::{EncryptedStore, MemoryBackend, crypto::TEST_PARAMS};
 use crate::stores::IdentityScope;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
@@ -149,6 +150,8 @@ struct Put {
     sid: String,
     status: u16,
     body: Value,
+    /// Request headers (`name:value`).
+    headers: Vec<String>,
     /// Vault commits (backend flushes) completed when the PUT arrived.
     flushes: usize,
 }
@@ -161,6 +164,23 @@ struct Server {
     backend: RefCell<Option<MemoryBackend>>,
     /// Canned (status, body) answers for the next PUTs, in order.
     script: RefCell<VecDeque<(u16, String)>>,
+    /// `GET /v1/certificate/delivery` answer: the serialized certificate
+    /// (`None`: HTTP 500).
+    cert: RefCell<Option<Vec<u8>>>,
+    /// Certificate requests seen.
+    cert_gets: Cell<usize>,
+    /// Access keys the server knows, by service id (sealed sends).
+    access: RefCell<HashMap<String, [u8; 16]>>,
+    /// Unauthenticated socket: requests seen (verb, path, headers).
+    unauth_reqs: RefCell<Vec<(String, String, Vec<String>)>>,
+    /// Unauthenticated socket: PUTs seen.
+    unauth_puts: RefCell<Vec<Put>>,
+    /// Canned (status, body) answers for the next unauthenticated PUTs.
+    unauth_script: RefCell<VecDeque<(u16, String)>>,
+    /// The unauthenticated socket is unavailable (every request fails).
+    unauth_down: Cell<bool>,
+    /// Unauthenticated pre-key fetches get 401 whatever the key.
+    unauth_get_denied: Cell<bool>,
 }
 
 impl Server {
@@ -198,10 +218,23 @@ impl Requester for FakeChat {
         &self,
         verb: &str,
         path: &str,
-        _headers: Vec<String>,
+        headers: Vec<String>,
         body: Option<Vec<u8>>,
     ) -> Result<Response, CoreError> {
         let s = &self.0;
+        if verb == "GET" && path.starts_with("/v1/certificate/delivery") {
+            assert_eq!(path, "/v1/certificate/delivery?includeE164=false");
+            s.cert_gets.set(s.cert_gets.get() + 1);
+            return match &*s.cert.borrow() {
+                Some(c) => ok(
+                    200,
+                    json!({"certificate": STANDARD.encode(c)})
+                        .to_string()
+                        .into_bytes(),
+                ),
+                None => ok(500, vec![]),
+            };
+        }
         if verb == "GET" {
             s.gets.borrow_mut().push(path.to_owned());
             let rest = path.strip_prefix("/v2/keys/").unwrap();
@@ -238,7 +271,77 @@ impl Requester for FakeChat {
             sid,
             status,
             body,
+            headers,
             flushes,
+        });
+        ok(status, resp.into_bytes())
+    }
+}
+
+/// The unauthenticated socket of the fake server: `GET /v2/keys` and
+/// `PUT /v1/messages` with exactly one `Unidentified-Access-Key` header,
+/// which must match the recipient's access key (else 401).
+struct FakeUnauth(Rc<Server>);
+
+impl FakeUnauth {
+    fn authorized(&self, sid: &str, headers: &[String]) -> bool {
+        let Some(key) = self.0.access.borrow().get(sid).copied() else {
+            return false;
+        };
+        let want = format!("Unidentified-Access-Key:{}", STANDARD.encode(key));
+        headers
+            .iter()
+            .filter(|h| !h.starts_with("content-type:"))
+            .count()
+            == 1
+            && headers.contains(&want)
+    }
+}
+
+#[async_trait(?Send)]
+impl Requester for FakeUnauth {
+    async fn request(
+        &self,
+        verb: &str,
+        path: &str,
+        headers: Vec<String>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Response, CoreError> {
+        let s = &self.0;
+        s.unauth_reqs
+            .borrow_mut()
+            .push((verb.to_owned(), path.to_owned(), headers.clone()));
+        if s.unauth_down.get() {
+            return Err(crate::sealed::unauth::unavailable());
+        }
+        if verb == "GET" {
+            let rest = path.strip_prefix("/v2/keys/").unwrap();
+            let (sid, dev) = rest.split_once('/').unwrap();
+            if s.unauth_get_denied.get() || !self.authorized(sid, &headers) {
+                return ok(401, vec![]);
+            }
+            let remotes = s.remotes.borrow();
+            let r = remotes.get(sid).unwrap();
+            let only = (dev != "*").then(|| dev.parse::<u32>().unwrap());
+            return ok(200, r.keys_json(only).to_string().into_bytes());
+        }
+        assert_eq!(verb, "PUT");
+        let sid = path.strip_prefix("/v1/messages/").unwrap().to_owned();
+        let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        let (status, resp) = if self.authorized(&sid, &headers) {
+            s.unauth_script
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or((200, "{}".into()))
+        } else {
+            (401, String::new())
+        };
+        s.unauth_puts.borrow_mut().push(Put {
+            sid,
+            status,
+            body,
+            headers,
+            flushes: 0,
         });
         ok(status, resp.into_bytes())
     }
@@ -251,6 +354,9 @@ struct Us {
     identity: IdentityKeyPair,
     server: Rc<Server>,
     sender: Sender<MemoryBackend, FakeChat>,
+    /// The sealed-sender trust root of [`sealed_us`] (signs our
+    /// certificate; recipients validate against it).
+    root: Option<KeyPair>,
 }
 
 impl Us {
@@ -287,7 +393,150 @@ async fn us() -> Us {
         identity,
         server,
         sender,
+        root: None,
     }
+}
+
+/// [`us`] able to send sealed: an unauthenticated chat, fresh server time
+/// (`T0`), and a certificate server under a test trust root that the
+/// receiver (and so the certificate check) trusts.
+async fn sealed_us() -> Us {
+    let time = Rc::new(ServerTime::default());
+    assert!(time.observe(T0, T0));
+    sealed_us_with(time).await
+}
+
+async fn sealed_us_with(time: Rc<ServerTime>) -> Us {
+    let mut us = us().await;
+    let mut rng = SystemRng;
+    let root = KeyPair::generate(&mut rng);
+    let server = KeyPair::generate(&mut rng);
+    let server_cert = libsignal_protocol::ServerCertificate::new(
+        1,
+        server.public_key,
+        &root.private_key,
+        &mut rng,
+    )
+    .unwrap();
+    let cert = SenderCertificate::new(
+        us.aci_str(),
+        None,
+        *us.identity.public_key(),
+        DeviceId::try_from(OUR_DEVICE).unwrap(),
+        Timestamp::from_epoch_millis(T0 + 30 * 86_400_000),
+        server_cert,
+        &server.private_key,
+        &mut rng,
+    )
+    .unwrap();
+    *us.server.cert.borrow_mut() = Some(cert.serialized().unwrap().to_vec());
+    let receiver = Rc::new(
+        Receiver::new(
+            us.store.clone(),
+            us.aci,
+            OUR_DEVICE,
+            us.stores.clone(),
+            None,
+        )
+        .unwrap()
+        .with_trust_roots(vec![root.public_key]),
+    );
+    us.sender = Sender::new(
+        receiver,
+        us.stores.clone(),
+        us.aci,
+        OUR_DEVICE,
+        PROFILE_KEY,
+        FakeChat(us.server.clone()),
+    )
+    .unwrap()
+    .with_server_time(time)
+    .with_unauth(Rc::new(FakeUnauth(us.server.clone())));
+    us.root = Some(root);
+    us
+}
+
+/// Bob's profile key (the server derives his access key from it).
+const BOB_PROFILE_KEY: [u8; 32] = [0x5b; 32];
+
+/// Register `bob` (devices `ids`) with the server, which knows his access
+/// key, and store `contact_key` as his profile key on our side.
+async fn add_bob(us: &Us, bob: &str, ids: &[u32], contact_key: Option<[u8; 32]>) {
+    us.server.add(bob, Remote::new(ids).await);
+    us.server
+        .access
+        .borrow_mut()
+        .insert(bob.to_owned(), *access_key(&BOB_PROFILE_KEY));
+    if let Some(k) = contact_key {
+        let mut c = crate::model::ContactNames::default();
+        c.profile_key = Some(k);
+        crate::receive::put_contact(&us.store, bob, &c)
+            .await
+            .unwrap();
+    }
+}
+
+fn bob_access_header() -> String {
+    format!(
+        "Unidentified-Access-Key:{}",
+        STANDARD.encode(*access_key(&BOB_PROFILE_KEY))
+    )
+}
+
+/// PUTs to `sid` on the authenticated socket.
+fn auth_puts_to(us: &Us, sid: &str) -> Vec<Put> {
+    us.server
+        .puts
+        .borrow()
+        .iter()
+        .filter(|p| p.sid == sid)
+        .cloned()
+        .collect()
+}
+
+/// Open the sealed message for `device` in `put` like a recipient does
+/// (`sealed_sender_decrypt` against our test trust root): the sender's
+/// ACI string, its device id and the unpadded `Content`.
+async fn open_sealed(
+    us: &Us,
+    remote: &Remote,
+    device: u32,
+    put: &Put,
+) -> (String, DeviceId, sp::Content) {
+    let msgs = put.body["messages"].as_array().unwrap();
+    let m = msgs
+        .iter()
+        .find(|m| m["destinationDeviceId"] == device)
+        .unwrap_or_else(|| panic!("no message for device {device}"));
+    assert_eq!(m["type"], 6, "UnidentifiedSender");
+    let d = remote.dev(device);
+    assert_eq!(m["destinationRegistrationId"], d.reg);
+    let bytes = STANDARD.decode(m["content"].as_str().unwrap()).unwrap();
+    let mut s = d.stores.clone();
+    let r = libsignal_protocol::sealed_sender_decrypt(
+        &bytes,
+        &us.root.as_ref().unwrap().public_key,
+        Timestamp::from_epoch_millis(T0),
+        None,
+        put.sid.clone(),
+        DeviceId::try_from(device).unwrap(),
+        &mut s.clone(),
+        &mut s.clone(),
+        &mut s.clone(),
+        &s.clone(),
+        &mut s,
+    )
+    .await
+    .unwrap();
+    let plain = r.message;
+    assert_eq!((plain.len() + 1) % 80, 0, "padded length");
+    let i = plain.iter().rposition(|b| *b != 0).unwrap();
+    assert_eq!(plain[i], 0x80);
+    (
+        r.sender_uuid,
+        r.device_id,
+        sp::Content::decode(&plain[..i]).unwrap(),
+    )
 }
 
 /// Our own primary phone (device 1) registered on the fake server.
@@ -1188,6 +1437,422 @@ fn bundle_parsing_shared_with_authenticated_fetch() {
                 auth_stores.get_identity(&addr).await.unwrap(),
                 unauth_stores.get_identity(&addr).await.unwrap()
             );
+        }
+    });
+}
+
+// ---- Sealed sender (1:1) ----
+
+#[test]
+fn sealed_when_profile_key_known() {
+    block_on(async {
+        let us = sealed_us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1, 3], Some(BOB_PROFILE_KEY)).await;
+
+        let out = us.sender.send_text(&bob, "psst", T0).await.unwrap();
+        assert_eq!(out.message.status, MessageStatus::Sent);
+        assert!(out.sync_ok);
+
+        // The message went on the unauthenticated socket, type 6, with
+        // Bob's access key and nothing else auth-related.
+        let puts = us.server.unauth_puts.borrow().clone();
+        assert_eq!(puts.len(), 1);
+        let p = &puts[0];
+        assert_eq!((p.sid.as_str(), p.status), (bob.as_str(), 200));
+        assert_eq!(
+            p.headers,
+            vec![
+                "content-type:application/json".to_owned(),
+                bob_access_header()
+            ]
+        );
+        assert_eq!(devices_of(p), vec![1, 3]);
+        for m in p.body["messages"].as_array().unwrap() {
+            assert_eq!(m["type"], 6);
+        }
+        assert_eq!(p.body["timestamp"], T0);
+        // Bob's keys came unauthenticated too, with the same header.
+        let reqs = us.server.unauth_reqs.borrow().clone();
+        assert_eq!(reqs[0].0, "GET");
+        assert_eq!(reqs[0].1, format!("/v2/keys/{bob}/*"));
+        assert_eq!(reqs[0].2, vec![bob_access_header()]);
+
+        // The authenticated socket saw nothing for Bob: only our sync
+        // transcript (and our own keys).
+        assert!(auth_puts_to(&us, &bob).is_empty());
+        assert!(
+            us.server.gets.borrow().iter().all(|g| !g.contains(&bob)),
+            "{:?}",
+            us.server.gets.borrow()
+        );
+        assert_eq!(auth_puts_to(&us, &us.aci_str()).len(), 1);
+        assert_eq!(us.server.cert_gets.get(), 1);
+
+        // Stored as today.
+        let stored = crate::receive::get_message(&us.store, &bob, &out.message.id)
+            .await
+            .unwrap();
+        assert_eq!(stored, Some(out.message));
+    });
+}
+
+#[test]
+fn recipient_decrypts_sealed_message() {
+    block_on(async {
+        let us = sealed_us().await;
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        us.sender.send_text(&bob, "sealed one", T0).await.unwrap();
+        us.sender
+            .send_text(&bob, "sealed two", T0 + 1)
+            .await
+            .unwrap();
+
+        let puts = us.server.unauth_puts.borrow().clone();
+        assert_eq!(puts.len(), 2);
+        let remotes = us.server.remotes.borrow();
+        for (put, want) in puts.iter().zip(["sealed one", "sealed two"]) {
+            let (sender, device, c) = open_sealed(&us, &remotes[&bob], 1, put).await;
+            assert_eq!(sender, us.aci_str());
+            assert_eq!(device, DeviceId::try_from(OUR_DEVICE).unwrap());
+            let (body, ts) = body_of(&c);
+            assert_eq!(body, want);
+            assert_eq!(put.body["timestamp"], ts);
+            match &c.content {
+                Some(sp::content::Content::DataMessage(d)) => {
+                    assert_eq!(d.profile_key.as_deref(), Some(&PROFILE_KEY[..]));
+                }
+                _ => unreachable!(),
+            }
+        }
+    });
+}
+
+#[test]
+fn identified_without_profile_key() {
+    block_on(async {
+        let us = sealed_us().await;
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1], None).await;
+        us.sender.send_text(&bob, "hi", T0).await.unwrap();
+        assert!(us.server.unauth_reqs.borrow().is_empty());
+        assert_eq!(us.server.cert_gets.get(), 0, "no certificate needed");
+        let to_bob = auth_puts_to(&us, &bob);
+        assert_eq!(to_bob.len(), 1);
+        assert_eq!(to_bob[0].headers, vec!["content-type:application/json"]);
+        let remotes = us.server.remotes.borrow();
+        let (ty, c) = open(&us, &remotes[&bob], 1, &to_bob[0]).await;
+        assert_eq!(ty, 3);
+        assert_eq!(body_of(&c).0, "hi");
+    });
+}
+
+#[test]
+fn unauthorized_401_resends_identified_once_and_marks_stale() {
+    block_on(async {
+        let us = sealed_us().await;
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        us.sender.send_text(&bob, "one", T0).await.unwrap();
+        assert_eq!(us.server.unauth_puts.borrow().len(), 1);
+
+        // Bob rotated his profile key; ours is outdated: the sealed PUT
+        // (sessions exist, no key fetch) gets 401.
+        let mut c = crate::model::ContactNames::default();
+        c.profile_key = Some([0x01; 32]);
+        crate::receive::put_contact(&us.store, &bob, &c)
+            .await
+            .unwrap();
+        let out = us.sender.send_text(&bob, "two", T0 + 1).await.unwrap();
+        assert_eq!(out.message.status, MessageStatus::Sent);
+
+        let unauth = us.server.unauth_puts.borrow().clone();
+        assert_eq!(unauth.len(), 2);
+        assert_eq!(unauth[1].status, 401);
+        // Exactly one identified resend.
+        let to_bob = auth_puts_to(&us, &bob);
+        assert_eq!(to_bob.len(), 1);
+        assert_eq!(to_bob[0].status, 200);
+        let remotes = us.server.remotes.borrow();
+        // Same session as the sealed send (Bob has not answered yet: still
+        // a pre-key message).
+        let (ty, c) = open(&us, &remotes[&bob], 1, &to_bob[0]).await;
+        assert_eq!(ty, 3);
+        assert_eq!(body_of(&c), ("two".to_owned(), T0 + 1));
+        assert!(us.sender.stale_access.borrow().contains(&bob));
+    });
+}
+
+#[test]
+fn stale_contact_goes_identified_next_time() {
+    block_on(async {
+        let us = sealed_us().await;
+        let bob = bob_name();
+        // Wrong key from the start: the unauthenticated key fetch gets 401,
+        // so this send goes identified (with the authenticated fetch).
+        add_bob(&us, &bob, &[1], Some([0x01; 32])).await;
+        us.sender.send_text(&bob, "one", T0).await.unwrap();
+        let reqs = us.server.unauth_reqs.borrow().len();
+        assert_eq!(reqs, 1, "only the rejected key fetch");
+        assert!(us.server.unauth_puts.borrow().is_empty());
+        assert_eq!(auth_puts_to(&us, &bob).len(), 1);
+        assert_eq!(
+            us.server
+                .gets
+                .borrow()
+                .iter()
+                .filter(|g| g.contains(&bob))
+                .count(),
+            1,
+            "1:1 falls back to the authenticated fetch"
+        );
+
+        // Later sends to Bob go identified without trying sealed again,
+        // even once the right key is known (stale for the session).
+        let mut c = crate::model::ContactNames::default();
+        c.profile_key = Some(BOB_PROFILE_KEY);
+        crate::receive::put_contact(&us.store, &bob, &c)
+            .await
+            .unwrap();
+        for i in 1..3 {
+            us.sender.send_text(&bob, "again", T0 + i).await.unwrap();
+        }
+        assert_eq!(us.server.unauth_reqs.borrow().len(), reqs);
+        assert_eq!(auth_puts_to(&us, &bob).len(), 3);
+
+        // Another contact still goes sealed.
+        let carol = bob_name();
+        add_bob(&us, &carol, &[1], Some(BOB_PROFILE_KEY)).await;
+        us.sender.send_text(&carol, "hi", T0 + 5).await.unwrap();
+        assert_eq!(us.server.unauth_puts.borrow().len(), 1);
+        assert!(auth_puts_to(&us, &carol).is_empty());
+    });
+}
+
+#[test]
+fn unauth_network_failure_stores_failed_no_identified() {
+    block_on(async {
+        let us = sealed_us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        us.sender.send_text(&bob, "one", T0).await.unwrap();
+
+        us.server.unauth_down.set(true);
+        let before = us.server.puts.borrow().len();
+        let e = us.sender.send_text(&bob, "two", T0 + 1).await.unwrap_err();
+        assert!(matches!(e, CoreError::Network(_)), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            "network error: unauthenticated socket unavailable"
+        );
+        // No identified resend, no sync transcript.
+        assert_eq!(us.server.puts.borrow().len(), before);
+        let stored = crate::receive::list_messages(&us.store, &bob)
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 2);
+        let two = stored.iter().find(|m| m.body == "two").unwrap();
+        assert_eq!(two.status, MessageStatus::Failed);
+        // Not a 401: the contact is not marked stale.
+        assert!(us.sender.stale_access.borrow().is_empty());
+    });
+}
+
+#[test]
+fn sealed_404_fails_without_identified_resend() {
+    block_on(async {
+        let us = sealed_us().await;
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        us.server
+            .unauth_script
+            .borrow_mut()
+            .push_back((404, String::new()));
+        let e = us.sender.send_text(&bob, "x", T0).await.unwrap_err();
+        assert!(matches!(e, CoreError::Network(_)), "{e:?}");
+        assert!(auth_puts_to(&us, &bob).is_empty());
+        let stored = crate::receive::list_messages(&us.store, &bob)
+            .await
+            .unwrap();
+        assert_eq!(stored[0].status, MessageStatus::Failed);
+    });
+}
+
+#[test]
+fn sealed_409_fetches_keys_unauth_with_access_key() {
+    block_on(async {
+        let us = sealed_us().await;
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1, 3], Some(BOB_PROFILE_KEY)).await;
+        us.sender.send_text(&bob, "one", T0).await.unwrap();
+
+        // Bob unlinks device 3 and links device 2.
+        {
+            let mut remotes = us.server.remotes.borrow_mut();
+            let r = remotes.get_mut(&bob).unwrap();
+            let identity = r.identity;
+            r.devs.retain(|d| d.id != 3);
+            r.devs.push(dev("", 2, 1002, identity).await);
+        }
+        us.server.unauth_script.borrow_mut().push_back((
+            409,
+            json!({"missingDevices": [2], "extraDevices": [3]}).to_string(),
+        ));
+        us.server.unauth_reqs.borrow_mut().clear();
+        us.sender.send_text(&bob, "two", T0 + 1).await.unwrap();
+
+        let reqs = us.server.unauth_reqs.borrow().clone();
+        let gets: Vec<_> = reqs.iter().filter(|r| r.0 == "GET").collect();
+        assert_eq!(gets.len(), 1);
+        assert_eq!(gets[0].1, format!("/v2/keys/{bob}/2"));
+        assert_eq!(gets[0].2, vec![bob_access_header()]);
+        let puts = us.server.unauth_puts.borrow().clone();
+        assert_eq!(puts.len(), 3);
+        assert_eq!((puts[1].status, devices_of(&puts[1])), (409, vec![1, 3]));
+        assert_eq!((puts[2].status, devices_of(&puts[2])), (200, vec![1, 2]));
+        // Never the authenticated socket for Bob.
+        assert!(auth_puts_to(&us, &bob).is_empty());
+        assert!(us.server.gets.borrow().iter().all(|g| !g.contains(&bob)));
+        let remotes = us.server.remotes.borrow();
+        let (_, _, c) = open_sealed(&us, &remotes[&bob], 2, &puts[2]).await;
+        assert_eq!(body_of(&c).0, "two");
+    });
+}
+
+#[test]
+fn sealed_409_key_fetch_401_goes_identified_once() {
+    block_on(async {
+        let us = sealed_us().await;
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        us.sender.send_text(&bob, "one", T0).await.unwrap();
+        {
+            let mut remotes = us.server.remotes.borrow_mut();
+            let r = remotes.get_mut(&bob).unwrap();
+            let identity = r.identity;
+            r.devs.push(dev("", 2, 1002, identity).await);
+        }
+        us.server.unauth_script.borrow_mut().push_back((
+            409,
+            json!({"missingDevices": [2], "extraDevices": []}).to_string(),
+        ));
+        us.server
+            .script(409, json!({"missingDevices": [2], "extraDevices": []}));
+        // The unauthenticated fetch of device 2's keys gets 401.
+        us.server.unauth_get_denied.set(true);
+        let out = us.sender.send_text(&bob, "two", T0 + 1).await.unwrap();
+        assert_eq!(out.message.status, MessageStatus::Sent);
+
+        // The sealed attempt stopped at the rejected fetch (no second
+        // sealed PUT); the identified send fixed the devices with the
+        // authenticated fetch, as 1:1 does today, and delivered once.
+        let unauth = us.server.unauth_puts.borrow().clone();
+        assert_eq!(unauth.len(), 2);
+        assert_eq!(unauth[1].status, 409);
+        let to_bob = auth_puts_to(&us, &bob);
+        assert_eq!(to_bob.len(), 2);
+        assert_eq!(to_bob[0].status, 409);
+        assert_eq!(
+            (to_bob[1].status, devices_of(&to_bob[1])),
+            (200, vec![1, 2])
+        );
+        assert!(
+            us.server
+                .gets
+                .borrow()
+                .contains(&format!("/v2/keys/{bob}/2"))
+        );
+        assert!(us.sender.stale_access.borrow().contains(&bob));
+    });
+}
+
+#[test]
+fn no_server_time_goes_identified() {
+    block_on(async {
+        // Never any server time.
+        let us = sealed_us_with(Rc::new(ServerTime::default())).await;
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        us.sender.send_text(&bob, "a", T0).await.unwrap();
+        // Server time gone stale by the local clock (a jump): identified
+        // too, never judged on the local clock.
+        let time = Rc::new(ServerTime::default());
+        assert!(time.observe(T0, T0));
+        let us2 = sealed_us_with(time).await;
+        add_bob(&us2, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        us2.sender
+            .send_text(&bob, "b", T0 + crate::expiry::FRESH_MS + 1)
+            .await
+            .unwrap();
+        for u in [&us, &us2] {
+            assert!(u.server.unauth_reqs.borrow().is_empty());
+            assert_eq!(u.server.cert_gets.get(), 0);
+            assert_eq!(auth_puts_to(u, &bob).len(), 1);
+        }
+    });
+}
+
+#[test]
+fn certificate_failure_goes_identified() {
+    block_on(async {
+        let us = sealed_us().await;
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        *us.server.cert.borrow_mut() = None;
+        us.sender.send_text(&bob, "a", T0).await.unwrap();
+        assert_eq!(us.server.cert_gets.get(), 1);
+        assert!(us.server.unauth_reqs.borrow().is_empty());
+        assert_eq!(auth_puts_to(&us, &bob).len(), 1);
+        // Not a 401: the contact stays eligible.
+        assert!(us.sender.stale_access.borrow().is_empty());
+    });
+}
+
+#[test]
+fn sync_transcript_reports_unidentified_truthfully() {
+    block_on(async {
+        let us = sealed_us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        let carol = bob_name();
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        add_bob(&us, &carol, &[1], None).await;
+        let dave = bob_name();
+        add_bob(&us, &dave, &[1], Some([0x01; 32])).await;
+
+        us.sender.send_text(&bob, "sealed", T0).await.unwrap();
+        us.sender
+            .send_text(&carol, "identified", T0 + 1)
+            .await
+            .unwrap();
+        // 401, then identified.
+        us.sender
+            .send_text(&dave, "fallback", T0 + 2)
+            .await
+            .unwrap();
+
+        let own = us.aci_str();
+        let syncs: Vec<Put> = auth_puts_to(&us, &own)
+            .into_iter()
+            .filter(|p| p.status == 200)
+            .collect();
+        assert_eq!(syncs.len(), 3);
+        let remotes = us.server.remotes.borrow();
+        for (put, (dest, want)) in syncs
+            .iter()
+            .zip([(&bob, true), (&carol, false), (&dave, false)])
+        {
+            // The transcript itself stays authenticated.
+            assert_eq!(put.headers, vec!["content-type:application/json"]);
+            let (_, c) = open(&us, &remotes[&own], 1, put).await;
+            let sent = sent_of(&c);
+            assert_eq!(sent.unidentified_status.len(), 1);
+            let st = &sent.unidentified_status[0];
+            assert_eq!(st.destination_service_id.as_deref(), Some(dest.as_str()));
+            assert_eq!(st.unidentified, Some(want), "{dest}");
         }
     });
 }

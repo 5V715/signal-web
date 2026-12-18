@@ -23,7 +23,6 @@ pub(crate) const ACCESS_KEY_LEN: usize = 16;
 /// The access key of `profile_key` (zkgroup
 /// `ProfileKey::create(key).derive_access_key()`). The zkgroup copy of the
 /// profile key (a `Copy` type without zeroize) is wiped before returning.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn access_key(profile_key: &[u8; 32]) -> Zeroizing<[u8; ACCESS_KEY_LEN]> {
     // `create` takes the bytes by value: that temporary copy may remain on
     // the stack, which zkgroup's API makes unavoidable. The struct's copy
@@ -36,13 +35,13 @@ pub(crate) fn access_key(profile_key: &[u8; 32]) -> Zeroizing<[u8; ACCESS_KEY_LE
 
 /// The credential of an unauthenticated request: a contact's access key
 /// (1:1) or a serialized group send token (`GroupSendFullToken`; groups).
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) enum UnauthAccess {
     AccessKey(Zeroizing<[u8; ACCESS_KEY_LEN]>),
+    /// Used by group sends (step 3).
+    #[cfg_attr(not(test), expect(dead_code))]
     GroupSendToken(Zeroizing<Vec<u8>>),
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl UnauthAccess {
     /// The request header: `("Unidentified-Access-Key", base64)` or
     /// `("Group-Send-Token", base64)` (standard alphabet, padded).
