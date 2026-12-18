@@ -107,6 +107,9 @@ struct World {
     own_keys_status: Cell<Option<u16>>,
     /// The next this many own-key fetches answer this status (then normal).
     own_keys_fail_next: Cell<(u16, usize)>,
+    /// Chat sockets without an `Authorization` header (link, sealed
+    /// sender) whose client side went away.
+    unauth_ended: Cell<usize>,
 }
 
 impl World {
@@ -174,7 +177,11 @@ async fn server(w: Rc<World>, mut s: FakeServer) {
         provisioning(w, s).await;
     } else {
         assert!(head.starts_with("GET /v1/websocket/ HTTP/1.1"), "{head}");
-        chat_socket(w, s, head).await;
+        let authed = header(&head, "authorization").is_some();
+        chat_socket(w.clone(), s, head).await;
+        if !authed {
+            w.unauth_ended.set(w.unauth_ended.get() + 1);
+        }
     }
 }
 
@@ -801,6 +808,45 @@ impl Alice {
     /// Encrypt `text` to our device with the keys the client uploaded and
     /// return the server push (`PUT /api/v1/message`).
     async fn message_to(&self, w: &World, phone: &Phone, text: &str, ts: u64) -> Vec<u8> {
+        self.prepare_keys(w, phone);
+        let to = phone.aci.service_id_string();
+        self.sender.send_text(&to, text, ts).await.unwrap();
+        self.pushed(phone, ts)
+    }
+
+    /// [`Self::message_to`] for a text in the group with `key` at `revision`.
+    async fn group_message_to(
+        &self,
+        w: &World,
+        phone: &Phone,
+        key: [u8; 32],
+        revision: u32,
+        ts: u64,
+    ) -> Vec<u8> {
+        self.prepare_keys(w, phone);
+        let content = sp::Content {
+            content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+                body: Some("group hello".into()),
+                timestamp: Some(ts),
+                group_v2: Some(sp::GroupContextV2 {
+                    master_key: Some(key.to_vec()),
+                    revision: Some(revision),
+                    group_change: None,
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let to = phone.aci.service_id_string();
+        self.sender
+            .send_content_for_test(&to, &content, ts)
+            .await
+            .unwrap();
+        self.pushed(phone, ts)
+    }
+
+    /// Our device's pre-keys as the client uploaded them.
+    fn prepare_keys(&self, w: &World, phone: &Phone) {
         let link: Value =
             serde_json::from_slice(&w.requests_to("PUT", "/v1/devices/link")[0].1).unwrap();
         let upload: Value =
@@ -815,8 +861,11 @@ impl Alice {
                 "pqPreKey": upload["pqPreKeys"][0],
             }],
         });
+    }
+
+    /// The server push of the message just sent.
+    fn pushed(&self, phone: &Phone, ts: u64) -> Vec<u8> {
         let to = phone.aci.service_id_string();
-        self.sender.send_text(&to, text, ts).await.unwrap();
         let put = self.net.borrow_mut().put.take().unwrap();
         let m = &put["messages"][0];
         assert_eq!(m["destinationDeviceId"], OUR_DEVICE);
@@ -1475,6 +1524,7 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         attachments,
         expires_in_ms: None,
         expires_at: None,
+        not_delivered: vec![],
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
     crate::receive::put_message(&store, &m).await.unwrap();
@@ -2408,6 +2458,7 @@ fn set_auto_keep_updates_conversation_and_enqueue_wakes_the_queue() {
         auto_keep: false,
         expire_timer_s: None,
         expire_timer_version: 0,
+        send_state: None,
     };
     pool.run_until(crate::receive::put_conversation(&store, &c))
         .unwrap();
@@ -2493,6 +2544,7 @@ fn set_auto_keep_committed_despite_title_outage_skips_only_the_event() {
         auto_keep: false,
         expire_timer_s: None,
         expire_timer_version: 0,
+        send_state: None,
     };
     pool.run_until(crate::receive::put_conversation(
         &client.store().unwrap(),
@@ -2544,6 +2596,7 @@ fn report_imported_counts_unreadable_titles_without_content() {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         pool.run_until(crate::receive::put_conversation(&store, &c))
             .unwrap();
@@ -4076,6 +4129,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
         attachments: vec![],
         expires_in_ms: Some(60_000),
         expires_at: Some(expires_at),
+        not_delivered: vec![],
     };
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -4089,6 +4143,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
                 auto_keep: false,
                 expire_timer_s: Some(60),
                 expire_timer_version: 0,
+                send_state: None,
             },
         )
         .await
@@ -4235,6 +4290,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
             attachments: vec![],
             expires_in_ms: Some(60_000),
             expires_at: None,
+            not_delivered: vec![],
         })
         .collect();
     msgs.push(Message {
@@ -4249,6 +4305,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
         attachments: vec![],
         expires_in_ms: None,
         expires_at: None,
+        not_delivered: vec![],
     });
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -4262,6 +4319,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
                 auto_keep: false,
                 expire_timer_s: Some(60),
                 expire_timer_version: 0,
+                send_state: None,
             },
         )
         .await
@@ -4777,6 +4835,7 @@ fn put_conv(pool: &mut LocalPool, client: &C, id: &str, unread: u32) {
                 auto_keep: false,
                 expire_timer_s: None,
                 expire_timer_version: 0,
+                send_state: None,
             },
         )
         .await
@@ -4876,6 +4935,7 @@ fn import_batch_updates_reach_the_sink_together_before_history_imported() {
                         auto_keep: false,
                         expire_timer_s: None,
                         expire_timer_version: 0,
+                        send_state: None,
                     },
                 },
             );
@@ -6398,6 +6458,7 @@ async fn put_conversation_for<B: KvBackend + Clone>(store: &EncryptedStore<B>, i
             auto_keep: false,
             expire_timer_s: Some(1),
             expire_timer_version: 0,
+            send_state: None,
         },
     )
     .await
@@ -6728,4 +6789,591 @@ fn keep_cap_stays_exact_after_a_sweep_and_a_reconnect() {
         KeepFailure::CapReached
     );
     pool.run_until(client.lock());
+}
+
+// ---- Group state refresh ----
+
+#[test]
+fn refresh_group_needs_a_known_group_and_server_time() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let r = pool.run_until(client.refresh_group("g:00"));
+    assert!(
+        matches!(&r, Err(CoreError::Protocol(m)) if m == "group state: unknown group"),
+        "{r:?}"
+    );
+    let key = [0x55; 32];
+    let gid = crate::receive::group_conversation_id(&key);
+    let store = client.store().unwrap();
+    let put = |state| {
+        let store = store.clone();
+        async move {
+            crate::receive::put_group(
+                &store,
+                &crate::model::GroupInfo {
+                    title: None,
+                    master_key: key,
+                    state,
+                },
+            )
+            .await
+            .unwrap();
+            store.flush().await.unwrap();
+        }
+    };
+    // No state and no server time yet (not connected): nothing fetched.
+    pool.run_until(put(None));
+    let r = pool.run_until(client.refresh_group(&gid));
+    assert!(
+        matches!(&r, Err(CoreError::Protocol(m)) if m == "group state: no server time"),
+        "{r:?}"
+    );
+    // A stored state without server time counts as fresh.
+    pool.run_until(put(Some(crate::testutil::sample_group_state())));
+    assert_eq!(
+        pool.run_until(client.refresh_group(&gid)).unwrap(),
+        RefreshOutcome::Fresh
+    );
+    assert!(
+        e.world
+            .requests
+            .borrow()
+            .iter()
+            .all(|r| !r.1.starts_with("/v1/certificate/auth/group"))
+    );
+    drop(store);
+    pool.run_until(client.lock());
+    assert!(pool.run_until(client.refresh_group(&gid)).is_err());
+}
+
+#[test]
+fn revision_bump_refreshes_after_commit() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    let alice = pool.run_until(Alice::new());
+    let key = [0x66; 32];
+    let gid = crate::receive::group_conversation_id(&key);
+    let ts = T0 + 10;
+    let env_bytes = pool.run_until(alice.group_message_to(&w, &phone, key, 4, ts));
+    let auth_requests = |w: &World| {
+        w.requests
+            .borrow()
+            .iter()
+            .filter(|r| r.0 == "GET" && r.1.starts_with("/v1/certificate/auth/group?"))
+            .count()
+    };
+    assert_eq!(auth_requests(&w), 0);
+    push_tx
+        .unbounded_send(WebSocketRequestMessage {
+            verb: Some("PUT".into()),
+            path: Some("/api/v1/message".into()),
+            body: Some(env_bytes),
+            headers: vec![format!("X-Signal-Timestamp:{}", T0 + 20)],
+            id: Some(1),
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(w.acks.borrow().contains(&(1, 200)));
+    assert!(
+        events
+            .borrow()
+            .iter()
+            .any(|e| e["type"] == "messageAdded" && e["message"]["convId"] == gid.as_str())
+    );
+    // After the envelope's commit the group (new: key only, revision 4
+    // above "no state") was refreshed: today's credential was asked for.
+    // The fake server answers 404, so nothing is stored.
+    assert_eq!(auth_requests(&w), 1);
+    let reopened = pool
+        .run_until(EncryptedStore::unlock(e.backend.clone(), PASS))
+        .unwrap();
+    let g = pool
+        .run_until(crate::receive::get_group(&reopened, &gid))
+        .unwrap()
+        .unwrap();
+    assert_eq!(g.master_key, key);
+    assert!(g.state.is_none());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn refresh_errors_are_fixed_strings() {
+    for (e, want) in [
+        (CoreError::Storage("locked".into()), "locked"),
+        (CoreError::Protocol("not linked".into()), "not linked"),
+        (
+            CoreError::Protocol("group state unavailable: no PNI".into()),
+            "group state unavailable: no PNI",
+        ),
+        (
+            CoreError::Protocol("group state: no server time".into()),
+            "group state: no server time",
+        ),
+        (
+            CoreError::Network("group state: HTTP 500".into()),
+            "group state: refresh failed",
+        ),
+        (
+            CoreError::Storage("vault said: something".into()),
+            "group state: refresh failed",
+        ),
+        (
+            CoreError::Protocol("group state: endorsement verification failed".into()),
+            "group state: refresh failed",
+        ),
+    ] {
+        assert_eq!(refresh_error_text(&e), want, "{e:?}");
+        assert!(REFRESH_ERRORS.contains(&refresh_error_text(&e)));
+    }
+}
+
+#[test]
+fn concurrent_group_refreshes_share_one_credential_request() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (_push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, _events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(
+        client
+            .inner
+            .server_offset_ms
+            .observe(T0 + 1_000, e.clock.now_ms())
+    );
+    let store = client.store().unwrap();
+    let mut gids = vec![];
+    for i in 0..10u8 {
+        let key = [0x70 + i; 32];
+        gids.push(crate::receive::group_conversation_id(&key));
+        pool.run_until(crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: None,
+                master_key: key,
+                state: None,
+            },
+        ))
+        .unwrap();
+    }
+    pool.run_until(store.flush()).unwrap();
+    drop(store);
+    let errors = Rc::new(Cell::new(0));
+    for gid in gids {
+        let (client, errors) = (client.clone(), errors.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                if client.refresh_group(&gid).await.is_err() {
+                    errors.set(errors.get() + 1);
+                }
+            })
+            .unwrap();
+    }
+    pool.run_until_stalled();
+    let auth = w
+        .requests
+        .borrow()
+        .iter()
+        .filter(|r| r.1.starts_with("/v1/certificate/auth/group?"))
+        .count();
+    // One credential fetch for all of them (the fake server refuses it, so
+    // every refresh fails, and none asks again).
+    assert_eq!(auth, 1);
+    assert_eq!(errors.get(), 10);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn capped_runner_keeps_at_most_four_in_flight() {
+    let mut pool = LocalPool::new();
+    let current = Rc::new(Cell::new(0usize));
+    let max = Rc::new(Cell::new(0usize));
+    let started = Rc::new(Cell::new(0usize));
+    let mut releases = vec![];
+    let mut holds = vec![];
+    for _ in 0..10 {
+        let (tx, rx) = futures::channel::oneshot::channel::<()>();
+        releases.push(tx);
+        holds.push(rx);
+    }
+    let done = Rc::new(Cell::new(false));
+    {
+        let (current, max, started, done) =
+            (current.clone(), max.clone(), started.clone(), done.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                run_capped(
+                    futures::stream::iter(holds),
+                    GROUP_REFRESH_CONCURRENCY,
+                    |hold| {
+                        let (current, max, started) =
+                            (current.clone(), max.clone(), started.clone());
+                        async move {
+                            started.set(started.get() + 1);
+                            current.set(current.get() + 1);
+                            max.set(max.get().max(current.get()));
+                            let _ = hold.await;
+                            current.set(current.get() - 1);
+                        }
+                    },
+                )
+                .await;
+                done.set(true);
+            })
+            .unwrap();
+    }
+    pool.run_until_stalled();
+    assert_eq!(GROUP_REFRESH_CONCURRENCY, 4);
+    assert_eq!(started.get(), 4);
+    for (i, tx) in releases.into_iter().enumerate() {
+        tx.send(()).unwrap();
+        pool.run_until_stalled();
+        assert_eq!(started.get(), (i + 5).min(10), "after release {i}");
+        assert!(current.get() <= 4);
+    }
+    assert_eq!(max.get(), 4);
+    assert!(done.get());
+}
+
+/// A request on the session's unauthenticated chat.
+fn unauth_get(
+    pool: &mut LocalPool,
+    s: &Session<TestBackend>,
+    path: &str,
+) -> Result<crate::chat::Response, CoreError> {
+    pool.run_until(s.unauth.request(
+        "GET",
+        path,
+        vec!["Unidentified-Access-Key:AAAAAAAAAAAAAAAAAAAAAA==".into()],
+        None,
+    ))
+}
+
+#[test]
+fn unauth_connect_has_no_auth_header() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let s = client.session().unwrap();
+    let (opens, heads) = (w.opens.borrow().len(), w.heads.borrow().len());
+    assert!(!s.unauth.is_open(), "connects on first use only");
+    let path = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+
+    assert_eq!(unauth_get(&mut pool, &s, &path).unwrap().status, 200);
+    let new_opens = w.opens.borrow()[opens..].to_vec();
+    assert_eq!(new_opens.len(), 1);
+    assert_eq!(
+        new_opens[0].0, CHAT_HOST,
+        "same host (and relay) as the chat"
+    );
+    let new_heads = w.heads.borrow()[heads..].to_vec();
+    assert_eq!(new_heads.len(), 1);
+    let head = &new_heads[0];
+    assert!(head.starts_with("GET /v1/websocket/ HTTP/1.1"), "{head}");
+    for name in [
+        "authorization",
+        "x-signal-receive-stories",
+        "unidentified-access-key",
+        "group-send-token",
+        "cookie",
+    ] {
+        assert!(header(head, name).is_none(), "{name} on the upgrade");
+    }
+    assert_eq!(header(head, "user-agent").as_deref(), Some(USER_AGENT));
+    // The access header travels on the request only.
+    let reqs = w.requests_to("GET", &path);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].0,
+        vec!["Unidentified-Access-Key:AAAAAAAAAAAAAAAAAAAAAA==".to_owned()]
+    );
+
+    // The open socket is reused.
+    assert!(s.unauth.is_open());
+    assert_eq!(unauth_get(&mut pool, &s, &path).unwrap().status, 200);
+    assert_eq!(w.opens.borrow().len(), opens + 1);
+    assert_eq!(w.requests_to("GET", &path).len(), 2);
+}
+
+#[test]
+fn closed_on_lock() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let s = client.session().unwrap();
+    let path = format!("/v2/keys/{}/*", phone.aci.service_id_string());
+    unauth_get(&mut pool, &s, &path).unwrap();
+    let ended = w.unauth_ended.get();
+
+    pool.run_until(client.lock());
+    pool.run_until_stalled();
+    assert!(!s.unauth.is_open());
+    assert_eq!(w.unauth_ended.get(), ended + 1, "socket closed on lock");
+    // A session handle that outlived the lock connects no more.
+    let opens = w.opens.borrow().len();
+    let err = unauth_get(&mut pool, &s, &path).unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Network(m) if m == "unauthenticated socket unavailable"),
+        "{err:?}"
+    );
+    assert_eq!(w.opens.borrow().len(), opens);
+    drop(s);
+
+    // A new unlock gets a fresh one.
+    let client = reopen(&mut pool, &e);
+    let s = client.session().unwrap();
+    assert!(!s.unauth.is_open());
+    unauth_get(&mut pool, &s, &path).unwrap();
+    assert_eq!(w.opens.borrow().len(), opens + 1);
+
+    // Unlinked (401 on the authenticated socket): closed too.
+    let ended = w.unauth_ended.get();
+    w.reject_auth.set(Some(401));
+    let (sink, _events) = events_sink();
+    let done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    assert!(done.get());
+    assert!(!s.unauth.is_open());
+    assert_eq!(w.unauth_ended.get(), ended + 1, "socket closed on unlink");
+}
+
+// ---- Group send retry ----
+
+#[test]
+fn retry_group_send_nothing_to_retry() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    // Not a group, unknown message: refused before any request.
+    for (conv, id) in [("g:00", "nope.1"), ("not-a-group", "x.1")] {
+        let r = pool.run_until(client.retry_group_send(conv, id));
+        assert!(
+            matches!(&r, Err(CoreError::Protocol(m)) if m == "nothing to retry"),
+            "{r:?}"
+        );
+    }
+    pool.run_until(client.lock());
+    assert!(
+        pool.run_until(client.retry_group_send("g:00", "x.1"))
+            .is_err()
+    );
+}
+
+// ---- Group composer state and not-delivered names (UI views) ----
+
+use crate::model::{Conversation, ConversationKind, MessageStatus};
+
+fn group_conv(id: &str) -> Conversation {
+    Conversation {
+        id: id.into(),
+        kind: ConversationKind::Group,
+        title: "Group".into(),
+        last_ts: 1,
+        unread: 0,
+        auto_keep: false,
+        expire_timer_s: None,
+        expire_timer_version: 0,
+        send_state: None,
+    }
+}
+
+#[test]
+fn conversations_carry_group_send_state() {
+    use crate::groups::state::MembershipStatus;
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let key = [0x56; 32];
+    let gid = crate::receive::group_conversation_id(&key);
+    let store = client.store().unwrap();
+    let put = |state| {
+        let store = store.clone();
+        let gid = gid.clone();
+        async move {
+            crate::receive::put_group(
+                &store,
+                &crate::model::GroupInfo {
+                    title: None,
+                    master_key: key,
+                    state,
+                },
+            )
+            .await
+            .unwrap();
+            crate::receive::put_conversation(&store, &group_conv(&gid))
+                .await
+                .unwrap();
+            let mut direct = group_conv("11111111-2222-4333-8444-555555555555");
+            direct.kind = ConversationKind::Direct;
+            crate::receive::put_conversation(&store, &direct)
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        }
+    };
+    let states = |json: String| {
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["kind"].as_str().unwrap().to_owned(),
+                    c.get("sendState").cloned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let group_state = |v: &Vec<(String, Option<serde_json::Value>)>| {
+        // Direct conversations never carry one.
+        assert!(
+            v.iter()
+                .filter(|(k, _)| k == "direct")
+                .all(|(_, s)| s.is_none()),
+            "{v:?}"
+        );
+        v.iter()
+            .find(|(k, _)| k == "group")
+            .and_then(|(_, s)| s.clone())
+    };
+    pool.run_until(put(None));
+    assert_eq!(
+        group_state(&states(pool.run_until(client.conversations()).unwrap())),
+        Some(serde_json::json!("loading"))
+    );
+    let mut s = crate::testutil::sample_group_state();
+    s.our_status = MembershipStatus::Member { admin: false };
+    pool.run_until(put(Some(s.clone())));
+    assert_eq!(
+        group_state(&states(pool.run_until(client.conversations()).unwrap())),
+        Some(serde_json::json!("admins-only"))
+    );
+    s.our_status = MembershipStatus::Pending;
+    pool.run_until(put(Some(s.clone())));
+    assert_eq!(
+        group_state(&states(pool.run_until(client.conversations()).unwrap())),
+        Some(serde_json::json!("pending"))
+    );
+    s.terminated = true;
+    pool.run_until(put(Some(s.clone())));
+    assert_eq!(
+        group_state(&states(pool.run_until(client.conversations()).unwrap())),
+        Some(serde_json::json!("ended"))
+    );
+    s.terminated = false;
+    s.announcements_only = false;
+    s.our_status = MembershipStatus::Member { admin: false };
+    pool.run_until(put(Some(s)));
+    assert_eq!(
+        group_state(&states(pool.run_until(client.conversations()).unwrap())),
+        Some(serde_json::json!("ok"))
+    );
+    drop(store);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn messages_show_not_delivered_names_never_ids() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let store = client.store().unwrap();
+    let gid = crate::receive::group_conversation_id(&[0x57; 32]);
+    let named = Aci::from_uuid_bytes([0x61; 16]);
+    let mut not_delivered = vec![named];
+    for i in 0..(crate::model::MAX_NOT_DELIVERED_NAMES as u8 + 2) {
+        not_delivered.push(Aci::from_uuid_bytes([
+            0x70 + (i % 16),
+            i,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            i,
+        ]));
+    }
+    let total = not_delivered.len();
+    let m = Message {
+        id: "me.5".into(),
+        conv_id: gid.clone(),
+        sender: "me".into(),
+        ts: 5,
+        body: "hi".into(),
+        outgoing: true,
+        status: MessageStatus::Sent,
+        received_ts: 5,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: not_delivered.clone(),
+    };
+    pool.run_until(async {
+        let mut c = crate::model::ContactNames::default();
+        c.profile_given = Some("Ann".into());
+        crate::receive::put_contact(&store, &named.service_id_string(), &c)
+            .await
+            .unwrap();
+        crate::receive::put_conversation(&store, &group_conv(&gid))
+            .await
+            .unwrap();
+        crate::receive::put_message(&store, &m).await.unwrap();
+        store.flush().await.unwrap();
+    });
+    let json = pool.run_until(client.messages(&gid, u64::MAX, 50)).unwrap();
+    for a in &not_delivered {
+        assert!(!json.contains(&a.service_id_string()), "an id crossed");
+    }
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let view = &v[0];
+    assert_eq!(view["notDelivered"], serde_json::json!(total));
+    let names = view["notDeliveredNames"].as_array().unwrap();
+    assert_eq!(names.len(), crate::model::MAX_NOT_DELIVERED_NAMES);
+    assert_eq!(names[0], "Ann");
+    assert!(names[1..].iter().all(|n| n == "Unknown member"));
+
+    // The single-message view (receipts, keeps) resolves them too.
+    let single = pool
+        .run_until(crate::kept::message_view(&store, &m))
+        .unwrap();
+    assert_eq!(single.not_delivered_names[0], "Ann");
+    assert_eq!(
+        single.not_delivered_names.len(),
+        crate::model::MAX_NOT_DELIVERED_NAMES
+    );
+    drop(store);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn send_error_codes_are_fixed() {
+    let p = |s: &str| CoreError::Protocol(s.into());
+    assert_eq!(send_error_code(&p("not a member")), Some("not-member"));
+    assert_eq!(send_error_code(&p("admins only")), Some("admins-only"));
+    assert_eq!(send_error_code(&p("pending")), Some("pending"));
+    assert_eq!(send_error_code(&p("group ended")), Some("ended"));
+    for other in [
+        p("group state unavailable"),
+        p("sealed sender unavailable"),
+        p("nothing to retry"),
+        p("not a member!"),
+        CoreError::Storage("not a member".into()),
+        CoreError::Network("pending".into()),
+    ] {
+        assert_eq!(send_error_code(&other), None, "{other:?}");
+    }
 }

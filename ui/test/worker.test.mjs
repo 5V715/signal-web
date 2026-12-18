@@ -32,6 +32,7 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     keepAttachment: async (m, i) => { calls.push(["keepAttachment", m, i]); },
     unkeepAttachment: async (m, i) => { calls.push(["unkeepAttachment", m, i]); },
     setAutoKeep: async (c, on) => { calls.push(["setAutoKeep", c, on]); },
+    refreshGroup: async (c) => { calls.push(["refreshGroup", c]); return "fetched"; },
     theme: "dark",
     getTheme: async () => { calls.push(["getTheme"]); return client.theme; },
     setTheme: async (m) => { calls.push(["setTheme", m]); client.theme = m; },
@@ -943,4 +944,106 @@ test("media_answers_after_lock_are_dropped", async () => {
   finish(JSON.stringify(READY));
   await pending;
   assert.ok(!out.some((e) => e.t === "mediaBacklog"));
+});
+
+test("refresh_group_is_forwarded_and_failures_stay_quiet", async () => {
+  const { core, out, h } = await boot();
+  const n = out.length;
+  await h({ t: "refreshGroup", convId: "g:abc" });
+  assert.deepEqual(core.calls.at(-1), ["refreshGroup", "g:abc"]);
+  assert.equal(out.length, n, "a fetched state arrives as a conversation update");
+  // Best effort: a failure (no server time yet, offline) is not shown.
+  core.client.refreshGroup = async () => { throw new Error("group state: no server time"); };
+  await h({ t: "refreshGroup", convId: "g:abc" });
+  assert.equal(out.length, n);
+});
+
+// ---- group sending (step 3) ----
+
+const gconv = (sendState) => ({ id: "g:abc", kind: "group", title: "Team", lastTs: 5, unread: 0, autoKeep: false, expireTimerS: null, sendState });
+const lastConv = (out) => out.filter((e) => e.t === "conversations").at(-1)?.items.find((c) => c.id === "g:abc");
+
+test("send_refusals_cross_as_fixed_codes", async () => {
+  const { core, out, h } = await boot();
+  for (const code of ["not-member", "admins-only", "pending", "ended"]) {
+    core.client.sendText = async () => { throw new Error(code); };
+    await h({ t: "sendText", convId: "g:abc", text: "hi" });
+    assert.deepEqual(out.at(-1), { t: "error", where: "send", code, message: "" });
+  }
+  // Anything else keeps its text (and code "failed").
+  core.client.sendText = async () => { throw new Error("group state unavailable"); };
+  await h({ t: "sendText", convId: "g:abc", text: "hi" });
+  assert.deepEqual(out.at(-1), { t: "error", where: "send", code: "failed", message: "group state unavailable" });
+});
+
+test("group_send_result_carries_names_never_ids", async () => {
+  const { core, out, h } = await boot();
+  const m = { id: "me.7", convId: "g:abc", sender: "me", ts: 7, body: "hi", outgoing: true, status: "sent", attachments: [],
+    notDelivered: 1, notDeliveredNames: ["Unknown member"] };
+  core.client.sendText = async () => JSON.stringify({ message: m, syncOk: true, persistError: null, notDelivered: 1 });
+  await h({ t: "sendText", convId: "g:abc", text: "hi" });
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "g:abc", items: [m], append: true });
+  // A view with an id where a name belongs never crosses.
+  core.client.sendText = async () => JSON.stringify({ message: { ...m, id: "me.8", notDeliveredIds: ["x"] }, syncOk: true, persistError: null, notDelivered: 1 });
+  const n = out.length;
+  await h({ t: "sendText", convId: "g:abc", text: "hi" });
+  assert.equal(out.length, n);
+});
+
+test("retry_group_send_posts_the_update_and_retry_done", async () => {
+  const { core, out, h } = await boot();
+  const m = { id: "me.5", convId: "g:abc", sender: "me", ts: 5, body: "hi", outgoing: true, status: "sent", attachments: [] };
+  core.client.retryGroupSend = async (c, id) => { core.calls.push(["retryGroupSend", c, id]); return JSON.stringify({ message: m, syncOk: true, persistError: null, notDelivered: 0 }); };
+  await h({ t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+  assert.deepEqual(core.calls.at(-1), ["retryGroupSend", "g:abc", "me.5"]);
+  assert.deepEqual(out.slice(-2), [
+    { t: "messages", convId: "g:abc", items: [m], append: false },
+    { t: "retryDone", convId: "g:abc", messageId: "me.5" },
+  ]);
+  // A failure: the error (fixed code or text), then retryDone all the same.
+  core.client.retryGroupSend = async () => { throw new Error("ended"); };
+  await h({ t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+  assert.deepEqual(out.slice(-2), [
+    { t: "error", where: "send", code: "ended", message: "" },
+    { t: "retryDone", convId: "g:abc", messageId: "me.5" },
+  ]);
+  core.client.retryGroupSend = async () => { throw new Error("nothing to retry"); };
+  await h({ t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+  assert.deepEqual(out.slice(-2), [
+    { t: "error", where: "send", code: "failed", message: "nothing to retry" },
+    { t: "retryDone", convId: "g:abc", messageId: "me.5" },
+  ]);
+});
+
+test("a_failed_refresh_shows_a_group_without_state_as_unavailable", async () => {
+  const { core, out, h } = await boot();
+  core.emit({ type: "conversationUpdated", conversation: gconv("loading") });
+  await tick();
+  assert.equal(lastConv(out).sendState, "loading");
+  assert.ok(!Object.hasOwn(lastConv(out), "expireTimerS"), "the core's timer stays in the worker");
+  let fail = true;
+  core.client.refreshGroup = async (c) => { core.calls.push(["refreshGroup", c]); if (fail) throw new Error("group state: no server time"); return "fetched"; };
+  await h({ t: "refreshGroup", convId: "g:abc" });
+  await tick();
+  assert.equal(lastConv(out).sendState, "unavailable");
+  // A later update without a state stays unavailable.
+  core.emit({ type: "conversationUpdated", conversation: { ...gconv("loading"), unread: 1 } });
+  await tick();
+  assert.equal(lastConv(out).sendState, "unavailable");
+  // The Retry: loading while it runs.
+  fail = false;
+  const n = out.length;
+  await h({ t: "refreshGroup", convId: "g:abc" });
+  await tick();
+  assert.equal(out.slice(n).filter((e) => e.t === "conversations").at(-1).items[0].sendState, "loading");
+  // The fetched state arrives.
+  core.emit({ type: "conversationUpdated", conversation: gconv("admins-only") });
+  await tick();
+  assert.equal(lastConv(out).sendState, "admins-only");
+  // A group with a state never becomes unavailable (it keeps its stored state).
+  fail = true;
+  const m = out.length;
+  await h({ t: "refreshGroup", convId: "g:abc" });
+  await tick();
+  assert.equal(out.length, m);
 });

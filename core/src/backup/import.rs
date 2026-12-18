@@ -531,6 +531,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         let mut merged = existing.clone().unwrap_or(GroupInfo {
             title: None,
             master_key,
+            state: None,
         });
         fill(&mut merged.title, title);
         let bounded = |g: &GroupInfo| g.title.as_deref().map(names::bound);
@@ -644,6 +645,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             auto_keep: false,
             expire_timer_s,
             expire_timer_version: version,
+            send_state: None,
         };
         let written = self
             .store()
@@ -793,6 +795,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             attachments,
             expires_in_ms,
             expires_at,
+            not_delivered: vec![],
         };
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);

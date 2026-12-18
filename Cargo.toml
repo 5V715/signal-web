@@ -23,3 +23,22 @@ vault-container = { git = "https://github.com/5V715/vault", rev = "81bd792010a70
 opt-level = 3
 [profile.test.package.argon2]
 opt-level = 3
+
+# Group state (1000-member groups): zkgroup's Ristretto arithmetic is ~50x slower
+# unoptimised; keep endorsement issue/verify and uid encryption fast in debug builds/tests.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.test.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.zkgroup]
+opt-level = 3
+[profile.test.package.zkgroup]
+opt-level = 3
+[profile.dev.package.zkcredential]
+opt-level = 3
+[profile.test.package.zkcredential]
+opt-level = 3
+[profile.dev.package.poksho]
+opt-level = 3
+[profile.test.package.poksho]
+opt-level = 3

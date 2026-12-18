@@ -16,6 +16,7 @@ const PROTOS: &[&str] = &[
     "proto/chat_websocket.proto",
     "proto/DeviceMessages.proto",
     "proto/DeviceName.proto",
+    "proto/Groups.proto",
     "proto/SignalService.proto",
 ];
 

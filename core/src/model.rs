@@ -27,14 +27,17 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V2`: + `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`] | `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V3`: the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) | `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
-//! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V1` | none |
+//! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V2`: + `state` ([`StoredGroupState`], the fetched group state, or none) | `V1` (`state: None`: a group without fetched state) |
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
+//! | [`GroupAuthRecord`] (namespace `groupauth`, key `current`) | `V1` (verified credentials: redemption day secs + credential response bytes) | none (unknown versions are errors; the credentials are refetched) |
+//! | [`SenderCertRecord`] (namespace `sendercert`, key `current`) | `V1` (the verified serialized sender certificate) | none (unknown versions are errors; the certificate is refetched) |
 //! | `HistoryMarker` (`import/requested`) | `V3`: the byte 3, the window (days u32 BE, 0 = everything) at link time; + wait start (server ms, u64 BE) once the wait starts | `V2` (the byte 2 + wait start), `V1` (the byte 1), both window everything; anything else (also a window that is no preset) reads as `Corrupt` and is cleared with the stale key |
+//! | [`GroupSenderKeyRecord`] (namespace `groupsk`, key = conversation id `g:<hex>`) | `V1` (distribution id, key creation time, key epoch, rotate-pending flag, members at last send, devices holding the current key) | none (unknown versions are errors; an undecodable record is replaced by a fresh one with a new distribution id) |
 //! | [`MediaEntry`](crate::media::MediaEntry) (namespace `media`, key = attachment id) | `V1` (`upload_ts`, `size`, `available`) | none (no M1 layout; unknown versions are errors) |
 //! | `BackfillMarker` (`media/_backfilled`, [`crate::media`]) | `V1` (the byte 1) | none; anything else counts as "not backfilled" (the backfill is idempotent and runs again) |
 //! | [`BulkJob`](crate::media::BulkJob) (`bulk-keep/job`) | `V1` (`job_id`, items: attachment id + size, newest first) | none (unknown versions are errors; the job is not worked until stopped) |
@@ -48,6 +51,8 @@
 //! (tag + 8 `Option` tags). A later contact version must keep that property.
 
 use crate::CoreError;
+use crate::groups::state::{Endorsements, MAX_LIST_ENTRIES, MembershipStatus};
+use libsignal_core::Aci;
 use serde::{Deserialize, Serialize, Serializer};
 use std::fmt;
 use zeroize::Zeroize;
@@ -85,6 +90,46 @@ pub struct Conversation {
     /// the record (`V3`); the UI never sees it.
     #[serde(skip)]
     pub expire_timer_version: u32,
+    /// Groups: whether we may send ([`send_state`] of the stored group
+    /// state), set where the UI gets the conversation (with its title,
+    /// [`crate::receive::titled`]); `None` for direct conversations and in
+    /// the stored record. Never persisted (no record layout carries it).
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub send_state: Option<SendState>,
+}
+
+/// Whether the composer of a group conversation may send (constraint C3,
+/// the same rules [`crate::send`] enforces before contacting the server).
+/// `unavailable` (the state could not be fetched) is the worker's own
+/// state: the core shows `loading` until a state exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SendState {
+    Ok,
+    Loading,
+    NotMember,
+    AdminsOnly,
+    Pending,
+    Ended,
+}
+
+/// The [`SendState`] of a group from its stored state (`None`: not fetched
+/// yet). Precedence: ended > not a member > pending > admins only > ok.
+pub fn send_state(state: Option<&StoredGroupState>) -> SendState {
+    let Some(s) = state else {
+        return SendState::Loading;
+    };
+    if s.terminated {
+        return SendState::Ended;
+    }
+    match s.our_status {
+        MembershipStatus::NotMember => SendState::NotMember,
+        MembershipStatus::Pending => SendState::Pending,
+        MembershipStatus::Member { admin } if s.announcements_only && !admin => {
+            SendState::AdminsOnly
+        }
+        MembershipStatus::Member { .. } => SendState::Ok,
+    }
 }
 
 /// Delivery state. Incoming: `Received` -> `Read`. Outgoing: `Sent` ->
@@ -254,6 +299,7 @@ impl fmt::Debug for Conversation {
             .field("auto_keep", &self.auto_keep)
             .field("expire_timer_s", &self.expire_timer_s)
             .field("expire_timer_version", &self.expire_timer_version)
+            .field("send_state", &self.send_state)
             .finish()
     }
 }
@@ -272,6 +318,10 @@ impl fmt::Debug for Message {
             .field("attachments", &self.attachments)
             .field("expires_in_ms", &self.expires_in_ms)
             .field("expires_at", &self.expires_at)
+            .field(
+                "not_delivered",
+                &format_args!("<{} redacted>", self.not_delivered.len()),
+            )
             .finish()
     }
 }
@@ -303,6 +353,11 @@ impl fmt::Debug for MessageView {
             .field("outgoing", &self.outgoing)
             .field("status", &self.status)
             .field("attachments", &self.attachments)
+            .field("not_delivered", &self.not_delivered)
+            .field(
+                "not_delivered_names",
+                &format_args!("<{} redacted>", self.not_delivered_names.len()),
+            )
             .finish()
     }
 }
@@ -335,6 +390,12 @@ pub struct Message {
     /// When the message expires (ms, Signal server time); `None` until the
     /// timer has started.
     pub expires_at: Option<u64>,
+    /// Outgoing group messages: the members that did not get it (a retry
+    /// resends to them), at most [`MAX_LIST_ENTRIES`]. Empty otherwise
+    /// (and for records older than `V3`). Not part of the `V2` layout:
+    /// skipped by `Message`'s `Deserialize`, the `V3` record appends it.
+    #[serde(skip)]
+    pub not_delivered: Vec<Aci>,
 }
 
 /// What the UI sees of an attachment: preview metadata, no key, digest or
@@ -370,6 +431,25 @@ pub struct MessageView {
     pub outgoing: bool,
     pub status: MessageStatus,
     pub attachments: Vec<AttachmentView>,
+    /// Outgoing group messages: how many members did not get it
+    /// ([`Message::not_delivered`]); left out of the JSON when 0.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub not_delivered: u32,
+    /// Display names of the first [`MAX_NOT_DELIVERED_NAMES`] of them, in
+    /// order ([`crate::names::member_name`]: "Unknown member" without a
+    /// name; never ids). [`MessageView::from`] leaves it empty; the views
+    /// the UI gets fill it ([`crate::receive::with_member_names`]). Left out
+    /// of the JSON when empty. `Debug` shows only the count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_delivered_names: Vec<String>,
+}
+
+/// Most not-delivered member names a [`MessageView`] carries; the UI shows
+/// the rest as a count.
+pub const MAX_NOT_DELIVERED_NAMES: usize = 50;
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 impl From<&Message> for MessageView {
@@ -399,6 +479,8 @@ impl From<&Message> for MessageView {
                     kept: false,
                 })
                 .collect(),
+            not_delivered: u32::try_from(m.not_delivered.len()).unwrap_or(u32::MAX),
+            not_delivered_names: vec![],
         }
     }
 }
@@ -411,6 +493,7 @@ impl From<&Message> for MessageView {
 pub enum MessageRecord {
     V1(Message),
     V2(Message),
+    V3(Message),
 }
 
 /// A decoded [`Conversation`] record (`conv` namespace); `V1` and M1
@@ -495,8 +578,9 @@ pub(crate) fn encode_tagged<T: Serialize>(
 /// tests).
 mod persist {
     use super::{
-        AttachmentRef, ContactNames, Conversation, ConversationKind, GroupInfo, Integrity, Message,
-        MessageStatus, key64,
+        Aci, AttachmentRef, ContactNames, Conversation, ConversationKind, Endorsements,
+        GroupAuthEntry, GroupInfo, Integrity, MembershipStatus, Message, MessageStatus,
+        StoredGroupState, Zeroizing, key64,
     };
     use serde::{Deserialize, Serialize};
 
@@ -552,6 +636,7 @@ mod persist {
                 auto_keep: c.auto_keep,
                 expire_timer_s: c.expire_timer_s,
                 expire_timer_version: c.expire_timer_version,
+                send_state: None,
             }
         }
     }
@@ -666,16 +751,207 @@ mod persist {
     }
 
     #[derive(Serialize)]
-    pub struct GroupV1<'a> {
-        title: Option<&'a str>,
-        master_key: &'a [u8; 32],
+    pub struct GroupAuthEntryV1<'a> {
+        redemption_day_secs: u64,
+        credential: &'a [u8],
     }
 
-    impl<'a> From<&'a GroupInfo> for GroupV1<'a> {
+    impl<'a> From<&'a GroupAuthEntry> for GroupAuthEntryV1<'a> {
+        fn from(e: &'a GroupAuthEntry) -> Self {
+            Self {
+                redemption_day_secs: e.redemption_day_secs,
+                credential: &e.credential,
+            }
+        }
+    }
+
+    /// `V1` group layout (read only; earlier builds wrote it).
+    #[derive(Deserialize)]
+    pub struct GroupV1In {
+        title: Option<String>,
+        master_key: [u8; 32],
+    }
+
+    impl Drop for GroupV1In {
+        fn drop(&mut self) {
+            zeroize::Zeroize::zeroize(&mut self.master_key);
+        }
+    }
+
+    impl From<GroupV1In> for GroupInfo {
+        fn from(mut g: GroupV1In) -> Self {
+            Self {
+                title: g.title.take(),
+                master_key: g.master_key,
+                state: None,
+            }
+        }
+    }
+
+    /// Our standing, as stored (field order and variants pinned).
+    #[derive(Serialize, Deserialize)]
+    enum StatusV1 {
+        Member { admin: bool },
+        Pending,
+        NotMember,
+    }
+
+    impl From<MembershipStatus> for StatusV1 {
+        fn from(s: MembershipStatus) -> Self {
+            match s {
+                MembershipStatus::Member { admin } => Self::Member { admin },
+                MembershipStatus::Pending => Self::Pending,
+                MembershipStatus::NotMember => Self::NotMember,
+            }
+        }
+    }
+
+    impl From<StatusV1> for MembershipStatus {
+        fn from(s: StatusV1) -> Self {
+            match s {
+                StatusV1::Member { admin } => Self::Member { admin },
+                StatusV1::Pending => Self::Pending,
+                StatusV1::NotMember => Self::NotMember,
+            }
+        }
+    }
+
+    fn aci_bytes(aci: &Aci) -> [u8; 16] {
+        uuid::Uuid::from(*aci).into_bytes()
+    }
+
+    /// `V2` group layout (written). Field order = [`GroupV2In`].
+    #[derive(Serialize)]
+    pub struct GroupV2<'a> {
+        title: Option<&'a str>,
+        master_key: &'a [u8; 32],
+        state: Option<StateV1<'a>>,
+    }
+
+    #[derive(Serialize)]
+    struct StateV1<'a> {
+        revision: u32,
+        server_title: Option<&'a str>,
+        timer_secs: Option<u32>,
+        announcements_only: bool,
+        terminated: bool,
+        members: Vec<([u8; 16], bool)>,
+        our_status: StatusV1,
+        endorsements: Option<EndorsementsV1<'a>>,
+        fetched_at_secs: u64,
+        timer_revision: u32,
+    }
+
+    #[derive(Serialize)]
+    struct EndorsementsV1<'a> {
+        expiration_secs: u64,
+        per_member: Vec<([u8; 16], &'a [u8])>,
+    }
+
+    impl<'a> From<&'a GroupInfo> for GroupV2<'a> {
         fn from(g: &'a GroupInfo) -> Self {
             Self {
                 title: g.title.as_deref(),
                 master_key: &g.master_key,
+                state: g.state.as_ref().map(|s| StateV1 {
+                    revision: s.revision,
+                    server_title: s.server_title.as_deref(),
+                    timer_secs: s.timer_secs,
+                    announcements_only: s.announcements_only,
+                    terminated: s.terminated,
+                    members: s
+                        .members
+                        .iter()
+                        .map(|(a, admin)| (aci_bytes(a), *admin))
+                        .collect(),
+                    our_status: s.our_status.into(),
+                    endorsements: s.endorsements.as_ref().map(|e| EndorsementsV1 {
+                        expiration_secs: e.expiration_secs,
+                        per_member: e
+                            .per_member
+                            .iter()
+                            .map(|(a, b)| (aci_bytes(a), &b[..]))
+                            .collect(),
+                    }),
+                    fetched_at_secs: s.fetched_at_secs,
+                    timer_revision: s.timer_revision,
+                }),
+            }
+        }
+    }
+
+    /// Bytes that are zeroized on drop, also when decoding fails midway.
+    struct SecretBytes(Zeroizing<Vec<u8>>);
+
+    impl<'de> Deserialize<'de> for SecretBytes {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            Vec::<u8>::deserialize(d).map(|v| Self(Zeroizing::new(v)))
+        }
+    }
+
+    /// `V2` group layout (read).
+    #[derive(Deserialize)]
+    pub struct GroupV2In {
+        title: Option<String>,
+        master_key: [u8; 32],
+        state: Option<StateV1In>,
+    }
+
+    impl Drop for GroupV2In {
+        fn drop(&mut self) {
+            zeroize::Zeroize::zeroize(&mut self.master_key);
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct StateV1In {
+        revision: u32,
+        server_title: Option<String>,
+        timer_secs: Option<u32>,
+        announcements_only: bool,
+        terminated: bool,
+        members: Vec<([u8; 16], bool)>,
+        our_status: StatusV1,
+        endorsements: Option<EndorsementsV1In>,
+        fetched_at_secs: u64,
+        timer_revision: u32,
+    }
+
+    #[derive(Deserialize)]
+    struct EndorsementsV1In {
+        expiration_secs: u64,
+        per_member: Vec<([u8; 16], SecretBytes)>,
+    }
+
+    impl From<GroupV2In> for GroupInfo {
+        fn from(mut g: GroupV2In) -> Self {
+            let state = g.state.take().map(|s| StoredGroupState {
+                revision: s.revision,
+                server_title: s.server_title,
+                timer_secs: s.timer_secs,
+                announcements_only: s.announcements_only,
+                terminated: s.terminated,
+                members: s
+                    .members
+                    .into_iter()
+                    .map(|(a, admin)| (Aci::from_uuid_bytes(a), admin))
+                    .collect(),
+                our_status: s.our_status.into(),
+                endorsements: s.endorsements.map(|e| Endorsements {
+                    expiration_secs: e.expiration_secs,
+                    per_member: e
+                        .per_member
+                        .into_iter()
+                        .map(|(a, b)| (Aci::from_uuid_bytes(a), b.0))
+                        .collect(),
+                }),
+                fetched_at_secs: s.fetched_at_secs,
+                timer_revision: s.timer_revision,
+            });
+            Self {
+                title: g.title.take(),
+                master_key: g.master_key,
+                state,
             }
         }
     }
@@ -709,6 +985,7 @@ mod v1 {
                 auto_keep: c.auto_keep,
                 expire_timer_s: None,
                 expire_timer_version: 0,
+                send_state: None,
             }
         }
     }
@@ -791,6 +1068,7 @@ mod v1 {
                     .collect(),
                 expires_in_ms: None,
                 expires_at: None,
+                not_delivered: vec![],
             }
         }
     }
@@ -822,9 +1100,21 @@ mod m1 {
     }
 }
 
-/// `MessageRecord::V2(m)` as stored bytes (postcard).
+/// `MessageRecord::V3(m)` as stored bytes (postcard): the `V2` payload,
+/// then `not_delivered` as 16-byte ACIs. More than [`MAX_LIST_ENTRIES`]
+/// of them is an error.
 pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    encode_tagged("message", V2, &persist::MessageV2::from(m))
+    if m.not_delivered.len() > MAX_LIST_ENTRIES {
+        return Err(CoreError::Storage(
+            "message record: too many entries".into(),
+        ));
+    }
+    let not_delivered: Vec<[u8; 16]> = m
+        .not_delivered
+        .iter()
+        .map(|a| uuid::Uuid::from(*a).into_bytes())
+        .collect();
+    encode_tagged("message", V3, &(persist::MessageV2::from(m), not_delivered))
 }
 
 /// `ConversationRecord::V3(c)` as stored bytes (postcard).
@@ -833,11 +1123,20 @@ pub fn encode_conversation(c: &Conversation) -> Result<Zeroizing<Vec<u8>>, CoreE
 }
 
 impl MessageRecord {
-    /// Decode a stored message record (`V2`; `V1` and M1 converted, as
-    /// `V1`).
+    /// Decode a stored message record (`V3`; `V2` with no `not_delivered`;
+    /// `V1` and M1 converted, as `V1`). A `V3` list over
+    /// [`MAX_LIST_ENTRIES`] is an error.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
         const WHAT: &str = "message";
         match record_layout(bytes) {
+            Layout::Version(V3) => {
+                let (mut m, nd) = exact::<(Message, Vec<[u8; 16]>)>(WHAT, &bytes[1..])?;
+                if nd.len() > MAX_LIST_ENTRIES {
+                    return Err(record_err(WHAT, "too many entries"));
+                }
+                m.not_delivered = nd.into_iter().map(Aci::from_uuid_bytes).collect();
+                Ok(Self::V3(m))
+            }
             Layout::Version(V2) => exact(WHAT, &bytes[1..]).map(Self::V2),
             Layout::Version(V1) => {
                 exact::<v1::Message>(WHAT, &bytes[1..]).map(|m| Self::V1(m.into()))
@@ -856,6 +1155,7 @@ impl MessageRecord {
                     attachments: vec![],
                     expires_in_ms: None,
                     expires_at: None,
+                    not_delivered: vec![],
                 })
             }),
         }
@@ -864,7 +1164,7 @@ impl MessageRecord {
     /// The message, in the current form.
     pub fn into_message(self) -> Message {
         match self {
-            Self::V1(m) | Self::V2(m) => m,
+            Self::V1(m) | Self::V2(m) | Self::V3(m) => m,
         }
     }
 }
@@ -894,6 +1194,7 @@ impl ConversationRecord {
                     auto_keep: false,
                     expire_timer_s: None,
                     expire_timer_version: 0,
+                    send_state: None,
                 })
             }),
         }
@@ -969,15 +1270,23 @@ impl fmt::Debug for ContactNames {
 }
 
 /// A group's name and key (`group` namespace, key = the conversation id
-/// `g:` + hex(SHA-256(master key)); record `V1`, no legacy layout).
+/// `g:` + hex(SHA-256(master key)); record `V2`, `V1` still decoded as
+/// `state: None`; no legacy layout).
+///
+/// `title` comes from the archive (or sync); `state` from the storage
+/// service ([`crate::groups::refresh`]). The shown title is the server's
+/// once fetched ([`crate::names::group_name`]).
 ///
 /// No `Serialize` (only [`encode_group`]); the master key is zeroized on
-/// drop (same caveats as [`AttachmentRef`]); key and title are redacted in
-/// `Debug`.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+/// drop (same caveats as [`AttachmentRef`]); key, title and state are
+/// redacted in `Debug`. No `PartialEq` outside tests (key and endorsement
+/// bytes are never compared in production).
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct GroupInfo {
     pub title: Option<String>,
     pub master_key: [u8; 32],
+    pub state: Option<StoredGroupState>,
 }
 
 impl Drop for GroupInfo {
@@ -991,6 +1300,71 @@ impl fmt::Debug for GroupInfo {
         f.debug_struct("GroupInfo")
             .field("title", &presence(&self.title))
             .field("master_key", &"<redacted>")
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+/// Longest stored endorsement (a compressed `GroupSendEndorsement` is a few
+/// dozen bytes).
+pub const MAX_ENDORSEMENT_BYTES: usize = 256;
+
+/// The group state fetched from the storage service, as stored in
+/// [`GroupInfo`] (`V2`). Times are Signal server time (seconds), never the
+/// browser clock. A `NotMember` state has no members and no endorsements
+/// (the chat stays readable).
+///
+/// Member ids, title and endorsements are redacted in `Debug`; the
+/// endorsement bytes are zeroized on drop ([`Endorsements`]).
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub struct StoredGroupState {
+    /// `Group.version` of the fetched state.
+    pub revision: u32,
+    /// The decrypted server title (bounded, [`crate::names::bound`]).
+    pub server_title: Option<String>,
+    /// The group's disappearing timer (seconds); `None` = off.
+    pub timer_secs: Option<u32>,
+    pub announcements_only: bool,
+    pub terminated: bool,
+    /// Full members (ACI, administrator), in the server's order.
+    pub members: Vec<(Aci, bool)>,
+    pub our_status: MembershipStatus,
+    pub endorsements: Option<Endorsements>,
+    /// When it was fetched (server time, seconds).
+    pub fetched_at_secs: u64,
+    /// The revision whose timer was last applied to the conversation.
+    pub timer_revision: u32,
+}
+
+impl StoredGroupState {
+    fn in_bounds(&self) -> bool {
+        self.members.len() <= MAX_LIST_ENTRIES
+            && self.endorsements.as_ref().is_none_or(|e| {
+                e.per_member.len() <= MAX_LIST_ENTRIES
+                    && e.per_member
+                        .iter()
+                        .all(|(_, b)| !b.is_empty() && b.len() <= MAX_ENDORSEMENT_BYTES)
+            })
+    }
+}
+
+impl fmt::Debug for StoredGroupState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredGroupState")
+            .field("revision", &self.revision)
+            .field("server_title", &presence(&self.server_title))
+            .field("timer_secs", &self.timer_secs)
+            .field("announcements_only", &self.announcements_only)
+            .field("terminated", &self.terminated)
+            .field(
+                "members",
+                &format_args!("<{} redacted>", self.members.len()),
+            )
+            .field("our_status", &self.our_status)
+            .field("endorsements", &self.endorsements)
+            .field("fetched_at_secs", &self.fetched_at_secs)
+            .field("timer_revision", &self.timer_revision)
             .finish()
     }
 }
@@ -1017,19 +1391,30 @@ pub fn decode_contact(bytes: &[u8]) -> Result<ContactNames, CoreError> {
     }
 }
 
-/// `GroupInfo` record `V1` as stored bytes (postcard).
+/// `GroupInfo` record `V2` as stored bytes (postcard). A state out of
+/// bounds (too many members or endorsements, an empty or oversized
+/// endorsement) is an error.
 pub fn encode_group(g: &GroupInfo) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    encode_tagged("group", V1, &persist::GroupV1::from(g))
+    if g.state.as_ref().is_some_and(|s| !s.in_bounds()) {
+        return Err(CoreError::Storage("group record: out of bounds".into()));
+    }
+    encode_tagged("group", V2, &persist::GroupV2::from(g))
 }
 
-/// Decode a stored `group` record (`V1` only).
+/// Decode a stored `group` record (`V2`; `V1` as `state: None`). Trailing
+/// bytes, unknown versions and a state out of bounds are errors.
 pub fn decode_group(bytes: &[u8]) -> Result<GroupInfo, CoreError> {
     const WHAT: &str = "group";
-    match record_layout(bytes) {
-        Layout::Version(V1) => exact(WHAT, &bytes[1..]),
-        Layout::Version(tag) => Err(unknown_version(WHAT, tag)),
-        Layout::M1 => Err(record_err(WHAT, "not a versioned record")),
+    let g: GroupInfo = match record_layout(bytes) {
+        Layout::Version(V2) => exact::<persist::GroupV2In>(WHAT, &bytes[1..])?.into(),
+        Layout::Version(V1) => exact::<persist::GroupV1In>(WHAT, &bytes[1..])?.into(),
+        Layout::Version(tag) => return Err(unknown_version(WHAT, tag)),
+        Layout::M1 => return Err(record_err(WHAT, "not a versioned record")),
+    };
+    if g.state.as_ref().is_some_and(|s| !s.in_bounds()) {
+        return Err(record_err(WHAT, "out of bounds"));
     }
+    Ok(g)
 }
 
 /// The UI theme setting (`settings/theme`, [`ThemeRecord`]). Holds no
@@ -1170,6 +1555,325 @@ impl ReadSyncQueue {
     /// Remove every entry in `sent`.
     pub fn remove(&mut self, sent: &[ReadSyncEntry]) {
         self.entries.retain(|e| !sent.contains(e));
+    }
+}
+
+/// Most group auth credentials a [`GroupAuthRecord`] holds: one per day of
+/// the requested range (today .. today + 6 days).
+pub const MAX_GROUP_AUTH_ENTRIES: usize = 7;
+/// Longest stored group auth credential response (a Zkc
+/// `AuthCredentialWithPniResponse` is a few hundred bytes).
+pub const MAX_GROUP_AUTH_CREDENTIAL: usize = 2048;
+/// Seconds per UTC day: redemption times are day-aligned.
+pub const SECONDS_PER_DAY: u64 = 86_400;
+
+/// One verified group auth credential (`GroupAuthRecord`): its redemption
+/// day (epoch seconds, UTC-day aligned) and the serialized
+/// `AuthCredentialWithPniResponse` it came as. The bytes are zeroized on
+/// drop and redacted in `Debug`; no `Serialize` (only
+/// [`GroupAuthRecord::encode`]).
+/// No `PartialEq` outside tests: credential bytes are never compared in
+/// production (that comparison would not be constant-time).
+#[derive(Clone, Deserialize)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub struct GroupAuthEntry {
+    pub redemption_day_secs: u64,
+    pub credential: Vec<u8>,
+}
+
+impl Drop for GroupAuthEntry {
+    fn drop(&mut self) {
+        self.credential.zeroize();
+    }
+}
+
+impl fmt::Debug for GroupAuthEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupAuthEntry")
+            .field("redemption_day_secs", &self.redemption_day_secs)
+            .field("credential", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The verified group auth credentials (namespace `groupauth`, key
+/// `current`), by ascending redemption day. `V1` is postcard discriminant 1
+/// followed by the entry list. There is no M1 layout: any other first
+/// byte, an unknown version, trailing bytes, more than
+/// [`MAX_GROUP_AUTH_ENTRIES`] entries, days that are not UTC-day aligned or
+/// not strictly ascending, and empty or longer than
+/// [`MAX_GROUP_AUTH_CREDENTIAL`] credentials are errors.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub struct GroupAuthRecord {
+    pub entries: Vec<GroupAuthEntry>,
+}
+
+impl GroupAuthRecord {
+    const WHAT: &str = "group auth";
+
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if !self.in_bounds() {
+            return Err(CoreError::Storage(format!(
+                "{} record: out of bounds",
+                Self::WHAT
+            )));
+        }
+        let v: Vec<persist::GroupAuthEntryV1<'_>> = self.entries.iter().map(Into::into).collect();
+        encode_tagged(Self::WHAT, V1, &v)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let entries: Vec<GroupAuthEntry> = match record_layout(bytes) {
+            Layout::Version(V1) => exact(Self::WHAT, &bytes[1..])?,
+            Layout::Version(tag) => return Err(unknown_version(Self::WHAT, tag)),
+            Layout::M1 => return Err(record_err(Self::WHAT, "not a versioned record")),
+        };
+        let r = Self { entries };
+        if !r.in_bounds() {
+            return Err(record_err(Self::WHAT, "out of bounds"));
+        }
+        Ok(r)
+    }
+
+    fn in_bounds(&self) -> bool {
+        self.entries.len() <= MAX_GROUP_AUTH_ENTRIES
+            && self.entries.iter().all(|e| {
+                e.redemption_day_secs % SECONDS_PER_DAY == 0
+                    && !e.credential.is_empty()
+                    && e.credential.len() <= MAX_GROUP_AUTH_CREDENTIAL
+            })
+            && self
+                .entries
+                .windows(2)
+                .all(|w| w[0].redemption_day_secs < w[1].redemption_day_secs)
+    }
+
+    /// The entry for the UTC day starting at `day_secs`, if any.
+    pub fn for_day(&self, day_secs: u64) -> Option<&GroupAuthEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.redemption_day_secs == day_secs)
+    }
+}
+
+/// Longest stored sender certificate (a serialized libsignal
+/// `SenderCertificate` with its embedded server certificate is a few
+/// hundred bytes).
+pub const MAX_SENDER_CERTIFICATE: usize = 4096;
+
+/// Our verified sender certificate (namespace `sendercert`, key `current`):
+/// the serialized `SenderCertificate` as the server sent it. `V1` is
+/// postcard discriminant 1 followed by the bytes (length varint + bytes).
+/// There is no M1 layout: any other first byte, an unknown version,
+/// trailing bytes and empty or longer than [`MAX_SENDER_CERTIFICATE`]
+/// certificates are errors. The bytes are zeroized on drop and redacted in
+/// `Debug`; no `Serialize` (only [`SenderCertRecord::encode`]). The record
+/// is only a cache: its certificate is verified again on every use.
+/// No `PartialEq` outside tests (no non-constant-time comparison of the
+/// bytes in production).
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub struct SenderCertRecord {
+    pub certificate: Vec<u8>,
+}
+
+impl Drop for SenderCertRecord {
+    fn drop(&mut self) {
+        self.certificate.zeroize();
+    }
+}
+
+impl fmt::Debug for SenderCertRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SenderCertRecord")
+            .field("certificate", &"<redacted>")
+            .finish()
+    }
+}
+
+impl SenderCertRecord {
+    const WHAT: &str = "sender certificate";
+
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if !self.in_bounds() {
+            return Err(CoreError::Storage(format!(
+                "{} record: out of bounds",
+                Self::WHAT
+            )));
+        }
+        encode_tagged(Self::WHAT, V1, &self.certificate.as_slice())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let certificate: Vec<u8> = match record_layout(bytes) {
+            Layout::Version(V1) => exact(Self::WHAT, &bytes[1..])?,
+            Layout::Version(tag) => return Err(unknown_version(Self::WHAT, tag)),
+            Layout::M1 => return Err(record_err(Self::WHAT, "not a versioned record")),
+        };
+        let r = Self { certificate };
+        if !r.in_bounds() {
+            return Err(record_err(Self::WHAT, "out of bounds"));
+        }
+        Ok(r)
+    }
+
+    fn in_bounds(&self) -> bool {
+        !self.certificate.is_empty() && self.certificate.len() <= MAX_SENDER_CERTIFICATE
+    }
+}
+
+/// Most devices per member a [`GroupSenderKeyRecord`] lists as holders.
+pub const MAX_SENDER_KEY_DEVICES: usize = 128;
+/// Highest valid device id (libsignal `DeviceId`: 1..=127).
+pub const MAX_DEVICE_ID: u32 = 127;
+
+/// Our sender key state for one group (namespace `groupsk`, key = the
+/// conversation id `g:<hex>`): the group's distribution id (a random v4
+/// UUID, kept across rotations), when the current key was created (server
+/// time, seconds), the key epoch (changes on every rotation), the members
+/// at our last send to the group (plus members that left since, until the
+/// next rotation), and the member devices (ACI, device ids) that received
+/// the current key.
+///
+/// `V1` is postcard discriminant 1 followed by `(distribution id bytes,
+/// created_at_secs, key_epoch, rotate_pending (bool byte 0/1), [member
+/// ACI bytes], [(holder ACI bytes, [device id])])`.
+/// There is no M1 layout: any other first byte, an unknown version,
+/// trailing bytes, a distribution id that is not a v4 UUID, more than
+/// [`MAX_LIST_ENTRIES`] members or holders, duplicate members, holders or
+/// devices, a holder that is not in the members, a holder with no or more
+/// than [`MAX_SENDER_KEY_DEVICES`] devices and device ids outside
+/// `1..=`[`MAX_DEVICE_ID`] are errors.
+///
+/// Member ids and the distribution id are redacted in `Debug`; the
+/// distribution id is zeroized on drop. No `Serialize` (only
+/// [`GroupSenderKeyRecord::encode`]); no `PartialEq` outside tests.
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub struct GroupSenderKeyRecord {
+    pub distribution_id: [u8; 16],
+    pub created_at_secs: u64,
+    pub key_epoch: u64,
+    /// The members could not all be listed (departed + current over the
+    /// bound): the next send resets the key regardless.
+    pub rotate_pending: bool,
+    pub members_at_last_send: Vec<Aci>,
+    pub holders: Vec<(Aci, Vec<u32>)>,
+}
+
+impl Drop for GroupSenderKeyRecord {
+    fn drop(&mut self) {
+        self.distribution_id.zeroize();
+    }
+}
+
+impl fmt::Debug for GroupSenderKeyRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupSenderKeyRecord")
+            .field("distribution_id", &"<redacted>")
+            .field("created_at_secs", &self.created_at_secs)
+            .field("key_epoch", &self.key_epoch)
+            .field("rotate_pending", &self.rotate_pending)
+            .field(
+                "members_at_last_send",
+                &format_args!("<{} redacted>", self.members_at_last_send.len()),
+            )
+            .field(
+                "holders",
+                &format_args!("<{} redacted>", self.holders.len()),
+            )
+            .finish()
+    }
+}
+
+type GroupSenderKeyV1In = (
+    [u8; 16],
+    u64,
+    u64,
+    bool,
+    Vec<[u8; 16]>,
+    Vec<([u8; 16], Vec<u32>)>,
+);
+
+impl GroupSenderKeyRecord {
+    const WHAT: &str = "group sender key";
+
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if !self.in_bounds() {
+            return Err(CoreError::Storage(format!(
+                "{} record: out of bounds",
+                Self::WHAT
+            )));
+        }
+        let aci = |a: &Aci| uuid::Uuid::from(*a).into_bytes();
+        let members: Vec<[u8; 16]> = self.members_at_last_send.iter().map(aci).collect();
+        let holders: Vec<([u8; 16], &[u32])> = self
+            .holders
+            .iter()
+            .map(|(a, d)| (aci(a), d.as_slice()))
+            .collect();
+        let v = (
+            &self.distribution_id,
+            self.created_at_secs,
+            self.key_epoch,
+            self.rotate_pending,
+            members,
+            holders,
+        );
+        encode_tagged(Self::WHAT, V1, &v)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let (mut distribution_id, created_at_secs, key_epoch, rotate_pending, members, holders): GroupSenderKeyV1In =
+            match record_layout(bytes) {
+                Layout::Version(V1) => exact(Self::WHAT, &bytes[1..])?,
+                Layout::Version(tag) => return Err(unknown_version(Self::WHAT, tag)),
+                Layout::M1 => return Err(record_err(Self::WHAT, "not a versioned record")),
+            };
+        let r = Self {
+            distribution_id,
+            created_at_secs,
+            key_epoch,
+            rotate_pending,
+            members_at_last_send: members.into_iter().map(Aci::from_uuid_bytes).collect(),
+            holders: holders
+                .into_iter()
+                .map(|(a, d)| (Aci::from_uuid_bytes(a), d))
+                .collect(),
+        };
+        distribution_id.zeroize();
+        if !r.in_bounds() {
+            return Err(record_err(Self::WHAT, "out of bounds"));
+        }
+        Ok(r)
+    }
+
+    fn in_bounds(&self) -> bool {
+        use std::collections::HashSet;
+        let id = &self.distribution_id;
+        let v4 = id[6] >> 4 == 4 && id[8] & 0xC0 == 0x80;
+        if !v4
+            || self.members_at_last_send.len() > MAX_LIST_ENTRIES
+            || self.holders.len() > MAX_LIST_ENTRIES
+        {
+            return false;
+        }
+        let members: HashSet<&Aci> = self.members_at_last_send.iter().collect();
+        if members.len() != self.members_at_last_send.len() {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(self.holders.len());
+        self.holders.iter().all(|(aci, devices)| {
+            let mut ids = HashSet::with_capacity(devices.len());
+            members.contains(aci)
+                && seen.insert(aci)
+                && !devices.is_empty()
+                && devices.len() <= MAX_SENDER_KEY_DEVICES
+                && devices
+                    .iter()
+                    .all(|&d| (1..=MAX_DEVICE_ID).contains(&d) && ids.insert(d))
+        })
     }
 }
 
@@ -1335,6 +2039,10 @@ mod tests {
     use base64::Engine as _;
     use serde_json::{Value, json};
 
+    fn jv<T: Serialize>(v: &T) -> Value {
+        serde_json::to_value(v).unwrap()
+    }
+
     fn j(e: &Event) -> Value {
         serde_json::to_value(e).unwrap()
     }
@@ -1375,7 +2083,126 @@ mod tests {
             attachments,
             expires_in_ms: None,
             expires_at: None,
+            not_delivered: vec![],
         }
+    }
+
+    #[test]
+    fn send_state_precedence() {
+        use crate::testutil::sample_group_state;
+        assert_eq!(send_state(None), SendState::Loading);
+        let mut s = sample_group_state();
+        s.our_status = MembershipStatus::Member { admin: false };
+        s.announcements_only = false;
+        s.terminated = false;
+        assert_eq!(send_state(Some(&s)), SendState::Ok);
+        s.announcements_only = true;
+        assert_eq!(send_state(Some(&s)), SendState::AdminsOnly);
+        s.our_status = MembershipStatus::Member { admin: true };
+        assert_eq!(send_state(Some(&s)), SendState::Ok);
+        s.our_status = MembershipStatus::Pending;
+        assert_eq!(send_state(Some(&s)), SendState::Pending);
+        s.our_status = MembershipStatus::NotMember;
+        assert_eq!(send_state(Some(&s)), SendState::NotMember);
+        // Ended wins over everything.
+        s.terminated = true;
+        assert_eq!(send_state(Some(&s)), SendState::Ended);
+        s.our_status = MembershipStatus::Member { admin: false };
+        assert_eq!(send_state(Some(&s)), SendState::Ended);
+        // Not a member wins over pending's neighbours (announcements).
+        s.terminated = false;
+        s.our_status = MembershipStatus::NotMember;
+        assert_eq!(send_state(Some(&s)), SendState::NotMember);
+        s.our_status = MembershipStatus::Pending;
+        assert_eq!(send_state(Some(&s)), SendState::Pending);
+        let codes: Vec<serde_json::Value> = [
+            SendState::Ok,
+            SendState::Loading,
+            SendState::NotMember,
+            SendState::AdminsOnly,
+            SendState::Pending,
+            SendState::Ended,
+        ]
+        .iter()
+        .map(|s| serde_json::to_value(s).unwrap())
+        .collect();
+        assert_eq!(
+            codes,
+            vec![
+                json!("ok"),
+                json!("loading"),
+                json!("not-member"),
+                json!("admins-only"),
+                json!("pending"),
+                json!("ended")
+            ]
+        );
+    }
+
+    #[test]
+    fn conversation_json_send_state_only_when_set() {
+        let mut c = Conversation {
+            id: "g:00".into(),
+            kind: ConversationKind::Group,
+            title: "t".into(),
+            last_ts: 5,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+            send_state: Some(SendState::AdminsOnly),
+        };
+        assert_eq!(jv(&c)["sendState"], json!("admins-only"));
+        // Never read back from JSON (display only).
+        let back: Conversation = serde_json::from_value(jv(&c)).unwrap();
+        assert_eq!(back.send_state, None);
+        c.send_state = None;
+        assert!(jv(&c).get("sendState").is_none());
+        // Not part of any record.
+        let mut stored = c.clone();
+        stored.send_state = Some(SendState::Ok);
+        let decoded = decode_conversation(&encode_conversation(&stored).unwrap()).unwrap();
+        assert_eq!(decoded.send_state, None);
+    }
+
+    #[test]
+    fn message_view_not_delivered_count_and_redacted_names() {
+        let aci = Aci::from_uuid_bytes([0x42; 16]);
+        let m = Message {
+            id: "a.1".into(),
+            conv_id: "g:00".into(),
+            sender: "a".into(),
+            ts: 1,
+            body: "hi".into(),
+            outgoing: true,
+            status: MessageStatus::Sent,
+            received_ts: 1,
+            attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
+            not_delivered: vec![aci, aci],
+        };
+        let mut v = MessageView::from(&m);
+        assert_eq!(v.not_delivered, 2);
+        assert!(v.not_delivered_names.is_empty());
+        v.not_delivered_names = vec!["Secret Name".into(), "Unknown member".into()];
+        let out = jv(&v);
+        assert_eq!(out["notDelivered"], json!(2));
+        assert_eq!(
+            out["notDeliveredNames"],
+            json!(["Secret Name", "Unknown member"])
+        );
+        // No ids cross.
+        assert!(!out.to_string().contains(&aci.service_id_string()));
+        let dbg = format!("{v:?}");
+        assert!(!dbg.contains("Secret Name"), "{dbg}");
+        assert!(dbg.contains("<2 redacted>"), "{dbg}");
+        // Nothing to report: both left out.
+        let mut none = m.clone();
+        none.not_delivered.clear();
+        let out = jv(&MessageView::from(&none));
+        assert!(out.get("notDelivered").is_none());
+        assert!(out.get("notDeliveredNames").is_none());
     }
 
     #[test]
@@ -1392,6 +2219,7 @@ mod tests {
             attachments: vec![],
             expires_in_ms: None,
             expires_at: None,
+            not_delivered: vec![],
         };
         assert_eq!(
             j(&Event::MessageAdded {
@@ -1410,6 +2238,7 @@ mod tests {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         assert_eq!(
             j(&Event::ConversationUpdated { conversation }),
@@ -1638,9 +2467,9 @@ mod tests {
             ("old", MessageStatus::Read, 1_700_000_000_123)
         );
         assert_eq!(decode_message(&bytes).unwrap(), m);
-        // Rewriting it gives a V2 record with the same content.
+        // Rewriting it gives a V3 record with the same content.
         let again = encode_message(&m).unwrap();
-        assert_eq!(again[0], 2);
+        assert_eq!(again[0], 3);
         assert_eq!(decode_message(&again).unwrap(), m);
         // Corrupt V1 records still fail.
         assert!(decode_message(&bytes[..bytes.len() - 1]).is_err());
@@ -1693,10 +2522,10 @@ mod tests {
         m.expires_in_ms = Some(86_400_000);
         m.expires_at = Some(1_700_086_400_000);
         let bytes = encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 2, "V2 tag");
+        assert_eq!(bytes[0], 3, "V3 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V2(m.clone())
+            MessageRecord::V3(m.clone())
         );
         // Timer started or not, both directions.
         m.expires_at = None;
@@ -1708,6 +2537,67 @@ mod tests {
         let mut cut = bytes.to_vec();
         cut.pop();
         assert!(decode_message(&cut).is_err());
+    }
+
+    #[test]
+    fn old_message_records_decode() {
+        let mut m = message(vec![attachment(3)]);
+        m.outgoing = true;
+        m.status = MessageStatus::Sent;
+        m.expires_in_ms = Some(600_000);
+        // A V2 record (before group sends): decodes with no
+        // `not_delivered`.
+        let v2 = encode_tagged("message", V2, &persist::MessageV2::from(&m)).unwrap();
+        assert_eq!(
+            MessageRecord::decode(&v2).unwrap(),
+            MessageRecord::V2(m.clone())
+        );
+        // V1 and M1 records too (covered above): `not_delivered` empty.
+        assert!(
+            decode_message(&v1_bytes(&v1_message(vec![])))
+                .unwrap()
+                .not_delivered
+                .is_empty()
+        );
+
+        // Written as V3 = the V2 payload + the list.
+        let a = Aci::from_uuid_bytes([0xa1; 16]);
+        let b = Aci::from_uuid_bytes([0xb2; 16]);
+        m.not_delivered = vec![a, b];
+        let v3 = encode_message(&m).unwrap();
+        assert_eq!(v3[0], 3, "V3 tag");
+        assert_eq!(&v3[1..v2.len()], &v2[1..], "V2 payload first");
+        assert_eq!(
+            MessageRecord::decode(&v3).unwrap(),
+            MessageRecord::V3(m.clone())
+        );
+        let mut cut = v3.to_vec();
+        cut.pop();
+        assert!(decode_message(&cut).is_err());
+        let mut trailing = v3.to_vec();
+        trailing.push(0);
+        assert!(decode_message(&trailing).is_err());
+        // Rewriting a V2 record gives V3 with an empty list.
+        let old = decode_message(&v2).unwrap();
+        let again = encode_message(&old).unwrap();
+        assert_eq!(again[0], 3);
+        assert!(decode_message(&again).unwrap().not_delivered.is_empty());
+
+        // Bounded: at most MAX_LIST_ENTRIES, written or read.
+        m.not_delivered = vec![a; MAX_LIST_ENTRIES + 1];
+        assert!(encode_message(&m).is_err());
+        let over: Vec<[u8; 16]> = vec![[0xa1; 16]; MAX_LIST_ENTRIES + 1];
+        m.not_delivered.clear();
+        let big = encode_tagged("message", V3, &(persist::MessageV2::from(&m), over)).unwrap();
+        assert!(decode_message(&big).is_err());
+        m.not_delivered = vec![a; MAX_LIST_ENTRIES];
+        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+
+        // Debug shows a count, never the ids.
+        m.not_delivered = vec![a, b];
+        let dbg = format!("{m:?}");
+        assert!(dbg.contains("not_delivered: <2 redacted>"), "{dbg}");
+        assert!(!dbg.contains(&a.service_id_string()), "{dbg}");
     }
 
     #[test]
@@ -1777,6 +2667,7 @@ mod tests {
         let g = GroupInfo {
             title: Some("Secret Team".into()),
             master_key: [3; 32],
+            state: None,
         };
         let dbg = format!("{g:?}");
         assert!(!dbg.contains("Secret"), "{dbg}");
@@ -1816,28 +2707,93 @@ mod tests {
         assert_eq!(key, Some([0u8; 32]));
     }
 
+    use crate::testutil::sample_group_state as sample_state;
+
+    /// `V1` group bytes as earlier builds wrote them: tag 1, title, key.
+    fn group_v1_bytes(title: Option<&str>, key: [u8; 32]) -> Vec<u8> {
+        let mut b = vec![1u8];
+        b.extend(postcard::to_allocvec(&(title, key)).unwrap());
+        b
+    }
+
     #[test]
-    fn group_record_roundtrip() {
-        for title in [Some("Family".to_string()), None] {
-            let g = GroupInfo {
-                title,
-                master_key: [0xa7; 32],
-            };
-            let bytes = encode_group(&g).unwrap();
-            assert_eq!(bytes[0], 1);
-            assert_eq!(decode_group(&bytes).unwrap(), g);
-            let mut b = bytes.to_vec();
-            b[0] = 2;
-            assert!(decode_group(&b).is_err());
+    fn group_v1_decodes_without_state() {
+        for title in [Some("Family"), None] {
+            let bytes = group_v1_bytes(title, [0xa7; 32]);
+            let g = decode_group(&bytes).unwrap();
+            assert_eq!(g.title.as_deref(), title);
+            assert_eq!(g.master_key, [0xa7; 32]);
+            assert!(g.state.is_none());
+            // Strict: trailing or missing bytes are errors.
+            let mut long = bytes.clone();
+            long.push(0);
+            assert!(decode_group(&long).is_err());
             assert!(decode_group(&bytes[..bytes.len() - 1]).is_err());
-            let dbg = format!("{g:?}");
-            assert!(dbg.contains("master_key: \"<redacted>\""), "{dbg}");
-            assert!(!dbg.contains("167"), "{dbg}");
+        }
+    }
+
+    #[test]
+    fn group_v2_roundtrip_trailing_rejected() {
+        for state in [Some(sample_state()), None] {
+            for title in [Some("Family".to_string()), None] {
+                let g = GroupInfo {
+                    title,
+                    master_key: [0xa7; 32],
+                    state: state.clone(),
+                };
+                let bytes = encode_group(&g).unwrap();
+                assert_eq!(bytes[0], 2, "written as V2");
+                assert_eq!(decode_group(&bytes).unwrap(), g);
+                let mut b = bytes.to_vec();
+                b.push(0);
+                assert!(decode_group(&b).is_err(), "trailing byte");
+                assert!(decode_group(&bytes[..bytes.len() - 1]).is_err());
+                b = bytes.to_vec();
+                b[0] = 3;
+                assert!(decode_group(&b).is_err(), "unknown version");
+                let dbg = format!("{g:?}");
+                assert!(dbg.contains("master_key: \"<redacted>\""), "{dbg}");
+                for secret in ["167", "Family", "Server Secret", "1111", "94"] {
+                    assert!(!dbg.contains(secret), "{secret} in {dbg}");
+                }
+            }
         }
         assert!(decode_group(&[]).is_err());
+        // Every state variant survives.
+        for status in [
+            MembershipStatus::Member { admin: false },
+            MembershipStatus::Pending,
+            MembershipStatus::NotMember,
+        ] {
+            let mut s = sample_state();
+            s.our_status = status;
+            s.endorsements = None;
+            s.server_title = None;
+            s.timer_secs = None;
+            let g = GroupInfo {
+                title: None,
+                master_key: [1; 32],
+                state: Some(s),
+            };
+            assert_eq!(decode_group(&encode_group(&g).unwrap()).unwrap(), g);
+        }
+        // Out of bounds: an empty endorsement is neither written nor read.
+        let mut s = sample_state();
+        s.endorsements.as_mut().unwrap().per_member[0].1 = Zeroizing::new(vec![]);
+        let g = GroupInfo {
+            title: None,
+            master_key: [1; 32],
+            state: Some(s),
+        };
+        assert!(encode_group(&g).is_err());
+    }
+
+    #[test]
+    fn group_record_key_zeroized() {
         let mut slot = std::mem::ManuallyDrop::new(GroupInfo {
             title: None,
             master_key: [0xa7; 32],
+            state: None,
         });
         let p: *mut GroupInfo = &mut *slot;
         // SAFETY: as in `attachment_key_is_zeroized_on_drop`.
@@ -1876,6 +2832,7 @@ mod tests {
                 attachments: vec![],
                 expires_in_ms: None,
                 expires_at: None,
+                not_delivered: vec![],
             }
         );
 
@@ -1903,6 +2860,7 @@ mod tests {
                     auto_keep: false,
                     expire_timer_s: None,
                     expire_timer_version: 0,
+                    send_state: None,
                 }
             );
         }
@@ -1930,19 +2888,19 @@ mod tests {
     fn v1_roundtrip() {
         let m = message(vec![attachment(1), attachment(2)]);
         let bytes = encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 2, "postcard discriminant of V2");
-        assert_eq!(record_layout(&bytes), Layout::Version(2));
+        assert_eq!(bytes[0], 3, "postcard discriminant of V3");
+        assert_eq!(record_layout(&bytes), Layout::Version(3));
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V2(m.clone())
+            MessageRecord::V3(m.clone())
         );
         assert_eq!(decode_message(&bytes).unwrap(), m);
-        // V2 = tag + the fields in declaration order (the private mirror
-        // writes what `Message`'s Deserialize reads).
+        // V3 = tag + the fields in declaration order (the private mirror
+        // writes what `Message`'s Deserialize reads) + an empty list.
         assert_eq!(
-            exact::<Message>("message", &bytes[1..]).unwrap(),
-            m,
-            "payload is a plain Message"
+            exact::<(Message, Vec<[u8; 16]>)>("message", &bytes[1..]).unwrap(),
+            (m.clone(), vec![]),
+            "payload is a plain Message and the list"
         );
 
         let c = Conversation {
@@ -1954,6 +2912,7 @@ mod tests {
             auto_keep: true,
             expire_timer_s: Some(86_400),
             expire_timer_version: 7,
+            send_state: None,
         };
         let bytes = encode_conversation(&c).unwrap();
         assert_eq!(bytes[0], 3, "V3");
@@ -2021,6 +2980,7 @@ mod tests {
             auto_keep: true,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         assert_eq!(
             ConversationRecord::decode(&bytes).unwrap(),
@@ -2087,10 +3047,11 @@ mod tests {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         })
         .unwrap();
         for tag in 2..=31u8 {
-            if tag > 2 {
+            if tag > 3 {
                 let mut b = m.to_vec();
                 b[0] = tag;
                 let e = decode_message(&b).unwrap_err().to_string();
@@ -2194,6 +3155,7 @@ mod tests {
             auto_keep: false,
             expire_timer_s: Some(60),
             expire_timer_version: 3,
+            send_state: None,
         };
         let ev = Event::ConversationUpdated {
             conversation: conv.clone(),

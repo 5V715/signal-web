@@ -386,3 +386,27 @@ impl KvBackend for FailKey {
         self.inner.clear().await
     }
 }
+
+/// A fetched group state with every field set (members, endorsements,
+/// server title "Server Secret Title", timer 3600 s at revision 7, fetched
+/// at server second 1_800_000_000).
+pub(crate) fn sample_group_state() -> crate::model::StoredGroupState {
+    use crate::groups::state::{Endorsements, MembershipStatus};
+    let a = libsignal_core::Aci::from_uuid_bytes([0x11; 16]);
+    let b = libsignal_core::Aci::from_uuid_bytes([0x22; 16]);
+    crate::model::StoredGroupState {
+        revision: 7,
+        server_title: Some("Server Secret Title".into()),
+        timer_secs: Some(3600),
+        announcements_only: true,
+        terminated: false,
+        members: vec![(a, true), (b, false)],
+        our_status: MembershipStatus::Member { admin: true },
+        endorsements: Some(Endorsements {
+            expiration_secs: 1_800_086_400,
+            per_member: vec![(b, zeroize::Zeroizing::new(vec![0x5e; 33]))],
+        }),
+        fetched_at_secs: 1_800_000_000,
+        timer_revision: 7,
+    }
+}

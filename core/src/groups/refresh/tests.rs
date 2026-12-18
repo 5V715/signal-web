@@ -1,0 +1,1039 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Refresh tests: a real store, receiver (locks, commit) and auth
+//! credential path; the storage service is faked by [`Env`].
+
+use super::*;
+use crate::groups::auth::{K_GROUP_AUTH, NS_GROUP_AUTH};
+use crate::groups::state::{Endorsements, GroupMember};
+use crate::model::{Conversation, ConversationKind};
+use crate::receive::{
+    NS_GROUP, group_conversation_id, list_titled_conversations, put_conversation,
+};
+use crate::store::{MemoryBackend, crypto::TEST_PARAMS};
+use crate::stores::{IdentityScope, ProtocolStores};
+use futures::channel::oneshot;
+use futures::executor::{LocalPool, block_on};
+use futures::task::LocalSpawnExt;
+use libsignal_protocol::IdentityKeyPair;
+use std::cell::Cell;
+use std::collections::VecDeque;
+
+/// Server time of the stored sample state's fetch (seconds).
+const FETCHED: u64 = 1_800_000_000;
+const KEY: [u8; 32] = [0x44; 32];
+
+/// The fake client side: server time, canned storage-service answers.
+struct Env<B: KvBackend + Clone> {
+    /// Fresh server time (ms).
+    now_ms: Cell<Option<u64>>,
+    answers: RefCell<VecDeque<Result<GroupState, CoreError>>>,
+    fetches: Cell<usize>,
+    /// When set, a fetch waits for it.
+    hold: RefCell<Option<oneshot::Receiver<()>>>,
+    events: RefCell<Vec<Event>>,
+    title_failures: Cell<usize>,
+    receiver: RefCell<Option<Rc<Receiver<B>>>>,
+    time: crate::expiry::ServerTime,
+}
+
+impl<B: KvBackend + Clone> Default for Env<B> {
+    fn default() -> Self {
+        Self {
+            now_ms: Cell::default(),
+            answers: RefCell::default(),
+            fetches: Cell::default(),
+            hold: RefCell::default(),
+            events: RefCell::default(),
+            title_failures: Cell::default(),
+            receiver: RefCell::default(),
+            time: Default::default(),
+        }
+    }
+}
+
+/// A chat that must never be asked (no PNI fails before any request).
+struct NoChat;
+
+#[async_trait(?Send)]
+impl crate::send::Requester for NoChat {
+    async fn request(
+        &self,
+        _: &str,
+        _: &str,
+        _: Vec<String>,
+        _: Option<Vec<u8>>,
+    ) -> Result<crate::chat::Response, CoreError> {
+        panic!("no request expected");
+    }
+}
+
+#[async_trait(?Send)]
+impl<B: KvBackend + Clone + 'static> GroupEnv<B> for Env<B> {
+    fn server_now_ms(&self) -> Option<u64> {
+        self.now_ms.get()
+    }
+
+    async fn fetch(
+        &self,
+        store: &EncryptedStore<B>,
+        aci: Aci,
+        pni: Option<Pni>,
+        _master_key: &[u8; 32],
+        _now_secs: u64,
+    ) -> Result<GroupState, CoreError> {
+        // The network never runs under the gate or the persist lock.
+        {
+            let rx = self.receiver.borrow().clone().unwrap();
+            assert!(rx.commit_gate().try_lock().is_some(), "gate held");
+            assert!(rx.persist_lock().try_lock().is_some(), "persist held");
+        }
+        self.fetches.set(self.fetches.get() + 1);
+        // The real credential path decides "no PNI" (before any request).
+        if pni.is_none() {
+            let clock = crate::testutil::FakeClock::default();
+            let r = crate::groups::auth::credential_for_today(
+                store, &NoChat, &self.time, &clock, aci, pni,
+            )
+            .await;
+            return Err(r.err().expect("no PNI fails"));
+        }
+        let hold = self.hold.borrow_mut().take();
+        if let Some(h) = hold {
+            let _ = h.await;
+        }
+        self.answers
+            .borrow_mut()
+            .pop_front()
+            .expect("an answer for each fetch")
+    }
+
+    fn emit(&self, event: &Event) {
+        self.events.borrow_mut().push(event.clone());
+    }
+
+    fn title_failed(&self) {
+        self.title_failures.set(self.title_failures.get() + 1);
+    }
+}
+
+struct Fixture<B: KvBackend + Clone + 'static = MemoryBackend> {
+    store: Rc<EncryptedStore<B>>,
+    env: Rc<Env<B>>,
+    groups: GroupRefresher<B>,
+    gid: String,
+}
+
+impl<B: KvBackend + Clone + 'static> Fixture<B> {
+    async fn group(&self) -> GroupInfo {
+        get_group(&self.store, &self.gid).await.unwrap().unwrap()
+    }
+
+    async fn stored(&self) -> StoredGroupState {
+        self.group().await.state.clone().unwrap()
+    }
+
+    async fn raw_group(&self) -> Option<Vec<u8>> {
+        self.store
+            .get::<Vec<u8>>(NS_GROUP, &self.gid)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn conv(&self) -> Conversation {
+        get_conversation(&self.store, &self.gid)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn at(&self, secs: u64) {
+        self.env.now_ms.set(Some(secs * 1000 + 123));
+    }
+
+    fn answer(&self, r: Result<GroupState, CoreError>) {
+        self.env.answers.borrow_mut().push_back(r);
+    }
+
+    async fn refresh(&self, reason: RefreshReason) -> Result<RefreshOutcome, CoreError> {
+        self.groups.refresh(&self.gid, reason).await
+    }
+}
+
+/// The sample state, its endorsements far from expiry.
+fn state() -> StoredGroupState {
+    let mut s = crate::testutil::sample_group_state();
+    s.endorsements.as_mut().unwrap().expiration_secs = FETCHED + 7 * 86_400;
+    s
+}
+
+/// A fetched member state at `revision` with timer `timer`.
+fn fetched(revision: u32, timer: Option<u32>) -> GroupState {
+    let me = Aci::from_uuid_bytes([0x01; 16]);
+    let other = Aci::from_uuid_bytes([0x02; 16]);
+    GroupState {
+        revision,
+        title: Some("Fresh title".into()),
+        timer_secs: timer,
+        announcements_only: false,
+        terminated: false,
+        members: vec![
+            GroupMember {
+                aci: me,
+                admin: false,
+            },
+            GroupMember {
+                aci: other,
+                admin: true,
+            },
+        ],
+        our_status: MembershipStatus::Member { admin: false },
+        endorsements: Some(Endorsements {
+            expiration_secs: FETCHED + 3 * 86_400,
+            per_member: vec![(other, Zeroizing::new(vec![7; 33]))],
+        }),
+    }
+}
+
+async fn fixture_with(state: Option<StoredGroupState>, pni: Option<Pni>) -> Fixture {
+    fixture_on(MemoryBackend::new(), state, pni, || {}).await
+}
+
+/// A fixture over `backend`; `before_conv` runs right before the group
+/// conversation is stored (to capture its key).
+async fn fixture_on<B: KvBackend + Clone + 'static>(
+    backend: B,
+    state: Option<StoredGroupState>,
+    pni: Option<Pni>,
+    before_conv: impl FnOnce(),
+) -> Fixture<B> {
+    let store = Rc::new(
+        EncryptedStore::create_with(backend, "pw", TEST_PARAMS)
+            .await
+            .unwrap(),
+    );
+    let aci = Aci::from_uuid_bytes([0x01; 16]);
+    let identity = IdentityKeyPair::generate(&mut crate::provision::SystemRng);
+    let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, 1);
+    let receiver = Rc::new(Receiver::new(store.clone(), aci, 2, stores, None).unwrap());
+    let env = Rc::new(Env::default());
+    *env.receiver.borrow_mut() = Some(receiver.clone());
+    let gid = group_conversation_id(&KEY);
+    put_group(
+        &store,
+        &GroupInfo {
+            title: Some("Archive".into()),
+            master_key: KEY,
+            state,
+        },
+    )
+    .await
+    .unwrap();
+    before_conv();
+    put_conversation(
+        &store,
+        &Conversation {
+            id: gid.clone(),
+            kind: ConversationKind::Group,
+            title: "Group 0000".into(),
+            last_ts: 1,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: Some(600),
+            expire_timer_version: 5,
+            send_state: None,
+        },
+    )
+    .await
+    .unwrap();
+    store.flush().await.unwrap();
+    let groups = GroupRefresher::new(store.clone(), receiver, env.clone(), aci, pni);
+    Fixture {
+        store,
+        env,
+        groups,
+        gid,
+    }
+}
+
+async fn fixture(state: Option<StoredGroupState>) -> Fixture {
+    fixture_with(state, Some(Pni::from_uuid_bytes([0x03; 16]))).await
+}
+
+#[test]
+fn refresh_opened_fresh_does_not_fetch() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        f.at(FETCHED + 3600);
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        f.at(FETCHED + 60);
+        assert_eq!(
+            f.refresh(RefreshReason::BeforeSend).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        // No fresh server time: a stored state counts as fresh.
+        f.env.now_ms.set(None);
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        assert_eq!(f.env.fetches.get(), 0);
+        assert!(f.env.events.borrow().is_empty());
+        assert_eq!(f.groups.in_flight(), 0);
+    });
+}
+
+#[test]
+fn refresh_stale_24h_fetches() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        f.at(FETCHED + STALE_AFTER_SECS - 1);
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        assert_eq!(f.env.fetches.get(), 0);
+
+        f.at(FETCHED + STALE_AFTER_SECS);
+        f.answer(Ok(fetched(9, Some(60))));
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(f.env.fetches.get(), 1);
+        let g = f.group().await;
+        assert_eq!(g.title.as_deref(), Some("Archive"), "archive title kept");
+        let s = g.state.clone().unwrap();
+        assert_eq!(s.revision, 9);
+        assert_eq!(s.fetched_at_secs, FETCHED + STALE_AFTER_SECS);
+        assert_eq!(s.server_title.as_deref(), Some("Fresh title"));
+        assert_eq!(s.members.len(), 2);
+        assert_eq!((s.timer_secs, s.timer_revision), (Some(60), 9));
+        // Durable: committed under the gate.
+        let reopened = EncryptedStore::unlock(f.store.backend_for_test(), "pw")
+            .await
+            .unwrap();
+        let g2 = get_group(&reopened, &f.gid).await.unwrap().unwrap();
+        assert_eq!(g2.state, Some(s));
+        // Reported once: server title, group timer.
+        let events = f.env.events.borrow();
+        assert_eq!(events.len(), 1);
+        let Event::ConversationUpdated { conversation } = &events[0] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(conversation.title, "Fresh title");
+        assert_eq!(conversation.expire_timer_s, Some(60));
+        assert_eq!(conversation.expire_timer_version, 5);
+    });
+}
+
+#[test]
+fn refresh_endorsements_expiring_fetches() {
+    block_on(async {
+        let now = FETCHED + 3600;
+        let mut s = state();
+        s.endorsements.as_mut().unwrap().expiration_secs = now + ENDORSEMENT_MARGIN_SECS;
+        let f = fixture(Some(s.clone())).await;
+        f.at(now);
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        s.endorsements.as_mut().unwrap().expiration_secs = now + ENDORSEMENT_MARGIN_SECS - 1;
+        let f = fixture(Some(s)).await;
+        f.at(now);
+        f.answer(Ok(fetched(7, Some(3600))));
+        assert_eq!(
+            f.refresh(RefreshReason::BeforeSend).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(f.env.fetches.get(), 1);
+        assert_eq!(
+            f.stored().await.endorsements.unwrap().expiration_secs,
+            FETCHED + 3 * 86_400
+        );
+    });
+}
+
+#[test]
+fn revision_seen_lower_does_not_fetch() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        // Revision seen fetches even when the state is otherwise fresh.
+        f.at(FETCHED + 60);
+        for r in [0, 5, 7] {
+            assert_eq!(
+                f.refresh(RefreshReason::RevisionSeen(r)).await.unwrap(),
+                RefreshOutcome::Fresh,
+                "revision {r}"
+            );
+        }
+        assert_eq!(f.env.fetches.get(), 0);
+        f.answer(Ok(fetched(8, Some(3600))));
+        assert_eq!(
+            f.refresh(RefreshReason::RevisionSeen(8)).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(f.stored().await.revision, 8);
+    });
+}
+
+#[test]
+fn concurrent_refresh_single_fetch() {
+    let mut pool = LocalPool::new();
+    let f = Rc::new(pool.run_until(fixture(None)));
+    f.at(FETCHED);
+    f.answer(Ok(fetched(3, None)));
+    let (release, hold) = oneshot::channel();
+    *f.env.hold.borrow_mut() = Some(hold);
+    let results = Rc::new(RefCell::new(vec![]));
+    for reason in [
+        RefreshReason::Opened,
+        RefreshReason::RevisionSeen(3),
+        RefreshReason::BeforeSend,
+    ] {
+        let (f, results) = (f.clone(), results.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                let r = f.refresh(reason).await.unwrap();
+                results.borrow_mut().push(r);
+            })
+            .unwrap();
+    }
+    pool.run_until_stalled();
+    assert_eq!(f.env.fetches.get(), 1, "one fetch in flight");
+    assert_eq!(f.groups.in_flight(), 1);
+    assert!(results.borrow().is_empty());
+    release.send(()).unwrap();
+    pool.run_until_stalled();
+    assert_eq!(
+        *results.borrow(),
+        vec![
+            RefreshOutcome::Fetched,
+            RefreshOutcome::Joined,
+            RefreshOutcome::Joined
+        ]
+    );
+    assert_eq!(f.env.fetches.get(), 1);
+    assert_eq!(f.env.events.borrow().len(), 1);
+    // The entry is gone: a later refresh decides afresh.
+    assert_eq!(f.groups.in_flight(), 0);
+    f.answer(Ok(fetched(4, None)));
+    assert_eq!(
+        pool.run_until(f.refresh(RefreshReason::RevisionSeen(4)))
+            .unwrap(),
+        RefreshOutcome::Fetched
+    );
+    assert_eq!(f.env.fetches.get(), 2);
+
+    // A refresh dropped by every caller is dropped too (no guard left
+    // held): the next caller starts a new one.
+    f.at(FETCHED + STALE_AFTER_SECS);
+    let (_release, hold) = oneshot::channel::<()>();
+    *f.env.hold.borrow_mut() = Some(hold);
+    f.answer(Ok(fetched(5, None)));
+    {
+        let fut = f.refresh(RefreshReason::Opened);
+        futures::pin_mut!(fut);
+        assert!(
+            pool.run_until(futures::future::poll_fn(|cx| std::task::Poll::Ready(
+                fut.as_mut().poll(cx).is_pending()
+            )))
+        );
+    }
+    assert_eq!(f.env.fetches.get(), 3);
+    f.answer(Ok(fetched(5, None)));
+    assert_eq!(
+        pool.run_until(f.refresh(RefreshReason::Opened)).unwrap(),
+        RefreshOutcome::Fetched
+    );
+    assert_eq!(f.env.fetches.get(), 4);
+    assert_eq!(f.groups.in_flight(), 0);
+}
+
+#[test]
+fn failed_fetch_keeps_state() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        let before = f.raw_group().await;
+        f.at(FETCHED + STALE_AFTER_SECS);
+        f.answer(Err(CoreError::Network("group state: HTTP 500".into())));
+        let r = f.refresh(RefreshReason::Opened).await;
+        assert!(
+            matches!(&r, Err(CoreError::Network(m)) if m == "group state: HTTP 500"),
+            "{r:?}"
+        );
+        assert_eq!(f.raw_group().await, before);
+        assert_eq!(f.group().await.state, Some(state()));
+        assert_eq!(f.conv().await.expire_timer_s, Some(600));
+        assert!(f.env.events.borrow().is_empty());
+        assert_eq!(f.groups.in_flight(), 0);
+        // Not cached: the next refresh tries again.
+        f.answer(Ok(fetched(8, None)));
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(f.env.fetches.get(), 2);
+    });
+}
+
+#[test]
+fn not_member_stored_and_chat_readable() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        f.at(FETCHED + STALE_AFTER_SECS);
+        // 403: removed (fetch answers a default state, NotMember).
+        f.answer(Ok(GroupState::default()));
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        let g = f.group().await;
+        let s = g.state.clone().unwrap();
+        assert_eq!(s.our_status, MembershipStatus::NotMember);
+        assert!(s.members.is_empty());
+        assert!(s.endorsements.is_none());
+        // Recognisable: the last server title and revision are kept.
+        assert_eq!(s.server_title.as_deref(), Some("Server Secret Title"));
+        assert_eq!(s.revision, 7);
+        // The timer is not touched by a state that carries none.
+        assert_eq!(s.timer_revision, 7);
+        assert_eq!(f.conv().await.expire_timer_s, Some(600));
+        // Readable: listed, with its last title.
+        let listed = list_titled_conversations(&f.store).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].title, "Server Secret Title");
+        // No retry storm: opening again within 24 h fetches nothing.
+        f.at(FETCHED + STALE_AFTER_SECS + 60);
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        assert_eq!(f.env.fetches.get(), 1);
+        // A higher revision seen still fetches (re-added).
+        f.answer(Ok(fetched(10, Some(60))));
+        assert_eq!(
+            f.refresh(RefreshReason::RevisionSeen(10)).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(f.conv().await.expire_timer_s, Some(60));
+    });
+}
+
+#[test]
+fn no_pni_unavailable_nothing_stored() {
+    block_on(async {
+        let f = fixture_with(None, None).await;
+        let before = f.raw_group().await;
+        f.at(FETCHED);
+        let r = f.refresh(RefreshReason::Opened).await;
+        assert!(
+            matches!(&r, Err(CoreError::Protocol(m)) if m == "group state unavailable: no PNI"),
+            "{r:?}"
+        );
+        assert_eq!(f.raw_group().await, before);
+        assert!(f.group().await.state.is_none());
+        assert!(
+            f.store
+                .get::<Vec<u8>>(NS_GROUP_AUTH, K_GROUP_AUTH)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(f.env.events.borrow().is_empty());
+    });
+}
+
+#[test]
+fn timer_applied_once_per_revision() {
+    block_on(async {
+        let f = fixture(None).await;
+        f.at(FETCHED);
+        f.answer(Ok(fetched(3, Some(60))));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        let c = f.conv().await;
+        assert_eq!((c.expire_timer_s, c.expire_timer_version), (Some(60), 5));
+        assert_eq!(f.stored().await.timer_revision, 3);
+
+        // Changed locally (the archive), then the same revision fetched
+        // again: not applied twice.
+        let mut c = f.conv().await;
+        c.expire_timer_s = Some(999);
+        put_conversation(&f.store, &c).await.unwrap();
+        f.at(FETCHED + STALE_AFTER_SECS);
+        f.answer(Ok(fetched(3, Some(60))));
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(f.conv().await.expire_timer_s, Some(999));
+
+        // A new revision applies its timer ("off" included).
+        f.answer(Ok(fetched(4, None)));
+        f.refresh(RefreshReason::RevisionSeen(4)).await.unwrap();
+        let c = f.conv().await;
+        assert_eq!((c.expire_timer_s, c.expire_timer_version), (None, 5));
+        assert_eq!(f.stored().await.timer_revision, 4);
+    });
+}
+
+#[test]
+fn missing_state_or_group_errors_without_fetch() {
+    block_on(async {
+        let f = fixture(None).await;
+        // No state and no server time: an error, nothing fetched.
+        let r = f.refresh(RefreshReason::Opened).await;
+        assert!(
+            matches!(&r, Err(CoreError::Protocol(m)) if m == "group state: no server time"),
+            "{r:?}"
+        );
+        f.at(FETCHED);
+        let r = f.groups.refresh("g:00", RefreshReason::Opened).await;
+        assert!(
+            matches!(&r, Err(CoreError::Protocol(m)) if m == "group state: unknown group"),
+            "{r:?}"
+        );
+        assert_eq!(f.env.fetches.get(), 0);
+        // No state, server time known: any reason fetches.
+        f.answer(Ok(fetched(0, None)));
+        assert_eq!(
+            f.refresh(RefreshReason::RevisionSeen(0)).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+    });
+}
+
+/// Fetches made so far.
+fn fetches<B: KvBackend + Clone + 'static>(f: &Fixture<B>) -> usize {
+    f.env.fetches.get()
+}
+
+#[test]
+fn fake_high_revision_fetches_once() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        f.at(FETCHED + 60);
+        f.answer(Ok(fetched(9, None)));
+        for _ in 0..3 {
+            f.refresh(RefreshReason::RevisionSeen(u32::MAX))
+                .await
+                .unwrap();
+        }
+        assert_eq!(fetches(&f), 1);
+        assert_eq!(f.stored().await.revision, 9);
+        // Opened is not affected (24 h rule only).
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+    });
+}
+
+#[test]
+fn failing_fetch_backs_off_revision_seen() {
+    block_on(async {
+        // No state (e.g. a made-up master key: every fetch fails).
+        let f = fixture(None).await;
+        let fail = || Err(CoreError::Network("group state: HTTP 404".into()));
+        f.at(FETCHED);
+        f.answer(fail());
+        for r in 1..=5u32 {
+            let _ = f.refresh(RefreshReason::RevisionSeen(r)).await;
+        }
+        assert_eq!(fetches(&f), 1, "one fetch within the backoff");
+        f.at(FETCHED + BACKOFF_SECS - 1);
+        let _ = f.refresh(RefreshReason::RevisionSeen(6)).await;
+        assert_eq!(fetches(&f), 1);
+        f.at(FETCHED + BACKOFF_SECS);
+        f.answer(fail());
+        let _ = f.refresh(RefreshReason::RevisionSeen(7)).await;
+        assert_eq!(fetches(&f), 2, "again after the backoff");
+        // The same revision is never tried twice.
+        f.at(FETCHED + 3 * BACKOFF_SECS);
+        let _ = f.refresh(RefreshReason::RevisionSeen(7)).await;
+        assert_eq!(fetches(&f), 2);
+        // Without server time: skipped, no fetch.
+        f.env.now_ms.set(None);
+        assert!(f.refresh(RefreshReason::RevisionSeen(99)).await.is_err());
+        assert_eq!(fetches(&f), 2);
+        // Opened ignores the backoff.
+        f.at(FETCHED + 3 * BACKOFF_SECS + 1);
+        f.answer(fail());
+        let _ = f.refresh(RefreshReason::RevisionSeen(100)).await;
+        assert_eq!(fetches(&f), 3);
+        f.answer(Ok(fetched(4, None)));
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(fetches(&f), 4);
+    });
+}
+
+#[test]
+fn not_member_revision_seen_fetches_once() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        f.at(FETCHED + 60);
+        f.answer(Ok(GroupState::default()));
+        for _ in 0..4 {
+            f.refresh(RefreshReason::RevisionSeen(8)).await.unwrap();
+        }
+        assert_eq!(fetches(&f), 1);
+        let s = f.stored().await;
+        assert_eq!(s.our_status, MembershipStatus::NotMember);
+        assert_eq!(s.revision, 7);
+        // Lower or equal revisions (the kept one) never fetch.
+        f.refresh(RefreshReason::RevisionSeen(7)).await.unwrap();
+        assert_eq!(fetches(&f), 1);
+    });
+}
+
+/// A backend whose next `get` waits for a release (a slow vault read).
+#[derive(Clone)]
+struct HoldGet {
+    inner: MemoryBackend,
+    hold: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+}
+
+#[async_trait(?Send)]
+impl KvBackend for HoldGet {
+    async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        let hold = self.hold.borrow_mut().take();
+        if let Some(h) = hold {
+            let _ = h.await;
+        }
+        self.inner.get(k).await
+    }
+    async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
+        self.inner.put(k, v).await
+    }
+    async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
+        self.inner.put_if_absent(k, v).await
+    }
+    async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
+        self.inner.delete(k).await
+    }
+    async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+        self.inner.scan_prefix(p).await
+    }
+    async fn clear(&self) -> Result<(), CoreError> {
+        self.inner.clear().await
+    }
+}
+
+#[test]
+fn revision_seen_joiner_rechecks_after_fresh() {
+    let mut pool = LocalPool::new();
+    let backend = HoldGet {
+        inner: MemoryBackend::new(),
+        hold: Rc::default(),
+    };
+    let hold = backend.hold.clone();
+    let f = Rc::new(pool.run_until(fixture_on(
+        backend,
+        Some(state()),
+        Some(Pni::from_uuid_bytes([3; 16])),
+        || {},
+    )));
+    f.at(FETCHED + 60);
+    // The Opened run waits on its read; the RevisionSeen caller joins it.
+    let (release, held) = oneshot::channel();
+    *hold.borrow_mut() = Some(held);
+    let results = Rc::new(RefCell::new(vec![]));
+    for reason in [RefreshReason::Opened, RefreshReason::RevisionSeen(8)] {
+        let (f, results) = (f.clone(), results.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                let r = f.refresh(reason).await.unwrap();
+                results.borrow_mut().push(r);
+            })
+            .unwrap();
+    }
+    pool.run_until_stalled();
+    assert_eq!(f.groups.in_flight(), 1);
+    assert!(results.borrow().is_empty());
+    f.answer(Ok(fetched(8, None)));
+    release.send(()).unwrap();
+    pool.run_until_stalled();
+    // The joiner noted revision 8 on arrival, so the Opened run (fresh by
+    // the 24 h rule) fetched for it; the joiner's recheck finds 8 stored.
+    assert_eq!(
+        *results.borrow(),
+        vec![RefreshOutcome::Fetched, RefreshOutcome::Joined]
+    );
+    assert_eq!(fetches(&f), 1);
+    assert_eq!(pool.run_until(f.stored()).revision, 8);
+}
+
+#[test]
+fn failed_title_read_counts() {
+    block_on(async {
+        let backend = crate::testutil::FailKey::new(MemoryBackend::new());
+        backend.fail.set(false);
+        let fk = backend.clone();
+        let f = fixture_on(
+            backend,
+            Some(state()),
+            Some(Pni::from_uuid_bytes([3; 16])),
+            || fk.capture_next_put(),
+        )
+        .await;
+        f.at(FETCHED + 60);
+        // NotMember: no timer applied, so the conversation is read only
+        // for the event.
+        f.answer(Ok(GroupState::default()));
+        fk.fail.set(true);
+        assert_eq!(
+            f.refresh(RefreshReason::RevisionSeen(8)).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert!(f.env.events.borrow().is_empty());
+        assert_eq!(f.env.title_failures.get(), 1);
+    });
+}
+
+/// The slot of [`HoldGet`]'s next held read.
+type HoldSlot = Rc<RefCell<Option<oneshot::Receiver<()>>>>;
+
+/// A fixture whose next store read can be held ([`HoldGet`]).
+fn held_fixture(pool: &mut LocalPool, state: StoredGroupState) -> (Rc<Fixture<HoldGet>>, HoldSlot) {
+    let backend = HoldGet {
+        inner: MemoryBackend::new(),
+        hold: Rc::default(),
+    };
+    let hold = backend.hold.clone();
+    let f = pool.run_until(fixture_on(
+        backend,
+        Some(state),
+        Some(Pni::from_uuid_bytes([3; 16])),
+        || {},
+    ));
+    (Rc::new(f), hold)
+}
+
+/// Spawn one refresh per reason (in order); their outcomes land in the
+/// returned list as they finish.
+fn spawn_refreshes<B: KvBackend + Clone + 'static>(
+    pool: &LocalPool,
+    f: &Rc<Fixture<B>>,
+    reasons: &[RefreshReason],
+) -> Rc<RefCell<Vec<(RefreshReason, RefreshOutcome)>>> {
+    let results = Rc::new(RefCell::new(vec![]));
+    for &reason in reasons {
+        let (f, results) = (f.clone(), results.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                let r = f.refresh(reason).await.unwrap();
+                results.borrow_mut().push((reason, r));
+            })
+            .unwrap();
+    }
+    results
+}
+
+#[test]
+fn joined_fresh_rechecks_for_every_reason() {
+    // Opened on a stale state, and BeforeSend on expiring endorsements,
+    // join a RevisionSeen run that is skipped (backoff): they still fetch.
+    let t1 = FETCHED + STALE_AFTER_SECS;
+    let mut fresh_but_expiring = state();
+    fresh_but_expiring.fetched_at_secs = t1;
+    fresh_but_expiring
+        .endorsements
+        .as_mut()
+        .unwrap()
+        .expiration_secs = t1 + 60 + 3600;
+    for (s, reason) in [
+        (state(), RefreshReason::Opened),
+        (fresh_but_expiring, RefreshReason::BeforeSend),
+    ] {
+        let mut pool = LocalPool::new();
+        let (f, hold) = held_fixture(&mut pool, s);
+        // A failed fetch starts the RevisionSeen backoff.
+        f.at(t1);
+        f.answer(Err(CoreError::Network("group state: HTTP 500".into())));
+        assert!(
+            pool.run_until(f.refresh(RefreshReason::RevisionSeen(8)))
+                .is_err()
+        );
+        f.at(t1 + 60);
+        let (release, held) = oneshot::channel();
+        *hold.borrow_mut() = Some(held);
+        let results = spawn_refreshes(&pool, &f, &[RefreshReason::RevisionSeen(9), reason]);
+        pool.run_until_stalled();
+        assert_eq!(f.groups.in_flight(), 1, "{reason:?} joined");
+        f.answer(Ok(fetched(9, None)));
+        release.send(()).unwrap();
+        pool.run_until_stalled();
+        assert_eq!(
+            *results.borrow(),
+            vec![
+                (RefreshReason::RevisionSeen(9), RefreshOutcome::Fresh),
+                (reason, RefreshOutcome::Fetched)
+            ],
+            "{reason:?}"
+        );
+        assert_eq!(fetches(&f), 2, "{reason:?}");
+    }
+}
+
+#[test]
+fn revision_seen_joiner_after_lower_fetch_rechecks() {
+    let mut pool = LocalPool::new();
+    let f = Rc::new(pool.run_until(fixture(Some(state()))));
+    f.at(FETCHED + STALE_AFTER_SECS);
+    let (release, held) = oneshot::channel();
+    *f.env.hold.borrow_mut() = Some(held);
+    // Opened fetches revision 8 while a message announced revision 10.
+    let results = spawn_refreshes(
+        &pool,
+        &f,
+        &[RefreshReason::Opened, RefreshReason::RevisionSeen(10)],
+    );
+    pool.run_until_stalled();
+    assert_eq!(fetches(&f), 1);
+    f.answer(Ok(fetched(8, None)));
+    f.answer(Ok(fetched(10, None)));
+    release.send(()).unwrap();
+    pool.run_until_stalled();
+    assert_eq!(
+        *results.borrow(),
+        vec![
+            (RefreshReason::Opened, RefreshOutcome::Fetched),
+            (RefreshReason::RevisionSeen(10), RefreshOutcome::Fetched)
+        ]
+    );
+    assert_eq!(fetches(&f), 2);
+    assert_eq!(pool.run_until(f.stored()).revision, 10);
+}
+
+#[test]
+fn timer_revision_waits_for_the_conversation() {
+    block_on(async {
+        let f = fixture(None).await;
+        let conv = f.conv().await;
+        f.store
+            .delete(crate::receive::NS_CONV, &f.gid)
+            .await
+            .unwrap();
+        f.at(FETCHED);
+        f.answer(Ok(fetched(3, Some(60))));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        // No conversation yet: the timer is not applied, nor marked so.
+        assert_eq!(f.stored().await.timer_revision, 0);
+        // The conversation appears (e.g. the first message); the next fetch
+        // at the same revision applies the server timer.
+        put_conversation(&f.store, &conv).await.unwrap();
+        f.at(FETCHED + STALE_AFTER_SECS);
+        f.answer(Ok(fetched(3, Some(60))));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(f.conv().await.expire_timer_s, Some(60));
+        assert_eq!(f.stored().await.timer_revision, 3);
+    });
+}
+
+#[test]
+fn dead_in_flight_entries_are_pruned() {
+    let mut pool = LocalPool::new();
+    let f = Rc::new(pool.run_until(fixture(None)));
+    f.at(FETCHED);
+    let (_release, held) = oneshot::channel::<()>();
+    *f.env.hold.borrow_mut() = Some(held);
+    f.answer(Ok(fetched(1, None)));
+    {
+        let fut = f.refresh(RefreshReason::Opened);
+        futures::pin_mut!(fut);
+        assert!(
+            pool.run_until(futures::future::poll_fn(|cx| std::task::Poll::Ready(
+                fut.as_mut().poll(cx).is_pending()
+            )))
+        );
+    }
+    // Dropped by its only caller: the map entry is dead; any later
+    // refresh (here of another, unknown group) prunes it.
+    let _ = pool.run_until(f.groups.refresh("g:00", RefreshReason::Opened));
+    assert_eq!(f.groups.in_flight(), 0);
+}
+
+#[test]
+fn before_send_fetches_after_failed_revision_seen() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        f.at(FETCHED + 60);
+        // The fetch for a newer revision fails (or is dropped).
+        f.answer(Err(CoreError::Network("group state: HTTP 500".into())));
+        assert!(f.refresh(RefreshReason::RevisionSeen(9)).await.is_err());
+        assert_eq!(fetches(&f), 1);
+        // A send right after (state 1 min old, inside the backoff) still
+        // fetches: a newer revision was seen. No backoff for sends.
+        f.answer(Err(CoreError::Network("group state: HTTP 500".into())));
+        assert!(f.refresh(RefreshReason::BeforeSend).await.is_err());
+        assert_eq!(fetches(&f), 2);
+        f.answer(Ok(fetched(9, None)));
+        assert_eq!(
+            f.refresh(RefreshReason::BeforeSend).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(f.stored().await.revision, 9);
+        // Caught up: the next send within 5 minutes fetches nothing.
+        assert_eq!(
+            f.refresh(RefreshReason::BeforeSend).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        assert_eq!(fetches(&f), 3);
+    });
+}
+
+#[test]
+fn opened_fetches_when_a_newer_revision_was_seen() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        f.at(FETCHED + 60);
+        f.answer(Err(CoreError::Network("group state: HTTP 500".into())));
+        assert!(f.refresh(RefreshReason::RevisionSeen(9)).await.is_err());
+        f.answer(Ok(fetched(9, None)));
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        assert_eq!(fetches(&f), 2);
+    });
+}
+
+#[test]
+fn before_send_refreshes_state_older_than_5_minutes() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        // 4 minutes old, nothing newer seen: no fetch.
+        f.at(FETCHED + BEFORE_SEND_STALE_SECS - 60);
+        assert_eq!(
+            f.refresh(RefreshReason::BeforeSend).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        assert_eq!(fetches(&f), 0);
+        // Opened keeps the 24 h rule.
+        f.at(FETCHED + BEFORE_SEND_STALE_SECS + 60);
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        assert_eq!(fetches(&f), 0);
+        // 6 minutes old: a send fetches.
+        f.answer(Ok(fetched(7, None)));
+        assert_eq!(
+            f.refresh(RefreshReason::BeforeSend).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(fetches(&f), 1);
+    });
+}

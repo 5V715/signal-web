@@ -89,6 +89,11 @@ pub struct Request {
 impl Request {
     /// Serialise the request. Adds `Content-Length` when the body is non-empty.
     /// Rejects CR/LF/NUL (and other control bytes) anywhere in the head.
+    ///
+    /// Everything is validated before anything is copied, and the output
+    /// is allocated once at its exact length, so it never reallocates: a
+    /// caller that zeroizes the result (headers carrying credentials)
+    /// leaves no stale copies behind in freed memory.
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
         if !is_token(&self.method) {
             return Err(err("invalid method"));
@@ -96,11 +101,6 @@ impl Request {
         if self.path.is_empty() || !self.path.bytes().all(|b| (0x21..0x7f).contains(&b)) {
             return Err(err("invalid path"));
         }
-        let mut out = Vec::with_capacity(128 + self.body.len());
-        out.extend_from_slice(self.method.as_bytes());
-        out.push(b' ');
-        out.extend_from_slice(self.path.as_bytes());
-        out.extend_from_slice(b" HTTP/1.1\r\n");
         for (n, v) in &self.headers {
             if !is_token(n) || !clean_value(v) {
                 return Err(err("invalid header"));
@@ -108,16 +108,40 @@ impl Request {
             if !self.body.is_empty() && n.eq_ignore_ascii_case("content-length") {
                 return Err(err("Content-Length is set automatically"));
             }
+        }
+        const VERSION: &[u8] = b" HTTP/1.1\r\n";
+        let content_length = if self.body.is_empty() {
+            String::new()
+        } else {
+            format!("Content-Length: {}\r\n", self.body.len())
+        };
+        let len = self.method.len()
+            + 1
+            + self.path.len()
+            + VERSION.len()
+            + self
+                .headers
+                .iter()
+                .map(|(n, v)| n.len() + 2 + v.len() + 2)
+                .sum::<usize>()
+            + content_length.len()
+            + 2
+            + self.body.len();
+        let mut out = Vec::with_capacity(len);
+        out.extend_from_slice(self.method.as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(self.path.as_bytes());
+        out.extend_from_slice(VERSION);
+        for (n, v) in &self.headers {
             out.extend_from_slice(n.as_bytes());
             out.extend_from_slice(b": ");
             out.extend_from_slice(v.as_bytes());
             out.extend_from_slice(b"\r\n");
         }
-        if !self.body.is_empty() {
-            out.extend_from_slice(format!("Content-Length: {}\r\n", self.body.len()).as_bytes());
-        }
+        out.extend_from_slice(content_length.as_bytes());
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(&self.body);
+        debug_assert_eq!(out.len(), len);
         Ok(out)
     }
 }

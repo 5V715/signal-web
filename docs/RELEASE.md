@@ -405,8 +405,10 @@ vault created in the app for app id `signal-web` and **exactly this origin**
 28. Leave the linking QR code open for more than 3 minutes, then scan: it links,
     or the screen clearly offers a new code and the retry works.
 29. A message from a contact never seen before opens a new chat; reply works.
-    A group chat shows no working composer ("Sending to groups arrives in a
-    later version.").
+    A group chat shows "Loading group…" until its state is fetched, then the
+    composer (or, when sending is not allowed, the fixed line in its place,
+    e.g. "Only admins can send messages."); a message some members did not
+    get shows "Not delivered to N" with a Retry.
 
 (The old passphrase and Argon2id checks are gone: there is no passphrase and
 no local store.)

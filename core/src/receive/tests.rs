@@ -344,6 +344,7 @@ fn text_message_creates_conversation_and_message() {
             attachments: vec![],
             expires_in_ms: None,
             expires_at: None,
+            not_delivered: vec![],
         };
         assert_eq!(m[0], MessageView::from(&expected));
         let conv = Conversation {
@@ -355,6 +356,7 @@ fn text_message_creates_conversation_and_message() {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         // Stored with the id as fallback title; shown as the shortened id.
         let mut shown = conv.clone();
@@ -469,6 +471,7 @@ fn sync_sent_is_stored_outgoing() {
             attachments: vec![],
             expires_in_ms: None,
             expires_at: None,
+            not_delivered: vec![],
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         let conv = us.conversation(&bob).await.unwrap();
@@ -1122,7 +1125,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
         assert_eq!(up[0].status, MessageStatus::Delivered);
         assert!(up[0].attachments.is_empty());
 
-        // Rewritten as the current MessageRecord::V2 (M1 fields kept,
+        // Rewritten as the current MessageRecord::V3 (M1 fields kept,
         // received_ts = ts, no timers).
         let raw = us
             .store
@@ -1130,11 +1133,12 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(raw[0], 2, "V2 tag");
-        let crate::model::MessageRecord::V2(m) = crate::model::MessageRecord::decode(&raw).unwrap()
+        assert_eq!(raw[0], 3, "V3 tag");
+        let crate::model::MessageRecord::V3(m) = crate::model::MessageRecord::decode(&raw).unwrap()
         else {
-            panic!("rewritten as V2");
+            panic!("rewritten as V3");
         };
+        assert!(m.not_delivered.is_empty());
         assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
         assert_eq!(
             (m.ts, m.received_ts, m.status, m.outgoing),
@@ -1152,6 +1156,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
                 auto_keep: false,
                 expire_timer_s: None,
                 expire_timer_version: 0,
+                send_state: None,
             })
         );
     });
@@ -1174,6 +1179,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         put_conversation(&us.store, &conv).await.unwrap();
         let ts: Vec<u64> = (0..150).map(|i| T0 + i).collect();
@@ -1190,6 +1196,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 attachments: vec![],
                 expires_in_ms: None,
                 expires_at: None,
+                not_delivered: vec![],
             };
             put_message(&us.store, &m).await.unwrap();
             us.store.put("msgidx", &m.id, &b.aci()).await.unwrap();
@@ -1338,6 +1345,7 @@ fn attachment_only_message_is_stored() {
             attachments: vec![stored_ref(1)],
             expires_in_ms: None,
             expires_at: None,
+            not_delivered: vec![],
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&a.aci()).await, vec![expected]);
@@ -1569,6 +1577,7 @@ fn sent_sync_keeps_attachments() {
             attachments: vec![stored_ref(4)],
             expires_in_ms: None,
             expires_at: None,
+            not_delivered: vec![],
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&bob).await, vec![expected]);
@@ -2104,6 +2113,7 @@ fn conversation_title_computed_from_contact_record() {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         put_conversation(&store, &conv).await.unwrap();
         let raw = |store: Rc<EncryptedStore<MemoryBackend>>, id: String| async move {
@@ -2157,12 +2167,14 @@ fn conversation_title_computed_from_contact_record() {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         put_conversation(&store, &group).await.unwrap();
         let before = raw(store.clone(), gid.clone()).await;
         let info = GroupInfo {
             title: Some("Book club".into()),
             master_key: mk,
+            state: None,
         };
         put_group(&store, &info).await.unwrap();
         assert_eq!(get_group(&store, &gid).await.unwrap(), Some(info));
@@ -2235,6 +2247,7 @@ fn bad_name_records_fall_back_and_never_block() {
                 auto_keep: false,
                 expire_timer_s: None,
                 expire_timer_version: 0,
+                send_state: None,
             },
         )
         .await
@@ -2247,9 +2260,10 @@ fn bad_name_records_fall_back_and_never_block() {
         let g = GroupInfo {
             title: Some("Team".into()),
             master_key: [0x42; 32],
+            state: None,
         };
         let mut gtag2 = crate::model::encode_group(&g).unwrap().to_vec();
-        gtag2[0] = 2;
+        gtag2[0] = 3;
         let bad: [(Vec<u8>, Vec<u8>); 2] = [(vec![0xff; 40], vec![0xff; 40]), (tag2, gtag2)];
         for (i, (contact, group)) in bad.into_iter().enumerate() {
             us.store
@@ -2335,6 +2349,7 @@ fn name_lookup_io_errors_surface() {
                 auto_keep: false,
                 expire_timer_s: None,
                 expire_timer_version: 0,
+                send_state: None,
             },
         )
         .await
@@ -2355,6 +2370,7 @@ fn name_lookup_io_errors_surface() {
             &GroupInfo {
                 title: Some("Team".into()),
                 master_key: [0x42; 32],
+                state: None,
             },
         )
         .await
@@ -2368,6 +2384,7 @@ fn name_lookup_io_errors_surface() {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         assert!(matches!(
             titled(&store, g).await,
@@ -2470,6 +2487,7 @@ fn name_records_are_bounded_when_stored() {
         let g = GroupInfo {
             title: Some(long),
             master_key: [9; 32],
+            state: None,
         };
         put_group(&store, &g).await.unwrap();
         let got = get_group(&store, &group_conversation_id(&[9; 32]))
@@ -3198,4 +3216,462 @@ fn group_timer_not_adopted_from_messages() {
             .unwrap();
         assert!(us.conversation(&other).await.is_none());
     });
+}
+
+#[test]
+fn put_group_preserves_fetched_state() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let key = [0x31; 32];
+        let gid = group_conversation_id(&key);
+        let fetched = GroupInfo {
+            title: None,
+            master_key: key,
+            state: Some(crate::testutil::sample_group_state()),
+        };
+        put_group(&store, &fetched).await.unwrap();
+        // A write without state (the archive, a received message) keeps it.
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Archive title".into()),
+                master_key: key,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        let got = get_group(&store, &gid).await.unwrap().unwrap();
+        assert_eq!(got.title.as_deref(), Some("Archive title"));
+        assert_eq!(got.state, fetched.state);
+        // A write with state replaces it.
+        let mut newer = crate::testutil::sample_group_state();
+        newer.revision = 9;
+        put_group(
+            &store,
+            &GroupInfo {
+                title: None,
+                master_key: key,
+                state: Some(newer.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        let got = get_group(&store, &gid).await.unwrap().unwrap();
+        assert_eq!(got.state, Some(newer));
+        assert_eq!(got.title, None);
+    });
+}
+
+#[test]
+fn server_title_wins() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let key = [0x32; 32];
+        let gid = group_conversation_id(&key);
+        put_conversation(
+            &store,
+            &Conversation {
+                id: gid.clone(),
+                kind: ConversationKind::Group,
+                title: "Stored".into(),
+                last_ts: 1,
+                unread: 0,
+                auto_keep: false,
+                expire_timer_s: None,
+                expire_timer_version: 0,
+                send_state: None,
+            },
+        )
+        .await
+        .unwrap();
+        let title = |store: Rc<EncryptedStore<MemoryBackend>>| async move {
+            list_titled_conversations(&store).await.unwrap()[0]
+                .title
+                .clone()
+        };
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Archive".into()),
+                master_key: key,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(title(store.clone()).await, "Archive");
+        // Fetched with a server title: it wins.
+        let mut state = crate::testutil::sample_group_state();
+        state.server_title = Some("Server".into());
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Archive".into()),
+                master_key: key,
+                state: Some(state.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(title(store.clone()).await, "Server");
+        // A later archive title does not replace it.
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Sync".into()),
+                master_key: key,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(title(store.clone()).await, "Server");
+        // Fetched without a server title: the archive title stays.
+        state.server_title = None;
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Archive".into()),
+                master_key: key,
+                state: Some(state),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(title(store.clone()).await, "Archive");
+    });
+}
+
+/// `c` as a message of the group with `key` at `revision`.
+fn in_group(mut c: sp::Content, key: [u8; 32], revision: u32) -> sp::Content {
+    if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+        dm.group_v2 = Some(sp::GroupContextV2 {
+            master_key: Some(key.to_vec()),
+            revision: Some(revision),
+            group_change: None,
+        });
+    }
+    c
+}
+
+#[test]
+fn revision_bump_scheduled_after_commit() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let key = [0x33; 32];
+        let gid = group_conversation_id(&key);
+        assert!(rx.take_revisions_seen().is_empty());
+
+        // An unknown group: its record is created (key only) and the
+        // revision noted; nothing is fetched inside `handle`.
+        rx.handle(
+            &send(&a, &us, &in_group(text("a", T0), key, 3), T0).await,
+            T0,
+        )
+        .await
+        .unwrap();
+        let g = get_group(&us.store, &gid).await.unwrap().unwrap();
+        assert_eq!((g.title.as_deref(), g.state.is_none()), (None, true));
+        assert_eq!(g.master_key, key);
+        assert_eq!(rx.take_revisions_seen(), vec![(gid.clone(), 3)]);
+        // Drained.
+        assert!(rx.take_revisions_seen().is_empty());
+
+        // With fetched state at revision 7: lower or equal revisions are
+        // not noted, a higher one is (once per conversation, the highest).
+        let mut state = crate::testutil::sample_group_state();
+        state.revision = 7;
+        put_group(
+            &us.store,
+            &GroupInfo {
+                title: Some("Kept".into()),
+                master_key: key,
+                state: Some(state.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        for (i, rev) in [5u32, 7].into_iter().enumerate() {
+            let t = T0 + 1 + i as u64;
+            rx.handle(
+                &send(&a, &us, &in_group(text("b", t), key, rev), t).await,
+                t,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(rx.take_revisions_seen().is_empty());
+        for (i, rev) in [8u32, 9, 8].into_iter().enumerate() {
+            let t = T0 + 10 + i as u64;
+            rx.handle(
+                &send(&a, &us, &in_group(text("c", t), key, rev), t).await,
+                t,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(rx.take_revisions_seen(), vec![(gid.clone(), 9)]);
+        // The stored record (title, state) is untouched by receiving.
+        let g = get_group(&us.store, &gid).await.unwrap().unwrap();
+        assert_eq!(g.title.as_deref(), Some("Kept"));
+        assert_eq!(g.state, Some(state));
+
+        // Group changes without a body (timer updates) count too.
+        let t = T0 + 20;
+        rx.handle(
+            &send(&a, &us, &in_group(timer_update(t, 60), key, 12), t).await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.take_revisions_seen(), vec![(gid, 12)]);
+    });
+}
+
+#[test]
+fn dropped_group_message_notes_nothing() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let key = [0x34; 32];
+        let gid = group_conversation_id(&key);
+        // A timer update whose timestamps do not match is dropped: no
+        // record, no revision note.
+        let t = T0 + 5;
+        rx.handle(
+            &send(&a, &us, &in_group(timer_update(t + 1, 60), key, 3), t).await,
+            t,
+        )
+        .await
+        .unwrap();
+        assert!(get_group(&us.store, &gid).await.unwrap().is_none());
+        assert!(rx.take_revisions_seen().is_empty());
+        // A redelivered (duplicate) message notes nothing either.
+        let t = T0 + 6;
+        let env = send(&a, &us, &in_group(text("x", t), key, 4), t).await;
+        rx.handle(&env, t).await.unwrap();
+        assert_eq!(rx.take_revisions_seen(), vec![(gid.clone(), 4)]);
+        rx.handle(&env, t).await.unwrap();
+        assert!(rx.take_revisions_seen().is_empty());
+    });
+}
+
+/// `c` (a data message) carrying `key` as its `profileKey`.
+fn with_profile_key(mut c: sp::Content, key: &[u8]) -> sp::Content {
+    if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+        dm.profile_key = Some(key.to_vec());
+    }
+    c
+}
+
+async fn stored_profile_key(us: &Us, aci: &str) -> Option<[u8; 32]> {
+    get_contact(&us.store, aci)
+        .await
+        .unwrap()
+        .and_then(|c| c.profile_key)
+}
+
+#[test]
+fn profile_key_learned_from_data_message() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut names = ContactNames::default();
+        names.nickname_given = Some("Nick".into());
+        put_contact(&us.store, &a.aci(), &names).await.unwrap();
+
+        // 1:1.
+        let c = with_profile_key(text("hi", T0), &[7; 32]);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        assert_eq!(added(&ev).len(), 1, "message still stored");
+        let stored = get_contact(&us.store, &a.aci()).await.unwrap().unwrap();
+        assert_eq!(stored.profile_key, Some([7; 32]));
+        assert_eq!(stored.nickname_given.as_deref(), Some("Nick"), "names kept");
+
+        // Group: a rotated key replaces the stored one.
+        let c = with_profile_key(in_group(text("g", T0 + 1), [9; 32], 1), &[8; 32]);
+        let ev = rx
+            .handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(added(&ev).len(), 1);
+        assert_eq!(stored_profile_key(&us, &a.aci()).await, Some([8; 32]));
+
+        // A profile key update (no body) from a contact without a record.
+        let b = peer_with(
+            random_aci().service_id_string(),
+            1,
+            IdentityKeyPair::generate(&mut SystemRng),
+        )
+        .await;
+        establish(&b, &us, 1).await;
+        let c = with_profile_key(data(None, T0 + 2, vec![]), &[6; 32]);
+        rx.handle(&send(&b, &us, &c, T0 + 2).await, T0 + 2)
+            .await
+            .unwrap();
+        assert_eq!(stored_profile_key(&us, &b.aci()).await, Some([6; 32]));
+    });
+}
+
+#[test]
+fn profile_key_learned_from_sealed_sender() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let cert = certs(&us.root, &a, T0 + 1_000_000);
+        let c = with_profile_key(text("sealed", T0), &[5; 32]);
+        let ct = sealed(&a, &us, &cert, &c).await;
+        let ty = sp::envelope::Type::UnidentifiedSender as i32;
+        let ev = rx
+            .handle(&envelope(None, &us, ty, ct, T0), T0)
+            .await
+            .unwrap();
+        assert_eq!(added(&ev).len(), 1);
+        assert_eq!(stored_profile_key(&us, &a.aci()).await, Some([5; 32]));
+    });
+}
+
+#[test]
+fn profile_key_wrong_length_ignored_message_kept() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        for (i, len) in [0usize, 16, 31, 33, 64].into_iter().enumerate() {
+            let ts = T0 + i as u64;
+            let c = with_profile_key(text("hi", ts), &vec![7; len]);
+            let ev = rx.handle(&send(&a, &us, &c, ts).await, ts).await.unwrap();
+            assert_eq!(added(&ev).len(), 1, "message kept ({len} bytes)");
+            assert!(
+                !ev.iter()
+                    .any(|e| matches!(e, Event::DecryptionError { .. })),
+                "no error ({len} bytes)"
+            );
+            assert!(
+                get_contact(&us.store, &a.aci()).await.unwrap().is_none(),
+                "nothing written ({len} bytes)"
+            );
+        }
+        assert_eq!(us.messages(&a.aci()).await.len(), 5);
+
+        // A stored key is not touched by a malformed one.
+        let mut names = ContactNames::default();
+        names.profile_key = Some([1; 32]);
+        put_contact(&us.store, &a.aci(), &names).await.unwrap();
+        let c = with_profile_key(text("x", T0 + 10), &[2; 31]);
+        rx.handle(&send(&a, &us, &c, T0 + 10).await, T0 + 10)
+            .await
+            .unwrap();
+        assert_eq!(stored_profile_key(&us, &a.aci()).await, Some([1; 32]));
+    });
+}
+
+#[test]
+fn profile_key_only_for_sender() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let mut names = ContactNames::default();
+        names.profile_key = Some([1; 32]);
+        put_contact(&us.store, &bob, &names).await.unwrap();
+
+        // From Alice, in a 1:1 and a group: only Alice's record changes.
+        let c = with_profile_key(text("hi", T0), &[7; 32]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let c = with_profile_key(in_group(text("g", T0 + 1), [9; 32], 1), &[8; 32]);
+        rx.handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(stored_profile_key(&us, &bob).await, Some([1; 32]));
+        assert_eq!(stored_profile_key(&us, &a.aci()).await, Some([8; 32]));
+
+        // Our own key (from our phone: a data message, and a sent transcript
+        // to Bob) is never stored, for us or for the transcript's recipient.
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let c = with_profile_key(text("self", T0 + 2), &[3; 32]);
+        rx.handle(&send(&ph, &us, &c, T0 + 2).await, T0 + 2)
+            .await
+            .unwrap();
+        let c = sent_to(
+            &bob,
+            T0 + 3,
+            with_profile_key(text("to bob", T0 + 3), &[3; 32]),
+        );
+        let ev = rx
+            .handle(&send(&ph, &us, &c, T0 + 3).await, T0 + 3)
+            .await
+            .unwrap();
+        assert_eq!(added(&ev).len(), 1, "transcript still stored");
+        assert!(
+            get_contact(&us.store, &us.aci_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(stored_profile_key(&us, &bob).await, Some([1; 32]));
+        assert_eq!(stored_profile_key(&us, &a.aci()).await, Some([8; 32]));
+    });
+}
+
+#[test]
+fn unchanged_profile_key_no_write() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut names = ContactNames::default();
+        names.system_given = Some("Al".into());
+        names.profile_key = Some([7; 32]);
+        put_contact(&us.store, &a.aci(), &names).await.unwrap();
+        let pk = us.store.physical_key_for_test("contact", &a.aci());
+        let raw = || async { us.backend.get(&pk).await.unwrap().unwrap() };
+        let before = raw().await;
+
+        let c = with_profile_key(text("hi", T0), &[7; 32]);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        assert_eq!(added(&ev).len(), 1);
+        assert_eq!(raw().await, before, "same key: no write");
+
+        let c = with_profile_key(text("hi", T0 + 1), &[4; 32]);
+        rx.handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_ne!(raw().await, before, "new key: written");
+        let stored = get_contact(&us.store, &a.aci()).await.unwrap().unwrap();
+        assert_eq!(stored.profile_key, Some([4; 32]));
+        assert_eq!(stored.system_given.as_deref(), Some("Al"));
+    });
+}
+
+#[test]
+fn profile_key_is_taken_into_zeroizing() {
+    fn zeroizing(_: &zeroize::Zeroizing<Vec<u8>>) {}
+    let mut dm = sp::DataMessage {
+        profile_key: Some(vec![3; 32]),
+        ..Default::default()
+    };
+    let key = take_profile_key(&mut dm).unwrap();
+    zeroizing(&key);
+    assert_eq!(&key[..], &[3; 32]);
+    assert!(
+        dm.profile_key.is_none(),
+        "no plain copy left in the message"
+    );
+    assert!(take_profile_key(&mut dm).is_none());
 }

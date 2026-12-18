@@ -84,7 +84,18 @@ export class Client {
   resetData(confirm: string): Promise<void>;
   conversations(): Promise<string>;
   messages(convId: string, beforeTs: number, limit: number): Promise<string>;
+  /**
+   * Send a text: JSON `{"message","syncOk","persistError","notDelivered"}` (`notDelivered`:
+   * a count for a group, null for a direct chat; no member ids). A group send refused by the
+   * stored group state rejects with an Error whose message is exactly "not-member" |
+   * "admins-only" | "pending" | "ended"; other failures keep their own text.
+   */
   sendText(convId: string, text: string): Promise<string>;
+  /**
+   * Resend group message `messageId` of `convId` to the members it did not reach. Resolves
+   * and rejects like sendText ("nothing to retry" when nothing is left to resend).
+   */
+  retryGroupSend(convId: string, messageId: string): Promise<string>;
   /**
    * Decrypt attachment `index` of message `msgId` (downloaded on demand, cached in memory).
    * `bytes` is a fresh copy owned by the caller. Rejects with an Error whose message is
@@ -109,6 +120,13 @@ export class Client {
    * session. Rejects like keepAttachment ("notFound": no such conversation).
    */
   setAutoKeep(convId: string, on: boolean): Promise<void>;
+  /**
+   * The UI opened group chat `convId`: refresh its group state from the storage service
+   * when missing or stale (one fetch in flight per group). Resolves "fetched" (a
+   * "conversationUpdated" event carries the new title and timer) or "fresh". Rejects with
+   * an Error whose message is a fixed string only (no ids, titles or keys).
+   */
+  refreshGroup(convId: string): Promise<string>;
   /**
    * The media picker's table, as JSON: `{"status":"waitingForServerTime"}` (no fresh Signal
    * server time yet; ask again once connected) or `{"status":"ready","days":[{"daysBack",

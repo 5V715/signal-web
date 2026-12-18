@@ -441,22 +441,141 @@ test("no_passphrase_screen_exists", () => {
   assert.ok(!/passphrase|type="password"|submitPassphrase/i.test(B_SRCDOC()), "no passphrase code in the shipped renderer");
 });
 
-test("group_conversation_has_no_composer_in_m1", () => {
-  const { h, document, click } = renderer();
-  h.apply({ t: "screen", screen: "chats" });
-  h.apply({ t: "conversations", items: [
-    { id: "g:abc", kind: "group", title: "Team", lastTs: 2, unread: 0, autoKeep: false },
+const C3_COPY = {
+  "not-member": "You're not a member of this group.",
+  "admins-only": "Only admins can send messages.",
+  pending: "Accept the invite on your phone to send messages.",
+  ended: "This group has ended.",
+};
+
+function groupChat(sendState) {
+  const r = rendererWithPort();
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [
+    { id: "g:abc", kind: "group", title: "Team", lastTs: 2, unread: 0, autoKeep: false, sendState },
     { id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0, autoKeep: false },
   ] });
-  const rowFor = (title) => elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(title));
-  click(rowFor("Team"));
-  const els = () => elements(document.body);
-  assert.ok(!els().some((e) => e.tagName === "TEXTAREA"), "no composer for a group");
-  assert.ok(!els().some((e) => e.className === "send"), "no send button for a group");
-  assert.ok(document.body.textContent.includes("Sending to groups arrives in a later version"));
-  click(rowFor("Lena"));
-  assert.ok(els().some((e) => e.tagName === "TEXTAREA"), "direct chats keep the composer");
-  assert.ok(!document.body.textContent.includes("Sending to groups arrives in a later version"));
+  r.rowFor = (title) => elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(title));
+  r.click(r.rowFor("Team"));
+  r.els = () => elements(r.document.body);
+  r.hasComposer = () => r.els().some((e) => e.tagName === "TEXTAREA") && r.els().some((e) => e.className === "send");
+  return r;
+}
+
+test("group_composer_only_when_send_state_is_ok", () => {
+  const r = groupChat("ok");
+  assert.ok(r.hasComposer(), "composer for an ok group");
+  const ta = r.els().find((e) => e.tagName === "TEXTAREA");
+  ta.value = "hello team";
+  r.click(r.els().find((e) => e.className === "send"));
+  assert.deepEqual(r.sent.at(-1), { t: "sendText", convId: "g:abc", text: "hello team" });
+  assert.ok(!r.document.body.textContent.includes("Sending to groups arrives in a later version"), "old hint gone");
+});
+
+test("group_composer_states_show_the_exact_copy", () => {
+  for (const [state, copy] of Object.entries({ loading: "Loading group…", unavailable: "Can't load this group", ...C3_COPY })) {
+    const r = groupChat(state);
+    assert.ok(!r.hasComposer(), `no composer while ${state}`);
+    const line = r.document.querySelector(".composer");
+    assert.equal(line.getAttribute("role"), "status");
+    assert.equal(line.querySelector("span").textContent, copy, state);
+    assert.ok(!r.document.body.textContent.includes("Sending to groups arrives in a later version"));
+    const retry = button(r.document, "Retry");
+    if (state === "unavailable") {
+      const before = r.sent.length;
+      r.click(retry);
+      assert.deepEqual(r.sent.slice(before), [{ t: "refreshGroup", convId: "g:abc" }]);
+    } else {
+      assert.equal(retry, undefined, `no Retry while ${state}`);
+    }
+  }
+  // A group without a sendState (never from the worker) counts as loading.
+  const r = groupChat(undefined);
+  assert.ok(!r.hasComposer());
+  assert.match(r.document.querySelector(".composer").textContent, /Loading group…/);
+});
+
+test("group_composer_follows_send_state_updates_and_direct_chats_are_unchanged", () => {
+  const r = groupChat("loading");
+  const conv = (sendState) => ({ t: "conversations", items: [
+    { id: "g:abc", kind: "group", title: "Team", lastTs: 2, unread: 0, autoKeep: false, sendState }] });
+  r.h.apply(conv("ok"));
+  assert.ok(r.hasComposer(), "state arrived: composer");
+  // A draft survives updates that keep the state.
+  const ta = r.els().find((e) => e.tagName === "TEXTAREA");
+  ta.value = "draft";
+  r.h.apply(conv("ok"));
+  assert.equal(r.els().find((e) => e.tagName === "TEXTAREA").value, "draft");
+  r.h.apply(conv("not-member"));
+  assert.ok(!r.hasComposer(), "removed: no composer");
+  assert.match(r.document.body.textContent, /You're not a member of this group\./);
+  r.h.apply(conv("ended"));
+  assert.match(r.document.body.textContent, /This group has ended\./);
+  r.click(r.rowFor("Lena"));
+  assert.ok(r.hasComposer(), "direct chats keep the composer");
+  assert.ok(!r.document.querySelector(".composer.state"));
+});
+
+test("send_refusal_errors_show_the_c3_copy", () => {
+  const r = groupChat("ok");
+  for (const [code, copy] of Object.entries(C3_COPY)) {
+    r.h.apply({ t: "error", where: "send", code, message: "" });
+    const notes = [...r.document.querySelectorAll(".note.err")];
+    assert.equal(notes.at(-1).textContent, "Message not sent: " + copy);
+  }
+});
+
+const ndMsg = (over = {}) => ({ id: "me.5", convId: "g:abc", sender: "me", ts: 5, body: "hi", outgoing: true,
+  status: "sent", attachments: [], notDelivered: 2, notDeliveredNames: ["Bea", "Unknown member"], ...over });
+
+test("not_delivered_status_names_and_retry", () => {
+  const r = groupChat("ok");
+  r.h.apply({ t: "messages", convId: "g:abc", append: false, items: [ndMsg(), ndMsg({ id: "me.6", ts: 6, notDelivered: undefined, notDeliveredNames: undefined })] });
+  const statuses = () => r.els().filter((e) => e.tagName === "BUTTON" && /^Not delivered to /.test(e.textContent));
+  assert.deepEqual(statuses().map((e) => e.textContent), ["Not delivered to 2"], "only the message with failures");
+  assert.equal(statuses()[0].getAttribute("aria-expanded"), "false");
+  assert.ok(!r.document.body.textContent.includes("Bea"), "names only once opened");
+  r.click(statuses()[0]);
+  assert.equal(statuses()[0].getAttribute("aria-expanded"), "true");
+  const names = [...r.document.querySelectorAll(".nd-name")].map((e) => e.textContent);
+  assert.deepEqual(names, ["Bea", "Unknown member"]);
+  r.click(statuses()[0]);
+  assert.equal(r.document.querySelectorAll(".nd-name").length, 0, "closed again");
+
+  const retry = () => button(r.document, "Retry");
+  r.click(retry());
+  assert.deepEqual(r.sent.at(-1), { t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+  assert.equal(retry().disabled, true, "disabled while the retry runs");
+  const n = r.sent.length;
+  r.click(retry());
+  assert.equal(r.sent.length, n, "no second retry while one runs");
+  // Another conversation's answer changes nothing; this one's re-enables it.
+  r.h.apply({ t: "retryDone", convId: "aci:1", messageId: "me.5" });
+  assert.equal(retry().disabled, true);
+  r.h.apply({ t: "retryDone", convId: "g:abc", messageId: "me.5" });
+  assert.equal(retry().disabled, false);
+  // Everybody got it now: the status goes.
+  r.h.apply({ t: "messages", convId: "g:abc", append: true, items: [ndMsg({ notDelivered: undefined, notDeliveredNames: undefined })] });
+  assert.equal(statuses().length, 0);
+  assert.equal(retry(), undefined);
+});
+
+test("not_delivered_names_are_text_and_capped_with_a_count", () => {
+  const r = groupChat("ok");
+  const evil = "<img src=x onerror=alert(1)>";
+  const names = [evil, ...Array.from({ length: 49 }, () => "Unknown member")];
+  r.h.apply({ t: "messages", convId: "g:abc", append: false, items: [ndMsg({ status: "failed", notDelivered: 57, notDeliveredNames: names })] });
+  const status = r.els().find((e) => e.tagName === "BUTTON" && e.textContent === "Not delivered to 57");
+  assert.ok(status);
+  // A bare "Not delivered" is replaced by the count.
+  assert.ok(!/· Not delivered$/.test(r.document.querySelector(".meta").textContent));
+  r.click(status);
+  const items = [...r.document.querySelectorAll(".nd-name")].map((e) => e.textContent);
+  assert.equal(items.length, 51);
+  assert.equal(items[0], evil);
+  assert.equal(items.at(-1), "and 7 more");
+  assert.ok(!r.els().some((e) => e.tagName === "IMG"));
+  assertInert(elements(r.document.querySelector(".not-delivered")), "names");
 });
 
 // ---- attachments (Task 10) -------------------------------------------------
@@ -2041,4 +2160,56 @@ test("media_load_from_the_days_slider_sends_the_remaining_cap", () => {
   o.h.apply(mready(mtable([[1, 10], [1, 20]], 1000)));
   o.click(o.load());
   assert.deepEqual(mediaRequests(o.sent).at(-1), { t: "loadMedia", days: 2, maxBytes: 1000 });
+});
+
+test("opening_a_group_chat_asks_for_a_refresh_once", () => {
+  const r = rendererWithPort();
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [
+    { id: "g:abc", kind: "group", title: "Team", lastTs: 2, unread: 0, autoKeep: false, sendState: "loading" },
+    { id: "aci:1", kind: "direct", title: "Lena", lastTs: 1, unread: 0, autoKeep: false },
+  ] });
+  const rowFor = (title) => elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(title));
+  const refreshes = () => r.sent.filter((a) => a.t === "refreshGroup");
+  click(r.document, rowFor("Team"));
+  assert.deepEqual(r.sent.slice(-2), [{ t: "openConversation", id: "g:abc" }, { t: "refreshGroup", convId: "g:abc" }]);
+  // Re-renders and a click on the open chat send nothing more.
+  r.h.apply({ t: "conversations", items: [{ id: "g:abc", kind: "group", title: "Team (server)", lastTs: 3, unread: 0, autoKeep: false }] });
+  r.h.apply({ t: "messages", convId: "g:abc", append: false, items: [] });
+  click(r.document, rowFor("Team (server)"));
+  assert.equal(refreshes().length, 1);
+  // A direct chat asks for none; opening the group again asks again.
+  click(r.document, rowFor("Lena"));
+  assert.equal(refreshes().length, 1);
+  click(r.document, rowFor("Team (server)"));
+  assert.equal(refreshes().length, 2);
+});
+
+test("send_state_fails_closed_for_an_unknown_conversation", () => {
+  assert.equal(R.sendStateOf(undefined), "loading");
+  assert.equal(R.sendStateOf({ id: "aci:1", kind: "direct", title: "L", lastTs: 1, unread: 0, autoKeep: false }), "ok");
+  assert.equal(R.sendStateOf({ id: "g:a", kind: "group", title: "T", lastTs: 1, unread: 0, autoKeep: false }), "loading");
+  assert.equal(R.sendStateOf({ id: "g:a", kind: "group", title: "T", lastTs: 1, unread: 0, autoKeep: false, sendState: "ended" }), "ended");
+});
+
+test("retry_is_offered_only_while_the_group_may_send", () => {
+  const r = groupChat("ok");
+  const conv = (sendState) => ({ t: "conversations", items: [
+    { id: "g:abc", kind: "group", title: "Team", lastTs: 2, unread: 0, autoKeep: false, sendState }] });
+  r.h.apply({ t: "messages", convId: "g:abc", append: false, items: [ndMsg()] });
+  const retry = () => button(r.document, "Retry");
+  assert.ok(retry(), "Retry while ok");
+  for (const s of ["loading", "not-member", "admins-only", "pending", "ended"]) {
+    r.h.apply(conv(s));
+    assert.equal(retry(), undefined, `no Retry while ${s}`);
+    assert.ok(r.els().some((e) => e.tagName === "BUTTON" && e.textContent === "Not delivered to 2"), "status stays");
+  }
+  r.h.apply(conv("unavailable"));
+  // Only the composer line's Retry (refreshGroup), not the message's.
+  const n = r.sent.length;
+  r.click(retry());
+  assert.deepEqual(r.sent.slice(n), [{ t: "refreshGroup", convId: "g:abc" }]);
+  r.h.apply(conv("ok"));
+  r.click(retry());
+  assert.deepEqual(r.sent.at(-1), { t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
 });

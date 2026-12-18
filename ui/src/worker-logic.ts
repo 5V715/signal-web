@@ -4,7 +4,7 @@
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, parseConversation, parseCoreHistoryImported,
+  LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent,
   type AttachmentCode, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
@@ -19,7 +19,13 @@ export interface CoreClient {
   connect(onEvent: (json: string) => void): Promise<void>;
   conversations(): Promise<string>;
   messages(convId: string, beforeTs: number, limit: number): Promise<string>;
+  /**
+   * JSON `{"message","syncOk","persistError","notDelivered"}`. A group send refused by C3
+   * rejects with exactly "not-member" | "admins-only" | "pending" | "ended".
+   */
   sendText(convId: string, text: string): Promise<string>;
+  /** Resend a group message to the members it did not reach; resolves and rejects like sendText. */
+  retryGroupSend(convId: string, messageId: string): Promise<string>;
   lock(): Promise<void>;
   /** The user saw the same code on the phone; rejects before the code was shown. */
   confirmSas(): Promise<void>;
@@ -37,6 +43,8 @@ export interface CoreClient {
   keepAttachment(msgId: string, index: number): Promise<void>;
   unkeepAttachment(msgId: string, index: number): Promise<void>;
   setAutoKeep(convId: string, on: boolean): Promise<void>;
+  /** Refresh a group's state if stale: "fetched" | "fresh"; rejects with a fixed string. */
+  refreshGroup(convId: string): Promise<string>;
   /** The theme choice: "light" or "dark" ("dark" when none was set; anything else reads as dark). */
   getTheme(): Promise<string>;
   /** Store the theme choice in the vault. */
@@ -191,6 +199,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     const message = errMessage(e);
     post({ t: "error", where, code: "failed", message });
   };
+  /** A failed send or retry: a C3 refusal as its code (the renderer has the text), else as fail. */
+  const failSend = (e: unknown): void => {
+    const m = e instanceof Error ? e.message : undefined;
+    if (m !== undefined && isSendRefusal(m)) post({ t: "error", where: "send", code: m, message: "" });
+    else fail("send", e);
+  };
 
   let client: CoreClient | null = null;
   /** The client between `pair()` and "active": the one a code decision goes to. */
@@ -264,6 +278,39 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let pendingGen = 0;
   let flushQueued = false;
 
+  /**
+   * Group chats as last posted (generation `groupsGen`), and those whose last refresh
+   * failed: a group with no stored state ("loading") shows "unavailable" while its refresh
+   * failed, until the next refresh starts or a state arrives.
+   */
+  let groupConvs = new Map<string, Conversation>();
+  let refreshFailed = new Set<string>();
+  let groupsGen = 0;
+  const groupsOf = (gen: number): void => {
+    if (groupsGen === gen) return;
+    groupsGen = gen;
+    groupConvs = new Map();
+    refreshFailed = new Set();
+  };
+  /** `c` as the renderer sees it (the worker's "unavailable"), remembered if a group. */
+  const shown = (gen: number, c: Conversation): Conversation => {
+    if (c.kind !== "group") return c;
+    groupsOf(gen);
+    if (c.sendState !== "loading" && c.sendState !== "unavailable") refreshFailed.delete(c.id);
+    const out: Conversation = c.sendState === "loading" && refreshFailed.has(c.id) ? { ...c, sendState: "unavailable" } : c;
+    groupConvs.delete(c.id); // re-insert: bounded by the conversations the core has
+    groupConvs.set(c.id, out);
+    return out;
+  };
+  /** Post group `id` again with `sendState` if it is shown waiting for its state. */
+  const repostWaiting = (gen: number, id: string): void => {
+    groupsOf(gen);
+    const c = groupConvs.get(id);
+    if (!c || (c.sendState !== "loading" && c.sendState !== "unavailable")) return;
+    const next = shown(gen, { ...c, sendState: "loading" });
+    if (next.sendState !== c.sendState) queueConversation(gen, next);
+  };
+
   const flushConversations = (): void => {
     if (pendingConvs.size === 0) return;
     const items = [...pendingConvs.values()];
@@ -293,7 +340,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (!e || typeof e !== "object") return;
     if (e.type === "conversationUpdated") {
       const c = toConversation(e.conversation);
-      if (c) queueConversation(gen, c);
+      if (c) queueConversation(gen, shown(gen, c));
       return;
     }
     // Any other event (historyImported ends an import batch) posts the pending updates.
@@ -403,7 +450,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   async function loadConversations(c: CoreClient, gen: number): Promise<void> {
     const raw = parseJson(await c.conversations());
     if (gen !== generation || !Array.isArray(raw)) return;
-    const items = raw.map(toConversation).filter((x): x is Conversation => x !== null);
+    const items = raw.map(toConversation).filter((x): x is Conversation => x !== null).map((c) => shown(gen, c));
     for (let i = 0; i < items.length; i += LIMITS.conversations) {
       post({ t: "conversations", items: items.slice(i, i + LIMITS.conversations) });
     }
@@ -630,8 +677,30 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
             fail("send", "sent, but could not be saved locally: " + out.persistError);
           }
         } catch (e) {
-          if (gen === generation) fail("send", e);
+          if (gen === generation) failSend(e);
         }
+        return;
+      }
+      case "retryGroupSend": {
+        const c = client;
+        const done = { t: "retryDone", convId: cmd.convId, messageId: cmd.messageId } as const;
+        // No session: answer anyway, so the Retry button comes back.
+        if (!c) { post(done); return; }
+        const gen = generation;
+        try {
+          const out = parseJson(await c.retryGroupSend(cmd.convId, cmd.messageId)) as
+            { message?: unknown; persistError?: unknown } | null;
+          if (gen !== generation) return;
+          const m = out ? toMessage(out.message) : null;
+          if (m && m.convId === cmd.convId) post({ t: "messages", convId: m.convId, items: [m], append: false });
+          if (out && typeof out.persistError === "string" && out.persistError) {
+            fail("send", "sent, but could not be saved locally: " + out.persistError);
+          }
+        } catch (e) {
+          if (gen !== generation) return;
+          failSend(e);
+        }
+        post(done);
         return;
       }
       case "openAttachment": {
@@ -712,6 +781,24 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (!c) return;
         // Best effort: the next open or message tries again.
         await c.markConversationRead(cmd.convId).catch(() => {});
+        return;
+      }
+      case "refreshGroup": {
+        const c = client;
+        if (!c) return;
+        // A fetched state arrives as "conversationUpdated". A failure (no server time
+        // yet, offline) shows a group without a stored state as "unavailable" (with a
+        // Retry); the next open, message or send tries again too.
+        const gen = generation;
+        groupsOf(gen);
+        refreshFailed.delete(cmd.convId);
+        repostWaiting(gen, cmd.convId); // "Loading group…" while it runs
+        let ok = true;
+        await c.refreshGroup(cmd.convId).catch(() => { ok = false; });
+        if (ok || gen !== generation) return;
+        refreshFailed.add(cmd.convId);
+        const cur = groupConvs.get(cmd.convId);
+        if (cur?.sendState === "loading") queueConversation(gen, shown(gen, cur));
         return;
       }
       case "cancelAttachment": {
