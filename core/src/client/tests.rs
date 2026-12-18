@@ -7686,7 +7686,8 @@ fn failed_send_emits_its_record_and_notes_a_failed_commit() {
         "{ev:?}"
     );
 
-    // The commit fails: the error says so, no event claims a stored record.
+    // The commit fails: the "Not sent" record is not durable, so nothing
+    // is uploaded (C1); the error says so, no event claims a stored record.
     e.backend.fail_flush.set(true);
     let before = events.borrow().len();
     let err = pool
@@ -7696,7 +7697,7 @@ fn failed_send_emits_its_record_and_notes_a_failed_commit() {
             None,
             None,
             |_| {},
-            || true,
+            || false,
         ))
         .unwrap_err();
     assert!(
@@ -7705,11 +7706,12 @@ fn failed_send_emits_its_record_and_notes_a_failed_commit() {
         "{err}"
     );
     assert_eq!(
-        send_error_code(&err),
-        Some("cancelled"),
-        "the code survives the note"
+        attachment_send_error_text(&err),
+        "send failed; the failed message could not be saved"
     );
     assert_eq!(events.borrow().len(), before);
+    assert!(e.world.upload_log.borrow().is_empty(), "uploaded");
+    assert!(e.world.uploaded.borrow().is_empty(), "uploaded");
     e.backend.fail_flush.set(false);
 }
 
@@ -8084,4 +8086,215 @@ fn a_later_kept_copy_clears_not_kept() {
     let flushes = e.backend.flushes.get();
     pool.run_until(client.keep_attachment(&id, 0)).unwrap();
     assert_eq!(e.backend.flushes.get(), flushes);
+}
+
+// ---- Lock during an attachment upload (spec C1) ----
+
+/// Chat sends of messages (to anybody, sync transcripts included).
+fn message_puts(w: &World) -> usize {
+    w.requests
+        .borrow()
+        .iter()
+        .filter(|r| r.0 == "PUT" && r.1.starts_with("/v1/messages/"))
+        .count()
+}
+
+/// Drive `fut` until `flag` is set (by its progress callback), leaving it
+/// pending.
+fn run_until_flag<F: std::future::Future + Unpin>(
+    pool: &mut LocalPool,
+    fut: &mut F,
+    flag: &Cell<bool>,
+) {
+    pool.run_until(futures::future::poll_fn(|cx| {
+        if std::pin::Pin::new(&mut *fut).poll(cx).is_ready() {
+            panic!("finished before the flag was set");
+        }
+        if flag.get() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }));
+}
+
+#[test]
+fn lock_mid_upload_aborts_and_leaves_not_sent() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let puts_before = message_puts(&e.world);
+    let progressed = Cell::new(false);
+    // The placeholder was committed before the first byte went out: the
+    // last store operation then was a commit.
+    let committed_first = Cell::new(None);
+    let fut = client.send_attachment_json(
+        &me,
+        outgoing(png_file(700, 21)),
+        Some("pending"),
+        None,
+        |_, _| {
+            if !progressed.get() {
+                let ops = e.backend.ops.borrow();
+                committed_first.set(Some(ops.last().is_some_and(|o| o.0 == "flush")));
+            }
+            progressed.set(true);
+        },
+    );
+    let mut fut = Box::pin(fut);
+    run_until_flag(&mut pool, &mut fut, &progressed);
+    assert_eq!(
+        committed_first.get(),
+        Some(true),
+        "placeholder committed before the upload"
+    );
+    // ... and it is the message, "Not sent", while the upload runs.
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    assert_eq!(msgs.as_array().unwrap().len(), 1, "{msgs:?}");
+    assert_eq!(msgs[0]["status"], "failed");
+
+    let ops_at_lock = e.backend.ops.borrow().len();
+    // (The request in flight was written before the lock; the server may
+    // log it later.) No new connection after the lock.
+    let opens_at_lock = e.world.opens.borrow().len();
+    pool.run_until(client.lock());
+    let err = pool.run_until(fut).unwrap_err();
+    assert_eq!(send_error_code(&err), Some("cancelled"), "{err:?}");
+    // Nothing sent and nothing more uploaded or written after the lock.
+    assert_eq!(message_puts(&e.world), puts_before, "a message went out");
+    assert!(
+        !e.world.opens.borrow()[opens_at_lock..]
+            .iter()
+            .any(|(h, _)| h.starts_with("cdn")),
+        "a CDN connection after the lock"
+    );
+    assert!(
+        !e.backend.ops.borrow()[ops_at_lock..]
+            .iter()
+            .any(|o| o.0 == "put" || o.0 == "delete"),
+        "written after the lock"
+    );
+
+    // Re-opened: the message is there, "Not sent", with a placeholder.
+    let again = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    again.set_test_roots(e.roots());
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(again.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    let msgs = msgs.as_array().unwrap();
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert_eq!(msgs[0]["status"], "failed");
+    assert_eq!(msgs[0]["body"], "pending");
+    assert_eq!(msgs[0]["attachments"][0]["contentType"], "image/png");
+    assert_eq!(msgs[0]["attachments"][0]["kept"], false);
+    let store = again.store().unwrap();
+    let id = msgs[0]["id"].as_str().unwrap().to_owned();
+    let m = pool
+        .run_until(crate::receive::get_message(&store, &me, &id))
+        .unwrap()
+        .unwrap();
+    assert!(m.attachments[0].is_unavailable());
+    assert_eq!(m.attachments[0].key, [0; 64]);
+
+    // It can be sent again from the same file (same id and timestamp).
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *e.world.pushes.borrow_mut() = Some(push_rx);
+    let (sink, _) = events_sink();
+    let _done = spawn_run(&pool, again.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let json = pool
+        .run_until(again.send_attachment_json(
+            &me,
+            outgoing(png_file(700, 21)),
+            Some("pending"),
+            Some(&id),
+            |_, _| {},
+        ))
+        .unwrap();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["message"]["id"], id.as_str());
+    assert_eq!(v["message"]["status"], "sent");
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(again.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    assert_eq!(msgs.as_array().unwrap().len(), 1);
+    drop(push_tx);
+}
+
+#[test]
+fn a_session_ended_during_the_upload_sends_nothing() {
+    // Through `send_attachment` (no upload slot): the session check after
+    // the upload stops the send all the same.
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let puts_before = message_puts(&e.world);
+    let progressed = Cell::new(false);
+    let fut = client.send_attachment(
+        &me,
+        outgoing(png_file(700, 22)),
+        None,
+        None,
+        |_| progressed.set(true),
+        || false,
+    );
+    let mut fut = Box::pin(fut);
+    run_until_flag(&mut pool, &mut fut, &progressed);
+    pool.run_until(client.lock());
+    let err = pool.run_until(fut).unwrap_err();
+    assert_eq!(send_error_code(&err), Some("cancelled"), "{err:?}");
+    assert_eq!(message_puts(&e.world), puts_before);
+}
+
+#[test]
+fn a_sent_attachment_replaces_its_placeholder() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let before = events.borrow().len();
+    let out = pool
+        .run_until(client.send_attachment(
+            &me,
+            outgoing(png_file(400, 23)),
+            None,
+            None,
+            |_| {},
+            || false,
+        ))
+        .unwrap();
+    assert_eq!(out.message.status, MessageStatus::Sent);
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    let msgs = msgs.as_array().unwrap();
+    assert_eq!(msgs.len(), 1, "one message, not two");
+    assert_eq!(msgs[0]["id"], out.message.id.as_str());
+    assert_eq!(msgs[0]["status"], "sent");
+    // The UI hears of it once, as sent: never as a failed placeholder.
+    let ev: Vec<Value> = events.borrow()[before..].to_vec();
+    let added: Vec<&Value> = ev.iter().filter(|e| e["type"] == "messageAdded").collect();
+    assert_eq!(added.len(), 1, "{ev:?}");
+    assert_eq!(added[0]["message"]["status"], "sent");
+    assert!(
+        !ev.iter().any(|e| e["message"]["status"] == "failed"),
+        "{ev:?}"
+    );
+    assert!(ev.iter().any(|e| e["type"] == "conversationUpdated"));
+}
+
+#[test]
+fn lock_cancels_every_running_upload() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let a = client.take_upload_slot_for_test(&me).unwrap();
+    let b = client.take_upload_slot_for_test("g:0011").unwrap();
+    assert!(!a.cancelled.get() && !b.cancelled.get());
+    pool.run_until(client.lock());
+    assert!(a.cancelled.get() && b.cancelled.get());
 }

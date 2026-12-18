@@ -29,15 +29,23 @@
 //!    sender key, multi-recipient, per-member fallback, always sealed). The
 //!    sync transcript carries the same `DataMessage`, so the same pointer.
 //!
-//! A failure or cancel after the checks and before the send (form, upload,
-//! cancel), and a send refused before it stored anything (an identity
-//! change, a group refusal that came with the refresh), stores the message
-//! `Failed` with a placeholder attachment (type, size, name, no key, no CDN
-//! locator: it opens as unavailable) and returns the error with its UI
+//! **Pending record** (C1): after the checks and before the encryption,
+//! the message is stored `Failed` with a placeholder attachment (type,
+//! size, name, no key, no CDN locator: it opens as unavailable) and
+//! committed; a failed commit stops the send before any upload. Its UI
+//! events are held back. So a lock, reload or crash during the upload
+//! leaves the message "Not sent" (the bytes are gone then). The send
+//! replaces that record (same id and timestamp), and the UI hears of the
+//! message once, in its final state. A failure or cancel before the send
+//! (form, upload, cancel, or the client's lock: see
+//! [`crate::client::Client::send_attachment`]), and a send refused before
+//! it stored anything (an identity change, a group refusal that came with
+//! the refresh), leaves the pending record and returns the error with its
 //! events; nothing is sent. A second retry of a message while one runs is
-//! refused with `retry in progress` before any upload. A failed send stores it `Failed` as the text
-//! paths do. No plaintext is ever stored here (C1): the caller keeps its
-//! own copy after a successful send ([`AttachmentSend::uploaded`]).
+//! refused with `retry in progress` before any upload. A failed send
+//! stores it `Failed` as the text paths do. No plaintext is ever stored
+//! here (C1): the caller keeps its own copy after a successful send
+//! ([`AttachmentSend::uploaded`]).
 //!
 //! **Retry** (`retry_of`): a stored outgoing message of ours in that
 //! conversation. A group message whose pointer was uploaded goes through
@@ -287,6 +295,42 @@ fn placeholder(meta: &Meta) -> AttachmentRef {
     }
 }
 
+/// The UI events of a send that replaced its pending `Failed` record `id`
+/// (whose events, `pending`, were held back): `pending` with its message
+/// event (`MessageAdded` for a new message, `MessageUpdated` for a retry)
+/// carrying the message as the send stored it, then the send's other
+/// events. The UI hears of the message once, in its final state. If the
+/// send stored nothing, `pending` as it was (the record is durable).
+fn merge_events(pending: Vec<Event>, sent: Vec<Event>, id: &str) -> Vec<Event> {
+    let is_ours = |m: &crate::model::MessageView| m.id == id;
+    let mut last = None;
+    let mut rest = Vec::with_capacity(sent.len());
+    for e in sent {
+        match e {
+            Event::MessageAdded { message } | Event::MessageUpdated { message }
+                if is_ours(&message) =>
+            {
+                last = Some(message);
+            }
+            other => rest.push(other),
+        }
+    }
+    let mut out: Vec<Event> = pending
+        .into_iter()
+        .map(|e| match (e, &last) {
+            (Event::MessageAdded { message }, Some(m)) if is_ours(&message) => {
+                Event::MessageAdded { message: m.clone() }
+            }
+            (Event::MessageUpdated { message }, Some(m)) if is_ours(&message) => {
+                Event::MessageUpdated { message: m.clone() }
+            }
+            (e, _) => e,
+        })
+        .collect();
+    out.extend(rest);
+    out
+}
+
 /// The checked, sniffed facts of the file being sent.
 struct Meta {
     size: u32,
@@ -379,15 +423,21 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             height: if visual { att.height } else { 0 },
         };
 
+        // C1: the message is "Not sent" in the vault before a byte goes
+        // out, so that a lock, reload or crash during the upload leaves it
+        // that way (the bytes are gone then). The send replaces it.
+        let (pending, pending_events) = self
+            .store_failed(&conv, caption, &meta, retry.as_ref(), (up.now_ms)())
+            .await?;
+        if let Err(e) = self.receiver.commit().await {
+            // Not durable: nothing is uploaded (the caller commits again).
+            return Err(SendFailure::recorded(e, Ok(pending_events)));
+        }
+
         let uploaded = self.encrypt_and_upload(&att.bytes, up).await;
         let (key, digest, mut form) = match uploaded {
             Ok(u) => u,
-            Err(e) => {
-                let stored = self
-                    .store_failed(&conv, caption, &meta, retry.as_ref(), (up.now_ms)())
-                    .await;
-                return Err(SendFailure::recorded(e, stored));
-            }
+            Err(e) => return Err(SendFailure::recorded(e, Ok(pending_events))),
         };
         let now_ms = (up.now_ms)();
         let mut pointer = sp::AttachmentPointer {
@@ -412,30 +462,33 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         let stored = crate::receive::attachment_ref(&pointer);
         wipe_pointer(&mut pointer);
         let stored = stored.ok_or_else(|| perr("attachment pointer rejected"))?;
+        // Sent as a resend of the pending record: same id and timestamp,
+        // replacing it.
         let sent = if is_group {
-            self.send_group_message(&conv, caption, vec![stored], now_ms, retry.as_ref())
+            self.send_group_message(&conv, caption, vec![stored], now_ms, Some(&pending))
                 .await
                 .map(Into::into)
         } else {
-            self.send_direct(&conv, caption, vec![stored], now_ms, retry.as_ref())
+            self.send_direct(&conv, caption, vec![stored], now_ms, Some(&pending))
                 .await
         };
         match sent {
-            Ok(outcome) => Ok(AttachmentSend {
-                outcome,
-                uploaded: true,
-            }),
-            Err(f) if f.recorded => Err(f),
-            // Refused or failed before anything was stored (an identity
-            // change, a group refusal that came with the refresh): stored
-            // `Failed` with the placeholder (no key, no locator), so the
-            // user can retry with the same file.
-            Err(f) => {
-                let stored = self
-                    .store_failed(&conv, caption, &meta, retry.as_ref(), (up.now_ms)())
-                    .await;
-                Err(SendFailure::recorded(f.error, stored))
+            Ok(mut outcome) => {
+                outcome.events = merge_events(pending_events, outcome.events, &pending.id);
+                Ok(AttachmentSend {
+                    outcome,
+                    uploaded: true,
+                })
             }
+            Err(mut f) if f.recorded => {
+                f.events = merge_events(pending_events, f.events, &pending.id);
+                Err(f)
+            }
+            // Refused or failed before anything was stored (an identity
+            // change, a group refusal that came with the refresh): the
+            // pending record stays `Failed` with the placeholder (no key,
+            // no locator), so the user can retry with the same file.
+            Err(f) => Err(SendFailure::recorded(f.error, Ok(pending_events))),
         }
     }
 
@@ -481,9 +534,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         Ok((key, enc.digest, form))
     }
 
-    /// Store the attachment message to `conv` as `Failed` (nothing was
-    /// sent): new, or replacing `retry` (same id and timestamp). Takes the
-    /// ACI lock.
+    /// Store the attachment message to `conv` as `Failed` with the
+    /// placeholder (nothing sent yet): new, or replacing `retry` (same id
+    /// and timestamp). Takes the ACI lock. The stored message and its
+    /// events; the caller commits.
     async fn store_failed(
         &self,
         conv: &str,
@@ -491,7 +545,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         meta: &Meta,
         retry: Option<&Message>,
         now_ms: u64,
-    ) -> Result<Vec<Event>, CoreError> {
+    ) -> Result<(Message, Vec<Event>), CoreError> {
         let is_group = conv.starts_with("g:");
         let timer = if is_group {
             self.group_timer(conv).await?
@@ -529,11 +583,16 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             expiry::start_timer(&mut message, at);
         }
         if retry.is_some() {
-            Ok(self.receiver.replace_outgoing(message).await?.1)
-        } else if is_group {
-            self.receiver.persist_outgoing_group(message).await
+            self.receiver.replace_outgoing(message).await
         } else {
-            self.receiver.persist_outgoing(message).await
+            let events = if is_group {
+                self.receiver
+                    .persist_outgoing_group(message.clone())
+                    .await?
+            } else {
+                self.receiver.persist_outgoing(message.clone()).await?
+            };
+            Ok((message, events))
         }
     }
 }

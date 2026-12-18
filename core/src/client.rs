@@ -1560,6 +1560,11 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
 
     /// Drop every key-bearing handle (zeroized when the last one goes).
     fn teardown(&self) {
+        // Running attachment uploads stop at their next poll (spec C1: a
+        // lock aborts the upload; its message stays "Not sent").
+        for flag in self.upload_slots.borrow().values() {
+            flag.set(true);
+        }
         self.chat.set(None);
         // An `Rc<Session>` may outlive the session (a call in flight): its
         // unauthenticated socket closes now all the same.
@@ -2755,8 +2760,11 @@ where
     /// `MessageUpdated`); over the kept media cap it is not kept and the
     /// message is marked not kept, `full` (C3: nothing is evicted). A failed
     /// keep for any other reason marks it `noCopy`. The returned outcome
-    /// carries the message as stored last. Errors: as the send paths; a
-    /// failure after the checks stores the message `Failed` (committed)
+    /// carries the message as stored last. Errors: as the send paths. The
+    /// message is stored `Failed` and committed before the upload starts
+    /// (spec C1) and replaced by the send; a lock or a new session during
+    /// the upload cancels it (nothing is sent, the record stays "Not
+    /// sent"). A failure after the checks leaves that record committed
     /// before the error is returned.
     pub async fn send_attachment(
         &self,
@@ -2771,6 +2779,16 @@ where
         let clock = self.inner.clock.clone();
         let now_ms = move || clock.now_ms();
         let uploader = ClientUploader(&self.inner);
+        // A lock (or a new session) during the upload cancels it: polled
+        // by the upload and checked once after it, before anything is sent.
+        let current = || {
+            self.inner
+                .session
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| Rc::ptr_eq(s, &session))
+        };
+        let cancel = || cancel() || !current();
         let ctx = crate::send::attachment::UploadCtx {
             uploader: &uploader,
             progress: &progress,
