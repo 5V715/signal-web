@@ -32,6 +32,8 @@
 //!   is stored `Failed`; there is no identified resend.
 //! - The certificate is unavailable (no server time, a failed fetch or
 //!   verification): identified send (never decided on the browser clock).
+//!   A failed fetch is remembered in memory for [`CERT_BACKOFF_MS`] of
+//!   server time: sends in that window go identified without asking again.
 //!
 //! The sync transcript to our own devices stays authenticated; its
 //! `unidentified_status` says whether the recipient got it sealed.
@@ -90,6 +92,9 @@ use zeroize::Zeroizing;
 const MAX_BODY_BYTES: usize = 2048;
 /// Desktop `PADDING_BLOCK`.
 const PADDING_BLOCK: usize = 80;
+/// After a failed sender certificate fetch, sends go identified without a
+/// new request for this long (server time).
+const CERT_BACKOFF_MS: u64 = 5 * 60_000;
 /// Envelope type of a sealed sender message (`Envelope.Type.UNIDENTIFIED_SENDER`).
 const ENVELOPE_UNIDENTIFIED_SENDER: u8 = 6;
 /// Entries per `SyncMessage.Read` (the receiving side reads at most as many
@@ -158,13 +163,40 @@ fn systime(ms: u64) -> SystemTime {
 
 /// Desktop `padMessage`: `getPaddedMessageLength(len + 1) - 1` bytes (80-byte
 /// blocks counting the terminator), content then 0x80 then zeros.
+/// Tests only (reference and test input); the send path uses
+/// [`padded_plaintext`].
+#[cfg(test)]
 pub(crate) fn pad(mut v: Vec<u8>) -> Vec<u8> {
     let len = v.len();
-    let with_terminator = len + 2;
-    let parts = with_terminator.div_ceil(PADDING_BLOCK);
-    v.resize(parts * PADDING_BLOCK - 1, 0);
+    v.resize(padded_len(len), 0);
     v[len] = 0x80;
     v
+}
+
+/// Length of `len` content bytes after Desktop padding.
+fn padded_len(len: usize) -> usize {
+    (len + 2).div_ceil(PADDING_BLOCK) * PADDING_BLOCK - 1
+}
+
+/// `content` encoded and padded (Desktop `padMessage`: 80-byte blocks, 0x80
+/// terminator, zeros), into one buffer allocated at
+/// its final size: no reallocation leaves an unwiped copy of the plaintext
+/// behind, and the buffer is wiped on drop.
+fn padded_plaintext(content: &sp::Content) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    let len = content.encoded_len();
+    let total = padded_len(len);
+    let mut buf = Zeroizing::new(Vec::with_capacity(total));
+    // Into a `Vec` this cannot run out of room; within capacity it never
+    // reallocates.
+    content
+        .encode(&mut *buf)
+        .map_err(|_| perr("content encoding failed"))?;
+    if buf.len() != len {
+        return Err(perr("content encoding failed"));
+    }
+    buf.resize(total, 0);
+    buf[len] = 0x80;
+    Ok(buf)
 }
 
 #[derive(Deserialize)]
@@ -365,6 +397,10 @@ pub struct Sender<B: KvBackend + Clone, R: Requester> {
     /// (401) in this session: they get identified sends until the session
     /// ends (lock, logout, unlink drop it). Never persisted or shown.
     stale_access: RefCell<HashSet<String>>,
+    /// Server time (ms) of the last failed sender certificate fetch: for
+    /// [`CERT_BACKOFF_MS`] after it, sends go identified without asking
+    /// again. In memory only, gone with the session.
+    cert_failed_at: Cell<Option<u64>>,
 }
 
 /// A fixed "now" for [`sender_certificate`]: the send's clock reading
@@ -424,6 +460,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             last_http_status: Cell::new(None),
             unauth: None,
             stale_access: RefCell::default(),
+            cert_failed_at: Cell::new(None),
         })
     }
 
@@ -706,7 +743,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         own: bool,
     ) -> Result<(), CoreError> {
         let now = systime(now_ms);
-        let plaintext = pad(content.encode_to_vec());
+        let plaintext = padded_plaintext(content)?;
         let skip = own.then_some(self.device);
 
         let mut devices = self.known_devices(sid, skip, now).await?;
@@ -766,7 +803,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if let Some(unauth) = self.unauth.as_deref()
             && let Some((access, cert)) = self.sealed_inputs(dest_str, now_ms).await
         {
-            let plaintext = Zeroizing::new(pad(content.encode_to_vec()));
+            let plaintext = padded_plaintext(content)?;
             // `ts` (the sent timestamp) is the envelope timestamp, as the
             // identified PUT carries it.
             match self
@@ -799,7 +836,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return None;
         }
         // Never the local clock: no fresh server time, no sealed send.
-        self.server_time.fresh_now_ms(now_ms)?;
+        let server_now = self.server_time.fresh_now_ms(now_ms)?;
+        // A recent failed certificate fetch: identified, no new request.
+        // (Server time running backwards ends the backoff early.)
+        if let Some(at) = self.cert_failed_at.get()
+            && (at..at.saturating_add(CERT_BACKOFF_MS)).contains(&server_now)
+        {
+            return None;
+        }
         let store = self.receiver.store();
         let access = {
             // `ContactNames` wipes its profile key on drop.
@@ -820,8 +864,17 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             self.device,
             identity.identity_key(),
         )
-        .await
-        .ok()?;
+        .await;
+        let cert = match cert {
+            Ok(c) => {
+                self.cert_failed_at.set(None);
+                c
+            }
+            Err(_) => {
+                self.cert_failed_at.set(Some(server_now));
+                return None;
+            }
+        };
         Some((access, cert))
     }
 

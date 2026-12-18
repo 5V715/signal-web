@@ -21,7 +21,8 @@
 //!   request fails or times out) may mean the server already has it: only
 //!   a `GET` is sent again (once, on a fresh socket, if the retry is
 //!   unused); any other verb fails at once, so a sealed `PUT` is never
-//!   delivered twice.
+//!   delivered twice. A repeated pre-key `GET` whose first answer was
+//!   lost may consume an extra one-time pre-key: harmless, as Desktop.
 //! - An HTTP answer, whatever its status, is not a connection failure: it
 //!   is returned to the caller and the socket is kept.
 //!
@@ -184,7 +185,11 @@ impl UnauthChat {
             let UnauthConn { chat, mut driver } = conn;
             let req = chat.request(verb, path, headers.to_vec(), body.clone());
             let (r, alive) = match select(req, &mut driver).await {
-                Either::Left((r, _)) => (r, !driver.is_terminated()),
+                // `select` returns as soon as one side is ready, so the
+                // driver had not ended when the answer came: keep the
+                // socket. Should it end later while idle, the next
+                // request's check before reuse replaces it.
+                Either::Left((r, _)) => (r, true),
                 // The connection ended: the request fails promptly (or
                 // returns an answer that arrived just before).
                 Either::Right(((), req)) => (req.await, false),
@@ -198,7 +203,10 @@ impl UnauthChat {
                 }
                 // Failed after the request was handed to the socket: it may
                 // have been delivered. Only a GET is sent again (once); a
-                // PUT (a sealed send) must never arrive twice.
+                // PUT (a sealed send) must never arrive twice. A repeated
+                // pre-key GET whose first answer was lost may consume one
+                // more one-time pre-key on the server: harmless (Desktop's
+                // retries do the same).
                 Err(_) if verb == "GET" && !retried => {
                     retried = true;
                 }

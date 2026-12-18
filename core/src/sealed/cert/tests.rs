@@ -543,3 +543,45 @@ fn production_roots_reject_test_certificates() {
     assert!(e.to_string().contains("verification failed"), "{e}");
     assert!(env.stored().is_none());
 }
+
+#[test]
+fn failed_refetch_within_24h_uses_stored_certificate() {
+    let env = Env::new();
+    env.server.expires_ms.set(T0 + 10 * HOUR_MS);
+    let first = env.call().unwrap();
+    // Valid for 10 more hours (inside the reuse margin): a refetch is due,
+    // and it fails in every way; the stored certificate is used.
+    for answer in [Answer::Status(500), Answer::Raw("{}"), Answer::OtherRoot] {
+        env.server.answer.set(answer);
+        let c = env.call().unwrap();
+        assert_eq!(c.serialized().unwrap(), first.serialized().unwrap());
+        env.assert_ours_and_stored(&c);
+    }
+    assert_eq!(env.paths().len(), 4, "a refetch was tried each time");
+}
+
+#[test]
+fn failed_refetch_with_expired_stored_certificate_fails() {
+    let env = Env::new();
+    env.server.expires_ms.set(T0 + HOUR_MS);
+    env.call().unwrap();
+    // Just past expiry (libsignal accepts the expiry instant itself).
+    env.set_server_now(T0 + HOUR_MS + 1);
+    env.server.answer.set(Answer::Status(500));
+    let e = env.call().map(|_| ()).unwrap_err();
+    assert!(e.to_string().contains("HTTP 500"), "{e}");
+    env.assert_no_secrets(&e);
+}
+
+#[test]
+fn failed_refetch_never_uses_a_foreign_stored_certificate() {
+    let env = Env::new();
+    // Ours in every way but the device, valid for 10 h.
+    let foreign =
+        env.server
+            .issuer
+            .issue(env.aci, device(9), env.identity, None, T0 + 10 * HOUR_MS);
+    env.put_cert(foreign);
+    env.server.answer.set(Answer::Status(500));
+    assert!(env.call().is_err());
+}

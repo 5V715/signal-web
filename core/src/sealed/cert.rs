@@ -12,7 +12,10 @@
 //! Signal *server* time ([`ServerTime`]; the local clock never decides).
 //! Otherwise it asks `GET /v1/certificate/delivery?includeE164=false` on
 //! the authenticated socket (the server's default would put our phone
-//! number into every sealed message).
+//! number into every sealed message). If that refetch fails in any way
+//! while the stored certificate is inside the margin but still verifies at
+//! server now (signer chain, expiry, our ACI, device and identity key), the
+//! stored one is returned; an expired or foreign one never is.
 //!
 //! A certificate is used only if it verifies against the trust roots
 //! (libsignal `validate_with_trust_roots`, at server now: signer chain and
@@ -108,14 +111,38 @@ pub(crate) async fn sender_certificate<B: KvBackend + Clone>(
         Err(CoreError::Decode(_)) => None,
         Err(e) => return Err(e),
     };
-    if let Some(rec) = stored.as_ref()
-        && let Ok(cert) = verify(roots, &rec.certificate, aci, device, identity, now_ms)
-        && expires_after(&cert, now_ms.saturating_add(REUSE_MARGIN_MS))
-    {
-        return Ok(cert);
-    }
+    // A stored certificate that verifies now: reused while it expires more
+    // than the margin after now; inside the margin, the fallback should
+    // the refetch fail (it is still valid, only due for renewal).
+    let current = stored
+        .as_ref()
+        .and_then(|rec| verify(roots, &rec.certificate, aci, device, identity, now_ms).ok());
     drop(stored);
+    let fallback = match current {
+        Some(cert) if expires_after(&cert, now_ms.saturating_add(REUSE_MARGIN_MS)) => {
+            return Ok(cert);
+        }
+        other => other,
+    };
 
+    match fetch(roots, store, chat, aci, device, identity, now_ms).await {
+        Ok(cert) => Ok(cert),
+        // Any failure of the refetch (request, status, parse, verification):
+        // the stored certificate, verified at server now above, still serves.
+        Err(e) => fallback.ok_or(e),
+    }
+}
+
+/// `GET` a fresh certificate, verify it at server `now_ms` and store it.
+async fn fetch<B: KvBackend + Clone>(
+    roots: &[PublicKey],
+    store: &EncryptedStore<B>,
+    chat: &impl Requester,
+    aci: Aci,
+    device: DeviceId,
+    identity: &IdentityKey,
+    now_ms: u64,
+) -> Result<SenderCertificate, CoreError> {
     let resp = chat.request("GET", PATH, vec![], None).await?;
     let status = resp.status;
     let body = Zeroizing::new(resp.body);

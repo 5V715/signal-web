@@ -357,9 +357,31 @@ struct Us {
     /// The sealed-sender trust root of [`sealed_us`] (signs our
     /// certificate; recipients validate against it).
     root: Option<KeyPair>,
+    /// The certificate signer of [`sealed_us`] (server key and certificate).
+    signer: Option<(KeyPair, libsignal_protocol::ServerCertificate)>,
+    /// The sender's server time in [`sealed_us`].
+    time: Option<Rc<ServerTime>>,
 }
 
 impl Us {
+    /// Have the certificate server issue our certificate expiring at
+    /// `expires_ms` ([`sealed_us`] only).
+    fn issue_cert(&self, expires_ms: u64) {
+        let (server, server_cert) = self.signer.as_ref().unwrap();
+        let cert = SenderCertificate::new(
+            self.aci_str(),
+            None,
+            *self.identity.public_key(),
+            DeviceId::try_from(OUR_DEVICE).unwrap(),
+            Timestamp::from_epoch_millis(expires_ms),
+            server_cert.clone(),
+            &server.private_key,
+            &mut SystemRng,
+        )
+        .unwrap();
+        *self.server.cert.borrow_mut() = Some(cert.serialized().unwrap().to_vec());
+    }
+
     fn aci_str(&self) -> String {
         self.aci.service_id_string()
     }
@@ -394,6 +416,8 @@ async fn us() -> Us {
         server,
         sender,
         root: None,
+        signer: None,
+        time: None,
     }
 }
 
@@ -418,18 +442,9 @@ async fn sealed_us_with(time: Rc<ServerTime>) -> Us {
         &mut rng,
     )
     .unwrap();
-    let cert = SenderCertificate::new(
-        us.aci_str(),
-        None,
-        *us.identity.public_key(),
-        DeviceId::try_from(OUR_DEVICE).unwrap(),
-        Timestamp::from_epoch_millis(T0 + 30 * 86_400_000),
-        server_cert,
-        &server.private_key,
-        &mut rng,
-    )
-    .unwrap();
-    *us.server.cert.borrow_mut() = Some(cert.serialized().unwrap().to_vec());
+    us.signer = Some((server, server_cert));
+    us.issue_cert(T0 + 30 * 86_400_000);
+    us.time = Some(time.clone());
     let receiver = Rc::new(
         Receiver::new(
             us.store.clone(),
@@ -1901,4 +1916,71 @@ fn libsignal_errors_carry_no_service_id() {
         assert!(matches!(e, CoreError::Storage(_)), "{e:?}");
         clean(&e);
     });
+}
+
+#[test]
+fn stored_certificate_serves_when_refetch_fails_within_24h() {
+    block_on(async {
+        let us = sealed_us().await;
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        // Valid for 10 h: stored, but due for renewal on every use.
+        us.issue_cert(T0 + 10 * 3_600_000);
+        us.sender.send_text(&bob, "one", T0).await.unwrap();
+        *us.server.cert.borrow_mut() = None;
+        us.sender.send_text(&bob, "two", T0 + 1).await.unwrap();
+        assert_eq!(us.server.cert_gets.get(), 2, "the refetch was tried");
+        // Both sealed.
+        assert_eq!(us.server.unauth_puts.borrow().len(), 2);
+        assert!(auth_puts_to(&us, &bob).is_empty());
+    });
+}
+
+#[test]
+fn failed_certificate_fetch_backs_off_five_minutes() {
+    block_on(async {
+        let us = sealed_us().await;
+        let time = us.time.clone().unwrap();
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        *us.server.cert.borrow_mut() = None;
+        us.sender.send_text(&bob, "one", T0).await.unwrap();
+        // Within 5 minutes of server time: identified, no request.
+        let later = T0 + 5 * 60_000 - 1;
+        assert!(time.observe(later, later));
+        us.sender.send_text(&bob, "two", later).await.unwrap();
+        assert_eq!(us.server.cert_gets.get(), 1);
+        assert_eq!(auth_puts_to(&us, &bob).len(), 2);
+        assert!(us.server.unauth_reqs.borrow().is_empty());
+        // Not a 401: the contact is not stale.
+        assert!(us.sender.stale_access.borrow().is_empty());
+
+        // After 5 minutes the certificate is asked for again (and now
+        // works: sealed).
+        us.issue_cert(T0 + 30 * 86_400_000);
+        let after = T0 + 5 * 60_000;
+        assert!(time.observe(after, after));
+        us.sender.send_text(&bob, "three", after).await.unwrap();
+        assert_eq!(us.server.cert_gets.get(), 2);
+        assert_eq!(us.server.unauth_puts.borrow().len(), 1);
+    });
+}
+
+#[test]
+fn padded_plaintext_is_one_presized_wiped_buffer() {
+    for body_len in [0usize, 1, 60, 77, 78, 79, 80, 158, 500, 2048] {
+        let content = sp::Content {
+            content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+                body: Some("x".repeat(body_len)),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let p = padded_plaintext(&content).unwrap();
+        // Same bytes as Desktop padding of the encoded content.
+        assert_eq!(*p, pad(content.encode_to_vec()), "body {body_len}");
+        // Allocated once at its final size: nothing was reallocated (no
+        // unwiped copy left behind), and nothing spare.
+        assert_eq!(p.capacity(), p.len(), "body {body_len}");
+    }
 }
