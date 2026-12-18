@@ -286,7 +286,12 @@ test("attachment_events_validate", () => {
   assert.equal(parseWorkerEvent({ ...fields, bytes: proxied }), null);
   const fake = Object.create(ArrayBuffer.prototype);
   assert.equal(parseViewUpdate({ ...fields, bytes: fake }), null, "an ArrayBuffer-shaped object is not one");
-  assert.ok(MAX_ATTACHMENT_BYTES === 50 * 1024 * 1024);
+  assert.ok(MAX_ATTACHMENT_BYTES === 100 * 1024 * 1024);
+  const at = (n) => ({ ...fields, bytes: new ArrayBuffer(n) });
+  assert.notEqual(parseWorkerEvent(at(60 * 1024 * 1024)), null, "60 MiB passes");
+  assert.notEqual(parseViewUpdate(at(60 * 1024 * 1024)), null, "60 MiB passes");
+  assert.notEqual(parseWorkerEvent(at(MAX_ATTACHMENT_BYTES)), null, "exactly 100 MiB passes");
+  assert.equal(parseWorkerEvent(at(MAX_ATTACHMENT_BYTES + 1)), null, "100 MiB + 1 is rejected");
 });
 
 test("theme_messages_validate", () => {

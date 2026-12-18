@@ -26,7 +26,7 @@ History import: tick "Transfer message history" when linking to import the phone
   root only. A download times out after 120 s overall or 30 s without data.
 - **Shown or saved.** Images (JPEG, PNG, GIF, WebP) are shown in the chat; any
   file, images included, can be saved (each save asks for confirmation in the
-  page itself, a shell dialog, and the file name is sanitized). Up to 50 MiB per
+  page itself, a shell dialog, and the file name is sanitized). Up to 100 MiB per
   attachment. At most 32 attachments per message are kept; more are dropped.
 - **Cache.** Opened media are cached in memory (32 MiB). Locking clears the cache
   and cancels open downloads.

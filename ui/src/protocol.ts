@@ -141,7 +141,7 @@ export type AttachmentCode =
 export type AttachmentPurpose = "view" | "save";
 
 /** Largest attachment that crosses a compartment boundary (bytes). */
-export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 /** Longest content type (characters). */
 export const MAX_CONTENT_TYPE = 255;
 

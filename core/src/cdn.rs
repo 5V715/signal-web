@@ -58,9 +58,11 @@ pub fn archive_deadline_ms(len: u64) -> u64 {
 }
 
 /// Deadline (ms from the start) of an attachment download whose body is at
-/// most `len` bytes: never below [`DOWNLOAD_TIMEOUT_MS`], and scaled by `len` at
-/// [`ARCHIVE_MIN_BYTES_PER_S`] (no archive base) so a 100 MiB attachment on a slow but
-/// moving link is not cut off. The idle timeout still applies.
+/// most `len` bytes (`len` is the ciphertext upper bound,
+/// `max_ciphertext_len`): never below [`DOWNLOAD_TIMEOUT_MS`], and scaled by
+/// `len` at [`ARCHIVE_MIN_BYTES_PER_S`] (no archive base) so a 100 MiB
+/// attachment on a slow but moving link is not cut off. The idle timeout
+/// still applies.
 pub fn attachment_deadline_ms(len: u64) -> u64 {
     DOWNLOAD_TIMEOUT_MS.max(len.saturating_mul(1000) / ARCHIVE_MIN_BYTES_PER_S)
 }
