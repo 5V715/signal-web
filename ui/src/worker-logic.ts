@@ -26,6 +26,16 @@ export interface CoreClient {
   sendText(convId: string, text: string): Promise<string>;
   /** Resend a group message to the members it did not reach; resolves and rejects like sendText. */
   retryGroupSend(convId: string, messageId: string): Promise<string>;
+  /**
+   * Send a file; resolves like sendText. The core copies `bytes` and zero-fills them before
+   * returning. `onProgress(sent, total)`: encrypted bytes the CDN confirmed. At most one per
+   * conversation. Rejects with a fixed string only: a C3 code as sendText, "too-large",
+   * "cancelled", "upload in progress", another fixed text, or "send failed".
+   */
+  sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
+    caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void): Promise<string>;
+  /** Cancel the running upload of `convId`'s attachment send (it rejects with "cancelled"). */
+  cancelAttachmentSend(convId: string): void;
   lock(): Promise<void>;
   /** The user saw the same code on the phone; rejects before the code was shown. */
   confirmSas(): Promise<void>;
@@ -99,6 +109,9 @@ export interface CoreModule {
 const DEVICE_NAME = "signal-web (browser)";
 
 export const PAGE_SIZE = 50;
+
+/** At most one attachmentProgress per send in this interval (ms); the last step always crosses. */
+export const PROGRESS_INTERVAL_MS = 100;
 
 /** Core close reason text -> the fixed set the UI has text for. */
 export function closeReason(reason: string | undefined): CloseReason {
@@ -701,6 +714,54 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           failSend(e);
         }
         post(done);
+        return;
+      }
+      case "sendAttachment": {
+        const c = client;
+        const bytes = cmd.bytes;
+        // No plaintext stays in this compartment once the core has its copy (or none will).
+        const wipe = (): void => { new Uint8Array(bytes).fill(0); };
+        if (!c) { wipe(); return; }
+        const gen = generation;
+        const convId = cmd.convId;
+        // At most one upload per conversation runs (the core refuses a second), so this
+        // send's own clock throttles its conversation.
+        let last = -Infinity;
+        const onProgress = (sent: number, total: number): void => {
+          if (gen !== generation) return;
+          const now = Date.now();
+          if (sent !== total && now - last < PROGRESS_INTERVAL_MS) return;
+          last = now;
+          post({ t: "attachmentProgress", convId, sent, total });
+        };
+        try {
+          let pending: Promise<string>;
+          try {
+            pending = c.sendAttachment(convId, new Uint8Array(bytes), cmd.fileName, cmd.width, cmd.height,
+              cmd.caption, cmd.retryOf, onProgress);
+          } finally {
+            wipe();
+          }
+          const out = parseJson(await pending) as { message?: unknown; persistError?: unknown } | null;
+          if (gen !== generation || !out) return;
+          const m = toMessage(out.message);
+          if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
+          if (typeof out.persistError === "string" && out.persistError) {
+            fail("send", "sent, but could not be saved locally: " + out.persistError);
+          }
+        } catch (e) {
+          if (gen === generation) failSend(e);
+        }
+        return;
+      }
+      case "cancelAttachmentSend": {
+        const c = client;
+        if (!c) return;
+        try {
+          c.cancelAttachmentSend(cmd.convId);
+        } catch {
+          // Nothing ran: nothing to cancel.
+        }
         return;
       }
       case "openAttachment": {

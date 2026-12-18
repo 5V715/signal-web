@@ -82,7 +82,15 @@ export interface Message {
    */
   notDelivered?: number;
   notDeliveredNames?: string[];
+  /**
+   * Our own attachment message whose own copy is not in the vault: "full" (the kept media
+   * cap was reached; nothing was evicted) or "noCopy" (no local copy). Absent otherwise.
+   */
+  notKept?: NotKept;
 }
+
+/** Why our own copy of a sent attachment is not kept (core `NotKept`). */
+export type NotKept = "full" | "noCopy";
 
 export type RendererAction =
   | { t: "openConversation"; id: string }
@@ -142,6 +150,17 @@ export type AttachmentPurpose = "view" | "save";
 
 /** Largest attachment that crosses a compartment boundary (bytes). */
 export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
+/**
+ * Largest file that may be sent (bytes): the largest plaintext whose encrypted, padded
+ * size fits Signal's 100 MiB upload cap (core `MAX_SEND_PLAINTEXT_BYTES`).
+ */
+export const MAX_SEND_ATTACHMENT_BYTES = 102_224_512;
+/** Largest encrypted upload (bytes; core `MAX_UPLOAD_CIPHERTEXT_BYTES`). */
+export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+/** Longest file name of a file to send (UTF-8 bytes; core `MAX_FILE_NAME_BYTES`). */
+export const MAX_FILE_NAME_BYTES = 255;
+/** Largest pixel width or height of a file to send. */
+export const MAX_DIMENSION = 65535;
 /** Longest content type (characters). */
 export const MAX_CONTENT_TYPE = 255;
 
@@ -302,6 +321,11 @@ export type WorkerEvent =
   | { t: "reset"; ok: boolean }
   /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
   | (AttachmentBytes & { purpose: AttachmentPurpose })
+  /**
+   * Upload progress of the attachment send of `convId`: encrypted bytes the CDN confirmed of
+   * `total`. Throttled by the worker; not forwarded to the renderer yet.
+   */
+  | { t: "attachmentProgress"; convId: string; sent: number; total: number }
   | Forwarded;
 
 export type ShellCommand =
@@ -328,7 +352,17 @@ export type ShellCommand =
   | { t: "setTheme"; mode: ThemeMode }
   | { t: "mediaBacklog" }
   | { t: "loadMedia"; days: number; maxBytes: number }
-  | { t: "stopMediaLoad" };
+  | { t: "stopMediaLoad" }
+  /**
+   * Send a file (`bytes` transferred, never copied; zero-filled once the core has its copy).
+   * `retryOf`: a failed direct message to send again. Not reachable from the renderer yet.
+   */
+  | {
+    t: "sendAttachment"; convId: string; bytes: ArrayBuffer; fileName: string | null; width: number; height: number;
+    caption: string | null; retryOf: string | null;
+  }
+  /** Cancel the running upload of conversation `convId`'s attachment send. */
+  | { t: "cancelAttachmentSend"; convId: string };
 
 /** What the user types to confirm a reset (core `RESET_CONFIRM`). */
 export const RESET_CONFIRM = "RESET";
@@ -580,8 +614,8 @@ function attRef(o: Rec): { msgId: string; index: number } | null {
 // Brand check: throws unless the receiver is a real (non-shared) ArrayBuffer.
 const abByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")!.get!;
 
-/** Own `bytes` field: an ArrayBuffer of at most MAX_ATTACHMENT_BYTES, or null. */
-function buffer(o: Rec, k: string): ArrayBuffer | null {
+/** Own `bytes` field: an ArrayBuffer of `min` to `max` bytes (default: up to MAX_ATTACHMENT_BYTES), or null. */
+function buffer(o: Rec, k: string, max = MAX_ATTACHMENT_BYTES, min = 0): ArrayBuffer | null {
   const v = own(o, k);
   if (typeof v !== "object" || v === null) return null;
   let n: number;
@@ -590,7 +624,42 @@ function buffer(o: Rec, k: string): ArrayBuffer | null {
   } catch {
     return null;
   }
-  return n <= MAX_ATTACHMENT_BYTES ? (v as ArrayBuffer) : null;
+  return n >= min && n <= max ? (v as ArrayBuffer) : null;
+}
+
+/** UTF-8 length of `s` (a lone surrogate counts as U+FFFD, as the core decodes it). */
+function utf8Length(s: string): number {
+  let n = 0;
+  for (const ch of s) {
+    const c = ch.codePointAt(0) as number;
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+  }
+  return n;
+}
+
+/** An integer pixel size 0..MAX_DIMENSION, or null. */
+function dimension(o: Rec, k: string): number | null {
+  const v = ts(o, k);
+  return v !== null && v <= MAX_DIMENSION ? v : null;
+}
+
+/** The sendAttachment command, strictly (see ShellCommand). */
+function parseSendAttachment(o: Rec): ShellCommand | null {
+  if (!exactKeys(o, ["convId", "bytes", "fileName", "width", "height", "caption", "retryOf"])) return null;
+  const convId = str(o, "convId", LIMITS.id);
+  const bytes = buffer(o, "bytes", MAX_SEND_ATTACHMENT_BYTES, 1);
+  const width = dimension(o, "width");
+  const height = dimension(o, "height");
+  const rawName = own(o, "fileName");
+  const fileName = rawName === null ? null : str(o, "fileName", 4 * MAX_FILE_NAME_BYTES);
+  const rawCaption = own(o, "caption");
+  const caption = rawCaption === null ? null : str(o, "caption", LIMITS.sendText);
+  const rawRetry = own(o, "retryOf");
+  const retryOf = rawRetry === null ? null : str(o, "retryOf", LIMITS.id);
+  if (convId === null || bytes === null || width === null || height === null ||
+    (rawName !== null && (fileName === null || utf8Length(fileName) > MAX_FILE_NAME_BYTES)) ||
+    (rawCaption !== null && caption === null) || (rawRetry !== null && retryOf === null)) return null;
+  return { t: "sendAttachment", convId, bytes, fileName, width, height, caption, retryOf };
 }
 
 /** The attachment fields shared by the worker event and the view update. */
@@ -623,7 +692,8 @@ const CONVERSATION_KEYS = ["id", "kind", "title", "lastTs", "unread", "autoKeep"
 /** `expireTimerS`: the core's timer (not shown; dropped here). */
 const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState"] as const;
 const MESSAGE_KEYS = ["id", "convId", "sender", "ts", "body", "outgoing", "status", "attachments"] as const;
-const MESSAGE_OPTIONAL = ["notDelivered", "notDeliveredNames"] as const;
+const MESSAGE_OPTIONAL = ["notDelivered", "notDeliveredNames", "notKept"] as const;
+const NOT_KEPT = ["full", "noCopy"] as const;
 
 /**
  * Strict: exactly the known keys. A group carries a sendState, a direct chat none;
@@ -702,6 +772,12 @@ export function parseMessage(x: unknown): Message | null {
   if (nd) {
     m.notDelivered = nd.n;
     m.notDeliveredNames = nd.names;
+  }
+  if (Reflect.ownKeys(o).includes("notKept")) {
+    // Exactly one of its two reasons, and only on our own messages.
+    const notKept = oneOf(o, "notKept", NOT_KEPT);
+    if (notKept === null || !outgoing) return null;
+    m.notKept = notKept;
   }
   return m;
 }
@@ -1022,6 +1098,15 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     const purpose = oneOf(o, "purpose", PURPOSES);
     return a && purpose ? { ...a, purpose } : null;
   }
+  if (t === "attachmentProgress") {
+    if (!exactKeys(o, ["convId", "sent", "total"])) return null;
+    const convId = str(o, "convId", LIMITS.id);
+    const sent = ts(o, "sent");
+    const total = ts(o, "total");
+    if (convId === null || sent === null || total === null || total < 1 || total > MAX_UPLOAD_BYTES ||
+      sent > total) return null;
+    return { t, convId, sent, total };
+  }
   return parseForwarded(o, t);
 }
 
@@ -1142,6 +1227,13 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       if (!exactKeys(o, ["days", "maxBytes"])) return null;
       const a = loadArgs(o);
       return a ? { t, days: a.days, maxBytes: a.maxBytes } : null;
+    }
+    case "sendAttachment":
+      return parseSendAttachment(o);
+    case "cancelAttachmentSend": {
+      if (!exactKeys(o, ["convId"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      return convId ? { t, convId } : null;
     }
     default:
       return null;

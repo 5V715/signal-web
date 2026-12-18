@@ -97,6 +97,26 @@ export class Client {
    */
   retryGroupSend(convId: string, messageId: string): Promise<string>;
   /**
+   * Send a file to `convId` with `caption` as the message text: the core sniffs its type
+   * (the caller's is never trusted), encrypts, uploads and sends it, then keeps its own copy.
+   * `bytes` (1 to 102,224,512 bytes: the largest file whose encrypted size fits the 100 MiB
+   * upload cap) is copied into wiped memory and zero-filled before this returns, whatever
+   * the outcome. `fileName`: null or the name (dropped for images and videos); `width` /
+   * `height`: integers 0..65535 (0: unknown). `retryOf`: a failed direct message to send
+   * again (group messages whose upload succeeded: retryGroupSend). `onProgress(sent, total)`:
+   * encrypted bytes the CDN confirmed of the blob's size. At most one upload per
+   * conversation (cancelAttachmentSend cancels it). Resolves like sendText; rejects with an
+   * Error whose message is a fixed string only: a C3 code as sendText, "too-large",
+   * "cancelled", "upload in progress", another fixed text, or "send failed".
+   */
+  sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
+    caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void): Promise<string>;
+  /**
+   * Cancel the running sendAttachment upload of `convId`: it rejects with "cancelled",
+   * nothing is sent and the message is stored failed. No-op when none runs.
+   */
+  cancelAttachmentSend(convId: string): void;
+  /**
    * Decrypt attachment `index` of message `msgId` (downloaded on demand, cached in memory).
    * `bytes` is a fresh copy owned by the caller. Rejects with an Error whose message is
    * exactly one of "gone" | "network" | "damaged" | "tooLarge" | "notFound" | "unavailable"
