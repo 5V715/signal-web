@@ -282,6 +282,9 @@ pub(crate) struct Link {
     clock: Rc<Cell<u64>>,
     /// The server started its answer on the open connection.
     answered: Rc<Cell<bool>>,
+    /// Bytes `buffered()` reports on top of the real queue (a stale
+    /// `bufferedAmount`: the browser may report it after the answer).
+    lag: Cell<u64>,
     /// The open connection's queued bytes once its request head was
     /// written (0 before), as the clock sees them.
     queued: Rc<Cell<u64>>,
@@ -438,7 +441,8 @@ impl Transport for Counting {
     }
     fn buffered(&self) -> u64 {
         self.drain(false);
-        self.queue.borrow().len() as u64
+        let lag = self.link.as_ref().map_or(0, |l| l.lag.get());
+        self.queue.borrow().len() as u64 + lag
     }
     fn is_open(&self) -> bool {
         self.drain(false);
@@ -483,6 +487,13 @@ pub(crate) struct Cdn {
     /// bytes before it arrived, keeping only those, before the rest of
     /// the body; then the connection is dropped. Once.
     pub(crate) early_ok_at: Option<usize>,
+    /// The next this many body requests (cdn2 PUT, cdn3 creation or
+    /// PATCH) are answered 503 right after their head.
+    pub(crate) fail_bodies: usize,
+    /// Every body request is answered 2xx (no offset) after half its
+    /// body, and nothing of it is kept: an early "success" without
+    /// progress.
+    pub(crate) early_ok_nothing: bool,
     /// cdn3: the next creation is answered 413 early, in two TLS chunks
     /// with the uploader waiting for the second.
     pub(crate) split_413: bool,
@@ -607,6 +618,17 @@ async fn early_ok(
     len: usize,
     status: u16,
 ) -> bool {
+    if cdn.borrow().fail_bodies > 0 {
+        cdn.borrow_mut().fail_bodies -= 1;
+        respond(s, cdn, 503, &[]);
+        return true;
+    }
+    if cdn.borrow().early_ok_nothing {
+        if s.read_exact(len / 2).await.is_some() {
+            respond(s, cdn, status, &[]);
+        }
+        return true;
+    }
     let at = match cdn.borrow().early_ok_at {
         Some(at) if at > start && at < start + len => at,
         _ => return false,
@@ -828,6 +850,9 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
                 return;
             }
             let len = content_length(&head);
+            if early_ok(&mut s, &cdn, off, len, 204).await {
+                return;
+            }
             if !read_body(&mut s, &cdn, off, len).await {
                 return;
             }
@@ -923,7 +948,17 @@ fn run_upload_on(
     cancel_after_ms: Option<u64>,
     rate: Option<u64>,
 ) -> Run {
-    run_upload_clamped(form, ct, chunk, setup, cancel_at, cancel_after_ms, rate, 0)
+    run_upload_clamped(
+        form,
+        ct,
+        chunk,
+        setup,
+        cancel_at,
+        cancel_after_ms,
+        rate,
+        0,
+        0,
+    )
 }
 
 /// [`run_upload_on`] with a clock whose every sleep lasts at least
@@ -938,6 +973,7 @@ fn run_upload_clamped(
     cancel_after_ms: Option<u64>,
     rate: Option<u64>,
     min_sleep_ms: u64,
+    lag: u64,
 ) -> Run {
     let host = if form.cdn == 2 {
         "cdn2.signal.org"
@@ -954,6 +990,9 @@ fn run_upload_clamped(
     // The server's "answered" flag is the clock's.
     cdn.borrow_mut().answered = clock.3.clone();
     let link = rate.map(|r| Link::new(&clock, r));
+    if let Some(l) = &link {
+        l.lag.set(lag);
+    }
     let factory = Factory {
         spawner: pool.spawner(),
         pki: pki.clone(),
@@ -1880,6 +1919,7 @@ fn a_stall_is_measured_on_the_clock_not_in_steps() {
         None,
         Some(0),
         1000,
+        0,
     );
     let e = r.result.as_ref().unwrap_err();
     assert_eq!(e.to_string(), "network error: upload: upload failed");
@@ -1929,4 +1969,90 @@ fn an_early_answer_in_two_pieces_is_read_while_the_body_is_queued() {
     let e = r.result.as_ref().unwrap_err();
     assert!(is_too_large(e), "{e:?}");
     assert_eq!(count(&r, "POST"), 1);
+}
+
+// ---------------------------------- an unconfirmed 2xx is verified at once
+
+/// Fast enough that the link takes well under a back-off second.
+const FAST: u64 = 10_000;
+
+#[test]
+fn a_stale_buffer_count_does_not_cost_a_back_off() {
+    for cdn in [2, 3] {
+        let (plain, key, enc) = blob(600_000);
+        // The browser still reports bytes after the answer: every answer
+        // looks early, a real completion is verified, not retried.
+        let r = run_upload_clamped(
+            &form(cdn),
+            &enc.ciphertext,
+            1024 * 1024,
+            |_| {},
+            None,
+            None,
+            Some(FAST),
+            0,
+            1000,
+        );
+        assert_uploaded(&r, &plain, &key, &enc);
+        let k = kinds(&r);
+        if cdn == 2 {
+            assert_eq!(count(&r, "PUT"), 2, "cdn2: the chunk and one query: {k:?}");
+        } else {
+            assert_eq!(
+                (count(&r, "POST"), count(&r, "HEAD")),
+                (1, 1),
+                "cdn3: {k:?}"
+            );
+        }
+        assert!(
+            r.slept_ms < 1000,
+            "cdn{cdn}: slept {} ms (a back-off)",
+            r.slept_ms
+        );
+    }
+}
+
+#[test]
+fn a_verified_completion_succeeds_after_nine_failures() {
+    for cdn in [2, 3] {
+        let (plain, key, enc) = blob(600_000);
+        let r = run_upload_clamped(
+            &form(cdn),
+            &enc.ciphertext,
+            1024 * 1024,
+            |c| c.fail_bodies = MAX_ATTEMPTS as usize - 1,
+            None,
+            None,
+            Some(FAST),
+            0,
+            1000,
+        );
+        // The tenth body request completes; its verification is no
+        // failure, so the budget is not spent.
+        assert_uploaded(&r, &plain, &key, &enc);
+    }
+}
+
+#[test]
+fn early_successes_without_progress_still_end_within_the_budget() {
+    for cdn in [2, 3] {
+        let (_, _, enc) = blob(600_000);
+        let r = run_upload_on(
+            &form(cdn),
+            &enc.ciphertext,
+            1024 * 1024,
+            |c| c.early_ok_nothing = true,
+            None,
+            None,
+            Some(SLOW),
+        );
+        let e = r.result.as_ref().unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "network error: upload: upload failed",
+            "cdn{cdn}"
+        );
+        assert!(!r.cdn.borrow().complete);
+        assert!(kinds(&r).len() <= MAX_REQUESTS as usize, "cdn{cdn}");
+    }
 }

@@ -41,8 +41,9 @@
 //! fails the request. While it waits the upload also reads: an answer
 //! that comes before the body is out (an early 413 or refusal) ends the
 //! writing and is handled at once (413: too large; another refusal:
-//! fatal; a 2xx for a body not all written is never completion: the
-//! offset is asked as after a failure), and a transport that closes with nothing received fails the
+//! fatal; a 2xx for a body not all out is never completion: the offset
+//! is asked at once, without a back-off, and the request counts as a
+//! failure only if that shows no progress), and a transport that closes with nothing received fails the
 //! request at once ([`Transport::is_open`]; a browser keeps
 //! `bufferedAmount` after a close). So at most [`BUFFER_HIGH`] and a piece are ever
 //! queued (never the blob), and the idle timeout measures the CDN, not
@@ -554,7 +555,7 @@ async fn upload_timed<F: TransportFactory, C: Clock>(
         }
         Err(Fail::Cancelled) => Err(net(ERR_CANCELLED)),
         Err(Fail::TooLarge) => Err(too_large()),
-        Err(Fail::Retry) => Err(net("upload: upload failed")),
+        Err(Fail::Retry | Fail::Unverified) => Err(net("upload: upload failed")),
         Err(Fail::Fatal(m)) => Err(net(m)),
     }
 }
@@ -565,6 +566,10 @@ enum Fail {
     /// certificate, which is fatal), 429 or 5xx: may be retried (each
     /// counts against [`MAX_ATTEMPTS`]).
     Retry,
+    /// A 2xx that came before the whole body was out: maybe complete,
+    /// maybe not. The caller asks where the server stands at once (no
+    /// back-off) and counts a failure only if that shows no progress.
+    Unverified,
     Cancelled,
     TooLarge,
     Fatal(&'static str),
@@ -803,10 +808,10 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
             return Err(Fail::TooLarge);
         }
         if cut_short && (200..300).contains(&resp.status) {
-            // A success for a body that was not all sent is never taken
+            // A success for a body that was not all out is never taken
             // as completion: the caller asks where the server stands
             // (cdn2 offset query, cdn3 HEAD) and resumes from there.
-            return Err(Fail::Retry);
+            return Err(Fail::Unverified);
         }
         Ok(resp)
     }
@@ -951,8 +956,11 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
         let range_query = format!("bytes */{total}");
         let mut offset: u64 = 0;
         let mut query = false;
+        // After an unverified 2xx: the offset its PUT started at.
+        let mut verify_from: Option<u64> = None;
         loop {
             if query {
+                let unverified = verify_from.take();
                 let r = self
                     .exchange(&session, "PUT", &[("Content-Range", &range_query)], &[], 0)
                     .await;
@@ -963,9 +971,12 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
                             offset = persisted(&resp, total)?;
                             self.confirm(offset);
                             query = offset == total;
-                            if query {
-                                // Everything persisted, not yet final:
-                                // ask again after a back-off.
+                            // An unverified 2xx without progress is a
+                            // failure after all.
+                            let no_progress = unverified.is_some_and(|p| offset <= p);
+                            if query || no_progress {
+                                // Everything persisted, not yet final, or
+                                // nothing gained: ask again after a back-off.
                                 self.failed().await?;
                             }
                             continue;
@@ -1008,6 +1019,12 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
                     s if retryable(s) => {}
                     _ => return Err(Fail::Fatal("upload: upload refused")),
                 },
+                Err(Fail::Unverified) => {
+                    // Verified at once, no failure counted yet.
+                    query = true;
+                    verify_from = Some(offset);
+                    continue;
+                }
                 Err(Fail::Retry) => {}
                 Err(e) => return Err(e),
             }
@@ -1042,6 +1059,8 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
         // A creation is sent again at most once per upload.
         let mut recreated = false;
         let mut need_create = true;
+        // After an unverified 2xx: the offset its request started at.
+        let mut verify_from: Option<u64> = None;
         loop {
             if need_create {
                 match self.exchange(create, "POST", &create_headers, ct, 0).await {
@@ -1057,6 +1076,13 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
                     }
                     Ok(resp) if retryable(resp.status) => {}
                     Ok(_) => return Err(Fail::Fatal("upload: upload refused")),
+                    Err(Fail::Unverified) => {
+                        // The server took the creation: ask HEAD at once.
+                        confirmed = true;
+                        need_create = false;
+                        verify_from = Some(0);
+                        continue;
+                    }
                     Err(Fail::Retry) => {}
                     Err(e) => return Err(e),
                 }
@@ -1065,12 +1091,18 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
                 continue;
             }
             // Where does the server stand?
+            let unverified = verify_from.take();
             let offset = match self.exchange(&resume, "HEAD", &base, &[], 0).await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     confirmed = true;
                     let o = upload_offset(&resp, total)?
                         .ok_or(Fail::Fatal("upload: malformed CDN answer"))?;
                     self.confirm(o);
+                    if o < total && unverified.is_some_and(|p| o <= p) {
+                        // An unverified 2xx without progress is a failure
+                        // after all.
+                        self.failed().await?;
+                    }
                     o
                 }
                 Ok(resp) if matches!(resp.status, 404 | 410) => {
@@ -1121,6 +1153,10 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
                 // 409: the offset moved; ask again.
                 Ok(resp) if resp.status == 409 || retryable(resp.status) => {}
                 Ok(_) => return Err(Fail::Fatal("upload: upload refused")),
+                Err(Fail::Unverified) => {
+                    verify_from = Some(offset);
+                    continue;
+                }
                 Err(Fail::Retry) => {}
                 Err(e) => return Err(e),
             }
