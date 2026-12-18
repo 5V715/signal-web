@@ -4,7 +4,7 @@
 
 **Goal:** The core can encrypt a file, upload it to Signal's CDN through the relay, and send it as a 1:1 attachment message (with a sync transcript and a kept own copy), exposed to the worker as a wasm API. Receiving and keeping also go up to 100 MiB.
 
-**Architecture:** `attachment.rs` gains chunked encryption, mirroring the existing decryption. A new `core/src/upload.rs` gets an upload slot over the chat socket and uploads with cdn2 resumable or cdn3 TUS. It reuses the `net/oneshot` TLS loop from the group branch if that has merged, otherwise the `cdn.rs` loop (see Task 3). `send.rs` gains `send_attachment`, which builds the `AttachmentPointer`, sends, and stores the message. The client stores the plaintext as kept media. wasm/worker expose `sendAttachment` with progress and cancel.
+**Architecture:** `attachment.rs` gains chunked encryption, mirroring the existing decryption. A new `core/src/upload.rs` gets an upload slot over the chat socket and uploads with cdn2 resumable or cdn3 TUS. It reuses the shared `net/oneshot` TLS loop (merged with group state). `send.rs` gains `send_attachment`, which builds the `AttachmentPointer`, sends, and stores the message. The client stores the plaintext as kept media. wasm/worker expose `sendAttachment` with progress and cancel.
 
 **Tech Stack:** Rust (core, wasm32), aes/cbc/hmac/sha2 (already used for decryption), prost, TypeScript worker.
 
@@ -83,7 +83,7 @@
     - cdn3: TUS create, then PATCH with HEAD resume.
     - Every request host is re-checked against the form's host.
     - Errors are fixed strings.
-  - TLS loop: use `crate::net::oneshot` if it exists on this branch. Otherwise use `cdn.rs`'s loop through a `pub(crate)` move into `net/oneshot.rs`, with that same name and the same signatures as the group branch (see `group-send` commit 050df82 `core/src/net/oneshot.rs`), so the branches merge cleanly.
+  - TLS loop: use the shared `crate::net::oneshot` loop (already on main).
 
 - [ ] **Step 1: Tests:**
   - `encrypt_roundtrips_through_decrypt`: sizes 0, 1, 15, 16, 1 MiB+3, 5 MiB with a random key; `decrypt_attachment` returns the plaintext, and the digest matches.
@@ -119,7 +119,7 @@
     9. Keep the plaintext as kept media `<msg id>.0`, or set `not_kept` when it is over the cap.
 
     Failure or cancel at any step → the message is stored with status `Failed`; no kept copy, nothing sent. `retry_of` re-uses that message id and timestamp and replaces its record.
-  - Group conversation ids → error "group send not supported yet" (same as text).
+  - **Groups (spec goal 8; group sending is on main):** for a group conversation id, the upload happens once, then the same DataMessage (with the pointer and the caption as body) goes through the existing hidden group send (`send_group_text`'s path, with the C3 checks, BeforeSend refresh, sender key and per-member fallback). The result carries `not_delivered`, and Retry uses the existing group retry, which resends the stored pointer (no new upload). 1:1 attachments go through the existing 1:1 path, sealed when the contact's profile key is known (step 2).
 
 - [ ] **Step 1: Tests**, with a fake chat and fake CDN:
   - `sends_pointer_with_fields`: decode the sent `Content` and check each field; `uploadTimestamp` is server time.
@@ -132,6 +132,7 @@
   - `content_type_is_sniffed_not_trusted`.
   - `file_name_path_stripped_and_bounded`.
   - `upload_not_under_gate` (assert the gate is free during the fake upload).
+  - `group_attachment_uploads_once_and_sends_hidden` (one upload, then the group send path; never identified), `group_retry_resends_same_pointer_without_upload`, `one_to_one_attachment_goes_sealed_with_profile_key`.
   - Old message records still decode.
 - [ ] **Step 2:** FAIL, then implement, then PASS. Full suite, clippy, fmt. Commit.
 
