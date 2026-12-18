@@ -23,7 +23,7 @@ use crate::net::http::{Response, ResponseParser};
 use crate::net::tls::TlsStream;
 
 /// Largest ciphertext fed to TLS per `feed_network`, so plaintext stays bounded.
-const FEED_CHUNK: usize = 256 * 1024;
+pub(crate) const FEED_CHUNK: usize = 256 * 1024;
 
 /// Fixed error texts of one caller: `"{prefix}: {msg}"`.
 #[derive(Clone, Copy)]
@@ -118,7 +118,32 @@ pub(crate) async fn read_response<T: Transport, C: Clock>(
     labels: &Labels,
     hooks: Hooks<'_>,
 ) -> Result<Response, CoreError> {
+    read_response_from(tls, transport, clock, parser, idle_ms, labels, hooks, None).await
+}
+
+/// [`read_response`] whose first response plaintext, `first`, the caller
+/// already decrypted (an answer that came while it was writing).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_response_from<T: Transport, C: Clock>(
+    tls: &mut TlsStream,
+    transport: &T,
+    clock: &C,
+    parser: &mut ResponseParser,
+    idle_ms: u64,
+    labels: &Labels,
+    hooks: Hooks<'_>,
+    first: Option<Zeroizing<Vec<u8>>>,
+) -> Result<Response, CoreError> {
     let mut received: u64 = 0;
+    if let Some(plain) = first.filter(|p| !p.is_empty()) {
+        received = plain.len() as u64;
+        if let Some(f) = hooks.on_bytes {
+            f(received);
+        }
+        if let Some(r) = parser.push(&plain)? {
+            return Ok(r);
+        }
+    }
     loop {
         flush(tls, transport).await?;
         let Some(data) = recv_idle(transport, clock, idle_ms, labels).await? else {

@@ -202,10 +202,13 @@ fn form_debug_is_redacted() {
 
 // ------------------------------------------------------- fake servers
 
-/// Sleeps shorter than the idle timeout end at once (retry back-off);
-/// longer ones (idle timeout, overall deadline) never end.
+/// Sleeps shorter than the idle timeout end after one yield to the
+/// executor (other tasks, such as a fake server, run meanwhile), moving
+/// the clock by at least the time asked (the second field: a minimum, as
+/// a clamped browser timer); longer ones (idle timeout, overall
+/// deadline) never end.
 #[derive(Clone, Default)]
-pub(crate) struct AutoClock(Rc<Cell<u64>>);
+pub(crate) struct AutoClock(Rc<Cell<u64>>, Rc<Cell<u64>>);
 
 #[async_trait(?Send)]
 impl Clock for AutoClock {
@@ -214,7 +217,18 @@ impl Clock for AutoClock {
     }
     async fn sleep_ms(&self, ms: u64) {
         if ms < IDLE_TIMEOUT_MS {
-            self.0.set(self.0.get() + ms);
+            self.0.set(self.0.get() + ms.max(self.1.get()));
+            let mut yielded = false;
+            futures::future::poll_fn(|cx| {
+                if yielded {
+                    Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await;
             return;
         }
         futures::future::poll_fn(|_| Poll::<()>::Pending).await
@@ -232,7 +246,14 @@ pub(crate) struct Counting {
     queue: RefCell<Vec<u8>>,
     /// Simulated time (ms) up to which `queue` has drained.
     drained_at: Cell<u64>,
+    /// The server side is gone: nothing drains any more (as a browser,
+    /// the buffered amount is not reset) and `send` fails.
+    closed: Cell<bool>,
 }
+
+/// A flight this small is sent at once when the uploader waits for bytes
+/// (handshake messages; the simulated link only moves while it sleeps).
+const SMALL_FLIGHT: usize = 16 * 1024;
 
 /// A slow link behind a send buffer (a WebSocket's `bufferedAmount`):
 /// bytes `send` accepts reach the server only as simulated time passes,
@@ -246,10 +267,6 @@ pub(crate) struct Link {
     pub(crate) drained: Cell<u64>,
     /// Largest send buffer seen right after a `send`.
     pub(crate) max_buffered: Cell<u64>,
-    /// Largest buffer still queued when the uploader began waiting for an
-    /// answer (`recv`: its idle timer starts). The fake then lets it drain
-    /// at once, so a test never hangs.
-    pub(crate) max_queued_at_recv: Cell<u64>,
     /// Progress reports above the bytes that had reached the server.
     pub(crate) early_progress: RefCell<Vec<(u64, u64)>>,
     /// Transports open now, and the most open at once.
@@ -280,6 +297,7 @@ impl Counting {
             drained_at: Cell::new(f.link.as_ref().map_or(0, |l| l.clock.get())),
             link: f.link.clone(),
             queue: RefCell::default(),
+            closed: Cell::new(false),
         }
     }
 
@@ -289,7 +307,10 @@ impl Counting {
         let now = l.clock.get();
         let budget = (now - self.drained_at.get()).saturating_mul(l.rate);
         self.drained_at.set(now);
-        let mut q = self.queue.borrow_mut();
+        if self.closed.get() {
+            return;
+        }
+        let q = self.queue.borrow();
         let n = if all {
             q.len()
         } else {
@@ -298,11 +319,20 @@ impl Counting {
         if n == 0 {
             return;
         }
-        let out: Vec<u8> = q.drain(..n).collect();
+        let out: Vec<u8> = q[..n].to_vec();
         drop(q);
+        if self
+            .inner
+            .send(&out)
+            .now_or_never()
+            .is_none_or(|r| r.is_err())
+        {
+            // The server dropped the connection: the rest stays queued.
+            self.closed.set(true);
+            return;
+        }
+        self.queue.borrow_mut().drain(..n);
         l.drained.set(l.drained.get() + n as u64);
-        // The server side may already be gone: a closed pipe is fine.
-        let _ = self.inner.send(&out).now_or_never();
     }
 }
 
@@ -324,23 +354,34 @@ impl Transport for Counting {
             return self.inner.send(data).await;
         };
         self.drain(false);
+        if self.closed.get() {
+            return Err(CoreError::Network("closed".into()));
+        }
         self.queue.borrow_mut().extend_from_slice(data);
         let b = self.queue.borrow().len() as u64;
         l.max_buffered.set(l.max_buffered.get().max(b));
         Ok(())
     }
     async fn recv(&self) -> Result<Option<Vec<u8>>, CoreError> {
-        if let Some(l) = &self.link {
+        if self.link.is_some() {
             self.drain(false);
-            let q = self.queue.borrow().len() as u64;
-            l.max_queued_at_recv.set(l.max_queued_at_recv.get().max(q));
-            self.drain(true);
+            if self.queue.borrow().len() <= SMALL_FLIGHT {
+                self.drain(true);
+            }
         }
-        self.inner.recv().await
+        let r = self.inner.recv().await;
+        if matches!(r, Ok(None)) {
+            self.closed.set(true);
+        }
+        r
     }
     fn buffered(&self) -> u64 {
         self.drain(false);
         self.queue.borrow().len() as u64
+    }
+    fn is_open(&self) -> bool {
+        self.drain(false);
+        !self.closed.get()
     }
 }
 
@@ -373,6 +414,9 @@ pub(crate) struct Cdn {
     /// cdn3: this many PATCHes keep only half their body yet answer 204
     /// without `Upload-Offset`.
     pub(crate) patch_no_offset: usize,
+    /// cdn3: status answered to the next creation right after its head,
+    /// without reading the body (then the connection is dropped).
+    pub(crate) fail_next_create: Option<u16>,
     /// Protocol violations seen (asserted empty by the tests).
     pub(crate) violations: Vec<String>,
 }
@@ -600,6 +644,10 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
                     != Some("application/offset+octet-stream")
             {
                 violation(format!("bad creation {head}"));
+            }
+            if let Some(st) = cdn.borrow_mut().fail_next_create.take() {
+                respond(&mut s, st, &[]);
+                return;
             }
             {
                 let mut c = cdn.borrow_mut();
@@ -1368,18 +1416,10 @@ fn production_entry_point_checks_cancel_first() {
 /// 200 bytes per ms: 1.6 Mbit/s, below the ~2.2 Mbit/s at which a 8 MiB
 /// chunk queued at once would outlast the idle timeout.
 const SLOW: u64 = 200;
-/// What may sit in the send buffer when the uploader starts waiting for
-/// an answer: the handshake's small flights, never body bytes.
-const QUEUED_AT_RECV_MAX: u64 = 16 * 1024;
 
 /// The flow-control properties of a finished run on a [`Link`].
 fn assert_flow(r: &Run) {
     let l = r.link.as_ref().expect("a link");
-    assert!(
-        l.max_queued_at_recv.get() <= QUEUED_AT_RECV_MAX,
-        "an answer was awaited with {} bytes still queued",
-        l.max_queued_at_recv.get()
-    );
     assert!(
         l.early_progress.borrow().is_empty(),
         "progress ahead of the link (reported, drained): {:?}",
@@ -1587,4 +1627,96 @@ fn cdn3_patch_without_offset_is_not_completion() {
     let k = kinds(&r);
     assert_eq!(k.iter().filter(|m| *m == "PATCH").count(), 2, "{k:?}");
     assert_eq!(k.iter().filter(|m| *m == "HEAD").count(), 2, "{k:?}");
+}
+
+// ------------------------------- early answers and closes while draining
+
+/// Requests of `method` the fake CDN saw.
+fn count(r: &Run, method: &str) -> usize {
+    kinds(r).iter().filter(|m| *m == method).count()
+}
+
+#[test]
+fn early_413_while_the_body_drains_is_too_large_at_once() {
+    for cdn in [2, 3] {
+        let (_, _, enc) = blob(1_500_000);
+        let r = run_upload_on(
+            &form(cdn),
+            &enc.ciphertext,
+            1024 * 1024,
+            |c| {
+                // Answered right after the head (Upload-Length or range
+                // over the limit), before the body.
+                if cdn == 2 {
+                    c.fail_next_body = Some(413);
+                } else {
+                    c.fail_next_create = Some(413);
+                }
+            },
+            None,
+            None,
+            Some(SLOW),
+        );
+        let e = r.result.as_ref().unwrap_err();
+        assert!(is_too_large(e), "cdn{cdn}: {e:?}");
+        let method = if cdn == 2 { "PUT" } else { "POST" };
+        assert_eq!(count(&r, method), 1, "cdn{cdn}: one attempt");
+        assert!(r.slept_ms < 5_000, "cdn{cdn}: waited {} ms", r.slept_ms);
+    }
+}
+
+#[test]
+fn early_fatal_answer_while_the_body_drains_is_not_retried() {
+    for cdn in [2, 3] {
+        let (_, _, enc) = blob(1_500_000);
+        let r = run_upload_on(
+            &form(cdn),
+            &enc.ciphertext,
+            1024 * 1024,
+            |c| {
+                if cdn == 2 {
+                    c.fail_next_body = Some(400);
+                } else {
+                    c.fail_next_create = Some(400);
+                }
+            },
+            None,
+            None,
+            Some(SLOW),
+        );
+        let e = r.result.as_ref().unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "network error: upload: upload refused",
+            "cdn{cdn}"
+        );
+        assert_eq!(kinds(&r).len(), if cdn == 2 { 2 } else { 1 }, "cdn{cdn}");
+        assert!(r.slept_ms < 5_000, "cdn{cdn}: waited {} ms", r.slept_ms);
+    }
+}
+
+#[test]
+fn close_mid_body_on_a_slow_link_retries_without_the_idle_wait() {
+    for cdn in [2, 3] {
+        let (plain, key, enc) = blob(1_500_000);
+        let r = run_upload_on(
+            &form(cdn),
+            &enc.ciphertext,
+            1024 * 1024,
+            |c| {
+                c.cuts.push(Cut {
+                    at: 300_000,
+                    persist: 200_000,
+                })
+            },
+            None,
+            None,
+            Some(SLOW),
+        );
+        assert_uploaded(&r, &plain, &key, &enc);
+        assert_flow(&r);
+        // About 8 s of link time and a 1 s back-off; an idle-timeout wait
+        // for the dead socket would add 30 s.
+        assert!(r.slept_ms < 15_000, "cdn{cdn}: {} ms", r.slept_ms);
+    }
 }

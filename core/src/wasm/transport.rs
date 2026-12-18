@@ -131,6 +131,11 @@ impl Transport for WsTransport {
     fn buffered(&self) -> u64 {
         u64::from(self.ws.buffered_amount())
     }
+
+    /// `readyState == OPEN` (a closed socket keeps its `bufferedAmount`).
+    fn is_open(&self) -> bool {
+        self.ws.ready_state() == WebSocket::OPEN
+    }
 }
 
 /// Opens tunnels through one relay.

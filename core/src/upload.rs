@@ -38,7 +38,12 @@
 //! send buffer ([`Transport::buffered`], a WebSocket's `bufferedAmount`),
 //! and the answer is awaited (its idle timeout started) only once the
 //! buffer is empty. A buffer that does not shrink for [`IDLE_TIMEOUT_MS`]
-//! fails the request. So at most [`BUFFER_HIGH`] and a piece are ever
+//! fails the request. While it waits the upload also reads: an answer
+//! that comes before the body is out (an early 413 or refusal) ends the
+//! writing and is handled at once (413: too large; another refusal:
+//! fatal), and a transport that closes with nothing received fails the
+//! request at once ([`Transport::is_open`]; a browser keeps
+//! `bufferedAmount` after a close). So at most [`BUFFER_HIGH`] and a piece are ever
 //! queued (never the blob), and the idle timeout measures the CDN, not
 //! the link. A failed request's transport is dropped (closed) before the
 //! back-off; what it still had queued (at most that bound) may yet drain
@@ -62,7 +67,7 @@ use crate::cdn::{ARCHIVE_MIN_BYTES_PER_S, CDN_HOSTS, valid_cdn_key};
 use crate::chat::{Clock, Transport};
 use crate::client::{TransportFactory, USER_AGENT};
 use crate::net::http::{Request, Response, ResponseParser};
-use crate::net::oneshot::{Hooks, Labels, flush, handshake, read_response};
+use crate::net::oneshot::{FEED_CHUNK, Hooks, Labels, flush, handshake, read_response_from};
 use crate::net::tls::{Roots, TlsStream, roots_for_host};
 use crate::send::Requester;
 use futures::FutureExt;
@@ -744,23 +749,32 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
         tls.write_app(&head).map_err(|_| Fail::Retry)?;
         flush(&mut tls, &transport).await.map_err(|_| Fail::Retry)?;
         let mut sent = 0u64;
+        // An answer that comes while the body is written (an early 413 or
+        // refusal, or a 308) ends the writing: it is read at once.
+        let mut early = None;
         for piece in body.chunks(WRITE_PIECE) {
             self.cancelled()?;
             tls.write_app(piece).map_err(|_| Fail::Retry)?;
             flush(&mut tls, &transport).await.map_err(|_| Fail::Retry)?;
             sent += piece.len() as u64;
-            self.drain(&transport, BUFFER_HIGH as u64, offset + sent)
+            early = self
+                .drain(&mut tls, &transport, BUFFER_HIGH as u64, offset + sent)
                 .await?;
+            if early.is_some() {
+                break;
+            }
         }
         // The answer's idle timer starts only once the whole request is
         // out: until then the wait is the link's, bounded by the drain.
-        self.drain(&transport, 0, offset + sent).await?;
+        if early.is_none() {
+            early = self.drain(&mut tls, &transport, 0, offset + sent).await?;
+        }
         let mut parser = if head_request {
             ResponseParser::for_head()
         } else {
             ResponseParser::with_body_limits(ANSWER_BODY_LIMIT, ANSWER_BODY_LIMIT)
         };
-        let resp = read_response(
+        let resp = read_response_from(
             &mut tls,
             &transport,
             self.clock,
@@ -768,6 +782,7 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
             IDLE_TIMEOUT_MS,
             &LABELS,
             Hooks::default(),
+            early,
         )
         .await
         .map_err(|_| Fail::Retry)?;
@@ -788,19 +803,59 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
     /// still buffered as sent. A browser updates `bufferedAmount` only
     /// between event-loop tasks, so the buffer can only shrink while this
     /// sleeps: the writes above never run ahead by more than `limit` and
-    /// a piece, and every wait lets the worker handle a cancel. `cancel`
-    /// is polled each step; a buffer that does not shrink for
-    /// [`IDLE_TIMEOUT_MS`] fails the request (retried like a lost
-    /// connection).
-    async fn drain<T: Transport>(&self, transport: &T, limit: u64, end: u64) -> Result<(), Fail> {
+    /// a piece, and every wait lets the worker handle a cancel.
+    ///
+    /// While it waits it also listens: bytes from the server are fed to
+    /// `tls`; response plaintext (an answer before the body is out) ends
+    /// the wait and is returned (`Some`), to be read as the answer (TLS
+    /// records without plaintext, such as session tickets, do not). A
+    /// closed transport ([`Transport::is_open`],
+    /// or the end of its stream) with nothing received fails the request
+    /// at once (a browser keeps `bufferedAmount` after a close, so the
+    /// buffer alone would only look stalled). `cancel` is polled each
+    /// step; a buffer that does not shrink for [`IDLE_TIMEOUT_MS`] fails
+    /// the request (retried like a lost connection).
+    async fn drain<T: Transport>(
+        &self,
+        tls: &mut TlsStream,
+        transport: &T,
+        limit: u64,
+        end: u64,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, Fail> {
         let mut left = transport.buffered();
         let mut stalled = 0u64;
-        while left > limit {
+        loop {
+            // Anything already received comes first.
+            while let Some(r) = transport.recv().now_or_never() {
+                if let Some(plain) = Self::answer(tls, r)? {
+                    return Ok(Some(plain));
+                }
+            }
+            if !transport.is_open() {
+                return Err(Fail::Retry);
+            }
+            self.report(end.saturating_sub(left));
+            if left <= limit {
+                return Ok(None);
+            }
             self.cancelled()?;
             if stalled >= IDLE_TIMEOUT_MS {
                 return Err(Fail::Retry);
             }
-            self.clock.sleep_ms(DRAIN_STEP_MS).await;
+            {
+                let recv = transport.recv().fuse();
+                let step = self.clock.sleep_ms(DRAIN_STEP_MS).fuse();
+                futures::pin_mut!(recv, step);
+                let got = futures::select_biased! {
+                    r = recv => Some(r),
+                    _ = step => None,
+                };
+                if let Some(r) = got
+                    && let Some(plain) = Self::answer(tls, r)?
+                {
+                    return Ok(Some(plain));
+                }
+            }
             let now = transport.buffered();
             stalled = if now < left {
                 0
@@ -808,10 +863,32 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
                 stalled + DRAIN_STEP_MS
             };
             left = now;
-            self.report(end.saturating_sub(left));
         }
-        self.report(end.saturating_sub(left));
-        Ok(())
+    }
+
+    /// What [`Self::drain`] makes of bytes received while writing: the
+    /// response plaintext they carry (an early answer), none (TLS records
+    /// only), or (stream ended, receive or TLS failed, the server closed
+    /// TLS without an answer) a lost connection.
+    fn answer(
+        tls: &mut TlsStream,
+        r: Result<Option<Vec<u8>>, CoreError>,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, Fail> {
+        let Ok(Some(data)) = r else {
+            return Err(Fail::Retry);
+        };
+        let mut plain = Zeroizing::new(Vec::new());
+        for chunk in data.chunks(FEED_CHUNK) {
+            tls.feed_network(chunk).map_err(|_| Fail::Retry)?;
+            plain.extend_from_slice(&Zeroizing::new(tls.read_app().map_err(|_| Fail::Retry)?));
+        }
+        if !plain.is_empty() {
+            Ok(Some(plain))
+        } else if tls.is_closed() {
+            Err(Fail::Retry)
+        } else {
+            Ok(None)
+        }
     }
 
     // ------------------------------------------------------------ cdn2

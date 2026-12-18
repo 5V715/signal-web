@@ -41,6 +41,13 @@ pub trait Transport {
     fn buffered(&self) -> u64 {
         0
     }
+    /// Whether the pipe is still open for sending (a browser WebSocket in
+    /// state `OPEN`). A closed one keeps its [`Self::buffered`] count, so
+    /// a waiting writer must look here too. Default: open (a closed
+    /// transport shows in `send` and `recv`).
+    fn is_open(&self) -> bool {
+        true
+    }
 }
 
 /// Time source; injectable so timers are testable and wasm-friendly.
