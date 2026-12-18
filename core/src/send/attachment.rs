@@ -232,7 +232,7 @@ pub(crate) fn wipe_pointer(p: &mut sp::AttachmentPointer) {
 
 /// `conv_id` as the send paths store it: a group id as given, a contact's
 /// service id in its canonical form (`bad conversation id` if it is none).
-fn normalized_conv(conv_id: &str) -> Result<String, CoreError> {
+pub(crate) fn normalized_conv(conv_id: &str) -> Result<String, CoreError> {
     if conv_id.starts_with("g:") {
         return Ok(conv_id.to_owned());
     }

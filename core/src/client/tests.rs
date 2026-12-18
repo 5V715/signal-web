@@ -349,6 +349,8 @@ async fn cdn_upload(w: &World, s: &mut FakeServer, head: &str) {
         );
     };
     if line.starts_with("POST ") {
+        // A new upload session: a fresh blob.
+        w.uploaded.borrow_mut().clear();
         reply(
             s,
             201,
@@ -7803,4 +7805,230 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
     };
     let out = pool.run_until(client.finish_attachment_send_for_test(sent, outgoing(vec![1])));
     assert_eq!(out.message.not_kept, None);
+}
+
+// ---- The JS API of attachment sends (wasm `sendAttachment`) ----
+
+#[test]
+fn send_attachment_json_has_the_send_text_shape_and_reports_progress() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let progress = RefCell::new(vec![]);
+    let json = pool
+        .run_until(client.send_attachment_json(
+            &me,
+            outgoing(png_file(950, 8)),
+            Some("cap"),
+            None,
+            |sent, total| progress.borrow_mut().push((sent, total)),
+        ))
+        .unwrap();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["message", "notDelivered", "persistError", "syncOk"]);
+    assert_eq!(v["notDelivered"], Value::Null);
+    assert_eq!(v["persistError"], Value::Null);
+    assert_eq!(v["message"]["body"], "cap");
+    assert_eq!(v["message"]["status"], "sent");
+    assert_eq!(v["message"]["attachments"][0]["contentType"], "image/png");
+    // The result carries the message as stored last (its own copy kept).
+    assert_eq!(v["message"]["attachments"][0]["kept"], true);
+    assert!(v["message"].get("notKept").is_none());
+    let total = crate::attachment::encrypted_len(950);
+    let p = progress.borrow();
+    assert!(!p.is_empty());
+    assert!(p.iter().all(|&(s, t)| t == total && s <= total), "{p:?}");
+    assert_eq!(p.last().copied(), Some((total, total)));
+    assert_eq!(e.world.uploaded.borrow().len() as u64, total);
+    // Nothing secret in the result: no key, digest or CDN key.
+    for k in ["key", "digest", "cdnKey", "cdn_key", "integrity", "pic.png"] {
+        assert!(!json.contains(k), "{k} crossed");
+    }
+}
+
+#[test]
+fn one_attachment_upload_per_conversation() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    // An upload runs for this conversation (its slot is taken; spelled
+    // differently, the same conversation).
+    let slot = client
+        .take_upload_slot_for_test(&me.to_uppercase())
+        .unwrap();
+    let err = pool
+        .run_until(client.send_attachment_json(
+            &me,
+            outgoing(png_file(300, 9)),
+            None,
+            None,
+            |_, _| {},
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Protocol(m) if m == "upload in progress"),
+        "{err:?}"
+    );
+    assert_eq!(attachment_send_error_text(&err), "upload in progress");
+    assert!(e.world.uploaded.borrow().is_empty(), "nothing uploaded");
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    assert!(msgs.as_array().unwrap().is_empty(), "nothing stored");
+    // Another conversation is not affected.
+    assert!(client.take_upload_slot_for_test("g:0011").is_some());
+    drop(slot);
+    pool.run_until(client.send_attachment_json(
+        &me,
+        outgoing(png_file(300, 9)),
+        None,
+        None,
+        |_, _| {},
+    ))
+    .unwrap();
+}
+
+#[test]
+fn cancel_attachment_send_cancels_that_conversations_upload() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    // A cancel with nothing running, or for another conversation, changes
+    // nothing (no flag is left behind for a later send).
+    client.cancel_attachment_send(&me);
+    client.cancel_attachment_send("not a conversation");
+    let other = "11111111-2222-4333-8444-555555555555";
+    let err = pool
+        .run_until(client.send_attachment_json(
+            &me,
+            outgoing(png_file(500, 10)),
+            None,
+            None,
+            |_, _| client.cancel_attachment_send(other),
+        ))
+        .map(drop);
+    assert!(err.is_ok(), "{err:?}");
+    // Cancelled while its upload runs: nothing sent, stored `Failed`.
+    let err = pool
+        .run_until(client.send_attachment_json(
+            &me,
+            outgoing(png_file(500, 11)),
+            None,
+            None,
+            |_, _| client.cancel_attachment_send(&me.to_uppercase()),
+        ))
+        .unwrap_err();
+    assert_eq!(send_error_code(&err), Some("cancelled"));
+    assert_eq!(attachment_send_error_text(&err), "cancelled");
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    let last = msgs.as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["status"], "failed");
+    assert_eq!(last["attachments"][0]["kept"], false);
+    // The slot is free again and the next send is not cancelled.
+    pool.run_until(client.send_attachment_json(
+        &me,
+        outgoing(png_file(500, 12)),
+        None,
+        None,
+        |_, _| {},
+    ))
+    .unwrap();
+}
+
+#[test]
+fn attachment_send_errors_are_fixed_strings() {
+    let p = |s: &str| CoreError::Protocol(s.into());
+    let n = |s: &str| CoreError::Network(s.into());
+    for (e, want) in [
+        (p("not a member"), "not-member"),
+        (p("admins only"), "admins-only"),
+        (p("pending"), "pending"),
+        (p("group ended"), "ended"),
+        (n(crate::upload::ERR_TOO_LARGE), "too-large"),
+        (n(crate::upload::ERR_CANCELLED), "cancelled"),
+        (p("upload in progress"), "upload in progress"),
+        (p("retry in progress"), "retry in progress"),
+        (p("nothing to retry"), "nothing to retry"),
+        (p("bad conversation id"), "bad conversation id"),
+        (p("message body too long"), "message body too long"),
+        (p("empty attachment"), "empty attachment"),
+        (n("upload: rate limited"), "upload: rate limited"),
+        (n("upload: upload failed"), "upload: upload failed"),
+        (
+            n("upload: upload form refused"),
+            "upload: upload form refused",
+        ),
+        // Anything else: one fixed text, never the error's own.
+        (p("https://cdn2.signal.org/secret?x=1"), "send failed"),
+        (n("tls: host cdn3.signal.org"), "send failed"),
+        (CoreError::Storage("pic.png".into()), "send failed"),
+        (p("not a member!"), "send failed"),
+    ] {
+        assert_eq!(attachment_send_error_text(&e), want, "{e:?}");
+    }
+    // A failed status record is noted with fixed text only.
+    let noted = crate::send::with_note(
+        n(crate::upload::ERR_CANCELLED),
+        "the failed message could not be saved",
+    );
+    assert_eq!(
+        attachment_send_error_text(&noted),
+        "cancelled; the failed message could not be saved"
+    );
+    let noted = crate::send::with_note(p("https://x"), "the failed message could not be saved");
+    assert_eq!(
+        attachment_send_error_text(&noted),
+        "send failed; the failed message could not be saved"
+    );
+}
+
+#[test]
+fn a_later_kept_copy_clears_not_kept() {
+    let (mut pool, e) = env();
+    let (client, _phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    // An outgoing attachment message whose own copy was not kept.
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 7, &[&sample(400, 3)]));
+    let store = client.store().unwrap();
+    let mut m = pool
+        .run_until(crate::receive::find_message(&store, &id))
+        .unwrap()
+        .unwrap();
+    m.outgoing = true;
+    m.status = MessageStatus::Sent;
+    m.not_kept = Some(NotKept::Full);
+    pool.run_until(async {
+        crate::receive::put_message(&store, &m).await.unwrap();
+        store.flush().await.unwrap();
+    });
+    let before = events.borrow().len();
+    pool.run_until(client.keep_attachment(&id, 0)).unwrap();
+    let stored = pool
+        .run_until(crate::receive::get_message(&store, &m.conv_id, &id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.not_kept, None);
+    let ev: Vec<Value> = events.borrow()[before..].to_vec();
+    let updates: Vec<&Value> = ev
+        .iter()
+        .filter(|e| e["type"] == "messageUpdated" && e["message"]["id"] == id.as_str())
+        .collect();
+    assert!(!updates.is_empty(), "{ev:?}");
+    let last = updates.last().unwrap();
+    assert!(last["message"].get("notKept").is_none(), "{last}");
+    assert_eq!(last["message"]["attachments"][0]["kept"], true);
+    // Durable: committed.
+    let msgs: Value = serde_json::from_str(
+        &pool
+            .run_until(client.messages(&m.conv_id, u64::MAX, 10))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(msgs[0].get("notKept").is_none());
+
+    // Already kept, and a message never flagged: nothing more is written.
+    let flushes = e.backend.flushes.get();
+    pool.run_until(client.keep_attachment(&id, 0)).unwrap();
+    assert_eq!(e.backend.flushes.get(), flushes);
 }

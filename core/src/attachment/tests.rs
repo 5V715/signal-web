@@ -376,6 +376,9 @@ fn upload_cap_boundary() {
     assert_eq!(MAX_UPLOAD_CIPHERTEXT_BYTES, 100 * 1024 * 1024);
     assert!(fits_upload(102_224_512));
     assert!(!fits_upload(102_224_513));
+    assert_eq!(MAX_SEND_PLAINTEXT_BYTES, 102_224_512);
+    assert!(fits_upload(MAX_SEND_PLAINTEXT_BYTES));
+    assert!(!fits_upload(MAX_SEND_PLAINTEXT_BYTES + 1));
     assert!(fits_upload(0));
     assert!(!fits_upload(MAX_ATTACHMENT_BYTES));
 }

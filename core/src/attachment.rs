@@ -30,6 +30,9 @@ pub const MAX_ATTACHMENT_BYTES: u32 = 100 * 1024 * 1024;
 /// Largest blob we upload (IV, padded ciphertext and MAC; Desktop applies
 /// its limit to this size, fact sheet 2.7.8).
 pub const MAX_UPLOAD_CIPHERTEXT_BYTES: u64 = 100 * 1024 * 1024;
+/// Largest plaintext that [`fits_upload`] (fact sheet 2.7.8): the transport
+/// limit for the bytes of a file to send at every hop (worker, wasm).
+pub const MAX_SEND_PLAINTEXT_BYTES: u32 = 102_224_512;
 /// Plaintext bytes encrypted per step (a multiple of the AES block).
 const ENCRYPT_CHUNK: usize = 1024 * 1024;
 

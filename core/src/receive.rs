@@ -1068,6 +1068,24 @@ impl<B: KvBackend + Clone> Receiver<B> {
         Ok((msg, vec![event]))
     }
 
+    /// A kept copy of the stored message `id` of `conv_id` exists now:
+    /// clear its `not_kept` reason. Buffered; commit to make it durable.
+    /// Whether it changed (`false`: no such message, or none was set).
+    pub(crate) async fn clear_not_kept(&self, conv_id: &str, id: &str) -> Result<bool, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let Some(mut msg) = get_message(&self.store, conv_id, id).await? else {
+            return Ok(false);
+        };
+        if msg.not_kept.take().is_none() {
+            return Ok(false);
+        }
+        put_message(&self.store, &msg).await?;
+        Ok(true)
+    }
+
     /// The server rejected our credentials (401/403 on the authenticated
     /// socket): wipe the local store and report [`Event::Unlinked`]. Waits for
     /// an in-flight [`handle`](Self::handle); every later call fails.
