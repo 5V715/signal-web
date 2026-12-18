@@ -1930,8 +1930,16 @@ fn stored_certificate_serves_when_refetch_fails_within_24h() {
         *us.server.cert.borrow_mut() = None;
         us.sender.send_text(&bob, "two", T0 + 1).await.unwrap();
         assert_eq!(us.server.cert_gets.get(), 2, "the refetch was tried");
-        // Both sealed.
-        assert_eq!(us.server.unauth_puts.borrow().len(), 2);
+        // The failed refetch starts the backoff even though the stored
+        // certificate served: a send within 5 minutes uses the stored one
+        // without asking again.
+        let time = us.time.clone().unwrap();
+        let later = T0 + 5 * 60_000 - 1;
+        assert!(time.observe(later, later));
+        us.sender.send_text(&bob, "three", later).await.unwrap();
+        assert_eq!(us.server.cert_gets.get(), 2, "no request in the backoff");
+        // All sealed.
+        assert_eq!(us.server.unauth_puts.borrow().len(), 3);
         assert!(auth_puts_to(&us, &bob).is_empty());
     });
 }

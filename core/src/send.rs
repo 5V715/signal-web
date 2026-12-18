@@ -32,8 +32,11 @@
 //!   is stored `Failed`; there is no identified resend.
 //! - The certificate is unavailable (no server time, a failed fetch or
 //!   verification): identified send (never decided on the browser clock).
-//!   A failed fetch is remembered in memory for [`CERT_BACKOFF_MS`] of
-//!   server time: sends in that window go identified without asking again.
+//!   A failed fetch (also a failed refetch while the stored certificate
+//!   still serves) is remembered in memory for [`CERT_BACKOFF_MS`] of
+//!   server time: sends in that window make no certificate request; they
+//!   go sealed with the stored certificate if it still verifies, else
+//!   identified.
 //!
 //! The sync transcript to our own devices stays authenticated; its
 //! `unidentified_status` says whether the recipient got it sealed.
@@ -837,13 +840,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         }
         // Never the local clock: no fresh server time, no sealed send.
         let server_now = self.server_time.fresh_now_ms(now_ms)?;
-        // A recent failed certificate fetch: identified, no new request.
-        // (Server time running backwards ends the backoff early.)
-        if let Some(at) = self.cert_failed_at.get()
-            && (at..at.saturating_add(CERT_BACKOFF_MS)).contains(&server_now)
-        {
-            return None;
-        }
+        // A recent failed certificate fetch: no new request; only a stored
+        // certificate that still verifies serves. (Server time running
+        // backwards ends the backoff early.)
+        let backing_off = self
+            .cert_failed_at
+            .get()
+            .is_some_and(|at| (at..at.saturating_add(CERT_BACKOFF_MS)).contains(&server_now));
         let store = self.receiver.store();
         let access = {
             // `ContactNames` wipes its profile key on drop.
@@ -863,15 +866,29 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             self.our_aci,
             self.device,
             identity.identity_key(),
+            !backing_off,
         )
         .await;
         let cert = match cert {
-            Ok(c) => {
-                self.cert_failed_at.set(None);
-                c
+            // A failed refetch starts the backoff, even when the stored
+            // certificate served.
+            Ok(o) if o.refetch_failed => {
+                self.cert_failed_at.set(Some(server_now));
+                o.cert
+            }
+            Ok(o) => {
+                // Served without a request while backing off: the window
+                // stays; otherwise a fetch (or reuse) worked.
+                if !backing_off {
+                    self.cert_failed_at.set(None);
+                }
+                o.cert
             }
             Err(_) => {
-                self.cert_failed_at.set(Some(server_now));
+                // While backing off nothing was asked: the window stays.
+                if !backing_off {
+                    self.cert_failed_at.set(Some(server_now));
+                }
                 return None;
             }
         };

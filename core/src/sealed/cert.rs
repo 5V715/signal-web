@@ -15,7 +15,10 @@
 //! number into every sealed message). If that refetch fails in any way
 //! while the stored certificate is inside the margin but still verifies at
 //! server now (signer chain, expiry, our ACI, device and identity key), the
-//! stored one is returned; an expired or foreign one never is.
+//! stored one is returned (flagged `refetch_failed`, so the caller backs
+//! off); an expired or foreign one never is. A caller that backs off asks
+//! without fetching (`may_fetch` false): the stored certificate if it
+//! verifies, else an error, and no request.
 //!
 //! A certificate is used only if it verifies against the trust roots
 //! (libsignal `validate_with_trust_roots`, at server now: signer chain and
@@ -79,12 +82,26 @@ struct DeliveryCertificate {
     certificate: SecretB64,
 }
 
+/// What [`sender_certificate`] returns: the certificate, and whether a
+/// refetch was tried and failed (the stored certificate served instead).
+pub(crate) struct CertOutcome {
+    pub(crate) cert: SenderCertificate,
+    pub(crate) refetch_failed: bool,
+}
+
 /// Our verified sender certificate (see the module docs), checked against
 /// `roots`: the sealed send passes [`crate::receive::Receiver::trust_roots`]
 /// (the pinned production roots outside tests), so incoming and outgoing
-/// certificates are verified against the same roots. Fails without fresh
-/// server time (before any storage read or request), on a storage error,
-/// a failed request, a non-200 answer or a rejected certificate.
+/// certificates are verified against the same roots.
+///
+/// With `may_fetch` false (the caller backs off after a failed fetch) no
+/// request is made: the stored certificate is returned if it verifies at
+/// server now (even inside the reuse margin), else an error.
+///
+/// Fails without fresh server time (before any storage read or request),
+/// on a storage error, a failed request, a non-200 answer or a rejected
+/// certificate, unless the stored certificate still verifies (then it is
+/// returned with `refetch_failed`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sender_certificate<B: KvBackend + Clone>(
     roots: &[PublicKey],
@@ -95,7 +112,8 @@ pub(crate) async fn sender_certificate<B: KvBackend + Clone>(
     aci: Aci,
     device: DeviceId,
     identity: &IdentityKey,
-) -> Result<SenderCertificate, CoreError> {
+    may_fetch: bool,
+) -> Result<CertOutcome, CoreError> {
     // "Now" is decided once, by server time only.
     let Some(now_ms) = time.fresh_now_ms(clock.now_ms()) else {
         return Err(perr("no server time"));
@@ -113,23 +131,33 @@ pub(crate) async fn sender_certificate<B: KvBackend + Clone>(
     };
     // A stored certificate that verifies now: reused while it expires more
     // than the margin after now; inside the margin, the fallback should
-    // the refetch fail (it is still valid, only due for renewal).
+    // the refetch fail or be skipped (it is still valid, only due for
+    // renewal).
     let current = stored
         .as_ref()
         .and_then(|rec| verify(roots, &rec.certificate, aci, device, identity, now_ms).ok());
     drop(stored);
+    let served = |cert, refetch_failed| CertOutcome {
+        cert,
+        refetch_failed,
+    };
     let fallback = match current {
         Some(cert) if expires_after(&cert, now_ms.saturating_add(REUSE_MARGIN_MS)) => {
-            return Ok(cert);
+            return Ok(served(cert, false));
         }
         other => other,
     };
+    if !may_fetch {
+        return fallback
+            .map(|c| served(c, false))
+            .ok_or_else(|| perr("no certificate (fetch backing off)"));
+    }
 
     match fetch(roots, store, chat, aci, device, identity, now_ms).await {
-        Ok(cert) => Ok(cert),
+        Ok(cert) => Ok(served(cert, false)),
         // Any failure of the refetch (request, status, parse, verification):
         // the stored certificate, verified at server now above, still serves.
-        Err(e) => fallback.ok_or(e),
+        Err(e) => fallback.map(|c| served(c, true)).ok_or(e),
     }
 }
 

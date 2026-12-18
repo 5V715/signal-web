@@ -212,6 +212,10 @@ impl Env {
     }
 
     fn call(&self) -> Result<SenderCertificate, CoreError> {
+        self.call_with(true).map(|o| o.cert)
+    }
+
+    fn call_with(&self, may_fetch: bool) -> Result<CertOutcome, CoreError> {
         block_on(sender_certificate(
             &self.roots,
             &self.store,
@@ -221,6 +225,7 @@ impl Env {
             self.aci,
             self.device,
             &self.identity,
+            may_fetch,
         ))
     }
 
@@ -412,6 +417,7 @@ fn no_server_time_no_request() {
         env.aci,
         env.device,
         &env.identity,
+        true,
     ))
     .map(|_| ())
     .unwrap_err();
@@ -537,6 +543,7 @@ fn production_roots_reject_test_certificates() {
         env.aci,
         env.device,
         &env.identity,
+        true,
     ))
     .map(|_| ())
     .unwrap_err();
@@ -584,4 +591,41 @@ fn failed_refetch_never_uses_a_foreign_stored_certificate() {
     env.put_cert(foreign);
     env.server.answer.set(Answer::Status(500));
     assert!(env.call().is_err());
+}
+
+#[test]
+fn failed_refetch_is_reported_and_no_fetch_serves_stored_only() {
+    let env = Env::new();
+    env.server.expires_ms.set(T0 + 10 * HOUR_MS);
+    let first = env.call_with(true).unwrap();
+    assert!(!first.refetch_failed);
+    // Inside the margin, the refetch fails: the stored one, flagged.
+    env.server.answer.set(Answer::Status(500));
+    let o = env.call_with(true).unwrap();
+    assert!(o.refetch_failed);
+    assert_eq!(
+        o.cert.serialized().unwrap(),
+        first.cert.serialized().unwrap()
+    );
+    assert_eq!(env.paths().len(), 2);
+    // Without fetching: the stored one (it verifies), no request.
+    let o = env.call_with(false).unwrap();
+    assert!(!o.refetch_failed);
+    assert_eq!(
+        o.cert.serialized().unwrap(),
+        first.cert.serialized().unwrap()
+    );
+    assert_eq!(env.paths().len(), 2);
+    // Expired: without fetching, an error and still no request.
+    env.set_server_now(T0 + 10 * HOUR_MS + 1);
+    let e = env.call_with(false).map(|_| ()).unwrap_err();
+    assert!(e.to_string().contains("backing off"), "{e}");
+    assert_eq!(env.paths().len(), 2);
+}
+
+#[test]
+fn no_fetch_without_stored_certificate_fails_without_request() {
+    let env = Env::new();
+    assert!(env.call_with(false).is_err());
+    assert!(env.paths().is_empty());
 }
