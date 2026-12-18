@@ -1,0 +1,1008 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! [`request_form`] against a canned chat answer, and [`upload`] against
+//! fake cdn2 (GCS resumable) and cdn3 (TUS) servers behind real TLS that can
+//! cut the connection in the middle of a body.
+
+use super::*;
+use crate::attachment::{decrypt_attachment, encrypt_attachment};
+use crate::chat::{Clock, Response as ChatResponse, Transport};
+use crate::model::Integrity;
+use crate::send::Requester;
+use crate::testutil::{FakeServer, Pipe, Pki, header, make_pki, pipe};
+use async_trait::async_trait;
+use futures::executor::{LocalPool, LocalSpawner};
+use futures::task::LocalSpawnExt;
+use rand::RngCore;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::task::Poll;
+
+// ---------------------------------------------------------------- form
+
+const KEY: &str = "abcDEF123_-xyz789AB0";
+
+struct FakeChat {
+    status: u16,
+    body: Vec<u8>,
+    paths: RefCell<Vec<String>>,
+}
+
+#[async_trait(?Send)]
+impl Requester for FakeChat {
+    async fn request(
+        &self,
+        verb: &str,
+        path: &str,
+        headers: Vec<String>,
+        body: Option<Vec<u8>>,
+    ) -> Result<ChatResponse, CoreError> {
+        assert_eq!(verb, "GET");
+        assert!(headers.is_empty());
+        assert!(body.is_none());
+        self.paths.borrow_mut().push(path.to_owned());
+        Ok(ChatResponse {
+            status: self.status,
+            headers: vec![],
+            body: self.body.clone(),
+        })
+    }
+}
+
+fn chat(status: u16, body: &str) -> FakeChat {
+    FakeChat {
+        status,
+        body: body.as_bytes().to_vec(),
+        paths: RefCell::default(),
+    }
+}
+
+fn cdn2_json() -> String {
+    format!(
+        r#"{{"cdn":2,"key":"{KEY}","headers":{{"host":"cdn2.signal.org","x-goog-content-length-range":"1,1072","x-goog-resumable":"start"}},"signedUploadLocation":"https://cdn2.signal.org/attachments/{KEY}?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Signature=ab12"}}"#
+    )
+}
+
+fn cdn3_json() -> String {
+    format!(
+        r#"{{"cdn":3,"key":"{KEY}","headers":{{"Authorization":"Bearer eyJ.token.sig","Upload-Metadata":"filename YWJj"}},"signedUploadLocation":"https://cdn3.signal.org/attachments"}}"#
+    )
+}
+
+fn form_of(c: &FakeChat) -> Result<UploadForm, CoreError> {
+    futures::executor::block_on(request_form(c, 1072))
+}
+
+#[test]
+fn form_parses_and_validates() {
+    let c = chat(200, &cdn2_json());
+    let f = form_of(&c).unwrap();
+    assert_eq!(
+        *c.paths.borrow(),
+        ["/v4/attachments/form/upload?uploadLength=1072"]
+    );
+    assert_eq!(f.cdn, 2);
+    assert_eq!(f.key, KEY);
+    assert!(
+        f.location
+            .starts_with("https://cdn2.signal.org/attachments/")
+    );
+    assert_eq!(f.headers.len(), 3);
+    assert!(
+        f.headers
+            .contains(&("x-goog-resumable".to_string(), "start".to_string()))
+    );
+
+    let f = form_of(&chat(200, &cdn3_json())).unwrap();
+    assert_eq!(f.cdn, 3);
+    assert_eq!(f.location, "https://cdn3.signal.org/attachments");
+    // Explicit port 443 is the same origin.
+    let j = cdn3_json().replace("cdn3.signal.org/", "cdn3.signal.org:443/");
+    assert!(form_of(&chat(200, &j)).is_ok());
+}
+
+fn assert_rejected(json: &str, what: &str) {
+    match form_of(&chat(200, json)) {
+        Err(CoreError::Protocol(m)) => {
+            assert!(!m.contains(KEY) && !m.contains("signal.org"), "{what}: {m}")
+        }
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
+#[test]
+fn form_rejections() {
+    let j2 = cdn2_json();
+    let j3 = cdn3_json();
+    assert_rejected(&j2.replace(r#""cdn":2"#, r#""cdn":0"#), "cdn 0");
+    assert_rejected(&j2.replace(r#""cdn":2"#, r#""cdn":1"#), "cdn 1");
+    assert_rejected(
+        &j2.replace(r#""cdn":2"#, r#""cdn":3"#),
+        "cdn 3 on cdn2 host",
+    );
+    assert_rejected(&j2.replace(r#""cdn":2"#, r#""cdn":"2""#), "cdn as string");
+    assert_rejected(&j2.replace("https://cdn2", "http://cdn2"), "http");
+    assert_rejected(&j3.replace("https://cdn3", "HTTPS://cdn3"), "scheme case");
+    assert_rejected(
+        &j3.replace("cdn3.signal.org", "storage.googleapis.com"),
+        "foreign host",
+    );
+    assert_rejected(
+        &j3.replace("cdn3.signal.org", "cdn3.signal.org.evil.example"),
+        "suffix host",
+    );
+    assert_rejected(&j3.replace("https://cdn3", "https://user@cdn3"), "userinfo");
+    assert_rejected(
+        &j3.replace("cdn3.signal.org/", "cdn3.signal.org:8443/"),
+        "port",
+    );
+    assert_rejected(&j3.replace("/attachments", "/a#frag"), "fragment");
+    assert_rejected(&j3.replace(KEY, "bad/key"), "bad key");
+    assert_rejected(&j3.replace(KEY, ""), "empty key");
+    assert_rejected(
+        &j3.replace(
+            r#","signedUploadLocation":"https://cdn3.signal.org/attachments""#,
+            "",
+        ),
+        "missing location",
+    );
+    assert_rejected(
+        &j3.replace(&format!(r#""key":"{KEY}","#), ""),
+        "missing key",
+    );
+    assert_rejected(
+        &j2.replace(r#""host":"cdn2.signal.org","#, ""),
+        "cdn2 without host header",
+    );
+    assert_rejected(
+        &j2.replace(r#""host":"cdn2.signal.org""#, r#""host":"evil.example""#),
+        "cdn2 foreign host header",
+    );
+    assert_rejected(
+        &j3.replace(r#""Authorization""#, r#""Content-Length""#),
+        "framing header in form",
+    );
+    assert_rejected(
+        &j3.replace(r#""Upload-Metadata""#, r#""authorization""#),
+        "duplicate header",
+    );
+    assert_rejected(
+        &j3.replace("filename YWJj", "a\\r\\nX-Injected: 1"),
+        "CRLF in header value",
+    );
+    assert_rejected("not json", "garbage");
+    assert_rejected(&format!("{j3}x"), "trailing bytes");
+}
+
+#[test]
+fn form_status_errors() {
+    let e = form_of(&chat(413, "")).unwrap_err();
+    assert!(is_too_large(&e), "{e:?}");
+    let e = form_of(&chat(429, "")).unwrap_err();
+    assert!(matches!(e, CoreError::Network(_)) && !is_too_large(&e));
+    let e = form_of(&chat(500, &cdn2_json())).unwrap_err();
+    assert!(matches!(e, CoreError::Network(_)));
+    // Over the send cap or zero: refused before any request.
+    let c = chat(200, &cdn2_json());
+    let e =
+        futures::executor::block_on(request_form(&c, MAX_UPLOAD_CIPHERTEXT_BYTES + 1)).unwrap_err();
+    assert!(is_too_large(&e));
+    assert!(futures::executor::block_on(request_form(&c, 0)).is_err());
+    assert!(c.paths.borrow().is_empty());
+}
+
+#[test]
+fn form_debug_is_redacted() {
+    let f = form_of(&chat(200, &cdn3_json())).unwrap();
+    let d = format!("{f:?}");
+    assert!(!d.contains(KEY), "{d}");
+    assert!(!d.contains("Bearer") && !d.contains("signal.org"), "{d}");
+    assert!(d.contains("cdn: 3"), "{d}");
+}
+
+// ------------------------------------------------------- fake servers
+
+/// Sleeps shorter than the idle timeout end at once (retry back-off);
+/// longer ones (idle timeout, overall deadline) never end.
+#[derive(Clone, Default)]
+struct AutoClock(Rc<Cell<u64>>);
+
+#[async_trait(?Send)]
+impl Clock for AutoClock {
+    fn now_ms(&self) -> u64 {
+        self.0.get()
+    }
+    async fn sleep_ms(&self, ms: u64) {
+        if ms < IDLE_TIMEOUT_MS {
+            self.0.set(self.0.get() + ms);
+            return;
+        }
+        futures::future::poll_fn(|_| Poll::<()>::Pending).await
+    }
+}
+
+/// A transport that counts writes made after `cancelled` was set.
+struct Counting {
+    inner: Pipe,
+    cancelled: Rc<Cell<bool>>,
+    late_writes: Rc<Cell<usize>>,
+}
+
+#[async_trait(?Send)]
+impl Transport for Counting {
+    async fn send(&self, data: &[u8]) -> Result<(), CoreError> {
+        if self.cancelled.get() {
+            self.late_writes.set(self.late_writes.get() + 1);
+        }
+        self.inner.send(data).await
+    }
+    async fn recv(&self) -> Result<Option<Vec<u8>>, CoreError> {
+        self.inner.recv().await
+    }
+}
+
+/// A cut: when an upload body reaches absolute offset `at`, the server
+/// stops reading, keeps the first `persist` bytes and drops the connection.
+#[derive(Clone, Copy)]
+struct Cut {
+    at: usize,
+    persist: usize,
+}
+
+#[derive(Default)]
+struct Cdn {
+    total: usize,
+    /// Persisted bytes.
+    stored: Vec<u8>,
+    complete: bool,
+    /// cdn3: the upload resource exists.
+    created: bool,
+    /// cdn2: `Location` of the session.
+    location: String,
+    cuts: Vec<Cut>,
+    /// Every request head, in order.
+    log: Vec<String>,
+    /// Status answered to the next PUT/PATCH with a body instead of
+    /// handling it.
+    fail_next_body: Option<u16>,
+    /// cdn3: a cut creation leaves no upload resource behind.
+    uncreate_on_cut: bool,
+    /// Protocol violations seen (asserted empty by the tests).
+    violations: Vec<String>,
+}
+
+impl Cdn {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            location: "https://cdn2.signal.org/upload/session?upload_id=sess1".into(),
+            ..Self::default()
+        }
+    }
+}
+
+struct Factory {
+    spawner: LocalSpawner,
+    pki: Pki,
+    cdn: Rc<RefCell<Cdn>>,
+    opened: RefCell<Vec<String>>,
+    cancelled: Rc<Cell<bool>>,
+    late_writes: Rc<Cell<usize>>,
+}
+
+#[async_trait(?Send)]
+impl TransportFactory for Factory {
+    type Transport = Counting;
+    async fn open(&self, host: &str) -> Result<Counting, CoreError> {
+        self.opened.borrow_mut().push(host.to_string());
+        let (c, s) = pipe();
+        let pki = self.pki.clone();
+        let cdn = self.cdn.clone();
+        self.spawner
+            .spawn_local(async move { serve(pki, s, cdn).await })
+            .unwrap();
+        Ok(Counting {
+            inner: c,
+            cancelled: self.cancelled.clone(),
+            late_writes: self.late_writes.clone(),
+        })
+    }
+}
+
+fn respond(s: &mut FakeServer, status: u16, headers: &[(&str, String)]) {
+    let mut r = format!("HTTP/1.1 {status} X\r\n");
+    for (n, v) in headers {
+        r.push_str(&format!("{n}: {v}\r\n"));
+    }
+    if !headers
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+    {
+        r.push_str("Content-Length: 0\r\n");
+    }
+    r.push_str("\r\n");
+    s.write_plain(r.as_bytes());
+}
+
+/// Read a body of `len` bytes that starts at absolute offset `start` into
+/// `cdn.stored`, honouring cuts. False when the connection was cut.
+async fn read_body(s: &mut FakeServer, cdn: &Rc<RefCell<Cdn>>, start: usize, len: usize) -> bool {
+    let cut = {
+        let c = cdn.borrow();
+        c.cuts
+            .iter()
+            .position(|k| k.at > start && k.at < start + len)
+    };
+    if let Some(i) = cut {
+        let k = cdn.borrow_mut().cuts.remove(i);
+        let Some(part) = s.read_exact(k.at - start).await else {
+            return false;
+        };
+        let mut c = cdn.borrow_mut();
+        c.stored.extend_from_slice(&part);
+        c.stored.truncate(k.persist);
+        return false;
+    }
+    let Some(body) = s.read_exact(len).await else {
+        return false;
+    };
+    cdn.borrow_mut().stored.extend_from_slice(&body);
+    true
+}
+
+fn content_length(head: &str) -> usize {
+    header(head, "content-length").map_or(0, |v| v.parse().unwrap())
+}
+
+async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
+    let mut s = FakeServer::new(&pki, io);
+    let Some(head) = s.try_read_http_head().await else {
+        return;
+    };
+    cdn.borrow_mut().log.push(head.clone());
+    let line = head.lines().next().unwrap().to_string();
+    let mut parts = line.split(' ');
+    let method = parts.next().unwrap().to_string();
+    let path = parts.next().unwrap().to_string();
+    let host = header(&head, "host").unwrap_or_default();
+    let violation = |m: String| cdn.borrow_mut().violations.push(m);
+    if header(&head, "connection").as_deref() != Some("close") {
+        violation(format!("no Connection: close on {line}"));
+    }
+    let total = cdn.borrow().total;
+    if host == "cdn2.signal.org" {
+        match method.as_str() {
+            "POST" => {
+                if path
+                    != format!(
+                        "/attachments/{KEY}?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Signature=ab12"
+                    )
+                    || header(&head, "x-goog-resumable").as_deref() != Some("start")
+                    || header(&head, "x-goog-content-length-range").is_none()
+                    || content_length(&head) != 0
+                {
+                    violation(format!("bad start {head}"));
+                }
+                let loc = cdn.borrow().location.clone();
+                respond(&mut s, 201, &[("Location", loc)]);
+            }
+            "PUT" => {
+                if path != "/upload/session?upload_id=sess1" {
+                    violation(format!("PUT to {path}"));
+                }
+                if header(&head, "x-goog-resumable").is_some() {
+                    violation("form header on PUT".into());
+                }
+                let range = header(&head, "content-range").unwrap();
+                let persisted = |c: &Cdn| -> Vec<(&str, String)> {
+                    if c.stored.is_empty() {
+                        vec![]
+                    } else {
+                        vec![("Range", format!("bytes=0-{}", c.stored.len() - 1))]
+                    }
+                };
+                if range == format!("bytes */{total}") {
+                    if content_length(&head) != 0 {
+                        violation("query with body".into());
+                    }
+                    let c = cdn.borrow();
+                    if c.complete {
+                        drop(c);
+                        respond(&mut s, 200, &[]);
+                    } else {
+                        let h = persisted(&c);
+                        drop(c);
+                        respond(&mut s, 308, &h);
+                    }
+                    return;
+                }
+                let spec = range.strip_prefix("bytes ").unwrap();
+                let (se, t) = spec.split_once('/').unwrap();
+                let (a, b) = se.split_once('-').unwrap();
+                let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+                assert_eq!(t.parse::<usize>().unwrap(), total);
+                let len = content_length(&head);
+                if b + 1 - a != len {
+                    violation(format!("range {range} vs length {len}"));
+                }
+                if a != cdn.borrow().stored.len() {
+                    violation(format!(
+                        "PUT at {a}, persisted {}",
+                        cdn.borrow().stored.len()
+                    ));
+                }
+                if let Some(st) = cdn.borrow_mut().fail_next_body.take() {
+                    respond(&mut s, st, &[]);
+                    return;
+                }
+                if !read_body(&mut s, &cdn, a, len).await {
+                    return; // cut: `s` drops
+                }
+                let mut c = cdn.borrow_mut();
+                if c.stored.len() == total {
+                    c.complete = true;
+                    drop(c);
+                    respond(&mut s, 200, &[]);
+                } else {
+                    let h = persisted(&c);
+                    drop(c);
+                    respond(&mut s, 308, &h);
+                }
+            }
+            _ => violation(format!("method {method}")),
+        }
+        return;
+    }
+    // cdn3 (TUS)
+    assert_eq!(host, "cdn3.signal.org");
+    if header(&head, "tus-resumable").as_deref() != Some("1.0.0")
+        || header(&head, "authorization").as_deref() != Some("Bearer eyJ.token.sig")
+    {
+        violation(format!("missing TUS/form headers: {head}"));
+    }
+    let resume = format!("/attachments/{KEY}");
+    match (method.as_str(), path.as_str()) {
+        ("POST", "/attachments") => {
+            if header(&head, "upload-length") != Some(total.to_string())
+                || header(&head, "upload-metadata").as_deref() != Some("filename YWJj")
+                || header(&head, "content-type").as_deref()
+                    != Some("application/offset+octet-stream")
+            {
+                violation(format!("bad creation {head}"));
+            }
+            {
+                let mut c = cdn.borrow_mut();
+                c.created = true;
+                c.stored.clear();
+            }
+            let len = content_length(&head);
+            if !read_body(&mut s, &cdn, 0, len).await {
+                let mut c = cdn.borrow_mut();
+                if c.uncreate_on_cut {
+                    c.created = false;
+                    c.stored.clear();
+                }
+                return;
+            }
+            let n = cdn.borrow().stored.len();
+            cdn.borrow_mut().complete = n == total;
+            respond(&mut s, 201, &[("Upload-Offset", n.to_string())]);
+        }
+        ("HEAD", p) if p == resume => {
+            let c = cdn.borrow();
+            if !c.created {
+                drop(c);
+                respond(&mut s, 404, &[]);
+                return;
+            }
+            let n = c.stored.len();
+            drop(c);
+            // A length for the body a HEAD answer never sends.
+            respond(
+                &mut s,
+                200,
+                &[
+                    ("Upload-Offset", n.to_string()),
+                    ("Upload-Length", total.to_string()),
+                    ("Content-Length", "4096".into()),
+                ],
+            );
+        }
+        ("PATCH", p) if p == resume => {
+            if header(&head, "upload-length").is_some()
+                || header(&head, "content-type").as_deref()
+                    != Some("application/offset+octet-stream")
+            {
+                violation(format!("bad PATCH {head}"));
+            }
+            let off: usize = header(&head, "upload-offset").unwrap().parse().unwrap();
+            if off != cdn.borrow().stored.len() {
+                respond(&mut s, 409, &[]);
+                return;
+            }
+            if let Some(st) = cdn.borrow_mut().fail_next_body.take() {
+                respond(&mut s, st, &[]);
+                return;
+            }
+            let len = content_length(&head);
+            if !read_body(&mut s, &cdn, off, len).await {
+                return;
+            }
+            let n = cdn.borrow().stored.len();
+            cdn.borrow_mut().complete = n == total;
+            respond(&mut s, 204, &[("Upload-Offset", n.to_string())]);
+        }
+        _ => violation(format!("unexpected {line}")),
+    }
+}
+
+// ----------------------------------------------------------- harness
+
+struct Run {
+    result: Result<(), CoreError>,
+    cdn: Rc<RefCell<Cdn>>,
+    opened: Vec<String>,
+    progress: Vec<u64>,
+    late_writes: usize,
+}
+
+fn form(cdn: u32) -> UploadForm {
+    let json = if cdn == 2 { cdn2_json() } else { cdn3_json() };
+    form_of(&chat(200, &json)).unwrap()
+}
+
+/// Encrypts a random plaintext of `n` bytes: (plaintext, key, blob).
+fn blob(n: usize) -> (Vec<u8>, [u8; 64], crate::attachment::EncryptedAttachment) {
+    let mut plain = vec![0u8; n];
+    let mut key = [0u8; 64];
+    let mut iv = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut plain);
+    rand::thread_rng().fill_bytes(&mut key);
+    rand::thread_rng().fill_bytes(&mut iv);
+    let enc = encrypt_attachment(&plain, &key, iv).unwrap();
+    (plain, key, enc)
+}
+
+/// Upload `ct` with `form`; `setup` adjusts the fake CDN; `cancel_at`:
+/// cancel once progress reaches this many bytes.
+fn run_upload(
+    form: &UploadForm,
+    ct: &[u8],
+    chunk: usize,
+    setup: impl FnOnce(&mut Cdn),
+    cancel_at: Option<u64>,
+) -> Run {
+    let host = if form.cdn == 2 {
+        "cdn2.signal.org"
+    } else {
+        "cdn3.signal.org"
+    };
+    let pki = make_pki(host);
+    let mut pool = LocalPool::new();
+    let mut c = Cdn::new(ct.len());
+    setup(&mut c);
+    let cdn = Rc::new(RefCell::new(c));
+    let factory = Factory {
+        spawner: pool.spawner(),
+        pki: pki.clone(),
+        cdn: cdn.clone(),
+        opened: RefCell::default(),
+        cancelled: Rc::default(),
+        late_writes: Rc::default(),
+    };
+    let progress = RefCell::new(Vec::new());
+    let cancelled = factory.cancelled.clone();
+    let on_progress = |n: u64| {
+        progress.borrow_mut().push(n);
+        if cancel_at.is_some_and(|at| n >= at) {
+            cancelled.set(true);
+        }
+    };
+    let is_cancelled = || factory.cancelled.get();
+    let roots = Roots::Custom(vec![pki.ca_der.clone()]);
+    let result = pool.run_until(upload_with_roots(
+        &factory,
+        &AutoClock::default(),
+        form,
+        ct,
+        &on_progress,
+        &is_cancelled,
+        roots,
+        chunk,
+    ));
+    // Let server tasks finish their bookkeeping.
+    pool.run_until_stalled();
+    let opened = factory.opened.borrow().clone();
+    let late_writes = factory.late_writes.get();
+    Run {
+        result,
+        cdn,
+        opened,
+        progress: progress.into_inner(),
+        late_writes,
+    }
+}
+
+fn assert_clean(r: &Run) {
+    let v = &r.cdn.borrow().violations;
+    assert!(v.is_empty(), "{v:#?}");
+}
+
+fn assert_uploaded(
+    r: &Run,
+    plain: &[u8],
+    key: &[u8; 64],
+    enc: &crate::attachment::EncryptedAttachment,
+) {
+    assert!(r.result.is_ok(), "{:?}", r.result);
+    assert_clean(r);
+    let c = r.cdn.borrow();
+    assert!(c.complete);
+    assert!(c.stored == enc.ciphertext, "stored bytes differ");
+    let out = decrypt_attachment(
+        &c.stored,
+        key,
+        &Integrity::EncryptedDigest(enc.digest.to_vec()),
+        plain.len() as u32,
+    )
+    .unwrap();
+    assert!(&out[..] == plain);
+}
+
+const CHUNK: usize = 256 * 1024;
+
+// ------------------------------------------------------------- cdn2
+
+#[test]
+fn cdn2_upload_happy() {
+    let (plain, key, enc) = blob(700_000);
+    let r = run_upload(&form(2), &enc.ciphertext, CHUNK, |_| {}, None);
+    assert_uploaded(&r, &plain, &key, &enc);
+    assert!(r.opened.iter().all(|h| h == "cdn2.signal.org"));
+    let log = &r.cdn.borrow().log;
+    // Start, then three chunks (256 KiB, 256 KiB, rest).
+    assert_eq!(log.len(), 4, "{log:#?}");
+    assert!(log[0].starts_with("POST /attachments/"));
+    let total = enc.ciphertext.len();
+    assert_eq!(
+        header(&log[1], "content-range").unwrap(),
+        format!("bytes 0-{}/{total}", CHUNK - 1)
+    );
+    assert_eq!(
+        header(&log[3], "content-range").unwrap(),
+        format!("bytes {}-{}/{total}", 2 * CHUNK, total - 1)
+    );
+    // The form's signed headers go on the start only.
+    assert_eq!(
+        header(&log[0], "x-goog-resumable").as_deref(),
+        Some("start")
+    );
+    assert_eq!(header(&log[0], "host").as_deref(), Some("cdn2.signal.org"));
+    assert_eq!(log[0].matches("ost: ").count(), 1, "one Host header");
+    assert_eq!(*r.progress.last().unwrap(), total as u64);
+}
+
+#[test]
+fn cdn2_resumes_after_drop() {
+    let (plain, key, enc) = blob(900_000);
+    // Cut in the middle of the second chunk; the server kept 300,000 bytes
+    // (more than the first chunk, less than what was sent).
+    let r = run_upload(
+        &form(2),
+        &enc.ciphertext,
+        CHUNK,
+        |c| {
+            c.cuts.push(Cut {
+                at: CHUNK + 100_000,
+                persist: 300_000,
+            })
+        },
+        None,
+    );
+    assert_uploaded(&r, &plain, &key, &enc);
+    let log = &r.cdn.borrow().log;
+    let total = enc.ciphertext.len();
+    let query = log
+        .iter()
+        .position(|h| header(h, "content-range").as_deref() == Some(&format!("bytes */{total}")))
+        .expect("offset query");
+    // Continued at N + 1 = 300,000.
+    assert!(
+        header(&log[query + 1], "content-range")
+            .unwrap()
+            .starts_with("bytes 300000-"),
+        "{}",
+        log[query + 1]
+    );
+}
+
+#[test]
+fn cdn2_resumes_from_zero_without_range() {
+    let (plain, key, enc) = blob(600_000);
+    let r = run_upload(
+        &form(2),
+        &enc.ciphertext,
+        CHUNK,
+        |c| {
+            c.cuts.push(Cut {
+                at: 1000,
+                persist: 0,
+            })
+        },
+        None,
+    );
+    assert_uploaded(&r, &plain, &key, &enc);
+}
+
+#[test]
+fn cdn2_session_gone_fails() {
+    let (_, _, enc) = blob(600_000);
+    let r = run_upload(
+        &form(2),
+        &enc.ciphertext,
+        CHUNK,
+        |c| c.fail_next_body = Some(404),
+        None,
+    );
+    let e = r.result.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "network error: upload: upload session expired"
+    );
+    // No new session was started.
+    assert_eq!(
+        r.cdn
+            .borrow()
+            .log
+            .iter()
+            .filter(|h| h.starts_with("POST"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn status_413_is_too_large() {
+    let (_, _, enc) = blob(600_000);
+    for cdn in [2, 3] {
+        let f = form(cdn);
+        let setup = |c: &mut Cdn| {
+            c.fail_next_body = Some(413);
+            if cdn == 3 {
+                // Creation is cut, so the 413 comes on the PATCH.
+                c.cuts.push(Cut {
+                    at: 5000,
+                    persist: 5000,
+                });
+            }
+        };
+        let r = run_upload(&f, &enc.ciphertext, CHUNK, setup, None);
+        let e = r.result.unwrap_err();
+        assert!(is_too_large(&e), "cdn{cdn}: {e:?}");
+    }
+}
+
+#[test]
+fn gives_up_after_max_attempts() {
+    let (_, _, enc) = blob(600_000);
+    // Every PUT is cut after 10 bytes and nothing is kept.
+    let r = run_upload(
+        &form(2),
+        &enc.ciphertext,
+        CHUNK,
+        |c| {
+            for _ in 0..20 {
+                c.cuts.push(Cut { at: 10, persist: 0 });
+            }
+        },
+        None,
+    );
+    let e = r.result.unwrap_err();
+    assert_eq!(e.to_string(), "network error: upload: upload failed");
+    let puts = r
+        .cdn
+        .borrow()
+        .log
+        .iter()
+        .filter(|h| h.starts_with("PUT") && !h.contains(&format!("*/{}", enc.ciphertext.len())))
+        .count();
+    assert_eq!(puts as u32, MAX_ATTEMPTS);
+}
+
+#[test]
+fn location_to_foreign_host_rejected() {
+    let (_, _, enc) = blob(600_000);
+    for loc in [
+        "https://storage.googleapis.com/upload?upload_id=x",
+        "http://cdn2.signal.org/upload/session?upload_id=sess1",
+        "https://cdn2.signal.org:8443/upload/session?upload_id=sess1",
+        "https://u:p@cdn2.signal.org/upload/session?upload_id=sess1",
+        "//evil.example/upload",
+        "ftp://cdn2.signal.org/x",
+        "relative/path",
+    ] {
+        let r = run_upload(
+            &form(2),
+            &enc.ciphertext,
+            CHUNK,
+            |c| c.location = loc.into(),
+            None,
+        );
+        let e = r.result.unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "network error: upload: session URL refused",
+            "{loc}"
+        );
+        // Only the start went out; no byte of the blob left.
+        assert_eq!(r.opened, ["cdn2.signal.org"], "{loc}");
+        assert_eq!(r.cdn.borrow().log.len(), 1, "{loc}");
+        assert!(r.progress.is_empty(), "{loc}");
+    }
+    // Relative references on the same host are resolved and accepted.
+    for loc in [
+        "/upload/session?upload_id=sess1",
+        "//cdn2.signal.org/upload/session?upload_id=sess1",
+        "https://cdn2.signal.org:443/upload/session?upload_id=sess1",
+    ] {
+        let r = run_upload(
+            &form(2),
+            &enc.ciphertext,
+            CHUNK,
+            |c| c.location = loc.into(),
+            None,
+        );
+        assert!(r.result.is_ok(), "{loc}: {:?}", r.result);
+        assert_clean(&r);
+    }
+}
+
+#[test]
+fn foreign_form_rejected_before_connecting() {
+    let (_, _, enc) = blob(1000);
+    let mut f = form(3);
+    f.location = "https://evil.example/attachments".into();
+    let r = run_upload(&f, &enc.ciphertext, CHUNK, |_| {}, None);
+    assert!(r.result.is_err());
+    assert!(r.opened.is_empty());
+    let mut f = form(2);
+    f.headers.retain(|(n, _)| n != "host");
+    f.headers.push(("host".into(), "evil.example".into()));
+    let r = run_upload(&f, &enc.ciphertext, CHUNK, |_| {}, None);
+    assert!(r.result.is_err());
+    assert!(r.opened.is_empty());
+    let mut f = form(2);
+    f.cdn = 0;
+    let r = run_upload(&f, &enc.ciphertext, CHUNK, |_| {}, None);
+    assert!(r.result.is_err());
+    assert!(r.opened.is_empty());
+}
+
+#[test]
+fn cancel_stops_writes() {
+    let (_, _, enc) = blob(900_000);
+    for cdn in [2, 3] {
+        let r = run_upload(&form(cdn), &enc.ciphertext, CHUNK, |_| {}, Some(100_000));
+        let e = r.result.unwrap_err();
+        assert!(is_cancelled(&e), "cdn{cdn}: {e:?}");
+        assert_eq!(e.to_string(), "network error: upload: cancelled");
+        assert_eq!(r.late_writes, 0, "cdn{cdn}: writes after cancel");
+        let last = *r.progress.last().unwrap();
+        assert!(last < 100_000 + 2 * WRITE_PIECE as u64, "cdn{cdn}: {last}");
+        assert!(!r.cdn.borrow().complete);
+    }
+}
+
+#[test]
+fn cancel_before_start_opens_nothing() {
+    let (_, _, enc) = blob(1000);
+    let pki = make_pki("cdn2.signal.org");
+    let pool = LocalPool::new();
+    let factory = Factory {
+        spawner: pool.spawner(),
+        pki: pki.clone(),
+        cdn: Rc::new(RefCell::new(Cdn::new(enc.ciphertext.len()))),
+        opened: RefCell::default(),
+        cancelled: Rc::default(),
+        late_writes: Rc::default(),
+    };
+    let e = futures::executor::block_on(upload_with_roots(
+        &factory,
+        &AutoClock::default(),
+        &form(2),
+        &enc.ciphertext,
+        &|_| {},
+        &|| true,
+        Roots::Custom(vec![pki.ca_der.clone()]),
+        CHUNK,
+    ))
+    .unwrap_err();
+    assert!(is_cancelled(&e));
+    assert!(factory.opened.borrow().is_empty());
+}
+
+#[test]
+fn progress_monotonic() {
+    let (plain, key, enc) = blob(900_000);
+    for cdn in [2, 3] {
+        let r = run_upload(
+            &form(cdn),
+            &enc.ciphertext,
+            CHUNK,
+            |c| {
+                c.cuts.push(Cut {
+                    at: 600_000,
+                    persist: 200_000,
+                })
+            },
+            None,
+        );
+        assert_uploaded(&r, &plain, &key, &enc);
+        assert!(r.progress.len() > 3, "cdn{cdn}");
+        assert!(
+            r.progress.windows(2).all(|w| w[0] < w[1]),
+            "cdn{cdn}: not strictly increasing"
+        );
+        assert_eq!(*r.progress.last().unwrap(), enc.ciphertext.len() as u64);
+    }
+}
+
+// ------------------------------------------------------------- cdn3
+
+#[test]
+fn cdn3_tus_happy() {
+    let (plain, key, enc) = blob(700_000);
+    let r = run_upload(&form(3), &enc.ciphertext, CHUNK, |_| {}, None);
+    assert_uploaded(&r, &plain, &key, &enc);
+    let log = &r.cdn.borrow().log;
+    assert_eq!(log.len(), 1, "creation with upload: {log:#?}");
+    assert!(log[0].starts_with("POST /attachments HTTP/1.1"));
+    assert_eq!(r.opened, ["cdn3.signal.org"]);
+}
+
+#[test]
+fn cdn3_resumes_after_drop() {
+    let (plain, key, enc) = blob(900_000);
+    let r = run_upload(
+        &form(3),
+        &enc.ciphertext,
+        CHUNK,
+        |c| {
+            c.cuts.push(Cut {
+                at: 500_000,
+                persist: 499_000,
+            })
+        },
+        None,
+    );
+    assert_uploaded(&r, &plain, &key, &enc);
+    let log = &r.cdn.borrow().log;
+    let kinds: Vec<&str> = log.iter().map(|h| h.split(' ').next().unwrap()).collect();
+    assert_eq!(kinds, ["POST", "HEAD", "PATCH"]);
+    assert_eq!(header(&log[2], "upload-offset").as_deref(), Some("499000"));
+    assert_eq!(content_length(&log[2]), enc.ciphertext.len() - 499_000);
+}
+
+#[test]
+fn cdn3_recreates_when_creation_never_arrived() {
+    let (plain, key, enc) = blob(5000);
+    let r = run_upload(
+        &form(3),
+        &enc.ciphertext,
+        CHUNK,
+        |c| {
+            // The creation is cut and the server forgets it.
+            c.cuts.push(Cut {
+                at: 100,
+                persist: 0,
+            });
+            c.uncreate_on_cut = true;
+        },
+        None,
+    );
+    // HEAD finds nothing, so the creation is sent again.
+    assert_uploaded(&r, &plain, &key, &enc);
+    let log = &r.cdn.borrow().log;
+    let kinds: Vec<&str> = log.iter().map(|h| h.split(' ').next().unwrap()).collect();
+    assert_eq!(kinds, ["POST", "HEAD", "POST"]);
+}

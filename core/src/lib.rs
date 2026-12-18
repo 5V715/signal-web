@@ -21,6 +21,7 @@ pub mod store;
 pub mod stores;
 #[cfg(test)]
 mod testutil;
+pub mod upload;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
 

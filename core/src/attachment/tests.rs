@@ -290,3 +290,107 @@ fn cap_is_100_mib() {
     assert_eq!(MAX_ATTACHMENT_BYTES, 100 * 1024 * 1024);
     assert!(max_ciphertext_len(MAX_ATTACHMENT_BYTES) > u64::from(MAX_ATTACHMENT_BYTES));
 }
+
+fn random_key_iv() -> ([u8; 64], [u8; 16]) {
+    let mut key = [0u8; 64];
+    let mut iv = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut key);
+    rand::thread_rng().fill_bytes(&mut iv);
+    (key, iv)
+}
+
+#[test]
+fn encrypt_roundtrips_through_decrypt() {
+    for n in [0usize, 1, 15, 16, 1024 * 1024 + 3, 5 * 1024 * 1024] {
+        let plain = sample(n);
+        let (key, iv) = random_key_iv();
+        let enc = encrypt_attachment(&plain, &key, iv).unwrap();
+        assert_eq!(&enc.ciphertext[..16], &iv, "{n}: IV prefix");
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&enc.ciphertext)),
+            enc.digest,
+            "{n}: digest is SHA-256 of the whole blob"
+        );
+        let out = decrypt_attachment(&enc.ciphertext, &key, &ed(&enc.digest), n as u32).unwrap();
+        assert_eq!(&out[..], &plain[..], "{n}");
+        // The padding is zero bytes (fact sheet 1.3): the whole padded
+        // plaintext decrypts to plain ‖ zeros.
+        let (signed, _) = enc.ciphertext.split_at(enc.ciphertext.len() - 32);
+        let mut buf = signed[16..].to_vec();
+        let padded_plain = cbc::Decryptor::<aes::Aes256>::new((&key[..32]).into(), (&iv).into())
+            .decrypt_padded_mut::<Pkcs7>(&mut buf)
+            .unwrap();
+        assert_eq!(padded_plain.len(), padded(n), "{n}");
+        assert!(padded_plain[n..].iter().all(|b| *b == 0), "{n}");
+    }
+}
+
+#[test]
+fn encrypt_matches_reference_encryptor() {
+    // Same key and IV: the chunked encryptor equals the one-shot test
+    // encryptor written from the fact sheet.
+    let plain = sample(3 * 1024 * 1024 + 17);
+    let (key, iv) = random_key_iv();
+    let enc = encrypt_attachment(&plain, &key, iv).unwrap();
+    let mut padded_plain = plain.clone();
+    padded_plain.resize(padded(plain.len()), 0);
+    let ct = cbc::Encryptor::<aes::Aes256>::new((&key[..32]).into(), (&iv).into())
+        .encrypt_padded_vec_mut::<Pkcs7>(&padded_plain);
+    let mut blob = iv.to_vec();
+    blob.extend_from_slice(&ct);
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key[32..]).unwrap();
+    mac.update(&blob);
+    blob.extend_from_slice(&mac.finalize().into_bytes());
+    assert!(enc.ciphertext == blob);
+}
+
+#[test]
+fn encrypt_pads_to_bucket() {
+    for n in [0usize, 1, 541, 542, 1000, 1_000_000, 2 * 1024 * 1024 + 5] {
+        let (key, iv) = random_key_iv();
+        let enc = encrypt_attachment(&sample(n), &key, iv).unwrap();
+        let p = padded(n);
+        assert_eq!(enc.ciphertext.len(), 16 + (p / 16 + 1) * 16 + 32, "{n}");
+        assert_eq!(enc.ciphertext.len(), ciphertext_len(p), "{n}");
+        assert_eq!(enc.ciphertext.len() as u64, encrypted_len(n as u32), "{n}");
+    }
+    // Fact sheet 1.4 / 2.7.8 examples.
+    assert_eq!(encrypted_len(1000), 1072);
+    assert_eq!(encrypted_len(100 * 1024 * 1024), 107_335_792);
+}
+
+#[test]
+fn encrypt_rejects_over_cap() {
+    let (key, iv) = random_key_iv();
+    let plain = vec![0u8; MAX_ATTACHMENT_BYTES as usize + 1];
+    assert_eq!(
+        encrypt_attachment(&plain, &key, iv).unwrap_err(),
+        AttachmentError::TooLarge
+    );
+}
+
+#[test]
+fn upload_cap_boundary() {
+    // Fact sheet 2.7.8: the largest plaintext whose padded ciphertext fits
+    // 100 MiB is 102,224,512 bytes.
+    assert_eq!(MAX_UPLOAD_CIPHERTEXT_BYTES, 100 * 1024 * 1024);
+    assert!(fits_upload(102_224_512));
+    assert!(!fits_upload(102_224_513));
+    assert!(fits_upload(0));
+    assert!(!fits_upload(MAX_ATTACHMENT_BYTES));
+}
+
+#[test]
+fn encrypted_attachment_debug_is_redacted() {
+    let (key, iv) = random_key_iv();
+    let enc = encrypt_attachment(b"secret", &key, iv).unwrap();
+    let d = format!("{enc:?}");
+    assert!(!d.contains(&format!("{:?}", enc.digest)), "{d}");
+    assert_eq!(
+        d,
+        format!(
+            "EncryptedAttachment {{ len: {}, .. }}",
+            enc.ciphertext.len()
+        )
+    );
+}

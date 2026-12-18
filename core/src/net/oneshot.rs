@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! One HTTPS response over a relay-tunnel transport, shared by the CDN
-//! download ([`crate::cdn`]) and the group state fetch
-//! ([`crate::groups::fetch`]).
+//! download ([`crate::cdn`]), the group state fetch
+//! ([`crate::groups::fetch`]) and the attachment upload
+//! ([`crate::upload`], which completes the [`handshake`] first and then
+//! streams its request body with [`flush`]).
 //!
 //! [`read_response`] flushes pending TLS output, reads from the transport
 //! (an idle timeout bounds each wait), feeds TLS in bounded chunks and the
@@ -63,6 +65,30 @@ pub(crate) async fn flush<T: Transport>(
         return Ok(());
     }
     transport.send(&out).await
+}
+
+/// Drive the TLS handshake to completion before any request is written
+/// (rustls holds at most 1 MiB of plaintext until then, so a large request
+/// body can only be streamed afterwards). Each wait for bytes is bounded by
+/// `idle_ms`; a tunnel close is an error.
+pub(crate) async fn handshake<T: Transport, C: Clock>(
+    tls: &mut TlsStream,
+    transport: &T,
+    clock: &C,
+    idle_ms: u64,
+    labels: &Labels,
+) -> Result<(), CoreError> {
+    while tls.is_handshaking() {
+        flush(tls, transport).await?;
+        let Some(data) = recv_idle(transport, clock, idle_ms, labels).await? else {
+            return Err(labels.err("tunnel closed during the TLS handshake"));
+        };
+        for chunk in data.chunks(FEED_CHUNK) {
+            tls.feed_network(chunk)?;
+        }
+    }
+    // The client's Finished.
+    flush(tls, transport).await
 }
 
 /// `transport.recv()`, failing after `idle_ms` without bytes.

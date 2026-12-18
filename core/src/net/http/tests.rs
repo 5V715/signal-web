@@ -516,3 +516,29 @@ fn large_chunked_reservation_failure_is_too_large() {
     assert!(e.to_string().contains("too large"), "{e}");
     assert_eq!(p.body_too_large(), Some(200));
 }
+
+#[test]
+fn head_answer_has_no_body() {
+    // A HEAD answer declares the length of a body it never sends.
+    let mut p = ResponseParser::for_head();
+    let r = p
+        .push(b"HTTP/1.1 200 OK\r\nContent-Length: 104857600\r\nUpload-Offset: 5\r\n\r\n")
+        .unwrap()
+        .expect("complete after the head");
+    assert_eq!(r.status, 200);
+    assert!(r.body.is_empty());
+    assert_eq!(r.header("upload-offset"), Some("5"));
+    // Framing syntax is still checked.
+    let mut p = ResponseParser::for_head();
+    assert!(
+        p.push(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n")
+            .is_err()
+    );
+    // A normal parser would wait for the body.
+    let mut p = ResponseParser::new();
+    assert!(
+        p.push(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")
+            .unwrap()
+            .is_none()
+    );
+}

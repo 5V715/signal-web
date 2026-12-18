@@ -206,6 +206,9 @@ pub struct ResponseParser {
     reserve: bool,
     /// The Content-Length of the response being parsed, once its head is.
     declared: Option<u64>,
+    /// The answer to a HEAD request: never a body, whatever its framing
+    /// headers declare.
+    no_body: bool,
 }
 
 impl Default for ResponseParser {
@@ -345,6 +348,17 @@ impl ResponseParser {
             too_large: None,
             reserve: false,
             declared: None,
+            no_body: false,
+        }
+    }
+
+    /// A parser for the answer to a HEAD request: complete after the head,
+    /// whatever Content-Length or Transfer-Encoding it declares (their
+    /// syntax is still checked, their size is not).
+    pub fn for_head() -> Self {
+        Self {
+            no_body: true,
+            ..Self::with_body_limits(0, 0)
         }
     }
 
@@ -437,8 +451,10 @@ impl ResponseParser {
                         return Ok(None);
                     }
                     Some((resp, fr)) => {
-                        let bodyless =
-                            resp.status < 200 || resp.status == 204 || resp.status == 304;
+                        let bodyless = self.no_body
+                            || resp.status < 200
+                            || resp.status == 204
+                            || resp.status == 304;
                         self.state = match (bodyless, fr) {
                             (true, _) | (_, Framing::Length(0)) => {
                                 self.state = State::Done;
@@ -525,6 +541,11 @@ impl ResponseParser {
         } else {
             self.other_limit
         };
+        if self.no_body {
+            // Syntax only: a HEAD answer's length describes a body never sent.
+            framing(&resp, u64::MAX, &mut self.too_large)?;
+            return Ok(Some((resp, Framing::Length(0))));
+        }
         let fr = framing(&resp, self.limit, &mut self.too_large)?;
         if let Framing::Length(n) = fr {
             self.declared = Some(n as u64);
