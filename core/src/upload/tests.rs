@@ -211,9 +211,12 @@ fn form_debug_is_redacted() {
 /// (the uploader awaiting an answer) that starts with any of it still
 /// queued fails the test at once (it would otherwise hang: nothing
 /// drains while the clock stands, and the server answers only after the
-/// body). Handshake flights are not counted (they go out at once).
+/// body). Handshake flights are not counted (they go out at once). The
+/// fourth field: the server has started its answer on the open
+/// connection; the check is then off (an answer may come in pieces while
+/// the rest of the body is still queued).
 #[derive(Clone, Default)]
-pub(crate) struct AutoClock(Rc<Cell<u64>>, Rc<Cell<u64>>, Rc<Cell<u64>>);
+pub(crate) struct AutoClock(Rc<Cell<u64>>, Rc<Cell<u64>>, Rc<Cell<u64>>, Rc<Cell<bool>>);
 
 #[async_trait(?Send)]
 impl Clock for AutoClock {
@@ -238,7 +241,7 @@ impl Clock for AutoClock {
         }
         let queued = self.2.get();
         assert!(
-            queued == 0,
+            queued == 0 || self.3.get(),
             "an answer was awaited with {queued} bytes still queued"
         );
         futures::future::poll_fn(|_| Poll::<()>::Pending).await
@@ -277,6 +280,8 @@ const SMALL_FLIGHT: usize = 16 * 1024;
 #[derive(Default)]
 pub(crate) struct Link {
     clock: Rc<Cell<u64>>,
+    /// The server started its answer on the open connection.
+    answered: Rc<Cell<bool>>,
     /// The open connection's queued bytes once its request head was
     /// written (0 before), as the clock sees them.
     queued: Rc<Cell<u64>>,
@@ -300,6 +305,7 @@ impl Link {
         Rc::new(Self {
             clock: clock.0.clone(),
             queued: clock.2.clone(),
+            answered: clock.3.clone(),
             rate,
             ..Self::default()
         })
@@ -311,6 +317,8 @@ impl Counting {
         if let Some(l) = &f.link {
             l.alive.set(l.alive.get() + 1);
             l.max_alive.set(l.max_alive.get().max(l.alive.get()));
+            // A new connection: its server has not answered yet.
+            l.answered.set(false);
         }
         Self {
             inner,
@@ -448,6 +456,9 @@ pub(crate) struct Cut {
 
 #[derive(Default)]
 pub(crate) struct Cdn {
+    /// Set when the server starts writing its answer on a connection
+    /// (shared with the [`Link`] and its clock; cleared per connection).
+    pub(crate) answered: Rc<Cell<bool>>,
     pub(crate) total: usize,
     /// Persisted bytes.
     pub(crate) stored: Vec<u8>,
@@ -472,6 +483,9 @@ pub(crate) struct Cdn {
     /// bytes before it arrived, keeping only those, before the rest of
     /// the body; then the connection is dropped. Once.
     pub(crate) early_ok_at: Option<usize>,
+    /// cdn3: the next creation is answered 413 early, in two TLS chunks
+    /// with the uploader waiting for the second.
+    pub(crate) split_413: bool,
     /// cdn3: status answered to the next creation right after its head,
     /// without reading the body (then the connection is dropped).
     pub(crate) fail_next_create: Option<u16>,
@@ -542,7 +556,8 @@ impl Factory {
     }
 }
 
-fn respond(s: &mut FakeServer, status: u16, headers: &[(&str, String)]) {
+fn respond(s: &mut FakeServer, cdn: &Rc<RefCell<Cdn>>, status: u16, headers: &[(&str, String)]) {
+    cdn.borrow().answered.set(true);
     let mut r = format!("HTTP/1.1 {status} X\r\n");
     for (n, v) in headers {
         r.push_str(&format!("{n}: {v}\r\n"));
@@ -599,7 +614,7 @@ async fn early_ok(
     cdn.borrow_mut().early_ok_at = None;
     if let Some(part) = s.read_exact(at - start).await {
         cdn.borrow_mut().stored.extend_from_slice(&part);
-        respond(s, status, &[]);
+        respond(s, cdn, status, &[]);
     }
     true
 }
@@ -638,7 +653,7 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
                     violation(format!("bad start {head}"));
                 }
                 let loc = cdn.borrow().location.clone();
-                respond(&mut s, 201, &[("Location", loc)]);
+                respond(&mut s, &cdn, 201, &[("Location", loc)]);
             }
             "PUT" => {
                 if path != "/upload/session?upload_id=sess1" {
@@ -662,11 +677,11 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
                     let c = cdn.borrow();
                     if c.complete {
                         drop(c);
-                        respond(&mut s, 200, &[]);
+                        respond(&mut s, &cdn, 200, &[]);
                     } else {
                         let h = persisted(&c);
                         drop(c);
-                        respond(&mut s, 308, &h);
+                        respond(&mut s, &cdn, 308, &h);
                     }
                     return;
                 }
@@ -685,8 +700,9 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
                         cdn.borrow().stored.len()
                     ));
                 }
-                if let Some(st) = cdn.borrow_mut().fail_next_body.take() {
-                    respond(&mut s, st, &[]);
+                let next = cdn.borrow_mut().fail_next_body.take();
+                if let Some(st) = next {
+                    respond(&mut s, &cdn, st, &[]);
                     return;
                 }
                 if early_ok(&mut s, &cdn, a, len, 200).await {
@@ -699,11 +715,11 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
                 if c.stored.len() == total {
                     c.complete = true;
                     drop(c);
-                    respond(&mut s, 200, &[]);
+                    respond(&mut s, &cdn, 200, &[]);
                 } else {
                     let h = persisted(&c);
                     drop(c);
-                    respond(&mut s, 308, &h);
+                    respond(&mut s, &cdn, 308, &h);
                 }
             }
             _ => violation(format!("method {method}")),
@@ -727,8 +743,29 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
             {
                 violation(format!("bad creation {head}"));
             }
-            if let Some(st) = cdn.borrow_mut().fail_next_create.take() {
-                respond(&mut s, st, &[]);
+            if std::mem::take(&mut cdn.borrow_mut().split_413) {
+                cdn.borrow().answered.set(true);
+                s.write_plain(b"HTTP/1.1 413 X\r\n");
+                // Let the uploader take the first piece and wait.
+                for _ in 0..50 {
+                    let mut yielded = false;
+                    futures::future::poll_fn(|cx| {
+                        if yielded {
+                            Poll::Ready(())
+                        } else {
+                            yielded = true;
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                }
+                s.write_plain(b"Content-Length: 0\r\n\r\n");
+                return;
+            }
+            let next = cdn.borrow_mut().fail_next_create.take();
+            if let Some(st) = next {
+                respond(&mut s, &cdn, st, &[]);
                 return;
             }
             {
@@ -750,13 +787,13 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
             }
             let n = cdn.borrow().stored.len();
             cdn.borrow_mut().complete = n == total;
-            respond(&mut s, 201, &[("Upload-Offset", n.to_string())]);
+            respond(&mut s, &cdn, 201, &[("Upload-Offset", n.to_string())]);
         }
         ("HEAD", p) if p == resume => {
             let c = cdn.borrow();
             if !c.created {
                 drop(c);
-                respond(&mut s, 404, &[]);
+                respond(&mut s, &cdn, 404, &[]);
                 return;
             }
             let n = c.stored.len();
@@ -764,6 +801,7 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
             // A length for the body a HEAD answer never sends.
             respond(
                 &mut s,
+                &cdn,
                 200,
                 &[
                     ("Upload-Offset", n.to_string()),
@@ -781,11 +819,12 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
             }
             let off: usize = header(&head, "upload-offset").unwrap().parse().unwrap();
             if off != cdn.borrow().stored.len() {
-                respond(&mut s, 409, &[]);
+                respond(&mut s, &cdn, 409, &[]);
                 return;
             }
-            if let Some(st) = cdn.borrow_mut().fail_next_body.take() {
-                respond(&mut s, st, &[]);
+            let next = cdn.borrow_mut().fail_next_body.take();
+            if let Some(st) = next {
+                respond(&mut s, &cdn, st, &[]);
                 return;
             }
             let len = content_length(&head);
@@ -797,12 +836,12 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
                 c.patch_no_offset -= 1;
                 c.stored.truncate(off + len / 2);
                 drop(c);
-                respond(&mut s, 204, &[]);
+                respond(&mut s, &cdn, 204, &[]);
                 return;
             }
             let n = cdn.borrow().stored.len();
             cdn.borrow_mut().complete = n == total;
-            respond(&mut s, 204, &[("Upload-Offset", n.to_string())]);
+            respond(&mut s, &cdn, 204, &[("Upload-Offset", n.to_string())]);
         }
         _ => violation(format!("unexpected {line}")),
     }
@@ -912,6 +951,8 @@ fn run_upload_clamped(
     let cdn = Rc::new(RefCell::new(c));
     let clock = AutoClock::default();
     clock.1.set(min_sleep_ms);
+    // The server's "answered" flag is the clock's.
+    cdn.borrow_mut().answered = clock.3.clone();
     let link = rate.map(|r| Link::new(&clock, r));
     let factory = Factory {
         spawner: pool.spawner(),
@@ -1871,4 +1912,21 @@ fn an_early_2xx_before_the_body_is_out_is_not_completion() {
             assert_eq!((count(&r, "HEAD"), count(&r, "PATCH")), (1, 1), "{k:?}");
         }
     }
+}
+
+#[test]
+fn an_early_answer_in_two_pieces_is_read_while_the_body_is_queued() {
+    let (_, _, enc) = blob(1_500_000);
+    let r = run_upload_on(
+        &form(3),
+        &enc.ciphertext,
+        CHUNK,
+        |c| c.split_413 = true,
+        None,
+        None,
+        Some(SLOW),
+    );
+    let e = r.result.as_ref().unwrap_err();
+    assert!(is_too_large(e), "{e:?}");
+    assert_eq!(count(&r, "POST"), 1);
 }
