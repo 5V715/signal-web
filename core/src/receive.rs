@@ -438,7 +438,7 @@ pub(crate) async fn list_conversations<B: KvBackend + Clone>(
         .collect())
 }
 
-fn production_trust_roots() -> Result<Vec<PublicKey>, CoreError> {
+pub(crate) fn production_trust_roots() -> Result<Vec<PublicKey>, CoreError> {
     SERVER_TRUST_ROOTS
         .iter()
         .map(|b| {

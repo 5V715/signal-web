@@ -4,5 +4,7 @@
 //!
 //! - [`access`]: access keys (from a contact's profile key) and
 //!   [`access::UnauthAccess`], the credential of an unauthenticated request.
+//! - [`cert`]: our sender certificate (fetch, verify, vault record).
 
 pub mod access;
+pub mod cert;
