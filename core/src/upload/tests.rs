@@ -249,6 +249,11 @@ pub(crate) struct Counting {
     /// The server side is gone: nothing drains any more (as a browser,
     /// the buffered amount is not reset) and `send` fails.
     closed: Cell<bool>,
+    /// Lengths of the first three sends: ClientHello, the client's
+    /// Finished, the request head. Later sends are body.
+    head_sends: RefCell<Vec<u64>>,
+    /// Bytes this connection drained to the server.
+    drained_conn: Cell<u64>,
 }
 
 /// A flight this small is sent at once when the uploader waits for bytes
@@ -267,7 +272,10 @@ pub(crate) struct Link {
     pub(crate) drained: Cell<u64>,
     /// Largest send buffer seen right after a `send`.
     pub(crate) max_buffered: Cell<u64>,
-    /// Progress reports above the bytes that had reached the server.
+    /// Body bytes (after the request head) the open connection drained.
+    pub(crate) body_drained: Cell<u64>,
+    /// Progress reports above the server-confirmed offset plus the body
+    /// bytes the open connection drained: (reported, bound).
     pub(crate) early_progress: RefCell<Vec<(u64, u64)>>,
     /// Transports open now, and the most open at once.
     alive: Cell<usize>,
@@ -298,6 +306,8 @@ impl Counting {
             link: f.link.clone(),
             queue: RefCell::default(),
             closed: Cell::new(false),
+            head_sends: RefCell::default(),
+            drained_conn: Cell::new(0),
         }
     }
 
@@ -333,6 +343,12 @@ impl Counting {
         }
         self.queue.borrow_mut().drain(..n);
         l.drained.set(l.drained.get() + n as u64);
+        let conn = self.drained_conn.get() + n as u64;
+        self.drained_conn.set(conn);
+        let heads = self.head_sends.borrow();
+        if heads.len() == 3 {
+            l.body_drained.set(conn.saturating_sub(heads.iter().sum()));
+        }
     }
 }
 
@@ -356,6 +372,15 @@ impl Transport for Counting {
         self.drain(false);
         if self.closed.get() {
             return Err(CoreError::Network("closed".into()));
+        }
+        {
+            let mut h = self.head_sends.borrow_mut();
+            if h.len() < 3 {
+                h.push(data.len() as u64);
+                if h.len() == 3 {
+                    l.body_drained.set(0);
+                }
+            }
         }
         self.queue.borrow_mut().extend_from_slice(data);
         let b = self.queue.borrow().len() as u64;
@@ -824,10 +849,11 @@ fn run_upload_on(
     let cancelled = factory.cancelled.clone();
     let on_progress = |n: u64| {
         progress.borrow_mut().push(n);
-        if let Some(l) = &link
-            && n > l.drained.get()
-        {
-            l.early_progress.borrow_mut().push((n, l.drained.get()));
+        if let Some(l) = &link {
+            let bound = cdn.borrow().stored.len() as u64 + l.body_drained.get();
+            if n > bound {
+                l.early_progress.borrow_mut().push((n, bound));
+            }
         }
         if cancel_at.is_some_and(|at| n >= at) {
             cancelled.set(true);
