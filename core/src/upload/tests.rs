@@ -20,7 +20,7 @@ use std::task::Poll;
 
 // ---------------------------------------------------------------- form
 
-const KEY: &str = "abcDEF123_-xyz789AB0";
+pub(crate) const KEY: &str = "abcDEF123_-xyz789AB0";
 
 struct FakeChat {
     status: u16,
@@ -57,13 +57,13 @@ fn chat(status: u16, body: &str) -> FakeChat {
     }
 }
 
-fn cdn2_json() -> String {
+pub(crate) fn cdn2_json() -> String {
     format!(
         r#"{{"cdn":2,"key":"{KEY}","headers":{{"host":"cdn2.signal.org","x-goog-content-length-range":"1,1072","x-goog-resumable":"start"}},"signedUploadLocation":"https://cdn2.signal.org/attachments/{KEY}?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Signature=ab12"}}"#
     )
 }
 
-fn cdn3_json() -> String {
+pub(crate) fn cdn3_json() -> String {
     format!(
         r#"{{"cdn":3,"key":"{KEY}","headers":{{"Authorization":"Bearer eyJ.token.sig","Upload-Metadata":"filename YWJj"}},"signedUploadLocation":"https://cdn3.signal.org/attachments"}}"#
     )
@@ -205,7 +205,7 @@ fn form_debug_is_redacted() {
 /// Sleeps shorter than the idle timeout end at once (retry back-off);
 /// longer ones (idle timeout, overall deadline) never end.
 #[derive(Clone, Default)]
-struct AutoClock(Rc<Cell<u64>>);
+pub(crate) struct AutoClock(Rc<Cell<u64>>);
 
 #[async_trait(?Send)]
 impl Clock for AutoClock {
@@ -222,7 +222,7 @@ impl Clock for AutoClock {
 }
 
 /// A transport that counts writes made after `cancelled` was set.
-struct Counting {
+pub(crate) struct Counting {
     inner: Pipe,
     cancelled: Rc<Cell<bool>>,
     late_writes: Rc<Cell<usize>>,
@@ -244,31 +244,31 @@ impl Transport for Counting {
 /// A cut: when an upload body reaches absolute offset `at`, the server
 /// stops reading, keeps the first `persist` bytes and drops the connection.
 #[derive(Clone, Copy)]
-struct Cut {
+pub(crate) struct Cut {
     at: usize,
     persist: usize,
 }
 
 #[derive(Default)]
-struct Cdn {
-    total: usize,
+pub(crate) struct Cdn {
+    pub(crate) total: usize,
     /// Persisted bytes.
-    stored: Vec<u8>,
-    complete: bool,
+    pub(crate) stored: Vec<u8>,
+    pub(crate) complete: bool,
     /// cdn3: the upload resource exists.
-    created: bool,
+    pub(crate) created: bool,
     /// cdn2: `Location` of the session.
-    location: String,
-    cuts: Vec<Cut>,
+    pub(crate) location: String,
+    pub(crate) cuts: Vec<Cut>,
     /// Every request head, in order.
-    log: Vec<String>,
+    pub(crate) log: Vec<String>,
     /// Status answered to the next PUT/PATCH with a body instead of
     /// handling it.
-    fail_next_body: Option<u16>,
+    pub(crate) fail_next_body: Option<u16>,
     /// cdn3: a cut creation leaves no upload resource behind.
-    uncreate_on_cut: bool,
+    pub(crate) uncreate_on_cut: bool,
     /// Protocol violations seen (asserted empty by the tests).
-    violations: Vec<String>,
+    pub(crate) violations: Vec<String>,
 }
 
 impl Cdn {
@@ -281,7 +281,7 @@ impl Cdn {
     }
 }
 
-struct Factory {
+pub(crate) struct Factory {
     spawner: LocalSpawner,
     pki: Pki,
     cdn: Rc<RefCell<Cdn>>,
@@ -306,6 +306,31 @@ impl TransportFactory for Factory {
             cancelled: self.cancelled.clone(),
             late_writes: self.late_writes.clone(),
         })
+    }
+}
+
+/// A fake cdn2/cdn3 (both hosts, real TLS under a test CA) for upload
+/// tests elsewhere: the factory, its CDN state (`total` must be set to the
+/// blob length before an upload) and the roots to verify it with.
+pub(crate) fn fake_cdn(spawner: LocalSpawner, host: &str) -> (Factory, Rc<RefCell<Cdn>>, Roots) {
+    let pki = make_pki(host);
+    let cdn = Rc::new(RefCell::new(Cdn::new(0)));
+    let roots = Roots::Custom(vec![pki.ca_der.clone()]);
+    let factory = Factory {
+        spawner,
+        pki,
+        cdn: cdn.clone(),
+        opened: RefCell::default(),
+        cancelled: Rc::default(),
+        late_writes: Rc::default(),
+    };
+    (factory, cdn, roots)
+}
+
+impl Factory {
+    /// Hosts of every transport opened.
+    pub(crate) fn opened(&self) -> Vec<String> {
+        self.opened.borrow().clone()
     }
 }
 

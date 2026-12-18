@@ -1754,3 +1754,212 @@ fn member_without_endorsement_not_delivered() {
         assert_eq!(want_acis(&m.recipients), want_acis(&w.others[..2]));
     });
 }
+
+// ------------------------------------------------------------ attachments
+
+use super::attachment_tests::{CdnUp, att, png, send_with};
+use futures::executor::LocalPool;
+
+/// The messages member `i` (device 1) stored after reading every delivery.
+async fn member_messages(w: &World, i: usize) -> Vec<Message> {
+    let remotes = w.us.server.remotes.borrow();
+    let d = remotes[&w.sid(i)].dev(1);
+    crate::receive::list_messages(&d.store, &w.conv)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn group_attachment_uploads_once_and_sends_hidden() {
+    let mut pool = LocalPool::new();
+    let w = pool.run_until(world(2, &[1]));
+    let up = CdnUp::new(&pool, w.rx.clone());
+    pool.run_until(async {
+        let a = att(png(4000), Some("dropped.png"), 32, 16);
+        let out = send_with(
+            &w.sender,
+            &up,
+            &w.conv,
+            &a,
+            Some("group pic"),
+            None,
+            T0,
+            &|| false,
+        )
+        .await
+        .unwrap();
+        assert!(out.uploaded);
+        assert_eq!(up.calls.get(), 1, "uploaded once for all members");
+        assert_eq!(*up.locks_free.borrow(), vec![true]);
+        let m = out.outcome.message.clone();
+        assert_eq!(m.status, MessageStatus::Sent);
+        assert!(m.not_delivered.is_empty());
+        assert_eq!(m.attachments.len(), 1);
+        // The group path: one multi-recipient payload, sealed, never an
+        // identified request about a member.
+        assert_eq!(w.multi().len(), 1);
+        w.assert_never_identified_to_members();
+        let ours = &m.attachments[0];
+        for i in 0..2 {
+            assert_eq!(
+                w.read(i, 1).await,
+                vec!["group pic".to_owned()],
+                "member {i}"
+            );
+            let got = member_messages(&w, i).await;
+            assert_eq!(got.len(), 1);
+            let theirs = &got[0].attachments[0];
+            assert_eq!(theirs, ours, "member {i} got the stored pointer");
+            assert_eq!(theirs.file_name, None);
+            assert_eq!(theirs.content_type, "image/png");
+        }
+        // Our phone's transcript carries the same pointer.
+        let syncs = w.syncs();
+        assert_eq!(syncs.len(), 1);
+        let remotes = w.us.server.remotes.borrow();
+        let (_, c) = open(&w.us, &remotes[&w.us.aci_str()], 1, &syncs[0]).await;
+        let sent = sent_of(&c);
+        let dm = sent.message.unwrap();
+        assert!(dm.group_v2.is_some());
+        assert_eq!(dm.attachments.len(), 1);
+        assert_eq!(
+            crate::receive::attachment_ref(&dm.attachments[0]).as_ref(),
+            Some(ours)
+        );
+        // Stored like a group text (with the group's timer).
+        let stored = w.stored(&m.id).await;
+        assert_eq!(stored, m);
+        assert_eq!(stored.expires_in_ms, Some(600_000));
+    });
+}
+
+#[test]
+fn group_retry_resends_same_pointer_without_upload() {
+    let mut pool = LocalPool::new();
+    let w = pool.run_until(world(3, &[1]));
+    let up = CdnUp::new(&pool, w.rx.clone());
+    pool.run_until(async {
+        w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+        let a = att(png(3000), None, 8, 8);
+        let out = send_with(&w.sender, &up, &w.conv, &a, Some("pic"), None, T0, &|| {
+            false
+        })
+        .await
+        .unwrap();
+        let first = out.outcome.message.clone();
+        assert_eq!(first.not_delivered, vec![w.others[2]]);
+        assert_eq!(up.calls.get(), 1);
+        w.gs.keys_denied.borrow_mut().clear();
+
+        // Retry: the stored pointer to the member that missed it, no
+        // upload (the bytes given are not even looked at).
+        let other = att(png(10), None, 0, 0);
+        let r = send_with(
+            &w.sender,
+            &up,
+            &w.conv,
+            &other,
+            None,
+            Some(&first.id),
+            T0 + 60_000,
+            &|| false,
+        )
+        .await
+        .unwrap();
+        assert!(!r.uploaded);
+        assert_eq!(up.calls.get(), 1, "no new upload");
+        assert!(w.us.server.form_gets.borrow().len() == 1, "no new form");
+        assert!(r.outcome.message.not_delivered.is_empty());
+        assert_eq!(r.outcome.message.ts, first.ts);
+        assert_eq!(r.outcome.message.attachments, first.attachments);
+        assert_eq!(w.read(2, 1).await, vec!["pic".to_owned()]);
+        let got = member_messages(&w, 2).await;
+        assert_eq!(got[0].attachments, first.attachments, "the same pointer");
+        assert_eq!(got[0].ts, first.ts);
+        assert_eq!(stored_messages(&w).await.len(), 1);
+        w.assert_never_identified_to_members();
+        // Nobody left: nothing to retry, still no upload.
+        let e = send_with(
+            &w.sender,
+            &up,
+            &w.conv,
+            &other,
+            None,
+            Some(&first.id),
+            T0 + 70_000,
+            &|| false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(perr_text(&e), "nothing to retry");
+        assert_eq!(up.calls.get(), 1);
+    });
+}
+
+#[test]
+fn group_failed_upload_stores_failed_and_retry_uploads_again() {
+    let mut pool = LocalPool::new();
+    let w = pool.run_until(world(2, &[1]));
+    let up = CdnUp::new(&pool, w.rx.clone());
+    pool.run_until(async {
+        up.cdn.borrow_mut().fail_next_body = Some(404);
+        let a = att(png(2000), None, 2, 2);
+        send_with(&w.sender, &up, &w.conv, &a, Some("x"), None, T0, &|| false)
+            .await
+            .unwrap_err();
+        // Nothing reached the group.
+        assert!(w.multi().is_empty() && w.skdm_puts().is_empty());
+        let msgs = stored_messages(&w).await;
+        assert_eq!(msgs.len(), 1);
+        let failed = msgs[0].clone();
+        assert_eq!(failed.status, MessageStatus::Failed);
+        assert!(failed.not_delivered.is_empty());
+        assert!(failed.attachments[0].is_unavailable());
+        // The text retry has nothing to resend for it.
+        let e = w.retry(&failed.id, T0 + 10).await.unwrap_err();
+        assert_eq!(perr_text(&e), "nothing to retry");
+
+        let out = send_with(
+            &w.sender,
+            &up,
+            &w.conv,
+            &a,
+            Some("x"),
+            Some(&failed.id),
+            T0 + 20,
+            &|| false,
+        )
+        .await
+        .unwrap();
+        assert!(out.uploaded);
+        assert_eq!(up.calls.get(), 2);
+        let m = out.outcome.message;
+        assert_eq!((m.id.as_str(), m.ts), (failed.id.as_str(), failed.ts));
+        assert_eq!(m.status, MessageStatus::Sent);
+        assert_eq!(stored_messages(&w).await, vec![m.clone()]);
+        for i in 0..2 {
+            assert_eq!(w.read(i, 1).await, vec!["x".to_owned()]);
+        }
+        w.assert_never_identified_to_members();
+    });
+}
+
+#[test]
+fn group_c3_refusal_before_upload() {
+    let mut pool = LocalPool::new();
+    let w = pool.run_until(world(2, &[1]));
+    let up = CdnUp::new(&pool, w.rx.clone());
+    pool.run_until(async {
+        let mut s = w.state(&w.others);
+        s.terminated = true;
+        w.store_state(s).await;
+        let a = att(png(100), None, 0, 0);
+        let e = send_with(&w.sender, &up, &w.conv, &a, None, None, T0, &|| false)
+            .await
+            .unwrap_err();
+        assert_eq!(perr_text(&e), "group ended");
+        assert_eq!(up.calls.get(), 0);
+        assert!(w.us.server.form_gets.borrow().is_empty());
+        assert!(stored_messages(&w).await.is_empty());
+    });
+}

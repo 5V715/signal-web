@@ -17,12 +17,11 @@ pub mod provision;
 pub mod receive;
 pub mod sealed;
 pub mod send;
+pub mod sniff;
 pub mod store;
 pub mod stores;
 #[cfg(test)]
 mod testutil;
-// Unused until the send path (Task 4) calls it.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) mod upload;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;

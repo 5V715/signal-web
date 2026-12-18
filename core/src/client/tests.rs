@@ -110,6 +110,10 @@ struct World {
     /// Chat sockets without an `Authorization` header (link, sealed
     /// sender) whose client side went away.
     unauth_ended: Cell<usize>,
+    /// cdn2 uploads: the blob as the fake CDN persisted it.
+    uploaded: RefCell<Vec<u8>>,
+    /// Upload requests (method and path), in order.
+    upload_log: RefCell<Vec<String>>,
 }
 
 impl World {
@@ -251,6 +255,10 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
         }
         ("PUT", p) if p.starts_with("/v2/keys?identity=") => (200, json!({})),
         ("PUT", p) if p.starts_with("/v1/messages/") => (200, json!({})),
+        ("GET", p) if p.starts_with("/v4/attachments/form/upload?") => (
+            200,
+            serde_json::from_str(&crate::upload::tests::cdn2_json()).unwrap(),
+        ),
         ("GET", p)
             if p.starts_with("/v2/keys/") && p.ends_with("/*") && {
                 let sid = &p["/v2/keys/".len()..p.len() - 2];
@@ -330,9 +338,57 @@ async fn chat_socket(w: Rc<World>, mut s: FakeServer, head: String) {
     }
 }
 
-/// One CDN request: `GET <path>`, answered from [`World::cdn`].
+/// A cdn2 resumable upload request (`POST` start, `PUT` of the whole
+/// blob): the blob is kept in [`World::uploaded`].
+async fn cdn_upload(w: &World, s: &mut FakeServer, head: &str) {
+    let line = head.lines().next().unwrap_or_default().to_owned();
+    w.upload_log.borrow_mut().push(line.clone());
+    let reply = |s: &mut FakeServer, status: u16, extra: &str| {
+        s.write_plain(
+            format!("HTTP/1.1 {status} X\r\n{extra}Content-Length: 0\r\n\r\n").as_bytes(),
+        );
+    };
+    if line.starts_with("POST ") {
+        reply(
+            s,
+            201,
+            "Location: https://cdn2.signal.org/upload/session?upload_id=s1\r\n",
+        );
+        return;
+    }
+    let len: usize = header(head, "content-length").map_or(0, |v| v.parse().unwrap());
+    let range = header(head, "content-range").unwrap_or_default();
+    if len == 0 {
+        // An offset query: whatever is persisted.
+        let n = w.uploaded.borrow().len();
+        if n == 0 {
+            reply(s, 308, "");
+        } else {
+            reply(s, 308, &format!("Range: bytes=0-{}\r\n", n - 1));
+        }
+        return;
+    }
+    let Some(body) = s.read_exact(len).await else {
+        return;
+    };
+    w.uploaded.borrow_mut().extend_from_slice(&body);
+    let total: usize = range.rsplit('/').next().unwrap().parse().unwrap();
+    if w.uploaded.borrow().len() == total {
+        reply(s, 200, "");
+    } else {
+        let n = w.uploaded.borrow().len();
+        reply(s, 308, &format!("Range: bytes=0-{}\r\n", n - 1));
+    }
+}
+
+/// One CDN request: `GET <path>`, answered from [`World::cdn`] (uploads go
+/// to [`cdn_upload`]).
 async fn cdn_server(w: Rc<World>, mut s: FakeServer) {
     let head = s.read_http_head().await;
+    if head.starts_with("POST ") || head.starts_with("PUT ") {
+        cdn_upload(&w, &mut s, &head).await;
+        return;
+    }
     let gate = w.cdn_gate.borrow().clone();
     if let Some(g) = gate {
         let opened = futures::future::poll_fn(|cx| {
@@ -1525,6 +1581,7 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         expires_in_ms: None,
         expires_at: None,
         not_delivered: vec![],
+        not_kept: false,
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
     crate::receive::put_message(&store, &m).await.unwrap();
@@ -4130,6 +4187,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
         expires_in_ms: Some(60_000),
         expires_at: Some(expires_at),
         not_delivered: vec![],
+        not_kept: false,
     };
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -4291,6 +4349,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
             expires_in_ms: Some(60_000),
             expires_at: None,
             not_delivered: vec![],
+            not_kept: false,
         })
         .collect();
     msgs.push(Message {
@@ -4306,6 +4365,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
         expires_in_ms: None,
         expires_at: None,
         not_delivered: vec![],
+        not_kept: false,
     });
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -7321,6 +7381,7 @@ fn messages_show_not_delivered_names_never_ids() {
         expires_in_ms: None,
         expires_at: None,
         not_delivered: not_delivered.clone(),
+        not_kept: false,
     };
     pool.run_until(async {
         let mut c = crate::model::ContactNames::default();
@@ -7376,4 +7437,222 @@ fn send_error_codes_are_fixed() {
     ] {
         assert_eq!(send_error_code(&other), None, "{other:?}");
     }
+}
+
+// ---- Sending attachments ----
+
+/// A linked, connected client with kept media cap `cap` (small chunks):
+/// the client, our phone, the push channel (keeps the socket open) and
+/// the events.
+#[allow(clippy::type_complexity)]
+fn send_setup(
+    pool: &mut LocalPool,
+    e: &Env,
+    cap: u64,
+) -> (
+    C,
+    Phone,
+    mpsc::UnboundedSender<WebSocketRequestMessage>,
+    Rc<RefCell<Vec<Value>>>,
+) {
+    let (client, phone) = pool.run_until(link(e));
+    client.set_kept_limits(cap, CHUNK);
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *e.world.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    (client, phone, push_tx, events)
+}
+
+/// `n` bytes of a PNG file.
+fn png_file(n: usize, seed: u8) -> Vec<u8> {
+    let mut v = sample(n, seed);
+    v[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    v
+}
+
+fn outgoing(bytes: Vec<u8>) -> OutgoingAttachment {
+    OutgoingAttachment {
+        bytes: Zeroizing::new(bytes),
+        file_name: Some("pic.png".into()),
+        width: 3,
+        height: 2,
+    }
+}
+
+#[test]
+fn kept_copy_stored() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let plain = png_file(950, 7);
+    let progress = RefCell::new(vec![]);
+    let out = pool
+        .run_until(client.send_attachment(
+            &me,
+            outgoing(plain.clone()),
+            Some("mine"),
+            None,
+            |n| progress.borrow_mut().push(n),
+            || false,
+        ))
+        .unwrap();
+    assert_eq!(out.message.status, MessageStatus::Sent);
+    assert!(out.persist_error.is_none());
+    assert!(!out.message.not_kept);
+    assert_eq!(out.message.body, "mine");
+    // The CDN got the encrypted file; the stored pointer opens it.
+    let r = out.message.attachments[0].clone();
+    let blob = e.world.uploaded.borrow().clone();
+    assert_eq!(progress.borrow().last().copied(), Some(blob.len() as u64));
+    let back = decrypt_attachment(&blob, &r.key, &r.integrity, r.size).unwrap();
+    assert!(back[..] == plain[..]);
+    assert_eq!(r.content_type, "image/png");
+    assert!(
+        e.world
+            .upload_log
+            .borrow()
+            .iter()
+            .all(|l| l.starts_with("POST /attachments/") || l.starts_with("PUT /upload/"))
+    );
+
+    // Kept as `<msg id>.0`, from the bytes in memory (no download).
+    let aid = crate::kept::attachment_id(&out.message.id, 0);
+    let rec = pool
+        .run_until(crate::kept::get_index(&client.store().unwrap(), &aid))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec,
+        crate::kept::KeptRecord::V1 {
+            size: 950,
+            chunks: 10,
+            sha256: Sha256::digest(&plain).into(),
+            content_type: "image/png".into(),
+        }
+    );
+    let o = pool
+        .run_until(client.open_attachment(&out.message.id, 0))
+        .unwrap();
+    assert_eq!(&**o.bytes, &plain[..]);
+    assert!(e.world.cdn_paths.borrow().is_empty(), "never downloaded");
+
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    assert_eq!(msgs[0]["attachments"][0]["kept"], true);
+    assert!(msgs[0].get("notKept").is_none());
+    let ev = events.borrow().clone();
+    assert!(
+        ev.iter()
+            .any(|e| e["type"] == "messageAdded" && e["message"]["id"] == out.message.id.as_str())
+    );
+    assert!(
+        ev.iter().any(
+            |e| e["type"] == "messageUpdated" && e["message"]["attachments"][0]["kept"] == true
+        )
+    );
+}
+
+#[test]
+fn over_cap_sets_not_kept_and_evicts_nothing() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, events) = send_setup(&mut pool, &e, 1500);
+    let me = phone.aci.service_id_string();
+    // 1000 bytes already kept.
+    let (old, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(1000, 1)]));
+    pool.run_until(client.keep_attachment(&old, 0)).unwrap();
+    let old_id = crate::kept::attachment_id(&old, 0);
+    e.backend.ops.borrow_mut().clear();
+
+    // 600 more would pass the cap: sent, not kept, nothing evicted.
+    let out = pool
+        .run_until(client.send_attachment(
+            &me,
+            outgoing(png_file(600, 2)),
+            None,
+            None,
+            |_| {},
+            || false,
+        ))
+        .unwrap();
+    assert_eq!(out.message.status, MessageStatus::Sent);
+    assert!(out.message.not_kept);
+    let store = client.store().unwrap();
+    let stored = pool
+        .run_until(crate::receive::get_message(&store, &me, &out.message.id))
+        .unwrap()
+        .unwrap();
+    assert!(stored.not_kept);
+    let new_id = crate::kept::attachment_id(&out.message.id, 0);
+    assert!(
+        pool.run_until(crate::kept::get_index(&store, &new_id))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        pool.run_until(crate::kept::get_index(&store, &old_id))
+            .unwrap()
+            .is_some()
+    );
+    let old_chunk = kept_key(&client, "kept", &crate::kept::chunk_key(&old_id, 0));
+    let new_chunk = kept_key(&client, "kept", &crate::kept::chunk_key(&new_id, 0));
+    assert!(raw_has(&e, &old_chunk), "the kept copy stays");
+    assert!(!raw_has(&e, &new_chunk));
+    assert!(
+        !e.backend
+            .ops
+            .borrow()
+            .iter()
+            .any(|o| o.0 == "delete" && o.1 == old_chunk),
+        "nothing evicted"
+    );
+    // The old copy still reads back.
+    pool.run_until(client.open_attachment(&old, 0)).unwrap();
+
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    assert_eq!(msgs[0]["notKept"], true);
+    assert_eq!(msgs[0]["attachments"][0]["kept"], false);
+    assert!(events.borrow().iter().any(|e| e["type"] == "messageUpdated"
+        && e["message"]["id"] == out.message.id.as_str()
+        && e["message"]["notKept"] == true));
+}
+
+#[test]
+fn cancelled_send_stores_failed_and_keeps_nothing() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let err = pool
+        .run_until(client.send_attachment(
+            &me,
+            outgoing(png_file(500, 3)),
+            None,
+            None,
+            |_| {},
+            || true,
+        ))
+        .unwrap_err();
+    assert_eq!(send_error_code(&err), Some("cancelled"));
+    assert!(e.world.uploaded.borrow().is_empty(), "no byte uploaded");
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    assert_eq!(msgs.as_array().unwrap().len(), 1);
+    assert_eq!(msgs[0]["status"], "failed");
+    assert_eq!(msgs[0]["attachments"][0]["kept"], false);
+    let store = client.store().unwrap();
+    assert!(
+        pool.run_until(store.list_with(crate::kept::NS_KEPT_INDEX, |_| Ok(())))
+            .unwrap()
+            .is_empty()
+    );
+    // Committed before the error was returned.
+    let id = msgs[0]["id"].as_str().unwrap();
+    assert!(e.backend.flushes.get() > 0);
+    assert!(
+        pool.run_until(crate::receive::get_message(&store, &me, id))
+            .unwrap()
+            .is_some()
+    );
 }

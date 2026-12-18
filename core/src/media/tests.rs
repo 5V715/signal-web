@@ -50,6 +50,7 @@ fn message(conv: &str, ts: u64, attachments: Vec<AttachmentRef>) -> Message {
         expires_in_ms: None,
         expires_at: None,
         not_delivered: vec![],
+        not_kept: false,
     }
 }
 

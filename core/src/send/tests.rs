@@ -185,6 +185,10 @@ struct Server {
     unauth_down: Cell<bool>,
     /// Unauthenticated pre-key fetches get 401 whatever the key.
     unauth_get_denied: Cell<bool>,
+    /// Upload form answer (status, body); `None`: a valid cdn2 form.
+    form: RefCell<Option<(u16, String)>>,
+    /// Upload form requests seen (paths).
+    form_gets: RefCell<Vec<String>>,
 }
 
 impl Server {
@@ -238,6 +242,15 @@ impl Requester for FakeChat {
                 ),
                 None => ok(500, vec![]),
             };
+        }
+        if verb == "GET" && path.starts_with("/v4/attachments/form/upload?") {
+            s.form_gets.borrow_mut().push(path.to_owned());
+            let (status, body) = s
+                .form
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| (200, crate::upload::tests::cdn2_json()));
+            return ok(status, body.into_bytes());
         }
         if verb == "GET" {
             s.gets.borrow_mut().push(path.to_owned());
@@ -2002,4 +2015,5 @@ fn padded_plaintext_is_one_presized_wiped_buffer() {
     }
 }
 
+mod attachment_tests;
 mod group_tests;

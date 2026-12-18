@@ -70,7 +70,7 @@ pub(crate) const ERR_CANCELLED: &str = "upload: cancelled";
 
 /// Bytes per cdn2 `PUT` (a multiple of 256 KiB, as GCS requires for every
 /// chunk but the last).
-const CDN2_CHUNK: usize = 8 * 1024 * 1024;
+pub(crate) const CDN2_CHUNK: usize = 8 * 1024 * 1024;
 /// Body bytes written (and `cancel` polled) per step.
 const WRITE_PIECE: usize = 64 * 1024;
 /// Cap of the form's JSON.
@@ -127,8 +127,13 @@ fn bad_form(msg: &'static str) -> CoreError {
     CoreError::Protocol(format!("upload form: {msg}"))
 }
 
-fn too_large() -> CoreError {
+pub(crate) fn too_large() -> CoreError {
     CoreError::Network(ERR_TOO_LARGE.into())
+}
+
+/// The cancelled-upload failure ([`ERR_CANCELLED`]).
+pub(crate) fn cancelled() -> CoreError {
+    CoreError::Network(ERR_CANCELLED.into())
 }
 
 /// Whether `e` is the "too large" failure (a 413, or over the send cap).
@@ -985,4 +990,4 @@ fn upload_offset(resp: &Response, total: u64) -> Result<Option<u64>, Fail> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

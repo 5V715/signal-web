@@ -345,6 +345,7 @@ fn text_message_creates_conversation_and_message() {
             expires_in_ms: None,
             expires_at: None,
             not_delivered: vec![],
+            not_kept: false,
         };
         assert_eq!(m[0], MessageView::from(&expected));
         let conv = Conversation {
@@ -472,6 +473,7 @@ fn sync_sent_is_stored_outgoing() {
             expires_in_ms: None,
             expires_at: None,
             not_delivered: vec![],
+            not_kept: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         let conv = us.conversation(&bob).await.unwrap();
@@ -1125,7 +1127,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
         assert_eq!(up[0].status, MessageStatus::Delivered);
         assert!(up[0].attachments.is_empty());
 
-        // Rewritten as the current MessageRecord::V3 (M1 fields kept,
+        // Rewritten as the current MessageRecord::V4 (M1 fields kept,
         // received_ts = ts, no timers).
         let raw = us
             .store
@@ -1133,10 +1135,10 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(raw[0], 3, "V3 tag");
-        let crate::model::MessageRecord::V3(m) = crate::model::MessageRecord::decode(&raw).unwrap()
+        assert_eq!(raw[0], 4, "V4 tag");
+        let crate::model::MessageRecord::V4(m) = crate::model::MessageRecord::decode(&raw).unwrap()
         else {
-            panic!("rewritten as V3");
+            panic!("rewritten as V4");
         };
         assert!(m.not_delivered.is_empty());
         assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
@@ -1197,6 +1199,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 expires_in_ms: None,
                 expires_at: None,
                 not_delivered: vec![],
+                not_kept: false,
             };
             put_message(&us.store, &m).await.unwrap();
             us.store.put("msgidx", &m.id, &b.aci()).await.unwrap();
@@ -1346,6 +1349,7 @@ fn attachment_only_message_is_stored() {
             expires_in_ms: None,
             expires_at: None,
             not_delivered: vec![],
+            not_kept: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&a.aci()).await, vec![expected]);
@@ -1578,6 +1582,7 @@ fn sent_sync_keeps_attachments() {
             expires_in_ms: None,
             expires_at: None,
             not_delivered: vec![],
+            not_kept: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&bob).await, vec![expected]);
