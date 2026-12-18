@@ -43,10 +43,11 @@
 //! writing and is handled at once (413: too large; another refusal:
 //! fatal; a 2xx for a body not all out is never completion: the offset
 //! is asked at once, without a back-off, and the request counts as a
-//! failure only if that shows no progress), and a transport that closes with nothing received fails the
-//! request at once ([`Transport::is_open`]; a browser keeps
-//! `bufferedAmount` after a close). So at most [`BUFFER_HIGH`] and a piece are ever
-//! queued (never the blob), and the idle timeout measures the CDN, not
+//! failure only if that shows no progress), and a transport that closes
+//! with nothing received fails the request at once
+//! ([`Transport::is_open`]; a browser keeps `bufferedAmount` after a
+//! close). So at most [`BUFFER_HIGH`] and a piece are ever queued (never
+//! the blob), and the idle timeout measures the CDN, not
 //! the link. A failed request's transport is dropped (closed) before the
 //! back-off; what it still had queued (at most that bound) may yet drain
 //! into its dead connection. `cancel` is polled before every connection,
@@ -832,8 +833,8 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
     /// or the end of its stream) with nothing received fails the request
     /// at once (a browser keeps `bufferedAmount` after a close, so the
     /// buffer alone would only look stalled). `cancel` is polled each
-    /// step; a buffer that does not shrink for [`IDLE_TIMEOUT_MS`] (local clock) fails
-    /// the request (retried like a lost connection).
+    /// step; a buffer that does not shrink for [`IDLE_TIMEOUT_MS`] (by the
+    /// local clock) fails the request (retried like a lost connection).
     async fn drain<T: Transport>(
         &self,
         tls: &mut TlsStream,

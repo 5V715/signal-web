@@ -41,8 +41,8 @@
 //! vanished (its disappearing timer ran out during the upload) means
 //! delivered with no record ([`AttachmentSend::stored`] false); any other
 //! failure is reported as [`ERR_SENT_NOT_SAVED`], and the vault may keep
-//! the `Failed` record of the delivered message. A failure or cancel before the send
-//! (form, upload, cancel, or the client's lock: see
+//! the `Failed` record of the delivered message. A failure or cancel
+//! before the send (form, upload, cancel, or the client's lock: see
 //! [`crate::client::Client::send_attachment`]), and a send refused before
 //! it stored anything (an identity change, a group refusal that came with
 //! the refresh), leaves the pending record and returns the error with its
