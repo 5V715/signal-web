@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V2`: + `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`] | `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V3`: the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) | `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V2`: + `state` ([`StoredGroupState`], the fetched group state, or none) | `V1` (`state: None`: a group without fetched state) |
@@ -37,6 +37,7 @@
 //! | [`GroupAuthRecord`] (namespace `groupauth`, key `current`) | `V1` (verified credentials: redemption day secs + credential response bytes) | none (unknown versions are errors; the credentials are refetched) |
 //! | [`SenderCertRecord`] (namespace `sendercert`, key `current`) | `V1` (the verified serialized sender certificate) | none (unknown versions are errors; the certificate is refetched) |
 //! | `HistoryMarker` (`import/requested`) | `V3`: the byte 3, the window (days u32 BE, 0 = everything) at link time; + wait start (server ms, u64 BE) once the wait starts | `V2` (the byte 2 + wait start), `V1` (the byte 1), both window everything; anything else (also a window that is no preset) reads as `Corrupt` and is cleared with the stale key |
+//! | [`GroupSenderKeyRecord`] (namespace `groupsk`, key = conversation id `g:<hex>`) | `V1` (distribution id, key creation time, key epoch, rotate-pending flag, members at last send, devices holding the current key) | none (unknown versions are errors; an undecodable record is replaced by a fresh one with a new distribution id) |
 //! | [`MediaEntry`](crate::media::MediaEntry) (namespace `media`, key = attachment id) | `V1` (`upload_ts`, `size`, `available`) | none (no M1 layout; unknown versions are errors) |
 //! | `BackfillMarker` (`media/_backfilled`, [`crate::media`]) | `V1` (the byte 1) | none; anything else counts as "not backfilled" (the backfill is idempotent and runs again) |
 //! | [`BulkJob`](crate::media::BulkJob) (`bulk-keep/job`) | `V1` (`job_id`, items: attachment id + size, newest first) | none (unknown versions are errors; the job is not worked until stopped) |
@@ -89,6 +90,46 @@ pub struct Conversation {
     /// the record (`V3`); the UI never sees it.
     #[serde(skip)]
     pub expire_timer_version: u32,
+    /// Groups: whether we may send ([`send_state`] of the stored group
+    /// state), set where the UI gets the conversation (with its title,
+    /// [`crate::receive::titled`]); `None` for direct conversations and in
+    /// the stored record. Never persisted (no record layout carries it).
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub send_state: Option<SendState>,
+}
+
+/// Whether the composer of a group conversation may send (constraint C3,
+/// the same rules [`crate::send`] enforces before contacting the server).
+/// `unavailable` (the state could not be fetched) is the worker's own
+/// state: the core shows `loading` until a state exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SendState {
+    Ok,
+    Loading,
+    NotMember,
+    AdminsOnly,
+    Pending,
+    Ended,
+}
+
+/// The [`SendState`] of a group from its stored state (`None`: not fetched
+/// yet). Precedence: ended > not a member > pending > admins only > ok.
+pub fn send_state(state: Option<&StoredGroupState>) -> SendState {
+    let Some(s) = state else {
+        return SendState::Loading;
+    };
+    if s.terminated {
+        return SendState::Ended;
+    }
+    match s.our_status {
+        MembershipStatus::NotMember => SendState::NotMember,
+        MembershipStatus::Pending => SendState::Pending,
+        MembershipStatus::Member { admin } if s.announcements_only && !admin => {
+            SendState::AdminsOnly
+        }
+        MembershipStatus::Member { .. } => SendState::Ok,
+    }
 }
 
 /// Delivery state. Incoming: `Received` -> `Read`. Outgoing: `Sent` ->
@@ -258,6 +299,7 @@ impl fmt::Debug for Conversation {
             .field("auto_keep", &self.auto_keep)
             .field("expire_timer_s", &self.expire_timer_s)
             .field("expire_timer_version", &self.expire_timer_version)
+            .field("send_state", &self.send_state)
             .finish()
     }
 }
@@ -276,6 +318,10 @@ impl fmt::Debug for Message {
             .field("attachments", &self.attachments)
             .field("expires_in_ms", &self.expires_in_ms)
             .field("expires_at", &self.expires_at)
+            .field(
+                "not_delivered",
+                &format_args!("<{} redacted>", self.not_delivered.len()),
+            )
             .finish()
     }
 }
@@ -307,6 +353,11 @@ impl fmt::Debug for MessageView {
             .field("outgoing", &self.outgoing)
             .field("status", &self.status)
             .field("attachments", &self.attachments)
+            .field("not_delivered", &self.not_delivered)
+            .field(
+                "not_delivered_names",
+                &format_args!("<{} redacted>", self.not_delivered_names.len()),
+            )
             .finish()
     }
 }
@@ -339,6 +390,12 @@ pub struct Message {
     /// When the message expires (ms, Signal server time); `None` until the
     /// timer has started.
     pub expires_at: Option<u64>,
+    /// Outgoing group messages: the members that did not get it (a retry
+    /// resends to them), at most [`MAX_LIST_ENTRIES`]. Empty otherwise
+    /// (and for records older than `V3`). Not part of the `V2` layout:
+    /// skipped by `Message`'s `Deserialize`, the `V3` record appends it.
+    #[serde(skip)]
+    pub not_delivered: Vec<Aci>,
 }
 
 /// What the UI sees of an attachment: preview metadata, no key, digest or
@@ -374,6 +431,25 @@ pub struct MessageView {
     pub outgoing: bool,
     pub status: MessageStatus,
     pub attachments: Vec<AttachmentView>,
+    /// Outgoing group messages: how many members did not get it
+    /// ([`Message::not_delivered`]); left out of the JSON when 0.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub not_delivered: u32,
+    /// Display names of the first [`MAX_NOT_DELIVERED_NAMES`] of them, in
+    /// order ([`crate::names::member_name`]: "Unknown member" without a
+    /// name; never ids). [`MessageView::from`] leaves it empty; the views
+    /// the UI gets fill it ([`crate::receive::with_member_names`]). Left out
+    /// of the JSON when empty. `Debug` shows only the count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_delivered_names: Vec<String>,
+}
+
+/// Most not-delivered member names a [`MessageView`] carries; the UI shows
+/// the rest as a count.
+pub const MAX_NOT_DELIVERED_NAMES: usize = 50;
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 impl From<&Message> for MessageView {
@@ -403,6 +479,8 @@ impl From<&Message> for MessageView {
                     kept: false,
                 })
                 .collect(),
+            not_delivered: u32::try_from(m.not_delivered.len()).unwrap_or(u32::MAX),
+            not_delivered_names: vec![],
         }
     }
 }
@@ -415,6 +493,7 @@ impl From<&Message> for MessageView {
 pub enum MessageRecord {
     V1(Message),
     V2(Message),
+    V3(Message),
 }
 
 /// A decoded [`Conversation`] record (`conv` namespace); `V1` and M1
@@ -557,6 +636,7 @@ mod persist {
                 auto_keep: c.auto_keep,
                 expire_timer_s: c.expire_timer_s,
                 expire_timer_version: c.expire_timer_version,
+                send_state: None,
             }
         }
     }
@@ -905,6 +985,7 @@ mod v1 {
                 auto_keep: c.auto_keep,
                 expire_timer_s: None,
                 expire_timer_version: 0,
+                send_state: None,
             }
         }
     }
@@ -987,6 +1068,7 @@ mod v1 {
                     .collect(),
                 expires_in_ms: None,
                 expires_at: None,
+                not_delivered: vec![],
             }
         }
     }
@@ -1018,9 +1100,21 @@ mod m1 {
     }
 }
 
-/// `MessageRecord::V2(m)` as stored bytes (postcard).
+/// `MessageRecord::V3(m)` as stored bytes (postcard): the `V2` payload,
+/// then `not_delivered` as 16-byte ACIs. More than [`MAX_LIST_ENTRIES`]
+/// of them is an error.
 pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    encode_tagged("message", V2, &persist::MessageV2::from(m))
+    if m.not_delivered.len() > MAX_LIST_ENTRIES {
+        return Err(CoreError::Storage(
+            "message record: too many entries".into(),
+        ));
+    }
+    let not_delivered: Vec<[u8; 16]> = m
+        .not_delivered
+        .iter()
+        .map(|a| uuid::Uuid::from(*a).into_bytes())
+        .collect();
+    encode_tagged("message", V3, &(persist::MessageV2::from(m), not_delivered))
 }
 
 /// `ConversationRecord::V3(c)` as stored bytes (postcard).
@@ -1029,11 +1123,20 @@ pub fn encode_conversation(c: &Conversation) -> Result<Zeroizing<Vec<u8>>, CoreE
 }
 
 impl MessageRecord {
-    /// Decode a stored message record (`V2`; `V1` and M1 converted, as
-    /// `V1`).
+    /// Decode a stored message record (`V3`; `V2` with no `not_delivered`;
+    /// `V1` and M1 converted, as `V1`). A `V3` list over
+    /// [`MAX_LIST_ENTRIES`] is an error.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
         const WHAT: &str = "message";
         match record_layout(bytes) {
+            Layout::Version(V3) => {
+                let (mut m, nd) = exact::<(Message, Vec<[u8; 16]>)>(WHAT, &bytes[1..])?;
+                if nd.len() > MAX_LIST_ENTRIES {
+                    return Err(record_err(WHAT, "too many entries"));
+                }
+                m.not_delivered = nd.into_iter().map(Aci::from_uuid_bytes).collect();
+                Ok(Self::V3(m))
+            }
             Layout::Version(V2) => exact(WHAT, &bytes[1..]).map(Self::V2),
             Layout::Version(V1) => {
                 exact::<v1::Message>(WHAT, &bytes[1..]).map(|m| Self::V1(m.into()))
@@ -1052,6 +1155,7 @@ impl MessageRecord {
                     attachments: vec![],
                     expires_in_ms: None,
                     expires_at: None,
+                    not_delivered: vec![],
                 })
             }),
         }
@@ -1060,7 +1164,7 @@ impl MessageRecord {
     /// The message, in the current form.
     pub fn into_message(self) -> Message {
         match self {
-            Self::V1(m) | Self::V2(m) => m,
+            Self::V1(m) | Self::V2(m) | Self::V3(m) => m,
         }
     }
 }
@@ -1090,6 +1194,7 @@ impl ConversationRecord {
                     auto_keep: false,
                     expire_timer_s: None,
                     expire_timer_version: 0,
+                    send_state: None,
                 })
             }),
         }
@@ -1618,6 +1723,160 @@ impl SenderCertRecord {
     }
 }
 
+/// Most devices per member a [`GroupSenderKeyRecord`] lists as holders.
+pub const MAX_SENDER_KEY_DEVICES: usize = 128;
+/// Highest valid device id (libsignal `DeviceId`: 1..=127).
+pub const MAX_DEVICE_ID: u32 = 127;
+
+/// Our sender key state for one group (namespace `groupsk`, key = the
+/// conversation id `g:<hex>`): the group's distribution id (a random v4
+/// UUID, kept across rotations), when the current key was created (server
+/// time, seconds), the key epoch (changes on every rotation), the members
+/// at our last send to the group (plus members that left since, until the
+/// next rotation), and the member devices (ACI, device ids) that received
+/// the current key.
+///
+/// `V1` is postcard discriminant 1 followed by `(distribution id bytes,
+/// created_at_secs, key_epoch, rotate_pending (bool byte 0/1), [member
+/// ACI bytes], [(holder ACI bytes, [device id])])`.
+/// There is no M1 layout: any other first byte, an unknown version,
+/// trailing bytes, a distribution id that is not a v4 UUID, more than
+/// [`MAX_LIST_ENTRIES`] members or holders, duplicate members, holders or
+/// devices, a holder that is not in the members, a holder with no or more
+/// than [`MAX_SENDER_KEY_DEVICES`] devices and device ids outside
+/// `1..=`[`MAX_DEVICE_ID`] are errors.
+///
+/// Member ids and the distribution id are redacted in `Debug`; the
+/// distribution id is zeroized on drop. No `Serialize` (only
+/// [`GroupSenderKeyRecord::encode`]); no `PartialEq` outside tests.
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub struct GroupSenderKeyRecord {
+    pub distribution_id: [u8; 16],
+    pub created_at_secs: u64,
+    pub key_epoch: u64,
+    /// The members could not all be listed (departed + current over the
+    /// bound): the next send resets the key regardless.
+    pub rotate_pending: bool,
+    pub members_at_last_send: Vec<Aci>,
+    pub holders: Vec<(Aci, Vec<u32>)>,
+}
+
+impl Drop for GroupSenderKeyRecord {
+    fn drop(&mut self) {
+        self.distribution_id.zeroize();
+    }
+}
+
+impl fmt::Debug for GroupSenderKeyRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupSenderKeyRecord")
+            .field("distribution_id", &"<redacted>")
+            .field("created_at_secs", &self.created_at_secs)
+            .field("key_epoch", &self.key_epoch)
+            .field("rotate_pending", &self.rotate_pending)
+            .field(
+                "members_at_last_send",
+                &format_args!("<{} redacted>", self.members_at_last_send.len()),
+            )
+            .field(
+                "holders",
+                &format_args!("<{} redacted>", self.holders.len()),
+            )
+            .finish()
+    }
+}
+
+type GroupSenderKeyV1In = (
+    [u8; 16],
+    u64,
+    u64,
+    bool,
+    Vec<[u8; 16]>,
+    Vec<([u8; 16], Vec<u32>)>,
+);
+
+impl GroupSenderKeyRecord {
+    const WHAT: &str = "group sender key";
+
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if !self.in_bounds() {
+            return Err(CoreError::Storage(format!(
+                "{} record: out of bounds",
+                Self::WHAT
+            )));
+        }
+        let aci = |a: &Aci| uuid::Uuid::from(*a).into_bytes();
+        let members: Vec<[u8; 16]> = self.members_at_last_send.iter().map(aci).collect();
+        let holders: Vec<([u8; 16], &[u32])> = self
+            .holders
+            .iter()
+            .map(|(a, d)| (aci(a), d.as_slice()))
+            .collect();
+        let v = (
+            &self.distribution_id,
+            self.created_at_secs,
+            self.key_epoch,
+            self.rotate_pending,
+            members,
+            holders,
+        );
+        encode_tagged(Self::WHAT, V1, &v)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let (mut distribution_id, created_at_secs, key_epoch, rotate_pending, members, holders): GroupSenderKeyV1In =
+            match record_layout(bytes) {
+                Layout::Version(V1) => exact(Self::WHAT, &bytes[1..])?,
+                Layout::Version(tag) => return Err(unknown_version(Self::WHAT, tag)),
+                Layout::M1 => return Err(record_err(Self::WHAT, "not a versioned record")),
+            };
+        let r = Self {
+            distribution_id,
+            created_at_secs,
+            key_epoch,
+            rotate_pending,
+            members_at_last_send: members.into_iter().map(Aci::from_uuid_bytes).collect(),
+            holders: holders
+                .into_iter()
+                .map(|(a, d)| (Aci::from_uuid_bytes(a), d))
+                .collect(),
+        };
+        distribution_id.zeroize();
+        if !r.in_bounds() {
+            return Err(record_err(Self::WHAT, "out of bounds"));
+        }
+        Ok(r)
+    }
+
+    fn in_bounds(&self) -> bool {
+        use std::collections::HashSet;
+        let id = &self.distribution_id;
+        let v4 = id[6] >> 4 == 4 && id[8] & 0xC0 == 0x80;
+        if !v4
+            || self.members_at_last_send.len() > MAX_LIST_ENTRIES
+            || self.holders.len() > MAX_LIST_ENTRIES
+        {
+            return false;
+        }
+        let members: HashSet<&Aci> = self.members_at_last_send.iter().collect();
+        if members.len() != self.members_at_last_send.len() {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(self.holders.len());
+        self.holders.iter().all(|(aci, devices)| {
+            let mut ids = HashSet::with_capacity(devices.len());
+            members.contains(aci)
+                && seen.insert(aci)
+                && !devices.is_empty()
+                && devices.len() <= MAX_SENDER_KEY_DEVICES
+                && devices
+                    .iter()
+                    .all(|&d| (1..=MAX_DEVICE_ID).contains(&d) && ids.insert(d))
+        })
+    }
+}
+
 /// What the receive pipeline reports to the UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -1780,6 +2039,10 @@ mod tests {
     use base64::Engine as _;
     use serde_json::{Value, json};
 
+    fn jv<T: Serialize>(v: &T) -> Value {
+        serde_json::to_value(v).unwrap()
+    }
+
     fn j(e: &Event) -> Value {
         serde_json::to_value(e).unwrap()
     }
@@ -1820,7 +2083,126 @@ mod tests {
             attachments,
             expires_in_ms: None,
             expires_at: None,
+            not_delivered: vec![],
         }
+    }
+
+    #[test]
+    fn send_state_precedence() {
+        use crate::testutil::sample_group_state;
+        assert_eq!(send_state(None), SendState::Loading);
+        let mut s = sample_group_state();
+        s.our_status = MembershipStatus::Member { admin: false };
+        s.announcements_only = false;
+        s.terminated = false;
+        assert_eq!(send_state(Some(&s)), SendState::Ok);
+        s.announcements_only = true;
+        assert_eq!(send_state(Some(&s)), SendState::AdminsOnly);
+        s.our_status = MembershipStatus::Member { admin: true };
+        assert_eq!(send_state(Some(&s)), SendState::Ok);
+        s.our_status = MembershipStatus::Pending;
+        assert_eq!(send_state(Some(&s)), SendState::Pending);
+        s.our_status = MembershipStatus::NotMember;
+        assert_eq!(send_state(Some(&s)), SendState::NotMember);
+        // Ended wins over everything.
+        s.terminated = true;
+        assert_eq!(send_state(Some(&s)), SendState::Ended);
+        s.our_status = MembershipStatus::Member { admin: false };
+        assert_eq!(send_state(Some(&s)), SendState::Ended);
+        // Not a member wins over pending's neighbours (announcements).
+        s.terminated = false;
+        s.our_status = MembershipStatus::NotMember;
+        assert_eq!(send_state(Some(&s)), SendState::NotMember);
+        s.our_status = MembershipStatus::Pending;
+        assert_eq!(send_state(Some(&s)), SendState::Pending);
+        let codes: Vec<serde_json::Value> = [
+            SendState::Ok,
+            SendState::Loading,
+            SendState::NotMember,
+            SendState::AdminsOnly,
+            SendState::Pending,
+            SendState::Ended,
+        ]
+        .iter()
+        .map(|s| serde_json::to_value(s).unwrap())
+        .collect();
+        assert_eq!(
+            codes,
+            vec![
+                json!("ok"),
+                json!("loading"),
+                json!("not-member"),
+                json!("admins-only"),
+                json!("pending"),
+                json!("ended")
+            ]
+        );
+    }
+
+    #[test]
+    fn conversation_json_send_state_only_when_set() {
+        let mut c = Conversation {
+            id: "g:00".into(),
+            kind: ConversationKind::Group,
+            title: "t".into(),
+            last_ts: 5,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+            send_state: Some(SendState::AdminsOnly),
+        };
+        assert_eq!(jv(&c)["sendState"], json!("admins-only"));
+        // Never read back from JSON (display only).
+        let back: Conversation = serde_json::from_value(jv(&c)).unwrap();
+        assert_eq!(back.send_state, None);
+        c.send_state = None;
+        assert!(jv(&c).get("sendState").is_none());
+        // Not part of any record.
+        let mut stored = c.clone();
+        stored.send_state = Some(SendState::Ok);
+        let decoded = decode_conversation(&encode_conversation(&stored).unwrap()).unwrap();
+        assert_eq!(decoded.send_state, None);
+    }
+
+    #[test]
+    fn message_view_not_delivered_count_and_redacted_names() {
+        let aci = Aci::from_uuid_bytes([0x42; 16]);
+        let m = Message {
+            id: "a.1".into(),
+            conv_id: "g:00".into(),
+            sender: "a".into(),
+            ts: 1,
+            body: "hi".into(),
+            outgoing: true,
+            status: MessageStatus::Sent,
+            received_ts: 1,
+            attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
+            not_delivered: vec![aci, aci],
+        };
+        let mut v = MessageView::from(&m);
+        assert_eq!(v.not_delivered, 2);
+        assert!(v.not_delivered_names.is_empty());
+        v.not_delivered_names = vec!["Secret Name".into(), "Unknown member".into()];
+        let out = jv(&v);
+        assert_eq!(out["notDelivered"], json!(2));
+        assert_eq!(
+            out["notDeliveredNames"],
+            json!(["Secret Name", "Unknown member"])
+        );
+        // No ids cross.
+        assert!(!out.to_string().contains(&aci.service_id_string()));
+        let dbg = format!("{v:?}");
+        assert!(!dbg.contains("Secret Name"), "{dbg}");
+        assert!(dbg.contains("<2 redacted>"), "{dbg}");
+        // Nothing to report: both left out.
+        let mut none = m.clone();
+        none.not_delivered.clear();
+        let out = jv(&MessageView::from(&none));
+        assert!(out.get("notDelivered").is_none());
+        assert!(out.get("notDeliveredNames").is_none());
     }
 
     #[test]
@@ -1837,6 +2219,7 @@ mod tests {
             attachments: vec![],
             expires_in_ms: None,
             expires_at: None,
+            not_delivered: vec![],
         };
         assert_eq!(
             j(&Event::MessageAdded {
@@ -1855,6 +2238,7 @@ mod tests {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         assert_eq!(
             j(&Event::ConversationUpdated { conversation }),
@@ -2083,9 +2467,9 @@ mod tests {
             ("old", MessageStatus::Read, 1_700_000_000_123)
         );
         assert_eq!(decode_message(&bytes).unwrap(), m);
-        // Rewriting it gives a V2 record with the same content.
+        // Rewriting it gives a V3 record with the same content.
         let again = encode_message(&m).unwrap();
-        assert_eq!(again[0], 2);
+        assert_eq!(again[0], 3);
         assert_eq!(decode_message(&again).unwrap(), m);
         // Corrupt V1 records still fail.
         assert!(decode_message(&bytes[..bytes.len() - 1]).is_err());
@@ -2138,10 +2522,10 @@ mod tests {
         m.expires_in_ms = Some(86_400_000);
         m.expires_at = Some(1_700_086_400_000);
         let bytes = encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 2, "V2 tag");
+        assert_eq!(bytes[0], 3, "V3 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V2(m.clone())
+            MessageRecord::V3(m.clone())
         );
         // Timer started or not, both directions.
         m.expires_at = None;
@@ -2153,6 +2537,67 @@ mod tests {
         let mut cut = bytes.to_vec();
         cut.pop();
         assert!(decode_message(&cut).is_err());
+    }
+
+    #[test]
+    fn old_message_records_decode() {
+        let mut m = message(vec![attachment(3)]);
+        m.outgoing = true;
+        m.status = MessageStatus::Sent;
+        m.expires_in_ms = Some(600_000);
+        // A V2 record (before group sends): decodes with no
+        // `not_delivered`.
+        let v2 = encode_tagged("message", V2, &persist::MessageV2::from(&m)).unwrap();
+        assert_eq!(
+            MessageRecord::decode(&v2).unwrap(),
+            MessageRecord::V2(m.clone())
+        );
+        // V1 and M1 records too (covered above): `not_delivered` empty.
+        assert!(
+            decode_message(&v1_bytes(&v1_message(vec![])))
+                .unwrap()
+                .not_delivered
+                .is_empty()
+        );
+
+        // Written as V3 = the V2 payload + the list.
+        let a = Aci::from_uuid_bytes([0xa1; 16]);
+        let b = Aci::from_uuid_bytes([0xb2; 16]);
+        m.not_delivered = vec![a, b];
+        let v3 = encode_message(&m).unwrap();
+        assert_eq!(v3[0], 3, "V3 tag");
+        assert_eq!(&v3[1..v2.len()], &v2[1..], "V2 payload first");
+        assert_eq!(
+            MessageRecord::decode(&v3).unwrap(),
+            MessageRecord::V3(m.clone())
+        );
+        let mut cut = v3.to_vec();
+        cut.pop();
+        assert!(decode_message(&cut).is_err());
+        let mut trailing = v3.to_vec();
+        trailing.push(0);
+        assert!(decode_message(&trailing).is_err());
+        // Rewriting a V2 record gives V3 with an empty list.
+        let old = decode_message(&v2).unwrap();
+        let again = encode_message(&old).unwrap();
+        assert_eq!(again[0], 3);
+        assert!(decode_message(&again).unwrap().not_delivered.is_empty());
+
+        // Bounded: at most MAX_LIST_ENTRIES, written or read.
+        m.not_delivered = vec![a; MAX_LIST_ENTRIES + 1];
+        assert!(encode_message(&m).is_err());
+        let over: Vec<[u8; 16]> = vec![[0xa1; 16]; MAX_LIST_ENTRIES + 1];
+        m.not_delivered.clear();
+        let big = encode_tagged("message", V3, &(persist::MessageV2::from(&m), over)).unwrap();
+        assert!(decode_message(&big).is_err());
+        m.not_delivered = vec![a; MAX_LIST_ENTRIES];
+        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+
+        // Debug shows a count, never the ids.
+        m.not_delivered = vec![a, b];
+        let dbg = format!("{m:?}");
+        assert!(dbg.contains("not_delivered: <2 redacted>"), "{dbg}");
+        assert!(!dbg.contains(&a.service_id_string()), "{dbg}");
     }
 
     #[test]
@@ -2387,6 +2832,7 @@ mod tests {
                 attachments: vec![],
                 expires_in_ms: None,
                 expires_at: None,
+                not_delivered: vec![],
             }
         );
 
@@ -2414,6 +2860,7 @@ mod tests {
                     auto_keep: false,
                     expire_timer_s: None,
                     expire_timer_version: 0,
+                    send_state: None,
                 }
             );
         }
@@ -2441,19 +2888,19 @@ mod tests {
     fn v1_roundtrip() {
         let m = message(vec![attachment(1), attachment(2)]);
         let bytes = encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 2, "postcard discriminant of V2");
-        assert_eq!(record_layout(&bytes), Layout::Version(2));
+        assert_eq!(bytes[0], 3, "postcard discriminant of V3");
+        assert_eq!(record_layout(&bytes), Layout::Version(3));
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V2(m.clone())
+            MessageRecord::V3(m.clone())
         );
         assert_eq!(decode_message(&bytes).unwrap(), m);
-        // V2 = tag + the fields in declaration order (the private mirror
-        // writes what `Message`'s Deserialize reads).
+        // V3 = tag + the fields in declaration order (the private mirror
+        // writes what `Message`'s Deserialize reads) + an empty list.
         assert_eq!(
-            exact::<Message>("message", &bytes[1..]).unwrap(),
-            m,
-            "payload is a plain Message"
+            exact::<(Message, Vec<[u8; 16]>)>("message", &bytes[1..]).unwrap(),
+            (m.clone(), vec![]),
+            "payload is a plain Message and the list"
         );
 
         let c = Conversation {
@@ -2465,6 +2912,7 @@ mod tests {
             auto_keep: true,
             expire_timer_s: Some(86_400),
             expire_timer_version: 7,
+            send_state: None,
         };
         let bytes = encode_conversation(&c).unwrap();
         assert_eq!(bytes[0], 3, "V3");
@@ -2532,6 +2980,7 @@ mod tests {
             auto_keep: true,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         assert_eq!(
             ConversationRecord::decode(&bytes).unwrap(),
@@ -2598,10 +3047,11 @@ mod tests {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         })
         .unwrap();
         for tag in 2..=31u8 {
-            if tag > 2 {
+            if tag > 3 {
                 let mut b = m.to_vec();
                 b[0] = tag;
                 let e = decode_message(&b).unwrap_err().to_string();
@@ -2705,6 +3155,7 @@ mod tests {
             auto_keep: false,
             expire_timer_s: Some(60),
             expire_timer_version: 3,
+            send_state: None,
         };
         let ev = Event::ConversationUpdated {
             conversation: conv.clone(),

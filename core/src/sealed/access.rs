@@ -38,7 +38,6 @@ pub(crate) fn access_key(profile_key: &[u8; 32]) -> Zeroizing<[u8; ACCESS_KEY_LE
 pub(crate) enum UnauthAccess {
     AccessKey(Zeroizing<[u8; ACCESS_KEY_LEN]>),
     /// Used by group sends (step 3).
-    #[cfg_attr(not(test), expect(dead_code))]
     GroupSendToken(Zeroizing<Vec<u8>>),
 }
 

@@ -49,6 +49,7 @@ fn message(conv: &str, ts: u64, attachments: Vec<AttachmentRef>) -> Message {
         attachments,
         expires_in_ms: None,
         expires_at: None,
+        not_delivered: vec![],
     }
 }
 
@@ -72,6 +73,7 @@ async fn conversation<B: KvBackend + Clone>(store: &EncryptedStore<B>, id: &str)
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         },
     )
     .await

@@ -5,10 +5,22 @@
 //!
 //! # When ([`RefreshReason`])
 //!
-//! - [`RefreshReason::Opened`] (the UI opened the chat) and
-//!   [`RefreshReason::BeforeSend`] fetch when there is no stored state, when
-//!   it was fetched [`STALE_AFTER_SECS`] or more ago, or when its
-//!   endorsements expire in under [`ENDORSEMENT_MARGIN_SECS`].
+//! - [`RefreshReason::BeforeSend`] fetches when there is no stored state,
+//!   when it was fetched [`BEFORE_SEND_STALE_SECS`] or more ago, when a
+//!   higher revision than the stored one was seen in this session (see
+//!   below), or when its endorsements expire in under
+//!   [`ENDORSEMENT_MARGIN_SECS`]. So a membership change we were told about
+//!   (even if its `RevisionSeen` fetch failed or was dropped) is never sent
+//!   past: a removed member gets nothing and the sender key rotates.
+//! - [`RefreshReason::Opened`] (the UI opened the chat) fetches when there
+//!   is no stored state, when it was fetched [`STALE_AFTER_SECS`] or more
+//!   ago, when a higher revision was seen, or when its endorsements expire
+//!   in under [`ENDORSEMENT_MARGIN_SECS`].
+//! - The highest revision seen is kept in memory per conversation, noted on
+//!   every `RevisionSeen` (whether or not it fetches), and forgotten once a
+//!   fetch started after it succeeds (the fetched state is authoritative,
+//!   also against a made-up high revision: later notes at or below the
+//!   revision so caught up with are ignored).
 //! - [`RefreshReason::RevisionSeen`]`(r)` (a received group message carried
 //!   revision `r`) fetches when `r` is above the stored revision (or there is
 //!   no state), with memory against remote-triggered fetch storms (a fake
@@ -16,7 +28,7 @@
 //!   the same or a lower `r` in a session (success or failure), and not for
 //!   [`BACKOFF_SECS`] of server time after any failed fetch of that group
 //!   (without server time: not at all). `Opened` and `BeforeSend` ignore
-//!   both.
+//!   both (the memory and the backoff apply to `RevisionSeen` only).
 //!
 //! All times are Signal server time (`GroupEnv::server_now_ms`: fresh
 //! `ServerTime`), never the browser clock. Without fresh
@@ -88,6 +100,8 @@ pub const ENDORSEMENT_MARGIN_SECS: u64 = 2 * 60 * 60;
 /// After a failed fetch, no `RevisionSeen` fetch of that group for this
 /// long (server time).
 pub const BACKOFF_SECS: u64 = 10 * 60;
+/// A stored state this old (server time) is fetched again before a send.
+pub const BEFORE_SEND_STALE_SECS: u64 = 5 * 60;
 
 /// Why a refresh is asked for (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +158,15 @@ pub(crate) struct GroupRefresher<B: KvBackend + Clone> {
     inner: Rc<Inner<B>>,
 }
 
+impl<B: KvBackend + Clone> Clone for GroupRefresher<B> {
+    /// Another handle to the same refresher (same in-flight map).
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
 struct Inner<B: KvBackend + Clone> {
     store: Rc<EncryptedStore<B>>,
     receiver: Rc<Receiver<B>>,
@@ -158,6 +181,14 @@ struct Inner<B: KvBackend + Clone> {
     /// Server time (s) of the last failed fetch per conversation: no
     /// `RevisionSeen` fetch for [`BACKOFF_SECS`] after it.
     failed_at: RefCell<HashMap<String, u64>>,
+    /// The highest revision seen per conversation (every `RevisionSeen`),
+    /// until a fetch started after it succeeds: `Opened` and `BeforeSend`
+    /// fetch while it is above the stored revision.
+    highest_seen: RefCell<HashMap<String, u32>>,
+    /// The highest seen revision a successful fetch caught up with, per
+    /// conversation: notes at or below it are ignored (a made-up high
+    /// revision repeated does not re-arm `Opened`/`BeforeSend` fetches).
+    seen_settled: RefCell<HashMap<String, u32>>,
 }
 
 /// `e` again (`CoreError` is not `Clone`; a shared result is handed to
@@ -178,17 +209,23 @@ fn perr(msg: &str) -> CoreError {
 }
 
 /// Whether stored state `s` needs a fetch for `reason` at server second
-/// `now_secs`.
-fn needs_fetch(s: &StoredGroupState, reason: RefreshReason, now_secs: u64) -> bool {
-    match reason {
-        RefreshReason::RevisionSeen(r) => r > s.revision,
-        RefreshReason::Opened | RefreshReason::BeforeSend => {
-            now_secs >= s.fetched_at_secs.saturating_add(STALE_AFTER_SECS)
-                || s.endorsements.as_ref().is_some_and(|e| {
-                    e.expiration_secs < now_secs.saturating_add(ENDORSEMENT_MARGIN_SECS)
-                })
-        }
-    }
+/// `now_secs`, `seen` being the highest revision seen (if any).
+fn needs_fetch(
+    s: &StoredGroupState,
+    reason: RefreshReason,
+    now_secs: u64,
+    seen: Option<u32>,
+) -> bool {
+    let stale_after = match reason {
+        RefreshReason::RevisionSeen(r) => return r > s.revision,
+        RefreshReason::Opened => STALE_AFTER_SECS,
+        RefreshReason::BeforeSend => BEFORE_SEND_STALE_SECS,
+    };
+    now_secs >= s.fetched_at_secs.saturating_add(stale_after)
+        || seen.is_some_and(|r| r > s.revision)
+        || s.endorsements
+            .as_ref()
+            .is_some_and(|e| e.expiration_secs < now_secs.saturating_add(ENDORSEMENT_MARGIN_SECS))
 }
 
 /// The stored form of fetched `state`.
@@ -229,6 +266,8 @@ impl<B: KvBackend + Clone + 'static> GroupRefresher<B> {
                 in_flight: RefCell::default(),
                 attempted: RefCell::default(),
                 failed_at: RefCell::default(),
+                highest_seen: RefCell::default(),
+                seen_settled: RefCell::default(),
             }),
         }
     }
@@ -242,6 +281,18 @@ impl<B: KvBackend + Clone + 'static> GroupRefresher<B> {
         conv_id: &str,
         reason: RefreshReason,
     ) -> Result<RefreshOutcome, CoreError> {
+        if let RefreshReason::RevisionSeen(r) = reason
+            && self
+                .inner
+                .seen_settled
+                .borrow()
+                .get(conv_id)
+                .is_none_or(|s| r > *s)
+        {
+            let mut seen = self.inner.highest_seen.borrow_mut();
+            let e = seen.entry(conv_id.to_owned()).or_insert(r);
+            *e = (*e).max(r);
+        }
         // A joined run decided for its own reason. Checked once more for
         // ours: after `Fresh` always (its reason may have skipped for
         // causes that do not apply to ours: memory, backoff, revision),
@@ -332,10 +383,11 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
         {
             return Ok(RefreshOutcome::Fresh);
         }
+        let seen = self.highest_seen.borrow().get(conv_id).copied();
         if group
             .state
             .as_ref()
-            .is_some_and(|s| !needs_fetch(s, reason, now_secs))
+            .is_some_and(|s| !needs_fetch(s, reason, now_secs, seen))
         {
             return Ok(RefreshOutcome::Fresh);
         }
@@ -348,11 +400,25 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
         }
         let result = self.fetch_and_store(conv_id, &master_key, now_secs).await;
         match &result {
-            Ok(_) => self.failed_at.borrow_mut().remove(conv_id),
-            Err(_) => self
-                .failed_at
-                .borrow_mut()
-                .insert(conv_id.to_owned(), now_secs),
+            Ok(_) => {
+                self.failed_at.borrow_mut().remove(conv_id);
+                // Caught up with what was seen before this fetch (a
+                // higher revision noted meanwhile stays).
+                let mut highest = self.highest_seen.borrow_mut();
+                if highest.get(conv_id).copied() <= seen {
+                    highest.remove(conv_id);
+                }
+                if let Some(r) = seen {
+                    let mut settled = self.seen_settled.borrow_mut();
+                    let e = settled.entry(conv_id.to_owned()).or_insert(r);
+                    *e = (*e).max(r);
+                }
+            }
+            Err(_) => {
+                self.failed_at
+                    .borrow_mut()
+                    .insert(conv_id.to_owned(), now_secs);
+            }
         };
         result
     }

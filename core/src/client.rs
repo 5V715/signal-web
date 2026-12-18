@@ -596,6 +596,23 @@ pub fn refresh_error_text(e: &CoreError) -> &'static str {
         .unwrap_or("group state: refresh failed")
 }
 
+/// The fixed code of a C3 refusal of [`Client::send_text`] /
+/// [`Client::retry_group_send`] (decided from the stored group state,
+/// without contacting the server): `not-member`, `admins-only`, `pending`
+/// or `ended`. `None` for any other error (it keeps its own text).
+pub fn send_error_code(e: &CoreError) -> Option<&'static str> {
+    let CoreError::Protocol(m) = e else {
+        return None;
+    };
+    match m.as_str() {
+        "not a member" => Some("not-member"),
+        "admins only" => Some("admins-only"),
+        "pending" => Some("pending"),
+        "group ended" => Some("ended"),
+        _ => None,
+    }
+}
+
 /// The persisted account (the encrypted store holds it; secrets are wiped
 /// from memory on drop).
 ///
@@ -969,6 +986,13 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
         let unauth = Rc::new(unauth);
         // The sender's set of stale access keys lives as long as this
         // session (dropped on lock, logout and unlink).
+        let groups = GroupRefresher::new(
+            store.clone(),
+            receiver.clone(),
+            group_env,
+            account.aci,
+            account.pni,
+        );
         let sender = Sender::new(
             receiver.clone(),
             aci_stores.clone(),
@@ -978,14 +1002,8 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             chat,
         )?
         .with_server_time(server_time)
-        .with_unauth(unauth.clone());
-        let groups = GroupRefresher::new(
-            store.clone(),
-            receiver.clone(),
-            group_env,
-            account.aci,
-            account.pni,
-        );
+        .with_unauth(unauth.clone())
+        .with_groups(Rc::new(groups.clone()));
         Ok(Self {
             store,
             has_aep: account.account_entropy_pool.is_some(),
@@ -2182,7 +2200,15 @@ where
         } else {
             HashSet::new()
         };
-        let views: Vec<MessageView> = msgs.iter().map(|m| kept::view_with(m, &kept)).collect();
+        let mut views: Vec<MessageView> = Vec::with_capacity(msgs.len());
+        for m in &msgs {
+            let v = kept::view_with(m, &kept);
+            views.push(if m.not_delivered.is_empty() {
+                v
+            } else {
+                crate::receive::with_member_names(&store, m, v).await
+            });
+        }
         serde_json::to_string(&views).map_err(storage)
     }
 
@@ -2478,13 +2504,59 @@ where
     }
 
     /// Send a text; emits the resulting events to the `connect` sink and
-    /// returns `{"message", "syncOk", "persistError"}`.
+    /// returns `{"message", "syncOk", "persistError", "notDelivered"}`
+    /// (`notDelivered`: for a group, how many members did not get it;
+    /// `null` for a direct conversation).
     pub async fn send_text(&self, conv_id: &str, text: &str) -> Result<String, CoreError> {
         let session = self.session()?;
-        let mut out = session
+        let now_ms = self.inner.clock.now_ms();
+        // Groups: always sealed (`crate::send::group`); the members that did
+        // not get it are stored, and counted for the UI (no ids).
+        let (out, not_delivered) = if conv_id.starts_with("g:") {
+            let g = session
+                .sender
+                .send_group_text(conv_id, text, now_ms)
+                .await?;
+            let n = g.not_delivered.len();
+            (crate::send::SendOutcome::from(g), Some(n))
+        } else {
+            (session.sender.send_text(conv_id, text, now_ms).await?, None)
+        };
+        Ok(self.sent_json(&session, out, not_delivered).await)
+    }
+
+    /// Resend the outgoing group message `message_id` of group `conv_id`
+    /// to the members it did not reach ([`crate::send::Sender::retry_group`]: same
+    /// message and timestamp; members who left are dropped). The same
+    /// JSON as [`Self::send_text`] for a group (`notDelivered`: how many
+    /// still did not get it; no ids). `nothing to retry` when there is no
+    /// such message, its disappearing timer ran out, or nobody is left to
+    /// reach (every not-delivered member left the group: the list is
+    /// cleared).
+    pub async fn retry_group_send(
+        &self,
+        conv_id: &str,
+        message_id: &str,
+    ) -> Result<String, CoreError> {
+        let session = self.session()?;
+        let now_ms = self.inner.clock.now_ms();
+        let g = session
             .sender
-            .send_text(conv_id, text, self.inner.clock.now_ms())
+            .retry_group(conv_id, message_id, now_ms)
             .await?;
+        let n = g.not_delivered.len();
+        Ok(self
+            .sent_json(&session, crate::send::SendOutcome::from(g), Some(n))
+            .await)
+    }
+
+    /// Commit a send's writes, emit its events, and its result JSON.
+    async fn sent_json(
+        &self,
+        session: &Session<B>,
+        mut out: crate::send::SendOutcome,
+        not_delivered: Option<usize>,
+    ) -> String {
         // Durable in the vault before success is reported. The message already
         // went out, so a failed commit is reported like a failed local write.
         if let Err(e) = session.receiver.commit().await {
@@ -2498,12 +2570,22 @@ where
                 emit(&sink, e);
             }
         }
-        Ok(serde_json::json!({
-            "message": MessageView::from(&out.message),
+        // The not-delivered members by name only (no ids), as in the events.
+        // Locked (no store): the result carries the count but no names, and
+        // the UI's strict parser drops that message (the session is gone
+        // anyway; events were emitted with names before the lock).
+        let view = MessageView::from(&out.message);
+        let view = match self.store() {
+            Ok(store) => crate::receive::with_member_names(&store, &out.message, view).await,
+            Err(_) => view,
+        };
+        serde_json::json!({
+            "message": view,
             "syncOk": out.sync_ok,
             "persistError": out.persist_error,
+            "notDelivered": not_delivered,
         })
-        .to_string())
+        .to_string()
     }
 
     /// The incoming message `msg_id` was read on this device: mark it read
@@ -3837,8 +3919,12 @@ where
 
     /// Refresh the groups whose messages carried a higher revision
     /// (`RevisionSeen`, queued by `serve` after each commit), concurrently,
-    /// while the connection is up (`ended` not fired). Failures are dropped:
-    /// the next message, open or send asks again. A refresh cut off by the
+    /// while the connection is up (`ended` not fired). Failures are dropped,
+    /// but the revision stays noted as seen: the next open or send fetches
+    /// the state first (`BeforeSend` and `Opened` fetch while a newer
+    /// revision than the stored one was seen; no backoff for them). Another
+    /// message with a still higher revision asks again (the same or a
+    /// lower one does not, and not within the backoff). A refresh cut off by the
     /// end of the connection is dropped with it (its writes, if any, are
     /// committed by the next commit; see [`crate::groups::refresh`]).
     async fn group_worker(

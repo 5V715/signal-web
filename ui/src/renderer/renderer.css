@@ -251,6 +251,10 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
   font-size: inherit; overflow-wrap: anywhere; text-align: inherit;
 }
 .composer { padding: 12px 24px 20px; display: flex; gap: 12px; align-items: flex-end; }
+.composer.state { align-items: center; flex-wrap: wrap; }
+.not-delivered { margin-top: 6px; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.not-delivered .link { min-height: 44px; font-size: 12px; }
+.nd-names { flex-basis: 100%; text-align: right; }
 .composer textarea {
   flex: 1; min-height: 44px; max-height: 160px; resize: none; box-sizing: border-box;
   border: 1px solid var(--border-strong); border-radius: 12px; padding: 11px 14px; font-size: 15px; background: var(--surface);

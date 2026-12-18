@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Send pipeline (1:1 text, sealed when possible, else identified).
+//! Send pipeline (1:1 text, sealed when possible, else identified; group
+//! texts in [`group`], always sealed).
 //!
 //! [`Sender::send_text`] builds `Content{DataMessage}`, pads it like Signal
 //! Desktop (`padMessage`), encrypts it for each device of the recipient
@@ -86,7 +87,7 @@ use prost::Message as _;
 use rand_core09::RngCore;
 use serde::Deserialize;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 use zeroize::Zeroizing;
@@ -404,6 +405,16 @@ pub struct Sender<B: KvBackend + Clone, R: Requester> {
     /// [`CERT_BACKOFF_MS`] after it, sends go identified without asking
     /// again. In memory only, gone with the session.
     cert_failed_at: Cell<Option<u64>>,
+    /// Group state refreshes before a group send (the session's
+    /// [`crate::groups::refresh::GroupRefresher`]); `None`: group sends
+    /// fail with "group state unavailable".
+    groups: Option<Rc<dyn group::GroupStateRefresh>>,
+    /// One group send at a time per group, from the refresh to
+    /// `record_holders` ([`group`]); entries leave when unused.
+    group_send_locks: RefCell<HashMap<String, Rc<futures::lock::Mutex<()>>>>,
+    /// Test seam: recording the sender key holders fails.
+    #[cfg(test)]
+    pub(crate) fail_record_holders: Cell<bool>,
 }
 
 /// A fixed "now" for [`sender_certificate`]: the send's clock reading
@@ -464,6 +475,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             unauth: None,
             stale_access: RefCell::default(),
             cert_failed_at: Cell::new(None),
+            groups: None,
+            group_send_locks: RefCell::default(),
+            #[cfg(test)]
+            fail_record_holders: Cell::new(false),
         })
     }
 
@@ -478,6 +493,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// chat) when the module's conditions hold.
     pub(crate) fn with_unauth(mut self, unauth: Rc<dyn Requester>) -> Self {
         self.unauth = Some(unauth);
+        self
+    }
+
+    /// Refresh group state through `groups` before group sends.
+    pub(crate) fn with_groups(mut self, groups: Rc<dyn group::GroupStateRefresh>) -> Self {
+        self.groups = Some(groups);
         self
     }
 
@@ -502,7 +523,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Err(perr("empty message"));
         }
         if conv_id.starts_with("g:") {
-            return Err(perr("group send not supported in M1"));
+            return self
+                .send_group_text(conv_id, text, now_ms)
+                .await
+                .map(SendOutcome::from);
         }
         let dest = ServiceId::parse_from_service_id_string(conv_id)
             .ok_or_else(|| perr("bad conversation id"))?;
@@ -534,6 +558,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             attachments: vec![],
             expires_in_ms: timer.map(|t| u64::from(t) * 1000),
             expires_at: None,
+            not_delivered: vec![],
         };
 
         let _guard = self.receiver.aci_lock().lock().await;
@@ -810,7 +835,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             // `ts` (the sent timestamp) is the envelope timestamp, as the
             // identified PUT carries it.
             match self
-                .send_sealed_to(unauth, dest, &plaintext, &access, &cert, ts)
+                .send_sealed_to(unauth, dest, &plaintext, &access, &cert, ts, ts)
                 .await
             {
                 Ok(()) => return Ok(true),
@@ -839,6 +864,25 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return None;
         }
         // Never the local clock: no fresh server time, no sealed send.
+        self.server_time.fresh_now_ms(now_ms)?;
+        let access = {
+            // `ContactNames` wipes its profile key on drop.
+            let contact = crate::receive::get_contact(self.receiver.store(), dest_str)
+                .await
+                .ok()
+                .flatten()?;
+            UnauthAccess::AccessKey(access_key(contact.profile_key.as_ref()?))
+        };
+        let cert = self.sender_cert(now_ms).await?;
+        Some((access, cert))
+    }
+
+    /// Our verified sender certificate at server time, or `None` (no fresh
+    /// server time, or no certificate: the error is dropped). A failed
+    /// fetch starts the [`CERT_BACKOFF_MS`] window, in which no new request
+    /// is made and only a stored certificate that still verifies serves.
+    /// Shared by 1:1 sealed sends and group sends.
+    pub(crate) async fn sender_cert(&self, now_ms: u64) -> Option<SenderCertificate> {
         let server_now = self.server_time.fresh_now_ms(now_ms)?;
         // A recent failed certificate fetch: no new request; only a stored
         // certificate that still verifies serves. (Server time running
@@ -847,19 +891,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             .cert_failed_at
             .get()
             .is_some_and(|at| (at..at.saturating_add(CERT_BACKOFF_MS)).contains(&server_now));
-        let store = self.receiver.store();
-        let access = {
-            // `ContactNames` wipes its profile key on drop.
-            let contact = crate::receive::get_contact(store, dest_str)
-                .await
-                .ok()
-                .flatten()?;
-            UnauthAccess::AccessKey(access_key(contact.profile_key.as_ref()?))
-        };
         let identity = self.stores.get_identity_key_pair().await.ok()?;
         let cert = sender_certificate(
             self.receiver.trust_roots(),
-            store,
+            self.receiver.store(),
             &self.chat,
             &self.server_time,
             &At(now_ms),
@@ -869,12 +904,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             !backing_off,
         )
         .await;
-        let cert = match cert {
+        match cert {
             // A failed refetch starts the backoff, even when the stored
             // certificate served.
             Ok(o) if o.refetch_failed => {
                 self.cert_failed_at.set(Some(server_now));
-                o.cert
+                Some(o.cert)
             }
             Ok(o) => {
                 // Served without a request while backing off: the window
@@ -882,17 +917,16 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 if !backing_off {
                     self.cert_failed_at.set(None);
                 }
-                o.cert
+                Some(o.cert)
             }
             Err(_) => {
                 // While backing off nothing was asked: the window stays.
                 if !backing_off {
                     self.cert_failed_at.set(Some(server_now));
                 }
-                return None;
+                None
             }
-        };
-        Some((access, cert))
+        }
     }
 
     /// Sealed sender send (signal-facts §2.6.9): encrypt `content` (a
@@ -902,8 +936,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// message envelope type 6. Sessions come from the store, missing ones
     /// from [`fetch_prekeys_unauth`] with the same `access` (never the
     /// authenticated fetch). 409/410 as in [`Self::send_to`], one retry.
-    /// `now_ms` is the message's sent timestamp (the envelope timestamp)
-    /// and the clock for libsignal.
+    /// `envelope_ts` is the PUT's timestamp (the message's sent
+    /// timestamp); `now_ms` is the clock for libsignal (a group retry
+    /// resends an old message now).
     ///
     /// 401 (of the send or a pre-key fetch) is `CoreError::AuthFailed`;
     /// any other unexpected status is `Network("send failed: HTTP n")`, as
@@ -911,6 +946,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// bodies. Callers hold the ACI lock; the ratchet is committed before
     /// the ciphertext leaves, as in [`Self::send_to`]. The unauthenticated
     /// socket never sends a `PUT` twice.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send_sealed_to(
         &self,
         unauth: &dyn Requester,
@@ -918,6 +954,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         content: &[u8],
         access: &UnauthAccess,
         cert: &SenderCertificate,
+        envelope_ts: u64,
         now_ms: u64,
     ) -> Result<(), CoreError> {
         let sid = recipient.service_id_string();
@@ -944,7 +981,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             // Write-ahead, as in `send_to`.
             self.receiver.commit().await?;
             let resp = self
-                .put_on(unauth, &sid, &msgs, now_ms, Some(access))
+                .put_on(unauth, &sid, &msgs, envelope_ts, Some(access))
                 .await?;
             match resp.status {
                 200 | 204 => return Ok(()),
@@ -1263,6 +1300,9 @@ fn sync_padding() -> Vec<u8> {
 fn is_identity_changed(e: &CoreError) -> bool {
     matches!(e, CoreError::Protocol(m) if m == "identity changed")
 }
+
+pub(crate) mod group;
+pub use group::GroupSendOutcome;
 
 #[cfg(test)]
 pub(crate) mod tests;

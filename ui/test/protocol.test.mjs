@@ -669,3 +669,101 @@ test("refresh_group_validates_at_every_hop", () => {
     assert.equal(parseShellCommand(bad), null, JSON.stringify(bad));
   }
 });
+
+// ---- group sending (step 3) ----
+
+const gconv = { id: "g:abc", kind: "group", title: "Team", lastTs: 5, unread: 0, autoKeep: false, sendState: "ok" };
+const out = { id: "me.5", convId: "g:abc", sender: "me", ts: 5, body: "hi", outgoing: true, status: "sent", attachments: [] };
+const convs = (items) => ({ t: "conversations", items });
+const gmsgs = (items) => ({ t: "messages", convId: "g:abc", items, append: true });
+
+test("conversations_are_strict_with_a_send_state_for_groups_only", () => {
+  for (const s of ["ok", "loading", "unavailable", "not-member", "admins-only", "pending", "ended"]) {
+    const c = { ...gconv, sendState: s };
+    assert.deepEqual(parseWorkerEvent(convs([c])), convs([c]));
+    assert.deepEqual(parseViewUpdate(convs([c])), convs([c]));
+  }
+  assert.deepEqual(parseViewUpdate(convs([conv])), convs([conv]));
+  // The core's timer is accepted and dropped.
+  assert.deepEqual(parseWorkerEvent(convs([{ ...gconv, expireTimerS: 60 }])), convs([gconv]));
+  assert.deepEqual(parseWorkerEvent(convs([{ ...conv, expireTimerS: null }])), convs([conv]));
+  const { sendState: _s, ...noState } = gconv;
+  for (const bad of [
+    noState, { ...gconv, sendState: "OK" }, { ...gconv, sendState: "admins only" }, { ...gconv, sendState: null },
+    { ...conv, sendState: "ok" }, { ...gconv, members: ["x"] }, { ...conv, extra: 1 }, { ...gconv, expireTimerS: "60" },
+    Object.assign(Object.create({ sendState: "ok" }), noState),
+  ]) {
+    assert.equal(parseWorkerEvent(convs([bad])), null, JSON.stringify(bad));
+    assert.equal(parseViewUpdate(convs([bad])), null, JSON.stringify(bad));
+  }
+});
+
+test("messages_are_strict_and_carry_not_delivered_names_only", () => {
+  const nd = { ...out, notDelivered: 2, notDeliveredNames: ["Bea", "Unknown member"] };
+  assert.deepEqual(parseWorkerEvent(gmsgs([nd])), gmsgs([nd]));
+  assert.deepEqual(parseViewUpdate(gmsgs([nd])), gmsgs([nd]));
+  assert.deepEqual(parseViewUpdate(gmsgs([out])), gmsgs([out]));
+  // More than the cap: exactly LIMITS.notDeliveredNames names, the rest is the count.
+  const many = { ...out, notDelivered: 57, notDeliveredNames: Array.from({ length: LIMITS.notDeliveredNames }, () => "Unknown member") };
+  assert.deepEqual(parseViewUpdate(gmsgs([many])), gmsgs([many]));
+  for (const bad of [
+    { ...out, notDelivered: 2 }, { ...out, notDeliveredNames: ["a"] }, { ...out, notDelivered: 0, notDeliveredNames: [] },
+    { ...out, notDelivered: 2, notDeliveredNames: ["a"] }, { ...out, notDelivered: 1, notDeliveredNames: ["a", "b"] },
+    { ...out, notDelivered: 1, notDeliveredNames: [""] }, { ...out, notDelivered: 1, notDeliveredNames: [1] },
+    { ...out, notDelivered: 1, notDeliveredNames: ["x".repeat(LIMITS.memberName + 1)] },
+    { ...out, notDelivered: 1.5, notDeliveredNames: ["a"] }, { ...out, notDelivered: "1", notDeliveredNames: ["a"] },
+    { ...out, notDelivered: LIMITS.notDelivered + 1, notDeliveredNames: many.notDeliveredNames },
+    { ...many, notDeliveredNames: [...many.notDeliveredNames, "one more"] },
+    { ...out, outgoing: false, notDelivered: 1, notDeliveredNames: ["a"] },
+    { ...out, notDeliveredIds: ["11111111-2222-4333-8444-555555555555"] }, { ...out, extra: 1 },
+  ]) {
+    assert.equal(parseWorkerEvent(gmsgs([bad])), null, JSON.stringify(bad));
+    assert.equal(parseViewUpdate(gmsgs([bad])), null, JSON.stringify(bad));
+  }
+});
+
+test("retry_group_send_and_retry_done_validate_at_every_hop", () => {
+  const a = { t: "retryGroupSend", convId: "g:abc", messageId: "me.5" };
+  assert.deepEqual(parseRendererAction(a), a);
+  assert.deepEqual(parseShellCommand(a), a);
+  const d = { t: "retryDone", convId: "g:abc", messageId: "me.5" };
+  assert.deepEqual(parseWorkerEvent(d), d);
+  assert.deepEqual(parseViewUpdate(d), d);
+  for (const t of ["retryGroupSend", "retryDone"]) {
+    for (const bad of [{ t }, { t, convId: "g:abc" }, { t, messageId: "me.5" }, { t, convId: "g:abc", messageId: "" },
+      { t, convId: 1, messageId: "me.5" }, { t, convId: "g:abc", messageId: "me.5", extra: 1 },
+      { t, convId: "g:abc", messageId: "x".repeat(LIMITS.id + 1) }]) {
+      for (const p of [parseRendererAction, parseShellCommand, parseWorkerEvent, parseViewUpdate]) {
+        assert.equal(p(bad), null, `${p.name} ${JSON.stringify(bad)}`);
+      }
+    }
+  }
+  // Commands never come back as events and vice versa.
+  assert.equal(parseWorkerEvent(a), null);
+  assert.equal(parseShellCommand(d), null);
+});
+
+test("send_refusal_error_codes_cross_with_an_empty_message", () => {
+  for (const code of ["not-member", "admins-only", "pending", "ended"]) {
+    const e = { t: "error", where: "send", code, message: "" };
+    assert.deepEqual(parseWorkerEvent(e), e);
+    assert.deepEqual(parseViewUpdate(e), e);
+  }
+  assert.equal(parseViewUpdate({ t: "error", where: "send", code: "not a member", message: "" }), null);
+});
+
+test("error_updates_are_strict_and_refusals_only_for_sends", () => {
+  const ok = { t: "error", where: "core", code: "failed", message: "x" };
+  assert.deepEqual(parseViewUpdate(ok), ok);
+  assert.deepEqual(parseWorkerEvent(ok), ok);
+  for (const bad of [
+    { ...ok, extra: 1 }, { t: "error", where: "core", code: "failed" },
+    { t: "error", where: "core", code: "not-member", message: "" },
+    { t: "error", where: "link", code: "ended", message: "" },
+    { t: "error", where: "send", code: "pending", message: "not empty" },
+    Object.assign(Object.create({ message: "" }), { t: "error", where: "send", code: "ended" }),
+  ]) {
+    assert.equal(parseViewUpdate(bad), null, JSON.stringify(bad));
+    assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
+  }
+});

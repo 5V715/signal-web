@@ -392,13 +392,53 @@ pub(crate) async fn names_of<B: KvBackend + Clone>(
     })
 }
 
-/// `c` with the title the UI sees, from its already read name record.
+/// `c` with the title the UI sees, from its already read name record, and
+/// for a group its [`SendState`](crate::model::SendState) from the stored
+/// group state ([`crate::model::send_state`]; no record or no state yet:
+/// loading). Every conversation the UI gets passes here.
 pub(crate) fn titled_with(mut c: Conversation, names: &Names) -> Conversation {
-    c.title = match names {
-        Names::Contact(contact) => names::conversation_title(&c, contact.as_ref(), None),
-        Names::Group(group) => names::conversation_title(&c, None, group.as_ref()),
-    };
+    match names {
+        Names::Contact(contact) => {
+            c.title = names::conversation_title(&c, contact.as_ref(), None);
+            c.send_state = None;
+        }
+        Names::Group(group) => {
+            c.title = names::conversation_title(&c, None, group.as_ref());
+            c.send_state = (c.kind == ConversationKind::Group)
+                .then(|| crate::model::send_state(group.as_ref().and_then(|g| g.state.as_ref())));
+        }
+    }
     c
+}
+
+/// `v` (the view of `m`) with the display names of the first
+/// [`MAX_NOT_DELIVERED_NAMES`](crate::model::MAX_NOT_DELIVERED_NAMES)
+/// members that did not get `m` ([`names::member_name`]). Display only: a
+/// contact record that cannot be read counts as absent ("Unknown member"),
+/// so it never blocks a view. No ids are put in the view.
+pub(crate) async fn with_member_names<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+    mut v: MessageView,
+) -> MessageView {
+    let mut out = Vec::with_capacity(
+        m.not_delivered
+            .len()
+            .min(crate::model::MAX_NOT_DELIVERED_NAMES),
+    );
+    for aci in m
+        .not_delivered
+        .iter()
+        .take(crate::model::MAX_NOT_DELIVERED_NAMES)
+    {
+        let contact = get_contact(store, &aci.service_id_string())
+            .await
+            .ok()
+            .flatten();
+        out.push(names::member_name(contact.as_ref()));
+    }
+    v.not_delivered_names = out;
+    v
 }
 
 /// `c` with the title the UI sees ([`names::conversation_title`] from its
@@ -913,6 +953,56 @@ impl<B: KvBackend + Clone> Receiver<B> {
         self.store_message(&target, message, 0).await
     }
 
+    /// [`Self::persist_outgoing`] for a message to group conversation
+    /// `message.conv_id` (its conversation created on demand; the timer is
+    /// the group's, no version).
+    pub(crate) async fn persist_outgoing_group(
+        &self,
+        message: Message,
+    ) -> Result<Vec<Event>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let target = Target {
+            id: message.conv_id.clone(),
+            kind: ConversationKind::Group,
+            e164: None,
+        };
+        self.store_message(&target, message, 0).await
+    }
+
+    /// After a group retry: the stored outgoing message `id` of `conv_id`
+    /// gets `not_delivered`; a `Failed` one becomes `Sent` when
+    /// `delivered_some` (other statuses stay: receipts may have moved it
+    /// on). Buffered; commit to make it durable. The updated message and
+    /// its `MessageUpdated` event.
+    pub(crate) async fn update_outgoing_group(
+        &self,
+        conv_id: &str,
+        id: &str,
+        not_delivered: Vec<Aci>,
+        delivered_some: bool,
+    ) -> Result<(Message, Vec<Event>), CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let mut msg = get_message(&self.store, conv_id, id)
+            .await?
+            .filter(|m| m.outgoing)
+            .ok_or_else(|| CoreError::Storage("message not found".into()))?;
+        msg.not_delivered = not_delivered;
+        if delivered_some && msg.status == MessageStatus::Failed {
+            msg.status = MessageStatus::Sent;
+        }
+        put_message(&self.store, &msg).await?;
+        let event = Event::MessageUpdated {
+            message: message_view(&self.store, &msg).await?,
+        };
+        Ok((msg, vec![event]))
+    }
+
     /// The server rejected our credentials (401/403 on the authenticated
     /// socket): wipe the local store and report [`Event::Unlinked`]. Waits for
     /// an in-flight [`handle`](Self::handle); every later call fails.
@@ -1397,6 +1487,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             // Starts when read (on any device).
             expires_in_ms: timer_ms(&dm),
             expires_at: None,
+            not_delivered: vec![],
         };
         self.store_message(&target, message, dm.expire_timer_version.unwrap_or(0))
             .await
@@ -1528,6 +1619,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             attachments,
             expires_in_ms,
             expires_at: expires_in_ms.zip(start).map(|(t, s)| s.saturating_add(t)),
+            not_delivered: vec![],
         };
         let version = dm.expire_timer_version.unwrap_or(0);
         self.store_message(&target, message, version).await
@@ -1593,7 +1685,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             // A message stored only now has nothing kept: keeping needs
             // the stored message, so `kept` is false for all attachments.
             Event::MessageAdded {
-                message: MessageView::from(&message),
+                message: with_member_names(&self.store, &message, MessageView::from(&message))
+                    .await,
             },
             Event::ConversationUpdated {
                 conversation: self.titled_event(conv, names).await?,
@@ -1634,6 +1727,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             auto_keep: false,
             expire_timer_s: None,
             expire_timer_version: 0,
+            send_state: None,
         };
         Ok((c, Some(names)))
     }

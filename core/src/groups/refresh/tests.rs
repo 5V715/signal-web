@@ -242,6 +242,7 @@ async fn fixture_on<B: KvBackend + Clone + 'static>(
             auto_keep: false,
             expire_timer_s: Some(600),
             expire_timer_version: 5,
+            send_state: None,
         },
     )
     .await
@@ -265,9 +266,15 @@ fn refresh_opened_fresh_does_not_fetch() {
     block_on(async {
         let f = fixture(Some(state())).await;
         f.at(FETCHED + 3600);
-        for reason in [RefreshReason::Opened, RefreshReason::BeforeSend] {
-            assert_eq!(f.refresh(reason).await.unwrap(), RefreshOutcome::Fresh);
-        }
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        f.at(FETCHED + 60);
+        assert_eq!(
+            f.refresh(RefreshReason::BeforeSend).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
         // No fresh server time: a stored state counts as fresh.
         f.env.now_ms.set(None);
         assert_eq!(
@@ -754,12 +761,14 @@ fn revision_seen_joiner_rechecks_after_fresh() {
     f.answer(Ok(fetched(8, None)));
     release.send(()).unwrap();
     pool.run_until_stalled();
-    // Opened found the state fresh; the joiner's own reason still fetched.
+    // The joiner noted revision 8 on arrival, so the Opened run (fresh by
+    // the 24 h rule) fetched for it; the joiner's recheck finds 8 stored.
     assert_eq!(
         *results.borrow(),
-        vec![RefreshOutcome::Fresh, RefreshOutcome::Fetched]
+        vec![RefreshOutcome::Fetched, RefreshOutcome::Joined]
     );
     assert_eq!(fetches(&f), 1);
+    assert_eq!(pool.run_until(f.stored()).revision, 8);
 }
 
 #[test]
@@ -950,4 +959,81 @@ fn dead_in_flight_entries_are_pruned() {
     // refresh (here of another, unknown group) prunes it.
     let _ = pool.run_until(f.groups.refresh("g:00", RefreshReason::Opened));
     assert_eq!(f.groups.in_flight(), 0);
+}
+
+#[test]
+fn before_send_fetches_after_failed_revision_seen() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        f.at(FETCHED + 60);
+        // The fetch for a newer revision fails (or is dropped).
+        f.answer(Err(CoreError::Network("group state: HTTP 500".into())));
+        assert!(f.refresh(RefreshReason::RevisionSeen(9)).await.is_err());
+        assert_eq!(fetches(&f), 1);
+        // A send right after (state 1 min old, inside the backoff) still
+        // fetches: a newer revision was seen. No backoff for sends.
+        f.answer(Err(CoreError::Network("group state: HTTP 500".into())));
+        assert!(f.refresh(RefreshReason::BeforeSend).await.is_err());
+        assert_eq!(fetches(&f), 2);
+        f.answer(Ok(fetched(9, None)));
+        assert_eq!(
+            f.refresh(RefreshReason::BeforeSend).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(f.stored().await.revision, 9);
+        // Caught up: the next send within 5 minutes fetches nothing.
+        assert_eq!(
+            f.refresh(RefreshReason::BeforeSend).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        assert_eq!(fetches(&f), 3);
+    });
+}
+
+#[test]
+fn opened_fetches_when_a_newer_revision_was_seen() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        f.at(FETCHED + 60);
+        f.answer(Err(CoreError::Network("group state: HTTP 500".into())));
+        assert!(f.refresh(RefreshReason::RevisionSeen(9)).await.is_err());
+        f.answer(Ok(fetched(9, None)));
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        assert_eq!(fetches(&f), 2);
+    });
+}
+
+#[test]
+fn before_send_refreshes_state_older_than_5_minutes() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        // 4 minutes old, nothing newer seen: no fetch.
+        f.at(FETCHED + BEFORE_SEND_STALE_SECS - 60);
+        assert_eq!(
+            f.refresh(RefreshReason::BeforeSend).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        assert_eq!(fetches(&f), 0);
+        // Opened keeps the 24 h rule.
+        f.at(FETCHED + BEFORE_SEND_STALE_SECS + 60);
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        assert_eq!(fetches(&f), 0);
+        // 6 minutes old: a send fetches.
+        f.answer(Ok(fetched(7, None)));
+        assert_eq!(
+            f.refresh(RefreshReason::BeforeSend).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(fetches(&f), 1);
+    });
 }

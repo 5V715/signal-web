@@ -50,6 +50,8 @@ async fn new_store() -> Rc<EncryptedStore<MemoryBackend>> {
 /// One device of a remote account (a contact, or our own phone).
 struct Dev {
     id: u32,
+    /// The device's own vault (a test recipient [`Receiver`] runs on it).
+    store: Rc<EncryptedStore<MemoryBackend>>,
     reg: u32,
     stores: S,
     signed: SignedPreKeyRecord,
@@ -61,7 +63,8 @@ struct Dev {
 async fn dev(name: &str, id: u32, reg: u32, identity: IdentityKeyPair) -> Dev {
     let _ = name;
     let mut rng = SystemRng;
-    let mut stores = ProtocolStores::new(new_store().await, IdentityScope::Aci, identity, reg);
+    let store = new_store().await;
+    let mut stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, reg);
     let kp = KeyPair::generate(&mut rng);
     let sig = identity
         .private_key()
@@ -89,6 +92,7 @@ async fn dev(name: &str, id: u32, reg: u32, identity: IdentityKeyPair) -> Dev {
         .unwrap();
     Dev {
         id,
+        store,
         reg,
         stores,
         signed,
@@ -917,15 +921,18 @@ fn untrusted_identity_aborts_send() {
 }
 
 #[test]
-fn group_send_not_supported() {
+fn group_ids_route_to_the_group_path() {
     block_on(async {
         let us = us().await;
+        // Routed to `send_group_text`: an unknown group is refused before
+        // any network, nothing is stored.
         let e = us.sender.send_text("g:00ff", "hi", T0).await.unwrap_err();
         assert!(
-            matches!(&e, CoreError::Protocol(m) if m == "group send not supported in M1"),
+            matches!(&e, CoreError::Protocol(m) if m == "unknown group"),
             "{e:?}"
         );
         assert!(us.server.puts.borrow().is_empty());
+        assert!(us.server.gets.borrow().is_empty());
     });
 }
 
@@ -1154,6 +1161,7 @@ fn outgoing_timer_starts_at_send() {
                 auto_keep: false,
                 expire_timer_s: Some(60),
                 expire_timer_version: 7,
+                send_state: None,
             },
         )
         .await
@@ -1239,6 +1247,7 @@ fn outgoing_timer_waits_for_server_time() {
                 auto_keep: false,
                 expire_timer_s: Some(60),
                 expire_timer_version: 0,
+                send_state: None,
             },
         )
         .await
@@ -1992,3 +2001,5 @@ fn padded_plaintext_is_one_presized_wiped_buffer() {
         assert_eq!(p.capacity(), p.len(), "body {body_len}");
     }
 }
+
+mod group_tests;
