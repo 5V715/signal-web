@@ -32,10 +32,11 @@ export interface CoreClient {
    * conversation. Rejects with a fixed string only: a C3 code as sendText, "too-large",
    * "cancelled", "upload in progress", "network", "locked", "identity changed", another of
    * ATTACHMENT_SEND_ERRORS, or "send failed"; optionally with "; the failed message could
-   * not be saved".
+   * not be saved". `onStarted(messageId)`: the stored message's id once the send began.
    */
   sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
-    caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void): Promise<string>;
+    caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void,
+    onStarted: (messageId: string) => void): Promise<string>;
   /** Cancel the running upload of `convId`'s attachment send (it rejects with "cancelled"). */
   cancelAttachmentSend(convId: string): void;
   lock(): Promise<void>;
@@ -806,7 +807,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           let pending: Promise<string>;
           try {
             pending = c.sendAttachment(convId, new Uint8Array(bytes), cmd.fileName, cmd.width, cmd.height,
-              cmd.caption, cmd.retryOf, onProgress);
+              cmd.caption, cmd.retryOf, onProgress, () => {});
           } finally {
             wipe();
           }

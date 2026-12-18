@@ -149,18 +149,39 @@ pub(super) async fn send_with(
     now: u64,
     cancel: &dyn Fn() -> bool,
 ) -> Result<AttachmentSend, CoreError> {
+    send_started(sender, up, conv, a, caption, retry, now, cancel)
+        .await
+        .0
+}
+
+/// [`send_with`], with the ids `started` was called with.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn send_started(
+    sender: &Sender<MemoryBackend, FakeChat>,
+    up: &dyn Uploader,
+    conv: &str,
+    a: &OutgoingAttachment,
+    caption: Option<&str>,
+    retry: Option<&str>,
+    now: u64,
+    cancel: &dyn Fn() -> bool,
+) -> (Result<AttachmentSend, CoreError>, Vec<String>) {
     let now_ms = move || now;
     let progress = |_n: u64| {};
+    let ids = RefCell::new(vec![]);
+    let started = |id: &str| ids.borrow_mut().push(id.to_owned());
     let ctx = UploadCtx {
         uploader: up,
         progress: &progress,
         cancel,
         now_ms: &now_ms,
+        started: &started,
     };
-    sender
+    let r = sender
         .send_attachment(conv, a, caption, retry, &ctx)
         .await
-        .map_err(|f| f.error)
+        .map_err(|f| f.error);
+    (r, ids.into_inner())
 }
 
 /// [`sealed_us_with`] whose server time runs [`SERVER_AHEAD`] ahead.
@@ -374,6 +395,7 @@ fn cancel_mid_upload_stores_failed_no_kept() {
             progress: &progress,
             cancel: &cancel,
             now_ms: &now_ms,
+            started: &|_| {},
         };
         let e = us
             .sender
@@ -840,6 +862,7 @@ fn identity_change_after_upload_stores_failed_for_retry() {
             progress: &progress,
             cancel: &|| false,
             now_ms: &now_ms,
+            started: &|_| {},
         };
         let f = us
             .sender
@@ -946,7 +969,7 @@ fn concurrent_retry_of_one_message_is_refused() {
             &|| false,
         );
         let second = async {
-            let r = send_with(
+            let r = send_started(
                 &us.sender,
                 &gated,
                 &bob,
@@ -960,7 +983,9 @@ fn concurrent_retry_of_one_message_is_refused() {
             let _ = tx.send(());
             r
         };
-        let (first, second) = futures::join!(first, second);
+        let (first, (second, second_started)) = futures::join!(first, second);
+        // Refused before it began: never reported as started.
+        assert!(second_started.is_empty(), "{second_started:?}");
         let e = second.unwrap_err();
         assert!(
             matches!(&e, CoreError::Protocol(m) if m == "retry in progress"),

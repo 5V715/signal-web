@@ -232,7 +232,8 @@ use crate::model::{
 };
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
 use crate::receive::{
-    Receiver, find_message, get_conversation, list_messages, list_titled_conversations, titled,
+    Receiver, find_message, get_conversation, get_message, list_messages,
+    list_titled_conversations, put_conversation, titled,
 };
 use crate::sealed::unauth::{UnauthChat, UnauthConn};
 use crate::send::attachment::Uploader;
@@ -632,6 +633,34 @@ pub fn send_error_code(e: &CoreError) -> Option<&'static str> {
 /// [`Client::send_attachment_json`] refused: another upload of the same
 /// conversation is still running.
 pub const ERR_UPLOAD_IN_PROGRESS: &str = "upload in progress";
+
+/// [`Client::remove_failed_message`] refused: no such message in that
+/// conversation, or it is incoming or not `Failed`.
+pub const ERR_NOT_REMOVABLE: &str = "not removable";
+
+/// The fixed strings a failed [`Client::remove_failed_message`] may show
+/// (the wasm API rejects with exactly these).
+pub const REMOVE_FAILED_ERRORS: [&str; 4] = [
+    ERR_NOT_REMOVABLE,
+    ERR_UPLOAD_IN_PROGRESS,
+    "locked",
+    "remove failed",
+];
+
+/// The UI's text for a failed [`Client::remove_failed_message`]: one of
+/// [`REMOVE_FAILED_ERRORS`] (`locked` for a locked, unlinked or wiped
+/// client; `remove failed` for anything else, a storage failure), never
+/// anything taken from the error beyond picking one of them.
+pub fn remove_failed_error_text(e: &CoreError) -> &'static str {
+    match e {
+        CoreError::Protocol(m) if m == ERR_NOT_REMOVABLE => ERR_NOT_REMOVABLE,
+        CoreError::Protocol(m) if m == ERR_UPLOAD_IN_PROGRESS => ERR_UPLOAD_IN_PROGRESS,
+        CoreError::Protocol(m) if m == "not linked" => "locked",
+        CoreError::Storage(m) if m == "locked" || m == "store wiped (unlinked)" => "locked",
+        CoreError::AuthFailed(_) => "locked",
+        _ => "remove failed",
+    }
+}
 
 /// The note on a failed attachment send whose `Failed` record could not
 /// be saved (see [`Client::send_attachment`]).
@@ -2753,6 +2782,13 @@ where
     /// `retry_of`: the `Failed` message to send again (same id and
     /// timestamp; a group message whose upload succeeded is resent from its
     /// stored pointer, without an upload).
+    /// `started(id)`: called exactly once with the stored message's id
+    /// once the send has passed its checks: for a new message after its
+    /// `Failed` record is committed and before the first upload byte; for
+    /// `retry_of`, with that id. Never when the send is refused first (bad
+    /// id, too large, empty, C3, retry in progress, nothing to retry; see
+    /// [`crate::send::attachment`], "Started"). No lock is held when it
+    /// runs.
     ///
     /// Commits and emits the send's events like [`Self::send_text`]. After
     /// a successful send of uploaded bytes the plaintext is kept as the
@@ -2766,6 +2802,7 @@ where
     /// the upload cancels it (nothing is sent, the record stays "Not
     /// sent"). A failure after the checks leaves that record committed
     /// before the error is returned.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_attachment(
         &self,
         conv_id: &str,
@@ -2774,10 +2811,13 @@ where
         retry_of: Option<&str>,
         progress: impl Fn(u64),
         cancel: impl Fn() -> bool,
+        started: &mut dyn FnMut(&str),
     ) -> Result<crate::send::SendOutcome, CoreError> {
-        self.send_attachment_in(conv_id, att, caption, retry_of, progress, cancel, None)
-            .await
-            .map(|(out, _)| out)
+        self.send_attachment_in(
+            conv_id, att, caption, retry_of, progress, cancel, started, None,
+        )
+        .await
+        .map(|(out, _)| out)
     }
 
     /// [`Self::send_attachment`] holding the conversation's upload `slot`
@@ -2794,6 +2834,7 @@ where
         retry_of: Option<&str>,
         progress: impl Fn(u64),
         cancel: impl Fn() -> bool,
+        started: &mut dyn FnMut(&str),
         slot: Option<UploadSlot<'_>>,
     ) -> Result<(crate::send::SendOutcome, bool), CoreError> {
         let session = self.session()?;
@@ -2810,11 +2851,15 @@ where
                 .is_some_and(|s| Rc::ptr_eq(s, &session))
         };
         let cancel = || cancel() || !current();
+        // The sender calls it at most once (never reentrantly).
+        let started = RefCell::new(started);
+        let started = |id: &str| (*started.borrow_mut())(id);
         let ctx = crate::send::attachment::UploadCtx {
             uploader: &uploader,
             progress: &progress,
             cancel: &cancel,
             now_ms: &now_ms,
+            started: &started,
         };
         let sent = session
             .sender
@@ -2856,7 +2901,9 @@ where
     /// stored; the conversation is free again once the send is committed,
     /// before the own copy is kept), cancelled by
     /// [`Self::cancel_attachment_send`] of that conversation. `progress(sent, total)`: encrypted bytes sent of the
-    /// blob's exact length (as [`Self::send_attachment`]). Resolves with the JSON of
+    /// blob's exact length (as [`Self::send_attachment`]); `started(id)`:
+    /// the stored message's id, as [`Self::send_attachment`] (never when
+    /// refused with [`ERR_UPLOAD_IN_PROGRESS`]). Resolves with the JSON of
     /// [`Self::send_text`] (`notDelivered` a count for a group, `null`
     /// for a direct conversation; `message` is `null` when the message was
     /// delivered but its record had meanwhile been removed by its
@@ -2869,6 +2916,7 @@ where
         caption: Option<&str>,
         retry_of: Option<&str>,
         progress: impl Fn(u64, u64),
+        started: &mut dyn FnMut(&str),
     ) -> Result<String, CoreError> {
         let key = crate::send::attachment::normalized_conv(conv_id)?;
         let slot = UploadSlot::take(&self.inner.upload_slots, key)
@@ -2887,6 +2935,7 @@ where
                 retry_of,
                 |sent| progress(sent, total),
                 move || cancelled.get(),
+                started,
                 Some(slot),
             )
             .await?;
@@ -2918,6 +2967,112 @@ where
         };
         if let Some(flag) = self.inner.upload_slots.borrow().get(&key) {
             flag.set(true);
+        }
+    }
+
+    /// Remove the outgoing `Failed` message `msg_id` of conversation
+    /// `conv_id` (the user gave up on sending it): everything that hangs
+    /// off it goes as when its disappearing timer runs out
+    /// ([`expiry::remove`]: keep queue, kept media, media index, message
+    /// index, the record; then its expiry index entries). The
+    /// conversation's `last_ts` falls back to its newest remaining message
+    /// (0 when none is left) if it was this message's. Commits, then emits
+    /// [`Event::MessageRemoved`] and [`Event::ConversationUpdated`]. No
+    /// network.
+    ///
+    /// Holds the keep lock, then the receiver's persist lock (as the
+    /// sweep), and checks under them. Refusals change nothing:
+    /// [`ERR_NOT_REMOVABLE`] (missing, a bad conversation id, incoming, or
+    /// not `Failed`) and [`ERR_UPLOAD_IN_PROGRESS`] (an upload of that
+    /// conversation runs: it may be this message's retry). A send that
+    /// starts meanwhile waits for the persist lock; a retry of this
+    /// message then finds no record and fails before any upload. Errors
+    /// for the UI: [`remove_failed_error_text`].
+    pub async fn remove_failed_message(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+    ) -> Result<(), CoreError> {
+        let session = self.session()?;
+        let conv = crate::send::attachment::normalized_conv(conv_id)
+            .map_err(|_| perr(ERR_NOT_REMOVABLE))?;
+        let inner = &self.inner;
+        let current = || {
+            inner
+                .session
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| Rc::ptr_eq(s, &session))
+        };
+        let store = &session.store;
+        let (message, conversation, chunks) = {
+            let _keeping = inner.keep_lock.lock().await;
+            let _p = session.receiver.persist_lock().lock().await;
+            if session.receiver.is_wiped() || !current() {
+                return Err(locked());
+            }
+            if inner.upload_slots.borrow().contains_key(&conv) {
+                return Err(perr(ERR_UPLOAD_IN_PROGRESS));
+            }
+            let m = get_message(store, &conv, msg_id)
+                .await?
+                .filter(|m| m.outgoing && m.status == MessageStatus::Failed)
+                .ok_or_else(|| perr(ERR_NOT_REMOVABLE))?;
+            // Kept media of it may go.
+            inner.kept_total.set(None);
+            let mut swept = expiry::Swept::default();
+            expiry::remove(store, &m, inner.kept_chunk.get(), &mut swept).await?;
+            expiry::untrack(store, &m).await?;
+            let conversation = match get_conversation(store, &conv).await? {
+                Some(mut c) => {
+                    if c.last_ts == m.ts {
+                        c.last_ts = list_messages(store, &conv)
+                            .await?
+                            .iter()
+                            .filter(|o| o.id != m.id)
+                            .map(|o| o.ts)
+                            .max()
+                            .unwrap_or(0);
+                        put_conversation(store, &c).await?;
+                    }
+                    Some(c)
+                }
+                None => None,
+            };
+            (m, conversation, swept.chunks)
+        };
+        session
+            .receiver
+            .commit_then(|| {
+                for k in &chunks {
+                    store.evict(NS_KEPT, k);
+                }
+            })
+            .await?;
+        inner.open_cache.borrow_mut().remove_message(&message.id);
+        let removed = Event::MessageRemoved {
+            conv_id: message.conv_id.clone(),
+            message_id: message.id.clone(),
+        };
+        // The title is read after the commit: a failed name read must not
+        // hide the committed removal's event.
+        let titled = match conversation {
+            Some(c) => Some(titled(store, c).await),
+            None => None,
+        };
+        let sink = inner.sink.borrow().clone();
+        if let Some(sink) = &sink {
+            emit(sink, &removed);
+        }
+        match titled {
+            Some(Ok(conversation)) => {
+                if let Some(sink) = &sink {
+                    emit(sink, &Event::ConversationUpdated { conversation });
+                }
+                Ok(())
+            }
+            Some(Err(e)) => Err(e),
+            None => Ok(()),
         }
     }
 

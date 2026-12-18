@@ -7,8 +7,9 @@
 //! except `openAttachment`, `keepAttachment`, `unkeepAttachment`,
 //! `setAutoKeep` and `refreshGroup`, whose `Error` message is only a fixed
 //! code or string, `sendText` / `retryGroupSend`, whose C3 refusals are
-//! fixed codes, and `sendAttachment`, whose every rejection is a fixed
-//! string ([`attachment_send_error_text`]).
+//! fixed codes, and `sendAttachment` and `removeFailedMessage`, whose
+//! every rejection is a fixed string ([`attachment_send_error_text`],
+//! [`remove_failed_error_text`]).
 //! Data crosses as JSON strings (see [`crate::client::Client`]).
 
 mod transport;
@@ -19,7 +20,7 @@ use crate::CoreError;
 use crate::attachment::MAX_SEND_PLAINTEXT_BYTES;
 use crate::client::{
     AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState,
-    attachment_send_error_text, refresh_error_text, send_error_code,
+    attachment_send_error_text, refresh_error_text, remove_failed_error_text, send_error_code,
 };
 use crate::groups::refresh::RefreshOutcome;
 use crate::model::ThemeMode;
@@ -318,7 +319,12 @@ impl JsClient {
     /// again (a group message whose upload succeeded goes through
     /// `retryGroupSend`). `onProgress(sent, total)`: encrypted bytes of the
     /// blob's size that left the relay socket's send buffer (`total` only
-    /// once the CDN confirmed the upload). At most one upload per
+    /// once the CDN confirmed the upload). `onStarted(messageId)`: called
+    /// once with the stored message's id when the send has passed its
+    /// checks (a new message: after its "Not sent" record is committed,
+    /// before the first upload byte; `retryOf`: that id); never when the
+    /// send is refused first. A throw of either callback is ignored. At
+    /// most one upload per
     /// conversation; `cancelAttachmentSend(convId)` cancels it while the
     /// upload runs (after the upload the send completes; a cancel then is
     /// ignored). Resolves like `sendText` (`message` is `null` when the
@@ -342,6 +348,7 @@ impl JsClient {
         caption: Option<String>,
         retry_of: Option<String>,
         on_progress: Function,
+        on_started: Function,
     ) -> Promise {
         // Copied and wiped now, before the promise exists.
         let len = bytes.length();
@@ -381,6 +388,10 @@ impl JsClient {
                     &JsValue::from_f64(total as f64),
                 );
             };
+            let mut started = |id: &str| {
+                // A throwing UI callback must not break the send.
+                let _ = on_started.call1(&JsValue::NULL, &JsValue::from_str(id));
+            };
             let json = core
                 .send_attachment_json(
                     &conv_id,
@@ -388,6 +399,7 @@ impl JsClient {
                     caption.as_deref(),
                     retry_of.as_deref(),
                     progress,
+                    &mut started,
                 )
                 .await
                 .map_err(|e| fail(&attachment_send_error_text(&e)))?;
@@ -401,6 +413,22 @@ impl JsClient {
     #[wasm_bindgen(js_name = cancelAttachmentSend)]
     pub fn cancel_attachment_send(&self, conv_id: String) {
         self.core.cancel_attachment_send(&conv_id);
+    }
+
+    /// Remove the outgoing failed message `messageId` of `convId` and what
+    /// hangs off it; "messageRemoved" then "conversationUpdated" follow.
+    /// No network. Rejects with an `Error` whose message is exactly one of
+    /// `not removable` (missing, incoming or not failed), `upload in
+    /// progress` (an upload of `convId` runs), `locked` or `remove failed`.
+    #[wasm_bindgen(js_name = removeFailedMessage)]
+    pub fn remove_failed_message(&self, conv_id: String, message_id: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.remove_failed_message(&conv_id, &message_id)
+                .await
+                .map_err(|e| JsValue::from(js_sys::Error::new(remove_failed_error_text(&e))))?;
+            Ok(JsValue::UNDEFINED)
+        })
     }
 
     /// Decrypt attachment `index` of message `msgId` (fetching it if needed):
