@@ -5,8 +5,8 @@
 //! carries inside its encryption, so the recipient learns the sender and
 //! the server does not.
 //!
-//! [`sender_certificate`]`(store, chat, time, clock, aci, device, identity)`
-//! returns the certificate from the vault
+//! [`sender_certificate`]`(roots, store, chat, time, clock, aci, device,
+//! identity)` returns the certificate from the vault
 //! ([`SenderCertRecord`], namespace `sendercert`, key `current`) while it
 //! still verifies, is ours and expires more than [`REUSE_MARGIN_MS`] after
 //! Signal *server* time ([`ServerTime`]; the local clock never decides).
@@ -50,7 +50,6 @@ use crate::chat::Clock;
 use crate::expiry::ServerTime;
 use crate::groups::auth::SecretB64;
 use crate::model::{MAX_SENDER_CERTIFICATE, SenderCertRecord};
-use crate::receive::production_trust_roots;
 use crate::send::{LENIENT_B64, Requester};
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -77,29 +76,14 @@ struct DeliveryCertificate {
     certificate: SecretB64,
 }
 
-/// Our verified sender certificate (see the module docs). Fails without
-/// fresh server time (before any storage read or request), on a storage
-/// error, a failed request, a non-200 answer or a rejected certificate.
-#[cfg_attr(not(test), expect(dead_code))]
-pub(crate) async fn sender_certificate<B: KvBackend + Clone>(
-    store: &EncryptedStore<B>,
-    chat: &impl Requester,
-    time: &ServerTime,
-    clock: &impl Clock,
-    aci: Aci,
-    device: DeviceId,
-    identity: &IdentityKey,
-) -> Result<SenderCertificate, CoreError> {
-    // The pinned roots are constants: their decoding cannot fail in a
-    // correct build; still never a panic, and a fixed string.
-    let roots = production_trust_roots().map_err(|_| perr("trust roots unavailable"))?;
-    sender_certificate_with(&roots, store, chat, time, clock, aci, device, identity).await
-}
-
-/// [`sender_certificate`] against `roots` (the sealed send passes the
-/// receiver's trust roots, which are the production roots outside tests).
+/// Our verified sender certificate (see the module docs), checked against
+/// `roots`: the sealed send passes [`crate::receive::Receiver::trust_roots`]
+/// (the pinned production roots outside tests), so incoming and outgoing
+/// certificates are verified against the same roots. Fails without fresh
+/// server time (before any storage read or request), on a storage error,
+/// a failed request, a non-200 answer or a rejected certificate.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn sender_certificate_with<B: KvBackend + Clone>(
+pub(crate) async fn sender_certificate<B: KvBackend + Clone>(
     roots: &[PublicKey],
     store: &EncryptedStore<B>,
     chat: &impl Requester,

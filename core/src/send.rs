@@ -62,7 +62,7 @@ use crate::model::{Event, Message, MessageStatus};
 use crate::provision::{SystemRng, proto as sp};
 use crate::receive::Receiver;
 use crate::sealed::access::{UnauthAccess, access_key};
-use crate::sealed::cert::sender_certificate_with;
+use crate::sealed::cert::sender_certificate;
 use crate::sealed::unauth::fetch_prekeys_unauth;
 use crate::store::KvBackend;
 use crate::stores::ProtocolStores;
@@ -136,11 +136,19 @@ fn identity_changed() -> CoreError {
     perr("identity changed")
 }
 
-/// Map a libsignal failure; an untrusted identity is its own error.
-fn proto_err(what: &str, e: SignalProtocolError) -> CoreError {
+/// Map a libsignal store failure to a fixed `Storage` error: libsignal's
+/// text can name the protocol address (a service id), so it is dropped.
+fn store_err(what: &'static str) -> impl FnOnce(SignalProtocolError) -> CoreError {
+    move |_| CoreError::Storage(format!("{what} failed"))
+}
+
+/// Map a libsignal failure to a fixed error; an untrusted identity is its
+/// own error. libsignal's text is dropped: several variants carry the
+/// protocol address (a service id).
+fn proto_err(what: &'static str, e: SignalProtocolError) -> CoreError {
     match e {
         SignalProtocolError::UntrustedIdentity(_) => identity_changed(),
-        e => perr(format!("{what}: {e}")),
+        _ => perr(format!("{what} failed")),
     }
 }
 
@@ -242,7 +250,7 @@ fn with_note(e: CoreError, note: &str) -> CoreError {
 fn b64(s: &str) -> Result<Vec<u8>, CoreError> {
     LENIENT_B64
         .decode(s)
-        .map_err(|e| perr(format!("bad base64 in pre-key bundle: {e}")))
+        .map_err(|_| perr("bad base64 in pre-key bundle"))
 }
 
 fn device_id(d: u32) -> Result<DeviceId, CoreError> {
@@ -258,8 +266,9 @@ fn bundle_for(identity: IdentityKey, d: &DeviceKeys) -> Result<PreKeyBundle, Cor
         .pq_pre_key
         .as_ref()
         .ok_or_else(|| perr("pre-key bundle without Kyber pre-key"))?;
-    fn bad(what: &str, e: impl std::fmt::Display) -> CoreError {
-        perr(format!("bad {what} in bundle: {e}"))
+    // libsignal's text is dropped (fixed strings only).
+    fn bad(what: &str, _e: impl std::fmt::Display) -> CoreError {
+        perr(format!("bad {what} in bundle"))
     }
     let pre_key = match &d.pre_key {
         Some(p) => Some((
@@ -293,9 +302,10 @@ pub(crate) fn parse_bundles(
     mut keep: impl FnMut(u32) -> Result<bool, CoreError>,
 ) -> Result<Vec<PreKeyBundle>, CoreError> {
     let keys: KeysResponse =
-        serde_json::from_slice(body).map_err(|e| perr(format!("bad pre-key response: {e}")))?;
-    let identity = IdentityKey::decode(&b64(&keys.identity_key)?)
-        .map_err(|e| perr(format!("bad identity key: {e}")))?;
+        // serde_json's text can quote the input: dropped.
+        serde_json::from_slice(body).map_err(|_| perr("bad pre-key response"))?;
+    let identity =
+        IdentityKey::decode(&b64(&keys.identity_key)?).map_err(|_| perr("bad identity key"))?;
     let mut bundles = vec![];
     for d in &keys.devices {
         if keep(d.device_id)? {
@@ -357,7 +367,7 @@ pub struct Sender<B: KvBackend + Clone, R: Requester> {
     stale_access: RefCell<HashSet<String>>,
 }
 
-/// A fixed "now" for [`sender_certificate_with`]: the send's clock reading
+/// A fixed "now" for [`sender_certificate`]: the send's clock reading
 /// (local time, turned into server time there; never used as such).
 struct At(u64);
 
@@ -800,7 +810,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             UnauthAccess::AccessKey(access_key(contact.profile_key.as_ref()?))
         };
         let identity = self.stores.get_identity_key_pair().await.ok()?;
-        let cert = sender_certificate_with(
+        let cert = sender_certificate(
             self.receiver.trust_roots(),
             store,
             &self.chat,
@@ -981,7 +991,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 .stores
                 .load_session_registration_id(&remote)
                 .await
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
+                .map_err(store_err("session registration id"))?;
             out.push(Outgoing {
                 ty: ENVELOPE_UNIDENTIFIED_SENDER,
                 device: u32::from(*d),
@@ -1002,7 +1012,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             .stores
             .usable_session_devices(sid, now)
             .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            .map_err(store_err("session lookup"))?;
         Ok(all.into_iter().filter(|d| Some(*d) != skip).collect())
     }
 
@@ -1011,7 +1021,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         self.stores
             .archive_session(&addr)
             .await
-            .map_err(|e| CoreError::Storage(e.to_string()))
+            .map_err(store_err("session archive"))
     }
 
     /// `GET /v2/keys/{sid}/{device|*}` and build sessions from the bundles
@@ -1107,7 +1117,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 .stores
                 .load_session_registration_id(&remote)
                 .await
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
+                .map_err(store_err("session registration id"))?;
             out.push(Outgoing {
                 ty,
                 device: u32::from(*d),

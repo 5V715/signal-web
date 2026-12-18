@@ -212,7 +212,7 @@ impl Env {
     }
 
     fn call(&self) -> Result<SenderCertificate, CoreError> {
-        block_on(sender_certificate_with(
+        block_on(sender_certificate(
             &self.roots,
             &self.store,
             &self.chat,
@@ -403,7 +403,7 @@ fn no_server_time_no_request() {
     // Never any server time.
     let env = Env::new();
     let time = ServerTime::default();
-    let e = block_on(sender_certificate_with(
+    let e = block_on(sender_certificate(
         &env.roots,
         &env.store,
         &env.chat,
@@ -527,7 +527,9 @@ fn accepts_unpadded_base64() {
 fn production_roots_reject_test_certificates() {
     let env = Env::new();
     assert_eq!(crate::receive::production_trust_roots().unwrap().len(), 2);
+    let roots = crate::receive::production_trust_roots().unwrap();
     let e = block_on(sender_certificate(
+        &roots,
         &env.store,
         &env.chat,
         &env.time,

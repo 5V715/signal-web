@@ -1856,3 +1856,49 @@ fn sync_transcript_reports_unidentified_truthfully() {
         }
     });
 }
+
+#[test]
+fn libsignal_errors_carry_no_service_id() {
+    block_on(async {
+        let us = us().await;
+        let bob = bob_name();
+        let d1 = DeviceId::try_from(1u32).unwrap();
+        let addr = ProtocolAddress::new(bob.clone(), d1);
+        let uuid = bob.trim_start_matches("PNI:").to_owned();
+        let clean = |e: &CoreError| {
+            let shown = format!("{e} {e:?}");
+            assert!(!shown.contains(&uuid), "service id leaked: {shown}");
+        };
+        // The send path: no session with Bob's device, libsignal names the
+        // address in its error.
+        let e = us
+            .sender
+            .encrypt_all(&bob, &[d1], &b"x"[..], systime(T0))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(e, CoreError::Protocol(_)), "{e:?}");
+        clean(&e);
+        let e = proto_err(
+            "encrypt",
+            SignalProtocolError::InvalidRegistrationId(addr.clone(), 7),
+        );
+        clean(&e);
+        assert_eq!(
+            e.to_string(),
+            CoreError::Protocol("encrypt failed".into()).to_string()
+        );
+        // Untrusted identity keeps its own error.
+        let e = proto_err(
+            "encrypt",
+            SignalProtocolError::UntrustedIdentity(addr.clone()),
+        );
+        assert!(is_identity_changed(&e));
+        // Store errors on the send path too.
+        let e = store_err("session registration id")(SignalProtocolError::InvalidRegistrationId(
+            addr, 7,
+        ));
+        assert!(matches!(e, CoreError::Storage(_)), "{e:?}");
+        clean(&e);
+    });
+}
