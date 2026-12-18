@@ -637,40 +637,71 @@ pub const ERR_UPLOAD_IN_PROGRESS: &str = "upload in progress";
 /// be saved (see [`Client::send_attachment`]).
 const NOTE_NOT_SAVED: &str = "the failed message could not be saved";
 
-/// Failures of an attachment send whose text crosses to the UI as is
+/// Protocol refusals of an attachment send that cross to the UI as is
 /// (fixed texts that carry no data).
-const ATTACHMENT_SEND_TEXTS: [&str; 9] = [
+const ATTACHMENT_SEND_TEXTS: [&str; 6] = [
     ERR_UPLOAD_IN_PROGRESS,
     "retry in progress",
     "nothing to retry",
     "bad conversation id",
     "message body too long",
     "empty attachment",
-    "upload: rate limited",
-    "upload: upload failed",
-    "upload: upload form refused",
 ];
 
-/// The UI's text for a failed [`Client::send_attachment_json`]: a code of
-/// [`send_error_code`], one of a fixed list of texts, else `send failed`;
-/// with `; the failed message could not be saved` when that note is on the
+/// Every text [`attachment_send_error_text`] can give (before the note);
+/// `bad dimensions` is the wasm layer's own. The UI's parser accepts
+/// exactly these.
+pub const ATTACHMENT_SEND_ERRORS: [&str; 16] = [
+    "not-member",
+    "admins-only",
+    "pending",
+    "ended",
+    "too-large",
+    "cancelled",
+    ERR_UPLOAD_IN_PROGRESS,
+    "retry in progress",
+    "nothing to retry",
+    "bad conversation id",
+    "message body too long",
+    "empty attachment",
+    "network",
+    "locked",
+    "identity changed",
+    "send failed",
+];
+
+/// The UI's text for a failed [`Client::send_attachment_json`], one of
+/// [`ATTACHMENT_SEND_ERRORS`]: a code of [`send_error_code`]; a fixed
+/// refusal text; `network` for any network or transport failure (upload,
+/// CDN, chat socket); `locked` for a locked, unlinked or wiped client (or
+/// rejected credentials); `identity changed`; else `send failed`. With
+/// `; the failed message could not be saved` when that note is on the
 /// error. Never anything taken from the error beyond picking one of them
 /// (no URL, host, file name or key can cross).
 pub fn attachment_send_error_text(e: &CoreError) -> String {
     let (m, noted) = match e {
-        CoreError::Protocol(m) | CoreError::Network(m) | CoreError::Storage(m) => (
+        CoreError::Protocol(m)
+        | CoreError::Network(m)
+        | CoreError::Storage(m)
+        | CoreError::Decode(m) => (
             m.split("; ").next().unwrap_or_default(),
             m.split("; ").skip(1).any(|n| n == NOTE_NOT_SAVED),
         ),
         _ => ("", false),
     };
-    let text = match send_error_code(e) {
-        Some(code) => code,
-        None => ATTACHMENT_SEND_TEXTS
+    let text = match (send_error_code(e), e) {
+        (Some(code), _) => code,
+        (None, CoreError::Network(_)) => "network",
+        (None, CoreError::AuthFailed(_)) => "locked",
+        (None, CoreError::Storage(_)) if m == "locked" || m == "store wiped (unlinked)" => "locked",
+        (None, CoreError::Protocol(_)) if m == "not linked" => "locked",
+        (None, CoreError::Protocol(_)) if m == "identity changed" => "identity changed",
+        (None, CoreError::Protocol(_)) => ATTACHMENT_SEND_TEXTS
             .iter()
             .copied()
-            .find(|t| *t == m && !matches!(e, CoreError::Storage(_)))
+            .find(|t| *t == m)
             .unwrap_or("send failed"),
+        _ => "send failed",
     };
     if noted {
         format!("{text}; {NOTE_NOT_SAVED}")

@@ -321,7 +321,10 @@ impl JsClient {
     /// `cancelAttachmentSend(convId)` cancels it. Resolves like `sendText`.
     /// Rejects with an `Error` whose message is a fixed string only: a C3
     /// code as `sendText`, `too-large`, `cancelled`, `upload in progress`,
-    /// another fixed text, or `send failed` (never a URL, a name or a key).
+    /// `network`, `locked`, `identity changed`, `bad dimensions`, another
+    /// of `client::ATTACHMENT_SEND_ERRORS`, or `send failed` (never a URL,
+    /// a name or a key), optionally with `; the failed message could not be
+    /// saved`.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = sendAttachment)]
     pub fn send_attachment(

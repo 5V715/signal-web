@@ -107,7 +107,9 @@ export class Client {
    * encrypted bytes the CDN confirmed of the blob's size. At most one upload per
    * conversation (cancelAttachmentSend cancels it). Resolves like sendText; rejects with an
    * Error whose message is a fixed string only: a C3 code as sendText, "too-large",
-   * "cancelled", "upload in progress", another fixed text, or "send failed".
+   * "cancelled", "upload in progress", "network", "locked", "identity changed", another of
+   * ATTACHMENT_SEND_ERRORS (protocol.ts), or "send failed"; optionally followed by
+   * "; the failed message could not be saved".
    */
   sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
     caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void): Promise<string>;

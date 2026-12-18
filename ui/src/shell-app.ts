@@ -699,6 +699,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         renderer?.post(e);
         return;
       case "attachmentProgress":
+      case "attachmentSendDone":
+      case "attachmentSendFailed":
         // No renderer path for attachment sends yet: dropped.
         return;
       case "pairOffer":

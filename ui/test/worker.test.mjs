@@ -1089,7 +1089,10 @@ test("send_attachment_passes_arguments_in_order_and_forwards_progress", async ()
     persistError: null, notDelivered: null };
   sends[0].settle.res(JSON.stringify(result));
   await done;
-  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [result.message], append: true });
+  assert.deepEqual(out.slice(-2), [
+    { t: "messages", convId: "aci:1", items: [result.message], append: true },
+    { t: "attachmentSendDone", convId: "aci:1" },
+  ]);
 });
 
 test("send_attachment_progress_is_throttled_per_conversation", async () => {
@@ -1116,26 +1119,95 @@ test("send_attachment_progress_is_throttled_per_conversation", async () => {
   assert.equal(progress().length, n);
 });
 
-test("send_attachment_failures_cross_as_codes_or_fixed_text", async () => {
+test("send_attachment_failures_cross_as_fixed_codes_with_the_conversation", async () => {
   const { core, out, h } = await boot();
   const sends = sendFake(core);
-  let done = h(sendCmd({ convId: "g:01" }));
+  const failed = (convId, error, notSaved = false) => ({ t: "attachmentSendFailed", convId, error, notSaved });
+  let i = 0;
+  for (const [convId, rejection, want] of [
+    ["g:01", "admins-only", failed("g:01", "admins-only")],
+    ["aci:1", "too-large", failed("aci:1", "too-large")],
+    ["aci:1", "network", failed("aci:1", "network")],
+    ["aci:1", "locked", failed("aci:1", "locked")],
+    ["aci:1", "identity changed", failed("aci:1", "identity changed")],
+    ["aci:1", "cancelled; the failed message could not be saved", failed("aci:1", "cancelled", true)],
+    // Unknown text (never expected from the core) does not cross.
+    ["aci:1", "https://cdn2.signal.org/x pic.png", failed("aci:1", "send failed")],
+  ]) {
+    const done = h(sendCmd({ convId }));
+    await tick();
+    sends[i++].settle.rej(new Error(rejection));
+    await done;
+    assert.deepEqual(out.at(-1), want, rejection);
+    // In place of the generic error event.
+    assert.notEqual(out.at(-2)?.t, "error");
+  }
+  // An unreadable result still means the core sent it.
+  const done = h(sendCmd());
   await tick();
-  sends[0].settle.rej(new Error("admins-only"));
+  sends[i].settle.res("not json");
   await done;
-  assert.deepEqual(out.at(-1), { t: "error", where: "send", code: "admins-only", message: "" });
+  assert.deepEqual(out.at(-1), { t: "attachmentSendDone", convId: "aci:1" });
+});
+
+test("send_attachment_done_or_failed_clears_the_progress_throttle", async () => {
+  const { core, out, h } = await boot();
+  const sends = sendFake(core);
+  const progress = () => out.filter((e) => e.t === "attachmentProgress");
+  let done = h(sendCmd());
+  await tick();
+  sends[0].onProgress(1, 1000);
+  sends[0].settle.rej(new Error("network"));
+  await done;
+  // A new send right away: its first step crosses at once.
   done = h(sendCmd());
   await tick();
-  sends[1].settle.rej(new Error("too-large"));
+  sends[1].onProgress(2, 1000);
+  assert.deepEqual(progress().map((e) => e.sent), [1, 2]);
+  // A refused second send does not reset the running one's throttle.
+  const refused = h(sendCmd());
+  await tick();
+  sends[2].settle.rej(new Error("upload in progress"));
+  await refused;
+  assert.deepEqual(out.at(-1), { t: "attachmentSendFailed", convId: "aci:1", error: "upload in progress", notSaved: false });
+  sends[1].onProgress(3, 1000);
+  assert.deepEqual(progress().map((e) => e.sent), [1, 2]);
+  sends[1].settle.res(JSON.stringify({ message: msg({ id: "me.3", outgoing: true, status: "sent" }), syncOk: true,
+    persistError: null, notDelivered: null }));
   await done;
-  assert.deepEqual(out.at(-1), { t: "error", where: "send", code: "failed", message: "too-large" });
-  // An unreadable result posts nothing.
   done = h(sendCmd());
   await tick();
-  sends[2].settle.res("not json");
-  const n = out.length;
-  await done;
-  assert.equal(out.length, n);
+  sends[3].onProgress(4, 1000);
+  assert.deepEqual(progress().map((e) => e.sent), [1, 2, 4]);
+});
+
+test("rejected_send_attachment_commands_are_wiped", async () => {
+  const { core, h } = await boot();
+  sendFake(core);
+  const n = core.calls.length;
+  for (const bad of [sendCmd({ extra: 1 }), sendCmd({ width: 1.5 }), sendCmd({ fileName: "" })]) {
+    await h(bad);
+    assert.deepEqual([...new Uint8Array(bad.bytes)], [0, 0, 0], JSON.stringify(Object.keys(bad)));
+  }
+  // An oversized buffer is wiped too.
+  const big = new ArrayBuffer(MAX_SEND + 1);
+  new Uint8Array(big)[MAX_SEND] = 7;
+  await h(sendCmd({ bytes: big }));
+  assert.equal(new Uint8Array(big)[MAX_SEND], 0);
+  // Not a real ArrayBuffer, or another command: left alone; a getter is never called.
+  const view = Uint8Array.from([1, 2]);
+  await h(sendCmd({ bytes: view, extra: 1 }));
+  assert.deepEqual([...view], [1, 2]);
+  const other = Uint8Array.from([5]).buffer;
+  await h({ t: "openAttachment", bytes: other });
+  assert.deepEqual([...new Uint8Array(other)], [5]);
+  const sneaky = sendCmd({ extra: 1 });
+  delete sneaky.bytes;
+  let read = false;
+  Object.defineProperty(sneaky, "bytes", { get: () => { read = true; return new ArrayBuffer(1); }, enumerable: true });
+  await h(sneaky);
+  assert.equal(read, false);
+  assert.equal(core.calls.length, n);
 });
 
 test("cancel_attachment_send_reaches_the_core", async () => {

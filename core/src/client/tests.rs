@@ -7954,19 +7954,16 @@ fn attachment_send_errors_are_fixed_strings() {
         (p("bad conversation id"), "bad conversation id"),
         (p("message body too long"), "message body too long"),
         (p("empty attachment"), "empty attachment"),
-        (n("upload: rate limited"), "upload: rate limited"),
-        (n("upload: upload failed"), "upload: upload failed"),
-        (
-            n("upload: upload form refused"),
-            "upload: upload form refused",
-        ),
         // Anything else: one fixed text, never the error's own.
         (p("https://cdn2.signal.org/secret?x=1"), "send failed"),
-        (n("tls: host cdn3.signal.org"), "send failed"),
         (CoreError::Storage("pic.png".into()), "send failed"),
+        (CoreError::Decode("pic.png".into()), "send failed"),
+        (CoreError::BadPassphrase, "send failed"),
         (p("not a member!"), "send failed"),
     ] {
-        assert_eq!(attachment_send_error_text(&e), want, "{e:?}");
+        let got = attachment_send_error_text(&e);
+        assert_eq!(got, want, "{e:?}");
+        assert!(ATTACHMENT_SEND_ERRORS.contains(&got.as_str()), "{got}");
     }
     // A failed status record is noted with fixed text only.
     let noted = crate::send::with_note(
@@ -7982,6 +7979,62 @@ fn attachment_send_errors_are_fixed_strings() {
         attachment_send_error_text(&noted),
         "send failed; the failed message could not be saved"
     );
+}
+
+#[test]
+fn attachment_send_network_failures_are_network() {
+    let n = |s: &str| CoreError::Network(s.into());
+    // Upload, CDN and transport failures: one code, never their text.
+    for e in [
+        n("upload: rate limited"),
+        n("upload: upload failed"),
+        n("upload: upload form refused"),
+        n("upload: malformed CDN answer"),
+        n("tls: host cdn3.signal.org"),
+        n("chat socket closed"),
+    ] {
+        assert_eq!(attachment_send_error_text(&e), "network", "{e:?}");
+    }
+    let noted = crate::send::with_note(n("upload: upload failed"), NOTE_NOT_SAVED);
+    assert_eq!(
+        attachment_send_error_text(&noted),
+        "network; the failed message could not be saved"
+    );
+}
+
+#[test]
+fn attachment_send_on_a_locked_client_is_locked() {
+    for e in [
+        locked(),
+        not_linked(),
+        crate::receive::wiped_err(),
+        CoreError::AuthFailed(401),
+    ] {
+        assert_eq!(attachment_send_error_text(&e), "locked", "{e:?}");
+    }
+    // From a real locked client.
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    pool.run_until(client.lock());
+    let err = pool
+        .run_until(client.send_attachment_json(
+            &me,
+            outgoing(png_file(100, 1)),
+            None,
+            None,
+            |_, _| {},
+        ))
+        .unwrap_err();
+    assert_eq!(attachment_send_error_text(&err), "locked");
+}
+
+#[test]
+fn attachment_send_identity_change_is_its_code() {
+    let e = CoreError::Protocol("identity changed".into());
+    assert_eq!(attachment_send_error_text(&e), "identity changed");
+    let e = CoreError::Protocol("identity changed!".into());
+    assert_eq!(attachment_send_error_text(&e), "send failed");
 }
 
 #[test]

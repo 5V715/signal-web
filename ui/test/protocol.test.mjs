@@ -873,3 +873,41 @@ test("message_not_kept_accepts_exactly_its_two_reasons", () => {
   // Only on our own messages.
   assert.equal(parseWorkerEvent(messages([{ ...msg, attachments: [att], notKept: "full" }])), null);
 });
+
+test("attachment_send_done_and_failed_events_are_strict_and_not_forwarded", async () => {
+  const { ATTACHMENT_SEND_ERRORS } = await import("../build/protocol.js");
+  const done = { t: "attachmentSendDone", convId: "aci:1" };
+  assert.deepEqual(parseWorkerEvent(done), done);
+  for (const bad of [{ ...done, x: 1 }, { t: "attachmentSendDone" }, { ...done, convId: "" }, { ...done, convId: 1 }]) {
+    assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
+  }
+  const failed = { t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false };
+  for (const error of ATTACHMENT_SEND_ERRORS) {
+    assert.deepEqual(parseWorkerEvent({ ...failed, error }), { ...failed, error });
+  }
+  for (const want of ["network", "locked", "identity changed", "send failed", "too-large", "cancelled"]) {
+    assert.ok(ATTACHMENT_SEND_ERRORS.includes(want), want);
+  }
+  for (const bad of [{ ...failed, x: 1 }, { ...failed, error: "upload: upload failed" }, { ...failed, error: "" },
+    { ...failed, error: "network; the failed message could not be saved" }, { ...failed, notSaved: "no" },
+    { t: "attachmentSendFailed", convId: "aci:1", error: "network" }, { ...failed, convId: "" }]) {
+    assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(parseViewUpdate(done), null);
+  assert.equal(parseViewUpdate(failed), null);
+});
+
+test("rejected_send_buffer_reads_only_own_data", async () => {
+  const { rejectedSendBuffer } = await import("../build/protocol.js");
+  const b = new ArrayBuffer(4);
+  assert.equal(rejectedSendBuffer({ t: "sendAttachment", bytes: b, extra: 1 }), b);
+  assert.equal(rejectedSendBuffer({ t: "sendAttachment", bytes: new Uint8Array(4) }), null);
+  assert.equal(rejectedSendBuffer({ t: "sendAttachment", bytes: new SharedArrayBuffer(4) }), null);
+  assert.equal(rejectedSendBuffer({ t: "openAttachment", bytes: b }), null);
+  assert.equal(rejectedSendBuffer(Object.create({ t: "sendAttachment", bytes: b })), null);
+  const o = { t: "sendAttachment" };
+  let read = false;
+  Object.defineProperty(o, "bytes", { get: () => { read = true; return b; } });
+  assert.equal(rejectedSendBuffer(o), null);
+  assert.equal(read, false);
+});

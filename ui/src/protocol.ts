@@ -159,6 +159,16 @@ export const MAX_SEND_ATTACHMENT_BYTES = 102_224_512;
 export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 /** Longest file name of a file to send (UTF-8 bytes; core `MAX_FILE_NAME_BYTES`). */
 export const MAX_FILE_NAME_BYTES = 255;
+/**
+ * Why an attachment send failed: the core's fixed codes (core `ATTACHMENT_SEND_ERRORS`,
+ * plus the wasm layer's "bad dimensions"). Nothing else ever crosses.
+ */
+export const ATTACHMENT_SEND_ERRORS = [
+  "not-member", "admins-only", "pending", "ended", "too-large", "cancelled", "upload in progress",
+  "retry in progress", "nothing to retry", "bad conversation id", "message body too long", "empty attachment",
+  "network", "locked", "identity changed", "bad dimensions", "send failed",
+] as const;
+export type AttachmentSendError = typeof ATTACHMENT_SEND_ERRORS[number];
 /** Largest pixel width or height of a file to send. */
 export const MAX_DIMENSION = 65535;
 /** Longest content type (characters). */
@@ -326,6 +336,13 @@ export type WorkerEvent =
    * `total`. Throttled by the worker; not forwarded to the renderer yet.
    */
   | { t: "attachmentProgress"; convId: string; sent: number; total: number }
+  /** The attachment send of `convId` finished: the message was sent (its result came as "messages"). */
+  | { t: "attachmentSendDone"; convId: string }
+  /**
+   * The attachment send of `convId` failed with a fixed code; `notSaved`: its failed record
+   * could not be saved either. Not forwarded to the renderer yet.
+   */
+  | { t: "attachmentSendFailed"; convId: string; error: AttachmentSendError; notSaved: boolean }
   | Forwarded;
 
 export type ShellCommand =
@@ -641,6 +658,17 @@ function utf8Length(s: string): number {
 function dimension(o: Rec, k: string): number | null {
   const v = ts(o, k);
   return v !== null && v <= MAX_DIMENSION ? v : null;
+}
+
+/**
+ * The bytes of a message whose own "t" is "sendAttachment" that parseShellCommand refused:
+ * its own "bytes" data property (no getter is called) if it is a real ArrayBuffer, so the
+ * worker can zero-fill it; null otherwise.
+ */
+export function rejectedSendBuffer(x: unknown): ArrayBuffer | null {
+  const o = rec(x);
+  if (!o || own(o, "t") !== "sendAttachment") return null;
+  return buffer(o, "bytes", Number.MAX_SAFE_INTEGER);
 }
 
 /** The sendAttachment command, strictly (see ShellCommand). */
@@ -1106,6 +1134,18 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     if (convId === null || sent === null || total === null || total < 1 || total > MAX_UPLOAD_BYTES ||
       sent > total) return null;
     return { t, convId, sent, total };
+  }
+  if (t === "attachmentSendDone") {
+    if (!exactKeys(o, ["convId"])) return null;
+    const convId = str(o, "convId", LIMITS.id);
+    return convId ? { t, convId } : null;
+  }
+  if (t === "attachmentSendFailed") {
+    if (!exactKeys(o, ["convId", "error", "notSaved"])) return null;
+    const convId = str(o, "convId", LIMITS.id);
+    const error = oneOf(o, "error", ATTACHMENT_SEND_ERRORS);
+    const notSaved = bool(o, "notSaved");
+    return convId && error && notSaved !== null ? { t, convId, error, notSaved } : null;
   }
   return parseForwarded(o, t);
 }

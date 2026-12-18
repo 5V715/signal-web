@@ -4,10 +4,10 @@
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
+  ATTACHMENT_SEND_ERRORS, LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
-  parseShellCommand, parseWorkerEvent,
-  type AttachmentCode, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
+  parseShellCommand, parseWorkerEvent, rejectedSendBuffer,
+  type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
   type WorkerEvent,
 } from "./protocol.js";
 
@@ -30,7 +30,9 @@ export interface CoreClient {
    * Send a file; resolves like sendText. The core copies `bytes` and zero-fills them before
    * returning. `onProgress(sent, total)`: encrypted bytes the CDN confirmed. At most one per
    * conversation. Rejects with a fixed string only: a C3 code as sendText, "too-large",
-   * "cancelled", "upload in progress", another fixed text, or "send failed".
+   * "cancelled", "upload in progress", "network", "locked", "identity changed", another of
+   * ATTACHMENT_SEND_ERRORS, or "send failed"; optionally with "; the failed message could
+   * not be saved".
    */
   sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
     caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void): Promise<string>;
@@ -132,6 +134,20 @@ const ATTACHMENT_CODES: readonly string[] = [
   "gone", "network", "damaged", "tooLarge", "notFound", "capReached", "unavailable", "cancelled",
 ];
 
+/** The note on a failed attachment send whose failed record could not be saved. */
+const NOTE_NOT_SAVED = "the failed message could not be saved";
+
+/**
+ * Core rejection of sendAttachment -> its fixed code and whether the failed record could
+ * not be saved. Anything else (a panic, an unknown text) is "send failed".
+ */
+export function attachmentSendError(e: unknown): { error: AttachmentSendError; notSaved: boolean } {
+  const m = e instanceof Error ? e.message : "";
+  const [head = "", ...notes] = m.split("; ");
+  const error = (ATTACHMENT_SEND_ERRORS as readonly string[]).includes(head) ? head as AttachmentSendError : "send failed";
+  return { error, notSaved: notes.includes(NOTE_NOT_SAVED) };
+}
+
 /**
  * Core rejection -> attachment error code. Anything else (core text, a panic) never
  * crosses; it is reported as "network", a code the user can retry.
@@ -218,6 +234,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (m !== undefined && isSendRefusal(m)) post({ t: "error", where: "send", code: m, message: "" });
     else fail("send", e);
   };
+
+  /**
+   * When each conversation's attachment send last posted progress (one upload per
+   * conversation runs); cleared when its send is done or failed.
+   */
+  const progressAt = new Map<string, number>();
 
   let client: CoreClient | null = null;
   /** The client between `pair()` and "active": the one a code decision goes to. */
@@ -724,16 +746,15 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (!c) { wipe(); return; }
         const gen = generation;
         const convId = cmd.convId;
-        // At most one upload per conversation runs (the core refuses a second), so this
-        // send's own clock throttles its conversation.
-        let last = -Infinity;
         const onProgress = (sent: number, total: number): void => {
           if (gen !== generation) return;
           const now = Date.now();
-          if (sent !== total && now - last < PROGRESS_INTERVAL_MS) return;
-          last = now;
+          const last = progressAt.get(convId);
+          if (sent !== total && last !== undefined && now - last < PROGRESS_INTERVAL_MS) return;
+          progressAt.set(convId, now);
           post({ t: "attachmentProgress", convId, sent, total });
         };
+        let out: { message?: unknown; persistError?: unknown } | null;
         try {
           let pending: Promise<string>;
           try {
@@ -742,16 +763,23 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           } finally {
             wipe();
           }
-          const out = parseJson(await pending) as { message?: unknown; persistError?: unknown } | null;
-          if (gen !== generation || !out) return;
-          const m = toMessage(out.message);
-          if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
-          if (typeof out.persistError === "string" && out.persistError) {
-            fail("send", "sent, but could not be saved locally: " + out.persistError);
-          }
+          out = parseJson(await pending) as { message?: unknown; persistError?: unknown } | null;
         } catch (e) {
-          if (gen === generation) failSend(e);
+          if (gen !== generation) return;
+          const f = attachmentSendError(e);
+          // A refused second send must not reset the running upload's throttle.
+          if (f.error !== "upload in progress") progressAt.delete(convId);
+          post({ t: "attachmentSendFailed", convId, error: f.error, notSaved: f.notSaved });
+          return;
         }
+        if (gen !== generation) return;
+        progressAt.delete(convId);
+        const m = out ? toMessage(out.message) : null;
+        if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
+        if (out && typeof out.persistError === "string" && out.persistError) {
+          fail("send", "sent, but could not be saved locally: " + out.persistError);
+        }
+        post({ t: "attachmentSendDone", convId });
         return;
       }
       case "cancelAttachmentSend": {
@@ -957,5 +985,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   return async (data: unknown) => {
     const cmd = parseShellCommand(data);
     if (cmd) await handle(cmd);
+    else {
+      // A refused file send: its plaintext does not stay here either.
+      const refused = rejectedSendBuffer(data);
+      if (refused) new Uint8Array(refused).fill(0);
+    }
   };
 }

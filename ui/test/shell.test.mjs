@@ -1291,5 +1291,7 @@ test("attachment_sends_have_no_renderer_path_yet", async () => {
   assert.deepEqual(w.sent, []);
   const n = r.got.length;
   w.emit({ t: "attachmentProgress", convId: "c", sent: 1, total: 2 });
-  assert.equal(r.got.length, n, "progress is not forwarded");
+  w.emit({ t: "attachmentSendDone", convId: "c" });
+  w.emit({ t: "attachmentSendFailed", convId: "c", error: "network", notSaved: false });
+  assert.equal(r.got.length, n, "progress, done and failed are not forwarded");
 });
