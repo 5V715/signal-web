@@ -37,6 +37,7 @@
 //! | [`GroupAuthRecord`] (namespace `groupauth`, key `current`) | `V1` (verified credentials: redemption day secs + credential response bytes) | none (unknown versions are errors; the credentials are refetched) |
 //! | [`SenderCertRecord`] (namespace `sendercert`, key `current`) | `V1` (the verified serialized sender certificate) | none (unknown versions are errors; the certificate is refetched) |
 //! | `HistoryMarker` (`import/requested`) | `V3`: the byte 3, the window (days u32 BE, 0 = everything) at link time; + wait start (server ms, u64 BE) once the wait starts | `V2` (the byte 2 + wait start), `V1` (the byte 1), both window everything; anything else (also a window that is no preset) reads as `Corrupt` and is cleared with the stale key |
+//! | [`GroupSenderKeyRecord`] (namespace `groupsk`, key = conversation id `g:<hex>`) | `V1` (distribution id, key creation time, members at last send, devices holding the current key) | none (unknown versions are errors; an undecodable record is replaced by a fresh one with a new distribution id) |
 //! | [`MediaEntry`](crate::media::MediaEntry) (namespace `media`, key = attachment id) | `V1` (`upload_ts`, `size`, `available`) | none (no M1 layout; unknown versions are errors) |
 //! | `BackfillMarker` (`media/_backfilled`, [`crate::media`]) | `V1` (the byte 1) | none; anything else counts as "not backfilled" (the backfill is idempotent and runs again) |
 //! | [`BulkJob`](crate::media::BulkJob) (`bulk-keep/job`) | `V1` (`job_id`, items: attachment id + size, newest first) | none (unknown versions are errors; the job is not worked until stopped) |
@@ -1615,6 +1616,140 @@ impl SenderCertRecord {
 
     fn in_bounds(&self) -> bool {
         !self.certificate.is_empty() && self.certificate.len() <= MAX_SENDER_CERTIFICATE
+    }
+}
+
+/// Most devices per member a [`GroupSenderKeyRecord`] lists as holders.
+pub const MAX_SENDER_KEY_DEVICES: usize = 128;
+/// Highest valid device id (libsignal `DeviceId`: 1..=127).
+pub const MAX_DEVICE_ID: u32 = 127;
+
+/// Our sender key state for one group (namespace `groupsk`, key = the
+/// conversation id `g:<hex>`): the group's distribution id (a random v4
+/// UUID, kept across rotations), when the current key was created (server
+/// time, seconds), the members at our last send to the group, and the
+/// member devices (ACI, device ids) that received the current key.
+///
+/// `V1` is postcard discriminant 1 followed by `(distribution id bytes,
+/// created_at_secs, [member ACI bytes], [(holder ACI bytes, [device id])])`.
+/// There is no M1 layout: any other first byte, an unknown version,
+/// trailing bytes, a distribution id that is not a v4 UUID, more than
+/// [`MAX_LIST_ENTRIES`] members or holders, duplicate members, holders or
+/// devices, a holder that is not in the members, a holder with no or more
+/// than [`MAX_SENDER_KEY_DEVICES`] devices and device ids outside
+/// `1..=`[`MAX_DEVICE_ID`] are errors.
+///
+/// Member ids and the distribution id are redacted in `Debug`; the
+/// distribution id is zeroized on drop. No `Serialize` (only
+/// [`GroupSenderKeyRecord::encode`]); no `PartialEq` outside tests.
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub struct GroupSenderKeyRecord {
+    pub distribution_id: [u8; 16],
+    pub created_at_secs: u64,
+    pub members_at_last_send: Vec<Aci>,
+    pub holders: Vec<(Aci, Vec<u32>)>,
+}
+
+impl Drop for GroupSenderKeyRecord {
+    fn drop(&mut self) {
+        self.distribution_id.zeroize();
+    }
+}
+
+impl fmt::Debug for GroupSenderKeyRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupSenderKeyRecord")
+            .field("distribution_id", &"<redacted>")
+            .field("created_at_secs", &self.created_at_secs)
+            .field(
+                "members_at_last_send",
+                &format_args!("<{} redacted>", self.members_at_last_send.len()),
+            )
+            .field(
+                "holders",
+                &format_args!("<{} redacted>", self.holders.len()),
+            )
+            .finish()
+    }
+}
+
+type GroupSenderKeyV1In = ([u8; 16], u64, Vec<[u8; 16]>, Vec<([u8; 16], Vec<u32>)>);
+
+impl GroupSenderKeyRecord {
+    const WHAT: &str = "group sender key";
+
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if !self.in_bounds() {
+            return Err(CoreError::Storage(format!(
+                "{} record: out of bounds",
+                Self::WHAT
+            )));
+        }
+        let aci = |a: &Aci| uuid::Uuid::from(*a).into_bytes();
+        let members: Vec<[u8; 16]> = self.members_at_last_send.iter().map(aci).collect();
+        let holders: Vec<([u8; 16], &[u32])> = self
+            .holders
+            .iter()
+            .map(|(a, d)| (aci(a), d.as_slice()))
+            .collect();
+        let v = (
+            &self.distribution_id,
+            self.created_at_secs,
+            members,
+            holders,
+        );
+        encode_tagged(Self::WHAT, V1, &v)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let (mut distribution_id, created_at_secs, members, holders): GroupSenderKeyV1In =
+            match record_layout(bytes) {
+                Layout::Version(V1) => exact(Self::WHAT, &bytes[1..])?,
+                Layout::Version(tag) => return Err(unknown_version(Self::WHAT, tag)),
+                Layout::M1 => return Err(record_err(Self::WHAT, "not a versioned record")),
+            };
+        let r = Self {
+            distribution_id,
+            created_at_secs,
+            members_at_last_send: members.into_iter().map(Aci::from_uuid_bytes).collect(),
+            holders: holders
+                .into_iter()
+                .map(|(a, d)| (Aci::from_uuid_bytes(a), d))
+                .collect(),
+        };
+        distribution_id.zeroize();
+        if !r.in_bounds() {
+            return Err(record_err(Self::WHAT, "out of bounds"));
+        }
+        Ok(r)
+    }
+
+    fn in_bounds(&self) -> bool {
+        use std::collections::HashSet;
+        let id = &self.distribution_id;
+        let v4 = id[6] >> 4 == 4 && id[8] & 0xC0 == 0x80;
+        if !v4
+            || self.members_at_last_send.len() > MAX_LIST_ENTRIES
+            || self.holders.len() > MAX_LIST_ENTRIES
+        {
+            return false;
+        }
+        let members: HashSet<&Aci> = self.members_at_last_send.iter().collect();
+        if members.len() != self.members_at_last_send.len() {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(self.holders.len());
+        self.holders.iter().all(|(aci, devices)| {
+            let mut ids = HashSet::with_capacity(devices.len());
+            members.contains(aci)
+                && seen.insert(aci)
+                && !devices.is_empty()
+                && devices.len() <= MAX_SENDER_KEY_DEVICES
+                && devices
+                    .iter()
+                    .all(|&d| (1..=MAX_DEVICE_ID).contains(&d) && ids.insert(d))
+        })
     }
 }
 

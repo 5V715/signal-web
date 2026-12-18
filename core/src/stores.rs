@@ -132,6 +132,31 @@ impl<B: KvBackend + Clone> ProtocolStores<B> {
         self.store.put(&self.ns(kind), key, v).await.map_err(st)
     }
 
+    /// The vault this identity's records live in (for records next to the
+    /// protocol stores, e.g. the group sender key state).
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn vault(&self) -> &EncryptedStore<B> {
+        &self.store
+    }
+
+    /// Delete the sender key record of `sender` for `distribution_id` (a
+    /// rotation: libsignal creates a fresh key on the next
+    /// `create_sender_key_distribution_message`). Deleting an absent record
+    /// is not an error.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) async fn delete_sender_key(
+        &self,
+        sender: &ProtocolAddress,
+        distribution_id: Uuid,
+    ) -> std::result::Result<(), CoreError> {
+        self.store
+            .delete(
+                &self.ns("senderkey"),
+                &format!("{sender}.{distribution_id}"),
+            )
+            .await
+    }
+
     /// Drop the recorded replay-detection entries for a Kyber key (call when
     /// the key is rotated out).
     pub async fn prune_kyber_seen(&self, id: KyberPreKeyId) -> Result<()> {
