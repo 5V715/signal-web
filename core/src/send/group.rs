@@ -63,7 +63,9 @@
 //!
 //! The message is stored `Sent` (`Failed` if no member got it, or on an
 //! error after the send started), with the members that did not get it
-//! (identity changes included) in [`Message::not_delivered`].
+//! (identity changes, also untrusted fetched keys, included; after an
+//! error, every member not known to have got it) in
+//! [`Message::not_delivered`].
 //!
 //! **Retry** ([`Sender::retry_group`]): the stored message (same timestamp
 //! and body; timer and revision from the current state) to its
@@ -298,6 +300,13 @@ struct GroupTarget<'a> {
     targets: &'a [Aci],
 }
 
+/// A group delivery that failed after it started: the error, and the
+/// targets not known to have got the message.
+struct DeliverError {
+    error: CoreError,
+    not_delivered: Vec<Aci>,
+}
+
 /// One group send's inputs and running results.
 struct Ctx<'a> {
     conv_id: &'a str,
@@ -311,8 +320,12 @@ struct Ctx<'a> {
     /// Devices that got this send's distribution message, per member.
     skdm_got: HashMap<Aci, Vec<u32>>,
     /// Members (also in `not_delivered`) left out because a session's
-    /// identity key is no longer trusted for sending.
+    /// identity key (or a fetched one) is no longer trusted for sending.
     identity_changed: Vec<Aci>,
+    /// Members known to have got the message (an accepted payload or
+    /// per-member send): on an error, everybody else counts as not
+    /// delivered.
+    delivered: Vec<Aci>,
 }
 
 impl Ctx<'_> {
@@ -323,6 +336,24 @@ impl Ctx<'_> {
     fn fail(&mut self, m: Aci) {
         if !self.failed(&m) {
             self.not_delivered.push(m);
+        }
+    }
+
+    /// `m` is not delivered, also listed as an identity change.
+    fn identity_untrusted(&mut self, m: Aci) {
+        self.fail(m);
+        if !self.identity_changed.contains(&m) {
+            self.identity_changed.push(m);
+        }
+    }
+
+    /// `m` is not delivered because of `e` (an untrusted identity, also
+    /// of fetched keys, is listed as an identity change).
+    fn fail_on(&mut self, m: Aci, e: &CoreError) {
+        if super::is_identity_changed(e) {
+            self.identity_untrusted(m);
+        } else {
+            self.fail(m);
         }
     }
 
@@ -452,9 +483,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// per-member). The stored list and status are updated; the newly
     /// delivered members get a sync transcript to our devices.
     ///
-    /// `nothing to retry` when there is no such outgoing message or its
-    /// list is empty; refusals and errors leave the stored message as it
-    /// was.
+    /// `nothing to retry` when there is no such outgoing message, its list
+    /// is empty, or it expired by server time (all before any request), or
+    /// when, after the refresh, none of its members is still in the group
+    /// (the list is then cleared). Refusals leave the stored message as it
+    /// was; an error after the send started removes only the members known
+    /// to have got it from the list.
     pub async fn retry_group(
         &self,
         conv_id: &str,
@@ -635,8 +669,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         }
         let (not_delivered, identity_changed) = match outcome {
             Ok(n) => n,
-            Err(e) => {
+            Err(DeliverError {
+                error: e,
+                not_delivered,
+            }) => {
+                // Stored with everybody not known to have it: a retry can
+                // reach them.
                 message.status = MessageStatus::Failed;
+                message.not_delivered = not_delivered;
                 return Err(match self.receiver.persist_outgoing_group(message).await {
                     Ok(_) => e,
                     Err(pe) => with_note(e, &format!("also failed to record status: {pe}")),
@@ -697,6 +737,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if !stored.outgoing || stored.sender != self.our_name() || stored.not_delivered.is_empty() {
             return Err(nothing());
         }
+        // Expired (its disappearing timer ran out by server time): gone
+        // for the recipients too, never resent.
+        if let (Some(at), Some(now)) = (stored.expires_at, self.server_time.fresh_now_ms(now_ms))
+            && at <= now
+        {
+            return Err(nothing());
+        }
         let (group, now_secs) = self.ready_group(conv_id, now_ms).await?;
         let state = group.state.as_ref().ok_or_else(state_unavailable)?;
         let endorsements = state.endorsements.as_ref().ok_or_else(state_unavailable)?;
@@ -710,6 +757,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             .copied()
             .collect();
         let timer = state.timer_secs.filter(|t| *t > 0);
+        if targets.is_empty() {
+            // Everybody left: nothing to send; the list is cleared.
+            self.receiver
+                .update_outgoing_group(conv_id, message_id, vec![], false)
+                .await?;
+            return Err(nothing());
+        }
 
         let _guard = self.receiver.aci_lock().lock().await;
         if self.receiver.is_wiped() {
@@ -733,8 +787,28 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         let (outcome, holders_error) = self
             .deliver_group(&target, cert.as_ref(), &data, ts, skdm_ts, now_ms)
             .await;
-        // An error leaves the stored message as it was.
-        let (still, identity_changed) = outcome?;
+        // An error leaves the stored message as it was, but for the
+        // targets known to have got it by then.
+        let (still, identity_changed) = match outcome {
+            Ok(n) => n,
+            Err(DeliverError {
+                error,
+                not_delivered,
+            }) => {
+                if not_delivered.len() < targets.len()
+                    && let Err(pe) = self
+                        .receiver
+                        .update_outgoing_group(conv_id, message_id, not_delivered, true)
+                        .await
+                {
+                    return Err(with_note(
+                        error,
+                        &format!("also failed to record status: {pe}"),
+                    ));
+                }
+                return Err(error);
+            }
+        };
         let delivered: Vec<Aci> = targets
             .iter()
             .filter(|m| !still.contains(m))
@@ -777,7 +851,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// Send `data` (sent timestamp `ts`) to `t.targets`: steps 3-7 of the
     /// module docs, then the per-member path where it applies. The members
     /// that did not get it (with those whose identity changed), and the
-    /// sender key holders' write error. Caller holds the ACI lock.
+    /// sender key holders' write error. On an error, the error with every
+    /// target not known to have got it. Caller holds the ACI lock.
     async fn deliver_group(
         &self,
         t: &GroupTarget<'_>,
@@ -786,7 +861,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         ts: u64,
         skdm_ts: u64,
         now_ms: u64,
-    ) -> (Result<(Vec<Aci>, Vec<Aci>), CoreError>, Option<String>) {
+    ) -> (Result<(Vec<Aci>, Vec<Aci>), DeliverError>, Option<String>) {
         let unauth = self.unauth.clone();
         let (Some(unauth), Some(cert)) = (unauth.as_deref(), cert) else {
             // Nobody to send to (only us in the group).
@@ -794,7 +869,16 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         };
         let plain = match data.plaintext() {
             Ok(p) => p,
-            Err(e) => return (Err(e), None),
+            Err(error) => {
+                let not_delivered = t.targets.to_vec();
+                return (
+                    Err(DeliverError {
+                        error,
+                        not_delivered,
+                    }),
+                    None,
+                );
+            }
         };
         let mut ctx = Ctx {
             conv_id: t.conv_id,
@@ -806,6 +890,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             not_delivered: vec![],
             skdm_got: HashMap::new(),
             identity_changed: vec![],
+            delivered: vec![],
         };
         let r = self
             .fanout(&mut ctx, t.members, t.targets, &plain, ts, skdm_ts, now_ms)
@@ -820,7 +905,21 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         };
         match r {
             Ok(holders) => (Ok((ctx.not_delivered, ctx.identity_changed)), holders),
-            Err(e) => (Err(e), None),
+            Err(error) => {
+                let not_delivered = t
+                    .targets
+                    .iter()
+                    .filter(|m| !ctx.delivered.contains(m))
+                    .copied()
+                    .collect();
+                (
+                    Err(DeliverError {
+                        error,
+                        not_delivered,
+                    }),
+                    None,
+                )
+            }
         }
     }
 
@@ -894,8 +993,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // Devices: sessions, else the unauthenticated fetch (member token).
         let known = self.member_devices(recipients, now).await?;
         for m in recipients {
-            if !known.contains_key(m) && self.fetch_member_keys(ctx, *m, None, now).await.is_err() {
-                ctx.fail(*m);
+            if !known.contains_key(m)
+                && let Err(e) = self.fetch_member_keys(ctx, *m, None, now).await
+            {
+                ctx.fail_on(*m, &e);
             }
         }
         let devices = self.member_devices(recipients, now).await?;
@@ -992,12 +1093,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         drop(skdm);
         for (m, _) in &plan.needs_key {
             if !ctx.failed(m)
-                && self
-                    .send_skdm(ctx, *m, &skdm_plain, skdm_ts, now)
-                    .await
-                    .is_err()
+                && let Err(e) = self.send_skdm(ctx, *m, &skdm_plain, skdm_ts, now).await
             {
-                ctx.fail(*m);
+                ctx.fail_on(*m, &e);
             }
         }
 
@@ -1043,10 +1141,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 if self.identity_trusted(m, &ds).await? {
                     trusted.push((m, ds));
                 } else {
-                    ctx.fail(m);
-                    if !ctx.identity_changed.contains(&m) {
-                        ctx.identity_changed.push(m);
-                    }
+                    ctx.identity_untrusted(m);
                 }
             }
             let eligible = trusted;
@@ -1073,22 +1168,22 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     for m in &missing {
                         ctx.fail(*m);
                     }
-                    let delivered = eligible
+                    let delivered: Vec<(Aci, Vec<u32>)> = eligible
                         .into_iter()
                         .filter(|(m, _)| !missing.contains(m))
                         .collect();
+                    ctx.delivered.extend(delivered.iter().map(|(m, _)| *m));
                     return Ok(Fanout::Sent { delivered });
                 }
                 401 | 404 => return Ok(Fanout::PerMember { members }),
                 409 | 410 if attempt == 0 => {
                     let fixes = parse_mismatches(resp.status, &resp.body, &members)?;
                     for (m, fix) in fixes {
-                        if self
+                        if let Err(e) = self
                             .fix_member(ctx, m, resp.status, &fix, &skdm_plain, skdm_ts, now)
                             .await
-                            .is_err()
                         {
-                            ctx.fail(m);
+                            ctx.fail_on(m, &e);
                         }
                     }
                 }
@@ -1136,10 +1231,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 .remove(m)
                 .unwrap_or_default();
             if !devices.is_empty() && !self.identity_trusted(*m, &devices).await? {
-                ctx.fail(*m);
-                if !ctx.identity_changed.contains(m) {
-                    ctx.identity_changed.push(*m);
-                }
+                ctx.identity_untrusted(*m);
                 continue;
             }
             let Ok(access) = ctx.member_access(*m) else {
@@ -1147,12 +1239,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 continue;
             };
             let sid = ServiceId::from(*m);
-            if self
-                .send_sealed_to(ctx.unauth, &sid, plain, &access, ctx.cert, ts)
+            match self
+                .send_sealed_to(ctx.unauth, &sid, plain, &access, ctx.cert, ts, now_ms)
                 .await
-                .is_err()
             {
-                ctx.fail(*m);
+                Ok(()) => ctx.delivered.push(*m),
+                Err(e) => ctx.fail_on(*m, &e),
             }
         }
         Ok(())
@@ -1246,8 +1338,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     ) -> Result<(), CoreError> {
         let access = ctx.member_access(m)?;
         let sid = ServiceId::from(m);
-        self.send_sealed_to(ctx.unauth, &sid, skdm_plain, &access, ctx.cert, skdm_ts)
-            .await?;
+        self.send_sealed_to(
+            ctx.unauth, &sid, skdm_plain, &access, ctx.cert, skdm_ts, skdm_ts,
+        )
+        .await?;
         let got = self
             .known_devices(&m.service_id_string(), None, now)
             .await?

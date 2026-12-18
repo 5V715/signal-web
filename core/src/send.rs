@@ -835,7 +835,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             // `ts` (the sent timestamp) is the envelope timestamp, as the
             // identified PUT carries it.
             match self
-                .send_sealed_to(unauth, dest, &plaintext, &access, &cert, ts)
+                .send_sealed_to(unauth, dest, &plaintext, &access, &cert, ts, ts)
                 .await
             {
                 Ok(()) => return Ok(true),
@@ -936,8 +936,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// message envelope type 6. Sessions come from the store, missing ones
     /// from [`fetch_prekeys_unauth`] with the same `access` (never the
     /// authenticated fetch). 409/410 as in [`Self::send_to`], one retry.
-    /// `now_ms` is the message's sent timestamp (the envelope timestamp)
-    /// and the clock for libsignal.
+    /// `envelope_ts` is the PUT's timestamp (the message's sent
+    /// timestamp); `now_ms` is the clock for libsignal (a group retry
+    /// resends an old message now).
     ///
     /// 401 (of the send or a pre-key fetch) is `CoreError::AuthFailed`;
     /// any other unexpected status is `Network("send failed: HTTP n")`, as
@@ -945,6 +946,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// bodies. Callers hold the ACI lock; the ratchet is committed before
     /// the ciphertext leaves, as in [`Self::send_to`]. The unauthenticated
     /// socket never sends a `PUT` twice.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send_sealed_to(
         &self,
         unauth: &dyn Requester,
@@ -952,6 +954,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         content: &[u8],
         access: &UnauthAccess,
         cert: &SenderCertificate,
+        envelope_ts: u64,
         now_ms: u64,
     ) -> Result<(), CoreError> {
         let sid = recipient.service_id_string();
@@ -978,7 +981,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             // Write-ahead, as in `send_to`.
             self.receiver.commit().await?;
             let resp = self
-                .put_on(unauth, &sid, &msgs, now_ms, Some(access))
+                .put_on(unauth, &sid, &msgs, envelope_ts, Some(access))
                 .await?;
             match resp.status {
                 200 | 204 => return Ok(()),

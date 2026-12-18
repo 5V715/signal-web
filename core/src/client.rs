@@ -2505,7 +2505,9 @@ where
     /// message and timestamp; members who left are dropped). The same
     /// JSON as [`Self::send_text`] for a group (`notDelivered`: how many
     /// still did not get it; no ids). `nothing to retry` when there is no
-    /// such message or nobody is left to reach.
+    /// such message, its disappearing timer ran out, or nobody is left to
+    /// reach (every not-delivered member left the group: the list is
+    /// cleared).
     pub async fn retry_group_send(
         &self,
         conv_id: &str,

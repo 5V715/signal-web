@@ -1482,3 +1482,84 @@ fn changed_identity_member_excluded_from_payload() {
         assert_eq!(w.read(1, 2).await, vec!["one".to_owned(), "two".to_owned()]);
     });
 }
+
+#[test]
+fn error_after_recipients_known_stores_failed_with_not_delivered() {
+    block_on(async {
+        let w = world(3, &[1]).await;
+        w.gs.multi_script
+            .borrow_mut()
+            .push_back((500, String::new()));
+        let e = w.send("server error", T0).await.unwrap_err();
+        assert!(matches!(e, CoreError::Network(_)), "{e:?}");
+        let stored = stored_messages(&w).await;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].status, MessageStatus::Failed);
+        assert_eq!(want_acis(&stored[0].not_delivered), want_acis(&w.others));
+        // So a retry reaches everybody.
+        let r = w.retry(&stored[0].id, T0 + 60_000).await.unwrap();
+        assert!(r.not_delivered.is_empty());
+        assert_eq!(r.message.status, MessageStatus::Sent);
+        assert!(w.stored(&stored[0].id).await.not_delivered.is_empty());
+    });
+}
+
+#[test]
+fn retry_all_targets_left_clears_list_nothing_to_retry() {
+    block_on(async {
+        let w = world(3, &[1]).await;
+        w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+        let out = w.send("hi", T0).await.unwrap();
+        assert_eq!(out.not_delivered, vec![w.others[2]]);
+        w.refresh
+            .next
+            .borrow_mut()
+            .push_back(w.state(&w.others[..2]));
+        let reqs = w.gs.reqs.borrow().len();
+        let e = w.retry(&out.message.id, T0 + 60_000).await.unwrap_err();
+        assert_eq!(perr_text(&e), "nothing to retry");
+        assert_eq!(w.gs.reqs.borrow().len(), reqs, "nothing sent");
+        assert!(w.stored(&out.message.id).await.not_delivered.is_empty());
+    });
+}
+
+#[test]
+fn untrusted_fetched_identity_is_identity_changed() {
+    for n in [3, 1] {
+        block_on(async {
+            let w = world(n, &[1]).await;
+            // We know another identity for member 0 than the server's: its
+            // fetched keys are not trusted.
+            let other = IdentityKeyPair::generate(&mut SystemRng);
+            let addr = ProtocolAddress::new(w.sid(0), DeviceId::try_from(1).unwrap());
+            w.us.stores
+                .clone()
+                .save_identity(&addr, other.identity_key())
+                .await
+                .unwrap();
+            let out = w.send("hi", T0).await.unwrap();
+            assert_eq!(out.not_delivered, vec![w.others[0]], "n = {n}");
+            assert_eq!(out.identity_changed, vec![w.others[0]], "n = {n}");
+        });
+    }
+}
+
+#[test]
+fn retry_refuses_expired_message() {
+    block_on(async {
+        let w = world(3, &[1]).await;
+        w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+        let out = w.send("gone soon", T0).await.unwrap();
+        let mut m = w.stored(&out.message.id).await;
+        m.expires_at = Some(T0 + 1000);
+        crate::receive::put_message(&w.us.store, &m).await.unwrap();
+        let refreshes = w.refresh.calls.get();
+        let e = w.retry(&m.id, T0 + 60_000).await.unwrap_err();
+        assert_eq!(perr_text(&e), "nothing to retry");
+        assert_eq!(
+            w.refresh.calls.get(),
+            refreshes,
+            "refused before the refresh"
+        );
+    });
+}
