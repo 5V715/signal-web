@@ -20,7 +20,7 @@ const IV_LEN: usize = 16;
 const MAC_LEN: usize = 32;
 
 /// Largest plaintext `size` we accept.
-pub const MAX_ATTACHMENT_BYTES: u32 = 50 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: u32 = 100 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AttachmentError {

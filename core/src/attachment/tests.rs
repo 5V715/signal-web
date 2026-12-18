@@ -284,3 +284,9 @@ fn max_ciphertext_len_never_wraps() {
     // Guards against a wrapped (small) cap: must exceed the plaintext limit.
     assert!(max_ciphertext_len(MAX_ATTACHMENT_BYTES) > u64::from(MAX_ATTACHMENT_BYTES));
 }
+
+#[test]
+fn cap_is_100_mib() {
+    assert_eq!(MAX_ATTACHMENT_BYTES, 100 * 1024 * 1024);
+    assert!(max_ciphertext_len(MAX_ATTACHMENT_BYTES) > u64::from(MAX_ATTACHMENT_BYTES));
+}
