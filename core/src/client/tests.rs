@@ -34,9 +34,12 @@ const T0: u64 = 1_800_000_000_000;
 const OUR_DEVICE: u32 = 2;
 const PASS: &str = "correct horse";
 const CDN_HOST: &str = "cdn2.signal.org";
+/// cdn 0 (profile and group pictures).
+const CDN0_HOST: &str = "cdn.signal.org";
 /// Signal server time in `X-Signal-Timestamp` of transfer-archive answers.
 const SERVER_NOW: u64 = 1_800_000_123_456;
 
+mod pictures;
 mod vault;
 pub(crate) mod vaultkit;
 
@@ -114,6 +117,9 @@ struct World {
     uploaded: RefCell<Vec<u8>>,
     /// Upload requests (method and path), in order.
     upload_log: RefCell<Vec<String>>,
+    /// `GET /v1/profile/{aci}/…` answers by ACI service id: (status, body).
+    /// Unknown ACIs answer 404.
+    profiles: RefCell<HashMap<String, (u16, Value)>>,
 }
 
 impl World {
@@ -248,6 +254,17 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
     }
     let (status, out): (u16, Value) = match (verb.as_str(), path.as_str()) {
         ("PUT", "/v1/devices/link") => w.link_answer.borrow().clone().unwrap_or((500, json!({}))),
+        ("GET", p) if p.starts_with("/v1/profile/") => {
+            let aci = p["/v1/profile/".len()..]
+                .split('/')
+                .next()
+                .unwrap_or_default();
+            w.profiles
+                .borrow()
+                .get(aci)
+                .cloned()
+                .unwrap_or((404, json!({})))
+        }
         ("GET", p) if p.starts_with("/v2/keys?identity=") => {
             let which = &p["/v2/keys?identity=".len()..];
             let (c, pq) = w.counts.borrow().get(which).copied().unwrap_or((100, 100));
@@ -435,6 +452,8 @@ struct Factory {
     pki: Rc<Pki>,
     /// Certificate for [`CDN_HOST`].
     cdn_pki: Rc<Pki>,
+    /// Certificate for [`CDN0_HOST`].
+    cdn0_pki: Rc<Pki>,
     spawner: LocalSpawner,
 }
 
@@ -451,11 +470,16 @@ impl TransportFactory for Factory {
             return Err(CoreError::Network("relay refused".into()));
         }
         let (c, s) = pipe();
-        if host == CDN_HOST {
+        if host == CDN_HOST || host == CDN0_HOST {
             if let Some(hook) = &*self.world.cdn_open_hook.borrow() {
                 hook();
             }
-            let srv = FakeServer::new(&self.cdn_pki, s);
+            let pki = if host == CDN_HOST {
+                &self.cdn_pki
+            } else {
+                &self.cdn0_pki
+            };
+            let srv = FakeServer::new(pki, s);
             self.spawner
                 .spawn_local(cdn_server(self.world.clone(), srv))
                 .unwrap();
@@ -633,6 +657,7 @@ fn env() -> (LocalPool, Env) {
         clock: clock.clone(),
         pki: Rc::new(make_pki(CHAT_HOST)),
         cdn_pki: Rc::new(make_pki(CDN_HOST)),
+        cdn0_pki: Rc::new(make_pki(CDN0_HOST)),
         spawner: pool.spawner(),
     };
     let e = Env {
@@ -649,6 +674,7 @@ impl Env {
         Roots::Custom(vec![
             self.factory.pki.ca_der.clone(),
             self.factory.cdn_pki.ca_der.clone(),
+            self.factory.cdn0_pki.ca_der.clone(),
         ])
     }
 

@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Pictures through the client: `get_pictures`, the connection's picture
+//! worker (unauthenticated profile fetch, cdn 0 download) and lock.
+
+use super::*;
+use crate::model::ContactNames;
+use crate::pictures::{MAX_IDS, profile_tag, read_record};
+use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+
+const KEY: [u8; 32] = [0x31; 32];
+
+fn avatar_path(n: u8) -> String {
+    format!("profiles/{}==", ((b'A' + n) as char).to_string().repeat(22))
+}
+
+fn jpeg(n: u8) -> Vec<u8> {
+    let mut v = b"\xff\xd8\xff\xe0\0\x10JFIF".to_vec();
+    v.resize(200, n);
+    v
+}
+
+fn encrypt(plain: &[u8], key: &[u8; 32]) -> Vec<u8> {
+    let iv = [7u8; 12];
+    let mut buf = plain.to_vec();
+    let tag = Aes256Gcm::new_from_slice(key)
+        .unwrap()
+        .encrypt_in_place_detached(Nonce::from_slice(&iv), b"", &mut buf)
+        .unwrap();
+    let mut out = iv.to_vec();
+    out.extend_from_slice(&buf);
+    out.extend_from_slice(&tag);
+    out
+}
+
+/// A contact `n` with profile key [`KEY`] whose profile names
+/// [`avatar_path`] `n`, served (encrypted [`jpeg`] `n`) by cdn 0.
+fn contact_with_picture(pool: &mut LocalPool, e: &Env, client: &C, n: u8) -> String {
+    let aci = Aci::from_uuid_bytes([n; 16]).service_id_string();
+    let mut c = ContactNames::default();
+    c.profile_key = Some(KEY);
+    let store = client.store().unwrap();
+    pool.run_until(crate::receive::put_contact(&store, &aci, &c))
+        .unwrap();
+    pool.run_until(store.flush()).unwrap();
+    let path = avatar_path(n);
+    e.world
+        .profiles
+        .borrow_mut()
+        .insert(aci.clone(), (200, json!({ "avatar": path })));
+    e.world
+        .cdn
+        .borrow_mut()
+        .insert(format!("/{path}"), (200, encrypt(&jpeg(n), &KEY)));
+    aci
+}
+
+/// A running connection: its push channel, the events and whether it ended.
+type Connected = (
+    mpsc::UnboundedSender<WebSocketRequestMessage>,
+    Rc<RefCell<Vec<Value>>>,
+    Rc<Cell<bool>>,
+);
+
+/// Connect with a push channel and give the client Signal server time.
+fn connect(pool: &mut LocalPool, e: &Env, client: &C) -> Connected {
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *e.world.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let done = spawn_run(pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    (push_tx, events, done)
+}
+
+/// The renderer's request: `ids` become the view (queueing on).
+fn get(pool: &mut LocalPool, client: &C, ids: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
+    lookup(pool, client, ids, true)
+}
+
+/// The worker's answer to `pictureUpdated` (queueing off).
+fn serve(pool: &mut LocalPool, client: &C, ids: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
+    lookup(pool, client, ids, false)
+}
+
+fn lookup(
+    pool: &mut LocalPool,
+    client: &C,
+    ids: &[&str],
+    queue: bool,
+) -> Vec<(String, Option<Vec<u8>>)> {
+    let ids: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+    let out = pool.run_until(client.get_pictures(&ids, queue)).unwrap();
+    pool.run_until_stalled();
+    out.into_iter()
+        .map(|(id, b)| (id, b.map(|b| b.to_vec())))
+        .collect()
+}
+
+fn cdn0_opens(w: &World) -> usize {
+    w.opens.borrow().iter().filter(|o| o.0 == CDN0_HOST).count()
+}
+
+fn updated(events: &RefCell<Vec<Value>>) -> Vec<Value> {
+    events
+        .borrow()
+        .iter()
+        .filter(|v| v["type"] == "pictureUpdated")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn get_pictures_fetches_anonymously_stores_and_serves() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let a = contact_with_picture(&mut pool, &e, &client, 1);
+    let (_push, events, _done) = connect(&mut pool, &e, &client);
+    // Nothing stored yet: none now, the fetch runs in the background.
+    assert_eq!(get(&mut pool, &client, &[&a]), vec![(a.clone(), None)]);
+    assert_eq!(
+        updated(&events),
+        vec![json!({"type": "pictureUpdated", "convId": a})]
+    );
+    assert_eq!(
+        get(&mut pool, &client, &[&a]),
+        vec![(a.clone(), Some(jpeg(1)))]
+    );
+    // The profile fetch went out once, with only the access key header.
+    let fetches: Vec<Seen> = e
+        .world
+        .requests
+        .borrow()
+        .iter()
+        .filter(|r| r.1.starts_with("/v1/profile/"))
+        .cloned()
+        .collect();
+    assert_eq!(fetches.len(), 1);
+    assert!(fetches[0].1.starts_with(&format!("/v1/profile/{a}/")));
+    assert_eq!(fetches[0].2.len(), 1);
+    assert!(
+        fetches[0].2[0]
+            .to_ascii_lowercase()
+            .starts_with("unidentified-access-key:")
+    );
+    // On an unauthenticated socket: some chat upgrade had no credentials.
+    assert!(
+        e.world.heads.borrow().iter().any(|h| {
+            h.starts_with("GET /v1/websocket/ ") && header(h, "authorization").is_none()
+        })
+    );
+    // The blob came from cdn 0 at the avatar path.
+    assert_eq!(
+        *e.world.cdn_paths.borrow(),
+        vec![format!("/{}", avatar_path(1))]
+    );
+    assert_eq!(cdn0_opens(&e.world), 1);
+    // Stored in the vault under the profile key's tag, committed.
+    let store = client.store().unwrap();
+    let r = pool.run_until(read_record(&store, &a)).unwrap().unwrap();
+    assert_eq!(r.source_tag, profile_tag(&KEY));
+    assert_eq!(r.fetched_at_secs, SERVER_NOW / 1000);
+    pool.run_until(client.lock());
+    let reopened = reopen(&mut pool, &e);
+    let store = reopened.store().unwrap();
+    assert!(pool.run_until(read_record(&store, &a)).unwrap().is_some());
+}
+
+#[test]
+fn get_pictures_refuses_too_many_ids_and_locked_clients() {
+    {
+        let (mut pool, e) = env();
+        let unlinked = pool.run_until(e.create());
+        assert!(pool.run_until(unlinked.get_pictures(&[], true)).is_err());
+    }
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let ids = vec!["x".to_owned(); MAX_IDS + 1];
+    let err = pool.run_until(client.get_pictures(&ids, true)).unwrap_err();
+    assert_eq!(err.to_string(), "protocol error: pictures: too many ids");
+    assert!(
+        pool.run_until(client.get_pictures(&ids[..MAX_IDS], true))
+            .is_ok()
+    );
+    pool.run_until(client.lock());
+    assert!(pool.run_until(client.get_pictures(&[], true)).is_err());
+}
+
+#[test]
+fn lock_cancels_queue_and_writes_nothing() {
+    // Review Focus 4, through the client: a download in flight and another
+    // id queued when the lock comes.
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let a = contact_with_picture(&mut pool, &e, &client, 1);
+    let b = contact_with_picture(&mut pool, &e, &client, 2);
+    let (_push, events, done) = connect(&mut pool, &e, &client);
+    let gate = Rc::new(Gate::default());
+    *e.world.cdn_gate.borrow_mut() = Some(gate.clone());
+    get(&mut pool, &client, &[&a, &b]);
+    assert_eq!(cdn0_opens(&e.world), 1);
+    assert_eq!(client.inner.pictures.queued(), vec![b.clone()]);
+
+    pool.run_until(client.lock());
+    pool.run_until_stalled();
+    assert!(done.get());
+    assert!(client.inner.pictures.queued().is_empty());
+    // The download was dropped with its transport, before the gate opened.
+    assert_eq!(e.world.cdn_closed.get(), 1);
+    gate.release();
+    e.clock.advance(5_000);
+    pool.run_until_stalled();
+    assert!(updated(&events).is_empty());
+
+    let reopened = reopen(&mut pool, &e);
+    let store = reopened.store().unwrap();
+    assert!(pool.run_until(read_record(&store, &a)).unwrap().is_none());
+    assert!(pool.run_until(read_record(&store, &b)).unwrap().is_none());
+    assert!(reopened.inner.pictures.queued().is_empty());
+}
+
+#[test]
+fn lock_during_get_pictures_queues_nothing() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let a = contact_with_picture(&mut pool, &e, &client, 1);
+    // Hold the read of the picture record.
+    let key = client.store().unwrap().physical_key_for_test("picture", &a);
+    *e.backend.gate.watch.borrow_mut() = Some((key, 0));
+    let result = Rc::new(RefCell::new(None));
+    let (c2, a2, r2) = (client.clone(), a.clone(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.get_pictures(&[a2], true).await.map(|_| ()));
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get());
+    pool.run_until(client.lock());
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    assert!(result.borrow_mut().take().unwrap().is_err());
+    assert!(client.inner.pictures.queued().is_empty());
+}
+
+/// C1: the worker answers each `pictureUpdated` with a lookup of that one
+/// id; that lookup must not replace the in-view queue (the other rows
+/// still load).
+#[test]
+fn event_path_lookup_keeps_the_view_queue() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let a = contact_with_picture(&mut pool, &e, &client, 1);
+    let b = contact_with_picture(&mut pool, &e, &client, 2);
+    let (_push, events, _done) = connect(&mut pool, &e, &client);
+    // The renderer's view: both rows.
+    get(&mut pool, &client, &[&a, &b]);
+    assert_eq!(
+        updated(&events),
+        vec![json!({"type": "pictureUpdated", "convId": a})]
+    );
+    // The worker's answer to that event: a lookup of `a` alone.
+    assert_eq!(
+        serve(&mut pool, &client, &[&a]),
+        vec![(a.clone(), Some(jpeg(1)))]
+    );
+    assert_eq!(client.inner.pictures.queued(), vec![b.clone()]);
+    e.clock.advance(5_000);
+    pool.run_until_stalled();
+    assert_eq!(
+        updated(&events),
+        vec![
+            json!({"type": "pictureUpdated", "convId": a}),
+            json!({"type": "pictureUpdated", "convId": b}),
+        ]
+    );
+    let store = client.store().unwrap();
+    assert!(pool.run_until(read_record(&store, &b)).unwrap().is_some());
+}
+
+/// M3: an empty view (the renderer's list went empty) clears the view set
+/// and the queue.
+#[test]
+fn empty_view_clears_view_and_queue() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let a = contact_with_picture(&mut pool, &e, &client, 1);
+    let b = contact_with_picture(&mut pool, &e, &client, 2);
+    let (_push, events, _done) = connect(&mut pool, &e, &client);
+    get(&mut pool, &client, &[&a, &b]);
+    assert_eq!(client.inner.pictures.queued(), vec![b.clone()]);
+    assert_eq!(client.inner.pictures.view(), vec![a.clone(), b.clone()]);
+    // Serving only leaves both alone.
+    assert!(serve(&mut pool, &client, &[]).is_empty());
+    assert_eq!(client.inner.pictures.queued(), vec![b.clone()]);
+    assert!(get(&mut pool, &client, &[]).is_empty());
+    assert!(client.inner.pictures.queued().is_empty());
+    assert!(client.inner.pictures.view().is_empty());
+    e.clock.advance(5_000);
+    pool.run_until_stalled();
+    assert_eq!(
+        updated(&events),
+        vec![json!({"type": "pictureUpdated", "convId": a})]
+    );
+}
+
+fn profile_fetches(w: &World) -> usize {
+    w.requests
+        .borrow()
+        .iter()
+        .filter(|r| r.1.starts_with("/v1/profile/"))
+        .count()
+}
+
+/// M4: an unchanged view is looked at again every 10 minutes (by the local
+/// clock): an id whose last attempt failed transiently is retried, and a
+/// picture that became stale (24 h) is fetched again, still rate-limited.
+#[test]
+fn unchanged_view_is_revisited_every_ten_minutes() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let a = contact_with_picture(&mut pool, &e, &client, 1);
+    // The profile fetch fails transiently first (500: nothing stored).
+    let ok = e.world.profiles.borrow_mut().remove(&a).unwrap();
+    e.world
+        .profiles
+        .borrow_mut()
+        .insert(a.clone(), (500, json!({})));
+    let (push, events, _done) = connect(&mut pool, &e, &client);
+    assert_eq!(get(&mut pool, &client, &[&a]), vec![(a.clone(), None)]);
+    assert_eq!(profile_fetches(&e.world), 1);
+    let store = client.store().unwrap();
+    assert!(pool.run_until(read_record(&store, &a)).unwrap().is_none());
+    e.world.profiles.borrow_mut().insert(a.clone(), ok);
+    // Not before 10 minutes.
+    e.clock.advance(9 * 60_000);
+    push_timestamp(&push, SERVER_NOW + 9 * 60_000);
+    pool.run_until_stalled();
+    assert_eq!(profile_fetches(&e.world), 1);
+    e.clock.advance(60_000);
+    push_timestamp(&push, SERVER_NOW + 10 * 60_000);
+    pool.run_until_stalled();
+    assert_eq!(profile_fetches(&e.world), 2, "retried");
+    assert_eq!(
+        updated(&events),
+        vec![json!({"type": "pictureUpdated", "convId": a})]
+    );
+    // Fresh: the next looks fetch nothing.
+    e.clock.advance(10 * 60_000);
+    push_timestamp(&push, SERVER_NOW + 20 * 60_000);
+    pool.run_until_stalled();
+    assert_eq!(profile_fetches(&e.world), 2);
+    // 24 h later by server time: stale, fetched again at the next look.
+    let later = SERVER_NOW + 20 * 60_000 + 86_400_000;
+    push_timestamp(&push, later);
+    pool.run_until_stalled();
+    assert_eq!(profile_fetches(&e.world), 2);
+    e.clock.advance(10 * 60_000);
+    push_timestamp(&push, later + 10 * 60_000);
+    pool.run_until_stalled();
+    assert_eq!(profile_fetches(&e.world), 3, "refreshed");
+}
+
+/// I2 (c) with M4: a new profile key in a message reports the picture (the
+/// old one goes) and the view is looked at again at once, so the new
+/// profile's picture is fetched without a new view.
+#[test]
+fn new_profile_key_in_a_message_refetches_the_picture() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let alice = pool.run_until(Alice::new());
+    let a = alice.aci.service_id_string();
+    let mut c = ContactNames::default();
+    c.profile_key = Some(KEY);
+    let store = client.store().unwrap();
+    pool.run_until(crate::receive::put_contact(&store, &a, &c))
+        .unwrap();
+    pool.run_until(store.flush()).unwrap();
+    let path = avatar_path(1);
+    w.profiles
+        .borrow_mut()
+        .insert(a.clone(), (200, json!({ "avatar": path })));
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/{path}"), (200, encrypt(&jpeg(1), &KEY)));
+    let (push, events, _done) = connect(&mut pool, &e, &client);
+    get(&mut pool, &client, &[&a]);
+    assert_eq!(
+        get(&mut pool, &client, &[&a]),
+        vec![(a.clone(), Some(jpeg(1)))]
+    );
+    assert_eq!(profile_fetches(&w), 1);
+    // Alice's messages carry her new profile key ([3; 32]); her profile
+    // under it has another picture.
+    let new_key = [3u8; 32];
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/{path}"), (200, encrypt(&jpeg(2), &new_key)));
+    let body = pool.run_until(alice.message_to(&w, &phone, "new key", T0 + 10));
+    push.unbounded_send(WebSocketRequestMessage {
+        verb: Some("PUT".into()),
+        path: Some("/api/v1/message".into()),
+        body: Some(body),
+        headers: vec![format!("X-Signal-Timestamp:{}", SERVER_NOW + 1_000)],
+        id: Some(77),
+    })
+    .unwrap();
+    pool.run_until_stalled();
+    assert_eq!(
+        updated(&events).len(),
+        2,
+        "the key change is reported: the old picture goes"
+    );
+    assert_eq!(serve(&mut pool, &client, &[&a]), vec![(a.clone(), None)]);
+    e.clock.advance(1_000);
+    push_timestamp(&push, SERVER_NOW + 2_000);
+    pool.run_until_stalled();
+    assert_eq!(profile_fetches(&w), 2, "fetched again without a new view");
+    assert_eq!(updated(&events).len(), 3);
+    assert_eq!(
+        serve(&mut pool, &client, &[&a]),
+        vec![(a.clone(), Some(jpeg(2)))]
+    );
+}
+
+/// N1: an older view request that finishes after a newer one never
+/// overwrites the newer view and queue (the worker runs commands
+/// concurrently; a vault read can outlast the shell's pacing).
+#[test]
+fn an_older_view_finishing_last_does_not_undo_a_newer_one() {
+    for newer_is_empty in [false, true] {
+        let (mut pool, e) = env();
+        let (client, _phone) = pool.run_until(link(&e));
+        let a = contact_with_picture(&mut pool, &e, &client, 1);
+        let b = contact_with_picture(&mut pool, &e, &client, 2);
+        // Hold the read of a's picture record (the older request).
+        let key = client.store().unwrap().physical_key_for_test("picture", &a);
+        *e.backend.gate.watch.borrow_mut() = Some((key, 0));
+        let result = Rc::new(RefCell::new(None));
+        let (c2, a2, r2) = (client.clone(), a.clone(), result.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                *r2.borrow_mut() = Some(c2.get_pictures(&[a2], true).await.map(|_| ()));
+            })
+            .unwrap();
+        pool.run_until_stalled();
+        assert!(e.backend.gate.held.get());
+        // The newer request completes first.
+        let newer: Vec<&str> = if newer_is_empty { vec![] } else { vec![&b] };
+        get(&mut pool, &client, &newer);
+        let want: Vec<String> = newer.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(client.inner.pictures.view(), want);
+        assert_eq!(client.inner.pictures.queued(), want);
+        e.backend.gate.release();
+        pool.run_until_stalled();
+        // The older one still serves its caller, but changes nothing.
+        assert!(result.borrow_mut().take().unwrap().is_ok());
+        assert_eq!(
+            client.inner.pictures.view(),
+            want,
+            "empty: {newer_is_empty}"
+        );
+        assert_eq!(
+            client.inner.pictures.queued(),
+            want,
+            "empty: {newer_is_empty}"
+        );
+    }
+}
+
+/// N2: a group-avatar `PictureUpdated` from the group refresher (through
+/// its env) asks for the view to be looked at again; other events do not.
+#[test]
+fn group_env_picture_event_bumps_the_revisit() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let group_env = ClientGroupEnv::shared(&client.inner);
+    let before = client.inner.pictures.revisit_count();
+    group_env.emit(&Event::KeepCapReached);
+    assert_eq!(client.inner.pictures.revisit_count(), before);
+    group_env.emit(&Event::PictureUpdated {
+        conv_id: "g:x".into(),
+    });
+    assert_eq!(client.inner.pictures.revisit_count(), before + 1);
+}

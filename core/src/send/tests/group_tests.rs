@@ -314,6 +314,7 @@ impl World {
             endorsements: Some(endorse(&self.zk, self.master_key, &members, self.us.aci)),
             fetched_at_secs: NOW_S,
             timer_revision: 3,
+            avatar_path: None,
         }
     }
 
@@ -1654,6 +1655,7 @@ fn server_state(w: &World, revision: u32, others: &[Aci]) -> crate::groups::stat
             .collect(),
         our_status: s.our_status,
         endorsements: s.endorsements,
+        avatar_path: None,
     }
 }
 

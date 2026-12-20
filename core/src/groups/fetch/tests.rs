@@ -643,3 +643,81 @@ fn too_many_members_rejects_before_decryption() {
     g.members_banned = (0..n).map(|_| proto::MemberBanned::default()).collect();
     expect_cap(g);
 }
+
+/// A group avatar path in the server's format (§2.8.2).
+const AVATAR: &str = "groups/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/BBBBBBBBBBBBBBBBBBBBBB";
+
+#[test]
+fn fetched_state_keeps_valid_avatar_path() {
+    let tg = TestGroup::new();
+    let me = random_aci();
+    let mut group = tg.group(&[(me, false)]);
+    group.avatar_url = AVATAR.into();
+    let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+    assert_eq!(st.avatar_path.as_deref(), Some(AVATAR));
+    // Debug redacts it.
+    let dbg = format!("{st:?} {st:#?}");
+    assert!(!dbg.contains("groups/"), "{dbg}");
+    assert!(dbg.contains("avatar_path: Some(\"<redacted>\")"), "{dbg}");
+    // Empty (no avatar) or malformed: none, and the state still decodes.
+    for bad in [
+        "",
+        "profiles/AAAAAAAAAAAAAAAAAAAAAA",
+        "groups/AAAA/BBBB",
+        "https://cdn.signal.org/groups/x",
+        &format!("/{AVATAR}"),
+        &format!("{AVATAR}/../x"),
+        &format!("{AVATAR}?x"),
+    ] {
+        let mut group = tg.group(&[(me, false)]);
+        group.avatar_url = bad.to_string();
+        let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+        assert_eq!(st.avatar_path, None, "{bad:?}");
+        assert_eq!(st.title.as_deref(), Some("Team"));
+    }
+}
+
+#[test]
+fn decrypt_group_avatar_vectors() {
+    use crate::groups::state::decrypt_group_avatar;
+    use crate::profile::MAX_PICTURE_BYTES;
+    let tg = TestGroup::new();
+    let other = TestGroup::new();
+    let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3];
+    let blob = tg.blob(proto::group_attribute_blob::Content::Avatar(png.to_vec()));
+    // The avatar variant: its bytes.
+    let got = decrypt_group_avatar(&blob, &tg.secret).expect("avatar");
+    assert_eq!(&got[..], &png[..]);
+    // Another variant: none.
+    let title = tg.blob(proto::group_attribute_blob::Content::Title("Team".into()));
+    assert!(decrypt_group_avatar(&title, &tg.secret).is_none());
+    // Other group's params, junk, a flipped byte, empty: none.
+    assert!(decrypt_group_avatar(&blob, &other.secret).is_none());
+    assert!(decrypt_group_avatar(b"<html>error</html>", &tg.secret).is_none());
+    // A flipped ciphertext or nonce byte. (The last byte is zkgroup's
+    // reserved byte, outside the AEAD: zkgroup ignores it, as for titles.)
+    for i in [0, blob.len() - 2] {
+        let mut flipped = blob.clone();
+        flipped[i] ^= 1;
+        assert!(decrypt_group_avatar(&flipped, &tg.secret).is_none(), "{i}");
+    }
+    assert!(decrypt_group_avatar(&[], &tg.secret).is_none());
+    // An empty avatar: none.
+    let empty = tg.blob(proto::group_attribute_blob::Content::Avatar(Vec::new()));
+    assert!(decrypt_group_avatar(&empty, &tg.secret).is_none());
+    // Exactly the cap: kept; one byte over: none.
+    let at = tg.blob(proto::group_attribute_blob::Content::Avatar(vec![
+        7;
+        MAX_PICTURE_BYTES
+    ]));
+    assert_eq!(
+        decrypt_group_avatar(&at, &tg.secret).map(|p| p.len()),
+        Some(MAX_PICTURE_BYTES)
+    );
+    let over = tg.blob(proto::group_attribute_blob::Content::Avatar(vec![
+        7;
+        MAX_PICTURE_BYTES
+            + 1
+    ]));
+    assert!(decrypt_group_avatar(&over, &tg.secret).is_none());
+}

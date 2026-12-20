@@ -83,7 +83,8 @@ test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
     rows[0].dispatchEvent(new r.window.Event("click")); // newest first: c29
     await tick();
     // Opening an unread conversation also marks it read.
-    assert.deepEqual(r.actions.slice(-2), [{ t: "openConversation", id: "c29" }, { t: "markRead", convId: "c29" }]);
+    // (The pictures request for the rows follows; it is checked in render.test.mjs.)
+    assert.deepEqual(r.actions.filter((a) => a.t !== "pictures").slice(-2), [{ t: "openConversation", id: "c29" }, { t: "markRead", convId: "c29" }]);
     send({ t: "messages", convId: "c29", append: true,
       items: XSS_PAYLOADS.map((p, i) => ({ id: `m${i}`, convId: "c29", sender: "a", ts: i, body: p, outgoing: i % 2 === 0, status: "sent", attachments: [] })) });
     send({ t: "messages", convId: "c29", append: true, items: [{ id: "bad", convId: "c29" }] }); // invalid: dropped

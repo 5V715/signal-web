@@ -166,6 +166,17 @@ export class Client {
    */
   refreshGroup(convId: string): Promise<string>;
   /**
+   * The stored pictures of conversations `ids` (at most 50; the first is the open chat, then
+   * the list rows in order), each id once: `bytes` a fresh copy of a JPEG, PNG or WebP, or
+   * null (show the initial). Missing and stale pictures are fetched in the background while
+   * connected (rate-limited); a changed one is reported as the event
+   * `{"type":"pictureUpdated","convId"}`. `queue`: true for the renderer's view (it becomes
+   * the remembered view set and replaces the fetch queue; an empty list clears both), false to
+   * only serve (the answer to pictureUpdated: view and queue stay). Rejects with a fixed
+   * message only (no ids, paths or keys).
+   */
+  getPictures(ids: string[], queue: boolean): Promise<Array<{ convId: string; bytes: Uint8Array | null }>>;
+  /**
    * The media picker's table, as JSON: `{"status":"waitingForServerTime"}` (no fresh Signal
    * server time yet; ask again once connected) or `{"status":"ready","days":[{"daysBack",
    * "count","bytes"}],"remainingCapBytes","maxDays","damaged"}` (one entry per day, daysBack

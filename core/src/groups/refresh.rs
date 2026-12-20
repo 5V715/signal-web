@@ -59,18 +59,23 @@
 //! `timer_revision`, or on the first fetch; never from a `NotMember` state,
 //! which carries no timer; `timer_revision` advances only when the group
 //! conversation exists, so a conversation that appears later still gets
-//! the timer), then the group record is written as `V2` with
-//! the state (members, title, timer, endorsements, `fetched_at` = the
-//! server time of the fetch) and the archive title kept. The timer goes
+//! the timer), then the group record is written as `V3` with
+//! the state (members, title, timer, endorsements, avatar path,
+//! `fetched_at` = the server time of the fetch) and the archive title
+//! kept. The timer goes
 //! first so that an interrupted refresh at worst applies it again later.
-//! One commit under the gate makes both durable; after it the conversation
-//! is reported as `ConversationUpdated` (title, timer).
+//! An avatar path that changed (or went) also deletes the group's stored
+//! picture ([`crate::pictures::forget`]). One commit under the gate makes
+//! all of it durable; after it the conversation is reported as
+//! `ConversationUpdated` (title, timer), and `PictureUpdated` if a picture
+//! was deleted.
 //!
 //! A failed credential or fetch stores nothing: the previous state stays.
 //! A `NotMember` answer (403) is stored like any state (no members, no
-//! endorsements), keeping the last known revision and server title, so the
-//! chat stays readable and recognisable; later `Opened` refreshes follow
-//! the 24 h rule, a higher `RevisionSeen` still fetches (once).
+//! endorsements), keeping the last known revision, server title and avatar
+//! path, so the chat stays readable and recognisable; later `Opened`
+//! refreshes follow the 24 h rule, a higher `RevisionSeen` still fetches
+//! (once).
 //!
 //! Errors are fixed strings (no ids, titles or keys).
 
@@ -245,6 +250,7 @@ fn stored(state: GroupState, fetched_at_secs: u64, timer_revision: u32) -> Store
         endorsements: state.endorsements,
         fetched_at_secs,
         timer_revision,
+        avatar_path: state.avatar_path,
     }
 }
 
@@ -438,7 +444,7 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
             .await?;
 
         let gate = self.receiver.commit_gate().lock().await;
-        {
+        let picture_dropped = {
             let _p = self.receiver.persist_lock().lock().await;
             if self.receiver.is_wiped() {
                 return Err(wiped_err());
@@ -451,12 +457,13 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
                 && previous.is_none_or(|p| fetched.revision > p.timer_revision);
             let mut timer_revision = previous.map_or(0, |p| p.timer_revision);
             let title = current.as_ref().and_then(|g| g.title.clone());
-            // NotMember carries nothing: the last known revision and server
-            // title stay, so the chat stays recognisable and only a newer
-            // revision fetches again.
+            // NotMember carries nothing: the last known revision, server
+            // title and avatar path stay, so the chat stays recognisable
+            // and only a newer revision fetches again.
             let kept = previous
                 .filter(|_| fetched.our_status == MembershipStatus::NotMember)
-                .map(|p| (p.revision, p.server_title.clone()));
+                .map(|p| (p.revision, p.server_title.clone(), p.avatar_path.clone()));
+            let previous_avatar = previous.and_then(|p| p.avatar_path.clone());
             drop(current);
             // Marked applied only when it was (the conversation exists);
             // otherwise the next fetch tries again.
@@ -464,19 +471,30 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
                 timer_revision = fetched.revision;
             }
             let mut state = stored(fetched, now_secs, timer_revision);
-            if let Some((revision, server_title)) = kept {
+            if let Some((revision, server_title, avatar_path)) = kept {
                 state.revision = revision;
                 state.server_title = server_title;
+                state.avatar_path = avatar_path;
             }
+            // A removed or changed avatar drops the stored picture in the
+            // same commit (a new one is fetched when next in view).
+            let picture_dropped = previous_avatar != state.avatar_path
+                && crate::pictures::forget(&self.store, conv_id).await?;
             let record = GroupInfo {
                 title,
                 master_key: *master_key,
                 state: Some(state),
             };
             put_group(&self.store, &record).await?;
-        }
+            picture_dropped
+        };
         self.receiver.commit_held(&gate).await?;
         drop(gate);
+        if picture_dropped {
+            self.env.emit(&Event::PictureUpdated {
+                conv_id: conv_id.to_owned(),
+            });
+        }
 
         // Display only: a failed read skips the event (counted), not the
         // refresh.

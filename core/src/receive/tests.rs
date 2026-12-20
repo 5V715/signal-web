@@ -2268,7 +2268,7 @@ fn bad_name_records_fall_back_and_never_block() {
             state: None,
         };
         let mut gtag2 = crate::model::encode_group(&g).unwrap().to_vec();
-        gtag2[0] = 3;
+        gtag2[0] = 4;
         let bad: [(Vec<u8>, Vec<u8>); 2] = [(vec![0xff; 40], vec![0xff; 40]), (tag2, gtag2)];
         for (i, (contact, group)) in bad.into_iter().enumerate() {
             us.store
@@ -3679,4 +3679,57 @@ fn profile_key_is_taken_into_zeroizing() {
         "no plain copy left in the message"
     );
     assert!(take_profile_key(&mut dm).is_none());
+}
+
+#[test]
+fn changed_profile_key_reports_the_picture() {
+    // I2 (c): a contact with a stored picture sends a new profile key: the
+    // picture made from the old key is no longer served, so the UI is told
+    // (it drops the shown image until the new one is fetched).
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let picture_events = |ev: &[Event]| {
+            ev.iter()
+                .filter(|e| matches!(e, Event::PictureUpdated { conv_id } if *conv_id == a.aci()))
+                .count()
+        };
+        // No picture record yet: a first key reports nothing.
+        let c = with_profile_key(text("hi", T0), &[7; 32]);
+        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        assert_eq!(picture_events(&ev), 0);
+        let mut jpeg = b"\xff\xd8\xff\xe0\0\x10JFIF".to_vec();
+        jpeg.resize(100, 1);
+        let record = crate::pictures::PictureRecord {
+            source_tag: crate::pictures::profile_tag(&[7; 32]),
+            fetched_at_secs: 1_000,
+            bytes: Some(zeroize::Zeroizing::new(jpeg)),
+        };
+        crate::pictures::store_record(&us.store, &a.aci(), &record, 1_000)
+            .await
+            .unwrap();
+        // The same key again: nothing changed.
+        let c = with_profile_key(text("again", T0 + 1), &[7; 32]);
+        let ev = rx
+            .handle(&send(&a, &us, &c, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(picture_events(&ev), 0);
+        // A new key, also on a profile-key-only message (no body).
+        let c = with_profile_key(data(None, T0 + 2, vec![]), &[8; 32]);
+        let ev = rx
+            .handle(&send(&a, &us, &c, T0 + 2).await, T0 + 2)
+            .await
+            .unwrap();
+        assert_eq!(picture_events(&ev), 1);
+        let c = with_profile_key(text("new", T0 + 3), &[9; 32]);
+        let ev = rx
+            .handle(&send(&a, &us, &c, T0 + 3).await, T0 + 3)
+            .await
+            .unwrap();
+        assert_eq!(picture_events(&ev), 1);
+        assert_eq!(added(&ev).len(), 1, "the message is still stored");
+    });
 }

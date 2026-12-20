@@ -22,6 +22,10 @@
 //! hang a download: no bytes for [`IDLE_TIMEOUT_MS`] or a total time over
 //! [`attachment_deadline_ms`] is a [`CoreError::Network`].
 //!
+//! Profile and group pictures ([`download_cdn0`], signal-facts §2.8.5)
+//! always go to cdn 0 (`cdn.signal.org`); their path must be an avatar path
+//! in an exact server format ([`crate::profile::valid_avatar_path`]).
+//!
 //! History archives ([`download_archive`]) may be larger than any attachment
 //! (up to [`crate::backup::MAX_ARCHIVE_BYTES`]): their 200 body is parsed
 //! with [`ResponseParser::for_large_body`] (the declared length is reserved
@@ -260,6 +264,75 @@ pub(crate) async fn download_with_roots<F: TransportFactory, C: Clock>(
             host,
             path: &path,
             cdn_number: r.cdn_number,
+            archive: false,
+        },
+        max_bytes,
+        roots,
+        attachment_deadline_ms(max_bytes),
+        &|_| {},
+    )
+    .await
+}
+
+/// Path of a picture blob on cdn 0: `/` + an avatar path in one of the
+/// exact server formats ([`crate::profile::valid_avatar_path`], `profiles/`
+/// or `groups/`), else a fixed error that names no path. Callers validate
+/// first; this check keeps a free-form path from ever reaching the CDN.
+fn cdn0_picture_path(path: &str) -> Result<String, CoreError> {
+    if crate::profile::valid_avatar_path(path, "profiles/")
+        || crate::profile::valid_avatar_path(path, "groups/")
+    {
+        Ok(format!("/{path}"))
+    } else {
+        Err(CoreError::Protocol("picture: malformed avatar path".into()))
+    }
+}
+
+/// Download a profile or group avatar blob from cdn 0 (`cdn.signal.org`,
+/// no auth, Signal roots only, a fresh transport; signal-facts §2.8.5).
+/// `path` is the avatar path (`profiles/…` or `groups/…/…`, without a
+/// leading slash). The 200 body is capped by `max_bytes`
+/// ([`crate::profile::MAX_PICTURE_BLOB`]); 403 (cdn 0's "missing", D3),
+/// 404 and 410 are [`Download::Gone`]. Deadline: [`attachment_deadline_ms`].
+pub async fn download_cdn0<F: TransportFactory, C: Clock>(
+    factory: &F,
+    clock: &C,
+    path: &str,
+    max_bytes: u64,
+) -> Result<Download, CoreError> {
+    let path = cdn0_picture_path(path)?;
+    let host = CDN_HOSTS[0];
+    let roots = roots_for_host(host).ok_or_else(|| net("refusing unknown host"))?;
+    download_cdn0_inner(factory, clock, &path, max_bytes, roots).await
+}
+
+/// Like [`download_cdn0`] with test roots. Path rules are the same.
+#[cfg(test)]
+pub(crate) async fn download_cdn0_with_roots<F: TransportFactory, C: Clock>(
+    factory: &F,
+    clock: &C,
+    path: &str,
+    max_bytes: u64,
+    roots: Roots,
+) -> Result<Download, CoreError> {
+    let path = cdn0_picture_path(path)?;
+    download_cdn0_inner(factory, clock, &path, max_bytes, roots).await
+}
+
+async fn download_cdn0_inner<F: TransportFactory, C: Clock>(
+    factory: &F,
+    clock: &C,
+    path: &str,
+    max_bytes: u64,
+    roots: Roots,
+) -> Result<Download, CoreError> {
+    download_timed(
+        factory,
+        clock,
+        Target {
+            host: CDN_HOSTS[0],
+            path,
+            cdn_number: 0,
             archive: false,
         },
         max_bytes,

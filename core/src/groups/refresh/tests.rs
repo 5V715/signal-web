@@ -193,6 +193,7 @@ fn fetched(revision: u32, timer: Option<u32>) -> GroupState {
             expiration_secs: FETCHED + 3 * 86_400,
             per_member: vec![(other, Zeroizing::new(vec![7; 33]))],
         }),
+        avatar_path: None,
     }
 }
 
@@ -1035,5 +1036,151 @@ fn before_send_refreshes_state_older_than_5_minutes() {
             RefreshOutcome::Fetched
         );
         assert_eq!(fetches(&f), 1);
+    });
+}
+
+#[test]
+fn refresh_stores_fetched_avatar_path() {
+    const AVATAR: &str =
+        "groups/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/BBBBBBBBBBBBBBBBBBBBBB";
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        assert_eq!(f.stored().await.avatar_path, None);
+        // A fetch with an avatar stores its path.
+        f.at(FETCHED + STALE_AFTER_SECS);
+        let mut with = fetched(9, None);
+        with.avatar_path = Some(AVATAR.into());
+        f.answer(Ok(with));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(f.stored().await.avatar_path.as_deref(), Some(AVATAR));
+        // Not a member (403 carries nothing): the last path stays, like
+        // the server title.
+        f.at(FETCHED + 2 * STALE_AFTER_SECS);
+        f.answer(Ok(GroupState::default()));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(f.stored().await.avatar_path.as_deref(), Some(AVATAR));
+        // A member state without an avatar: the avatar was removed.
+        f.answer(Ok(fetched(10, None)));
+        f.refresh(RefreshReason::RevisionSeen(10)).await.unwrap();
+        assert_eq!(f.stored().await.avatar_path, None);
+    });
+}
+
+/// Review Focus 5: a refresh that removes or changes the group's avatar
+/// deletes the stored picture (committed with the state) and reports
+/// `PictureUpdated`; an unchanged path leaves it alone.
+#[test]
+fn group_avatar_removed_drops_picture() {
+    use crate::pictures::{PictureRecord, group_tag, read_record, store_record};
+    const AVATAR: &str =
+        "groups/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/BBBBBBBBBBBBBBBBBBBBBB";
+    const OTHER: &str = "groups/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/CCCCCCCCCCCCCCCCCCCCCC";
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDRpicture".to_vec();
+    let updated = |f: &Fixture| {
+        f.env
+            .events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, Event::PictureUpdated { conv_id } if *conv_id == f.gid))
+            .count()
+    };
+    block_on(async {
+        let mut s = state();
+        s.avatar_path = Some(AVATAR.into());
+        let f = fixture(Some(s)).await;
+        let picture = |path: &str| PictureRecord {
+            source_tag: group_tag(path),
+            fetched_at_secs: FETCHED,
+            bytes: Some(Zeroizing::new(png.clone())),
+        };
+        store_record(&f.store, &f.gid, &picture(AVATAR), FETCHED)
+            .await
+            .unwrap();
+        // The same path again: the picture stays, no event.
+        f.at(FETCHED + STALE_AFTER_SECS);
+        let mut same = fetched(8, None);
+        same.avatar_path = Some(AVATAR.into());
+        f.answer(Ok(same));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert!(read_record(&f.store, &f.gid).await.unwrap().is_some());
+        assert_eq!(updated(&f), 0);
+        // Another path: dropped (refetched when next in view).
+        let mut other = fetched(9, None);
+        other.avatar_path = Some(OTHER.into());
+        f.answer(Ok(other));
+        f.refresh(RefreshReason::RevisionSeen(9)).await.unwrap();
+        assert!(read_record(&f.store, &f.gid).await.unwrap().is_none());
+        assert_eq!(updated(&f), 1);
+        // The avatar removed: dropped, committed with the state.
+        store_record(&f.store, &f.gid, &picture(OTHER), FETCHED)
+            .await
+            .unwrap();
+        f.answer(Ok(fetched(10, None)));
+        f.refresh(RefreshReason::RevisionSeen(10)).await.unwrap();
+        assert_eq!(f.stored().await.avatar_path, None);
+        let reopened = EncryptedStore::unlock(f.store.backend_for_test(), "pw")
+            .await
+            .unwrap();
+        assert!(read_record(&reopened, &f.gid).await.unwrap().is_none());
+        assert_eq!(updated(&f), 2);
+        // No picture stored and the path changes again: no event.
+        let mut back = fetched(11, None);
+        back.avatar_path = Some(AVATAR.into());
+        f.answer(Ok(back));
+        f.refresh(RefreshReason::RevisionSeen(11)).await.unwrap();
+        assert_eq!(updated(&f), 2);
+    });
+}
+
+#[test]
+fn stored_invalid_avatar_path_still_loads_and_refreshes() {
+    const AVATAR: &str =
+        "groups/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/BBBBBBBBBBBBBBBBBBBBBB";
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        // A stored V3 record whose path is not in the server's format
+        // (damaged, or written by a build with another rule).
+        let forged = crate::testutil::group_record_with_path(KEY, state(), "groups/../x");
+        f.store
+            .put_encoded(NS_GROUP, &f.gid, &forged)
+            .await
+            .unwrap();
+        f.store.flush().await.unwrap();
+        // Loads (as sending does): the state is there, the path is none.
+        let g = get_group(&f.store, &f.gid).await.unwrap().unwrap();
+        let s = g.state.clone().unwrap();
+        assert_eq!(s.avatar_path, None);
+        assert_eq!(s.members, state().members);
+        assert!(!matches!(
+            crate::model::send_state(Some(&s)),
+            crate::model::SendState::Loading
+        ));
+        // Refresh reads it: fresh, no fetch.
+        f.at(FETCHED + 60);
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fresh
+        );
+        assert_eq!(f.env.fetches.get(), 0);
+        // Stale: fetches and rewrites the record with the fetched path.
+        f.at(FETCHED + STALE_AFTER_SECS);
+        let mut with = fetched(9, None);
+        with.avatar_path = Some(AVATAR.into());
+        f.answer(Ok(with));
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(f.stored().await.avatar_path.as_deref(), Some(AVATAR));
+        let raw = f
+            .store
+            .get_with(NS_GROUP, &f.gid, |b| Ok(b.to_vec()))
+            .await
+            .unwrap()
+            .unwrap();
+        // Rewritten: the stored bytes are the current V3 encoding.
+        let current = crate::model::encode_group(&f.group().await).unwrap();
+        assert_eq!(raw, current.to_vec());
+        assert_eq!(raw[0], 3);
     });
 }

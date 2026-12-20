@@ -30,7 +30,7 @@
 //! | [`MessageRecord`] (`msg/<conv id>`) | `V4`: the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error) | `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
-//! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V2`: + `state` ([`StoredGroupState`], the fetched group state, or none) | `V1` (`state: None`: a group without fetched state) |
+//! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
@@ -873,12 +873,21 @@ mod persist {
         uuid::Uuid::from(*aci).into_bytes()
     }
 
-    /// `V2` group layout (written). Field order = [`GroupV2In`].
+    /// `V3` group layout (written). Field order = [`GroupV3In`].
     #[derive(Serialize)]
-    pub struct GroupV2<'a> {
+    pub struct GroupV3<'a> {
         title: Option<&'a str>,
         master_key: &'a [u8; 32],
-        state: Option<StateV1<'a>>,
+        state: Option<StateV2<'a>>,
+    }
+
+    /// `V3` state: the `V1` state fields, then the avatar path (postcard
+    /// adds no framing for a nested struct: the layout is the flat field
+    /// list).
+    #[derive(Serialize)]
+    struct StateV2<'a> {
+        base: StateV1<'a>,
+        avatar_path: Option<&'a str>,
     }
 
     #[derive(Serialize)]
@@ -901,33 +910,36 @@ mod persist {
         per_member: Vec<([u8; 16], &'a [u8])>,
     }
 
-    impl<'a> From<&'a GroupInfo> for GroupV2<'a> {
+    impl<'a> From<&'a GroupInfo> for GroupV3<'a> {
         fn from(g: &'a GroupInfo) -> Self {
             Self {
                 title: g.title.as_deref(),
                 master_key: &g.master_key,
-                state: g.state.as_ref().map(|s| StateV1 {
-                    revision: s.revision,
-                    server_title: s.server_title.as_deref(),
-                    timer_secs: s.timer_secs,
-                    announcements_only: s.announcements_only,
-                    terminated: s.terminated,
-                    members: s
-                        .members
-                        .iter()
-                        .map(|(a, admin)| (aci_bytes(a), *admin))
-                        .collect(),
-                    our_status: s.our_status.into(),
-                    endorsements: s.endorsements.as_ref().map(|e| EndorsementsV1 {
-                        expiration_secs: e.expiration_secs,
-                        per_member: e
-                            .per_member
+                state: g.state.as_ref().map(|s| StateV2 {
+                    base: StateV1 {
+                        revision: s.revision,
+                        server_title: s.server_title.as_deref(),
+                        timer_secs: s.timer_secs,
+                        announcements_only: s.announcements_only,
+                        terminated: s.terminated,
+                        members: s
+                            .members
                             .iter()
-                            .map(|(a, b)| (aci_bytes(a), &b[..]))
+                            .map(|(a, admin)| (aci_bytes(a), *admin))
                             .collect(),
-                    }),
-                    fetched_at_secs: s.fetched_at_secs,
-                    timer_revision: s.timer_revision,
+                        our_status: s.our_status.into(),
+                        endorsements: s.endorsements.as_ref().map(|e| EndorsementsV1 {
+                            expiration_secs: e.expiration_secs,
+                            per_member: e
+                                .per_member
+                                .iter()
+                                .map(|(a, b)| (aci_bytes(a), &b[..]))
+                                .collect(),
+                        }),
+                        fetched_at_secs: s.fetched_at_secs,
+                        timer_revision: s.timer_revision,
+                    },
+                    avatar_path: s.avatar_path.as_deref(),
                 }),
             }
         }
@@ -942,7 +954,7 @@ mod persist {
         }
     }
 
-    /// `V2` group layout (read).
+    /// `V2` group layout (read only; earlier builds wrote it).
     #[derive(Deserialize)]
     pub struct GroupV2In {
         title: Option<String>,
@@ -976,36 +988,74 @@ mod persist {
         per_member: Vec<([u8; 16], SecretBytes)>,
     }
 
-    impl From<GroupV2In> for GroupInfo {
-        fn from(mut g: GroupV2In) -> Self {
-            let state = g.state.take().map(|s| StoredGroupState {
-                revision: s.revision,
-                server_title: s.server_title,
-                timer_secs: s.timer_secs,
-                announcements_only: s.announcements_only,
-                terminated: s.terminated,
-                members: s
-                    .members
-                    .into_iter()
-                    .map(|(a, admin)| (Aci::from_uuid_bytes(a), admin))
-                    .collect(),
-                our_status: s.our_status.into(),
-                endorsements: s.endorsements.map(|e| Endorsements {
-                    expiration_secs: e.expiration_secs,
-                    per_member: e
-                        .per_member
-                        .into_iter()
-                        .map(|(a, b)| (Aci::from_uuid_bytes(a), b.0))
-                        .collect(),
-                }),
-                fetched_at_secs: s.fetched_at_secs,
-                timer_revision: s.timer_revision,
-            });
+    /// `V3` group layout (read). Field order = [`GroupV3`].
+    #[derive(Deserialize)]
+    pub struct GroupV3In {
+        title: Option<String>,
+        master_key: [u8; 32],
+        state: Option<StateV2In>,
+    }
+
+    impl Drop for GroupV3In {
+        fn drop(&mut self) {
+            zeroize::Zeroize::zeroize(&mut self.master_key);
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct StateV2In {
+        base: StateV1In,
+        avatar_path: Option<String>,
+    }
+
+    impl From<GroupV3In> for GroupInfo {
+        fn from(mut g: GroupV3In) -> Self {
             Self {
                 title: g.title.take(),
                 master_key: g.master_key,
-                state,
+                state: g.state.take().map(|s| {
+                    let path = s.avatar_path.filter(|p| super::valid_group_avatar(p));
+                    stored_state(s.base, path)
+                }),
             }
+        }
+    }
+
+    impl From<GroupV2In> for GroupInfo {
+        fn from(mut g: GroupV2In) -> Self {
+            Self {
+                title: g.title.take(),
+                master_key: g.master_key,
+                state: g.state.take().map(|s| stored_state(s, None)),
+            }
+        }
+    }
+
+    /// The stored state of a decoded `V1` state with `avatar_path`.
+    fn stored_state(s: StateV1In, avatar_path: Option<String>) -> StoredGroupState {
+        StoredGroupState {
+            revision: s.revision,
+            server_title: s.server_title,
+            timer_secs: s.timer_secs,
+            announcements_only: s.announcements_only,
+            terminated: s.terminated,
+            members: s
+                .members
+                .into_iter()
+                .map(|(a, admin)| (Aci::from_uuid_bytes(a), admin))
+                .collect(),
+            our_status: s.our_status.into(),
+            endorsements: s.endorsements.map(|e| Endorsements {
+                expiration_secs: e.expiration_secs,
+                per_member: e
+                    .per_member
+                    .into_iter()
+                    .map(|(a, b)| (Aci::from_uuid_bytes(a), b.0))
+                    .collect(),
+            }),
+            fetched_at_secs: s.fetched_at_secs,
+            timer_revision: s.timer_revision,
+            avatar_path,
         }
     }
 }
@@ -1384,12 +1434,12 @@ impl fmt::Debug for GroupInfo {
 pub const MAX_ENDORSEMENT_BYTES: usize = 256;
 
 /// The group state fetched from the storage service, as stored in
-/// [`GroupInfo`] (`V2`). Times are Signal server time (seconds), never the
+/// [`GroupInfo`] (`V3`). Times are Signal server time (seconds), never the
 /// browser clock. A `NotMember` state has no members and no endorsements
 /// (the chat stays readable).
 ///
-/// Member ids, title and endorsements are redacted in `Debug`; the
-/// endorsement bytes are zeroized on drop ([`Endorsements`]).
+/// Member ids, title, endorsements and the avatar path are redacted in
+/// `Debug`; the endorsement bytes are zeroized on drop ([`Endorsements`]).
 #[derive(Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct StoredGroupState {
@@ -1409,6 +1459,16 @@ pub struct StoredGroupState {
     pub fetched_at_secs: u64,
     /// The revision whose timer was last applied to the conversation.
     pub timer_revision: u32,
+    /// The group avatar's CDN path (`Group.avatarUrl`), only in the
+    /// server's format ([`crate::profile::valid_avatar_path`] under
+    /// `groups/`); `None`: no avatar, not known (`V2` records), or a
+    /// stored path not in that format.
+    pub avatar_path: Option<String>,
+}
+
+/// Whether `p` is a group avatar path in the server's format.
+fn valid_group_avatar(p: &str) -> bool {
+    crate::profile::valid_avatar_path(p, crate::groups::state::GROUP_AVATAR_PREFIX)
 }
 
 impl StoredGroupState {
@@ -1439,6 +1499,7 @@ impl fmt::Debug for StoredGroupState {
             .field("endorsements", &self.endorsements)
             .field("fetched_at_secs", &self.fetched_at_secs)
             .field("timer_revision", &self.timer_revision)
+            .field("avatar_path", &presence(&self.avatar_path))
             .finish()
     }
 }
@@ -1465,21 +1526,30 @@ pub fn decode_contact(bytes: &[u8]) -> Result<ContactNames, CoreError> {
     }
 }
 
-/// `GroupInfo` record `V2` as stored bytes (postcard). A state out of
+/// `GroupInfo` record `V3` as stored bytes (postcard). A state out of
 /// bounds (too many members or endorsements, an empty or oversized
-/// endorsement) is an error.
+/// endorsement, an avatar path not in the server's format) is an error.
 pub fn encode_group(g: &GroupInfo) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    if g.state.as_ref().is_some_and(|s| !s.in_bounds()) {
+    if g.state.as_ref().is_some_and(|s| {
+        !s.in_bounds()
+            || s.avatar_path
+                .as_deref()
+                .is_some_and(|p| !valid_group_avatar(p))
+    }) {
         return Err(CoreError::Storage("group record: out of bounds".into()));
     }
-    encode_tagged("group", V2, &persist::GroupV2::from(g))
+    encode_tagged("group", V3, &persist::GroupV3::from(g))
 }
 
-/// Decode a stored `group` record (`V2`; `V1` as `state: None`). Trailing
-/// bytes, unknown versions and a state out of bounds are errors.
+/// Decode a stored `group` record (`V3`; `V2` as `avatar_path: None`; `V1`
+/// as `state: None`). Trailing bytes, unknown versions and a state out of
+/// bounds are errors. A `V3` avatar path not in the server's format reads
+/// as `None`, not as an error: a group must never lose sending or refresh
+/// over its picture, and the next fetch rewrites the record.
 pub fn decode_group(bytes: &[u8]) -> Result<GroupInfo, CoreError> {
     const WHAT: &str = "group";
     let g: GroupInfo = match record_layout(bytes) {
+        Layout::Version(V3) => exact::<persist::GroupV3In>(WHAT, &bytes[1..])?.into(),
         Layout::Version(V2) => exact::<persist::GroupV2In>(WHAT, &bytes[1..])?.into(),
         Layout::Version(V1) => exact::<persist::GroupV1In>(WHAT, &bytes[1..])?.into(),
         Layout::Version(tag) => return Err(unknown_version(WHAT, tag)),
@@ -2034,6 +2104,12 @@ pub enum Event {
     MediaLoadDone {
         kept: u32,
         failed: u32,
+    },
+    /// The picture the core serves for conversation `conv_id` changed (a
+    /// new picture, or none any more): the UI asks for it again
+    /// (`Client::get_pictures`). Carries no bytes (ruling P1).
+    PictureUpdated {
+        conv_id: String,
     },
 }
 
@@ -2845,7 +2921,7 @@ mod tests {
     }
 
     #[test]
-    fn group_v2_roundtrip_trailing_rejected() {
+    fn group_roundtrip_trailing_rejected() {
         for state in [Some(sample_state()), None] {
             for title in [Some("Family".to_string()), None] {
                 let g = GroupInfo {
@@ -2854,14 +2930,14 @@ mod tests {
                     state: state.clone(),
                 };
                 let bytes = encode_group(&g).unwrap();
-                assert_eq!(bytes[0], 2, "written as V2");
+                assert_eq!(bytes[0], 3, "written as V3");
                 assert_eq!(decode_group(&bytes).unwrap(), g);
                 let mut b = bytes.to_vec();
                 b.push(0);
                 assert!(decode_group(&b).is_err(), "trailing byte");
                 assert!(decode_group(&bytes[..bytes.len() - 1]).is_err());
                 b = bytes.to_vec();
-                b[0] = 3;
+                b[0] = 4;
                 assert!(decode_group(&b).is_err(), "unknown version");
                 let dbg = format!("{g:?}");
                 assert!(dbg.contains("master_key: \"<redacted>\""), "{dbg}");
@@ -2898,6 +2974,123 @@ mod tests {
             state: Some(s),
         };
         assert!(encode_group(&g).is_err());
+    }
+
+    /// A group avatar path in the server's format (§2.8.2).
+    const AVATAR: &str =
+        "groups/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/BBBBBBBBBBBBBBBBBBBBBB";
+
+    /// `V2` bytes written by the `V2` encoder (before `V3`): title
+    /// "Family", key `0xa7`, [`sample_state`] (`avatar_path: None`).
+    const GROUP_V2_GOLDEN: &str = "02010646616d696c79a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a70107011353657276657220536563726574205469746c6501901c0100021111111111111111111111111111111101222222222222222222222222222222220000010180c7acda060122222222222222222222222222222222215e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e80a4a7da0607";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn group_info_v3_roundtrip_with_avatar_path() {
+        for avatar in [Some(AVATAR.to_string()), None] {
+            let mut s = sample_state();
+            s.avatar_path = avatar.clone();
+            let g = GroupInfo {
+                title: Some("Family".into()),
+                master_key: [0xa7; 32],
+                state: Some(s),
+            };
+            let bytes = encode_group(&g).unwrap();
+            assert_eq!(bytes[0], 3, "written as V3");
+            let back = decode_group(&bytes).unwrap();
+            assert_eq!(back, g);
+            assert_eq!(back.state.as_ref().unwrap().avatar_path, avatar);
+            // Strict: trailing, missing bytes and unknown versions fail.
+            let mut b = bytes.to_vec();
+            b.push(0);
+            assert!(decode_group(&b).is_err(), "trailing byte");
+            assert!(decode_group(&bytes[..bytes.len() - 1]).is_err());
+            b = bytes.to_vec();
+            b[0] = 4;
+            assert!(decode_group(&b).is_err(), "unknown version");
+        }
+        // A malformed path is never written. Read, it is `None`: the record
+        // still decodes (a group must never lose sending or refresh over
+        // its picture), and nothing names the path.
+        for bad in [
+            "",
+            "profiles/AAAAAAAAAAAAAAAAAAAAAA",
+            "groups/AAAA/BBBB",
+            &format!("{AVATAR}/x"),
+            &format!("{AVATAR}\n"),
+        ] {
+            let mut s = sample_state();
+            s.avatar_path = Some(bad.to_string());
+            let g = GroupInfo {
+                title: None,
+                master_key: [1; 32],
+                state: Some(s),
+            };
+            assert!(encode_group(&g).is_err(), "encoded {bad:?}");
+            let forged = crate::testutil::group_record_with_path([1; 32], sample_state(), bad);
+            let back = decode_group(&forged).expect("decodes");
+            let st = back.state.as_ref().unwrap();
+            assert_eq!(st.avatar_path, None, "{bad:?}");
+            let mut expected = sample_state();
+            expected.avatar_path = None;
+            assert_eq!(st, &expected);
+            let dbg = format!("{back:?} {back:#?}");
+            assert!(!dbg.contains("AAAA") && !dbg.contains("profiles/"), "{dbg}");
+            // Layout strictness stays: trailing and truncated bytes fail.
+            let mut long = forged.clone();
+            long.push(0);
+            assert!(decode_group(&long).is_err(), "trailing byte");
+            assert!(decode_group(&forged[..forged.len() - 1]).is_err());
+        }
+    }
+
+    #[test]
+    fn group_info_v2_and_v1_decode_without_avatar() {
+        let v2 = unhex(GROUP_V2_GOLDEN);
+        let g = decode_group(&v2).unwrap();
+        assert_eq!(
+            g,
+            GroupInfo {
+                title: Some("Family".into()),
+                master_key: [0xa7; 32],
+                state: Some(sample_state()),
+            }
+        );
+        assert_eq!(g.state.as_ref().unwrap().avatar_path, None);
+        // V2 stays strict.
+        let mut long = v2.clone();
+        long.push(0);
+        assert!(decode_group(&long).is_err(), "trailing byte");
+        assert!(decode_group(&v2[..v2.len() - 1]).is_err());
+        // Re-encoding writes V3.
+        assert_eq!(encode_group(&g).unwrap()[0], 3);
+        // V1: no state at all.
+        let g = decode_group(&group_v1_bytes(Some("Family"), [0xa7; 32])).unwrap();
+        assert!(g.state.is_none());
+    }
+
+    #[test]
+    fn debug_redacts_avatar_path() {
+        let mut s = sample_state();
+        s.avatar_path = Some(AVATAR.to_string());
+        let g = GroupInfo {
+            title: None,
+            master_key: [1; 32],
+            state: Some(s.clone()),
+        };
+        let dbg = format!("{g:?} {g:#?} {s:?} {s:#?}");
+        assert!(!dbg.contains("groups/"), "{dbg}");
+        assert!(!dbg.contains("AAAA"), "{dbg}");
+        assert!(!dbg.contains("BBBB"), "{dbg}");
+        assert!(dbg.contains("avatar_path: Some(\"<redacted>\")"), "{dbg}");
+        s.avatar_path = None;
+        assert!(format!("{s:?}").contains("avatar_path: None"));
     }
 
     #[test]

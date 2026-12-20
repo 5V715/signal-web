@@ -639,3 +639,136 @@ fn attachment_deadline_scales() {
         prev = d;
     }
 }
+
+// ------------------------------------------------------------ cdn 0 pictures
+
+const PIC: &str = "profiles/AbCdEfGhIjKlMnOpQr_-01==";
+
+/// One `download_cdn0` against a fake `cdn.signal.org`: the result and the
+/// request head the server saw.
+fn run_cdn0(
+    path: &str,
+    max_bytes: u64,
+    response: Vec<u8>,
+) -> (Result<Download, CoreError>, String) {
+    let host = "cdn.signal.org";
+    let pki = make_pki(host);
+    let mut pool = LocalPool::new();
+    let (c, s) = pipe();
+    let seen = Rc::new(RefCell::new(String::new()));
+    let seen2 = seen.clone();
+    let pki2 = pki.clone();
+    pool.spawner()
+        .spawn_local(async move {
+            let mut s = FakeServer::new(&pki2, s);
+            *seen2.borrow_mut() = s.read_http_head().await;
+            s.write_plain(&response);
+        })
+        .unwrap();
+    let factory = FakeFactory {
+        pipe: RefCell::new(Some(c)),
+        opened: Rc::default(),
+    };
+    let r = pool.run_until(download_cdn0_with_roots(
+        &factory,
+        &FakeClock::default(),
+        path,
+        max_bytes,
+        Roots::Custom(vec![pki.ca_der.clone()]),
+    ));
+    assert_eq!(*factory.opened.borrow(), [host]);
+    let head = seen.borrow().clone();
+    (r, head)
+}
+
+#[test]
+fn download_cdn0_uses_cdn_signal_org() {
+    let body = b"encrypted avatar".to_vec();
+    let mut resp =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    resp.extend_from_slice(&body);
+    let (r, head) = run_cdn0(PIC, 1000, resp);
+    assert_eq!(r.unwrap(), Download::Ok(body));
+    assert!(
+        head.starts_with(&format!("GET /{PIC} HTTP/1.1\r\n")),
+        "{head}"
+    );
+    assert_eq!(header(&head, "host").as_deref(), Some("cdn.signal.org"));
+    assert_eq!(header(&head, "connection").as_deref(), Some("close"));
+    assert_eq!(header(&head, "authorization"), None);
+    assert_eq!(header(&head, "unidentified-access-key"), None);
+    // A group avatar path goes out raw (one inner slash).
+    let group = format!("groups/{}abc/AbCdEfGhIjKlMnOpQr_-01", "Zz9_-".repeat(8));
+    let (r, head) = run_cdn0(
+        &group,
+        1000,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx".to_vec(),
+    );
+    assert_eq!(r.unwrap(), Download::Ok(b"x".to_vec()));
+    assert!(
+        head.starts_with(&format!("GET /{group} HTTP/1.1\r\n")),
+        "{head}"
+    );
+    // The production entry point resolves the same host with Signal's roots.
+    assert!(matches!(roots_for_host(CDN_HOSTS[0]), Some(Roots::Signal)));
+}
+
+#[test]
+fn download_cdn0_403_and_404_are_gone() {
+    for status in ["403 Forbidden", "404 Not Found"] {
+        let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").into_bytes();
+        let (r, _) = run_cdn0(PIC, 1000, resp);
+        assert_eq!(r.unwrap(), Download::Gone, "{status}");
+    }
+    let (r, _) = run_cdn0(
+        PIC,
+        1000,
+        b"HTTP/1.1 500 X\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    );
+    assert!(is_network(&r), "{r:?}");
+}
+
+/// Review Focus 3: a 3 MB answer is refused at the 2 MiB picture cap,
+/// declared or chunked, before its data arrives.
+#[test]
+fn download_cdn0_caps_body() {
+    let cap = crate::profile::MAX_PICTURE_BLOB;
+    let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 3000000\r\n\r\n".to_vec();
+    let (r, _) = run_cdn0(PIC, cap, resp);
+    assert_eq!(r.unwrap(), Download::TooLarge);
+    let resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2DC6C0\r\n".to_vec();
+    let (r, _) = run_cdn0(PIC, cap, resp);
+    assert_eq!(r.unwrap(), Download::TooLarge);
+    // The error text names no path.
+    let (r, _) = run_cdn0(
+        PIC,
+        cap,
+        b"HTTP/1.1 502 X\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    );
+    let e = r.unwrap_err();
+    assert!(!format!("{e} {e:?}").contains("AbCd"), "{e:?}");
+}
+
+/// A path that is not an avatar path never reaches a transport.
+#[test]
+fn download_cdn0_refuses_other_paths() {
+    for p in [
+        "",
+        "attachments/123",
+        "profiles/../v1/accounts",
+        "profiles/AbCdEfGhIjKlMnOpQr_-01==?x",
+        "/profiles/AbCdEfGhIjKlMnOpQr_-01==",
+        "profiles/AbCdEfGhIjKlMnOpQr_-01",
+        "stickers/1/full/2",
+    ] {
+        let opened: Rc<RefCell<Vec<String>>> = Rc::default();
+        let factory = FakeFactory {
+            pipe: RefCell::new(Some(pipe().0)),
+            opened: opened.clone(),
+        };
+        let r = futures::executor::block_on(download_cdn0(&factory, &FakeClock::default(), p, 100));
+        let e = r.expect_err(p);
+        assert!(!format!("{e} {e:?}").contains("AbCd"), "{e:?}");
+        assert!(opened.borrow().is_empty(), "{p:?} was opened");
+    }
+}

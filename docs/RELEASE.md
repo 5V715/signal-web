@@ -454,6 +454,19 @@ vault created in the app for app id `signal-web` and **exactly this origin**
     "This message is busy. Try again in a moment." without "Message not
     sent").
 
+**E. Profile and group pictures**
+38. **Pictures appear.** Open a chat with a contact who has a profile picture,
+    and a group with a group picture, and send a message in each. Both
+    pictures appear (in the row and in the chat header) within a few seconds,
+    and the list rows of other contacts with pictures fill in too.
+39. **Layout.** The header avatar sits in line with the title, the same size as
+    before, and the picture covers the coloured circle exactly (no initial
+    peeking out at the edge, no square corners, no stretching) in Firefox,
+    Chrome and Safari, in light and dark.
+40. **No flicker.** With pictures shown, receive several new messages (the
+    list re-renders and reorders): no picture blinks, reloads or falls back to
+    the initial for a moment.
+
 (The old passphrase and Argon2id checks are gone: there is no passphrase and
 no local store.)
 

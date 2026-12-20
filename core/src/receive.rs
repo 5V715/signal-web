@@ -304,7 +304,7 @@ pub async fn get_group<B: KvBackend + Clone>(
     store.get_with(NS_GROUP, conv_id, decode_group).await
 }
 
-/// Store `g` (as `V2`) under its conversation id
+/// Store `g` (as `V3`) under its conversation id
 /// ([`group_conversation_id`] of its master key), the titles bounded
 /// ([`names::bound`]) first.
 ///
@@ -1525,9 +1525,22 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut dm: sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
-        if let Some(key) = take_profile_key(&mut dm) {
-            self.learn_profile_key(&d.sender, &key).await?;
-        }
+        let picture = match take_profile_key(&mut dm) {
+            Some(key) => self.learn_profile_key(&d.sender, &key).await?,
+            None => None,
+        };
+        let mut events = self.on_data_payload(d, client_ts, dm).await?;
+        events.extend(picture);
+        Ok(events)
+    }
+
+    /// [`Self::on_data_message`] once the profile key is taken.
+    async fn on_data_payload(
+        &self,
+        d: &Decrypted,
+        client_ts: u64,
+        mut dm: sp::DataMessage,
+    ) -> Result<Vec<Event>, CoreError> {
         if is_timer_update(&dm) {
             // No content is stored from it (this also wipes any pointer key).
             let _ = Self::payload(&mut dm, client_ts);
@@ -1590,23 +1603,38 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// profile key updates carry no body. So a late, out-of-order message
     /// can restore an older key; the sealed send's 401 rule corrects that
     /// (one identified resend, the key marked stale for the session).
-    async fn learn_profile_key(&self, sender: &str, key: &[u8]) -> Result<(), CoreError> {
+    ///
+    /// A changed key of a contact with a stored picture returns
+    /// [`Event::PictureUpdated`] (emitted after this envelope's commit): the
+    /// picture made from the old key is no longer served, so a shown one
+    /// goes until the new profile's picture is fetched.
+    async fn learn_profile_key(
+        &self,
+        sender: &str,
+        key: &[u8],
+    ) -> Result<Option<Event>, CoreError> {
         let Ok(key) = <&[u8; 32]>::try_from(key) else {
-            return Ok(());
+            return Ok(None);
         };
         if sender == self.our_aci_str() {
-            return Ok(());
+            return Ok(None);
         }
         let existing = match get_contact(&self.store, sender).await {
-            Err(CoreError::Decode(_)) => return Ok(()),
+            Err(CoreError::Decode(_)) => return Ok(None),
             r => r?,
         };
         if existing.as_ref().and_then(|c| c.profile_key.as_ref()) == Some(key) {
-            return Ok(());
+            return Ok(None);
         }
         let mut contact = existing.unwrap_or_default();
         contact.profile_key = Some(*key);
-        put_contact(&self.store, sender, &contact).await
+        put_contact(&self.store, sender, &contact).await?;
+        let pictured = crate::pictures::read_record(&self.store, sender)
+            .await?
+            .is_some();
+        Ok(pictured.then(|| Event::PictureUpdated {
+            conv_id: sender.to_owned(),
+        }))
     }
 
     async fn on_sync_message(

@@ -70,6 +70,12 @@ export function confirmableUrl(raw: string): URL | null {
   return u.protocol === "https:" || u.protocol === "http:" ? u : null;
 }
 
+/**
+ * At most one "pictures" request per this many ms reaches the worker (trailing coalesce: the
+ * latest request inside a window is sent when it closes).
+ */
+export const PICTURES_INTERVAL_MS = 250;
+
 /** Attachment opens (views plus saves) the shell lets be in flight at once. */
 export const MAX_ATTACHMENTS_IN_FLIGHT = 4;
 /** How long a save's blob URL lives after the click (Firefox and Safari need a moment). */
@@ -166,6 +172,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // The conversation whose attachment send was forwarded and not answered yet (done or
   // failed): one send at a time across all conversations.
   let sendingConv: string | null = null;
+  // The renderer's latest "pictures" request, filtered to known ids: a "picture" is passed
+  // on only for these (on the chats screen); anything else is zero-filled and dropped.
+  let pictureIds = new Set<string>();
+  // The pictures window: open while `picturesTimer` runs; the latest request inside it
+  // (filtered) waits in `picturesPending` until it closes.
+  let picturesTimer: ReturnType<typeof setTimeout> | null = null;
+  let picturesPending: string[] | null = null;
   // Bytes waiting in the save dialog for the user's click (dropped with the dialog).
   let saveOffer: ArrayBuffer | null = null;
   const attKey = (msgId: string, index: number): string => JSON.stringify([msgId, index]);
@@ -187,6 +200,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     loadPending = false;
     stopPending = false;
     sendingConv = null;
+    pictureIds = new Set();
+    picturesPending = null;
+    if (picturesTimer !== null) clearTimeout(picturesTimer);
+    picturesTimer = null;
   };
   const now = env.now ?? (() => Date.now());
   let tokens = SEND_BURST;
@@ -256,6 +273,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     }
     stopped = true;
     retire();
+    // Nothing of the session stays in the stopped shell (ids, pending pictures, timers).
+    forgetSession();
     themeToDefault();
     const w = worker;
     if (w) {
@@ -665,6 +684,15 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // Any known conversation: the send queue survives a chat switch.
         if (screen === "chats" && known.has(a.convId)) toWorker({ t: a.t, convId: a.convId });
         return;
+      case "pictures": {
+        // Each request replaces the last; only known ids reach the worker.
+        if (screen !== "chats") return;
+        const ids = a.ids.filter((id) => known.has(id));
+        pictureIds = new Set(ids); // in effect at once, for the pictures passed on
+        if (picturesTimer !== null) picturesPending = ids;
+        else sendPictures(ids);
+        return;
+      }
       case "removeFailedMessage":
         // Only a shown message of the open conversation (the core checks it is a failed own one).
         // A dropped one is answered as refused, so its Remove does not stay pending.
@@ -723,6 +751,22 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     sendingConv = a.convId;
+  }
+
+  /**
+   * Send a pictures request and open a window: until it closes, requests only replace
+   * `picturesPending`, which is sent then (opening the next window), filtered against `known`
+   * again. An empty list is sent too: the core then forgets its view set and queue (M3).
+   */
+  function sendPictures(ids: string[]): void {
+    if (screen !== "chats" || stopped) return;
+    toWorker({ t: "pictures", ids });
+    picturesTimer = setTimeout(() => {
+      picturesTimer = null;
+      const next = picturesPending;
+      picturesPending = null;
+      if (next) sendPictures(next.filter((id) => known.has(id)));
+    }, PICTURES_INTERVAL_MS);
   }
 
   /** Data from a retired renderer: only a file it sent is touched (zero-filled). */
@@ -903,9 +947,32 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     }
   }
 
+  /**
+   * A picture for the renderer: only for an id of its latest request, on the chats screen,
+   * moved on (transferred). Anything else (unasked, off the chats screen, no renderer, a
+   * failed post) is zero-filled and dropped.
+   */
+  function forwardPicture(e: Extract<WorkerEvent, { t: "picture" }>): void {
+    const r = renderer;
+    if (screen === "chats" && !stopped && r && pictureIds.has(e.convId)) {
+      try {
+        if (e.bytes) r.post(e, [e.bytes]);
+        else r.post(e);
+        return;
+      } catch {
+        // Not moved: wiped below.
+      }
+    }
+    if (e.bytes) wipeSend(e.bytes);
+  }
+
   function onWorkerData(data: unknown): void {
     const e = parseWorkerEvent(data);
     if (!e) return;
+    if (e.t === "picture") {
+      forwardPicture(e);
+      return;
+    }
     if (stopped) {
       if (e.t === "state" && e.state !== "chats" && e.state !== "link") terminateOnLocked?.();
       return;

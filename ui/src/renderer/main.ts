@@ -9,7 +9,7 @@
 // type="button" with click handlers; Enter is handled by keydown.
 
 import {
-  HISTORY_DAYS_DEFAULT, parseViewUpdate,
+  HISTORY_DAYS_DEFAULT, MAX_PICTURE_IDS, parseViewUpdate,
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
   type MediaLoadProgress, type MediaLoadState, type Message, type Notice,
   type RendererAction, type Screen, type ThemeMode, type ViewUpdate,
@@ -21,8 +21,9 @@ import {
   mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon,
   sendStateOf, type MediaPick, type MediaTable, type TileView,
   renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView,
-  attachIcon, renderDraft,
+  attachIcon, renderDraft, renderAvatar,
 } from "./render.js";
+import { Pictures } from "./pictures.js";
 import { Drafts, SendQueue, type DraftFile, type Outgoing } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
 import { DRAFT_TEXT, SEND_STATE_TEXT, sendErrorText } from "./texts.js";
@@ -268,12 +269,85 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * On the Lock button, the shell's "wipe" (this frame is about to be removed) and pagehide.
    */
   function wipeSending(): void {
+    forgetPictures();
     queue.clearAll();
     drafts.clearAll();
     // Send outcomes of the session go with it.
     st.laterNotes.clear();
     st.openNotes = [];
   }
+  // ---- profile and group pictures ---------------------------------------------
+  // Blob URLs by conversation, for the ids of the latest "pictures" request only (the shell
+  // passes on nothing else). Revoked when replaced, removed or no longer asked for, and by
+  // forgetPictures on lock, wipe, pagehide and every screen change.
+  const pictures = new Pictures();
+  /** The ids of the latest request (null key: none since the last forget, so ask again). */
+  let picturesKey: string | null = null;
+  let picturesAsked: ReadonlySet<string> = new Set();
+  /** The drawn conversation rows by id (for an in-place repaint of one avatar). */
+  const rowEls = new Map<string, HTMLElement>();
+  /** The Lock button was pressed: nothing is asked for until the shell's next screen update. */
+  let picturesLocked = false;
+
+  /** Revoke every picture URL and take the images off the page; the next list asks afresh. */
+  function forgetPictures(): void {
+    pictures.clear();
+    picturesKey = null;
+    picturesAsked = new Set();
+    for (const img of [...root.querySelectorAll(".av > img")]) img.remove();
+  }
+
+  /**
+   * Ask for the pictures of the open chat, then of `drawn` (the list rows top-down, unfiltered
+   * by the search: a filter only hides rows, so typing never sends a request and a hidden row
+   * keeps its picture), deduped, at most MAX_PICTURE_IDS. Sent only when the set (or the open
+   * chat) changed; pictures of ids no longer asked for are revoked (no update would reach
+   * them). Nothing after the Lock button until the next screen update.
+   */
+  function requestPictures(drawn: readonly string[]): void {
+    if (picturesLocked) return;
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    const add = (id: string): void => {
+      if (ids.length < MAX_PICTURE_IDS && !seen.has(id)) { seen.add(id); ids.push(id); }
+    };
+    const open = st.current !== null && st.convs.has(st.current) ? st.current : null;
+    if (open !== null) add(open);
+    for (const id of drawn) add(id);
+    const key = JSON.stringify([open, [...seen].sort()]);
+    if (key === picturesKey) return;
+    // Nothing asked since the last forget and nothing to ask: the shell's set is empty already.
+    if (picturesKey === null && ids.length === 0) return;
+    picturesKey = key;
+    picturesAsked = seen;
+    pictures.retain(seen);
+    send({ t: "pictures", ids });
+  }
+
+  /** The avatar of `convId` (row and, if open, header), with its picture if one is shown. */
+  function avatarFor(convId: string, title: string): HTMLSpanElement {
+    return renderAvatar(convId, title, pictures.url(convId), (url) => brokenPicture(convId, url), doc);
+  }
+
+  /** Repaint only the avatar of `convId` in its row and in the open chat's header. */
+  function repaintPicture(convId: string): void {
+    const c = st.convs.get(convId);
+    const old = rowEls.get(convId)?.querySelector(".av");
+    if (c && old) old.replaceWith(avatarFor(convId, displayTitle(c.title)));
+    if (convId === st.current && ui.headAv) {
+      const av = avatarFor(convId, c ? displayTitle(c.title) : "Unknown");
+      ui.headAv.replaceWith(av);
+      ui.headAv = av;
+    }
+  }
+
+  /** A shown picture failed to decode: drop it, the initial shows. A stale image changes nothing. */
+  function brokenPicture(convId: string, url: string): void {
+    if (pictures.url(convId) !== url) return;
+    pictures.set(convId, null);
+    repaintPicture(convId);
+  }
+
   // Registered before the message listener (so it is in place before any content arrives).
   win.addEventListener("pagehide", () => wipeSending());
   // A file dragged anywhere outside the open chat's pane is swallowed, so the frame never
@@ -295,7 +369,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement;
     themeToggle?: HTMLButtonElement; history?: HTMLElement; withHistory?: HTMLInputElement;
     historyDays?: HTMLSelectElement;
-    media?: HTMLElement; mediaEntry?: HTMLButtonElement;
+    media?: HTMLElement; mediaEntry?: HTMLButtonElement; headAv?: HTMLElement;
   } = {};
 
   /** The page is shown (not a background tab): only then is a conversation "seen". */
@@ -697,6 +771,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     lock.addEventListener("click", () => {
       revokeAll();
       wipeSending();
+      picturesLocked = true;
       refreshDrafts();
       refreshMessages(false);
       send({ t: "lock" });
@@ -1217,11 +1292,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     ui.pill.className = "pill " + st.connection;
   }
 
+  /** The conversations in list order, without the search filter. */
+  function orderedConvs(): Conversation[] {
+    return [...st.convs.values()].sort((a, b) => b.lastTs - a.lastTs || (a.id < b.id ? -1 : 1));
+  }
+
   function sortedConvs(): Conversation[] {
     const q = st.search.trim().toLocaleLowerCase();
-    return [...st.convs.values()]
-      .filter((c) => !q || c.title.toLocaleLowerCase().includes(q))
-      .sort((a, b) => b.lastTs - a.lastTs || (a.id < b.id ? -1 : 1));
+    return orderedConvs().filter((c) => !q || c.title.toLocaleLowerCase().includes(q));
   }
 
   function openConversation(id: string): void {
@@ -1251,7 +1329,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   function refreshList(): void {
     if (!ui.list) return;
-    const rows: HTMLElement[] = sortedConvs().map((c) => renderConversationRow(c, c.id === st.current, openConversation, doc));
+    const convs = sortedConvs();
+    // Asked first, so that pictures no longer asked for are revoked before rows are drawn.
+    // The unfiltered order: a search filter changes what is drawn, not what is asked for.
+    requestPictures(orderedConvs().map((c) => c.id));
+    rowEls.clear();
+    const rows: HTMLElement[] = convs.map((c) => {
+      const row = renderConversationRow(c, c.id === st.current, openConversation, doc,
+        pictures.url(c.id), (url) => brokenPicture(c.id, url));
+      rowEls.set(c.id, row);
+      return row;
+    });
     if (rows.length === 0) rows.push(el("p", "muted pad", st.convs.size ? "No matches." : "No chats yet.", doc));
     ui.list.replaceChildren(...rows);
   }
@@ -1265,6 +1353,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   function refreshPane(): void {
     if (!ui.pane) return;
     msgSection = null;
+    delete ui.headAv;
     const c = st.current ? st.convs.get(st.current) : undefined;
     if (!st.current) {
       ui.pane.replaceChildren(el("div", "empty", "Select a chat to start messaging.", doc));
@@ -1278,6 +1367,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     titleEl.setAttribute("dir", "auto");
     const col = el("div", "col", "", doc);
     col.append(titleEl, el("span", "muted small", c?.kind === "group" ? "Group" : "Direct chat", doc));
+    const headAv = avatarFor(convId, title);
+    ui.headAv = headAv;
     const autoKeep = el("button", "toggle", "Keep media automatically", doc);
     autoKeep.setAttribute("type", "button");
     autoKeep.addEventListener("click", () => {
@@ -1286,7 +1377,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     });
     ui.autoKeep = autoKeep;
     refreshAutoKeep();
-    header.append(col, autoKeep);
+    header.append(headAv, col, autoKeep);
     const parts: HTMLElement[] = [header];
     const capNotice = el("div", "note warn cap", "", doc);
     capNotice.setAttribute("role", "status");
@@ -1751,6 +1842,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       st.openNotes = [];
     }
     sendingEl = null;
+    forgetPictures();
+    picturesLocked = false;
+    rowEls.clear();
     st.screen = screen;
     ui = {};
     msgSection = null;
@@ -1937,6 +2031,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         refreshTile(u.msgId, u.index);
         return;
       }
+      case "picture":
+        // Only for an id of the latest request, on the chats screen; anything else is wiped.
+        if (st.screen !== "chats" || !picturesAsked.has(u.convId)) {
+          if (u.bytes) new Uint8Array(u.bytes).fill(0);
+          return;
+        }
+        if (pictures.set(u.convId, u.bytes)) repaintPicture(u.convId);
+        return;
       case "theme":
         // Only the attribute: the colours are in renderer.css (no inline style).
         doc.documentElement.setAttribute("data-theme", u.mode);
