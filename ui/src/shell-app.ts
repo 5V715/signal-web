@@ -13,6 +13,7 @@ import {
   type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
+import { Notifier, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv } from "./notifier.js";
 
 export interface WorkerPort {
   /** `transfer`: buffers to move, not copy (a file to send). */
@@ -45,6 +46,8 @@ export interface ShellEnv {
   now?: () => number;
   /** Blob URLs for saving attachments (default URL.createObjectURL / revokeObjectURL). */
   objectUrls?: { create(b: Blob): string; revoke(url: string): void };
+  /** The Notification API (default: none, so notifications stay off and show "blocked"). */
+  notify?: NotifyEnv;
 }
 
 export interface ShellHandle {
@@ -186,7 +189,24 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     create: (b: Blob) => URL.createObjectURL(b),
     revoke: (u: string) => URL.revokeObjectURL(u),
   };
+  // ---- notifications ---------------------------------------------------------
+  // Fixed text only (notifier.ts). The chat to open on a click stays in the notifier's memory;
+  // the click opens it only if it is still a known conversation on the chats screen.
+  const notifyEnv = env.notify ?? UNSUPPORTED_NOTIFY_ENV;
+  const notifier = new Notifier(notifyEnv, () => {
+    const c = notifier.clickedChat();
+    if (c !== null && !stopped && screen === "chats" && known.has(c)) renderer?.post({ t: "openChat", convId: c });
+  });
+  // The stored setting reported for this session (null: none yet); told to the renderer on chats.
+  let notifyOn: boolean | null = null;
+  // A permission request is in flight (one at a time); `notifyAsk` ties its answer to a session.
+  let notifyAsking = false;
+  let notifyAsk = 0;
   const forgetSession = (): void => {
+    notifier.clear();
+    notifyOn = null;
+    notifyAsking = false;
+    notifyAsk++;
     historyPhase = null;
     known.clear();
     groups.clear();
@@ -416,6 +436,86 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     input.focus?.();
   }
 
+  /**
+   * The browser refused to ask from the renderer's click (or did not decide): ask once more
+   * from a click on this shell-owned dialog. "Allow" asks again; "Not now" changes nothing.
+   * Whatever "Allow" brings, no further dialog opens for this switch click.
+   */
+  function confirmNotify(): void {
+    if (dialog) return;
+    const overlay = doc.createElement("div");
+    overlay.className = "overlay";
+    const box = doc.createElement("div");
+    box.className = "dialog";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-labelledby", "notify-title");
+    const h = doc.createElement("h2");
+    h.id = "notify-title";
+    h.textContent = "Allow notifications?";
+    const row = doc.createElement("div");
+    row.className = "actions";
+    const cancel = doc.createElement("button");
+    cancel.setAttribute("type", "button");
+    cancel.className = "cancel";
+    cancel.textContent = "Not now";
+    const allow = doc.createElement("button");
+    allow.setAttribute("type", "button");
+    allow.className = "allow";
+    allow.textContent = "Allow";
+    cancel.addEventListener("click", closeDialog);
+    allow.addEventListener("click", () => {
+      if (dialog !== overlay || screen !== "chats" || stopped) return;
+      closeDialog();
+      askNotify(false); // in this click's user activation
+    });
+    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
+    row.append(cancel, allow);
+    box.append(h, row);
+    overlay.appendChild(box);
+    openDialog(overlay);
+    cancel.focus?.();
+  }
+
+  /** Notifications switched on: send it once the permission is granted, else say why not. */
+  function enableNotify(): void {
+    const p = notifyEnv.permission();
+    if (p === "granted") {
+      toWorker({ t: "setNotify", on: true });
+      return;
+    }
+    if (p === "unsupported") {
+      renderer?.post({ t: "notifyBlocked" });
+      return;
+    }
+    askNotify(true);
+  }
+
+  /**
+   * Ask the browser now (called straight from a click, so its user activation holds).
+   * "granted" sends the setting, "denied" shows the blocked note; a refusal or "default"
+   * opens the shell's dialog only if `dialogNext` (the first ask of a switch click).
+   */
+  function askNotify(dialogNext: boolean): void {
+    if (notifyAsking) return;
+    notifyAsking = true;
+    const ask = notifyAsk;
+    const settle = (r: "default" | "granted" | "denied" | null): void => {
+      if (ask !== notifyAsk || stopped || screen !== "chats") return; // an earlier session's answer
+      notifyAsking = false;
+      if (r === "granted") toWorker({ t: "setNotify", on: true });
+      else if (r === "denied") renderer?.post({ t: "notifyBlocked" });
+      else if (dialogNext) confirmNotify();
+    };
+    let req: Promise<"default" | "granted" | "denied">;
+    try {
+      req = notifyEnv.request();
+    } catch {
+      req = Promise.reject(new Error("refused"));
+    }
+    req.then((r) => settle(r), () => settle(null));
+  }
+
   function confirmLink(raw: string): void {
     if (dialog) return; // never swap the URL under the user's cursor
     const u = confirmableUrl(raw);
@@ -472,6 +572,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * task so the wipe can run first. Its pagehide handler wipes too (best effort).
    */
   function retire(): void {
+    notifier.clear(); // a lock, a stop or a remount: nothing stays shown or clickable
     const old = renderer;
     renderer = null;
     if (!old) return;
@@ -662,6 +763,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // Applied once the worker reports the choice stored ("themeSetting").
         if (screen === "chats") toWorker({ t: "setTheme", mode: a.mode });
         return;
+      case "setNotify":
+        // Applied once the worker reports it stored ("notifySetting").
+        if (screen !== "chats") return;
+        if (a.on) enableNotify();
+        else toWorker({ t: "setNotify", on: false });
+        return;
       case "mediaBacklog":
         if (screen !== "chats" || backlogPending) return;
         backlogPending = true;
@@ -809,6 +916,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     }
     screen = state;
     renderer?.post({ t: "screen", screen: state });
+    // Reported on the link screen: the renderer learns it once the chats screen shows.
+    if (state === "chats" && notifyOn !== null) renderer?.post({ t: "notifySetting", on: notifyOn });
     if (state === "pair" && pendingNotice) {
       const notice = pendingNotice;
       pendingNotice = null;
@@ -828,7 +937,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         applyTheme();
         return;
       case "notifySetting":
-        // Not used by the shell yet; never forwarded to the renderer.
+        // Only an unlocked session has a stored setting; the renderer sees it on chats only.
+        if (screen !== "chats" && screen !== "link") return;
+        notifyOn = e.on;
+        notifier.setEnabled(e.on);
+        if (screen === "chats") renderer?.post({ t: "notifySetting", on: e.on });
         return;
       case "unlinked":
         shownContent = true; // force a fresh renderer for the next screen
@@ -899,12 +1012,18 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         comparing = true;
         renderer?.post(e);
         return;
-      case "messages":
+      case "messages": {
         if (e.convId === openConv) {
           for (const m of e.items) shownMsgs.set(m.id, new Map(m.attachments.map((x) => [x.index, x.fileName])));
         }
         renderer?.post(e);
+        // Never off the chats screen, and never while a history transfer runs (finished:
+        // "done" or "failed").
+        const historyActive = screen !== "chats" ||
+          (historyPhase !== null && historyPhase !== "done" && historyPhase !== "failed");
+        notifier.onMessages(e.convId, e.items, e.append, openConv, historyActive);
         return;
+      }
       case "attachment": {
         const { purpose, ...u } = e;
         const key = attKey(e.msgId, e.index);

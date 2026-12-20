@@ -7,6 +7,7 @@ import { requestManifests, watchServiceWorker } from "./verify.mjs";
 import { RENDERER_SRCDOC } from "./renderer-bundle.js";
 import type { BuildRefusal, Channel, ShellCommand, ViewUpdate } from "./protocol.js";
 import { startShell, type RendererPort, type ShellEnv, type WorkerPort } from "./shell-app.js";
+import { browserNotifyEnv } from "./notifier.js";
 
 interface TrustedHtmlPolicy { createHTML(s: string): unknown }
 interface TrustedScriptUrlPolicy { createScriptURL(s: string): unknown }
@@ -136,6 +137,10 @@ const env: ShellEnv = {
   mountRenderer,
   openWindow: (url) => { window.open(url, "_blank", "noopener,noreferrer"); },
   deviceName: `signal-web (${browserName(navigator.userAgent)})`,
+  // The Notification API of this (top) page; absent in some browsers (then "unsupported").
+  notify: browserNotifyEnv({
+    Notification: (globalThis as { Notification?: unknown }).Notification, doc: document, win: window,
+  }),
 };
 
 void startShell(env);
