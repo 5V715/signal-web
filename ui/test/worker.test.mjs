@@ -1643,3 +1643,13 @@ test("picture_request_answer_posts_null_for_a_removed_picture", async () => {
     assert.deepEqual(out.slice(n), [{ t: "picture", convId: "aci:1", bytes: null }]);
   }
 });
+
+test("an_empty_pictures_request_clears_the_core_view", async () => {
+  // M3: getPictures([], true) clears the core's view set and fetch queue.
+  const { core, out, h } = await boot();
+  core.client.getPictures = async (...args) => { core.calls.push(["getPictures", ...args]); return []; };
+  const n = out.length;
+  await h({ t: "pictures", ids: [] });
+  assert.deepEqual(core.calls.at(-1), ["getPictures", [], true]);
+  assert.equal(out.length, n, "nothing to post");
+});

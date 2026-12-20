@@ -752,17 +752,18 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   }
 
   /**
-   * Send a pictures request (none for no ids) and open a window: until it closes, requests
-   * only replace `picturesPending`, which is sent then (opening the next window).
+   * Send a pictures request and open a window: until it closes, requests only replace
+   * `picturesPending`, which is sent then (opening the next window), filtered against `known`
+   * again. An empty list is sent too: the core then forgets its view set and queue (M3).
    */
   function sendPictures(ids: string[]): void {
-    if (ids.length === 0 || screen !== "chats") return;
+    if (screen !== "chats" || stopped) return;
     toWorker({ t: "pictures", ids });
     picturesTimer = setTimeout(() => {
       picturesTimer = null;
       const next = picturesPending;
       picturesPending = null;
-      if (next) sendPictures(next);
+      if (next) sendPictures(next.filter((id) => known.has(id)));
     }, PICTURES_INTERVAL_MS);
   }
 

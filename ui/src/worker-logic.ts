@@ -1146,7 +1146,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       }
       case "pictures": {
         const c = client;
-        if (!c || cmd.ids.length === 0) return;
+        if (!c) return;
+        // An empty view too: the core then forgets its view set and fetch queue (M3).
         await postPictures(c, generation, cmd.ids, true);
         return;
       }

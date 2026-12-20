@@ -1680,7 +1680,7 @@ test("pictures_request_filtered_to_known", async () => {
   const { w, r } = await chatsWith();
   r.act({ t: "pictures", ids: ["a", "attacker-aci", "c"] });
   assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a", "c"] }], "unknown ids never reach the worker");
-  // Nothing known asked for: nothing forwarded.
+  // Nothing known asked for: no id is forwarded, only an empty view (M3), once the window closes.
   r.act({ t: "pictures", ids: ["attacker-aci"] });
   r.act({ t: "pictures", ids: [] });
   assert.equal(w.sent.length, 1);
@@ -1688,6 +1688,8 @@ test("pictures_request_filtered_to_known", async () => {
   r.act({ t: "pictures", ids: ["a", "a"] });
   r.act({ t: "pictures", ids: ["a"], x: 1 });
   assert.equal(w.sent.length, 1);
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a", "c"] }, { t: "pictures", ids: [] }]);
 });
 
 test("picture_forwarded_only_for_requested_ids", async () => {
@@ -1814,4 +1816,19 @@ test("unlink_and_reset_forget_the_requested_pictures", async () => {
     assert.ok(!r.got.some((u) => u.t === "picture"), ev.t);
     assert.ok(zeroed(e.bytes), ev.t);
   }
+});
+
+test("an_empty_pictures_request_is_forwarded_so_the_core_view_clears", async () => {
+  // M3: the renderer's view went empty (or holds no known id): the worker hears it, so the
+  // core forgets its view set and queue.
+  const { w, r } = await chatsWith();
+  r.act({ t: "pictures", ids: ["a"] });
+  r.act({ t: "pictures", ids: [] });
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a"] }]);
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a"] }, { t: "pictures", ids: [] }], "coalesced, still sent");
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  r.act({ t: "pictures", ids: ["zz"] });
+  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: [] }, "no known id: an empty view");
+  assert.equal(w.sent.length, 3);
 });

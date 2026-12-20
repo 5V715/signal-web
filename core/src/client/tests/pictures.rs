@@ -279,3 +279,29 @@ fn event_path_lookup_keeps_the_view_queue() {
     let store = client.store().unwrap();
     assert!(pool.run_until(read_record(&store, &b)).unwrap().is_some());
 }
+
+/// M3: an empty view (the renderer's list went empty) clears the view set
+/// and the queue.
+#[test]
+fn empty_view_clears_view_and_queue() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let a = contact_with_picture(&mut pool, &e, &client, 1);
+    let b = contact_with_picture(&mut pool, &e, &client, 2);
+    let (_push, events, _done) = connect(&mut pool, &e, &client);
+    get(&mut pool, &client, &[&a, &b]);
+    assert_eq!(client.inner.pictures.queued(), vec![b.clone()]);
+    assert_eq!(client.inner.pictures.view(), vec![a.clone(), b.clone()]);
+    // Serving only leaves both alone.
+    assert!(serve(&mut pool, &client, &[]).is_empty());
+    assert_eq!(client.inner.pictures.queued(), vec![b.clone()]);
+    assert!(get(&mut pool, &client, &[]).is_empty());
+    assert!(client.inner.pictures.queued().is_empty());
+    assert!(client.inner.pictures.view().is_empty());
+    e.clock.advance(5_000);
+    pool.run_until_stalled();
+    assert_eq!(
+        updated(&events),
+        vec![json!({"type": "pictureUpdated", "convId": a})]
+    );
+}
