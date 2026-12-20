@@ -56,6 +56,11 @@ fn bad_profile() -> CoreError {
 /// retried authenticated. 429 and every other status are a fixed
 /// `Network` error; a 200 body over 64 KiB or one that does not parse is
 /// a fixed `Protocol` error.
+///
+/// The 64 KiB cap bounds the parse only: the answer has already been
+/// received whole by then. The receive itself is bounded by the chat
+/// layer's WebSocket limits ([`crate::net::ws::MAX_FRAME_PAYLOAD`] and
+/// [`crate::net::ws::MAX_MESSAGE`], 16 MiB).
 pub(crate) async fn fetch_avatar_path(
     chat: &(impl Requester + ?Sized),
     aci: &Aci,
