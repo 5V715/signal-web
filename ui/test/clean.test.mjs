@@ -109,3 +109,40 @@ test("LEVELS are the spec's values", () => {
     high: { side: 4096, q: 0.75, target: 3145728 },
   });
 });
+
+// ---- hasMetadata (R8) ----
+const jseg = (marker, data) => [0xff, marker, ...[(data.length + 2) >> 8, (data.length + 2) & 255], ...data];
+const jpeg = (...segs) => new Uint8Array([0xff, 0xd8, ...segs.flat(), 0xff, 0xda, 0, 2, 1, 2, 3, 0xff, 0xd9]);
+const EXIF = [...ascii("Exif"), 0, 0, 0x49, 0x49, 0x2a, 0, 8, 0, 0, 0];
+const XMP = [...ascii("http://ns.adobe.com/xap/1.0/"), 0, ...ascii("<x:xmpmeta/>")];
+
+test("hasMetadata: JPEG with Exif or XMP APP1 is flagged, clean JPEG is not", () => {
+  assert.equal(C.hasMetadata(jpeg(jseg(0xe0, ascii("JFIF\0")), jseg(0xdb, [0, 1, 2]))), false);
+  assert.equal(C.hasMetadata(jpeg(jseg(0xe1, EXIF))), true);
+  assert.equal(C.hasMetadata(jpeg(jseg(0xe0, ascii("JFIF\0")), jseg(0xe1, XMP))), true);
+  // An APP1 that is neither Exif nor XMP is not metadata we know of.
+  assert.equal(C.hasMetadata(jpeg(jseg(0xe1, ascii("other")))), false);
+});
+
+test("hasMetadata: PNG eXIf, tEXt, iTXt, zTXt are flagged, clean PNG is not", () => {
+  assert.equal(C.hasMetadata(png(ihdr(2), chunk("IDAT", [1]), chunk("IEND"))), false);
+  for (const t of ["eXIf", "tEXt", "iTXt", "zTXt"]) {
+    assert.equal(C.hasMetadata(png(ihdr(2), chunk(t, [65, 0, 66]), chunk("IDAT", [1]), chunk("IEND"))), true, t);
+    // Also after the image data.
+    assert.equal(C.hasMetadata(png(ihdr(2), chunk("IDAT", [1]), chunk(t, [65, 0, 66]), chunk("IEND"))), true, t);
+  }
+});
+
+test("hasMetadata fails closed: malformed or unknown output is refused", () => {
+  assert.equal(C.hasMetadata(new Uint8Array(0)), true);
+  assert.equal(C.hasMetadata(new Uint8Array(ascii("GIF89a"))), true);
+  // JPEG segment longer than the data.
+  assert.equal(C.hasMetadata(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xff, 1])), true);
+  // PNG chunk longer than the data.
+  assert.equal(C.hasMetadata(new Uint8Array([...PNG_SIG, 0, 0, 1, 0, ...ascii("IDAT"), 1])), true);
+});
+
+test("hasMetadata: an Exif APP1 hidden after the scan data is found too", () => {
+  const sneaky = new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0, 2, 9, 0xff, 0x00, 8, ...jseg(0xe1, EXIF), 0xff, 0xd9]);
+  assert.equal(C.hasMetadata(sneaky), true);
+});

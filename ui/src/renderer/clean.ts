@@ -109,3 +109,54 @@ export function scaledSize(w: number, h: number, side: number): { w: number; h: 
     h: Math.max(1, Math.floor((h * side) / longest)),
   };
 }
+
+const EXIF_PREFIX = "Exif\0";
+const XMP_PREFIX = "http://ns.adobe.com/xap/1.0/\0";
+
+function jpegHasMetadata(b: Uint8Array): boolean {
+  let at = 2;
+  while (at + 2 <= b.length) {
+    if (b[at] !== 0xff) return true; // not a marker: malformed
+    const marker = b[at + 1]!;
+    if (marker === 0xff) { at += 1; continue; } // fill byte
+    if (marker === 0xd9) return false; // EOI
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { at += 2; continue; }
+    if (at + 4 > b.length) return true;
+    const len = (b[at + 2]! << 8) | b[at + 3]!;
+    if (len < 2 || at + 2 + len > b.length) return true;
+    if (marker === 0xe1 && (ascii(b, at + 4, EXIF_PREFIX) || ascii(b, at + 4, XMP_PREFIX))) return true;
+    at += 2 + len;
+    if (marker === 0xda) {
+      // Entropy-coded data: skip to the next real marker.
+      while (at + 1 < b.length && !(b[at] === 0xff && b[at + 1] !== 0x00 && !(b[at + 1]! >= 0xd0 && b[at + 1]! <= 0xd7))) at++;
+    }
+  }
+  return true; // ended without EOI: truncated
+}
+
+const PNG_META = new Set(["eXIf", "tEXt", "iTXt", "zTXt"]);
+
+function pngHasMetadata(b: Uint8Array): boolean {
+  let at = 8;
+  while (at + 12 <= b.length) {
+    const len = be32(b, at);
+    const type = String.fromCharCode(b[at + 4]!, b[at + 5]!, b[at + 6]!, b[at + 7]!);
+    if (PNG_META.has(type)) return true;
+    const next = at + 8 + len + 4;
+    if (next > b.length) return true; // chunk runs past the data
+    if (type === "IEND") return false;
+    at = next;
+  }
+  return true; // no IEND: truncated
+}
+
+/**
+ * True when encoder output still carries metadata: JPEG APP1 Exif/XMP, or PNG
+ * eXIf/tEXt/iTXt/zTXt. Fails closed: anything that is not a well-formed JPEG
+ * or PNG counts as "has metadata".
+ */
+export function hasMetadata(out: Uint8Array): boolean {
+  if (out.length >= 4 && out[0] === 0xff && out[1] === 0xd8 && out[2] === 0xff) return jpegHasMetadata(out);
+  if (isPng(out)) return pngHasMetadata(out);
+  return true;
+}
