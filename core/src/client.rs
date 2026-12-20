@@ -4168,9 +4168,16 @@ where
                 None => {}
             }
         }
-        let result = self
+        let mut result = self
             .keep_absent(msg_id, index, &id, declared, &stop, cancel, given)
             .await;
+        // A delete for everyone does not take the keep lock: if one wiped
+        // the message while this keep ran, the copy it wrote goes too
+        // (undone below like a failed keep).
+        if result.is_ok() && !stop.is_set() && self.message_deleted(msg_id).await {
+            self.kept_total.set(None);
+            result = Err(KeepFailure::NotFound);
+        }
         if result.is_err() && !stop.is_set() {
             let cleaned = match self.store() {
                 Ok(store) => store.delete(NS_KEPT_INDEX, &id).await.is_ok(),
@@ -4187,6 +4194,14 @@ where
             }
         }
         result
+    }
+
+    /// Whether message `msg_id` is stored as a tombstone.
+    async fn message_deleted(&self, msg_id: &str) -> bool {
+        let Ok(store) = self.store() else {
+            return false;
+        };
+        matches!(find_message(&store, msg_id).await, Ok(Some(m)) if m.deleted)
     }
 
     /// A kept copy of `msg` exists now: clear its `not_kept` reason and
@@ -5735,6 +5750,20 @@ where
                 // (the backend closed it) and the server redelivers.
                 if s.receiver.commit().await.is_err() {
                     return;
+                }
+                // Kept media wiped by deletes for everyone: out of the
+                // vault cache and the open-attachment cache.
+                let gone = s.receiver.take_deleted_media();
+                if !gone.chunks.is_empty() || !gone.messages.is_empty() {
+                    for k in &gone.chunks {
+                        s.store.evict(NS_KEPT, k);
+                    }
+                    let mut cache = self.open_cache.borrow_mut();
+                    for id in &gone.messages {
+                        cache.remove_message(id);
+                    }
+                    drop(cache);
+                    self.kept_total.set(None);
                 }
                 if s.receiver.take_keep_enqueued() {
                     let _ = wake.unbounded_send(KeepWake::Enqueued);

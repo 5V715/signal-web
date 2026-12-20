@@ -358,15 +358,15 @@ pub(crate) async fn sweep_with<B: KvBackend + Clone>(
     Ok(out)
 }
 
-/// Delete `m` and everything that hangs off it except its index entry
-/// (buffered): the sweep, and the removal of a failed message
-/// ([`crate::client::Client::remove_failed_message`], which then calls
-/// [`untrack`]). Deleted kept chunks are added to `out.chunks`.
-pub(crate) async fn remove<B: KvBackend + Clone>(
+/// Delete `m`'s kept media (buffered): the keep-queue entry, the index
+/// entry and the chunks of every attachment. The deleted chunk keys are
+/// added to `evict`, for eviction from the vault client's cache once
+/// committed. `chunk` is the kept chunk size.
+pub(crate) async fn wipe_kept<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
     chunk: usize,
-    out: &mut Swept,
+    evict: &mut Vec<String>,
 ) -> Result<(), CoreError> {
     let max = u64::from(MAX_ATTACHMENT_BYTES);
     for (index, a) in (0u32..).zip(m.attachments.iter().take(MAX_ATTACHMENTS_PER_MESSAGE)) {
@@ -385,9 +385,23 @@ pub(crate) async fn remove<B: KvBackend + Clone>(
         for k in 0..n {
             let key = chunk_key(&id, k);
             store.delete(NS_KEPT, &key).await?;
-            out.chunks.push(key);
+            evict.push(key);
         }
     }
+    Ok(())
+}
+
+/// Delete `m` and everything that hangs off it except its index entry
+/// (buffered): the sweep, and the removal of a failed message
+/// ([`crate::client::Client::remove_failed_message`], which then calls
+/// [`untrack`]). Deleted kept chunks are added to `out.chunks`.
+pub(crate) async fn remove<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+    chunk: usize,
+    out: &mut Swept,
+) -> Result<(), CoreError> {
+    wipe_kept(store, m, chunk, &mut out.chunks).await?;
     media::delete_for_message(store, m).await?;
     crate::receive::drop_edit_index(store, m).await?;
     store.delete(NS_MSGIDX, &m.id).await?;

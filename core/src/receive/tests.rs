@@ -2071,6 +2071,7 @@ fn decrypted_plaintext_is_zeroized_on_drop() {
         plaintext: v,
         was_encrypted: true,
         received_ms: 0,
+        has_server_ts: false,
         replay: false,
     };
     zeroizing(&d.plaintext);
@@ -4692,5 +4693,511 @@ fn edit_of_view_once_message_is_ignored() {
             .unwrap();
         assert!(updated(&ev).is_empty());
         assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await, before);
+    });
+}
+
+// ---- Receiving deletes for everyone (signal-facts section 3) ----
+
+/// A live delete (`DataMessage.delete`), sent at `ts`.
+fn delete_of(target: u64, ts: u64) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            timestamp: Some(ts),
+            delete: Some(sp::data_message::Delete {
+                target_sent_timestamp: Some(target),
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+/// Our phone's transcript of a delete it sent to `dest`.
+fn sync_delete(dest: &str, target: u64, ts: u64) -> sp::Content {
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+            destination_service_id: Some(dest.into()),
+            timestamp: Some(ts),
+            message: Some(sp::DataMessage {
+                timestamp: Some(ts),
+                delete: Some(sp::data_message::Delete {
+                    target_sent_timestamp: Some(target),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+}
+
+async fn has_key(us: &Us, ns: &str, key: &str) -> bool {
+    us.store
+        .get_with(ns, key, |_| Ok(()))
+        .await
+        .unwrap()
+        .is_some()
+}
+
+#[test]
+fn delete_turns_message_into_tombstone() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let e1 = T0 + 1_000;
+        rx.handle(
+            &send(&a, &us, &edit_of(T0, "hello world", e1), e1).await,
+            e1,
+        )
+        .await
+        .unwrap();
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(m.edited_at, Some(e1));
+        let edit_key = format!("{}.{e1}", a.aci());
+        assert!(has_key(&us, crate::receive::NS_EDITIDX, &edit_key).await);
+
+        let d = T0 + 2_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert!(up[0].deleted && up[0].body.is_empty() && !up[0].edited);
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(m.deleted);
+        assert!(m.body.is_empty() && m.attachments.is_empty() && m.revisions.is_empty());
+        assert_eq!((m.edited_at, m.not_kept), (None, None));
+        assert!(
+            !has_key(&us, crate::receive::NS_EDITIDX, &edit_key).await,
+            "the edit index goes with the content"
+        );
+        assert!(has_key(&us, NS_MSGIDX, &m.id).await, "the entry stays");
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+
+        // A delete naming an edit's timestamp matches too.
+        alice_says(&rx, &us, &a, "second", T0 + 10).await;
+        let f = T0 + 11_000;
+        rx.handle(&send(&a, &us, &edit_of(T0 + 10, "second!", f), f).await, f)
+            .await
+            .unwrap();
+        let g = T0 + 12_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(f, g), g).await, g)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev).len(), 1, "{ev:?}");
+        assert!(stored(&us, &a.aci(), &a.aci(), T0 + 10).await.deleted);
+    });
+}
+
+#[test]
+fn delete_wipes_kept_media_and_keep_queue_and_keeps_expiry() {
+    use crate::kept::{KeptRecord, NS_KEPT, NS_KEPT_INDEX, chunk_key};
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        let a = alice().await;
+        establish(&ph, &us, 0).await;
+        establish(&a, &us, 1).await;
+        // Alice's message with two attachments and a 60 s timer; the
+        // timer starts once it is read (our read sync).
+        let mut c = data(Some("pics"), T0, vec![pointer(1), pointer(2)]);
+        if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+            dm.expire_timer = Some(60);
+        }
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(m.attachments.len(), 2);
+        rx.mark_read(&a.aci(), T0, Some(T0 + 100)).await.unwrap();
+        let before = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(before.expires_at, Some(T0 + 100 + 60_000));
+        let keys = expiry_keys(&us).await;
+        assert_eq!(keys.len(), 1);
+
+        // Attachment 0 is kept, attachment 1 is queued.
+        let id0 = attachment_id(&m.id, 0);
+        let id1 = attachment_id(&m.id, 1);
+        for k in 0..2 {
+            us.store
+                .put(NS_KEPT, &chunk_key(&id0, k), &vec![9u8; 16])
+                .await
+                .unwrap();
+        }
+        let rec = KeptRecord::V1 {
+            size: 32,
+            chunks: 2,
+            sha256: [0; 32],
+            content_type: "image/png".into(),
+        };
+        us.store
+            .put_encoded(NS_KEPT_INDEX, &id0, &rec.encode().unwrap())
+            .await
+            .unwrap();
+        us.store.put(NS_KEEPQ, &id1, &()).await.unwrap();
+        // Another message's queue entry stays.
+        let other = attachment_id("someone.5", 0);
+        us.store.put(NS_KEEPQ, &other, &()).await.unwrap();
+        assert!(media_entries(&us, &m).await.iter().all(Option::is_some));
+
+        let d = T0 + 1_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev).len(), 1, "{ev:?}");
+        assert!(!has_key(&us, NS_KEPT_INDEX, &id0).await);
+        for k in 0..2 {
+            assert!(!has_key(&us, NS_KEPT, &chunk_key(&id0, k)).await);
+        }
+        assert!(!has_key(&us, NS_KEEPQ, &id0).await);
+        assert!(!has_key(&us, NS_KEEPQ, &id1).await);
+        assert!(has_key(&us, NS_KEEPQ, &other).await);
+        assert!(
+            media_entries(&us, &m).await.iter().all(Option::is_none),
+            "the media index goes"
+        );
+        // The chunk keys are handed to the client for eviction.
+        let gone = rx.take_deleted_media();
+        for k in 0..2 {
+            assert!(gone.chunks.contains(&chunk_key(&id0, k)));
+        }
+        assert_eq!(gone.messages, vec![m.id.clone()]);
+        assert!(rx.take_deleted_media().messages.is_empty());
+
+        // The tombstone keeps its timer and its entry...
+        let t = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(t.deleted);
+        assert_eq!(
+            (t.expires_in_ms, t.expires_at),
+            (before.expires_in_ms, before.expires_at)
+        );
+        assert_eq!(expiry_keys(&us).await, keys);
+        // ...so the sweep removes it on schedule.
+        let at = before.expires_at.unwrap();
+        let swept = crate::expiry::sweep(&us.store, at - 1).await.unwrap();
+        assert!(swept.removed.is_empty());
+        let swept = crate::expiry::sweep(&us.store, at).await.unwrap();
+        assert_eq!(swept.removed, vec![m.id.clone()]);
+        assert!(us.messages(&a.aci()).await.is_empty());
+        assert!(expiry_keys(&us).await.is_empty());
+    });
+}
+
+#[test]
+fn delete_from_other_sender_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let b = alice().await;
+        establish(&a, &us, 0).await;
+        establish(&b, &us, 1).await;
+        let key = [4u8; 32];
+        let gid = group_conversation_id(&key);
+        let hi = in_group(text("from alice", T0), key, 1);
+        rx.handle(&send(&a, &us, &hi, T0).await, T0).await.unwrap();
+
+        // Bob deletes Alice's message (same group, Alice's timestamp).
+        let d = T0 + 1_000;
+        let c = in_group(delete_of(T0, d), key, 1);
+        let ev = rx.handle(&send(&b, &us, &c, d).await, d).await.unwrap();
+        assert!(updated(&ev).is_empty());
+        let m = stored(&us, &gid, &a.aci(), T0).await;
+        assert!(!m.deleted && m.body == "from alice");
+
+        // Alice "deletes" our own outgoing message (1:1): her id does not
+        // exist, and ours is not hers to delete.
+        let ph = phone(&us).await;
+        establish(&ph, &us, 2).await;
+        let c = sync_text(&a.aci(), "mine", T0 + 5, None);
+        rx.handle(&send(&ph, &us, &c, T0 + 5).await, T0 + 5)
+            .await
+            .unwrap();
+        let d = T0 + 2_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0 + 5, d), d).await, d)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        let m = stored(&us, &a.aci(), &us.aci_str(), T0 + 5).await;
+        assert!(!m.deleted && m.body == "mine");
+    });
+}
+
+#[test]
+fn delete_in_other_conversation_or_note_to_self_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "direct", T0).await;
+        let d = T0 + 1_000;
+        let c = in_group(delete_of(T0, d), [6u8; 32], 1);
+        let ev = rx.handle(&send(&a, &us, &c, d).await, d).await.unwrap();
+        assert!(updated(&ev).is_empty());
+        assert!(!stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+        assert_eq!(
+            rx.held_delete_count(),
+            0,
+            "an existing target is not waited for"
+        );
+
+        // Note to Self cannot be deleted for everyone.
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let me = us.aci_str();
+        let c = sync_text(&me, "note", T0 + 7, None);
+        rx.handle(&send(&ph, &us, &c, T0 + 7).await, T0 + 7)
+            .await
+            .unwrap();
+        let c = sync_delete(&me, T0 + 7, d);
+        let ev = rx.handle(&send(&ph, &us, &c, d).await, d).await.unwrap();
+        assert!(updated(&ev).is_empty());
+        assert!(!stored(&us, &me, &me, T0 + 7).await.deleted);
+    });
+}
+
+#[test]
+fn delete_outside_window_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // The target's server time is T0 + 5.
+        alice_says(&rx, &us, &a, "old", T0).await;
+
+        let d = T0 + 1_000;
+        let late = T0 + 5 + 2 * DAY + 1;
+        let c = delete_of(T0, d);
+        let ev = rx
+            .handle(&send_server(&a, &us, &c, d, Some(late)).await, late)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert!(!stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+
+        // No server timestamp in the envelope: dropped, as Desktop.
+        let ok = T0 + 60_000;
+        let ev = rx
+            .handle(&send_server(&a, &us, &c, d, None).await, ok)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert!(!stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+        assert_eq!(rx.held_delete_count(), 0, "dropped, not held");
+
+        // Exactly 48 h is inside the window.
+        let edge = T0 + 5 + 2 * DAY;
+        let ev = rx
+            .handle(&send_server(&a, &us, &c, d, Some(edge)).await, edge)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev).len(), 1);
+        assert!(stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+    });
+}
+
+#[test]
+fn early_delete_follows_desktop() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let d = T0 + 1_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(rx.held_delete_count(), 1);
+        // An early edit of the same target is held too.
+        let e = T0 + 2_000;
+        rx.handle(&send(&a, &us, &edit_of(T0, "late edit", e), e).await, e)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_edit_count(), 1);
+        assert!(us.messages(&a.aci()).await.is_empty());
+
+        // The target arrives: stored, then deleted first; the held edit
+        // finds a deleted message and is dropped.
+        let ev = rx
+            .handle(&send(&a, &us, &text("first", T0), T0).await, T0 + 2_500)
+            .await
+            .unwrap();
+        assert_eq!(added(&ev).len(), 1);
+        assert_eq!(added(&ev)[0].body, "first");
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert!(up[0].deleted);
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(m.deleted && m.body.is_empty() && m.revisions.is_empty());
+        assert_eq!((rx.held_delete_count(), rx.held_edit_count()), (0, 0));
+
+        // An early delete whose validation fails when the target arrives
+        // (outside 48 h) is dropped, not applied.
+        let d = T0 + 3 * DAY;
+        rx.handle(&send(&a, &us, &delete_of(T0 + 50, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+        rx.handle(
+            &send_server(&a, &us, &text("old", T0 + 50), T0 + 50, Some(T0 + 55)).await,
+            d,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.held_delete_count(), 0);
+        assert!(!stored(&us, &a.aci(), &a.aci(), T0 + 50).await.deleted);
+    });
+}
+
+#[test]
+fn early_deletes_are_bounded_deduplicated_and_aged() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // The same delete twice: held once.
+        for client in [T0 + 100, T0 + 101] {
+            rx.handle(
+                &send(&a, &us, &delete_of(T0 + 77, client), client).await,
+                client,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(rx.held_delete_count(), 1);
+        // More than 128: the oldest go.
+        for i in 0..130u64 {
+            let d = T0 + 1_000 + i;
+            rx.handle(&send(&a, &us, &delete_of(T0 + 500 + i, d), d).await, d)
+                .await
+                .unwrap();
+        }
+        assert_eq!(rx.held_delete_count(), 128);
+        // An entry older than 48 h (server time) is dropped when the next
+        // one is held.
+        let d = T0 + 3 * DAY;
+        rx.handle(&send(&a, &us, &delete_of(T0 + 900, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+    });
+}
+
+#[test]
+fn held_deletes_cleared_on_lock() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let d = T0 + 1_000;
+        rx.handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+        // The client's teardown (lock, logout, unlink) and a wipe.
+        rx.clear_held_edits();
+        assert_eq!(rx.held_delete_count(), 0);
+        rx.handle(&send(&a, &us, &delete_of(T0, d + 1), d + 1).await, d + 1)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+        rx.wipe().await.unwrap();
+        assert_eq!(rx.held_delete_count(), 0);
+    });
+}
+
+#[test]
+fn sync_transcript_delete_of_own_message_applies() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let me = us.aci_str();
+        let c = sync_text(&bob, "oops", T0, None);
+        rx.handle(&send(&ph, &us, &c, T0).await, T0).await.unwrap();
+
+        let d = T0 + 1_000;
+        let c = sync_delete(&bob, T0, d);
+        let ev = rx.handle(&send(&ph, &us, &c, d).await, d).await.unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert!(up[0].deleted && up[0].outgoing);
+        let m = stored(&us, &bob, &me, T0).await;
+        assert!(m.deleted && m.body.is_empty() && m.outgoing);
+        assert_eq!(m.status, MessageStatus::Sent);
+
+        // A transcript delete naming someone else's message finds no target.
+        let a = alice().await;
+        establish(&a, &us, 1).await;
+        alice_says(&rx, &us, &a, "hers", T0 + 7).await;
+        let c = sync_delete(&a.aci(), T0 + 7, d + 1);
+        let ev = rx
+            .handle(&send(&ph, &us, &c, d + 1).await, d + 1)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert!(!stored(&us, &a.aci(), &a.aci(), T0 + 7).await.deleted);
+        // And without a server timestamp nothing is applied either.
+        alice_says(&rx, &us, &a, "mine", T0 + 8).await;
+        let c = sync_text(&bob, "again", T0 + 9, None);
+        rx.handle(&send(&ph, &us, &c, T0 + 9).await, T0 + 9)
+            .await
+            .unwrap();
+        let c = sync_delete(&bob, T0 + 9, d + 2);
+        let ev = rx
+            .handle(&send_server(&ph, &us, &c, d + 2, None).await, d + 2)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert!(!stored(&us, &bob, &me, T0 + 9).await.deleted);
+    });
+}
+
+#[test]
+fn delete_is_idempotent() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "bye", T0).await;
+        let d = T0 + 1_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev).len(), 1);
+        rx.commit().await.unwrap();
+        let first = stored(&us, &a.aci(), &a.aci(), T0).await;
+        let _ = rx.take_deleted_media();
+
+        let d2 = T0 + 2_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0, d2), d2).await, d2)
+            .await
+            .unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await, first);
+        assert_eq!(
+            rx.held_delete_count(),
+            0,
+            "a deleted target is not waited for"
+        );
+        let gone = rx.take_deleted_media();
+        assert!(gone.chunks.is_empty() && gone.messages.is_empty());
     });
 }

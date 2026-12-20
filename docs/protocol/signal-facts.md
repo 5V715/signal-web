@@ -891,7 +891,7 @@ scope here. Neither carries an author: the author is the envelope sender.
 - **Receive side: CONFIRMED.** An incoming edit is dropped when
   `abs(editServerTimestamp - (target.serverTimestamp ?? target.sent_at ?? 0)) > 2 * DAY`
   (48 h). `util/isTooOldToEditMessage.std.ts` L12, `util/getMessageAge.std.ts` L10-11
-  (age is an absolute difference), `util/handleEditMessage.preload.ts` L102-111.
+  (age is an absolute difference), `util/handleEditMessage.preload.ts` L104-108.
   The check runs only if the edit has a `serverTimestamp` (falsy skips it) and the
   target is not Note to Self (`isMessageNoteToSelf`, L106). `DAY` = 86 400 000 ms
   (`util/durations/constants.std.ts` L7).
@@ -1004,7 +1004,7 @@ All CONFIRMED from `messageModifiers/Edits.preload.ts` and `Deletes.preload.ts`.
   id and sender == author (`Edits` L62-64); deletes by author and sent timestamp or any
   edit-history timestamp (`Deletes` L38-46).
 - **Validation is at apply time, not hold time.** The edit's 48 h window and checks run in
-  `handleEditMessage` when the target is found (L102-111); the delete's author and window
+  `handleEditMessage` when the target is found (L104-108); the delete's author and window
   in `receiveDeleteForEveryone` -> `canReceiveDeleteForEveryone`
   (`util/deleteForEveryone.preload.ts` L58-76).
 - **Order on arrival.** `modifyTargetMessage` runs twice for a new message: before save
@@ -1031,6 +1031,16 @@ All CONFIRMED from `messageModifiers/Edits.preload.ts` and `Deletes.preload.ts`.
   does not extend or restart expiry.
 - An incoming edit marks the message unread again so a read receipt is sent for the
   new version (L297-302): receipts are out of scope for this PR.
+- **Empty body: signal-web DIFFERS (deliberate).** Desktop has no body check on a
+  received edit (`util/handleEditMessage.preload.ts` L200-237 copies whatever
+  `upgradedEditedMessageData.body` is, and neither `MessageReceiver.preload.ts`
+  L3220-3290 nor `background.preload.ts` L3017-3037 rejects an empty one), so an edit
+  with no body empties the shown text. signal-web **ignores an edit whose body is
+  empty** (nothing written): a message with neither text nor media has nothing to show,
+  and the record invariants need a body or attachments.
+- **Send state: signal-web DIFFERS (out of scope).** The edit carries
+  `sendStateByConversationId` in Desktop's history entry (L204-209); signal-web does not
+  refresh the send state of an edited outgoing message from an edit transcript.
 
 ### 3.7 Delete effects
 
@@ -1047,14 +1057,20 @@ All CONFIRMED from `messageModifiers/Edits.preload.ts` and `Deletes.preload.ts`.
   timestamps, `readStatus`, `sendStateByConversationId`, `errors`, `editMessageTimestamp`.
 - **Expiry:** Desktop **preserves** `expireTimer` and `expirationStartTimestamp`
   (`types/Message.std.ts`, preserve list), so its tombstone still disappears on schedule.
-  **signal-web DIFFERS (Global Constraints):** a delete drops the message's expiry entry
-  (`expiry::untrack`/`remove`), so the tombstone stays until the user removes it.
+  **signal-web matches Desktop:** the tombstone keeps its timer fields and its expiry
+  entry, and the sweep removes it on schedule (like any other message).
+- **signal-web, what the tombstone keeps:** the record and its `msgidx` entry, sender,
+  timestamps, direction and send/delivery state (`not_delivered`), and the expiry
+  fields. Everything else is cleared: body, attachments, revisions, `edited_at`,
+  `not_kept`; kept media (index entry, chunks, keep-queue entry), media-index entries
+  and `editidx` entries are deleted. Note to Self cannot be deleted for everyone
+  (`checkCommon`, 3.3), and a delete for a message of another conversation is ignored.
 
 ### 3.8 Envelope handlers (live and sent transcripts)
 
 All CONFIRMED in `background.preload.ts` (checkout `8.42.0-alpha.1`, commit `2ad75a9`).
 
-- **Live delete** (L2990-3012): `Delete` needs `targetSentTimestamp` (L2994-2997),
+- **Live delete** (L2991-3012): `Delete` needs `targetSentTimestamp` (L2994-2997),
   **`serverTimestamp` (strictAssert, L2999)** and `sourceAci`; queued with
   `isAdminDelete: false`, `targetAuthorAci = data.sourceAci`, `targetConversationId =
   fromConversation.id`, `deleteServerTimestamp = data.serverTimestamp`,
@@ -1069,8 +1085,8 @@ All CONFIRMED in `background.preload.ts` (checkout `8.42.0-alpha.1`, commit `2ad
   message author (3.4), so **only our own outgoing messages can match**: a sync delete of
   our own outgoing message is applied (validated with deleter = author = us and the 48 h
   window of 3.3); a sync delete aimed at someone else's message finds no target.
-- **Sent-transcript edit** (L3595-3617): `conversationId` = the destination chat,
-  `fromId = our own conversation`, `fromDevice` = our device (L3609-3610), so the target
+- **Sent-transcript edit** (L3597-3617): `conversationId` = the destination chat,
+  `fromId = our own conversation`, `fromDevice` = our device (L3611), so the target
   must be authored by us. The `SyncMessage.Sent` is turned into the event by
   `textsecure/MessageReceiver.preload.ts` L3220-3290 (missing `targetSentTimestamp` or
   `dataMessage` drops it, L3235-3244).
@@ -1081,7 +1097,7 @@ All CONFIRMED in `background.preload.ts` (checkout `8.42.0-alpha.1`, commit `2ad
 - **Delete: CONFIRMED.** A delete without a `serverTimestamp` is dropped
   (`strictAssert`, `background.preload.ts` L2999 live, L3577 sent).
 - **Edit: CONFIRMED.** An edit without `serverTimestamp` **skips the 48 h window**
-  (`util/handleEditMessage.preload.ts` L102-105: the check runs only `if (serverTimestamp
+  (`util/handleEditMessage.preload.ts` L104-108: the check runs only `if (serverTimestamp
   && ...)`).
 - **signal-web DIFFERS (controller ruling):** the window is never skipped. When an edit
   or delete has no server timestamp, the envelope's received time (`received_ms`) is used
@@ -1107,7 +1123,9 @@ All CONFIRMED in `background.preload.ts` (checkout `8.42.0-alpha.1`, commit `2ad
 | Sync delete of own outgoing | allowed (deleter = author = us); others' messages cannot match | CONFIRMED (`background.preload.ts` L3571-3593) |
 | Delete conversation check | Desktop: author + sent ts only; signal-web also requires the target's own conversation | DIFFERS (stricter) |
 | Missing server ts | delete dropped; edit skips window in Desktop; signal-web uses `received_ms` for both | CONFIRMED / DIFFERS |
-| Expiry on delete | Desktop keeps the timer; signal-web drops the expiry entry | DIFFERS (Global Constraints) |
+| Expiry on delete | Desktop keeps the timer; signal-web too: the tombstone keeps its expiry entry and disappears on schedule | CONFIRMED (matches Desktop) |
+| Edit with an empty body | Desktop applies it (the body becomes empty: no check in `handleEditMessage` or the receivers); signal-web ignores it | DIFFERS (deliberate, see 3.6) |
+| Send state of an edited outgoing message | Desktop refreshes `sendStateByConversationId` from the edit; signal-web leaves it as is | DIFFERS (out of scope, see 3.6) |
 
 ---
 

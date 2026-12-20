@@ -118,9 +118,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
         self.held_edits.borrow().len()
     }
 
-    /// Forget every held early edit.
+    /// Forget every held early edit and delete.
     pub(crate) fn clear_held_edits(&self) {
         self.held_edits.borrow_mut().clear();
+        self.held_deletes.borrow_mut().clear();
     }
 
     /// A live edit from `d.sender`: its envelope timestamp is the edit's.
