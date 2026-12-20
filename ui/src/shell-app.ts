@@ -159,6 +159,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let backlogPending = false;
   let loadPending = false;
   let stopPending = false;
+  // The conversation whose attachment send was forwarded and not answered yet (done or
+  // failed): one send at a time across all conversations.
+  let sendingConv: string | null = null;
   // Bytes waiting in the save dialog for the user's click (dropped with the dialog).
   let saveOffer: ArrayBuffer | null = null;
   const attKey = (msgId: string, index: number): string => JSON.stringify([msgId, index]);
@@ -179,6 +182,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     backlogPending = false;
     loadPending = false;
     stopPending = false;
+    sendingConv = null;
   };
   const now = env.now ?? (() => Date.now());
   let tokens = SEND_BURST;
@@ -631,14 +635,20 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   /**
    * Forward a file to send to the worker, moving its buffer (no copy stays here), on the
    * chats screen and for a known conversation only (any of them: the send queue survives a
-   * chat switch; the core checks C3 and runs one upload per conversation). Anything else
-   * is zero-filled and dropped.
+   * chat switch; the core checks C3). One send at a time across all conversations: while
+   * one is in flight another is refused with "upload in progress". Anything not forwarded
+   * is zero-filled.
    */
   function forwardSend(a: Extract<RendererAction, { t: "sendAttachment" }>): void {
     const bytes = a.bytes;
     const w = worker;
     if (screen !== "chats" || !known.has(a.convId) || !w) {
       wipeSend(bytes);
+      return;
+    }
+    if (sendingConv !== null) {
+      wipeSend(bytes);
+      renderer?.post({ t: "attachmentSendFailed", convId: a.convId, error: "upload in progress", notSaved: false });
       return;
     }
     const cmd: ShellCommand = {
@@ -649,7 +659,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       w.post(cmd, [bytes]);
     } catch {
       wipeSend(bytes); // not moved (a refused transfer): its plaintext does not stay here
+      return;
     }
+    sendingConv = a.convId;
   }
 
   function onRendererData(data: unknown): void {
@@ -749,10 +761,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         retrying.delete(e.messageId);
         renderer?.post(e);
         return;
-      case "attachmentSendStarted":
-      case "attachmentProgress":
       case "attachmentSendDone":
       case "attachmentSendFailed":
+        // The send in flight ended (only an answer naming its own conversation ends it).
+        if (e.convId === sendingConv) sendingConv = null;
+        if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
+        return;
+      case "attachmentSendStarted":
+      case "attachmentProgress":
         // Ids, numbers and fixed codes only; on the chats screen, for any known
         // conversation (open or not).
         if (screen === "chats" && known.has(e.convId)) renderer?.post(e);

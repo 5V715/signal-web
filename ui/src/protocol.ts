@@ -140,6 +140,11 @@ export type RendererAction =
   /**
    * Send a file to a known conversation (see SendAttachment): `bytes` is transferred, never
    * copied. The shell forwards it on the chats screen only, and zero-fills a refused buffer.
+   * One send at a time across all conversations: from forwarding until the worker's
+   * attachmentSendDone or attachmentSendFailed for that conversation (or the session ends),
+   * another sendAttachment is not forwarded; its buffer is zero-filled and the shell answers
+   * `{ t: "attachmentSendFailed", convId, error: "upload in progress", notSaved: false }`
+   * with the refused send's convId.
    */
   | SendAttachment
   /** Cancel the running upload of `convId`'s attachment send. */

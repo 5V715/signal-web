@@ -1299,6 +1299,7 @@ test("renderer_send_attachment_is_forwarded_with_transfer", async () => {
     assert.equal(w.transfers.at(-1).length, 1);
     assert.equal(w.transfers.at(-1)[0], a.bytes, "moved to the worker in the transfer list");
     assert.deepEqual([...new Uint8Array(a.bytes)], [7, 7, 7, 7], "a forwarded buffer is not wiped");
+    w.emit({ t: "attachmentSendDone", convId, notSaved: false }); // one send at a time
   }
   r.act({ t: "cancelAttachmentSend", convId: "d" });
   assert.deepEqual(w.sent.at(-1), { t: "cancelAttachmentSend", convId: "d" });
@@ -1441,4 +1442,69 @@ test("send_events_are_not_forwarded_off_the_chats_screen", async () => {
     { t: "attachmentSendFailed", convId: "c", error: "network", notSaved: false },
   ]) w.emit(e);
   assert.deepEqual(r.got.slice(n).filter((u) => u.t.startsWith("attachment")), []);
+});
+
+const busy = (convId) => ({ t: "attachmentSendFailed", convId, error: "upload in progress", notSaved: false });
+const sends = (w) => w.sent.filter((c) => c.t === "sendAttachment");
+
+test("one_attachment_send_at_a_time_across_conversations", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  r.act(sendAct({ convId: "c" }));
+  assert.equal(sends(w).length, 1);
+  const second = sendAct({ convId: "d" });
+  const n = r.got.length;
+  r.act(second);
+  assert.equal(sends(w).length, 1, "a second send is not forwarded");
+  assert.ok(new Uint8Array(second.bytes).every((x) => x === 0), "its buffer is wiped");
+  assert.deepEqual(r.got.slice(n), [busy("d")], "the renderer is told it is refused");
+  // The same conversation too.
+  r.act(sendAct({ convId: "c" }));
+  assert.equal(sends(w).length, 1);
+  assert.deepEqual(r.got.at(-1), busy("c"));
+  // Cancel is unaffected.
+  r.act({ t: "cancelAttachmentSend", convId: "c" });
+  assert.deepEqual(w.sent.at(-1), { t: "cancelAttachmentSend", convId: "c" });
+  // Progress and start do not free the slot.
+  w.emit({ t: "attachmentSendStarted", convId: "c", messageId: "me.9" });
+  w.emit({ t: "attachmentProgress", convId: "c", sent: 1, total: 2 });
+  r.act(sendAct({ convId: "d" }));
+  assert.equal(sends(w).length, 1);
+});
+
+test("the_next_send_is_forwarded_after_done_or_failed", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  r.act(sendAct({ convId: "c" }));
+  w.emit({ t: "attachmentSendDone", convId: "c", notSaved: false });
+  r.act(sendAct({ convId: "d" }));
+  assert.equal(sends(w).length, 2, "forwarded after done");
+  // Done for another conversation does not free d's slot.
+  w.emit({ t: "attachmentSendDone", convId: "c", notSaved: false });
+  r.act(sendAct({ convId: "c" }));
+  assert.equal(sends(w).length, 2);
+  w.emit({ t: "attachmentSendFailed", convId: "d", error: "network", notSaved: false });
+  r.act(sendAct({ convId: "c" }));
+  assert.equal(sends(w).length, 3, "forwarded after failed");
+});
+
+test("a_busy_refusal_naming_another_conversation_does_not_free_the_slot", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  r.act(sendAct({ convId: "c" }));
+  w.emit(busy("d"));
+  r.act(sendAct({ convId: "d" }));
+  assert.equal(sends(w).length, 1);
+  // A busy refusal of the in-flight conversation itself does end that send.
+  w.emit(busy("c"));
+  r.act(sendAct({ convId: "d" }));
+  assert.equal(sends(w).length, 2);
+});
+
+test("a_lock_frees_the_send_slot", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  r.act(sendAct({ convId: "c" }));
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  env.renderers.at(-1).act(sendAct({ convId: "c" }));
+  assert.equal(sends(w).length, 2, "a new session sends again");
 });
