@@ -1194,10 +1194,11 @@ test("rejected_send_attachment_commands_are_wiped", async () => {
   new Uint8Array(big)[MAX_SEND] = 7;
   await h(sendCmd({ bytes: big }));
   assert.equal(new Uint8Array(big)[MAX_SEND], 0);
-  // Not a real ArrayBuffer, or another command: left alone; a getter is never called.
+  // A typed array: its real ArrayBuffer is wiped too (M14).
   const view = Uint8Array.from([1, 2]);
   await h(sendCmd({ bytes: view, extra: 1 }));
-  assert.deepEqual([...view], [1, 2]);
+  assert.deepEqual([...view], [0, 0]);
+  // Another command: left alone; a getter is never called.
   const other = Uint8Array.from([5]).buffer;
   await h({ t: "openAttachment", bytes: other });
   assert.deepEqual([...new Uint8Array(other)], [5]);

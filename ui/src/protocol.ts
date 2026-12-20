@@ -749,15 +749,39 @@ export function isSendCaption(v: unknown): v is string | null {
   return v === null || (typeof v === "string" && v.length >= 1 && v.length <= LIMITS.sendText);
 }
 
+/** The intrinsic, brand-checking `buffer` getters of typed arrays and DataView. */
+const taBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype) as object, "buffer")!.get!;
+const dvBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, "buffer")!.get!;
+
+/**
+ * The ArrayBuffer under a real typed array or DataView `v`, through the intrinsic getters
+ * only (an own or inherited "buffer" of `v` is never read); null for anything else,
+ * including a view of a SharedArrayBuffer.
+ */
+function viewBuffer(v: unknown): ArrayBuffer | null {
+  if (typeof v !== "object" || v === null) return null;
+  for (const get of [taBuffer, dvBuffer]) {
+    try {
+      const b: unknown = get.call(v);
+      abByteLength.call(b); // brand check: a real ArrayBuffer (throws for a shared one)
+      return b as ArrayBuffer;
+    } catch {
+      // Not this kind of view.
+    }
+  }
+  return null;
+}
+
 /**
  * The bytes of a message whose own "t" is "sendAttachment" that was refused (by a parser, or
  * by the shell's checks): its own "bytes" data property (no getter is called) if it is a real
- * ArrayBuffer, so the shell or the worker can zero-fill it; null otherwise.
+ * ArrayBuffer, or the real ArrayBuffer under a typed array or DataView there, so the shell or
+ * the worker can zero-fill it; null otherwise.
  */
 export function rejectedSendBuffer(x: unknown): ArrayBuffer | null {
   const o = rec(x);
   if (!o || own(o, "t") !== "sendAttachment") return null;
-  return buffer(o, "bytes", Number.MAX_SAFE_INTEGER);
+  return buffer(o, "bytes", Number.MAX_SAFE_INTEGER) ?? viewBuffer(own(o, "bytes"));
 }
 
 /** The sendAttachment action or command, strictly (see SendAttachment). */

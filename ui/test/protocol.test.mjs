@@ -997,8 +997,21 @@ test("rejected_send_buffer_reads_only_own_data", async () => {
   const { rejectedSendBuffer } = await import("../build/protocol.js");
   const b = new ArrayBuffer(4);
   assert.equal(rejectedSendBuffer({ t: "sendAttachment", bytes: b, extra: 1 }), b);
-  assert.equal(rejectedSendBuffer({ t: "sendAttachment", bytes: new Uint8Array(4) }), null);
+  // A typed array or DataView: its underlying ArrayBuffer (brand-checked getters, M14).
+  const u8 = new Uint8Array(b, 1, 2);
+  assert.equal(rejectedSendBuffer({ t: "sendAttachment", bytes: u8 }), b);
+  assert.equal(rejectedSendBuffer({ t: "sendAttachment", bytes: new DataView(b) }), b);
+  const f64 = new Float64Array(1);
+  assert.equal(rejectedSendBuffer({ t: "sendAttachment", bytes: f64 }), f64.buffer);
   assert.equal(rejectedSendBuffer({ t: "sendAttachment", bytes: new SharedArrayBuffer(4) }), null);
+  assert.equal(rejectedSendBuffer({ t: "sendAttachment", bytes: new Uint8Array(new SharedArrayBuffer(4)) }), null, "a shared buffer is not one");
+  // Something that only looks like a view: no getter of it is called.
+  let looked = false;
+  const fake = Object.create(Uint8Array.prototype);
+  Object.defineProperty(fake, "buffer", { get: () => { looked = true; return b; } });
+  assert.equal(rejectedSendBuffer({ t: "sendAttachment", bytes: fake }), null);
+  assert.equal(rejectedSendBuffer({ t: "sendAttachment", bytes: { buffer: b } }), null);
+  assert.equal(looked, false);
   assert.equal(rejectedSendBuffer({ t: "openAttachment", bytes: b }), null);
   assert.equal(rejectedSendBuffer(Object.create({ t: "sendAttachment", bytes: b })), null);
   const o = { t: "sendAttachment" };

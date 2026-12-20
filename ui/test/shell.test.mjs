@@ -1332,8 +1332,13 @@ test("refused_renderer_send_is_wiped_and_not_forwarded", async () => {
   r.act(sendAct({ bytes: big }));
   assert.deepEqual([view[0], view[view.length >> 1], view[view.length - 1]], [0, 0, 0], "oversize: wiped");
   // A typed array is not a buffer of this message: refused, nothing is read through it.
+  // Its underlying ArrayBuffer is zero-filled all the same (M14), a DataView's too.
   const typed = Uint8Array.from([5, 5]);
   r.act(sendAct({ bytes: typed }));
+  assert.ok(wiped(typed.buffer), "typed array: its buffer wiped");
+  const dv = new DataView(Uint8Array.from([6, 6, 6]).buffer);
+  r.act(sendAct({ bytes: dv }));
+  assert.ok(wiped(dv.buffer), "DataView: its buffer wiped");
   // A getter is never called.
   let read = false;
   const getter = sendAct();
@@ -1583,4 +1588,14 @@ test("stop_wipes_the_renderer_before_destroying_it", async () => {
   assert.equal(r.destroyed, false);
   await sleep(0);
   assert.equal(r.destroyed, true);
+});
+
+test("send_for_an_unknown_conversation_on_the_chats_screen_is_answered", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  const a = sendAct({ convId: "attacker-aci" });
+  r.act(a);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0), "wiped first");
+  assert.deepEqual(r.got.at(-1), { t: "attachmentSendFailed", convId: "attacker-aci", error: "send failed", notSaved: false },
+    "answered, so the renderer's queue does not wait for ever (M6)");
+  assert.ok(!w.sent.some((c) => c.t === "sendAttachment"));
 });
