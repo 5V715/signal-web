@@ -1394,6 +1394,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       mode,
       error: err === null ? "" : sendErrorText(err),
       removing: st.removing.has(id),
+      label: m.attachments[0]?.fileName ?? "Photo",
       retry: () => {
         if (st.current !== convId || !st.msgs.has(id)) return;
         if (queue.retry(convId, id)) refreshMessages(false);

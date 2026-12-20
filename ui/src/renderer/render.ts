@@ -165,13 +165,15 @@ export interface FailedSendView {
   error: string;
   /** Remove was pressed and its answer is pending: Remove is disabled. */
   removing: boolean;
+  /** "Photo" or the file name: context for the buttons' accessible names (data, not markup). */
+  label: string;
   retry(): void;
   remove(): void;
 }
 
 function renderFailedSend(v: FailedSendView, doc: Document): HTMLDivElement {
+  // Not a live region: a re-render would announce it again; sendNote announces outcomes.
   const box = el("div", "send-failed", "", doc);
-  box.setAttribute("role", "status");
   if (v.mode === "again") {
     box.appendChild(el("span", "send-status", ATTACH_AGAIN_TEXT, doc));
   } else {
@@ -182,6 +184,7 @@ function renderFailedSend(v: FailedSendView, doc: Document): HTMLDivElement {
   const actions = el("div", "send-actions", "", doc);
   if (v.mode !== "again") {
     const retry = button("Retry", "secondary small", () => { if (!retry.disabled) v.retry(); }, doc);
+    retry.setAttribute("aria-label", `Retry sending ${v.label}`);
     retry.disabled = v.mode === "waiting";
     if (retry.disabled) retry.setAttribute("aria-busy", "true");
     actions.appendChild(retry);
@@ -193,6 +196,7 @@ function renderFailedSend(v: FailedSendView, doc: Document): HTMLDivElement {
       remove.disabled = true; // a second click before the re-render posts nothing
       v.remove();
     }, doc);
+    remove.setAttribute("aria-label", `Remove failed message ${v.label}`);
     remove.disabled = v.removing;
     if (v.removing) remove.setAttribute("aria-busy", "true");
     actions.appendChild(remove);
@@ -232,6 +236,7 @@ export function renderSending(v: SendingView, onCancel: () => void, doc: Documen
   const wait = el("div", "send-waiting att-meta", "", doc);
   const actions = el("div", "att-actions", "", doc);
   const cancel = button("Cancel", "secondary send-cancel", () => { if (!cancel.disabled) onCancel(); }, doc);
+  cancel.setAttribute("aria-label", `Cancel sending ${v.label}`);
   actions.appendChild(cancel);
   card.append(info, bar, wait, actions);
   bubble.appendChild(card);

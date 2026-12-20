@@ -2460,3 +2460,19 @@ test("remove_double_click_posts_once_until_answered", () => {
   r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
   assert.equal(r.btn("Remove").disabled, false);
 });
+
+test("send_buttons_have_context_labels_and_failed_box_is_not_a_live_region", () => {
+  const r = sendChat();
+  r.h.enqueue("aci:1", [outItem({ label: "Photo" })]);
+  assert.equal(r.btn("Cancel").getAttribute("aria-label"), "Cancel sending Photo");
+  r.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+  r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false });
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [
+    failedMsg(), failedMsg({ id: "me.10", ts: 10, attachments: [{ ...sentAtt, fileName: null, contentType: "image/jpeg" }] }),
+  ] });
+  const labels = (t) => elements(r.document.body).filter((e) => e.tagName === "BUTTON" && e.textContent === t)
+    .map((e) => e.getAttribute("aria-label"));
+  assert.deepEqual(labels("Retry"), ["Retry sending a.pdf"]);
+  assert.deepEqual(labels("Remove"), ["Remove failed message a.pdf", "Remove failed message Photo"]);
+  for (const box of r.document.querySelectorAll(".send-failed")) assert.equal(box.getAttribute("role"), null);
+});
