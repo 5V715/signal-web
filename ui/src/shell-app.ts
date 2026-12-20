@@ -58,6 +58,10 @@ export interface ShellHandle {
 export const LOCK_GRACE_MS = 2000;
 /** The link dialog's "Open" button is disabled this long (no click-through). */
 export const LINK_OPEN_DELAY_MS = 500;
+/** A permission request that has not answered by then is given up (no dialog). */
+export const NOTIFY_ASK_TIMEOUT_MS = 60_000;
+/** After "Not now", switching notifications on is ignored this long. */
+export const NOTIFY_NOT_NOW_COOLDOWN_MS = 10_000;
 /** sendText token bucket: a compromised renderer cannot flood the network. */
 export const SEND_RATE_PER_S = 5;
 export const SEND_BURST = 5;
@@ -196,12 +200,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   const notifier = new Notifier(notifyEnv, () => {
     const c = notifier.clickedChat();
     if (c !== null && !stopped && screen === "chats" && known.has(c)) renderer?.post({ t: "openChat", convId: c });
+  }, () => {
+    // The browser would not show it (e.g. Android without a service worker): say so, once.
+    if (!stopped && screen === "chats") renderer?.post({ t: "notifyBlocked" });
   });
   // The stored setting reported for this session (null: none yet); told to the renderer on chats.
   let notifyOn: boolean | null = null;
   // A permission request is in flight (one at a time); `notifyAsk` ties its answer to a session.
   let notifyAsking = false;
   let notifyAsk = 0;
+  // When the user last picked "Not now" (null: never): switching on is ignored for a while.
+  let notNowAt: number | null = null;
   const forgetSession = (): void => {
     notifier.clear();
     notifyOn = null;
@@ -463,13 +472,18 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     allow.setAttribute("type", "button");
     allow.className = "allow";
     allow.textContent = "Allow";
-    cancel.addEventListener("click", closeDialog);
+    const notNow = (): void => {
+      if (dialog !== overlay) return;
+      notNowAt = notifyEnv.now();
+      closeDialog();
+    };
+    cancel.addEventListener("click", notNow);
     allow.addEventListener("click", () => {
       if (dialog !== overlay || screen !== "chats" || stopped) return;
       closeDialog();
       askNotify(false); // in this click's user activation
     });
-    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
+    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") notNow(); });
     row.append(cancel, allow);
     box.append(h, row);
     overlay.appendChild(box);
@@ -477,8 +491,16 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     cancel.focus?.();
   }
 
+  /** The stored setting for the renderer; on but not allowed (revoked meanwhile): blocked too. */
+  function postNotifySetting(on: boolean): void {
+    renderer?.post({ t: "notifySetting", on });
+    if (on && notifyEnv.permission() !== "granted") renderer?.post({ t: "notifyBlocked" });
+  }
+
   /** Notifications switched on: send it once the permission is granted, else say why not. */
   function enableNotify(): void {
+    // Just declined: a renderer cannot reopen the dialog in a loop.
+    if (notNowAt !== null && notifyEnv.now() - notNowAt < NOTIFY_NOT_NOW_COOLDOWN_MS) return;
     const p = notifyEnv.permission();
     if (p === "granted") {
       toWorker({ t: "setNotify", on: true });
@@ -499,9 +521,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   function askNotify(dialogNext: boolean): void {
     if (notifyAsking) return;
     notifyAsking = true;
-    const ask = notifyAsk;
+    const ask = ++notifyAsk;
+    // A browser that never answers: give up quietly (no dialog), so the switch works again.
+    const timeout = notifyEnv.setTimer(() => {
+      if (ask !== notifyAsk) return;
+      notifyAsk++; // its late answer is dropped
+      notifyAsking = false;
+    }, NOTIFY_ASK_TIMEOUT_MS);
     const settle = (r: "default" | "granted" | "denied" | null): void => {
-      if (ask !== notifyAsk || stopped || screen !== "chats") return; // an earlier session's answer
+      // An earlier session's (or a timed-out) answer.
+      if (ask !== notifyAsk || stopped || screen !== "chats") return;
+      notifyEnv.clearTimer(timeout);
       notifyAsking = false;
       if (r === "granted") toWorker({ t: "setNotify", on: true });
       else if (r === "denied") renderer?.post({ t: "notifyBlocked" });
@@ -917,7 +947,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     screen = state;
     renderer?.post({ t: "screen", screen: state });
     // Reported on the link screen: the renderer learns it once the chats screen shows.
-    if (state === "chats" && notifyOn !== null) renderer?.post({ t: "notifySetting", on: notifyOn });
+    if (state === "chats" && notifyOn !== null) postNotifySetting(notifyOn);
     if (state === "pair" && pendingNotice) {
       const notice = pendingNotice;
       pendingNotice = null;
@@ -941,7 +971,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (screen !== "chats" && screen !== "link") return;
         notifyOn = e.on;
         notifier.setEnabled(e.on);
-        if (screen === "chats") renderer?.post({ t: "notifySetting", on: e.on });
+        if (screen === "chats") postNotifySetting(e.on);
         return;
       case "unlinked":
         shownContent = true; // force a fresh renderer for the next screen
@@ -1017,13 +1047,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
           for (const m of e.items) shownMsgs.set(m.id, new Map(m.attachments.map((x) => [x.index, x.fileName])));
         }
         renderer?.post(e);
-        // Never off the chats screen, and never while a history transfer runs (finished:
-        // "done" or "failed").
-        const historyActive = screen !== "chats" ||
-          (historyPhase !== null && historyPhase !== "done" && historyPhase !== "failed");
-        notifier.onMessages(e.convId, e.items, e.append, openConv, historyActive);
         return;
       }
+      case "incoming":
+        // Only a known conversation, only on the chats screen and never while the history
+        // import writes (it posts no message events; this is a second guard).
+        if (!known.has(e.convId)) return;
+        notifier.onIncoming(e.convId, openConv, screen !== "chats" || historyPhase === "importing");
+        return;
       case "attachment": {
         const { purpose, ...u } = e;
         const key = attKey(e.msgId, e.index);

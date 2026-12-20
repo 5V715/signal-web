@@ -350,6 +350,20 @@ test("notify_view_messages_validate", () => {
   assert.equal(parseRendererAction({ t: "notifySetting", on: true }), null);
 });
 
+test("incoming_event_validates", () => {
+  assert.deepEqual(parseWorkerEvent({ t: "incoming", convId: "aci:1" }), { t: "incoming", convId: "aci:1" });
+  for (const v of ["", 1, null, undefined, ["c"], "x".repeat(LIMITS.id + 1)]) {
+    assert.equal(parseWorkerEvent({ t: "incoming", convId: v }), null, String(v));
+  }
+  assert.equal(parseWorkerEvent({ t: "incoming" }), null);
+  assert.equal(parseWorkerEvent({ t: "incoming", convId: "c", body: "hi" }), null, "extra key");
+  assert.equal(parseWorkerEvent(Object.assign(Object.create({ convId: "c" }), { t: "incoming" })), null, "inherited");
+  assert.equal(parseWorkerEvent({ t: "incoming", get convId() { return "c"; } }), null, "accessor");
+  // Worker -> shell only: never a view update or a renderer action.
+  assert.equal(parseViewUpdate({ t: "incoming", convId: "c" }), null);
+  assert.equal(parseRendererAction({ t: "incoming", convId: "c" }), null);
+});
+
 test("theme_messages_validate", () => {
   const MODES = ["light", "dark"];
   const junk = ["system", "", "System", "DARK", "dark ", "auto", "<b>dark</b>", 1, null, undefined, ["dark"], { dark: true }];

@@ -237,7 +237,10 @@ test("connects_and_lists_after_approval", async () => {
     { t: "conversations", items: [conv] },
   ]);
   core.emit({ type: "messageAdded", message: msg({ body: "<b>x</b>" }) });
-  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [msg({ body: "<b>x</b>" })], append: true });
+  assert.deepEqual(out.slice(-2), [
+    { t: "messages", convId: "aci:1", items: [msg({ body: "<b>x</b>" })], append: true },
+    { t: "incoming", convId: "aci:1" },
+  ]);
   core.emit({ type: "identityChanged", convId: "aci:1" });
   assert.deepEqual(out.at(-1), { t: "identityChanged", convId: "aci:1" });
   const n = out.length;
@@ -270,7 +273,7 @@ test("messages_and_send", async () => {
 test("oversized_body_is_truncated_not_dropped", async () => {
   const { core, out } = await boot();
   core.emit({ type: "messageAdded", message: msg({ body: "a".repeat(LIMITS.body + 10) }) });
-  assert.equal(out.at(-1).items[0].body.length, LIMITS.body);
+  assert.equal(out.findLast((e) => e.t === "messages").items[0].body.length, LIMITS.body);
 });
 
 test("linking_shows_qr_then_chats", async () => {
@@ -891,6 +894,7 @@ test("pending_conversation_updates_go_out_before_anything_else", async () => {
   assert.deepEqual(out.slice(n), [
     { t: "conversations", items: [conv] },
     { t: "messages", convId: "aci:1", items: [msg()], append: true },
+    { t: "incoming", convId: "aci:1" },
     { t: "conversations", items: [{ ...conv, unread: 3 }] },
   ]);
 });
@@ -1745,4 +1749,28 @@ test("an_empty_pictures_request_clears_the_core_view", async () => {
   await h({ t: "pictures", ids: [] });
   assert.deepEqual(core.calls.at(-1), ["getPictures", [], true]);
   assert.equal(out.length, n, "nothing to post");
+});
+
+test("incoming_is_posted_only_for_a_new_incoming_message", async () => {
+  const { core, out, h } = await boot();
+  const incomings = () => out.filter((e) => e.t === "incoming");
+  // An openConversation page (posted with append) and older pages: no.
+  await h({ t: "openConversation", convId: "aci:1" });
+  assert.equal(out.at(-1).append, true);
+  await h({ t: "loadMore", convId: "aci:1", before: 5 });
+  // Updates (a keep, an edit, a receipt): no.
+  core.emit({ type: "messageUpdated", message: msg() });
+  // Our own (sent here, or a sync transcript from the phone): no.
+  core.emit({ type: "messageAdded", message: msg({ id: "o.1", outgoing: true, status: "sent" }) });
+  await h({ t: "sendText", convId: "aci:1", text: "yo" });
+  // Malformed: no.
+  core.emit({ type: "messageAdded", message: { evil: 1 } });
+  assert.deepEqual(incomings(), []);
+  // A new incoming message: once, after its messages post, with the conversation id only.
+  core.emit({ type: "messageAdded", message: msg({ id: "a.2" }) });
+  assert.deepEqual(out.slice(-2), [
+    { t: "messages", convId: "aci:1", items: [msg({ id: "a.2" })], append: true },
+    { t: "incoming", convId: "aci:1" },
+  ]);
+  assert.equal(incomings().length, 1);
 });

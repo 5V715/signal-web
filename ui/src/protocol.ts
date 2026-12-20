@@ -442,6 +442,11 @@ export type WorkerEvent =
   | { t: "themeSetting"; setting: ThemeMode }
   /** The notifications setting of the open vault session (after unlock and after each setNotify): on or off, off by default. */
   | { t: "notifySetting"; on: boolean }
+  /**
+   * A new incoming message was stored in `convId` (core messageAdded, not ours; after its
+   * "messages"). For the shell's notifier only; never forwarded to the renderer.
+   */
+  | { t: "incoming"; convId: string }
   /** A reset ended the session: `ok` false if the wipe failed (locked anyway). */
   | { t: "reset"; ok: boolean }
   /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
@@ -1355,6 +1360,11 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     if (!exactKeys(o, ["on"])) return null;
     const on = bool(o, "on");
     return on === null ? null : { t, on };
+  }
+  if (t === "incoming") {
+    if (!exactKeys(o, ["convId"])) return null;
+    const convId = str(o, "convId", LIMITS.id);
+    return convId ? { t, convId } : null;
   }
   if (t === "reset") {
     if (!exactKeys(o, ["ok"])) return null;

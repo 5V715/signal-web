@@ -5,8 +5,6 @@
 // in memory only. The browser API is injected (NotifyEnv) so this is testable;
 // browserNotifyEnv is the real one.
 
-import type { Message } from "./protocol.js";
-
 /** The one notification there is (fixed text; nothing of a message). */
 export const NOTIFY_TITLE = "Signal";
 export const NOTIFY_BODY = "New message";
@@ -14,13 +12,6 @@ export const NOTIFY_BODY = "New message";
 export const NOTIFY_TAG = "signal-web";
 /** At most one notification per this window; later messages replace it once it ends. */
 export const NOTIFY_WINDOW_MS = 5000;
-/**
- * A message whose (sender) timestamp is older than this before notifications were turned on
- * never notifies: updates of history (a media load, a keep) come as live message events too.
- */
-export const NOTIFY_MAX_AGE_MS = 10 * 60 * 1000;
-/** Message ids remembered as already seen (an update of one never notifies again). */
-export const NOTIFY_SEEN_MAX = 2000;
 
 export type NotifyPermission = "default" | "granted" | "denied" | "unsupported";
 
@@ -28,8 +19,8 @@ export interface NotifyEnv {
   permission(): NotifyPermission;
   /** Ask the browser; rejects if it refuses (e.g. no user activation) or there is no API. */
   request(): Promise<"default" | "granted" | "denied">;
-  /** Show the fixed notification; `onClick` runs on its click. */
-  show(onClick: () => void): { close(): void };
+  /** Show the fixed notification; `onClick` runs on its click. null: it could not be shown. */
+  show(onClick: () => void): { close(): void } | null;
   /** The tab is not visible. */
   hidden(): boolean;
   focus(): void;
@@ -42,7 +33,7 @@ export interface NotifyEnv {
 export const UNSUPPORTED_NOTIFY_ENV: NotifyEnv = {
   permission: () => "unsupported",
   request: () => Promise.reject(new Error("notifications are not supported")),
-  show: () => ({ close() {} }),
+  show: () => null,
   hidden: () => false,
   focus() {},
   now: () => Date.now(),
@@ -53,7 +44,8 @@ export const UNSUPPORTED_NOTIFY_ENV: NotifyEnv = {
 interface NotificationLike { onclick: ((this: unknown, ev: unknown) => unknown) | null; close(): void }
 interface NotificationCtor {
   readonly permission: string;
-  requestPermission(): Promise<string> | undefined;
+  /** The old Safari form answers through the callback only and returns undefined. */
+  requestPermission(cb?: (r: string) => void): Promise<string> | undefined;
   new (title: string, options: { body: string; tag: string; silent: boolean }): NotificationLike;
 }
 
@@ -70,19 +62,42 @@ export function browserNotifyEnv(g: {
       const p = N.permission;
       return p === "granted" || p === "denied" ? p : "default";
     },
-    request: async () => {
-      if (!N) throw new Error("notifications are not supported");
-      const r = await N.requestPermission(); // throws/rejects without a gesture in some browsers
-      return r === "granted" || r === "denied" ? r : "default";
-    },
+    // Both forms at once: the callback (old Safari) and the returned promise; the first answer
+    // wins. It may throw or reject without a gesture; it may also never answer (the shell
+    // times it out).
+    request: () => new Promise<"default" | "granted" | "denied">((resolve, reject) => {
+      if (!N) {
+        reject(new Error("notifications are not supported"));
+        return;
+      }
+      let done = false;
+      const take = (r: unknown): void => {
+        if (done) return;
+        done = true;
+        resolve(r === "granted" || r === "denied" ? r : "default");
+      };
+      const refuse = (e: unknown): void => {
+        if (done) return;
+        done = true;
+        reject(e);
+      };
+      let p: unknown;
+      try {
+        p = N.requestPermission((r) => take(r));
+      } catch (e) {
+        refuse(e);
+        return;
+      }
+      if (p && typeof (p as Promise<string>).then === "function") (p as Promise<string>).then(take, refuse);
+    }),
     show: (onClick) => {
-      if (!N) return { close() {} };
+      if (!N) return null;
       let n: NotificationLike;
       try {
         // Fixed text only; no data, icon, image, badge, actions or timestamp.
         n = new N(NOTIFY_TITLE, { body: NOTIFY_BODY, tag: NOTIFY_TAG, silent: false });
       } catch {
-        return { close() {} }; // e.g. a browser that only allows them from a service worker
+        return null; // e.g. a browser that only allows them from a service worker (Android)
       }
       n.onclick = () => { onClick(); };
       return { close: () => { try { n.close(); } catch { /* gone already */ } } };
@@ -97,17 +112,24 @@ export function browserNotifyEnv(g: {
 
 export class Notifier {
   private enabled = false;
-  private enabledAt = 0;
   private shown: { close(): void } | null = null;
   private timer: unknown = null;
   private pending = false;
   private chat: string | null = null;
   /** Bumped by clear(): a click on a notification of an earlier session does nothing. */
   private gen = 0;
-  private readonly seen = new Set<string>();
+  /** A failed show was reported in this session (reported once). */
+  private failReported = false;
 
-  /** `onClicked`: a current notification was clicked (read the chat with clickedChat()). */
-  constructor(private readonly env: NotifyEnv, private readonly onClicked: () => void = () => {}) {}
+  /**
+   * `onClicked`: a current notification was clicked (read the chat with clickedChat()).
+   * `onFailed`: a notification could not be shown (once per session).
+   */
+  constructor(
+    private readonly env: NotifyEnv,
+    private readonly onClicked: () => void = () => {},
+    private readonly onFailed: () => void = () => {},
+  ) {}
 
   /** The stored setting (reported after unlock and after each change). Off closes and forgets. */
   setEnabled(on: boolean): void {
@@ -115,25 +137,16 @@ export class Notifier {
       this.clear();
       return;
     }
-    if (!this.enabled) this.enabledAt = this.env.now();
     this.enabled = true;
   }
 
   /**
-   * A messages event. Notifies only while on, for a live (`append`) event outside a history
-   * import with an incoming message not seen before and not older than NOTIFY_MAX_AGE_MS
-   * before notifications were turned on, if the tab is hidden or `convId` is not the open
+   * A new incoming message was stored in `convId` (the worker's "incoming"). Notifies only
+   * while on, outside a history import, if the tab is hidden or `convId` is not the open
    * chat, and the browser permission is granted. At most one per NOTIFY_WINDOW_MS.
    */
-  onMessages(convId: string, items: readonly Message[], append: boolean, openConv: string | null, historyActive: boolean): void {
-    if (!this.enabled) return;
-    let fresh = false;
-    for (const m of items) {
-      const isNew = !this.seen.has(m.id);
-      if (isNew) this.remember(m.id);
-      if (isNew && m.outgoing === false && m.ts >= this.enabledAt - NOTIFY_MAX_AGE_MS) fresh = true;
-    }
-    if (!append || historyActive || !fresh) return;
+  onIncoming(convId: string, openConv: string | null, historyActive: boolean): void {
+    if (!this.enabled || historyActive) return;
     if (!this.env.hidden() && convId === openConv) return;
     if (this.env.permission() !== "granted") return;
     this.chat = convId;
@@ -157,17 +170,9 @@ export class Notifier {
     this.shown = null;
     this.chat = null;
     this.pending = false;
-    this.seen.clear();
+    this.failReported = false;
     if (this.timer !== null) this.env.clearTimer(this.timer);
     this.timer = null;
-  }
-
-  private remember(id: string): void {
-    this.seen.add(id);
-    if (this.seen.size > NOTIFY_SEEN_MAX) {
-      const oldest = this.seen.values().next().value;
-      if (oldest !== undefined) this.seen.delete(oldest);
-    }
   }
 
   private fire(): void {
@@ -176,6 +181,11 @@ export class Notifier {
     let mine: { close(): void } | null = null;
     mine = this.env.show(() => this.clicked(gen, mine));
     this.shown = mine;
+    if (mine === null && !this.failReported) {
+      this.failReported = true;
+      this.onFailed();
+    }
+    // The window runs even after a failure: at most one attempt per window.
     this.timer = this.env.setTimer(() => {
       this.timer = null;
       if (!this.pending || gen !== this.gen || this.env.permission() !== "granted") return;
