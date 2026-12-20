@@ -144,6 +144,24 @@ fn fetch(chat: &Canned) -> Result<Option<String>, CoreError> {
     block_on(fetch_avatar_path(chat, &aci(), &PK))
 }
 
+/// Known answer for zkgroup `ProfileKeyVersion` of (`PK` = 32 × 0x42,
+/// `aci()` = UUID bytes 16 × 0x5a). libsignal v0.108.1 has no fixed vector
+/// for it, so it was computed once with zkgroup v0.108.1
+/// (`ProfileKey::create(PK).get_profile_key_version(aci()).hex_bytes()`) on
+/// 2026-12-20 and pinned here: a change in the derivation or the hex
+/// encoding fails [`profile_key_version_kat`].
+const VERSION_KAT: &str = "571205c03a763a0cb771aa37d1dec6fa0841905218a1bbf07ee1c5b9b9172bbe";
+
+#[test]
+fn profile_key_version_kat() {
+    assert_eq!(version_hex(), VERSION_KAT);
+    assert_eq!(
+        profile_key_version_hex(&aci(), &PK).as_str(),
+        VERSION_KAT,
+        "the request path uses the pinned version"
+    );
+}
+
 fn version_hex() -> String {
     let v = ProfileKey::create(PK).get_profile_key_version(aci());
     String::from_utf8(v.hex_bytes().to_vec()).unwrap()
@@ -227,7 +245,7 @@ fn profile_fetch_sends_access_key() {
     );
     assert_eq!(
         path,
-        &format!("/v1/profile/{}/{ver}", aci().service_id_string())
+        &format!("/v1/profile/{}/{VERSION_KAT}", aci().service_id_string())
     );
     let key = STANDARD.encode(*access_key(&PK));
     assert_eq!(headers, &vec![format!("Unidentified-Access-Key:{key}")]);
