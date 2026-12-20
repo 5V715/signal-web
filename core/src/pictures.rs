@@ -49,6 +49,14 @@
 //! reset) changes neither view nor queue. A lookup with queueing off (the
 //! worker answering `pictureUpdated`) only serves: view and queue stay.
 //!
+//! **Open group senders.** When the first id is a group and `open` is set
+//! (a view request, or the view set looked at again), [`view_lookup`] also
+//! queues the senders of its latest [`SENDER_MESSAGES`] stored messages,
+//! after the view's ids: distinct ACIs, not our own, not already in the view, only
+//! contacts with a profile key, at most [`MAX_SENDERS`], each by the same
+//! freshness rule. This loads their profile names (and pictures, in the
+//! same budget); they are not part of the view set.
+//!
 //! # Fetching ([`Worker`])
 //!
 //! One task works the queue front to back. Before each fetch it re-checks
@@ -59,7 +67,7 @@
 //! download keeps failing in view cannot retry every second).
 //!
 //! - Profile: `GET /v1/profile/…` on the unauthenticated chat
-//!   ([`crate::profile::fetch_avatar_path`], anonymous only, P3), then the
+//!   ([`crate::profile::fetch_profile`], anonymous only, P3), then the
 //!   blob from cdn 0 and [`crate::profile::decrypt_profile_avatar`].
 //! - Group: the blob from cdn 0 and
 //!   [`crate::groups::state::decrypt_group_avatar`] with the group's secret
@@ -77,6 +85,26 @@
 //! profile fetch or the CDN unreachable, 429) store nothing: the next view
 //! queues the id again, still rate-limited.
 //!
+//! # Profile names
+//!
+//! The same anonymous profile fetch carries the contact's encrypted
+//! `name` ([`crate::profile::decrypt_profile_name`]); it is saved in the
+//! same step as the picture, under the same locks and checks, into the
+//! contact record's `profile_given` / `profile_family`:
+//! - a 200 answer without a `name` but with an avatar path clears both (the
+//!   contact removed it); without either it keeps them (an unknown profile
+//!   key version is answered so, signal-facts §2.8.1);
+//! - a name that decrypts sets both (bounded, [`crate::names::bound`]);
+//! - a 401/403/404, a network error, or a `name` that is malformed or does
+//!   not decrypt leaves them as they are.
+//!
+//! The record is written only when they change, and then
+//! [`Event::ConversationUpdated`] goes out for the contact's 1:1
+//! conversation, if one exists (a group's title does not depend on its
+//! members' names). A transient download failure after a 200 answer still
+//! saves the name; the picture stores nothing and is retried. The name
+//! follows the picture's freshness (its record's 24 h and source tag).
+//!
 //! Queue and limiter live in memory only ([`Pictures`]); teardown resets
 //! both and the session check drops results still in flight.
 //!
@@ -92,8 +120,14 @@ use crate::groups::state::decrypt_group_avatar;
 use crate::model::{
     Event, Layout, V1, encode_tagged, exact, record_err, record_layout, unknown_version,
 };
-use crate::profile::{MAX_PICTURE_BYTES, decrypt_profile_avatar, picture_kind};
-use crate::receive::{Receiver, absent_if_undecodable, get_contact, get_group};
+use crate::profile::{
+    MAX_PICTURE_BYTES, NameField, ProfileAnswer, decrypt_profile_avatar, decrypt_profile_name,
+    picture_kind,
+};
+use crate::receive::{
+    Receiver, absent_if_undecodable, get_contact, get_conversation, get_group, list_messages,
+    put_contact, titled,
+};
 use crate::store::{EncryptedStore, KvBackend};
 use async_trait::async_trait;
 use futures::future::select;
@@ -133,6 +167,12 @@ pub(crate) const WINDOW_FETCHES: usize = 30;
 /// often (local clock, not server time): ids whose last attempt failed
 /// transiently or that became stale are queued again (10 min).
 pub(crate) const REVISIT_MS: u64 = 10 * 60_000;
+/// An open group's latest this many stored messages are looked at for
+/// senders to queue ([`view_lookup`]).
+pub(crate) const SENDER_MESSAGES: usize = 200;
+/// Most senders of an open group queued after the view's ids.
+pub(crate) const MAX_SENDERS: usize = 50;
+const _: () = assert!(MAX_SENDERS <= MAX_IDS);
 /// Most entries in the index (none records included).
 const MAX_INDEX_ENTRIES: usize = 4096;
 
@@ -287,6 +327,80 @@ impl PictureRecord {
             bytes,
         })
     }
+}
+
+/// What [`needs_fetch`] needs of a record: its tag, fetch time and whether
+/// it holds a picture (no bytes copied).
+pub(crate) struct RecordMeta {
+    source_tag: Tag,
+    fetched_at_secs: u64,
+    has_bytes: bool,
+}
+
+impl PictureRecord {
+    fn meta(&self) -> RecordMeta {
+        RecordMeta {
+            source_tag: self.source_tag,
+            fetched_at_secs: self.fetched_at_secs,
+            has_bytes: self.bytes.is_some(),
+        }
+    }
+}
+
+/// Stored picture bytes checked in place ([`is_picture`]), never copied.
+struct PictureCheck;
+
+impl<'de> Deserialize<'de> for PictureCheck {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = PictureCheck;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("bytes")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<PictureCheck, E> {
+                if is_picture(v) {
+                    Ok(PictureCheck)
+                } else {
+                    Err(E::custom("not a picture"))
+                }
+            }
+        }
+        d.deserialize_bytes(V)
+    }
+}
+
+/// `V1` layout (read for [`RecordMeta`]). Field order = [`RecordIn`].
+#[derive(Deserialize)]
+struct MetaIn {
+    source_tag: Tag,
+    fetched_at_secs: u64,
+    bytes: Option<PictureCheck>,
+}
+
+/// [`PictureRecord::decode`]'s checks, keeping only the [`RecordMeta`]:
+/// the picture bytes are checked where they lie and not copied out.
+fn decode_meta(bytes: &[u8]) -> Result<RecordMeta, CoreError> {
+    const WHAT: &str = PictureRecord::WHAT;
+    let r: MetaIn = match record_layout(bytes) {
+        Layout::Version(V1) => exact(WHAT, &bytes[1..])?,
+        Layout::Version(tag) => return Err(unknown_version(WHAT, tag)),
+        Layout::M1 => return Err(record_err(WHAT, "not a versioned record")),
+    };
+    Ok(RecordMeta {
+        source_tag: r.source_tag,
+        fetched_at_secs: r.fetched_at_secs,
+        has_bytes: r.bytes.is_some(),
+    })
+}
+
+/// The [`RecordMeta`] of the stored record of `id`; one that does not
+/// decode reads as absent (as in [`read_record`]).
+async fn read_meta<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    id: &str,
+) -> Result<Option<RecordMeta>, CoreError> {
+    absent_if_undecodable(store.get_with(NS_PICTURE, id, decode_meta).await)
 }
 
 /// The stored record of `id`; one that does not decode reads as absent.
@@ -590,11 +704,11 @@ pub(crate) async fn source_of<B: KvBackend + Clone>(
 ///
 /// Unknown server time: yes for records that age (the worker decides with
 /// fresh time), no for a group picture with bytes.
-fn needs_fetch(record: Option<&PictureRecord>, source: &Source, now_secs: Option<u64>) -> bool {
+fn needs_fetch(record: Option<&RecordMeta>, source: &Source, now_secs: Option<u64>) -> bool {
     let Some(r) = record.filter(|r| r.source_tag == source.tag()) else {
         return true;
     };
-    let ages = source.is_profile() || r.bytes.is_none();
+    let ages = source.is_profile() || !r.has_bytes;
     match now_secs {
         None => ages,
         Some(now) => {
@@ -647,7 +761,11 @@ pub(crate) async fn lookup<B: KvBackend + Clone>(
         };
         let tag = source.tag();
         let record = read_record(store, id).await?;
-        if needs_fetch(record.as_ref(), &source, now_secs) {
+        if needs_fetch(
+            record.as_ref().map(PictureRecord::meta).as_ref(),
+            &source,
+            now_secs,
+        ) {
             queue.push(id.clone());
         }
         let served = record
@@ -656,6 +774,165 @@ pub(crate) async fn lookup<B: KvBackend + Clone>(
         out.push((id.clone(), served));
     }
     Ok((out, queue))
+}
+
+/// The ids among `ids` (at most [`MAX_IDS`], each once, in order) whose
+/// picture must be fetched, at server time `now_secs`: [`lookup`]'s rule,
+/// without serving (no picture bytes are copied out).
+pub(crate) async fn due_ids<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    ids: &[String],
+    now_secs: Option<u64>,
+) -> Result<Vec<String>, CoreError> {
+    if ids.len() > MAX_IDS {
+        return Err(too_many());
+    }
+    let mut seen = HashSet::with_capacity(ids.len());
+    let ids: Vec<&String> = ids
+        .iter()
+        .filter(|id| valid_id(id) && seen.insert(id.as_str()))
+        .collect();
+    let mut keys = Vec::with_capacity(ids.len() * 2);
+    for id in &ids {
+        keys.push((NS_PICTURE, id.as_str()));
+        let ns = if id.starts_with("g:") {
+            crate::receive::NS_GROUP
+        } else {
+            crate::receive::NS_CONTACT
+        };
+        keys.push((ns, id.as_str()));
+    }
+    // Best effort: the reads below fetch what is missing.
+    let _ = store.prefetch(&keys).await;
+    let mut due = Vec::new();
+    for id in ids {
+        let Some(source) = source_of(store, id).await? else {
+            continue;
+        };
+        let meta = read_meta(store, id).await?;
+        if needs_fetch(meta.as_ref(), &source, now_secs) {
+            due.push(id.clone());
+        }
+    }
+    Ok(due)
+}
+
+/// [`lookup`] of a view request (`ids`: the open chat first if `open`,
+/// then the list rows), with the senders of an open group queued after
+/// the view's ids: when `open` and the first id is a group, its senders
+/// ([`group_senders`], memoized in `state`) that are due ([`due_ids`])
+/// are appended. They are served to nobody: the view stays `ids`; their
+/// pictures share the 20 MiB budget. Collecting them is best effort (a
+/// read failure queues none) and reads the vault only.
+pub(crate) async fn view_lookup<B: KvBackend + Clone>(
+    state: &Pictures,
+    store: &EncryptedStore<B>,
+    ids: &[String],
+    open: bool,
+    now_secs: Option<u64>,
+    me: &Aci,
+) -> Result<(Served, Vec<String>), CoreError> {
+    let (served, mut due) = lookup(store, ids, now_secs).await?;
+    let gid = ids
+        .first()
+        .filter(|g| open && g.starts_with("g:") && valid_id(g));
+    let Some(gid) = gid else {
+        return Ok((served, due));
+    };
+    let senders = group_senders(state, store, gid, ids, me)
+        .await
+        .unwrap_or_default();
+    if !senders.is_empty()
+        && let Ok(extra) = due_ids(store, &senders, now_secs).await
+    {
+        due.extend(extra);
+    }
+    Ok((served, due))
+}
+
+/// The distinct senders (ACIs; their 1:1 conversation ids) of the latest
+/// [`SENDER_MESSAGES`] stored messages of group `gid`, newest first:
+/// not `me`, not in `exclude`, only contacts with a profile key, at most
+/// [`MAX_SENDERS`]. The candidates (before the key filter) are memoized
+/// in `state` by (`gid`, the conversation's `last_ts`), only when the
+/// newest listed message has `ts >= last_ts` (else the listing may be
+/// incomplete and is only used). The messages are listed again when
+/// `last_ts` changes or the snapshot was incomplete; senders of expired
+/// or deleted messages stay in the memo until `last_ts` moves. No
+/// conversation: none.
+pub(crate) async fn group_senders<B: KvBackend + Clone>(
+    state: &Pictures,
+    store: &EncryptedStore<B>,
+    gid: &str,
+    exclude: &[String],
+    me: &Aci,
+) -> Result<Vec<String>, CoreError> {
+    let epoch = state.epoch.get();
+    let Some(conv) = get_conversation(store, gid).await? else {
+        return Ok(Vec::new());
+    };
+    let all = match state.memo_get(gid, conv.last_ts) {
+        Some(all) => all,
+        None => {
+            let (all, newest) = sender_candidates(store, gid).await?;
+            // A conversation is written before its message: a listing
+            // older than `last_ts` may be incomplete, so it is only used.
+            if newest.is_some_and(|ts| ts >= conv.last_ts) {
+                state.memo_put(epoch, gid, conv.last_ts, all.clone());
+            }
+            all
+        }
+    };
+    let me = me.service_id_string();
+    let candidates: Vec<&String> = all
+        .iter()
+        .filter(|c| **c != me && !exclude.contains(c))
+        .collect();
+    let keys: Vec<(&str, &str)> = candidates
+        .iter()
+        .map(|c| (crate::receive::NS_CONTACT, c.as_str()))
+        .collect();
+    // Best effort: the reads below fetch what is missing.
+    let _ = store.prefetch(&keys).await;
+    let mut out = Vec::new();
+    for c in candidates {
+        if out.len() >= MAX_SENDERS {
+            break;
+        }
+        let contact = absent_if_undecodable(get_contact(store, c).await)?;
+        if contact.is_some_and(|k| k.profile_key.is_some()) {
+            out.push(c.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// The distinct ACI senders of the latest [`SENDER_MESSAGES`] stored
+/// messages of `gid`, newest first (a PNI has no profile: skipped), and
+/// the `ts` of the newest listed message (none: no messages).
+async fn sender_candidates<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    gid: &str,
+) -> Result<(Vec<String>, Option<u64>), CoreError> {
+    let mut msgs: Vec<(u64, String, String)> = list_messages(store, gid)
+        .await?
+        .into_iter()
+        .map(|m| (m.ts, m.id.clone(), m.sender.clone()))
+        .collect();
+    msgs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    msgs.truncate(SENDER_MESSAGES);
+    let newest = msgs.first().map(|m| m.0);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (_, _, sender) in msgs {
+        if Aci::parse_from_service_id_string(&sender).is_some()
+            && valid_id(&sender)
+            && seen.insert(sender.clone())
+        {
+            out.push(sender);
+        }
+    }
+    Ok((out, newest))
 }
 
 // ------------------------------------------------------------ queue
@@ -711,6 +988,15 @@ pub(crate) struct Pictures {
     /// The ids of the last lookup made with queueing on (the renderer's
     /// view: the open chat, then the list rows), each once, in order.
     view: RefCell<Vec<String>>,
+    /// Whether the view's first id is the open chat (the renderer's
+    /// `open`): only then are an open group's senders queued.
+    view_open: Cell<bool>,
+    /// The sender candidates of one group ([`group_senders`]): (group id,
+    /// its conversation's `last_ts`, the ACIs). Cleared by [`Self::reset`].
+    senders_memo: RefCell<Option<(String, u64, Vec<String>)>>,
+    /// Bumped by [`Self::reset`]: a memo read in an earlier session is not
+    /// kept.
+    epoch: Cell<u64>,
     /// The latest view ticket ([`Self::next_view_seq`]): only the lookup
     /// holding it may set the view, so an older request finishing last
     /// never undoes a newer one. Bumped by [`Self::reset`] too.
@@ -748,12 +1034,44 @@ impl Pictures {
     }
 
     /// [`Self::set_view`] if `ticket` is still the latest; whether it was.
-    pub(crate) fn set_view_if(&self, ticket: u64, ids: &[String], queue: Vec<String>) -> bool {
+    pub(crate) fn set_view_if(
+        &self,
+        ticket: u64,
+        ids: &[String],
+        open: bool,
+        queue: Vec<String>,
+    ) -> bool {
         if self.view_seq.get() != ticket {
             return false;
         }
+        self.view_open.set(open && !ids.is_empty());
         self.set_view(ids, queue);
         true
+    }
+
+    /// Whether the view's first id is the open chat ([`Self::set_view_if`]).
+    pub(crate) fn view_open(&self) -> bool {
+        self.view_open.get()
+    }
+
+    /// Whether `id` is in the view set.
+    fn in_view(&self, id: &str) -> bool {
+        self.view.borrow().iter().any(|v| v == id)
+    }
+
+    fn memo_get(&self, gid: &str, last_ts: u64) -> Option<Vec<String>> {
+        match &*self.senders_memo.borrow() {
+            Some((g, t, all)) if g == gid && *t == last_ts => Some(all.clone()),
+            _ => None,
+        }
+    }
+
+    /// Remember `all` for (`gid`, `last_ts`) unless a reset came since
+    /// `epoch`.
+    fn memo_put(&self, epoch: u64, gid: &str, last_ts: u64, all: Vec<String>) {
+        if self.epoch.get() == epoch {
+            *self.senders_memo.borrow_mut() = Some((gid.to_owned(), last_ts, all));
+        }
     }
 
     /// Remember `ids` as the view set and queue `queue` (their missing and
@@ -805,6 +1123,9 @@ impl Pictures {
     pub(crate) fn reset(&self) {
         self.queue.borrow_mut().clear();
         self.view.borrow_mut().clear();
+        self.view_open.set(false);
+        *self.senders_memo.borrow_mut() = None;
+        self.epoch.set(self.epoch.get().wrapping_add(1));
         self.view_seq.set(self.view_seq.get().wrapping_add(1));
         *self.limiter.borrow_mut() = RateLimiter::default();
         self.wake.bump();
@@ -834,13 +1155,9 @@ impl Pictures {
 /// The network side of a fetch.
 #[async_trait(?Send)]
 pub(crate) trait PictureNet {
-    /// The avatar path of contact `aci` with profile key `key`
-    /// ([`crate::profile::fetch_avatar_path`]).
-    async fn avatar_path(
-        &self,
-        aci: &Aci,
-        key: &[u8; 32],
-    ) -> Result<Option<Zeroizing<String>>, CoreError>;
+    /// The profile of contact `aci` with profile key `key`
+    /// ([`crate::profile::fetch_profile`]).
+    async fn profile(&self, aci: &Aci, key: &[u8; 32]) -> Result<Option<ProfileAnswer>, CoreError>;
 
     /// The blob at avatar `path` on cdn 0, capped at
     /// [`crate::profile::MAX_PICTURE_BLOB`] ([`crate::cdn::download_cdn0`]).
@@ -850,6 +1167,57 @@ pub(crate) trait PictureNet {
 /// What a fetch found: `None` = a transient failure (nothing stored),
 /// `Some(None)` = a "none", `Some(Some(bytes))` = a picture.
 type Fetched = Option<Option<Zeroizing<Vec<u8>>>>;
+
+/// What a profile fetch says about the contact's profile name. `Debug`
+/// shows only the kind.
+enum NameUpdate {
+    /// No answer, a 401/403/404, or a `name` that is malformed or does not
+    /// decrypt: the stored name stays.
+    Keep,
+    /// A 200 answer without a `name` but with an avatar path: the contact
+    /// removed it.
+    Clear,
+    /// The decrypted, bounded given and family name.
+    Set(Zeroizing<String>, Option<Zeroizing<String>>),
+}
+
+impl fmt::Debug for NameUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Keep => "NameUpdate::Keep",
+            Self::Clear => "NameUpdate::Clear",
+            Self::Set(..) => "NameUpdate::Set(<redacted>)",
+        })
+    }
+}
+
+impl NameUpdate {
+    /// The update a 200 answer's `name` field asks for, under `key`. An
+    /// absent name clears only if the same answer has an avatar path
+    /// (`has_avatar`): name and avatar both null is also what an unknown
+    /// profile key version gets (signal-facts §2.8.1), so it keeps.
+    fn of(name: &NameField, has_avatar: bool, key: &[u8; 32]) -> Self {
+        match name {
+            NameField::Absent if has_avatar => Self::Clear,
+            NameField::Absent => Self::Keep,
+            NameField::Invalid => Self::Keep,
+            NameField::Cipher(blob) => match decrypt_profile_name(blob, key) {
+                Ok((given, family)) => Self::Set(Zeroizing::new(given), family.map(Zeroizing::new)),
+                Err(_) => Self::Keep,
+            },
+        }
+    }
+
+    /// The `(profile_given, profile_family)` this update leads to, or
+    /// `None` to leave them (borrowed: copied only when written).
+    fn target(&self) -> Option<(Option<&str>, Option<&str>)> {
+        match self {
+            Self::Keep => None,
+            Self::Clear => Some((None, None)),
+            Self::Set(g, f) => Some((Some(g.as_str()), f.as_ref().map(|f| f.as_str()))),
+        }
+    }
+}
 
 /// The queue's task (module docs, "Fetching"). [`Self::run`] never ends:
 /// the caller races it against the end of the connection or session.
@@ -895,10 +1263,13 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
                 continue; // the view changed during the reads
             }
             self.state.limiter.borrow_mut().take(self.clock.now_ms());
-            let Some(found) = self.fetch(&source).await else {
-                continue;
-            };
-            self.save(&id, &source.tag(), found, now_secs).await;
+            let seq = self.state.view_seq();
+            let (found, name) = self.fetch(&source).await;
+            if found.is_none() && matches!(name, NameUpdate::Keep) {
+                continue; // transient: nothing to store
+            }
+            self.save(&id, &source.tag(), found, name, now_secs, seq)
+                .await;
         }
     }
 
@@ -907,35 +1278,47 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
         let Some(source) = source_of(self.store, id).await? else {
             return Ok(None);
         };
-        let record = read_record(self.store, id).await?;
+        let record = read_meta(self.store, id).await?;
         Ok(needs_fetch(record.as_ref(), &source, Some(now_secs)).then_some(source))
     }
 
-    /// Fetch, download and decrypt (no lock held).
-    async fn fetch(&self, source: &Source) -> Fetched {
-        let plain = match source {
+    /// Fetch, download and decrypt (no lock held): the picture and, for a
+    /// profile, its name. A name comes only from a 200 answer; a transient
+    /// download failure after it still carries the name.
+    async fn fetch(&self, source: &Source) -> (Fetched, NameUpdate) {
+        match source {
             Source::Profile { aci, key } => {
-                let path = match self.net.avatar_path(aci, key).await {
-                    Ok(Some(p)) => p,
-                    Ok(None) => return Some(None),
-                    Err(CoreError::Network(_)) => return None,
-                    Err(_) => return Some(None),
+                let answer = match self.net.profile(aci, key).await {
+                    Ok(Some(a)) => a,
+                    Ok(None) => return (Some(None), NameUpdate::Keep),
+                    Err(CoreError::Network(_)) => return (None, NameUpdate::Keep),
+                    Err(_) => return (Some(None), NameUpdate::Keep),
                 };
-                let Some(blob) = self.download(&path).await? else {
-                    return Some(None);
+                let ProfileAnswer { avatar, name } = answer;
+                let name = NameUpdate::of(&name, avatar.is_some(), key);
+                let Some(path) = avatar else {
+                    return (Some(None), name);
                 };
-                decrypt_profile_avatar(&blob, key).ok()
+                let plain = match self.download(&path).await {
+                    None => return (None, name),
+                    Some(None) => return (Some(None), name),
+                    Some(Some(blob)) => decrypt_profile_avatar(&blob, key).ok(),
+                };
+                (Some(plain.filter(|p| is_picture(p))), name)
             }
             Source::Group { path, master_key } => {
-                let Some(blob) = self.download(path).await? else {
-                    return Some(None);
-                };
-                let secret =
-                    GroupSecretParams::derive_from_master_key(GroupMasterKey::new(**master_key));
-                decrypt_group_avatar(&blob, &secret)
+                (self.fetch_group(path, master_key).await, NameUpdate::Keep)
             }
+        }
+    }
+
+    /// Download and decrypt a group picture (no lock held).
+    async fn fetch_group(&self, path: &str, master_key: &[u8; 32]) -> Fetched {
+        let Some(blob) = self.download(path).await? else {
+            return Some(None);
         };
-        Some(plain.filter(|p| is_picture(p)))
+        let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master_key));
+        Some(decrypt_group_avatar(&blob, &secret).filter(|p| is_picture(p)))
     }
 
     /// The blob at `path`, in [`Fetched`]'s terms.
@@ -948,23 +1331,30 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
         }
     }
 
-    /// Store `found` for `id` if the session is alive and the source still
-    /// has `tag` (module docs for the locks); emit if what is served
-    /// changed. `fallback_secs`: server time when the fetch started, used
-    /// if no fresh time is known now.
+    /// Store `found` (if not transient) and `name` for `id` if the session
+    /// is alive and the source still has `tag` (module docs for the
+    /// locks); emit `PictureUpdated` if what is served changed and
+    /// `ConversationUpdated` (the contact's 1:1 chat, if any) if the
+    /// stored profile name did. `fallback_secs`: server time when the
+    /// fetch started, used if no fresh time is known now. `seq`: the view
+    /// ticket before the fetch; a newer one means a lookup may have read
+    /// the old picture and not set its view yet, so the change is
+    /// reported even if `id` is not in the view now.
     async fn save(
         &self,
         id: &str,
         tag: &Tag,
-        found: Option<Zeroizing<Vec<u8>>>,
+        found: Fetched,
+        name: NameUpdate,
         fallback_secs: u64,
+        seq: u64,
     ) {
         let now_secs = self
             .server
             .fresh_now_ms(self.clock.now_ms())
             .map_or(fallback_secs, |t| t / 1000);
         let _aci = self.receiver.aci_lock().lock().await;
-        let changed = {
+        let (changed, named) = {
             let _p = self.receiver.persist_lock().lock().await;
             if !(self.alive)() || self.receiver.is_wiped() {
                 return;
@@ -973,44 +1363,117 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
                 Ok(Some(s)) if s.tag() == *tag => {}
                 _ => return,
             }
-            // Whatever tag the old record had: a picture stored under an
-            // old key may still be on screen (I2), so its removal is a
-            // change too, as is a new value of what is served.
-            let (before_served, before_stored) = match read_record(self.store, id).await {
-                Ok(r) => {
-                    let same_tag = r.as_ref().is_some_and(|r| r.source_tag == *tag);
-                    let bytes = r.and_then(|mut r| r.bytes.take());
-                    (if same_tag { bytes.clone() } else { None }, bytes)
-                }
-                Err(_) => return,
+            // The picture first: a failure there stores nothing (the name
+            // is not left buffered without its commit and event).
+            let changed = match found {
+                Some(found) => match self.save_picture(id, tag, found, now_secs).await {
+                    Some(c) => c,
+                    None => return,
+                },
+                None => false,
             };
-            let record = PictureRecord {
-                source_tag: *tag,
-                fetched_at_secs: now_secs,
-                bytes: found,
-            };
-            if !(self.alive)() {
-                return;
-            }
-            if store_record(self.store, id, &record, now_secs)
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let after = record.bytes.as_deref().map(Vec::as_slice);
-            before_served.as_deref().map(Vec::as_slice) != after
-                || before_stored.as_deref().map(Vec::as_slice) != after
+            // A failed name write (nothing buffered) leaves the stored name.
+            let named = self.save_name(id, &name).await.unwrap_or(false);
+            (changed, named)
         };
         if self.receiver.commit().await.is_err() {
             return;
         }
         drop(_aci);
-        if changed && (self.alive)() {
+        if named {
+            self.report_name(id).await;
+        }
+        // Only a picture the renderer shows is reported; an open group's
+        // senders are stored silently. A lookup that began during the
+        // fetch may not have set its view yet: report for it too.
+        if changed && (self.alive)() && (self.state.in_view(id) || self.state.view_seq() != seq) {
             (self.emit)(&Event::PictureUpdated {
                 conv_id: id.to_owned(),
             });
         }
+    }
+
+    /// Write the picture `found` for `id` under `tag` (buffered; the
+    /// caller holds the ACI and persist locks and commits); whether what
+    /// is served or stored changed, or `None` if nothing was written.
+    async fn save_picture(
+        &self,
+        id: &str,
+        tag: &Tag,
+        found: Option<Zeroizing<Vec<u8>>>,
+        now_secs: u64,
+    ) -> Option<bool> {
+        // Whatever tag the old record had: a picture stored under an
+        // old key may still be on screen (I2), so its removal is a
+        // change too, as is a new value of what is served.
+        let (before_served, before_stored) = match read_record(self.store, id).await {
+            Ok(r) => {
+                let same_tag = r.as_ref().is_some_and(|r| r.source_tag == *tag);
+                let bytes = r.and_then(|mut r| r.bytes.take());
+                (if same_tag { bytes.clone() } else { None }, bytes)
+            }
+            Err(_) => return None,
+        };
+        let record = PictureRecord {
+            source_tag: *tag,
+            fetched_at_secs: now_secs,
+            bytes: found,
+        };
+        if !(self.alive)() {
+            return None;
+        }
+        store_record(self.store, id, &record, now_secs).await.ok()?;
+        let after = record.bytes.as_deref().map(Vec::as_slice);
+        Some(
+            before_served.as_deref().map(Vec::as_slice) != after
+                || before_stored.as_deref().map(Vec::as_slice) != after,
+        )
+    }
+
+    /// Write `name` into the contact record of `id` if it changes
+    /// `profile_given` / `profile_family` (buffered; the caller holds the
+    /// ACI and persist locks and commits); whether it did. No record (it
+    /// went meanwhile): nothing.
+    async fn save_name(&self, id: &str, name: &NameUpdate) -> Result<bool, CoreError> {
+        let Some((given, family)) = name.target() else {
+            return Ok(false);
+        };
+        let Some(mut c) = get_contact(self.store, id).await? else {
+            return Ok(false);
+        };
+        if c.profile_given.as_deref() == given && c.profile_family.as_deref() == family {
+            return Ok(false);
+        }
+        if !(self.alive)() {
+            return Ok(false);
+        }
+        // Plain copies only here, as every contact record holds its names.
+        c.profile_given = given.map(str::to_owned);
+        c.profile_family = family.map(str::to_owned);
+        put_contact(self.store, id, &c).await?;
+        Ok(true)
+    }
+
+    /// Emit `ConversationUpdated` for the 1:1 conversation of `id`, if one
+    /// exists, titled from the committed name. Read and emitted under the
+    /// persist lock (taken after the commit, never across it), so another
+    /// update of the conversation lands before the read or after the
+    /// emit. A record that cannot be read: no event (never a fallback
+    /// title). Group titles do not depend on member names, so no group is
+    /// reported.
+    async fn report_name(&self, id: &str) {
+        let _p = self.receiver.persist_lock().lock().await;
+        if !(self.alive)() || self.receiver.is_wiped() {
+            return;
+        }
+        let conversation = match get_conversation(self.store, id).await {
+            Ok(Some(c)) => match titled(self.store, c).await {
+                Ok(c) => c,
+                Err(_) => return,
+            },
+            _ => return,
+        };
+        (self.emit)(&Event::ConversationUpdated { conversation });
     }
 }
 

@@ -75,14 +75,20 @@ fn connect(pool: &mut LocalPool, e: &Env, client: &C) -> Connected {
     (push_tx, events, done)
 }
 
-/// The renderer's request: `ids` become the view (queueing on).
+/// The renderer's request with `ids[0]` the open chat: `ids` become the
+/// view (queueing on).
 fn get(pool: &mut LocalPool, client: &C, ids: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
-    lookup(pool, client, ids, true)
+    lookup(pool, client, ids, true, true)
+}
+
+/// The renderer's request with no chat open (`ids`: list rows only).
+fn get_closed(pool: &mut LocalPool, client: &C, ids: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
+    lookup(pool, client, ids, true, false)
 }
 
 /// The worker's answer to `pictureUpdated` (queueing off).
 fn serve(pool: &mut LocalPool, client: &C, ids: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
-    lookup(pool, client, ids, false)
+    lookup(pool, client, ids, false, false)
 }
 
 fn lookup(
@@ -90,9 +96,12 @@ fn lookup(
     client: &C,
     ids: &[&str],
     queue: bool,
+    open: bool,
 ) -> Vec<(String, Option<Vec<u8>>)> {
     let ids: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
-    let out = pool.run_until(client.get_pictures(&ids, queue)).unwrap();
+    let out = pool
+        .run_until(client.get_pictures(&ids, queue, open))
+        .unwrap();
     pool.run_until_stalled();
     out.into_iter()
         .map(|(id, b)| (id, b.map(|b| b.to_vec())))
@@ -173,19 +182,27 @@ fn get_pictures_refuses_too_many_ids_and_locked_clients() {
     {
         let (mut pool, e) = env();
         let unlinked = pool.run_until(e.create());
-        assert!(pool.run_until(unlinked.get_pictures(&[], true)).is_err());
+        assert!(
+            pool.run_until(unlinked.get_pictures(&[], true, false))
+                .is_err()
+        );
     }
     let (mut pool, e) = env();
     let (client, _phone) = pool.run_until(link(&e));
     let ids = vec!["x".to_owned(); MAX_IDS + 1];
-    let err = pool.run_until(client.get_pictures(&ids, true)).unwrap_err();
+    let err = pool
+        .run_until(client.get_pictures(&ids, true, false))
+        .unwrap_err();
     assert_eq!(err.to_string(), "protocol error: pictures: too many ids");
     assert!(
-        pool.run_until(client.get_pictures(&ids[..MAX_IDS], true))
+        pool.run_until(client.get_pictures(&ids[..MAX_IDS], true, false))
             .is_ok()
     );
     pool.run_until(client.lock());
-    assert!(pool.run_until(client.get_pictures(&[], true)).is_err());
+    assert!(
+        pool.run_until(client.get_pictures(&[], true, false))
+            .is_err()
+    );
 }
 
 #[test]
@@ -233,7 +250,7 @@ fn lock_during_get_pictures_queues_nothing() {
     let (c2, a2, r2) = (client.clone(), a.clone(), result.clone());
     pool.spawner()
         .spawn_local(async move {
-            *r2.borrow_mut() = Some(c2.get_pictures(&[a2], true).await.map(|_| ()));
+            *r2.borrow_mut() = Some(c2.get_pictures(&[a2], true, true).await.map(|_| ()));
         })
         .unwrap();
     pool.run_until_stalled();
@@ -443,7 +460,7 @@ fn an_older_view_finishing_last_does_not_undo_a_newer_one() {
         let (c2, a2, r2) = (client.clone(), a.clone(), result.clone());
         pool.spawner()
             .spawn_local(async move {
-                *r2.borrow_mut() = Some(c2.get_pictures(&[a2], true).await.map(|_| ()));
+                *r2.borrow_mut() = Some(c2.get_pictures(&[a2], true, true).await.map(|_| ()));
             })
             .unwrap();
         pool.run_until_stalled();
@@ -485,4 +502,164 @@ fn group_env_picture_event_bumps_the_revisit() {
         conv_id: "g:x".into(),
     });
     assert_eq!(client.inner.pictures.revisit_count(), before + 1);
+}
+
+/// A profile name blob (signal-facts §2.2), base64 as the server sends it.
+fn name_blob(given: &str, key: &[u8; 32]) -> String {
+    let mut plain = given.as_bytes().to_vec();
+    plain.resize(53, 0);
+    base64::engine::general_purpose::STANDARD.encode(encrypt(&plain, key))
+}
+
+fn direct_conversation(id: &str) -> crate::model::Conversation {
+    crate::model::Conversation {
+        id: id.to_owned(),
+        kind: crate::model::ConversationKind::Direct,
+        title: id.to_owned(),
+        last_ts: T0,
+        unread: 0,
+        auto_keep: false,
+        expire_timer_s: None,
+        expire_timer_version: 0,
+        send_state: None,
+    }
+}
+
+/// Through the client: the profile's `name` is decrypted, stored in the
+/// contact record and the chat's title is reported refreshed.
+#[test]
+fn name_is_saved_and_title_refreshes() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let a = contact_with_picture(&mut pool, &e, &client, 1);
+    e.world.profiles.borrow_mut().insert(
+        a.clone(),
+        (
+            200,
+            json!({ "avatar": avatar_path(1), "name": name_blob("Alice", &KEY) }),
+        ),
+    );
+    let store = client.store().unwrap();
+    pool.run_until(crate::receive::put_conversation(
+        &store,
+        &direct_conversation(&a),
+    ))
+    .unwrap();
+    pool.run_until(store.flush()).unwrap();
+    let (_push, events, _done) = connect(&mut pool, &e, &client);
+    get(&mut pool, &client, &[&a]);
+    let titles: Vec<Value> = events
+        .borrow()
+        .iter()
+        .filter(|v| v["type"] == "conversationUpdated" && v["conversation"]["id"] == a)
+        .map(|v| v["conversation"]["title"].clone())
+        .collect();
+    assert_eq!(titles, vec![json!("Alice")]);
+    assert_eq!(updated(&events).len(), 1);
+    let c = pool
+        .run_until(crate::receive::get_contact(&store, &a))
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.profile_given.as_deref(), Some("Alice"));
+    let convs: Vec<Value> =
+        serde_json::from_str(&pool.run_until(client.conversations()).unwrap()).unwrap();
+    assert_eq!(convs[0]["title"], "Alice");
+}
+
+/// An open group with 300 senders: up to 50 of the senders of its latest
+/// 200 messages are queued after the view's ids (newest first), never our
+/// own id, a view id twice or a contact without a profile key. They are not
+/// part of the view set.
+#[test]
+fn open_group_queues_its_senders() {
+    use crate::model::MessageStatus;
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let store = client.store().unwrap();
+    let me = client.session().unwrap().account.aci.service_id_string();
+    let gid = crate::receive::group_conversation_id(&[0x44; 32]);
+    let sender = |i: usize| {
+        let mut b = [0x50u8; 16];
+        b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        Aci::from_uuid_bytes(b).service_id_string()
+    };
+    // Message i (sent at T0 + i): ours if i % 10 == 0, else sender i, who
+    // has a profile key if i is even. Message 300 is sender 290 again.
+    let mut put = |i: usize, from: String| {
+        let m = Message {
+            id: format!("{from}.{}", T0 + i as u64),
+            conv_id: gid.clone(),
+            sender: from.clone(),
+            ts: T0 + i as u64,
+            body: String::new(),
+            outgoing: from == me,
+            status: MessageStatus::Received,
+            received_ts: T0 + i as u64,
+            attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
+            not_delivered: vec![],
+            not_kept: None,
+        };
+        pool.run_until(crate::receive::put_message(&store, &m))
+            .unwrap();
+    };
+    for i in 0..300 {
+        put(i, if i % 10 == 0 { me.clone() } else { sender(i) });
+    }
+    put(300, sender(290));
+    for i in 0..300 {
+        let mut c = ContactNames::default();
+        c.profile_key = (i % 2 == 0).then_some(KEY);
+        pool.run_until(crate::receive::put_contact(&store, &sender(i), &c))
+            .unwrap();
+    }
+    let mut conv = direct_conversation(&gid);
+    conv.kind = crate::model::ConversationKind::Group;
+    conv.last_ts = T0 + 300;
+    pool.run_until(crate::receive::put_conversation(&store, &conv))
+        .unwrap();
+    // Our own record with a key: excluded by id, not for lack of a key.
+    let mut c = ContactNames::default();
+    c.profile_key = Some(KEY);
+    pool.run_until(crate::receive::put_contact(&store, &me, &c))
+        .unwrap();
+    pool.run_until(store.flush()).unwrap();
+    let in_view = sender(298);
+    // No chat open, the group only the top row: no senders.
+    get_closed(&mut pool, &client, &[&gid, &in_view]);
+    assert_eq!(client.inner.pictures.queued(), vec![in_view.clone()]);
+    assert!(!client.inner.pictures.view_open());
+    let s = client.session().unwrap();
+    pool.run_until(client.inner.revisit_view(&s));
+    assert_eq!(
+        client.inner.pictures.queued(),
+        vec![in_view.clone()],
+        "the look again keeps the flag"
+    );
+    // The group open.
+    get(&mut pool, &client, &[&gid, &in_view]);
+    assert!(client.inner.pictures.view_open());
+    // Newest first over messages 101..=300: 290 (message 300), then the
+    // even non-multiples of 10 from 296 down, without 298 and 290 again.
+    let mut want = vec![in_view.clone(), sender(290)];
+    for i in (101..300).rev() {
+        if i % 2 == 0 && i % 10 != 0 && i != 298 && i != 290 && want.len() < 51 {
+            want.push(sender(i));
+        }
+    }
+    let queued = client.inner.pictures.queued();
+    assert_eq!(queued.len(), 51, "at most 50 senders");
+    assert_eq!(queued, want);
+    assert!(!queued.contains(&me));
+    assert_eq!(client.inner.pictures.view(), vec![gid.clone(), in_view]);
+    // The 10-minute look at the view adds them the same way.
+    client.inner.pictures.set_queue(vec![]);
+    pool.run_until(client.inner.revisit_view(&s));
+    assert_eq!(client.inner.pictures.queued(), want);
+    // A direct chat first: no senders. Serving only: queue untouched.
+    serve(&mut pool, &client, &[&gid]);
+    assert_eq!(client.inner.pictures.queued(), want);
+    get(&mut pool, &client, &[&sender(2), &gid]);
+    assert_eq!(client.inner.pictures.queued(), vec![sender(2)]);
 }

@@ -100,7 +100,7 @@ export interface CoreClient {
    * fetch queue), false to only serve (the answer to pictureUpdated: view and queue stay).
    * Rejects with a fixed message.
    */
-  getPictures(ids: string[], queue: boolean): Promise<Array<{ convId: string; bytes: Uint8Array | null }>>;
+  getPictures(ids: string[], queue: boolean, open: boolean): Promise<Array<{ convId: string; bytes: Uint8Array | null }>>;
   free?(): void;
 }
 
@@ -539,7 +539,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (!c || keys.length !== 2 || !keys.includes("convId") || typeof id !== "string" || id.length < 1 ||
           id.length > LIMITS.id) return;
         // Serve only: the core's view set and fetch queue stay (C1).
-        void postPictures(c, gen, [id], false);
+        void postPictures(c, gen, [id], false, false);
         return;
       }
       case "unlinked": {
@@ -562,14 +562,17 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    * stays shown (a removal can race the pictureUpdated answer; a null for an id that shows
    * nothing changes nothing in the renderer). Only the latest call for an id may post for it.
    * `queue` is passed to the core: true for the renderer's request (its view), false for the
-   * pictureUpdated answer. A rejection posts nothing (fixed text only, and the initial stays).
+   * pictureUpdated answer; `open` (ids[0] is the open chat) is passed with it, false when
+   * serving. A rejection posts nothing (fixed text only, and the initial stays).
    */
-  async function postPictures(c: CoreClient, gen: number, ids: string[], queue: boolean): Promise<void> {
+  async function postPictures(
+    c: CoreClient, gen: number, ids: string[], queue: boolean, open: boolean,
+  ): Promise<void> {
     const seq = ++pictureSeq;
     for (const id of ids) pictureLatest.set(id, seq);
     let raw: unknown;
     try {
-      raw = await c.getPictures(ids, queue);
+      raw = await c.getPictures(ids, queue, open);
     } catch {
       raw = null;
     }
@@ -1199,7 +1202,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const c = client;
         if (!c) return;
         // An empty view too: the core then forgets its view set and fetch queue (M3).
-        await postPictures(c, generation, cmd.ids, true);
+        await postPictures(c, generation, cmd.ids, true, cmd.open);
         return;
       }
       case "resetData": {

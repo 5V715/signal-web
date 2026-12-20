@@ -1558,7 +1558,7 @@ test("pictures_posts_bytes_with_transfer", async () => {
     ];
   };
   const n = out.length;
-  await h({ t: "pictures", ids: ["aci:1", "g:2", "aci:3"] });
+  await h({ t: "pictures", ids: ["aci:1", "g:2", "aci:3"], open: false });
   assert.deepEqual(core.calls.at(-1), ["getPictures", ["aci:1", "g:2", "aci:3"]]);
   const posted = out.slice(n);
   assert.deepEqual(posted.map((e) => ({ ...e, bytes: e.bytes && [...new Uint8Array(e.bytes)] })), [
@@ -1581,7 +1581,7 @@ test("pictures_posts_bytes_with_transfer", async () => {
   // A view into a larger buffer (e.g. wasm memory) is copied and never written to.
   const backing = new Uint8Array([5, 5, 0xff, 0xd8, 5]);
   core.client.getPictures = async () => [{ convId: "aci:1", bytes: backing.subarray(2, 4) }];
-  await h({ t: "pictures", ids: ["aci:1"] });
+  await h({ t: "pictures", ids: ["aci:1"], open: false });
   assert.deepEqual([...new Uint8Array(out.at(-1).bytes)], [0xff, 0xd8]);
   assert.deepEqual([...backing], [5, 5, 0xff, 0xd8, 5]);
 
@@ -1591,14 +1591,14 @@ test("pictures_posts_bytes_with_transfer", async () => {
   const m = out.length;
   for (const r of [null, "[]", {}, [null], [{ convId: 1, bytes: Uint8Array.from([1]) }]]) {
     core.client.getPictures = async () => r;
-    await h({ t: "pictures", ids: ["aci:1"] });
+    await h({ t: "pictures", ids: ["aci:1"], open: false });
   }
   core.client.getPictures = async () => { throw new Error("locked"); };
-  await h({ t: "pictures", ids: ["aci:1"] });
+  await h({ t: "pictures", ids: ["aci:1"], open: false });
   assert.equal(out.length, m, "nothing posted, not even an error");
   for (const bytes of [[1, 2], big, new Uint8Array(0)]) {
     core.client.getPictures = async () => [{ convId: "aci:1", bytes }];
-    await h({ t: "pictures", ids: ["aci:1"] });
+    await h({ t: "pictures", ids: ["aci:1"], open: false });
     assert.deepEqual(out.at(-1), { t: "picture", convId: "aci:1", bytes: null });
   }
   assert.equal(out.length, m + 3);
@@ -1646,7 +1646,7 @@ test("late_picture_results_after_lock_dropped", async () => {
   const { core, out, h } = await boot();
   const pending = [];
   core.client.getPictures = () => new Promise((res) => pending.push(res));
-  const p = h({ t: "pictures", ids: ["aci:1"] });
+  const p = h({ t: "pictures", ids: ["aci:1"], open: false });
   core.emit({ type: "pictureUpdated", convId: "aci:1" });
   await tick();
   assert.equal(pending.length, 2);
@@ -1662,7 +1662,7 @@ test("late_picture_results_after_lock_dropped", async () => {
   assert.ok(a.every((x) => x === 0) && b.every((x) => x === 0), "and are zero-filled");
   // No session: nothing is asked of the core.
   const calls = core.calls.length;
-  await h({ t: "pictures", ids: ["aci:1"] });
+  await h({ t: "pictures", ids: ["aci:1"], open: false });
   assert.equal(core.calls.length, calls);
   assert.equal(out.length, n);
 });
@@ -1671,7 +1671,7 @@ test("a_stale_picture_answer_never_overtakes_a_newer_one", async () => {
   const { core, out, h } = await boot();
   const pending = [];
   core.client.getPictures = (ids) => new Promise((res) => pending.push({ ids, res }));
-  const p = h({ t: "pictures", ids: ["aci:1", "aci:2"] }); // older request
+  const p = h({ t: "pictures", ids: ["aci:1", "aci:2"], open: false }); // older request
   core.emit({ type: "pictureUpdated", convId: "aci:1" }); // newer, for aci:1 only
   await tick();
   assert.equal(pending.length, 2);
@@ -1692,7 +1692,7 @@ test("a_stale_picture_answer_never_overtakes_a_newer_one", async () => {
   // The older answer resolving first is dropped too (a newer call holds the id by then);
   // only the newer one posts.
   pending.length = 0;
-  const q = h({ t: "pictures", ids: ["aci:1"] });
+  const q = h({ t: "pictures", ids: ["aci:1"], open: false });
   core.emit({ type: "pictureUpdated", convId: "aci:1" });
   await tick();
   const m = out.length;
@@ -1721,11 +1721,14 @@ test("picture_requests_set_the_view_and_updates_only_serve", async () => {
   // C1: the pictureUpdated answer must not replace the core's view and fetch queue.
   const { core, h } = await boot();
   core.client.getPictures = async (...args) => { core.calls.push(["getPictures", ...args]); return []; };
-  await h({ t: "pictures", ids: ["aci:1", "aci:2"] });
-  assert.deepEqual(core.calls.at(-1), ["getPictures", ["aci:1", "aci:2"], true]);
+  await h({ t: "pictures", ids: ["aci:1", "aci:2"], open: false });
+  assert.deepEqual(core.calls.at(-1), ["getPictures", ["aci:1", "aci:2"], true, false]);
+  // The open flag reaches the core with the view.
+  await h({ t: "pictures", ids: ["g:1", "aci:2"], open: true });
+  assert.deepEqual(core.calls.at(-1), ["getPictures", ["g:1", "aci:2"], true, true]);
   core.emit({ type: "pictureUpdated", convId: "aci:1" });
   await tick();
-  assert.deepEqual(core.calls.at(-1), ["getPictures", ["aci:1"], false]);
+  assert.deepEqual(core.calls.at(-1), ["getPictures", ["aci:1"], false, false]);
 });
 
 test("picture_request_answer_posts_null_for_a_removed_picture", async () => {
@@ -1736,7 +1739,7 @@ test("picture_request_answer_posts_null_for_a_removed_picture", async () => {
   for (const bytes of [null, new Uint8Array(0)]) {
     core.client.getPictures = async () => [{ convId: "aci:1", bytes }];
     const n = out.length;
-    await h({ t: "pictures", ids: ["aci:1"] });
+    await h({ t: "pictures", ids: ["aci:1"], open: false });
     assert.deepEqual(out.slice(n), [{ t: "picture", convId: "aci:1", bytes: null }]);
   }
 });
@@ -1746,8 +1749,8 @@ test("an_empty_pictures_request_clears_the_core_view", async () => {
   const { core, out, h } = await boot();
   core.client.getPictures = async (...args) => { core.calls.push(["getPictures", ...args]); return []; };
   const n = out.length;
-  await h({ t: "pictures", ids: [] });
-  assert.deepEqual(core.calls.at(-1), ["getPictures", [], true]);
+  await h({ t: "pictures", ids: [], open: false });
+  assert.deepEqual(core.calls.at(-1), ["getPictures", [], true, false]);
   assert.equal(out.length, n, "nothing to post");
 });
 

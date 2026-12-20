@@ -4,7 +4,6 @@ use super::*;
 use crate::chat::Response as ChatResponse;
 use crate::sealed::access::access_key;
 use async_trait::async_trait;
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures::executor::block_on;
 use std::cell::RefCell;
@@ -140,8 +139,13 @@ fn canned(status: u16, body: impl Into<Vec<u8>>) -> Canned {
     }
 }
 
+fn fetch_answer(chat: &Canned) -> Result<Option<ProfileAnswer>, CoreError> {
+    block_on(fetch_profile(chat, &aci(), &PK))
+}
+
+/// The avatar path of a fetch (`None` for no profile or no avatar).
 fn fetch(chat: &Canned) -> Result<Option<String>, CoreError> {
-    block_on(fetch_avatar_path(chat, &aci(), &PK))
+    fetch_answer(chat).map(|a| a.and_then(|a| a.avatar).map(|p| (*p).clone()))
 }
 
 /// Known answer for zkgroup `ProfileKeyVersion` of (`PK` = 32 × 0x42,
@@ -252,6 +256,74 @@ fn profile_fetch_sends_access_key() {
     assert!(body.is_none());
 }
 
+#[test]
+fn profile_answer_has_name_and_avatar() {
+    // Name and avatar together.
+    let body = format!(r#"{{"name":"AQID","avatar":"{}"}}"#, profile_path());
+    let a = fetch_answer(&canned(200, body)).unwrap().unwrap();
+    assert_eq!(
+        a.avatar.as_deref().map(String::as_str),
+        Some(&*profile_path())
+    );
+    assert!(matches!(&a.name, NameField::Cipher(c) if c[..] == [1, 2, 3]));
+    // Name only: the avatar is none, the name is kept.
+    let a = fetch_answer(&canned(200, r#"{"name":"AQID"}"#))
+        .unwrap()
+        .unwrap();
+    assert!(a.avatar.is_none());
+    assert!(matches!(&a.name, NameField::Cipher(c) if c[..] == [1, 2, 3]));
+    // Missing or null name: absent.
+    for body in ["{}", r#"{"name":null}"#, r#"{"avatar":null}"#] {
+        let a = fetch_answer(&canned(200, body)).unwrap().unwrap();
+        assert!(matches!(a.name, NameField::Absent), "{body}");
+    }
+    // A `name` that is not a string, not base64 or over 1 KiB decoded is
+    // `Invalid`; the answer and its avatar are kept (a bad name must not
+    // drop the picture). No name text is in Debug.
+    let long = STANDARD.encode(vec![7u8; 1025]);
+    for name in [
+        "7".to_string(),
+        "true".into(),
+        r#"["AQID"]"#.into(),
+        "{}".into(),
+        r#""not base64!!""#.into(),
+        format!(r#""{long}""#),
+    ] {
+        let body = format!(r#"{{"name":{name},"avatar":"{}"}}"#, profile_path());
+        let a = fetch_answer(&canned(200, body)).unwrap().unwrap();
+        assert!(matches!(a.name, NameField::Invalid), "{name}");
+        assert_eq!(
+            a.avatar.as_deref().map(String::as_str),
+            Some(&*profile_path())
+        );
+        let dbg = format!("{a:?}");
+        assert!(dbg.contains("invalid") && !dbg.contains("AQID"), "{dbg}");
+    }
+    // The body itself must still be a JSON object, and `avatar` a string.
+    for body in ["[]", "", r#"{"avatar":7,"name":"AQID"}"#] {
+        assert!(fetch_answer(&canned(200, body)).is_err(), "{body}");
+    }
+    // Exactly 1 KiB decoded is accepted.
+    let ok = STANDARD.encode(vec![7u8; 1024]);
+    let a = fetch_answer(&canned(200, format!(r#"{{"name":"{ok}"}}"#)))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(&a.name, NameField::Cipher(c) if c.len() == 1024));
+    // 401, 403 and 404 stay "no answer".
+    for s in [401, 403, 404] {
+        assert!(
+            fetch_answer(&canned(s, r#"{"name":"AQID"}"#))
+                .unwrap()
+                .is_none()
+        );
+    }
+    // Debug shows neither name nor path.
+    let body = format!(r#"{{"name":"AQID","avatar":"{}"}}"#, profile_path());
+    let a = fetch_answer(&canned(200, body)).unwrap().unwrap();
+    let dbg = format!("{a:?}");
+    assert!(!dbg.contains(OBJ) && !dbg.contains("AQID"), "{dbg}");
+}
+
 // ------------------------------------------------------------ decrypt
 
 /// Made with Python `cryptography` AESGCM: key 00..1f, IV a0..ab,
@@ -304,6 +376,105 @@ fn decrypt_profile_avatar_roundtrip() {
     );
 }
 
+// ------------------------------------------------------------ names
+
+// Made with Python `cryptography` 50.0.1 `AESGCM(key).encrypt(iv, pt, None)`
+// on 2026-12-20: key 00..1f, IV b0..bb, no AAD; blob = IV ‖ ct ‖ tag. The
+// plaintext of each is named in its comment.
+/// `"Ada\0Lovelace\0\0\0"`
+const NAME_ADA_LOVELACE: &str =
+    "b0b1b2b3b4b5b6b7b8b9babbd8313baba0a2cd3a2b99f4c7cd5d88e5dac4ef86edbdf22ca125147f555904";
+/// `"Ada\0\0\0"`
+const NAME_ADA_ONLY: &str = "b0b1b2b3b4b5b6b7b8b9babbd8313babeccdf6562ace020c717bfacc657654314993";
+/// `"\0Lovelace"`
+const NAME_EMPTY_GIVEN: &str =
+    "b0b1b2b3b4b5b6b7b8b9babb991935dd89a1da3c2204d9368cae33023f6415a6a710837d6a";
+/// `b"Ad\xff\0Lovelace"` (invalid UTF-8)
+const NAME_BAD_UTF8: &str =
+    "b0b1b2b3b4b5b6b7b8b9babbd831a5aba0a2cd3a2b99f4c7dd6ee77e6ee18034eda9a7c8e54a34c7";
+/// `"A\x07d\u202ea\x7f\0Lo\x1bve"` (controls, an RTL override)
+const NAME_CTRL_RTL: &str =
+    "b0b1b2b3b4b5b6b7b8b9babbd8523e496c63da2047b4f8b9bb38218fce030ebe4ef13ecc5e460757fbe8";
+/// `"   \0Lovelace"` (a blank given name)
+const NAME_BLANK_GIVEN: &str =
+    "b0b1b2b3b4b5b6b7b8b9babbb9757aaba0a2cd3a2b99f4c793d241ea446984fb6d957350798b5724";
+/// `"Ada"` (no NUL separator)
+const NAME_NO_NUL: &str = "b0b1b2b3b4b5b6b7b8b9babbd8313bb3a1ffc945ae2677d47a373fbe595aa7";
+/// `"\u202e\0x"` (the given name is only an override)
+const NAME_ONLY_OVERRIDE: &str =
+    "b0b1b2b3b4b5b6b7b8b9babb7bd5f4ab9470c861b215f37990935f9a7a42971902";
+
+/// Encrypts `pt` as a profile name under `key` (test-only; the vectors
+/// above pin the format independently).
+fn seal_name(pt: &[u8], key: &[u8; 32]) -> Vec<u8> {
+    use aes_gcm::aead::Aead;
+    let iv = [9u8; 12];
+    let ct = Aes256Gcm::new_from_slice(key)
+        .unwrap()
+        .encrypt(Nonce::from_slice(&iv), pt)
+        .unwrap();
+    [&iv[..], &ct].concat()
+}
+
+#[test]
+fn decrypt_profile_name_vectors() {
+    let k = ref_key();
+    let d = |h: &str| decrypt_profile_name(&hex(h), &k);
+    assert_eq!(
+        d(NAME_ADA_LOVELACE).unwrap(),
+        ("Ada".to_string(), Some("Lovelace".to_string()))
+    );
+    assert_eq!(d(NAME_ADA_ONLY).unwrap(), ("Ada".to_string(), None));
+    assert_eq!(d(NAME_NO_NUL).unwrap(), ("Ada".to_string(), None));
+    // Control characters are stripped by `names::bound`; the override is
+    // kept, as for names from the history import (controller ruling: names
+    // are bounded like history-import names, and the renderer's safeText
+    // shows bidi controls as visible labels).
+    assert_eq!(
+        d(NAME_CTRL_RTL).unwrap(),
+        ("Ad\u{202e}a".to_string(), Some("Love".to_string()))
+    );
+    // An empty given name (also after bounding) and bad UTF-8 are errors.
+    for h in [NAME_EMPTY_GIVEN, NAME_BLANK_GIVEN, NAME_BAD_UTF8] {
+        assert!(d(h).is_err(), "{h}");
+    }
+    assert_eq!(
+        d(NAME_ONLY_OVERRIDE).unwrap(),
+        ("\u{202e}".to_string(), Some("x".to_string()))
+    );
+    // Wrong key, flipped tag or IV bit, too short, too long.
+    let blob = hex(NAME_ADA_LOVELACE);
+    let mut wrong = k;
+    wrong[0] ^= 1;
+    assert!(decrypt_profile_name(&blob, &wrong).is_err());
+    let mut tag = blob.clone();
+    *tag.last_mut().unwrap() ^= 1;
+    assert!(decrypt_profile_name(&tag, &k).is_err());
+    let mut iv = blob.clone();
+    iv[0] ^= 1;
+    assert!(decrypt_profile_name(&iv, &k).is_err());
+    for n in [0, 12, 28] {
+        assert!(decrypt_profile_name(&blob[..n], &k).is_err(), "{n}");
+    }
+    assert!(decrypt_profile_name(&vec![0u8; 1025], &k).is_err());
+    // A name filling the 1 KiB blob cap: the given name is bounded to 256 chars.
+    let long = seal_name(
+        format!("{}\0{}", "a".repeat(850), "b".repeat(100)).as_bytes(),
+        &k,
+    );
+    let (g, f) = decrypt_profile_name(&long, &k).unwrap();
+    assert_eq!((g.chars().count(), f.unwrap().chars().count()), (256, 100));
+    // Errors carry no name, key or bytes.
+    for blob in [&tag, &hex(NAME_EMPTY_GIVEN), &hex(NAME_BAD_UTF8)] {
+        let e = decrypt_profile_name(blob, &k).unwrap_err();
+        let shown = format!("{e} {e:?}");
+        assert!(
+            !shown.contains("Lovelace") && !shown.contains("b0b1") && !shown.contains("Ad"),
+            "{shown}"
+        );
+    }
+}
+
 // ------------------------------------------------------------ kinds
 
 #[test]
@@ -332,4 +503,29 @@ fn picture_kind_vectors() {
 fn picture_limits() {
     assert_eq!(MAX_PICTURE_BLOB, 2 * 1024 * 1024);
     assert_eq!(MAX_PICTURE_BYTES, 512 * 1024);
+}
+
+#[test]
+fn profile_answer_debug_is_exact_and_redacted() {
+    let answer = |avatar: bool, name| ProfileAnswer {
+        avatar: avatar.then(|| Zeroizing::new(profile_path().to_string())),
+        name,
+    };
+    let cipher = || NameField::Cipher(Zeroizing::new(vec![1, 2, 3]));
+    for (a, want) in [
+        (
+            answer(true, cipher()),
+            r#"ProfileAnswer { avatar: Some("<redacted>"), name: "<redacted>" }"#,
+        ),
+        (
+            answer(false, NameField::Absent),
+            r#"ProfileAnswer { avatar: None, name: "absent" }"#,
+        ),
+        (
+            answer(false, NameField::Invalid),
+            r#"ProfileAnswer { avatar: None, name: "invalid" }"#,
+        ),
+    ] {
+        assert_eq!(format!("{a:?}"), want);
+    }
 }

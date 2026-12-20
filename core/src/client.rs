@@ -1716,14 +1716,12 @@ struct ClientPictureNet<'a, B: KvBackend + Clone, F: TransportFactory, C: Clock 
 impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> crate::pictures::PictureNet
     for ClientPictureNet<'_, B, F, C>
 {
-    async fn avatar_path(
+    async fn profile(
         &self,
         aci: &Aci,
         key: &[u8; 32],
-    ) -> Result<Option<Zeroizing<String>>, CoreError> {
-        crate::profile::fetch_avatar_path(self.unauth, aci, key)
-            .await
-            .map(|p| p.map(Zeroizing::new))
+    ) -> Result<Option<crate::profile::ProfileAnswer>, CoreError> {
+        crate::profile::fetch_profile(self.unauth, aci, key).await
     }
 
     async fn download(&self, path: &str) -> Result<Download, CoreError> {
@@ -3386,17 +3384,22 @@ where
     /// renderer's view), `ids` become the remembered view set and their
     /// missing and stale pictures are queued for the connection's picture
     /// worker, replacing the previous view and queue (an empty `ids`
-    /// clears both); a request superseded by a newer one (or a lock)
-    /// before its reads finish serves but changes neither. Without it (the
-    /// answer to `pictureUpdated`) the call
-    /// only serves: view and queue are left as they are. A changed picture is reported later as
-    /// `{"type":"pictureUpdated","convId"}`. Errors are fixed strings
+    /// clears both; `open`: `ids[0]` is the open chat, kept with the view
+    /// set; when it is and that chat is a group, up to
+    /// [`crate::pictures::MAX_SENDERS`] of its recent senders are queued
+    /// after them, [`crate::pictures::view_lookup`]); a request superseded
+    /// by a newer one (or a lock) before its reads finish serves but
+    /// changes neither. Without it (the answer to `pictureUpdated`) the
+    /// call only serves: view and queue are left as they are. A changed
+    /// picture is reported later as `{"type":"pictureUpdated","convId"}`,
+    /// a changed profile name as `conversationUpdated`. Errors are fixed strings
     /// (too many ids, locked, not linked, storage); never an id, path or
     /// key.
     pub async fn get_pictures(
         &self,
         ids: &[String],
         queue: bool,
+        open: bool,
     ) -> Result<crate::pictures::Served, CoreError> {
         if ids.len() > crate::pictures::MAX_IDS {
             return Err(CoreError::Protocol("pictures: too many ids".into()));
@@ -3410,7 +3413,21 @@ where
         // Taken before the reads: a newer request (or a lock) supersedes it,
         // so an older one finishing last never undoes a newer view (N1).
         let ticket = queue.then(|| self.inner.pictures.next_view_seq());
-        let (served, due) = crate::pictures::lookup(&session.store, ids, now_secs).await?;
+        // A view request also queues an open group's senders (after its
+        // ids); serving only reads the ids.
+        let (served, due) = if queue {
+            crate::pictures::view_lookup(
+                &self.inner.pictures,
+                &session.store,
+                ids,
+                open,
+                now_secs,
+                &session.account.aci,
+            )
+            .await?
+        } else {
+            crate::pictures::lookup(&session.store, ids, now_secs).await?
+        };
         // A lock meanwhile: the next session starts with an empty queue.
         let current = self
             .inner
@@ -3423,7 +3440,7 @@ where
         }
         if let Some(ticket) = ticket {
             // Superseded: it still serves its caller, the newer view stays.
-            self.inner.pictures.set_view_if(ticket, ids, due);
+            self.inner.pictures.set_view_if(ticket, ids, open, due);
         }
         Ok(served)
     }
@@ -4871,6 +4888,7 @@ where
     async fn revisit_view(&self, s: &Rc<Session<B>>) {
         let seq = self.pictures.view_seq();
         let view = self.pictures.view();
+        let open = self.pictures.view_open();
         if view.is_empty() {
             return;
         }
@@ -4878,7 +4896,16 @@ where
             .server_offset_ms
             .fresh_now_ms(self.clock.now_ms())
             .map(|t| t / 1000);
-        let Ok((_, due)) = crate::pictures::lookup(&s.store, &view, now_secs).await else {
+        let Ok((_, due)) = crate::pictures::view_lookup(
+            &self.pictures,
+            &s.store,
+            &view,
+            open,
+            now_secs,
+            &s.account.aci,
+        )
+        .await
+        else {
             return;
         };
         let current = self

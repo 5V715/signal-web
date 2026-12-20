@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::model::{ContactNames, GroupInfo};
+use crate::profile::{NameField, ProfileAnswer};
 use crate::receive::{group_conversation_id, put_contact, put_group};
 use crate::store::{MemoryBackend, crypto::TEST_PARAMS};
 use crate::stores::{IdentityScope, ProtocolStores};
@@ -75,11 +76,20 @@ fn encrypt_group_avatar(plain: &[u8]) -> Vec<u8> {
     secret.encrypt_blob_with_padding(rand::random(), &blob, 0)
 }
 
+/// The `name` field a fake profile answer carries.
+#[derive(Clone)]
+enum TestName {
+    Invalid,
+    Cipher(Vec<u8>),
+}
+
 /// The fake network: profile answers by ACI, CDN answers by path, and a
 /// log of every call.
 #[derive(Default)]
 struct Net {
     profiles: RefCell<HashMap<Aci, Result<Option<String>, CoreError>>>,
+    /// The `name` of a 200 answer by ACI (none set: absent).
+    names: RefCell<HashMap<Aci, TestName>>,
     blobs: RefCell<HashMap<String, Result<Download, CoreError>>>,
     /// Profile fetches (ACI, local clock ms).
     profile_calls: RefCell<Vec<(Aci, u64)>>,
@@ -89,7 +99,7 @@ struct Net {
     hold: RefCell<Option<oneshot::Receiver<()>>>,
     clock: RefCell<Option<FakeClock>>,
     /// The locks that must be free during network calls.
-    receiver: RefCell<Option<Rc<Receiver<MemoryBackend>>>>,
+    receiver: RefCell<Option<Rc<Receiver<FailPut>>>>,
 }
 
 fn clone_result<T: Clone>(r: &Result<T, CoreError>) -> Result<T, CoreError> {
@@ -111,11 +121,11 @@ impl Net {
 
 #[async_trait(?Send)]
 impl PictureNet for Net {
-    async fn avatar_path(
+    async fn profile(
         &self,
         aci: &Aci,
         _key: &[u8; 32],
-    ) -> Result<Option<Zeroizing<String>>, CoreError> {
+    ) -> Result<Option<ProfileAnswer>, CoreError> {
         self.assert_unlocked();
         let now = self.clock.borrow().as_ref().unwrap().now_ms();
         self.profile_calls.borrow_mut().push((*aci, now));
@@ -125,7 +135,18 @@ impl PictureNet for Net {
             .get(aci)
             .map(clone_result)
             .unwrap_or(Ok(None));
-        r.map(|p| p.map(Zeroizing::new))
+        let name = match self.names.borrow().get(aci) {
+            None => NameField::Absent,
+            Some(TestName::Invalid) => NameField::Invalid,
+            Some(TestName::Cipher(b)) => NameField::Cipher(Zeroizing::new(b.clone())),
+        };
+        r.map(|p| {
+            p.map(|p| ProfileAnswer {
+                // An empty path: a profile without a picture.
+                avatar: (!p.is_empty()).then(|| Zeroizing::new(p)),
+                name,
+            })
+        })
     }
 
     async fn download(&self, path: &str) -> Result<Download, CoreError> {
@@ -148,8 +169,12 @@ impl PictureNet for Net {
 
 struct Fixture {
     pool: LocalPool,
-    store: Rc<EncryptedStore<MemoryBackend>>,
-    receiver: Rc<Receiver<MemoryBackend>>,
+    store: Rc<EncryptedStore<FailPut>>,
+    receiver: Rc<Receiver<FailPut>>,
+    /// Fails every put of one physical key while set.
+    fail: FailPut,
+    /// When set, `alive` answers true this many more times, then false.
+    alive_budget: Rc<Cell<Option<u32>>>,
     net: Rc<Net>,
     clock: FakeClock,
     server: Rc<ServerTime>,
@@ -162,13 +187,9 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let pool = LocalPool::new();
+        let fail = FailPut::default();
         let store = Rc::new(
-            block_on(EncryptedStore::create_with(
-                MemoryBackend::new(),
-                "pw",
-                TEST_PARAMS,
-            ))
-            .unwrap(),
+            block_on(EncryptedStore::create_with(fail.clone(), "pw", TEST_PARAMS)).unwrap(),
         );
         let identity = IdentityKeyPair::generate(&mut crate::provision::SystemRng);
         let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, 1);
@@ -184,6 +205,8 @@ impl Fixture {
             pool,
             store,
             receiver,
+            fail,
+            alive_budget: Rc::default(),
             net,
             clock,
             server,
@@ -196,6 +219,7 @@ impl Fixture {
 
     /// Start the worker on the pool (it runs until the test ends).
     fn start(&mut self) {
+        let budget = self.alive_budget.clone();
         let (store, receiver, net, clock, server, state, alive, events) = (
             self.store.clone(),
             self.receiver.clone(),
@@ -209,7 +233,15 @@ impl Fixture {
         self.pool
             .spawner()
             .spawn_local(async move {
-                let is_alive = move || alive.get();
+                let is_alive = move || {
+                    if let Some(n) = budget.get() {
+                        if n == 0 {
+                            return false;
+                        }
+                        budget.set(Some(n - 1));
+                    }
+                    alive.get()
+                };
                 let emit = move |e: &Event| events.borrow_mut().push(e.clone());
                 Worker {
                     state: &state,
@@ -288,8 +320,10 @@ impl Fixture {
             .server
             .fresh_now_ms(self.clock.now_ms())
             .map(|t| t / 1000);
+        // The renderer's view: `ids` become the view set (open chat first).
+        let ticket = self.state.next_view_seq();
         let (out, queue) = self.pool.run_until(lookup(&self.store, &ids, now)).unwrap();
-        self.state.set_queue(queue);
+        assert!(self.state.set_view_if(ticket, &ids, true, queue));
         self.pool.run_until_stalled();
         out.into_iter()
             .map(|(id, b)| (id, b.map(|b| b.to_vec())))
@@ -1337,4 +1371,554 @@ fn failed_record_write_removes_the_replaced_record() {
             assert!(idx.entries.iter().any(|e| &e.id == id), "unindexed record");
         }
     });
+}
+
+// ------------------------------------------------------------ names
+
+/// A profile name blob (signal-facts §2.2): `given` ‖ 0x00 ‖ `family`,
+/// zero-padded to 53 (or 257) bytes, encrypted like an avatar.
+fn encrypt_name(given: &str, family: &str, key: &[u8; 32]) -> Vec<u8> {
+    let mut plain = given.as_bytes().to_vec();
+    if !family.is_empty() {
+        plain.push(0);
+        plain.extend_from_slice(family.as_bytes());
+    }
+    let pad = if plain.len() <= 53 { 53 } else { 257 };
+    plain.resize(pad.max(plain.len()), 0);
+    encrypt_profile_avatar(&plain, key)
+}
+
+impl Fixture {
+    /// Contact `n` (key `n`, a picture) whose profile has the name
+    /// `given`/`family`, with a direct conversation.
+    fn named_contact(&mut self, n: u8, given: &str, family: &str) -> String {
+        let id = self.contact_with_picture(n, &jpeg(n, 100));
+        self.set_name(n, given, family);
+        self.conversation(&id);
+        id
+    }
+
+    fn set_name(&self, n: u8, given: &str, family: &str) {
+        self.net.names.borrow_mut().insert(
+            aci(n),
+            TestName::Cipher(encrypt_name(given, family, &profile_key(n))),
+        );
+    }
+
+    fn conversation(&mut self, id: &str) {
+        let c = crate::model::Conversation {
+            id: id.to_owned(),
+            kind: crate::model::ConversationKind::Direct,
+            title: id.to_owned(),
+            last_ts: 1,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+            send_state: None,
+        };
+        self.pool
+            .run_until(crate::receive::put_conversation(&self.store, &c))
+            .unwrap();
+    }
+
+    fn names(&mut self, id: &str) -> (Option<String>, Option<String>) {
+        let c = self
+            .pool
+            .run_until(crate::receive::get_contact(&self.store, id))
+            .unwrap()
+            .unwrap();
+        (c.profile_given.clone(), c.profile_family.clone())
+    }
+
+    /// The titles of the `ConversationUpdated` events, by conversation id.
+    fn titles(&self) -> Vec<(String, String)> {
+        self.events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                Event::ConversationUpdated { conversation } => {
+                    Some((conversation.id.clone(), conversation.title.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The committed bytes of the contact record of `id`.
+    fn raw_contact(&mut self, id: &str) -> Option<Vec<u8>> {
+        let key = self
+            .store
+            .physical_key_for_test(crate::receive::NS_CONTACT, id);
+        let backend = self.store.backend_for_test();
+        self.pool.run_until(backend.get(&key)).unwrap()
+    }
+
+    /// Make every record stale (24 h later) and view `ids` again.
+    fn day_later(&mut self, ids: &[&str]) {
+        self.tick(REFETCH_SECS * 1000);
+        self.get(ids);
+        self.tick(1_000);
+    }
+}
+
+fn some(s: &str) -> Option<String> {
+    Some(s.to_owned())
+}
+
+#[test]
+fn name_is_saved_and_title_refreshes() {
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "Liddell");
+    f.start();
+    f.get_one(&a);
+    assert_eq!(f.names(&a), (some("Alice"), some("Liddell")));
+    assert_eq!(f.titles(), vec![(a.clone(), "Alice Liddell".to_owned())]);
+    // The picture is reported on its own.
+    assert_eq!(f.updated(), vec![a.clone()]);
+    // Committed.
+    let reopened = block_on(EncryptedStore::unlock(f.store.backend_for_test(), "pw")).unwrap();
+    let c = block_on(crate::receive::get_contact(&reopened, &a))
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.profile_given, some("Alice"));
+}
+
+#[test]
+fn name_without_a_conversation_is_saved_silently() {
+    // A group sender with no 1:1 chat: the name is stored, no title event.
+    let mut f = Fixture::new();
+    let a = f.contact_with_picture(1, &jpeg(1, 100));
+    f.set_name(1, "Bob", "");
+    f.start();
+    f.get_one(&a);
+    assert_eq!(f.names(&a), (some("Bob"), None));
+    assert!(f.titles().is_empty());
+}
+
+#[test]
+fn removed_name_clears() {
+    // Review Focus 1.
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "Liddell");
+    f.start();
+    f.get_one(&a);
+    f.net.names.borrow_mut().remove(&aci(1));
+    f.day_later(&[&a]);
+    assert_eq!(f.profile_calls(), 2);
+    assert_eq!(f.names(&a), (None, None));
+    let titles = f.titles();
+    assert_eq!(titles.len(), 2);
+    // The fallback: the shortened id (no phone number stored).
+    assert_eq!(titles[1], (a.clone(), a[..8].to_owned()));
+}
+
+#[test]
+fn bad_name_or_401_keeps_the_old_name() {
+    // Review Focus 2.
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    f.start();
+    f.get_one(&a);
+    assert_eq!(f.titles().len(), 1);
+    let before = f.raw_contact(&a);
+    // Garbled base64 or an over-long blob.
+    f.net.names.borrow_mut().insert(aci(1), TestName::Invalid);
+    f.day_later(&[&a]);
+    // A blob under another key (does not decrypt).
+    f.net.names.borrow_mut().insert(
+        aci(1),
+        TestName::Cipher(encrypt_name("Mallory", "", &profile_key(9))),
+    );
+    f.day_later(&[&a]);
+    // A blank given name.
+    f.net.names.borrow_mut().insert(
+        aci(1),
+        TestName::Cipher(encrypt_name("  ", "X", &profile_key(1))),
+    );
+    f.day_later(&[&a]);
+    // 401/403/404.
+    f.net.profiles.borrow_mut().insert(aci(1), Ok(None));
+    f.day_later(&[&a]);
+    // A network error.
+    f.net.profiles.borrow_mut().insert(
+        aci(1),
+        Err(CoreError::Network("profile: fetch failed".into())),
+    );
+    f.day_later(&[&a]);
+    assert_eq!(f.profile_calls(), 6);
+    assert_eq!(f.names(&a), (some("Alice"), None));
+    assert_eq!(f.raw_contact(&a), before, "never rewritten");
+    assert_eq!(f.titles().len(), 1);
+}
+
+#[test]
+fn same_name_writes_nothing() {
+    // Review Focus 5.
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "Liddell");
+    f.start();
+    f.get_one(&a);
+    let before = f.raw_contact(&a);
+    // Fetched again (24 h later): same name, same picture.
+    f.day_later(&[&a]);
+    assert_eq!(f.profile_calls(), 2);
+    assert_eq!(f.raw_contact(&a), before, "no put");
+    assert_eq!(f.titles().len(), 1, "no event");
+    assert_eq!(f.updated(), vec![a.clone()]);
+}
+
+#[test]
+fn nickname_still_wins() {
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    let mut c = ContactNames::default();
+    c.profile_key = Some(profile_key(1));
+    c.nickname_given = some("Ali");
+    c.system_given = some("Alice From Work");
+    f.pool.run_until(put_contact(&f.store, &a, &c)).unwrap();
+    f.start();
+    f.get_one(&a);
+    assert_eq!(f.names(&a), (some("Alice"), None));
+    let c = f
+        .pool
+        .run_until(crate::receive::get_contact(&f.store, &a))
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.nickname_given, some("Ali"), "other names untouched");
+    assert_eq!(c.system_given, some("Alice From Work"));
+    assert_eq!(f.titles(), vec![(a.clone(), "Ali".to_owned())]);
+}
+
+#[test]
+fn hostile_name_is_stored_bounded() {
+    // Review Focus 3: control characters are stripped and the length is
+    // bounded, as for history-import names (bidi controls are left to the
+    // renderer's safeText, ruling in the ledger).
+    let mut f = Fixture::new();
+    let a = f.contact_with_picture(1, &jpeg(1, 100));
+    f.conversation(&a);
+    let long = "x".repeat(400);
+    f.set_name(1, &format!("A\u{7}\u{202e}b\n{long}"), "");
+    f.start();
+    f.get_one(&a);
+    let (given, family) = f.names(&a);
+    let given = given.unwrap();
+    assert!(given.starts_with("A\u{202e}b"));
+    assert!(!given.chars().any(char::is_control));
+    assert_eq!(given.chars().count(), crate::names::MAX_NAME_CHARS);
+    assert_eq!(family, None);
+}
+
+#[test]
+fn name_is_saved_when_the_download_fails_transiently() {
+    // The picture stores nothing (retried later); the name stands alone.
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    f.net.blobs.borrow_mut().insert(
+        profile_avatar_path(1),
+        Err(CoreError::Network("cdn: HTTP 500".into())),
+    );
+    f.start();
+    f.get_one(&a);
+    assert!(f.record(&a).is_none());
+    assert!(f.updated().is_empty());
+    assert_eq!(f.names(&a), (some("Alice"), None));
+    assert_eq!(f.titles(), vec![(a.clone(), "Alice".to_owned())]);
+}
+
+#[test]
+fn name_without_a_picture_is_saved() {
+    let mut f = Fixture::new();
+    let a = f.contact(1, Some(profile_key(1)));
+    f.conversation(&a);
+    f.net
+        .profiles
+        .borrow_mut()
+        .insert(aci(1), Ok(Some(String::new())));
+    f.set_name(1, "Alice", "");
+    f.start();
+    f.get_one(&a);
+    assert!(f.record(&a).unwrap().bytes.is_none());
+    assert!(f.updated().is_empty(), "no picture before or after");
+    assert_eq!(f.titles(), vec![(a.clone(), "Alice".to_owned())]);
+}
+
+#[test]
+fn lock_during_name_save_writes_nothing() {
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    let before = f.raw_contact(&a);
+    let (tx, rx) = oneshot::channel();
+    *f.net.hold.borrow_mut() = Some(rx);
+    f.start();
+    f.get_one(&a);
+    assert_eq!(f.profile_calls(), 1);
+    f.alive.set(false);
+    f.state.reset();
+    tx.send(()).unwrap();
+    f.tick(5_000);
+    assert_eq!(f.names(&a), (None, None));
+    assert_eq!(f.raw_contact(&a), before);
+    assert!(f.events.borrow().is_empty());
+}
+
+#[test]
+fn name_for_a_key_replaced_during_the_fetch_is_dropped() {
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    let (tx, rx) = oneshot::channel();
+    *f.net.hold.borrow_mut() = Some(rx);
+    f.start();
+    f.get_one(&a);
+    let mut c = ContactNames::default();
+    c.profile_key = Some(profile_key(2));
+    f.pool.run_until(put_contact(&f.store, &a, &c)).unwrap();
+    tx.send(()).unwrap();
+    f.pool.run_until_stalled();
+    assert_eq!(f.names(&a), (None, None));
+    assert!(f.titles().is_empty());
+}
+
+// ------------------------------------------------------------ fix round 1
+
+#[test]
+fn name_update_debug_is_redacted() {
+    let set = NameUpdate::Set(
+        Zeroizing::new("Alice".into()),
+        Some(Zeroizing::new("Liddell".into())),
+    );
+    let text = format!("{set:?} {:?} {:?}", NameUpdate::Keep, NameUpdate::Clear);
+    assert!(!text.contains("Alice") && !text.contains("Liddell"));
+    assert_eq!(
+        text,
+        "NameUpdate::Set(<redacted>) NameUpdate::Keep NameUpdate::Clear"
+    );
+}
+
+#[test]
+fn absent_name_without_an_avatar_keeps_the_name() {
+    // Controller ruling: name and avatar both null is also the answer to an
+    // unknown key version (facts §2.8.1): the stored name stays.
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    f.start();
+    f.get_one(&a);
+    let before = f.raw_contact(&a);
+    f.net.names.borrow_mut().remove(&aci(1));
+    f.net
+        .profiles
+        .borrow_mut()
+        .insert(aci(1), Ok(Some(String::new())));
+    f.day_later(&[&a]);
+    assert_eq!(f.profile_calls(), 2);
+    assert_eq!(f.names(&a), (some("Alice"), None));
+    assert_eq!(f.raw_contact(&a), before);
+    assert_eq!(f.titles().len(), 1);
+}
+
+#[test]
+fn lock_between_picture_and_name_writes_no_name() {
+    // `save_name`'s own session check: alive for the save's first check
+    // and the picture write, gone before the name write.
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    let (tx, rx) = oneshot::channel();
+    *f.net.hold.borrow_mut() = Some(rx);
+    f.start();
+    f.get_one(&a);
+    f.alive_budget.set(Some(2));
+    tx.send(()).unwrap();
+    f.pool.run_until_stalled();
+    assert_eq!(f.alive_budget.get(), Some(0), "the name write checked too");
+    assert!(f.record(&a).is_some(), "the picture was written");
+    assert_eq!(f.names(&a), (None, None));
+    assert!(f.events.borrow().is_empty());
+}
+
+#[test]
+fn failed_picture_write_writes_no_name() {
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    let before = f.raw_contact(&a);
+    *f.fail.key.borrow_mut() = Some(f.store.physical_key_for_test(NS_PICTURE, &a));
+    f.start();
+    f.get_one(&a);
+    assert_eq!(f.profile_calls(), 1);
+    *f.fail.key.borrow_mut() = None;
+    assert!(f.record(&a).is_none());
+    assert_eq!(f.names(&a), (None, None));
+    assert_eq!(f.raw_contact(&a), before);
+    assert!(f.events.borrow().is_empty());
+}
+
+#[test]
+fn sender_pictures_are_stored_silently() {
+    // Only ids in the view are reported: an open group's senders (queued
+    // after the view) are stored without a PictureUpdated.
+    let mut f = Fixture::new();
+    let a = f.contact_with_picture(1, &jpeg(1, 100));
+    let b = f.contact_with_picture(2, &jpeg(2, 100));
+    f.start();
+    let ticket = f.state.next_view_seq();
+    assert!(f.state.set_view_if(
+        ticket,
+        std::slice::from_ref(&a),
+        true,
+        vec![a.clone(), b.clone()]
+    ));
+    f.pool.run_until_stalled();
+    f.tick(1_000);
+    assert_eq!(f.profile_calls(), 2);
+    assert!(f.record(&b).unwrap().bytes.is_some());
+    assert_eq!(f.updated(), vec![a.clone()]);
+}
+
+impl Fixture {
+    /// A message from `sender` at `ts` in the fixture's group.
+    fn group_message(&mut self, sender: &str, ts: u64) {
+        let m = crate::model::Message {
+            id: format!("{sender}.{ts}"),
+            conv_id: self.gid.clone(),
+            sender: sender.to_owned(),
+            ts,
+            body: String::new(),
+            outgoing: false,
+            status: crate::model::MessageStatus::Received,
+            received_ts: ts,
+            attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
+            not_delivered: vec![],
+            not_kept: None,
+        };
+        self.pool
+            .run_until(crate::receive::put_message(&self.store, &m))
+            .unwrap();
+    }
+
+    /// The fixture's group conversation, sent last at `last_ts`.
+    fn group_conversation(&mut self, last_ts: u64) {
+        let c = crate::model::Conversation {
+            id: self.gid.clone(),
+            kind: crate::model::ConversationKind::Group,
+            title: String::new(),
+            last_ts,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+            send_state: None,
+        };
+        self.pool
+            .run_until(crate::receive::put_conversation(&self.store, &c))
+            .unwrap();
+    }
+
+    fn senders(&mut self) -> Vec<String> {
+        let gid = self.gid.clone();
+        self.pool
+            .run_until(group_senders(
+                &self.state,
+                &self.store,
+                &gid,
+                &[],
+                &aci(0xee),
+            ))
+            .unwrap()
+    }
+}
+
+#[test]
+fn pni_senders_are_skipped() {
+    let mut f = Fixture::new();
+    let a = f.contact(1, Some(profile_key(1)));
+    let pni = format!("PNI:{}", aci(2).service_id_string());
+    let mut c = ContactNames::default();
+    c.profile_key = Some(profile_key(2));
+    f.pool.run_until(put_contact(&f.store, &pni, &c)).unwrap();
+    f.group_message(&a, 10);
+    f.group_message(&pni, 11);
+    f.group_conversation(11);
+    assert_eq!(f.senders(), vec![a]);
+}
+
+#[test]
+fn sender_candidates_are_memoized_by_last_ts() {
+    let mut f = Fixture::new();
+    let a = f.contact(1, Some(profile_key(1)));
+    let b = f.contact(2, Some(profile_key(2)));
+    f.group_message(&a, 10);
+    f.group_message(&b, 11);
+    f.group_conversation(11);
+    assert_eq!(f.senders(), vec![b.clone(), a.clone()]);
+    // The messages go, the conversation's last_ts stays: the second request
+    // does not list them again.
+    let ns = crate::receive::msg_ns(&f.gid);
+    for id in [format!("{a}.10"), format!("{b}.11")] {
+        f.pool.run_until(f.store.delete(&ns, &id)).unwrap();
+    }
+    assert_eq!(f.senders(), vec![b.clone(), a.clone()], "memoized");
+    // The key filter still runs on every request.
+    f.contact(1, None);
+    assert_eq!(f.senders(), vec![b.clone()]);
+    // A new last_ts lists again.
+    f.group_conversation(12);
+    assert!(f.senders().is_empty());
+    // A reset forgets the memo.
+    f.group_message(&a, 13);
+    f.group_conversation(13);
+    f.contact(1, Some(profile_key(1)));
+    assert_eq!(f.senders(), vec![a.clone()]);
+    f.pool
+        .run_until(f.store.delete(&ns, &format!("{a}.13")))
+        .unwrap();
+    f.state.reset();
+    assert!(f.senders().is_empty());
+}
+
+#[test]
+fn snapshot_older_than_last_ts_is_not_memoized() {
+    // The conversation is written before its newest message: a call in
+    // between must not pin the incomplete listing under the new last_ts.
+    let mut f = Fixture::new();
+    let a = f.contact(1, Some(profile_key(1)));
+    let b = f.contact(2, Some(profile_key(2)));
+    f.group_message(&a, 10);
+    f.group_conversation(11);
+    assert_eq!(f.senders(), vec![a.clone()]);
+    f.group_message(&b, 11);
+    assert_eq!(f.senders(), vec![b.clone(), a.clone()]);
+    // A complete snapshot (newest ts >= last_ts) is memoized again.
+    let ns = crate::receive::msg_ns(&f.gid);
+    f.pool
+        .run_until(f.store.delete(&ns, &format!("{b}.11")))
+        .unwrap();
+    assert_eq!(f.senders(), vec![b, a]);
+}
+
+#[test]
+fn picture_is_reported_to_a_view_set_while_the_fetch_ran() {
+    // A lookup took its ticket during the fetch but has not set its view
+    // yet at save time: it may have read the old picture, so the change
+    // is reported.
+    let mut f = Fixture::new();
+    let a = f.contact_with_picture(1, &jpeg(1, 100));
+    let x = f.contact(2, None);
+    f.start();
+    let (tx, rx) = oneshot::channel();
+    *f.net.hold.borrow_mut() = Some(rx);
+    let ticket = f.state.next_view_seq();
+    assert!(
+        f.state
+            .set_view_if(ticket, std::slice::from_ref(&x), true, vec![a.clone()])
+    );
+    f.pool.run_until_stalled();
+    f.tick(1_000);
+    assert_eq!(f.net.downloads.borrow().len(), 1, "fetch in flight");
+    let _later = f.state.next_view_seq();
+    tx.send(()).unwrap();
+    f.pool.run_until_stalled();
+    assert!(f.record(&a).unwrap().bytes.is_some());
+    assert_eq!(f.updated(), vec![a]);
 }

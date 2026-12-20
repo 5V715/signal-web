@@ -307,7 +307,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * by the search: a filter only hides rows, so typing never sends a request and a hidden row
    * keeps its picture), deduped, at most MAX_PICTURE_IDS. Sent only when the set (or the open
    * chat) changed; pictures of ids no longer asked for are revoked (no update would reach
-   * them). Nothing after the Lock button until the next screen update.
+   * them). `open` says whether ids[0] is the open chat (a top row is not). Nothing after the
+   * Lock button until the next screen update.
    */
   function requestPictures(drawn: readonly string[]): void {
     if (picturesLocked) return;
@@ -326,7 +327,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     picturesKey = key;
     picturesAsked = seen;
     pictures.retain(seen);
-    send({ t: "pictures", ids });
+    send({ t: "pictures", ids, open: open !== null });
   }
 
   /** The avatar of `convId` (row and, if open, header), with its picture if one is shown. */

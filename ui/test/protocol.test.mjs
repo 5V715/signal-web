@@ -1129,27 +1129,33 @@ test("remove_error_is_its_own_where_with_fixed_texts_only", () => {
 test("pictures_request_is_strict_at_both_hops", () => {
   for (const parse of [parseRendererAction, parseShellCommand]) {
     const ids = Array.from({ length: 50 }, (_, i) => "aci:" + i);
-    assert.deepEqual(parse({ t: "pictures", ids }), { t: "pictures", ids });
-    assert.deepEqual(parse({ t: "pictures", ids: [] }), { t: "pictures", ids: [] });
-    assert.deepEqual(parse({ t: "pictures", ids: ["x".repeat(LIMITS.id)] }), { t: "pictures", ids: ["x".repeat(LIMITS.id)] });
+    assert.deepEqual(parse({ t: "pictures", ids, open: true }), { t: "pictures", ids, open: true });
+    assert.deepEqual(parse({ t: "pictures", ids, open: false }), { t: "pictures", ids, open: false });
+    assert.deepEqual(parse({ t: "pictures", ids: [], open: false }), { t: "pictures", ids: [], open: false });
+    assert.deepEqual(parse({ t: "pictures", ids: ["x".repeat(LIMITS.id)], open: false }), { t: "pictures", ids: ["x".repeat(LIMITS.id)], open: false });
     const holey = ["a", "b"];
     delete holey[0];
     const getter = ["a"];
     Object.defineProperty(getter, 0, { get: () => "a", enumerable: true });
     const bad = [
-      { t: "pictures", ids: [...ids, "aci:50"] }, // 51 ids
-      { t: "pictures", ids: ["a", "b", "a"] }, // a duplicate
-      { t: "pictures", ids: ["a", 1] }, // a non-string
-      { t: "pictures", ids: ["a", null] },
-      { t: "pictures", ids: [""] },
-      { t: "pictures", ids: ["x".repeat(LIMITS.id + 1)] },
-      { t: "pictures", ids: ["a"], x: 1 }, // an extra key
+      { t: "pictures", ids: [...ids, "aci:50"], open: false }, // 51 ids
+      { t: "pictures", ids: ["a", "b", "a"], open: false }, // a duplicate
+      { t: "pictures", ids: ["a", 1], open: false }, // a non-string
+      { t: "pictures", ids: ["a", null], open: false },
+      { t: "pictures", ids: [""], open: false },
+      { t: "pictures", ids: ["x".repeat(LIMITS.id + 1)], open: false },
+      { t: "pictures", ids: ["a"], x: 1, open: false }, // an extra key
       { t: "pictures" },
-      { t: "pictures", ids: "a" },
+      { t: "pictures", ids: ["a"] }, // no open flag
+      { t: "pictures", ids: ["a"], open: 1 }, // a non-boolean open
+      { t: "pictures", ids: ["a"], open: "true" },
+      { t: "pictures", ids: ["a"], open: null },
+      { t: "pictures", ids: [], open: true }, // open with no first id
+      { t: "pictures", ids: "a", open: false },
       { t: "pictures", ids: { 0: "a", length: 1 } },
-      { t: "pictures", ids: holey },
-      { t: "pictures", ids: getter },
-      withSym({ t: "pictures", ids: ["a"] }),
+      { t: "pictures", ids: holey, open: false },
+      { t: "pictures", ids: getter, open: false },
+      withSym({ t: "pictures", ids: ["a"], open: false }),
       Object.defineProperty({ t: "pictures" }, "ids", { get: () => ["a"], enumerable: true }),
       Object.assign(Object.create({ ids: ["a"] }), { t: "pictures" }),
     ];

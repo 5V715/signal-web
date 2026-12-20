@@ -1679,23 +1679,23 @@ async function chatsWith(...ids) {
 
 test("pictures_request_filtered_to_known", async () => {
   const { w, r } = await chatsWith();
-  r.act({ t: "pictures", ids: ["a", "attacker-aci", "c"] });
-  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a", "c"] }], "unknown ids never reach the worker");
+  r.act({ t: "pictures", ids: ["a", "attacker-aci", "c"], open: false });
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a", "c"], open: false }], "unknown ids never reach the worker");
   // Nothing known asked for: no id is forwarded, only an empty view (M3), once the window closes.
-  r.act({ t: "pictures", ids: ["attacker-aci"] });
-  r.act({ t: "pictures", ids: [] });
+  r.act({ t: "pictures", ids: ["attacker-aci"], open: false });
+  r.act({ t: "pictures", ids: [], open: false });
   assert.equal(w.sent.length, 1);
   // A malformed request is dropped by the parser.
-  r.act({ t: "pictures", ids: ["a", "a"] });
-  r.act({ t: "pictures", ids: ["a"], x: 1 });
+  r.act({ t: "pictures", ids: ["a", "a"], open: false });
+  r.act({ t: "pictures", ids: ["a"], x: 1, open: false });
   assert.equal(w.sent.length, 1);
   await sleep(S.PICTURES_INTERVAL_MS + 30);
-  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a", "c"] }, { t: "pictures", ids: [] }]);
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a", "c"], open: false }, { t: "pictures", ids: [], open: false }]);
 });
 
 test("picture_forwarded_only_for_requested_ids", async () => {
   const { w, r } = await chatsWith();
-  r.act({ t: "pictures", ids: ["a", "b", "zz"] });
+  r.act({ t: "pictures", ids: ["a", "b", "zz"], open: false });
   const e = picture("a");
   const buf = e.bytes;
   w.emit(e);
@@ -1714,7 +1714,7 @@ test("picture_forwarded_only_for_requested_ids", async () => {
   assert.equal(r.got.length, n);
   assert.ok(zeroed(c.bytes) && zeroed(zz.bytes), "dropped bytes are zero-filled");
   // The latest request replaces the set: "a" is no longer asked for.
-  r.act({ t: "pictures", ids: ["c"] });
+  r.act({ t: "pictures", ids: ["c"], open: false });
   const a2 = picture("a");
   w.emit(a2);
   assert.equal(r.got.length, n);
@@ -1722,7 +1722,7 @@ test("picture_forwarded_only_for_requested_ids", async () => {
   w.emit(picture("c"));
   assert.equal(r.got.at(-1).convId, "c");
   // A request with no known id clears the set too.
-  r.act({ t: "pictures", ids: ["zz"] });
+  r.act({ t: "pictures", ids: ["zz"], open: false });
   const c2 = picture("c");
   w.emit(c2);
   assert.equal(r.got.at(-1).t === "picture" && r.got.at(-1).bytes === c2.bytes, false);
@@ -1731,7 +1731,7 @@ test("picture_forwarded_only_for_requested_ids", async () => {
 
 test("pictures_off_chats_dropped", async () => {
   const { env, w, r } = await chatsWith();
-  r.act({ t: "pictures", ids: ["a"] });
+  r.act({ t: "pictures", ids: ["a"], open: false });
   w.sent.length = 0;
   // Locked: the set is forgotten; a late picture for the old renderer is wiped and dropped.
   r.act({ t: "lock" });
@@ -1744,9 +1744,9 @@ test("pictures_off_chats_dropped", async () => {
   assert.ok(!fresh.got.some((u) => u.t === "picture"), "not to the fresh one");
   assert.ok(zeroed(late.bytes));
   // Off the chats screen a request is not forwarded.
-  fresh.act({ t: "pictures", ids: ["a"] });
+  fresh.act({ t: "pictures", ids: ["a"], open: false });
   w.emit({ t: "state", state: "link" });
-  fresh.act({ t: "pictures", ids: ["a"] });
+  fresh.act({ t: "pictures", ids: ["a"], open: false });
   assert.ok(!w.sent.some((c) => c.t === "pictures"));
   // Back on chats: the old request is not remembered (forgetSession cleared it).
   w.emit({ t: "state", state: "chats" });
@@ -1756,8 +1756,8 @@ test("pictures_off_chats_dropped", async () => {
   assert.ok(!fresh.got.some((u) => u.t === "picture"));
   assert.ok(zeroed(again.bytes));
   // Asked for again on chats, then the screen leaves chats: dropped and wiped.
-  fresh.act({ t: "pictures", ids: ["a"] });
-  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: ["a"] });
+  fresh.act({ t: "pictures", ids: ["a"], open: false });
+  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: ["a"], open: false });
   w.emit({ t: "state", state: "link" });
   const off = picture("a");
   w.emit(off);
@@ -1767,7 +1767,7 @@ test("pictures_off_chats_dropped", async () => {
 
 test("picture_after_the_shell_stopped_is_wiped", async () => {
   const { env, w, r } = await chatsWith();
-  r.act({ t: "pictures", ids: ["a"] });
+  r.act({ t: "pictures", ids: ["a"], open: false });
   env.lostCb(); // another tab took over: the renderer is retired
   const e = picture("a");
   w.emit(e);
@@ -1777,9 +1777,9 @@ test("picture_after_the_shell_stopped_is_wiped", async () => {
 
 test("pictures_requests_are_coalesced_to_one_per_window", async () => {
   const { w, r } = await chatsWith("a", "b", "c", "d");
-  for (let i = 0; i < 10; i++) r.act({ t: "pictures", ids: i % 2 ? ["a", "b"] : ["c"] });
-  r.act({ t: "pictures", ids: ["d", "zz", "b"] });
-  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["c"] }], "the first goes at once");
+  for (let i = 0; i < 10; i++) r.act({ t: "pictures", ids: i % 2 ? ["a", "b"] : ["c"], open: false });
+  r.act({ t: "pictures", ids: ["d", "zz", "b"], open: false });
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["c"], open: false }], "the first goes at once");
   // The set takes effect at once, before the pending request is sent.
   const e = picture("d");
   w.emit(e);
@@ -1788,29 +1788,76 @@ test("pictures_requests_are_coalesced_to_one_per_window", async () => {
   w.emit(old);
   assert.ok(zeroed(old.bytes), "no longer asked for");
   await sleep(S.PICTURES_INTERVAL_MS + 30);
-  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["c"] }, { t: "pictures", ids: ["d", "b"] }],
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["c"], open: false }, { t: "pictures", ids: ["d", "b"], open: false }],
     "the latest set, once, when the window closes");
   await sleep(S.PICTURES_INTERVAL_MS + 30);
   assert.equal(w.sent.length, 2, "nothing more");
   // After a quiet window the next request goes at once again.
+  r.act({ t: "pictures", ids: ["a"], open: false });
+  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: ["a"], open: false });
+});
+
+test("pictures_open_flag_is_forwarded_and_kept_with_its_first_id", async () => {
+  const { w, r } = await chatsWith("a", "b");
+  r.act({ t: "openConversation", id: "a" });
+  w.sent.length = 0;
+  r.act({ t: "pictures", ids: ["a", "b"], open: true });
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a", "b"], open: true }]);
+  // Coalesced: the latest request's flag wins.
+  r.act({ t: "pictures", ids: ["b"], open: true });
+  r.act({ t: "pictures", ids: ["a", "b"], open: false });
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: ["a", "b"], open: false });
+  // An open first id the shell does not know is dropped, and the flag with it.
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  r.act({ t: "pictures", ids: ["zz", "a"], open: true });
+  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: ["a"], open: false });
+  // A non-boolean flag never reaches the worker.
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  const n = w.sent.length;
+  r.act({ t: "pictures", ids: ["a"], open: "yes" });
   r.act({ t: "pictures", ids: ["a"] });
-  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: ["a"] });
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  assert.equal(w.sent.length, n);
+});
+
+test("pictures_open_flag_only_for_the_shells_open_chat", async () => {
+  const { w, r } = await chatsWith("a", "g");
+  r.act({ t: "openConversation", id: "a" });
+  w.sent.length = 0;
+  // A renderer claiming `open` for a known chat that is not the open one: forwarded as false.
+  r.act({ t: "pictures", ids: ["g", "a"], open: true });
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["g", "a"], open: false }]);
+  // The coalesced re-send is filtered the same way.
+  r.act({ t: "pictures", ids: ["g"], open: true });
+  r.act({ t: "pictures", ids: ["g", "a"], open: true });
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: ["g", "a"], open: false });
+  // No chat open at all: never open.
+  const fresh = await chatsWith("a", "g");
+  fresh.r.act({ t: "pictures", ids: ["g"], open: true });
+  assert.deepEqual(fresh.w.sent, [{ t: "pictures", ids: ["g"], open: false }]);
+  // Once the shell has that chat open, the flag is kept.
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  r.act({ t: "openConversation", id: "g" });
+  r.act({ t: "pictures", ids: ["g", "a"], open: true });
+  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: ["g", "a"], open: true });
 });
 
 test("a_lock_during_the_pictures_window_sends_nothing", async () => {
   const { w, r } = await chatsWith();
-  r.act({ t: "pictures", ids: ["a"] });
-  r.act({ t: "pictures", ids: ["b"] });
+  r.act({ t: "pictures", ids: ["a"], open: false });
+  r.act({ t: "pictures", ids: ["b"], open: false });
   r.act({ t: "lock" });
   w.emit({ t: "state", state: "pair" });
   await sleep(S.PICTURES_INTERVAL_MS + 30);
-  assert.deepEqual(w.sent.filter((c) => c.t === "pictures"), [{ t: "pictures", ids: ["a"] }]);
+  assert.deepEqual(w.sent.filter((c) => c.t === "pictures"), [{ t: "pictures", ids: ["a"], open: false }]);
 });
 
 test("unlink_and_reset_forget_the_requested_pictures", async () => {
   for (const ev of [{ t: "unlinked" }, { t: "reset", ok: true }, { t: "reset", ok: false }]) {
     const { w, r } = await chatsWith();
-    r.act({ t: "pictures", ids: ["a"] });
+    r.act({ t: "pictures", ids: ["a"], open: false });
     w.emit(ev);
     const e = picture("a");
     w.emit(e);
@@ -1823,14 +1870,14 @@ test("an_empty_pictures_request_is_forwarded_so_the_core_view_clears", async () 
   // M3: the renderer's view went empty (or holds no known id): the worker hears it, so the
   // core forgets its view set and queue.
   const { w, r } = await chatsWith();
-  r.act({ t: "pictures", ids: ["a"] });
-  r.act({ t: "pictures", ids: [] });
-  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a"] }]);
+  r.act({ t: "pictures", ids: ["a"], open: false });
+  r.act({ t: "pictures", ids: [], open: false });
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a"], open: false }]);
   await sleep(S.PICTURES_INTERVAL_MS + 30);
-  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a"] }, { t: "pictures", ids: [] }], "coalesced, still sent");
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a"], open: false }, { t: "pictures", ids: [], open: false }], "coalesced, still sent");
   await sleep(S.PICTURES_INTERVAL_MS + 30);
-  r.act({ t: "pictures", ids: ["zz"] });
-  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: [] }, "no known id: an empty view");
+  r.act({ t: "pictures", ids: ["zz"], open: false });
+  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: [], open: false }, "no known id: an empty view");
   assert.equal(w.sent.length, 3);
 });
 
@@ -1838,11 +1885,11 @@ test("stop_forgets_the_session_and_its_pending_pictures", async () => {
   // Another tab took over during a pictures window: the pending request never goes, and the
   // stopped shell holds no ids of the session.
   const { env, w, r } = await chatsWith();
-  r.act({ t: "pictures", ids: ["a"] });
-  r.act({ t: "pictures", ids: ["b"] });
+  r.act({ t: "pictures", ids: ["a"], open: false });
+  r.act({ t: "pictures", ids: ["b"], open: false });
   env.lostCb();
   await sleep(S.PICTURES_INTERVAL_MS + 30);
-  assert.deepEqual(w.sent.filter((c) => c.t === "pictures"), [{ t: "pictures", ids: ["a"] }]);
+  assert.deepEqual(w.sent.filter((c) => c.t === "pictures"), [{ t: "pictures", ids: ["a"], open: false }]);
 });
 
 // ---- notifications ----

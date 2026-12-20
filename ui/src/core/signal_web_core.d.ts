@@ -172,10 +172,11 @@ export class Client {
    * connected (rate-limited); a changed one is reported as the event
    * `{"type":"pictureUpdated","convId"}`. `queue`: true for the renderer's view (it becomes
    * the remembered view set and replaces the fetch queue; an empty list clears both), false to
-   * only serve (the answer to pictureUpdated: view and queue stay). Rejects with a fixed
-   * message only (no ids, paths or keys).
+   * only serve (the answer to pictureUpdated: view and queue stay). `open`: ids[0] is the open
+   * chat (kept with the view set); only then are an open group's senders queued. Rejects with
+   * a fixed message only (no ids, paths or keys).
    */
-  getPictures(ids: string[], queue: boolean): Promise<Array<{ convId: string; bytes: Uint8Array | null }>>;
+  getPictures(ids: string[], queue: boolean, open: boolean): Promise<Array<{ convId: string; bytes: Uint8Array | null }>>;
   /**
    * The media picker's table, as JSON: `{"status":"waitingForServerTime"}` (no fresh Signal
    * server time yet; ask again once connected) or `{"status":"ready","days":[{"daysBack",

@@ -537,15 +537,17 @@ impl JsClient {
     /// strings; the first is the open chat, then the list rows in order)
     /// and `queue` (a boolean: `true` for the renderer's view, which
     /// becomes the remembered view set and replaces the fetch queue;
-    /// `false` to only serve, as for `pictureUpdated`): resolves with `[{ convId: string, bytes: Uint8Array | null }]`, each
+    /// `false` to only serve, as for `pictureUpdated`) and `open` (a
+    /// boolean: `ids[0]` is the open chat; only then are an open group's
+    /// senders queued): resolves with `[{ convId: string, bytes: Uint8Array | null }]`, each
     /// id once, `bytes` a fresh copy of a JPEG, PNG or WebP (`null`: show
     /// the initial). Missing and stale pictures are fetched in the
     /// background while connected (rate-limited); a changed one is
     /// reported as `{"type":"pictureUpdated","convId"}`. Rejects with a
-    /// fixed message (not an array, a non-string id, too many ids, locked,
+    /// fixed message (not an array, a non-string id, a non-boolean flag, too many ids, locked,
     /// not linked, storage), never an id, path or key.
     #[wasm_bindgen(js_name = getPictures)]
-    pub fn get_pictures(&self, ids: JsValue, queue: JsValue) -> Promise {
+    pub fn get_pictures(&self, ids: JsValue, queue: JsValue, open: JsValue) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
             let bad = || JsValue::from(js_sys::Error::new("pictures: bad ids"));
@@ -554,6 +556,9 @@ impl JsClient {
             }
             let Some(queue) = queue.as_bool() else {
                 return Err(js_sys::Error::new("pictures: bad queue flag").into());
+            };
+            let Some(open) = open.as_bool() else {
+                return Err(js_sys::Error::new("pictures: bad open flag").into());
             };
             let ids: js_sys::Array = ids.unchecked_into();
             let n = ids.length() as usize;
@@ -564,7 +569,10 @@ impl JsClient {
             for v in ids.iter() {
                 list.push(v.as_string().ok_or_else(bad)?);
             }
-            let served = core.get_pictures(&list, queue).await.map_err(js_err)?;
+            let served = core
+                .get_pictures(&list, queue, open)
+                .await
+                .map_err(js_err)?;
             let out = js_sys::Array::new();
             for (id, bytes) in served {
                 let o = Object::new();

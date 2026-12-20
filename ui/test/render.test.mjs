@@ -3273,7 +3273,7 @@ test("the_pictures_request_has_the_open_chat_first_at_most_50_and_is_not_resent"
     ({ id: `aci:${i}`, kind: i % 2 ? "group" : "direct", title: `Chat ${i}`, lastTs: 1000 - i, unread: 0, autoKeep: false }));
   r.h.apply({ t: "conversations", items: convs });
   let req = lastPictures(r.sent);
-  assert.deepEqual(req, { t: "pictures", ids: convs.slice(0, 50).map((c) => c.id) }, "the rows top-down, capped");
+  assert.deepEqual(req, { t: "pictures", ids: convs.slice(0, 50).map((c) => c.id), open: false }, "the rows top-down, capped");
   const n = picturesSent(r.sent);
   // Unchanged: not sent again.
   r.h.apply({ t: "conversations", items: convs });
@@ -3283,6 +3283,7 @@ test("the_pictures_request_has_the_open_chat_first_at_most_50_and_is_not_resent"
   req = lastPictures(r.sent);
   assert.equal(req.ids.length, 50);
   assert.equal(req.ids[0], "aci:55");
+  assert.equal(req.open, true);
   assert.deepEqual(req.ids.slice(1), convs.slice(0, 49).map((c) => c.id));
   assert.equal(new Set(req.ids).size, 50, "no duplicates");
   // Opening a drawn chat: first, without a duplicate.
@@ -3302,6 +3303,23 @@ test("the_pictures_request_has_the_open_chat_first_at_most_50_and_is_not_resent"
   r.h.apply({ t: "wipe" });
   r.h.apply({ t: "conversations", items: [convs[3]] });
   assert.equal(picturesSent(r.sent), m + 2);
+});
+
+test("the_pictures_request_says_open_only_when_its_first_id_is_the_open_chat", () => {
+  // A group that is only the top row is not open: the core queues no senders for it.
+  const r = rendererWithPort();
+  r.h.apply({ t: "screen", screen: "chats" });
+  const convs = [
+    { id: "g:top", kind: "group", title: "Top group", lastTs: 3, unread: 0, autoKeep: false },
+    { id: "aci:1", kind: "direct", title: "Chat 1", lastTs: 2, unread: 0, autoKeep: false },
+  ];
+  r.h.apply({ t: "conversations", items: convs });
+  assert.deepEqual(lastPictures(r.sent), { t: "pictures", ids: ["g:top", "aci:1"], open: false });
+  r.click(rowOf(r.document, "Top group"));
+  assert.deepEqual(lastPictures(r.sent), { t: "pictures", ids: ["g:top", "aci:1"], open: true },
+    "the same ids, now open: sent again");
+  r.click(rowOf(r.document, "Chat 1"));
+  assert.deepEqual(lastPictures(r.sent), { t: "pictures", ids: ["aci:1", "g:top"], open: true });
 });
 
 test("review_focus_4_wipe_lock_pagehide_and_screen_change_revoke_every_picture_url", () => {

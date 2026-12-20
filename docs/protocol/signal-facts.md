@@ -226,6 +226,8 @@ Desktop and Android both use libsignal 0.108.8, the same minor line as our v0.10
 - Name: base64 `name` → IV(12) ‖ AES-256-GCM ciphertext+tag, key = the 32-byte profile
   key; plaintext = given name, `0x00`, family name, zero padding (Desktop
   `ts/Crypto.node.ts` L628-700, `decryptProfile`/`decryptProfileName`).
+  signal-web reads the name from the same anonymous (unauthenticated, access-key) fetch
+  that gives the avatar path (`profile::fetch_profile`); no authenticated fetch is made.
 - Profile keys come from: data messages (`DataMessage.profileKey`), storage-service
   `ContactRecord.profileKey` (2.5), and the link-and-sync archive `Contact.profileKey`
   (2.4). **Not from contact sync** (2.1).

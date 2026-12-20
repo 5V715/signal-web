@@ -185,7 +185,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // The pictures window: open while `picturesTimer` runs; the latest request inside it
   // (filtered) waits in `picturesPending` until it closes.
   let picturesTimer: ReturnType<typeof setTimeout> | null = null;
-  let picturesPending: string[] | null = null;
+  let picturesPending: { ids: string[]; open: boolean } | null = null;
   // Bytes waiting in the save dialog for the user's click (dropped with the dialog).
   let saveOffer: ArrayBuffer | null = null;
   const attKey = (msgId: string, index: number): string => JSON.stringify([msgId, index]);
@@ -890,10 +890,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "pictures": {
         // Each request replaces the last; only known ids reach the worker.
         if (screen !== "chats") return;
-        const ids = a.ids.filter((id) => known.has(id));
-        pictureIds = new Set(ids); // in effect at once, for the pictures passed on
-        if (picturesTimer !== null) picturesPending = ids;
-        else sendPictures(ids);
+        const next = knownPictures(a.ids, a.open);
+        pictureIds = new Set(next.ids); // in effect at once, for the pictures passed on
+        if (picturesTimer !== null) picturesPending = next;
+        else sendPictures(next);
         return;
       }
       case "removeFailedMessage":
@@ -961,15 +961,25 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * `picturesPending`, which is sent then (opening the next window), filtered against `known`
    * again. An empty list is sent too: the core then forgets its view set and queue (M3).
    */
-  function sendPictures(ids: string[]): void {
+  function sendPictures(req: { ids: string[]; open: boolean }): void {
     if (screen !== "chats" || stopped) return;
-    toWorker({ t: "pictures", ids });
+    toWorker({ t: "pictures", ids: req.ids, open: req.open });
     picturesTimer = setTimeout(() => {
       picturesTimer = null;
       const next = picturesPending;
       picturesPending = null;
-      if (next) sendPictures(next.filter((id) => known.has(id)));
+      if (next) sendPictures(knownPictures(next.ids, next.open));
     }, PICTURES_INTERVAL_MS);
+  }
+
+  /**
+   * `ids` filtered to known conversations; `open` only while its first id survived the
+   * filter and is the chat the shell tracks as open (`openConv`), so neither a dropped open
+   * chat nor a renderer's claim for another chat makes a row "open".
+   */
+  function knownPictures(ids: readonly string[], open: boolean): { ids: string[]; open: boolean } {
+    const kept = ids.filter((id) => known.has(id));
+    return { ids: kept, open: open && kept.length > 0 && kept[0] === ids[0] && kept[0] === openConv };
   }
 
   /** Data from a retired renderer: only a file it sent is touched (zero-filled). */
