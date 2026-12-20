@@ -801,7 +801,7 @@ paths under `src/main/java/org/signal/storageservice/`; Android `ProfileApi.kt` 
   blobs under 29 bytes are empty). A blob whose content is not `avatar` is an error on
   Desktop (L6048-6053).
 
-#### 2.8.4 Contact profile fetch: unauthenticated with the access key, **with an authenticated fallback**: CONFIRMED, **DIFFERS from P3**
+#### 2.8.4 Contact profile fetch: official clients try the access key, then **fall back to an authenticated fetch**; signal-web is **anonymous only** (deliberate DIFFERS, P3): CONFIRMED
 
 - Desktop, first try: for a contact with a profile key (and so an access key), the
   versioned fetch goes over the unauthenticated socket with `Unidentified-Access-Key`
@@ -839,8 +839,8 @@ paths under `src/main/java/org/signal/storageservice/`; Android `ProfileApi.kt` 
   L12-18). Desktop's `getAvatar` sends a plain `GET` with Signal's certificate authority and
   **no auth headers** (WebAPI L2716-2741, asserts a known CDN prefix). Android downloads
   `ProfileAvatarUrl.toCdn0Path(url)` from cdn 0 with an **empty header map**
-  (`app/.../jobs/RetrieveProfileAvatarJob.java` L179; `PushServiceSocket.java` L445-453;
-  `app/.../profiles/ProfileAvatarUrl.kt` L14-32).
+  (`app/src/main/java/org/thoughtcrime/securesms/jobs/RetrieveProfileAvatarJob.java` L179; `PushServiceSocket.java` L445-453;
+  `app/src/main/java/org/thoughtcrime/securesms/profiles/ProfileAvatarUrl.kt` L14-32).
 - Group avatars: cdn0, no auth (Desktop WebAPI L4914-4926; Android
   `SignalServiceMessageReceiver.java` L84-89, the same `retrieveProfileAvatar` socket call).
 - Both upload paths are S3 POST forms on the cdn0 bucket (Server `ProfileController.java`
@@ -855,9 +855,9 @@ paths under `src/main/java/org/signal/storageservice/`; Android `ProfileApi.kt` 
 
 - Server upload limits: profile avatar 10 MiB (`ProfileHelper.java` L37), group avatar
   3 MiB (Storage GroupsController L391, policy for `3 * 1024 * 1024`).
-- Download fail-safes: Android 10 MiB for profile avatars (`app/.../profiles/AvatarHelper.java`
-  L36), 5 MiB for group avatars (`app/.../jobs/AvatarGroupsV2DownloadJob.java` L42, L173-181).
-- Android scales its own avatar to 640×640, at most 5 MiB (`app/.../profiles/ProfileMediaConstraints.java`
+- Download fail-safes: Android 10 MiB for profile avatars (`app/src/main/java/org/thoughtcrime/securesms/profiles/AvatarHelper.java`
+  L36), 5 MiB for group avatars (`app/src/main/java/org/thoughtcrime/securesms/jobs/AvatarGroupsV2DownloadJob.java` L42, L173-181).
+- Android scales its own avatar to 640×640, at most 5 MiB (`app/src/main/java/org/thoughtcrime/securesms/profiles/ProfileMediaConstraints.java`
   L11-25). INFERRED: real avatars are far below the plan's 2 MiB blob / 512 KiB plaintext
   caps, but a valid avatar above them is possible.
 - **DIFFERS (deliberate, controller ruling 2026-12-20):** signal-web keeps
