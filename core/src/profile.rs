@@ -130,8 +130,11 @@ pub(crate) async fn fetch_profile(
         return Err(bad_profile());
     }
     // serde_json's error text can quote the input: never passed on.
-    // A JSON object; only `avatar` and `name` matter (absent or null: none,
-    // a string: checked, anything else: malformed). Other fields are ignored.
+    // A JSON object; only `avatar` and `name` matter, other fields are
+    // ignored. `avatar`: absent or null is none, a string is checked, any
+    // other value is malformed (an error). `name`: absent or null is
+    // absent, a string is decoded, any other value is `NameField::Invalid`
+    // (not an error: the picture is still used).
     let mut obj: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(&body).map_err(|_| bad_profile())?;
     let avatar = match obj.remove("avatar") {
@@ -170,8 +173,8 @@ fn decode_name(s: &str) -> NameField {
 /// family name is `None`.
 ///
 /// A blob under 29 or over [`MAX_NAME_BLOB`] bytes, a failed tag check,
-/// invalid UTF-8 and an empty given name (also once bounded, or blank after `trim`) are one fixed
-/// `Protocol` error.
+/// invalid UTF-8 and an empty given name (also once bounded, or blank
+/// after `trim`) are one fixed `Protocol` error.
 pub(crate) fn decrypt_profile_name(
     blob: &[u8],
     profile_key: &[u8; 32],

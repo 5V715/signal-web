@@ -49,10 +49,10 @@
 //! reset) changes neither view nor queue. A lookup with queueing off (the
 //! worker answering `pictureUpdated`) only serves: view and queue stay.
 //!
-//! **Open group senders.** When the first id of a view request (or of the
-//! view set looked at again) is a group, [`view_lookup`] also queues the
-//! senders of its latest [`SENDER_MESSAGES`] stored messages, after the
-//! view's ids: distinct ACIs, not our own, not already in the view, only
+//! **Open group senders.** When the first id is a group and `open` is set
+//! (a view request, or the view set looked at again), [`view_lookup`] also
+//! queues the senders of its latest [`SENDER_MESSAGES`] stored messages,
+//! after the view's ids: distinct ACIs, not our own, not already in the view, only
 //! contacts with a profile key, at most [`MAX_SENDERS`], each by the same
 //! freshness rule. This loads their profile names (and pictures, in the
 //! same budget); they are not part of the view set.
@@ -172,6 +172,7 @@ pub(crate) const REVISIT_MS: u64 = 10 * 60_000;
 pub(crate) const SENDER_MESSAGES: usize = 200;
 /// Most senders of an open group queued after the view's ids.
 pub(crate) const MAX_SENDERS: usize = 50;
+const _: () = assert!(MAX_SENDERS <= MAX_IDS);
 /// Most entries in the index (none records included).
 const MAX_INDEX_ENTRIES: usize = 4096;
 
@@ -853,8 +854,12 @@ pub(crate) async fn view_lookup<B: KvBackend + Clone>(
 /// [`SENDER_MESSAGES`] stored messages of group `gid`, newest first:
 /// not `me`, not in `exclude`, only contacts with a profile key, at most
 /// [`MAX_SENDERS`]. The candidates (before the key filter) are memoized
-/// in `state` by (`gid`, the conversation's `last_ts`), so an unchanged
-/// group's messages are listed once per session. No conversation: none.
+/// in `state` by (`gid`, the conversation's `last_ts`), only when the
+/// newest listed message has `ts >= last_ts` (else the listing may be
+/// incomplete and is only used). The messages are listed again when
+/// `last_ts` changes or the snapshot was incomplete; senders of expired
+/// or deleted messages stay in the memo until `last_ts` moves. No
+/// conversation: none.
 pub(crate) async fn group_senders<B: KvBackend + Clone>(
     state: &Pictures,
     store: &EncryptedStore<B>,
@@ -869,8 +874,12 @@ pub(crate) async fn group_senders<B: KvBackend + Clone>(
     let all = match state.memo_get(gid, conv.last_ts) {
         Some(all) => all,
         None => {
-            let all = sender_candidates(store, gid).await?;
-            state.memo_put(epoch, gid, conv.last_ts, all.clone());
+            let (all, newest) = sender_candidates(store, gid).await?;
+            // A conversation is written before its message: a listing
+            // older than `last_ts` may be incomplete, so it is only used.
+            if newest.is_some_and(|ts| ts >= conv.last_ts) {
+                state.memo_put(epoch, gid, conv.last_ts, all.clone());
+            }
             all
         }
     };
@@ -899,11 +908,12 @@ pub(crate) async fn group_senders<B: KvBackend + Clone>(
 }
 
 /// The distinct ACI senders of the latest [`SENDER_MESSAGES`] stored
-/// messages of `gid`, newest first (a PNI has no profile: skipped).
+/// messages of `gid`, newest first (a PNI has no profile: skipped), and
+/// the `ts` of the newest listed message (none: no messages).
 async fn sender_candidates<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     gid: &str,
-) -> Result<Vec<String>, CoreError> {
+) -> Result<(Vec<String>, Option<u64>), CoreError> {
     let mut msgs: Vec<(u64, String, String)> = list_messages(store, gid)
         .await?
         .into_iter()
@@ -911,6 +921,7 @@ async fn sender_candidates<B: KvBackend + Clone>(
         .collect();
     msgs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     msgs.truncate(SENDER_MESSAGES);
+    let newest = msgs.first().map(|m| m.0);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (_, _, sender) in msgs {
@@ -921,7 +932,7 @@ async fn sender_candidates<B: KvBackend + Clone>(
             out.push(sender);
         }
     }
-    Ok(out)
+    Ok((out, newest))
 }
 
 // ------------------------------------------------------------ queue
@@ -1252,11 +1263,13 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
                 continue; // the view changed during the reads
             }
             self.state.limiter.borrow_mut().take(self.clock.now_ms());
+            let seq = self.state.view_seq();
             let (found, name) = self.fetch(&source).await;
             if found.is_none() && matches!(name, NameUpdate::Keep) {
                 continue; // transient: nothing to store
             }
-            self.save(&id, &source.tag(), found, name, now_secs).await;
+            self.save(&id, &source.tag(), found, name, now_secs, seq)
+                .await;
         }
     }
 
@@ -1323,7 +1336,10 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
     /// locks); emit `PictureUpdated` if what is served changed and
     /// `ConversationUpdated` (the contact's 1:1 chat, if any) if the
     /// stored profile name did. `fallback_secs`: server time when the
-    /// fetch started, used if no fresh time is known now.
+    /// fetch started, used if no fresh time is known now. `seq`: the view
+    /// ticket before the fetch; a newer one means a lookup may have read
+    /// the old picture and not set its view yet, so the change is
+    /// reported even if `id` is not in the view now.
     async fn save(
         &self,
         id: &str,
@@ -1331,6 +1347,7 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
         found: Fetched,
         name: NameUpdate,
         fallback_secs: u64,
+        seq: u64,
     ) {
         let now_secs = self
             .server
@@ -1367,8 +1384,9 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
             self.report_name(id).await;
         }
         // Only a picture the renderer shows is reported; an open group's
-        // senders are stored silently.
-        if changed && (self.alive)() && self.state.in_view(id) {
+        // senders are stored silently. A lookup that began during the
+        // fetch may not have set its view yet: report for it too.
+        if changed && (self.alive)() && (self.state.in_view(id) || self.state.view_seq() != seq) {
             (self.emit)(&Event::PictureUpdated {
                 conv_id: id.to_owned(),
             });

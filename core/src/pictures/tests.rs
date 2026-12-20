@@ -1876,3 +1876,49 @@ fn sender_candidates_are_memoized_by_last_ts() {
     f.state.reset();
     assert!(f.senders().is_empty());
 }
+
+#[test]
+fn snapshot_older_than_last_ts_is_not_memoized() {
+    // The conversation is written before its newest message: a call in
+    // between must not pin the incomplete listing under the new last_ts.
+    let mut f = Fixture::new();
+    let a = f.contact(1, Some(profile_key(1)));
+    let b = f.contact(2, Some(profile_key(2)));
+    f.group_message(&a, 10);
+    f.group_conversation(11);
+    assert_eq!(f.senders(), vec![a.clone()]);
+    f.group_message(&b, 11);
+    assert_eq!(f.senders(), vec![b.clone(), a.clone()]);
+    // A complete snapshot (newest ts >= last_ts) is memoized again.
+    let ns = crate::receive::msg_ns(&f.gid);
+    f.pool
+        .run_until(f.store.delete(&ns, &format!("{b}.11")))
+        .unwrap();
+    assert_eq!(f.senders(), vec![b, a]);
+}
+
+#[test]
+fn picture_is_reported_to_a_view_set_while_the_fetch_ran() {
+    // A lookup took its ticket during the fetch but has not set its view
+    // yet at save time: it may have read the old picture, so the change
+    // is reported.
+    let mut f = Fixture::new();
+    let a = f.contact_with_picture(1, &jpeg(1, 100));
+    let x = f.contact(2, None);
+    f.start();
+    let (tx, rx) = oneshot::channel();
+    *f.net.hold.borrow_mut() = Some(rx);
+    let ticket = f.state.next_view_seq();
+    assert!(
+        f.state
+            .set_view_if(ticket, std::slice::from_ref(&x), true, vec![a.clone()])
+    );
+    f.pool.run_until_stalled();
+    f.tick(1_000);
+    assert_eq!(f.net.downloads.borrow().len(), 1, "fetch in flight");
+    let _later = f.state.next_view_seq();
+    tx.send(()).unwrap();
+    f.pool.run_until_stalled();
+    assert!(f.record(&a).unwrap().bytes.is_some());
+    assert_eq!(f.updated(), vec![a]);
+}
