@@ -280,8 +280,11 @@ pub(crate) fn normalized_conv(conv_id: &str) -> Result<String, CoreError> {
 }
 
 /// A message id (of a conversation) with a retry in progress; removed
-/// from the set when dropped.
-struct RetryGuard<'a> {
+/// from the set when dropped. Held by an attachment retry, by
+/// [`crate::client::Client::retry_group_send`] and by
+/// [`crate::client::Client::remove_failed_message`] (so none of them
+/// overlaps another on one message).
+pub(crate) struct RetryGuard<'a> {
     set: &'a RefCell<HashSet<String>>,
     key: String,
 }
@@ -386,6 +389,14 @@ struct Meta {
 }
 
 impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
+    /// The retry guard of message `id` of `conv_id` (keyed by the
+    /// conversation id as the send paths spell it; an id that does not
+    /// normalize is used as given); `None` while it is held.
+    pub(crate) fn retry_guard(&self, conv_id: &str, id: &str) -> Option<RetryGuard<'_>> {
+        let conv = normalized_conv(conv_id).unwrap_or_else(|_| conv_id.to_owned());
+        RetryGuard::take(&self.retries_in_progress, &conv, id)
+    }
+
     /// Send `att` to `conv_id` (a contact's service id, or a group `g:…`)
     /// with `caption` as the message text: see the module docs.
     pub(crate) async fn send_attachment(

@@ -8916,3 +8916,130 @@ fn remove_failed_error_texts_are_fixed() {
         assert!(REMOVE_FAILED_ERRORS.contains(&got));
     }
 }
+
+// ---- A removal and a group retry of one message never overlap ----
+
+/// A failed group message of ours to `g:0011` that one member did not get
+/// (committed): its id.
+fn failed_group_message(pool: &mut LocalPool, client: &C, me: &str) -> String {
+    let store = client.store().unwrap();
+    let conv = "g:0011".to_owned();
+    let id = format!("{me}.77");
+    let m = Message {
+        id: id.clone(),
+        conv_id: conv.clone(),
+        sender: me.to_owned(),
+        ts: 77,
+        body: "to the group".into(),
+        outgoing: true,
+        status: MessageStatus::Failed,
+        received_ts: 77,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![random_aci()],
+        not_kept: None,
+    };
+    pool.run_until(async {
+        crate::receive::put_conversation(&store, &group_conv(&conv))
+            .await
+            .unwrap();
+        store
+            .put(crate::receive::NS_MSGIDX, &id, &conv)
+            .await
+            .unwrap();
+        crate::receive::put_message(&store, &m).await.unwrap();
+        store.flush().await.unwrap();
+    });
+    id
+}
+
+#[test]
+fn remove_refuses_while_a_group_retry_runs() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let id = failed_group_message(&mut pool, &client, &me);
+    let store = client.store().unwrap();
+    let before = pool
+        .run_until(crate::receive::get_message(&store, "g:0011", &id))
+        .unwrap()
+        .unwrap();
+    // The retry is held at its first read of the message.
+    let key = store.physical_key_for_test(&crate::receive::msg_ns("g:0011"), &id);
+    *e.backend.gate.watch.borrow_mut() = Some((key, 0));
+    let mut retry = Box::pin(client.retry_group_send("g:0011", &id));
+    run_until_flag(&mut pool, &mut retry, &e.backend.gate.held);
+
+    let events_before = events.borrow().len();
+    let ops_before = e.backend.ops.borrow().len();
+    let err = pool
+        .run_until(client.remove_failed_message("g:0011", &id))
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Protocol(m) if m == "upload in progress"),
+        "{err:?}"
+    );
+    assert_eq!(remove_failed_error_text(&err), "upload in progress");
+    assert_eq!(events.borrow().len(), events_before, "no event");
+    assert!(
+        !e.backend.ops.borrow()[ops_before..]
+            .iter()
+            .any(|o| o.0 == "put" || o.0 == "delete"),
+        "written"
+    );
+    e.backend.gate.release();
+    // (The retry ends as it may: this client has no group server.)
+    let _ = pool.run_until(retry);
+    let after = pool
+        .run_until(crate::receive::get_message(&store, "g:0011", &id))
+        .unwrap()
+        .expect("the record stays");
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.body, before.body);
+    // Once the retry ended the removal goes through.
+    pool.run_until(client.remove_failed_message("g:0011", &id))
+        .unwrap();
+}
+
+#[test]
+fn a_group_retry_is_refused_while_a_removal_runs() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let id = failed_group_message(&mut pool, &client, &me);
+    // The removal waits for the keep lock (a keep runs).
+    let keeping = client.inner.keep_lock.try_lock().unwrap();
+    let mut removal = Box::pin(client.remove_failed_message("g:0011", &id));
+    assert!(
+        pool.run_until(futures::future::poll_fn(|cx| std::task::Poll::Ready(
+            removal.as_mut().poll(cx).is_pending()
+        ))),
+        "the removal waits"
+    );
+    let requests = e.world.requests.borrow().len();
+    let err = pool
+        .run_until(client.retry_group_send("g:0011", &id))
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Protocol(m) if m == "retry in progress"),
+        "{err:?}"
+    );
+    assert_eq!(e.world.requests.borrow().len(), requests, "no request");
+    drop(keeping);
+    pool.run_until(removal).unwrap();
+    let store = client.store().unwrap();
+    assert!(
+        pool.run_until(crate::receive::get_message(&store, "g:0011", &id))
+            .unwrap()
+            .is_none()
+    );
+    // Gone: a retry now has nothing to retry.
+    let err = pool
+        .run_until(client.retry_group_send("g:0011", &id))
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Protocol(m) if m == "nothing to retry"),
+        "{err:?}"
+    );
+}

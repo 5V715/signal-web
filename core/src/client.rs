@@ -2752,13 +2752,21 @@ where
     /// still did not get it; no ids). `nothing to retry` when there is no
     /// such message, its disappearing timer ran out, or nobody is left to
     /// reach (every not-delivered member left the group: the list is
-    /// cleared).
+    /// cleared). `retry in progress` (before anything is read or sent)
+    /// while another retry of the message, or its
+    /// [`Self::remove_failed_message`], runs.
     pub async fn retry_group_send(
         &self,
         conv_id: &str,
         message_id: &str,
     ) -> Result<String, CoreError> {
         let session = self.session()?;
+        // Held through the send and its commit (the attachment path's
+        // group retry holds its own and calls the unguarded inner retry).
+        let _retrying = session
+            .sender
+            .retry_guard(conv_id, message_id)
+            .ok_or_else(|| perr("retry in progress"))?;
         let now_ms = self.inner.clock.now_ms();
         let g = session
             .sender
@@ -2980,11 +2988,15 @@ where
     /// [`Event::MessageRemoved`] and [`Event::ConversationUpdated`]. No
     /// network.
     ///
-    /// Holds the keep lock, then the receiver's persist lock (as the
-    /// sweep), and checks under them. Refusals change nothing:
-    /// [`ERR_NOT_REMOVABLE`] (missing, a bad conversation id, incoming, or
-    /// not `Failed`) and [`ERR_UPLOAD_IN_PROGRESS`] (an upload of that
-    /// conversation runs: it may be this message's retry). A send that
+    /// Holds the message's retry guard (see
+    /// [`crate::send::attachment::RetryGuard`]) through the commit, then
+    /// the keep lock and the receiver's persist lock (as the sweep), and
+    /// checks under them. Refusals change
+    /// nothing: [`ERR_NOT_REMOVABLE`] (missing, a bad conversation id,
+    /// incoming, or not `Failed`) and [`ERR_UPLOAD_IN_PROGRESS`], which
+    /// also means "a retry is running" (an upload of that conversation
+    /// runs, or a retry of this message: attachment or
+    /// [`Self::retry_group_send`]). A send that
     /// starts meanwhile waits for the persist lock; a retry of this
     /// message then finds no record and fails before any upload. Errors
     /// for the UI: [`remove_failed_error_text`].
@@ -3005,6 +3017,12 @@ where
                 .is_some_and(|s| Rc::ptr_eq(s, &session))
         };
         let store = &session.store;
+        // No retry of this message may run while it goes, nor start (it
+        // would deliver a message the user removed).
+        let _retrying = session
+            .sender
+            .retry_guard(&conv, msg_id)
+            .ok_or_else(|| perr(ERR_UPLOAD_IN_PROGRESS))?;
         let (message, conversation, chunks) = {
             let _keeping = inner.keep_lock.lock().await;
             let _p = session.receiver.persist_lock().lock().await;
