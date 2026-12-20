@@ -75,9 +75,24 @@ fn connect(pool: &mut LocalPool, e: &Env, client: &C) -> Connected {
     (push_tx, events, done)
 }
 
+/// The renderer's request: `ids` become the view (queueing on).
 fn get(pool: &mut LocalPool, client: &C, ids: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
+    lookup(pool, client, ids, true)
+}
+
+/// The worker's answer to `pictureUpdated` (queueing off).
+fn serve(pool: &mut LocalPool, client: &C, ids: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
+    lookup(pool, client, ids, false)
+}
+
+fn lookup(
+    pool: &mut LocalPool,
+    client: &C,
+    ids: &[&str],
+    queue: bool,
+) -> Vec<(String, Option<Vec<u8>>)> {
     let ids: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
-    let out = pool.run_until(client.get_pictures(&ids)).unwrap();
+    let out = pool.run_until(client.get_pictures(&ids, queue)).unwrap();
     pool.run_until_stalled();
     out.into_iter()
         .map(|(id, b)| (id, b.map(|b| b.to_vec())))
@@ -158,16 +173,19 @@ fn get_pictures_refuses_too_many_ids_and_locked_clients() {
     {
         let (mut pool, e) = env();
         let unlinked = pool.run_until(e.create());
-        assert!(pool.run_until(unlinked.get_pictures(&[])).is_err());
+        assert!(pool.run_until(unlinked.get_pictures(&[], true)).is_err());
     }
     let (mut pool, e) = env();
     let (client, _phone) = pool.run_until(link(&e));
     let ids = vec!["x".to_owned(); MAX_IDS + 1];
-    let err = pool.run_until(client.get_pictures(&ids)).unwrap_err();
+    let err = pool.run_until(client.get_pictures(&ids, true)).unwrap_err();
     assert_eq!(err.to_string(), "protocol error: pictures: too many ids");
-    assert!(pool.run_until(client.get_pictures(&ids[..MAX_IDS])).is_ok());
+    assert!(
+        pool.run_until(client.get_pictures(&ids[..MAX_IDS], true))
+            .is_ok()
+    );
     pool.run_until(client.lock());
-    assert!(pool.run_until(client.get_pictures(&[])).is_err());
+    assert!(pool.run_until(client.get_pictures(&[], true)).is_err());
 }
 
 #[test]
@@ -215,7 +233,7 @@ fn lock_during_get_pictures_queues_nothing() {
     let (c2, a2, r2) = (client.clone(), a.clone(), result.clone());
     pool.spawner()
         .spawn_local(async move {
-            *r2.borrow_mut() = Some(c2.get_pictures(&[a2]).await.map(|_| ()));
+            *r2.borrow_mut() = Some(c2.get_pictures(&[a2], true).await.map(|_| ()));
         })
         .unwrap();
     pool.run_until_stalled();
@@ -225,4 +243,39 @@ fn lock_during_get_pictures_queues_nothing() {
     pool.run_until_stalled();
     assert!(result.borrow_mut().take().unwrap().is_err());
     assert!(client.inner.pictures.queued().is_empty());
+}
+
+/// C1: the worker answers each `pictureUpdated` with a lookup of that one
+/// id; that lookup must not replace the in-view queue (the other rows
+/// still load).
+#[test]
+fn event_path_lookup_keeps_the_view_queue() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let a = contact_with_picture(&mut pool, &e, &client, 1);
+    let b = contact_with_picture(&mut pool, &e, &client, 2);
+    let (_push, events, _done) = connect(&mut pool, &e, &client);
+    // The renderer's view: both rows.
+    get(&mut pool, &client, &[&a, &b]);
+    assert_eq!(
+        updated(&events),
+        vec![json!({"type": "pictureUpdated", "convId": a})]
+    );
+    // The worker's answer to that event: a lookup of `a` alone.
+    assert_eq!(
+        serve(&mut pool, &client, &[&a]),
+        vec![(a.clone(), Some(jpeg(1)))]
+    );
+    assert_eq!(client.inner.pictures.queued(), vec![b.clone()]);
+    e.clock.advance(5_000);
+    pool.run_until_stalled();
+    assert_eq!(
+        updated(&events),
+        vec![
+            json!({"type": "pictureUpdated", "convId": a}),
+            json!({"type": "pictureUpdated", "convId": b}),
+        ]
+    );
+    let store = client.store().unwrap();
+    assert!(pool.run_until(read_record(&store, &b)).unwrap().is_some());
 }

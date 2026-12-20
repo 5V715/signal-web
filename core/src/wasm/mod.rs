@@ -534,8 +534,10 @@ impl JsClient {
     }
 
     /// The stored pictures of conversations `ids` (an array of at most 50
-    /// strings; the first is the open chat, then the list rows in order):
-    /// resolves with `[{ convId: string, bytes: Uint8Array | null }]`, each
+    /// strings; the first is the open chat, then the list rows in order)
+    /// and `queue` (a boolean: `true` for the renderer's view, which
+    /// becomes the remembered view set and replaces the fetch queue;
+    /// `false` to only serve, as for `pictureUpdated`): resolves with `[{ convId: string, bytes: Uint8Array | null }]`, each
     /// id once, `bytes` a fresh copy of a JPEG, PNG or WebP (`null`: show
     /// the initial). Missing and stale pictures are fetched in the
     /// background while connected (rate-limited); a changed one is
@@ -543,13 +545,16 @@ impl JsClient {
     /// fixed message (not an array, a non-string id, too many ids, locked,
     /// not linked, storage), never an id, path or key.
     #[wasm_bindgen(js_name = getPictures)]
-    pub fn get_pictures(&self, ids: JsValue) -> Promise {
+    pub fn get_pictures(&self, ids: JsValue, queue: JsValue) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
             let bad = || JsValue::from(js_sys::Error::new("pictures: bad ids"));
             if !js_sys::Array::is_array(&ids) {
                 return Err(bad());
             }
+            let Some(queue) = queue.as_bool() else {
+                return Err(js_sys::Error::new("pictures: bad queue flag").into());
+            };
             let ids: js_sys::Array = ids.unchecked_into();
             let n = ids.length() as usize;
             if n > crate::pictures::MAX_IDS {
@@ -559,7 +564,7 @@ impl JsClient {
             for v in ids.iter() {
                 list.push(v.as_string().ok_or_else(bad)?);
             }
-            let served = core.get_pictures(&list).await.map_err(js_err)?;
+            let served = core.get_pictures(&list, queue).await.map_err(js_err)?;
             let out = js_sys::Array::new();
             for (id, bytes) in served {
                 let o = Object::new();

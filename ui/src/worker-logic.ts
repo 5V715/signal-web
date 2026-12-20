@@ -92,9 +92,11 @@ export interface CoreClient {
    * The stored pictures of `ids` (at most 50), each id once: `bytes` a fresh copy (not a view
    * into wasm memory) of a JPEG, PNG or WebP, or null. Makes no network call inline; a picture
    * fetched later is reported as the core event `{"type":"pictureUpdated","convId"}`.
+   * `queue`: true for the renderer's view (it becomes the core's view set and replaces its
+   * fetch queue), false to only serve (the answer to pictureUpdated: view and queue stay).
    * Rejects with a fixed message.
    */
-  getPictures(ids: string[]): Promise<Array<{ convId: string; bytes: Uint8Array | null }>>;
+  getPictures(ids: string[], queue: boolean): Promise<Array<{ convId: string; bytes: Uint8Array | null }>>;
   free?(): void;
 }
 
@@ -522,7 +524,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const id = e.convId;
         if (!c || keys.length !== 2 || !keys.includes("convId") || typeof id !== "string" || id.length < 1 ||
           id.length > LIMITS.id) return;
-        void postPictures(c, gen, [id], true);
+        // Serve only: the core's view set and fetch queue stay (C1).
+        void postPictures(c, gen, [id], true, false);
         return;
       }
       case "unlinked": {
@@ -544,14 +547,16 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    * removed one); the first answer to a request leaves them out (the initial shows already).
    * A refused entry (malformed, oversize) of an asked id posts null with `withNull`, so a
    * changed picture never stays shown. Only the latest call for an id may post for it.
-   * A rejection posts nothing (fixed text only, and the initial stays).
+   * `queue` is passed to the core: true for the renderer's request (its view), false for the
+   * pictureUpdated answer. A rejection posts nothing (fixed text only, and the initial stays).
    */
-  async function postPictures(c: CoreClient, gen: number, ids: string[], withNull: boolean): Promise<void> {
+  async function postPictures(c: CoreClient, gen: number, ids: string[], withNull: boolean,
+    queue: boolean): Promise<void> {
     const seq = ++pictureSeq;
     for (const id of ids) pictureLatest.set(id, seq);
     let raw: unknown;
     try {
-      raw = await c.getPictures(ids);
+      raw = await c.getPictures(ids, queue);
     } catch {
       raw = null;
     }
@@ -1143,7 +1148,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "pictures": {
         const c = client;
         if (!c || cmd.ids.length === 0) return;
-        await postPictures(c, generation, cmd.ids, false);
+        await postPictures(c, generation, cmd.ids, false, true);
         return;
       }
       case "resetData": {

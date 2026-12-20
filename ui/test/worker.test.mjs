@@ -1614,3 +1614,14 @@ test("picture_updated_posts_null_for_a_refused_entry", async () => {
   await h({ t: "pictures", ids: ["aci:1"] });
   assert.equal(o2.length, n);
 });
+
+test("picture_requests_set_the_view_and_updates_only_serve", async () => {
+  // C1: the pictureUpdated answer must not replace the core's view and fetch queue.
+  const { core, h } = await boot();
+  core.client.getPictures = async (...args) => { core.calls.push(["getPictures", ...args]); return []; };
+  await h({ t: "pictures", ids: ["aci:1", "aci:2"] });
+  assert.deepEqual(core.calls.at(-1), ["getPictures", ["aci:1", "aci:2"], true]);
+  core.emit({ type: "pictureUpdated", convId: "aci:1" });
+  await tick();
+  assert.deepEqual(core.calls.at(-1), ["getPictures", ["aci:1"], false]);
+});

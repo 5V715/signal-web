@@ -3351,13 +3351,20 @@ where
     /// chat list rows in order), each id once: the decoded picture
     /// (JPEG, PNG or WebP) if one is stored for the conversation's current
     /// source (profile key or group avatar), else `None` (show the
-    /// initial). Missing and stale pictures are queued for the
-    /// connection's picture worker, replacing the previous queue; no
-    /// network call is made here. A changed picture is reported later as
+    /// initial). No network call is made here. With `queue` (the
+    /// renderer's view), `ids` become the remembered view set and their
+    /// missing and stale pictures are queued for the connection's picture
+    /// worker, replacing the previous view and queue (an empty `ids`
+    /// clears both). Without it (the answer to `pictureUpdated`) the call
+    /// only serves: view and queue are left as they are. A changed picture is reported later as
     /// `{"type":"pictureUpdated","convId"}`. Errors are fixed strings
     /// (too many ids, locked, not linked, storage); never an id, path or
     /// key.
-    pub async fn get_pictures(&self, ids: &[String]) -> Result<crate::pictures::Served, CoreError> {
+    pub async fn get_pictures(
+        &self,
+        ids: &[String],
+        queue: bool,
+    ) -> Result<crate::pictures::Served, CoreError> {
         if ids.len() > crate::pictures::MAX_IDS {
             return Err(CoreError::Protocol("pictures: too many ids".into()));
         }
@@ -3367,7 +3374,7 @@ where
             .server_offset_ms
             .fresh_now_ms(self.inner.clock.now_ms())
             .map(|t| t / 1000);
-        let (served, queue) = crate::pictures::lookup(&session.store, ids, now_secs).await?;
+        let (served, due) = crate::pictures::lookup(&session.store, ids, now_secs).await?;
         // A lock meanwhile: the next session starts with an empty queue.
         let current = self
             .inner
@@ -3378,7 +3385,9 @@ where
         if !current {
             return Err(locked());
         }
-        self.inner.pictures.set_queue(queue);
+        if queue {
+            self.inner.pictures.set_view(ids, due);
+        }
         Ok(served)
     }
 

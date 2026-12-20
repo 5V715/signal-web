@@ -35,9 +35,11 @@
 //! after now, or at least [`REFETCH_SECS`] old by Signal server time (not
 //! a group picture with bytes: its avatar path names it, so only a new
 //! path makes it stale; unknown server time: queued, the worker decides).
-//! No network call is made. The queue is replaced by each call's ids, in
-//! order (the open chat first, then the list rows): ids no longer in view
-//! leave the queue (P4).
+//! No network call is made. A lookup made with queueing on (the renderer's
+//! request) sets the view set to its ids and replaces the queue with the
+//! ids to fetch, in order (the open chat first, then the list rows): ids
+//! no longer in view leave the queue (P4). A lookup with queueing off (the
+//! worker answering `pictureUpdated`) only serves: view and queue stay.
 //!
 //! # Fetching ([`Worker`])
 //!
@@ -687,10 +689,14 @@ impl RateLimiter {
     }
 }
 
-/// The fetch queue and rate limiter of a session (memory only).
+/// The fetch queue, the view set and the rate limiter of a session
+/// (memory only).
 #[derive(Default)]
 pub(crate) struct Pictures {
     queue: RefCell<VecDeque<String>>,
+    /// The ids of the last lookup made with queueing on (the renderer's
+    /// view: the open chat, then the list rows), each once, in order.
+    view: RefCell<Vec<String>>,
     limiter: RefCell<RateLimiter>,
     /// Bumped when the queue changes.
     wake: Pulse,
@@ -706,9 +712,28 @@ impl Pictures {
         }
     }
 
-    /// Empty the queue and forget the rate limits (teardown).
+    /// Remember `ids` as the view set and queue `queue` (their missing and
+    /// stale ids, in order), replacing both (P4).
+    pub(crate) fn set_view(&self, ids: &[String], queue: Vec<String>) {
+        let mut seen = HashSet::with_capacity(ids.len());
+        *self.view.borrow_mut() = ids
+            .iter()
+            .filter(|id| seen.insert(id.as_str()))
+            .cloned()
+            .collect();
+        self.set_queue(queue);
+    }
+
+    /// The view set ([`Self::set_view`]).
+    pub(crate) fn view(&self) -> Vec<String> {
+        self.view.borrow().clone()
+    }
+
+    /// Empty the queue and the view set and forget the rate limits
+    /// (teardown).
     pub(crate) fn reset(&self) {
         self.queue.borrow_mut().clear();
+        self.view.borrow_mut().clear();
         *self.limiter.borrow_mut() = RateLimiter::default();
         self.wake.bump();
     }
