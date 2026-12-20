@@ -209,6 +209,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // A permission request is in flight (one at a time); `notifyAsk` ties its answer to a session.
   let notifyAsking = false;
   let notifyAsk = 0;
+  let askTimer: unknown = null; // the in-flight request's timeout
   // When the user last picked "Not now" (null: never): switching on is ignored for a while.
   let notNowAt: number | null = null;
   const forgetSession = (): void => {
@@ -216,6 +217,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     notifyOn = null;
     notifyAsking = false;
     notifyAsk++;
+    if (askTimer !== null) notifyEnv.clearTimer(askTimer);
+    askTimer = null;
+    notNowAt = null;
     historyPhase = null;
     known.clear();
     groups.clear();
@@ -499,8 +503,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
 
   /** Notifications switched on: send it once the permission is granted, else say why not. */
   function enableNotify(): void {
-    // Just declined: a renderer cannot reopen the dialog in a loop.
-    if (notNowAt !== null && notifyEnv.now() - notNowAt < NOTIFY_NOT_NOW_COOLDOWN_MS) return;
+    // Just declined, or asking already: ignored, and the renderer told the setting in force,
+    // so its switch never waits for an answer. A renderer cannot reopen the dialog in a loop.
+    // A clock set back (negative age) is no cooldown.
+    const d = notNowAt === null ? -1 : notifyEnv.now() - notNowAt;
+    if (notifyAsking || (d >= 0 && d < NOTIFY_NOT_NOW_COOLDOWN_MS)) {
+      renderer?.post({ t: "notifySetting", on: notifyOn ?? false });
+      return;
+    }
     const p = notifyEnv.permission();
     if (p === "granted") {
       toWorker({ t: "setNotify", on: true });
@@ -525,13 +535,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     // A browser that never answers: give up quietly (no dialog), so the switch works again.
     const timeout = notifyEnv.setTimer(() => {
       if (ask !== notifyAsk) return;
+      askTimer = null;
       notifyAsk++; // its late answer is dropped
       notifyAsking = false;
+      renderer?.post({ t: "notifySetting", on: notifyOn ?? false }); // the switch stops waiting
     }, NOTIFY_ASK_TIMEOUT_MS);
+    askTimer = timeout;
     const settle = (r: "default" | "granted" | "denied" | null): void => {
       // An earlier session's (or a timed-out) answer.
       if (ask !== notifyAsk || stopped || screen !== "chats") return;
       notifyEnv.clearTimer(timeout);
+      askTimer = null;
       notifyAsking = false;
       if (r === "granted") toWorker({ t: "setNotify", on: true });
       else if (r === "denied") renderer?.post({ t: "notifyBlocked" });
@@ -1050,9 +1064,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       }
       case "incoming":
-        // Only a known conversation, only on the chats screen and never while the history
-        // import writes (it posts no message events; this is a second guard).
-        if (!known.has(e.convId)) return;
+        // Not checked against `known`: the core emits messageAdded before the conversation
+        // update, and at unlock it connects before the list loads. The click checks `known`;
+        // the id never leaves the shell. Only on the chats screen and never while the
+        // history import writes (it posts no message events; this is a second guard).
         notifier.onIncoming(e.convId, openConv, screen !== "chats" || historyPhase === "importing");
         return;
       case "attachment": {

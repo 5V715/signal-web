@@ -1774,3 +1774,16 @@ test("incoming_is_posted_only_for_a_new_incoming_message", async () => {
   ]);
   assert.equal(incomings().length, 1);
 });
+
+test("incoming_is_posted_in_core_order_before_the_conversation", async () => {
+  // receive.rs emits MessageAdded before ConversationUpdated for a new conversation.
+  const { core, out } = await boot();
+  const n = out.length;
+  core.emit({ type: "messageAdded", message: msg({ id: "n.1", convId: "aci:9" }) });
+  core.emit({ type: "conversationUpdated", conversation: { ...conv, id: "aci:9" } });
+  await Promise.resolve();
+  const kinds = out.slice(n).map((e) => e.t);
+  assert.deepEqual(kinds.slice(0, 2), ["messages", "incoming"]);
+  assert.deepEqual(out.slice(n)[1], { t: "incoming", convId: "aci:9" });
+  assert.ok(kinds.includes("conversations"));
+});
