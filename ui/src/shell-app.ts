@@ -637,13 +637,23 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * chats screen and for a known conversation only (any of them: the send queue survives a
    * chat switch; the core checks C3). One send at a time across all conversations: while
    * one is in flight another is refused with "upload in progress". Anything not forwarded
-   * is zero-filled.
+   * is zero-filled; on the chats screen for a known conversation it is also answered
+   * ("send failed" when there is no worker or the post throws).
    */
   function forwardSend(a: Extract<RendererAction, { t: "sendAttachment" }>): void {
     const bytes = a.bytes;
     const w = worker;
-    if (screen !== "chats" || !known.has(a.convId) || !w) {
+    if (screen !== "chats" || !known.has(a.convId)) {
       wipeSend(bytes);
+      return;
+    }
+    // A send that reaches no worker is answered, so the renderer's queue does not wait forever.
+    const failed = (): void => {
+      wipeSend(bytes);
+      renderer?.post({ t: "attachmentSendFailed", convId: a.convId, error: "send failed", notSaved: false });
+    };
+    if (!w) {
+      failed();
       return;
     }
     if (sendingConv !== null) {
@@ -658,7 +668,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     try {
       w.post(cmd, [bytes]);
     } catch {
-      wipeSend(bytes); // not moved (a refused transfer): its plaintext does not stay here
+      failed(); // not moved (a refused transfer): its plaintext does not stay here
       return;
     }
     sendingConv = a.convId;

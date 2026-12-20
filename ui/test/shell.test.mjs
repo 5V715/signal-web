@@ -1410,16 +1410,35 @@ test("send_after_the_shell_stopped_is_wiped_and_not_forwarded", async () => {
   assert.ok(!w.sent.some((c) => c.t === "sendAttachment"));
 });
 
+test("send_without_a_worker_is_wiped_and_answered_once", async () => {
+  const env = fakeEnv();
+  const spawn = env.spawnWorker;
+  env.spawnWorker = (cb) => { spawn.call(env, cb); return null; }; // events still arrive; no port to post to
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  const n = r.got.length;
+  const a = sendAct();
+  r.act(a);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0), "wiped");
+  assert.deepEqual(r.got.slice(n), [{ t: "attachmentSendFailed", convId: "c", error: "send failed", notSaved: false }]);
+});
+
 test("send_whose_transfer_throws_is_wiped", async () => {
   const { w, r } = await chatWithAttachments("a.png");
   w.post = (c, transfer) => {
     if (transfer) throw new Error("DataCloneError");
     w.sent.push(c);
   };
+  const n = r.got.length;
   const a = sendAct();
   r.act(a);
   assert.ok(new Uint8Array(a.bytes).every((x) => x === 0), "wiped");
   assert.deepEqual(w.sent, []);
+  assert.deepEqual(r.got.slice(n), [{ t: "attachmentSendFailed", convId: "c", error: "send failed", notSaved: false }],
+    "answered exactly once, so the renderer's queue moves on");
   // Not taken as in flight: the next send is forwarded once posting works.
   w.post = (c, transfer) => { w.sent.push(c); w.transfers.push(transfer); };
   const b = sendAct();
