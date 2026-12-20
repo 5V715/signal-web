@@ -504,3 +504,28 @@ fn picture_limits() {
     assert_eq!(MAX_PICTURE_BLOB, 2 * 1024 * 1024);
     assert_eq!(MAX_PICTURE_BYTES, 512 * 1024);
 }
+
+#[test]
+fn profile_answer_debug_is_exact_and_redacted() {
+    let answer = |avatar: bool, name| ProfileAnswer {
+        avatar: avatar.then(|| Zeroizing::new(profile_path().to_string())),
+        name,
+    };
+    let cipher = || NameField::Cipher(Zeroizing::new(vec![1, 2, 3]));
+    for (a, want) in [
+        (
+            answer(true, cipher()),
+            r#"ProfileAnswer { avatar: Some("<redacted>"), name: "<redacted>" }"#,
+        ),
+        (
+            answer(false, NameField::Absent),
+            r#"ProfileAnswer { avatar: None, name: "absent" }"#,
+        ),
+        (
+            answer(false, NameField::Invalid),
+            r#"ProfileAnswer { avatar: None, name: "invalid" }"#,
+        ),
+    ] {
+        assert_eq!(format!("{a:?}"), want);
+    }
+}
