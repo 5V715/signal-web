@@ -716,6 +716,9 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// Kept chunks and messages wiped by deletes since the last
     /// [`Self::take_deleted_media`], for the client's caches.
     deleted_media: RefCell<delete::DeletedMedia>,
+    /// Plaintext bytes per kept chunk, as the client's (set before each
+    /// envelope); sizes the chunks a delete wipes.
+    kept_chunk: Cell<usize>,
 }
 
 pub(crate) fn wiped_err() -> CoreError {
@@ -778,6 +781,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             held_edits: RefCell::new(vec![]),
             held_deletes: RefCell::new(vec![]),
             deleted_media: RefCell::default(),
+            kept_chunk: Cell::new(crate::kept::KEPT_CHUNK_BYTES),
         })
     }
 
@@ -1645,10 +1649,14 @@ impl<B: KvBackend + Clone> Receiver<B> {
             .store_message(&target, message, dm.expire_timer_version.unwrap_or(0))
             .await?;
         if !events.is_empty() {
-            events.extend(
-                self.settle_held(&held_for.0, &held_for.1, held_for.2, d.received_ms)
-                    .await?,
-            );
+            self.settle_held(
+                &mut events,
+                &held_for.0,
+                &held_for.1,
+                held_for.2,
+                d.received_ms,
+            )
+            .await?;
         }
         Ok(events)
     }
@@ -1810,10 +1818,14 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
         let mut events = self.store_message(&target, message, version).await?;
         if !events.is_empty() {
-            events.extend(
-                self.settle_held(&held_for.0, &held_for.1, held_for.2, d.received_ms)
-                    .await?,
-            );
+            self.settle_held(
+                &mut events,
+                &held_for.0,
+                &held_for.1,
+                held_for.2,
+                d.received_ms,
+            )
+            .await?;
         }
         Ok(events)
     }

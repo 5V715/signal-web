@@ -1015,6 +1015,15 @@ All CONFIRMED from `messageModifiers/Edits.preload.ts` and `Deletes.preload.ts`.
   save (L368-379). An edit of a deleted message is dropped
   (`util/handleEditMessage.preload.ts` L81-84). After an edit is applied, held edits for
   the new version are applied too (L338-349, `RECURSION_LIMIT = 15`, L40).
+- **A delete naming an edit's timestamp** that arrived before the edit is applied when
+  the edit is: after an applied edit `handleEditMessage` runs `modifyTargetMessage` again
+  (`util/handleEditMessage.preload.ts` L327-331), whose `Deletes.forMessage` matches the
+  message's whole sent-timestamp set (`util/getMessageSentTimestampSet.std.ts`). signal-web
+  does the same (live, transcript and held edits), and then drops the held edits that name
+  the deleted message.
+- **Announcement (signal-web):** a held delete that applies when its target arrives
+  replaces the content-bearing "message added" event by one carrying the tombstone, as
+  Desktop deletes before saving; no event carries the deleted content.
 - Desktop also postpones edits while its attachment download queue is busy
   (`Edits.preload.ts` L52-58, L99-105): not applicable.
 

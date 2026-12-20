@@ -35,7 +35,11 @@
 //! conversation, target timestamp) held once, cleared with
 //! [`Receiver::clear_held_edits`] and on a wipe. When the target is stored,
 //! the held delete naming it is applied right after, **before** the held
-//! edits, as Desktop's `modifyTargetMessage` does. It is validated then.
+//! edits, as Desktop's `modifyTargetMessage` does, and it is validated
+//! then. Its `MessageAdded` carries the tombstone, never the content. A
+//! held delete that names an *edit's* timestamp is applied when that edit
+//! is (live, transcript or held), and the held edits of the deleted message
+//! are dropped.
 
 use super::edit::{NS_EDITIDX, drop_edit_index};
 use super::*;
@@ -85,6 +89,32 @@ impl<B: KvBackend + Clone> Receiver<B> {
     #[cfg(test)]
     pub(crate) fn held_delete_count(&self) -> usize {
         self.held_deletes.borrow().len()
+    }
+
+    /// Delete as [`Self::apply_delete`] does under the persist lock, then
+    /// commit (tests: a delete landing while the client works).
+    #[cfg(test)]
+    pub(crate) async fn delete_for_test(
+        &self,
+        conv: &str,
+        author: &str,
+        target_ts: u64,
+        now_ms: u64,
+        chunk: usize,
+    ) -> Result<Vec<Event>, CoreError> {
+        self.kept_chunk.set(chunk);
+        let events = {
+            let _p = self.persist_lock.lock().await;
+            let t = Target::direct(conv.to_owned(), None);
+            self.apply_delete(&t, author, target_ts, now_ms).await?
+        };
+        self.commit().await?;
+        Ok(events)
+    }
+
+    /// The client's kept chunk size, for the chunks a delete wipes.
+    pub(crate) fn set_kept_chunk(&self, chunk: usize) {
+        self.kept_chunk.set(chunk);
     }
 
     /// What deletes wiped since the last call (the record is cleared). Call
@@ -236,14 +266,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
 
         // The edit index first, while the edit timestamps are still known.
         drop_edit_index(&self.store, &msg).await?;
+        self.drop_held_edits_of(&msg);
         let mut chunks = vec![];
-        expiry::wipe_kept(
-            &self.store,
-            &msg,
-            crate::kept::KEPT_CHUNK_BYTES,
-            &mut chunks,
-        )
-        .await?;
+        expiry::wipe_kept(&self.store, &msg, self.kept_chunk.get().max(1), &mut chunks).await?;
         media::delete_for_message(&self.store, &msg).await?;
         msg.body.zeroize();
         for r in &mut msg.revisions {
@@ -292,25 +317,58 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// Apply the held modifiers of a message just stored (`ts` is its
-    /// timestamp): the delete first, then the edits (which find a deleted
-    /// message and are dropped), as Desktop. `now_ms` is server time.
+    /// timestamp) after `events` (what storing it produced): the delete
+    /// first, then the edits, as Desktop. `now_ms` is server time. A delete
+    /// that applies replaces the message's `MessageAdded` by one with the
+    /// tombstone, so nothing announces the content (Desktop deletes before
+    /// saving).
     pub(super) async fn settle_held(
         &self,
+        events: &mut Vec<Event>,
         author: &str,
         conv_id: &str,
         ts: u64,
         now_ms: u64,
-    ) -> Result<Vec<Event>, CoreError> {
-        let mut events = vec![];
+    ) -> Result<(), CoreError> {
         if !self.held_deletes.borrow().is_empty()
             && let Some(h) = self.take_held_delete(author, conv_id, ts, now_ms)
             && let Outcome::Applied(m) = self.try_delete(&h).await?
         {
-            events.push(Event::MessageUpdated {
-                message: message_view(&self.store, &m).await?,
+            let view = message_view(&self.store, &m).await?;
+            let added = events.iter_mut().find_map(|e| match e {
+                Event::MessageAdded { message } if message.id == m.id => Some(message),
+                _ => None,
             });
+            match added {
+                Some(slot) => *slot = view,
+                None => events.push(Event::MessageUpdated { message: view }),
+            }
+            return Ok(());
         }
         events.extend(self.settle_held_edits(author, conv_id, ts, now_ms).await?);
-        Ok(events)
+        Ok(())
+    }
+
+    /// An edit was just applied to `m` (newest timestamp `newest`): a held
+    /// delete naming it applies now ([`Event::MessageUpdated`] with the
+    /// tombstone; empty if there is none).
+    pub(super) async fn settle_held_delete_of(
+        &self,
+        m: &Message,
+        now_ms: u64,
+    ) -> Result<Vec<Event>, CoreError> {
+        if self.held_deletes.borrow().is_empty() {
+            return Ok(vec![]);
+        }
+        let newest = m.edited_at.unwrap_or(m.ts);
+        let Some(h) = self.take_held_delete(&m.sender, &m.conv_id, newest, now_ms) else {
+            return Ok(vec![]);
+        };
+        match self.try_delete(&h).await? {
+            Outcome::Applied(t) => Ok(vec![Event::MessageUpdated {
+                message: message_view(&self.store, &t).await?,
+            }]),
+            _ => Ok(vec![]),
+        }
     }
 }

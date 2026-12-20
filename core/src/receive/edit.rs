@@ -118,10 +118,24 @@ impl<B: KvBackend + Clone> Receiver<B> {
         self.held_edits.borrow().len()
     }
 
-    /// Forget every held early edit and delete.
+    /// Forget every held early edit and delete, and the record of wiped
+    /// media.
     pub(crate) fn clear_held_edits(&self) {
         self.held_edits.borrow_mut().clear();
         self.held_deletes.borrow_mut().clear();
+        self.deleted_media.take();
+    }
+
+    /// Drop the held edits that name any version of `m` (it is being
+    /// deleted: they would find a deleted message).
+    pub(super) fn drop_held_edits_of(&self, m: &Message) {
+        let stamps: Vec<u64> = std::iter::once(m.ts)
+            .chain(m.edited_at)
+            .chain(m.revisions.iter().map(|r| r.ts))
+            .collect();
+        self.held_edits.borrow_mut().retain(|h| {
+            !(h.author == m.sender && h.conv_id == m.conv_id && stamps.contains(&h.target_ts))
+        });
     }
 
     /// A live edit from `d.sender`: its envelope timestamp is the edit's.
@@ -244,6 +258,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Outcome::Dropped => Ok(vec![]),
             Outcome::Applied(m) => {
                 let mut events = vec![self.updated_event(&m).await?];
+                // A held delete naming this edit's timestamp (Desktop's
+                // second `modifyTargetMessage` run matches the whole
+                // timestamp set).
+                events.extend(self.settle_held_delete_of(&m, received_ms).await?);
                 events.extend(
                     self.settle_held_edits(&m.sender, &m.conv_id, newest_ts(&m), received_ms)
                         .await?,
@@ -397,6 +415,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
             };
             if let Outcome::Applied(m) = self.try_apply(&e).await? {
                 events.push(self.updated_event(&m).await?);
+                let deleted = self.settle_held_delete_of(&m, now_ms).await?;
+                if !deleted.is_empty() {
+                    events.extend(deleted);
+                    break;
+                }
                 newest = newest_ts(&m);
             }
         }

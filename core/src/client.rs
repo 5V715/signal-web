@@ -1632,6 +1632,13 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         self.pictures.reset();
     }
 
+    /// Whether message `msg_id` is stored as a tombstone.
+    async fn message_deleted(&self, msg_id: &str) -> bool {
+        let store = self.store.borrow().clone();
+        let Some(store) = store else { return false };
+        matches!(find_message(&store, msg_id).await, Ok(Some(m)) if m.deleted)
+    }
+
     /// Forget every decrypted attachment and end every open in progress:
     /// opens (including callers awaiting a shared download) fail with
     /// `NotFound`. Callers that already hold an [`Opened`] keep it.
@@ -1658,6 +1665,15 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         match result {
             Some(result) if !stop.is_set() => {
                 self.pending.borrow_mut().remove(&key);
+                // A delete for everyone while this ran: the bytes are not
+                // cached (its cache wipe has passed) nor returned.
+                let gone = match kept::parse_attachment_id(&key) {
+                    Some((msg_id, _)) => self.message_deleted(msg_id).await,
+                    None => false,
+                };
+                if gone || stop.is_set() {
+                    return Err(AttachmentFailure::NotFound);
+                }
                 if let Ok(o) = &result {
                     self.open_cache.borrow_mut().insert(key, o.clone());
                 }
@@ -4196,12 +4212,14 @@ where
         result
     }
 
-    /// Whether message `msg_id` is stored as a tombstone.
-    async fn message_deleted(&self, msg_id: &str) -> bool {
-        let Ok(store) = self.store() else {
-            return false;
-        };
-        matches!(find_message(&store, msg_id).await, Ok(Some(m)) if m.deleted)
+    /// `NotFound` if message `msg_id` is stored as a tombstone.
+    async fn not_deleted(&self, msg_id: &str) -> Result<(), KeepFailure> {
+        if self.message_deleted(msg_id).await {
+            self.kept_total.set(None);
+            Err(KeepFailure::NotFound)
+        } else {
+            Ok(())
+        }
     }
 
     /// A kept copy of `msg` exists now: clear its `not_kept` reason and
@@ -4274,12 +4292,17 @@ where
                 opened.ok_or(KeepFailure::Network)??
             }
         };
+        // A delete for everyone does not take the keep lock: nothing is
+        // written once it is visible (what was committed before it is
+        // wiped by the delete, which counts the chunks by declared size).
+        self.not_deleted(msg_id).await?;
         let store = self.store().map_err(|_| KeepFailure::NotFound)?;
         let bytes = &opened.bytes[..];
         let chunk = self.kept_chunk.get().max(1);
         let chunks = chunk_count(bytes.len() as u64, chunk);
         let mut n = 0u32;
         for batch in bytes.chunks(chunk * KEPT_CHUNKS_PER_FLUSH) {
+            self.not_deleted(msg_id).await?;
             let mut written = Vec::with_capacity(KEPT_CHUNKS_PER_FLUSH);
             for part in batch.chunks(chunk) {
                 check()?;
@@ -4292,6 +4315,7 @@ where
                 n += 1;
             }
             check()?;
+            self.not_deleted(msg_id).await?;
             self.commit_then(&store, || {
                 for k in &written {
                     store.evict(NS_KEPT, k);
@@ -4309,6 +4333,7 @@ where
         let new_total = total.saturating_add(bytes.len() as u64);
         drop(opened);
         check()?;
+        self.not_deleted(msg_id).await?;
         let rec = rec.encode().map_err(|_| KeepFailure::Network)?;
         // Unknown until the record is committed.
         self.kept_total.set(None);
@@ -4740,6 +4765,24 @@ where
                 }
             }
         }
+    }
+
+    /// Kept media wiped by deletes for everyone (call after the commit):
+    /// out of the vault cache and the open-attachment cache.
+    fn forget_deleted(&self, s: &Session<B>) {
+        let gone = s.receiver.take_deleted_media();
+        if gone.chunks.is_empty() && gone.messages.is_empty() {
+            return;
+        }
+        for k in &gone.chunks {
+            s.store.evict(NS_KEPT, k);
+        }
+        let mut cache = self.open_cache.borrow_mut();
+        for id in &gone.messages {
+            cache.remove_message(id);
+        }
+        drop(cache);
+        self.kept_total.set(None);
     }
 
     /// Sweep expired messages ([`expiry`]) by Signal server time, if it is
@@ -5723,6 +5766,7 @@ where
                     .or_else(|| self.server_offset_ms.now_ms(local))
                     .unwrap_or(local);
                 // Err: not persisted; no ack, so the server redelivers.
+                s.receiver.set_kept_chunk(self.kept_chunk.get());
                 if let Ok(evs) = s.receiver.handle(&cur.body, ts).await {
                     events.extend(evs);
                     acks.push(cur.id);
@@ -5751,20 +5795,7 @@ where
                 if s.receiver.commit().await.is_err() {
                     return;
                 }
-                // Kept media wiped by deletes for everyone: out of the
-                // vault cache and the open-attachment cache.
-                let gone = s.receiver.take_deleted_media();
-                if !gone.chunks.is_empty() || !gone.messages.is_empty() {
-                    for k in &gone.chunks {
-                        s.store.evict(NS_KEPT, k);
-                    }
-                    let mut cache = self.open_cache.borrow_mut();
-                    for id in &gone.messages {
-                        cache.remove_message(id);
-                    }
-                    drop(cache);
-                    self.kept_total.set(None);
-                }
+                self.forget_deleted(s);
                 if s.receiver.take_keep_enqueued() {
                     let _ = wake.unbounded_send(KeepWake::Enqueued);
                 }

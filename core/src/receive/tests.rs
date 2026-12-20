@@ -4899,16 +4899,27 @@ fn delete_from_other_sender_is_ignored() {
         establish(&b, &us, 1).await;
         let key = [4u8; 32];
         let gid = group_conversation_id(&key);
-        let hi = in_group(text("from alice", T0), key, 1);
+        let hi = in_group(data(Some("from alice"), T0, vec![pointer(1)]), key, 1);
         rx.handle(&send(&a, &us, &hi, T0).await, T0).await.unwrap();
+        let e = T0 + 500;
+        let em = edit_in(edit_message(T0, "from alice v2", e), key);
+        rx.handle(&send(&a, &us, &edit_content(em), e).await, e)
+            .await
+            .unwrap();
+        let aid = attachment_id(&format!("{}.{T0}", a.aci()), 0);
+        us.store.put(NS_KEEPQ, &aid, &()).await.unwrap();
+        let before = delete_state(&us, &gid).await;
+        assert!(before.iter().any(|(ns, _, _)| ns == "media"));
+        assert!(before.iter().any(|(ns, _, _)| ns == "editidx"));
 
         // Bob deletes Alice's message (same group, Alice's timestamp).
         let d = T0 + 1_000;
         let c = in_group(delete_of(T0, d), key, 1);
         let ev = rx.handle(&send(&b, &us, &c, d).await, d).await.unwrap();
         assert!(updated(&ev).is_empty());
+        assert_eq!(delete_state(&us, &gid).await, before);
         let m = stored(&us, &gid, &a.aci(), T0).await;
-        assert!(!m.deleted && m.body == "from alice");
+        assert!(!m.deleted && m.body == "from alice v2");
 
         // Alice "deletes" our own outgoing message (1:1): her id does not
         // exist, and ours is not hers to delete.
@@ -4919,11 +4930,13 @@ fn delete_from_other_sender_is_ignored() {
             .await
             .unwrap();
         let d = T0 + 2_000;
+        let before = delete_state(&us, &a.aci()).await;
         let ev = rx
             .handle(&send(&a, &us, &delete_of(T0 + 5, d), d).await, d)
             .await
             .unwrap();
         assert!(updated(&ev).is_empty());
+        assert_eq!(delete_state(&us, &a.aci()).await, before);
         let m = stored(&us, &a.aci(), &us.aci_str(), T0 + 5).await;
         assert!(!m.deleted && m.body == "mine");
     });
@@ -4936,11 +4949,20 @@ fn delete_in_other_conversation_or_note_to_self_is_ignored() {
         let rx = us.receiver();
         let a = alice().await;
         establish(&a, &us, 0).await;
-        alice_says(&rx, &us, &a, "direct", T0).await;
+        let c = data(Some("direct"), T0, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let e = T0 + 500;
+        rx.handle(&send(&a, &us, &edit_of(T0, "direct v2", e), e).await, e)
+            .await
+            .unwrap();
+        let aid = attachment_id(&format!("{}.{T0}", a.aci()), 0);
+        us.store.put(NS_KEEPQ, &aid, &()).await.unwrap();
+        let before = delete_state(&us, &a.aci()).await;
         let d = T0 + 1_000;
         let c = in_group(delete_of(T0, d), [6u8; 32], 1);
         let ev = rx.handle(&send(&a, &us, &c, d).await, d).await.unwrap();
         assert!(updated(&ev).is_empty());
+        assert_eq!(delete_state(&us, &a.aci()).await, before);
         assert!(!stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
         assert_eq!(
             rx.held_delete_count(),
@@ -4956,9 +4978,11 @@ fn delete_in_other_conversation_or_note_to_self_is_ignored() {
         rx.handle(&send(&ph, &us, &c, T0 + 7).await, T0 + 7)
             .await
             .unwrap();
+        let before = delete_state(&us, &me).await;
         let c = sync_delete(&me, T0 + 7, d);
         let ev = rx.handle(&send(&ph, &us, &c, d).await, d).await.unwrap();
         assert!(updated(&ev).is_empty());
+        assert_eq!(delete_state(&us, &me).await, before);
         assert!(!stored(&us, &me, &me, T0 + 7).await.deleted);
     });
 }
@@ -5032,11 +5056,17 @@ fn early_delete_follows_desktop() {
             .handle(&send(&a, &us, &text("first", T0), T0).await, T0 + 2_500)
             .await
             .unwrap();
-        assert_eq!(added(&ev).len(), 1);
-        assert_eq!(added(&ev)[0].body, "first");
-        let up = updated(&ev);
-        assert_eq!(up.len(), 1, "{ev:?}");
-        assert!(up[0].deleted);
+        // The arrival is announced as the tombstone: no event carries the
+        // content (the UI would notify with it).
+        let add = added(&ev);
+        assert_eq!(add.len(), 1, "{ev:?}");
+        assert!(add[0].deleted && add[0].body.is_empty());
+        assert!(updated(&ev).is_empty(), "{ev:?}");
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !json.contains("first") && !json.contains("late edit"),
+            "{json}"
+        );
         let m = stored(&us, &a.aci(), &a.aci(), T0).await;
         assert!(m.deleted && m.body.is_empty() && m.revisions.is_empty());
         assert_eq!((rx.held_delete_count(), rx.held_edit_count()), (0, 0));
@@ -5174,7 +5204,12 @@ fn delete_is_idempotent() {
         let rx = us.receiver();
         let a = alice().await;
         establish(&a, &us, 0).await;
-        alice_says(&rx, &us, &a, "bye", T0).await;
+        let c = data(Some("bye"), T0, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let e = T0 + 500;
+        rx.handle(&send(&a, &us, &edit_of(T0, "bye v2", e), e).await, e)
+            .await
+            .unwrap();
         let d = T0 + 1_000;
         let ev = rx
             .handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
@@ -5183,6 +5218,7 @@ fn delete_is_idempotent() {
         assert_eq!(updated(&ev).len(), 1);
         rx.commit().await.unwrap();
         let first = stored(&us, &a.aci(), &a.aci(), T0).await;
+        let state = delete_state(&us, &a.aci()).await;
         let _ = rx.take_deleted_media();
 
         let d2 = T0 + 2_000;
@@ -5192,11 +5228,109 @@ fn delete_is_idempotent() {
             .unwrap();
         assert!(ev.is_empty(), "{ev:?}");
         assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await, first);
+        assert_eq!(delete_state(&us, &a.aci()).await, state);
         assert_eq!(
             rx.held_delete_count(),
             0,
             "a deleted target is not waited for"
         );
+        let gone = rx.take_deleted_media();
+        assert!(gone.chunks.is_empty() && gone.messages.is_empty());
+    });
+}
+
+#[test]
+fn early_delete_naming_an_edit_applies_when_the_edit_does() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let e = T0 + 1_000;
+        // The delete names the edit's timestamp and comes first.
+        let d = T0 + 2_000;
+        rx.handle(&send(&a, &us, &delete_of(e, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+        // The original arrives (the delete does not name it), then the edit.
+        alice_says(&rx, &us, &a, "first", T0).await;
+        assert_eq!(rx.held_delete_count(), 1);
+        let ev = rx
+            .handle(&send(&a, &us, &edit_of(T0, "second", e), e).await, d + 1)
+            .await
+            .unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 2, "{ev:?}");
+        assert!(up[1].deleted && up[1].body.is_empty());
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(m.deleted && m.body.is_empty() && m.revisions.is_empty());
+        assert_eq!(m.edited_at, None);
+        assert_eq!(rx.held_delete_count(), 0);
+        assert!(!has_key(&us, crate::receive::NS_EDITIDX, &format!("{}.{e}", a.aci())).await);
+
+        // The same with the edit held before the original, and a later
+        // held edit of that edit: all of them end in the tombstone, and
+        // nothing stays held.
+        let t = T0 + 10;
+        let e1 = t + 1_000;
+        let e2 = t + 2_000;
+        let d = t + 3_000;
+        rx.handle(&send(&a, &us, &delete_of(e1, d), d).await, d)
+            .await
+            .unwrap();
+        rx.handle(&send(&a, &us, &edit_of(t, "v1", e1), e1).await, e1)
+            .await
+            .unwrap();
+        rx.handle(&send(&a, &us, &edit_of(e1, "v2", e2), e2).await, e2)
+            .await
+            .unwrap();
+        assert_eq!((rx.held_delete_count(), rx.held_edit_count()), (1, 2));
+        rx.handle(&send(&a, &us, &text("v0", t), t).await, d + 1)
+            .await
+            .unwrap();
+        let m = stored(&us, &a.aci(), &a.aci(), t).await;
+        assert!(m.deleted && m.body.is_empty() && m.revisions.is_empty());
+        assert_eq!((rx.held_delete_count(), rx.held_edit_count()), (0, 0));
+    });
+}
+
+/// Everything a delete may touch for `conv`, raw.
+async fn delete_state(us: &Us, conv: &str) -> Vec<(String, String, Vec<u8>)> {
+    let mut out = vec![];
+    let msgs = msg_ns(conv);
+    for ns in [
+        "media",
+        "keepq",
+        "kept",
+        "kept-index",
+        "editidx",
+        "msgidx",
+        "expiry",
+        msgs.as_str(),
+    ] {
+        for (k, v) in us.store.list_with(ns, |b| Ok(b.to_vec())).await.unwrap() {
+            out.push((ns.to_owned(), k, v));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn clearing_held_state_forgets_deleted_media_too() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let c = data(Some("x"), T0, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let d = T0 + 1_000;
+        rx.handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        rx.clear_held_edits();
         let gone = rx.take_deleted_media();
         assert!(gone.chunks.is_empty() && gone.messages.is_empty());
     });

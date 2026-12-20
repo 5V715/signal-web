@@ -9262,3 +9262,185 @@ fn a_group_retry_is_refused_while_a_removal_runs() {
         "{err:?}"
     );
 }
+
+// ---- Deletes for everyone against keeps and opens in flight ----
+
+/// A delete for everyone of message `id` (from `conv`, which is also its
+/// author) lands now, as the receive path does it.
+async fn delete_for_everyone(client: &C, id: &str) {
+    let (conv, ts) = id.split_once('.').unwrap();
+    let ts: u64 = ts.parse().unwrap();
+    let s = client.session().unwrap();
+    let ev = s
+        .receiver
+        .delete_for_test(conv, conv, ts, ts + 1_000, CHUNK)
+        .await
+        .unwrap();
+    assert_eq!(ev.len(), 1, "the delete applied");
+    client.inner.forget_deleted(&s);
+}
+
+fn all_chunks(client: &C, id: &str, n: u32) -> Vec<Vec<u8>> {
+    let aid = crate::kept::attachment_id(id, 0);
+    (0..n)
+        .map(|k| kept_key(client, "kept", &crate::kept::chunk_key(&aid, k)))
+        .collect()
+}
+
+fn spawn_keep(
+    pool: &mut futures::executor::LocalPool,
+    client: &C,
+    id: &str,
+) -> Rc<RefCell<Option<Result<(), KeepFailure>>>> {
+    let result = Rc::new(RefCell::new(None));
+    let (c2, id2, r2) = (client.clone(), id.to_owned(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.keep_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    result
+}
+
+#[test]
+fn delete_during_keep_download_writes_nothing() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(950, 7)]));
+    let gate = Rc::new(Gate::default());
+    *e.world.cdn_gate.borrow_mut() = Some(gate.clone());
+    let result = spawn_keep(&mut pool, &client, &id);
+    assert!(result.borrow().is_none(), "the download is held");
+
+    pool.run_until(delete_for_everyone(&client, &id));
+    gate.release();
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap_err(),
+        KeepFailure::NotFound
+    );
+    let aid = crate::kept::attachment_id(&id, 0);
+    assert!(all_chunks(&client, &id, 10).iter().all(|k| !raw_has(&e, k)));
+    assert!(!raw_has(&e, &kept_key(&client, "kept-index", &aid)));
+}
+
+#[test]
+fn delete_during_keep_batch_then_resume_leaves_nothing() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(950, 7)]));
+    let aid = crate::kept::attachment_id(&id, 0);
+    // Hold the write of chunk 8: the first batch (0-7) is committed.
+    let held = kept_key(&client, "kept", &crate::kept::chunk_key(&aid, 8));
+    *e.backend.gate.watch.borrow_mut() = Some((held, 0));
+    let result = spawn_keep(&mut pool, &client, &id);
+    assert!(e.backend.gate.held.get());
+    let chunks = all_chunks(&client, &id, 10);
+    assert_eq!(chunks.iter().filter(|k| raw_has(&e, k)).count(), 8);
+
+    pool.run_until(delete_for_everyone(&client, &id));
+    assert!(
+        chunks.iter().all(|k| !raw_has(&e, k)),
+        "the delete wipes the committed batch"
+    );
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap_err(),
+        KeepFailure::NotFound
+    );
+    assert!(chunks.iter().all(|k| !raw_has(&e, k)));
+    assert!(!raw_has(&e, &kept_key(&client, "kept-index", &aid)));
+}
+
+/// Reads of message `id`'s record so far.
+fn record_reads(client: &C, e: &Env, id: &str) -> usize {
+    let (conv, _) = id.split_once('.').unwrap();
+    let key = client
+        .store()
+        .unwrap()
+        .physical_key_for_test(&format!("msg/{conv}"), id);
+    e.backend
+        .gets
+        .borrow()
+        .iter()
+        .filter(|k| **k == key)
+        .count()
+}
+
+#[test]
+fn delete_during_keep_batch_then_lock_leaves_nothing() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    // A dry run counts the reads of the message record a keep makes; the
+    // last four are the checks at the start of batch 2, before its
+    // commit, before the index write, and the final one.
+    let (probe, _) = pool.run_until(store_with_attachments(&e, &client, 4, &[&sample(950, 7)]));
+    let before = record_reads(&client, &e, &probe);
+    pool.run_until(client.keep_attachment(&probe, 0)).unwrap();
+    let reads = record_reads(&client, &e, &probe) - before;
+
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(950, 7)]));
+    let aid = crate::kept::attachment_id(&id, 0);
+    let (conv, _) = id.split_once('.').unwrap();
+    let rec = client
+        .store()
+        .unwrap()
+        .physical_key_for_test(&format!("msg/{conv}"), &id);
+    e.backend.gate.seen.set(0);
+    *e.backend.gate.watch.borrow_mut() = Some((rec, reads - 4));
+    let result = spawn_keep(&mut pool, &client, &id);
+    assert!(e.backend.gate.held.get(), "paused at the start of batch 2");
+    let chunks = all_chunks(&client, &id, 10);
+    assert_eq!(chunks.iter().filter(|k| raw_has(&e, k)).count(), 8);
+
+    // The delete lands (the gate holds only the keep's one read), then
+    // the session is locked and the keep resumes.
+    pool.run_until(delete_for_everyone(&client, &id));
+    pool.run_until(client.lock());
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    assert!(result.borrow_mut().take().unwrap().is_err());
+    let again = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    again.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    assert!(all_chunks(&again, &id, 10).iter().all(|k| !raw_has(&e, k)));
+    assert!(!raw_has(&e, &kept_key(&again, "kept-index", &aid)));
+}
+
+#[test]
+fn delete_during_open_download_does_not_fill_the_cache() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"one"]));
+    let gate = Rc::new(Gate::default());
+    *e.world.cdn_gate.borrow_mut() = Some(gate.clone());
+    let pending = Rc::new(RefCell::new(None));
+    let (c2, id2, p2) = (client.clone(), id.clone(), pending.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *p2.borrow_mut() = Some(c2.open_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(pending.borrow().is_none());
+
+    pool.run_until(delete_for_everyone(&client, &id));
+    gate.release();
+    pool.run_until_stalled();
+    assert_eq!(
+        pending.borrow_mut().take().unwrap().unwrap_err(),
+        AttachmentFailure::NotFound
+    );
+    assert_eq!(client.open_cache_bytes(), 0);
+}
