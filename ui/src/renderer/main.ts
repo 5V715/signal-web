@@ -13,7 +13,7 @@ import {
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
   type MediaLoadProgress, type MediaLoadState, type Message, type Notice,
   type RendererAction, type Screen, type ThemeMode, type ViewUpdate,
-  isSendRefusal,
+  isSendCaption, isSendRefusal,
 } from "../protocol.js";
 import {
   ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, displayTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
@@ -21,9 +21,11 @@ import {
   mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon,
   sendStateOf, type MediaPick, type MediaTable, type TileView,
   renderSending, updateSending, type FailedSendView, type SendingView,
+  attachIcon, renderDraft,
 } from "./render.js";
-import { SendQueue, type Outgoing } from "./compose.js";
-import { SEND_STATE_TEXT, sendErrorText } from "./texts.js";
+import { Drafts, SendQueue, type DraftFile, type Outgoing } from "./compose.js";
+import { browserCodec, type Codec } from "./clean.js";
+import { DRAFT_TEXT, SEND_STATE_TEXT, sendErrorText } from "./texts.js";
 import { formatSize } from "../bytes.js";
 import { safeText } from "./text.js";
 
@@ -138,6 +140,11 @@ export interface RendererWindow {
   clearInterval?(id: number): void;
 }
 
+/** Injected for tests: the photo codec (default: the browser's). */
+export interface RendererOptions {
+  codec?: Codec;
+}
+
 export interface RendererHandle {
   /** For tests: apply an update as if it came from the port. */
   apply(u: ViewUpdate): void;
@@ -181,7 +188,7 @@ function refusalText(r: BuildRefusal, channel: Channel | null, installed: string
   return `WARNING: this server is offering code signed by a different key (${r.channel} build, signer ${short(r.signer)}) than the one this app was installed with (signer ${short(installed)}). Your installed version keeps running. Do not clear this site's data unless you trust that signer: clearing it would install whatever this server serves. Compare the signer above with the fingerprint the owner published (docs/DEPLOY.md).`;
 }
 
-export function startRenderer(win: RendererWindow, doc: Document): RendererHandle {
+export function startRenderer(win: RendererWindow, doc: Document, opts: RendererOptions = {}): RendererHandle {
   let port: MessagePort | null = null;
   const st: RendererState = {
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
@@ -205,6 +212,12 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   // Attachment sends: one at a time across all chats. It survives a chat switch (its retry
   // copies do not) and is cleared, zero-filled, on lock.
   const queue = new SendQueue(send);
+  // Drafts of the open chat (memory only): dropped, zero-filled and their preview URLs
+  // revoked on chat switch, lock and every screen change away from the chats.
+  const drafts = new Drafts(opts.codec ?? browserCodec, {
+    create: (b) => URL.createObjectURL(b),
+    revoke: (u) => URL.revokeObjectURL(u),
+  }, (convId) => { if (convId === st.current) refreshDrafts(); });
 
   // Live elements of the current screen (null when not shown).
   let ui: {
@@ -212,6 +225,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
     list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement; composer?: HTMLElement;
+    draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement;
     themeToggle?: HTMLButtonElement; history?: HTMLElement; withHistory?: HTMLInputElement;
     historyDays?: HTMLSelectElement;
     media?: HTMLElement; mediaEntry?: HTMLButtonElement;
@@ -615,6 +629,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     lock.append(lockIcon(), doc.createTextNode("Lock"));
     lock.addEventListener("click", () => {
       revokeAll();
+      drafts.clearAll();
+      refreshDrafts();
       refreshMessages(false);
       send({ t: "lock" });
     });
@@ -657,6 +673,24 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const foot = el("div", "side-foot", footerText(), doc);
     aside.append(head, searchWrap, pill, history, media, list, foot);
     const pane = el("main", "pane", "", doc);
+    // Files dropped on the open chat (messages or composer) become drafts. A file drag is
+    // always swallowed (the frame never navigates to a dropped file); other drags are not.
+    const hasFiles = (e: DragEvent): boolean => {
+      const t = e.dataTransfer?.types;
+      return t != null && Array.from(t).includes("Files");
+    };
+    const canDrop = (): boolean => st.current !== null && sendStateOf(st.convs.get(st.current)) === "ok";
+    pane.addEventListener("dragover", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = canDrop() ? "copy" : "none";
+    });
+    pane.addEventListener("drop", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      const id = st.current;
+      if (id !== null && canDrop() && e.dataTransfer) addFiles(id, e.dataTransfer.files);
+    });
     shell.append(aside, pane);
     ui = { list, pill, pane, footer: foot, themeToggle, history, media, mediaEntry };
     refreshTheme();
@@ -1131,6 +1165,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     if (st.current === id) return;
     revokeAll();
     queue.dropCopies(st.current);
+    if (st.current !== null) drafts.clear(st.current);
     st.current = id;
     st.msgs.clear();
     st.retrying.clear();
@@ -1219,6 +1254,9 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
    */
   function composerFor(convId: string, c: Conversation | undefined): HTMLElement {
     const state = sendStateOf(c);
+    delete ui.draftStrip;
+    delete ui.draftStatus;
+    delete ui.composerText;
     if (state !== "ok") {
       const line = el("div", "composer state muted small", "", doc);
       line.setAttribute("role", "status");
@@ -1242,9 +1280,36 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     const sendBtn = el("button", "send", "", doc);
     sendBtn.setAttribute("type", "button");
     sendBtn.setAttribute("aria-label", "Send");
+    // Drafts: the strip above the textarea, a status line for refusals, and the hidden
+    // file input the Attach button opens (no <form>: the sandbox has no allow-forms).
+    const strip = el("div", "drafts", "", doc);
+    strip.setAttribute("role", "group");
+    strip.setAttribute("aria-label", "Attachments");
+    const status = el("div", "draft-status small", "", doc);
+    status.setAttribute("role", "status");
+    const input = el("input", "file-input", "", doc);
+    input.setAttribute("type", "file");
+    input.setAttribute("multiple", "");
+    input.hidden = true;
+    input.tabIndex = -1;
+    input.addEventListener("change", () => {
+      // Copy first: clearing the value empties the live FileList.
+      const files = input.files ? Array.from(input.files) : [];
+      input.value = ""; // so the same file can be picked again
+      addFiles(convId, files);
+    });
+    const attach = el("button", "attach", "", doc);
+    attach.setAttribute("type", "button");
+    attach.setAttribute("aria-label", "Attach files");
+    attach.appendChild(attachIcon(doc));
+    attach.addEventListener("click", () => {
+      if (st.current === convId && sendStateOf(st.convs.get(convId)) === "ok") input.click();
+    });
     const submit = (): void => {
+      if (sendStateOf(st.convs.get(convId)) !== "ok") return;
+      if (drafts.list(convId).length > 0) { sendDrafts(convId, ta); return; }
       const text = ta.value;
-      if (!text.trim() || sendStateOf(st.convs.get(convId)) !== "ok") return;
+      if (!text.trim()) return;
       ta.value = "";
       send({ t: "sendText", convId, text });
     };
@@ -1252,8 +1317,73 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     ta.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
     });
-    form.append(ta, sendBtn);
+    // R5: a paste with files attaches them and pastes no text; any other paste is the textarea's.
+    ta.addEventListener("paste", (e) => {
+      const files = e.clipboardData?.files;
+      if (!files || files.length === 0) return;
+      e.preventDefault();
+      addFiles(convId, files);
+    });
+    form.append(strip, status, input, attach, ta, sendBtn);
+    ui.draftStrip = strip;
+    ui.draftStatus = status;
+    ui.composerText = ta;
+    refreshDrafts();
     return form;
+  }
+
+  /** Add picked, pasted or dropped files to `convId` as drafts, if it is open and may send. */
+  function addFiles(convId: string, files: ArrayLike<File>): void {
+    if (st.current !== convId || sendStateOf(st.convs.get(convId)) !== "ok") return;
+    const items: DraftFile[] = Array.from(files, (f) => ({ name: f.name, size: f.size, read: () => f.arrayBuffer() }));
+    if (items.length === 0) return;
+    draftStatus(convId, "");
+    const done = drafts.add(convId, items);
+    refreshDrafts();
+    void done.then((text) => {
+      if (text !== null) draftStatus(convId, text);
+      if (convId === st.current) refreshDrafts();
+    });
+  }
+
+  /**
+   * Send the drafts of `convId` with the typed text as the caption (on the last, R3). Nothing
+   * happens while a draft is still being prepared or when only blocked drafts are left.
+   */
+  function sendDrafts(convId: string, ta: HTMLTextAreaElement): void {
+    if (drafts.list(convId).some((d) => d.state === "cleaning")) return;
+    const text = ta.value;
+    const caption = text.trim() ? text : null;
+    if (!isSendCaption(caption)) { draftStatus(convId, DRAFT_TEXT.captionTooLong); return; }
+    const out = drafts.take(convId, caption);
+    if (out.length === 0) return;
+    ta.value = "";
+    draftStatus(convId, "");
+    refreshDrafts();
+    enqueue(convId, out);
+  }
+
+  function draftStatus(convId: string, text: string): void {
+    if (convId === st.current && ui.draftStatus) ui.draftStatus.textContent = text;
+  }
+
+  /** Re-render the open chat's draft strip; focus on one of its buttons stays where it was. */
+  function refreshDrafts(): void {
+    const strip = ui.draftStrip;
+    const convId = st.current;
+    if (!strip || convId === null) return;
+    const active = doc.activeElement;
+    const focusKey = active && strip.contains(active) ? active.getAttribute("data-focus") : null;
+    const list = drafts.list(convId);
+    strip.replaceChildren(...list.map((d) => renderDraft(d, {
+      remove: (id) => { drafts.remove(id); refreshDrafts(); },
+      quality: (id, q) => { void drafts.setQuality(id, q); refreshDrafts(); },
+    }, doc)));
+    strip.hidden = list.length === 0;
+    if (focusKey === null) return;
+    const again = [...strip.querySelectorAll<HTMLElement>("[data-focus]")].find((e) => e.getAttribute("data-focus") === focusKey);
+    if (again) again.focus();
+    else ui.composerText?.focus();
   }
 
   /** Swap the open chat's composer when its send state changed (a draft survives ok -> ok). */
@@ -1473,6 +1603,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   function resetSession(): void {
     revokeAll();
     queue.clearAll();
+    drafts.clearAll();
     st.capNotice = "none";
     st.convs.clear();
     st.msgs.clear();
@@ -1507,7 +1638,10 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     revokeAll();
     tileEls.clear();
     // Off the chats screen the session (and its uploads) ended: nothing of the queue stays.
-    if (screen !== "chats") queue.clearAll();
+    if (screen !== "chats") {
+      queue.clearAll();
+      drafts.clearAll();
+    }
     sendingEl = null;
     st.screen = screen;
     ui = {};

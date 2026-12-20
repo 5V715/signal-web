@@ -2476,3 +2476,279 @@ test("send_buttons_have_context_labels_and_failed_box_is_not_a_live_region", () 
   assert.deepEqual(labels("Remove"), ["Remove failed message a.pdf", "Remove failed message Photo"]);
   for (const box of r.document.querySelectorAll(".send-failed")) assert.equal(box.getAttribute("role"), null);
 });
+
+// ---- drafts and the composer (Task 5) ------------------------------------------------
+const chars = (s) => [...s].map((c) => c.charCodeAt(0));
+const JPEG_FILE = () => new Uint8Array([0xff, 0xd8, 0xff, 0xe1, 1, 2, 3, 4]).buffer;
+const HEIC_FILE = () => new Uint8Array([0, 0, 0, 24, ...chars("ftypheic"), 0, 0, 0, 0, ...chars("mif1heic")]).buffer;
+const GIF_FILE = () => new Uint8Array([...chars("GIF89a"), 1, 0, 1, 0]).buffer;
+const ZIP_FILE = () => new Uint8Array([0x50, 0x4b, 0x03, 0x04, 9, 9]).buffer;
+const UNCHANGED_NOTE = "Sent unchanged. Files can contain hidden details, like location.";
+const C2_TEXT = "This photo format can't be cleaned. Save it as JPEG and try again.";
+
+/** A browser File-like: name, size and arrayBuffer(); `buf` is the buffer it hands out. */
+const fileOf = (name, buf) => ({ name, size: buf.byteLength, type: "image/jpeg", buf, arrayBuffer: async () => buf });
+
+/** A fake codec: HEIC does not decode; everything else is 800x600 and encodes to a clean JPEG. */
+function fakeCodec() {
+  const encodes = [];
+  return {
+    encodes,
+    async decode(b) {
+      const u = new Uint8Array(b);
+      if (u[4] === 0x66 && u[5] === 0x74) return null; // "ft": the HEIC
+      return { w: 800, h: 600, close() {} };
+    },
+    async encode(_img, w, h, type, q) {
+      encodes.push({ w, h, type, q });
+      return new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 7, ...chars("JFIF\0"), 0xff, 0xda, 0, 2, 7, 7, 0xff, 0xd9]).buffer;
+    },
+  };
+}
+
+const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+
+/** The sendChat set-up with a fake codec, plus composer helpers. */
+function draftChat(convs) {
+  const { document, window } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const codec = fakeCodec();
+  const h = M.startRenderer({ parent, addEventListener: (_t, fn) => { onMsg = fn; } }, document, { codec });
+  const posts = [];
+  onMsg({ source: parent, ports: [{ postMessage: (a, t) => posts.push({ a, t }) }] });
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: convs ?? [
+    { id: "aci:1", kind: "direct", title: "Lena", lastTs: 2, unread: 0, autoKeep: false },
+    { id: "aci:2", kind: "direct", title: "Omar", lastTs: 1, unread: 0, autoKeep: false },
+  ] });
+  const click = (e) => e.dispatchEvent(new window.Event("click"));
+  const row = (title) => elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(title));
+  const ta = () => document.querySelector(".composer textarea");
+  const paste = (files, types = files.length ? ["Files"] : ["text/plain"]) => {
+    const e = new window.Event("paste", { cancelable: true, bubbles: true });
+    e.clipboardData = { files, types };
+    ta().dispatchEvent(e);
+    return e;
+  };
+  const drag = (type, target, files, types = ["Files"]) => {
+    const e = new window.Event(type, { cancelable: true, bubbles: true });
+    e.dataTransfer = { files, types, dropEffect: "none" };
+    target.dispatchEvent(e);
+    return e;
+  };
+  return {
+    h, document, window, posts, click, row, ta, paste, drag, codec,
+    sent: () => posts.map((p) => p.a),
+    strip: () => document.querySelector(".drafts"),
+    draftEls: () => [...document.querySelectorAll(".draft")],
+    status: () => document.querySelector(".draft-status"),
+    btn: (label) => button(document, label),
+    btns: (label) => elements(document.body).filter((e) => e.tagName === "BUTTON" && e.textContent === label),
+  };
+}
+
+test("draft_strip_shows_thumbnail_remove_quality_and_fixed_notes", async () => {
+  const u = trackUrls();
+  try {
+    const r = draftChat();
+    r.click(r.row("Lena"));
+    r.paste([fileOf("IMG_1.jpg", JPEG_FILE()), fileOf("a.gif", GIF_FILE()), fileOf("doc.zip", ZIP_FILE()), fileOf("IMG.HEIC", HEIC_FILE())]);
+    await settle();
+    const ds = r.draftEls();
+    assert.equal(ds.length, 4);
+    // The photo: a thumbnail with alt="" and the blob URL, Remove, Standard/High.
+    const img = ds[0].querySelector("img");
+    assert.equal(img.getAttribute("src"), u.made[0].url);
+    assert.equal(img.getAttribute("alt"), "");
+    assert.equal(u.made[0].blob.type, "image/jpeg");
+    const std = elements(ds[0]).find((e) => e.textContent === "Standard");
+    const high = elements(ds[0]).find((e) => e.textContent === "High");
+    assert.equal(std.getAttribute("aria-pressed"), "true");
+    assert.equal(high.getAttribute("aria-pressed"), "false");
+    assert.equal(std.getAttribute("type"), "button");
+    assert.ok(!ds[0].textContent.includes(UNCHANGED_NOTE), "no unchanged note on a photo");
+    // The GIF: a thumbnail and the unchanged note; no quality choice.
+    assert.equal(ds[1].querySelector("img").getAttribute("src"), u.made[1].url);
+    assert.ok(ds[1].textContent.includes(UNCHANGED_NOTE));
+    assert.equal(elements(ds[1]).find((e) => e.textContent === "High"), undefined);
+    // The file: its name, formatSize and the unchanged note, verbatim.
+    assert.equal(ds[2].querySelector("img"), null);
+    assert.ok(ds[2].textContent.includes("doc.zip"));
+    assert.ok(ds[2].textContent.includes(Y.formatSize(6)));
+    assert.equal(ds[2].querySelector(".draft-note").textContent, UNCHANGED_NOTE);
+    // The HEIC: blocked with the C2 text, verbatim.
+    assert.equal(ds[3].querySelector(".draft-note").textContent, C2_TEXT);
+    assert.equal(ds[3].querySelector("img"), null);
+    // Every draft has Remove, labelled with its name.
+    assert.deepEqual(r.btns("Remove").map((b) => b.getAttribute("aria-label")),
+      ["Remove Photo", "Remove a.gif", "Remove doc.zip", "Remove IMG.HEIC"]);
+    // High re-cleans at 4096 px and swaps the preview URL.
+    r.click(high);
+    await settle();
+    assert.deepEqual(r.codec.encodes.at(-1), { w: 800, h: 600, type: "image/jpeg", q: 0.75 });
+    assert.ok(u.revoked.includes(u.made[0].url));
+    const d0 = r.draftEls()[0];
+    assert.equal(elements(d0).find((e) => e.textContent === "High").getAttribute("aria-pressed"), "true");
+    assert.equal(d0.querySelector("img").getAttribute("src"), u.made.at(-1).url);
+    // Remove drops one draft and revokes its URL.
+    r.click(r.btns("Remove")[1]);
+    assert.equal(r.draftEls().length, 3);
+    assert.ok(u.revoked.includes(u.made[1].url));
+  } finally { u.restore(); }
+});
+
+test("paste_with_files_adds_drafts_and_text_paste_is_left_alone", async () => {
+  const r = draftChat();
+  r.click(r.row("Lena"));
+  const t = r.paste([]);
+  assert.equal(t.defaultPrevented, false, "a text-only paste goes to the textarea");
+  const f = r.paste([fileOf("doc.zip", ZIP_FILE())]);
+  assert.equal(f.defaultPrevented, true, "a paste with files pastes no text (R5)");
+  await settle();
+  assert.equal(r.draftEls().length, 1);
+});
+
+test("refusal_text_shows_in_a_status_line", async () => {
+  const r = draftChat();
+  r.click(r.row("Lena"));
+  assert.equal(r.status().getAttribute("role"), "status");
+  r.paste(Array.from({ length: 11 }, (_, i) => fileOf(`f${i}.zip`, ZIP_FILE())));
+  await settle();
+  assert.equal(r.status().textContent, "At most 10 files at a time.");
+  assert.equal(r.draftEls().length, 0);
+  r.paste([fileOf("e.txt", new ArrayBuffer(0))]);
+  await settle();
+  assert.equal(r.status().textContent, "This file is empty.");
+  r.paste([fileOf("ok.zip", ZIP_FILE())]);
+  await settle();
+  assert.equal(r.status().textContent, "", "cleared by the next add");
+});
+
+test("send_with_drafts_queues_them_with_the_caption_and_revokes_previews", async () => {
+  const u = trackUrls();
+  try {
+    const r = draftChat();
+    r.click(r.row("Lena"));
+    r.paste([fileOf("IMG_1.jpg", JPEG_FILE()), fileOf("doc.zip", ZIP_FILE())]);
+    await settle();
+    r.ta().value = "the caption";
+    r.click(r.document.querySelector(".send"));
+    const sends = r.sent().filter((a) => a.t === "sendAttachment");
+    assert.equal(sends.length, 1, "one at a time");
+    assert.equal(sends[0].fileName, null, "a photo carries no name");
+    assert.equal(sends[0].caption, null);
+    assert.equal(r.sent().some((a) => a.t === "sendText"), false, "the text is the caption, not a message");
+    assert.equal(r.ta().value, "");
+    assert.equal(r.draftEls().length, 0);
+    assert.deepEqual(u.revoked, [u.made[0].url], "the photo's preview URL is revoked once taken (Review Focus 1)");
+    r.h.apply({ t: "attachmentSendDone", convId: "aci:1", notSaved: false });
+    const last = r.sent().filter((a) => a.t === "sendAttachment").at(-1);
+    assert.deepEqual([last.fileName, last.caption], ["doc.zip", "the caption"], "caption on the last (R3)");
+    // Enter sends drafts too; with no drafts, text goes as before.
+    r.paste([fileOf("b.zip", ZIP_FILE())]);
+    await settle();
+    const enter = new r.window.Event("keydown", { cancelable: true });
+    enter.key = "Enter";
+    r.ta().dispatchEvent(enter);
+    assert.equal(r.draftEls().length, 0);
+    r.ta().value = "plain";
+    r.click(r.document.querySelector(".send"));
+    assert.deepEqual(r.sent().at(-1), { t: "sendText", convId: "aci:1", text: "plain" });
+  } finally { u.restore(); }
+});
+
+test("send_waits_for_cleaning_and_refuses_a_long_caption", async () => {
+  const r = draftChat();
+  r.click(r.row("Lena"));
+  r.paste([fileOf("doc.zip", ZIP_FILE())]);
+  await settle();
+  r.ta().value = "x".repeat(64 * 1024 + 1);
+  r.click(r.document.querySelector(".send"));
+  assert.equal(r.status().textContent, "Caption too long.");
+  assert.equal(r.draftEls().length, 1, "nothing taken");
+  assert.equal(r.sent().some((a) => a.t === "sendAttachment" || a.t === "sendText"), false);
+});
+
+test("attach_button_opens_a_hidden_multiple_file_input", async () => {
+  const r = draftChat();
+  r.click(r.row("Lena"));
+  const attach = r.document.querySelector(".attach");
+  assert.equal(attach.tagName, "BUTTON");
+  assert.equal(attach.getAttribute("type"), "button");
+  assert.equal(attach.getAttribute("aria-label"), "Attach files");
+  const input = r.document.querySelector(".composer input");
+  assert.equal(input.getAttribute("type"), "file");
+  assert.ok(input.hasAttribute("multiple"));
+  assert.ok(input.hidden);
+  let clicked = 0;
+  input.click = () => { clicked++; };
+  r.click(attach);
+  assert.equal(clicked, 1);
+  Object.defineProperty(input, "files", { value: [fileOf("a.zip", ZIP_FILE()), fileOf("b.zip", ZIP_FILE())], configurable: true });
+  input.value = "C:\\fakepath\\a.zip";
+  input.dispatchEvent(new r.window.Event("change"));
+  assert.equal(input.value, "", "cleared so the same file can be picked again");
+  await settle();
+  assert.equal(r.draftEls().length, 2);
+});
+
+test("drop_on_the_chat_pane_adds_files_only_where_sending_is_possible", async () => {
+  const r = draftChat([
+    { id: "aci:1", kind: "direct", title: "Lena", lastTs: 3, unread: 0, autoKeep: false },
+    { id: "g:1", kind: "group", title: "Team", lastTs: 2, unread: 0, autoKeep: false, sendState: "admins-only" },
+  ]);
+  const pane = () => r.document.querySelector(".pane");
+  // No chat open: nothing is taken (the drop is still swallowed: no navigation to the file).
+  assert.equal(r.drag("dragover", pane(), []).defaultPrevented, true);
+  r.drag("drop", pane(), [fileOf("a.zip", ZIP_FILE())]);
+  await settle();
+  assert.equal(r.draftEls().length, 0);
+  r.click(r.row("Lena"));
+  // Non-file drags (text, links) are left to the browser.
+  assert.equal(r.drag("dragover", pane(), [], ["text/plain"]).defaultPrevented, false);
+  assert.equal(r.drag("drop", pane(), [], ["text/plain"]).defaultPrevented, false);
+  const over = r.drag("dragover", r.document.querySelector(".messages"), []);
+  assert.equal(over.defaultPrevented, true);
+  assert.equal(over.dataTransfer.dropEffect, "copy");
+  const drop = r.drag("drop", r.document.querySelector(".messages"), [fileOf("a.zip", ZIP_FILE())]);
+  assert.equal(drop.defaultPrevented, true);
+  await settle();
+  assert.equal(r.draftEls().length, 1, "dropped on the messages: added");
+  // A group that can't send takes nothing.
+  r.click(r.row("Team"));
+  assert.equal(r.drag("dragover", pane(), []).dataTransfer.dropEffect, "none");
+  r.drag("drop", pane(), [fileOf("b.zip", ZIP_FILE())]);
+  await settle();
+  r.click(r.row("Lena"));
+  assert.equal(r.draftEls().length, 0, "nothing was added (and Lena's drafts went with the switch)");
+});
+
+test("chat_switch_and_lock_clear_drafts_and_revoke_their_urls", async () => {
+  const u = trackUrls();
+  try {
+    const r = draftChat();
+    r.click(r.row("Lena"));
+    const photo = fileOf("IMG_1.jpg", JPEG_FILE());
+    const zip = fileOf("doc.zip", ZIP_FILE());
+    r.paste([photo, zip]);
+    await settle();
+    assert.equal(u.made.length, 1);
+    r.click(r.row("Omar"));
+    assert.equal(r.draftEls().length, 0);
+    assert.deepEqual(u.revoked, [u.made[0].url], "switch revokes");
+    assert.ok(new Uint8Array(photo.buf).every((x) => x === 0), "the photo's original is zero-filled");
+    assert.ok(new Uint8Array(zip.buf).every((x) => x === 0), "the file's bytes are zero-filled");
+    r.click(r.row("Lena"));
+    assert.equal(r.draftEls().length, 0, "not back after returning");
+    // Lock (the button) and the pair screen drop everything.
+    r.paste([fileOf("IMG_2.jpg", JPEG_FILE())]);
+    await settle();
+    r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lock")));
+    assert.ok(u.revoked.includes(u.made.at(-1).url), "lock revokes");
+    r.paste([fileOf("IMG_3.jpg", JPEG_FILE())]);
+    await settle();
+    r.h.apply({ t: "screen", screen: "pair" });
+    for (const m of u.made) assert.ok(u.revoked.includes(m.url), `${m.url} revoked`);
+  } finally { u.restore(); }
+});

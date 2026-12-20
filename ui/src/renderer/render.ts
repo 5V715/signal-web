@@ -10,7 +10,9 @@ import type {
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { linkify, safeText } from "./text.js";
-import { ATTACH_AGAIN_TEXT, NOT_KEPT_TEXT } from "./texts.js";
+import { ATTACH_AGAIN_TEXT, DRAFT_TEXT, NOT_KEPT_TEXT } from "./texts.js";
+import type { Draft } from "./compose.js";
+import type { Quality } from "./clean.js";
 
 /** Element with a class and optional trusted (static) text. */
 export function el<K extends keyof HTMLElementTagNameMap>(
@@ -247,6 +249,76 @@ export function updateSending(node: HTMLElement, v: SendingView): void {
   }
   const cancel = node.querySelector<HTMLButtonElement>(".send-cancel");
   if (cancel) cancel.disabled = v.total > 0 && v.sent >= v.total;
+}
+
+/** A decorative 20 px paperclip in currentColor (the Attach button carries the name). */
+export function attachIcon(doc: Document = document): SVGElement {
+  const svg = svgEl("svg", {
+    viewBox: "0 0 24 24", width: "20", height: "20", fill: "none", stroke: "currentColor",
+    "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round",
+    "aria-hidden": "true", focusable: "false", "data-icon": "attach",
+  }, doc);
+  svg.appendChild(svgEl("path", {
+    d: "M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9",
+  }, doc));
+  return svg;
+}
+
+export interface DraftHandlers {
+  remove(id: number): void;
+  quality(id: number, q: Quality): void;
+}
+
+/** What a draft is called in its buttons' names: "Photo" for a photo, else its name. */
+export function draftLabel(d: Draft): string {
+  return d.kind.kind === "photo" && d.state !== "blocked" ? DRAFT_TEXT.photo : d.name || DRAFT_TEXT.file;
+}
+
+const QUALITY_LABEL: Readonly<Record<Quality, string>> = Object.freeze({ standard: "Standard", high: "High" });
+
+/**
+ * One draft of the strip above the composer: a thumbnail (photos and decoded unchanged
+ * images; alt="" as the name is in the Remove button) or the name and size, the quality
+ * choice for photos, a fixed note (unchanged, blocked or preparing) and Remove. The name is
+ * the user's own file name, shown as text only. `data-focus` keys let focus survive a re-render.
+ */
+export function renderDraft(d: Draft, h: DraftHandlers, doc: Document = document): HTMLDivElement {
+  const box = el("div", "draft", "", doc);
+  if (d.url !== null) {
+    const img = el("img", "draft-thumb", "", doc);
+    img.setAttribute("alt", "");
+    img.src = d.url;
+    box.appendChild(img);
+  } else {
+    const info = el("div", "draft-info", "", doc);
+    const name = safeText(d.name, doc);
+    name.className = "att-name";
+    name.setAttribute("dir", "auto");
+    info.append(name, el("span", "att-meta", formatSize(d.size), doc));
+    box.appendChild(info);
+  }
+  if (d.state === "cleaning") box.appendChild(el("span", "draft-note muted small", DRAFT_TEXT.preparing, doc));
+  else if (d.state === "blocked") box.appendChild(el("span", "draft-note err", DRAFT_TEXT.blocked, doc));
+  else if (d.kind.kind !== "photo") box.appendChild(el("span", "draft-note muted small", DRAFT_TEXT.unchanged, doc));
+  const actions = el("div", "draft-actions", "", doc);
+  if (d.kind.kind === "photo" && d.state !== "blocked") {
+    const group = el("div", "draft-quality", "", doc);
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", "Photo quality");
+    for (const q of ["standard", "high"] as const) {
+      const b = button(QUALITY_LABEL[q], "secondary small", () => { if (d.quality !== q) h.quality(d.id, q); }, doc);
+      b.setAttribute("aria-pressed", d.quality === q ? "true" : "false");
+      b.setAttribute("data-focus", `${d.id}:${q}`);
+      group.appendChild(b);
+    }
+    actions.appendChild(group);
+  }
+  const remove = button("Remove", "secondary small", () => h.remove(d.id), doc);
+  remove.setAttribute("aria-label", `Remove ${draftLabel(d)}`);
+  remove.setAttribute("data-focus", `${d.id}:remove`);
+  actions.appendChild(remove);
+  box.appendChild(actions);
+  return box;
 }
 
 /**
