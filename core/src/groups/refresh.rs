@@ -64,8 +64,11 @@
 //! `fetched_at` = the server time of the fetch) and the archive title
 //! kept. The timer goes
 //! first so that an interrupted refresh at worst applies it again later.
-//! One commit under the gate makes both durable; after it the conversation
-//! is reported as `ConversationUpdated` (title, timer).
+//! An avatar path that changed (or went) also deletes the group's stored
+//! picture ([`crate::pictures::forget`]). One commit under the gate makes
+//! all of it durable; after it the conversation is reported as
+//! `ConversationUpdated` (title, timer), and `PictureUpdated` if a picture
+//! was deleted.
 //!
 //! A failed credential or fetch stores nothing: the previous state stays.
 //! A `NotMember` answer (403) is stored like any state (no members, no
@@ -441,7 +444,7 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
             .await?;
 
         let gate = self.receiver.commit_gate().lock().await;
-        {
+        let picture_dropped = {
             let _p = self.receiver.persist_lock().lock().await;
             if self.receiver.is_wiped() {
                 return Err(wiped_err());
@@ -460,6 +463,7 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
             let kept = previous
                 .filter(|_| fetched.our_status == MembershipStatus::NotMember)
                 .map(|p| (p.revision, p.server_title.clone(), p.avatar_path.clone()));
+            let previous_avatar = previous.and_then(|p| p.avatar_path.clone());
             drop(current);
             // Marked applied only when it was (the conversation exists);
             // otherwise the next fetch tries again.
@@ -472,15 +476,25 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
                 state.server_title = server_title;
                 state.avatar_path = avatar_path;
             }
+            // A removed or changed avatar drops the stored picture in the
+            // same commit (a new one is fetched when next in view).
+            let picture_dropped = previous_avatar != state.avatar_path
+                && crate::pictures::forget(&self.store, conv_id).await?;
             let record = GroupInfo {
                 title,
                 master_key: *master_key,
                 state: Some(state),
             };
             put_group(&self.store, &record).await?;
-        }
+            picture_dropped
+        };
         self.receiver.commit_held(&gate).await?;
         drop(gate);
+        if picture_dropped {
+            self.env.emit(&Event::PictureUpdated {
+                conv_id: conv_id.to_owned(),
+            });
+        }
 
         // Display only: a failed read skips the event (counted), not the
         // refresh.
