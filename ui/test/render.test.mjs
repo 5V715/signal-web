@@ -3087,3 +3087,46 @@ test("wipe_drops_notes_waiting_for_closed_chats", () => {
     assert.deepEqual([...r.document.querySelectorAll(".note.err")].map((n) => n.textContent), [], how);
   }
 });
+
+test("wipe_while_a_photo_is_cleaned_zero_fills_the_late_output", async () => {
+  const r = draftChat();
+  r.click(r.row("Lena"));
+  let openDecode;
+  const decodeGate = new Promise((res) => { openDecode = res; });
+  const dec = r.codec.decode;
+  r.codec.decode = async (b) => { await decodeGate; return dec(b); };
+  const outputs = [];
+  const enc = r.codec.encode;
+  r.codec.encode = async (...a) => { const out = await enc(...a); outputs.push(out); return out; };
+  const jpeg = JPEG_FILE();
+  r.paste([fileOf("IMG_1.jpg", jpeg)]);
+  await settle();
+  assert.equal(outputs.length, 0, "still cleaning");
+  r.h.apply({ t: "wipe" });
+  assert.ok(zeroed(jpeg), "the photo's original at once");
+  openDecode();
+  await settle();
+  assert.ok(outputs.length >= 1, "the encoder ran after the wipe");
+  for (const out of outputs) assert.ok(zeroed(out), "the late cleaned output is zero-filled");
+  assert.equal(r.draftEls().length, 0);
+});
+
+test("wipe_while_a_file_is_read_zero_fills_the_late_bytes", async () => {
+  const r = draftChat();
+  r.click(r.row("Lena"));
+  let openRead;
+  const readGate = new Promise((res) => { openRead = res; });
+  const late = ZIP_FILE();
+  let reads = 0;
+  const slow = { name: "late.zip", size: late.byteLength, type: "", arrayBuffer: async () => { reads++; await readGate; return late; } };
+  const next = ZIP_FILE();
+  r.paste([slow, fileOf("next.zip", next)]);
+  await settle();
+  assert.equal(reads, 1, "the read is in flight");
+  r.h.apply({ t: "wipe" });
+  openRead();
+  await settle();
+  assert.ok(zeroed(late), "bytes of a read that finished after the wipe are zero-filled");
+  assert.ok(!zeroed(next) || next.byteLength === 0, "the next file was never read (nothing to wipe)");
+  assert.equal(r.draftEls().length, 0);
+});
