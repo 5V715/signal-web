@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Composing attachments (pure, no DOM): the send queue. Task 5 adds the drafts.
+// Composing attachments (pure, no DOM): the drafts and the send queue.
+//
+// Drafts holds the files picked, pasted or dropped into a chat until Send. Photos are
+// cleaned (re-encoded without metadata) as they are added; the original stays in memory
+// only so another quality can be chosen. Every buffer it drops is zero-filled and every
+// preview URL revoked: on remove, take (URLs only: the bytes are handed over), chat
+// switch and lock. Nothing is ever written anywhere but memory.
 //
 // SendQueue is globally serial: at most one attachment send runs across all
 // conversations, the rest wait in one FIFO in enqueue order (the shell refuses a second
@@ -8,9 +14,11 @@
 // Every copy it drops, and every queued buffer on clearAll, is zero-filled.
 
 import {
+  MAX_DIMENSION, MAX_FILE_NAME_BYTES, MAX_SEND_ATTACHMENT_BYTES,
   isSendBuffer, isSendCaption, isSendDimension, isSendFileName, type AttachmentSendError, type RendererAction,
 } from "../protocol.js";
-import { ATTACH_AGAIN_TEXT, sendErrorText } from "./texts.js";
+import { classify, cleanPhoto, type Codec, type Kind, type Quality } from "./clean.js";
+import { ATTACH_AGAIN_TEXT, DRAFT_TEXT, sendErrorText } from "./texts.js";
 
 /** Largest file whose bytes are copied for Retry (R2): 32 MiB. */
 export const RETRY_COPY_MAX = 32 * 1024 * 1024;
@@ -291,5 +299,323 @@ export class SendQueue {
         this.run = null;
       }
     }
+  }
+}
+
+// ---- drafts --------------------------------------------------------------------------
+
+/** At most this many drafts at a time (R4). */
+export const MAX_DRAFTS = 10;
+
+/** A file to add: its name and size (as the browser reports them) and its bytes on demand. */
+export interface DraftFile {
+  name: string;
+  size: number;
+  read(): Promise<ArrayBuffer>;
+}
+
+/** Object URLs for previews (URL.createObjectURL/revokeObjectURL in the renderer; fakes in tests). */
+export interface DraftUrls {
+  create(b: Blob): string;
+  revoke(u: string): void;
+}
+
+export interface Draft {
+  id: number;
+  /** The file's name as given (untrusted; shown as text only). */
+  name: string;
+  size: number;
+  kind: Kind;
+  quality: Quality;
+  /** The cleaned output for photos, the original for others; null while cleaning or blocked. */
+  bytes: ArrayBuffer | null;
+  /** Preview URL: photos, and unchanged images that decoded. */
+  url: string | null;
+  w: number;
+  h: number;
+  state: "cleaning" | "ready" | "blocked";
+}
+
+interface DraftEntry {
+  convId: string;
+  draft: Draft;
+  /** A photo's original, kept for setQuality (null for others and once blocked). */
+  original: ArrayBuffer | null;
+  /** Bumped by setQuality: a cleaning run whose generation is stale throws its result away. */
+  gen: number;
+}
+
+/** The image type of an unchanged image's preview blob, from its magic bytes. */
+function unchangedType(b: Uint8Array): string {
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return "image/gif";
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46) return "image/webp";
+  return "";
+}
+
+/** A decoded size as the send rules allow: an integer clamped to 0..MAX_DIMENSION (0 when not a number). */
+function dimension(n: number): number {
+  return Number.isFinite(n) && n > 0 ? Math.min(MAX_DIMENSION, Math.floor(n)) : 0;
+}
+
+/** `name` cut to at most MAX_FILE_NAME_BYTES UTF-8 bytes on a code point; null when empty. */
+export function sendFileName(name: string): string | null {
+  let bytes = 0;
+  let out = "";
+  for (const ch of name) {
+    const cp = ch.codePointAt(0)!;
+    // A lone surrogate encodes as U+FFFD (3 bytes), as TextEncoder and the core count it.
+    const n = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    if (bytes + n > MAX_FILE_NAME_BYTES) break;
+    bytes += n;
+    out += ch;
+  }
+  return out.length > 0 && isSendFileName(out) ? out : null;
+}
+
+export class Drafts {
+  private readonly codec: Codec;
+  private readonly urls: DraftUrls;
+  private readonly onChange: (convId: string) => void;
+  /** In order of adding, across conversations. */
+  private entries: DraftEntry[] = [];
+  private nextId = 1;
+  /** Files are read and cleaned one at a time (memory), in the order they were added. */
+  private work: Promise<void> = Promise.resolve();
+
+  /** `onChange(convId)`: a draft of `convId` changed after an await (cleaned, blocked, dropped). */
+  constructor(codec: Codec, urls: DraftUrls, onChange: (convId: string) => void = () => {}) {
+    this.codec = codec;
+    this.urls = urls;
+    this.onChange = onChange;
+  }
+
+  /**
+   * Add `files` to `convId` as drafts. The whole batch is refused (nothing read) when it
+   * would make more than MAX_DRAFTS (R4), when a file is over MAX_SEND_ATTACHMENT_BYTES, or
+   * when one is empty (R7), checked in that order. Resolves once every file of the batch is
+   * read and cleaned, to the refusal text or null. A file whose bytes turn out empty, too
+   * large or unreadable is dropped (zero-filled) and its text returned.
+   */
+  async add(convId: string, files: DraftFile[]): Promise<string | null> {
+    if (this.list(convId).length + files.length > MAX_DRAFTS) return DRAFT_TEXT.tooMany;
+    if (files.some((f) => !(f.size <= MAX_SEND_ATTACHMENT_BYTES))) return DRAFT_TEXT.tooLarge;
+    if (files.some((f) => !(f.size > 0))) return DRAFT_TEXT.empty;
+    if (files.length === 0) return null;
+    const batch = files.map((f): [DraftEntry, DraftFile] => [{
+      convId, original: null, gen: 0,
+      draft: {
+        id: this.nextId++, name: String(f.name), size: f.size, kind: { kind: "file" }, quality: "standard",
+        bytes: null, url: null, w: 0, h: 0, state: "cleaning",
+      },
+    }, f]);
+    for (const [e] of batch) this.entries.push(e);
+    let refusal: string | null = null;
+    const run = this.work.then(async () => {
+      for (const [e, f] of batch) {
+        const text = await this.prepare(e, f);
+        refusal ??= text;
+      }
+    });
+    this.work = run.catch(() => {});
+    await run;
+    return refusal;
+  }
+
+  /** Remove draft `id`: its URL is revoked, its bytes and original zero-filled. */
+  remove(id: number): void {
+    const e = this.entries.find((x) => x.draft.id === id);
+    if (!e) return;
+    this.entries = this.entries.filter((x) => x !== e);
+    this.drop(e);
+  }
+
+  /** Choose photo draft `id`'s quality: it is cleaned again from the original. */
+  async setQuality(id: number, q: Quality): Promise<void> {
+    const e = this.entries.find((x) => x.draft.id === id);
+    if (!e || e.original === null || e.draft.quality === q) return;
+    const d = e.draft;
+    const k = d.kind;
+    if (k.kind !== "photo") return;
+    const alpha = k.alpha;
+    d.quality = q;
+    d.state = "cleaning";
+    this.dropPreview(e);
+    const gen = ++e.gen;
+    const run = this.work.then(() => this.clean(e, gen, alpha));
+    this.work = run.catch(() => {});
+    await run;
+  }
+
+  /** The drafts of `convId`, in order (copies; `bytes` is the live buffer). */
+  list(convId: string): Draft[] {
+    return this.entries.filter((e) => e.convId === convId).map((e) => ({ ...e.draft }));
+  }
+
+  /** Drop every draft of `convId` (chat switch). */
+  clear(convId: string): void {
+    const gone = this.entries.filter((e) => e.convId === convId);
+    this.entries = this.entries.filter((e) => e.convId !== convId);
+    for (const e of gone) this.drop(e);
+  }
+
+  /** Drop every draft (lock, pair screen). */
+  clearAll(): void {
+    const gone = this.entries;
+    this.entries = [];
+    for (const e of gone) this.drop(e);
+  }
+
+  /**
+   * Hand the ready drafts of `convId` over, in order, the caption on the last (R3). Their
+   * URLs are revoked and they leave the list; the bytes go to the caller unwiped. Nothing
+   * is taken while a draft is still cleaning, or when `caption` is too long. Blocked
+   * drafts are never taken: they stay until removed. A blank caption is none.
+   */
+  take(convId: string, caption: string | null): Outgoing[] {
+    const mine = this.entries.filter((e) => e.convId === convId);
+    if (mine.some((e) => e.draft.state === "cleaning")) return [];
+    const cap = caption === null || caption.trim() === "" ? null : caption;
+    if (!isSendCaption(cap)) return [];
+    const ready = mine.filter((e) => e.draft.state === "ready" && e.draft.bytes !== null);
+    if (ready.length === 0) return [];
+    this.entries = this.entries.filter((e) => !ready.includes(e));
+    return ready.map((e, i): Outgoing => {
+      const d = e.draft;
+      const bytes = d.bytes!;
+      d.bytes = null;
+      this.dropPreview(e);
+      wipe(e.original);
+      e.original = null;
+      const image = d.kind.kind !== "file";
+      return {
+        bytes,
+        fileName: image ? null : sendFileName(d.name),
+        w: d.w, h: d.h,
+        caption: i === ready.length - 1 ? cap : null,
+        label: d.kind.kind === "photo" ? DRAFT_TEXT.photo : d.name || DRAFT_TEXT.file,
+        size: bytes.byteLength,
+      };
+    });
+  }
+
+  private live(e: DraftEntry): boolean {
+    return this.entries.includes(e);
+  }
+
+  /** Read and prepare one draft. Returns a refusal text, or null. */
+  private async prepare(e: DraftEntry, f: DraftFile): Promise<string | null> {
+    if (!this.live(e)) return null;
+    let bytes: ArrayBuffer;
+    try {
+      bytes = await f.read();
+    } catch {
+      return this.refuse(e, null, DRAFT_TEXT.unreadable);
+    }
+    if (!(bytes instanceof ArrayBuffer)) return this.refuse(e, null, DRAFT_TEXT.unreadable);
+    if (bytes.byteLength === 0) return this.refuse(e, bytes, DRAFT_TEXT.empty);
+    if (bytes.byteLength > MAX_SEND_ATTACHMENT_BYTES) return this.refuse(e, bytes, DRAFT_TEXT.tooLarge);
+    if (!isSendBuffer(bytes)) return this.refuse(e, bytes, DRAFT_TEXT.unreadable);
+    if (!this.live(e)) {
+      wipe(bytes);
+      return null;
+    }
+    const d = e.draft;
+    d.size = bytes.byteLength;
+    const kind = classify(new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 65536)));
+    d.kind = kind;
+    if (kind.kind === "photo") {
+      e.original = bytes;
+      await this.clean(e, e.gen, kind.alpha);
+      return null;
+    }
+    d.bytes = bytes;
+    if (kind.kind === "unchanged" && kind.image) await this.preview(e, bytes);
+    if (this.live(e)) {
+      d.state = "ready";
+      this.onChange(e.convId);
+    }
+    return null;
+  }
+
+  private refuse(e: DraftEntry, bytes: ArrayBuffer | null, text: string): string {
+    wipe(bytes);
+    if (this.live(e)) {
+      this.entries = this.entries.filter((x) => x !== e);
+      this.onChange(e.convId);
+    }
+    return text;
+  }
+
+  /** Clean photo draft `e` from a copy of its original (cleanPhoto wipes its input). */
+  private async clean(e: DraftEntry, gen: number, alpha: boolean): Promise<void> {
+    if (!this.live(e) || e.gen !== gen || e.original === null) return;
+    const r = await cleanPhoto(e.original.slice(0), alpha, e.draft.quality, this.codec);
+    if (!this.live(e) || e.gen !== gen) {
+      // Removed, cleared or re-cleaned meanwhile: this result is nobody's.
+      if (r.ok) wipe(r.bytes);
+      return;
+    }
+    const d = e.draft;
+    if (!r.ok) {
+      // C2: blocked, never sent unchanged. No other quality can help: the original goes.
+      wipe(e.original);
+      e.original = null;
+      d.state = "blocked";
+    } else {
+      d.bytes = r.bytes;
+      d.w = dimension(r.w);
+      d.h = dimension(r.h);
+      d.url = this.urls.create(new Blob([r.bytes], { type: alpha ? "image/png" : "image/jpeg" }));
+      d.state = "ready";
+    }
+    this.onChange(e.convId);
+  }
+
+  /**
+   * Size and preview of an unchanged image, from a copy (zero-filled after). An image that
+   * does not decode is still sent, with size 0x0 and no preview.
+   */
+  private async preview(e: DraftEntry, bytes: ArrayBuffer): Promise<void> {
+    const copy = bytes.slice(0);
+    let img: Awaited<ReturnType<Codec["decode"]>> = null;
+    try {
+      img = await this.codec.decode(copy);
+    } catch {
+      img = null;
+    } finally {
+      wipe(copy);
+    }
+    if (img === null) return;
+    try {
+      if (!this.live(e)) return;
+      const d = e.draft;
+      d.w = dimension(img.w);
+      d.h = dimension(img.h);
+      d.url = this.urls.create(new Blob([bytes], { type: unchangedType(new Uint8Array(bytes, 0, Math.min(4, bytes.byteLength))) }));
+    } finally {
+      try { img.close(); } catch { /* best effort */ }
+    }
+  }
+
+  private dropPreview(e: DraftEntry): void {
+    const d = e.draft;
+    if (d.url !== null) this.urls.revoke(d.url);
+    d.url = null;
+    if (d.kind.kind === "photo") {
+      // A photo's output is re-made from the original; others' bytes are the original.
+      wipe(d.bytes);
+      d.bytes = null;
+    }
+  }
+
+  private drop(e: DraftEntry): void {
+    const d = e.draft;
+    if (d.url !== null) this.urls.revoke(d.url);
+    d.url = null;
+    wipe(d.bytes);
+    d.bytes = null;
+    wipe(e.original);
+    e.original = null;
   }
 }

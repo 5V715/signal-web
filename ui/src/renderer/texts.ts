@@ -2,7 +2,8 @@
 // Fixed user-visible texts shared by the DOM builders (render.ts) and the pure modules
 // (compose.ts), so the pure ones need no DOM code. Every text here is static English.
 
-import type { AttachmentSendError, NotKept, SendState } from "../protocol.js";
+import { MAX_SEND_ATTACHMENT_BYTES, type AttachmentSendError, type NotKept, type SendState } from "../protocol.js";
+import { formatSize } from "../bytes.js";
 
 /** What a group chat shows in place of the composer, per sendState (constraint C3). */
 export const SEND_STATE_TEXT: Readonly<Record<Exclude<SendState, "ok">, string>> = Object.freeze({
@@ -35,3 +36,19 @@ export function sendErrorText(code: AttachmentSendError): string {
     default: return "Couldn't send. Try again.";
   }
 }
+
+/** Fixed texts of the draft strip and its refusals (R4, R7, C2, unchanged files). */
+export const DRAFT_TEXT = Object.freeze({
+  tooMany: "At most 10 files at a time.",
+  /** R7: the limit in the app's formatSize ("Files up to 102.2 MB can be sent."). */
+  tooLarge: `Files up to ${formatSize(MAX_SEND_ATTACHMENT_BYTES)} can be sent.`,
+  empty: "This file is empty.",
+  unreadable: "This file can't be read.",
+  captionTooLong: "Caption too long.",
+  unchanged: "Sent unchanged. Files can contain hidden details, like location.",
+  /** C2: a still image the browser cannot decode is blocked, never sent unchanged. */
+  blocked: "This photo format can't be cleaned. Save it as JPEG and try again.",
+  preparing: "Preparing…",
+  photo: "Photo",
+  file: "File",
+});

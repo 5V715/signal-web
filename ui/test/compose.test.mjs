@@ -374,3 +374,257 @@ test("compose_does_not_import_the_dom_builders", async () => {
   assert.equal(X.NOT_KEPT_TEXT.full, "Not kept on this device (storage full). Available for about 45 days.");
   assert.equal(X.ATTACH_AGAIN_TEXT, "Not sent. Attach the file again to resend.");
 });
+
+// ---- Drafts (Task 5) ----------------------------------------------------------------
+const ascii = (s) => [...s].map((c) => c.charCodeAt(0));
+/** A minimal JPEG the metadata check accepts: SOI, APP0 JFIF, SOS, `pad` bytes, EOI. */
+const cleanJpeg = (pad = 16) =>
+  new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 7, ...ascii("JFIF\0"), 0xff, 0xda, 0, 2, ...new Array(pad).fill(7), 0xff, 0xd9]).buffer;
+const JPEG_IN = () => new Uint8Array([0xff, 0xd8, 0xff, 0xe1, 1, 2, 3, 4, 5, 6]).buffer;
+const HEIC_IN = () => new Uint8Array([0, 0, 0, 24, ...ascii("ftypheic"), 0, 0, 0, 0, ...ascii("mif1heic")]).buffer;
+const GIF_IN = () => new Uint8Array([...ascii("GIF89a"), 1, 0, 1, 0, 0, 0, 0]).buffer;
+const ZIP_IN = () => new Uint8Array([0x50, 0x4b, 0x03, 0x04, 9, 9, 9, 9]).buffer;
+
+/** A file for Drafts.add whose read() returns `b` (kept so a test can check it is wiped). */
+const file = (name, b, size = b.byteLength) => {
+  const f = { name, size, reads: 0, buf: b, async read() { f.reads++; return b; } };
+  return f;
+};
+
+/** A fake codec: decode gives `dims` (or null), encode a clean JPEG/PNG; calls are recorded. */
+function codec({ dims = { w: 6000, h: 4000 }, decodeNull = false, gate = null } = {}) {
+  const calls = { decode: [], encode: [], closed: 0 };
+  return {
+    calls,
+    async decode(bytes) {
+      calls.decode.push(new Uint8Array(bytes).slice());
+      if (gate) await gate.promise;
+      if (decodeNull) return null;
+      return { ...dims, close() { calls.closed++; } };
+    },
+    async encode(_img, w, h, type, q) {
+      calls.encode.push({ w, h, type, q });
+      return cleanJpeg();
+    },
+  };
+}
+
+/** Fake object URLs: `made` (url, blob) and `revoked`. */
+function urls() {
+  const made = [];
+  const revoked = [];
+  let n = 0;
+  return { made, revoked, create(blob) { const u = `blob:t/${++n}`; made.push({ url: u, blob }); return u; }, revoke(u) { revoked.push(u); } };
+}
+
+function gate() {
+  let open;
+  const promise = new Promise((r) => { open = r; });
+  return { promise, open };
+}
+
+const drafts = (c = codec(), u = urls()) => ({ d: new C.Drafts(c, u), c, u });
+
+test("drafts_refusals_in_order", async () => {
+  const MAX = (await import("../build/protocol.js")).MAX_SEND_ATTACHMENT_BYTES;
+  const { d } = drafts();
+  const eleven = Array.from({ length: 11 }, (_, i) => file(`f${i}.zip`, ZIP_IN()));
+  assert.equal(await d.add("aci:1", eleven), "At most 10 files at a time.");
+  assert.equal(d.list("aci:1").length, 0, "adds none");
+  assert.equal(eleven.some((f) => f.reads > 0), false, "reads none");
+  assert.equal(X.DRAFT_TEXT.tooMany, "At most 10 files at a time.");
+  // Count is checked first, then size, then empty.
+  const big = file("big.bin", ZIP_IN(), MAX + 1);
+  const empty = file("e.txt", new ArrayBuffer(0));
+  assert.equal(await d.add("aci:1", [empty, big]), "Files up to 102.2 MB can be sent.");
+  assert.equal(d.list("aci:1").length, 0);
+  assert.equal(await d.add("aci:1", [empty]), "This file is empty.");
+  assert.equal(await d.add("aci:1", [file("ok.zip", ZIP_IN(), MAX)]), null, "exactly the cap is fine");
+  // Existing drafts count towards the ten.
+  assert.equal(await d.add("aci:1", Array.from({ length: 10 }, () => file("x.zip", ZIP_IN()))), "At most 10 files at a time.");
+  assert.equal(await d.add("aci:1", Array.from({ length: 9 }, () => file("x.zip", ZIP_IN()))), null);
+  assert.equal(d.list("aci:1").length, 10);
+});
+
+test("drafts_bytes_shorter_or_longer_than_declared_are_refused_and_wiped", async () => {
+  const MAX = (await import("../build/protocol.js")).MAX_SEND_ATTACHMENT_BYTES;
+  const { d } = drafts();
+  const lying = file("a.zip", new ArrayBuffer(0), 5);
+  assert.equal(await d.add("aci:1", [lying]), "This file is empty.");
+  const unreadable = { name: "u.zip", size: 3, async read() { throw new Error("gone"); } };
+  assert.equal(await d.add("aci:1", [unreadable]), "This file can't be read.");
+  assert.equal(d.list("aci:1").length, 0);
+  // A buffer over the cap despite a small declared size is refused and zero-filled.
+  const fake = file("o.zip", new ArrayBuffer(MAX + 1), 4);
+  new Uint8Array(fake.buf).fill(5, 0, 64);
+  assert.equal(await d.add("aci:1", [fake]), "Files up to 102.2 MB can be sent.");
+  assert.ok(allZero(fake.buf.slice(0, 64)), "wiped");
+  assert.equal(d.list("aci:1").length, 0);
+});
+
+test("drafts_photo_is_cleaned_and_set_quality_recleans_from_the_original", async () => {
+  const { d, c, u } = drafts();
+  const f = file("IMG_1.jpg", JPEG_IN());
+  assert.equal(await d.add("aci:1", [f]), null);
+  const [p] = d.list("aci:1");
+  assert.equal(p.kind.kind, "photo");
+  assert.equal(p.state, "ready");
+  assert.equal(p.quality, "standard");
+  assert.deepEqual(c.calls.encode.at(-1), { w: 1600, h: 1066, type: "image/jpeg", q: 0.7 });
+  assert.deepEqual([p.w, p.h], [1600, 1066]);
+  assert.deepEqual(new Uint8Array(p.bytes), new Uint8Array(cleanJpeg()), "bytes are the cleaned output");
+  assert.equal(p.url, u.made[0].url);
+  assert.equal(u.made[0].blob.type, "image/jpeg");
+  assert.ok(!allZero(f.buf), "the original is kept for re-cleaning");
+  assert.deepEqual(c.calls.decode[0], new Uint8Array(JPEG_IN()), "cleanPhoto got a copy of the original");
+  const cleaned = p.bytes;
+  await d.setQuality(p.id, "high");
+  const [q] = d.list("aci:1");
+  assert.equal(q.quality, "high");
+  assert.equal(q.state, "ready");
+  assert.deepEqual(c.calls.encode.at(-1), { w: 4096, h: 2730, type: "image/jpeg", q: 0.75 });
+  assert.deepEqual(c.calls.decode[1], new Uint8Array(JPEG_IN()), "re-cleaned from the full original");
+  assert.ok(allZero(cleaned), "the previous output is zero-filled");
+  assert.deepEqual(u.revoked, [u.made[0].url], "the previous preview URL is revoked");
+  assert.equal(q.url, u.made[1].url);
+  // A file draft has no quality to set.
+  await d.add("aci:1", [file("a.zip", ZIP_IN())]);
+  const fileDraft = d.list("aci:1")[1];
+  await d.setQuality(fileDraft.id, "high");
+  assert.equal(d.list("aci:1")[1].quality, "standard");
+});
+
+test("drafts_blocked_heic_is_never_taken", async () => {
+  const { d, u } = drafts(codec({ decodeNull: true }));
+  const heic = file("IMG.HEIC", HEIC_IN());
+  await d.add("aci:1", [heic, file("a.zip", ZIP_IN())]);
+  const [h, z] = d.list("aci:1");
+  assert.equal(h.state, "blocked");
+  assert.equal(h.bytes, null);
+  assert.equal(h.url, null);
+  assert.ok(allZero(heic.buf), "a blocked photo's original is zero-filled");
+  assert.equal(z.state, "ready");
+  const out = d.take("aci:1", null);
+  assert.deepEqual(out.map((o) => o.fileName), ["a.zip"]);
+  assert.deepEqual(d.list("aci:1").map((x) => x.id), [h.id], "the blocked draft stays until removed");
+  assert.deepEqual(d.take("aci:1", "hi"), [], "a blocked draft alone is never taken");
+  d.remove(h.id);
+  assert.equal(d.list("aci:1").length, 0);
+  assert.equal(u.made.length, 0);
+});
+
+test("drafts_take_keeps_order_caption_on_last_and_revokes_urls", async () => {
+  // Review Focus 1: the preview's object URL is revoked once the photo is taken.
+  const { d, u } = drafts(codec({ dims: { w: 640, h: 480 } }));
+  await d.add("aci:1", [file("IMG_2.jpg", JPEG_IN()), file("anim.gif", GIF_IN()), file("report.zip", ZIP_IN())]);
+  const before = d.list("aci:1");
+  assert.equal(u.made.length, 2, "photo and decoded GIF have previews");
+  assert.equal(u.made[1].blob.type, "image/gif");
+  const out = d.take("aci:1", "look at these");
+  assert.deepEqual(out.map((o) => [o.fileName, o.label, o.caption, o.w, o.h]), [
+    [null, "Photo", null, 640, 480],
+    [null, "anim.gif", null, 640, 480],
+    ["report.zip", "report.zip", "look at these", 0, 0],
+  ]);
+  assert.equal(out[0].bytes, before[0].bytes, "the cleaned buffer is handed over, not copied");
+  assert.equal(out[2].bytes, before[2].bytes);
+  assert.equal(out[2].size, 8);
+  assert.ok(!allZero(out[0].bytes), "taken bytes are not wiped");
+  assert.deepEqual(u.revoked.sort(), u.made.map((m) => m.url).sort(), "every taken draft's URL is revoked");
+  assert.equal(d.list("aci:1").length, 0, "the list is empty");
+  // A blank caption is no caption.
+  await d.add("aci:1", [file("b.zip", ZIP_IN())]);
+  assert.equal(d.take("aci:1", "  \n")[0].caption, null);
+  assert.deepEqual(d.take("aci:1", "x"), [], "nothing left to take");
+});
+
+test("drafts_take_refuses_a_caption_over_the_limit_and_takes_nothing", async () => {
+  const { d } = drafts();
+  await d.add("aci:1", [file("a.zip", ZIP_IN())]);
+  assert.deepEqual(d.take("aci:1", "x".repeat(64 * 1024 + 1)), []);
+  assert.equal(d.list("aci:1").length, 1, "nothing taken");
+  assert.equal(d.take("aci:1", "x".repeat(64 * 1024)).at(-1).caption.length, 64 * 1024);
+  assert.equal(X.DRAFT_TEXT.captionTooLong, "Caption too long.");
+});
+
+test("drafts_unchanged_image_gets_decoded_size_or_zero", async () => {
+  const c = codec({ dims: { w: 70000, h: 10 } });
+  const { d, u } = drafts(c);
+  const g = file("a.gif", GIF_IN());
+  await d.add("aci:1", [g]);
+  const [x] = d.list("aci:1");
+  assert.deepEqual([x.kind.kind, x.state, x.w, x.h], ["unchanged", "ready", 65535, 10], "clamped to the dimension rule");
+  assert.equal(c.calls.closed, 1, "the decoded image is closed");
+  assert.equal(x.bytes, g.buf, "an unchanged file keeps its original bytes");
+  assert.ok(!allZero(g.buf), "decoding used a copy");
+  assert.equal(u.made.length, 1);
+  const bad = drafts(codec({ decodeNull: true }));
+  await bad.d.add("aci:1", [file("b.gif", GIF_IN())]);
+  const [y] = bad.d.list("aci:1");
+  assert.deepEqual([y.state, y.w, y.h, y.url], ["ready", 0, 0, null], "undecodable animation: sent, no preview");
+  assert.equal(bad.u.made.length, 0);
+  assert.equal(bad.d.take("aci:1", null).length, 1);
+});
+
+test("drafts_file_names_are_truncated_to_255_utf8_bytes_on_a_code_point", async () => {
+  const P = await import("../build/protocol.js");
+  const { d } = drafts();
+  const long = "€".repeat(84) + "😀" + "a.zip"; // 252 + 4 + 5 bytes
+  await d.add("aci:1", [file(long, ZIP_IN()), file("", ZIP_IN())]);
+  const [a, b] = d.take("aci:1", null);
+  assert.ok(P.isSendFileName(a.fileName));
+  assert.equal(a.fileName, "€".repeat(84), "the emoji does not fit and is not split");
+  assert.equal(a.label, long, "the label is the full name");
+  assert.equal(b.fileName, null, "an empty name is sent as none");
+  assert.equal(b.label, "File");
+});
+
+test("drafts_take_while_cleaning_returns_nothing", async () => {
+  const g = gate();
+  const { d } = drafts(codec({ gate: g }));
+  await d.add("aci:1", [file("a.zip", ZIP_IN())]);
+  const pending = d.add("aci:1", [file("IMG.jpg", JPEG_IN())]);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(d.list("aci:1").map((x) => x.state), ["ready", "cleaning"]);
+  assert.deepEqual(d.take("aci:1", "hi"), []);
+  assert.equal(d.list("aci:1").length, 2, "nothing taken");
+  g.open();
+  await pending;
+  assert.equal(d.take("aci:1", null).length, 2);
+});
+
+test("drafts_removed_or_cleared_while_cleaning_wipe_the_late_result", async () => {
+  const g = gate();
+  const c = codec({ gate: g });
+  const { d, u } = drafts(c);
+  const f = file("IMG.jpg", JPEG_IN());
+  const pending = d.add("aci:1", [f]);
+  await new Promise((r) => setImmediate(r));
+  d.clear("aci:1");
+  g.open();
+  await pending;
+  assert.equal(d.list("aci:1").length, 0, "not added back");
+  assert.equal(u.made.length, 0, "no URL for a dropped draft");
+  assert.ok(allZero(f.buf), "the original is zero-filled");
+});
+
+test("drafts_clear_revokes_every_url_and_zero_fills_every_buffer", async () => {
+  // Review Focus 2: drafts and their originals are wiped on chat switch and lock.
+  for (const how of ["clear", "clearAll", "remove"]) {
+    const { d, u } = drafts(codec({ dims: { w: 100, h: 100 } }));
+    const files = [file("IMG.jpg", JPEG_IN()), file("a.gif", GIF_IN()), file("a.zip", ZIP_IN())];
+    await d.add("aci:1", files);
+    const other = file("b.zip", ZIP_IN());
+    await d.add("aci:2", [other]);
+    const held = d.list("aci:1").map((x) => x.bytes);
+    if (how === "clear") d.clear("aci:1");
+    else if (how === "clearAll") d.clearAll();
+    else for (const x of d.list("aci:1")) d.remove(x.id);
+    assert.equal(d.list("aci:1").length, 0, how);
+    assert.deepEqual(u.revoked.sort(), u.made.map((m) => m.url).sort(), `${how}: every URL revoked`);
+    for (const b of held) assert.ok(allZero(b), `${how}: draft bytes zero-filled`);
+    for (const f of files) assert.ok(allZero(f.buf), `${how}: originals zero-filled`);
+    assert.equal(allZero(other.buf), how === "clearAll", `${how}: other conversation`);
+    assert.equal(d.list("aci:2").length, how === "clearAll" ? 0 : 1);
+  }
+});
