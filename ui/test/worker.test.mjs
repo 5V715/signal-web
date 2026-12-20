@@ -1559,3 +1559,58 @@ test("late_picture_results_after_lock_dropped", async () => {
   assert.equal(core.calls.length, calls);
   assert.equal(out.length, n);
 });
+
+test("a_stale_picture_answer_never_overtakes_a_newer_one", async () => {
+  const { core, out, h } = await boot();
+  const pending = [];
+  core.client.getPictures = (ids) => new Promise((res) => pending.push({ ids, res }));
+  const p = h({ t: "pictures", ids: ["aci:1", "aci:2"] }); // older request
+  core.emit({ type: "pictureUpdated", convId: "aci:1" }); // newer, for aci:1 only
+  await tick();
+  assert.equal(pending.length, 2);
+  const n = out.length;
+  const fresh = Uint8Array.from([0xff, 0xd8, 2]);
+  pending[1].res([{ convId: "aci:1", bytes: fresh }]);
+  await tick();
+  assert.deepEqual([...new Uint8Array(out.at(-1).bytes)], [0xff, 0xd8, 2]);
+  const stale = Uint8Array.from([0xff, 0xd8, 1]);
+  const other = Uint8Array.from([0x89, 0x50]);
+  pending[0].res([{ convId: "aci:1", bytes: stale }, { convId: "aci:2", bytes: other }]);
+  await p;
+  const posted = out.slice(n).map((e) => [e.convId, [...new Uint8Array(e.bytes)]]);
+  assert.deepEqual(posted, [["aci:1", [0xff, 0xd8, 2]], ["aci:2", [0x89, 0x50]]],
+    "the older answer for aci:1 is dropped; aci:2 (not asked again) still crosses");
+  assert.ok(stale.every((x) => x === 0), "the stale copy is zero-filled");
+
+  // The older answer resolving first still posts, and the newer one follows.
+  pending.length = 0;
+  const q = h({ t: "pictures", ids: ["aci:1"] });
+  core.emit({ type: "pictureUpdated", convId: "aci:1" });
+  await tick();
+  const m = out.length;
+  pending[0].res([{ convId: "aci:1", bytes: Uint8Array.from([0xff, 0xd8, 3]) }]);
+  await q;
+  pending[1].res([{ convId: "aci:1", bytes: null }]);
+  await tick();
+  assert.equal(out.length, m + 1, "the older answer lost the race: dropped");
+  assert.deepEqual(out.at(-1), { t: "picture", convId: "aci:1", bytes: null });
+});
+
+test("picture_updated_posts_null_for_a_refused_entry", async () => {
+  const { core, out } = await boot();
+  const big = new Uint8Array(524_289).fill(1);
+  for (const bytes of [big, new Uint8Array(0), [1, 2], "x"]) {
+    core.client.getPictures = async () => [{ convId: "aci:1", bytes }];
+    const n = out.length;
+    core.emit({ type: "pictureUpdated", convId: "aci:1" });
+    await tick();
+    assert.deepEqual(out.slice(n), [{ t: "picture", convId: "aci:1", bytes: null }], String(bytes.length));
+  }
+  assert.ok(big.every((x) => x === 0), "the refused copy is zero-filled");
+  // The first answer to a request still leaves a refused entry out.
+  const { core: c2, out: o2, h } = await boot();
+  c2.client.getPictures = async () => [{ convId: "aci:1", bytes: new Uint8Array(0) }];
+  const n = o2.length;
+  await h({ t: "pictures", ids: ["aci:1"] });
+  assert.equal(o2.length, n);
+});

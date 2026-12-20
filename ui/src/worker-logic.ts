@@ -319,6 +319,13 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    */
   const progressAt = new Map<string, number>();
 
+  /**
+   * Per conversation, the getPictures call whose answer may still post (the latest asked):
+   * an older answer resolving later never overtakes a newer one. Cleared with the generation.
+   */
+  const pictureLatest = new Map<string, number>();
+  let pictureSeq = 0;
+
   let client: CoreClient | null = null;
   /** The client between `pair()` and "active": the one a code decision goes to. */
   let pairing: CoreClient | null = null;
@@ -328,6 +335,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   /** A new generation: everything of the old session's sends is forgotten. Returns it. */
   const bumpGeneration = (): number => {
     progressAt.clear();
+    pictureLatest.clear();
     return ++generation;
   };
   // Generation whose client is linking (null: none). A link abandoned by
@@ -534,17 +542,29 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    * length (transferred); the core's copies are zero-filled. Only answers naming an asked id,
    * once each, in generation `gen`. `withNull`: also post the ids without a picture (a
    * removed one); the first answer to a request leaves them out (the initial shows already).
+   * A refused entry (malformed, oversize) of an asked id posts null with `withNull`, so a
+   * changed picture never stays shown. Only the latest call for an id may post for it.
    * A rejection posts nothing (fixed text only, and the initial stays).
    */
   async function postPictures(c: CoreClient, gen: number, ids: string[], withNull: boolean): Promise<void> {
+    const seq = ++pictureSeq;
+    for (const id of ids) pictureLatest.set(id, seq);
     let raw: unknown;
     try {
       raw = await c.getPictures(ids);
     } catch {
-      return;
+      raw = null;
     }
-    if (!Array.isArray(raw)) return;
     const wanted = new Set(ids);
+    try {
+      if (Array.isArray(raw)) postPictureAnswer(raw, gen, seq, wanted, withNull);
+    } finally {
+      // Answered (or not): this call no longer holds its ids.
+      for (const id of ids) if (pictureLatest.get(id) === seq) pictureLatest.delete(id);
+    }
+  }
+
+  function postPictureAnswer(raw: unknown[], gen: number, seq: number, wanted: Set<string>, withNull: boolean): void {
     for (let i = 0; i < raw.length; i++) {
       const d = Object.getOwnPropertyDescriptor(raw, i);
       const x: unknown = d && "value" in d ? d.value : undefined;
@@ -553,7 +573,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       const bd = Object.getOwnPropertyDescriptor(x, "bytes");
       const convId: unknown = cd && "value" in cd ? cd.value : undefined;
       const b: unknown = bd && "value" in bd ? bd.value : undefined;
-      const ok = gen === generation && typeof convId === "string" && wanted.delete(convId);
+      const ok = gen === generation && typeof convId === "string" && pictureLatest.get(convId) === seq &&
+        wanted.delete(convId);
       if (ok && b === null) {
         if (withNull) post({ t: "picture", convId, bytes: null });
         continue;
@@ -565,8 +586,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         post({ t: "picture", convId, bytes: copy.buffer });
         continue;
       }
-      // Not asked for, a repeat, malformed, oversize or of a closed session: dropped.
+      // Not asked for, a repeat, stale, malformed, oversize or of a closed session: dropped.
       wipeOwnCopy(b);
+      // A refused entry of an asked id on the update path: back to the initial.
+      if (ok && withNull) post({ t: "picture", convId, bytes: null });
     }
   }
 
