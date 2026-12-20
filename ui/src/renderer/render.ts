@@ -366,8 +366,8 @@ export function renderMessage(
   const wrap = el("div", m.outgoing ? "msg out" : "msg in", "", doc);
   const bubble = el("div", m.status === "failed" ? "bubble failed" : "bubble", "", doc);
   if (senderName !== undefined && !m.outgoing) {
-    // The start of a run in a group: the sender's name (text only), in their avatar colour.
-    const sender = el("div", "sender " + avatarClass(m.sender).replace(/^av /, ""), "", doc);
+    // The start of a run in a group: the sender's name (text only), in a text colour of their avatar's bucket (own `s<N>` classes: the `c<N>` ones paint backgrounds).
+    const sender = el("div", "sender s" + avatarBucket(m.sender), "", doc);
     sender.setAttribute("dir", "auto");
     sender.appendChild(safeText(senderName, doc));
     bubble.appendChild(sender);
@@ -399,11 +399,16 @@ export function renderMessage(
   return wrap;
 }
 
-/** Avatar colour class from the (untrusted) id: a hash, never the id itself. */
-export function avatarClass(id: string): string {
+/** Colour bucket 0..5 from the (untrusted) id: a hash, never the id itself. */
+export function avatarBucket(id: string): number {
   let h = 0;
   for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
-  return "av c" + (h % 6);
+  return h % 6;
+}
+
+/** Avatar colour class (a background) for the bucket of the id. */
+export function avatarClass(id: string): string {
+  return "av c" + avatarBucket(id);
 }
 
 /** First letter/digit of the title, else "#". */

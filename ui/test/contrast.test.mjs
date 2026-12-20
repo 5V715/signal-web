@@ -214,9 +214,19 @@ for (const [name, sel, prefix] of [["dark", ":root", ""], ["light", ':root[data-
   test(`${name} sender-name colours meet 4.5:1 on the bubble`, () => {
     const surface = palette(sel).get("surface");
     for (let i = 0; i < 6; i++) {
-      const m = new RegExp("(?<![\\]\\w] )" + prefix + "\\.sender\\.c" + i + " \\{ color: (#[0-9a-f]{6}); \\}").exec(RCSS);
-      assert.ok(m, `${name} .sender.c${i}`);
-      assert.ok(contrast(m[1], surface) >= 4.5, `${name} c${i}: ${contrast(m[1], surface).toFixed(2)}:1`);
+      const m = new RegExp("(?<![\\]\\w] )" + prefix + "\\.sender\\.s" + i + " \\{ color: (#[0-9a-f]{6}); \\}").exec(RCSS);
+      assert.ok(m, `${name} .sender.s${i}`);
+      assert.ok(contrast(m[1], surface) >= 4.5, `${name} s${i}: ${contrast(m[1], surface).toFixed(2)}:1`);
     }
   });
 }
+
+test("the incoming bubble keeps the surface background and no rule paints the sender name", () => {
+  assert.match(RCSS, /\.msg\.in \.bubble \{ background: var\(--surface\);/);
+  for (const m of RCSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const sels = m[1].split(",").map((x) => x.trim());
+    if (sels.some((x) => /\.sender\b|\.s[0-5]\b/.test(x))) {
+      assert.ok(!/background/.test(m[2]), `rule "${m[1].trim()}" must not set a background`);
+    }
+  }
+});

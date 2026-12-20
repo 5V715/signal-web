@@ -3523,9 +3523,10 @@ test("sender_name_shows_at_the_start_of_each_run", () => {
     inMsg("a.1", 1, "a"), inMsg("a.2", 2, "a"), inMsg("b.1", 3, "b"), inMsg("a.3", 4, "a"),
   ] });
   assert.deepEqual(senderEls(r).map((e) => e.textContent), ["Name of a", "Name of b", "Name of a"]);
-  const cls = (id) => R.avatarClass(id).split(" ").filter((c) => c !== "av");
+  const n = /c(\d)$/.exec(R.avatarClass("b"))[1];
   const el = senderEls(r)[1];
-  assert.ok(classesOf(el).includes(cls("b")[0]) && cls("b")[0] !== "av", "colour class of the sender");
+  assert.equal(el.getAttribute("class"), "sender s" + n, "own colour class of the sender");
+  assert.ok(!classesOf(el).includes("c" + n), "never the avatar background class");
   assert.ok(!classesOf(el).includes("av"), "no avatar class");
   // Names sit above the body, inside the bubble.
   const bubble = r.els().find((e) => e.getAttribute("class") === "bubble" && e.textContent.includes("hi a.1"));
@@ -3557,5 +3558,5 @@ test("sender_name_is_text_with_visible_bidi_controls", () => {
 test("sender_name_colour_classes_exist_in_the_stylesheet", async () => {
   const { readFileSync } = await import("node:fs");
   const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
-  for (let i = 0; i < 6; i++) assert.match(css, new RegExp("\\.sender\\.c" + i + "\\b"));
+  for (let i = 0; i < 6; i++) assert.match(css, new RegExp("\\.sender\\.s" + i + "\\b"));
 });
