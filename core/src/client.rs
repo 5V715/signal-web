@@ -2987,8 +2987,9 @@ where
     /// index, the record; then its expiry index entries). The
     /// conversation's `last_ts` falls back to its newest remaining message
     /// (0 when none is left) if it was this message's. Commits, then emits
-    /// [`Event::MessageRemoved`] and [`Event::ConversationUpdated`]. No
-    /// network.
+    /// [`Event::MessageRemoved`] and [`Event::ConversationUpdated`] (the
+    /// latter only when the title can be read); once committed it returns
+    /// `Ok` whatever follows. No network.
     ///
     /// Holds the message's retry guard (see
     /// [`crate::send::attachment::RetryGuard`]) through the commit, the
@@ -3085,16 +3086,14 @@ where
         if let Some(sink) = &sink {
             emit(sink, &removed);
         }
-        match titled {
-            Some(Ok(conversation)) => {
-                if let Some(sink) = &sink {
-                    emit(sink, &Event::ConversationUpdated { conversation });
-                }
-                Ok(())
-            }
-            Some(Err(e)) => Err(e),
-            None => Ok(()),
+        // Committed: the removal is done whatever follows. A title that
+        // cannot be read skips only ConversationUpdated (its preview shows
+        // on the next list); an Err here would make the UI offer Remove
+        // for a message that is gone. Nothing is logged.
+        if let (Some(Ok(conversation)), Some(sink)) = (titled, &sink) {
+            emit(sink, &Event::ConversationUpdated { conversation });
         }
+        Ok(())
     }
 
     /// Test hook: hold conversation `conv_id`'s upload slot as a running

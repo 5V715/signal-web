@@ -8788,6 +8788,35 @@ fn remove_failed_message_deletes_it() {
 }
 
 #[test]
+fn remove_failed_message_committed_despite_title_outage_is_ok() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let (_, (failed, _)) = sent_then_failed(&mut pool, &client, &me);
+    fail_name_reads(&mut pool, &e, &client, &me);
+    let before = events.borrow().len();
+    let flushes = e.backend.flushes.get();
+
+    // Committed: reported as done (the UI must not offer Remove again);
+    // only the event that needs the title is skipped.
+    pool.run_until(client.remove_failed_message(&me, &failed))
+        .unwrap();
+    assert!(e.backend.flushes.get() > flushes, "committed");
+    let store = client.store().unwrap();
+    assert!(
+        pool.run_until(crate::receive::get_message(&store, &me, &failed))
+            .unwrap()
+            .is_none()
+    );
+    let ev: Vec<Value> = events.borrow()[before..].to_vec();
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0]["type"], "messageRemoved");
+    assert_eq!(ev[0]["messageId"], failed.as_str());
+    *e.backend.fail_get.borrow_mut() = None;
+    pool.run_until(client.lock());
+}
+
+#[test]
 fn remove_refuses_sent_incoming_and_missing() {
     let (mut pool, e) = env();
     let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
