@@ -425,3 +425,48 @@ fn new_profile_key_in_a_message_refetches_the_picture() {
         vec![(a.clone(), Some(jpeg(2)))]
     );
 }
+
+/// N1: an older view request that finishes after a newer one never
+/// overwrites the newer view and queue (the worker runs commands
+/// concurrently; a vault read can outlast the shell's pacing).
+#[test]
+fn an_older_view_finishing_last_does_not_undo_a_newer_one() {
+    for newer_is_empty in [false, true] {
+        let (mut pool, e) = env();
+        let (client, _phone) = pool.run_until(link(&e));
+        let a = contact_with_picture(&mut pool, &e, &client, 1);
+        let b = contact_with_picture(&mut pool, &e, &client, 2);
+        // Hold the read of a's picture record (the older request).
+        let key = client.store().unwrap().physical_key_for_test("picture", &a);
+        *e.backend.gate.watch.borrow_mut() = Some((key, 0));
+        let result = Rc::new(RefCell::new(None));
+        let (c2, a2, r2) = (client.clone(), a.clone(), result.clone());
+        pool.spawner()
+            .spawn_local(async move {
+                *r2.borrow_mut() = Some(c2.get_pictures(&[a2], true).await.map(|_| ()));
+            })
+            .unwrap();
+        pool.run_until_stalled();
+        assert!(e.backend.gate.held.get());
+        // The newer request completes first.
+        let newer: Vec<&str> = if newer_is_empty { vec![] } else { vec![&b] };
+        get(&mut pool, &client, &newer);
+        let want: Vec<String> = newer.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(client.inner.pictures.view(), want);
+        assert_eq!(client.inner.pictures.queued(), want);
+        e.backend.gate.release();
+        pool.run_until_stalled();
+        // The older one still serves its caller, but changes nothing.
+        assert!(result.borrow_mut().take().unwrap().is_ok());
+        assert_eq!(
+            client.inner.pictures.view(),
+            want,
+            "empty: {newer_is_empty}"
+        );
+        assert_eq!(
+            client.inner.pictures.queued(),
+            want,
+            "empty: {newer_is_empty}"
+        );
+    }
+}

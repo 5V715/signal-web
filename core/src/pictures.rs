@@ -99,7 +99,7 @@ use futures::pin_mut;
 use libsignal_core::Aci;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2_011::{Digest, Sha256};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use zeroize::Zeroizing;
@@ -709,6 +709,10 @@ pub(crate) struct Pictures {
     /// The ids of the last lookup made with queueing on (the renderer's
     /// view: the open chat, then the list rows), each once, in order.
     view: RefCell<Vec<String>>,
+    /// The latest view ticket ([`Self::next_view_seq`]): only the lookup
+    /// holding it may set the view, so an older request finishing last
+    /// never undoes a newer one. Bumped by [`Self::reset`] too.
+    view_seq: Cell<u64>,
     limiter: RefCell<RateLimiter>,
     /// Bumped when the queue changes.
     wake: Pulse,
@@ -727,9 +731,32 @@ impl Pictures {
         }
     }
 
+    /// A ticket for a view lookup, taken before it reads; it supersedes
+    /// every earlier one.
+    pub(crate) fn next_view_seq(&self) -> u64 {
+        let n = self.view_seq.get().wrapping_add(1);
+        self.view_seq.set(n);
+        n
+    }
+
+    /// The current view ticket (taken by nobody new): for a look at the
+    /// view that must not overtake a newer request ([`Self::requeue_view`]).
+    pub(crate) fn view_seq(&self) -> u64 {
+        self.view_seq.get()
+    }
+
+    /// [`Self::set_view`] if `ticket` is still the latest; whether it was.
+    pub(crate) fn set_view_if(&self, ticket: u64, ids: &[String], queue: Vec<String>) -> bool {
+        if self.view_seq.get() != ticket {
+            return false;
+        }
+        self.set_view(ids, queue);
+        true
+    }
+
     /// Remember `ids` as the view set and queue `queue` (their missing and
     /// stale ids, in order), replacing both (P4).
-    pub(crate) fn set_view(&self, ids: &[String], queue: Vec<String>) {
+    fn set_view(&self, ids: &[String], queue: Vec<String>) {
         let mut seen = HashSet::with_capacity(ids.len());
         *self.view.borrow_mut() = ids
             .iter()
@@ -762,10 +789,11 @@ impl Pictures {
         self.revisit.count()
     }
 
-    /// Replace the queue with `due` if the view set is still `view` (the
-    /// result of looking at it again; a newer view wins).
-    pub(crate) fn requeue_view(&self, view: &[String], due: Vec<String>) {
-        if *self.view.borrow() == view {
+    /// Replace the queue with `due` (the result of looking at the view
+    /// again, begun at view ticket `seq`) if no view request or reset came
+    /// since and the view set is still `view`: a newer view wins.
+    pub(crate) fn requeue_view(&self, seq: u64, view: &[String], due: Vec<String>) {
+        if self.view_seq.get() == seq && *self.view.borrow() == view {
             self.set_queue(due);
         }
     }
@@ -775,6 +803,7 @@ impl Pictures {
     pub(crate) fn reset(&self) {
         self.queue.borrow_mut().clear();
         self.view.borrow_mut().clear();
+        self.view_seq.set(self.view_seq.get().wrapping_add(1));
         *self.limiter.borrow_mut() = RateLimiter::default();
         self.wake.bump();
     }

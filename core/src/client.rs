@@ -3362,7 +3362,9 @@ where
     /// renderer's view), `ids` become the remembered view set and their
     /// missing and stale pictures are queued for the connection's picture
     /// worker, replacing the previous view and queue (an empty `ids`
-    /// clears both). Without it (the answer to `pictureUpdated`) the call
+    /// clears both); a request superseded by a newer one (or a lock)
+    /// before its reads finish serves but changes neither. Without it (the
+    /// answer to `pictureUpdated`) the call
     /// only serves: view and queue are left as they are. A changed picture is reported later as
     /// `{"type":"pictureUpdated","convId"}`. Errors are fixed strings
     /// (too many ids, locked, not linked, storage); never an id, path or
@@ -3381,6 +3383,9 @@ where
             .server_offset_ms
             .fresh_now_ms(self.inner.clock.now_ms())
             .map(|t| t / 1000);
+        // Taken before the reads: a newer request (or a lock) supersedes it,
+        // so an older one finishing last never undoes a newer view (N1).
+        let ticket = queue.then(|| self.inner.pictures.next_view_seq());
         let (served, due) = crate::pictures::lookup(&session.store, ids, now_secs).await?;
         // A lock meanwhile: the next session starts with an empty queue.
         let current = self
@@ -3392,8 +3397,9 @@ where
         if !current {
             return Err(locked());
         }
-        if queue {
-            self.inner.pictures.set_view(ids, due);
+        if let Some(ticket) = ticket {
+            // Superseded: it still serves its caller, the newer view stays.
+            self.inner.pictures.set_view_if(ticket, ids, due);
         }
         Ok(served)
     }
@@ -4839,6 +4845,7 @@ where
     /// meanwhile. When the connection starts, then every
     /// [`crate::pictures::REVISIT_MS`] and on [`crate::pictures::Pictures::revisit`].
     async fn revisit_view(&self, s: &Rc<Session<B>>) {
+        let seq = self.pictures.view_seq();
         let view = self.pictures.view();
         if view.is_empty() {
             return;
@@ -4856,7 +4863,7 @@ where
             .as_ref()
             .is_some_and(|c| Rc::ptr_eq(c, s));
         if current {
-            self.pictures.requeue_view(&view, due);
+            self.pictures.requeue_view(seq, &view, due);
         }
     }
 
