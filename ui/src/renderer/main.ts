@@ -18,7 +18,7 @@ import {
 import {
   ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, displayTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
   mediaDaysLabel, mediaDoneText, mediaPeriodText, mediaLoadBytes, mediaPickDays, mediaPickSize, mediaProgressText, mediaSizeMax,
-  mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon,
+  mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon, bellIcon,
   sendStateOf, type MediaPick, type MediaTable, type TileView,
   renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView,
   attachIcon, renderDraft, renderAvatar,
@@ -26,7 +26,7 @@ import {
 import { Pictures } from "./pictures.js";
 import { Drafts, SendQueue, type DraftFile, type Outgoing } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
-import { DRAFT_TEXT, SEND_STATE_TEXT, sendErrorText } from "./texts.js";
+import { DRAFT_TEXT, NOTIFY_TEXT, SEND_STATE_TEXT, sendErrorText } from "./texts.js";
 import { formatSize } from "../bytes.js";
 import { safeText } from "./text.js";
 
@@ -66,6 +66,10 @@ interface RendererState {
   capNotice: "none" | "shown" | "dismissed";
   /** The theme in effect as the shell reported it (dark until it does). */
   theme: ThemeMode;
+  /** The notifications setting as the shell last reported it (off until it does). */
+  notify: boolean;
+  /** The browser blocks notifications (shown as a note until they are reported on). */
+  notifyBlocked: boolean;
   /** The last history progress and when it arrived (renderer clock, for "up to N min"). */
   history: { p: HistoryProgress; at: number } | null;
   /** Skip or Stop was pressed and its answer is pending. */
@@ -230,7 +234,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   const st: RendererState = {
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
     release: null, channel: null, signer: null, refused: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
-    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark",
+    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark", notify: false, notifyBlocked: false,
     history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
     media: null, mediaStopping: false, mediaNote: null, mediaStopped: false,
     retrying: new Set(), ndOpen: new Set(), removing: new Set(), laterNotes: new Map(), openNotes: [],
@@ -367,7 +371,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement; composer?: HTMLElement;
     draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement;
-    themeToggle?: HTMLButtonElement; history?: HTMLElement; withHistory?: HTMLInputElement;
+    themeToggle?: HTMLButtonElement; notifyToggle?: HTMLButtonElement; notifyNote?: HTMLElement; history?: HTMLElement; withHistory?: HTMLInputElement;
     historyDays?: HTMLSelectElement;
     media?: HTMLElement; mediaEntry?: HTMLButtonElement; headAv?: HTMLElement;
   } = {};
@@ -781,6 +785,18 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const themeToggle = el("button", "ghost theme-toggle", "", doc);
     themeToggle.setAttribute("type", "button");
     themeToggle.addEventListener("click", () => { send({ t: "setTheme", mode: st.theme === "dark" ? "light" : "dark" }); });
+    // Shows only what the shell last reported (notifySetting / notifyBlocked): never
+    // optimistic and never pending, since "Not now" in the shell's dialog answers nothing.
+    const notifyToggle = el("button", "ghost notify-toggle", "", doc);
+    notifyToggle.setAttribute("type", "button");
+    notifyToggle.addEventListener("click", () => {
+      st.notifyBlocked = false;
+      refreshNotify();
+      send({ t: "setNotify", on: !st.notify });
+    });
+    const notifyNote = el("div", "notify-note", "", doc);
+    notifyNote.setAttribute("role", "status");
+    notifyNote.hidden = true;
     const reset = el("button", "ghost", "Reset", doc);
     reset.setAttribute("type", "button");
     reset.setAttribute("aria-label", "Reset signal-web data");
@@ -792,8 +808,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mediaEntry.setAttribute("aria-label", MEDIA_TEXT.title);
     mediaEntry.addEventListener("click", () => openMediaDialog());
     const actions = el("div", "side-actions", "", doc);
-    actions.append(themeToggle, mediaEntry, reset, lock);
-    head.append(el("h1", "", "Chats", doc), actions);
+    actions.append(themeToggle, notifyToggle, mediaEntry, reset, lock);
+    head.append(el("h1", "", "Chats", doc), actions, notifyNote);
     const search = el("input", "search", "", doc);
     search.type = "search";
     search.placeholder = "Search";
@@ -830,8 +846,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (id !== null && canDrop() && e.dataTransfer) addFiles(id, e.dataTransfer.files);
     });
     shell.append(aside, pane);
-    ui = { list, pill, pane, footer: foot, themeToggle, history, media, mediaEntry };
+    ui = { list, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, history, media, mediaEntry };
     refreshTheme();
+    refreshNotify();
     refreshPill();
     refreshHistory();
     refreshMediaPanel();
@@ -846,6 +863,20 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const dark = st.theme === "dark";
     b.setAttribute("aria-label", dark ? "Switch to light" : "Switch to dark");
     b.replaceChildren(themeIcon(dark ? "sun" : "moon", doc));
+  }
+
+  function refreshNotify(): void {
+    const b = ui.notifyToggle;
+    if (b) {
+      b.setAttribute("aria-label", st.notify ? NOTIFY_TEXT.off : NOTIFY_TEXT.on);
+      b.setAttribute("aria-pressed", st.notify ? "true" : "false");
+      b.replaceChildren(bellIcon(st.notify ? "bell" : "bell-off", doc));
+    }
+    const n = ui.notifyNote;
+    if (n) {
+      n.textContent = st.notifyBlocked ? NOTIFY_TEXT.blocked : "";
+      n.hidden = !st.notifyBlocked;
+    }
   }
 
   /**
@@ -2044,6 +2075,20 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         doc.documentElement.setAttribute("data-theme", u.mode);
         st.theme = u.mode;
         refreshTheme();
+        return;
+      case "notifySetting":
+        st.notify = u.on;
+        if (u.on) st.notifyBlocked = false;
+        refreshNotify();
+        return;
+      case "notifyBlocked":
+        st.notify = false;
+        st.notifyBlocked = true;
+        refreshNotify();
+        return;
+      case "openChat":
+        // The shell posts it for a known conversation only; opened as a row click does.
+        if (st.screen === "chats") openConversation(u.convId);
         return;
       case "keepCapReached":
         if (st.capNotice !== "none") return;
