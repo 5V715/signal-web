@@ -470,3 +470,19 @@ fn an_older_view_finishing_last_does_not_undo_a_newer_one() {
         );
     }
 }
+
+/// N2: a group-avatar `PictureUpdated` from the group refresher (through
+/// its env) asks for the view to be looked at again; other events do not.
+#[test]
+fn group_env_picture_event_bumps_the_revisit() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let group_env = ClientGroupEnv::shared(&client.inner);
+    let before = client.inner.pictures.revisit_count();
+    group_env.emit(&Event::KeepCapReached);
+    assert_eq!(client.inner.pictures.revisit_count(), before);
+    group_env.emit(&Event::PictureUpdated {
+        conv_id: "g:x".into(),
+    });
+    assert_eq!(client.inner.pictures.revisit_count(), before + 1);
+}
