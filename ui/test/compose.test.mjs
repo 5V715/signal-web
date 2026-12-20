@@ -630,20 +630,56 @@ test("drafts_clear_revokes_every_url_and_zero_fills_every_buffer", async () => {
 });
 
 // ---- fix round 1: the memory budget, large unchanged previews, refuse when dropped ----
-test("drafts_budget_refuses_a_batch_over_it_before_reading", async () => {
+test("drafts_budget_adds_what_fits_in_order_and_refuses_the_rest", async () => {
   const P = await import("../build/protocol.js");
   const MAX = P.MAX_SEND_ATTACHMENT_BYTES;
   assert.equal(C.DRAFT_BUDGET_BYTES, 2 * MAX);
   assert.equal(X.DRAFT_TEXT.overBudget, "Send or remove some files first.");
-  const { d } = drafts();
-  const files = [file("a.zip", ZIP_IN(), MAX), file("b.zip", ZIP_IN(), MAX), file("c.zip", ZIP_IN(), 1)];
-  assert.equal(await d.add("aci:1", files), "Send or remove some files first.");
-  assert.equal(files.some((f) => f.reads > 0), false, "nothing read");
-  assert.equal(d.list("aci:1").length, 0, "the whole batch is refused");
-  // Count, size and empty come first.
-  assert.equal(await d.add("aci:1", [file("e", new ArrayBuffer(0)), ...files]), "This file is empty.");
+  assert.equal(X.DRAFT_TEXT.tooLargeTogether, "These files are too large together. Add fewer at a time.");
+  // Nothing held: the files that fit (in order) are added, the rest refused, unread (M4).
+  // The declared sizes are what is checked first; the fakes read 8 bytes each.
+  const d2 = new C.Drafts(codec(), urls());
+  const big = [file("a.zip", ZIP_IN(), MAX), file("b.zip", ZIP_IN(), MAX), file("c.zip", ZIP_IN(), 1), file("d.zip", ZIP_IN(), 1)];
+  assert.equal(await d2.add("aci:1", big), "These files are too large together. Add fewer at a time.");
+  assert.deepEqual(d2.list("aci:1").map((x) => x.name), ["a.zip", "b.zip"], "as many as fit, in order");
+  assert.deepEqual(big.map((f) => f.reads), [1, 1, 0, 0], "the refused ones are not read");
+  // Something held already (here the queue's MAX): the refusal says to send or remove some first.
+  const d = new C.Drafts(codec(), urls(), () => {}, () => MAX);
+  assert.equal(await d.add("aci:1", [file("x.zip", ZIP_IN())]), null);
+  const more = [file("y.zip", ZIP_IN(), MAX - 16), file("z.zip", ZIP_IN(), 9)];
+  assert.equal(await d.add("aci:1", more), "Send or remove some files first.");
+  assert.deepEqual(d.list("aci:1").map((x) => x.name), ["x.zip", "y.zip"]);
+  assert.equal(more[1].reads, 0);
+  // Count, size and empty come first and still refuse the whole batch.
+  const { d: d3 } = drafts();
+  assert.equal(await d3.add("aci:1", [file("e", new ArrayBuffer(0)), ...big]), "This file is empty.");
+  assert.equal(d3.list("aci:1").length, 0);
 });
 
+test("drafts_budget_reserves_twice_a_photo_while_it_is_cleaned", async () => {
+  const P = await import("../build/protocol.js");
+  const MAX = P.MAX_SEND_ATTACHMENT_BYTES;
+  const g = gate();
+  const c = codec({ gate: g });
+  // The queue holds MAX, so one more file of at most MAX can test the edge.
+  const d = new C.Drafts(c, urls(), () => {}, () => MAX);
+  const photo = JPEG_IN(); // 10 bytes
+  const adding = d.add("aci:1", [file("p.jpg", photo)]);
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(c.calls.decode.length, 1, "cleaning has begun");
+  // Held: the original (10) plus 2 x 10 for the slice and the codec's Blob copy (M8).
+  const room = 2 * MAX - MAX - 30;
+  // Raced against a tick: an accepted add would wait behind the gated cleaning.
+  const answer = await Promise.race([d.add("aci:2", [file("a.zip", ZIP_IN(), room + 1)]),
+    new Promise((r) => setTimeout(() => r("accepted (waits behind the cleaning)"), 20))]);
+  assert.equal(answer, "Send or remove some files first.");
+  g.open();
+  await adding;
+  // Cleaned: the reservation is gone (the original and the cleaned output stay).
+  const cleaned = d.list("aci:1")[0].bytes.byteLength;
+  const after = 2 * MAX - MAX - 10 - 2 * cleaned; // original + output + its preview blob
+  assert.equal(await d.add("aci:2", [file("b.zip", ZIP_IN(), after)]), null);
+});
 test("drafts_budget_counts_held_drafts_and_queued_bytes", async () => {
   const P = await import("../build/protocol.js");
   const MAX = P.MAX_SEND_ATTACHMENT_BYTES;

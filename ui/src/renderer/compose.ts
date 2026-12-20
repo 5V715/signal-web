@@ -383,7 +383,10 @@ interface DraftEntry {
   original: ArrayBuffer | null;
   /** Bumped by setQuality: a cleaning run whose generation is stale throws its result away. */
   gen: number;
-  /** The declared size while the file is not read yet (counts toward the budget), then 0. */
+  /**
+   * Counted toward the budget on top of the held buffers: the declared size while the file
+   * is not read yet, twice the original while a photo is cleaned, else 0.
+   */
   reserved: number;
   /** Size of the preview Blob behind `draft.url` (0 when none). */
   previewBytes: number;
@@ -449,18 +452,25 @@ export class Drafts {
   /**
    * Add `files` to `convId` as drafts. The whole batch is refused (nothing read) when it
    * would make more than MAX_DRAFTS (R4), when a file is over MAX_SEND_ATTACHMENT_BYTES, or
-   * when one is empty (R7), or when it would take the held bytes past DRAFT_BUDGET_BYTES,
-   * checked in that order. Resolves once every file of the batch is
-   * read and cleaned, to the refusal text or null. A file whose bytes turn out empty, too
-   * large or unreadable is dropped (zero-filled) and its text returned.
+   * when one is empty (R7), checked in that order. Then as many files as fit in
+   * DRAFT_BUDGET_BYTES (declared sizes), in order, are added and the rest refused, unread:
+   * "Send or remove some files first." when something was held already, else "These files
+   * are too large together." Resolves once every file added is read and cleaned, to the
+   * refusal text or null. A file whose bytes turn out empty, too large or unreadable is
+   * dropped (zero-filled) and its text returned.
    */
-  async add(convId: string, files: DraftFile[]): Promise<string | null> {
-    if (this.list(convId).length + files.length > MAX_DRAFTS) return DRAFT_TEXT.tooMany;
-    if (files.some((f) => !(f.size <= MAX_SEND_ATTACHMENT_BYTES))) return DRAFT_TEXT.tooLarge;
-    if (files.some((f) => !(f.size > 0))) return DRAFT_TEXT.empty;
-    if (files.length === 0) return null;
-    const total = files.reduce((n, f) => n + f.size, 0);
-    if (this.heldBytes() + total > DRAFT_BUDGET_BYTES) return DRAFT_TEXT.overBudget;
+  async add(convId: string, all: DraftFile[]): Promise<string | null> {
+    if (this.list(convId).length + all.length > MAX_DRAFTS) return DRAFT_TEXT.tooMany;
+    if (all.some((f) => !(f.size <= MAX_SEND_ATTACHMENT_BYTES))) return DRAFT_TEXT.tooLarge;
+    if (all.some((f) => !(f.size > 0))) return DRAFT_TEXT.empty;
+    if (all.length === 0) return null;
+    const held = this.heldBytes();
+    let room = DRAFT_BUDGET_BYTES - held;
+    let fit = 0;
+    while (fit < all.length && all[fit]!.size <= room) room -= all[fit++]!.size;
+    const files = all.slice(0, fit);
+    const over = fit < all.length ? (held > 0 ? DRAFT_TEXT.overBudget : DRAFT_TEXT.tooLargeTogether) : null;
+    if (files.length === 0) return over;
     const batch = files.map((f): [DraftEntry, DraftFile] => [{
       convId, original: null, gen: 0, reserved: f.size, previewBytes: 0,
       draft: {
@@ -469,7 +479,7 @@ export class Drafts {
       },
     }, f]);
     for (const [e] of batch) this.entries.push(e);
-    let refusal: string | null = null;
+    let refusal: string | null = over;
     const run = this.work.then(async () => {
       for (const [e, f] of batch) {
         const text = await this.prepare(e, f);
@@ -610,10 +620,19 @@ export class Drafts {
     return text;
   }
 
-  /** Clean photo draft `e` from a copy of its original (cleanPhoto wipes its input). */
+  /**
+   * Clean photo draft `e` from a copy of its original (cleanPhoto wipes its input). While it
+   * runs, twice the original counts toward the budget (the copy, and the codec's Blob of it).
+   */
   private async clean(e: DraftEntry, gen: number, alpha: boolean): Promise<void> {
     if (!this.live(e) || e.gen !== gen || e.original === null) return;
-    const r = await cleanPhoto(e.original.slice(0), alpha, e.draft.quality, this.codec);
+    e.reserved = 2 * e.original.byteLength;
+    let r: Awaited<ReturnType<typeof cleanPhoto>>;
+    try {
+      r = await cleanPhoto(e.original.slice(0), alpha, e.draft.quality, this.codec);
+    } finally {
+      e.reserved = 0;
+    }
     if (!this.live(e) || e.gen !== gen) {
       // Removed, cleared or re-cleaned meanwhile: this result is nobody's.
       if (r.ok) wipe(r.bytes);

@@ -57,6 +57,8 @@ export const DRAFT_TEXT = Object.freeze({
   captionTooLong: "Caption too long.",
   /** The renderer's memory budget for drafts and queued sends is used up. */
   overBudget: "Send or remove some files first.",
+  /** Nothing is held, yet the batch does not fit the budget: some of it was added. */
+  tooLargeTogether: "These files are too large together. Add fewer at a time.",
   unchanged: "Sent unchanged. Files can contain hidden details, like location.",
   /** C2: a still image the browser cannot decode is blocked, never sent unchanged. */
   blocked: "This photo format can't be cleaned. Save it as JPEG and try again.",
