@@ -68,6 +68,10 @@ export interface CoreClient {
   getTheme(): Promise<string>;
   /** Store the theme choice in the vault. */
   setTheme(mode: ThemeMode): Promise<void>;
+  /** Whether notifications are on (false when none was set). */
+  getNotify(): Promise<boolean>;
+  /** Store the notifications setting in the vault. */
+  setNotify(on: boolean): Promise<void>;
   /** End the history transfer and delete its state; rejects when locked (or racing a lock). */
   skipHistory(): Promise<void>;
   /** Stop this session's history work, keeping its state for the next unlock. */
@@ -351,6 +355,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let themeSetting: ThemeMode = "dark";
   /** Bumped by every setTheme: a read that started before one is stale. */
   let themeWrites = 0;
+  /** The notifications setting of the open session, as last reported (off when none). */
+  let notifySetting = false;
+  /** Bumped by every setNotify: a read that started before one is stale. */
+  let notifyWrites = 0;
 
   let rejectPair: ((e: Error) => void) | null = null;
   let abortReason: CloseReason = "locked"; // reported when a start-up abort (lock / bad SAS) wins
@@ -365,6 +373,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   async function dropClient(c: CoreClient, reason: CloseReason): Promise<void> {
     if (client === c) client = null;
     themeSetting = "dark";
+    notifySetting = false;
     if (pairing === c) pairing = null;
     bumpGeneration();
     linkingGen = null;
@@ -670,14 +679,32 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (writes === themeWrites) themeSetting = setting;
   }
 
-  /** An unlocked screen and the setting in force, back to back. */
+  /**
+   * Read the session's notifications setting (missing, unreadable or anything but
+   * `true`: off) into `notifySetting`, unless a setNotify started meanwhile (its
+   * result wins). Before the screen is posted, like the theme.
+   */
+  async function loadNotify(c: CoreClient): Promise<void> {
+    const writes = notifyWrites;
+    let on = false;
+    try {
+      on = (await c.getNotify()) === true;
+    } catch {
+      // An unreadable record: off.
+    }
+    if (writes === notifyWrites) notifySetting = on;
+  }
+
+  /** An unlocked screen and the settings in force, back to back. */
   const postUnlocked = (state: "link" | "chats"): void => {
     post({ t: "state", state });
     post({ t: "themeSetting", setting: themeSetting });
+    post({ t: "notifySetting", on: notifySetting });
   };
 
   async function goOnline(c: CoreClient, gen: number): Promise<void> {
     await loadTheme(c);
+    await loadNotify(c);
     if (gen !== generation) return;
     postUnlocked("chats");
     post({ t: "connection", state: "connecting" });
@@ -759,6 +786,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                   // The vault session ended: cache and keys are gone.
                   client = null;
                   themeSetting = "dark";
+                  notifySetting = false;
                   bumpGeneration();
                   linkingGen = null;
                   c.free?.();
@@ -791,6 +819,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
             // Denied, cancelled or failed before the vault approved.
             client = null;
             themeSetting = "dark";
+            notifySetting = false;
             bumpGeneration();
             c.free?.();
             postClosed(closeReason(e instanceof Error ? e.message : undefined));
@@ -803,6 +832,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (await c.isLinked()) await goOnline(c, gen);
         else if (gen === generation) {
           await loadTheme(c);
+          await loadNotify(c);
           if (gen === generation) postUnlocked("link");
         }
         return;
@@ -1030,6 +1060,22 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           fail("core", e);
         }
         post({ t: "themeSetting", setting: themeSetting });
+        return;
+      }
+      case "setNotify": {
+        const c = client;
+        if (!c) return;
+        const gen = generation;
+        notifyWrites++;
+        try {
+          await c.setNotify(cmd.on);
+          if (gen !== generation) return;
+          notifySetting = cmd.on;
+        } catch (e) {
+          if (gen !== generation) return;
+          fail("core", e);
+        }
+        post({ t: "notifySetting", on: notifySetting });
         return;
       }
       case "skipHistory":

@@ -827,6 +827,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         theme = e.setting;
         applyTheme();
         return;
+      case "notifySetting":
+        // Not used by the shell yet; never forwarded to the renderer.
+        return;
       case "unlinked":
         shownContent = true; // force a fresh renderer for the next screen
         pendingNotice = "unlinked";

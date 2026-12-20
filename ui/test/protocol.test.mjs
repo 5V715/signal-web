@@ -294,6 +294,30 @@ test("attachment_events_validate", () => {
   assert.equal(parseWorkerEvent(at(MAX_ATTACHMENT_BYTES + 1)), null, "100 MiB + 1 is rejected");
 });
 
+test("notify_messages_validate", () => {
+  for (const on of [true, false]) {
+    assert.deepEqual(parseShellCommand({ t: "setNotify", on }), { t: "setNotify", on });
+    assert.deepEqual(parseWorkerEvent({ t: "notifySetting", on }), { t: "notifySetting", on });
+  }
+  const junk = ["true", "", 1, 0, null, undefined, ["on"], { on: true }];
+  for (const v of junk) {
+    assert.equal(parseShellCommand({ t: "setNotify", on: v }), null, String(v));
+    assert.equal(parseWorkerEvent({ t: "notifySetting", on: v }), null, String(v));
+  }
+  // Missing, extra and inherited keys; accessors; the wrong direction.
+  assert.equal(parseShellCommand({ t: "setNotify" }), null);
+  assert.equal(parseWorkerEvent({ t: "notifySetting" }), null);
+  assert.equal(parseShellCommand({ t: "setNotify", on: true, x: 1 }), null, "extra key");
+  assert.equal(parseWorkerEvent({ t: "notifySetting", on: true, x: 1 }), null, "extra key");
+  assert.equal(parseShellCommand({ t: "setNotify", on: true, setting: true }), null, "extra key");
+  assert.equal(parseShellCommand(Object.assign(Object.create({ on: true }), { t: "setNotify" })), null, "inherited on");
+  assert.equal(parseWorkerEvent(Object.assign(Object.create({ on: true }), { t: "notifySetting" })), null, "inherited on");
+  assert.equal(parseShellCommand({ t: "setNotify", get on() { return true; } }), null, "accessor");
+  assert.equal(parseWorkerEvent({ t: "notifySetting", get on() { return true; } }), null, "accessor");
+  assert.equal(parseWorkerEvent({ t: "setNotify", on: true }), null, "a command is not an event");
+  assert.equal(parseShellCommand({ t: "notifySetting", on: true }), null, "an event is not a command");
+});
+
 test("theme_messages_validate", () => {
   const MODES = ["light", "dark"];
   const junk = ["system", "", "System", "DARK", "dark ", "auto", "<b>dark</b>", 1, null, undefined, ["dark"], { dark: true }];

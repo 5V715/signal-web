@@ -429,6 +429,8 @@ export type WorkerEvent =
   | { t: "unlinked" }
   /** The theme choice of the open vault session (after unlock and after each change): light or dark. */
   | { t: "themeSetting"; setting: ThemeMode }
+  /** The notifications setting of the open vault session (after unlock and after each setNotify): on or off, off by default. */
+  | { t: "notifySetting"; on: boolean }
   /** A reset ended the session: `ok` false if the wipe failed (locked anyway). */
   | { t: "reset"; ok: boolean }
   /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
@@ -458,6 +460,8 @@ export type ShellCommand =
   | { t: "refreshGroup"; convId: string }
   | { t: "retryGroupSend"; convId: string; messageId: string }
   | { t: "setTheme"; mode: ThemeMode }
+  /** Store the notifications setting (the shell sends it once the browser permission is settled). */
+  | { t: "setNotify"; on: boolean }
   | { t: "mediaBacklog" }
   | { t: "loadMedia"; days: number; maxBytes: number }
   | { t: "stopMediaLoad" }
@@ -1331,6 +1335,11 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     const setting = oneOf(o, "setting", THEME_MODES);
     return setting ? { t, setting } : null;
   }
+  if (t === "notifySetting") {
+    if (!exactKeys(o, ["on"])) return null;
+    const on = bool(o, "on");
+    return on === null ? null : { t, on };
+  }
   if (t === "reset") {
     if (!exactKeys(o, ["ok"])) return null;
     const ok = bool(o, "ok");
@@ -1454,6 +1463,11 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
     case "setTheme": {
       const mode = oneOf(o, "mode", THEME_MODES);
       return mode ? { t, mode } : null;
+    }
+    case "setNotify": {
+      if (!exactKeys(o, ["on"])) return null;
+      const on = bool(o, "on");
+      return on === null ? null : { t, on };
     }
     case "mediaBacklog":
     case "stopMediaLoad":

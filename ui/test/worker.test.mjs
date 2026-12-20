@@ -36,6 +36,9 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     theme: "dark",
     getTheme: async () => { calls.push(["getTheme"]); return client.theme; },
     setTheme: async (m) => { calls.push(["setTheme", m]); client.theme = m; },
+    notify: false,
+    getNotify: async () => { calls.push(["getNotify"]); return client.notify; },
+    setNotify: async (on) => { calls.push(["setNotify", on]); client.notify = on; },
     skipHistory: async () => { calls.push(["skipHistory"]); },
     stopHistory: async () => { calls.push(["stopHistory"]); },
     status: { running: false, progress: null },
@@ -228,6 +231,7 @@ test("connects_and_lists_after_approval", async () => {
   assert.deepEqual(out.filter((e) => !e.t.startsWith("pair")).slice(1), [
     { t: "state", state: "chats" },
     { t: "themeSetting", setting: "dark" },
+    { t: "notifySetting", on: false },
     { t: "connection", state: "connecting" },
     { t: "connection", state: "online" },
     { t: "conversations", items: [conv] },
@@ -271,7 +275,7 @@ test("oversized_body_is_truncated_not_dropped", async () => {
 
 test("linking_shows_qr_then_chats", async () => {
   const { core, out, h } = await boot({ linked: false });
-  assert.deepEqual(out.slice(-2), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }]);
+  assert.deepEqual(out.slice(-3), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }]);
   const p = h({ t: "startLinking", deviceName: "signal-web (Test)", withHistory: false, historyDays: 45 });
   await tick();
   assert.deepEqual(core.calls.at(-1), ["startLinking", "signal-web (Test)", false, 45]);
@@ -371,7 +375,7 @@ test("lock_during_linking_then_retry_can_link_again", async () => {
   assert.deepEqual(out.at(-1), { t: "pairState", state: "closed", reason: "locked" });
   await h({ t: "pair" });
   for (let i = 0; i < 4; i++) await tick();
-  assert.deepEqual(out.slice(-2), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }]);
+  assert.deepEqual(out.slice(-3), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }]);
   const second = h({ t: "startLinking", deviceName: "d", withHistory: false, historyDays: 45 });
   await tick();
   assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 2, "re-pair can link");
@@ -534,7 +538,7 @@ test("theme_setting_on_the_link_screen_and_unreadable_record", async () => {
   for (let i = 0; i < 6; i++) await tick();
   const link = out.findIndex((e) => e.t === "state" && e.state === "link");
   assert.ok(link >= 0);
-  assert.deepEqual(out.slice(link + 1), [{ t: "themeSetting", setting: "dark" }], "unreadable: dark");
+  assert.deepEqual(out.slice(link + 1), [{ t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }], "unreadable: dark");
 });
 
 test("stored system reads as dark", async () => {
@@ -591,6 +595,94 @@ test("a late theme read never overwrites a completed setTheme; lock resets the s
   await paired;
 });
 
+test("notify_setting_posted_after_unlock", async () => {
+  const core = fakeCore();
+  core.client.notify = true;
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  const chats = out.findIndex((e) => e.t === "state" && e.state === "chats");
+  assert.deepEqual(out.slice(chats, chats + 3), [
+    { t: "state", state: "chats" },
+    { t: "themeSetting", setting: "dark" },
+    { t: "notifySetting", on: true },
+  ], "right after the screen, alongside the theme");
+  assert.equal(out.filter((e) => e.t === "notifySetting").length, 1);
+  assert.ok(core.calls.findIndex((c) => c[0] === "getNotify") < core.calls.findIndex((c) => c[0] === "connect"));
+});
+
+test("notify_setting_unreadable_or_not_a_bool_reads_as_off", async () => {
+  for (const stored of ["unreadable", "true", 1, null, undefined]) {
+    const core = fakeCore();
+    core.client.getNotify = async () => { if (stored === "unreadable") throw new Error("notify record: unknown record version 2"); return stored; };
+    const out = [];
+    startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+    for (let i = 0; i < 6; i++) await tick();
+    assert.deepEqual(out.filter((e) => e.t === "notifySetting"), [{ t: "notifySetting", on: false }], String(stored));
+  }
+});
+
+test("set_notify_stores_and_reports", async () => {
+  const core = fakeCore();
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  await h({ t: "setNotify", on: true });
+  assert.deepEqual(core.calls.at(-1), ["setNotify", true]);
+  assert.deepEqual(out.at(-1), { t: "notifySetting", on: true });
+  await h({ t: "setNotify", on: false });
+  assert.deepEqual(core.calls.at(-1), ["setNotify", false]);
+  assert.deepEqual(out.at(-1), { t: "notifySetting", on: false });
+
+  // Locked: nothing to store, nothing reported.
+  await h({ t: "lock" });
+  const n = out.length;
+  const calls = core.calls.length;
+  await h({ t: "setNotify", on: true });
+  assert.equal(out.length, n);
+  assert.equal(core.calls.length, calls);
+});
+
+test("failed_set_notify_reports_stored_value", async () => {
+  const core = fakeCore();
+  core.client.notify = true;
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  core.client.setNotify = async () => { throw new Error("vault write failed"); };
+  await h({ t: "setNotify", on: false });
+  assert.equal(out.at(-2).t, "error");
+  assert.deepEqual(out.at(-1), { t: "notifySetting", on: true }, "the stored value, not the request");
+});
+
+test("stale_notify_read_does_not_overwrite_newer_set", async () => {
+  const core = fakeCore();
+  let finishRead;
+  core.client.getNotify = () => new Promise((res) => { finishRead = res; });
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  assert.ok(finishRead, "the read is pending");
+  assert.ok(!out.some((e) => e.t === "state" && e.state === "chats"), "no screen before the setting is known");
+  await h({ t: "setNotify", on: true });
+  assert.deepEqual(out.at(-1), { t: "notifySetting", on: true });
+  finishRead(false); // read before the write landed
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(out.filter((e) => e.t === "notifySetting").map((e) => e.on), [true, true], "the stale read is ignored");
+
+  // Lock, pair again: the old session's setting is gone, even after a failed write.
+  await h({ t: "lock" });
+  let finishRead2;
+  core.client.getNotify = () => new Promise((res) => { finishRead2 = res; });
+  core.client.setNotify = async () => { throw new Error("vault write failed"); };
+  const paired = h({ t: "pair" });
+  for (let i = 0; i < 6; i++) await tick();
+  assert.ok(finishRead2, "second session reading");
+  await h({ t: "setNotify", on: false });
+  assert.deepEqual(out.at(-1), { t: "notifySetting", on: false }, "not the previous session's on");
+  finishRead2(true);
+  await paired;
+});
 
 test("history_progress_and_message_removed_are_forwarded_with_fixed_fields", async () => {
   const { core, out } = await boot();
