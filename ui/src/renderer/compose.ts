@@ -7,7 +7,9 @@
 // keeps a retry copy of up to RETRY_COPY_MAX bytes (R2), then transfers the original.
 // Every copy it drops, and every queued buffer on clearAll, is zero-filled.
 
-import type { AttachmentSendError, RendererAction } from "../protocol.js";
+import {
+  isSendBuffer, isSendCaption, isSendDimension, isSendFileName, type AttachmentSendError, type RendererAction,
+} from "../protocol.js";
 import { SEND_STATE_TEXT } from "./render.js";
 
 /** Largest file whose bytes are copied for Retry (R2): 32 MiB. */
@@ -91,6 +93,20 @@ function wipe(b: ArrayBuffer | null): void {
   try { new Uint8Array(b).fill(0); } catch { /* detached */ }
 }
 
+/** Zero-fill whatever bytes a refused item holds: a buffer, or a typed array's or view's buffer. */
+function wipeAny(v: unknown): void {
+  try {
+    if (v instanceof ArrayBuffer) wipe(v);
+    else if (ArrayBuffer.isView(v)) new Uint8Array(v.buffer).fill(0);
+  } catch { /* nothing to wipe */ }
+}
+
+/** `out` passes the shell's sendAttachment rules (the same predicates as its parser). */
+function sendable(out: Outgoing): boolean {
+  return isSendBuffer(out.bytes) && isSendDimension(out.w) && isSendDimension(out.h) &&
+    isSendFileName(out.fileName) && isSendCaption(out.caption);
+}
+
 export class SendQueue {
   private readonly post: (a: RendererAction, transfer: Transferable[]) => void;
   private queue: Item[] = [];
@@ -107,14 +123,24 @@ export class SendQueue {
     this.post = send;
   }
 
-  /** Queue `items` of `convId` in order; the first goes now if no send runs anywhere. */
-  enqueue(convId: string, items: Outgoing[]): void {
+  /**
+   * Queue `items` of `convId` in order; the first goes now if no send runs anywhere. An
+   * item the shell would refuse (and so never answer) is not queued but zero-filled.
+   * Returns how many were refused (the caller shows "Not sent.").
+   */
+  enqueue(convId: string, items: Outgoing[]): number {
+    let refused = 0;
     for (const out of items) {
-      if (!(out.bytes instanceof ArrayBuffer) || out.bytes.byteLength === 0) continue;
+      if (!sendable(out)) {
+        wipeAny(out.bytes);
+        refused++;
+        continue;
+      }
       this.queue.push({ convId, out, retryOf: null });
     }
     this.stalled = false;
     this.pump();
+    return refused;
   }
 
   /** The running send of `convId` links to its stored message. */

@@ -2433,3 +2433,10 @@ test("message_removed_forgets_the_copy", () => {
   r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
   assert.equal(r.btn("Retry"), undefined);
 });
+
+test("refused_item_shows_not_sent_and_the_queue_moves_on", () => {
+  const r = sendChat();
+  r.h.enqueue("aci:1", [outItem({ w: -1 }), outItem({ fileName: "ok.pdf" })]);
+  assert.equal([...r.document.querySelectorAll(".note.err")].at(-1)?.textContent, "Not sent.");
+  assert.deepEqual(r.sent().filter((a) => a.t === "sendAttachment").map((a) => a.fileName), ["ok.pdf"]);
+});

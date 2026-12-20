@@ -1417,8 +1417,9 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
 
   /** Queue files of `convId` to send (one at a time across all chats). */
   function enqueue(convId: string, items: Outgoing[]): void {
-    queue.enqueue(convId, items);
+    const refused = queue.enqueue(convId, items);
     if (convId === st.current) refreshMessages(true);
+    if (refused > 0) sendNote(convId, "Not sent.");
   }
 
   function refreshMessages(scrollToEnd: boolean): void {

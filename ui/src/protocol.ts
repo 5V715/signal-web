@@ -705,10 +705,34 @@ function utf8Length(s: string): number {
   return n;
 }
 
-/** An integer pixel size 0..MAX_DIMENSION, or null. */
-function dimension(o: Rec, k: string): number | null {
-  const v = ts(o, k);
-  return v !== null && v <= MAX_DIMENSION ? v : null;
+// The sendAttachment field rules, shared by the parser below and the renderer's send
+// queue (which refuses what the shell would refuse, so no send is dropped unanswered).
+
+/** A real (non-shared) ArrayBuffer of 1..MAX_SEND_ATTACHMENT_BYTES (brand-checked; no getter runs). */
+export function isSendBuffer(v: unknown): v is ArrayBuffer {
+  if (typeof v !== "object" || v === null) return false;
+  try {
+    const n = abByteLength.call(v) as number;
+    return n >= 1 && n <= MAX_SEND_ATTACHMENT_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+/** An integer pixel size 0..MAX_DIMENSION (0: unknown). */
+export function isSendDimension(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= MAX_DIMENSION;
+}
+
+/** null, or a file name of 1..MAX_FILE_NAME_BYTES UTF-8 bytes. */
+export function isSendFileName(v: unknown): v is string | null {
+  if (v === null) return true;
+  return typeof v === "string" && v.length >= 1 && v.length <= 4 * MAX_FILE_NAME_BYTES && utf8Length(v) <= MAX_FILE_NAME_BYTES;
+}
+
+/** null, or a caption of 1..LIMITS.sendText code units. */
+export function isSendCaption(v: unknown): v is string | null {
+  return v === null || (typeof v === "string" && v.length >= 1 && v.length <= LIMITS.sendText);
 }
 
 /**
@@ -726,18 +750,15 @@ export function rejectedSendBuffer(x: unknown): ArrayBuffer | null {
 function parseSendAttachment(o: Rec): SendAttachment | null {
   if (!exactKeys(o, ["convId", "bytes", "fileName", "width", "height", "caption", "retryOf"])) return null;
   const convId = str(o, "convId", LIMITS.id);
-  const bytes = buffer(o, "bytes", MAX_SEND_ATTACHMENT_BYTES, 1);
-  const width = dimension(o, "width");
-  const height = dimension(o, "height");
-  const rawName = own(o, "fileName");
-  const fileName = rawName === null ? null : str(o, "fileName", 4 * MAX_FILE_NAME_BYTES);
-  const rawCaption = own(o, "caption");
-  const caption = rawCaption === null ? null : str(o, "caption", LIMITS.sendText);
+  const bytes = own(o, "bytes");
+  const width = own(o, "width");
+  const height = own(o, "height");
+  const fileName = own(o, "fileName");
+  const caption = own(o, "caption");
   const rawRetry = own(o, "retryOf");
   const retryOf = rawRetry === null ? null : str(o, "retryOf", LIMITS.id);
-  if (convId === null || bytes === null || width === null || height === null ||
-    (rawName !== null && (fileName === null || utf8Length(fileName) > MAX_FILE_NAME_BYTES)) ||
-    (rawCaption !== null && caption === null) || (rawRetry !== null && retryOf === null)) return null;
+  if (convId === null || !isSendBuffer(bytes) || !isSendDimension(width) || !isSendDimension(height) ||
+    !isSendFileName(fileName) || !isSendCaption(caption) || (rawRetry !== null && retryOf === null)) return null;
   return { t: "sendAttachment", convId, bytes, fileName, width, height, caption, retryOf };
 }
 

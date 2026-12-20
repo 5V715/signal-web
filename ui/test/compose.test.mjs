@@ -286,3 +286,55 @@ test("copies_are_per_conversation", () => {
   q.forget("aci:2", "me.1");
   assert.equal(q.canRetry("aci:1", "me.1"), true);
 });
+
+test("enqueue_refuses_what_the_shell_parser_refuses_and_wipes_it", async () => {
+  const P = await import("../build/protocol.js");
+  const big = new ArrayBuffer(P.MAX_SEND_ATTACHMENT_BYTES + 1);
+  new Uint8Array(big)[0] = 1;
+  const typed = new Uint8Array(8).fill(4);
+  const view = new DataView(new Uint8Array(8).fill(4).buffer);
+  const cases = [
+    ["typed array", item({ bytes: typed })],
+    ["data view", item({ bytes: view })],
+    ["empty buffer", item({ bytes: new ArrayBuffer(0) })],
+    ["oversize buffer", item({ bytes: big })],
+    ["not a buffer", item({ bytes: { byteLength: 4 } })],
+    ["negative width", item({ w: -1 })],
+    ["fractional height", item({ h: 1.5 })],
+    ["width over max", item({ w: P.MAX_DIMENSION + 1 })],
+    ["height not a number", item({ h: "3" })],
+    ["file name over 255 UTF-8 bytes", item({ fileName: "é".repeat(128) })],
+    ["empty file name", item({ fileName: "" })],
+    ["caption too long", item({ caption: "x".repeat(P.LIMITS.sendText + 1) })],
+    ["empty caption", item({ caption: "" })],
+  ];
+  for (const [why, bad] of cases) {
+    const { q, sends } = queue();
+    const good = item({ fileName: "ok" });
+    const refused = q.enqueue("aci:1", [bad, good]);
+    assert.equal(refused, 1, why);
+    assert.deepEqual(sends().map((p) => p.a.fileName), ["ok"], `${why}: refused, the queue moves on`);
+    const b = bad.bytes;
+    const under = ArrayBuffer.isView(b) ? b.buffer : b instanceof ArrayBuffer ? b : null;
+    if (under) assert.ok(allZero(under), `${why}: wiped`);
+  }
+  // The edges pass.
+  const { q, sends } = queue();
+  assert.equal(q.enqueue("aci:1", [item({ fileName: "é".repeat(127) + "a", w: P.MAX_DIMENSION, h: 0,
+    caption: "x".repeat(P.LIMITS.sendText) })]), 0);
+  assert.equal(sends().length, 1);
+});
+
+test("send_field_predicates_are_shared_with_the_parser", async () => {
+  const P = await import("../build/protocol.js");
+  assert.equal(P.isSendBuffer(new ArrayBuffer(1)), true);
+  assert.equal(P.isSendBuffer(new ArrayBuffer(0)), false);
+  assert.equal(P.isSendBuffer(new Uint8Array(1)), false);
+  assert.equal(P.isSendDimension(0), true);
+  assert.equal(P.isSendDimension(P.MAX_DIMENSION), true);
+  assert.equal(P.isSendDimension(-1), false);
+  assert.equal(P.isSendFileName(null), true);
+  assert.equal(P.isSendFileName("é".repeat(128)), false);
+  assert.equal(P.isSendCaption(null), true);
+  assert.equal(P.isSendCaption(""), false);
+});
