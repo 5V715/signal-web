@@ -170,6 +170,28 @@ const CLOSED_TEXT: Record<CloseReason, string> = {
 /** Close reasons shown as errors (the rest as warnings). */
 const ERR_REASONS: ReadonlySet<CloseReason> = new Set<CloseReason>(["denied", "failed", "wrongApp"]);
 
+/** A drag that carries files (not text or links). */
+function hasFiles(e: DragEvent): boolean {
+  const t = e.dataTransfer?.types;
+  return t != null && Array.from(t).includes("Files");
+}
+
+/**
+ * The files of a paste: clipboardData.files, or else its items of kind "file" (some
+ * browsers fill only those for a copied image).
+ */
+function pastedFiles(data: DataTransfer | null): File[] {
+  if (!data) return [];
+  if (data.files && data.files.length > 0) return Array.from(data.files);
+  const out: File[] = [];
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind !== "file") continue;
+    const f = item.getAsFile();
+    if (f !== null) out.push(f);
+  }
+  return out;
+}
+
 const short = (fp: string | null): string => (fp ? fp.slice(0, 12) : "unknown");
 
 /**
@@ -217,7 +239,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   const drafts = new Drafts(opts.codec ?? browserCodec, {
     create: (b) => URL.createObjectURL(b),
     revoke: (u) => URL.revokeObjectURL(u),
-  }, (convId) => { if (convId === st.current) refreshDrafts(); });
+  }, (convId) => { if (convId === st.current) refreshDrafts(); }, () => queue.heldBytes());
+  // A file dragged anywhere outside the open chat's pane is swallowed, so the frame never
+  // navigates to a dropped file (the pane's own handler, which runs first, accepts drops).
+  for (const type of ["dragover", "drop"] as const) {
+    doc.addEventListener(type, (e) => {
+      if (!hasFiles(e) || e.defaultPrevented) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+    });
+  }
 
   // Live elements of the current screen (null when not shown).
   let ui: {
@@ -675,10 +706,6 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const pane = el("main", "pane", "", doc);
     // Files dropped on the open chat (messages or composer) become drafts. A file drag is
     // always swallowed (the frame never navigates to a dropped file); other drags are not.
-    const hasFiles = (e: DragEvent): boolean => {
-      const t = e.dataTransfer?.types;
-      return t != null && Array.from(t).includes("Files");
-    };
     const canDrop = (): boolean => st.current !== null && sendStateOf(st.convs.get(st.current)) === "ok";
     pane.addEventListener("dragover", (e) => {
       if (!hasFiles(e)) return;
@@ -1319,8 +1346,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     });
     // R5: a paste with files attaches them and pastes no text; any other paste is the textarea's.
     ta.addEventListener("paste", (e) => {
-      const files = e.clipboardData?.files;
-      if (!files || files.length === 0) return;
+      const files = pastedFiles(e.clipboardData);
+      if (files.length === 0) return;
       e.preventDefault();
       addFiles(convId, files);
     });
@@ -1390,6 +1417,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   function refreshComposer(prev: Conversation | undefined): void {
     const cur = st.current ? st.convs.get(st.current) : undefined;
     if (!ui.composer || !st.current || !cur || sendStateOf(prev) === sendStateOf(cur)) return;
+    // The group may no longer send: its drafts go (zero-filled, previews revoked).
+    if (sendStateOf(cur) !== "ok") drafts.clear(st.current);
     const next = composerFor(st.current, cur);
     ui.composer.replaceWith(next);
     ui.composer = next;

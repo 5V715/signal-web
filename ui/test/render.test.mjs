@@ -2752,3 +2752,56 @@ test("chat_switch_and_lock_clear_drafts_and_revoke_their_urls", async () => {
     for (const m of u.made) assert.ok(u.revoked.includes(m.url), `${m.url} revoked`);
   } finally { u.restore(); }
 });
+
+// ---- fix round 1 ----
+test("drafts_are_cleared_when_the_group_may_no_longer_send", async () => {
+  const u = trackUrls();
+  try {
+    const conv = (sendState) => ({ t: "conversations", items: [
+      { id: "g:1", kind: "group", title: "Team", lastTs: 2, unread: 0, autoKeep: false, sendState }] });
+    const r = draftChat([{ id: "g:1", kind: "group", title: "Team", lastTs: 2, unread: 0, autoKeep: false, sendState: "ok" }]);
+    r.click(r.row("Team"));
+    const photo = fileOf("IMG.jpg", JPEG_FILE());
+    r.paste([photo]);
+    await settle();
+    assert.equal(u.made.length, 1);
+    r.h.apply(conv("admins-only"));
+    assert.deepEqual(u.revoked, [u.made[0].url], "revoked");
+    assert.ok(new Uint8Array(photo.buf).every((x) => x === 0), "zero-filled");
+    r.h.apply(conv("ok"));
+    assert.equal(r.draftEls().length, 0, "not back when sending is allowed again");
+  } finally { u.restore(); }
+});
+
+test("file_drags_outside_the_pane_are_swallowed", () => {
+  const r = draftChat();
+  r.click(r.row("Lena"));
+  const side = r.document.querySelector(".side");
+  const over = r.drag("dragover", side, []);
+  assert.equal(over.defaultPrevented, true);
+  assert.equal(over.dataTransfer.dropEffect, "none");
+  assert.equal(r.drag("drop", side, [fileOf("a.zip", ZIP_FILE())]).defaultPrevented, true);
+  assert.equal(r.drag("dragover", side, [], ["text/plain"]).defaultPrevented, false, "other drags are left alone");
+  // The pane still accepts.
+  assert.equal(r.drag("dragover", r.document.querySelector(".messages"), []).dataTransfer.dropEffect, "copy");
+});
+
+test("paste_falls_back_to_clipboard_items", async () => {
+  const r = draftChat();
+  r.click(r.row("Lena"));
+  const e = new r.window.Event("paste", { cancelable: true, bubbles: true });
+  const f = fileOf("shot.png", ZIP_FILE());
+  e.clipboardData = { files: [], items: [
+    { kind: "string", getAsFile: () => { throw new Error("not a file"); } },
+    { kind: "file", getAsFile: () => null },
+    { kind: "file", getAsFile: () => f },
+  ] };
+  r.ta().dispatchEvent(e);
+  assert.equal(e.defaultPrevented, true);
+  await settle();
+  assert.deepEqual(r.draftEls().map((x) => x.querySelector(".att-name").textContent), ["shot.png"]);
+  const t = new r.window.Event("paste", { cancelable: true, bubbles: true });
+  t.clipboardData = { files: [], items: [{ kind: "string", getAsFile: () => null }] };
+  r.ta().dispatchEvent(t);
+  assert.equal(t.defaultPrevented, false, "text only: the textarea's");
+});
