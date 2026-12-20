@@ -193,6 +193,7 @@ fn fetched(revision: u32, timer: Option<u32>) -> GroupState {
             expiration_secs: FETCHED + 3 * 86_400,
             per_member: vec![(other, Zeroizing::new(vec![7; 33]))],
         }),
+        avatar_path: None,
     }
 }
 
@@ -1035,5 +1036,32 @@ fn before_send_refreshes_state_older_than_5_minutes() {
             RefreshOutcome::Fetched
         );
         assert_eq!(fetches(&f), 1);
+    });
+}
+
+#[test]
+fn refresh_stores_fetched_avatar_path() {
+    const AVATAR: &str =
+        "groups/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/BBBBBBBBBBBBBBBBBBBBBB";
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        assert_eq!(f.stored().await.avatar_path, None);
+        // A fetch with an avatar stores its path.
+        f.at(FETCHED + STALE_AFTER_SECS);
+        let mut with = fetched(9, None);
+        with.avatar_path = Some(AVATAR.into());
+        f.answer(Ok(with));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(f.stored().await.avatar_path.as_deref(), Some(AVATAR));
+        // Not a member (403 carries nothing): the last path stays, like
+        // the server title.
+        f.at(FETCHED + 2 * STALE_AFTER_SECS);
+        f.answer(Ok(GroupState::default()));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(f.stored().await.avatar_path.as_deref(), Some(AVATAR));
+        // A member state without an avatar: the avatar was removed.
+        f.answer(Ok(fetched(10, None)));
+        f.refresh(RefreshReason::RevisionSeen(10)).await.unwrap();
+        assert_eq!(f.stored().await.avatar_path, None);
     });
 }

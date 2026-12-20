@@ -16,6 +16,10 @@
 //! - Title and disappearing timer are `decrypt_blob_with_padding` →
 //!   `GroupAttributeBlob`. Absent, undecryptable or wrong-variant blobs are
 //!   `None` (as Desktop, §2.6.5: the server could omit them anyway).
+//! - `Group.avatarUrl` is kept as [`GroupState::avatar_path`] only when it
+//!   is a path in the server's format ([`valid_avatar_path`]); empty or
+//!   malformed is `None`. [`decrypt_group_avatar`] opens the downloaded
+//!   blob.
 //! - `Group.publicKey`, when set, must equal our group public params.
 //! - Endorsements (`group_send_endorsements_response`) are verified with
 //!   `receive_with_service_ids_single_threaded` over the full members in
@@ -39,7 +43,11 @@ use zkgroup::groups::{GroupSecretParams, GroupSendEndorsementsResponse, UuidCiph
 use zkgroup::{ServerPublicParams, Timestamp};
 
 use crate::CoreError;
+use crate::profile::{MAX_PICTURE_BYTES, valid_avatar_path};
 use crate::provision::proto;
+
+/// The prefix of every group avatar path (fact sheet §2.8.2).
+pub(crate) const GROUP_AVATAR_PREFIX: &str = "groups/";
 
 /// Our standing in a group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -109,6 +117,9 @@ pub struct GroupState {
     pub members: Vec<GroupMember>,
     pub our_status: MembershipStatus,
     pub endorsements: Option<Endorsements>,
+    /// `Group.avatarUrl` when [`valid_avatar_path`] accepts it under
+    /// `groups/`; `None` when empty (no avatar) or malformed.
+    pub avatar_path: Option<String>,
 }
 
 impl fmt::Debug for GroupState {
@@ -125,6 +136,10 @@ impl fmt::Debug for GroupState {
             )
             .field("our_status", &self.our_status)
             .field("endorsements", &self.endorsements)
+            .field(
+                "avatar_path",
+                &self.avatar_path.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -157,6 +172,28 @@ fn attribute(
     }
     let plain = Zeroizing::new(secret.decrypt_blob_with_padding(blob).ok()?);
     proto::GroupAttributeBlob::decode(&plain[..]).ok()?.content
+}
+
+/// The picture in the encrypted group avatar `blob` (the CDN download of
+/// `Group.avatarUrl`, fact sheet §2.8): decrypted with the group's
+/// `secret` params like the title, decoded as a `GroupAttributeBlob` and
+/// its `avatar` variant taken. Any other variant, an empty avatar, a blob
+/// that does not decrypt or decode, or more than [`MAX_PICTURE_BYTES`] of
+/// picture is `None`. The bytes are not checked to be an image here (the
+/// caller applies [`crate::profile::picture_kind`]).
+// Consumed by the picture store (plan Task 3).
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn decrypt_group_avatar(
+    blob: &[u8],
+    secret: &GroupSecretParams,
+) -> Option<Zeroizing<Vec<u8>>> {
+    match attribute(secret, blob)? {
+        proto::group_attribute_blob::Content::Avatar(a) => {
+            let a = Zeroizing::new(a);
+            (!a.is_empty() && a.len() <= MAX_PICTURE_BYTES).then_some(a)
+        }
+        _ => None,
+    }
 }
 
 /// Decode `group` (see the module docs). `endorsements` is the raw
@@ -244,6 +281,8 @@ pub(crate) fn decode(
         )?)
     };
 
+    let avatar_path = Some(group.avatar_url).filter(|p| valid_avatar_path(p, GROUP_AVATAR_PREFIX));
+
     Ok(GroupState {
         revision: group.version,
         title,
@@ -253,6 +292,7 @@ pub(crate) fn decode(
         members,
         our_status,
         endorsements,
+        avatar_path,
     })
 }
 

@@ -304,7 +304,7 @@ pub async fn get_group<B: KvBackend + Clone>(
     store.get_with(NS_GROUP, conv_id, decode_group).await
 }
 
-/// Store `g` (as `V2`) under its conversation id
+/// Store `g` (as `V3`) under its conversation id
 /// ([`group_conversation_id`] of its master key), the titles bounded
 /// ([`names::bound`]) first.
 ///

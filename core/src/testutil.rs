@@ -417,7 +417,7 @@ impl KvBackend for FailKey {
 
 /// A fetched group state with every field set (members, endorsements,
 /// server title "Server Secret Title", timer 3600 s at revision 7, fetched
-/// at server second 1_800_000_000).
+/// at server second 1_800_000_000; no avatar path).
 pub(crate) fn sample_group_state() -> crate::model::StoredGroupState {
     use crate::groups::state::{Endorsements, MembershipStatus};
     let a = libsignal_core::Aci::from_uuid_bytes([0x11; 16]);
@@ -436,5 +436,6 @@ pub(crate) fn sample_group_state() -> crate::model::StoredGroupState {
         }),
         fetched_at_secs: 1_800_000_000,
         timer_revision: 7,
+        avatar_path: None,
     }
 }

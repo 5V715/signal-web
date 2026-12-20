@@ -2268,7 +2268,7 @@ fn bad_name_records_fall_back_and_never_block() {
             state: None,
         };
         let mut gtag2 = crate::model::encode_group(&g).unwrap().to_vec();
-        gtag2[0] = 3;
+        gtag2[0] = 4;
         let bad: [(Vec<u8>, Vec<u8>); 2] = [(vec![0xff; 40], vec![0xff; 40]), (tag2, gtag2)];
         for (i, (contact, group)) in bad.into_iter().enumerate() {
             us.store
