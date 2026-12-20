@@ -49,6 +49,14 @@
 //! reset) changes neither view nor queue. A lookup with queueing off (the
 //! worker answering `pictureUpdated`) only serves: view and queue stay.
 //!
+//! **Open group senders.** When the first id of a view request (or of the
+//! view set looked at again) is a group, [`view_lookup`] also queues the
+//! senders of its latest [`SENDER_MESSAGES`] stored messages, after the
+//! view's ids: distinct ACIs, not our own, not already in the view, only
+//! contacts with a profile key, at most [`MAX_SENDERS`], each by the same
+//! freshness rule. This loads their profile names (and pictures, in the
+//! same budget); they are not part of the view set.
+//!
 //! # Fetching ([`Worker`])
 //!
 //! One task works the queue front to back. Before each fetch it re-checks
@@ -115,7 +123,8 @@ use crate::profile::{
     picture_kind,
 };
 use crate::receive::{
-    Receiver, absent_if_undecodable, get_contact, get_conversation, get_group, put_contact, titled,
+    Receiver, absent_if_undecodable, get_contact, get_conversation, get_group, list_messages,
+    put_contact, titled,
 };
 use crate::store::{EncryptedStore, KvBackend};
 use async_trait::async_trait;
@@ -156,6 +165,11 @@ pub(crate) const WINDOW_FETCHES: usize = 30;
 /// often (local clock, not server time): ids whose last attempt failed
 /// transiently or that became stale are queued again (10 min).
 pub(crate) const REVISIT_MS: u64 = 10 * 60_000;
+/// An open group's latest this many stored messages are looked at for
+/// senders to queue ([`view_lookup`]).
+pub(crate) const SENDER_MESSAGES: usize = 200;
+/// Most senders of an open group queued after the view's ids.
+pub(crate) const MAX_SENDERS: usize = 50;
 /// Most entries in the index (none records included).
 const MAX_INDEX_ENTRIES: usize = 4096;
 
@@ -679,6 +693,80 @@ pub(crate) async fn lookup<B: KvBackend + Clone>(
         out.push((id.clone(), served));
     }
     Ok((out, queue))
+}
+
+/// [`lookup`] of a view request (`ids`: the open chat first, then the
+/// list rows), with the senders of an open group queued after the view's
+/// ids: when the first id is a group, its senders ([`group_senders`]) are
+/// looked up too (they share the 20 MiB budget) and their due ids
+/// appended. They are served to nobody: the view stays `ids`. Collecting
+/// them is best effort (a read failure queues none) and reads the vault
+/// only.
+pub(crate) async fn view_lookup<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    ids: &[String],
+    now_secs: Option<u64>,
+    me: &Aci,
+) -> Result<(Served, Vec<String>), CoreError> {
+    let (served, mut due) = lookup(store, ids, now_secs).await?;
+    let Some(gid) = ids.first().filter(|g| g.starts_with("g:") && valid_id(g)) else {
+        return Ok((served, due));
+    };
+    let senders = group_senders(store, gid, ids, me).await.unwrap_or_default();
+    if !senders.is_empty()
+        && let Ok((_, extra)) = lookup(store, &senders, now_secs).await
+    {
+        due.extend(extra);
+    }
+    Ok((served, due))
+}
+
+/// The distinct senders (ACIs; their 1:1 conversation ids) of the latest
+/// [`SENDER_MESSAGES`] stored messages of group `gid`, newest first:
+/// not `me`, not in `exclude`, only contacts with a profile key, at most
+/// [`MAX_SENDERS`].
+pub(crate) async fn group_senders<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    gid: &str,
+    exclude: &[String],
+    me: &Aci,
+) -> Result<Vec<String>, CoreError> {
+    let mut msgs: Vec<(u64, String, String)> = list_messages(store, gid)
+        .await?
+        .into_iter()
+        .map(|m| (m.ts, m.id.clone(), m.sender.clone()))
+        .collect();
+    msgs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    msgs.truncate(SENDER_MESSAGES);
+    let mut seen: HashSet<String> = exclude.iter().cloned().collect();
+    seen.insert(me.service_id_string());
+    let mut candidates = Vec::new();
+    for (_, _, sender) in msgs {
+        // ACIs only: a PNI has no profile.
+        if Aci::parse_from_service_id_string(&sender).is_some()
+            && valid_id(&sender)
+            && seen.insert(sender.clone())
+        {
+            candidates.push(sender);
+        }
+    }
+    let keys: Vec<(&str, &str)> = candidates
+        .iter()
+        .map(|c| (crate::receive::NS_CONTACT, c.as_str()))
+        .collect();
+    // Best effort: the reads below fetch what is missing.
+    let _ = store.prefetch(&keys).await;
+    let mut out = Vec::new();
+    for c in candidates {
+        if out.len() >= MAX_SENDERS {
+            break;
+        }
+        let contact = absent_if_undecodable(get_contact(store, &c).await)?;
+        if contact.is_some_and(|k| k.profile_key.is_some()) {
+            out.push(c);
+        }
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------ queue
