@@ -240,10 +240,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     p.textContent = text;
     card.append(h, p);
     closeDialog();
-    // A retired renderer's hidden frame stays until its deferred destroy (it is wiping).
-    const keep = retiring.size === 0 ? [] : Array.from(doc.body.children)
-      .filter((n) => n.nodeName === "IFRAME" && (n as HTMLElement).hidden);
-    doc.body.replaceChildren(card, ...keep);
+    // A retired renderer's hidden frame stays until its deferred destroy (it is wiping). It
+    // is never detached, not even briefly: moving an iframe out of the document destroys
+    // its page (and the wipe with it). Only the other children are removed.
+    const kept = (n: ChildNode): boolean =>
+      retiring.size > 0 && n.nodeName === "IFRAME" && (n as HTMLElement).hidden;
+    for (const n of Array.from(doc.body.childNodes)) if (!kept(n)) n.remove();
+    doc.body.prepend(card);
   }
 
   function stop(s: "otherTab" | "integrityAlert"): void {

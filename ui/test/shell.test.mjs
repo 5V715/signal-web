@@ -1599,3 +1599,52 @@ test("send_for_an_unknown_conversation_on_the_chats_screen_is_answered", async (
     "answered, so the renderer's queue does not wait for ever (M6)");
   assert.ok(!w.sent.some((c) => c.t === "sendAttachment"));
 });
+
+/**
+ * A hidden frame in the body (as the real port's hidden iframe) and a log of every way it
+ * could leave the document: its own remove(), the body's removeChild/replaceChildren with
+ * it, or being moved (append/prepend/insertBefore/replaceChildren take it out first).
+ */
+function trackedFrame(env, r) {
+  const body = env.doc.body;
+  const frame = env.doc.createElement("iframe");
+  body.appendChild(frame);
+  r.hide = () => { r.hidden = true; frame.hidden = true; };
+  const detached = [];
+  const ownRemove = frame.remove.bind(frame);
+  frame.remove = () => { detached.push("frame.remove"); ownRemove(); };
+  for (const m of ["removeChild", "replaceChildren", "append", "prepend", "insertBefore", "replaceChild"]) {
+    const orig = body[m].bind(body);
+    body[m] = (...args) => {
+      // insertBefore(node, ref): only `node` moves; replaceChild(new, old): both leave their place.
+      const moved = m === "insertBefore" ? [args[0]] : args;
+      if (moved.includes(frame)) detached.push("body." + m);
+      return orig(...args);
+    };
+  }
+  const watch = () => { if (frame.parentNode !== body) detached.push("parent changed"); };
+  return { frame, detached, watch };
+}
+
+test("stop_never_detaches_a_retiring_frame", async () => {
+  for (const how of ["otherTab", "integrityAlert", "otherTab then integrityAlert"]) {
+    const env = fakeEnv();
+    await S.startShell(env);
+    env.workers[0].emit({ t: "state", state: "chats" });
+    const [r] = env.renderers;
+    const t = trackedFrame(env, r);
+    if (how.startsWith("otherTab")) env.lostCb();
+    else env.alertCb({ type: "integrity-alert" });
+    t.watch();
+    if (how.endsWith("then integrityAlert")) {
+      env.alertCb({ type: "integrity-alert" }); // an alert always wins: ownScreen again
+      t.watch();
+    }
+    assert.deepEqual(r.got.at(-1), { t: "wipe" }, how);
+    assert.deepEqual(t.detached, [], `${how}: the frame never left the document before its destroy`);
+    assert.ok(env.doc.body.firstElementChild?.matches("section.shell-card"), `${how}: the card is first`);
+    assert.match(env.doc.body.textContent, how.includes("integrity") ? /could not be verified/ : /open in another tab/);
+    await sleep(0);
+    assert.equal(r.destroyed, true, how);
+  }
+});
