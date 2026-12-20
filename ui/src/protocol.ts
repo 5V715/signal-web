@@ -131,6 +131,11 @@ export type RendererAction =
   | { t: "saveAttachment"; msgId: string; index: number }
   /** Store a theme choice (chats screen); the shell answers with a "theme" update. */
   | { t: "setTheme"; mode: ThemeMode }
+  /**
+   * The notifications switch (chats screen). On: the shell settles the browser permission
+   * first; it answers with "notifySetting" once stored, or "notifyBlocked".
+   */
+  | { t: "setNotify"; on: boolean }
   /** Ask for the media picker's table (answered with a "mediaBacklog" update). */
   | { t: "mediaBacklog" }
   /** Load the last `days` days of history media, at most `maxBytes` (the core caps it). */
@@ -364,6 +369,12 @@ export type ViewUpdate =
   | { t: "keepCapReached" }
   /** Shell-issued: the theme in effect. Sent on mount and on every change; never worker data. */
   | { t: "theme"; mode: ThemeMode }
+  /** Shell-issued: the stored notifications setting of this session (chats screen). */
+  | { t: "notifySetting"; on: boolean }
+  /** Shell-issued: the browser denied notifications (or has none); the setting stays off. */
+  | { t: "notifyBlocked" }
+  /** Shell-issued: a notification was clicked; open this (known) conversation. */
+  | { t: "openChat"; convId: string }
   | MediaBacklog
   /** The one-time media index backfill before the first table: conversations done of total. */
   | { t: "mediaBackfill"; done: number; total: number }
@@ -1243,6 +1254,11 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       const mode = oneOf(o, "mode", THEME_MODES);
       return mode ? { t, mode } : null;
     }
+    case "setNotify": {
+      if (!exactKeys(o, ["on"])) return null;
+      const on = bool(o, "on");
+      return on === null ? null : { t, on };
+    }
     case "mediaBacklog":
     case "stopMediaLoad":
       return exactKeys(o, []) ? { t } : null;
@@ -1382,7 +1398,17 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     const mode = oneOf(o, "mode", THEME_MODES);
     return mode ? { t, mode } : null;
   }
-  if (t === "wipe") return exactKeys(o, []) ? { t } : null;
+  if (t === "wipe" || t === "notifyBlocked") return exactKeys(o, []) ? { t } : null;
+  if (t === "notifySetting") {
+    if (!exactKeys(o, ["on"])) return null;
+    const on = bool(o, "on");
+    return on === null ? null : { t, on };
+  }
+  if (t === "openChat") {
+    if (!exactKeys(o, ["convId"])) return null;
+    const convId = str(o, "convId", LIMITS.id);
+    return convId ? { t, convId } : null;
+  }
   if (t === "attachment") return parseAttachmentBytes(o);
   return parseForwarded(o, t);
 }
