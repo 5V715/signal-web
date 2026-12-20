@@ -201,9 +201,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     const c = notifier.clickedChat();
     if (c !== null && !stopped && screen === "chats" && known.has(c)) renderer?.post({ t: "openChat", convId: c });
   }, () => {
-    // The browser would not show it (e.g. Android without a service worker): say so, once.
-    if (!stopped && screen === "chats") renderer?.post({ t: "notifyBlocked" });
-  });
+    // The browser would not show it (e.g. Android without a service worker): fail closed,
+    // so the vault, the notifier and the switch agree (off), and say so, once.
+    if (stopped || screen !== "chats") return;
+    turnNotifyOff();
+    renderer?.post({ t: "notifyBlocked" });
+  }, () => openConv);
   // The stored setting reported for this session (null: none yet); told to the renderer on chats.
   let notifyOn: boolean | null = null;
   // A permission request is in flight (one at a time); `notifyAsk` ties its answer to a session.
@@ -497,8 +500,23 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
 
   /** The stored setting for the renderer; on but not allowed (revoked meanwhile): blocked too. */
   function postNotifySetting(on: boolean): void {
+    const p = notifyEnv.permission();
+    if (on && p !== "granted") {
+      // Stored on, but the browser no longer allows it: fail closed (stored off). "default"
+      // (reset to ask) is no block: no note, a click on the switch prompts.
+      turnNotifyOff();
+      if (p !== "default") renderer?.post({ t: "notifyBlocked" });
+      return;
+    }
     renderer?.post({ t: "notifySetting", on });
-    if (on && notifyEnv.permission() !== "granted") renderer?.post({ t: "notifyBlocked" });
+  }
+
+  /** Off everywhere at once: the notifier now, the vault (the worker confirms), the switch. */
+  function turnNotifyOff(): void {
+    notifyOn = false;
+    notifier.setEnabled(false);
+    toWorker({ t: "setNotify", on: false });
+    renderer?.post({ t: "notifySetting", on: false });
   }
 
   /** Notifications switched on: send it once the permission is granted, else say why not. */
@@ -538,7 +556,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       askTimer = null;
       notifyAsk++; // its late answer is dropped
       notifyAsking = false;
-      renderer?.post({ t: "notifySetting", on: notifyOn ?? false }); // the switch stops waiting
+      // The switch stops waiting.
+      if (!stopped && screen === "chats") renderer?.post({ t: "notifySetting", on: notifyOn ?? false });
     }, NOTIFY_ASK_TIMEOUT_MS);
     askTimer = timeout;
     const settle = (r: "default" | "granted" | "denied" | null): void => {

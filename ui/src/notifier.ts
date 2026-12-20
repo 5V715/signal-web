@@ -124,11 +124,13 @@ export class Notifier {
   /**
    * `onClicked`: a current notification was clicked (read the chat with clickedChat()).
    * `onFailed`: a notification could not be shown (once per session).
+   * `openConv`: the chat open now (checked again when a window ends with one pending).
    */
   constructor(
     private readonly env: NotifyEnv,
     private readonly onClicked: () => void = () => {},
     private readonly onFailed: () => void = () => {},
+    private readonly openConv: () => string | null = () => null,
   ) {}
 
   /** The stored setting (reported after unlock and after each change). Off closes and forgets. */
@@ -184,12 +186,15 @@ export class Notifier {
     if (mine === null && !this.failReported) {
       this.failReported = true;
       this.onFailed();
+      if (gen !== this.gen) return; // the handler turned notifications off
     }
     // The window runs even after a failure: at most one attempt per window.
     this.timer = this.env.setTimer(() => {
       this.timer = null;
       if (!this.pending || gen !== this.gen || this.env.permission() !== "granted") return;
       this.pending = false;
+      // The user may have come back to that very chat meanwhile: then nothing to show.
+      if (!this.env.hidden() && this.chat === this.openConv()) return;
       this.fire();
     }, NOTIFY_WINDOW_MS);
   }

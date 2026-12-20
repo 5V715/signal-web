@@ -265,3 +265,41 @@ test("disabled_never_notifies", () => {
   assert.ok(s.env.shown[0].closed);
   assert.equal(s.env.shown.length, 1);
 });
+
+test("the_trailing_notification_respects_the_open_chat", () => {
+  // M1: at the window's end, a pending message of the chat now open and visible is not shown.
+  const env = fakeEnv();
+  let open = null;
+  const n = new Notifier(env, () => {}, () => {}, () => open);
+  n.setEnabled(true);
+  n.onIncoming("c1", null, false);
+  n.onIncoming("c2", null, false); // pending
+  open = "c2";
+  env.isHidden = false; // the user came back and opened it
+  env.advance(NOTIFY_WINDOW_MS);
+  assert.equal(env.shown.length, 1, "no trailing notification for the chat on screen");
+  // No window runs now: the next one (another chat for the renderer) shows at once; then
+  // with the tab hidden the trailing one shows.
+  n.onIncoming("c2", null, false);
+  env.isHidden = true;
+  n.onIncoming("c2", "c2", false); // pending
+  assert.equal(env.shown.length, 2);
+  n.onIncoming("c2", "c2", false);
+  env.advance(NOTIFY_WINDOW_MS);
+  assert.equal(env.shown.length, 3);
+  // Visible, but another chat open: shown.
+  n.onIncoming("c1", "c2", false);
+  env.isHidden = false;
+  env.advance(NOTIFY_WINDOW_MS);
+  assert.equal(env.shown.length, 4);
+});
+
+test("a_failure_handler_that_disables_leaves_no_window", () => {
+  const env = fakeEnv();
+  env.show = () => null;
+  let n;
+  n = new Notifier(env, () => {}, () => n.setEnabled(false));
+  n.setEnabled(true);
+  n.onIncoming("c1", null, false);
+  assert.equal(env.live().length, 0);
+});

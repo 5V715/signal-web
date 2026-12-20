@@ -2205,17 +2205,32 @@ test("set_notify_off_chats_screen_dropped", async () => {
   assert.equal(n2.requests, 0);
 });
 
-test("revoked_permission_posts_blocked_with_the_setting", async () => {
-  const { w, r, notify } = await notifyChats("default");
-  w.emit({ t: "notifySetting", on: true }); // stored on, but the browser no longer allows it
-  assert.deepEqual(r.got.filter((u) => u.t === "notifySetting" || u.t === "notifyBlocked"),
-    [{ t: "notifySetting", on: true }, { t: "notifyBlocked" }]);
-  w.emit({ t: "notifySetting", on: false }); // off: nothing to say
-  assert.equal(r.got.filter((u) => u.t === "notifyBlocked").length, 1);
-  notify.perm = "granted";
+const notifyUpdates = (r) => r.got.filter((u) => u.t === "notifySetting" || u.t === "notifyBlocked");
+
+test("stored_on_but_denied_fails_closed", async () => {
+  // I1: the vault says on, the browser says denied: the setting is stored off, the switch
+  // shows off with the blocked note, and nothing notifies even if permission comes back.
+  const { w, r, notify } = await notifyChats("denied");
   w.emit({ t: "notifySetting", on: true });
-  assert.equal(r.got.filter((u) => u.t === "notifyBlocked").length, 1, "granted: no note");
-  // Reported on the link screen, posted on chats: the same check.
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: false }]);
+  assert.deepEqual(notifyUpdates(r), [{ t: "notifySetting", on: false }, { t: "notifyBlocked" }]);
+  notify.perm = "granted"; // granted again in the site settings
+  w.emit(incoming("a"));
+  assert.equal(notify.shown.length, 0, "off until switched on again");
+  w.emit({ t: "notifySetting", on: false }); // the worker confirms: no second note
+  assert.equal(r.got.filter((u) => u.t === "notifyBlocked").length, 1);
+  assert.equal(notifyCmds(w).length, 1);
+  // No Notification API at all: the same.
+  const u = await notifyChats("unsupported");
+  u.w.emit({ t: "notifySetting", on: true });
+  assert.deepEqual(notifyCmds(u.w), [{ t: "setNotify", on: false }]);
+  assert.deepEqual(notifyUpdates(u.r), [{ t: "notifySetting", on: false }, { t: "notifyBlocked" }]);
+  // Granted: on, nothing stored.
+  const g = await notifyChats("granted");
+  g.w.emit({ t: "notifySetting", on: true });
+  assert.deepEqual(notifyCmds(g.w), []);
+  assert.deepEqual(notifyUpdates(g.r), [{ t: "notifySetting", on: true }]);
+  // Reported on the link screen, posted on chats: the same check, then.
   const n2 = fakeNotify("denied");
   const env2 = fakeEnv({ notify: n2 });
   await S.startShell(env2);
@@ -2223,21 +2238,56 @@ test("revoked_permission_posts_blocked_with_the_setting", async () => {
   const [r2] = env2.renderers;
   w2.emit({ t: "state", state: "link" });
   w2.emit({ t: "notifySetting", on: true });
-  assert.deepEqual(r2.got.filter((u) => u.t === "notifyBlocked"), []);
+  assert.deepEqual(notifyUpdates(r2), []);
   w2.emit({ t: "state", state: "chats" });
-  assert.deepEqual(r2.got.filter((u) => u.t === "notifyBlocked"), [{ t: "notifyBlocked" }]);
+  assert.deepEqual(notifyUpdates(r2), [{ t: "notifySetting", on: false }, { t: "notifyBlocked" }]);
+  assert.deepEqual(notifyCmds(w2), [{ t: "setNotify", on: false }]);
 });
 
-test("a_failed_show_posts_blocked_once", async () => {
+test("stored_on_but_permission_reset_to_ask_turns_off_without_the_note", async () => {
+  // M2: "default" is not a block: off, no note (a click will prompt).
+  const { w, r, notify } = await notifyChats("default", ["granted"]);
+  w.emit({ t: "notifySetting", on: true });
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: false }]);
+  assert.deepEqual(notifyUpdates(r), [{ t: "notifySetting", on: false }]);
+  w.emit(incoming("a"));
+  assert.equal(notify.shown.length, 0);
+  r.act({ t: "setNotify", on: true });
+  assert.equal(notify.requests, 1, "the switch prompts");
+});
+
+test("a_failed_show_stores_off_and_posts_blocked_once", async () => {
   const { w, r, notify } = await notifyChats("granted");
   notify.show = () => null; // e.g. the constructor throws (Android)
   w.emit({ t: "notifySetting", on: true });
   w.emit(incoming("a"));
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: false }]);
+  assert.deepEqual(r.got.filter((u) => u.t === "notifyBlocked"), [{ t: "notifyBlocked" }]);
+  assert.deepEqual(r.got.filter((u) => u.t === "notifySetting").at(-1), { t: "notifySetting", on: false });
   notify.fire(5000);
   w.emit(incoming("b"));
   notify.fire(5000);
   w.emit(incoming("a"));
-  assert.deepEqual(r.got.filter((u) => u.t === "notifyBlocked"), [{ t: "notifyBlocked" }]);
+  assert.equal(r.got.filter((u) => u.t === "notifyBlocked").length, 1);
+  assert.equal(notifyCmds(w).length, 1, "stored off once");
+});
+
+test("the_ask_timeout_reposts_the_setting_on_chats_only", async () => {
+  const { w, r, notify } = await notifyChats("default");
+  w.emit({ t: "notifySetting", on: false });
+  notify.request = () => { notify.requests++; return new Promise(() => {}); };
+  r.act({ t: "setNotify", on: true });
+  const n = r.got.filter((u) => u.t === "notifySetting").length;
+  notify.fire(60_000);
+  assert.deepEqual(r.got.filter((u) => u.t === "notifySetting").slice(n), [{ t: "notifySetting", on: false }]);
+  // A stop before the timeout: nothing is posted.
+  const x = await notifyChats("default");
+  x.notify.request = () => new Promise(() => {});
+  x.r.act({ t: "setNotify", on: true });
+  const m = x.r.got.length;
+  x.env.alertCb();
+  x.notify.fire(60_000);
+  assert.ok(!x.r.got.slice(m).some((u) => u.t === "notifySetting"));
 });
 
 test("a_permission_request_that_never_answers_times_out", async () => {
