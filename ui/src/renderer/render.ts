@@ -10,7 +10,7 @@ import type {
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { linkify, safeText } from "./text.js";
-import { ATTACH_AGAIN_TEXT, DRAFT_TEXT, NOT_KEPT_TEXT } from "./texts.js";
+import { ATTACH_AGAIN_TEXT, DRAFT_TEXT, NOT_KEPT_TEXT, QUEUE_TEXT } from "./texts.js";
 import type { Draft } from "./compose.js";
 import type { Quality } from "./clean.js";
 
@@ -206,7 +206,9 @@ export interface SendingView {
  * first progress) and Cancel, disabled once everything was sent (cancel acts only
  * during the upload).
  */
-export function renderSending(v: SendingView, onCancel: () => void, doc: Document = document): HTMLDivElement {
+export function renderSending(
+  v: SendingView, onCancel: () => void, doc: Document = document, onCancelWaiting: () => void = () => {},
+): HTMLDivElement {
   const wrap = el("div", "msg out sending", "", doc);
   const bubble = el("div", "bubble", "", doc);
   const name = safeText(v.label, doc);
@@ -218,7 +220,10 @@ export function renderSending(v: SendingView, onCancel: () => void, doc: Documen
   info.append(name, el("span", "att-meta", `${formatSize(v.size)} · Sending…`, doc));
   const bar = el("progress", "send-progress", "", doc);
   bar.setAttribute("aria-label", "Upload progress");
+  // The files of this chat behind it, with "Cancel waiting files" (the running one keeps Cancel).
   const wait = el("div", "send-waiting att-meta", "", doc);
+  wait.append(el("span", "send-waiting-text", "", doc),
+    button(QUEUE_TEXT.cancelWaiting, "secondary small send-cancel-waiting", onCancelWaiting, doc));
   const actions = el("div", "att-actions", "", doc);
   const cancel = button("Cancel", "secondary send-cancel", () => { if (!cancel.disabled) onCancel(); }, doc);
   cancel.setAttribute("aria-label", `Cancel sending ${v.label}`);
@@ -228,6 +233,17 @@ export function renderSending(v: SendingView, onCancel: () => void, doc: Documen
   wrap.appendChild(bubble);
   updateSending(wrap, v);
   return wrap;
+}
+
+/**
+ * The line of `n` files of the open chat waiting behind another chat's upload, with
+ * "Cancel waiting files".
+ */
+export function renderWaiting(n: number, onCancelWaiting: () => void, doc: Document = document): HTMLDivElement {
+  const line = el("div", "send-waiting muted small", "", doc);
+  line.append(el("span", "", QUEUE_TEXT.waitingLine(n), doc),
+    button(QUEUE_TEXT.cancelWaiting, "secondary small send-cancel-waiting", onCancelWaiting, doc));
+  return line;
 }
 
 /** Bring a bubble of renderSending up to date in place (no re-render, focus stays). */
@@ -243,8 +259,9 @@ export function updateSending(node: HTMLElement, v: SendingView): void {
     }
   }
   const wait = node.querySelector<HTMLElement>(".send-waiting");
-  if (wait) {
-    wait.textContent = v.waiting > 0 ? `${v.waiting} more waiting` : "";
+  const waitText = node.querySelector<HTMLElement>(".send-waiting-text");
+  if (wait && waitText) {
+    waitText.textContent = v.waiting > 0 ? QUEUE_TEXT.moreWaiting(v.waiting) : "";
     wait.hidden = v.waiting === 0;
   }
   const cancel = node.querySelector<HTMLButtonElement>(".send-cancel");

@@ -723,3 +723,26 @@ test("drafts_empty_read_of_a_dropped_draft_returns_null", async () => {
   g.open();
   assert.equal(await pending, null);
 });
+
+test("drop_waiting_zero_fills_this_chats_waiting_items_only", () => {
+  const { q, sends } = queue();
+  const run = item({ fileName: "running" });
+  const w = [item({ fileName: "w1" }), item({ fileName: "w2" }), item({ fileName: "w3" })];
+  const other = item({ fileName: "other" });
+  q.enqueue("aci:1", [run, ...w]);
+  q.enqueue("aci:2", [other]);
+  q.onStarted("aci:1", "me.1");
+  assert.equal(q.dropWaiting("aci:1"), 3);
+  for (const x of w) assert.ok(allZero(x.bytes), "each waiting item is zero-filled");
+  assert.equal(q.waiting("aci:1"), 0);
+  assert.equal(q.running("aci:1")?.messageId, "me.1", "the running item is unaffected");
+  assert.ok(!allZero(run.bytes));
+  assert.equal(q.dropWaiting("aci:1"), 0, "nothing left to drop");
+  // The queue continues: the other chat's item goes once the running one ends, nothing of aci:1.
+  q.onDone("aci:1");
+  assert.deepEqual(sends().map((p) => p.a.fileName), ["running", "other"]);
+  assert.ok(!allZero(other.bytes));
+  q.onDone("aci:2");
+  q.enqueue("aci:1", [item({ fileName: "later" })]);
+  assert.deepEqual(sends().map((p) => p.a.fileName), ["running", "other", "later"], "new sends still go");
+});

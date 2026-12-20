@@ -249,6 +249,18 @@ export class SendQueue {
     return this.queue.filter((i) => i.convId === convId).length;
   }
 
+  /**
+   * "Cancel waiting files": the items of `convId` waiting to be sent (not the running one,
+   * which has its own Cancel) are dropped, zero-filled. A waiting retry goes too (its message
+   * then offers "Attach the file again"). Returns how many were dropped.
+   */
+  dropWaiting(convId: string): number {
+    const gone = this.queue.filter((i) => i.convId === convId);
+    this.queue = this.queue.filter((i) => i.convId !== convId);
+    for (const i of gone) wipe(i.out.bytes);
+    return gone.length;
+  }
+
   /** Failed message `messageId` was removed: its copy goes. */
   forget(convId: string, messageId: string): void {
     const k = this.kept.get(key(convId, messageId));

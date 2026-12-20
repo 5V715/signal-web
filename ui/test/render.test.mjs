@@ -2891,3 +2891,37 @@ test("pagehide_zero_fills_queue_and_drafts", async () => {
     assert.ok(zeroed(jpeg));
   });
 });
+
+// ---- cancel waiting files (I2) -------------------------------------------------------
+
+test("cancel_waiting_files_drops_the_waiting_ones_and_keeps_the_running_one", () => {
+  const r = sendChat();
+  // Running in another chat: this chat's line says how many wait, with its own Cancel.
+  r.h.enqueue("aci:2", [outItem({ fileName: "elsewhere.pdf" })]);
+  const mine = [outItem({ fileName: "1.pdf" }), outItem({ fileName: "2.pdf" })];
+  r.h.enqueue("aci:1", mine);
+  assert.ok(text(r.document).includes("2 files waiting to send"));
+  const cancelWaiting = r.btn("Cancel waiting files");
+  assert.ok(cancelWaiting, "a Cancel waiting files button on the line");
+  assert.equal(cancelWaiting.getAttribute("type"), "button");
+  r.click(cancelWaiting);
+  for (const it of mine) assert.ok(new Uint8Array(it.bytes).every((x) => x === 0));
+  assert.ok(!text(r.document).includes("waiting to send"));
+  assert.equal(r.btn("Cancel waiting files"), undefined);
+  r.h.apply({ t: "attachmentSendDone", convId: "aci:2", notSaved: false });
+  assert.deepEqual(r.sent().filter((a) => a.t === "sendAttachment").map((a) => a.fileName), ["elsewhere.pdf"]);
+});
+
+test("cancel_waiting_files_in_the_sending_bubble", () => {
+  const r = sendChat();
+  const waiting = outItem({ fileName: "2.pdf" });
+  r.h.enqueue("aci:1", [outItem({ fileName: "1.pdf" }), waiting]);
+  assert.ok(text(r.document).includes("1 more waiting"));
+  r.click(r.btn("Cancel waiting files"));
+  assert.ok(new Uint8Array(waiting.bytes).every((x) => x === 0));
+  assert.equal(r.sending().length, 1, "the running send stays, with its own Cancel");
+  assert.ok(r.btn("Cancel"));
+  assert.ok(!text(r.document).includes("more waiting"));
+  r.h.apply({ t: "attachmentSendDone", convId: "aci:1", notSaved: false });
+  assert.deepEqual(r.sent().filter((a) => a.t === "sendAttachment").map((a) => a.fileName), ["1.pdf"]);
+});

@@ -20,7 +20,7 @@ import {
   mediaDaysLabel, mediaDoneText, mediaPeriodText, mediaLoadBytes, mediaPickDays, mediaPickSize, mediaProgressText, mediaSizeMax,
   mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon,
   sendStateOf, type MediaPick, type MediaTable, type TileView,
-  renderSending, updateSending, type FailedSendView, type SendingView,
+  renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView,
   attachIcon, renderDraft,
 } from "./render.js";
 import { Drafts, SendQueue, type DraftFile, type Outgoing } from "./compose.js";
@@ -1552,9 +1552,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const v = sendingView(convId) ?? { label: "", size: 0, sent: 0, total: 0, waiting: 0 };
     const node = renderSending(v, () => {
       if (queue.running(convId) !== null) send({ t: "cancelAttachmentSend", convId });
-    }, doc);
+    }, doc, () => cancelWaiting(convId));
     sendingEl = node;
     return node;
+  }
+
+  /** "Cancel waiting files": this chat's waiting files go, zero-filled; the running send stays. */
+  function cancelWaiting(convId: string): void {
+    if (queue.dropWaiting(convId) > 0 && convId === st.current) refreshMessages(false);
   }
 
   /** The "Not sent" controls of `m` (a failed outgoing attachment message), or undefined. */
@@ -1626,8 +1631,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     }
     if (run !== null && sendingEl === null) nodes.push(sendingBubble(convId));
     else if (run === null && queue.waiting(convId) > 0) {
-      const n = queue.waiting(convId);
-      nodes.push(el("div", "send-waiting muted small", `${n} ${n === 1 ? "file" : "files"} waiting to send`, doc));
+      nodes.push(renderWaiting(queue.waiting(convId), () => cancelWaiting(convId), doc));
     }
     msgSection.replaceChildren(...nodes);
     if (scrollToEnd) msgSection.scrollTop = msgSection.scrollHeight;

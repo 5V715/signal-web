@@ -37,6 +37,16 @@ export function sendErrorText(code: AttachmentSendError): string {
   }
 }
 
+/** Fixed texts of the send queue's waiting files. */
+export const QUEUE_TEXT = Object.freeze({
+  /** Drops this chat's files waiting to send (the running one keeps its own Cancel). */
+  cancelWaiting: "Cancel waiting files",
+  /** The line shown while this chat's files wait behind another chat's upload. */
+  waitingLine: (n: number): string => `${n} ${n === 1 ? "file" : "files"} waiting to send`,
+  /** The sending bubble's count of this chat's files behind it. */
+  moreWaiting: (n: number): string => `${n} more waiting`,
+});
+
 /** Fixed texts of the draft strip and its refusals (R4, R7, C2, unchanged files). */
 export const DRAFT_TEXT = Object.freeze({
   tooMany: "At most 10 files at a time.",
