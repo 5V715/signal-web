@@ -1033,9 +1033,16 @@ where
     }
 
     fn emit(&self, event: &Event) {
-        let sink = self.inner.upgrade().and_then(|i| i.sink.borrow().clone());
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let sink = inner.sink.borrow().clone();
         if let Some(sink) = sink {
             emit(&sink, event);
+        }
+        // A new group avatar: the view is looked at again now.
+        if matches!(event, Event::PictureUpdated { .. }) {
+            inner.pictures.revisit();
         }
     }
 
@@ -4805,6 +4812,13 @@ where
                 .is_some_and(|c| Rc::ptr_eq(c, s))
         };
         let emit_event = |e: &Event| emit(sink, e);
+        let revisit = async {
+            loop {
+                let seen = self.pictures.revisit_count();
+                self.revisit_view(s).await;
+                self.pictures.revisits(&self.clock, seen).await;
+            }
+        };
         let worker = crate::pictures::Worker {
             state: &self.pictures,
             store: &s.store,
@@ -4815,7 +4829,35 @@ where
             alive: &alive,
             emit: &emit_event,
         };
-        unless_stopped(worker.run(), ended).await;
+        let run = worker.run();
+        pin_mut!(revisit, run);
+        unless_stopped(select(revisit, run), ended).await;
+    }
+
+    /// Look at the view set again ([`crate::pictures`], "Serving"): its
+    /// due ids replace the queue, unless the session or the view changed
+    /// meanwhile. When the connection starts, then every
+    /// [`crate::pictures::REVISIT_MS`] and on [`crate::pictures::Pictures::revisit`].
+    async fn revisit_view(&self, s: &Rc<Session<B>>) {
+        let view = self.pictures.view();
+        if view.is_empty() {
+            return;
+        }
+        let now_secs = self
+            .server_offset_ms
+            .fresh_now_ms(self.clock.now_ms())
+            .map(|t| t / 1000);
+        let Ok((_, due)) = crate::pictures::lookup(&s.store, &view, now_secs).await else {
+            return;
+        };
+        let current = self
+            .session
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| Rc::ptr_eq(c, s));
+        if current {
+            self.pictures.requeue_view(&view, due);
+        }
     }
 
     /// Send the queued read syncs while the connection is up (`ended` not
@@ -5641,6 +5683,14 @@ where
                 }
                 for e in &events {
                     emit(sink, e);
+                }
+                // A new profile key: the view is looked at again now, so
+                // the new profile's picture is fetched (rate-limited).
+                if events
+                    .iter()
+                    .any(|e| matches!(e, Event::PictureUpdated { .. }))
+                {
+                    self.pictures.revisit();
                 }
                 for id in acks {
                     let _ = chat.respond(id, 200).await;

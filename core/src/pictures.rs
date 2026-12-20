@@ -35,6 +35,12 @@
 //! after now, or at least [`REFETCH_SECS`] old by Signal server time (not
 //! a group picture with bytes: its avatar path names it, so only a new
 //! path makes it stale; unknown server time: queued, the worker decides).
+//! While connected, the view set is looked at again every [`REVISIT_MS`]
+//! (local clock) and when a source changes (a new profile key or group
+//! avatar): its due ids replace the queue, so a transient failure is
+//! retried and a stale picture refreshed without a new view, still under
+//! the rate limits.
+//!
 //! No network call is made. A lookup made with queueing on (the renderer's
 //! request) sets the view set to its ids and replaces the queue with the
 //! ids to fetch, in order (the open chat first, then the list rows): ids
@@ -121,6 +127,10 @@ pub(crate) const PACE_MS: u64 = 1_000;
 /// this long (10 min).
 pub(crate) const WINDOW_MS: u64 = 10 * 60_000;
 pub(crate) const WINDOW_FETCHES: usize = 30;
+/// While unlocked and connected, the view set is looked at again this
+/// often (local clock, not server time): ids whose last attempt failed
+/// transiently or that became stale are queued again (10 min).
+pub(crate) const REVISIT_MS: u64 = 10 * 60_000;
 /// Most entries in the index (none records included).
 const MAX_INDEX_ENTRIES: usize = 4096;
 
@@ -702,6 +712,9 @@ pub(crate) struct Pictures {
     limiter: RefCell<RateLimiter>,
     /// Bumped when the queue changes.
     wake: Pulse,
+    /// Bumped when the view set should be looked at again now (a source
+    /// changed: a new profile key, a new group avatar).
+    revisit: Pulse,
 }
 
 impl Pictures {
@@ -729,6 +742,32 @@ impl Pictures {
     /// The view set ([`Self::set_view`]).
     pub(crate) fn view(&self) -> Vec<String> {
         self.view.borrow().clone()
+    }
+
+    /// Ask for the view set to be looked at again now ([`Self::revisits`]).
+    pub(crate) fn revisit(&self) {
+        self.revisit.bump();
+    }
+
+    /// Ready after [`REVISIT_MS`] by `clock`, or at once after a
+    /// [`Self::revisit`] once `seen` (from [`Self::revisit_count`]).
+    pub(crate) async fn revisits<C: Clock>(&self, clock: &C, seen: u64) {
+        let sleep = clock.sleep_ms(REVISIT_MS);
+        let woken = self.revisit.after(seen);
+        pin_mut!(sleep, woken);
+        select(sleep, woken).await;
+    }
+
+    pub(crate) fn revisit_count(&self) -> u64 {
+        self.revisit.count()
+    }
+
+    /// Replace the queue with `due` if the view set is still `view` (the
+    /// result of looking at it again; a newer view wins).
+    pub(crate) fn requeue_view(&self, view: &[String], due: Vec<String>) {
+        if *self.view.borrow() == view {
+            self.set_queue(due);
+        }
     }
 
     /// Empty the queue and the view set and forget the rate limits

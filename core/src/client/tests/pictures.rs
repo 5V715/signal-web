@@ -305,3 +305,123 @@ fn empty_view_clears_view_and_queue() {
         vec![json!({"type": "pictureUpdated", "convId": a})]
     );
 }
+
+fn profile_fetches(w: &World) -> usize {
+    w.requests
+        .borrow()
+        .iter()
+        .filter(|r| r.1.starts_with("/v1/profile/"))
+        .count()
+}
+
+/// M4: an unchanged view is looked at again every 10 minutes (by the local
+/// clock): an id whose last attempt failed transiently is retried, and a
+/// picture that became stale (24 h) is fetched again, still rate-limited.
+#[test]
+fn unchanged_view_is_revisited_every_ten_minutes() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let a = contact_with_picture(&mut pool, &e, &client, 1);
+    // The profile fetch fails transiently first (500: nothing stored).
+    let ok = e.world.profiles.borrow_mut().remove(&a).unwrap();
+    e.world
+        .profiles
+        .borrow_mut()
+        .insert(a.clone(), (500, json!({})));
+    let (push, events, _done) = connect(&mut pool, &e, &client);
+    assert_eq!(get(&mut pool, &client, &[&a]), vec![(a.clone(), None)]);
+    assert_eq!(profile_fetches(&e.world), 1);
+    let store = client.store().unwrap();
+    assert!(pool.run_until(read_record(&store, &a)).unwrap().is_none());
+    e.world.profiles.borrow_mut().insert(a.clone(), ok);
+    // Not before 10 minutes.
+    e.clock.advance(9 * 60_000);
+    push_timestamp(&push, SERVER_NOW + 9 * 60_000);
+    pool.run_until_stalled();
+    assert_eq!(profile_fetches(&e.world), 1);
+    e.clock.advance(60_000);
+    push_timestamp(&push, SERVER_NOW + 10 * 60_000);
+    pool.run_until_stalled();
+    assert_eq!(profile_fetches(&e.world), 2, "retried");
+    assert_eq!(
+        updated(&events),
+        vec![json!({"type": "pictureUpdated", "convId": a})]
+    );
+    // Fresh: the next looks fetch nothing.
+    e.clock.advance(10 * 60_000);
+    push_timestamp(&push, SERVER_NOW + 20 * 60_000);
+    pool.run_until_stalled();
+    assert_eq!(profile_fetches(&e.world), 2);
+    // 24 h later by server time: stale, fetched again at the next look.
+    let later = SERVER_NOW + 20 * 60_000 + 86_400_000;
+    push_timestamp(&push, later);
+    pool.run_until_stalled();
+    assert_eq!(profile_fetches(&e.world), 2);
+    e.clock.advance(10 * 60_000);
+    push_timestamp(&push, later + 10 * 60_000);
+    pool.run_until_stalled();
+    assert_eq!(profile_fetches(&e.world), 3, "refreshed");
+}
+
+/// I2 (c) with M4: a new profile key in a message reports the picture (the
+/// old one goes) and the view is looked at again at once, so the new
+/// profile's picture is fetched without a new view.
+#[test]
+fn new_profile_key_in_a_message_refetches_the_picture() {
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(link(&e));
+    let alice = pool.run_until(Alice::new());
+    let a = alice.aci.service_id_string();
+    let mut c = ContactNames::default();
+    c.profile_key = Some(KEY);
+    let store = client.store().unwrap();
+    pool.run_until(crate::receive::put_contact(&store, &a, &c))
+        .unwrap();
+    pool.run_until(store.flush()).unwrap();
+    let path = avatar_path(1);
+    w.profiles
+        .borrow_mut()
+        .insert(a.clone(), (200, json!({ "avatar": path })));
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/{path}"), (200, encrypt(&jpeg(1), &KEY)));
+    let (push, events, _done) = connect(&mut pool, &e, &client);
+    get(&mut pool, &client, &[&a]);
+    assert_eq!(
+        get(&mut pool, &client, &[&a]),
+        vec![(a.clone(), Some(jpeg(1)))]
+    );
+    assert_eq!(profile_fetches(&w), 1);
+    // Alice's messages carry her new profile key ([3; 32]); her profile
+    // under it has another picture.
+    let new_key = [3u8; 32];
+    w.cdn
+        .borrow_mut()
+        .insert(format!("/{path}"), (200, encrypt(&jpeg(2), &new_key)));
+    let body = pool.run_until(alice.message_to(&w, &phone, "new key", T0 + 10));
+    push.unbounded_send(WebSocketRequestMessage {
+        verb: Some("PUT".into()),
+        path: Some("/api/v1/message".into()),
+        body: Some(body),
+        headers: vec![format!("X-Signal-Timestamp:{}", SERVER_NOW + 1_000)],
+        id: Some(77),
+    })
+    .unwrap();
+    pool.run_until_stalled();
+    assert_eq!(
+        updated(&events).len(),
+        2,
+        "the key change is reported: the old picture goes"
+    );
+    assert_eq!(serve(&mut pool, &client, &[&a]), vec![(a.clone(), None)]);
+    e.clock.advance(1_000);
+    push_timestamp(&push, SERVER_NOW + 2_000);
+    pool.run_until_stalled();
+    assert_eq!(profile_fetches(&w), 2, "fetched again without a new view");
+    assert_eq!(updated(&events).len(), 3);
+    assert_eq!(
+        serve(&mut pool, &client, &[&a]),
+        vec![(a.clone(), Some(jpeg(2)))]
+    );
+}
