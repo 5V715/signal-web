@@ -68,22 +68,33 @@ function classifyWebp(b: Uint8Array): Kind {
   return { kind: "photo", alpha: false };
 }
 
-const PHOTO_BRANDS = ["heic", "heix", "mif1", "avif"];
+const PHOTO_BRANDS = ["heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "mif2", "msf1", "avif", "avis"];
 
 function classifyFtyp(b: Uint8Array): Kind {
   const photo: Kind = { kind: "photo", alpha: false };
-  if (b.length < 12) return FILE;
-  if (PHOTO_BRANDS.some((s) => ascii(b, 8, s))) return photo;
-  // Compatible brands: from byte 16 to the end of the box (clamped to head).
-  const end = Math.min(b.length, be32(b, 0));
-  for (let at = 16; at + 4 <= end; at += 4) {
-    if (PHOTO_BRANDS.some((s) => ascii(b, at, s))) return photo;
+  // Box size: 0 = to the end; 1 = 64-bit size at 8..16 (brands shift by 8).
+  const size = be32(b, 0);
+  let hdr = 8;
+  let end = b.length;
+  if (size === 1) {
+    hdr = 16;
+    if (b.length < 16) return FILE;
+    if (be32(b, 8) === 0) end = Math.min(b.length, be32(b, 12));
+  } else if (size !== 0) {
+    end = Math.min(b.length, size);
+  }
+  if (b.length < hdr + 4) return FILE;
+  if (PHOTO_BRANDS.some((x) => ascii(b, hdr, x))) return photo;
+  // Compatible brands follow the 4-byte minor version.
+  for (let at = hdr + 8; at + 4 <= end; at += 4) {
+    if (PHOTO_BRANDS.some((x) => ascii(b, at, x))) return photo;
   }
   return FILE;
 }
 
 /** Magic bytes only; `head` is at most the first 64 KiB. */
 export function classify(head: Uint8Array): Kind {
+  head = head.subarray(0, 65536);
   if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
     return { kind: "photo", alpha: false };
   }
@@ -110,21 +121,19 @@ export function scaledSize(w: number, h: number, side: number): { w: number; h: 
   };
 }
 
-const EXIF_PREFIX = "Exif\0";
-const XMP_PREFIX = "http://ns.adobe.com/xap/1.0/\0";
-
 function jpegHasMetadata(b: Uint8Array): boolean {
   let at = 2;
   while (at + 2 <= b.length) {
     if (b[at] !== 0xff) return true; // not a marker: malformed
     const marker = b[at + 1]!;
     if (marker === 0xff) { at += 1; continue; } // fill byte
-    if (marker === 0xd9) return false; // EOI
+    if (marker === 0xd9) return at + 2 !== b.length; // EOI; bytes after it are flagged
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { at += 2; continue; }
     if (at + 4 > b.length) return true;
     const len = (b[at + 2]! << 8) | b[at + 3]!;
     if (len < 2 || at + 2 + len > b.length) return true;
-    if (marker === 0xe1 && (ascii(b, at + 4, EXIF_PREFIX) || ascii(b, at + 4, XMP_PREFIX))) return true;
+    // APP1 (Exif, XMP, Extended XMP), APP13 (Photoshop/IPTC) and COM are denied.
+    if (marker === 0xe1 || marker === 0xed || marker === 0xfe) return true;
     at += 2 + len;
     if (marker === 0xda) {
       // Entropy-coded data: skip to the next real marker.
@@ -134,7 +143,7 @@ function jpegHasMetadata(b: Uint8Array): boolean {
   return true; // ended without EOI: truncated
 }
 
-const PNG_META = new Set(["eXIf", "tEXt", "iTXt", "zTXt"]);
+const PNG_META = new Set(["eXIf", "tEXt", "iTXt", "zTXt", "tIME"]);
 
 function pngHasMetadata(b: Uint8Array): boolean {
   let at = 8;
@@ -144,15 +153,15 @@ function pngHasMetadata(b: Uint8Array): boolean {
     if (PNG_META.has(type)) return true;
     const next = at + 8 + len + 4;
     if (next > b.length) return true; // chunk runs past the data
-    if (type === "IEND") return false;
+    if (type === "IEND") return next !== b.length; // bytes after IEND are flagged
     at = next;
   }
   return true; // no IEND: truncated
 }
 
 /**
- * True when encoder output still carries metadata: JPEG APP1 Exif/XMP, or PNG
- * eXIf/tEXt/iTXt/zTXt. Fails closed: anything that is not a well-formed JPEG
+ * True when encoder output still carries metadata: JPEG APP1/APP13/COM or bytes after EOI, or
+ * PNG eXIf/tEXt/iTXt/zTXt/tIME or bytes after IEND. Fails closed: anything that is not a well-formed JPEG
  * or PNG counts as "has metadata".
  */
 export function hasMetadata(out: Uint8Array): boolean {
@@ -178,7 +187,11 @@ export type CleanResult = { ok: true; bytes: ArrayBuffer; w: number; h: number }
 const MIN_SIDE = 256;
 
 const wipe = (buf: ArrayBuffer | null): void => {
-  if (buf !== null) new Uint8Array(buf).fill(0);
+  try {
+    if (buf !== null && buf.byteLength !== 0) new Uint8Array(buf).fill(0);
+  } catch {
+    // A detached or foreign buffer must not turn a block into an exception.
+  }
 };
 
 /**
@@ -229,7 +242,11 @@ export async function cleanPhoto(bytes: ArrayBuffer, alpha: boolean, quality: Qu
     wipe(best?.buf ?? null);
     return { ok: false };
   } finally {
-    img.close();
+    try {
+      img.close();
+    } catch {
+      // Closing is best effort; the result stands.
+    }
   }
 }
 
@@ -256,7 +273,7 @@ export const browserCodec: Codec = {
   async encode(img, w, h, type, q) {
     const bitmap = (img as BitmapImage).bitmap;
     let canvas: OffscreenCanvas | null = new OffscreenCanvas(w, h);
-    let ctx: OffscreenCanvasRenderingContext2D | null = canvas.getContext("2d");
+    const ctx: OffscreenCanvasRenderingContext2D | null = canvas.getContext("2d");
     try {
       if (ctx === null) throw new Error("no 2d context");
       ctx.imageSmoothingQuality = "high";
@@ -271,7 +288,6 @@ export const browserCodec: Codec = {
       if (blob.type !== type) throw new Error("unexpected encoder output type");
       return await blob.arrayBuffer();
     } finally {
-      ctx = null;
       canvas.width = 0;
       canvas.height = 0;
       canvas = null;

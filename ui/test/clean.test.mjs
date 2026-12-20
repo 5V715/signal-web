@@ -120,8 +120,11 @@ test("hasMetadata: JPEG with Exif or XMP APP1 is flagged, clean JPEG is not", ()
   assert.equal(C.hasMetadata(jpeg(jseg(0xe0, ascii("JFIF\0")), jseg(0xdb, [0, 1, 2]))), false);
   assert.equal(C.hasMetadata(jpeg(jseg(0xe1, EXIF))), true);
   assert.equal(C.hasMetadata(jpeg(jseg(0xe0, ascii("JFIF\0")), jseg(0xe1, XMP))), true);
-  // An APP1 that is neither Exif nor XMP is not metadata we know of.
-  assert.equal(C.hasMetadata(jpeg(jseg(0xe1, ascii("other")))), false);
+  // Any APP1 is flagged (Exif, XMP, Extended XMP, unknown).
+  assert.equal(C.hasMetadata(jpeg(jseg(0xe1, ascii("other")))), true);
+  assert.equal(C.hasMetadata(jpeg(jseg(0xe1, ascii("http://ns.adobe.com/xmp/extension/\0")))), true);
+  // APP0, APP2 (ICC) and APP14 stay allowed.
+  assert.equal(C.hasMetadata(jpeg(jseg(0xe2, ascii("ICC_PROFILE\0")), jseg(0xee, ascii("Adobe")))), false);
 });
 
 test("hasMetadata: PNG eXIf, tEXt, iTXt, zTXt are flagged, clean PNG is not", () => {
@@ -148,6 +151,7 @@ test("hasMetadata: an Exif APP1 hidden after the scan data is found too", () => 
 });
 
 // ---- cleanPhoto ----
+const LEVEL_STD = 1048576;
 const cleanJpeg = (size) => {
   const b = new Uint8Array(Math.max(size, 20));
   b.set(jpeg(jseg(0xe0, ascii("JFIF\0"))));
@@ -158,6 +162,17 @@ const cleanPng = (size) => {
   const b = new Uint8Array(Math.max(size, 64));
   b.set(png(ihdr(6), chunk("IDAT", [1]), chunk("IEND")));
   return b;
+};
+
+// Valid outputs of exactly `size` bytes: the padding sits inside the scan / IDAT data.
+const sizedJpeg = (size) => {
+  const head = [0xff, 0xd8, ...jseg(0xe0, ascii("JFIF\0")), 0xff, 0xda, 0, 2];
+  const pad = new Array(Math.max(0, size - head.length - 2)).fill(7);
+  return new Uint8Array([...head, ...pad, 0xff, 0xd9]);
+};
+const sizedPng = (size) => {
+  const fixed = png(ihdr(6), chunk("IDAT", []), chunk("IEND")).length;
+  return png(ihdr(6), chunk("IDAT", new Array(Math.max(1, size - fixed)).fill(7)), chunk("IEND"));
 };
 
 /** A fake codec. `sizeOf(w, h, type)` gives the byte length of an encode. */
@@ -175,9 +190,7 @@ function fakeCodec({ dims = { w: 6000, h: 4000 }, sizeOf, exif = false, decodeNu
       calls.encode.push({ w, h, type, q });
       if (encodeThrows) throw new Error("boom");
       const size = sizeOf(w, h, type);
-      const base = exif ? jpeg(jseg(0xe1, EXIF)) : type === "image/png" ? cleanPng(0) : cleanJpeg(0);
-      const out = new Uint8Array(Math.max(size, base.length));
-      out.set(base); // padding after EOI/IEND, so the header and tail stay valid
+      const out = exif ? jpeg(jseg(0xe1, EXIF)) : type === "image/png" ? sizedPng(size) : sizedJpeg(size);
       calls.outputs.push(out.buffer);
       return out.buffer;
     },
@@ -227,7 +240,6 @@ test("cleanPhoto: a 30 MB 6000x4000 photo ends at or under 1 MiB on Standard (Re
   // The decoder saw the real bytes before the wipe.
   assert.equal(codec.calls.decoded[100], 7);
 });
-const LEVEL_STD = 1048576;
 
 test("cleanPhoto: the ladder steps by 0.8 (floor) while over target and above 256 px", async () => {
   // Always over target: walk down to the end.
@@ -346,4 +358,74 @@ test("cleanPhoto: a degenerate decode size is blocked", async () => {
 test("browserCodec exists and touches no browser API at import", () => {
   assert.equal(typeof C.browserCodec.decode, "function");
   assert.equal(typeof C.browserCodec.encode, "function");
+});
+
+test("hasMetadata: APP13 and COM segments are flagged", () => {
+  assert.equal(C.hasMetadata(jpeg(jseg(0xed, ascii("Photoshop 3.0\0")))), true);
+  assert.equal(C.hasMetadata(jpeg(jseg(0xfe, ascii("hello")))), true);
+});
+
+test("hasMetadata: bytes after EOI or IEND are flagged", () => {
+  const j = jpeg(jseg(0xe0, ascii("JFIF\0")));
+  assert.equal(C.hasMetadata(new Uint8Array([...j, 0x41])), true);
+  const p = png(ihdr(2), chunk("IDAT", [1]), chunk("IEND"));
+  assert.equal(C.hasMetadata(p), false);
+  assert.equal(C.hasMetadata(new Uint8Array([...p, 0])), true);
+});
+
+test("hasMetadata: PNG tIME is flagged", () => {
+  assert.equal(C.hasMetadata(png(ihdr(2), chunk("tIME", [7, 234, 12, 18, 1, 2, 3]), chunk("IDAT", [1]), chunk("IEND"))), true);
+  // Other chunks (e.g. pHYs) are left alone.
+  assert.equal(C.hasMetadata(png(ihdr(2), chunk("pHYs", [0, 0, 0, 1, 0, 0, 0, 1, 1]), chunk("IDAT", [1]), chunk("IEND"))), false);
+});
+
+test("classify: head is capped at 64 KiB (acTL after 64 KiB is a plain photo)", () => {
+  const big = png(ihdr(2), chunk("tEXt", new Array(70000).fill(65)), chunk("acTL", [0, 0, 0, 2, 0, 0, 0, 0]), chunk("IDAT", [1]));
+  assert.deepEqual(C.classify(big), { kind: "photo", alpha: false });
+});
+
+test("classify: more HEIF/AVIF brands", () => {
+  for (const b of ["heim", "heis", "hevc", "hevx", "mif2", "msf1", "avis"]) {
+    assert.deepEqual(C.classify(ftyp(b)), { kind: "photo", alpha: false }, b);
+    assert.deepEqual(C.classify(ftyp("isom", b)), { kind: "photo", alpha: false }, "compat " + b);
+  }
+});
+
+test("classify: ftyp box size 0 runs to the end, size 1 uses the 64-bit size", () => {
+  const withSize = (size, brand, compat) => new Uint8Array([...size, ...ascii("ftyp"), ...brand, 0, 0, 0, 0, ...compat]);
+  assert.deepEqual(C.classify(withSize(be32(0), ascii("isom"), ascii("heic"))), { kind: "photo", alpha: false });
+  // size 1: 64-bit size at 8..16, major brand at 16..20.
+  const big = (brand, compat) => new Uint8Array([...be32(1), ...ascii("ftyp"), ...be32(0), ...be32(24 + compat.length), ...ascii(brand), 0, 0, 0, 0, ...compat]);
+  assert.deepEqual(C.classify(big("heic", [])), { kind: "photo", alpha: false });
+  assert.deepEqual(C.classify(big("isom", ascii("avif"))), { kind: "photo", alpha: false });
+  assert.deepEqual(C.classify(big("isom", ascii("mp41"))), { kind: "file" });
+  // Large-size box that ends before a trailing brand-like string: not compatible.
+  const cut = new Uint8Array([...big("isom", []), ...ascii("heic")]);
+  assert.deepEqual(C.classify(cut), { kind: "file" });
+});
+
+test("cleanPhoto: a close() that throws does not escape; result stands, all wiped", async () => {
+  const codec = fakeCodec({ dims: { w: 10, h: 10 }, sizeOf: () => 1000 });
+  const dec = codec.decode;
+  codec.decode = async (b) => { const i = await dec(b); i.close = () => { throw new Error("close"); }; return i; };
+  const input = cleanJpeg(500).buffer;
+  const r = await C.cleanPhoto(input, false, "standard", codec);
+  assert.equal(r.ok, true);
+  assert.ok(isZero(input));
+  // Blocked path too.
+  const bad = fakeCodec({ dims: { w: 10, h: 10 }, sizeOf: () => 1000, exif: true });
+  const d2 = bad.decode;
+  bad.decode = async (b) => { const i = await d2(b); i.close = () => { throw new Error("close"); }; return i; };
+  assert.deepEqual(await C.cleanPhoto(cleanJpeg(500).buffer, false, "standard", bad), { ok: false });
+  assert.ok(bad.calls.outputs.every(isZero));
+});
+
+test("cleanPhoto: a detached input does not escape as an exception", async () => {
+  const codec = fakeCodec({ dims: { w: 10, h: 10 }, sizeOf: () => 1000 });
+  const input = cleanJpeg(500).buffer;
+  structuredClone(input, { transfer: [input] });
+  assert.equal(input.byteLength, 0);
+  await assert.doesNotReject(C.cleanPhoto(input, false, "standard", codec));
+  // A zero-length input is fine too.
+  await assert.doesNotReject(C.cleanPhoto(new ArrayBuffer(0), false, "standard", codec));
 });
