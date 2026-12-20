@@ -467,6 +467,44 @@ vault created in the app for app id `signal-web` and **exactly this origin**
     list re-renders and reorders): no picture blinks, reloads or falls back to
     the initial for a moment.
 
+**F. Notifications**
+Run these in Firefox, Chrome and Safari, from a profile where the site's
+notification permission is still "ask", with a second linked device or phone to
+send messages.
+41. **Prompt from the switch.** In the chats header, click the bell
+    ("Turn on notifications"). The browser's permission prompt appears right
+    away. Allow: the switch shows the bell and "Turn off notifications".
+    Reload and unlock: it is still on (the setting is in the vault).
+42. **Fallback dialog.** Reset the site's permission to "ask". If the browser
+    shows no prompt from the click (Safari may refuse), the shell's "Allow
+    notifications?" dialog appears once, with "Allow" and "Not now". "Allow"
+    asks again. "Not now" closes it and the switch stays off; clicks on it are
+    ignored for 10 s, then it can be clicked again. No loop of prompts. Then
+    block notifications in the browser's site settings and click the switch: it stays off and shows
+    "Notifications are blocked in this browser."
+43. **Hidden tab.** With notifications on, switch to another tab and send one
+    message from the phone: exactly one notification. Send twenty quickly:
+    one shows at once, at most one more after 5 s, never a pile.
+44. **Visible open chat.** Open that chat in the visible tab and send a
+    message: no notification. Open a different chat and send to the first one:
+    one notification.
+45. **History.** Import history (and load older pages) with notifications on:
+    no notification at all.
+46. **Click.** Click the notification: the tab is focused and the chat of the
+    message opens.
+47. **Lock.** Show a notification, then click *Lock*: it closes. Unlock and
+    click a stale one still in the OS notification centre: nothing opens.
+48. **Content.** In the OS notification centre (and on the lock screen) the
+    notification reads only "Signal" and "New message": no name, text or
+    count, with the default sound.
+49. **Revoked permission.** With notifications on, lock, block notifications
+    in the browser's site settings, and unlock: the switch shows off with
+    "Notifications are blocked in this browser." Allow them again in the site
+    settings and send a message: nothing shows until the switch is turned on
+    again. Turn notifications on again, lock, then reset the permission to
+    "ask" and unlock: the switch shows off without the note, and a click
+    prompts.
+
 (The old passphrase and Argon2id checks are gone: there is no passphrase and
 no local store.)
 

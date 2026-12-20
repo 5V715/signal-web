@@ -3393,3 +3393,103 @@ test("after_the_lock_button_no_pictures_are_asked_until_the_next_screen", () => 
   r.h.apply({ t: "conversations", items: [CONV, CONV2] });
   assert.equal(picturesSent(r.sent), n + 1, "asked again after the screen update");
 });
+
+// ---- notifications switch ----
+
+/** The notifications switch: the one button labelled "Turn on/off notifications". */
+const notifySwitch = (document) =>
+  elements(document.body).filter((e) => e.tagName === "BUTTON" && /^Turn (on|off) notifications$/.test(e.getAttribute("aria-label") ?? ""));
+
+test("notify switch follows notifySetting and starts off", () => {
+  const { h, document } = rendererWithPort();
+  h.apply({ t: "screen", screen: "pair" });
+  assert.deepEqual(notifySwitch(document), [], "on the chats screen only");
+  h.apply({ t: "screen", screen: "chats" });
+  let [b, ...rest] = notifySwitch(document);
+  assert.ok(b && rest.length === 0, "one switch");
+  assert.equal(b.getAttribute("type"), "button");
+  assert.ok(b.closest(".side-head"), "in the chats header");
+  assert.equal(b.getAttribute("aria-label"), "Turn on notifications", "off until a setting arrives");
+  assert.equal(b.getAttribute("aria-pressed"), "false");
+  assert.equal(b.textContent, "");
+  assert.equal(iconOf(b), "bell-off");
+  h.apply({ t: "notifySetting", on: true });
+  [b] = notifySwitch(document);
+  assert.equal(b.getAttribute("aria-label"), "Turn off notifications");
+  assert.equal(b.getAttribute("aria-pressed"), "true");
+  assert.equal(iconOf(b), "bell");
+  h.apply({ t: "screen", screen: "link" });
+  h.apply({ t: "screen", screen: "chats" });
+  assert.equal(notifySwitch(document)[0].getAttribute("aria-pressed"), "true", "a fresh chats screen keeps the last setting");
+  h.apply({ t: "notifySetting", on: false });
+  assert.equal(notifySwitch(document)[0].getAttribute("aria-pressed"), "false");
+});
+
+test("notify switch sends the opposite and never flips by itself", () => {
+  const { h, document, sent, click } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  const acts = () => sent.filter((a) => a.t === "setNotify");
+  click(notifySwitch(document)[0]);
+  assert.deepEqual(acts(), [{ t: "setNotify", on: true }]);
+  assert.equal(notifySwitch(document)[0].getAttribute("aria-pressed"), "false", "not optimistic, no pending state");
+  assert.equal(notifySwitch(document)[0].getAttribute("aria-label"), "Turn on notifications");
+  click(notifySwitch(document)[0]);
+  assert.equal(acts().length, 2, "clickable again: nothing waits for an answer");
+  h.apply({ t: "notifySetting", on: true });
+  click(notifySwitch(document)[0]);
+  assert.deepEqual(acts().at(-1), { t: "setNotify", on: false });
+  assert.equal(notifySwitch(document)[0].getAttribute("aria-pressed"), "true");
+});
+
+test("notifyBlocked shows the fixed note and the switch stays off", () => {
+  const { h, document } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  const note = () => elements(document.body).filter((e) => e.textContent === "Notifications are blocked in this browser.");
+  assert.equal(note().length, 0);
+  h.apply({ t: "notifyBlocked" });
+  const [n, ...more] = note();
+  assert.ok(n && more.length === 0);
+  assert.equal(n.getAttribute("role"), "status");
+  assert.ok(n.closest(".side-head"), "in the header");
+  assert.equal(notifySwitch(document)[0].getAttribute("aria-pressed"), "false");
+  h.apply({ t: "screen", screen: "link" });
+  h.apply({ t: "screen", screen: "chats" });
+  assert.equal(note().length, 1, "kept across a screen rebuild");
+  h.apply({ t: "notifySetting", on: true });
+  assert.equal(note().length, 0, "gone once notifications are on");
+});
+
+test("notifyUnsupported shows its fixed note where the blocked one goes", () => {
+  const { h, document, click } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  const text = "Notifications can't be shown in this browser.";
+  const note = () => elements(document.body).filter((e) => e.textContent === text);
+  h.apply({ t: "notifyUnsupported" });
+  const [n, ...more] = note();
+  assert.ok(n && more.length === 0);
+  assert.equal(n.getAttribute("role"), "status");
+  assert.ok(n.classList.contains("notify-note"));
+  assert.equal(notifySwitch(document)[0].getAttribute("aria-pressed"), "false");
+  // One note at a time: blocked replaces it, and back.
+  h.apply({ t: "notifyBlocked" });
+  assert.equal(note().length, 0);
+  h.apply({ t: "notifyUnsupported" });
+  assert.equal(note().length, 1);
+  h.apply({ t: "notifySetting", on: true });
+  assert.equal(note().length, 0, "gone once notifications are on");
+  h.apply({ t: "notifyUnsupported" });
+  click(notifySwitch(document)[0]);
+  assert.equal(note().length, 0, "gone on a click, as the blocked note");
+});
+
+test("openChat opens the chat like a row click", async () => {
+  const r = rendererWithPort();
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [CONV] });
+  r.sent.length = 0;
+  r.h.apply({ t: "openChat", convId: CONV.id });
+  assert.deepEqual(r.sent.filter((a) => a.t !== "pictures").slice(0, 1), [{ t: "openConversation", id: CONV.id }]);
+  const before = r.sent.length;
+  r.h.apply({ t: "openChat", convId: CONV.id });
+  assert.equal(r.sent.length, before, "already open: nothing more, as a row click");
+});

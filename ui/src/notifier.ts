@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Content-free notifications for new incoming messages (shell only; the renderer never
+// touches the Notification API). Every notification is the same fixed text: no name, text,
+// id or count ever reaches the operating system. The chat to open on a click is kept here,
+// in memory only. The browser API is injected (NotifyEnv) so this is testable;
+// browserNotifyEnv is the real one.
+
+/** The one notification there is (fixed text; nothing of a message). */
+export const NOTIFY_TITLE = "Signal";
+export const NOTIFY_BODY = "New message";
+/** One tag: each notification replaces the previous one in the OS, they never pile up. */
+export const NOTIFY_TAG = "signal-web";
+/** At most one notification per this window; later messages replace it once it ends. */
+export const NOTIFY_WINDOW_MS = 5000;
+
+export type NotifyPermission = "default" | "granted" | "denied" | "unsupported";
+
+export interface NotifyEnv {
+  permission(): NotifyPermission;
+  /** Ask the browser; rejects if it refuses (e.g. no user activation) or there is no API. */
+  request(): Promise<"default" | "granted" | "denied">;
+  /** Show the fixed notification; `onClick` runs on its click. null: it could not be shown. */
+  show(onClick: () => void): { close(): void } | null;
+  /** The tab is not visible. */
+  hidden(): boolean;
+  focus(): void;
+  now(): number;
+  setTimer(fn: () => void, ms: number): unknown;
+  clearTimer(t: unknown): void;
+}
+
+/** No Notification API: nothing is ever shown. */
+export const UNSUPPORTED_NOTIFY_ENV: NotifyEnv = {
+  permission: () => "unsupported",
+  request: () => Promise.reject(new Error("notifications are not supported")),
+  show: () => null,
+  hidden: () => false,
+  focus() {},
+  now: () => Date.now(),
+  setTimer: (fn, ms) => setTimeout(fn, ms),
+  clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+};
+
+interface NotificationLike { onclick: ((this: unknown, ev: unknown) => unknown) | null; close(): void }
+interface NotificationCtor {
+  readonly permission: string;
+  /** The old Safari form answers through the callback only and returns undefined. */
+  requestPermission(cb?: (r: string) => void): Promise<string> | undefined;
+  new (title: string, options: { body: string; tag: string; silent: boolean }): NotificationLike;
+}
+
+/** The browser's NotifyEnv: `Notification`, `document.visibilityState`, `window.focus()`, timers. */
+export function browserNotifyEnv(g: {
+  Notification: unknown;
+  doc: { readonly visibilityState: string };
+  win: { focus(): void };
+}): NotifyEnv {
+  const N = typeof g.Notification === "function" ? g.Notification as NotificationCtor : null;
+  return {
+    permission: () => {
+      if (!N) return "unsupported";
+      const p = N.permission;
+      return p === "granted" || p === "denied" ? p : "default";
+    },
+    // Both forms at once: the callback (old Safari) and the returned promise; the first answer
+    // wins. It may throw or reject without a gesture; it may also never answer (the shell
+    // times it out).
+    request: () => new Promise<"default" | "granted" | "denied">((resolve, reject) => {
+      if (!N) {
+        reject(new Error("notifications are not supported"));
+        return;
+      }
+      let done = false;
+      const take = (r: unknown): void => {
+        if (done) return;
+        done = true;
+        resolve(r === "granted" || r === "denied" ? r : "default");
+      };
+      const refuse = (e: unknown): void => {
+        if (done) return;
+        done = true;
+        reject(e);
+      };
+      let p: unknown;
+      try {
+        p = N.requestPermission((r) => take(r));
+      } catch (e) {
+        refuse(e);
+        return;
+      }
+      if (p && typeof (p as Promise<string>).then === "function") (p as Promise<string>).then(take, refuse);
+    }),
+    show: (onClick) => {
+      if (!N) return null;
+      let n: NotificationLike;
+      try {
+        // Fixed text only; no data, icon, image, badge, actions or timestamp.
+        n = new N(NOTIFY_TITLE, { body: NOTIFY_BODY, tag: NOTIFY_TAG, silent: false });
+      } catch {
+        return null; // e.g. a browser that only allows them from a service worker (Android)
+      }
+      n.onclick = () => { onClick(); };
+      return { close: () => { try { n.close(); } catch { /* gone already */ } } };
+    },
+    hidden: () => g.doc.visibilityState !== "visible",
+    focus: () => { try { g.win.focus(); } catch { /* nothing to focus */ } },
+    now: () => Date.now(),
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+  };
+}
+
+export class Notifier {
+  private enabled = false;
+  private shown: { close(): void } | null = null;
+  private timer: unknown = null;
+  private pending = false;
+  private chat: string | null = null;
+  /** Bumped by clear(): a click on a notification of an earlier session does nothing. */
+  private gen = 0;
+  /** A failed show was reported in this session (reported once). */
+  private failReported = false;
+
+  /**
+   * `onClicked`: a current notification was clicked (read the chat with clickedChat()).
+   * `onFailed`: a notification could not be shown (once per session).
+   * `openConv`: the chat open now (checked again when a window ends with one pending).
+   */
+  constructor(
+    private readonly env: NotifyEnv,
+    private readonly onClicked: () => void = () => {},
+    private readonly onFailed: () => void = () => {},
+    private readonly openConv: () => string | null = () => null,
+  ) {}
+
+  /** The stored setting (reported after unlock and after each change). Off closes and forgets. */
+  setEnabled(on: boolean): void {
+    if (!on) {
+      this.clear();
+      return;
+    }
+    this.enabled = true;
+  }
+
+  /**
+   * A new incoming message was stored in `convId` (the worker's "incoming"). Notifies only
+   * while on, outside a history import, if the tab is hidden or `convId` is not the open
+   * chat, and the browser permission is granted. At most one per NOTIFY_WINDOW_MS.
+   */
+  onIncoming(convId: string, openConv: string | null, historyActive: boolean): void {
+    if (!this.enabled || historyActive) return;
+    if (!this.env.hidden() && convId === openConv) return;
+    if (this.env.permission() !== "granted") return;
+    this.chat = convId;
+    if (this.timer !== null) {
+      this.pending = true;
+      return;
+    }
+    this.fire();
+  }
+
+  /** The chat of the latest notified message (null: none, or forgotten). */
+  clickedChat(): string | null {
+    return this.chat;
+  }
+
+  /** Close any shown notification, forget the chat, cancel the window and stop until re-enabled. */
+  clear(): void {
+    this.gen++;
+    this.enabled = false;
+    this.shown?.close();
+    this.shown = null;
+    this.chat = null;
+    this.pending = false;
+    this.failReported = false;
+    if (this.timer !== null) this.env.clearTimer(this.timer);
+    this.timer = null;
+  }
+
+  private fire(): void {
+    this.shown?.close();
+    const gen = this.gen;
+    let mine: { close(): void } | null = null;
+    mine = this.env.show(() => this.clicked(gen, mine));
+    this.shown = mine;
+    if (mine === null && !this.failReported) {
+      this.failReported = true;
+      this.onFailed();
+      if (gen !== this.gen) return; // the handler turned notifications off
+    }
+    // The window runs even after a failure: at most one attempt per window.
+    this.timer = this.env.setTimer(() => {
+      this.timer = null;
+      if (!this.pending || gen !== this.gen || this.env.permission() !== "granted") return;
+      this.pending = false;
+      // The user may have come back to that very chat meanwhile: then nothing to show.
+      if (!this.env.hidden() && this.chat === this.openConv()) return;
+      this.fire();
+    }, NOTIFY_WINDOW_MS);
+  }
+
+  private clicked(gen: number, n: { close(): void } | null): void {
+    if (gen !== this.gen || !this.enabled) return; // stale: an earlier session's notification
+    this.env.focus();
+    n?.close();
+    this.shown?.close();
+    this.shown = null;
+    this.pending = false; // the user is looking now: no trailing replacement
+    if (this.chat === null) return;
+    this.onClicked();
+    this.chat = null;
+  }
+}

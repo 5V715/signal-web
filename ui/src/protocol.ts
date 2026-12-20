@@ -131,6 +131,11 @@ export type RendererAction =
   | { t: "saveAttachment"; msgId: string; index: number }
   /** Store a theme choice (chats screen); the shell answers with a "theme" update. */
   | { t: "setTheme"; mode: ThemeMode }
+  /**
+   * The notifications switch (chats screen). On: the shell settles the browser permission
+   * first; it answers with "notifySetting" once stored, or "notifyBlocked".
+   */
+  | { t: "setNotify"; on: boolean }
   /** Ask for the media picker's table (answered with a "mediaBacklog" update). */
   | { t: "mediaBacklog" }
   /** Load the last `days` days of history media, at most `maxBytes` (the core caps it). */
@@ -364,6 +369,14 @@ export type ViewUpdate =
   | { t: "keepCapReached" }
   /** Shell-issued: the theme in effect. Sent on mount and on every change; never worker data. */
   | { t: "theme"; mode: ThemeMode }
+  /** Shell-issued: the stored notifications setting of this session (chats screen). */
+  | { t: "notifySetting"; on: boolean }
+  /** Shell-issued: the browser denied notifications (or has none); the setting stays off. */
+  | { t: "notifyBlocked" }
+  /** Shell-issued: this browser could not show a notification (e.g. Android); the setting stays off. */
+  | { t: "notifyUnsupported" }
+  /** Shell-issued: a notification was clicked; open this (known) conversation. */
+  | { t: "openChat"; convId: string }
   | MediaBacklog
   /** The one-time media index backfill before the first table: conversations done of total. */
   | { t: "mediaBackfill"; done: number; total: number }
@@ -429,6 +442,13 @@ export type WorkerEvent =
   | { t: "unlinked" }
   /** The theme choice of the open vault session (after unlock and after each change): light or dark. */
   | { t: "themeSetting"; setting: ThemeMode }
+  /** The notifications setting of the open vault session (after unlock and after each setNotify): on or off, off by default. */
+  | { t: "notifySetting"; on: boolean }
+  /**
+   * A new incoming message was stored in `convId` (core messageAdded, not ours; after its
+   * "messages"). For the shell's notifier only; never forwarded to the renderer.
+   */
+  | { t: "incoming"; convId: string }
   /** A reset ended the session: `ok` false if the wipe failed (locked anyway). */
   | { t: "reset"; ok: boolean }
   /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
@@ -458,6 +478,8 @@ export type ShellCommand =
   | { t: "refreshGroup"; convId: string }
   | { t: "retryGroupSend"; convId: string; messageId: string }
   | { t: "setTheme"; mode: ThemeMode }
+  /** Store the notifications setting (the shell sends it once the browser permission is settled). */
+  | { t: "setNotify"; on: boolean }
   | { t: "mediaBacklog" }
   | { t: "loadMedia"; days: number; maxBytes: number }
   | { t: "stopMediaLoad" }
@@ -1239,6 +1261,11 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       const mode = oneOf(o, "mode", THEME_MODES);
       return mode ? { t, mode } : null;
     }
+    case "setNotify": {
+      if (!exactKeys(o, ["on"])) return null;
+      const on = bool(o, "on");
+      return on === null ? null : { t, on };
+    }
     case "mediaBacklog":
     case "stopMediaLoad":
       return exactKeys(o, []) ? { t } : null;
@@ -1331,6 +1358,16 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     const setting = oneOf(o, "setting", THEME_MODES);
     return setting ? { t, setting } : null;
   }
+  if (t === "notifySetting") {
+    if (!exactKeys(o, ["on"])) return null;
+    const on = bool(o, "on");
+    return on === null ? null : { t, on };
+  }
+  if (t === "incoming") {
+    if (!exactKeys(o, ["convId"])) return null;
+    const convId = str(o, "convId", LIMITS.id);
+    return convId ? { t, convId } : null;
+  }
   if (t === "reset") {
     if (!exactKeys(o, ["ok"])) return null;
     const ok = bool(o, "ok");
@@ -1373,7 +1410,17 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     const mode = oneOf(o, "mode", THEME_MODES);
     return mode ? { t, mode } : null;
   }
-  if (t === "wipe") return exactKeys(o, []) ? { t } : null;
+  if (t === "wipe" || t === "notifyBlocked" || t === "notifyUnsupported") return exactKeys(o, []) ? { t } : null;
+  if (t === "notifySetting") {
+    if (!exactKeys(o, ["on"])) return null;
+    const on = bool(o, "on");
+    return on === null ? null : { t, on };
+  }
+  if (t === "openChat") {
+    if (!exactKeys(o, ["convId"])) return null;
+    const convId = str(o, "convId", LIMITS.id);
+    return convId ? { t, convId } : null;
+  }
   if (t === "attachment") return parseAttachmentBytes(o);
   return parseForwarded(o, t);
 }
@@ -1454,6 +1501,11 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
     case "setTheme": {
       const mode = oneOf(o, "mode", THEME_MODES);
       return mode ? { t, mode } : null;
+    }
+    case "setNotify": {
+      if (!exactKeys(o, ["on"])) return null;
+      const on = bool(o, "on");
+      return on === null ? null : { t, on };
     }
     case "mediaBacklog":
     case "stopMediaLoad":

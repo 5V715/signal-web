@@ -92,7 +92,7 @@ test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
     const bodies = r.document.querySelectorAll(".msg .body");
     assert.equal(bodies.length, 30);
     for (const [i, b] of [...bodies].entries()) assert.equal(b.textContent, XSS_PAYLOADS[i]);
-    // The trusted SVGs are the theme toggle's icon and the composer's Attach paperclip (built
+    // The trusted SVGs are the theme toggle's icon, the notifications bell and the composer's Attach paperclip (built
     // by the renderer, not from payloads): exactly those icons, with exactly their shapes.
     // Any other SVG, even inside the toggle or the Attach button, fails.
     const all = [...r.document.querySelectorAll("svg")];
@@ -103,7 +103,14 @@ test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
     assert.equal(clip.parentElement.children.length, 1, "nothing else in the Attach button");
     assert.deepEqual([...clip.children].map((c) => c.tagName.toLowerCase()), ["path"]);
     assert.equal(clip.children[0].children.length, 0);
-    const icons = all.filter((s) => s !== clip);
+    const bells = all.filter((s) => ["bell", "bell-off"].includes(s.getAttribute("data-icon")));
+    assert.equal(bells.length, 1, "one bell icon");
+    const [bell] = bells;
+    assert.equal(bell.parentElement, r.document.querySelector(".side-head .notify-toggle"), "the switch's own child");
+    assert.equal(bell.parentElement.children.length, 1, "nothing else in the switch");
+    assert.deepEqual([...bell.children].map((c) => c.tagName.toLowerCase()), ["path"], "the bell is a single path");
+    assert.equal(bell.children[0].children.length, 0);
+    const icons = all.filter((s) => s !== clip && s !== bell);
     assert.equal(icons.length, 1, "only the theme toggle icon");
     const [icon] = icons;
     assert.equal(icon.parentElement, r.document.querySelector(".side-head .theme-toggle"), "the toggle's own child");
@@ -113,7 +120,7 @@ test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
     const shapes = [...icon.children].map((c) => c.tagName.toLowerCase());
     assert.deepEqual(shapes, kind === "sun" ? ["circle", ...Array(8).fill("line")] : ["path"], "the icon's shapes only");
     for (const c of icon.children) assert.equal(c.children.length, 0, "shapes have no children");
-    const tags = new Set([...r.document.querySelectorAll("*")].filter((e) => ![icon, clip].includes(e) && ![icon, clip].includes(e.parentElement)).map((e) => e.tagName));
+    const tags = new Set([...r.document.querySelectorAll("*")].filter((e) => ![icon, clip, bell].includes(e) && ![icon, clip, bell].includes(e.parentElement)).map((e) => e.tagName));
     for (const t of ["IMG", "SVG", "IFRAME", "A", "OBJECT", "EMBED", "VIDEO", "AUDIO", "DETAILS", "BASE", "LINK", "TEMPLATE", "MATH"]) {
       assert.ok(!tags.has(t), `no ${t} element`);
     }

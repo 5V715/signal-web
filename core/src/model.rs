@@ -32,6 +32,7 @@
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
+//! | [`NotifyRecord`] (`settings/notify`) | `V1` (one bool: notifications on) | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
 //! | [`GroupAuthRecord`] (namespace `groupauth`, key `current`) | `V1` (verified credentials: redemption day secs + credential response bytes) | none (unknown versions are errors; the credentials are refetched) |
@@ -1620,6 +1621,35 @@ impl ThemeRecord {
     pub fn mode(self) -> ThemeMode {
         let Self::V1 { mode } = self;
         mode
+    }
+}
+
+/// The stored notifications setting (`settings/notify`). `V1` is postcard
+/// discriminant 1 followed by one bool (0 off, 1 on). A missing record means
+/// off. There is no M1 layout: any first byte other than a known version
+/// tag, a byte that is not a bool and trailing bytes are errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyRecord {
+    V1 { on: bool },
+}
+
+impl NotifyRecord {
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        let Self::V1 { on } = self;
+        encode_tagged("notify", V1, on)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        match record_layout(bytes) {
+            Layout::Version(V1) => exact("notify", &bytes[1..]).map(|on| Self::V1 { on }),
+            Layout::Version(tag) => Err(unknown_version("notify", tag)),
+            Layout::M1 => Err(record_err("notify", "not a versioned record")),
+        }
+    }
+
+    pub fn on(self) -> bool {
+        let Self::V1 { on } = self;
+        on
     }
 }
 
@@ -3340,6 +3370,31 @@ mod tests {
         let mut bad_len = good.to_vec();
         bad_len[1] = 0xff; // id length varint runs past the end
         assert!(decode_message(&bad_len).is_err());
+    }
+
+    #[test]
+    fn notify_record_roundtrip_and_strict_decode() {
+        for on in [false, true] {
+            let r = NotifyRecord::V1 { on };
+            let bytes = r.encode().unwrap();
+            assert_eq!(*bytes, vec![1, u8::from(on)], "V1, then the bool");
+            let back = NotifyRecord::decode(&bytes).unwrap();
+            assert_eq!(back, r);
+            assert_eq!(back.on(), on);
+        }
+        for bad in [
+            &[2u8, 1][..], // unknown version
+            &[31, 0],
+            &[0, 1],    // not a version tag
+            &[1, 2],    // not a bool
+            &[1, 0, 0], // trailing bytes
+            &[1],
+            &[],
+        ] {
+            assert!(NotifyRecord::decode(bad).is_err(), "{bad:?}");
+        }
+        let e = NotifyRecord::decode(&[2, 1]).unwrap_err().to_string();
+        assert!(e.contains("unknown record version 2"), "{e}");
     }
 
     #[test]

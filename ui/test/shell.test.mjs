@@ -12,9 +12,10 @@ before(async () => {
 });
 
 
-function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: "release", signer: SIG }) } = {}) {
+function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: "release", signer: SIG }), notify } = {}) {
   const { document } = installDom();
   const env = {
+    ...(notify ? { notify } : {}),
     doc: document,
     deviceName: "signal-web (Test)",
     clock: 0,
@@ -1842,4 +1843,658 @@ test("stop_forgets_the_session_and_its_pending_pictures", async () => {
   env.lostCb();
   await sleep(S.PICTURES_INTERVAL_MS + 30);
   assert.deepEqual(w.sent.filter((c) => c.t === "pictures"), [{ t: "pictures", ids: ["a"] }]);
+});
+
+// ---- notifications ----
+
+const NOW = 1_000_000;
+/** A fake NotifyEnv: `answers` queues request() results (an Error rejects); timers never fire. */
+function fakeNotify(perm = "default", answers = []) {
+  const n = {
+    perm, answers, isHidden: true, requests: 0, shown: [], focused: 0, timers: 0,
+    permission: () => n.perm,
+    request: () => {
+      n.requests++;
+      const a = n.answers.length ? n.answers.shift() : "default";
+      if (a === "granted" || a === "denied") n.perm = a;
+      return a instanceof Error ? Promise.reject(a) : Promise.resolve(a);
+    },
+    show(onClick) {
+      const x = { onClick, closed: false, close() { x.closed = true; } };
+      n.shown.push(x);
+      return x;
+    },
+    hidden: () => n.isHidden,
+    focus: () => { n.focused++; },
+    now: () => NOW,
+    timerList: [],
+    setTimer: (fn, ms) => {
+      const tm = { fn, ms, cleared: false, fired: false };
+      n.timers++;
+      n.timerList.push(tm);
+      return tm;
+    },
+    clearTimer: (tm) => { if (tm) tm.cleared = true; },
+    /** Run the live timers of exactly `ms` (the notifier's 5 s window, the 60 s ask timeout). */
+    fire(ms) {
+      for (const tm of [...n.timerList]) {
+        if (tm.ms === ms && !tm.cleared && !tm.fired) { tm.fired = true; tm.fn(); }
+      }
+    },
+  };
+  return n;
+}
+
+async function notifyChats(perm = "granted", answers = []) {
+  const notify = fakeNotify(perm, answers);
+  const env = fakeEnv({ notify });
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("a", "b"));
+  w.sent.length = 0;
+  return { env, w, r, notify };
+}
+
+/** The worker's "incoming" event: a newly stored incoming message (core messageAdded). */
+const incoming = (convId) => ({ t: "incoming", convId });
+const liveMessages = (convId, id, outgoing = false) => ({
+  t: "messages", convId, append: true,
+  items: [{ id, convId, sender: "s", ts: NOW, body: "hi", outgoing, status: outgoing ? "sent" : "received", attachments: [] }],
+});
+const notifyDialog = (env) => env.doc.querySelector("[role=dialog][aria-labelledby=notify-title]");
+const tick = () => new Promise((res) => setTimeout(res, 0));
+const notifyCmds = (w) => w.sent.filter((c) => c.t === "setNotify");
+
+test("set_notify_granted_sends_command", async () => {
+  const { w, r, notify } = await notifyChats("granted");
+  r.act({ t: "setNotify", on: true });
+  r.act({ t: "setNotify", on: false });
+  r.act({ t: "setNotify", on: "yes" }); // invalid: dropped
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: true }, { t: "setNotify", on: false }]);
+  assert.equal(notify.requests, 0, "no prompt when already granted");
+  // Not yet granted: asked at once (in the click's activation); granted sends the command.
+  const d = await notifyChats("default", ["granted"]);
+  d.r.act({ t: "setNotify", on: true });
+  assert.equal(d.notify.requests, 1, "requested synchronously");
+  assert.deepEqual(notifyCmds(d.w), []);
+  await tick();
+  assert.deepEqual(notifyCmds(d.w), [{ t: "setNotify", on: true }]);
+  // Turning off never asks.
+  d.r.act({ t: "setNotify", on: false });
+  assert.equal(d.notify.requests, 1);
+});
+
+test("notify_setting_reaches_the_renderer_on_chats_and_enables_the_notifier", async () => {
+  const { w, r, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  assert.deepEqual(r.got.filter((u) => u.t === "notifySetting"), [{ t: "notifySetting", on: true }]);
+  w.emit(incoming("a"));
+  assert.equal(notify.shown.length, 1);
+  w.emit({ t: "notifySetting", on: false });
+  assert.ok(notify.shown[0].closed, "off closes it");
+  assert.deepEqual(r.got.filter((u) => u.t === "notifySetting").at(-1), { t: "notifySetting", on: false });
+  w.emit(incoming("a"));
+  assert.equal(notify.shown.length, 1);
+  w.emit({ t: "notifySetting", on: true, x: 1 }); // invalid: dropped
+  w.emit(incoming("a"));
+  assert.equal(notify.shown.length, 1);
+
+  // Reported on the link screen: kept, and told to the renderer once the chats screen shows.
+  const notify2 = fakeNotify("granted");
+  const env2 = fakeEnv({ notify: notify2 });
+  await S.startShell(env2);
+  const [w2] = env2.workers;
+  const [r2] = env2.renderers;
+  w2.emit({ t: "state", state: "pair" });
+  w2.emit({ t: "notifySetting", on: true }); // locked: no session, ignored
+  w2.emit({ t: "state", state: "link" });
+  w2.emit({ t: "notifySetting", on: true });
+  assert.deepEqual(r2.got.filter((u) => u.t === "notifySetting"), [], "not on the link screen");
+  w2.emit(incoming("a"));
+  assert.equal(notify2.shown.length, 0, "never on the link screen");
+  w2.emit({ t: "state", state: "chats" });
+  assert.deepEqual(r2.got.filter((u) => u.t === "notifySetting"), [{ t: "notifySetting", on: true }]);
+  w2.emit(convs("a"));
+  w2.emit(incoming("a"));
+  assert.equal(notify2.shown.length, 1);
+});
+
+test("history_import_and_other_screens_never_notify", async () => {
+  // Review Focus 1 (shell side): nothing while the import writes messages.
+  const { w, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  const hp = (phase) => ({ t: "historyProgress", phase, done: 0, total: 0, detail: null });
+  w.emit(hp("importing"));
+  for (let i = 0; i < 50; i++) w.emit(incoming("a"));
+  assert.equal(notify.shown.length, 0);
+  assert.equal(notify.timers, 0, "no window opened either");
+  // Before the import (the import itself posts no message events): live messages notify.
+  for (const phase of ["waiting", "downloading", "verifying", "done", "failed"]) {
+    const x = await notifyChats("granted");
+    x.w.emit({ t: "notifySetting", on: true });
+    x.w.emit(hp(phase));
+    x.w.emit(incoming("a"));
+    assert.equal(x.notify.shown.length, 1, phase);
+  }
+});
+
+test("only_the_incoming_event_notifies", async () => {
+  // messages events (an openConversation page posted with append, updates, our own sends)
+  // never notify: only the worker's "incoming" (core messageAdded, not ours) does.
+  const { w, r, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  w.emit(liveMessages("a", "m1")); // an openConversation page, or a messageUpdated
+  w.emit(liveMessages("a", "m2", true)); // our own
+  w.emit({ ...liveMessages("a", "m3"), append: false });
+  assert.equal(notify.shown.length, 0);
+  // A malformed event: nothing.
+  for (const bad of [{ t: "incoming" }, { t: "incoming", convId: "a", x: 1 }, { t: "incoming", convId: 1 }]) w.emit(bad);
+  assert.equal(notify.shown.length, 0);
+  w.emit(incoming("a"));
+  assert.equal(notify.shown.length, 1);
+  assert.deepEqual(r.got.filter((u) => u.t === "incoming"), [], "never forwarded to the renderer");
+});
+
+test("a_queued_message_right_after_unlock_notifies_once", async () => {
+  const notify = fakeNotify("granted");
+  const env = fakeEnv({ notify });
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "pair" });
+  // The unlock sequence, then the queue drained on connect.
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "themeSetting", setting: "dark" });
+  w.emit({ t: "notifySetting", on: true });
+  w.emit({ t: "connection", state: "online" });
+  w.emit(convs("a"));
+  w.emit(liveMessages("a", "q1"));
+  w.emit(incoming("a"));
+  w.emit(liveMessages("a", "q1")); // its messageUpdated (an auto-keep)
+  assert.equal(notify.shown.length, 1);
+  notify.fire(5000);
+  assert.equal(notify.shown.length, 1, "nothing pending: no second one");
+});
+
+test("set_notify_denied_posts_blocked", async () => {
+  // Review Focus 4: denied: the setting stays off, the renderer shows the note, no dialog.
+  const { env, w, r, notify } = await notifyChats("default", ["denied"]);
+  r.act({ t: "setNotify", on: true });
+  await tick();
+  assert.deepEqual(notifyCmds(w), []);
+  assert.deepEqual(r.got.filter((u) => u.t === "notifyBlocked"), [{ t: "notifyBlocked" }]);
+  assert.equal(notifyDialog(env), null);
+  assert.equal(notify.requests, 1);
+  // No Notification API: blocked at once, nothing asked.
+  for (const n of [fakeNotify("unsupported"), undefined]) {
+    const env2 = fakeEnv(n ? { notify: n } : {});
+    await S.startShell(env2);
+    const [w2] = env2.workers;
+    const [r2] = env2.renderers;
+    w2.emit({ t: "state", state: "chats" });
+    r2.act({ t: "setNotify", on: true });
+    await tick();
+    assert.deepEqual(r2.got.filter((u) => u.t === "notifyBlocked"), [{ t: "notifyBlocked" }]);
+    assert.deepEqual(notifyCmds(w2), []);
+    if (n) assert.equal(n.requests, 0);
+  }
+});
+
+test("request_rejected_opens_dialog_once", async () => {
+  // Review Focus 4: a browser that refuses requestPermission from the click.
+  const { env, w, r, notify } = await notifyChats("default", [new Error("no gesture"), "default"]);
+  r.act({ t: "setNotify", on: true });
+  await tick();
+  const d = notifyDialog(env);
+  assert.ok(d, "the shell's own dialog");
+  assert.equal(d.querySelector("h2").textContent, "Allow notifications?");
+  assert.deepEqual([...d.querySelectorAll("button")].map((b) => b.textContent), ["Not now", "Allow"]);
+  assert.ok(r.inert);
+  // Allow: the browser still says "default": no second dialog, nothing sent.
+  d.querySelector("button.allow").click();
+  assert.equal(notify.requests, 2);
+  await tick();
+  assert.equal(notifyDialog(env), null);
+  assert.ok(!r.inert);
+  assert.deepEqual(notifyCmds(w), []);
+  assert.equal(notify.requests, 2, "no loop of prompts");
+
+  // "default" from the first ask opens it too; Not now sends and asks nothing.
+  const x = await notifyChats("default", ["default"]);
+  x.r.act({ t: "setNotify", on: true });
+  await tick();
+  const d2 = notifyDialog(x.env);
+  assert.ok(d2);
+  d2.querySelector("button.cancel").click();
+  assert.equal(notifyDialog(x.env), null);
+  await tick();
+  assert.deepEqual(notifyCmds(x.w), []);
+  assert.equal(x.notify.requests, 1);
+  assert.deepEqual(x.r.got.filter((u) => u.t === "notifyBlocked"), []);
+  // A click while a request is still in flight asks nothing more.
+  const y = await notifyChats("default", ["default"]);
+  y.r.act({ t: "setNotify", on: true });
+  y.r.act({ t: "setNotify", on: true });
+  assert.equal(y.notify.requests, 1);
+  await tick();
+  assert.equal(y.env.doc.querySelectorAll("[aria-labelledby=notify-title]").length, 1);
+});
+
+test("dialog_allow_requests_again", async () => {
+  const { env, w, r, notify } = await notifyChats("default", [new Error("no gesture"), "granted"]);
+  r.act({ t: "setNotify", on: true });
+  await tick();
+  notifyDialog(env).querySelector("button.allow").click();
+  assert.equal(notify.requests, 2, "asked again from the shell's own click");
+  await tick();
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: true }]);
+  assert.equal(notifyDialog(env), null);
+  // Allow answered "denied": blocked.
+  const x = await notifyChats("default", ["default", "denied"]);
+  x.r.act({ t: "setNotify", on: true });
+  await tick();
+  notifyDialog(x.env).querySelector("button.allow").click();
+  await tick();
+  assert.deepEqual(x.r.got.filter((u) => u.t === "notifyBlocked"), [{ t: "notifyBlocked" }]);
+  assert.deepEqual(notifyCmds(x.w), []);
+  // A lock while the dialog is open closes it; a late answer does nothing.
+  const z = await notifyChats("default", ["default", "granted"]);
+  z.r.act({ t: "setNotify", on: true });
+  await tick();
+  const allow = notifyDialog(z.env).querySelector("button.allow");
+  z.w.emit({ t: "state", state: "pair" });
+  assert.equal(notifyDialog(z.env), null);
+  allow.click(); // detached: nothing
+  await tick();
+  assert.deepEqual(notifyCmds(z.w), []);
+});
+
+test("a_late_permission_answer_after_a_lock_sends_nothing", async () => {
+  const { env, w, r } = await notifyChats("default", ["granted"]);
+  r.act({ t: "setNotify", on: true });
+  w.emit({ t: "state", state: "pair" }); // locked before the browser answered
+  w.emit({ t: "state", state: "chats" });
+  await tick();
+  assert.deepEqual(notifyCmds(w), []);
+  assert.equal(notifyDialog(env), null);
+});
+
+test("click_opens_chat_only_if_known", async () => {
+  const { w, r, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  w.emit(incoming("a"));
+  assert.equal(notify.shown.length, 1);
+  notify.shown[0].onClick();
+  assert.equal(notify.focused, 1);
+  assert.ok(notify.shown[0].closed);
+  assert.deepEqual(r.got.filter((u) => u.t === "openChat"), [{ t: "openChat", convId: "a" }]);
+  // A conversation no longer known at click time (unlinked meanwhile): opens nothing.
+  const x = await notifyChats("granted");
+  x.w.emit({ t: "notifySetting", on: true });
+  x.w.emit(incoming("a"));
+  x.w.emit({ t: "state", state: "link" }); // forgets the session (and clears the notifier)
+  x.w.emit({ t: "state", state: "chats" });
+  x.w.emit({ t: "notifySetting", on: true });
+  x.notify.shown[0].onClick();
+  assert.deepEqual(x.r.got.filter((u) => u.t === "openChat"), []);
+  // The open chat on screen: no notification; with the tab hidden: one (Review Focus 5).
+  const v = await notifyChats("granted");
+  v.w.emit({ t: "notifySetting", on: true });
+  v.r.act({ t: "openConversation", id: "a" });
+  v.notify.isHidden = false;
+  v.w.emit(incoming("a"));
+  assert.equal(v.notify.shown.length, 0);
+  v.notify.isHidden = true;
+  v.w.emit(incoming("a"));
+  assert.equal(v.notify.shown.length, 1);
+});
+
+test("lock_clears_notifier_and_stale_click_opens_nothing", async () => {
+  // Review Focus 3.
+  const { env, w, r, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  w.emit(incoming("a"));
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  assert.ok(notify.shown[0].closed, "closed on lock");
+  // Locked: nothing notifies until the next unlock reports the setting.
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("a", "b"));
+  w.emit(incoming("a"));
+  assert.equal(notify.shown.length, 1);
+  w.emit({ t: "notifySetting", on: true });
+  const fresh = env.renderers.at(-1);
+  notify.shown[0].onClick(); // stale, from the previous session
+  assert.equal(notify.focused, 0);
+  assert.deepEqual(fresh.got.filter((u) => u.t === "openChat"), []);
+  assert.deepEqual(r.got.filter((u) => u.t === "openChat"), []);
+  // Unlink, reset and a stop clear it too.
+  for (const end of [(x) => x.w.emit({ t: "unlinked" }), (x) => x.w.emit({ t: "reset", ok: true }), (x) => x.env.lostCb()]) {
+    const x = await notifyChats("granted");
+    x.w.emit({ t: "notifySetting", on: true });
+    x.w.emit(incoming("a"));
+    end(x);
+    assert.ok(x.notify.shown[0].closed);
+    x.notify.shown[0].onClick();
+    assert.equal(x.notify.focused, 0);
+    assert.deepEqual(x.r.got.filter((u) => u.t === "openChat"), []);
+  }
+});
+
+test("set_notify_off_chats_screen_dropped", async () => {
+  const notify = fakeNotify("granted");
+  const env = fakeEnv({ notify });
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  for (const state of ["pair", "link"]) {
+    w.emit({ t: "state", state });
+    r.act({ t: "setNotify", on: true });
+    r.act({ t: "setNotify", on: false });
+  }
+  await tick();
+  assert.deepEqual(notifyCmds(w), []);
+  assert.deepEqual(r.got.filter((u) => u.t === "notifyBlocked"), []);
+  // Not granted either: nothing asked off the chats screen.
+  const n2 = fakeNotify("default");
+  const env2 = fakeEnv({ notify: n2 });
+  await S.startShell(env2);
+  env2.workers[0].emit({ t: "state", state: "link" });
+  env2.renderers[0].act({ t: "setNotify", on: true });
+  assert.equal(n2.requests, 0);
+});
+
+const notifyUpdates = (r) => r.got.filter((u) => u.t === "notifySetting" || u.t === "notifyBlocked");
+
+test("stored_on_but_denied_fails_closed", async () => {
+  // I1: the vault says on, the browser says denied: the setting is stored off, the switch
+  // shows off with the blocked note, and nothing notifies even if permission comes back.
+  const { w, r, notify } = await notifyChats("denied");
+  w.emit({ t: "notifySetting", on: true });
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: false }]);
+  assert.deepEqual(notifyUpdates(r), [{ t: "notifySetting", on: false }, { t: "notifyBlocked" }]);
+  notify.perm = "granted"; // granted again in the site settings
+  w.emit(incoming("a"));
+  assert.equal(notify.shown.length, 0, "off until switched on again");
+  w.emit({ t: "notifySetting", on: false }); // the worker confirms: no second note
+  assert.equal(r.got.filter((u) => u.t === "notifyBlocked").length, 1);
+  assert.equal(notifyCmds(w).length, 1);
+  // No Notification API at all: the same.
+  const u = await notifyChats("unsupported");
+  u.w.emit({ t: "notifySetting", on: true });
+  assert.deepEqual(notifyCmds(u.w), [{ t: "setNotify", on: false }]);
+  assert.deepEqual(notifyUpdates(u.r), [{ t: "notifySetting", on: false }, { t: "notifyBlocked" }]);
+  // Granted: on, nothing stored.
+  const g = await notifyChats("granted");
+  g.w.emit({ t: "notifySetting", on: true });
+  assert.deepEqual(notifyCmds(g.w), []);
+  assert.deepEqual(notifyUpdates(g.r), [{ t: "notifySetting", on: true }]);
+  // Reported on the link screen, posted on chats: the same check, then.
+  const n2 = fakeNotify("denied");
+  const env2 = fakeEnv({ notify: n2 });
+  await S.startShell(env2);
+  const [w2] = env2.workers;
+  const [r2] = env2.renderers;
+  w2.emit({ t: "state", state: "link" });
+  w2.emit({ t: "notifySetting", on: true });
+  assert.deepEqual(notifyUpdates(r2), []);
+  w2.emit({ t: "state", state: "chats" });
+  assert.deepEqual(notifyUpdates(r2), [{ t: "notifySetting", on: false }, { t: "notifyBlocked" }]);
+  assert.deepEqual(notifyCmds(w2), [{ t: "setNotify", on: false }]);
+});
+
+test("stored_on_but_permission_reset_to_ask_turns_off_without_the_note", async () => {
+  // M2: "default" is not a block: off, no note (a click will prompt).
+  const { w, r, notify } = await notifyChats("default", ["granted"]);
+  w.emit({ t: "notifySetting", on: true });
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: false }]);
+  assert.deepEqual(notifyUpdates(r), [{ t: "notifySetting", on: false }]);
+  w.emit(incoming("a"));
+  assert.equal(notify.shown.length, 0);
+  r.act({ t: "setNotify", on: true });
+  assert.equal(notify.requests, 1, "the switch prompts");
+});
+
+test("a_failed_show_stores_off_and_says_unsupported_once", async () => {
+  const { w, r, notify } = await notifyChats("granted");
+  notify.show = () => null; // e.g. the constructor throws (Android)
+  w.emit({ t: "notifySetting", on: true });
+  w.emit(incoming("a"));
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: false }]);
+  assert.deepEqual(r.got.filter((u) => u.t === "notifyUnsupported"), [{ t: "notifyUnsupported" }]);
+  assert.deepEqual(r.got.filter((u) => u.t === "notifyBlocked"), [], "not a permission block");
+  assert.deepEqual(r.got.filter((u) => u.t === "notifySetting").at(-1), { t: "notifySetting", on: false });
+  notify.fire(5000);
+  w.emit(incoming("b"));
+  notify.fire(5000);
+  w.emit(incoming("a"));
+  assert.equal(r.got.filter((u) => u.t === "notifyUnsupported").length, 1);
+  assert.equal(notifyCmds(w).length, 1, "stored off once");
+});
+
+test("after_a_failed_show_switching_on_stores_nothing", async () => {
+  const { env, w, r, notify } = await notifyChats("granted");
+  notify.show = () => null;
+  w.emit({ t: "notifySetting", on: true });
+  w.emit(incoming("a"));
+  w.emit({ t: "notifySetting", on: false }); // the worker confirms off
+  const n = r.got.length;
+  r.act({ t: "setNotify", on: true });
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: false }], "no on stored");
+  assert.deepEqual(r.got.slice(n).filter((u) => u.t.startsWith("notify")),
+    [{ t: "notifyUnsupported" }, { t: "notifySetting", on: false }]);
+  assert.equal(notify.requests, 0);
+  // A new session tries again.
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  env.renderers.at(-1).act({ t: "setNotify", on: true });
+  assert.deepEqual(notifyCmds(w).at(-1), { t: "setNotify", on: true });
+});
+
+test("fail_closed_is_sent_at_most_once_per_session", async () => {
+  // A worker whose setNotify(false) fails re-posts on: no loop of commands.
+  const { env, w, r, notify } = await notifyChats("denied");
+  const post = w.post;
+  let echoes = 0;
+  w.post = (c, t) => {
+    post(c, t);
+    if (c.t === "setNotify" && echoes++ < 50) w.emit({ t: "notifySetting", on: true });
+  };
+  w.emit({ t: "notifySetting", on: true });
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: false }]);
+  assert.equal(echoes, 1);
+  assert.deepEqual(r.got.filter((u) => u.t === "notifySetting").at(-1), { t: "notifySetting", on: false });
+  notify.perm = "granted";
+  w.emit(incoming("a"));
+  assert.equal(notify.shown.length, 0, "kept off locally");
+  // The next session may send it once again.
+  notify.perm = "denied";
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "notifySetting", on: true });
+  assert.equal(notifyCmds(w).length, 2);
+  assert.ok(env.renderers.length >= 1);
+});
+
+test("switching_on_with_a_stale_on_fails_closed", async () => {
+  const { w, r, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  notify.perm = "denied"; // revoked in the site settings meanwhile
+  r.act({ t: "setNotify", on: true });
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: false }]);
+  assert.deepEqual(r.got.filter((u) => u.t === "notifyBlocked"), [{ t: "notifyBlocked" }]);
+  assert.equal(notify.requests, 0);
+});
+
+test("an_incoming_message_after_a_revocation_fails_closed", async () => {
+  const { w, r, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  notify.perm = "denied";
+  w.emit(incoming("a"));
+  assert.equal(notify.shown.length, 0);
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: false }]);
+  assert.deepEqual(r.got.filter((u) => u.t === "notifyBlocked"), [{ t: "notifyBlocked" }]);
+  w.emit(incoming("a"));
+  assert.equal(notifyCmds(w).length, 1);
+  // Reset to "ask": off without the note.
+  const x = await notifyChats("granted");
+  x.w.emit({ t: "notifySetting", on: true });
+  x.notify.perm = "default";
+  x.w.emit(incoming("a"));
+  assert.deepEqual(notifyCmds(x.w), [{ t: "setNotify", on: false }]);
+  assert.deepEqual(x.r.got.filter((u) => u.t === "notifyBlocked"), []);
+});
+
+test("the_ask_timeout_reposts_the_setting_on_chats_only", async () => {
+  const { w, r, notify } = await notifyChats("default");
+  w.emit({ t: "notifySetting", on: false });
+  notify.request = () => { notify.requests++; return new Promise(() => {}); };
+  r.act({ t: "setNotify", on: true });
+  const n = r.got.filter((u) => u.t === "notifySetting").length;
+  notify.fire(60_000);
+  assert.deepEqual(r.got.filter((u) => u.t === "notifySetting").slice(n), [{ t: "notifySetting", on: false }]);
+  // A stop before the timeout: nothing is posted.
+  const x = await notifyChats("default");
+  x.notify.request = () => new Promise(() => {});
+  x.r.act({ t: "setNotify", on: true });
+  const m = x.r.got.length;
+  x.env.alertCb();
+  x.notify.fire(60_000);
+  assert.ok(!x.r.got.slice(m).some((u) => u.t === "notifySetting"));
+});
+
+test("a_permission_request_that_never_answers_times_out", async () => {
+  const { env, w, r, notify } = await notifyChats("default");
+  const answers = [];
+  notify.request = () => { notify.requests++; return new Promise((res) => { answers.push(res); }); };
+  r.act({ t: "setNotify", on: true });
+  r.act({ t: "setNotify", on: true });
+  assert.equal(notify.requests, 1, "one at a time");
+  notify.fire(60_000);
+  await tick();
+  assert.equal(notifyDialog(env), null, "the timeout opens no dialog");
+  assert.deepEqual(notifyCmds(w), []);
+  r.act({ t: "setNotify", on: true });
+  assert.equal(notify.requests, 2, "asking is possible again");
+  answers[0]("granted"); // the first, timed-out request answers late: ignored
+  await tick();
+  assert.deepEqual(notifyCmds(w), []);
+  answers[1]("granted"); // the current one: sent
+  await tick();
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: true }]);
+});
+
+test("not_now_starts_a_cooldown", async () => {
+  const { env, w, r, notify } = await notifyChats("default", ["default", "default", "granted"]);
+  let t = NOW;
+  notify.now = () => t;
+  r.act({ t: "setNotify", on: true });
+  await tick();
+  notifyDialog(env).querySelector("button.cancel").click();
+  // A renderer reopening the dialog in a loop: ignored for 10 s.
+  for (let i = 0; i < 5; i++) r.act({ t: "setNotify", on: true });
+  t += 9_999;
+  r.act({ t: "setNotify", on: true });
+  await tick();
+  assert.equal(notify.requests, 1);
+  assert.equal(notifyDialog(env), null);
+  r.act({ t: "setNotify", on: false });
+  assert.deepEqual(notifyCmds(w), [{ t: "setNotify", on: false }], "turning off is never held back");
+  t += 1;
+  r.act({ t: "setNotify", on: true });
+  await tick();
+  assert.equal(notify.requests, 2);
+  assert.ok(notifyDialog(env), "asked again after the cooldown");
+  // Escape is "Not now" too.
+  const esc = new env.doc.defaultView.Event("keydown", { bubbles: true });
+  Object.defineProperty(esc, "key", { value: "Escape" });
+  notifyDialog(env).dispatchEvent(esc);
+  assert.equal(notifyDialog(env), null);
+  r.act({ t: "setNotify", on: true });
+  assert.equal(notify.requests, 2, "cooling down again");
+});
+
+test("incoming_before_its_conversation_still_notifies", async () => {
+  // The core emits messageAdded before conversationUpdated; at unlock it connects before
+  // the list loads: a new conversation's first message comes before the shell knows it.
+  const notify = fakeNotify("granted");
+  const env = fakeEnv({ notify });
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "notifySetting", on: true });
+  w.emit(incoming("new"));
+  assert.equal(notify.shown.length, 1);
+  // Clicked while still unknown: nothing opens.
+  notify.shown[0].onClick();
+  assert.equal(notify.focused, 1);
+  assert.deepEqual(r.got.filter((u) => u.t === "openChat"), []);
+  // Known by the time of the click: opened.
+  notify.fire(5000);
+  w.emit(incoming("new2"));
+  w.emit(convs("new2"));
+  notify.shown.at(-1).onClick();
+  assert.deepEqual(r.got.filter((u) => u.t === "openChat"), [{ t: "openChat", convId: "new2" }]);
+  // Still bounded: off the chats screen, or while importing, nothing.
+  const x = await notifyChats("granted");
+  x.w.emit({ t: "notifySetting", on: true });
+  x.w.emit({ t: "historyProgress", phase: "importing", done: 0, total: 0, detail: null });
+  x.w.emit(incoming("zz"));
+  assert.equal(x.notify.shown.length, 0);
+});
+
+test("a_lock_clears_the_ask_timer_and_the_cooldown", async () => {
+  const { env, w, r, notify } = await notifyChats("default", ["default"]);
+  r.act({ t: "setNotify", on: true }); // request in flight, its 60 s timer set
+  const askTimer = notify.timerList.find((tm) => tm.ms === 60_000);
+  assert.ok(askTimer);
+  await tick();
+  notifyDialog(env).querySelector("button.cancel").click(); // cooldown starts
+  w.emit({ t: "state", state: "pair" });
+  assert.ok(askTimer.cleared, "the ask timer is cleared on lock");
+  w.emit({ t: "state", state: "chats" });
+  const fresh = env.renderers.at(-1);
+  notify.answers.push("default");
+  fresh.act({ t: "setNotify", on: true });
+  assert.equal(notify.requests, 2, "no cooldown carried over the lock");
+});
+
+test("the_cooldown_tolerates_a_clock_jumping_back", async () => {
+  const { env, r, notify } = await notifyChats("default", ["default", "default"]);
+  let t = NOW;
+  notify.now = () => t;
+  r.act({ t: "setNotify", on: true });
+  await tick();
+  notifyDialog(env).querySelector("button.cancel").click();
+  t -= 60_000; // the clock was set back
+  r.act({ t: "setNotify", on: true });
+  assert.equal(notify.requests, 2, "a negative age is no cooldown");
+});
+
+test("an_ignored_switch_on_reposts_the_setting", async () => {
+  const { env, w, r, notify } = await notifyChats("default", ["default"]);
+  w.emit({ t: "notifySetting", on: false });
+  let pending;
+  notify.request = () => { notify.requests++; return new Promise((res) => { pending = res; }); };
+  const settings = () => r.got.filter((u) => u.t === "notifySetting");
+  r.act({ t: "setNotify", on: true });
+  const n = settings().length;
+  r.act({ t: "setNotify", on: true }); // a request is in flight: ignored
+  assert.deepEqual(settings().slice(n), [{ t: "notifySetting", on: false }]);
+  pending("default");
+  await tick();
+  notifyDialog(env).querySelector("button.cancel").click();
+  const m = settings().length;
+  r.act({ t: "setNotify", on: true }); // cooling down: ignored
+  assert.deepEqual(settings().slice(m), [{ t: "notifySetting", on: false }]);
+  assert.equal(notify.requests, 1);
+  // No setting reported yet (null): off.
+  const x = await notifyChats("default");
+  x.notify.request = () => new Promise(() => {});
+  x.r.act({ t: "setNotify", on: true });
+  x.r.act({ t: "setNotify", on: true });
+  assert.deepEqual(x.r.got.filter((u) => u.t === "notifySetting"), [{ t: "notifySetting", on: false }]);
 });

@@ -667,6 +667,28 @@ impl JsClient {
         })
     }
 
+    /// Whether notifications are on (`false` when none was set). Rejects when
+    /// locked or when the stored record is unreadable.
+    #[wasm_bindgen(js_name = getNotify)]
+    pub fn get_notify(&self) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let on = core.get_notify().await.map_err(js_err)?;
+            Ok(JsValue::from_bool(on))
+        })
+    }
+
+    /// Store the notifications setting in the vault. Rejects when locked or
+    /// if the vault write failed.
+    #[wasm_bindgen(js_name = setNotify)]
+    pub fn set_notify(&self, on: bool) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.set_notify(on).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// The user saw conversation `convId`: mark its unread incoming messages
     /// read (one vault commit, events to `connect`'s `onEvent`) and send a
     /// read sync to our own devices; no read receipts to the senders.

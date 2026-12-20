@@ -72,3 +72,11 @@ export const DRAFT_TEXT = Object.freeze({
   image: "Image",
   file: "File",
 });
+
+/** The notifications switch: its two labels and the note shown when the browser blocks them. */
+export const NOTIFY_TEXT = Object.freeze({
+  on: "Turn on notifications",
+  off: "Turn off notifications",
+  blocked: "Notifications are blocked in this browser.",
+  unsupported: "Notifications can't be shown in this browser.",
+});
