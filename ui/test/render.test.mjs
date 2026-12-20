@@ -3343,14 +3343,53 @@ test("review_focus_4_wipe_lock_pagehide_and_screen_change_revoke_every_picture_u
 test("pictures_of_rows_no_longer_asked_for_are_revoked", () => {
   const u = trackUrls();
   try {
-    const r = pictureChat();
-    r.h.apply({ t: "picture", convId: CONV2.id, bytes: PIC_JPEG() });
+    const r = rendererWithPort();
+    r.h.apply({ t: "screen", screen: "chats" });
+    const convs = Array.from({ length: 51 }, (_, i) =>
+      ({ id: `aci:${i}`, kind: "direct", title: `Chat ${i}`, lastTs: 1000 - i, unread: 0, autoKeep: false }));
+    r.h.apply({ t: "conversations", items: convs });
+    r.h.apply({ t: "picture", convId: "aci:49", bytes: PIC_JPEG() });
     assert.equal(u.made.length, 1);
-    // A search hides Max: its row is no longer drawn, so its picture goes (no stale entry).
-    const search = r.document.querySelector("input.search");
-    search.value = "Lena";
-    search.dispatchEvent(new r.window.Event("input"));
-    assert.deepEqual(lastPictures(r.sent).ids, [CONV.id]);
+    // Opening the chat below the cut puts it first: the 50th row is no longer asked for, so
+    // its picture goes (no stale entry).
+    r.click(rowOf(r.document, "Chat 50"));
+    assert.ok(!lastPictures(r.sent).ids.includes("aci:49"));
     assert.deepEqual(u.revoked, [u.made[0].url]);
   } finally { u.restore(); }
+});
+
+test("a_search_filter_sends_no_pictures_request_and_keeps_the_hidden_pictures", () => {
+  const u = trackUrls();
+  try {
+    const r = pictureChat();
+    r.h.apply({ t: "picture", convId: CONV2.id, bytes: PIC_JPEG() });
+    const n = picturesSent(r.sent);
+    const search = r.document.querySelector("input.search");
+    for (const q of ["L", "Le", "Lena", "zzz"]) {
+      search.value = q;
+      search.dispatchEvent(new r.window.Event("input"));
+    }
+    assert.equal(picturesSent(r.sent), n, "no request while filtering");
+    assert.equal(rowOf(r.document, "Max"), undefined, "Max is hidden");
+    assert.deepEqual(u.revoked, [], "its picture is kept");
+    // A picture for a row hidden only by the filter is still taken.
+    r.h.apply({ t: "picture", convId: CONV2.id, bytes: PIC_JPEG() });
+    assert.equal(u.made.length, 2);
+    search.value = "";
+    search.dispatchEvent(new r.window.Event("input"));
+    assert.equal(picturesSent(r.sent), n, "the same set: no repost");
+    assert.equal(rowOf(r.document, "Max").querySelector(".av img").getAttribute("src"), u.made[1].url);
+  } finally { u.restore(); }
+});
+
+test("after_the_lock_button_no_pictures_are_asked_until_the_next_screen", () => {
+  const r = pictureChat();
+  r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lock")));
+  const n = picturesSent(r.sent);
+  // The list re-renders before the shell's screen update: nothing asked.
+  r.h.apply({ t: "conversations", items: [CONV, CONV2] });
+  assert.equal(picturesSent(r.sent), n);
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [CONV, CONV2] });
+  assert.equal(picturesSent(r.sent), n + 1, "asked again after the screen update");
 });

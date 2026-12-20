@@ -286,6 +286,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let picturesAsked: ReadonlySet<string> = new Set();
   /** The drawn conversation rows by id (for an in-place repaint of one avatar). */
   const rowEls = new Map<string, HTMLElement>();
+  /** The Lock button was pressed: nothing is asked for until the shell's next screen update. */
+  let picturesLocked = false;
 
   /** Revoke every picture URL and take the images off the page; the next list asks afresh. */
   function forgetPictures(): void {
@@ -296,11 +298,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   /**
-   * Ask for the pictures of the open chat, then of `drawn` (the list rows top-down), deduped,
-   * at most MAX_PICTURE_IDS. Sent only when the set (or the open chat) changed; pictures of
-   * ids no longer asked for are revoked (no update would reach them).
+   * Ask for the pictures of the open chat, then of `drawn` (the list rows top-down, unfiltered
+   * by the search: a filter only hides rows, so typing never sends a request and a hidden row
+   * keeps its picture), deduped, at most MAX_PICTURE_IDS. Sent only when the set (or the open
+   * chat) changed; pictures of ids no longer asked for are revoked (no update would reach
+   * them). Nothing after the Lock button until the next screen update.
    */
   function requestPictures(drawn: readonly string[]): void {
+    if (picturesLocked) return;
     const ids: string[] = [];
     const seen = new Set<string>();
     const add = (id: string): void => {
@@ -766,6 +771,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     lock.addEventListener("click", () => {
       revokeAll();
       wipeSending();
+      picturesLocked = true;
       refreshDrafts();
       refreshMessages(false);
       send({ t: "lock" });
@@ -1286,11 +1292,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     ui.pill.className = "pill " + st.connection;
   }
 
+  /** The conversations in list order, without the search filter. */
+  function orderedConvs(): Conversation[] {
+    return [...st.convs.values()].sort((a, b) => b.lastTs - a.lastTs || (a.id < b.id ? -1 : 1));
+  }
+
   function sortedConvs(): Conversation[] {
     const q = st.search.trim().toLocaleLowerCase();
-    return [...st.convs.values()]
-      .filter((c) => !q || c.title.toLocaleLowerCase().includes(q))
-      .sort((a, b) => b.lastTs - a.lastTs || (a.id < b.id ? -1 : 1));
+    return orderedConvs().filter((c) => !q || c.title.toLocaleLowerCase().includes(q));
   }
 
   function openConversation(id: string): void {
@@ -1322,7 +1331,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!ui.list) return;
     const convs = sortedConvs();
     // Asked first, so that pictures no longer asked for are revoked before rows are drawn.
-    requestPictures(convs.map((c) => c.id));
+    // The unfiltered order: a search filter changes what is drawn, not what is asked for.
+    requestPictures(orderedConvs().map((c) => c.id));
     rowEls.clear();
     const rows: HTMLElement[] = convs.map((c) => {
       const row = renderConversationRow(c, c.id === st.current, openConversation, doc,
@@ -1833,6 +1843,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     }
     sendingEl = null;
     forgetPictures();
+    picturesLocked = false;
     rowEls.clear();
     st.screen = screen;
     ui = {};
