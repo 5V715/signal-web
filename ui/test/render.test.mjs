@@ -2449,8 +2449,8 @@ test("remove_double_click_posts_once_until_answered", () => {
   r.click(r.btn("Remove"));
   assert.equal(removes().length, 1, "two clicks, one post");
   assert.equal(r.btn("Remove").disabled, true, "disabled while pending");
-  // A refusal (an error where "send") ends the pending removal: it can be tried again.
-  r.h.apply({ t: "error", where: "send", code: "failed", message: "This message is busy. Try again in a moment." });
+  // A refusal (an error where "remove") ends the pending removal: it can be tried again.
+  r.h.apply({ t: "error", where: "remove", code: "failed", message: "This message is busy. Try again in a moment." });
   assert.equal(r.btn("Remove").disabled, false);
   r.click(r.btn("Remove"));
   assert.equal(removes().length, 2);
@@ -2924,4 +2924,39 @@ test("cancel_waiting_files_in_the_sending_bubble", () => {
   assert.ok(!text(r.document).includes("more waiting"));
   r.h.apply({ t: "attachmentSendDone", convId: "aci:1", notSaved: false });
   assert.deepEqual(r.sent().filter((a) => a.t === "sendAttachment").map((a) => a.fileName), ["1.pdf"]);
+});
+
+// ---- removal refusals (M3, M1, M7) -------------------------------------------------
+
+test("removal_refusal_has_no_send_prefix_and_only_it_clears_removing", () => {
+  const r = sendChat();
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+  r.click(r.btn("Remove"));
+  assert.equal(r.btn("Remove").disabled, true);
+  // Any send error (a text send, a group retry) leaves the pending removal alone (M1).
+  r.h.apply({ t: "error", where: "send", code: "failed", message: "network error" });
+  assert.equal(r.btn("Remove").disabled, true, "a send error does not clear removing");
+  r.h.apply({ t: "error", where: "remove", code: "failed", message: "This message can't be removed." });
+  const notes = [...r.document.querySelectorAll(".note.err")].map((n) => n.textContent);
+  assert.equal(notes.at(-1), "This message can't be removed.", "no \"Message not sent: \" prefix");
+  assert.equal(r.btn("Remove").disabled, false, "a removal refusal ends the pending removal");
+});
+
+test("remove_is_pending_only_once_posted", () => {
+  // No port yet: nothing is posted, so Remove must not stay disabled.
+  const { document, window } = installDom();
+  const h = M.startRenderer({ parent: {}, addEventListener() {} }, document);
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [{ id: "aci:1", kind: "direct", title: "Lena", lastTs: 2, unread: 0, autoKeep: false }] });
+  const click = (e) => e.dispatchEvent(new window.Event("click"));
+  click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+  h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+  click(button(document, "Remove"));
+  assert.equal(button(document, "Remove").disabled, false);
+  // A port whose post throws: not pending either.
+  const r = sendChat();
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+  r.posts.push = () => { throw new Error("detached"); };
+  r.click(r.btn("Remove"));
+  assert.equal(r.btn("Remove").disabled, false);
 });

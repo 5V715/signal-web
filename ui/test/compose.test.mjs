@@ -746,3 +746,16 @@ test("drop_waiting_zero_fills_this_chats_waiting_items_only", () => {
   q.enqueue("aci:1", [item({ fileName: "later" })]);
   assert.deepEqual(sends().map((p) => p.a.fileName), ["running", "other", "later"], "new sends still go");
 });
+
+test("a_post_that_returns_false_is_not_posted_and_is_wiped", () => {
+  let ok = false;
+  const posted = [];
+  const q = new C.SendQueue((a) => { if (ok) posted.push(a); return ok; });
+  const a = item({ fileName: "a" });
+  q.enqueue("aci:1", [a]);
+  assert.ok(allZero(a.bytes), "zero-filled");
+  assert.equal(q.running("aci:1"), null, "nothing runs (no answer would come)");
+  ok = true;
+  q.enqueue("aci:1", [item({ fileName: "b" })]);
+  assert.deepEqual(posted.map((p) => p.fileName), ["b"]);
+});

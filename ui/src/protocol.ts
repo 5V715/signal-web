@@ -218,7 +218,15 @@ export interface AttachmentBytes {
   bytes: ArrayBuffer;
 }
 
-export type ErrorWhere = "link" | "send" | "core";
+/** "remove": a removeFailedMessage was refused (code "failed", one of REMOVE_ERROR_TEXTS). */
+export type ErrorWhere = "link" | "send" | "core" | "remove";
+
+/** A failed message could not be removed (any refusal but a busy one). */
+export const REMOVE_REFUSED_TEXT = "This message can't be removed.";
+/** A failed message could not be removed because an upload of its chat, or a retry of it, runs. */
+export const REMOVE_BUSY_TEXT = "This message is busy. Try again in a moment.";
+/** The only texts an error where "remove" carries. */
+const REMOVE_ERROR_TEXTS: readonly string[] = [REMOVE_REFUSED_TEXT, REMOVE_BUSY_TEXT];
 
 /** Phase of the history transfer (core `HistoryPhase`). */
 export type HistoryPhase = "waiting" | "downloading" | "verifying" | "importing" | "done" | "failed";
@@ -434,7 +442,7 @@ export type ShellCommand =
   | { t: "cancelAttachmentSend"; convId: string }
   /**
    * Remove failed message `messageId` of `convId`; "messageRemoved" follows. A refusal comes
-   * as an "error" with where "send" and a fixed text.
+   * as an "error" with where "remove" and a fixed text (REMOVE_ERROR_TEXTS).
    */
   | { t: "removeFailedMessage"; convId: string; messageId: string };
 
@@ -548,7 +556,7 @@ const CORE_STATES = ["pair", "link", "chats"] as const;
 const CLOSE_REASONS = ["terminated", "denied", "locked", "failed", "wrongApp"] as const;
 const PAIR_PROGRESS = ["pairing", "awaitingApproval"] as const;
 const STATUSES = ["received", "sent", "delivered", "read", "failed"] as const;
-const WHERES = ["link", "send", "core"] as const;
+const WHERES = ["link", "send", "core", "remove"] as const;
 const SEND_REFUSALS = ["not-member", "admins-only", "pending", "ended"] as const;
 const CODES = ["failed", ...SEND_REFUSALS] as const;
 const SEND_STATES = ["ok", "loading", "unavailable", "not-member", "admins-only", "pending", "ended"] as const;
@@ -956,6 +964,8 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const message = str(o, "message", LIMITS.message, 0);
       if (!where || !code || message === null) return null;
       if (isSendRefusal(code) && (where !== "send" || message !== "")) return null;
+      // A removal refusal: code "failed" and one of the fixed texts only.
+      if (where === "remove" && (code !== "failed" || !REMOVE_ERROR_TEXTS.includes(message))) return null;
       return { t, where, code, message };
     }
     case "identityChanged": {

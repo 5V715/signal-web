@@ -6,7 +6,7 @@
 import {
   ATTACHMENT_SEND_ERRORS, LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
-  parseShellCommand, parseWorkerEvent, rejectedSendBuffer,
+  parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
   type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
   type WorkerEvent,
 } from "./protocol.js";
@@ -158,10 +158,6 @@ const SEND_FAILURE_TEXTS: readonly string[] = [
   "retry in progress",
 ];
 
-/** A failed message could not be removed (any refusal but a busy one). */
-export const REMOVE_REFUSED_TEXT = "This message can't be removed.";
-/** A failed message could not be removed because an upload of its chat, or a retry of it, runs. */
-export const REMOVE_BUSY_TEXT = "This message is busy. Try again in a moment.";
 
 /**
  * Core rejection of removeFailedMessage -> fixed text: REMOVE_BUSY_TEXT for exactly
@@ -871,13 +867,17 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       }
       case "removeFailedMessage": {
         const c = client;
-        if (!c) return; // locked: the screen changes, nothing to remove
+        // No session: answered anyway, so the renderer's Remove does not stay pending.
+        if (!c) {
+          post({ t: "error", where: "remove", code: "failed", message: REMOVE_REFUSED_TEXT });
+          return;
+        }
         const gen = generation;
         try {
           // Success: "messageRemoved" and "conversationUpdated" come from the core.
           await c.removeFailedMessage(cmd.convId, cmd.messageId);
         } catch (e) {
-          if (gen === generation) post({ t: "error", where: "send", code: "failed", message: removeFailedText(e) });
+          if (gen === generation) post({ t: "error", where: "remove", code: "failed", message: removeFailedText(e) });
         }
         return;
       }

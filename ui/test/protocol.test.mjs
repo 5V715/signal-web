@@ -1019,3 +1019,22 @@ test("wipe_view_update_is_strict_and_shell_only", () => {
   assert.equal(parseWorkerEvent({ t: "wipe" }), null);
   assert.equal(parseRendererAction({ t: "wipe" }), null);
 });
+
+test("remove_error_is_its_own_where_with_fixed_texts_only", () => {
+  for (const message of ["This message can't be removed.", "This message is busy. Try again in a moment."]) {
+    const e = { t: "error", where: "remove", code: "failed", message };
+    assert.deepEqual(parseViewUpdate(e), e);
+    assert.deepEqual(parseWorkerEvent(e), e);
+  }
+  for (const bad of [
+    { t: "error", where: "remove", code: "failed", message: "secret-plan.pdf" },
+    { t: "error", where: "remove", code: "failed", message: "" },
+    { t: "error", where: "remove", code: "ended", message: "" },
+    { t: "error", where: "remove", code: "failed", message: "This message can't be removed.", x: 1 },
+    { t: "error", where: "remove", code: "failed" },
+    { t: "error", where: "removed", code: "failed", message: "This message can't be removed." },
+  ]) {
+    assert.equal(parseViewUpdate(bad), null, JSON.stringify(bad));
+    assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
+  }
+});

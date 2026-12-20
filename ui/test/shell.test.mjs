@@ -1396,6 +1396,10 @@ test("remove_failed_message_is_forwarded_only_for_a_shown_message", async () => 
   r.act({ t: "removeFailedMessage", convId: "attacker-aci", messageId: "m1" });
   r.act({ t: "removeFailedMessage", convId: "c", messageId: "m1", extra: 1 });
   assert.deepEqual(w.sent, []);
+  // Each dropped (well-formed) one is answered as refused, so its Remove does not stay disabled (M7).
+  const cant = { t: "error", where: "remove", code: "failed", message: "This message can't be removed." };
+  assert.deepEqual(r.got.slice(-3), [cant, cant, cant]);
+  assert.notDeepEqual(r.got.at(-4), cant, "the malformed one is not answered");
   // Once removed it is no longer addressable.
   w.emit({ t: "messageRemoved", convId: "c", messageId: "m1" });
   r.act({ t: "removeFailedMessage", convId: "c", messageId: "m1" });

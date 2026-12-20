@@ -1412,8 +1412,9 @@ test("remove_failed_message_maps_errors_to_fixed_text", async () => {
   await h({ t: "removeFailedMessage", convId: "aci:1", messageId: "me.5" });
   assert.deepEqual(core.calls.at(-1), ["removeFailedMessage", "aci:1", "me.5"]);
   assert.equal(out.length, n, "success: nothing posted (messageRemoved comes from the core)");
-  const cant = { t: "error", where: "send", code: "failed", message: "This message can't be removed." };
-  const busy = { t: "error", where: "send", code: "failed", message: "This message is busy. Try again in a moment." };
+  // Removal refusals have their own signal (where "remove"), not a send error.
+  const cant = { t: "error", where: "remove", code: "failed", message: "This message can't be removed." };
+  const busy = { t: "error", where: "remove", code: "failed", message: "This message is busy. Try again in a moment." };
   for (const [rejection, want] of [
     [new Error("upload in progress"), busy],
     [new Error("not removable"), cant],
@@ -1431,7 +1432,7 @@ test("remove_failed_message_maps_errors_to_fixed_text", async () => {
   }
   const all = JSON.stringify(out);
   for (const bit of ["cdn2", "secret-plan", "not removable", "remove failed", "storage"]) assert.ok(!all.includes(bit), bit);
-  // A late answer after a lock is dropped; no session: nothing to do.
+  // A late answer after a lock is dropped; no session: answered as refused (M7).
   let release;
   core.client.removeFailedMessage = () => new Promise((_, rej) => { release = rej; });
   const pending = h({ t: "removeFailedMessage", convId: "aci:1", messageId: "me.5" });
@@ -1440,6 +1441,7 @@ test("remove_failed_message_maps_errors_to_fixed_text", async () => {
   const k = out.length;
   release(new Error("not removable"));
   await pending;
+  assert.equal(out.length, k, "the late answer is dropped");
   await h({ t: "removeFailedMessage", convId: "aci:1", messageId: "me.5" });
-  assert.equal(out.length, k);
+  assert.deepEqual(out.slice(k), [cant], "no client: answered, so Remove can be pressed again");
 });

@@ -8,7 +8,7 @@
 // provides the browser implementation.
 
 import {
-  HISTORY_DAYS_DEFAULT, RESET_CONFIRM, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
+  HISTORY_DAYS_DEFAULT, REMOVE_REFUSED_TEXT, RESET_CONFIRM, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
   type BuildRefusal, type Notice, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
@@ -660,7 +660,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       case "removeFailedMessage":
         // Only a shown message of the open conversation (the core checks it is a failed own one).
-        if (screen !== "chats" || a.convId !== openConv || !shownMsgs.has(a.messageId)) return;
+        // A dropped one is answered as refused, so its Remove does not stay pending.
+        if (screen !== "chats" || a.convId !== openConv || !shownMsgs.has(a.messageId)) {
+          renderer?.post({ t: "error", where: "remove", code: "failed", message: REMOVE_REFUSED_TEXT });
+          return;
+        }
         toWorker({ t: a.t, convId: a.convId, messageId: a.messageId });
         return;
     }

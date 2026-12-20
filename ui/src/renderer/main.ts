@@ -91,8 +91,8 @@ interface RendererState {
   /** Messages of the open conversation whose not-delivered names are shown. */
   ndOpen: Set<string>;
   /**
-   * Failed messages of the open conversation with a Remove pending (until "messageRemoved",
-   * or the next "error" where "send", which is how a removal is refused).
+   * Failed messages of the open conversation with a Remove posted and pending (until
+   * "messageRemoved", or the next "error" where "remove", which is how a removal is refused).
    */
   removing: Set<string>;
 }
@@ -230,9 +230,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   banner.hidden = true;
   doc.body.insertBefore(banner, root);
 
-  // `transfer`: buffers to move to the shell, not copy (a file to send).
-  const send = (a: RendererAction, transfer?: Transferable[]): void => { port?.postMessage(a, transfer ?? []); };
-  const openLink = (url: string): void => send({ t: "openLink", url });
+  // `transfer`: buffers to move to the shell, not copy (a file to send). True once posted.
+  const send = (a: RendererAction, transfer?: Transferable[]): boolean => {
+    if (!port) return false;
+    try {
+      port.postMessage(a, transfer ?? []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const openLink = (url: string): void => { send({ t: "openLink", url }); };
   // Attachment sends: one at a time across all chats. It survives a chat switch (its retry
   // copies do not) and is cleared, zero-filled, on lock.
   const queue = new SendQueue(send);
@@ -1580,8 +1588,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       remove: () => {
         // The copy goes once "messageRemoved" confirms it (a refusal keeps Retry).
         if (st.current !== convId || !st.msgs.has(id) || queue.pending(convId, id) || st.removing.has(id)) return;
+        // Pending only once posted: an answer ("messageRemoved" or an error where "remove") will come.
+        if (!send({ t: "removeFailedMessage", convId, messageId: id })) {
+          refreshMessages(false); // the button disabled itself: enable it again
+          return;
+        }
         st.removing.add(id);
-        send({ t: "removeFailedMessage", convId, messageId: id });
       },
     };
   }
@@ -1966,8 +1978,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (u.convId === st.current && st.retrying.delete(u.messageId)) refreshMessages(false);
         return;
       case "error":
-        // A removal is refused with an error where "send": the pending ones can be tried again.
-        if (u.where === "send" && st.removing.size > 0) {
+        // A removal refusal (its own where): the pending ones can be tried again. No other
+        // error touches them (a failed text send says nothing about a removal).
+        if (u.where === "remove" && st.removing.size > 0) {
           st.removing.clear();
           refreshMessages(false);
         }
@@ -1978,7 +1991,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           const note = el("div", "note err", "", doc);
           note.setAttribute("role", "alert");
           const text = u.where === "send" && isSendRefusal(u.code) ? SEND_STATE_TEXT[u.code] : u.message;
-          note.append(doc.createTextNode(u.where === "send" ? "Message not sent: " : "Error: "), safeText(text, doc));
+          // A removal refusal is a fixed text of its own (no "Message not sent: ").
+          if (u.where !== "remove") note.appendChild(doc.createTextNode(u.where === "send" ? "Message not sent: " : "Error: "));
+          note.appendChild(safeText(text, doc));
           msgSection.appendChild(note);
         }
         return;

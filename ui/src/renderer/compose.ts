@@ -104,7 +104,8 @@ function sendable(out: Outgoing): boolean {
 }
 
 export class SendQueue {
-  private readonly post: (a: RendererAction, transfer: Transferable[]) => void;
+  /** Posts to the shell; false (or a throw) when it was not posted. */
+  private readonly post: (a: RendererAction, transfer: Transferable[]) => boolean | void;
   private queue: Item[] = [];
   private run: Running | null = null;
   /**
@@ -115,7 +116,7 @@ export class SendQueue {
   /** Retry copies of failed messages, by key(convId, messageId). */
   private kept = new Map<string, Kept>();
 
-  constructor(send: (a: RendererAction, transfer: Transferable[]) => void) {
+  constructor(send: (a: RendererAction, transfer: Transferable[]) => boolean | void) {
     this.post = send;
   }
 
@@ -307,12 +308,16 @@ export class SendQueue {
       const copy = !item.noCopy && bytes.byteLength <= RETRY_COPY_MAX ? bytes.slice(0) : null;
       this.run = { item, copy, messageId: item.retryOf, sent: 0, total: 0 };
       const o = item.out;
+      let posted: boolean | void;
       try {
-        this.post({
+        posted = this.post({
           t: "sendAttachment", convId: item.convId, bytes, fileName: o.fileName, width: o.w, height: o.h,
           caption: o.caption, retryOf: item.retryOf,
         }, [bytes]);
       } catch {
+        posted = false;
+      }
+      if (posted === false) {
         // Not posted (no answer will come): drop it, zero-filled, and go on.
         wipe(copy);
         wipe(bytes);
