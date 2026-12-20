@@ -753,8 +753,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "attachmentProgress":
       case "attachmentSendDone":
       case "attachmentSendFailed":
-        // Ids, numbers and fixed codes only; for any known conversation (open or not).
-        if (known.has(e.convId)) renderer?.post(e);
+        // Ids, numbers and fixed codes only; on the chats screen, for any known
+        // conversation (open or not).
+        if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
         return;
       case "pairOffer":
         if (screen === "pair") renderer?.post(e);

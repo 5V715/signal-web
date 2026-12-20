@@ -1425,3 +1425,20 @@ test("send_whose_transfer_throws_is_wiped", async () => {
   r.act(b);
   assert.equal(w.sent.at(-1)?.bytes, b.bytes);
 });
+
+test("send_events_are_not_forwarded_off_the_chats_screen", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "link" });
+  w.emit(convs("c")); // a conversation announced while linking
+  const r = env.renderers.at(-1);
+  const n = r.got.length;
+  for (const e of [
+    { t: "attachmentSendStarted", convId: "c", messageId: "me.9" },
+    { t: "attachmentProgress", convId: "c", sent: 1, total: 2 },
+    { t: "attachmentSendDone", convId: "c", notSaved: false },
+    { t: "attachmentSendFailed", convId: "c", error: "network", notSaved: false },
+  ]) w.emit(e);
+  assert.deepEqual(r.got.slice(n).filter((u) => u.t.startsWith("attachment")), []);
+});
