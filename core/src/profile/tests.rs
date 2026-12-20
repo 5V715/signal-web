@@ -102,11 +102,14 @@ fn avatar_path_formats() {
 
 // ------------------------------------------------------------ fetch
 
+/// One recorded request: verb, path, headers and body.
+type Seen = (String, String, Vec<String>, Option<Vec<u8>>);
+
 /// Answers every request with one canned response and records requests.
 struct Canned {
     status: u16,
     body: Vec<u8>,
-    seen: RefCell<Vec<(String, String, Vec<String>, Option<Vec<u8>>)>>,
+    seen: RefCell<Vec<Seen>>,
 }
 
 #[async_trait(?Send)]
