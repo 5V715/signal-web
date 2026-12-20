@@ -410,6 +410,29 @@ vault created in the app for app id `signal-web` and **exactly this origin**
     e.g. "Only admins can send messages."); a message some members did not
     get shows "Not delivered to N" with a Retry.
 
+**D. Sending attachments**
+30. **The file picker opens in the sandboxed renderer.** In a chat, press the
+    paperclip (*Attach files*): the browser's file picker opens (the renderer
+    is sandboxed without `allow-forms`; a picker that does not open fails this
+    release). Pick two files: both appear as drafts above the message field, in
+    order. Pick the same file again: it is added again.
+31. **Photos from every browser are cleaned, none is blocked.** Send a phone
+    photo (JPEG, and a PNG screenshot) from Safari, Chrome and Firefox: none is
+    blocked with "This photo format can't be cleaned. Save it as JPEG and try
+    again." (each browser's canvas encoder must pass the metadata check).
+32. **No GPS or camera tags, upright.** Send a phone photo that carries GPS
+    EXIF and was taken in portrait. Download it on another device (Signal on
+    the phone, or Save in signal-web on another browser) and run
+    `exiftool <file>`: no GPS, camera make/model or date tags, and the photo is
+    upright. Do it for *Standard* and for *High*.
+33. **Lock during an upload.** Start sending a 50 MB file, press *Lock* while
+    it uploads, then unlock: the message shows "Not sent. Attach the file
+    again to resend." and *Remove*. No draft or preview is left.
+34. **Paste.** Paste a screenshot into the message field: it becomes a photo
+    draft and no text is pasted. Then paste text: it goes into the message
+    field as before. Drag a file from the desktop onto the chat: it becomes a
+    draft, and the frame does not navigate to the file.
+
 (The old passphrase and Argon2id checks are gone: there is no passphrase and
 no local store.)
 
@@ -457,6 +480,6 @@ no local store.)
   Signal terminates in the browser's wasm core.
 - **Identified sends in M1.** Messages are sent without sealed sender, so
   Signal's server sees the sender of each message. Sealed sender comes in M2.
-- **Media is on demand only** (M2a): images (JPEG, PNG, GIF, WebP) are shown in the chat; any file, images included, can be saved (each save asks for confirmation); up to 100 MiB per attachment; no voice playback, no group titles. Sending attachments: the core can send a file (up to about 97.5 MiB, the largest file whose encrypted size fits Signal's 100 MiB upload cap) to a contact or a group, but there is no way to pick or paste one in the UI yet; that comes in the next release step. Media past Signal's CDN window (about 45 days) is gone unless kept; re-requesting it from the phone is not implemented.
+- **Media is on demand only** (M2a): images (JPEG, PNG, GIF, WebP) are shown in the chat; any file, images included, can be saved (each save asks for confirmation); up to 100 MiB per attachment; no voice playback, no group titles. Sending attachments: files can be picked, pasted or dropped into a chat (up to 102.2 MB each, the largest file whose encrypted size fits Signal's 100 MiB upload cap; at most 10 at a time, sent as separate messages, no albums). Photos are re-encoded in the browser without metadata; GIF, animated images and all other files are sent unchanged, with a note that they can contain hidden details. A still photo the browser cannot decode (often HEIC outside Safari) is blocked, never sent unchanged. Retry after a failure works only while the bytes are still in memory (files up to 32 MiB, until the chat is left or the vault locks); otherwise the file must be attached again. Media past Signal's CDN window (about 45 days) is gone unless kept; re-requesting it from the phone is not implemented.
 - `X-Content-Type-Options` in `.headers.json` is applied by the service worker.
   The relay always sets it itself and ignores the bundle's copy.

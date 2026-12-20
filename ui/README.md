@@ -21,6 +21,24 @@ npm test                  # node --test against build/
 - Updates to the renderer: `attachment` (decrypted bytes, transferred, never copied, only for the open conversation), `attachmentError` (`gone`, `network`, `damaged`, `tooLarge`, `notFound`, `capReached`) and `keepCapReached` (auto-keep stopped at the vault's 1 GiB cap). `Conversation` has an `autoKeep` flag.
 - The renderer shows images (JPEG, PNG, GIF, WebP; 100 MiB is the limit for every attachment) from a blob URL and revokes it when the image closes, the conversation changes or the vault locks. Anything else can only be saved, and images can be saved too: for a save the shell, not the renderer, asks for confirmation in a dialog and sanitizes the file name.
 
+## Sending attachments
+
+Messages (`src/protocol.ts`; every buffer is a transferred `ArrayBuffer` of 1..`MAX_SEND_ATTACHMENT_BYTES` (102,224,512) bytes, brand-checked by the shell and again by the worker, and zero-filled wherever a message is refused):
+
+- Renderer to shell to worker: `sendAttachment` (`convId`, `bytes`, `fileName` or null, `width`/`height` 0..65535 with 0 for unknown, `caption` or null, `retryOf`: null or a failed message to send again), `cancelAttachmentSend` (`convId`) and `removeFailedMessage` (`convId`, `messageId`). The shell forwards one send at a time across all conversations; a second one is answered `attachmentSendFailed` "upload in progress".
+- Worker to shell to renderer: `attachmentSendStarted` (the stored message id), `attachmentProgress` (`sent`/`total`), `attachmentSendDone` and `attachmentSendFailed` (a fixed error code and `notSaved`), and `messageRemoved`. Errors are fixed codes shown as fixed English text; core text never reaches the UI.
+
+In the renderer (`src/renderer/compose.ts`, `src/renderer/clean.ts`):
+
+- **Drafts.** The Attach button opens a hidden `<input type="file" multiple>`. A paste with files attaches them and pastes no text; a paste without files is the textarea's. Files dropped on the open chat are attached (not in a group that may not send). At most 10 drafts at a time ("At most 10 files at a time."); an empty file or one over the limit is refused ("This file is empty.", "Files up to 102.2 MB can be sent."). Drafts live in memory only: their bytes (and a photo's original) are zero-filled and their preview blob URLs revoked on Remove, chat switch, lock and every screen change; a sent draft's URL is revoked when it is handed to the send queue.
+- **Send.** Each draft goes as its own message, in order, one at a time across all chats; the typed text is the caption of the last one. The queue survives a chat switch; a lock drops it. A copy for Retry is kept only for files up to 32 MiB and only until the chat is left or the vault locks; otherwise a failed message offers "Attach the file again to resend." and Remove.
+- **Cleaning.** The type is decided by magic bytes only, never by the MIME type or the extension (the core sniffs again). Photos (JPEG, PNG, still WebP, HEIC/HEIF/AVIF, TIFF) are decoded with `createImageBitmap` (EXIF orientation applied) and re-encoded on an `OffscreenCanvas`, so EXIF/GPS, XMP and text chunks do not survive:
+  - Standard: longest side at most 1600 px, JPEG quality 0.7, target 1 MiB or less. High: longest side at most 4096 px, quality 0.75, target 3 MiB or less. While over the target, both sides shrink by 0.8 (down to 256 px); a photo is never blocked for its size.
+  - PNG/WebP that may have transparency (decided from the header) are re-encoded as PNG, everything else as JPEG.
+  - The output is checked once more: any JPEG APPn segment other than APP0/APP2/APP14, a COM segment, PNG `eXIf`/`tEXt`/`iTXt`/`zTXt`/`tIME`, or bytes after the end marker block it.
+  - A still image the browser cannot decode, or whose output fails the check, is blocked: "This photo format can't be cleaned. Save it as JPEG and try again." It is never sent unchanged.
+  - GIF, animated WebP, animated PNG and every other file are sent unchanged, with the note "Sent unchanged. Files can contain hidden details, like location." Photos are sent without a file name.
+
 ## Theme (`src/palette.css`)
 
 - Colours are CSS custom properties in `src/palette.css`, dark in `:root` and light in `:root[data-theme="light"]` (with `color-scheme`). `build.mjs` prepends the file, as written, to `shell.css` and to the renderer's inlined style, so every document is dark from the first frame; nothing is generated and no system preference (`prefers-color-scheme`) is read. `test/contrast.test.mjs` checks WCAG contrast of the main pairs (text 4.5:1, UI 3:1). The QR code and the avatars use fixed colours; the QR code stays dark-on-light in both themes.
@@ -37,4 +55,5 @@ The tests run in node with linkedom. Before a release, check the following in cu
 3. The shell's Trusted Types policy `signal-web-srcdoc` is allowed by the shell CSP, so the iframe mounts.
 4. Port handover, the module Worker and the wasm load all work under COOP `same-origin` / COEP `require-corp`.
 5. Pairing (QR, code comparison, waiting, disconnected/retry), Send (button click and Enter) and the link dialog work. The renderer must not use `<form>`, because the sandbox lacks `allow-forms`.
-6. A second tab shows "open in another tab". A tampered `sw.js` update shows the integrity alert and locks the client.
+6. The Attach button opens the file picker in the sandboxed renderer, and a photo sent from each browser is not blocked (`docs/RELEASE.md`, checks 30 to 34).
+7. A second tab shows "open in another tab". A tampered `sw.js` update shows the integrity alert and locks the client.
