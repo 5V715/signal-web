@@ -28,6 +28,7 @@ use crate::send::OutgoingAttachment;
 use crate::store::VaultKv;
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
 use std::rc::Rc;
+use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 use zeroize::Zeroizing;
@@ -529,6 +530,48 @@ impl JsClient {
                 }
                 Err(e) => Err(js_sys::Error::new(refresh_error_text(&e)).into()),
             }
+        })
+    }
+
+    /// The stored pictures of conversations `ids` (an array of at most 50
+    /// strings; the first is the open chat, then the list rows in order):
+    /// resolves with `[{ convId: string, bytes: Uint8Array | null }]`, each
+    /// id once, `bytes` a fresh copy of a JPEG, PNG or WebP (`null`: show
+    /// the initial). Missing and stale pictures are fetched in the
+    /// background while connected (rate-limited); a changed one is
+    /// reported as `{"type":"pictureUpdated","convId"}`. Rejects with a
+    /// fixed message (not an array, a non-string id, too many ids, locked,
+    /// not linked, storage), never an id, path or key.
+    #[wasm_bindgen(js_name = getPictures)]
+    pub fn get_pictures(&self, ids: JsValue) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let bad = || JsValue::from(js_sys::Error::new("pictures: bad ids"));
+            if !js_sys::Array::is_array(&ids) {
+                return Err(bad());
+            }
+            let ids: js_sys::Array = ids.unchecked_into();
+            let n = ids.length() as usize;
+            if n > crate::pictures::MAX_IDS {
+                return Err(js_err(CoreError::Protocol("pictures: too many ids".into())));
+            }
+            let mut list = Vec::with_capacity(n);
+            for v in ids.iter() {
+                list.push(v.as_string().ok_or_else(bad)?);
+            }
+            let served = core.get_pictures(&list).await.map_err(js_err)?;
+            let out = js_sys::Array::new();
+            for (id, bytes) in served {
+                let o = Object::new();
+                Reflect::set(&o, &JsValue::from_str("convId"), &JsValue::from_str(&id))?;
+                let b = match &bytes {
+                    Some(b) => Uint8Array::from(&b[..]).into(),
+                    None => JsValue::NULL,
+                };
+                Reflect::set(&o, &JsValue::from_str("bytes"), &b)?;
+                out.push(&o);
+            }
+            Ok(out.into())
         })
     }
 
