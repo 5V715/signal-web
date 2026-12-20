@@ -478,8 +478,8 @@ send messages.
 42. **Fallback dialog.** Reset the site's permission to "ask". If the browser
     shows no prompt from the click (Safari may refuse), the shell's "Allow
     notifications?" dialog appears once, with "Allow" and "Not now". "Allow"
-    asks again. "Not now" closes it and the switch stays off and can be
-    clicked again. No loop of prompts. Then block notifications in the
+    asks again. "Not now" closes it and the switch stays off; clicks on it are
+    ignored for 10 s, then it can be clicked again. No loop of prompts. Then block notifications in the
     browser's site settings and click the switch: it stays off and shows
     "Notifications are blocked in this browser."
 43. **Hidden tab.** With notifications on, switch to another tab and send one
@@ -497,6 +497,12 @@ send messages.
 48. **Content.** In the OS notification centre (and on the lock screen) the
     notification reads only "Signal" and "New message": no name, text or
     count, with the default sound.
+49. **Revoked permission.** With notifications on, lock, block notifications
+    in the browser's site settings, and unlock: the switch shows off with
+    "Notifications are blocked in this browser." Allow them again in the site
+    settings and send a message: nothing shows until the switch is turned on
+    again. Reset the permission to "ask" instead: the switch shows off without
+    the note, and a click prompts.
 
 (The old passphrase and Argon2id checks are gone: there is no passphrase and
 no local store.)
