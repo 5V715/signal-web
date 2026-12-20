@@ -40,6 +40,19 @@ In the renderer (`src/renderer/compose.ts`, `src/renderer/clean.ts`):
   - A still image the browser cannot decode, or whose output fails the check, is blocked: "This photo format can't be cleaned. Save it as JPEG and try again." It is never sent unchanged.
   - GIF, animated WebP, animated PNG and every other file are sent unchanged, with the note "Sent unchanged. Files can contain hidden details, like location." Photos are sent without a file name.
 
+## Profile and group pictures
+
+A chat shows the contact's Signal profile picture, or the group's picture, over its coloured initial (spec: `docs/superpowers/specs/2026-12-20-contact-pictures-design.md`).
+
+- **Vault only.** The core fetches and decrypts pictures and keeps them in the vault only (namespace `picture`). Nothing is stored in IndexedDB, the Cache API or the browser's HTTP cache. Neither the shell nor the renderer ever sees a CDN path, URL, profile key or group key.
+- **Renderer to shell to worker: `pictures`** (`ids`: 0..50 conversation ids, no duplicates). It lists the open chat first, then the drawn list rows top-down, deduped. The renderer sends it after a list render or a chat open, and only when the set of ids (or the open chat) changed. After a lock, `wipe` or screen change, the next list render asks again. The shell forwards only known ids, at most one request per 250 ms (the latest wins). Each request replaces the last one.
+- **Worker to shell to renderer: `picture`** (`convId`, `bytes`: a transferred `ArrayBuffer` of 1..524,288 bytes, or null for "no picture"). The shell passes it on only for an id of the renderer's latest request, and only on the chats screen. Anything else is zero-filled and dropped, and the renderer applies the same two checks again.
+- **In the renderer** (`src/renderer/pictures.ts`):
+  - Only JPEG (`FF D8 FF`), PNG (`89 50 4E 47 0D 0A 1A 0A`) or WebP (`RIFF????WEBP`) by magic bytes is shown, as a blob of the renderer's own type constant. The bytes are zero-filled once the Blob is made, and also when they are refused.
+  - The picture is an `<img alt="" draggable="false">` inside the avatar span, covering the circle. The initial stays in the DOM as the fallback. It is drawn in the chat row and in the open chat's header, and an update repaints only those two avatars.
+  - An image that fails to decode is dropped, and the initial shows.
+  - Blob URLs are revoked when replaced or removed, when their id leaves the request, and on lock, `wipe`, `pagehide` and every screen change.
+
 ## Theme (`src/palette.css`)
 
 - Colours are CSS custom properties in `src/palette.css`, dark in `:root` and light in `:root[data-theme="light"]` (with `color-scheme`). `build.mjs` prepends the file, as written, to `shell.css` and to the renderer's inlined style, so every document is dark from the first frame; nothing is generated and no system preference (`prefers-color-scheme`) is read. `test/contrast.test.mjs` checks WCAG contrast of the main pairs (text 4.5:1, UI 3:1). The QR code and the avatars use fixed colours; the QR code stays dark-on-light in both themes.
