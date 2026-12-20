@@ -2213,3 +2213,223 @@ test("retry_is_offered_only_while_the_group_may_send", () => {
   r.click(retry());
   assert.deepEqual(r.sent.at(-1), { t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
 });
+
+// ---- attachment sending: queue, progress, cancel, retry, remove --------------------
+
+const outItem = (over = {}) => ({ bytes: new Uint8Array(4).fill(9).buffer, fileName: "a.pdf", w: 0, h: 0, caption: null,
+  label: "a.pdf", size: 4, ...over });
+const sentAtt = { index: 0, contentType: "application/pdf", fileName: "a.pdf", size: 4, width: 0, height: 0, blurHash: null,
+  caption: null, kept: false };
+const failedMsg = (over = {}) => ({ id: "me.9", convId: "aci:1", sender: "me", ts: 9, body: "", outgoing: true,
+  status: "failed", attachments: [sentAtt], ...over });
+
+/** A direct chat ("aci:1", open) whose port records each post as { a, t } (action, transfer list). */
+function sendChat() {
+  const { document, window } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const h = M.startRenderer({ parent, addEventListener: (_t, fn) => { onMsg = fn; } }, document);
+  const posts = [];
+  onMsg({ source: parent, ports: [{ postMessage: (a, t) => posts.push({ a, t }) }] });
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [
+    { id: "aci:1", kind: "direct", title: "Lena", lastTs: 2, unread: 0, autoKeep: false },
+    { id: "aci:2", kind: "direct", title: "Omar", lastTs: 1, unread: 0, autoKeep: false },
+  ] });
+  const click = (e) => e.dispatchEvent(new window.Event("click"));
+  const row = (title) => elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(title));
+  click(row("Lena"));
+  return {
+    h, document, posts, click, row,
+    sent: () => posts.map((p) => p.a),
+    sending: () => [...document.querySelectorAll(".sending")],
+    btn: (label) => button(document, label),
+  };
+}
+
+test("renderer_send_attachment_transfers_the_same_buffer", () => {
+  const r = sendChat();
+  const it = outItem();
+  r.h.enqueue("aci:1", [it]);
+  const p = r.posts.at(-1);
+  assert.equal(p.a.t, "sendAttachment");
+  assert.equal(p.a.bytes, it.bytes);
+  assert.equal(p.t.length, 1);
+  assert.equal(p.t[0], it.bytes, "the posted message's transfer list holds the same ArrayBuffer");
+});
+
+test("sending_bubble_shows_progress_and_cancel", () => {
+  const r = sendChat();
+  r.h.enqueue("aci:1", [outItem({ label: "Photo", size: 2048 })]);
+  assert.equal(r.sending().length, 1, "a sending bubble at the end");
+  const b = r.sending()[0];
+  assert.ok(b.textContent.includes("Photo"));
+  assert.ok(b.textContent.includes(Y.formatSize(2048)));
+  const prog = () => r.sending()[0].querySelector("progress");
+  assert.ok(prog());
+  assert.equal(prog().getAttribute("value"), null, "indeterminate before progress");
+  r.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+  r.h.apply({ t: "attachmentProgress", convId: "aci:1", sent: 3, total: 10 });
+  assert.equal(prog().getAttribute("max"), "10");
+  assert.equal(prog().getAttribute("value"), "3");
+  const cancel = () => r.btn("Cancel");
+  assert.equal(cancel().getAttribute("type"), "button");
+  assert.equal(cancel().disabled, false);
+  r.click(cancel());
+  assert.deepEqual(r.sent().at(-1), { t: "cancelAttachmentSend", convId: "aci:1" });
+  r.h.apply({ t: "attachmentProgress", convId: "aci:1", sent: 10, total: 10 });
+  assert.equal(prog().getAttribute("value"), "10");
+  assert.equal(cancel().disabled, true, "disabled once sent === total");
+  const n = r.posts.length;
+  r.click(cancel());
+  assert.equal(r.posts.length, n);
+  r.h.apply({ t: "attachmentSendDone", convId: "aci:1", notSaved: false });
+  assert.equal(r.sending().length, 0, "gone once done");
+});
+
+test("sending_bubble_only_in_its_own_conversation", () => {
+  const r = sendChat();
+  r.h.enqueue("aci:2", [outItem()]);
+  assert.equal(r.sending().length, 0);
+  r.click(r.row("Omar"));
+  assert.equal(r.sending().length, 1, "the queue survives a chat switch (R6)");
+});
+
+test("progress_and_done_without_started_are_tolerated", () => {
+  const r = sendChat();
+  r.h.enqueue("aci:1", [outItem(), outItem({ fileName: "b.pdf" })]);
+  r.h.apply({ t: "attachmentProgress", convId: "aci:1", sent: 1, total: 4 });
+  assert.equal(r.sending()[0].querySelector("progress").getAttribute("value"), "1");
+  r.h.apply({ t: "attachmentSendDone", convId: "aci:1", notSaved: false });
+  assert.equal(r.sent().filter((a) => a.t === "sendAttachment").length, 2, "done handled: the next one goes");
+});
+
+test("stored_failed_message_with_the_running_id_renders_as_sending", () => {
+  const r = sendChat();
+  r.h.enqueue("aci:1", [outItem()]);
+  r.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+  assert.equal(r.sending().length, 1, "one bubble, in place of the stored message");
+  assert.ok(!text(r.document).includes("Not sent"));
+  assert.equal(r.btn("Remove"), undefined);
+});
+
+test("failed_message_with_a_copy_offers_retry_and_remove", () => {
+  const r = sendChat();
+  r.h.enqueue("aci:1", [outItem({ caption: "c" })]);
+  r.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+  r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false });
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+  assert.ok(text(r.document).includes("Not sent"));
+  assert.ok(text(r.document).includes("No connection. Try again."));
+  assert.ok(r.btn("Retry") && r.btn("Remove"));
+  r.click(r.btn("Retry"));
+  const last = r.posts.at(-1);
+  assert.equal(last.a.t, "sendAttachment");
+  assert.equal(last.a.retryOf, "me.9");
+  assert.equal(last.a.caption, "c");
+  assert.deepEqual(last.t, [last.a.bytes]);
+  assert.equal(r.sending().length, 1, "the retried message shows as sending");
+  assert.equal(r.btn("Remove"), undefined, "no Remove while its retry runs");
+  r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false });
+  assert.ok(r.btn("Retry") && r.btn("Remove"), "failed again: both back");
+});
+
+test("retry_waiting_behind_another_upload_hides_remove", () => {
+  const r = sendChat();
+  r.h.enqueue("aci:1", [outItem()]);
+  r.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+  r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false });
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+  r.h.enqueue("aci:2", [outItem()]);
+  r.click(r.btn("Retry"));
+  assert.equal(r.btn("Remove"), undefined);
+  assert.equal(r.btn("Retry").disabled, true);
+});
+
+test("failed_message_without_a_copy_offers_remove_only", () => {
+  const r = sendChat();
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+  assert.ok(text(r.document).includes("Not sent. Attach the file again to resend."));
+  assert.equal(r.btn("Retry"), undefined);
+  const remove = r.btn("Remove");
+  assert.equal(remove.getAttribute("type"), "button");
+  r.click(remove);
+  assert.deepEqual(r.sent().at(-1), { t: "removeFailedMessage", convId: "aci:1", messageId: "me.9" });
+});
+
+test("send_error_codes_show_fixed_text", () => {
+  const TEXTS = {
+    network: "No connection. Try again.",
+    "too-large": "This file is too large to send.",
+    "identity changed": "Safety number changed. Check it, then try again.",
+    locked: "Unlock to send.",
+    "not-member": "You're not a member of this group.",
+    "admins-only": "Only admins can send messages.",
+    pending: "Accept the invite on your phone to send messages.",
+    ended: "This group has ended.",
+    "send failed": "Couldn't send. Try again.",
+    "nothing to retry": "Couldn't send. Try again.",
+  };
+  for (const [code, copy] of Object.entries(TEXTS)) {
+    const r = sendChat();
+    r.h.enqueue("aci:1", [outItem()]);
+    r.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+    r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: code, notSaved: false });
+    r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+    const err = r.document.querySelector(".send-failed .send-error");
+    assert.equal(err?.textContent, copy, code);
+  }
+});
+
+test("failure_before_the_message_was_stored_shows_a_note", () => {
+  const r = sendChat();
+  r.h.enqueue("aci:1", [outItem()]);
+  r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "too-large", notSaved: false });
+  const notes = [...r.document.querySelectorAll(".note.err")];
+  assert.equal(notes.at(-1).textContent, "Not sent: This file is too large to send.");
+  assert.equal(r.sending().length, 0);
+});
+
+test("not_kept_texts_are_shown_verbatim", () => {
+  const r = sendChat();
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [
+    failedMsg({ id: "me.1", ts: 1, status: "sent", notKept: "full" }),
+    failedMsg({ id: "me.2", ts: 2, status: "sent", notKept: "noCopy" }),
+  ] });
+  const lines = [...r.document.querySelectorAll(".not-kept")].map((e) => e.textContent);
+  assert.deepEqual(lines, [
+    "Not kept on this device (storage full). Available for about 45 days.",
+    "Not kept on this device. Available for about 45 days.",
+  ]);
+});
+
+test("chat_switch_drops_retry_copies_and_lock_clears_the_queue", () => {
+  const r = sendChat();
+  r.h.enqueue("aci:1", [outItem()]);
+  r.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+  r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false });
+  r.click(r.row("Omar"));
+  r.click(r.row("Lena"));
+  r.h.apply({ t: "messages", convId: "aci:1", append: false, items: [failedMsg()] });
+  assert.equal(r.btn("Retry"), undefined, "the copy went with the chat switch");
+  assert.ok(text(r.document).includes("Attach the file again to resend."));
+  r.h.enqueue("aci:1", [outItem()]);
+  assert.equal(r.sending().length, 1);
+  r.h.apply({ t: "screen", screen: "pair" });
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [{ id: "aci:1", kind: "direct", title: "Lena", lastTs: 2, unread: 0, autoKeep: false }] });
+  r.click(r.row("Lena"));
+  assert.equal(r.sending().length, 0, "lock dropped the running send");
+});
+
+test("message_removed_forgets_the_copy", () => {
+  const r = sendChat();
+  r.h.enqueue("aci:1", [outItem()]);
+  r.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+  r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false });
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+  r.h.apply({ t: "messageRemoved", convId: "aci:1", messageId: "me.9" });
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+  assert.equal(r.btn("Retry"), undefined);
+});

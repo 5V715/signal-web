@@ -72,11 +72,11 @@ test("copy_kept_at_32_mib_and_none_above", () => {
   q.enqueue("aci:1", [item({ bytes: buf(32 * MiB) }), item({ bytes: buf(32 * MiB + 1) })]);
   q.onStarted("aci:1", "me.1");
   q.onFailed("aci:1", "network");
-  assert.equal(q.canRetry("me.1"), true, "32 MiB: copy kept");
+  assert.equal(q.canRetry("aci:1", "me.1"), true, "32 MiB: copy kept");
   q.onStarted("aci:1", "me.2");
   q.onFailed("aci:1", "network");
-  assert.equal(q.canRetry("me.2"), false, "32 MiB + 1: no copy");
-  assert.equal(q.failedError("me.1"), "network");
+  assert.equal(q.canRetry("aci:1", "me.2"), false, "32 MiB + 1: no copy");
+  assert.equal(q.failedError("aci:1", "me.1"), "network");
 });
 
 test("on_done_zeroes_the_copy", () => {
@@ -95,7 +95,7 @@ test("on_done_zeroes_the_copy", () => {
   q.onStarted("aci:1", "me.1");
   q.onDone("aci:1");
   assert.ok(allZero(seen[0]), "copy zero-filled");
-  assert.equal(q.canRetry("me.1"), false);
+  assert.equal(q.canRetry("aci:1", "me.1"), false);
   assert.equal(q.running("aci:1"), null);
 });
 
@@ -108,7 +108,7 @@ test("upload_in_progress_requeues_from_the_copy_and_never_spins", () => {
   q.onFailed("aci:1", "upload in progress");
   assert.equal(sends().length, 1, "not resent at once");
   assert.equal(q.running("aci:1"), null);
-  assert.equal(q.canRetry("me.1"), false, "nothing shown as failed");
+  assert.equal(q.canRetry("aci:1", "me.1"), false, "nothing shown as failed");
   // The foreign upload ends: the refused item goes again, first, with its bytes back.
   q.onDone("aci:9");
   assert.deepEqual(sends().map((p) => p.a.fileName), ["x", "x"]);
@@ -146,8 +146,8 @@ test("cancelled_keeps_the_copy_for_retry", () => {
   q.onStarted("aci:1", "me.1");
   const r = q.onFailed("aci:1", "cancelled");
   assert.deepEqual(r, { convId: "aci:1", messageId: "me.1", note: null });
-  assert.equal(q.canRetry("me.1"), true);
-  assert.equal(q.failedError("me.1"), "cancelled");
+  assert.equal(q.canRetry("aci:1", "me.1"), true);
+  assert.equal(q.failedError("aci:1", "me.1"), "cancelled");
 });
 
 test("failure_before_started_gives_a_note", () => {
@@ -174,8 +174,8 @@ test("retry_sends_retry_of_with_a_fresh_buffer", () => {
   q.onFailed("aci:1", "network");
   assert.equal(q.retry("aci:2", "me.1"), false, "only for its own conversation");
   assert.equal(q.retry("aci:1", "me.1"), true);
-  assert.equal(q.pending("me.1"), true);
-  assert.equal(q.canRetry("me.1"), false, "no second retry while one runs");
+  assert.equal(q.pending("aci:1", "me.1"), true);
+  assert.equal(q.canRetry("aci:1", "me.1"), false, "no second retry while one runs");
   const r = sends()[1];
   assert.equal(r.a.retryOf, "me.1");
   assert.equal(r.a.caption, "c");
@@ -186,8 +186,8 @@ test("retry_sends_retry_of_with_a_fresh_buffer", () => {
   assert.equal(q.running("aci:1").messageId, "me.1", "the retried message is the running one");
   // It fails again: still retryable from its new copy.
   q.onFailed("aci:1", "network");
-  assert.equal(q.canRetry("me.1"), true);
-  assert.equal(q.pending("me.1"), false);
+  assert.equal(q.canRetry("aci:1", "me.1"), true);
+  assert.equal(q.pending("aci:1", "me.1"), false);
   assert.equal(q.retry("aci:1", "me.1"), true);
   assert.notEqual(sends()[2].a.bytes, r.a.bytes);
 });
@@ -200,7 +200,7 @@ test("retry_waits_behind_a_running_upload", () => {
   q.enqueue("aci:2", [item({ fileName: "b" })]);
   assert.equal(q.retry("aci:1", "me.1"), true);
   assert.equal(sends().length, 2, "the retry waits");
-  assert.equal(q.pending("me.1"), true);
+  assert.equal(q.pending("aci:1", "me.1"), true);
   q.onDone("aci:2");
   assert.equal(sends()[2].a.retryOf, "me.1");
 });
@@ -225,7 +225,7 @@ test("drop_copies_and_clear_all_zero_everything", () => {
   assert.equal(made.length, 2);
   q.dropCopies();
   assert.ok(made.every(allZero), "every copy zero-filled on chat switch");
-  assert.equal(q.canRetry("me.1"), false);
+  assert.equal(q.canRetry("aci:1", "me.1"), false);
   assert.ok(!allZero(queued.bytes), "the queue itself survives a chat switch (R6)");
   assert.ok(q.running("aci:1"), "the running upload survives too");
   q.clearAll();
@@ -250,9 +250,9 @@ test("forget_zeroes_a_removed_messages_copy", () => {
   }
   q.onStarted("aci:1", "me.1");
   q.onFailed("aci:1", "network");
-  q.forget("me.1");
+  q.forget("aci:1", "me.1");
   assert.ok(allZero(made[0]));
-  assert.equal(q.canRetry("me.1"), false);
+  assert.equal(q.canRetry("aci:1", "me.1"), false);
 });
 
 test("waiting_counts_queued_items_of_a_conversation", () => {
@@ -275,4 +275,14 @@ test("send_error_text_is_fixed_per_code", () => {
   assert.equal(C.sendErrorText("send failed"), "Couldn't send. Try again.");
   assert.equal(C.sendErrorText("bad dimensions"), "Couldn't send. Try again.");
   assert.equal(C.sendErrorText("cancelled"), "");
+});
+
+test("copies_are_per_conversation", () => {
+  const { q } = queue();
+  q.enqueue("aci:1", [item()]);
+  q.onStarted("aci:1", "me.1");
+  q.onFailed("aci:1", "network");
+  assert.equal(q.canRetry("aci:2", "me.1"), false, "the same id in another chat is another message");
+  q.forget("aci:2", "me.1");
+  assert.equal(q.canRetry("aci:1", "me.1"), true);
 });

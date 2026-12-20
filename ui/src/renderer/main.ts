@@ -20,7 +20,9 @@ import {
   mediaDaysLabel, mediaDoneText, mediaPeriodText, mediaLoadBytes, mediaPickDays, mediaPickSize, mediaProgressText, mediaSizeMax,
   mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon,
   SEND_STATE_TEXT, sendStateOf, type MediaPick, type MediaTable, type TileView,
+  renderSending, updateSending, type FailedSendView, type SendingView,
 } from "./render.js";
+import { SendQueue, sendErrorText, type Outgoing } from "./compose.js";
 import { formatSize } from "../bytes.js";
 import { safeText } from "./text.js";
 
@@ -133,6 +135,8 @@ export interface RendererWindow {
 export interface RendererHandle {
   /** For tests: apply an update as if it came from the port. */
   apply(u: ViewUpdate): void;
+  /** For tests: queue files to send, as the composer's Send does (Task 5). */
+  enqueue(convId: string, items: Outgoing[]): void;
 }
 
 const NOTICES: Record<Notice, string> = {
@@ -192,6 +196,9 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   // `transfer`: buffers to move to the shell, not copy (a file to send).
   const send = (a: RendererAction, transfer?: Transferable[]): void => { port?.postMessage(a, transfer ?? []); };
   const openLink = (url: string): void => send({ t: "openLink", url });
+  // Attachment sends: one at a time across all chats. It survives a chat switch (its retry
+  // copies do not) and is cleared, zero-filled, on lock.
+  const queue = new SendQueue(send);
 
   // Live elements of the current screen (null when not shown).
   let ui: {
@@ -1117,6 +1124,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   function openConversation(id: string): void {
     if (st.current === id) return;
     revokeAll();
+    queue.dropCopies();
     st.current = id;
     st.msgs.clear();
     st.retrying.clear();
@@ -1352,6 +1360,67 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     };
   }
 
+  /** The open chat's sending bubble (null when not shown). */
+  let sendingEl: HTMLElement | null = null;
+
+  function sendingView(convId: string): SendingView | null {
+    const run = queue.running(convId);
+    return run && { label: run.label, size: run.size, sent: run.sent, total: run.total, waiting: queue.waiting(convId) };
+  }
+
+  /** The sending bubble of `convId`'s running send (it must have one). */
+  function sendingBubble(convId: string): HTMLElement {
+    const v = sendingView(convId) ?? { label: "", size: 0, sent: 0, total: 0, waiting: 0 };
+    const node = renderSending(v, () => {
+      if (queue.running(convId) !== null) send({ t: "cancelAttachmentSend", convId });
+    }, doc);
+    sendingEl = node;
+    return node;
+  }
+
+  /** The "Not sent" controls of `m` (a failed outgoing attachment message), or undefined. */
+  function failedFor(convId: string, m: Message): FailedSendView | undefined {
+    if (!m.outgoing || m.status !== "failed" || m.attachments.length === 0) return undefined;
+    const id = m.id;
+    const err = queue.failedError(convId, id);
+    const mode = queue.pending(convId, id) ? "waiting" : err !== null ? "retry" : "again";
+    return {
+      mode,
+      error: err === null ? "" : sendErrorText(err),
+      retry: () => {
+        if (st.current !== convId || !st.msgs.has(id)) return;
+        if (queue.retry(convId, id)) refreshMessages(false);
+      },
+      remove: () => {
+        // The copy goes once "messageRemoved" confirms it (a refusal keeps Retry).
+        if (st.current !== convId || !st.msgs.has(id) || queue.pending(convId, id)) return;
+        send({ t: "removeFailedMessage", convId, messageId: id });
+      },
+    };
+  }
+
+  /** The running send of `convId` moved on: update its bubble in place, or re-render. */
+  function refreshSending(convId: string): void {
+    if (convId !== st.current || !msgSection) return;
+    const v = sendingView(convId);
+    if (v && sendingEl && sendingEl.parentNode === msgSection) updateSending(sendingEl, v);
+    else refreshMessages(false);
+  }
+
+  /** A fixed line at the end of the open chat (a send outcome with no message to carry it). */
+  function sendNote(convId: string, text: string): void {
+    if (convId !== st.current || !msgSection) return;
+    const note = el("div", "note err", text, doc);
+    note.setAttribute("role", "alert");
+    msgSection.appendChild(note);
+  }
+
+  /** Queue files of `convId` to send (one at a time across all chats). */
+  function enqueue(convId: string, items: Outgoing[]): void {
+    queue.enqueue(convId, items);
+    if (convId === st.current) refreshMessages(true);
+  }
+
   function refreshMessages(scrollToEnd: boolean): void {
     if (!msgSection || !st.current) return;
     const convId = st.current;
@@ -1365,7 +1434,18 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       nodes.push(more);
     }
     tileEls.clear();
-    for (const m of msgs) nodes.push(renderMessage(m, openLink, doc, (a) => tileFor(m, a), notDeliveredFor(convId, m)));
+    sendingEl = null;
+    const run = queue.running(convId);
+    for (const m of msgs) {
+      // The running send's stored message shows as sending, not "Not sent" (R1).
+      if (run !== null && m.id === run.messageId) nodes.push(sendingBubble(convId));
+      else nodes.push(renderMessage(m, openLink, doc, (a) => tileFor(m, a), notDeliveredFor(convId, m), failedFor(convId, m)));
+    }
+    if (run !== null && sendingEl === null) nodes.push(sendingBubble(convId));
+    else if (run === null && queue.waiting(convId) > 0) {
+      const n = queue.waiting(convId);
+      nodes.push(el("div", "send-waiting muted small", `${n} ${n === 1 ? "file" : "files"} waiting to send`, doc));
+    }
     msgSection.replaceChildren(...nodes);
     if (scrollToEnd) msgSection.scrollTop = msgSection.scrollHeight;
   }
@@ -1381,6 +1461,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   /** Back to the start: nothing of a previous session (chats, messages, drafts) survives. */
   function resetSession(): void {
     revokeAll();
+    queue.clearAll();
     st.capNotice = "none";
     st.convs.clear();
     st.msgs.clear();
@@ -1413,6 +1494,9 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     if (screen !== "chats") backlogInFlight = false;
     revokeAll();
     tileEls.clear();
+    // Off the chats screen the session (and its uploads) ended: nothing of the queue stays.
+    if (screen !== "chats") queue.clearAll();
+    sendingEl = null;
     st.screen = screen;
     ui = {};
     msgSection = null;
@@ -1518,6 +1602,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         if (u.append && u.items.some((m) => !m.outgoing && m.status === "received")) markSeen();
         return;
       case "messageRemoved": {
+        queue.forget(u.convId, u.messageId);
         if (u.convId === st.current && st.msgs.delete(u.messageId)) {
           pruneTiles();
           refreshMessages(false);
@@ -1656,6 +1741,28 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
       case "mediaLoadState":
         applyMediaState(u.state);
         return;
+      case "attachmentSendStarted":
+        queue.onStarted(u.convId, u.messageId);
+        if (u.convId === st.current) refreshMessages(false);
+        return;
+      case "attachmentProgress":
+        // Also without a started before it (a malformed id was dropped): messageId stays null.
+        queue.onProgress(u.convId, u.sent, u.total);
+        refreshSending(u.convId);
+        return;
+      case "attachmentSendDone": {
+        const was = queue.running(u.convId) !== null;
+        queue.onDone(u.convId);
+        if (st.current !== null) refreshMessages(false);
+        if (was && u.notSaved) sendNote(u.convId, "Sent, but not saved on this device.");
+        return;
+      }
+      case "attachmentSendFailed": {
+        const out = queue.onFailed(u.convId, u.error, u.notSaved);
+        if (st.current !== null) refreshMessages(false);
+        if (out?.note) sendNote(out.convId, out.note);
+        return;
+      }
       case "retryDone":
         if (u.convId === st.current && st.retrying.delete(u.messageId)) refreshMessages(false);
         return;
@@ -1686,5 +1793,5 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     };
   });
 
-  return { apply };
+  return { apply, enqueue };
 }

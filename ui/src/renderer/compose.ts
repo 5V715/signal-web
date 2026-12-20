@@ -77,11 +77,13 @@ interface Running {
 }
 
 interface Kept {
-  convId: string;
   /** The failed item with `out.bytes` the retry copy. */
   item: Item;
   error: AttachmentSendError;
 }
+
+/** Key of a message: ids ("<sender>.<ts>") are unique within a conversation only. */
+const key = (convId: string, messageId: string): string => `${convId}\n${messageId}`;
 
 /** Zero-fill `b` (a transferred, detached buffer has no bytes left: nothing to do). */
 function wipe(b: ArrayBuffer | null): void {
@@ -98,7 +100,7 @@ export class SendQueue {
    * nothing is sent until a later done/failed or enqueue, so a refusal never spins.
    */
   private stalled = false;
-  /** Retry copies of failed messages, by message id. */
+  /** Retry copies of failed messages, by key(convId, messageId). */
   private kept = new Map<string, Kept>();
 
   constructor(send: (a: RendererAction, transfer: Transferable[]) => void) {
@@ -165,8 +167,9 @@ export class SendQueue {
     }
     const messageId = notSaved ? null : r.messageId;
     if (messageId !== null && r.copy !== null) {
-      wipe(this.kept.get(messageId)?.item.out.bytes ?? null);
-      this.kept.set(messageId, { convId, item: { ...r.item, out: { ...r.item.out, bytes: r.copy } }, error });
+      const k = key(convId, messageId);
+      wipe(this.kept.get(k)?.item.out.bytes ?? null);
+      this.kept.set(k, { item: { ...r.item, out: { ...r.item.out, bytes: r.copy } }, error });
     } else {
       wipe(r.copy);
     }
@@ -178,29 +181,30 @@ export class SendQueue {
 
   /** Send failed message `messageId` of `convId` again from its copy (queued like any send). */
   retry(convId: string, messageId: string): boolean {
-    const k = this.kept.get(messageId);
-    if (!k || k.convId !== convId) return false;
-    this.kept.delete(messageId);
+    const k = this.kept.get(key(convId, messageId));
+    if (!k) return false;
+    this.kept.delete(key(convId, messageId));
     this.queue.push({ ...k.item, retryOf: messageId });
     this.stalled = false;
     this.pump();
     return true;
   }
 
-  /** A copy of failed message `messageId` is kept (and no retry of it is queued or running). */
-  canRetry(messageId: string): boolean {
-    return this.kept.has(messageId);
+  /** A copy of failed message `messageId` of `convId` is kept (and no retry of it is queued or running). */
+  canRetry(convId: string, messageId: string): boolean {
+    return this.kept.has(key(convId, messageId));
   }
 
   /** The error of failed message `messageId` whose copy is kept, or null. */
-  failedError(messageId: string): AttachmentSendError | null {
-    return this.kept.get(messageId)?.error ?? null;
+  failedError(convId: string, messageId: string): AttachmentSendError | null {
+    return this.kept.get(key(convId, messageId))?.error ?? null;
   }
 
-  /** A retry of `messageId` is queued or running. */
-  pending(messageId: string): boolean {
-    if (this.run?.item.retryOf === messageId) return true;
-    return this.queue.some((i) => i.retryOf === messageId);
+  /** A retry of `messageId` of `convId` is queued or running. */
+  pending(convId: string, messageId: string): boolean {
+    const r = this.run?.item;
+    if (r && r.convId === convId && r.retryOf === messageId) return true;
+    return this.queue.some((i) => i.convId === convId && i.retryOf === messageId);
   }
 
   /** The running send, only if it belongs to `convId`. */
@@ -216,11 +220,11 @@ export class SendQueue {
   }
 
   /** Failed message `messageId` was removed: its copy goes. */
-  forget(messageId: string): void {
-    const k = this.kept.get(messageId);
+  forget(convId: string, messageId: string): void {
+    const k = this.kept.get(key(convId, messageId));
     if (!k) return;
     wipe(k.item.out.bytes);
-    this.kept.delete(messageId);
+    this.kept.delete(key(convId, messageId));
   }
 
   /** Chat switch (R6): every retry copy goes; the queue and the running send stay. */

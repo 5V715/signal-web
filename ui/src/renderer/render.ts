@@ -5,7 +5,7 @@
 
 import type {
   AttachmentCode, AttachmentView, Conversation, HistoryProgress, MediaDay, MediaLoadProgress, Message, MessageStatus,
-  SendState,
+  NotKept, SendState,
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
@@ -145,13 +145,119 @@ export function formatTime(ts: number, now = Date.now()): string {
   return d.toLocaleDateString(undefined, { day: "numeric", month: "short" });
 }
 
+/** Why our own copy of a sent attachment is not kept (constraint C3), as a muted line. */
+export const NOT_KEPT_TEXT: Readonly<Record<NotKept, string>> = Object.freeze({
+  full: "Not kept on this device (storage full). Available for about 45 days.",
+  noCopy: "Not kept on this device. Available for about 45 days.",
+});
+
+/** A failed outgoing attachment message whose bytes are gone (constraint C1). */
+export const ATTACH_AGAIN_TEXT = "Not sent. Attach the file again to resend.";
+
+/** The "Not sent" controls of a failed outgoing attachment message. */
+export interface FailedSendView {
+  /**
+   * "retry": a copy is kept (Retry and Remove); "waiting": its retry waits behind another
+   * upload (Retry disabled, no Remove); "again": no copy (Remove only).
+   */
+  mode: "retry" | "waiting" | "again";
+  /** Fixed text of the error ("" for none). */
+  error: string;
+  retry(): void;
+  remove(): void;
+}
+
+function renderFailedSend(v: FailedSendView, doc: Document): HTMLDivElement {
+  const box = el("div", "send-failed", "", doc);
+  box.setAttribute("role", "status");
+  if (v.mode === "again") {
+    box.appendChild(el("span", "send-status", ATTACH_AGAIN_TEXT, doc));
+  } else {
+    box.appendChild(el("span", "send-status", "Not sent", doc));
+    const err = v.mode === "waiting" ? "Waiting to send…" : v.error;
+    if (err) box.appendChild(el("span", "send-error", err, doc));
+  }
+  const actions = el("div", "send-actions", "", doc);
+  if (v.mode !== "again") {
+    const retry = button("Retry", "secondary small", () => { if (!retry.disabled) v.retry(); }, doc);
+    retry.disabled = v.mode === "waiting";
+    if (retry.disabled) retry.setAttribute("aria-busy", "true");
+    actions.appendChild(retry);
+  }
+  // No Remove while a retry of this message waits or runs (the core refuses it too).
+  if (v.mode !== "waiting") actions.appendChild(button("Remove", "secondary small", () => v.remove(), doc));
+  box.appendChild(actions);
+  return box;
+}
+
+/** The sending bubble of the running attachment send, as the open chat shows it. */
+export interface SendingView {
+  /** "Photo" or the file name (the user's own; shown as text). */
+  label: string;
+  size: number;
+  sent: number;
+  total: number;
+  /** More files of this chat waiting behind it. */
+  waiting: number;
+}
+
+/**
+ * The bubble of the running send: label, size, a progress bar (indeterminate until the
+ * first progress) and Cancel, disabled once everything was sent (cancel acts only
+ * during the upload).
+ */
+export function renderSending(v: SendingView, onCancel: () => void, doc: Document = document): HTMLDivElement {
+  const wrap = el("div", "msg out sending", "", doc);
+  const bubble = el("div", "bubble", "", doc);
+  const name = safeText(v.label, doc);
+  name.className = "att-name";
+  name.setAttribute("dir", "auto");
+  // A surface card like a received tile (same palette, readable on the bubble colour).
+  const card = el("div", "tile", "", doc);
+  const info = el("div", "att-info", "", doc);
+  info.append(name, el("span", "att-meta", `${formatSize(v.size)} · Sending…`, doc));
+  const bar = el("progress", "send-progress", "", doc);
+  bar.setAttribute("aria-label", "Upload progress");
+  const wait = el("div", "send-waiting att-meta", "", doc);
+  const actions = el("div", "att-actions", "", doc);
+  const cancel = button("Cancel", "secondary send-cancel", () => { if (!cancel.disabled) onCancel(); }, doc);
+  actions.appendChild(cancel);
+  card.append(info, bar, wait, actions);
+  bubble.appendChild(card);
+  wrap.appendChild(bubble);
+  updateSending(wrap, v);
+  return wrap;
+}
+
+/** Bring a bubble of renderSending up to date in place (no re-render, focus stays). */
+export function updateSending(node: HTMLElement, v: SendingView): void {
+  const bar = node.querySelector("progress");
+  if (bar) {
+    if (v.total > 0) {
+      bar.setAttribute("max", String(v.total));
+      bar.setAttribute("value", String(Math.min(v.sent, v.total)));
+    } else {
+      bar.removeAttribute("value");
+      bar.removeAttribute("max");
+    }
+  }
+  const wait = node.querySelector<HTMLElement>(".send-waiting");
+  if (wait) {
+    wait.textContent = v.waiting > 0 ? `${v.waiting} more waiting` : "";
+    wait.hidden = v.waiting === 0;
+  }
+  const cancel = node.querySelector<HTMLButtonElement>(".send-cancel");
+  if (cancel) cancel.disabled = v.total > 0 && v.sent >= v.total;
+}
+
 /**
  * One message bubble; the body is isolated with dir="auto". `tile` builds the
  * element for each attachment (shown above the body; no body when it is empty).
+ * `failed`: the "Not sent" controls of a failed outgoing attachment message.
  */
 export function renderMessage(
   m: Message, onOpenLink: (url: string) => void, doc: Document = document,
-  tile?: (a: AttachmentView) => HTMLElement, notDelivered?: NotDeliveredView,
+  tile?: (a: AttachmentView) => HTMLElement, notDelivered?: NotDeliveredView, failed?: FailedSendView,
 ): HTMLDivElement {
   const wrap = el("div", m.outgoing ? "msg out" : "msg in", "", doc);
   const bubble = el("div", m.status === "failed" ? "bubble failed" : "bubble", "", doc);
@@ -159,6 +265,9 @@ export function renderMessage(
     const atts = el("div", "atts", "", doc);
     for (const a of m.attachments) atts.appendChild(tile(a));
     bubble.appendChild(atts);
+  }
+  if (m.outgoing && m.notKept !== undefined && m.attachments.length > 0) {
+    bubble.appendChild(el("div", "not-kept muted small", NOT_KEPT_TEXT[m.notKept], doc));
   }
   if (m.body !== "" || !tile || m.attachments.length === 0) {
     const body = el("div", "body", "", doc);
@@ -168,10 +277,13 @@ export function renderMessage(
   }
   const nd = m.outgoing && (m.notDelivered ?? 0) > 0;
   // "Not delivered to N" replaces a bare "Not delivered" (everybody failed).
-  const label = nd && m.status === "failed" ? "" : STATUS_LABEL[m.status];
+  // A failed attachment message says "Not sent" in its own controls instead.
+  const showFailed = failed !== undefined && m.outgoing && m.status === "failed" && m.attachments.length > 0;
+  const label = (nd && m.status === "failed") || showFailed ? "" : STATUS_LABEL[m.status];
   const meta = el("div", "meta", formatTime(m.ts) + (m.outgoing && label ? " · " + label : ""), doc);
   bubble.appendChild(meta);
   if (nd && notDelivered) bubble.appendChild(renderNotDelivered(m, notDelivered, doc));
+  if (showFailed) bubble.appendChild(renderFailedSend(failed, doc));
   wrap.appendChild(bubble);
   return wrap;
 }
