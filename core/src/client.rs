@@ -1576,6 +1576,9 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     /// cleanup of a damaged record) and every new connection or session
     /// clears it (`None`: list again).
     kept_total: Cell<Option<u64>>,
+    /// The picture fetch queue and its rate limits (memory only; reset by
+    /// teardown), worked by the connection's picture worker.
+    pictures: crate::pictures::Pictures,
     #[cfg(test)]
     roots: RefCell<Option<crate::net::tls::Roots>>,
 }
@@ -1614,6 +1617,9 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         self.server_offset_ms.clear();
         *self.keep_wake.borrow_mut() = None;
         self.kept_total.set(None);
+        // Queued fetches go; one in flight is dropped with the connection
+        // (and its result by the worker's session check).
+        self.pictures.reset();
     }
 
     /// Forget every decrypted attachment and end every open in progress:
@@ -1686,6 +1692,48 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
             }
         }
         cdn::download(&self.factory, &self.clock, r, max_bytes).await
+    }
+}
+
+/// The network side of the picture worker: the profile fetch on the
+/// session's unauthenticated chat (anonymous only, P3) and cdn 0 through
+/// the client's transport factory.
+struct ClientPictureNet<'a, B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
+    inner: &'a Inner<B, F, C>,
+    unauth: &'a UnauthChat,
+}
+
+#[async_trait(?Send)]
+impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> crate::pictures::PictureNet
+    for ClientPictureNet<'_, B, F, C>
+{
+    async fn avatar_path(
+        &self,
+        aci: &Aci,
+        key: &[u8; 32],
+    ) -> Result<Option<Zeroizing<String>>, CoreError> {
+        crate::profile::fetch_avatar_path(self.unauth, aci, key)
+            .await
+            .map(|p| p.map(Zeroizing::new))
+    }
+
+    async fn download(&self, path: &str) -> Result<Download, CoreError> {
+        let max = crate::profile::MAX_PICTURE_BLOB;
+        #[cfg(test)]
+        {
+            let roots = self.inner.roots.borrow().clone();
+            if let Some(roots) = roots {
+                return cdn::download_cdn0_with_roots(
+                    &self.inner.factory,
+                    &self.inner.clock,
+                    path,
+                    max,
+                    roots,
+                )
+                .await;
+            }
+        }
+        cdn::download_cdn0(&self.inner.factory, &self.inner.clock, path, max).await
     }
 }
 
@@ -2023,6 +2071,7 @@ where
             bulk_stop: RefCell::default(),
             backfill_lock: futures::lock::Mutex::new(()),
             kept_total: Cell::new(None),
+            pictures: Default::default(),
             #[cfg(test)]
             roots: RefCell::new(None),
         });
@@ -3295,6 +3344,42 @@ where
             }
         }
         Ok(())
+    }
+
+    /// The stored pictures of conversations `ids` (at most
+    /// [`crate::pictures::MAX_IDS`]; the first is the open chat, then the
+    /// chat list rows in order), each id once: the decoded picture
+    /// (JPEG, PNG or WebP) if one is stored for the conversation's current
+    /// source (profile key or group avatar), else `None` (show the
+    /// initial). Missing and stale pictures are queued for the
+    /// connection's picture worker, replacing the previous queue; no
+    /// network call is made here. A changed picture is reported later as
+    /// `{"type":"pictureUpdated","convId"}`. Errors are fixed strings
+    /// (too many ids, locked, not linked, storage); never an id, path or
+    /// key.
+    pub async fn get_pictures(&self, ids: &[String]) -> Result<crate::pictures::Served, CoreError> {
+        if ids.len() > crate::pictures::MAX_IDS {
+            return Err(CoreError::Protocol("pictures: too many ids".into()));
+        }
+        let session = self.session()?;
+        let now_secs = self
+            .inner
+            .server_offset_ms
+            .fresh_now_ms(self.inner.clock.now_ms())
+            .map(|t| t / 1000);
+        let (served, queue) = crate::pictures::lookup(&session.store, ids, now_secs).await?;
+        // A lock meanwhile: the next session starts with an empty queue.
+        let current = self
+            .inner
+            .session
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| Rc::ptr_eq(s, &session));
+        if !current {
+            return Err(locked());
+        }
+        self.inner.pictures.set_queue(queue);
+        Ok(served)
     }
 
     /// The UI opened group chat `conv_id`: refresh its group state if it is
@@ -4693,6 +4778,37 @@ where
         unless_stopped(work, ended).await;
     }
 
+    /// Work the picture queue ([`crate::pictures`]) while the connection
+    /// is up (`ended` not fired): profile fetches on the session's
+    /// unauthenticated chat, blobs from cdn 0 through this client's
+    /// transport factory. A fetch cut off by the end of the connection is
+    /// dropped with it; a result that outlives its session is never
+    /// written (the session check runs under the persist lock).
+    async fn picture_worker(&self, s: &Rc<Session<B>>, sink: &EventSink, ended: &Signal) {
+        let net = ClientPictureNet {
+            inner: self,
+            unauth: &s.unauth,
+        };
+        let alive = || {
+            self.session
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| Rc::ptr_eq(c, s))
+        };
+        let emit_event = |e: &Event| emit(sink, e);
+        let worker = crate::pictures::Worker {
+            state: &self.pictures,
+            store: &s.store,
+            receiver: &s.receiver,
+            net: &net,
+            clock: &self.clock,
+            server: &self.server_offset_ms,
+            alive: &alive,
+            emit: &emit_event,
+        };
+        unless_stopped(worker.run(), ended).await;
+    }
+
     /// Send the queued read syncs while the connection is up (`ended` not
     /// fired): at once when it starts and whenever reads are queued; after
     /// a failure again after [`READ_SYNC_RETRY_MIN_MS`], doubling up to
@@ -5367,7 +5483,10 @@ where
                     self.sweeper(s, &served),
                     self.read_sync_worker(s, &served),
                 ),
-                self.group_worker(s, groups_rx, &served),
+                futures::future::join(
+                    self.group_worker(s, groups_rx, &served),
+                    self.picture_worker(s, sink, &served),
+                ),
             )
             .await;
             finished.fire();

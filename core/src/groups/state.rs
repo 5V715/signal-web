@@ -181,8 +181,6 @@ fn attribute(
 /// that does not decrypt or decode, or more than [`MAX_PICTURE_BYTES`] of
 /// picture is `None`. The bytes are not checked to be an image here (the
 /// caller applies [`crate::profile::picture_kind`]).
-// Consumed by the picture store (plan Task 3).
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn decrypt_group_avatar(
     blob: &[u8],
     secret: &GroupSecretParams,

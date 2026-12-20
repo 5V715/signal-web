@@ -13,11 +13,7 @@ pub mod media;
 pub mod model;
 pub mod names;
 pub mod net;
-// Wired into the client next (plan Task 3).
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) mod pictures;
-// Consumed by the picture store (plan Task 3).
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) mod profile;
 pub mod provision;
 pub mod receive;
