@@ -350,6 +350,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
 
   /** The conversation the shell last opened, in generation `gen` (its messages reload after an import batch). */
   let openConv: { id: string; gen: number } | null = null;
+  // The name reload of the open chat: at most one in flight; events meanwhile only set `dirty`.
+  let namesReload: { open: { id: string; gen: number }; dirty: boolean } | null = null;
 
   /** The theme choice of the open session, as last reported (dark when none). */
   let themeSetting: ThemeMode = "dark";
@@ -536,7 +538,24 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const open = openConv;
         const c = client;
         if (id === null || !c || !open || open.gen !== gen || open.id !== id) return;
-        void reloadOpen(c, gen, open.id);
+        if (namesReload && namesReload.open === open) {
+          namesReload.dirty = true;
+          return;
+        }
+        const job = { open, dirty: false };
+        namesReload = job;
+        void (async () => {
+          try {
+            for (;;) {
+              await reloadOpen(c, gen, open.id);
+              // Another event came meanwhile: once more, only while this chat is still open.
+              if (!job.dirty || namesReload !== job || openConv !== open || open.gen !== generation) return;
+              job.dirty = false;
+            }
+          } finally {
+            if (namesReload === job) namesReload = null;
+          }
+        })();
         return;
       }
       case "pictureUpdated": {
