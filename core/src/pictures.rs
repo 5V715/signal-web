@@ -993,13 +993,13 @@ impl NameUpdate {
         }
     }
 
-    /// The stored `(profile_given, profile_family)` this update leads to,
-    /// or `None` to leave them.
-    fn target(&self) -> Option<(Option<String>, Option<String>)> {
+    /// The `(profile_given, profile_family)` this update leads to, or
+    /// `None` to leave them (borrowed: copied only when written).
+    fn target(&self) -> Option<(Option<&str>, Option<&str>)> {
         match self {
             Self::Keep => None,
             Self::Clear => Some((None, None)),
-            Self::Set(g, f) => Some((Some((**g).clone()), f.as_ref().map(|f| (**f).clone()))),
+            Self::Set(g, f) => Some((Some(g.as_str()), f.as_ref().map(|f| f.as_str()))),
         }
     }
 }
@@ -1133,7 +1133,7 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
             .fresh_now_ms(self.clock.now_ms())
             .map_or(fallback_secs, |t| t / 1000);
         let _aci = self.receiver.aci_lock().lock().await;
-        let (changed, named) = 'saved: {
+        let (changed, named) = {
             let _p = self.receiver.persist_lock().lock().await;
             if !(self.alive)() || self.receiver.is_wiped() {
                 return;
@@ -1142,41 +1142,17 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
                 Ok(Some(s)) if s.tag() == *tag => {}
                 _ => return,
             }
-            let named = match self.save_name(id, &name).await {
-                Ok(n) => n,
-                Err(_) => return,
+            // The picture first: a failure there stores nothing (the name
+            // is not left buffered without its commit and event).
+            let changed = match found {
+                Some(found) => match self.save_picture(id, tag, found, now_secs).await {
+                    Some(c) => c,
+                    None => return,
+                },
+                None => false,
             };
-            let Some(found) = found else {
-                break 'saved (false, named);
-            };
-            // Whatever tag the old record had: a picture stored under an
-            // old key may still be on screen (I2), so its removal is a
-            // change too, as is a new value of what is served.
-            let (before_served, before_stored) = match read_record(self.store, id).await {
-                Ok(r) => {
-                    let same_tag = r.as_ref().is_some_and(|r| r.source_tag == *tag);
-                    let bytes = r.and_then(|mut r| r.bytes.take());
-                    (if same_tag { bytes.clone() } else { None }, bytes)
-                }
-                Err(_) => return,
-            };
-            let record = PictureRecord {
-                source_tag: *tag,
-                fetched_at_secs: now_secs,
-                bytes: found,
-            };
-            if !(self.alive)() {
-                return;
-            }
-            if store_record(self.store, id, &record, now_secs)
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let after = record.bytes.as_deref().map(Vec::as_slice);
-            let changed = before_served.as_deref().map(Vec::as_slice) != after
-                || before_stored.as_deref().map(Vec::as_slice) != after;
+            // A failed name write (nothing buffered) leaves the stored name.
+            let named = self.save_name(id, &name).await.unwrap_or(false);
             (changed, named)
         };
         if self.receiver.commit().await.is_err() {
@@ -1193,6 +1169,43 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
         }
     }
 
+    /// Write the picture `found` for `id` under `tag` (buffered; the
+    /// caller holds the ACI and persist locks and commits); whether what
+    /// is served or stored changed, or `None` if nothing was written.
+    async fn save_picture(
+        &self,
+        id: &str,
+        tag: &Tag,
+        found: Option<Zeroizing<Vec<u8>>>,
+        now_secs: u64,
+    ) -> Option<bool> {
+        // Whatever tag the old record had: a picture stored under an
+        // old key may still be on screen (I2), so its removal is a
+        // change too, as is a new value of what is served.
+        let (before_served, before_stored) = match read_record(self.store, id).await {
+            Ok(r) => {
+                let same_tag = r.as_ref().is_some_and(|r| r.source_tag == *tag);
+                let bytes = r.and_then(|mut r| r.bytes.take());
+                (if same_tag { bytes.clone() } else { None }, bytes)
+            }
+            Err(_) => return None,
+        };
+        let record = PictureRecord {
+            source_tag: *tag,
+            fetched_at_secs: now_secs,
+            bytes: found,
+        };
+        if !(self.alive)() {
+            return None;
+        }
+        store_record(self.store, id, &record, now_secs).await.ok()?;
+        let after = record.bytes.as_deref().map(Vec::as_slice);
+        Some(
+            before_served.as_deref().map(Vec::as_slice) != after
+                || before_stored.as_deref().map(Vec::as_slice) != after,
+        )
+    }
+
     /// Write `name` into the contact record of `id` if it changes
     /// `profile_given` / `profile_family` (buffered; the caller holds the
     /// ACI and persist locks and commits); whether it did. No record (it
@@ -1204,11 +1217,15 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
         let Some(mut c) = get_contact(self.store, id).await? else {
             return Ok(false);
         };
-        if c.profile_given == given && c.profile_family == family {
+        if c.profile_given.as_deref() == given && c.profile_family.as_deref() == family {
             return Ok(false);
         }
-        c.profile_given = given;
-        c.profile_family = family;
+        if !(self.alive)() {
+            return Ok(false);
+        }
+        // Plain copies only here, as every contact record holds its names.
+        c.profile_given = given.map(str::to_owned);
+        c.profile_family = family.map(str::to_owned);
         put_contact(self.store, id, &c).await?;
         Ok(true)
     }
