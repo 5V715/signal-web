@@ -5,7 +5,7 @@
 
 import {
   ATTACHMENT_SEND_ERRORS, LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
-  parseCoreHistoryStatus, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
+  parseCoreHistoryStatus, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
   type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
   type WorkerEvent,
@@ -350,6 +350,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
 
   /** The conversation the shell last opened, in generation `gen` (its messages reload after an import batch). */
   let openConv: { id: string; gen: number } | null = null;
+  // The name reload of the open chat: at most one in flight; events meanwhile only set `dirty`.
+  let namesReload: { open: { id: string; gen: number }; dirty: boolean } | null = null;
 
   /** The theme choice of the open session, as last reported (dark when none). */
   let themeSetting: ThemeMode = "dark";
@@ -528,6 +530,32 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const c = client;
         if (!ids || !c || !open || open.gen !== gen || !ids.includes(open.id)) return;
         void reloadOpen(c, gen, open.id);
+        return;
+      }
+      case "senderNamesChanged": {
+        // A contact's name changed while this group is open: reload its latest page.
+        const id = parseCoreSenderNamesChanged(e);
+        const open = openConv;
+        const c = client;
+        if (id === null || !c || !open || open.gen !== gen || open.id !== id) return;
+        if (namesReload && namesReload.open === open) {
+          namesReload.dirty = true;
+          return;
+        }
+        const job = { open, dirty: false };
+        namesReload = job;
+        void (async () => {
+          try {
+            for (;;) {
+              await reloadOpen(c, gen, open.id);
+              // Another event came meanwhile: once more, only while this chat is still open.
+              if (!job.dirty || namesReload !== job || openConv !== open || open.gen !== generation) return;
+              job.dirty = false;
+            }
+          } finally {
+            if (namesReload === job) namesReload = null;
+          }
+        })();
         return;
       }
       case "pictureUpdated": {

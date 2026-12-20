@@ -363,6 +363,10 @@ impl fmt::Debug for MessageView {
                 "not_delivered_names",
                 &format_args!("<{} redacted>", self.not_delivered_names.len()),
             )
+            .field(
+                "sender_name",
+                &self.sender_name.as_ref().map(|_| "<redacted>"),
+            )
             .field("not_kept", &self.not_kept)
             .finish()
     }
@@ -454,6 +458,13 @@ pub struct MessageView {
     /// of the JSON when empty. `Debug` shows only the count.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_delivered_names: Vec<String>,
+    /// Incoming group messages: the sender's display name
+    /// ([`crate::names::member_name`]: "Unknown member" without a name;
+    /// never an id). [`MessageView::from`] leaves it `None`; the views the
+    /// UI gets fill it ([`crate::receive::with_member_names`]). Left out of
+    /// the JSON when `None`. `Debug` redacts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
     /// Why our own copy of a sent attachment is not kept
     /// ([`Message::not_kept`]: `"full"` or `"noCopy"`); left out of the
     /// JSON when it is kept or there is none to keep.
@@ -531,6 +542,7 @@ impl From<&Message> for MessageView {
                 .collect(),
             not_delivered: u32::try_from(m.not_delivered.len()).unwrap_or(u32::MAX),
             not_delivered_names: vec![],
+            sender_name: None,
             not_kept: m.not_kept,
         }
     }
@@ -2074,6 +2086,11 @@ pub enum Event {
         conv_id: String,
         message_id: String,
     },
+    /// A sender's displayed name changed while group `conv_id` is the open
+    /// chat: its messages' sender names are stale and should be reloaded.
+    SenderNamesChanged {
+        conv_id: String,
+    },
     /// A contact's identity key changed (safety number change).
     IdentityChanged {
         conv_id: String,
@@ -2344,6 +2361,44 @@ mod tests {
         stored.send_state = Some(SendState::Ok);
         let decoded = decode_conversation(&encode_conversation(&stored).unwrap()).unwrap();
         assert_eq!(decoded.send_state, None);
+    }
+
+    #[test]
+    fn sender_name_serializes_only_when_set() {
+        let m = Message {
+            id: "a.1".into(),
+            conv_id: "g:00".into(),
+            sender: "a".into(),
+            ts: 1,
+            body: "hi".into(),
+            outgoing: false,
+            status: MessageStatus::Received,
+            received_ts: 1,
+            attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
+            not_delivered: vec![],
+            not_kept: None,
+        };
+        let mut v = MessageView::from(&m);
+        assert_eq!(v.sender_name, None);
+        assert!(jv(&v).get("senderName").is_none());
+        assert!(format!("{v:?}").contains("sender_name: None"));
+        v.sender_name = Some("Ann".into());
+        assert_eq!(jv(&v)["senderName"], json!("Ann"));
+        let dbg = format!("{v:?}");
+        assert!(!dbg.contains("Ann"), "{dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+    }
+
+    #[test]
+    fn sender_names_changed_event_json() {
+        assert_eq!(
+            j(&Event::SenderNamesChanged {
+                conv_id: "g:00".into()
+            }),
+            json!({"type": "senderNamesChanged", "convId": "g:00"})
+        );
     }
 
     #[test]

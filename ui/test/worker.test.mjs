@@ -1790,3 +1790,80 @@ test("incoming_is_posted_in_core_order_before_the_conversation", async () => {
   assert.deepEqual(out.slice(n)[1], { t: "incoming", convId: "aci:9" });
   assert.ok(kinds.includes("conversations"));
 });
+
+test("sender_names_changed_reloads_the_open_group_only", async () => {
+  const { core, out, h } = await boot();
+  const gm = (over = {}) => msg({ id: "a.9", convId: "g:abc", senderName: "Bea", ...over });
+  core.client.messages = async (c, b, l) => { core.calls.push(["messages", c, b, l]); return JSON.stringify([gm()]); };
+  await h({ t: "openConversation", convId: "g:abc" });
+  const reads = () => core.calls.filter((c) => c[0] === "messages");
+  assert.equal(reads().length, 1);
+  const n = out.length;
+  // Another conversation: nothing.
+  core.emit({ type: "senderNamesChanged", convId: "g:other" });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 1);
+  assert.equal(out.length, n, "the event itself never crosses");
+  // The open group: its latest page again.
+  core.emit({ type: "senderNamesChanged", convId: "g:abc" });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 2);
+  assert.deepEqual(reads().at(-1), ["messages", "g:abc", Number.NaN, PAGE_SIZE]);
+  assert.deepEqual(out.slice(n), [{ t: "messages", convId: "g:abc", items: [gm()], append: false }]);
+  // Malformed events reload nothing.
+  for (const bad of [
+    { type: "senderNamesChanged", convId: "g:abc", extra: 1 }, { type: "senderNamesChanged", convId: 7 },
+    { type: "senderNamesChanged", convId: "" }, { type: "senderNamesChanged", convId: "g".repeat(LIMITS.id + 1) },
+    { type: "senderNamesChanged" }, { type: "senderNamesChanged", convIds: ["g:abc"] },
+  ]) core.emit(bad);
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 2);
+  // After a lock nothing is open any more.
+  await h({ t: "lock" });
+  core.emit({ type: "senderNamesChanged", convId: "g:abc" });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 2);
+});
+
+test("sender_names_changed_bursts_coalesce_into_at_most_one_more_reload", async () => {
+  const { core, out, h } = await boot();
+  let n = 0; const waiting = [];
+  core.client.messages = async (c, b, l) => {
+    core.calls.push(["messages", c, b, l]);
+    const k = ++n;
+    if (k === 1) return JSON.stringify([msg({ id: "a.9", convId: "g:abc", senderName: "open" })]);
+    await new Promise((r) => waiting.push(r));
+    return JSON.stringify([msg({ id: "a.9", convId: "g:abc", senderName: "call" + k })]);
+  };
+  await h({ t: "openConversation", convId: "g:abc" });
+  const reads = () => core.calls.filter((c) => c[0] === "messages");
+  const base = reads().length;
+  const m0 = out.length;
+  for (let i = 0; i < 10; i++) core.emit({ type: "senderNamesChanged", convId: "g:abc" });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length - base, 1, "one reload in flight");
+  waiting.shift()();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(reads().length - base, 2, "exactly one more for the dirty flag");
+  waiting.shift()();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(reads().length - base, 2);
+  const pages = out.slice(m0).filter((e) => e.t === "messages");
+  assert.equal(pages.at(-1).items[0].senderName, "call" + n, "the last page is from the last call");
+  // Idle again: a new event reloads once more.
+  core.emit({ type: "senderNamesChanged", convId: "g:abc" });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length - base, 3);
+  waiting.shift()();
+  for (let i = 0; i < 3; i++) await tick();
+  // A lock cancels the pending reload.
+  core.emit({ type: "senderNamesChanged", convId: "g:abc" });
+  for (let i = 0; i < 3; i++) await tick();
+  core.emit({ type: "senderNamesChanged", convId: "g:abc" });
+  const before = out.length;
+  await h({ t: "lock" });
+  while (waiting.length) waiting.shift()();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(reads().length - base, 4, "no reload after the lock");
+  assert.ok(!out.slice(before).some((e) => e.t === "messages"));
+});

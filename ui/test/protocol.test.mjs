@@ -1201,3 +1201,23 @@ test("picture_update_is_strict_at_both_hops", () => {
     for (const b of bad) assert.equal(parse(b), null, String(b.bytes?.constructor?.name ?? b.bytes ?? b.convId));
   }
 });
+
+test("sender_name_only_on_incoming_group_messages_of_1_to_512_code_units", () => {
+  const inc = { ...out, id: "a.1", sender: "a", outgoing: false, status: "received", senderName: "Bea" };
+  assert.deepEqual(parseWorkerEvent(gmsgs([inc])), gmsgs([inc]));
+  assert.deepEqual(parseViewUpdate(gmsgs([inc])), gmsgs([inc]));
+  const long = { ...inc, senderName: "x".repeat(LIMITS.memberName) };
+  assert.deepEqual(parseViewUpdate(gmsgs([long])), gmsgs([long]));
+  const plain = { ...inc };
+  delete plain.senderName;
+  assert.deepEqual(parseViewUpdate(gmsgs([plain])), gmsgs([plain]), "absent stays absent");
+  const direct = { t: "messages", convId: "aci:1", append: true, items: [{ ...inc, convId: "aci:1" }] };
+  for (const bad of [
+    gmsgs([{ ...inc, outgoing: true, status: "sent" }]), direct,
+    gmsgs([{ ...inc, senderName: "" }]), gmsgs([{ ...inc, senderName: "x".repeat(LIMITS.memberName + 1) }]),
+    gmsgs([{ ...inc, senderName: 5 }]), gmsgs([{ ...inc, senderName: null }]), gmsgs([{ ...inc, senderName: ["Bea"] }]),
+  ]) {
+    assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
+    assert.equal(parseViewUpdate(bad), null, JSON.stringify(bad));
+  }
+});

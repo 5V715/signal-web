@@ -3733,3 +3733,163 @@ fn changed_profile_key_reports_the_picture() {
         assert_eq!(added(&ev).len(), 1, "the message is still stored");
     });
 }
+
+// ------------------------------------------------------ group sender names
+
+fn sender_test_message(conv: &str, sender: &str, ts: u64, outgoing: bool) -> Message {
+    Message {
+        id: format!("{sender}.{ts}"),
+        conv_id: conv.to_owned(),
+        sender: sender.to_owned(),
+        ts,
+        body: "hi".into(),
+        outgoing,
+        status: if outgoing {
+            MessageStatus::Sent
+        } else {
+            MessageStatus::Received
+        },
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![],
+        not_kept: None,
+    }
+}
+
+async fn named_view<B: crate::store::KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+    names: &mut MemberNames,
+) -> MessageView {
+    with_member_names(store, m, MessageView::from(m), names).await
+}
+
+#[test]
+fn incoming_group_message_gets_sender_name() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let sender = random_aci().service_id_string();
+        let mut c = ContactNames::default();
+        c.profile_given = Some("Ann".into());
+        put_contact(&store, &sender, &c).await.unwrap();
+        let m = sender_test_message("g:00", &sender, 1, false);
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(v.sender_name.as_deref(), Some("Ann"));
+    });
+}
+
+#[test]
+fn sender_without_contact_is_unknown_member() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let sender = random_aci().service_id_string();
+        let m = sender_test_message("g:00", &sender, 1, false);
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(v.sender_name.as_deref(), Some("Unknown member"));
+    });
+}
+
+#[test]
+fn sender_with_unreadable_contact_is_unknown_member() {
+    block_on(async {
+        let backend = MemoryBackend::new();
+        let store = new_store(backend.clone()).await;
+        let sender = random_aci().service_id_string();
+        let mut c = ContactNames::default();
+        c.profile_given = Some("Ann".into());
+        put_contact(&store, &sender, &c).await.unwrap();
+        // Damage the stored record: it no longer decrypts.
+        let key = store.physical_key_for_test(NS_CONTACT, &sender);
+        backend.put(&key, b"garbage").await.unwrap();
+        let m = sender_test_message("g:00", &sender, 1, false);
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(v.sender_name.as_deref(), Some("Unknown member"));
+    });
+}
+
+#[test]
+fn outgoing_and_direct_messages_get_no_sender_name() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let sender = random_aci().service_id_string();
+        let mut c = ContactNames::default();
+        c.profile_given = Some("Ann".into());
+        put_contact(&store, &sender, &c).await.unwrap();
+        let mut names = MemberNames::default();
+        let out = sender_test_message("g:00", &sender, 1, true);
+        assert_eq!(named_view(&store, &out, &mut names).await.sender_name, None);
+        let direct = sender_test_message(&sender, &sender, 2, false);
+        assert_eq!(
+            named_view(&store, &direct, &mut names).await.sender_name,
+            None
+        );
+    });
+}
+
+/// Counts the reads of one physical key.
+#[derive(Clone, Default)]
+struct CountReads {
+    inner: MemoryBackend,
+    reads: Rc<RefCell<Vec<Vec<u8>>>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl crate::store::KvBackend for CountReads {
+    async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        self.reads.borrow_mut().push(k.to_vec());
+        self.inner.get(k).await
+    }
+    async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
+        self.inner.put(k, v).await
+    }
+    async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
+        self.inner.put_if_absent(k, v).await
+    }
+    async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
+        self.inner.delete(k).await
+    }
+    async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+        self.inner.scan_prefix(p).await
+    }
+    async fn clear(&self) -> Result<(), CoreError> {
+        self.inner.clear().await
+    }
+}
+
+#[test]
+fn member_names_cache_reads_each_sender_once() {
+    block_on(async {
+        let backend = CountReads::default();
+        let store = EncryptedStore::create_with(backend.clone(), "pw", TEST_PARAMS)
+            .await
+            .unwrap();
+        let senders: Vec<String> = (0..3).map(|_| random_aci().service_id_string()).collect();
+        for (i, s) in senders.iter().enumerate() {
+            let mut c = ContactNames::default();
+            c.profile_given = Some(format!("Name{i}"));
+            put_contact(&store, s, &c).await.unwrap();
+        }
+        let keys: Vec<Vec<u8>> = senders
+            .iter()
+            .map(|s| store.physical_key_for_test(NS_CONTACT, s))
+            .collect();
+        backend.reads.borrow_mut().clear();
+        let mut names = MemberNames::default();
+        for ts in 0..10u64 {
+            for (i, s) in senders.iter().enumerate() {
+                let m = sender_test_message("g:00", s, ts, false);
+                let v = named_view(&store, &m, &mut names).await;
+                assert_eq!(v.sender_name, Some(format!("Name{i}")));
+            }
+        }
+        let contact_reads = backend
+            .reads
+            .borrow()
+            .iter()
+            .filter(|k| keys.contains(k))
+            .count();
+        assert_eq!(contact_reads, 3);
+    });
+}

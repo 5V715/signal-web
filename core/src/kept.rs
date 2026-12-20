@@ -244,7 +244,10 @@ pub(crate) async fn message_view<B: KvBackend + Clone>(
             .await?
             .is_some();
     }
-    Ok(crate::receive::with_member_names(store, m, v).await)
+    Ok(
+        crate::receive::with_member_names(store, m, v, &mut crate::receive::MemberNames::default())
+            .await,
+    )
 }
 
 #[cfg(test)]

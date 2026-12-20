@@ -519,6 +519,8 @@ struct TestBackend {
     forbidden_scans: Rc<Cell<usize>>,
     /// Every `get` of this physical key fails (a storage outage).
     fail_get: Rc<RefCell<Option<Vec<u8>>>>,
+    /// Every `get`, by physical key, in order.
+    gets: Rc<RefCell<Vec<Vec<u8>>>>,
     /// Every `flush` (a vault commit) fails while set.
     fail_flush: Rc<Cell<bool>>,
 }
@@ -584,6 +586,7 @@ impl TestBackend {
 impl KvBackend for TestBackend {
     async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
         self.before(k).await;
+        self.gets.borrow_mut().push(k.to_vec());
         if self.fail_get.borrow().as_deref() == Some(k) {
             return Err(CoreError::Storage("injected outage".into()));
         }
@@ -7511,6 +7514,78 @@ fn messages_show_not_delivered_names_never_ids() {
         single.not_delivered_names.len(),
         crate::model::MAX_NOT_DELIVERED_NAMES
     );
+    drop(store);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn group_page_carries_sender_names() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let store = client.store().unwrap();
+    let gid = crate::receive::group_conversation_id(&[0x58; 32]);
+    let ann = Aci::from_uuid_bytes([0x61; 16]).service_id_string();
+    let bea = Aci::from_uuid_bytes([0x62; 16]).service_id_string();
+    let msg = |sender: &str, ts: u64, outgoing: bool| Message {
+        id: format!("{sender}.{ts}"),
+        conv_id: gid.clone(),
+        sender: sender.into(),
+        ts,
+        body: "hi".into(),
+        outgoing,
+        status: if outgoing {
+            MessageStatus::Sent
+        } else {
+            MessageStatus::Received
+        },
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![],
+        not_kept: None,
+    };
+    pool.run_until(async {
+        for (id, name) in [(&ann, "Ann"), (&bea, "Bea")] {
+            let mut c = crate::model::ContactNames::default();
+            c.profile_given = Some(name.into());
+            crate::receive::put_contact(&store, id, &c).await.unwrap();
+        }
+        crate::receive::put_conversation(&store, &group_conv(&gid))
+            .await
+            .unwrap();
+        for m in [
+            msg(&ann, 1, false),
+            msg(&bea, 2, false),
+            msg("me", 3, true),
+            msg(&ann, 4, false),
+        ] {
+            crate::receive::put_message(&store, &m).await.unwrap();
+        }
+        store.flush().await.unwrap();
+    });
+    e.backend.gets.borrow_mut().clear();
+    let json = pool.run_until(client.messages(&gid, u64::MAX, 50)).unwrap();
+    // One contact read per distinct sender (Ann sends twice), not per message.
+    for id in [&ann, &bea] {
+        let key = store.physical_key_for_test(crate::receive::NS_CONTACT, id);
+        let reads = e
+            .backend
+            .gets
+            .borrow()
+            .iter()
+            .filter(|k| **k == key)
+            .count();
+        assert_eq!(reads, 1, "one contact read per distinct sender");
+    }
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let names: Vec<Option<&str>> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.get("senderName").and_then(|n| n.as_str()))
+        .collect();
+    assert_eq!(names, vec![Some("Ann"), Some("Bea"), None, Some("Ann")]);
     drop(store);
     pool.run_until(client.lock());
 }
