@@ -1660,3 +1660,114 @@ test("retire_hides_the_frame_even_when_the_wipe_post_throws", async () => {
   await sleep(0);
   assert.equal(r.destroyed, true);
 });
+
+const picture = (convId, bytes = Uint8Array.from([0xff, 0xd8, 0xff]).buffer) => ({ t: "picture", convId, bytes });
+const zeroed = (b) => new Uint8Array(b).every((x) => x === 0);
+
+/** Chats screen with conversations a, b and c known. */
+async function chatsWith(...ids) {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs(...(ids.length ? ids : ["a", "b", "c"])));
+  w.sent.length = 0;
+  return { env, w, r };
+}
+
+test("pictures_request_filtered_to_known", async () => {
+  const { w, r } = await chatsWith();
+  r.act({ t: "pictures", ids: ["a", "attacker-aci", "c"] });
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a", "c"] }], "unknown ids never reach the worker");
+  // Nothing known asked for: nothing forwarded.
+  r.act({ t: "pictures", ids: ["attacker-aci"] });
+  r.act({ t: "pictures", ids: [] });
+  assert.equal(w.sent.length, 1);
+  // A malformed request is dropped by the parser.
+  r.act({ t: "pictures", ids: ["a", "a"] });
+  r.act({ t: "pictures", ids: ["a"], x: 1 });
+  assert.equal(w.sent.length, 1);
+});
+
+test("picture_forwarded_only_for_requested_ids", async () => {
+  const { w, r } = await chatsWith();
+  r.act({ t: "pictures", ids: ["a", "b", "zz"] });
+  const e = picture("a");
+  const buf = e.bytes;
+  w.emit(e);
+  assert.deepEqual(r.got.at(-1), { t: "picture", convId: "a", bytes: buf });
+  assert.equal(r.got.at(-1).bytes, buf, "the same buffer, moved on");
+  assert.deepEqual(r.transfers.at(-1), [buf], "transferred to the renderer");
+  w.emit({ t: "picture", convId: "b", bytes: null });
+  assert.deepEqual(r.got.at(-1), { t: "picture", convId: "b", bytes: null });
+  assert.equal(r.transfers.at(-1), undefined, "no transfer list without bytes");
+  // An unrequested id (known or not) is wiped and not forwarded.
+  const n = r.got.length;
+  const c = picture("c");
+  const zz = picture("zz");
+  w.emit(c);
+  w.emit(zz);
+  assert.equal(r.got.length, n);
+  assert.ok(zeroed(c.bytes) && zeroed(zz.bytes), "dropped bytes are zero-filled");
+  // The latest request replaces the set: "a" is no longer asked for.
+  r.act({ t: "pictures", ids: ["c"] });
+  const a2 = picture("a");
+  w.emit(a2);
+  assert.equal(r.got.length, n);
+  assert.ok(zeroed(a2.bytes));
+  w.emit(picture("c"));
+  assert.equal(r.got.at(-1).convId, "c");
+  // A request with no known id clears the set too.
+  r.act({ t: "pictures", ids: ["zz"] });
+  const c2 = picture("c");
+  w.emit(c2);
+  assert.equal(r.got.at(-1).t === "picture" && r.got.at(-1).bytes === c2.bytes, false);
+  assert.ok(zeroed(c2.bytes));
+});
+
+test("pictures_off_chats_dropped", async () => {
+  const { env, w, r } = await chatsWith();
+  r.act({ t: "pictures", ids: ["a"] });
+  w.sent.length = 0;
+  // Locked: the set is forgotten; a late picture for the old renderer is wiped and dropped.
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  const fresh = env.renderers.at(-1);
+  assert.notEqual(fresh, r);
+  const late = picture("a");
+  w.emit(late);
+  assert.ok(!r.got.some((u) => u.t === "picture" && u.bytes === late.bytes), "not to the retired renderer");
+  assert.ok(!fresh.got.some((u) => u.t === "picture"), "not to the fresh one");
+  assert.ok(zeroed(late.bytes));
+  // Off the chats screen a request is not forwarded.
+  fresh.act({ t: "pictures", ids: ["a"] });
+  w.emit({ t: "state", state: "link" });
+  fresh.act({ t: "pictures", ids: ["a"] });
+  assert.ok(!w.sent.some((c) => c.t === "pictures"));
+  // Back on chats: the old request is not remembered (forgetSession cleared it).
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("a"));
+  const again = picture("a");
+  w.emit(again);
+  assert.ok(!fresh.got.some((u) => u.t === "picture"));
+  assert.ok(zeroed(again.bytes));
+  // Asked for again on chats, then the screen leaves chats: dropped and wiped.
+  fresh.act({ t: "pictures", ids: ["a"] });
+  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: ["a"] });
+  w.emit({ t: "state", state: "link" });
+  const off = picture("a");
+  w.emit(off);
+  assert.ok(!fresh.got.some((u) => u.t === "picture"));
+  assert.ok(zeroed(off.bytes));
+});
+
+test("picture_after_the_shell_stopped_is_wiped", async () => {
+  const { env, w, r } = await chatsWith();
+  r.act({ t: "pictures", ids: ["a"] });
+  env.lostCb(); // another tab took over: the renderer is retired
+  const e = picture("a");
+  w.emit(e);
+  assert.ok(!r.got.some((u) => u.t === "picture"));
+  assert.ok(zeroed(e.bytes));
+});

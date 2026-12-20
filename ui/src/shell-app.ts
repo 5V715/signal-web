@@ -166,6 +166,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // The conversation whose attachment send was forwarded and not answered yet (done or
   // failed): one send at a time across all conversations.
   let sendingConv: string | null = null;
+  // The renderer's latest "pictures" request, filtered to known ids: a "picture" is passed
+  // on only for these (on the chats screen); anything else is zero-filled and dropped.
+  let pictureIds = new Set<string>();
   // Bytes waiting in the save dialog for the user's click (dropped with the dialog).
   let saveOffer: ArrayBuffer | null = null;
   const attKey = (msgId: string, index: number): string => JSON.stringify([msgId, index]);
@@ -187,6 +190,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     loadPending = false;
     stopPending = false;
     sendingConv = null;
+    pictureIds = new Set();
   };
   const now = env.now ?? (() => Date.now());
   let tokens = SEND_BURST;
@@ -665,6 +669,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // Any known conversation: the send queue survives a chat switch.
         if (screen === "chats" && known.has(a.convId)) toWorker({ t: a.t, convId: a.convId });
         return;
+      case "pictures": {
+        // Each request replaces the last; only known ids reach the worker.
+        if (screen !== "chats") return;
+        const ids = a.ids.filter((id) => known.has(id));
+        pictureIds = new Set(ids);
+        if (ids.length > 0) toWorker({ t: "pictures", ids });
+        return;
+      }
       case "removeFailedMessage":
         // Only a shown message of the open conversation (the core checks it is a failed own one).
         // A dropped one is answered as refused, so its Remove does not stay pending.
@@ -903,9 +915,32 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     }
   }
 
+  /**
+   * A picture for the renderer: only for an id of its latest request, on the chats screen,
+   * moved on (transferred). Anything else (unasked, off the chats screen, no renderer, a
+   * failed post) is zero-filled and dropped.
+   */
+  function forwardPicture(e: Extract<WorkerEvent, { t: "picture" }>): void {
+    const r = renderer;
+    if (screen === "chats" && !stopped && r && pictureIds.has(e.convId)) {
+      try {
+        if (e.bytes) r.post(e, [e.bytes]);
+        else r.post(e);
+        return;
+      } catch {
+        // Not moved: wiped below.
+      }
+    }
+    if (e.bytes) wipeSend(e.bytes);
+  }
+
   function onWorkerData(data: unknown): void {
     const e = parseWorkerEvent(data);
     if (!e) return;
+    if (e.t === "picture") {
+      forwardPicture(e);
+      return;
+    }
     if (stopped) {
       if (e.t === "state" && e.state !== "chats" && e.state !== "link") terminateOnLocked?.();
       return;
