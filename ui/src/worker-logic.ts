@@ -4,7 +4,7 @@
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  ATTACHMENT_SEND_ERRORS, LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
+  ATTACHMENT_SEND_ERRORS, LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
   type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
@@ -88,6 +88,13 @@ export interface CoreClient {
   stopMediaLoad(): Promise<void>;
   /** JSON `null` or the running load's progress (parseCoreMediaLoadStatus); rejects for an unreadable job. */
   mediaLoadStatus(): Promise<string>;
+  /**
+   * The stored pictures of `ids` (at most 50), each id once: `bytes` a fresh copy (not a view
+   * into wasm memory) of a JPEG, PNG or WebP, or null. Makes no network call inline; a picture
+   * fetched later is reported as the core event `{"type":"pictureUpdated","convId"}`.
+   * Rejects with a fixed message.
+   */
+  getPictures(ids: string[]): Promise<Array<{ convId: string; bytes: Uint8Array | null }>>;
   free?(): void;
 }
 
@@ -226,6 +233,17 @@ export function ownBuffer(u: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
+/**
+ * Zero-fill `u` if it is a Uint8Array that alone covers a plain ArrayBuffer: a fresh copy the
+ * core made for us (wasm-bindgen's `Uint8Array::from`). A view into a larger buffer (wasm
+ * memory) or a shared one is never written to.
+ */
+function wipeOwnCopy(u: unknown): void {
+  if (!(u instanceof Uint8Array)) return;
+  const b = u.buffer;
+  if (b instanceof ArrayBuffer && u.byteOffset === 0 && u.byteLength === b.byteLength) u.fill(0);
+}
+
 /** Core JSON message -> protocol Message (body capped to the protocol limit). */
 export function toMessage(x: unknown): Message | null {
   if (typeof x === "object" && x !== null && typeof (x as { body?: unknown }).body === "string") {
@@ -271,9 +289,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     // Conversation updates still pending go first: nothing overtakes them.
     flushConversations();
     const ok = parseWorkerEvent(e);
-    if (!ok) return;
-    // Attachment bytes are moved, never copied (postMessage transfer list).
+    if (!ok) {
+      // Our own picture copy that failed the check does not stay here (never expected).
+      if (e.t === "picture" && e.bytes instanceof ArrayBuffer) new Uint8Array(e.bytes).fill(0);
+      return;
+    }
+    // Attachment and picture bytes are moved, never copied (postMessage transfer list).
     if (ok.t === "attachment") postRaw(ok, [ok.bytes]);
+    else if (ok.t === "picture" && ok.bytes) postRaw(ok, [ok.bytes]);
     else postRaw(ok);
   };
   const fail = (where: "link" | "send" | "core", e: unknown): void => {
@@ -483,6 +506,17 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         void reloadOpen(c, gen, open.id);
         return;
       }
+      case "pictureUpdated": {
+        // A background fetch changed a stored picture: its bytes (or null) come from
+        // getPictures, never through the event channel (P1).
+        const c = client;
+        const keys = Reflect.ownKeys(e);
+        const id = e.convId;
+        if (!c || keys.length !== 2 || !keys.includes("convId") || typeof id !== "string" || id.length < 1 ||
+          id.length > LIMITS.id) return;
+        void postPictures(c, gen, [id], true);
+        return;
+      }
       case "unlinked": {
         // The core wiped the local store.
         const c = client;
@@ -494,6 +528,47 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         return; // decryptionError and future events: nothing to show in M1
     }
   };
+
+  /**
+   * The stored pictures of `ids` as "picture" updates, each in a fresh buffer of exactly its
+   * length (transferred); the core's copies are zero-filled. Only answers naming an asked id,
+   * once each, in generation `gen`. `withNull`: also post the ids without a picture (a
+   * removed one); the first answer to a request leaves them out (the initial shows already).
+   * A rejection posts nothing (fixed text only, and the initial stays).
+   */
+  async function postPictures(c: CoreClient, gen: number, ids: string[], withNull: boolean): Promise<void> {
+    let raw: unknown;
+    try {
+      raw = await c.getPictures(ids);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(raw)) return;
+    const wanted = new Set(ids);
+    for (let i = 0; i < raw.length; i++) {
+      const d = Object.getOwnPropertyDescriptor(raw, i);
+      const x: unknown = d && "value" in d ? d.value : undefined;
+      if (typeof x !== "object" || x === null) continue;
+      const cd = Object.getOwnPropertyDescriptor(x, "convId");
+      const bd = Object.getOwnPropertyDescriptor(x, "bytes");
+      const convId: unknown = cd && "value" in cd ? cd.value : undefined;
+      const b: unknown = bd && "value" in bd ? bd.value : undefined;
+      const ok = gen === generation && typeof convId === "string" && wanted.delete(convId);
+      if (ok && b === null) {
+        if (withNull) post({ t: "picture", convId, bytes: null });
+        continue;
+      }
+      if (ok && b instanceof Uint8Array && b.byteLength >= 1 && b.byteLength <= MAX_PICTURE_BYTES) {
+        const copy = new Uint8Array(b.byteLength);
+        copy.set(b);
+        wipeOwnCopy(b);
+        post({ t: "picture", convId, bytes: copy.buffer });
+        continue;
+      }
+      // Not asked for, a repeat, malformed, oversize or of a closed session: dropped.
+      wipeOwnCopy(b);
+    }
+  }
 
   /**
    * The latest page of the open conversation `convId` again, merged into the view as
@@ -1040,6 +1115,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           ok = false;
         }
         if (gen === generation) post({ t: "mediaLoadState", state: ok ? "stopped" : "stopFailed" });
+        return;
+      }
+      case "pictures": {
+        const c = client;
+        if (!c || cmd.ids.length === 0) return;
+        await postPictures(c, generation, cmd.ids, false);
         return;
       }
       case "resetData": {

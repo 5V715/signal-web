@@ -1446,3 +1446,116 @@ test("remove_failed_message_maps_errors_to_fixed_text", async () => {
   await h({ t: "removeFailedMessage", convId: "aci:1", messageId: "me.5" });
   assert.deepEqual(out.slice(k), [cant], "no client: answered, so Remove can be pressed again");
 });
+
+test("pictures_posts_bytes_with_transfer", async () => {
+  const { core, out, h, transfers } = await boot();
+  const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 1]);
+  const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47]);
+  core.client.getPictures = async (ids) => {
+    core.calls.push(["getPictures", ids]);
+    return [
+      { convId: "aci:1", bytes: jpeg },
+      { convId: "g:2", bytes: null },
+      { convId: "aci:3", bytes: png },
+      { convId: "not-asked", bytes: Uint8Array.from([9, 9]) },
+      { convId: "aci:1", bytes: Uint8Array.from([7]) }, // a second answer for one id
+    ];
+  };
+  const n = out.length;
+  await h({ t: "pictures", ids: ["aci:1", "g:2", "aci:3"] });
+  assert.deepEqual(core.calls.at(-1), ["getPictures", ["aci:1", "g:2", "aci:3"]]);
+  const posted = out.slice(n);
+  assert.deepEqual(posted.map((e) => ({ ...e, bytes: [...new Uint8Array(e.bytes)] })), [
+    { t: "picture", convId: "aci:1", bytes: [0xff, 0xd8, 0xff, 1] },
+    { t: "picture", convId: "aci:3", bytes: [0x89, 0x50, 0x4e, 0x47] },
+  ], "only entries with bytes, only for asked ids, once each");
+  for (let i = n; i < out.length; i++) {
+    assert.ok(out[i].bytes instanceof ArrayBuffer);
+    assert.deepEqual(transfers[i], [out[i].bytes], "the buffer is in the transfer list");
+  }
+  assert.ok(out[n].bytes !== jpeg.buffer, "a fresh buffer of exactly its length");
+  assert.equal(out[n].bytes.byteLength, 4);
+  assert.ok(jpeg.every((x) => x === 0) && png.every((x) => x === 0), "the core's copies are zero-filled");
+
+  // A view into a larger buffer (e.g. wasm memory) is copied and never written to.
+  const backing = new Uint8Array([5, 5, 0xff, 0xd8, 5]);
+  core.client.getPictures = async () => [{ convId: "aci:1", bytes: backing.subarray(2, 4) }];
+  await h({ t: "pictures", ids: ["aci:1"] });
+  assert.deepEqual([...new Uint8Array(out.at(-1).bytes)], [0xff, 0xd8]);
+  assert.deepEqual([...backing], [5, 5, 0xff, 0xd8, 5]);
+
+  // Malformed answers post nothing; an oversize or empty picture is wiped and dropped.
+  const big = new Uint8Array(524_289).fill(1);
+  const m = out.length;
+  for (const r of [null, "[]", {}, [null], [{ convId: "aci:1", bytes: [1, 2] }], [{ convId: "aci:1", bytes: big }],
+    [{ convId: "aci:1", bytes: new Uint8Array(0) }], [{ convId: 1, bytes: Uint8Array.from([1]) }]]) {
+    core.client.getPictures = async () => r;
+    await h({ t: "pictures", ids: ["aci:1"] });
+  }
+  core.client.getPictures = async () => { throw new Error("locked"); };
+  await h({ t: "pictures", ids: ["aci:1"] });
+  assert.equal(out.length, m, "nothing posted, not even an error");
+  assert.ok(big.every((x) => x === 0), "an oversize picture is zero-filled");
+});
+
+test("picture_updated_refetches_one", async () => {
+  const { core, out, transfers } = await boot();
+  const answers = [[{ convId: "aci:1", bytes: Uint8Array.from([0xff, 0xd8, 0xff]) }], [{ convId: "aci:1", bytes: null }]];
+  core.client.getPictures = async (ids) => { core.calls.push(["getPictures", ids]); return answers.shift(); };
+  const n = out.length;
+  core.emit({ type: "pictureUpdated", convId: "aci:1" });
+  await tick();
+  assert.deepEqual(core.calls.at(-1), ["getPictures", ["aci:1"]]);
+  assert.deepEqual({ ...out.at(-1), bytes: [...new Uint8Array(out.at(-1).bytes)] },
+    { t: "picture", convId: "aci:1", bytes: [0xff, 0xd8, 0xff] });
+  assert.deepEqual(transfers.at(-1), [out.at(-1).bytes]);
+  // Removed: null crosses, so the renderer drops its picture.
+  core.emit({ type: "pictureUpdated", convId: "aci:1" });
+  await tick();
+  assert.deepEqual(out.at(-1), { t: "picture", convId: "aci:1", bytes: null });
+  assert.equal(transfers.at(-1), undefined, "no transfer list without bytes");
+  assert.equal(out.length, n + 2);
+  // Malformed events never reach the core.
+  const calls = core.calls.length;
+  for (const e of [{ type: "pictureUpdated" }, { type: "pictureUpdated", convId: 1 }, { type: "pictureUpdated", convId: "" },
+    { type: "pictureUpdated", convId: "x".repeat(LIMITS.id + 1) }, { type: "pictureUpdated", convId: "a", x: 1 },
+    { t: "pictureUpdated", convId: "a" }]) {
+    core.emit(e);
+    await tick();
+  }
+  assert.equal(core.calls.length, calls);
+  assert.equal(out.length, n + 2);
+  // An answer for another id, or none, posts nothing.
+  core.client.getPictures = async () => [{ convId: "other", bytes: Uint8Array.from([1]) }];
+  core.emit({ type: "pictureUpdated", convId: "aci:1" });
+  await tick();
+  core.client.getPictures = async () => [];
+  core.emit({ type: "pictureUpdated", convId: "aci:1" });
+  await tick();
+  assert.equal(out.length, n + 2);
+});
+
+test("late_picture_results_after_lock_dropped", async () => {
+  const { core, out, h } = await boot();
+  const pending = [];
+  core.client.getPictures = () => new Promise((res) => pending.push(res));
+  const p = h({ t: "pictures", ids: ["aci:1"] });
+  core.emit({ type: "pictureUpdated", convId: "aci:1" });
+  await tick();
+  assert.equal(pending.length, 2);
+  await h({ t: "lock" });
+  const n = out.length;
+  const a = Uint8Array.from([0xff, 0xd8]);
+  const b = Uint8Array.from([0xff, 0xd8]);
+  pending[0]([{ convId: "aci:1", bytes: a }]);
+  pending[1]([{ convId: "aci:1", bytes: b }]);
+  await p;
+  await tick();
+  assert.equal(out.length, n, "pictures of a closed session are not posted");
+  assert.ok(a.every((x) => x === 0) && b.every((x) => x === 0), "and are zero-filled");
+  // No session: nothing is asked of the core.
+  const calls = core.calls.length;
+  await h({ t: "pictures", ids: ["aci:1"] });
+  assert.equal(core.calls.length, calls);
+  assert.equal(out.length, n);
+});
