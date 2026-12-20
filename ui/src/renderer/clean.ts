@@ -160,3 +160,121 @@ export function hasMetadata(out: Uint8Array): boolean {
   if (isPng(out)) return pngHasMetadata(out);
   return true;
 }
+
+export interface Decoded {
+  w: number;
+  h: number;
+  close(): void;
+}
+
+export interface Codec {
+  /** null when the image cannot be decoded. */
+  decode(bytes: ArrayBuffer): Promise<Decoded | null>;
+  encode(img: Decoded, w: number, h: number, type: "image/jpeg" | "image/png", q: number): Promise<ArrayBuffer>;
+}
+
+export type CleanResult = { ok: true; bytes: ArrayBuffer; w: number; h: number } | { ok: false };
+
+const MIN_SIDE = 256;
+
+const wipe = (buf: ArrayBuffer | null): void => {
+  if (buf !== null) new Uint8Array(buf).fill(0);
+};
+
+/**
+ * Re-encodes a photo without metadata. Takes ownership of `bytes`: it is
+ * zero-filled on every path. Every encoded buffer except the returned one is
+ * zero-filled too, and `close()` is always called.
+ */
+export async function cleanPhoto(bytes: ArrayBuffer, alpha: boolean, quality: Quality, codec: Codec): Promise<CleanResult> {
+  let img: Decoded | null = null;
+  try {
+    img = await codec.decode(bytes);
+  } catch {
+    img = null;
+  } finally {
+    wipe(bytes);
+  }
+  if (img === null) return { ok: false };
+
+  let best: { buf: ArrayBuffer; w: number; h: number } | null = null;
+  try {
+    if (!(Number.isInteger(img.w) && Number.isInteger(img.h) && img.w >= 1 && img.h >= 1)) return { ok: false };
+    const level = LEVELS[quality];
+    const type = alpha ? "image/png" : "image/jpeg";
+    let { w, h } = scaledSize(img.w, img.h, level.side);
+    for (;;) {
+      const buf = await codec.encode(img, w, h, type, level.q);
+      if (hasMetadata(new Uint8Array(buf))) {
+        wipe(buf);
+        wipe(best?.buf ?? null);
+        best = null;
+        return { ok: false };
+      }
+      if (best === null || buf.byteLength < best.buf.byteLength) {
+        wipe(best?.buf ?? null);
+        best = { buf, w, h };
+      } else {
+        wipe(buf);
+      }
+      if (best.buf.byteLength <= level.target || Math.max(w, h) <= MIN_SIDE) break;
+      // R10: both sides by 0.8 (integer arithmetic), at least 1 px.
+      w = Math.max(1, Math.floor((w * 4) / 5));
+      h = Math.max(1, Math.floor((h * 4) / 5));
+    }
+    const out = best;
+    best = null;
+    return { ok: true, bytes: out.buf, w: out.w, h: out.h };
+  } catch {
+    wipe(best?.buf ?? null);
+    return { ok: false };
+  } finally {
+    img.close();
+  }
+}
+
+interface BitmapImage extends Decoded {
+  bitmap: ImageBitmap;
+}
+
+/**
+ * The browser codec: createImageBitmap + OffscreenCanvas. The only part of
+ * this module that touches browser APIs; it is not exercised in node.
+ */
+export const browserCodec: Codec = {
+  async decode(bytes) {
+    try {
+      // The Blob copies the bytes, so the caller may zero `bytes` afterwards.
+      // "from-image" applies the EXIF orientation before drawing.
+      const bitmap = await createImageBitmap(new Blob([bytes]), { imageOrientation: "from-image" });
+      const img: BitmapImage = { w: bitmap.width, h: bitmap.height, bitmap, close: () => bitmap.close() };
+      return img;
+    } catch {
+      return null;
+    }
+  },
+  async encode(img, w, h, type, q) {
+    const bitmap = (img as BitmapImage).bitmap;
+    let canvas: OffscreenCanvas | null = new OffscreenCanvas(w, h);
+    let ctx: OffscreenCanvasRenderingContext2D | null = canvas.getContext("2d");
+    try {
+      if (ctx === null) throw new Error("no 2d context");
+      ctx.imageSmoothingQuality = "high";
+      if (type === "image/jpeg") {
+        // JPEG has no alpha: transparent pixels would turn black.
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(0, 0, w, h);
+      }
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      const blob = await canvas.convertToBlob({ type, quality: q });
+      // A browser that cannot encode the type falls back to PNG: refuse that.
+      if (blob.type !== type) throw new Error("unexpected encoder output type");
+      return await blob.arrayBuffer();
+    } finally {
+      ctx = null;
+      canvas.width = 0;
+      canvas.height = 0;
+      canvas = null;
+    }
+  },
+};
