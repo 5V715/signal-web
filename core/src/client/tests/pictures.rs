@@ -75,14 +75,20 @@ fn connect(pool: &mut LocalPool, e: &Env, client: &C) -> Connected {
     (push_tx, events, done)
 }
 
-/// The renderer's request: `ids` become the view (queueing on).
+/// The renderer's request with `ids[0]` the open chat: `ids` become the
+/// view (queueing on).
 fn get(pool: &mut LocalPool, client: &C, ids: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
-    lookup(pool, client, ids, true)
+    lookup(pool, client, ids, true, true)
+}
+
+/// The renderer's request with no chat open (`ids`: list rows only).
+fn get_closed(pool: &mut LocalPool, client: &C, ids: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
+    lookup(pool, client, ids, true, false)
 }
 
 /// The worker's answer to `pictureUpdated` (queueing off).
 fn serve(pool: &mut LocalPool, client: &C, ids: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
-    lookup(pool, client, ids, false)
+    lookup(pool, client, ids, false, false)
 }
 
 fn lookup(
@@ -90,9 +96,12 @@ fn lookup(
     client: &C,
     ids: &[&str],
     queue: bool,
+    open: bool,
 ) -> Vec<(String, Option<Vec<u8>>)> {
     let ids: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
-    let out = pool.run_until(client.get_pictures(&ids, queue)).unwrap();
+    let out = pool
+        .run_until(client.get_pictures(&ids, queue, open))
+        .unwrap();
     pool.run_until_stalled();
     out.into_iter()
         .map(|(id, b)| (id, b.map(|b| b.to_vec())))
@@ -173,19 +182,27 @@ fn get_pictures_refuses_too_many_ids_and_locked_clients() {
     {
         let (mut pool, e) = env();
         let unlinked = pool.run_until(e.create());
-        assert!(pool.run_until(unlinked.get_pictures(&[], true)).is_err());
+        assert!(
+            pool.run_until(unlinked.get_pictures(&[], true, false))
+                .is_err()
+        );
     }
     let (mut pool, e) = env();
     let (client, _phone) = pool.run_until(link(&e));
     let ids = vec!["x".to_owned(); MAX_IDS + 1];
-    let err = pool.run_until(client.get_pictures(&ids, true)).unwrap_err();
+    let err = pool
+        .run_until(client.get_pictures(&ids, true, false))
+        .unwrap_err();
     assert_eq!(err.to_string(), "protocol error: pictures: too many ids");
     assert!(
-        pool.run_until(client.get_pictures(&ids[..MAX_IDS], true))
+        pool.run_until(client.get_pictures(&ids[..MAX_IDS], true, false))
             .is_ok()
     );
     pool.run_until(client.lock());
-    assert!(pool.run_until(client.get_pictures(&[], true)).is_err());
+    assert!(
+        pool.run_until(client.get_pictures(&[], true, false))
+            .is_err()
+    );
 }
 
 #[test]
@@ -233,7 +250,7 @@ fn lock_during_get_pictures_queues_nothing() {
     let (c2, a2, r2) = (client.clone(), a.clone(), result.clone());
     pool.spawner()
         .spawn_local(async move {
-            *r2.borrow_mut() = Some(c2.get_pictures(&[a2], true).await.map(|_| ()));
+            *r2.borrow_mut() = Some(c2.get_pictures(&[a2], true, true).await.map(|_| ()));
         })
         .unwrap();
     pool.run_until_stalled();
@@ -443,7 +460,7 @@ fn an_older_view_finishing_last_does_not_undo_a_newer_one() {
         let (c2, a2, r2) = (client.clone(), a.clone(), result.clone());
         pool.spawner()
             .spawn_local(async move {
-                *r2.borrow_mut() = Some(c2.get_pictures(&[a2], true).await.map(|_| ()));
+                *r2.borrow_mut() = Some(c2.get_pictures(&[a2], true, true).await.map(|_| ()));
             })
             .unwrap();
         pool.run_until_stalled();
@@ -597,6 +614,11 @@ fn open_group_queues_its_senders() {
         pool.run_until(crate::receive::put_contact(&store, &sender(i), &c))
             .unwrap();
     }
+    let mut conv = direct_conversation(&gid);
+    conv.kind = crate::model::ConversationKind::Group;
+    conv.last_ts = T0 + 300;
+    pool.run_until(crate::receive::put_conversation(&store, &conv))
+        .unwrap();
     // Our own record with a key: excluded by id, not for lack of a key.
     let mut c = ContactNames::default();
     c.profile_key = Some(KEY);
@@ -604,7 +626,20 @@ fn open_group_queues_its_senders() {
         .unwrap();
     pool.run_until(store.flush()).unwrap();
     let in_view = sender(298);
+    // No chat open, the group only the top row: no senders.
+    get_closed(&mut pool, &client, &[&gid, &in_view]);
+    assert_eq!(client.inner.pictures.queued(), vec![in_view.clone()]);
+    assert!(!client.inner.pictures.view_open());
+    let s = client.session().unwrap();
+    pool.run_until(client.inner.revisit_view(&s));
+    assert_eq!(
+        client.inner.pictures.queued(),
+        vec![in_view.clone()],
+        "the look again keeps the flag"
+    );
+    // The group open.
     get(&mut pool, &client, &[&gid, &in_view]);
+    assert!(client.inner.pictures.view_open());
     // Newest first over messages 101..=300: 290 (message 300), then the
     // even non-multiples of 10 from 296 down, without 298 and 290 again.
     let mut want = vec![in_view.clone(), sender(290)];
@@ -620,7 +655,6 @@ fn open_group_queues_its_senders() {
     assert_eq!(client.inner.pictures.view(), vec![gid.clone(), in_view]);
     // The 10-minute look at the view adds them the same way.
     client.inner.pictures.set_queue(vec![]);
-    let s = client.session().unwrap();
     pool.run_until(client.inner.revisit_view(&s));
     assert_eq!(client.inner.pictures.queued(), want);
     // A direct chat first: no senders. Serving only: queue untouched.

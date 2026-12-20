@@ -99,7 +99,7 @@ struct Net {
     hold: RefCell<Option<oneshot::Receiver<()>>>,
     clock: RefCell<Option<FakeClock>>,
     /// The locks that must be free during network calls.
-    receiver: RefCell<Option<Rc<Receiver<MemoryBackend>>>>,
+    receiver: RefCell<Option<Rc<Receiver<FailPut>>>>,
 }
 
 fn clone_result<T: Clone>(r: &Result<T, CoreError>) -> Result<T, CoreError> {
@@ -169,8 +169,12 @@ impl PictureNet for Net {
 
 struct Fixture {
     pool: LocalPool,
-    store: Rc<EncryptedStore<MemoryBackend>>,
-    receiver: Rc<Receiver<MemoryBackend>>,
+    store: Rc<EncryptedStore<FailPut>>,
+    receiver: Rc<Receiver<FailPut>>,
+    /// Fails every put of one physical key while set.
+    fail: FailPut,
+    /// When set, `alive` answers true this many more times, then false.
+    alive_budget: Rc<Cell<Option<u32>>>,
     net: Rc<Net>,
     clock: FakeClock,
     server: Rc<ServerTime>,
@@ -183,13 +187,9 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let pool = LocalPool::new();
+        let fail = FailPut::default();
         let store = Rc::new(
-            block_on(EncryptedStore::create_with(
-                MemoryBackend::new(),
-                "pw",
-                TEST_PARAMS,
-            ))
-            .unwrap(),
+            block_on(EncryptedStore::create_with(fail.clone(), "pw", TEST_PARAMS)).unwrap(),
         );
         let identity = IdentityKeyPair::generate(&mut crate::provision::SystemRng);
         let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, 1);
@@ -205,6 +205,8 @@ impl Fixture {
             pool,
             store,
             receiver,
+            fail,
+            alive_budget: Rc::default(),
             net,
             clock,
             server,
@@ -217,6 +219,7 @@ impl Fixture {
 
     /// Start the worker on the pool (it runs until the test ends).
     fn start(&mut self) {
+        let budget = self.alive_budget.clone();
         let (store, receiver, net, clock, server, state, alive, events) = (
             self.store.clone(),
             self.receiver.clone(),
@@ -230,7 +233,15 @@ impl Fixture {
         self.pool
             .spawner()
             .spawn_local(async move {
-                let is_alive = move || alive.get();
+                let is_alive = move || {
+                    if let Some(n) = budget.get() {
+                        if n == 0 {
+                            return false;
+                        }
+                        budget.set(Some(n - 1));
+                    }
+                    alive.get()
+                };
                 let emit = move |e: &Event| events.borrow_mut().push(e.clone());
                 Worker {
                     state: &state,
@@ -309,8 +320,10 @@ impl Fixture {
             .server
             .fresh_now_ms(self.clock.now_ms())
             .map(|t| t / 1000);
+        // The renderer's view: `ids` become the view set (open chat first).
+        let ticket = self.state.next_view_seq();
         let (out, queue) = self.pool.run_until(lookup(&self.store, &ids, now)).unwrap();
-        self.state.set_queue(queue);
+        assert!(self.state.set_view_if(ticket, &ids, true, queue));
         self.pool.run_until_stalled();
         out.into_iter()
             .map(|(id, b)| (id, b.map(|b| b.to_vec())))
@@ -1665,4 +1678,201 @@ fn name_for_a_key_replaced_during_the_fetch_is_dropped() {
     f.pool.run_until_stalled();
     assert_eq!(f.names(&a), (None, None));
     assert!(f.titles().is_empty());
+}
+
+// ------------------------------------------------------------ fix round 1
+
+#[test]
+fn name_update_debug_is_redacted() {
+    let set = NameUpdate::Set(
+        Zeroizing::new("Alice".into()),
+        Some(Zeroizing::new("Liddell".into())),
+    );
+    let text = format!("{set:?} {:?} {:?}", NameUpdate::Keep, NameUpdate::Clear);
+    assert!(!text.contains("Alice") && !text.contains("Liddell"));
+    assert_eq!(
+        text,
+        "NameUpdate::Set(<redacted>) NameUpdate::Keep NameUpdate::Clear"
+    );
+}
+
+#[test]
+fn absent_name_without_an_avatar_keeps_the_name() {
+    // Controller ruling: name and avatar both null is also the answer to an
+    // unknown key version (facts §2.8.1): the stored name stays.
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    f.start();
+    f.get_one(&a);
+    let before = f.raw_contact(&a);
+    f.net.names.borrow_mut().remove(&aci(1));
+    f.net
+        .profiles
+        .borrow_mut()
+        .insert(aci(1), Ok(Some(String::new())));
+    f.day_later(&[&a]);
+    assert_eq!(f.profile_calls(), 2);
+    assert_eq!(f.names(&a), (some("Alice"), None));
+    assert_eq!(f.raw_contact(&a), before);
+    assert_eq!(f.titles().len(), 1);
+}
+
+#[test]
+fn lock_between_picture_and_name_writes_no_name() {
+    // `save_name`'s own session check: alive for the save's first check
+    // and the picture write, gone before the name write.
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    let (tx, rx) = oneshot::channel();
+    *f.net.hold.borrow_mut() = Some(rx);
+    f.start();
+    f.get_one(&a);
+    f.alive_budget.set(Some(2));
+    tx.send(()).unwrap();
+    f.pool.run_until_stalled();
+    assert_eq!(f.alive_budget.get(), Some(0), "the name write checked too");
+    assert!(f.record(&a).is_some(), "the picture was written");
+    assert_eq!(f.names(&a), (None, None));
+    assert!(f.events.borrow().is_empty());
+}
+
+#[test]
+fn failed_picture_write_writes_no_name() {
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    let before = f.raw_contact(&a);
+    *f.fail.key.borrow_mut() = Some(f.store.physical_key_for_test(NS_PICTURE, &a));
+    f.start();
+    f.get_one(&a);
+    assert_eq!(f.profile_calls(), 1);
+    *f.fail.key.borrow_mut() = None;
+    assert!(f.record(&a).is_none());
+    assert_eq!(f.names(&a), (None, None));
+    assert_eq!(f.raw_contact(&a), before);
+    assert!(f.events.borrow().is_empty());
+}
+
+#[test]
+fn sender_pictures_are_stored_silently() {
+    // Only ids in the view are reported: an open group's senders (queued
+    // after the view) are stored without a PictureUpdated.
+    let mut f = Fixture::new();
+    let a = f.contact_with_picture(1, &jpeg(1, 100));
+    let b = f.contact_with_picture(2, &jpeg(2, 100));
+    f.start();
+    let ticket = f.state.next_view_seq();
+    assert!(f.state.set_view_if(
+        ticket,
+        std::slice::from_ref(&a),
+        true,
+        vec![a.clone(), b.clone()]
+    ));
+    f.pool.run_until_stalled();
+    f.tick(1_000);
+    assert_eq!(f.profile_calls(), 2);
+    assert!(f.record(&b).unwrap().bytes.is_some());
+    assert_eq!(f.updated(), vec![a.clone()]);
+}
+
+impl Fixture {
+    /// A message from `sender` at `ts` in the fixture's group.
+    fn group_message(&mut self, sender: &str, ts: u64) {
+        let m = crate::model::Message {
+            id: format!("{sender}.{ts}"),
+            conv_id: self.gid.clone(),
+            sender: sender.to_owned(),
+            ts,
+            body: String::new(),
+            outgoing: false,
+            status: crate::model::MessageStatus::Received,
+            received_ts: ts,
+            attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
+            not_delivered: vec![],
+            not_kept: None,
+        };
+        self.pool
+            .run_until(crate::receive::put_message(&self.store, &m))
+            .unwrap();
+    }
+
+    /// The fixture's group conversation, sent last at `last_ts`.
+    fn group_conversation(&mut self, last_ts: u64) {
+        let c = crate::model::Conversation {
+            id: self.gid.clone(),
+            kind: crate::model::ConversationKind::Group,
+            title: String::new(),
+            last_ts,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+            send_state: None,
+        };
+        self.pool
+            .run_until(crate::receive::put_conversation(&self.store, &c))
+            .unwrap();
+    }
+
+    fn senders(&mut self) -> Vec<String> {
+        let gid = self.gid.clone();
+        self.pool
+            .run_until(group_senders(
+                &self.state,
+                &self.store,
+                &gid,
+                &[],
+                &aci(0xee),
+            ))
+            .unwrap()
+    }
+}
+
+#[test]
+fn pni_senders_are_skipped() {
+    let mut f = Fixture::new();
+    let a = f.contact(1, Some(profile_key(1)));
+    let pni = format!("PNI:{}", aci(2).service_id_string());
+    let mut c = ContactNames::default();
+    c.profile_key = Some(profile_key(2));
+    f.pool.run_until(put_contact(&f.store, &pni, &c)).unwrap();
+    f.group_message(&a, 10);
+    f.group_message(&pni, 11);
+    f.group_conversation(11);
+    assert_eq!(f.senders(), vec![a]);
+}
+
+#[test]
+fn sender_candidates_are_memoized_by_last_ts() {
+    let mut f = Fixture::new();
+    let a = f.contact(1, Some(profile_key(1)));
+    let b = f.contact(2, Some(profile_key(2)));
+    f.group_message(&a, 10);
+    f.group_message(&b, 11);
+    f.group_conversation(11);
+    assert_eq!(f.senders(), vec![b.clone(), a.clone()]);
+    // The messages go, the conversation's last_ts stays: the second request
+    // does not list them again.
+    let ns = crate::receive::msg_ns(&f.gid);
+    for id in [format!("{a}.10"), format!("{b}.11")] {
+        f.pool.run_until(f.store.delete(&ns, &id)).unwrap();
+    }
+    assert_eq!(f.senders(), vec![b.clone(), a.clone()], "memoized");
+    // The key filter still runs on every request.
+    f.contact(1, None);
+    assert_eq!(f.senders(), vec![b.clone()]);
+    // A new last_ts lists again.
+    f.group_conversation(12);
+    assert!(f.senders().is_empty());
+    // A reset forgets the memo.
+    f.group_message(&a, 13);
+    f.group_conversation(13);
+    f.contact(1, Some(profile_key(1)));
+    assert_eq!(f.senders(), vec![a.clone()]);
+    f.pool
+        .run_until(f.store.delete(&ns, &format!("{a}.13")))
+        .unwrap();
+    f.state.reset();
+    assert!(f.senders().is_empty());
 }

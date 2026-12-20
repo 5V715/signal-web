@@ -91,7 +91,9 @@
 //! `name` ([`crate::profile::decrypt_profile_name`]); it is saved in the
 //! same step as the picture, under the same locks and checks, into the
 //! contact record's `profile_given` / `profile_family`:
-//! - a 200 answer without a `name` clears both (the contact removed it);
+//! - a 200 answer without a `name` but with an avatar path clears both (the
+//!   contact removed it); without either it keeps them (an unknown profile
+//!   key version is answered so, signal-facts §2.8.1);
 //! - a name that decrypts sets both (bounded, [`crate::names::bound`]);
 //! - a 401/403/404, a network error, or a `name` that is malformed or does
 //!   not decrypt leaves them as they are.
@@ -324,6 +326,80 @@ impl PictureRecord {
             bytes,
         })
     }
+}
+
+/// What [`needs_fetch`] needs of a record: its tag, fetch time and whether
+/// it holds a picture (no bytes copied).
+pub(crate) struct RecordMeta {
+    source_tag: Tag,
+    fetched_at_secs: u64,
+    has_bytes: bool,
+}
+
+impl PictureRecord {
+    fn meta(&self) -> RecordMeta {
+        RecordMeta {
+            source_tag: self.source_tag,
+            fetched_at_secs: self.fetched_at_secs,
+            has_bytes: self.bytes.is_some(),
+        }
+    }
+}
+
+/// Stored picture bytes checked in place ([`is_picture`]), never copied.
+struct PictureCheck;
+
+impl<'de> Deserialize<'de> for PictureCheck {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = PictureCheck;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("bytes")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<PictureCheck, E> {
+                if is_picture(v) {
+                    Ok(PictureCheck)
+                } else {
+                    Err(E::custom("not a picture"))
+                }
+            }
+        }
+        d.deserialize_bytes(V)
+    }
+}
+
+/// `V1` layout (read for [`RecordMeta`]). Field order = [`RecordIn`].
+#[derive(Deserialize)]
+struct MetaIn {
+    source_tag: Tag,
+    fetched_at_secs: u64,
+    bytes: Option<PictureCheck>,
+}
+
+/// [`PictureRecord::decode`]'s checks, keeping only the [`RecordMeta`]:
+/// the picture bytes are checked where they lie and not copied out.
+fn decode_meta(bytes: &[u8]) -> Result<RecordMeta, CoreError> {
+    const WHAT: &str = PictureRecord::WHAT;
+    let r: MetaIn = match record_layout(bytes) {
+        Layout::Version(V1) => exact(WHAT, &bytes[1..])?,
+        Layout::Version(tag) => return Err(unknown_version(WHAT, tag)),
+        Layout::M1 => return Err(record_err(WHAT, "not a versioned record")),
+    };
+    Ok(RecordMeta {
+        source_tag: r.source_tag,
+        fetched_at_secs: r.fetched_at_secs,
+        has_bytes: r.bytes.is_some(),
+    })
+}
+
+/// The [`RecordMeta`] of the stored record of `id`; one that does not
+/// decode reads as absent (as in [`read_record`]).
+async fn read_meta<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    id: &str,
+) -> Result<Option<RecordMeta>, CoreError> {
+    absent_if_undecodable(store.get_with(NS_PICTURE, id, decode_meta).await)
 }
 
 /// The stored record of `id`; one that does not decode reads as absent.
@@ -627,11 +703,11 @@ pub(crate) async fn source_of<B: KvBackend + Clone>(
 ///
 /// Unknown server time: yes for records that age (the worker decides with
 /// fresh time), no for a group picture with bytes.
-fn needs_fetch(record: Option<&PictureRecord>, source: &Source, now_secs: Option<u64>) -> bool {
+fn needs_fetch(record: Option<&RecordMeta>, source: &Source, now_secs: Option<u64>) -> bool {
     let Some(r) = record.filter(|r| r.source_tag == source.tag()) else {
         return true;
     };
-    let ages = source.is_profile() || r.bytes.is_none();
+    let ages = source.is_profile() || !r.has_bytes;
     match now_secs {
         None => ages,
         Some(now) => {
@@ -684,7 +760,11 @@ pub(crate) async fn lookup<B: KvBackend + Clone>(
         };
         let tag = source.tag();
         let record = read_record(store, id).await?;
-        if needs_fetch(record.as_ref(), &source, now_secs) {
+        if needs_fetch(
+            record.as_ref().map(PictureRecord::meta).as_ref(),
+            &source,
+            now_secs,
+        ) {
             queue.push(id.clone());
         }
         let served = record
@@ -695,26 +775,74 @@ pub(crate) async fn lookup<B: KvBackend + Clone>(
     Ok((out, queue))
 }
 
-/// [`lookup`] of a view request (`ids`: the open chat first, then the
-/// list rows), with the senders of an open group queued after the view's
-/// ids: when the first id is a group, its senders ([`group_senders`]) are
-/// looked up too (they share the 20 MiB budget) and their due ids
-/// appended. They are served to nobody: the view stays `ids`. Collecting
-/// them is best effort (a read failure queues none) and reads the vault
-/// only.
-pub(crate) async fn view_lookup<B: KvBackend + Clone>(
+/// The ids among `ids` (at most [`MAX_IDS`], each once, in order) whose
+/// picture must be fetched, at server time `now_secs`: [`lookup`]'s rule,
+/// without serving (no picture bytes are copied out).
+pub(crate) async fn due_ids<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     ids: &[String],
+    now_secs: Option<u64>,
+) -> Result<Vec<String>, CoreError> {
+    if ids.len() > MAX_IDS {
+        return Err(too_many());
+    }
+    let mut seen = HashSet::with_capacity(ids.len());
+    let ids: Vec<&String> = ids
+        .iter()
+        .filter(|id| valid_id(id) && seen.insert(id.as_str()))
+        .collect();
+    let mut keys = Vec::with_capacity(ids.len() * 2);
+    for id in &ids {
+        keys.push((NS_PICTURE, id.as_str()));
+        let ns = if id.starts_with("g:") {
+            crate::receive::NS_GROUP
+        } else {
+            crate::receive::NS_CONTACT
+        };
+        keys.push((ns, id.as_str()));
+    }
+    // Best effort: the reads below fetch what is missing.
+    let _ = store.prefetch(&keys).await;
+    let mut due = Vec::new();
+    for id in ids {
+        let Some(source) = source_of(store, id).await? else {
+            continue;
+        };
+        let meta = read_meta(store, id).await?;
+        if needs_fetch(meta.as_ref(), &source, now_secs) {
+            due.push(id.clone());
+        }
+    }
+    Ok(due)
+}
+
+/// [`lookup`] of a view request (`ids`: the open chat first if `open`,
+/// then the list rows), with the senders of an open group queued after
+/// the view's ids: when `open` and the first id is a group, its senders
+/// ([`group_senders`], memoized in `state`) that are due ([`due_ids`])
+/// are appended. They are served to nobody: the view stays `ids`; their
+/// pictures share the 20 MiB budget. Collecting them is best effort (a
+/// read failure queues none) and reads the vault only.
+pub(crate) async fn view_lookup<B: KvBackend + Clone>(
+    state: &Pictures,
+    store: &EncryptedStore<B>,
+    ids: &[String],
+    open: bool,
     now_secs: Option<u64>,
     me: &Aci,
 ) -> Result<(Served, Vec<String>), CoreError> {
     let (served, mut due) = lookup(store, ids, now_secs).await?;
-    let Some(gid) = ids.first().filter(|g| g.starts_with("g:") && valid_id(g)) else {
+    let gid = ids
+        .first()
+        .filter(|g| open && g.starts_with("g:") && valid_id(g));
+    let Some(gid) = gid else {
         return Ok((served, due));
     };
-    let senders = group_senders(store, gid, ids, me).await.unwrap_or_default();
+    let senders = group_senders(state, store, gid, ids, me)
+        .await
+        .unwrap_or_default();
     if !senders.is_empty()
-        && let Ok((_, extra)) = lookup(store, &senders, now_secs).await
+        && let Ok(extra) = due_ids(store, &senders, now_secs).await
     {
         due.extend(extra);
     }
@@ -724,32 +852,33 @@ pub(crate) async fn view_lookup<B: KvBackend + Clone>(
 /// The distinct senders (ACIs; their 1:1 conversation ids) of the latest
 /// [`SENDER_MESSAGES`] stored messages of group `gid`, newest first:
 /// not `me`, not in `exclude`, only contacts with a profile key, at most
-/// [`MAX_SENDERS`].
+/// [`MAX_SENDERS`]. The candidates (before the key filter) are memoized
+/// in `state` by (`gid`, the conversation's `last_ts`), so an unchanged
+/// group's messages are listed once per session. No conversation: none.
 pub(crate) async fn group_senders<B: KvBackend + Clone>(
+    state: &Pictures,
     store: &EncryptedStore<B>,
     gid: &str,
     exclude: &[String],
     me: &Aci,
 ) -> Result<Vec<String>, CoreError> {
-    let mut msgs: Vec<(u64, String, String)> = list_messages(store, gid)
-        .await?
-        .into_iter()
-        .map(|m| (m.ts, m.id.clone(), m.sender.clone()))
-        .collect();
-    msgs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    msgs.truncate(SENDER_MESSAGES);
-    let mut seen: HashSet<String> = exclude.iter().cloned().collect();
-    seen.insert(me.service_id_string());
-    let mut candidates = Vec::new();
-    for (_, _, sender) in msgs {
-        // ACIs only: a PNI has no profile.
-        if Aci::parse_from_service_id_string(&sender).is_some()
-            && valid_id(&sender)
-            && seen.insert(sender.clone())
-        {
-            candidates.push(sender);
+    let epoch = state.epoch.get();
+    let Some(conv) = get_conversation(store, gid).await? else {
+        return Ok(Vec::new());
+    };
+    let all = match state.memo_get(gid, conv.last_ts) {
+        Some(all) => all,
+        None => {
+            let all = sender_candidates(store, gid).await?;
+            state.memo_put(epoch, gid, conv.last_ts, all.clone());
+            all
         }
-    }
+    };
+    let me = me.service_id_string();
+    let candidates: Vec<&String> = all
+        .iter()
+        .filter(|c| **c != me && !exclude.contains(c))
+        .collect();
     let keys: Vec<(&str, &str)> = candidates
         .iter()
         .map(|c| (crate::receive::NS_CONTACT, c.as_str()))
@@ -761,9 +890,35 @@ pub(crate) async fn group_senders<B: KvBackend + Clone>(
         if out.len() >= MAX_SENDERS {
             break;
         }
-        let contact = absent_if_undecodable(get_contact(store, &c).await)?;
+        let contact = absent_if_undecodable(get_contact(store, c).await)?;
         if contact.is_some_and(|k| k.profile_key.is_some()) {
-            out.push(c);
+            out.push(c.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// The distinct ACI senders of the latest [`SENDER_MESSAGES`] stored
+/// messages of `gid`, newest first (a PNI has no profile: skipped).
+async fn sender_candidates<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    gid: &str,
+) -> Result<Vec<String>, CoreError> {
+    let mut msgs: Vec<(u64, String, String)> = list_messages(store, gid)
+        .await?
+        .into_iter()
+        .map(|m| (m.ts, m.id.clone(), m.sender.clone()))
+        .collect();
+    msgs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    msgs.truncate(SENDER_MESSAGES);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (_, _, sender) in msgs {
+        if Aci::parse_from_service_id_string(&sender).is_some()
+            && valid_id(&sender)
+            && seen.insert(sender.clone())
+        {
+            out.push(sender);
         }
     }
     Ok(out)
@@ -822,6 +977,15 @@ pub(crate) struct Pictures {
     /// The ids of the last lookup made with queueing on (the renderer's
     /// view: the open chat, then the list rows), each once, in order.
     view: RefCell<Vec<String>>,
+    /// Whether the view's first id is the open chat (the renderer's
+    /// `open`): only then are an open group's senders queued.
+    view_open: Cell<bool>,
+    /// The sender candidates of one group ([`group_senders`]): (group id,
+    /// its conversation's `last_ts`, the ACIs). Cleared by [`Self::reset`].
+    senders_memo: RefCell<Option<(String, u64, Vec<String>)>>,
+    /// Bumped by [`Self::reset`]: a memo read in an earlier session is not
+    /// kept.
+    epoch: Cell<u64>,
     /// The latest view ticket ([`Self::next_view_seq`]): only the lookup
     /// holding it may set the view, so an older request finishing last
     /// never undoes a newer one. Bumped by [`Self::reset`] too.
@@ -859,12 +1023,44 @@ impl Pictures {
     }
 
     /// [`Self::set_view`] if `ticket` is still the latest; whether it was.
-    pub(crate) fn set_view_if(&self, ticket: u64, ids: &[String], queue: Vec<String>) -> bool {
+    pub(crate) fn set_view_if(
+        &self,
+        ticket: u64,
+        ids: &[String],
+        open: bool,
+        queue: Vec<String>,
+    ) -> bool {
         if self.view_seq.get() != ticket {
             return false;
         }
+        self.view_open.set(open && !ids.is_empty());
         self.set_view(ids, queue);
         true
+    }
+
+    /// Whether the view's first id is the open chat ([`Self::set_view_if`]).
+    pub(crate) fn view_open(&self) -> bool {
+        self.view_open.get()
+    }
+
+    /// Whether `id` is in the view set.
+    fn in_view(&self, id: &str) -> bool {
+        self.view.borrow().iter().any(|v| v == id)
+    }
+
+    fn memo_get(&self, gid: &str, last_ts: u64) -> Option<Vec<String>> {
+        match &*self.senders_memo.borrow() {
+            Some((g, t, all)) if g == gid && *t == last_ts => Some(all.clone()),
+            _ => None,
+        }
+    }
+
+    /// Remember `all` for (`gid`, `last_ts`) unless a reset came since
+    /// `epoch`.
+    fn memo_put(&self, epoch: u64, gid: &str, last_ts: u64, all: Vec<String>) {
+        if self.epoch.get() == epoch {
+            *self.senders_memo.borrow_mut() = Some((gid.to_owned(), last_ts, all));
+        }
     }
 
     /// Remember `ids` as the view set and queue `queue` (their missing and
@@ -916,6 +1112,9 @@ impl Pictures {
     pub(crate) fn reset(&self) {
         self.queue.borrow_mut().clear();
         self.view.borrow_mut().clear();
+        self.view_open.set(false);
+        *self.senders_memo.borrow_mut() = None;
+        self.epoch.set(self.epoch.get().wrapping_add(1));
         self.view_seq.set(self.view_seq.get().wrapping_add(1));
         *self.limiter.borrow_mut() = RateLimiter::default();
         self.wake.bump();
@@ -964,7 +1163,8 @@ enum NameUpdate {
     /// No answer, a 401/403/404, or a `name` that is malformed or does not
     /// decrypt: the stored name stays.
     Keep,
-    /// A 200 answer without a `name`: the contact removed it.
+    /// A 200 answer without a `name` but with an avatar path: the contact
+    /// removed it.
     Clear,
     /// The decrypted, bounded given and family name.
     Set(Zeroizing<String>, Option<Zeroizing<String>>),
@@ -981,10 +1181,14 @@ impl fmt::Debug for NameUpdate {
 }
 
 impl NameUpdate {
-    /// The update a 200 answer's `name` field asks for, under `key`.
-    fn of(name: &NameField, key: &[u8; 32]) -> Self {
+    /// The update a 200 answer's `name` field asks for, under `key`. An
+    /// absent name clears only if the same answer has an avatar path
+    /// (`has_avatar`): name and avatar both null is also what an unknown
+    /// profile key version gets (signal-facts §2.8.1), so it keeps.
+    fn of(name: &NameField, has_avatar: bool, key: &[u8; 32]) -> Self {
         match name {
-            NameField::Absent => Self::Clear,
+            NameField::Absent if has_avatar => Self::Clear,
+            NameField::Absent => Self::Keep,
             NameField::Invalid => Self::Keep,
             NameField::Cipher(blob) => match decrypt_profile_name(blob, key) {
                 Ok((given, family)) => Self::Set(Zeroizing::new(given), family.map(Zeroizing::new)),
@@ -1061,7 +1265,7 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
         let Some(source) = source_of(self.store, id).await? else {
             return Ok(None);
         };
-        let record = read_record(self.store, id).await?;
+        let record = read_meta(self.store, id).await?;
         Ok(needs_fetch(record.as_ref(), &source, Some(now_secs)).then_some(source))
     }
 
@@ -1078,7 +1282,7 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
                     Err(_) => return (Some(None), NameUpdate::Keep),
                 };
                 let ProfileAnswer { avatar, name } = answer;
-                let name = NameUpdate::of(&name, key);
+                let name = NameUpdate::of(&name, avatar.is_some(), key);
                 let Some(path) = avatar else {
                     return (Some(None), name);
                 };
@@ -1162,7 +1366,9 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
         if named {
             self.report_name(id).await;
         }
-        if changed && (self.alive)() {
+        // Only a picture the renderer shows is reported; an open group's
+        // senders are stored silently.
+        if changed && (self.alive)() && self.state.in_view(id) {
             (self.emit)(&Event::PictureUpdated {
                 conv_id: id.to_owned(),
             });

@@ -3384,7 +3384,8 @@ where
     /// renderer's view), `ids` become the remembered view set and their
     /// missing and stale pictures are queued for the connection's picture
     /// worker, replacing the previous view and queue (an empty `ids`
-    /// clears both; when the open chat is a group, up to
+    /// clears both; `open`: `ids[0]` is the open chat, kept with the view
+    /// set; when it is and that chat is a group, up to
     /// [`crate::pictures::MAX_SENDERS`] of its recent senders are queued
     /// after them, [`crate::pictures::view_lookup`]); a request superseded
     /// by a newer one (or a lock) before its reads finish serves but
@@ -3398,6 +3399,7 @@ where
         &self,
         ids: &[String],
         queue: bool,
+        open: bool,
     ) -> Result<crate::pictures::Served, CoreError> {
         if ids.len() > crate::pictures::MAX_IDS {
             return Err(CoreError::Protocol("pictures: too many ids".into()));
@@ -3414,8 +3416,15 @@ where
         // A view request also queues an open group's senders (after its
         // ids); serving only reads the ids.
         let (served, due) = if queue {
-            crate::pictures::view_lookup(&session.store, ids, now_secs, &session.account.aci)
-                .await?
+            crate::pictures::view_lookup(
+                &self.inner.pictures,
+                &session.store,
+                ids,
+                open,
+                now_secs,
+                &session.account.aci,
+            )
+            .await?
         } else {
             crate::pictures::lookup(&session.store, ids, now_secs).await?
         };
@@ -3431,7 +3440,7 @@ where
         }
         if let Some(ticket) = ticket {
             // Superseded: it still serves its caller, the newer view stays.
-            self.inner.pictures.set_view_if(ticket, ids, due);
+            self.inner.pictures.set_view_if(ticket, ids, open, due);
         }
         Ok(served)
     }
@@ -4879,6 +4888,7 @@ where
     async fn revisit_view(&self, s: &Rc<Session<B>>) {
         let seq = self.pictures.view_seq();
         let view = self.pictures.view();
+        let open = self.pictures.view_open();
         if view.is_empty() {
             return;
         }
@@ -4886,8 +4896,15 @@ where
             .server_offset_ms
             .fresh_now_ms(self.clock.now_ms())
             .map(|t| t / 1000);
-        let Ok((_, due)) =
-            crate::pictures::view_lookup(&s.store, &view, now_secs, &s.account.aci).await
+        let Ok((_, due)) = crate::pictures::view_lookup(
+            &self.pictures,
+            &s.store,
+            &view,
+            open,
+            now_secs,
+            &s.account.aci,
+        )
+        .await
         else {
             return;
         };
