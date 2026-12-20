@@ -69,7 +69,8 @@ interface RendererState {
   /** The notifications setting as the shell last reported it (off until it does). */
   notify: boolean;
   /** The browser blocks notifications (shown as a note until they are reported on). */
-  notifyBlocked: boolean;
+  /** The note under the switch: the browser blocks notifications, or cannot show them. */
+  notifyNote: "none" | "blocked" | "unsupported";
   /** The last history progress and when it arrived (renderer clock, for "up to N min"). */
   history: { p: HistoryProgress; at: number } | null;
   /** Skip or Stop was pressed and its answer is pending. */
@@ -234,7 +235,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   const st: RendererState = {
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
     release: null, channel: null, signer: null, refused: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
-    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark", notify: false, notifyBlocked: false,
+    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark", notify: false, notifyNote: "none",
     history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
     media: null, mediaStopping: false, mediaNote: null, mediaStopped: false,
     retrying: new Set(), ndOpen: new Set(), removing: new Set(), laterNotes: new Map(), openNotes: [],
@@ -790,7 +791,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const notifyToggle = el("button", "ghost notify-toggle", "", doc);
     notifyToggle.setAttribute("type", "button");
     notifyToggle.addEventListener("click", () => {
-      st.notifyBlocked = false;
+      st.notifyNote = "none";
       refreshNotify();
       send({ t: "setNotify", on: !st.notify });
     });
@@ -874,8 +875,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     }
     const n = ui.notifyNote;
     if (n) {
-      n.textContent = st.notifyBlocked ? NOTIFY_TEXT.blocked : "";
-      n.hidden = !st.notifyBlocked;
+      n.textContent = st.notifyNote === "none" ? "" : NOTIFY_TEXT[st.notifyNote];
+      n.hidden = st.notifyNote === "none";
     }
   }
 
@@ -2078,12 +2079,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         return;
       case "notifySetting":
         st.notify = u.on;
-        if (u.on) st.notifyBlocked = false;
+        if (u.on) st.notifyNote = "none";
         refreshNotify();
         return;
       case "notifyBlocked":
+      case "notifyUnsupported":
         st.notify = false;
-        st.notifyBlocked = true;
+        st.notifyNote = u.t === "notifyBlocked" ? "blocked" : "unsupported";
         refreshNotify();
         return;
       case "openChat":

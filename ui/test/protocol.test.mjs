@@ -324,6 +324,10 @@ test("notify_view_messages_validate", () => {
     assert.deepEqual(parseViewUpdate({ t: "notifySetting", on }), { t: "notifySetting", on });
   }
   assert.deepEqual(parseViewUpdate({ t: "notifyBlocked" }), { t: "notifyBlocked" });
+  assert.deepEqual(parseViewUpdate({ t: "notifyUnsupported" }), { t: "notifyUnsupported" });
+  assert.equal(parseViewUpdate({ t: "notifyUnsupported", text: "x" }), null, "extra key");
+  assert.equal(parseWorkerEvent({ t: "notifyUnsupported" }), null, "shell-issued only");
+  assert.equal(parseRendererAction({ t: "notifyUnsupported" }), null);
   assert.deepEqual(parseViewUpdate({ t: "openChat", convId: "aci:1" }), { t: "openChat", convId: "aci:1" });
   for (const v of ["true", "", 1, 0, null, undefined, ["on"], { on: true }]) {
     assert.equal(parseRendererAction({ t: "setNotify", on: v }), null, String(v));

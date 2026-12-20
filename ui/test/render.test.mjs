@@ -3459,6 +3459,29 @@ test("notifyBlocked shows the fixed note and the switch stays off", () => {
   assert.equal(note().length, 0, "gone once notifications are on");
 });
 
+test("notifyUnsupported shows its fixed note where the blocked one goes", () => {
+  const { h, document, click } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  const text = "Notifications can't be shown in this browser.";
+  const note = () => elements(document.body).filter((e) => e.textContent === text);
+  h.apply({ t: "notifyUnsupported" });
+  const [n, ...more] = note();
+  assert.ok(n && more.length === 0);
+  assert.equal(n.getAttribute("role"), "status");
+  assert.ok(n.classList.contains("notify-note"));
+  assert.equal(notifySwitch(document)[0].getAttribute("aria-pressed"), "false");
+  // One note at a time: blocked replaces it, and back.
+  h.apply({ t: "notifyBlocked" });
+  assert.equal(note().length, 0);
+  h.apply({ t: "notifyUnsupported" });
+  assert.equal(note().length, 1);
+  h.apply({ t: "notifySetting", on: true });
+  assert.equal(note().length, 0, "gone once notifications are on");
+  h.apply({ t: "notifyUnsupported" });
+  click(notifySwitch(document)[0]);
+  assert.equal(note().length, 0, "gone on a click, as the blocked note");
+});
+
 test("openChat opens the chat like a row click", async () => {
   const r = rendererWithPort();
   r.h.apply({ t: "screen", screen: "chats" });

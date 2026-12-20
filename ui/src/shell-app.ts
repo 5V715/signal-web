@@ -13,7 +13,7 @@ import {
   type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
-import { Notifier, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv } from "./notifier.js";
+import { Notifier, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission } from "./notifier.js";
 
 export interface WorkerPort {
   /** `transfer`: buffers to move, not copy (a file to send). */
@@ -202,10 +202,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (c !== null && !stopped && screen === "chats" && known.has(c)) renderer?.post({ t: "openChat", convId: c });
   }, () => {
     // The browser would not show it (e.g. Android without a service worker): fail closed,
-    // so the vault, the notifier and the switch agree (off), and say so, once.
+    // so the vault, the notifier and the switch agree (off), and say so, once. Switching on
+    // again stores nothing for the rest of this session.
+    showFailed = true;
     if (stopped || screen !== "chats") return;
     turnNotifyOff();
-    renderer?.post({ t: "notifyBlocked" });
+    renderer?.post({ t: "notifyUnsupported" });
   }, () => openConv);
   // The stored setting reported for this session (null: none yet); told to the renderer on chats.
   let notifyOn: boolean | null = null;
@@ -215,7 +217,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let askTimer: unknown = null; // the in-flight request's timeout
   // When the user last picked "Not now" (null: never): switching on is ignored for a while.
   let notNowAt: number | null = null;
+  // The fail-closed "setNotify off" went to the worker this session (at most once: a worker
+  // whose store fails re-posts on, which must not loop).
+  let failClosedSent = false;
+  // A notification could not be shown this session (survives turning off).
+  let showFailed = false;
   const forgetSession = (): void => {
+    failClosedSent = false;
+    showFailed = false;
     notifier.clear();
     notifyOn = null;
     notifyAsking = false;
@@ -502,25 +511,49 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   function postNotifySetting(on: boolean): void {
     const p = notifyEnv.permission();
     if (on && p !== "granted") {
-      // Stored on, but the browser no longer allows it: fail closed (stored off). "default"
-      // (reset to ask) is no block: no note, a click on the switch prompts.
-      turnNotifyOff();
-      if (p !== "default") renderer?.post({ t: "notifyBlocked" });
+      failClosed(p);
       return;
     }
     renderer?.post({ t: "notifySetting", on });
   }
 
-  /** Off everywhere at once: the notifier now, the vault (the worker confirms), the switch. */
+  /**
+   * Stored on, but the browser no longer allows it: fail closed (stored off). "default"
+   * (reset to ask) is no block: no note, a click on the switch prompts.
+   */
+  function failClosed(p: NotifyPermission): void {
+    turnNotifyOff();
+    if (p !== "default") renderer?.post({ t: "notifyBlocked" });
+  }
+
+  /**
+   * Off everywhere at once: the notifier now, the switch, and the vault (the worker confirms)
+   * at most once per session; after that, off locally only.
+   */
   function turnNotifyOff(): void {
     notifyOn = false;
     notifier.setEnabled(false);
-    toWorker({ t: "setNotify", on: false });
+    if (!failClosedSent) {
+      failClosedSent = true;
+      toWorker({ t: "setNotify", on: false });
+    }
     renderer?.post({ t: "notifySetting", on: false });
   }
 
   /** Notifications switched on: send it once the permission is granted, else say why not. */
   function enableNotify(): void {
+    // A stale "on" the browser no longer allows: fail closed first.
+    const now = notifyEnv.permission();
+    if (notifyOn === true && now !== "granted") {
+      failClosed(now);
+      return;
+    }
+    // This browser could not show one this session: store nothing.
+    if (showFailed) {
+      renderer?.post({ t: "notifyUnsupported" });
+      renderer?.post({ t: "notifySetting", on: false });
+      return;
+    }
     // Just declined, or asking already: ignored, and the renderer told the setting in force,
     // so its switch never waits for an answer. A renderer cannot reopen the dialog in a loop.
     // A clock set back (negative age) is no cooldown.
@@ -1087,6 +1120,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // update, and at unlock it connects before the list loads. The click checks `known`;
         // the id never leaves the shell. Only on the chats screen and never while the
         // history import writes (it posts no message events; this is a second guard).
+        if (notifyOn === true && screen === "chats") {
+          // Revoked during the session: fail closed.
+          const p = notifyEnv.permission();
+          if (p !== "granted") {
+            failClosed(p);
+            return;
+          }
+        }
         notifier.onIncoming(e.convId, openConv, screen !== "chats" || historyPhase === "importing");
         return;
       case "attachment": {

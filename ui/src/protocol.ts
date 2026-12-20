@@ -373,6 +373,8 @@ export type ViewUpdate =
   | { t: "notifySetting"; on: boolean }
   /** Shell-issued: the browser denied notifications (or has none); the setting stays off. */
   | { t: "notifyBlocked" }
+  /** Shell-issued: this browser could not show a notification (e.g. Android); the setting stays off. */
+  | { t: "notifyUnsupported" }
   /** Shell-issued: a notification was clicked; open this (known) conversation. */
   | { t: "openChat"; convId: string }
   | MediaBacklog
@@ -1408,7 +1410,7 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     const mode = oneOf(o, "mode", THEME_MODES);
     return mode ? { t, mode } : null;
   }
-  if (t === "wipe" || t === "notifyBlocked") return exactKeys(o, []) ? { t } : null;
+  if (t === "wipe" || t === "notifyBlocked" || t === "notifyUnsupported") return exactKeys(o, []) ? { t } : null;
   if (t === "notifySetting") {
     if (!exactKeys(o, ["on"])) return null;
     const on = bool(o, "on");

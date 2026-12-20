@@ -78,4 +78,5 @@ export const NOTIFY_TEXT = Object.freeze({
   on: "Turn on notifications",
   off: "Turn off notifications",
   blocked: "Notifications are blocked in this browser.",
+  unsupported: "Notifications can't be shown in this browser.",
 });
