@@ -628,3 +628,98 @@ test("drafts_clear_revokes_every_url_and_zero_fills_every_buffer", async () => {
     assert.equal(d.list("aci:2").length, how === "clearAll" ? 0 : 1);
   }
 });
+
+// ---- fix round 1: the memory budget, large unchanged previews, refuse when dropped ----
+test("drafts_budget_refuses_a_batch_over_it_before_reading", async () => {
+  const P = await import("../build/protocol.js");
+  const MAX = P.MAX_SEND_ATTACHMENT_BYTES;
+  assert.equal(C.DRAFT_BUDGET_BYTES, 2 * MAX);
+  assert.equal(X.DRAFT_TEXT.overBudget, "Send or remove some files first.");
+  const { d } = drafts();
+  const files = [file("a.zip", ZIP_IN(), MAX), file("b.zip", ZIP_IN(), MAX), file("c.zip", ZIP_IN(), 1)];
+  assert.equal(await d.add("aci:1", files), "Send or remove some files first.");
+  assert.equal(files.some((f) => f.reads > 0), false, "nothing read");
+  assert.equal(d.list("aci:1").length, 0, "the whole batch is refused");
+  // Count, size and empty come first.
+  assert.equal(await d.add("aci:1", [file("e", new ArrayBuffer(0)), ...files]), "This file is empty.");
+});
+
+test("drafts_budget_counts_held_drafts_and_queued_bytes", async () => {
+  const P = await import("../build/protocol.js");
+  const MAX = P.MAX_SEND_ATTACHMENT_BYTES;
+  let queued = 2 * MAX - 16;
+  const d = new C.Drafts(codec(), urls(), () => {}, () => queued);
+  assert.equal(await d.add("aci:1", [file("a.zip", ZIP_IN())]), null, "8 bytes fit");
+  assert.equal(await d.add("aci:2", [file("b.zip", ZIP_IN())]), null, "16 bytes fit, across conversations");
+  assert.equal(await d.add("aci:1", [file("c.zip", ZIP_IN(), 1)]), "Send or remove some files first.", "held drafts count");
+  d.clear("aci:2");
+  queued = 2 * MAX - 8;
+  assert.equal(await d.add("aci:1", [file("c.zip", ZIP_IN(), 1)]), "Send or remove some files first.", "queued bytes count");
+  queued = 0;
+  assert.equal(await d.add("aci:1", [file("c.zip", ZIP_IN(), 1)]), null);
+});
+
+test("drafts_budget_overflow_after_read_is_wiped_and_refused", async () => {
+  const P = await import("../build/protocol.js");
+  const d = new C.Drafts(codec(), urls(), () => {}, () => 2 * P.MAX_SEND_ATTACHMENT_BYTES - 10);
+  const liar = file("l.zip", new Uint8Array(20).fill(5).buffer, 4);
+  const ok = file("ok.zip", new Uint8Array(4).fill(5).buffer);
+  assert.equal(await d.add("aci:1", [liar, ok]), "Send or remove some files first.");
+  assert.ok(allZero(liar.buf), "zero-filled");
+  assert.deepEqual(d.list("aci:1").map((x) => x.name), ["ok.zip"], "only that file is refused");
+});
+
+test("send_queue_held_bytes_counts_queued_items_and_retry_copies", () => {
+  const { q } = queue();
+  assert.equal(q.heldBytes(), 0);
+  q.enqueue("aci:1", [item({ bytes: buf(4) }), item({ bytes: buf(5) }), item({ bytes: buf(6) })]);
+  // 5 + 6 waiting, plus the running send's retry copy (4).
+  assert.equal(q.heldBytes(), 15);
+  q.onStarted("aci:1", "me.1");
+  q.onFailed("aci:1", "network");
+  // The kept copy (4) stays; 5 runs now (copy 5) and 6 waits.
+  assert.equal(q.heldBytes(), 4 + 5 + 6);
+  q.clearAll();
+  assert.equal(q.heldBytes(), 0);
+});
+
+test("drafts_unchanged_image_over_16_mib_gets_no_preview", async () => {
+  const c = codec({ dims: { w: 10, h: 10 } });
+  const { d, u } = drafts(c);
+  const big = new ArrayBuffer(16 * MiB + 1);
+  new Uint8Array(big).set(new Uint8Array(GIF_IN()));
+  const at16 = new ArrayBuffer(16 * MiB);
+  new Uint8Array(at16).set(new Uint8Array(GIF_IN()));
+  await d.add("aci:1", [file("big.gif", big), file("ok.gif", at16)]);
+  const [x, y] = d.list("aci:1");
+  assert.deepEqual([x.kind.kind, x.state, x.url, x.w, x.h], ["unchanged", "ready", null, 0, 0]);
+  assert.equal(c.calls.decode.length, 1, "the large one is not decoded");
+  assert.equal(y.url, u.made[0].url, "16 MiB exactly still gets a preview");
+  assert.equal(u.made.length, 1);
+  assert.equal(C.PREVIEW_MAX_BYTES, 16 * MiB);
+});
+
+test("drafts_refusal_of_a_dropped_draft_returns_null_and_wipes", async () => {
+  const P = await import("../build/protocol.js");
+  const d = new C.Drafts(codec(), urls(), () => {}, () => 2 * P.MAX_SEND_ATTACHMENT_BYTES - 10);
+  const g = gate();
+  const b = new Uint8Array(20).fill(5).buffer;
+  const f = { name: "l.zip", size: 4, async read() { await g.promise; return b; } };
+  const pending = d.add("aci:1", [f]);
+  await new Promise((r) => setImmediate(r));
+  d.clear("aci:1");
+  g.open();
+  assert.equal(await pending, null, "a draft already dropped reports nothing");
+  assert.ok(allZero(b), "its bytes are zero-filled");
+});
+
+test("drafts_empty_read_of_a_dropped_draft_returns_null", async () => {
+  const { d } = drafts();
+  const g = gate();
+  const f = { name: "e.zip", size: 4, async read() { await g.promise; return new ArrayBuffer(0); } };
+  const pending = d.add("aci:1", [f]);
+  await new Promise((r) => setImmediate(r));
+  d.clear("aci:1");
+  g.open();
+  assert.equal(await pending, null);
+});

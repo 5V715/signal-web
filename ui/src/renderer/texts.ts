@@ -45,6 +45,8 @@ export const DRAFT_TEXT = Object.freeze({
   empty: "This file is empty.",
   unreadable: "This file can't be read.",
   captionTooLong: "Caption too long.",
+  /** The renderer's memory budget for drafts and queued sends is used up. */
+  overBudget: "Send or remove some files first.",
   unchanged: "Sent unchanged. Files can contain hidden details, like location.",
   /** C2: a still image the browser cannot decode is blocked, never sent unchanged. */
   blocked: "This photo format can't be cleaned. Save it as JPEG and try again.",

@@ -236,6 +236,14 @@ export class SendQueue {
     return { messageId: r.messageId, sent: r.sent, total: r.total, label: r.item.out.label, size: r.item.out.size };
   }
 
+  /** Bytes the queue holds in this renderer: unposted items, the running send's copy and kept retry copies. */
+  heldBytes(): number {
+    let n = held(this.run?.copy ?? null);
+    for (const i of this.queue) n += held(i.out.bytes);
+    for (const k of this.kept.values()) n += held(k.item.out.bytes);
+    return n;
+  }
+
   /** Items of `convId` waiting to be sent (not the running one). */
   waiting(convId: string): number {
     return this.queue.filter((i) => i.convId === convId).length;
@@ -307,6 +315,21 @@ export class SendQueue {
 /** At most this many drafts at a time (R4). */
 export const MAX_DRAFTS = 10;
 
+/**
+ * Most bytes the renderer holds for sending, across all conversations: draft bytes, photo
+ * originals, preview blobs, files not yet read (their declared size) and the send queue's
+ * unposted items and retry copies. A batch that would pass it is refused.
+ */
+export const DRAFT_BUDGET_BYTES = 2 * MAX_SEND_ATTACHMENT_BYTES;
+
+/** Unchanged images up to this size get a preview (a second copy, as a Blob); larger ones show name and size. */
+export const PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+
+/** The byte length of `b` (0 for null or a detached buffer). */
+function held(b: ArrayBuffer | null): number {
+  try { return b === null ? 0 : b.byteLength; } catch { return 0; }
+}
+
 /** A file to add: its name and size (as the browser reports them) and its bytes on demand. */
 export interface DraftFile {
   name: string;
@@ -343,6 +366,10 @@ interface DraftEntry {
   original: ArrayBuffer | null;
   /** Bumped by setQuality: a cleaning run whose generation is stale throws its result away. */
   gen: number;
+  /** The declared size while the file is not read yet (counts toward the budget), then 0. */
+  reserved: number;
+  /** Size of the preview Blob behind `draft.url` (0 when none). */
+  previewBytes: number;
 }
 
 /** The image type of an unchanged image's preview blob, from its magic bytes. */
@@ -377,23 +404,36 @@ export class Drafts {
   private readonly codec: Codec;
   private readonly urls: DraftUrls;
   private readonly onChange: (convId: string) => void;
+  private readonly queued: () => number;
   /** In order of adding, across conversations. */
   private entries: DraftEntry[] = [];
   private nextId = 1;
   /** Files are read and cleaned one at a time (memory), in the order they were added. */
   private work: Promise<void> = Promise.resolve();
 
-  /** `onChange(convId)`: a draft of `convId` changed after an await (cleaned, blocked, dropped). */
-  constructor(codec: Codec, urls: DraftUrls, onChange: (convId: string) => void = () => {}) {
+  /**
+   * `onChange(convId)`: a draft of `convId` changed after an await (cleaned, blocked, dropped).
+   * `queued()`: bytes the send queue holds (SendQueue.heldBytes), counted toward the budget.
+   */
+  constructor(codec: Codec, urls: DraftUrls, onChange: (convId: string) => void = () => {}, queued: () => number = () => 0) {
     this.codec = codec;
     this.urls = urls;
     this.onChange = onChange;
+    this.queued = queued;
+  }
+
+  /** Bytes held for sending now: every draft's, plus the queue's (see DRAFT_BUDGET_BYTES). */
+  private heldBytes(): number {
+    let n = this.queued();
+    for (const e of this.entries) n += e.reserved + held(e.draft.bytes) + held(e.original) + e.previewBytes;
+    return n;
   }
 
   /**
    * Add `files` to `convId` as drafts. The whole batch is refused (nothing read) when it
    * would make more than MAX_DRAFTS (R4), when a file is over MAX_SEND_ATTACHMENT_BYTES, or
-   * when one is empty (R7), checked in that order. Resolves once every file of the batch is
+   * when one is empty (R7), or when it would take the held bytes past DRAFT_BUDGET_BYTES,
+   * checked in that order. Resolves once every file of the batch is
    * read and cleaned, to the refusal text or null. A file whose bytes turn out empty, too
    * large or unreadable is dropped (zero-filled) and its text returned.
    */
@@ -402,8 +442,10 @@ export class Drafts {
     if (files.some((f) => !(f.size <= MAX_SEND_ATTACHMENT_BYTES))) return DRAFT_TEXT.tooLarge;
     if (files.some((f) => !(f.size > 0))) return DRAFT_TEXT.empty;
     if (files.length === 0) return null;
+    const total = files.reduce((n, f) => n + f.size, 0);
+    if (this.heldBytes() + total > DRAFT_BUDGET_BYTES) return DRAFT_TEXT.overBudget;
     const batch = files.map((f): [DraftEntry, DraftFile] => [{
-      convId, original: null, gen: 0,
+      convId, original: null, gen: 0, reserved: f.size, previewBytes: 0,
       draft: {
         id: this.nextId++, name: String(f.name), size: f.size, kind: { kind: "file" }, quality: "standard",
         bytes: null, url: null, w: 0, h: 0, state: "cleaning",
@@ -511,11 +553,15 @@ export class Drafts {
       bytes = await f.read();
     } catch {
       return this.refuse(e, null, DRAFT_TEXT.unreadable);
+    } finally {
+      e.reserved = 0;
     }
     if (!(bytes instanceof ArrayBuffer)) return this.refuse(e, null, DRAFT_TEXT.unreadable);
     if (bytes.byteLength === 0) return this.refuse(e, bytes, DRAFT_TEXT.empty);
     if (bytes.byteLength > MAX_SEND_ATTACHMENT_BYTES) return this.refuse(e, bytes, DRAFT_TEXT.tooLarge);
     if (!isSendBuffer(bytes)) return this.refuse(e, bytes, DRAFT_TEXT.unreadable);
+    // Again with the real length (the declared size may differ).
+    if (this.heldBytes() + bytes.byteLength > DRAFT_BUDGET_BYTES) return this.refuse(e, bytes, DRAFT_TEXT.overBudget);
     if (!this.live(e)) {
       wipe(bytes);
       return null;
@@ -530,7 +576,7 @@ export class Drafts {
       return null;
     }
     d.bytes = bytes;
-    if (kind.kind === "unchanged" && kind.image) await this.preview(e, bytes);
+    if (kind.kind === "unchanged" && kind.image && bytes.byteLength <= PREVIEW_MAX_BYTES) await this.preview(e, bytes);
     if (this.live(e)) {
       d.state = "ready";
       this.onChange(e.convId);
@@ -538,12 +584,12 @@ export class Drafts {
     return null;
   }
 
-  private refuse(e: DraftEntry, bytes: ArrayBuffer | null, text: string): string {
+  /** Drop draft `e` for `text`, its bytes zero-filled. A draft already dropped reports nothing (null). */
+  private refuse(e: DraftEntry, bytes: ArrayBuffer | null, text: string): string | null {
     wipe(bytes);
-    if (this.live(e)) {
-      this.entries = this.entries.filter((x) => x !== e);
-      this.onChange(e.convId);
-    }
+    if (!this.live(e)) return null;
+    this.entries = this.entries.filter((x) => x !== e);
+    this.onChange(e.convId);
     return text;
   }
 
@@ -567,6 +613,7 @@ export class Drafts {
       d.w = dimension(r.w);
       d.h = dimension(r.h);
       d.url = this.urls.create(new Blob([r.bytes], { type: alpha ? "image/png" : "image/jpeg" }));
+      e.previewBytes = r.bytes.byteLength;
       d.state = "ready";
     }
     this.onChange(e.convId);
@@ -593,6 +640,7 @@ export class Drafts {
       d.w = dimension(img.w);
       d.h = dimension(img.h);
       d.url = this.urls.create(new Blob([bytes], { type: unchangedType(new Uint8Array(bytes, 0, Math.min(4, bytes.byteLength))) }));
+      e.previewBytes = bytes.byteLength;
     } finally {
       try { img.close(); } catch { /* best effort */ }
     }
@@ -602,6 +650,7 @@ export class Drafts {
     const d = e.draft;
     if (d.url !== null) this.urls.revoke(d.url);
     d.url = null;
+    e.previewBytes = 0;
     if (d.kind.kind === "photo") {
       // A photo's output is re-made from the original; others' bytes are the original.
       wipe(d.bytes);
@@ -613,6 +662,7 @@ export class Drafts {
     const d = e.draft;
     if (d.url !== null) this.urls.revoke(d.url);
     d.url = null;
+    e.previewBytes = 0;
     wipe(d.bytes);
     d.bytes = null;
     wipe(e.original);
