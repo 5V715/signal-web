@@ -68,5 +68,7 @@ export const DRAFT_TEXT = Object.freeze({
   /** Send pressed when only drafts that can't be sent are left (the typed text stays). */
   removeBlocked: "Remove the files that can't be sent first.",
   photo: "Photo",
+  /** A failed message's unnamed image that is not a JPEG (GIF, WebP, PNG; sent unchanged, mostly). */
+  image: "Image",
   file: "File",
 });

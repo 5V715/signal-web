@@ -3061,3 +3061,16 @@ test("renderer_drafts_budget_counts_the_queues_held_bytes", async () => {
   assert.equal(idle.status(), "");
   assert.equal(idle.drafts(), 1);
 });
+
+test("failed_controls_label_unchanged_images_image_and_photos_photo", () => {
+  const r = sendChat();
+  const img = (id, ts, contentType) => failedMsg({ id, ts, attachments: [{ ...sentAtt, fileName: null, contentType }] });
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [
+    img("me.1", 1, "image/jpeg"), img("me.2", 2, "image/gif"), img("me.3", 3, "image/webp"), img("me.4", 4, "image/png"),
+    failedMsg({ id: "me.5", ts: 5 }),
+  ] });
+  const labels = elements(r.document.body).filter((e) => e.tagName === "BUTTON" && e.textContent === "Remove")
+    .map((e) => e.getAttribute("aria-label"));
+  assert.deepEqual(labels, ["Remove failed message Photo", "Remove failed message Image", "Remove failed message Image",
+    "Remove failed message Image", "Remove failed message a.pdf"]);
+});

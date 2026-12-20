@@ -1584,6 +1584,18 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     return node;
   }
 
+  /**
+   * The name a failed message's controls use: its file name, else "Photo" for a JPEG (what a
+   * cleaned photo mostly is) and "Image" for any other image type (an unchanged GIF/WebP/PNG;
+   * a cleaned photo with transparency is a PNG too and reads "Image": cosmetic only).
+   */
+  function failedLabel(m: Message): string {
+    const a = m.attachments[0];
+    if (a?.fileName) return a.fileName;
+    const type = a?.contentType ?? "";
+    return type.startsWith("image/") && type !== "image/jpeg" ? DRAFT_TEXT.image : DRAFT_TEXT.photo;
+  }
+
   /** "Cancel waiting files": this chat's waiting files go, zero-filled; the running send stays. */
   function cancelWaiting(convId: string): void {
     if (queue.dropWaiting(convId) > 0 && convId === st.current) refreshMessages(false);
@@ -1599,7 +1611,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       mode,
       error: err === null ? "" : sendErrorText(err),
       removing: st.removing.has(id),
-      label: m.attachments[0]?.fileName ?? "Photo",
+      label: failedLabel(m),
       retry: () => {
         if (st.current !== convId || !st.msgs.has(id)) return;
         if (queue.retry(convId, id)) refreshMessages(false);
