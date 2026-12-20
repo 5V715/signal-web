@@ -874,13 +874,14 @@ paths under `src/main/java/org/signal/storageservice/`; Android `ProfileApi.kt` 
 ## 3. Edits and delete for everyone
 
 Checked 2026-12-20 against the local Desktop checkout `/home/claude/ref/Signal-Desktop`
-(`package.json` version `8.42.0-alpha.1`; no git metadata, so no commit hash). It is a
-partial checkout: `ts/messageModifiers/Edits.preload.ts` and `Deletes.preload.ts` (where
-early-arriving edits and deletes are held) and `ts/messages/` (`sources`, the data-message
-handler) are **not** present. Paths below are relative to `ts/` in that checkout.
-The local Android checkout (`/home/claude/ref/Signal-Android`, `a564221`) holds only
-`app/` and `lib/network` pieces with no edit or remote-delete handling, so it gave no
-cross-check. Line numbers are as in these files.
+(`package.json` version `8.42.0-alpha.1`; the missing `ts/messageModifiers/` and
+`ts/messages/` files were added from Signal-Desktop commit `2ad75a9`, including
+`Edits.preload.ts`, `Deletes.preload.ts`, `handleDataMessage.preload.ts`). Paths below are
+relative to `ts/`. The listener that calls `Edits.onEdit` / `Deletes.onDelete` (the
+envelope handlers, `ts/background`) is still not in the checkout; what it passes in is
+read from the types (`EditAttributesType`, `DeleteAttributesType`). The local Android
+checkout (`/home/claude/ref/Signal-Android`, `a564221`) holds no edit or remote-delete
+code, so it gave no cross-check. Line numbers are as in these files.
 
 Wire shapes (`protos/SignalService.proto`): `EditMessage { targetSentTimestamp = 1;
 dataMessage = 2 }` (L1024-1027); `DataMessage.Delete { targetSentTimestamp = 1 }`
@@ -912,8 +913,8 @@ scope here. Neither carries an author: the author is the envelope sender.
   entries, i.e. 10 earlier versions besides the current one.
 - **Receive side: CONFIRMED absent.** `handleEditMessage` never checks the count; it
   only has `RECURSION_LIMIT = 15` for re-applying pending edits (L40, L54-57).
-- **DIFFERS (deliberate, Global Constraints "all lists bounded").** signal-web bounds
-  revisions on receive too: `MAX_REVISIONS = 10` earlier versions (oldest first, current
+- **DIFFERS (deliberate, controller ruling 2026-12-20: the vault needs a bound).**
+  signal-web bounds revisions on receive too: `MAX_REVISIONS = 10` earlier versions (oldest first, current
   version not included). An edit that would need an 11th revision is **ignored**, nothing
   written. Peers that follow Desktop's send limit never exceed it.
 - A second edit carrying a `sent` timestamp already in the history (the original's or an
@@ -944,14 +945,31 @@ scope here. Neither carries an author: the author is the envelope sender.
   (`util/deleteForEveryone.preload.ts` L47-51). Group admins may delete others'
   messages via `AdminDelete` only: out of scope, so a plain `Delete` from a non-author
   is ignored.
-- **Edit, CONFIRMED (partly INFERRED).** `handleEditMessage` itself checks the sender
-  ACI is an ACI (not PNI; L66-73, `MessageReceiver` L2456-2460) and that the edit is in
-  the target's conversation (L61-64). It does **not** compare sender to author in this
-  file; the target is looked up by sent timestamp **and author** in
-  `Edits.preload.ts` (not in the checkout: INFERRED, since Desktop's `canEditMessage`
-  allows only own outgoing messages, and an edit from a non-author would otherwise let
-  anyone rewrite messages). signal-web requires: edit sender ACI == target author ACI
-  (our ACI for our own messages, which only arrive as sync transcripts), else ignored.
+- **Edit, CONFIRMED.** The sender's author id must equal the target's author id: both
+  the early-edit match (`messageModifiers/Edits.preload.ts` L60-66: `item.fromId ===
+  getAuthorId(messageAttributes)`) and the live lookup (L130-135, "Verify authorship":
+  `edit.fromId === getAuthorId(m)`) require it, and the edit must be in the target's
+  conversation (`edit.conversationId === m.conversationId`, L60-66 and L131-135);
+  `handleEditMessage` re-checks the conversation (`util/handleEditMessage.preload.ts`
+  L61-64) and that the sender is an ACI (L66-73). `getAuthorId` is our own conversation
+  for outgoing messages (`messages/sources.dom.ts` L48-67). signal-web: edit sender ACI ==
+  target author ACI (our ACI for our own messages, which arrive as sync transcripts), same
+  conversation, else ignored with nothing written. A non-author edit is never applied;
+  Desktop leaves such an edit in its map unmatched.
+- **Delete, lookup (CONFIRMED).** `Deletes` matches the target by author
+  (`targetConversationId` is compared with `getAuthorId(message)`,
+  `messageModifiers/Deletes.preload.ts` L41-46, L87-91) and sent timestamp, and skips
+  already-deleted targets (L89). The delete's conversation is not compared there. signal-web
+  is stricter (Global Constraints): the delete must arrive in the target's own conversation.
+- **Target timestamp (CONFIRMED).** A delete matches the message's `sent_at` **or any
+  timestamp in its edit history** (`util/getMessageSentTimestampSet.std.ts` L6-17, used at
+  `Deletes.preload.ts` L38, L44). An edit's `targetSentTimestamp` is compared with the
+  message's *newest* version timestamp, `editMessageTimestamp ?? sent_at`
+  (`Edits.preload.ts` L49, L62; `util/getMessageSentTimestamp.std.ts` L24-26), and the
+  sender targets the version before the one it sends (`util/editHelpers.std.ts` L518-553;
+  `util/sendEditedMessage.preload.ts` L102-107 passes the newest). So a chained edit names the
+  previous version's timestamp, not the original's: the receiver resolves the target by
+  the original's `ts`, any revision's `ts`, or `edited_at`.
 - Both: the edit or delete must be in the **target's own conversation**; for the delete
   this follows from the lookup by conversation, for the edit see L61-64.
 - Refused edit targets: story, deleted for everyone, view-once, contact share, voice
@@ -960,24 +978,43 @@ scope here. Neither carries an author: the author is the envelope sender.
 
 ### 3.5 Early-arriving edits and deletes
 
-- **UNVERIFIED (files missing).** Desktop keeps pending edits and deletes in the
-  in-memory modules `Edits` and `Deletes` (imported at
-  `util/modifyTargetMessage.preload.ts` L10-12) and replays them when the target message
-  arrives: deletes by `Deletes.forMessage(message)` then `receiveDeleteForEveryone`
-  with full validation (L350-360), edits by `Edits.forMessage(message)` after the
-  message is saved, queued per conversation (L368-379). That they are held in memory
-  and applied on arrival is **CONFIRMED** by those call sites. How long they are held,
-  how many, and whether they are persisted could not be read.
-- **Assumed for signal-web (UNVERIFIED):** hold edits and deletes **in memory only**,
-  never persisted outside the vault, cleared on lock; at most **128 pending of each
-  kind** (oldest dropped first); a pending item older than **48 h** (the receive window
-  of 3.1/3.3) is dropped, as it could not pass validation anyway. All the 3.1-3.4
-  checks run when the target arrives, not when the modifier was received. Duplicates
-  (same author, target and, for edits, edit timestamp) are held once.
-- **Order on arrival: CONFIRMED.** Deletes are applied before edits (L350-379), and an
-  edit of a deleted message is dropped (`util/handleEditMessage.preload.ts` L81-84).
-  After an edit is applied, pending edits for the new version are applied too
-  (L338-349, bounded by `RECURSION_LIMIT`).
+All CONFIRMED from `messageModifiers/Edits.preload.ts` and `Deletes.preload.ts`.
+
+- **Held in memory.** A module-level `Map` per kind, keyed by `envelopeId`
+  (`Edits.preload.ts` L30, L95; `Deletes.preload.ts` L28, L60). Nothing is written to the
+  database by these modules. **But** each entry carries `removeFromMessageReceiverCache`
+  (`Edits` L27, L33-35; `Deletes` L25, L30-32): the envelope stays in Desktop's persisted
+  receiver cache until the modifier is applied or dropped, so Desktop re-processes it after a
+  restart. signal-web must not persist outside the vault: **DIFFERS**: a held modifier is
+  lost on lock or reload (the early edit or delete is then lost).
+- **No count limit, no age limit.** Neither map is capped or pruned by time (no timer, no
+  size check in either file). An entry leaves the map only when (a) a message arrives
+  that matches (`forMessage` removes it, `Edits` L68-75, `Deletes` L48-56), (b) it is
+  applied after a lookup finds the target (`Edits` L148, `Deletes` L104; the target's
+  validation failing inside `handleEditMessage`/`receiveDeleteForEveryone` still removes
+  it, since they return normally), (c) an error (`Edits` L152, `Deletes` L108). With no
+  matching message it stays until the app restarts. **signal-web DIFFERS (deliberate,
+  all-bounded rule):** at most **128 held per kind**, oldest dropped first; an entry older
+  than **48 h** (the receive window of 3.1/3.3, after which validation would reject it)
+  is dropped; a duplicate (same author, target timestamp and, for edits, edit timestamp)
+  is held once; everything is cleared on lock.
+- **Keyed/matched by:** edits by target timestamp (the target's newest version), conversation
+  id and sender == author (`Edits` L60-66); deletes by author and sent timestamp or any
+  edit-history timestamp (`Deletes` L38-46).
+- **Validation is at apply time, not hold time.** The edit's 48 h window and checks run in
+  `handleEditMessage` when the target is found (L102-111); the delete's author and window
+  in `receiveDeleteForEveryone` -> `canReceiveDeleteForEveryone`
+  (`util/deleteForEveryone.preload.ts` L58-76).
+- **Order on arrival.** `modifyTargetMessage` runs twice for a new message: before save
+  (`isFirstRun: true`, `messages/handleDataMessage.preload.ts` L824-830) and after save
+  (`isFirstRun: false`, `messages/saveAndNotify.preload.ts` L40-48). Deletes are applied
+  first (`util/modifyTargetMessage.preload.ts` L350-360); a delete that applies there makes
+  the message `Deleted` and the rest is skipped; edits only run in the second run, after the
+  save (L368-379). An edit of a deleted message is dropped
+  (`util/handleEditMessage.preload.ts` L81-84). After an edit is applied, held edits for
+  the new version are applied too (L338-349, `RECURSION_LIMIT = 15`, L40).
+- Desktop also postpones edits while its attachment download queue is busy
+  (`Edits.preload.ts` L52-58, L99-105): not applicable.
 
 ### 3.6 What an edit changes, and expiry
 
@@ -1025,14 +1062,15 @@ scope here. Neither carries an author: the author is the envelope sender.
 | Edit count | send: 10 edits; receive: none in Desktop; signal-web `MAX_REVISIONS` = 10, extra edit ignored | CONFIRMED / DIFFERS |
 | Delete window, receive | 48 h (24 h + 24 h grace) | CONFIRMED |
 | Delete window, send | 24 h | CONFIRMED |
-| Edit author | sender == target author, same conversation | INFERRED |
+| Edit author | sender == target author, same conversation | CONFIRMED |
 | Delete author | sender == target author, else ignored | CONFIRMED |
-| Early edit/delete | held in memory, replayed on arrival, deletes before edits | CONFIRMED |
-| Hold limits | 128 per kind, 48 h, memory only, cleared on lock | UNVERIFIED (assumed) |
+| Early edit/delete | held in memory by envelope id, no count or age limit, replayed when the target arrives (validated then), deletes before edits | CONFIRMED |
+| Hold limits in signal-web | 128 per kind, 48 h, memory only, cleared on lock, dup held once | DIFFERS (deliberate) |
+| Edit target timestamp | newest version's ts (chained edits), resolved via original ts / revisions / edited_at; delete: original or any version ts | CONFIRMED |
 | Expiry on edit | unchanged | CONFIRMED |
 | Edit of deleted | ignored | CONFIRMED |
 | Duplicate edit timestamp | ignored | CONFIRMED |
-| Sync delete of own outgoing | allowed (deleter = author = us) | CONFIRMED |
+| Sync delete of own outgoing | allowed (deleter = author = us) | CONFIRMED by the rules (the sent-transcript dispatch is not in the checkout) |
 
 ---
 
