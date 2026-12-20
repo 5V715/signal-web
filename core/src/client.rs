@@ -2989,9 +2989,9 @@ where
     /// network.
     ///
     /// Holds the message's retry guard (see
-    /// [`crate::send::attachment::RetryGuard`]) through the commit, then
-    /// the keep lock and the receiver's persist lock (as the sweep), and
-    /// checks under them. Refusals change
+    /// [`crate::send::attachment::RetryGuard`]) through the commit, the
+    /// keep lock through the commit (as the sweep) and the receiver's
+    /// persist lock for the writes, and checks under them. Refusals change
     /// nothing: [`ERR_NOT_REMOVABLE`] (missing, a bad conversation id,
     /// incoming, or not `Failed`) and [`ERR_UPLOAD_IN_PROGRESS`], which
     /// also means "a retry is running" (an upload of that conversation
@@ -3023,8 +3023,8 @@ where
             .sender
             .retry_guard(&conv, msg_id)
             .ok_or_else(|| perr(ERR_UPLOAD_IN_PROGRESS))?;
+        let keeping = inner.keep_lock.lock().await;
         let (message, conversation, chunks) = {
-            let _keeping = inner.keep_lock.lock().await;
             let _p = session.receiver.persist_lock().lock().await;
             if session.receiver.is_wiped() || !current() {
                 return Err(locked());
@@ -3067,6 +3067,7 @@ where
                 }
             })
             .await?;
+        drop(keeping);
         inner.open_cache.borrow_mut().remove_message(&message.id);
         let removed = Event::MessageRemoved {
             conv_id: message.conv_id.clone(),

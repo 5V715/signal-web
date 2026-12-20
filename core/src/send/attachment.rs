@@ -450,6 +450,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             if r.not_delivered.is_empty() {
                 return Err(perr("nothing to retry").into());
             }
+            // C3 on the stored state now, so that a refusal comes before
+            // `started`; `retry_group` checks it again after its refresh.
             self.group_precheck(&conv).await?;
             (up.started)(&r.id);
             let g = self.retry_group(&conv, &r.id, (up.now_ms)()).await?;
