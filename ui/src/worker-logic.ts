@@ -39,6 +39,12 @@ export interface CoreClient {
     onStarted: (messageId: string) => void): Promise<string>;
   /** Cancel the running upload of `convId`'s attachment send (it rejects with "cancelled"). */
   cancelAttachmentSend(convId: string): void;
+  /**
+   * Remove the outgoing failed message `messageId` of `convId`. Rejects with exactly one of
+   * "not removable", "upload in progress" (an upload of `convId`, or a retry of that message,
+   * runs), "locked" or "remove failed".
+   */
+  removeFailedMessage(convId: string, messageId: string): Promise<void>;
   lock(): Promise<void>;
   /** The user saw the same code on the phone; rejects before the code was shown. */
   confirmSas(): Promise<void>;
@@ -148,7 +154,23 @@ const NOTE_NOT_SAVED = "the failed message could not be saved";
 const SEND_FAILURE_TEXTS: readonly string[] = [
   "nothing to retry", "message body too long", "empty message", "bad conversation id",
   "group state unavailable", "unknown group", "identity changed", "recipient not found",
+  // Another retry of the message, or its removal, runs (retryGroupSend).
+  "retry in progress",
 ];
+
+/** A failed message could not be removed (any refusal but a busy one). */
+export const REMOVE_REFUSED_TEXT = "This message can't be removed.";
+/** A failed message could not be removed because an upload of its chat, or a retry of it, runs. */
+export const REMOVE_BUSY_TEXT = "This message is busy. Try again in a moment.";
+
+/**
+ * Core rejection of removeFailedMessage -> fixed text: REMOVE_BUSY_TEXT for exactly
+ * "upload in progress", REMOVE_REFUSED_TEXT for anything else. Nothing of the core's text
+ * crosses.
+ */
+export function removeFailedText(e: unknown): string {
+  return e instanceof Error && e.message === "upload in progress" ? REMOVE_BUSY_TEXT : REMOVE_REFUSED_TEXT;
+}
 
 /**
  * Core rejection of sendText / retryGroupSend (not a C3 refusal) -> a fixed text: one of
@@ -802,12 +824,20 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           progressAt.set(convId, now);
           post({ t: "attachmentProgress", convId, sent, total });
         };
+        // The stored message's id, once per send (before its first progress).
+        let started = false;
+        const onStarted = (messageId: unknown): void => {
+          if (gen !== generation || started || typeof messageId !== "string" || messageId.length < 1 ||
+            messageId.length > LIMITS.id) return;
+          started = true;
+          post({ t: "attachmentSendStarted", convId, messageId });
+        };
         let out: { message?: unknown; persistError?: unknown } | null;
         try {
           let pending: Promise<string>;
           try {
             pending = c.sendAttachment(convId, new Uint8Array(bytes), cmd.fileName, cmd.width, cmd.height,
-              cmd.caption, cmd.retryOf, onProgress, () => {});
+              cmd.caption, cmd.retryOf, onProgress, onStarted);
           } finally {
             wipe();
           }
@@ -836,6 +866,18 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           c.cancelAttachmentSend(cmd.convId);
         } catch {
           // Nothing ran: nothing to cancel.
+        }
+        return;
+      }
+      case "removeFailedMessage": {
+        const c = client;
+        if (!c) return; // locked: the screen changes, nothing to remove
+        const gen = generation;
+        try {
+          // Success: "messageRemoved" and "conversationUpdated" come from the core.
+          await c.removeFailedMessage(cmd.convId, cmd.messageId);
+        } catch (e) {
+          if (gen === generation) post({ t: "error", where: "send", code: "failed", message: removeFailedText(e) });
         }
         return;
       }

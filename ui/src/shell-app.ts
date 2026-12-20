@@ -8,14 +8,15 @@
 // provides the browser implementation.
 
 import {
-  HISTORY_DAYS_DEFAULT, RESET_CONFIRM, parseRendererAction, parseWorkerEvent,
+  HISTORY_DAYS_DEFAULT, RESET_CONFIRM, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
   type BuildRefusal, type Notice, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
 
 export interface WorkerPort {
-  post(cmd: ShellCommand): void;
+  /** `transfer`: buffers to move, not copy (a file to send). */
+  post(cmd: ShellCommand, transfer?: Transferable[]): void;
   terminate(): void;
 }
 
@@ -81,6 +82,15 @@ export const MAX_FILE_NAME = 120;
 /** Zero shell-owned attachment bytes that are no longer needed. */
 function wipe(b: ArrayBuffer): void {
   new Uint8Array(b).fill(0);
+}
+
+/** Zero a file the renderer sent that is not forwarded (a detached buffer holds nothing). */
+function wipeSend(b: ArrayBuffer): void {
+  try {
+    wipe(b);
+  } catch {
+    // Detached: its bytes are gone already.
+  }
 }
 
 const UNSAFE_NAME = /[/\\:*?"<>|\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
@@ -603,13 +613,54 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         stopPending = true;
         toWorker({ t: a.t });
         return;
+      case "sendAttachment":
+        forwardSend(a);
+        return;
+      case "cancelAttachmentSend":
+        // Any known conversation: the send queue survives a chat switch.
+        if (screen === "chats" && known.has(a.convId)) toWorker({ t: a.t, convId: a.convId });
+        return;
+      case "removeFailedMessage":
+        // Only a shown message of the open conversation (the core checks it is a failed own one).
+        if (screen !== "chats" || a.convId !== openConv || !shownMsgs.has(a.messageId)) return;
+        toWorker({ t: a.t, convId: a.convId, messageId: a.messageId });
+        return;
+    }
+  }
+
+  /**
+   * Forward a file to send to the worker, moving its buffer (no copy stays here), on the
+   * chats screen and for a known conversation only (any of them: the send queue survives a
+   * chat switch; the core checks C3 and runs one upload per conversation). Anything else
+   * is zero-filled and dropped.
+   */
+  function forwardSend(a: Extract<RendererAction, { t: "sendAttachment" }>): void {
+    const bytes = a.bytes;
+    const w = worker;
+    if (screen !== "chats" || !known.has(a.convId) || !w) {
+      wipeSend(bytes);
+      return;
+    }
+    const cmd: ShellCommand = {
+      t: "sendAttachment", convId: a.convId, bytes, fileName: a.fileName, width: a.width, height: a.height,
+      caption: a.caption, retryOf: a.retryOf,
+    };
+    try {
+      w.post(cmd, [bytes]);
+    } catch {
+      wipeSend(bytes); // not moved (a refused transfer): its plaintext does not stay here
     }
   }
 
   function onRendererData(data: unknown): void {
-    if (stopped) return;
-    const a = parseRendererAction(data);
-    if (a) onAction(a);
+    const a = stopped ? null : parseRendererAction(data);
+    if (a) {
+      onAction(a);
+      return;
+    }
+    // A refused (or late) file send: its plaintext does not stay here.
+    const refused = rejectedSendBuffer(data);
+    if (refused) wipeSend(refused);
   }
 
   function showState(state: CoreState): void {
@@ -698,10 +749,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         retrying.delete(e.messageId);
         renderer?.post(e);
         return;
+      case "attachmentSendStarted":
       case "attachmentProgress":
       case "attachmentSendDone":
       case "attachmentSendFailed":
-        // No renderer path for attachment sends yet: dropped.
+        // Ids, numbers and fixed codes only; for any known conversation (open or not).
+        if (known.has(e.convId)) renderer?.post(e);
         return;
       case "pairOffer":
         if (screen === "pair") renderer?.post(e);

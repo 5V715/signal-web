@@ -189,7 +189,8 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   banner.hidden = true;
   doc.body.insertBefore(banner, root);
 
-  const send = (a: RendererAction): void => { port?.postMessage(a); };
+  // `transfer`: buffers to move to the shell, not copy (a file to send).
+  const send = (a: RendererAction, transfer?: Transferable[]): void => { port?.postMessage(a, transfer ?? []); };
   const openLink = (url: string): void => send({ t: "openLink", url });
 
   // Live elements of the current screen (null when not shown).

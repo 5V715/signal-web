@@ -773,7 +773,7 @@ test("error_updates_are_strict_and_refusals_only_for_sends", () => {
   }
 });
 
-// ---- Attachment sends (worker side; the renderer has no path to them yet) ----
+// ---- Attachment sends ----
 
 const sendAtt = (over = {}) => ({
   t: "sendAttachment", convId: "aci:1", bytes: new ArrayBuffer(8), fileName: "a.pdf", width: 0, height: 0,
@@ -844,12 +844,105 @@ test("cancel_attachment_send_command_is_strict", () => {
   assert.equal(parseShellCommand({ t: "cancelAttachment", convId: "c" }), null);
 });
 
-test("renderer_cannot_send_or_cancel_attachment_sends_yet", () => {
-  assert.equal(parseRendererAction(sendAtt()), null);
-  assert.equal(parseRendererAction({ t: "cancelAttachmentSend", convId: "c" }), null);
+test("renderer_send_attachment_action_is_strict", async () => {
+  const { MAX_SEND_ATTACHMENT_BYTES } = await import("../build/protocol.js");
+  const ok = sendAtt({ caption: "hi", retryOf: "me.5", width: 640, height: 480 });
+  const p = parseRendererAction(ok);
+  assert.deepEqual(Object.keys(p).sort(), ["bytes", "caption", "convId", "fileName", "height", "retryOf", "t", "width"]);
+  assert.equal(p.bytes, ok.bytes, "the same buffer (transferred, never copied)");
+  assert.deepEqual({ ...p, bytes: null }, { ...ok, bytes: null });
+  for (const good of [
+    sendAtt({ fileName: null }), sendAtt({ fileName: "x".repeat(255) }), sendAtt({ caption: "x".repeat(LIMITS.sendText) }),
+    sendAtt({ bytes: new ArrayBuffer(1) }), sendAtt({ bytes: new ArrayBuffer(MAX_SEND_ATTACHMENT_BYTES) }),
+    sendAtt({ width: 65535, height: 65535 }),
+  ]) assert.ok(parseRendererAction(good), JSON.stringify({ ...good, bytes: good.bytes.byteLength }));
+  const getterBytes = sendAtt();
+  Object.defineProperty(getterBytes, "bytes", { get: () => new ArrayBuffer(8), enumerable: true });
+  const inherited = Object.assign(Object.create({ caption: null }), sendAtt());
+  delete inherited.caption;
+  const noKey = (k) => { const o = sendAtt(); delete o[k]; return o; };
+  for (const [why, bad] of [
+    ["typed array", sendAtt({ bytes: new Uint8Array(8) })],
+    ["DataView", sendAtt({ bytes: new DataView(new ArrayBuffer(8)) })],
+    ["SharedArrayBuffer", sendAtt({ bytes: new SharedArrayBuffer(8) })],
+    ["plain object", sendAtt({ bytes: { byteLength: 8 } })],
+    ["0 bytes", sendAtt({ bytes: new ArrayBuffer(0) })],
+    ["over the cap", sendAtt({ bytes: new ArrayBuffer(MAX_SEND_ATTACHMENT_BYTES + 1) })],
+    ["extra key", sendAtt({ contentType: "image/png" })],
+    ["getter-only bytes", getterBytes],
+    ["fractional width", sendAtt({ width: 1.5 })],
+    ["negative width", sendAtt({ width: -1 })],
+    ["width out of range", sendAtt({ width: 65536 })],
+    ["height out of range", sendAtt({ height: 65536 })],
+    ["file name over 255 UTF-8 bytes", sendAtt({ fileName: "é".repeat(128) })],
+    ["file name over 255 chars", sendAtt({ fileName: "x".repeat(256) })],
+    ["empty file name", sendAtt({ fileName: "" })],
+    ["caption over LIMITS.sendText", sendAtt({ caption: "x".repeat(LIMITS.sendText + 1) })],
+    ["empty caption", sendAtt({ caption: "" })],
+    ["empty retryOf", sendAtt({ retryOf: "" })],
+    ["retryOf too long", sendAtt({ retryOf: "x".repeat(LIMITS.id + 1) })],
+    ["no convId", sendAtt({ convId: "" })],
+    ["convId too long", sendAtt({ convId: "x".repeat(LIMITS.id + 1) })],
+    ["inherited caption", inherited],
+    ["missing retryOf", noKey("retryOf")],
+  ]) assert.equal(parseRendererAction(bad), null, why);
+  // A wholly inherited message is nothing.
+  assert.equal(parseRendererAction(Object.create(sendAtt())), null);
 });
 
-test("attachment_progress_event_is_strict_and_not_forwarded", () => {
+test("renderer_cancel_and_remove_actions_are_strict", () => {
+  assert.deepEqual(parseRendererAction({ t: "cancelAttachmentSend", convId: "c" }), { t: "cancelAttachmentSend", convId: "c" });
+  for (const bad of [{ t: "cancelAttachmentSend" }, { t: "cancelAttachmentSend", convId: "" },
+    { t: "cancelAttachmentSend", convId: "c", index: 0 }, { t: "cancelAttachmentSend", convId: 1 },
+    { t: "cancelAttachmentSend", convId: "x".repeat(LIMITS.id + 1) }, Object.create({ t: "cancelAttachmentSend", convId: "c" })]) {
+    assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+  }
+  const rm = { t: "removeFailedMessage", convId: "c", messageId: "me.5" };
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    assert.deepEqual(parse(rm), rm);
+    const getter = { t: "removeFailedMessage", convId: "c" };
+    Object.defineProperty(getter, "messageId", { get: () => "me.5", enumerable: true });
+    for (const bad of [{ ...rm, x: 1 }, { ...rm, messageId: "" }, { ...rm, convId: "" }, { t: "removeFailedMessage", convId: "c" },
+      { ...rm, messageId: 5 }, { ...rm, messageId: "x".repeat(LIMITS.id + 1) }, getter, Object.create(rm)]) {
+      assert.equal(parse(bad), null, JSON.stringify(bad));
+    }
+  }
+  // Not a worker event or a view update.
+  assert.equal(parseWorkerEvent(rm), null);
+  assert.equal(parseViewUpdate(rm), null);
+});
+
+test("attachment_send_started_event_is_strict_and_forwarded", () => {
+  const ev = { t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" };
+  assert.deepEqual(parseWorkerEvent(ev), ev);
+  assert.deepEqual(parseViewUpdate(ev), ev);
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    for (const bad of [{ ...ev, x: 1 }, { ...ev, messageId: "" }, { ...ev, convId: "" }, { t: "attachmentSendStarted", convId: "c" },
+      { ...ev, messageId: 9 }, { ...ev, messageId: "x".repeat(LIMITS.id + 1) }, Object.create(ev)]) {
+      assert.equal(parse(bad), null, JSON.stringify(bad));
+    }
+  }
+});
+
+test("send_events_reach_the_renderer_with_exactly_their_fields", async () => {
+  const { ATTACHMENT_SEND_ERRORS } = await import("../build/protocol.js");
+  const evs = [
+    { t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" },
+    { t: "attachmentProgress", convId: "aci:1", sent: 10, total: 100 },
+    { t: "attachmentSendDone", convId: "aci:1", notSaved: true },
+    ...ATTACHMENT_SEND_ERRORS.map((error) => ({ t: "attachmentSendFailed", convId: "aci:1", error, notSaved: false })),
+  ];
+  for (const ev of evs) assert.deepEqual(parseViewUpdate(ev), ev, ev.t);
+  for (const bad of [
+    { t: "attachmentSendFailed", convId: "aci:1", error: "upload: https://cdn2.signal.org/x", notSaved: false },
+    { t: "attachmentSendFailed", convId: "aci:1", error: "Network", notSaved: false },
+    { t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false, message: "x" },
+    { t: "attachmentProgress", convId: "aci:1", sent: 101, total: 100 },
+    { t: "attachmentSendDone", convId: "aci:1", notSaved: false, persistError: "disk" },
+  ]) assert.equal(parseViewUpdate(bad), null, JSON.stringify(bad));
+});
+
+test("attachment_progress_event_is_strict_and_forwarded", () => {
   const ev = { t: "attachmentProgress", convId: "aci:1", sent: 10, total: 100 };
   assert.deepEqual(parseWorkerEvent(ev), ev);
   assert.deepEqual(parseWorkerEvent({ ...ev, sent: 100 }), { ...ev, sent: 100 });
@@ -857,8 +950,8 @@ test("attachment_progress_event_is_strict_and_not_forwarded", () => {
     { ...ev, total: 100 * 1024 * 1024 + 1 }, { ...ev, convId: "" }, { t: "attachmentProgress", convId: "c", sent: 1 }]) {
     assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
   }
-  // No renderer path yet (PR 2).
-  assert.equal(parseViewUpdate(ev), null);
+  // Forwarded to the renderer with exactly these fields.
+  assert.deepEqual(parseViewUpdate(ev), ev);
 });
 
 test("message_not_kept_accepts_exactly_its_two_reasons", () => {
@@ -874,7 +967,7 @@ test("message_not_kept_accepts_exactly_its_two_reasons", () => {
   assert.equal(parseWorkerEvent(messages([{ ...msg, attachments: [att], notKept: "full" }])), null);
 });
 
-test("attachment_send_done_and_failed_events_are_strict_and_not_forwarded", async () => {
+test("attachment_send_done_and_failed_events_are_strict_and_forwarded", async () => {
   const { ATTACHMENT_SEND_ERRORS } = await import("../build/protocol.js");
   const done = { t: "attachmentSendDone", convId: "aci:1", notSaved: false };
   assert.deepEqual(parseWorkerEvent(done), done);
@@ -896,8 +989,8 @@ test("attachment_send_done_and_failed_events_are_strict_and_not_forwarded", asyn
     { t: "attachmentSendFailed", convId: "aci:1", error: "network" }, { ...failed, convId: "" }]) {
     assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
   }
-  assert.equal(parseViewUpdate(done), null);
-  assert.equal(parseViewUpdate(failed), null);
+  assert.deepEqual(parseViewUpdate(done), done);
+  assert.deepEqual(parseViewUpdate(failed), failed);
 });
 
 test("rejected_send_buffer_reads_only_own_data", async () => {

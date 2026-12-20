@@ -87,7 +87,8 @@ function spawnWorker(onEvent: (data: unknown) => void): WorkerPort {
   const w = new Worker(workerScriptUrl(), { type: "module", name: "signal-web-core" });
   w.onmessage = (e: MessageEvent) => onEvent(e.data);
   return {
-    post: (cmd: ShellCommand) => w.postMessage(cmd),
+    // `transfer` moves a file to send (no copy stays in the shell).
+    post: (cmd: ShellCommand, transfer?: Transferable[]) => w.postMessage(cmd, transfer ?? []),
     terminate: () => w.terminate(),
   };
 }

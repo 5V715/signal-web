@@ -23,7 +23,7 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: 
     acquireLock: async (onLost) => { env.lostCb = onLost; return lock; },
     checkIntegrity: async (onAlert, onRefused) => { env.alertCb = onAlert; env.refusedCb = onRefused; return integrity(); },
     spawnWorker(onEvent) {
-      const w = { sent: [], terminated: false, emit: (e) => onEvent(e), post: (c) => w.sent.push(c), terminate: () => { w.terminated = true; } };
+      const w = { sent: [], transfers: [], terminated: false, emit: (e) => onEvent(e), post: (c, transfer) => { w.sent.push(c); w.transfers.push(transfer); }, terminate: () => { w.terminated = true; } };
       env.workers.push(w);
       return w;
     },
@@ -1282,16 +1282,118 @@ test("retry_group_send_only_while_the_group_may_send", async () => {
   assert.deepEqual(w.sent.at(-1), { t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
 });
 
-test("attachment_sends_have_no_renderer_path_yet", async () => {
+const sendAct = (over = {}) => ({
+  t: "sendAttachment", convId: "c", bytes: Uint8Array.from([7, 7, 7, 7]).buffer, fileName: "a.pdf", width: 0, height: 0,
+  caption: null, retryOf: null, ...over,
+});
+
+test("renderer_send_attachment_is_forwarded_with_transfer", async () => {
   const { w, r } = await chatWithAttachments("a.png");
-  w.sent.length = 0;
-  r.act({ t: "sendAttachment", convId: "c", bytes: new ArrayBuffer(4), fileName: null, width: 0, height: 0,
-    caption: null, retryOf: null });
-  r.act({ t: "cancelAttachmentSend", convId: "c" });
+  // The open conversation and another known one (the send queue survives a chat switch).
+  for (const convId of ["c", "d"]) {
+    const a = sendAct({ convId, caption: "look", retryOf: "me.4", width: 640, height: 480 });
+    r.act(a);
+    const cmd = w.sent.at(-1);
+    assert.deepEqual({ ...cmd, bytes: null }, { ...a, bytes: null });
+    assert.equal(cmd.bytes, a.bytes, "the same buffer, never a copy");
+    assert.equal(w.transfers.at(-1).length, 1);
+    assert.equal(w.transfers.at(-1)[0], a.bytes, "moved to the worker in the transfer list");
+    assert.deepEqual([...new Uint8Array(a.bytes)], [7, 7, 7, 7], "a forwarded buffer is not wiped");
+  }
+  r.act({ t: "cancelAttachmentSend", convId: "d" });
+  assert.deepEqual(w.sent.at(-1), { t: "cancelAttachmentSend", convId: "d" });
+  // Nothing else is transferred.
+  assert.deepEqual(w.transfers.at(-1) ?? [], []);
+});
+
+test("refused_renderer_send_is_wiped_and_not_forwarded", async () => {
+  // Review Focus 4.
+  const { MAX_SEND_ATTACHMENT_BYTES } = await import("../build/protocol.js");
+  const { env, w, r } = await chatWithAttachments("a.png");
+  const wiped = (b) => new Uint8Array(b).every((x) => x === 0);
+  const unknown = sendAct({ convId: "attacker-aci" });
+  r.act(unknown);
+  assert.ok(wiped(unknown.bytes), "unknown conversation: wiped");
+  const extra = { ...sendAct(), contentType: "image/png" };
+  r.act(extra);
+  assert.ok(wiped(extra.bytes), "malformed: wiped");
+  const big = new ArrayBuffer(MAX_SEND_ATTACHMENT_BYTES + 1);
+  const view = new Uint8Array(big);
+  view[0] = 1; view[view.length >> 1] = 1; view[view.length - 1] = 1;
+  r.act(sendAct({ bytes: big }));
+  assert.deepEqual([view[0], view[view.length >> 1], view[view.length - 1]], [0, 0, 0], "oversize: wiped");
+  // A typed array is not a buffer of this message: refused, nothing is read through it.
+  const typed = Uint8Array.from([5, 5]);
+  r.act(sendAct({ bytes: typed }));
+  // A getter is never called.
+  let read = false;
+  const getter = sendAct();
+  Object.defineProperty(getter, "bytes", { get: () => { read = true; return new ArrayBuffer(4); }, enumerable: true });
+  r.act(getter);
+  assert.equal(read, false);
+  r.act({ t: "cancelAttachmentSend", convId: "attacker-aci" });
   assert.deepEqual(w.sent, []);
+  // Not on the pair screen (after a lock nothing is known either).
+  w.emit({ t: "state", state: "pair" });
+  const r2 = env.renderers.at(-1);
+  const onPair = sendAct();
+  r2.act(onPair);
+  assert.ok(wiped(onPair.bytes), "pair screen: wiped");
+  r2.act({ t: "cancelAttachmentSend", convId: "c" });
+  assert.deepEqual(w.sent, []);
+});
+
+test("send_attachment_is_refused_off_the_chats_screen_even_for_a_conversation_once_known", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "link" });
+  const a = sendAct();
+  r.act(a);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0));
+  assert.deepEqual(w.sent, []);
+});
+
+test("send_events_are_forwarded_for_known_conversations_only", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  const evs = (convId) => [
+    { t: "attachmentSendStarted", convId, messageId: "me.9" },
+    { t: "attachmentProgress", convId, sent: 1, total: 2 },
+    { t: "attachmentSendDone", convId, notSaved: false },
+    { t: "attachmentSendFailed", convId, error: "network", notSaved: true },
+  ];
+  // The open conversation and another known one.
+  for (const convId of ["c", "d"]) {
+    const n = r.got.length;
+    for (const e of evs(convId)) w.emit(e);
+    assert.deepEqual(r.got.slice(n), evs(convId));
+  }
   const n = r.got.length;
-  w.emit({ t: "attachmentProgress", convId: "c", sent: 1, total: 2 });
-  w.emit({ t: "attachmentSendDone", convId: "c", notSaved: false });
-  w.emit({ t: "attachmentSendFailed", convId: "c", error: "network", notSaved: false });
-  assert.equal(r.got.length, n, "progress, done and failed are not forwarded");
+  for (const e of evs("stranger")) w.emit(e);
+  w.emit({ t: "attachmentSendFailed", convId: "c", error: "upload: https://cdn2.signal.org/x", notSaved: false });
+  w.emit({ t: "attachmentSendStarted", convId: "c", messageId: "me.9", extra: 1 });
+  assert.equal(r.got.length, n, "unknown conversations and malformed events are dropped");
+});
+
+test("remove_failed_message_is_forwarded_only_for_a_shown_message", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  // "m1" is a shown message of the open conversation "c".
+  r.act({ t: "removeFailedMessage", convId: "c", messageId: "m1" });
+  assert.deepEqual(w.sent, [{ t: "removeFailedMessage", convId: "c", messageId: "m1" }]);
+  w.sent.length = 0;
+  r.act({ t: "removeFailedMessage", convId: "c", messageId: "not-shown" });
+  r.act({ t: "removeFailedMessage", convId: "d", messageId: "m1" }); // known, not open
+  r.act({ t: "removeFailedMessage", convId: "attacker-aci", messageId: "m1" });
+  r.act({ t: "removeFailedMessage", convId: "c", messageId: "m1", extra: 1 });
+  assert.deepEqual(w.sent, []);
+  // Once removed it is no longer addressable.
+  w.emit({ t: "messageRemoved", convId: "c", messageId: "m1" });
+  r.act({ t: "removeFailedMessage", convId: "c", messageId: "m1" });
+  assert.deepEqual(w.sent, []);
+  // Not after a lock.
+  w.emit({ t: "messages", convId: "c", items: [msgWith("m2", "c")], append: true });
+  w.emit({ t: "state", state: "pair" });
+  env.renderers.at(-1).act({ t: "removeFailedMessage", convId: "c", messageId: "m2" });
+  assert.deepEqual(w.sent, []);
 });
