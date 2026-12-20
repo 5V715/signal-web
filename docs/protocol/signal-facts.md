@@ -722,6 +722,141 @@ Server paths are under `service/src/main/java/org/whispersystems/textsecuregcm/`
   surface as "too large". Receiving 100 MiB plaintext is unaffected (Desktop's receive
   limit is 1.25 × the send limit, 1.9).
 
+### 2.8 Profile and group pictures
+
+Verified 2026-12-20 for the pictures plan
+(`docs/superpowers/plans/2026-12-20-contact-pictures.md`, rulings P2-P3).
+Revisions used in this section (line numbers are at these revisions):
+
+| Short name | Repo | Revision |
+|---|---|---|
+| `Desktop` | signalapp/Signal-Desktop | `main` @ `2ad75a9d` (2026-12-17) |
+| `Server` | signalapp/Signal-Server | `main` @ `6bfe101c` (2026-12-18) |
+| `Android` | signalapp/Signal-Android | `main` @ `c05596c6` (2026-12-18) |
+| `Storage` | signalapp/storage-service | `main` @ `0073461a` (2026-12-16) (the groups server) |
+
+Server paths are under `service/src/main/java/org/whispersystems/textsecuregcm/`; Storage
+paths under `src/main/java/org/signal/storageservice/`; Android `ProfileApi.kt` under
+`lib/network/src/main/java/org/signal/network/api/`, `PushServiceSocket.java`,
+`SignalServiceMessageReceiver.java`, `ProfileCipherInputStream.java` and
+`GroupsV2Operations.java` under `lib/libsignal-service/src/main/java/org/whispersystems/signalservice/`.
+
+#### 2.8.1 Profile JSON `avatar` field: CONFIRMED
+
+- `GET /v1/profile/{aci}/{version}` (2.2) answers a `VersionedProfileResponse` whose
+  `avatar` is a plain string, "Avatar CDN path" (Server `entities/VersionedProfileResponse.java`
+  L40-42). It is filled only from the **v1** profile record of that version, else `null`
+  (`controllers/ProfileController.java` L474-502, L490). An unknown version is **not** a
+  404: the answer is 200 with `name`/`avatar` null (same lines).
+- Desktop types it `avatar?: string` (`ts/textsecure/WebAPI.preload.ts` L1017-1022).
+- Unversioned `GET /v1/profile/{id}` (`BaseProfileResponse`) has no avatar field at all
+  (`entities/BaseProfileResponse.java` L28-52).
+- Profiles v2 (gRPC, behind Desktop's `desktop.profilesV2.*` flags,
+  `ts/services/profiles.preload.ts` L1038-1043): the avatar is a **full URL** inside the
+  encrypted v2 profile, validated by libsignal against the cdn0/cdn2/cdn3 prefixes
+  (`ts/util/profileAvatarUrl.preload.ts` L12-18, L52-63; Server
+  `grpc/ProfileGrpcHelper.java` L81-83). During the v1→v2 migration every v2 write must
+  carry an embedded v1 request (`service/src/main/proto/org/signal/chat/profile.proto`
+  L151-155, `[(require.present) = true]`), so the REST `avatar` stays filled for now.
+  **Note:** once the migration ends, REST may stop returning avatars for v2-only profiles
+  (INFERRED from the "Required during the v1 -> v2 migration period" comment, L148-152).
+
+#### 2.8.2 Avatar path format and prefixes: CONFIRMED, **DIFFERS from the plan's `valid_avatar_path`**
+
+- Profile: `"profiles/" + Base64.getUrlEncoder().encodeToString(16 random bytes)` (Server
+  `util/ProfileHelper.java` L85-90). `java.util.Base64.getUrlEncoder()` **pads**, so the
+  tail is 22 chars of `[A-Za-z0-9_-]` followed by `==` (24 chars). The server only ever
+  keeps v1 avatars that start with `profiles/` (`ProfileHelper.java` L142-145;
+  `grpc/ProfileGrpcService.java` L144-155).
+- Group: `"groups/" + base64url(groupId) + "/" + base64url(16 random bytes)`, both with
+  commons-codec `encodeBase64URLSafeString` (**no padding**): 43 + 22 chars, **one inner
+  `/`** (Storage `controllers/GroupsController.java` L384-390). The groups server accepts a
+  group's avatar only as exactly three `/`-separated parts with that group's id and a
+  16-byte object (Storage `groups/GroupValidator.java` L450-466).
+- **DIFFERS:** the plan's rule "1..=128 of `[A-Za-z0-9_-]`, no `/` after the prefix"
+  rejects every real path: profile paths end in `==`, group paths contain one `/`. A rule
+  matching the server: profiles `^profiles/[A-Za-z0-9_-]{22}==$`; groups
+  `^groups/[A-Za-z0-9_-]{43}/[A-Za-z0-9_-]{22}$`. `=` has no special meaning in a URL path
+  (RFC 3986 sub-delim), so neither needs encoding.
+- Desktop sends the group key percent-encoded (`${cdn0}/${encodeURIComponent(key)}`, so the
+  inner `/` goes out as `%2F`; WebAPI L4914-4926); Android sends the path raw
+  (`PushServiceSocket.java` L525, `getUrl() + "/" + path`). Desktop sends a profile path
+  raw (`profileAvatarUrl.preload.ts` L13-18). INFERRED: cdn0 accepts both forms for groups.
+
+#### 2.8.3 Avatar encryption: CONFIRMED (as expected)
+
+- Profile avatar blob = IV(12) ‖ AES-256-GCM ciphertext ‖ tag(16), key = the 32-byte
+  profile key, no AAD; the same `decryptProfile` as the name (Desktop `ts/Crypto.node.ts`
+  L628-652, inputs under 29 bytes rejected; used for the avatar in
+  `ts/models/conversations.preload.ts` L5562-5578). Android: `ProfileCipherInputStream`
+  reads a 12-byte nonce, `Aes256GcmDecryption(profileKey, nonce, no AAD)`, tag last
+  (`api/crypto/ProfileCipherInputStream.java` L22-34, L52-58).
+- Unlike the name, the avatar plaintext has no padding format: it is the image file
+  (Desktop writes `decrypted` as the attachment, conversations L5578-5581).
+- Group avatar: the CDN blob is `GroupSecretParams` blob ciphertext (as the title, 2.3)
+  of `GroupAttributeBlob { bytes avatar = 2 }` (Desktop `ts/groups.preload.ts` L6039-6056,
+  `decryptGroupBlob` = `clientZkGroupCipher.decryptBlob`, `ts/util/zkgroup.node.ts` L43-48;
+  `protos/Groups.proto` L93-100; Android `api/groupsv2/GroupsV2Operations.java` L1023-1040,
+  blobs under 29 bytes are empty). A blob whose content is not `avatar` is an error on
+  Desktop (L6048-6053).
+
+#### 2.8.4 Contact profile fetch: unauthenticated with the access key, **with an authenticated fallback**: CONFIRMED, **DIFFERS from P3**
+
+- Desktop, first try: for a contact with a profile key (and so an access key), the
+  versioned fetch goes over the unauthenticated socket with `Unidentified-Access-Key`
+  (`ts/services/profiles.preload.ts` L483-500, `buildProfileFetchOptions`; L693-699 picks
+  `getProfileUnauth`; WebAPI L2619-2657 with `unauthenticated: true`, header set at
+  L514-520). With profiles v2 on, the same request goes to libsignal's unauthenticated
+  `getProfile` with the access key (profiles L664-688; WebAPI L2973-2997).
+- **Desktop fallback:** a 401 or 403 on the access-key fetch marks sealed sender disabled
+  and **retries with `ignoreProfileKey: true`** (profiles L703-725; v2: L1292-1306). The
+  retry has no access key (L502-523): with a `lastProfile` it is the versioned fetch for
+  the **previous** key over the **authenticated** socket (`getProfile`, WebAPI L2370-2391;
+  v2: `getAuthenticatedApi`, L2988-2990); without one it is a group send token
+  (L544-560) or an unversioned **authenticated** fetch (L563-572). Desktop then decrypts
+  the avatar with that previous key.
+- **Android fallback:** `getVersionedProfile` and `getVersionedProfileAndCredential` send
+  over the unauthenticated socket when a sealed-sender access is known and **fall back to
+  the authenticated socket on 401** (`ProfileApi.kt` L126-143, L153-168).
+- Server: an unauthenticated request with no or a wrong access key, or for an unknown
+  account, is **401** (never 404, "would provide a free exists check"); authenticated
+  requests are never 401, only 404 for an unknown account (Server `auth/OptionalAccess.java`
+  L53-100; `ProfileController.java` L227-259).
+- What the fallback can add for pictures: only the avatar of the **previous** profile key
+  version (the unversioned answer has no avatar, 2.8.1). The cost: an authenticated
+  fetch tells the server which account looks up which contact.
+- **DIFFERS:** P3 (no authenticated fallback; 401/403/404 → "none" for 24 h) is stricter
+  than both official clients. Per P3 the plan stops for a decision here.
+
+#### 2.8.5 Avatar host and auth: CONFIRMED (cdn0, no auth)
+
+- Profile avatars come from cdn0 = `https://cdn.signal.org` (Desktop `config/production.json`
+  L4-8; `getProfileAvatarUrl` prefixes a path with `cdnUrl0`, `profileAvatarUrl.preload.ts`
+  L12-18). Desktop's `getAvatar` sends a plain `GET` with Signal's certificate authority and
+  **no auth headers** (WebAPI L2716-2741, asserts a known CDN prefix). Android downloads
+  `ProfileAvatarUrl.toCdn0Path(url)` from cdn 0 with an **empty header map**
+  (`app/.../jobs/RetrieveProfileAvatarJob.java` L179; `PushServiceSocket.java` L445-453;
+  `app/.../profiles/ProfileAvatarUrl.kt` L14-32).
+- Group avatars: cdn0, no auth (Desktop WebAPI L4914-4926; Android
+  `SignalServiceMessageReceiver.java` L84-89, the same `retrieveProfileAvatar` socket call).
+- Both upload paths are S3 POST forms on the cdn0 bucket (Server `ProfileController.java`
+  generate form L569-576, `ProfileGrpcHelper.java` L163-170; Storage GroupsController
+  L391-399). D3 applies: cdn0 answers 403 for a missing object, which Desktop logs as
+  "Profile avatar is missing" (profiles L1520-1521).
+- **Note (profiles v2, 2.8.1):** a v2 avatar URL may point at cdn0, cdn2 or cdn3 (the
+  client-side check accepts all three). Today every server-issued avatar form is cdn0;
+  INFERRED that a v2-only future could move them.
+
+#### 2.8.6 Sizes: CONFIRMED (input for the plan's caps)
+
+- Server upload limits: profile avatar 10 MiB (`ProfileHelper.java` L37), group avatar
+  3 MiB (Storage GroupsController L391, policy for `3 * 1024 * 1024`).
+- Download fail-safes: Android 10 MiB for profile avatars (`app/.../profiles/AvatarHelper.java`
+  L36), 5 MiB for group avatars (`app/.../jobs/AvatarGroupsV2DownloadJob.java` L42, L173-181).
+- Android scales its own avatar to 640×640, at most 5 MiB (`app/.../profiles/ProfileMediaConstraints.java`
+  L11-25). INFERRED: real avatars are far below the plan's 2 MiB blob / 512 KiB plaintext
+  caps, but a valid avatar above them is possible (it would show the initial).
+
 ---
 
 ## Design deltas
