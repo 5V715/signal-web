@@ -477,7 +477,8 @@ pub(crate) struct Cdn {
     /// Status answered to the next PUT/PATCH with a body instead of
     /// handling it.
     pub(crate) fail_next_body: Option<u16>,
-    /// cdn3: a cut creation leaves no upload resource behind.
+    /// cdn3: a creation that is cut, or answered early
+    /// ([`Self::early_ok_at`]), leaves no upload resource behind.
     pub(crate) uncreate_on_cut: bool,
     /// cdn3: this many PATCHes keep only half their body yet answer 204
     /// without `Upload-Offset`.
@@ -494,6 +495,10 @@ pub(crate) struct Cdn {
     /// body, and nothing of it is kept: an early "success" without
     /// progress.
     pub(crate) early_ok_nothing: bool,
+    /// Every body request is answered 2xx (no offset) after half its
+    /// body, keeping only this many bytes of it (0: off): an early
+    /// "success" with tiny progress.
+    pub(crate) early_ok_tiny: usize,
     /// cdn3: the next creation is answered 413 early, in two TLS chunks
     /// with the uploader waiting for the second.
     pub(crate) split_413: bool,
@@ -625,6 +630,16 @@ async fn early_ok(
     }
     if cdn.borrow().early_ok_nothing {
         if s.read_exact(len / 2).await.is_some() {
+            respond(s, cdn, status, &[]);
+        }
+        return true;
+    }
+    let tiny = cdn.borrow().early_ok_tiny;
+    if tiny > 0 {
+        if let Some(part) = s.read_exact(len / 2).await {
+            cdn.borrow_mut()
+                .stored
+                .extend_from_slice(&part[..tiny.min(part.len())]);
             respond(s, cdn, status, &[]);
         }
         return true;
@@ -797,6 +812,11 @@ async fn serve(pki: Pki, io: Pipe, cdn: Rc<RefCell<Cdn>>) {
             }
             let len = content_length(&head);
             if early_ok(&mut s, &cdn, 0, len, 201).await {
+                let mut c = cdn.borrow_mut();
+                if c.uncreate_on_cut {
+                    c.created = false;
+                    c.stored.clear();
+                }
                 return;
             }
             if !read_body(&mut s, &cdn, 0, len).await {
@@ -2053,6 +2073,66 @@ fn early_successes_without_progress_still_end_within_the_budget() {
             "cdn{cdn}"
         );
         assert!(!r.cdn.borrow().complete);
-        assert!(kinds(&r).len() <= MAX_REQUESTS as usize, "cdn{cdn}");
+        let n = kinds(&r).len();
+        if cdn == 2 {
+            // The start, then per failure the PUT and its offset query.
+            assert_eq!(n, 1 + 2 * MAX_ATTEMPTS as usize, "{:?}", kinds(&r));
+        } else {
+            assert!(n <= MAX_REQUESTS as usize, "cdn{cdn}");
+        }
     }
+}
+
+#[test]
+fn early_successes_with_tiny_progress_end_at_max_requests() {
+    for cdn in [2, 3] {
+        let (_, _, enc) = blob(600_000);
+        // Each early "success" keeps a few bytes: the run of failures
+        // resets every time, so only the request ceiling ends it.
+        let r = run_upload_on(
+            &form(cdn),
+            &enc.ciphertext,
+            1024 * 1024,
+            |c| c.early_ok_tiny = 100,
+            None,
+            None,
+            Some(SLOW),
+        );
+        let e = r.result.as_ref().unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "network error: upload: upload failed",
+            "cdn{cdn}"
+        );
+        assert_clean(&r);
+        assert!(!r.cdn.borrow().complete);
+        assert_eq!(
+            kinds(&r).len(),
+            MAX_REQUESTS as usize,
+            "cdn{cdn}: {:?}",
+            kinds(&r)
+        );
+    }
+}
+
+#[test]
+fn cut_short_creation_then_404_recreates_once() {
+    let (plain, key, enc) = blob(1_500_000);
+    // The creation is answered 2xx before its body is out, and the server
+    // forgets it: that answer confirmed nothing, so the HEAD's 404 leads
+    // to the one re-creation (not "session expired").
+    let r = run_upload_on(
+        &form(3),
+        &enc.ciphertext,
+        1024 * 1024,
+        |c| {
+            c.early_ok_at = Some(400_000);
+            c.uncreate_on_cut = true;
+        },
+        None,
+        None,
+        Some(SLOW),
+    );
+    assert_uploaded(&r, &plain, &key, &enc);
+    assert_eq!(kinds(&r), ["POST", "HEAD", "POST"]);
 }

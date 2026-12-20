@@ -25,8 +25,9 @@
 //!   A `PATCH` completes the upload only when its 2xx answer carries
 //!   `Upload-Offset` equal to the blob length; otherwise `HEAD` asks again
 //!   (a creation's 2xx without it counts as complete, as Desktop).
-//!   A creation the server never confirmed and that `HEAD` cannot find is
-//!   sent again, once per upload. The location has no query and no
+//!   A creation the server never confirmed (no answer, or a 2xx before
+//!   its body was out) and that `HEAD` cannot find is sent again, once
+//!   per upload. The location has no query and no
 //!   trailing `/`; the key is appended to its path.
 //!
 //! Every request opens a fresh TLS connection (Signal roots only, via
@@ -568,8 +569,10 @@ enum Fail {
     /// counts against [`MAX_ATTEMPTS`]).
     Retry,
     /// A 2xx that came before the whole body was out: maybe complete,
-    /// maybe not. The caller asks where the server stands at once (no
-    /// back-off) and counts a failure only if that shows no progress.
+    /// maybe not, and no proof that the upload resource exists (a cdn3
+    /// creation answered this way is not confirmed). The caller asks where
+    /// the server stands at once (no back-off) and counts a failure only
+    /// if that shows no progress.
     Unverified,
     Cancelled,
     TooLarge,
@@ -1055,7 +1058,9 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
             path: format!("{}/{}", create.path, form.key),
         };
 
-        // Whether the server confirmed the upload resource exists.
+        // Whether the server confirmed the upload resource exists: a
+        // creation's 2xx answer to the whole body, or a HEAD's 2xx (never
+        // an unverified 2xx).
         let mut confirmed = false;
         // A creation is sent again at most once per upload.
         let mut recreated = false;
@@ -1078,8 +1083,9 @@ impl<F: TransportFactory, C: Clock> Uploader<'_, F, C> {
                     Ok(resp) if retryable(resp.status) => {}
                     Ok(_) => return Err(Fail::Fatal("upload: upload refused")),
                     Err(Fail::Unverified) => {
-                        // The server took the creation: ask HEAD at once.
-                        confirmed = true;
+                        // A 2xx before the body was out confirms nothing:
+                        // ask HEAD at once (a 404 then still allows the
+                        // one re-creation).
                         need_create = false;
                         verify_from = Some(0);
                         continue;
