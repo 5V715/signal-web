@@ -5,7 +5,7 @@
 
 import {
   ATTACHMENT_SEND_ERRORS, LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
-  parseCoreHistoryStatus, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
+  parseCoreHistoryStatus, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
   type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
   type WorkerEvent,
@@ -527,6 +527,15 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const open = openConv;
         const c = client;
         if (!ids || !c || !open || open.gen !== gen || !ids.includes(open.id)) return;
+        void reloadOpen(c, gen, open.id);
+        return;
+      }
+      case "senderNamesChanged": {
+        // A contact's name changed while this group is open: reload its latest page.
+        const id = parseCoreSenderNamesChanged(e);
+        const open = openConv;
+        const c = client;
+        if (id === null || !c || !open || open.gen !== gen || open.id !== id) return;
         void reloadOpen(c, gen, open.id);
         return;
       }

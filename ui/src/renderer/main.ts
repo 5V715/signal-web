@@ -1804,10 +1804,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     tileEls.clear();
     sendingEl = null;
     const run = queue.running(convId);
+    // A run starts at an incoming message with a name whose predecessor in the sorted list
+    // is outgoing or from another sender (a sending bubble or the waiting row never counts).
+    let prev: Message | undefined;
     for (const m of msgs) {
+      const startsRun = !m.outgoing && m.senderName !== undefined && (prev === undefined || prev.outgoing || prev.sender !== m.sender);
+      const senderName = startsRun ? m.senderName : undefined;
+      prev = m;
       // The running send's stored message shows as sending, not "Not sent" (R1).
       if (run !== null && m.id === run.messageId) nodes.push(sendingBubble(convId));
-      else nodes.push(renderMessage(m, openLink, doc, (a) => tileFor(m, a), notDeliveredFor(convId, m), failedFor(convId, m)));
+      else nodes.push(renderMessage(m, openLink, doc, (a) => tileFor(m, a), notDeliveredFor(convId, m), failedFor(convId, m), senderName));
     }
     if (run !== null && sendingEl === null) nodes.push(sendingBubble(convId));
     else if (run === null && queue.waiting(convId) > 0) {

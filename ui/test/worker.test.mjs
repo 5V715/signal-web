@@ -1790,3 +1790,37 @@ test("incoming_is_posted_in_core_order_before_the_conversation", async () => {
   assert.deepEqual(out.slice(n)[1], { t: "incoming", convId: "aci:9" });
   assert.ok(kinds.includes("conversations"));
 });
+
+test("sender_names_changed_reloads_the_open_group_only", async () => {
+  const { core, out, h } = await boot();
+  const gm = (over = {}) => msg({ id: "a.9", convId: "g:abc", senderName: "Bea", ...over });
+  core.client.messages = async (c, b, l) => { core.calls.push(["messages", c, b, l]); return JSON.stringify([gm()]); };
+  await h({ t: "openConversation", convId: "g:abc" });
+  const reads = () => core.calls.filter((c) => c[0] === "messages");
+  assert.equal(reads().length, 1);
+  const n = out.length;
+  // Another conversation: nothing.
+  core.emit({ type: "senderNamesChanged", convId: "g:other" });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 1);
+  assert.equal(out.length, n, "the event itself never crosses");
+  // The open group: its latest page again.
+  core.emit({ type: "senderNamesChanged", convId: "g:abc" });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 2);
+  assert.deepEqual(reads().at(-1), ["messages", "g:abc", Number.NaN, PAGE_SIZE]);
+  assert.deepEqual(out.slice(n), [{ t: "messages", convId: "g:abc", items: [gm()], append: false }]);
+  // Malformed events reload nothing.
+  for (const bad of [
+    { type: "senderNamesChanged", convId: "g:abc", extra: 1 }, { type: "senderNamesChanged", convId: 7 },
+    { type: "senderNamesChanged", convId: "" }, { type: "senderNamesChanged", convId: "g".repeat(LIMITS.id + 1) },
+    { type: "senderNamesChanged" }, { type: "senderNamesChanged", convIds: ["g:abc"] },
+  ]) core.emit(bad);
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 2);
+  // After a lock nothing is open any more.
+  await h({ t: "lock" });
+  core.emit({ type: "senderNamesChanged", convId: "g:abc" });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 2);
+});

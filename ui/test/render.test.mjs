@@ -3511,3 +3511,51 @@ test("openChat opens the chat like a row click", async () => {
   r.h.apply({ t: "openChat", convId: CONV.id });
   assert.equal(r.sent.length, before, "already open: nothing more, as a row click");
 });
+
+const inMsg = (id, ts, sender, over = {}) => ({ id, convId: "g:abc", sender, ts, body: "hi " + id, outgoing: false,
+  status: "received", attachments: [], senderName: "Name of " + sender, ...over });
+const classesOf = (e) => (e.getAttribute("class") ?? "").split(" ");
+const senderEls = (r) => r.els().filter((e) => classesOf(e).includes("sender"));
+
+test("sender_name_shows_at_the_start_of_each_run", () => {
+  const r = groupChat("ok");
+  r.h.apply({ t: "messages", convId: "g:abc", append: false, items: [
+    inMsg("a.1", 1, "a"), inMsg("a.2", 2, "a"), inMsg("b.1", 3, "b"), inMsg("a.3", 4, "a"),
+  ] });
+  assert.deepEqual(senderEls(r).map((e) => e.textContent), ["Name of a", "Name of b", "Name of a"]);
+  const cls = (id) => R.avatarClass(id).split(" ").filter((c) => c !== "av");
+  const el = senderEls(r)[1];
+  assert.ok(classesOf(el).includes(cls("b")[0]) && cls("b")[0] !== "av", "colour class of the sender");
+  assert.ok(!classesOf(el).includes("av"), "no avatar class");
+  // Names sit above the body, inside the bubble.
+  const bubble = r.els().find((e) => e.getAttribute("class") === "bubble" && e.textContent.includes("hi a.1"));
+  assert.equal(classesOf(bubble.childNodes[0])[0], "sender");
+});
+
+test("an_outgoing_message_or_a_missing_name_changes_the_run", () => {
+  const r = groupChat("ok");
+  const own = { id: "me.1", convId: "g:abc", sender: "me", ts: 2, body: "mine", outgoing: true, status: "sent", attachments: [] };
+  r.h.apply({ t: "messages", convId: "g:abc", append: false, items: [inMsg("a.1", 1, "a"), own, inMsg("a.2", 3, "a")] });
+  assert.equal(senderEls(r).length, 2, "own message in between starts a new run");
+  // 1:1 messages carry no name: no element.
+  const bare = R.renderMessage({ id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "x", outgoing: false, status: "received", attachments: [] }, () => {});
+  assert.equal(elements(bare).filter((e) => classesOf(e).includes("sender")).length, 0);
+  const outb = R.renderMessage(own, () => {}, undefined, undefined, undefined, undefined, "Forged");
+  assert.equal(elements(outb).filter((e) => classesOf(e).includes("sender")).length, 0, "never on outgoing");
+});
+
+test("sender_name_is_text_with_visible_bidi_controls", () => {
+  const r = groupChat("ok");
+  const evil = "<b>x</b>\u202Eabc";
+  r.h.apply({ t: "messages", convId: "g:abc", append: false, items: [inMsg("a.1", 1, "a", { senderName: evil })] });
+  const el = senderEls(r)[0];
+  assert.equal(el.textContent, "<b>x</b>⟨U+202E⟩abc");
+  assert.deepEqual(elements(el).filter((e) => !["DIV", "SPAN"].includes(e.tagName)).map((e) => e.tagName), []);
+  assertInert(elements(el), "sender");
+});
+
+test("sender_name_colour_classes_exist_in_the_stylesheet", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  for (let i = 0; i < 6; i++) assert.match(css, new RegExp("\\.sender\\.c" + i + "\\b"));
+});

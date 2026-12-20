@@ -207,3 +207,16 @@ test("the notifications and theme toggles share one rule", () => {
   assert.ok(!css.includes("\n.notify-toggle {"), "no duplicate size rule");
   assert.ok(!css.includes("\n.notify-toggle:focus-visible {"), "no duplicate focus rule");
 });
+
+// The sender-name colours (renderer.css) as text on the incoming bubble (surface), both themes.
+const RCSS = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+for (const [name, sel, prefix] of [["dark", ":root", ""], ["light", ':root[data-theme="light"]', ':root\\[data-theme="light"\\] ']]) {
+  test(`${name} sender-name colours meet 4.5:1 on the bubble`, () => {
+    const surface = palette(sel).get("surface");
+    for (let i = 0; i < 6; i++) {
+      const m = new RegExp("(?<![\\]\\w] )" + prefix + "\\.sender\\.c" + i + " \\{ color: (#[0-9a-f]{6}); \\}").exec(RCSS);
+      assert.ok(m, `${name} .sender.c${i}`);
+      assert.ok(contrast(m[1], surface) >= 4.5, `${name} c${i}: ${contrast(m[1], surface).toFixed(2)}:1`);
+    }
+  });
+}

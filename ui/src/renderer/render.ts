@@ -361,9 +361,17 @@ export function renderDraft(d: Draft, h: DraftHandlers, doc: Document = document
 export function renderMessage(
   m: Message, onOpenLink: (url: string) => void, doc: Document = document,
   tile?: (a: AttachmentView) => HTMLElement, notDelivered?: NotDeliveredView, failed?: FailedSendView,
+  senderName?: string,
 ): HTMLDivElement {
   const wrap = el("div", m.outgoing ? "msg out" : "msg in", "", doc);
   const bubble = el("div", m.status === "failed" ? "bubble failed" : "bubble", "", doc);
+  if (senderName !== undefined && !m.outgoing) {
+    // The start of a run in a group: the sender's name (text only), in their avatar colour.
+    const sender = el("div", "sender " + avatarClass(m.sender).replace(/^av /, ""), "", doc);
+    sender.setAttribute("dir", "auto");
+    sender.appendChild(safeText(senderName, doc));
+    bubble.appendChild(sender);
+  }
   if (tile && m.attachments.length > 0) {
     const atts = el("div", "atts", "", doc);
     for (const a of m.attachments) atts.appendChild(tile(a));

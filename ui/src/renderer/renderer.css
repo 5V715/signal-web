@@ -187,6 +187,15 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .msg.out .bubble { background: var(--primary); color: var(--on-primary); border-bottom-right-radius: 4px; }
 .msg.out .bubble.failed { background: var(--danger-solid); }
 .body { white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
+/* The sender's name at the start of a run, coloured like the avatar (.c0-.c5 above). The avatar
+   colours carry white text; as text on the bubble (>= 4.5:1) the light theme uses them as they
+   are and the dark theme lighter tints of the same hues. */
+.sender { margin: 0 0 2px; font-size: 12px; font-weight: 600; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.sender.c0 { color: #b69cf0; } .sender.c1 { color: #4fc79a; } .sender.c2 { color: #e58a56; }
+.sender.c3 { color: #6fb3e6; } .sender.c4 { color: #a3a9b8; } .sender.c5 { color: #d98ab8; }
+:root[data-theme="light"] .sender.c0 { color: #7a4fd1; } :root[data-theme="light"] .sender.c1 { color: #1f7a5a; }
+:root[data-theme="light"] .sender.c2 { color: #b4531c; } :root[data-theme="light"] .sender.c3 { color: #2c6e9e; }
+:root[data-theme="light"] .sender.c4 { color: #5f6573; } :root[data-theme="light"] .sender.c5 { color: #8a3f6b; }
 .meta { margin-top: 2px; font-size: 11px; text-align: right; color: var(--muted); }
 .msg.out .meta { color: var(--on-primary-muted); }
 /* attachments: a surface card in either bubble colour (same palette as the rest) */

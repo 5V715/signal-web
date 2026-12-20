@@ -83,6 +83,11 @@ export interface Message {
   notDelivered?: number;
   notDeliveredNames?: string[];
   /**
+   * Incoming messages of group conversations only: the sender's display name (never an id;
+   * "Unknown member" without one), 1..LIMITS.memberName code units. Shown as text.
+   */
+  senderName?: string;
+  /**
    * Our own attachment message whose own copy is not in the vault: "full" (the kept media
    * cap was reached; nothing was evicted) or "noCopy" (no local copy). Absent otherwise.
    */
@@ -917,7 +922,7 @@ const CONVERSATION_KEYS = ["id", "kind", "title", "lastTs", "unread", "autoKeep"
 /** `expireTimerS`: the core's timer (not shown; dropped here). */
 const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState"] as const;
 const MESSAGE_KEYS = ["id", "convId", "sender", "ts", "body", "outgoing", "status", "attachments"] as const;
-const MESSAGE_OPTIONAL = ["notDelivered", "notDeliveredNames", "notKept"] as const;
+const MESSAGE_OPTIONAL = ["notDelivered", "notDeliveredNames", "notKept", "senderName"] as const;
 const NOT_KEPT = ["full", "noCopy"] as const;
 
 /**
@@ -997,6 +1002,13 @@ export function parseMessage(x: unknown): Message | null {
   if (nd) {
     m.notDelivered = nd.n;
     m.notDeliveredNames = nd.names;
+  }
+  if (Reflect.ownKeys(o).includes("senderName")) {
+    // Only on an incoming message of a group, 1..LIMITS.memberName code units.
+    const name = own(o, "senderName");
+    if (outgoing || !convId.startsWith("g:") || typeof name !== "string" || name.length < 1 ||
+      name.length > LIMITS.memberName) return null;
+    m.senderName = name;
   }
   if (Reflect.ownKeys(o).includes("notKept")) {
     // Exactly one of its two reasons, and only on our own messages.
@@ -1320,6 +1332,21 @@ export function parseCoreHistoryImported(x: unknown): string[] | null {
     out.push(v);
   }
   return out;
+}
+
+/**
+ * The core's `senderNamesChanged` event (a contact's name changed while this group is the
+ * open chat), as the worker reads it: exactly `type` and `convId` (own data properties), the
+ * id of 1..LIMITS.id code units. Anything else: null. It never crosses to the shell.
+ */
+export function parseCoreSenderNamesChanged(x: unknown): string | null {
+  const o = rec(x);
+  if (!o) return null;
+  const keys = Reflect.ownKeys(o);
+  if (keys.length !== 2 || !keys.includes("type") || !keys.includes("convId")) return null;
+  if (own(o, "type") !== "senderNamesChanged") return null;
+  const id = own(o, "convId");
+  return typeof id === "string" && id.length >= 1 && id.length <= LIMITS.id ? id : null;
 }
 
 /**
