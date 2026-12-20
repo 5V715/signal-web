@@ -44,7 +44,9 @@
 //! No network call is made. A lookup made with queueing on (the renderer's
 //! request) sets the view set to its ids and replaces the queue with the
 //! ids to fetch, in order (the open chat first, then the list rows): ids
-//! no longer in view leave the queue (P4). A lookup with queueing off (the
+//! no longer in view leave the queue (P4). Each such lookup takes a view
+//! ticket before it reads; one superseded meanwhile (a newer request, a
+//! reset) changes neither view nor queue. A lookup with queueing off (the
 //! worker answering `pictureUpdated`) only serves: view and queue stay.
 //!
 //! # Fetching ([`Worker`])
