@@ -155,6 +155,8 @@ export interface RendererWindow {
 /** Injected for tests: the photo codec (default: the browser's). */
 export interface RendererOptions {
   codec?: Codec;
+  /** For tests only: the drafts budget (default DRAFT_BUDGET_BYTES), to check its wiring. */
+  draftBudget?: number;
 }
 
 export interface RendererHandle {
@@ -259,7 +261,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   const drafts = new Drafts(opts.codec ?? browserCodec, {
     create: (b) => URL.createObjectURL(b),
     revoke: (u) => URL.revokeObjectURL(u),
-  }, (convId) => { if (convId === st.current) refreshDrafts(); }, () => queue.heldBytes());
+  }, (convId) => { if (convId === st.current) refreshDrafts(); }, () => queue.heldBytes(), opts.draftBudget);
   /**
    * Zero-fill everything held for sending: the queue's waiting items and retry copies, the
    * drafts and photo originals (their preview URLs revoked). On the Lock button, the shell's

@@ -3022,3 +3022,42 @@ test("reopened_chat_keeps_retry_for_its_waiting_items", () => {
   r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
   assert.ok(r.btn("Retry"), "a copy was kept: Retry");
 });
+
+// ---- the drafts budget counts the send queue (M15) -----------------------------------
+
+function budgetChat(draftBudget) {
+  const { document, window } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const h = M.startRenderer({ parent, addEventListener: (t, fn) => { if (t === "message") onMsg = fn; } }, document,
+    { codec: fakeCodec(), draftBudget });
+  onMsg({ source: parent, ports: [{ postMessage: () => {} }] });
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [{ id: "aci:1", kind: "direct", title: "Lena", lastTs: 2, unread: 0, autoKeep: false }] });
+  const row = elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena"));
+  row.dispatchEvent(new window.Event("click"));
+  const paste = (files) => {
+    const e = new window.Event("paste", { cancelable: true, bubbles: true });
+    e.clipboardData = { files, types: ["Files"] };
+    document.querySelector(".composer textarea").dispatchEvent(e);
+  };
+  return { h, document, paste, status: () => document.querySelector(".draft-status").textContent,
+    drafts: () => document.querySelectorAll(".draft").length };
+}
+
+test("renderer_drafts_budget_counts_the_queues_held_bytes", async () => {
+  // 6-byte ZIP drafts against a 10-byte budget.
+  const busy = budgetChat(10);
+  // The queue holds a waiting 4-byte item and the running one's 4-byte copy: 8 bytes.
+  busy.h.enqueue("aci:1", [outItem(), outItem()]);
+  busy.paste([fileOf("doc.zip", ZIP_FILE())]);
+  await settle();
+  assert.equal(busy.status(), "Send or remove some files first.");
+  assert.equal(busy.drafts(), 0);
+  // Negative control: nothing queued, the same file fits.
+  const idle = budgetChat(10);
+  idle.paste([fileOf("doc.zip", ZIP_FILE())]);
+  await settle();
+  assert.equal(idle.status(), "");
+  assert.equal(idle.drafts(), 1);
+});

@@ -140,7 +140,7 @@ function jpegHasMetadata(b: Uint8Array): boolean {
     // APP1 (Exif, XMP, Extended XMP), APP13 (Photoshop/IPTC) and COM are denied.
     // Every other APPn (APP3, APP11 JUMBF/C2PA, APP12, APP15, ...) is denied too:
     // only APP0 (JFIF), APP2 (ICC) and APP14 (Adobe colour) are allowed.
-    if (marker === 0xfe || (marker >= 0xe0 && marker <= 0xef && marker !== 0xe0 && marker !== 0xe2 && marker !== 0xee)) return true;
+    if (marker === 0xfe || (marker >= 0xe1 && marker <= 0xef && marker !== 0xe2 && marker !== 0xee)) return true;
     at += 2 + len;
     if (marker === 0xda) {
       // Entropy-coded data: skip to the next real marker.
@@ -167,9 +167,9 @@ function pngHasMetadata(b: Uint8Array): boolean {
 }
 
 /**
- * True when encoder output still carries metadata: JPEG APP1/APP13/COM or bytes after EOI, or
- * PNG eXIf/tEXt/iTXt/zTXt/tIME or bytes after IEND. Fails closed: anything that is not a well-formed JPEG
- * or PNG counts as "has metadata".
+ * True when encoder output still carries metadata: in a JPEG every APPn except APP0/APP2/APP14,
+ * COM, or bytes after EOI; in a PNG an eXIf/tEXt/iTXt/zTXt/tIME chunk, or bytes after IEND.
+ * Fails closed: anything that is not a well-formed JPEG or PNG counts as "has metadata".
  */
 export function hasMetadata(out: Uint8Array): boolean {
   if (out.length >= 4 && out[0] === 0xff && out[1] === 0xd8 && out[2] === 0xff) return jpegHasMetadata(out);

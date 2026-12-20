@@ -433,6 +433,7 @@ export class Drafts {
   private readonly urls: DraftUrls;
   private readonly onChange: (convId: string) => void;
   private readonly queued: () => number;
+  private readonly budget: number;
   /** In order of adding, across conversations. */
   private entries: DraftEntry[] = [];
   private nextId = 1;
@@ -442,12 +443,17 @@ export class Drafts {
   /**
    * `onChange(convId)`: a draft of `convId` changed after an await (cleaned, blocked, dropped).
    * `queued()`: bytes the send queue holds (SendQueue.heldBytes), counted toward the budget.
+   * `budget`: DRAFT_BUDGET_BYTES (smaller in tests only).
    */
-  constructor(codec: Codec, urls: DraftUrls, onChange: (convId: string) => void = () => {}, queued: () => number = () => 0) {
+  constructor(
+    codec: Codec, urls: DraftUrls, onChange: (convId: string) => void = () => {}, queued: () => number = () => 0,
+    budget: number = DRAFT_BUDGET_BYTES,
+  ) {
     this.codec = codec;
     this.urls = urls;
     this.onChange = onChange;
     this.queued = queued;
+    this.budget = budget;
   }
 
   /** Bytes held for sending now: every draft's, plus the queue's (see DRAFT_BUDGET_BYTES). */
@@ -473,7 +479,7 @@ export class Drafts {
     if (all.some((f) => !(f.size > 0))) return DRAFT_TEXT.empty;
     if (all.length === 0) return null;
     const held = this.heldBytes();
-    let room = DRAFT_BUDGET_BYTES - held;
+    let room = this.budget - held;
     let fit = 0;
     while (fit < all.length && all[fit]!.size <= room) room -= all[fit++]!.size;
     const files = all.slice(0, fit);
@@ -596,7 +602,7 @@ export class Drafts {
     if (bytes.byteLength > MAX_SEND_ATTACHMENT_BYTES) return this.refuse(e, bytes, DRAFT_TEXT.tooLarge);
     if (!isSendBuffer(bytes)) return this.refuse(e, bytes, DRAFT_TEXT.unreadable);
     // Again with the real length (the declared size may differ).
-    if (this.heldBytes() + bytes.byteLength > DRAFT_BUDGET_BYTES) return this.refuse(e, bytes, DRAFT_TEXT.overBudget);
+    if (this.heldBytes() + bytes.byteLength > this.budget) return this.refuse(e, bytes, DRAFT_TEXT.overBudget);
     if (!this.live(e)) {
       wipe(bytes);
       return null;

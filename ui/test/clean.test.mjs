@@ -446,3 +446,19 @@ test("classify: an ftyp box declaring fewer than 16 bytes is a file", () => {
   const twelve = new Uint8Array([...be32(12), ...ascii("ftyp"), ...ascii("heic"), 0, 0, 0, 0]);
   assert.deepEqual(C.classify(twelve), { kind: "file" });
 });
+
+test("classify: ftyp box size 15 is a file, 16 is the smallest that counts", () => {
+  const box = (size) => new Uint8Array([...be32(size), ...ascii("ftyp"), ...ascii("heic"), 0, 0, 0, 0]);
+  assert.deepEqual(C.classify(box(15)), { kind: "file" }, "15");
+  assert.deepEqual(C.classify(box(16)), { kind: "photo", alpha: false }, "16");
+});
+
+test("hasMetadata: APP0, APP2 and APP14 together pass; any APP1..APP15 besides them is flagged", () => {
+  const ok = [jseg(0xe0, ascii("JFIF\0")), jseg(0xe2, ascii("ICC_PROFILE\0")), jseg(0xee, ascii("Adobe"))];
+  assert.equal(C.hasMetadata(jpeg(...ok)), false);
+  for (let m = 0xe1; m <= 0xef; m++) {
+    if (m === 0xe2 || m === 0xee) continue;
+    assert.equal(C.hasMetadata(jpeg(...ok, jseg(m, ascii("x")))), true, m.toString(16));
+  }
+  assert.equal(C.hasMetadata(jpeg(...ok, jseg(0xfe, ascii("comment")))), true, "COM");
+});
