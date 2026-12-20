@@ -773,8 +773,9 @@ paths under `src/main/java/org/signal/storageservice/`; Android `ProfileApi.kt` 
   `/`** (Storage `controllers/GroupsController.java` L384-390). The groups server accepts a
   group's avatar only as exactly three `/`-separated parts with that group's id and a
   16-byte object (Storage `groups/GroupValidator.java` L450-466).
-- **DIFFERS:** the plan's rule "1..=128 of `[A-Za-z0-9_-]`, no `/` after the prefix"
-  rejects every real path: profile paths end in `==`, group paths contain one `/`. A rule
+- **DIFFERS (resolved 2026-12-20: `valid_avatar_path` uses the exact formats below):**
+  the plan's rule "1..=128 of `[A-Za-z0-9_-]`, no `/` after the prefix" rejected every
+  real path: profile paths end in `==`, group paths contain one `/`. A rule
   matching the server: profiles `^profiles/[A-Za-z0-9_-]{22}==$`; groups
   `^groups/[A-Za-z0-9_-]{43}/[A-Za-z0-9_-]{22}$`. `=` has no special meaning in a URL path
   (RFC 3986 sub-delim), so neither needs encoding.
@@ -825,8 +826,11 @@ paths under `src/main/java/org/signal/storageservice/`; Android `ProfileApi.kt` 
 - What the fallback can add for pictures: only the avatar of the **previous** profile key
   version (the unversioned answer has no avatar, 2.8.1). The cost: an authenticated
   fetch tells the server which account looks up which contact.
-- **DIFFERS:** P3 (no authenticated fallback; 401/403/404 → "none" for 24 h) is stricter
-  than both official clients. Per P3 the plan stops for a decision here.
+- **DIFFERS (deliberate, owner decision 2026-12-20):** signal-web fetches a contact's
+  profile **anonymously only** (P3): no authenticated fallback; 401/403/404 → "none" for
+  24 h. Reason: the server must not learn which account looks up which contact. The only
+  picture this loses is the previous key's avatar, which must not be shown under a new
+  key anyway.
 
 #### 2.8.5 Avatar host and auth: CONFIRMED (cdn0, no auth)
 
@@ -855,7 +859,10 @@ paths under `src/main/java/org/signal/storageservice/`; Android `ProfileApi.kt` 
   L36), 5 MiB for group avatars (`app/.../jobs/AvatarGroupsV2DownloadJob.java` L42, L173-181).
 - Android scales its own avatar to 640×640, at most 5 MiB (`app/.../profiles/ProfileMediaConstraints.java`
   L11-25). INFERRED: real avatars are far below the plan's 2 MiB blob / 512 KiB plaintext
-  caps, but a valid avatar above them is possible (it would show the initial).
+  caps, but a valid avatar above them is possible.
+- **DIFFERS (deliberate, controller ruling 2026-12-20):** signal-web keeps
+  `MAX_PICTURE_BLOB` = 2 MiB and `MAX_PICTURE_BYTES` = 512 KiB, below the server limits
+  above (10 MiB profile, 3 MiB group). A larger avatar shows the initial.
 
 ---
 
