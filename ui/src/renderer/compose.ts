@@ -10,7 +10,7 @@
 import {
   isSendBuffer, isSendCaption, isSendDimension, isSendFileName, type AttachmentSendError, type RendererAction,
 } from "../protocol.js";
-import { SEND_STATE_TEXT } from "./render.js";
+import { ATTACH_AGAIN_TEXT, sendErrorText } from "./texts.js";
 
 /** Largest file whose bytes are copied for Retry (R2): 32 MiB. */
 export const RETRY_COPY_MAX = 32 * 1024 * 1024;
@@ -47,20 +47,6 @@ export interface FailedOutcome {
   note: string | null;
 }
 
-/** Fixed text per send error ("" for cancelled: "Not sent" says it all). */
-export function sendErrorText(code: AttachmentSendError): string {
-  switch (code) {
-    case "network": return "No connection. Try again.";
-    case "too-large": return "This file is too large to send.";
-    case "identity changed": return "Safety number changed. Check it, then try again.";
-    case "locked": return "Unlock to send.";
-    case "not-member": case "admins-only": case "pending": case "ended": return SEND_STATE_TEXT[code];
-    case "cancelled": return "";
-    default: return "Couldn't send. Try again.";
-  }
-}
-
-const ATTACH_AGAIN = "Not sent. Attach the file again to resend.";
 
 interface Item {
   convId: string;
@@ -188,7 +174,7 @@ export class SendQueue {
       this.stalled = true;
       if (r.copy === null) {
         // The refused buffer was wiped and nothing was kept: it cannot go again.
-        return { convId, messageId: null, note: ATTACH_AGAIN };
+        return { convId, messageId: null, note: ATTACH_AGAIN_TEXT };
       }
       this.queue.unshift({ ...r.item, out: { ...r.item.out, bytes: r.copy } });
       return null;

@@ -5,11 +5,12 @@
 
 import type {
   AttachmentCode, AttachmentView, Conversation, HistoryProgress, MediaDay, MediaLoadProgress, Message, MessageStatus,
-  NotKept, SendState,
+  SendState,
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { linkify, safeText } from "./text.js";
+import { ATTACH_AGAIN_TEXT, NOT_KEPT_TEXT } from "./texts.js";
 
 /** Element with a class and optional trusted (static) text. */
 export function el<K extends keyof HTMLElementTagNameMap>(
@@ -62,15 +63,6 @@ const STATUS_LABEL: Record<MessageStatus, string> = {
   received: "", sent: "Sent", delivered: "Delivered", read: "Read", failed: "Not delivered",
 };
 
-/** What a group chat shows in place of the composer, per sendState (constraint C3). */
-export const SEND_STATE_TEXT: Readonly<Record<Exclude<SendState, "ok">, string>> = Object.freeze({
-  loading: "Loading group…",
-  unavailable: "Can't load this group",
-  "not-member": "You're not a member of this group.",
-  "admins-only": "Only admins can send messages.",
-  pending: "Accept the invite on your phone to send messages.",
-  ended: "This group has ended.",
-});
 
 /**
  * The send state of conversation `c`: a direct chat always sends; a group as the core
@@ -144,15 +136,6 @@ export function formatTime(ts: number, now = Date.now()): string {
   }
   return d.toLocaleDateString(undefined, { day: "numeric", month: "short" });
 }
-
-/** Why our own copy of a sent attachment is not kept (constraint C3), as a muted line. */
-export const NOT_KEPT_TEXT: Readonly<Record<NotKept, string>> = Object.freeze({
-  full: "Not kept on this device (storage full). Available for about 45 days.",
-  noCopy: "Not kept on this device. Available for about 45 days.",
-});
-
-/** A failed outgoing attachment message whose bytes are gone (constraint C1). */
-export const ATTACH_AGAIN_TEXT = "Not sent. Attach the file again to resend.";
 
 /** The "Not sent" controls of a failed outgoing attachment message. */
 export interface FailedSendView {

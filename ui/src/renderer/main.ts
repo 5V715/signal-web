@@ -19,10 +19,11 @@ import {
   ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, displayTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
   mediaDaysLabel, mediaDoneText, mediaPeriodText, mediaLoadBytes, mediaPickDays, mediaPickSize, mediaProgressText, mediaSizeMax,
   mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon,
-  SEND_STATE_TEXT, sendStateOf, type MediaPick, type MediaTable, type TileView,
+  sendStateOf, type MediaPick, type MediaTable, type TileView,
   renderSending, updateSending, type FailedSendView, type SendingView,
 } from "./render.js";
-import { SendQueue, sendErrorText, type Outgoing } from "./compose.js";
+import { SendQueue, type Outgoing } from "./compose.js";
+import { SEND_STATE_TEXT, sendErrorText } from "./texts.js";
 import { formatSize } from "../bytes.js";
 import { safeText } from "./text.js";
 

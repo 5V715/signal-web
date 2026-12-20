@@ -3,9 +3,10 @@
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
 
-let C;
+let C, X;
 before(async () => {
   C = await import("../build/renderer/compose.js");
+  X = await import("../build/renderer/texts.js");
 });
 
 const MiB = 1024 * 1024;
@@ -264,17 +265,17 @@ test("waiting_counts_queued_items_of_a_conversation", () => {
 });
 
 test("send_error_text_is_fixed_per_code", () => {
-  assert.equal(C.sendErrorText("network"), "No connection. Try again.");
-  assert.equal(C.sendErrorText("too-large"), "This file is too large to send.");
-  assert.equal(C.sendErrorText("identity changed"), "Safety number changed. Check it, then try again.");
-  assert.equal(C.sendErrorText("locked"), "Unlock to send.");
-  assert.equal(C.sendErrorText("not-member"), "You're not a member of this group.");
-  assert.equal(C.sendErrorText("admins-only"), "Only admins can send messages.");
-  assert.equal(C.sendErrorText("pending"), "Accept the invite on your phone to send messages.");
-  assert.equal(C.sendErrorText("ended"), "This group has ended.");
-  assert.equal(C.sendErrorText("send failed"), "Couldn't send. Try again.");
-  assert.equal(C.sendErrorText("bad dimensions"), "Couldn't send. Try again.");
-  assert.equal(C.sendErrorText("cancelled"), "");
+  assert.equal(X.sendErrorText("network"), "No connection. Try again.");
+  assert.equal(X.sendErrorText("too-large"), "This file is too large to send.");
+  assert.equal(X.sendErrorText("identity changed"), "Safety number changed. Check it, then try again.");
+  assert.equal(X.sendErrorText("locked"), "Unlock to send.");
+  assert.equal(X.sendErrorText("not-member"), "You're not a member of this group.");
+  assert.equal(X.sendErrorText("admins-only"), "Only admins can send messages.");
+  assert.equal(X.sendErrorText("pending"), "Accept the invite on your phone to send messages.");
+  assert.equal(X.sendErrorText("ended"), "This group has ended.");
+  assert.equal(X.sendErrorText("send failed"), "Couldn't send. Try again.");
+  assert.equal(X.sendErrorText("bad dimensions"), "Couldn't send. Try again.");
+  assert.equal(X.sendErrorText("cancelled"), "");
 });
 
 test("copies_are_per_conversation", () => {
@@ -362,4 +363,14 @@ test("queued_items_of_a_left_chat_get_no_copy", () => {
   } finally {
     ArrayBuffer.prototype.slice = orig;
   }
+});
+
+test("compose_does_not_import_the_dom_builders", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/renderer/compose.ts", import.meta.url), "utf8");
+  assert.ok(!/from "\.\/render\.js"/.test(src), "compose.ts takes its texts from texts.ts");
+  assert.ok(/from "\.\/texts\.js"/.test(src));
+  assert.equal(X.SEND_STATE_TEXT.ended, "This group has ended.");
+  assert.equal(X.NOT_KEPT_TEXT.full, "Not kept on this device (storage full). Available for about 45 days.");
+  assert.equal(X.ATTACH_AGAIN_TEXT, "Not sent. Attach the file again to resend.");
 });
