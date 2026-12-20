@@ -187,12 +187,19 @@ pub(crate) fn decrypt_group_avatar(
     blob: &[u8],
     secret: &GroupSecretParams,
 ) -> Option<Zeroizing<Vec<u8>>> {
+    use proto::group_attribute_blob::Content;
+    // Every variant's plaintext goes into a zeroized buffer before it is
+    // matched on or dropped (exhaustive: a new variant needs a decision).
     match attribute(secret, blob)? {
-        proto::group_attribute_blob::Content::Avatar(a) => {
+        Content::Avatar(a) => {
             let a = Zeroizing::new(a);
             (!a.is_empty() && a.len() <= MAX_PICTURE_BYTES).then_some(a)
         }
-        _ => None,
+        Content::Title(t) | Content::DescriptionText(t) => {
+            drop(Zeroizing::new(t));
+            None
+        }
+        Content::DisappearingMessagesDuration(_) => None,
     }
 }
 

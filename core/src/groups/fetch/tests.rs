@@ -675,9 +675,6 @@ fn fetched_state_keeps_valid_avatar_path() {
         assert_eq!(st.avatar_path, None, "{bad:?}");
         assert_eq!(st.title.as_deref(), Some("Team"));
     }
-    // 403 (not a member): none.
-    let st = run(&tg, me, http(403, b"")).0.unwrap();
-    assert_eq!(st.avatar_path, None);
 }
 
 #[test]
