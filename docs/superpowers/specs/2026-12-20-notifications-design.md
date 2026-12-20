@@ -20,6 +20,12 @@ security, and persisted data only in the encrypted vault.
 - A switch in the chats header turns notifications on or off. It is off by default. Turning it
   on asks the browser for permission; if permission is denied, the switch stays off and shows
   "Notifications are blocked in this browser."
+- **The switch's permission flow (Claude's call):**
+  - The renderer's switch sends an action, as the theme toggle does. The shell calls
+    `Notification.requestPermission()` while the click's user activation is still valid (it
+    reaches the parent frame).
+  - If the browser refuses for lack of a gesture, the shell opens its own small dialog, "Allow
+    notifications?", with a button that asks again.
 - **When one appears:** a notification shows for an incoming message (not our own, not history
   import) only when the tab is hidden, or when that conversation isn't open.
 - **Content:** the title is "Signal" and the body is "New message". There is no sender, group or

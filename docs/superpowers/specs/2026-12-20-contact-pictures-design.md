@@ -12,8 +12,8 @@ and all persisted data lives only in the encrypted vault.
 
 ## Goals
 
-1. **Profile pictures.** Show a contact's own Signal profile picture for 1:1 chats and in group
-   member lists where avatars are already drawn.
+1. **Profile pictures.** Show a contact's own Signal profile picture for 1:1 chats. There is no
+   group member list with avatars today, so none is added.
 2. **Group pictures.** Show a group's picture for group chats.
 3. **Where they show:** the chat list rows and the open chat's header, wherever the coloured
    initial is drawn today.
@@ -110,6 +110,18 @@ stops for a decision.
   - The core is asked for the pictures of the conversations currently in view (a bounded list,
     at most 50 ids). It serves stored pictures at once and schedules refetches for stale ones.
   - Rate limits: at most 1 profile fetch per second and at most 30 per 10 minutes.
+- **"No picture" is remembered (Claude's call).** A fetch that finds no picture, or a picture that
+  fails to download or decode, is stored as "none, fetched at T". It is retried after the same
+  24 h. A contact with no profile key is never fetched until a key arrives.
+- **Order under the rate limit (Claude's call):** the open chat comes first, then the list rows
+  from the top down. Ids that scroll out of view before their turn are dropped from the queue.
+- **Group picture paths (Claude's call):**
+  - The group record stores the decrypted avatar path whenever the app fetches group state
+    anyway: opening the group, refreshing before a send, or a revision change. This needs a new
+    group record version, and old records still decode.
+  - There is no extra group-state fetch just for list rows, so a group shows its picture once it
+    has been opened or sent to since this update. Until then it shows the initial.
+  - The owner can ask for background group fetches instead, under their own rate limit.
 - **Profile key change** (a new key from a message): the stored picture is dropped and refetched
   the next time it's in view.
 - **Group refresh:** when the refreshed group names a new avatar path, the stored group picture
