@@ -1618,6 +1618,9 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         expires_at: None,
         not_delivered: vec![],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        deleted: false,
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
     crate::receive::put_message(&store, &m).await.unwrap();
@@ -4286,6 +4289,9 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
         expires_at: Some(expires_at),
         not_delivered: vec![],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        deleted: false,
     };
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -4448,6 +4454,9 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            deleted: false,
         })
         .collect();
     msgs.push(Message {
@@ -4464,6 +4473,9 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
         expires_at: None,
         not_delivered: vec![],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        deleted: false,
     });
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -7480,6 +7492,9 @@ fn messages_show_not_delivered_names_never_ids() {
         expires_at: None,
         not_delivered: not_delivered.clone(),
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        deleted: false,
     };
     pool.run_until(async {
         let mut c = crate::model::ContactNames::default();
@@ -7544,6 +7559,9 @@ fn group_page_carries_sender_names() {
         expires_at: None,
         not_delivered: vec![],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        deleted: false,
     };
     pool.run_until(async {
         for (id, name) in [(&ann, "Ann"), (&bea, "Bea")] {
@@ -7906,6 +7924,9 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
         expires_at: None,
         not_delivered: vec![],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        deleted: false,
     };
     pool.run_until(async {
         store.put("msgidx", &m.id, &conv).await.unwrap();
@@ -9004,6 +9025,9 @@ fn remove_refuses_sent_incoming_and_missing() {
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            deleted: false,
         };
         store
             .put(crate::receive::NS_MSGIDX, &incoming, &me)
@@ -9131,6 +9155,9 @@ fn failed_group_message(pool: &mut LocalPool, client: &C, me: &str) -> String {
         expires_at: None,
         not_delivered: vec![random_aci()],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        deleted: false,
     };
     pool.run_until(async {
         crate::receive::put_conversation(&store, &group_conv(&conv))

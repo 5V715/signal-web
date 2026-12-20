@@ -945,7 +945,7 @@ scope here. Neither carries an author: the author is the envelope sender.
   messages via `AdminDelete` only: out of scope, so a plain `Delete` from a non-author
   is ignored.
 - **Edit, CONFIRMED (partly INFERRED).** `handleEditMessage` itself checks the sender
-  ACI is an ACI (not PNI; L66-73, `MessageReceiver` L2447-2451) and that the edit is in
+  ACI is an ACI (not PNI; L66-73, `MessageReceiver` L2456-2460) and that the edit is in
   the target's conversation (L61-64). It does **not** compare sender to author in this
   file; the target is looked up by sent timestamp **and author** in
   `Edits.preload.ts` (not in the checkout: INFERRED, since Desktop's `canEditMessage`

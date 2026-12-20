@@ -1791,6 +1791,9 @@ impl Fixture {
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            deleted: false,
         };
         self.pool
             .run_until(crate::receive::put_message(&self.store, &m))

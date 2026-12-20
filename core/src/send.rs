@@ -631,6 +631,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            deleted: false,
         };
 
         let _guard = self.receiver.aci_lock().lock().await;

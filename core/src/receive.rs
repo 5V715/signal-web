@@ -1612,6 +1612,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            deleted: false,
         };
         self.store_message(&target, message, dm.expire_timer_version.unwrap_or(0))
             .await
@@ -1760,6 +1763,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             expires_at: expires_in_ms.zip(start).map(|(t, s)| s.saturating_add(t)),
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            deleted: false,
         };
         let version = dm.expire_timer_version.unwrap_or(0);
         self.store_message(&target, message, version).await
