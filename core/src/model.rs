@@ -30,7 +30,7 @@
 //! | [`MessageRecord`] (`msg/<conv id>`) | `V4`: the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error) | `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
-//! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is an error) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
+//! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
@@ -1013,7 +1013,10 @@ mod persist {
             Self {
                 title: g.title.take(),
                 master_key: g.master_key,
-                state: g.state.take().map(|s| stored_state(s.base, s.avatar_path)),
+                state: g.state.take().map(|s| {
+                    let path = s.avatar_path.filter(|p| super::valid_group_avatar(p));
+                    stored_state(s.base, path)
+                }),
             }
         }
     }
@@ -1436,8 +1439,7 @@ pub const MAX_ENDORSEMENT_BYTES: usize = 256;
 /// (the chat stays readable).
 ///
 /// Member ids, title, endorsements and the avatar path are redacted in
-/// `Debug`; the
-/// endorsement bytes are zeroized on drop ([`Endorsements`]).
+/// `Debug`; the endorsement bytes are zeroized on drop ([`Endorsements`]).
 #[derive(Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct StoredGroupState {
@@ -1459,15 +1461,19 @@ pub struct StoredGroupState {
     pub timer_revision: u32,
     /// The group avatar's CDN path (`Group.avatarUrl`), only in the
     /// server's format ([`crate::profile::valid_avatar_path`] under
-    /// `groups/`); `None`: no avatar, or not known (`V2` records).
+    /// `groups/`); `None`: no avatar, not known (`V2` records), or a
+    /// stored path not in that format.
     pub avatar_path: Option<String>,
+}
+
+/// Whether `p` is a group avatar path in the server's format.
+fn valid_group_avatar(p: &str) -> bool {
+    crate::profile::valid_avatar_path(p, crate::groups::state::GROUP_AVATAR_PREFIX)
 }
 
 impl StoredGroupState {
     fn in_bounds(&self) -> bool {
-        self.avatar_path.as_deref().is_none_or(|p| {
-            crate::profile::valid_avatar_path(p, crate::groups::state::GROUP_AVATAR_PREFIX)
-        }) && self.members.len() <= MAX_LIST_ENTRIES
+        self.members.len() <= MAX_LIST_ENTRIES
             && self.endorsements.as_ref().is_none_or(|e| {
                 e.per_member.len() <= MAX_LIST_ENTRIES
                     && e.per_member
@@ -1524,7 +1530,12 @@ pub fn decode_contact(bytes: &[u8]) -> Result<ContactNames, CoreError> {
 /// bounds (too many members or endorsements, an empty or oversized
 /// endorsement, an avatar path not in the server's format) is an error.
 pub fn encode_group(g: &GroupInfo) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    if g.state.as_ref().is_some_and(|s| !s.in_bounds()) {
+    if g.state.as_ref().is_some_and(|s| {
+        !s.in_bounds()
+            || s.avatar_path
+                .as_deref()
+                .is_some_and(|p| !valid_group_avatar(p))
+    }) {
         return Err(CoreError::Storage("group record: out of bounds".into()));
     }
     encode_tagged("group", V3, &persist::GroupV3::from(g))
@@ -1532,8 +1543,9 @@ pub fn encode_group(g: &GroupInfo) -> Result<Zeroizing<Vec<u8>>, CoreError> {
 
 /// Decode a stored `group` record (`V3`; `V2` as `avatar_path: None`; `V1`
 /// as `state: None`). Trailing bytes, unknown versions and a state out of
-/// bounds (also a malformed avatar path) are errors; no error names the
-/// path.
+/// bounds are errors. A `V3` avatar path not in the server's format reads
+/// as `None`, not as an error: a group must never lose sending or refresh
+/// over its picture, and the next fetch rewrites the record.
 pub fn decode_group(bytes: &[u8]) -> Result<GroupInfo, CoreError> {
     const WHAT: &str = "group";
     let g: GroupInfo = match record_layout(bytes) {
@@ -2997,8 +3009,9 @@ mod tests {
             b[0] = 4;
             assert!(decode_group(&b).is_err(), "unknown version");
         }
-        // A malformed path is neither written nor read, and the error does
-        // not name it.
+        // A malformed path is never written. Read, it is `None`: the record
+        // still decodes (a group must never lose sending or refresh over
+        // its picture), and nothing names the path.
         for bad in [
             "",
             "profiles/AAAAAAAAAAAAAAAAAAAAAA",
@@ -3014,28 +3027,20 @@ mod tests {
                 state: Some(s),
             };
             assert!(encode_group(&g).is_err(), "encoded {bad:?}");
-            // Forged V3 bytes: a valid record with its path replaced.
-            let mut ok = sample_state();
-            ok.avatar_path = Some(AVATAR.to_string());
-            let valid = encode_group(&GroupInfo {
-                title: None,
-                master_key: [1; 32],
-                state: Some(ok),
-            })
-            .unwrap();
-            // The path is the record's tail: Some tag, length varint, bytes.
-            let cut = valid.len() - AVATAR.len() - 2;
-            assert_eq!(&valid[cut..cut + 2], &[1, AVATAR.len() as u8]);
-            let mut forged = valid[..cut].to_vec();
-            forged.extend(postcard::to_allocvec(&Some(bad)).unwrap());
-            match decode_group(&forged) {
-                Err(e) => {
-                    let msg = format!("{e} {e:?}");
-                    assert!(bad.is_empty() || !msg.contains(bad), "{msg}");
-                    assert!(!msg.contains("AAAA"), "{msg}");
-                }
-                Ok(_) => panic!("decoded {bad:?}"),
-            }
+            let forged = crate::testutil::group_record_with_path([1; 32], sample_state(), bad);
+            let back = decode_group(&forged).expect("decodes");
+            let st = back.state.as_ref().unwrap();
+            assert_eq!(st.avatar_path, None, "{bad:?}");
+            let mut expected = sample_state();
+            expected.avatar_path = None;
+            assert_eq!(st, &expected);
+            let dbg = format!("{back:?} {back:#?}");
+            assert!(!dbg.contains("AAAA") && !dbg.contains("profiles/"), "{dbg}");
+            // Layout strictness stays: trailing and truncated bytes fail.
+            let mut long = forged.clone();
+            long.push(0);
+            assert!(decode_group(&long).is_err(), "trailing byte");
+            assert!(decode_group(&forged[..forged.len() - 1]).is_err());
         }
     }
 

@@ -439,3 +439,27 @@ pub(crate) fn sample_group_state() -> crate::model::StoredGroupState {
         avatar_path: None,
     }
 }
+
+/// A stored `V3` group record (key `master_key`, no archive title, `state`)
+/// whose avatar path is `path`, written as is: `encode_group` refuses a
+/// malformed path, so the bytes are spliced from a valid record (the path
+/// is the record's tail: `Some` tag, length varint, bytes).
+pub(crate) fn group_record_with_path(
+    master_key: [u8; 32],
+    mut state: crate::model::StoredGroupState,
+    path: &str,
+) -> Vec<u8> {
+    const VALID: &str = "groups/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/BBBBBBBBBBBBBBBBBBBBBB";
+    state.avatar_path = Some(VALID.into());
+    let valid = crate::model::encode_group(&crate::model::GroupInfo {
+        title: None,
+        master_key,
+        state: Some(state),
+    })
+    .unwrap();
+    let cut = valid.len() - VALID.len() - 2;
+    assert_eq!(&valid[cut..cut + 2], &[1, VALID.len() as u8]);
+    let mut forged = valid[..cut].to_vec();
+    forged.extend(postcard::to_allocvec(&Some(path)).unwrap());
+    forged
+}
