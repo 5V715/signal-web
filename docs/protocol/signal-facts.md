@@ -874,14 +874,12 @@ paths under `src/main/java/org/signal/storageservice/`; Android `ProfileApi.kt` 
 ## 3. Edits and delete for everyone
 
 Checked 2026-12-20 against the local Desktop checkout `/home/claude/ref/Signal-Desktop`
-(`package.json` version `8.42.0-alpha.1`; the missing `ts/messageModifiers/` and
-`ts/messages/` files were added from Signal-Desktop commit `2ad75a9`, including
-`Edits.preload.ts`, `Deletes.preload.ts`, `handleDataMessage.preload.ts`). Paths below are
-relative to `ts/`. The listener that calls `Edits.onEdit` / `Deletes.onDelete` (the
-envelope handlers, `ts/background`) is still not in the checkout; what it passes in is
-read from the types (`EditAttributesType`, `DeleteAttributesType`). The local Android
-checkout (`/home/claude/ref/Signal-Android`, `a564221`) holds no edit or remote-delete
-code, so it gave no cross-check. Line numbers are as in these files.
+(`package.json` version `8.42.0-alpha.1`; the files `ts/messageModifiers/`, `ts/messages/`,
+`ts/background.preload.ts` and `ts/util/cleanup.preload.ts` are from Signal-Desktop commit
+`2ad75a9`). Paths below are relative to `ts/`. The envelope handlers that call
+`Edits.onEdit` / `Deletes.onDelete` are in `background.preload.ts` (section 3.8). The local
+Android checkout (`/home/claude/ref/Signal-Android`, `a564221`) holds no edit or
+remote-delete code, so it gave no cross-check. Line numbers are as in these files.
 
 Wire shapes (`protos/SignalService.proto`): `EditMessage { targetSentTimestamp = 1;
 dataMessage = 2 }` (L1024-1027); `DataMessage.Delete { targetSentTimestamp = 1 }`
@@ -946,21 +944,27 @@ scope here. Neither carries an author: the author is the envelope sender.
   messages via `AdminDelete` only: out of scope, so a plain `Delete` from a non-author
   is ignored.
 - **Edit, CONFIRMED.** The sender's author id must equal the target's author id: both
-  the early-edit match (`messageModifiers/Edits.preload.ts` L60-66: `item.fromId ===
-  getAuthorId(messageAttributes)`) and the live lookup (L130-135, "Verify authorship":
+  the early-edit match (`messageModifiers/Edits.preload.ts` L62-64: `targetSentTimestamp`,
+  `conversationId`, `fromId === getAuthorId(messageAttributes)`) and the live lookup
+  (L130-134, "Verify authorship": `edit.conversationId === m.conversationId`,
   `edit.fromId === getAuthorId(m)`) require it, and the edit must be in the target's
-  conversation (`edit.conversationId === m.conversationId`, L60-66 and L131-135);
+  conversation (L63, L133);
   `handleEditMessage` re-checks the conversation (`util/handleEditMessage.preload.ts`
   L61-64) and that the sender is an ACI (L66-73). `getAuthorId` is our own conversation
   for outgoing messages (`messages/sources.dom.ts` L48-67). signal-web: edit sender ACI ==
   target author ACI (our ACI for our own messages, which arrive as sync transcripts), same
   conversation, else ignored with nothing written. A non-author edit is never applied;
   Desktop leaves such an edit in its map unmatched.
-- **Delete, lookup (CONFIRMED).** `Deletes` matches the target by author
-  (`targetConversationId` is compared with `getAuthorId(message)`,
-  `messageModifiers/Deletes.preload.ts` L41-46, L87-91) and sent timestamp, and skips
-  already-deleted targets (L89). The delete's conversation is not compared there. signal-web
-  is stricter (Global Constraints): the delete must arrive in the target's own conversation.
+- **Delete, lookup (CONFIRMED).** Desktop checks only **author plus sent timestamp**, not
+  the conversation the delete arrived in. A live delete is queued with
+  `targetAuthorAci = data.sourceAci` and `targetConversationId = fromConversation.id`, the
+  *sender's own* conversation (`background.preload.ts` L3005-3010), and `Deletes` compares
+  that field with `getAuthorId(message)` (`messageModifiers/Deletes.preload.ts` L43, L89),
+  so it is an author id, not a chat. Already-deleted targets are skipped (L89).
+  **signal-web DIFFERS (deliberate, stricter, Global Constraints):** the delete must also
+  arrive in the target's own conversation, else it is ignored.
+- **Edit, conversation (CONFIRMED).** Edits do compare the chat: `conversationId` is the
+  chat the edit arrived in, `fromId` the sender (live, `background.preload.ts` L3029-3030).
 - **Target timestamp (CONFIRMED).** A delete matches the message's `sent_at` **or any
   timestamp in its edit history** (`util/getMessageSentTimestampSet.std.ts` L6-17, used at
   `Deletes.preload.ts` L38, L44). An edit's `targetSentTimestamp` is compared with the
@@ -970,8 +974,6 @@ scope here. Neither carries an author: the author is the envelope sender.
   `util/sendEditedMessage.preload.ts` L102-107 passes the newest). So a chained edit names the
   previous version's timestamp, not the original's: the receiver resolves the target by
   the original's `ts`, any revision's `ts`, or `edited_at`.
-- Both: the edit or delete must be in the **target's own conversation**; for the delete
-  this follows from the lookup by conversation, for the edit see L61-64.
 - Refused edit targets: story, deleted for everyone, view-once, contact share, voice
   message (L75-100). signal-web has no stories or view-once; it refuses edits of deleted
   messages, voice messages and contact shares if it stores them.
@@ -999,7 +1001,7 @@ All CONFIRMED from `messageModifiers/Edits.preload.ts` and `Deletes.preload.ts`.
   is dropped; a duplicate (same author, target timestamp and, for edits, edit timestamp)
   is held once; everything is cleared on lock.
 - **Keyed/matched by:** edits by target timestamp (the target's newest version), conversation
-  id and sender == author (`Edits` L60-66); deletes by author and sent timestamp or any
+  id and sender == author (`Edits` L62-64); deletes by author and sent timestamp or any
   edit-history timestamp (`Deletes` L38-46).
 - **Validation is at apply time, not hold time.** The edit's 48 h window and checks run in
   `handleEditMessage` when the target is found (L102-111); the delete's author and window
@@ -1032,26 +1034,58 @@ All CONFIRMED from `messageModifiers/Edits.preload.ts` and `Deletes.preload.ts`.
 
 ### 3.7 Delete effects
 
-- **CONFIRMED.** A delete sets `deletedForEveryone: true`, clears reactions, erases the
-  message contents (`eraseMessageContents`, `util/cleanup.preload.ts`, not in the
-  checkout), removes notifications, then deletes and re-saves the row
+- **CONFIRMED.** A delete sets `deletedForEveryone: true`, clears reactions, removes
+  notifications, calls `eraseMessageContents`, then deletes and re-saves the row
   (`util/deleteForEveryone.preload.ts` L110-138). A second delete of a deleted message is
   a no-op (L97-99). It cannot be undone.
+- `eraseMessageContents` (`util/cleanup.preload.ts` L63-102) resets all attributes except
+  a preserve list (`types/Message.std.ts` L40-76 and the `erase` list after it) and then
+  removes the attachment files and other references (`cleanupFilesAndReferencesToMessage`,
+  L96, L227-244). Erased: `attachments`, `body`, `bodyAttachment`, `bodyRanges`,
+  `editHistory`, `preview`, `quote`, `contact`, `sticker`, `reactions` (set `[]`), link
+  data and the rest of the content fields. Preserved: id/source/sent and server
+  timestamps, `readStatus`, `sendStateByConversationId`, `errors`, `editMessageTimestamp`.
+- **Expiry:** Desktop **preserves** `expireTimer` and `expirationStartTimestamp`
+  (`types/Message.std.ts`, preserve list), so its tombstone still disappears on schedule.
+  **signal-web DIFFERS (Global Constraints):** a delete drops the message's expiry entry
+  (`expiry::untrack`/`remove`), so the tombstone stays until the user removes it.
 
-### 3.8 Sync transcripts of our own edits and deletes
+### 3.8 Envelope handlers (live and sent transcripts)
 
-- **Edits: CONFIRMED.** A `SyncMessage.Sent` carrying `editMessage` is turned into a
-  sent event with `editedMessageTimestamp = targetSentTimestamp`
-  (`textsecure/MessageReceiver.preload.ts` L3220-3290, dispatched at L3048-3049).
-  Missing `targetSentTimestamp` or `dataMessage` drops it (L3235-3244). The target is
-  our own outgoing message (author = our ACI, `handleEditMessage` L66-69).
-- **Deletes of outgoing messages: CONFIRMED (inferred from the rules).** A sent
-  transcript with `dataMessage.delete` goes through the same
-  `canReceiveDeleteForEveryone`: the deleter ACI is ours, the target author must be ours
-  (L76-90), window 48 h on receive (3.3). So **a sync delete of our own outgoing message
-  is allowed, and a sync delete of someone else's message is ignored.** (The sent-message
-  dispatch for `delete` lives in `ts/messages/`, not in the checkout.)
+All CONFIRMED in `background.preload.ts` (checkout `8.42.0-alpha.1`, commit `2ad75a9`).
+
+- **Live delete** (L2990-3012): `Delete` needs `targetSentTimestamp` (L2994-2997),
+  **`serverTimestamp` (strictAssert, L2999)** and `sourceAci`; queued with
+  `isAdminDelete: false`, `targetAuthorAci = data.sourceAci`, `targetConversationId =
+  fromConversation.id`, `deleteServerTimestamp = data.serverTimestamp`,
+  `deleteSentByAci = data.sourceAci` (L3005-3010), then `Deletes.onDelete` (L3012).
+- **Live edit** (L3017-3037): needs `editedMessageTimestamp`; queued with `conversationId` =
+  the chat, `fromId = fromConversation.id` (the sender), `fromDevice`,
+  `targetSentTimestamp = editedMessageTimestamp` (L3027-3034), then `Edits.onEdit`.
+- **Sent-transcript delete** (L3571-3593): needs `targetSentTimestamp` and
+  **`serverTimestamp` (strictAssert, L3577)**; queued with `targetAuthorAci = ourAci`,
+  `targetConversationId = our own conversation`, `deleteSentByAci = ourAci` (L3584-3590).
+  `targetConversationId` is our own conversation id and `Deletes` matches it against the
+  message author (3.4), so **only our own outgoing messages can match**: a sync delete of
+  our own outgoing message is applied (validated with deleter = author = us and the 48 h
+  window of 3.3); a sync delete aimed at someone else's message finds no target.
+- **Sent-transcript edit** (L3595-3617): `conversationId` = the destination chat,
+  `fromId = our own conversation`, `fromDevice` = our device (L3609-3610), so the target
+  must be authored by us. The `SyncMessage.Sent` is turned into the event by
+  `textsecure/MessageReceiver.preload.ts` L3220-3290 (missing `targetSentTimestamp` or
+  `dataMessage` drops it, L3235-3244).
 - Note to Self is exempt from the edit windows (3.1) but delete is refused there (3.3).
+
+### 3.8a Missing server timestamps
+
+- **Delete: CONFIRMED.** A delete without a `serverTimestamp` is dropped
+  (`strictAssert`, `background.preload.ts` L2999 live, L3577 sent).
+- **Edit: CONFIRMED.** An edit without `serverTimestamp` **skips the 48 h window**
+  (`util/handleEditMessage.preload.ts` L102-105: the check runs only `if (serverTimestamp
+  && ...)`).
+- **signal-web DIFFERS (controller ruling):** the window is never skipped. When an edit
+  or delete has no server timestamp, the envelope's received time (`received_ms`) is used
+  for the 48 h check. A delete without a server timestamp is still dropped, as in Desktop.
 
 ### 3.9 Summary for the implementer
 
@@ -1070,7 +1104,10 @@ All CONFIRMED from `messageModifiers/Edits.preload.ts` and `Deletes.preload.ts`.
 | Expiry on edit | unchanged | CONFIRMED |
 | Edit of deleted | ignored | CONFIRMED |
 | Duplicate edit timestamp | ignored | CONFIRMED |
-| Sync delete of own outgoing | allowed (deleter = author = us) | CONFIRMED by the rules (the sent-transcript dispatch is not in the checkout) |
+| Sync delete of own outgoing | allowed (deleter = author = us); others' messages cannot match | CONFIRMED (`background.preload.ts` L3571-3593) |
+| Delete conversation check | Desktop: author + sent ts only; signal-web also requires the target's own conversation | DIFFERS (stricter) |
+| Missing server ts | delete dropped; edit skips window in Desktop; signal-web uses `received_ms` for both | CONFIRMED / DIFFERS |
+| Expiry on delete | Desktop keeps the timer; signal-web drops the expiry entry | DIFFERS (Global Constraints) |
 
 ---
 
