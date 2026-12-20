@@ -1554,7 +1554,7 @@ test("an_open_visible_conversation_is_marked_read", () => {
   r.h.apply({ t: "screen", screen: "chats" });
   r.h.apply({ t: "conversations", items: [{ ...CONV, unread: 2 }, CONV2] });
   click(r.document, elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
-  assert.deepEqual(r.sent.slice(-2), [{ t: "openConversation", id: CONV.id }, { t: "markRead", convId: CONV.id }]);
+  assert.deepEqual(r.sent.filter((a) => a.t !== "pictures").slice(-2), [{ t: "openConversation", id: CONV.id }, { t: "markRead", convId: CONV.id }]);
   const n = r.sent.length;
   // A new incoming message while visible: read.
   r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [msgWith([], "m9")] });
@@ -2172,7 +2172,7 @@ test("opening_a_group_chat_asks_for_a_refresh_once", () => {
   const rowFor = (title) => elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(title));
   const refreshes = () => r.sent.filter((a) => a.t === "refreshGroup");
   click(r.document, rowFor("Team"));
-  assert.deepEqual(r.sent.slice(-2), [{ t: "openConversation", id: "g:abc" }, { t: "refreshGroup", convId: "g:abc" }]);
+  assert.deepEqual(r.sent.filter((a) => a.t !== "pictures").slice(-2), [{ t: "openConversation", id: "g:abc" }, { t: "refreshGroup", convId: "g:abc" }]);
   // Re-renders and a click on the open chat send nothing more.
   r.h.apply({ t: "conversations", items: [{ id: "g:abc", kind: "group", title: "Team (server)", lastTs: 3, unread: 0, autoKeep: false }] });
   r.h.apply({ t: "messages", convId: "g:abc", append: false, items: [] });
@@ -3129,4 +3129,210 @@ test("wipe_while_a_file_is_read_zero_fills_the_late_bytes", async () => {
   assert.ok(zeroed(late), "bytes of a read that finished after the wipe are zero-filled");
   assert.ok(!zeroed(next) || next.byteLength === 0, "the next file was never read (nothing to wipe)");
   assert.equal(r.draftEls().length, 0);
+});
+
+// ---- profile and group pictures ----------------------------------------------
+
+const PIC_JPEG = () => new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]).buffer;
+const lastPictures = (sent) => sent.filter((a) => a.t === "pictures").at(-1);
+const picturesSent = (sent) => sent.filter((a) => a.t === "pictures").length;
+const rowOf = (document, name) => [...document.querySelectorAll(".conv")].find((b) => b.textContent.includes(name));
+
+/** A renderer on the chats screen with CONV and CONV2, CONV open; `pagehide` fires the frame's pagehide. */
+function pictureChat() {
+  const { document, window } = installDom();
+  const parent = {};
+  const fns = {};
+  const h = M.startRenderer({ parent, addEventListener: (t, fn) => { fns[t] = fn; } }, document);
+  const sent = [];
+  fns.message({ source: parent, ports: [{ postMessage: (a) => sent.push(a) }] });
+  const click = (e) => e.dispatchEvent(new window.Event("click"));
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [CONV, CONV2] });
+  click(rowOf(document, "Lena"));
+  return { h, document, window, sent, click, pagehide: () => fns.pagehide(new window.Event("pagehide")) };
+}
+
+test("a_row_with_a_picture_shows_a_decorative_img_over_the_initial", () => {
+  installDom();
+  const row = R.renderConversationRow(CONV, false, () => {}, document, "blob:null/7", () => {});
+  const av = row.querySelector(".av");
+  assert.ok(av.className.startsWith("av c"), "the coloured class stays");
+  const img = av.querySelector("img");
+  assert.ok(img, "an img inside the avatar");
+  assert.equal(img.getAttribute("alt"), "");
+  assert.equal(img.getAttribute("draggable"), "false");
+  assert.equal(img.getAttribute("src"), "blob:null/7");
+  assert.equal(av.textContent, "L", "the initial is still there");
+  assert.equal(av.getAttribute("aria-hidden"), "true");
+  // Without a URL: no img at all (as before).
+  const plain = R.renderConversationRow(CONV, false, () => {});
+  assert.equal(plain.querySelector("img"), null);
+  // A URL that is not a blob URL is never drawn.
+  const other = R.renderConversationRow(CONV, false, () => {}, document, "https://cdn.signal.org/x", () => {});
+  assert.equal(other.querySelector("img"), null);
+});
+
+test("pictures_show_in_the_row_and_the_header_in_place", () => {
+  const u = trackUrls();
+  try {
+    const r = pictureChat();
+    assert.ok(r.document.querySelector(".pane-head .av"), "the header has an avatar");
+    assert.equal(r.document.querySelector(".pane-head .av").textContent, "L");
+    const row = rowOf(r.document, "Lena");
+    const head = r.document.querySelector(".pane-head");
+    const bytes = PIC_JPEG();
+    r.h.apply({ t: "picture", convId: CONV.id, bytes });
+    assert.equal(u.made.length, 1, "one URL for row and header");
+    assert.equal(u.made[0].blob.type, "image/jpeg");
+    assert.ok(new Uint8Array(bytes).every((x) => x === 0), "bytes zero-filled");
+    assert.equal(rowOf(r.document, "Lena"), row, "the row is updated in place");
+    assert.equal(r.document.querySelector(".pane-head"), head, "the header is updated in place");
+    for (const sel of [".conv .av img", ".pane-head .av img"]) {
+      const img = r.document.querySelector(sel);
+      assert.ok(img, sel);
+      assert.equal(img.getAttribute("src"), u.made[0].url, sel);
+      assert.equal(img.getAttribute("alt"), "", sel);
+    }
+    assert.equal(row.querySelector(".av").textContent, "L", "initial kept");
+    assert.equal(rowOf(r.document, "Max").querySelector("img"), null, "other rows unchanged");
+    // A refreshed list keeps drawing it.
+    r.h.apply({ t: "conversations", items: [CONV, CONV2] });
+    assert.ok(rowOf(r.document, "Lena").querySelector(".av img"));
+    // null: removed and revoked.
+    r.h.apply({ t: "picture", convId: CONV.id, bytes: null });
+    assert.deepEqual(u.revoked, [u.made[0].url]);
+    assert.equal(imgs(r.document).length, 0);
+    // A bad magic value is not shown.
+    const gif = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 2]).buffer;
+    r.h.apply({ t: "picture", convId: CONV2.id, bytes: gif });
+    assert.equal(u.made.length, 1);
+    assert.equal(imgs(r.document).length, 0);
+    assert.ok(new Uint8Array(gif).every((x) => x === 0));
+  } finally { u.restore(); }
+});
+
+test("a_picture_for_an_id_not_asked_for_is_dropped", () => {
+  const u = trackUrls();
+  try {
+    const r = pictureChat();
+    const bytes = PIC_JPEG();
+    r.h.apply({ t: "picture", convId: "aci:9", bytes });
+    assert.equal(u.made.length, 0);
+    assert.ok(new Uint8Array(bytes).every((x) => x === 0), "zero-filled");
+    // Off the chats screen nothing is drawn either.
+    r.h.apply({ t: "screen", screen: "pair" });
+    const late = PIC_JPEG();
+    r.h.apply({ t: "picture", convId: CONV.id, bytes: late });
+    assert.equal(u.made.length, 0);
+    assert.ok(new Uint8Array(late).every((x) => x === 0));
+  } finally { u.restore(); }
+});
+
+test("an_image_error_falls_back_to_the_initial", () => {
+  const u = trackUrls();
+  try {
+    const r = pictureChat();
+    r.h.apply({ t: "picture", convId: CONV.id, bytes: PIC_JPEG() });
+    const [img] = imgs(r.document);
+    img.dispatchEvent(new r.window.Event("error"));
+    assert.deepEqual(u.revoked, [u.made[0].url]);
+    assert.equal(imgs(r.document).length, 0, "row and header images gone");
+    assert.equal(rowOf(r.document, "Lena").querySelector(".av").textContent, "L");
+    assert.equal(r.document.querySelector(".pane-head .av").textContent, "L");
+    // A stale image's error changes nothing (a newer picture stays).
+    r.h.apply({ t: "picture", convId: CONV.id, bytes: PIC_JPEG() });
+    img.dispatchEvent(new r.window.Event("error"));
+    assert.equal(u.revoked.length, 1);
+    assert.equal(imgs(r.document).length, 2);
+  } finally { u.restore(); }
+});
+
+test("the_pictures_request_has_the_open_chat_first_at_most_50_and_is_not_resent", () => {
+  const r = rendererWithPort();
+  r.h.apply({ t: "screen", screen: "chats" });
+  const convs = Array.from({ length: 60 }, (_, i) =>
+    ({ id: `aci:${i}`, kind: i % 2 ? "group" : "direct", title: `Chat ${i}`, lastTs: 1000 - i, unread: 0, autoKeep: false }));
+  r.h.apply({ t: "conversations", items: convs });
+  let req = lastPictures(r.sent);
+  assert.deepEqual(req, { t: "pictures", ids: convs.slice(0, 50).map((c) => c.id) }, "the rows top-down, capped");
+  const n = picturesSent(r.sent);
+  // Unchanged: not sent again.
+  r.h.apply({ t: "conversations", items: convs });
+  assert.equal(picturesSent(r.sent), n);
+  // Opening a chat below the cut: it comes first, then the rows, deduped, still 50.
+  r.click(rowOf(r.document, "Chat 55"));
+  req = lastPictures(r.sent);
+  assert.equal(req.ids.length, 50);
+  assert.equal(req.ids[0], "aci:55");
+  assert.deepEqual(req.ids.slice(1), convs.slice(0, 49).map((c) => c.id));
+  assert.equal(new Set(req.ids).size, 50, "no duplicates");
+  // Opening a drawn chat: first, without a duplicate.
+  r.click(rowOf(r.document, "Chat 3"));
+  req = lastPictures(r.sent);
+  assert.equal(req.ids[0], "aci:3");
+  assert.equal(new Set(req.ids).size, req.ids.length);
+  assert.equal(req.ids.length, 50);
+  const m = picturesSent(r.sent);
+  r.h.apply({ t: "conversations", items: [convs[3]] });
+  assert.equal(picturesSent(r.sent), m, "a re-render with the same ids sends nothing");
+  // After a screen change the shell forgot the ids: the same list is asked for again.
+  r.h.apply({ t: "screen", screen: "chats" });
+  assert.equal(picturesSent(r.sent), m + 1);
+  assert.equal(lastPictures(r.sent).ids[0], "aci:3");
+  // After a wipe as well.
+  r.h.apply({ t: "wipe" });
+  r.h.apply({ t: "conversations", items: [convs[3]] });
+  assert.equal(picturesSent(r.sent), m + 2);
+});
+
+test("review_focus_4_wipe_lock_pagehide_and_screen_change_revoke_every_picture_url", () => {
+  const u = trackUrls();
+  try {
+    const shown = () => {
+      const r = pictureChat();
+      r.h.apply({ t: "picture", convId: CONV.id, bytes: PIC_JPEG() });
+      r.h.apply({ t: "picture", convId: CONV2.id, bytes: PIC_JPEG() });
+      assert.equal(imgs(r.document).length, 3, "two rows and the header");
+      return r;
+    };
+    const allRevoked = (label) => {
+      assert.ok(u.made.length > 0);
+      for (const m of u.made) assert.ok(u.revoked.includes(m.url), `${label}: ${m.url} revoked`);
+    };
+    let r = shown();
+    r.h.apply({ t: "wipe" });
+    allRevoked("wipe");
+    assert.equal(imgs(r.document).length, 0, "wipe: no img left");
+    r = shown();
+    r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lock")));
+    allRevoked("lock");
+    assert.equal(imgs(r.document).length, 0, "lock: no img left");
+    r = shown();
+    r.pagehide();
+    allRevoked("pagehide");
+    assert.equal(imgs(r.document).length, 0, "pagehide: no img left");
+    r = shown();
+    r.h.apply({ t: "screen", screen: "pair" });
+    allRevoked("screen");
+    r = shown();
+    r.h.apply({ t: "screen", screen: "chats" });
+    allRevoked("screen chats");
+    assert.equal(imgs(r.document).length, 0);
+  } finally { u.restore(); }
+});
+
+test("pictures_of_rows_no_longer_asked_for_are_revoked", () => {
+  const u = trackUrls();
+  try {
+    const r = pictureChat();
+    r.h.apply({ t: "picture", convId: CONV2.id, bytes: PIC_JPEG() });
+    assert.equal(u.made.length, 1);
+    // A search hides Max: its row is no longer drawn, so its picture goes (no stale entry).
+    const search = r.document.querySelector("input.search");
+    search.value = "Lena";
+    search.dispatchEvent(new r.window.Event("input"));
+    assert.deepEqual(lastPictures(r.sent).ids, [CONV.id]);
+    assert.deepEqual(u.revoked, [u.made[0].url]);
+  } finally { u.restore(); }
 });

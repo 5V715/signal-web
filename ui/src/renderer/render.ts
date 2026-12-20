@@ -457,14 +457,37 @@ export function historyText(p: HistoryProgress, elapsedMs = 0): string {
   }
 }
 
+/**
+ * The avatar of conversation `id`: its coloured initial and, with a picture (`url`, a blob
+ * URL the renderer made), a decorative `<img alt="">` over it (CSS covers the circle). The
+ * initial stays in the DOM as the fallback. `onBroken(url)` runs if the image fails to decode.
+ */
+export function renderAvatar(
+  id: string, title: string, url: string | null, onBroken: (url: string) => void, doc: Document = document,
+): HTMLSpanElement {
+  const av = el("span", avatarClass(id), initialOf(title), doc);
+  av.setAttribute("aria-hidden", "true");
+  // Only our own blob URLs are ever drawn (the renderer CSP allows nothing else either).
+  if (url !== null && url.startsWith("blob:")) {
+    const img = el("img", "av-img", "", doc);
+    img.setAttribute("alt", "");
+    img.setAttribute("draggable", "false");
+    img.addEventListener("error", () => onBroken(url));
+    img.src = url;
+    av.appendChild(img);
+  }
+  return av;
+}
+
+/** `picture`: the conversation's picture URL, or null (the initial only). */
 export function renderConversationRow(
   c: Conversation, selected: boolean, onPick: (id: string) => void, doc: Document = document,
+  picture: string | null = null, onBroken: (url: string) => void = () => {},
 ): HTMLButtonElement {
   const b = el("button", selected ? "conv sel" : "conv", "", doc);
   b.setAttribute("type", "button");
   const title = displayTitle(c.title);
-  const av = el("span", avatarClass(c.id), initialOf(title), doc);
-  av.setAttribute("aria-hidden", "true");
+  const av = renderAvatar(c.id, title, picture, onBroken, doc);
   const col = el("span", "col", "", doc);
   const top = el("span", "row", "", doc);
   const name = safeText(title, doc);
