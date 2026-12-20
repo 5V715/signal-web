@@ -284,6 +284,14 @@ export class SendQueue {
     }
   }
 
+  /**
+   * `convId` was opened again: its items still waiting get their retry copy after all (a
+   * copy is only skipped for a chat that is not open when its item is sent).
+   */
+  reopened(convId: string): void {
+    for (const i of this.queue) if (i.convId === convId) delete i.noCopy;
+  }
+
   /** Lock: everything goes, zero-filled. Late events of the dropped send are ignored. */
   clearAll(): void {
     this.dropCopies();

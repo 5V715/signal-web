@@ -795,3 +795,25 @@ test("a_post_that_returns_false_is_not_posted_and_is_wiped", () => {
   q.enqueue("aci:1", [item({ fileName: "b" })]);
   assert.deepEqual(posted.map((p) => p.fileName), ["b"]);
 });
+
+test("reopened_chat_gets_retry_copies_again_for_its_waiting_items", () => {
+  const made = [];
+  const orig = ArrayBuffer.prototype.slice;
+  const { q, sends } = queue();
+  ArrayBuffer.prototype.slice = function (...args) { const c = orig.apply(this, args); made.push(c); return c; };
+  try {
+    q.enqueue("aci:9", [item({ fileName: "run" })]);
+    q.enqueue("aci:1", [item({ fileName: "back" })]);
+    q.dropCopies("aci:1"); // left
+    q.reopened("aci:1"); // and opened again before it ran (M11)
+    q.onStarted("aci:9", "me.0");
+    q.onDone("aci:9");
+    assert.equal(sends().at(-1).a.fileName, "back");
+    assert.equal(made.length, 2, "a copy is made again");
+    q.onStarted("aci:1", "me.1");
+    q.onFailed("aci:1", "network");
+    assert.equal(q.canRetry("aci:1", "me.1"), true);
+  } finally {
+    ArrayBuffer.prototype.slice = orig;
+  }
+});

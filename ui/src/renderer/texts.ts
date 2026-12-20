@@ -63,6 +63,10 @@ export const DRAFT_TEXT = Object.freeze({
   /** C2: a still image the browser cannot decode is blocked, never sent unchanged. */
   blocked: "This photo format can't be cleaned. Save it as JPEG and try again.",
   preparing: "Preparing…",
+  /** Send pressed while a draft is still being read or cleaned (the typed text stays). */
+  waitReady: "Wait until the files are ready.",
+  /** Send pressed when only drafts that can't be sent are left (the typed text stays). */
+  removeBlocked: "Remove the files that can't be sent first.",
   photo: "Photo",
   file: "File",
 });

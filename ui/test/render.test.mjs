@@ -2960,3 +2960,65 @@ test("remove_is_pending_only_once_posted", () => {
   r.click(r.btn("Remove"));
   assert.equal(r.btn("Remove").disabled, false);
 });
+
+// ---- Send while preparing, notes of closed chats, reopened chats (M9, M10, M11) -----------
+
+test("send_while_preparing_or_only_blocked_says_why_and_keeps_the_text", async () => {
+  const r = draftChat();
+  r.click(r.row("Lena"));
+  // A photo whose cleaning has not finished yet.
+  let release;
+  const gateP = new Promise((res) => { release = res; });
+  const dec = r.codec.decode;
+  r.codec.decode = async (b) => { await gateP; return dec(b); };
+  r.paste([fileOf("IMG_1.jpg", JPEG_FILE())]);
+  r.ta().value = "caption";
+  r.click(r.btn("Send") ?? r.document.querySelector("button.send"));
+  assert.equal(r.status().textContent, "Wait until the files are ready.");
+  assert.equal(r.status().getAttribute("role"), "status");
+  assert.equal(r.ta().value, "caption", "typed text stays");
+  assert.equal(r.sent().filter((a) => a.t === "sendAttachment").length, 0);
+  release();
+  await settle();
+  r.click(r.btns("Remove")[0]);
+  // Only a blocked draft left.
+  r.codec.decode = dec;
+  r.paste([fileOf("IMG.HEIC", HEIC_FILE())]);
+  await settle();
+  const ta = r.ta();
+  ta.dispatchEvent(Object.assign(new r.window.Event("keydown", { cancelable: true }), { key: "Enter" }));
+  assert.equal(r.status().textContent, "Remove the files that can't be sent first.");
+  assert.equal(r.ta().value, "caption");
+  assert.equal(r.sent().filter((a) => a.t === "sendAttachment").length, 0);
+});
+
+test("failure_note_of_a_closed_chat_is_shown_when_it_opens", () => {
+  const r = sendChat();
+  r.h.enqueue("aci:1", [outItem()]);
+  r.click(r.row("Omar")); // Lena's send runs on while another chat is open
+  r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "too-large", notSaved: false });
+  const notes = () => [...r.document.querySelectorAll(".note.err")].map((n) => n.textContent);
+  assert.deepEqual(notes(), [], "not shown in the other chat");
+  r.click(r.row("Lena"));
+  assert.deepEqual(notes(), ["Not sent: This file is too large to send."]);
+  // It survives the conversation's own load that follows the open.
+  r.h.apply({ t: "messages", convId: "aci:1", append: false, items: [] });
+  assert.deepEqual(notes(), ["Not sent: This file is too large to send."]);
+  // Shown once: gone after leaving and opening again.
+  r.click(r.row("Omar"));
+  r.click(r.row("Lena"));
+  assert.deepEqual(notes(), []);
+});
+
+test("reopened_chat_keeps_retry_for_its_waiting_items", () => {
+  const r = sendChat();
+  r.h.enqueue("aci:2", [outItem({ fileName: "elsewhere.pdf" })]);
+  r.h.enqueue("aci:1", [outItem()]);
+  r.click(r.row("Omar"));
+  r.click(r.row("Lena")); // back before it ran
+  r.h.apply({ t: "attachmentSendDone", convId: "aci:2", notSaved: false });
+  r.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+  r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false });
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+  assert.ok(r.btn("Retry"), "a copy was kept: Retry");
+});

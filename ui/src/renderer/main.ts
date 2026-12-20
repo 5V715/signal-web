@@ -95,7 +95,17 @@ interface RendererState {
    * "messageRemoved", or the next "error" where "remove", which is how a removal is refused).
    */
   removing: Set<string>;
+  /**
+   * Send outcomes of chats that were not open (a failure before its message was stored, a
+   * send not saved), by conversation: shown when that chat opens (M10), then cleared.
+   */
+  laterNotes: Map<string, string[]>;
+  /** The open chat's notes from laterNotes: kept across re-renders until it is left. */
+  openNotes: string[];
 }
+
+/** At most this many notes wait per closed chat (the oldest go first). */
+const MAX_LATER_NOTES = 10;
 
 /** Shown in the history panel during these phases: "Stop for now". */
 const STOPPABLE: ReadonlySet<HistoryProgress["phase"]> = new Set(["downloading", "verifying", "importing"]);
@@ -220,7 +230,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark",
     history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
     media: null, mediaStopping: false, mediaNote: null, mediaStopped: false,
-    retrying: new Set(), ndOpen: new Set(), removing: new Set(),
+    retrying: new Set(), ndOpen: new Set(), removing: new Set(), laterNotes: new Map(), openNotes: [],
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
@@ -1215,6 +1225,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     queue.dropCopies(st.current);
     if (st.current !== null) drafts.clear(st.current);
     st.current = id;
+    // Opened again before its waiting files ran: they keep their retry copies (M11).
+    queue.reopened(id);
+    st.openNotes = st.laterNotes.get(id) ?? [];
+    st.laterNotes.delete(id);
     st.msgs.clear();
     st.retrying.clear();
     st.removing.clear();
@@ -1399,7 +1413,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * happens while a draft is still being prepared or when only blocked drafts are left.
    */
   function sendDrafts(convId: string, ta: HTMLTextAreaElement): void {
-    if (drafts.list(convId).some((d) => d.state === "cleaning")) return;
+    const list = drafts.list(convId);
+    // Nothing goes yet: say why, the typed text stays (M9).
+    if (list.some((d) => d.state === "cleaning")) { draftStatus(convId, DRAFT_TEXT.waitReady); return; }
+    if (list.every((d) => d.state === "blocked")) { draftStatus(convId, DRAFT_TEXT.removeBlocked); return; }
     const text = ta.value;
     const caption = text.trim() ? text : null;
     if (!isSendCaption(caption)) { draftStatus(convId, DRAFT_TEXT.captionTooLong); return; }
@@ -1606,9 +1623,19 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     else refreshMessages(false);
   }
 
-  /** A fixed line at the end of the open chat (a send outcome with no message to carry it). */
+  /**
+   * A fixed line at the end of the open chat (a send outcome with no message to carry it).
+   * For a chat that is not open it waits until that chat opens.
+   */
   function sendNote(convId: string, text: string): void {
-    if (convId !== st.current || !msgSection) return;
+    if (convId !== st.current) {
+      if (st.screen !== "chats" || !st.convs.has(convId)) return;
+      const later = st.laterNotes.get(convId) ?? [];
+      later.push(text);
+      st.laterNotes.set(convId, later.slice(-MAX_LATER_NOTES));
+      return;
+    }
+    if (!msgSection) return;
     const note = el("div", "note err", text, doc);
     note.setAttribute("role", "alert");
     msgSection.appendChild(note);
@@ -1645,6 +1672,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     else if (run === null && queue.waiting(convId) > 0) {
       nodes.push(renderWaiting(queue.waiting(convId), () => cancelWaiting(convId), doc));
     }
+    // Outcomes that happened while this chat was closed (the list is a polite live region).
+    for (const text of st.openNotes) nodes.push(el("div", "note err", text, doc));
     msgSection.replaceChildren(...nodes);
     if (scrollToEnd) msgSection.scrollTop = msgSection.scrollHeight;
   }
@@ -1667,6 +1696,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     st.msgs.clear();
     st.retrying.clear();
     st.removing.clear();
+    st.laterNotes.clear();
+    st.openNotes = [];
     st.ndOpen.clear();
     st.safety.clear();
     st.current = null;
@@ -1699,6 +1730,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (screen !== "chats") {
       queue.clearAll();
       drafts.clearAll();
+      st.laterNotes.clear();
+      st.openNotes = [];
     }
     sendingEl = null;
     st.screen = screen;
