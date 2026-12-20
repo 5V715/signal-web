@@ -1311,27 +1311,28 @@ enum HistoryEnd {
     Stopped,
 }
 
-/// Counts established chat connections; a task can wait for the next one.
+/// Counts events (established chat connections, queued work); a task can
+/// wait for the next one.
 #[derive(Default)]
-struct Pulse {
+pub(crate) struct Pulse {
     n: Cell<u64>,
     wakers: RefCell<Vec<Waker>>,
 }
 
 impl Pulse {
-    fn bump(&self) {
+    pub(crate) fn bump(&self) {
         self.n.set(self.n.get().wrapping_add(1));
         for w in self.wakers.borrow_mut().drain(..) {
             w.wake();
         }
     }
 
-    fn count(&self) -> u64 {
+    pub(crate) fn count(&self) -> u64 {
         self.n.get()
     }
 
     /// Ready once the count differs from `seen`.
-    async fn after(&self, seen: u64) {
+    pub(crate) async fn after(&self, seen: u64) {
         futures::future::poll_fn(|cx| {
             if self.n.get() != seen {
                 return Poll::Ready(());

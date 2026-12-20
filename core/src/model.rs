@@ -2105,6 +2105,12 @@ pub enum Event {
         kept: u32,
         failed: u32,
     },
+    /// The picture the core serves for conversation `conv_id` changed (a
+    /// new picture, or none any more): the UI asks for it again
+    /// (`Client::get_pictures`). Carries no bytes (ruling P1).
+    PictureUpdated {
+        conv_id: String,
+    },
 }
 
 /// Phase of the history transfer ([`Event::HistoryProgress`]).
