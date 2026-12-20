@@ -704,6 +704,9 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// revision, since the last [`Self::take_revisions_seen`]. In memory
     /// only; the client refreshes them after the envelopes' commit.
     revisions_seen: RefCell<Vec<(String, u32)>>,
+    /// Early edits waiting for their target; in memory only, cleared on
+    /// lock and wipe (`edit` module docs).
+    held_edits: RefCell<Vec<edit::HeldEdit>>,
 }
 
 pub(crate) fn wiped_err() -> CoreError {
@@ -762,6 +765,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             last_prune_ms: Cell::new(None),
             keep_enqueued: Cell::new(false),
             revisions_seen: RefCell::new(vec![]),
+            held_edits: RefCell::new(vec![]),
         })
     }
 
@@ -1134,6 +1138,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let _p = self.pni_lock.lock().await;
         let _s = self.persist_lock.lock().await;
         self.wiped.set(true);
+        self.clear_held_edits();
         self.store.wipe_shared().await
     }
 
@@ -1437,6 +1442,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         match content.content {
             Some(C::DataMessage(dm)) => self.on_data_message(d, client_ts, dm).await,
             Some(C::SyncMessage(sm)) => self.on_sync_message(d, client_ts, sm).await,
+            Some(C::EditMessage(em)) => self.on_edit(d, client_ts, em).await,
             Some(C::ReceiptMessage(r)) => {
                 use sp::receipt_message::Type;
                 let status = match r.r#type.and_then(|t| Type::try_from(t).ok()) {
@@ -1447,7 +1453,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 };
                 self.apply_receipts(&d.sender, status, &r.timestamp).await
             }
-            // Typing, calls, null, stories, edits, decryption-error receipts:
+            // Typing, calls, null, stories, decryption-error receipts:
             // ignored in M1 (acked, no events).
             _ => Ok(vec![]),
         }
@@ -1616,8 +1622,17 @@ impl<B: KvBackend + Clone> Receiver<B> {
             edited_at: None,
             deleted: false,
         };
-        self.store_message(&target, message, dm.expire_timer_version.unwrap_or(0))
-            .await
+        let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
+        let mut events = self
+            .store_message(&target, message, dm.expire_timer_version.unwrap_or(0))
+            .await?;
+        if !events.is_empty() {
+            events.extend(
+                self.settle_held_edits(&held_for.0, &held_for.1, held_for.2, d.received_ms)
+                    .await?,
+            );
+        }
+        Ok(events)
     }
 
     /// Store `key` as `sender`'s profile key (`ContactNames.profile_key`)
@@ -1707,6 +1722,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut sent: sp::sync_message::Sent,
     ) -> Result<Vec<Event>, CoreError> {
+        if sent.edit_message.is_some() {
+            return self.on_sent_edit(d, &mut sent).await;
+        }
         // Our own profile key (never stored from a transcript): wiped on drop.
         let _own_key = sent.message.as_mut().and_then(take_profile_key);
         let (Some(dm), Some(ts)) = (sent.message.as_mut(), sent.timestamp) else {
@@ -1768,7 +1786,15 @@ impl<B: KvBackend + Clone> Receiver<B> {
             deleted: false,
         };
         let version = dm.expire_timer_version.unwrap_or(0);
-        self.store_message(&target, message, version).await
+        let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
+        let mut events = self.store_message(&target, message, version).await?;
+        if !events.is_empty() {
+            events.extend(
+                self.settle_held_edits(&held_for.0, &held_for.1, held_for.2, d.received_ms)
+                    .await?,
+            );
+        }
+        Ok(events)
     }
 
     /// The fallback title stored with a new conversation of `target` (the
@@ -2266,6 +2292,11 @@ async fn decrypt_prekey<B: KvBackend + Clone>(
     .await
     .map(|r| (r.plaintext, true))
 }
+
+mod edit;
+#[cfg(test)]
+pub(crate) use edit::NS_EDITIDX;
+pub(crate) use edit::drop_edit_index;
 
 #[cfg(test)]
 mod tests;
