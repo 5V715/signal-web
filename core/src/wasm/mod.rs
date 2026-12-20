@@ -565,6 +565,7 @@ impl JsClient {
                 let o = Object::new();
                 Reflect::set(&o, &JsValue::from_str("convId"), &JsValue::from_str(&id))?;
                 let b = match &bytes {
+                    // Must stay a copy (never `Uint8Array::view`): the worker zero-fills it.
                     Some(b) => Uint8Array::from(&b[..]).into(),
                     None => JsValue::NULL,
                 };
