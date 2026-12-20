@@ -973,12 +973,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   }
 
   /**
-   * `ids` filtered to known conversations; `open` only while its first id (the open chat)
-   * survived the filter, so a dropped open chat never makes the next row "open".
+   * `ids` filtered to known conversations; `open` only while its first id survived the
+   * filter and is the chat the shell tracks as open (`openConv`), so neither a dropped open
+   * chat nor a renderer's claim for another chat makes a row "open".
    */
   function knownPictures(ids: readonly string[], open: boolean): { ids: string[]; open: boolean } {
     const kept = ids.filter((id) => known.has(id));
-    return { ids: kept, open: open && kept.length > 0 && kept[0] === ids[0] };
+    return { ids: kept, open: open && kept.length > 0 && kept[0] === ids[0] && kept[0] === openConv };
   }
 
   /** Data from a retired renderer: only a file it sent is touched (zero-filled). */

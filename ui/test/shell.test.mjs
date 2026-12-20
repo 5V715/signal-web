@@ -1799,6 +1799,8 @@ test("pictures_requests_are_coalesced_to_one_per_window", async () => {
 
 test("pictures_open_flag_is_forwarded_and_kept_with_its_first_id", async () => {
   const { w, r } = await chatsWith("a", "b");
+  r.act({ t: "openConversation", id: "a" });
+  w.sent.length = 0;
   r.act({ t: "pictures", ids: ["a", "b"], open: true });
   assert.deepEqual(w.sent, [{ t: "pictures", ids: ["a", "b"], open: true }]);
   // Coalesced: the latest request's flag wins.
@@ -1817,6 +1819,29 @@ test("pictures_open_flag_is_forwarded_and_kept_with_its_first_id", async () => {
   r.act({ t: "pictures", ids: ["a"] });
   await sleep(S.PICTURES_INTERVAL_MS + 30);
   assert.equal(w.sent.length, n);
+});
+
+test("pictures_open_flag_only_for_the_shells_open_chat", async () => {
+  const { w, r } = await chatsWith("a", "g");
+  r.act({ t: "openConversation", id: "a" });
+  w.sent.length = 0;
+  // A renderer claiming `open` for a known chat that is not the open one: forwarded as false.
+  r.act({ t: "pictures", ids: ["g", "a"], open: true });
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["g", "a"], open: false }]);
+  // The coalesced re-send is filtered the same way.
+  r.act({ t: "pictures", ids: ["g"], open: true });
+  r.act({ t: "pictures", ids: ["g", "a"], open: true });
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: ["g", "a"], open: false });
+  // No chat open at all: never open.
+  const fresh = await chatsWith("a", "g");
+  fresh.r.act({ t: "pictures", ids: ["g"], open: true });
+  assert.deepEqual(fresh.w.sent, [{ t: "pictures", ids: ["g"], open: false }]);
+  // Once the shell has that chat open, the flag is kept.
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  r.act({ t: "openConversation", id: "g" });
+  r.act({ t: "pictures", ids: ["g", "a"], open: true });
+  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: ["g", "a"], open: true });
 });
 
 test("a_lock_during_the_pictures_window_sends_nothing", async () => {
