@@ -15,6 +15,7 @@
 
 ## Global Constraints
 
+- **Amended spec rules apply** where this plan differs: "absent name clears only with an avatar path" and "senders only when the open flag is set".
 - **Name format.** The name is decrypted as IV(12) ‖ AES-256-GCM ‖ tag(16) under the 32-byte profile key, with no AAD (facts §2.2). The plaintext is the given name, then `0x00`, then the family name, then zero padding; trailing NUL padding is stripped. Each part goes through `names::bound`. The plaintext is held in `Zeroizing`.
 - **Which answers change the stored name:**
   - A 200 response with a `name` that decrypts to a non-empty given name is stored.
