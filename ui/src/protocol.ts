@@ -150,7 +150,36 @@ export type RendererAction =
   /** Cancel the running upload of `convId`'s attachment send. */
   | { t: "cancelAttachmentSend"; convId: string }
   /** Remove failed message `messageId` of the open conversation `convId` (a shown message). */
-  | { t: "removeFailedMessage"; convId: string; messageId: string };
+  | { t: "removeFailedMessage"; convId: string; messageId: string }
+  /** The pictures of the drawn rows plus the open chat (see PicturesRequest). */
+  | PicturesRequest;
+
+/**
+ * Pictures to show (renderer -> shell -> worker; the same rules at both hops): 0..MAX_PICTURE_IDS
+ * conversation ids of 1..LIMITS.id code units, no duplicates. The open chat first, then the
+ * list rows top-down. Each request replaces the last: the shell forwards only known ids and
+ * passes on a "picture" only for an id of the latest request, on the chats screen.
+ */
+export interface PicturesRequest {
+  t: "pictures";
+  ids: string[];
+}
+
+/**
+ * A conversation's picture (worker -> shell -> renderer): `bytes` a JPEG, PNG or WebP (the core
+ * checked its magic bytes) of 1..MAX_PICTURE_BYTES, transferred at every hop, never copied;
+ * null: no picture (show the initial). Display only: it never carries a path, key or URL.
+ */
+export interface PictureUpdate {
+  t: "picture";
+  convId: string;
+  bytes: ArrayBuffer | null;
+}
+
+/** Most conversation ids in one "pictures" request (core `pictures::MAX_IDS`). */
+export const MAX_PICTURE_IDS = 50;
+/** Largest picture in bytes (core: 512 KiB of stored plaintext per picture). */
+export const MAX_PICTURE_BYTES = 524_288;
 
 /**
  * A file to send (renderer -> shell -> worker; the same rules at both hops): `bytes` an
@@ -373,7 +402,9 @@ export type ViewUpdate =
    * end, remount). It zero-fills everything it holds for sending (queue, retry copies,
    * drafts and photo originals) before the shell removes it in a later task.
    */
-  | { t: "wipe" };
+  | { t: "wipe" }
+  /** A picture asked for by the renderer's latest "pictures" request (see PictureUpdate). */
+  | PictureUpdate;
 
 /**
  * "unlinked": the primary removed this device; the local store was wiped.
@@ -390,7 +421,7 @@ type Forwarded = Extract<ViewUpdate, {
   t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection" |
     "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "historyAction" | "historyHalted" |
     "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState" | "retryDone" |
-    "attachmentSendStarted" | "attachmentProgress" | "attachmentSendDone" | "attachmentSendFailed";
+    "attachmentSendStarted" | "attachmentProgress" | "attachmentSendDone" | "attachmentSendFailed" | "picture";
 }>;
 
 export type WorkerEvent =
@@ -444,7 +475,9 @@ export type ShellCommand =
    * Remove failed message `messageId` of `convId`; "messageRemoved" follows. A refusal comes
    * as an "error" with where "remove" and a fixed text (REMOVE_ERROR_TEXTS).
    */
-  | { t: "removeFailedMessage"; convId: string; messageId: string };
+  | { t: "removeFailedMessage"; convId: string; messageId: string }
+  /** The stored pictures of known conversations (PicturesRequest); answered with "picture" updates. */
+  | PicturesRequest;
 
 /** What the user types to confirm a reset (core `RESET_CONFIRM`). */
 export const RESET_CONFIRM = "RESET";
@@ -809,6 +842,33 @@ function parseAttachmentBytes(o: Rec): AttachmentBytes | null {
   return { t: "attachment", msgId: ref.msgId, index: ref.index, contentType, bytes };
 }
 
+/** The pictures request, strictly (see PicturesRequest); array items as own data properties only. */
+function parsePictures(o: Rec): PicturesRequest | null {
+  if (!exactKeys(o, ["ids"])) return null;
+  const v = own(o, "ids");
+  if (!Array.isArray(v) || v.length > MAX_PICTURE_IDS) return null;
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < v.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(v, i);
+    const id: unknown = d && "value" in d ? d.value : undefined;
+    if (typeof id !== "string" || id.length < 1 || id.length > LIMITS.id || seen.has(id)) return null;
+    seen.add(id);
+    ids.push(id);
+  }
+  return { t: "pictures", ids };
+}
+
+/** The picture update, strictly (see PictureUpdate): `bytes` null or a brand-checked ArrayBuffer. */
+function parsePicture(o: Rec): PictureUpdate | null {
+  if (!exactKeys(o, ["convId", "bytes"])) return null;
+  const convId = str(o, "convId", LIMITS.id);
+  if (convId === null) return null;
+  if (own(o, "bytes") === null) return { t: "picture", convId, bytes: null };
+  const bytes = buffer(o, "bytes", MAX_PICTURE_BYTES, 1);
+  return bytes ? { t: "picture", convId, bytes } : null;
+}
+
 /** A signer fingerprint: 64 lowercase hex characters (SHA-256 of the release key). */
 function hex64(o: Rec, k: string): string | null {
   const v = o[k];
@@ -1076,6 +1136,8 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const notSaved = bool(o, "notSaved");
       return convId && error && notSaved !== null ? { t, convId, error, notSaved } : null;
     }
+    case "picture":
+      return parsePicture(o);
     default:
       return null;
   }
@@ -1196,6 +1258,8 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       const r = retryRef(o);
       return r ? { t, ...r } : null;
     }
+    case "pictures":
+      return parsePictures(o);
     default:
       return null;
   }
@@ -1410,6 +1474,8 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       const r = retryRef(o);
       return r ? { t, ...r } : null;
     }
+    case "pictures":
+      return parsePictures(o);
     default:
       return null;
   }

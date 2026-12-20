@@ -1051,3 +1051,73 @@ test("remove_error_is_its_own_where_with_fixed_texts_only", () => {
     assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
   }
 });
+
+test("pictures_request_is_strict_at_both_hops", () => {
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    const ids = Array.from({ length: 50 }, (_, i) => "aci:" + i);
+    assert.deepEqual(parse({ t: "pictures", ids }), { t: "pictures", ids });
+    assert.deepEqual(parse({ t: "pictures", ids: [] }), { t: "pictures", ids: [] });
+    assert.deepEqual(parse({ t: "pictures", ids: ["x".repeat(LIMITS.id)] }), { t: "pictures", ids: ["x".repeat(LIMITS.id)] });
+    const holey = ["a", "b"];
+    delete holey[0];
+    const getter = ["a"];
+    Object.defineProperty(getter, 0, { get: () => "a", enumerable: true });
+    const bad = [
+      { t: "pictures", ids: [...ids, "aci:50"] }, // 51 ids
+      { t: "pictures", ids: ["a", "b", "a"] }, // a duplicate
+      { t: "pictures", ids: ["a", 1] }, // a non-string
+      { t: "pictures", ids: ["a", null] },
+      { t: "pictures", ids: [""] },
+      { t: "pictures", ids: ["x".repeat(LIMITS.id + 1)] },
+      { t: "pictures", ids: ["a"], x: 1 }, // an extra key
+      { t: "pictures" },
+      { t: "pictures", ids: "a" },
+      { t: "pictures", ids: { 0: "a", length: 1 } },
+      { t: "pictures", ids: holey },
+      { t: "pictures", ids: getter },
+      withSym({ t: "pictures", ids: ["a"] }),
+      Object.defineProperty({ t: "pictures" }, "ids", { get: () => ["a"], enumerable: true }),
+      Object.assign(Object.create({ ids: ["a"] }), { t: "pictures" }),
+    ];
+    for (const b of bad) assert.equal(parse(b), null, String(b.ids?.length ?? b.ids));
+  }
+  // The answer is never an action or a command.
+  assert.equal(parseRendererAction({ t: "picture", convId: "a", bytes: null }), null);
+  assert.equal(parseShellCommand({ t: "picture", convId: "a", bytes: null }), null);
+});
+
+test("picture_update_is_strict_at_both_hops", () => {
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    const bytes = new ArrayBuffer(3);
+    const e = parse({ t: "picture", convId: "aci:1", bytes });
+    assert.deepEqual(e, { t: "picture", convId: "aci:1", bytes });
+    assert.equal(e.bytes, bytes, "the buffer itself, not a copy");
+    assert.deepEqual(parse({ t: "picture", convId: "aci:1", bytes: null }), { t: "picture", convId: "aci:1", bytes: null });
+    assert.notEqual(parse({ t: "picture", convId: "a", bytes: new ArrayBuffer(524_288) }), null, "exactly 512 KiB passes");
+    assert.notEqual(parse({ t: "picture", convId: "a", bytes: new ArrayBuffer(1) }), null, "one byte passes");
+    const fields = { t: "picture", convId: "aci:1" };
+    const bad = [
+      { ...fields, bytes: new ArrayBuffer(524_289) }, // oversize
+      { ...fields, bytes: new ArrayBuffer(0) }, // empty
+      { ...fields, bytes: new Uint8Array(4) }, // a typed array
+      { ...fields, bytes: new DataView(new ArrayBuffer(4)) },
+      { ...fields, bytes: new SharedArrayBuffer(4) },
+      { ...fields, bytes: new Proxy(new ArrayBuffer(4), {}) },
+      { ...fields, bytes: Object.create(ArrayBuffer.prototype) },
+      { ...fields, bytes: { byteLength: 4 } },
+      { ...fields, bytes: [1, 2] },
+      { ...fields, bytes: undefined },
+      { ...fields },
+      { ...fields, bytes: null, x: 1 }, // an extra key
+      { ...fields, bytes: null, contentType: "image/png" },
+      { t: "picture", convId: "", bytes: null },
+      { t: "picture", convId: "x".repeat(LIMITS.id + 1), bytes: null },
+      { t: "picture", convId: 1, bytes: null },
+      { t: "picture", bytes: null },
+      withSym({ ...fields, bytes: null }),
+      Object.defineProperty({ ...fields }, "bytes", { get: () => new ArrayBuffer(2), enumerable: true }),
+      Object.assign(Object.create({ bytes: new ArrayBuffer(2) }), fields),
+    ];
+    for (const b of bad) assert.equal(parse(b), null, String(b.bytes?.constructor?.name ?? b.bytes ?? b.convId));
+  }
+});
