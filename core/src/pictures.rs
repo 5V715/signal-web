@@ -1054,6 +1054,19 @@ impl Pictures {
         self.view_open.get()
     }
 
+    /// The open chat's id, if the view's first id is the open chat and a
+    /// group (`g:`).
+    fn open_group(&self) -> Option<String> {
+        if !self.view_open.get() {
+            return None;
+        }
+        self.view
+            .borrow()
+            .first()
+            .filter(|id| id.starts_with("g:"))
+            .cloned()
+    }
+
     /// Whether `id` is in the view set.
     fn in_view(&self, id: &str) -> bool {
         self.view.borrow().iter().any(|v| v == id)
@@ -1454,26 +1467,29 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
         Ok(true)
     }
 
-    /// Emit `ConversationUpdated` for the 1:1 conversation of `id`, if one
-    /// exists, titled from the committed name. Read and emitted under the
-    /// persist lock (taken after the commit, never across it), so another
-    /// update of the conversation lands before the read or after the
-    /// emit. A record that cannot be read: no event (never a fallback
-    /// title). Group titles do not depend on member names, so no group is
-    /// reported.
+    /// Report a committed name change of `id`, under the persist lock
+    /// (taken after the commit, never across it), so another update lands
+    /// before the reads or after the emits. First `ConversationUpdated` for
+    /// the 1:1 conversation of `id`, if one exists, titled from the
+    /// committed name (a record that cannot be read: no event, never a
+    /// fallback title; group titles do not depend on member names). Then,
+    /// if the open chat is a group, `SenderNamesChanged` for it, whether or
+    /// not `id` has a 1:1 chat: its messages' sender names may be stale.
     async fn report_name(&self, id: &str) {
         let _p = self.receiver.persist_lock().lock().await;
         if !(self.alive)() || self.receiver.is_wiped() {
             return;
         }
         let conversation = match get_conversation(self.store, id).await {
-            Ok(Some(c)) => match titled(self.store, c).await {
-                Ok(c) => c,
-                Err(_) => return,
-            },
-            _ => return,
+            Ok(Some(c)) => titled(self.store, c).await.ok(),
+            _ => None,
         };
-        (self.emit)(&Event::ConversationUpdated { conversation });
+        if let Some(conversation) = conversation {
+            (self.emit)(&Event::ConversationUpdated { conversation });
+        }
+        if let Some(gid) = self.state.open_group() {
+            (self.emit)(&Event::SenderNamesChanged { conv_id: gid });
+        }
     }
 }
 

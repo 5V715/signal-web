@@ -141,6 +141,7 @@ use libsignal_protocol::{
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -411,15 +412,38 @@ pub(crate) fn titled_with(mut c: Conversation, names: &Names) -> Conversation {
     c
 }
 
+/// Display names looked up so far while building views (by contact id), so
+/// one page costs one contact read per distinct member. Display text only.
+#[derive(Default)]
+pub(crate) struct MemberNames(HashMap<String, String>);
+
+impl MemberNames {
+    /// The display name of contact `id` ([`names::member_name`]): a record
+    /// that cannot be read counts as absent ("Unknown member"), so a lookup
+    /// never fails or blocks a view.
+    async fn name<B: KvBackend + Clone>(&mut self, store: &EncryptedStore<B>, id: &str) -> String {
+        if let Some(n) = self.0.get(id) {
+            return n.clone();
+        }
+        let contact = get_contact(store, id).await.ok().flatten();
+        let name = names::member_name(contact.as_ref());
+        self.0.insert(id.to_owned(), name.clone());
+        name
+    }
+}
+
 /// `v` (the view of `m`) with the display names of the first
 /// [`MAX_NOT_DELIVERED_NAMES`](crate::model::MAX_NOT_DELIVERED_NAMES)
-/// members that did not get `m` ([`names::member_name`]). Display only: a
-/// contact record that cannot be read counts as absent ("Unknown member"),
-/// so it never blocks a view. No ids are put in the view.
+/// members that did not get `m` ([`names::member_name`]), and, for an
+/// incoming group message, its sender's. Display only: a contact record
+/// that cannot be read counts as absent ("Unknown member"), so it never
+/// blocks a view. No ids are put in the view. `names` caches the lookups
+/// (share one across a page).
 pub(crate) async fn with_member_names<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
     mut v: MessageView,
+    names: &mut MemberNames,
 ) -> MessageView {
     let mut out = Vec::with_capacity(
         m.not_delivered
@@ -431,13 +455,12 @@ pub(crate) async fn with_member_names<B: KvBackend + Clone>(
         .iter()
         .take(crate::model::MAX_NOT_DELIVERED_NAMES)
     {
-        let contact = get_contact(store, &aci.service_id_string())
-            .await
-            .ok()
-            .flatten();
-        out.push(names::member_name(contact.as_ref()));
+        out.push(names.name(store, &aci.service_id_string()).await);
     }
     v.not_delivered_names = out;
+    if !m.outgoing && m.conv_id.starts_with("g:") {
+        v.sender_name = Some(names.name(store, &m.sender).await);
+    }
     v
 }
 
@@ -1798,8 +1821,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
             // A message stored only now has nothing kept: keeping needs
             // the stored message, so `kept` is false for all attachments.
             Event::MessageAdded {
-                message: with_member_names(&self.store, &message, MessageView::from(&message))
-                    .await,
+                message: with_member_names(
+                    &self.store,
+                    &message,
+                    MessageView::from(&message),
+                    &mut MemberNames::default(),
+                )
+                .await,
             },
             Event::ConversationUpdated {
                 conversation: self.titled_event(conv, names).await?,

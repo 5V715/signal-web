@@ -2480,13 +2480,11 @@ where
             HashSet::new()
         };
         let mut views: Vec<MessageView> = Vec::with_capacity(msgs.len());
+        // One cache for the page: one contact read per distinct member.
+        let mut names = crate::receive::MemberNames::default();
         for m in &msgs {
             let v = kept::view_with(m, &kept);
-            views.push(if m.not_delivered.is_empty() {
-                v
-            } else {
-                crate::receive::with_member_names(&store, m, v).await
-            });
+            views.push(crate::receive::with_member_names(&store, m, v, &mut names).await);
         }
         serde_json::to_string(&views).map_err(storage)
     }
@@ -3339,7 +3337,13 @@ where
                 Ok(view) => view,
                 Err(_) => {
                     let view = MessageView::from(&out.message);
-                    crate::receive::with_member_names(&store, &out.message, view).await
+                    crate::receive::with_member_names(
+                        &store,
+                        &out.message,
+                        view,
+                        &mut crate::receive::MemberNames::default(),
+                    )
+                    .await
                 }
             },
             Err(_) => MessageView::from(&out.message),

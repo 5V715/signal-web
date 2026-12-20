@@ -1922,3 +1922,123 @@ fn picture_is_reported_to_a_view_set_while_the_fetch_ran() {
     assert!(f.record(&a).unwrap().bytes.is_some());
     assert_eq!(f.updated(), vec![a]);
 }
+
+// ------------------------------------------------- group sender-name refresh
+
+impl Fixture {
+    /// View `ids` (first id the open chat if `open`).
+    fn view(&mut self, ids: &[&str], open: bool) {
+        let ids: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+        let now = self
+            .server
+            .fresh_now_ms(self.clock.now_ms())
+            .map(|t| t / 1000);
+        let ticket = self.state.next_view_seq();
+        let (_, queue) = self.pool.run_until(lookup(&self.store, &ids, now)).unwrap();
+        assert!(self.state.set_view_if(ticket, &ids, open, queue));
+        self.pool.run_until_stalled();
+        self.tick(1_000);
+    }
+
+    fn sender_events(&self) -> Vec<String> {
+        self.events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                Event::SenderNamesChanged { conv_id } => Some(conv_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn name_change_with_open_group_emits_sender_names_changed() {
+    // A sender with no 1:1 chat still refreshes the open group.
+    let mut f = Fixture::new();
+    let a = f.contact_with_picture(1, &jpeg(1, 100));
+    f.set_name(1, "Bob", "");
+    let gid = f.gid.clone();
+    f.start();
+    f.view(&[&gid, &a], true);
+    assert_eq!(f.names(&a), (some("Bob"), None));
+    assert!(f.titles().is_empty());
+    assert_eq!(f.sender_events(), vec![gid.clone()]);
+    // With a 1:1 chat too: the title event comes first, then this one.
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    let gid = f.gid.clone();
+    f.start();
+    f.view(&[&gid, &a], true);
+    assert_eq!(f.titles().len(), 1);
+    assert_eq!(f.sender_events(), vec![gid.clone()]);
+    let events = f.events.borrow();
+    let pos = |pred: fn(&Event) -> bool| events.iter().position(pred).unwrap();
+    assert!(
+        pos(|e| matches!(e, Event::ConversationUpdated { .. }))
+            < pos(|e| matches!(e, Event::SenderNamesChanged { .. }))
+    );
+}
+
+#[test]
+fn name_change_without_open_group_emits_no_sender_event() {
+    // The group is in the view but not the open chat.
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    let gid = f.gid.clone();
+    f.start();
+    f.view(&[&gid, &a], false);
+    assert_eq!(f.names(&a), (some("Alice"), None));
+    assert!(f.sender_events().is_empty());
+    // The open chat is a 1:1.
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    let b = f.named_contact(2, "Bea", "");
+    f.start();
+    f.view(&[&a, &b], true);
+    assert_eq!(f.names(&b), (some("Bea"), None));
+    assert!(f.sender_events().is_empty());
+    // No view at all after a reset.
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "");
+    f.start();
+    f.get_one(&a);
+    f.state.reset();
+    assert!(f.sender_events().is_empty());
+}
+
+#[test]
+fn unchanged_name_emits_no_sender_event() {
+    let mut f = Fixture::new();
+    let a = f.named_contact(1, "Alice", "Liddell");
+    let gid = f.gid.clone();
+    f.start();
+    f.view(&[&gid, &a], true);
+    assert_eq!(f.sender_events().len(), 1);
+    f.day_later(&[&gid, &a]);
+    assert_eq!(f.profile_calls(), 2);
+    assert_eq!(f.sender_events().len(), 1, "no second event");
+}
+
+#[test]
+fn no_sender_event_after_lock() {
+    // Lock the session at each point of the save: whenever the name was
+    // committed but the session is gone, no event follows.
+    let mut saw_gate = false;
+    for budget in 0..12 {
+        let mut f = Fixture::new();
+        let a = f.contact_with_picture(1, &jpeg(1, 100));
+        f.set_name(1, "Bob", "");
+        let gid = f.gid.clone();
+        f.start();
+        f.alive_budget.set(Some(budget));
+        f.view(&[&gid, &a], true);
+        let emitted = !f.sender_events().is_empty();
+        let saved = f.names(&a) == (some("Bob"), None);
+        if saved && !emitted {
+            saw_gate = true;
+        }
+        assert!(!emitted || saved, "event without a committed name");
+    }
+    assert!(saw_gate, "no budget stopped exactly before the event");
+}
