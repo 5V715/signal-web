@@ -25,6 +25,8 @@ export interface RendererPort {
   post(u: ViewUpdate, transfer?: Transferable[]): void;
   /** Make the renderer frame inert (no focus, no clicks) while a shell dialog is open. */
   setInert(on: boolean): void;
+  /** Hide the frame (it keeps running until destroy). */
+  hide(): void;
   destroy(): void;
 }
 
@@ -117,6 +119,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let stopped = false; // otherTab / integrityAlert: final
   let worker: WorkerPort | null = null;
   let renderer: RendererPort | null = null;
+  /** Renderers told to "wipe" and not yet destroyed (ownScreen keeps their hidden frames). */
+  const retiring = new Set<RendererPort>();
   let release = 0;
   let channel: Channel = "release";
   let refused: BuildRefusal | null = null; // an update was refused (and why)
@@ -236,7 +240,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     p.textContent = text;
     card.append(h, p);
     closeDialog();
-    doc.body.replaceChildren(card);
+    // A retired renderer's hidden frame stays until its deferred destroy (it is wiping).
+    const keep = retiring.size === 0 ? [] : Array.from(doc.body.children)
+      .filter((n) => n.nodeName === "IFRAME" && (n as HTMLElement).hidden);
+    doc.body.replaceChildren(card, ...keep);
   }
 
   function stop(s: "otherTab" | "integrityAlert"): void {
@@ -245,8 +252,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     stopped = true;
-    renderer?.destroy();
-    renderer = null;
+    retire();
     themeToDefault();
     const w = worker;
     if (w) {
@@ -438,9 +444,37 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   }
 
   // ---- routing ---------------------------------------------------------------
+  /**
+   * Take the current renderer out of use: it is told to "wipe" (zero-fill its drafts, send
+   * queue and retry copies), hidden and no longer heard at once, and destroyed in a later
+   * task so the wipe can run first. Its pagehide handler wipes too (best effort).
+   */
+  function retire(): void {
+    const old = renderer;
+    renderer = null;
+    if (!old) return;
+    try {
+      old.post({ t: "wipe" });
+      old.hide();
+    } catch {
+      // Gone already: nothing left to wipe.
+    }
+    retiring.add(old);
+    setTimeout(() => {
+      retiring.delete(old);
+      old.destroy();
+    }, 0);
+  }
+
   function mount(): void {
-    renderer?.destroy();
-    renderer = env.mountRenderer(onRendererData);
+    retire();
+    let r: RendererPort | null = null;
+    // Only the current renderer is heard: a retired one's file is zero-filled, nothing else.
+    r = env.mountRenderer((data) => {
+      if (r !== null && r === renderer) onRendererData(data);
+      else dropRendererData(data);
+    });
+    renderer = r;
     shownContent = false;
     renderer.post({ t: "release", version: release, channel, signer });
     if (refused) renderer.post({ t: "buildRefused", ...refused });
@@ -672,6 +706,16 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     sendingConv = a.convId;
+  }
+
+  /** Data from a retired renderer: only a file it sent is touched (zero-filled). */
+  function dropRendererData(data: unknown): void {
+    const a = parseRendererAction(data);
+    if (a?.t === "sendAttachment") wipeSend(a.bytes);
+    else {
+      const refused = rejectedSendBuffer(data);
+      if (refused) wipeSend(refused);
+    }
   }
 
   function onRendererData(data: unknown): void {

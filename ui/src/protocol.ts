@@ -359,7 +359,13 @@ export type ViewUpdate =
    * "upload in progress" means this send was refused while another upload for the same
    * convId is still running: treat it as "refused", not as that upload failing.
    */
-  | { t: "attachmentSendFailed"; convId: string; error: AttachmentSendError; notSaved: boolean };
+  | { t: "attachmentSendFailed"; convId: string; error: AttachmentSendError; notSaved: boolean }
+  /**
+   * Shell-issued, never worker data: this renderer is about to be destroyed (lock, session
+   * end, remount). It zero-fills everything it holds for sending (queue, retry copies,
+   * drafts and photo originals) before the shell removes it in a later task.
+   */
+  | { t: "wipe" };
 
 /**
  * "unlinked": the primary removed this device; the local store was wiped.
@@ -1269,6 +1275,7 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     const mode = oneOf(o, "mode", THEME_MODES);
     return mode ? { t, mode } : null;
   }
+  if (t === "wipe") return exactKeys(o, []) ? { t } : null;
   if (t === "attachment") return parseAttachmentBytes(o);
   return parseForwarded(o, t);
 }

@@ -135,6 +135,8 @@ const HISTORY_PRESETS: readonly { value: string; label: string; days: HistoryDay
 export interface RendererWindow {
   parent: unknown;
   addEventListener(type: "message", fn: (e: MessageEvent) => void): void;
+  /** The frame goes away (removed by the shell, or the tab closes): drafts and the queue are wiped. */
+  addEventListener(type: "pagehide", fn: (e: Event) => void): void;
   /** Refreshes the "up to N min" countdown while waiting (absent in tests: no countdown). */
   setInterval?(fn: () => void, ms: number): number;
   clearInterval?(id: number): void;
@@ -240,6 +242,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     create: (b) => URL.createObjectURL(b),
     revoke: (u) => URL.revokeObjectURL(u),
   }, (convId) => { if (convId === st.current) refreshDrafts(); }, () => queue.heldBytes());
+  /**
+   * Zero-fill everything held for sending: the queue's waiting items and retry copies, the
+   * drafts and photo originals (their preview URLs revoked). On the Lock button, the shell's
+   * "wipe" (this frame is about to be removed) and pagehide.
+   */
+  function wipeSending(): void {
+    queue.clearAll();
+    drafts.clearAll();
+  }
+  // Registered before the message listener (so it is in place before any content arrives).
+  win.addEventListener("pagehide", () => wipeSending());
   // A file dragged anywhere outside the open chat's pane is swallowed, so the frame never
   // navigates to a dropped file (the pane's own handler, which runs first, accepts drops).
   for (const type of ["dragover", "drop"] as const) {
@@ -660,7 +673,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     lock.append(lockIcon(), doc.createTextNode("Lock"));
     lock.addEventListener("click", () => {
       revokeAll();
-      drafts.clearAll();
+      wipeSending();
       refreshDrafts();
       refreshMessages(false);
       send({ t: "lock" });
@@ -1694,6 +1707,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   function apply(u: ViewUpdate): void {
     switch (u.t) {
+      case "wipe":
+        // The shell removes this frame in a later task: zero-fill first.
+        wipeSending();
+        refreshDrafts();
+        refreshMessages(false);
+        return;
       case "screen":
         // integrityAlert is final: nothing can leave it.
         if (st.screen === "integrityAlert") return;

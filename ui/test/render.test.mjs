@@ -2805,3 +2805,89 @@ test("paste_falls_back_to_clipboard_items", async () => {
   r.ta().dispatchEvent(t);
   assert.equal(t.defaultPrevented, false, "text only: the textarea's");
 });
+
+// ---- wipe on lock (I1) ---------------------------------------------------------------
+
+/** Record every ArrayBuffer.prototype.slice result (the queue's retry copies) while `fn` runs. */
+async function recordingSlices(fn) {
+  const orig = ArrayBuffer.prototype.slice;
+  const made = [];
+  ArrayBuffer.prototype.slice = function (...args) { const b = orig.apply(this, args); made.push(b); return b; };
+  try { await fn(made); } finally { ArrayBuffer.prototype.slice = orig; }
+}
+
+/** A draft chat with: a running send, one waiting, a kept retry copy, a photo draft and a GIF draft. */
+async function loadedChat(made) {
+  const r = draftChat();
+  r.click(r.row("Lena"));
+  r.h.enqueue("aci:1", [outItem({ fileName: "failed.pdf" })]);
+  r.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+  r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false });
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+  assert.ok(r.btn("Retry"), "a retry copy is kept");
+  const waiting = outItem({ fileName: "waiting.pdf" });
+  r.h.enqueue("aci:1", [outItem({ fileName: "running.pdf" }), waiting]);
+  const jpeg = JPEG_FILE();
+  const gif = GIF_FILE();
+  r.paste([fileOf("IMG_1.jpg", jpeg), fileOf("a.gif", gif)]);
+  await settle();
+  assert.equal(r.draftEls().length, 2);
+  const copies = made.filter((b) => b.byteLength === 4);
+  assert.ok(copies.length >= 2, "retry copies were made");
+  return { r, waiting, jpeg, gif, copies };
+}
+
+const zeroed = (b) => new Uint8Array(b).every((x) => x === 0);
+
+test("wipe_update_zero_fills_queue_copies_and_drafts", async () => {
+  await recordingSlices(async (made) => {
+    const { r, waiting, jpeg, gif, copies } = await loadedChat(made);
+    r.h.apply({ t: "wipe" });
+    assert.ok(zeroed(waiting.bytes), "waiting item");
+    for (const c of copies) assert.ok(zeroed(c), "retry copies (kept and running)");
+    assert.ok(zeroed(jpeg), "photo original");
+    assert.ok(zeroed(gif), "unchanged draft bytes");
+    const n = r.sent().filter((a) => a.t === "sendAttachment").length;
+    r.h.apply({ t: "attachmentSendDone", convId: "aci:1", notSaved: false });
+    assert.equal(r.sent().filter((a) => a.t === "sendAttachment").length, n, "nothing more is sent");
+  });
+});
+
+test("lock_button_also_wipes_the_queue", async () => {
+  await recordingSlices(async (made) => {
+    const { r, waiting, copies, jpeg } = await loadedChat(made);
+    r.click(r.btn("Lock"));
+    assert.deepEqual(r.sent().at(-1), { t: "lock" });
+    assert.ok(zeroed(waiting.bytes), "waiting item");
+    for (const c of copies) assert.ok(zeroed(c), "retry copies");
+    assert.ok(zeroed(jpeg), "drafts");
+  });
+});
+
+test("pagehide_zero_fills_queue_and_drafts", async () => {
+  await recordingSlices(async (made) => {
+    const { document, window } = installDom();
+    const parent = {};
+    const handlers = {};
+    const codec = fakeCodec();
+    const h = M.startRenderer({ parent, addEventListener: (t, fn) => { handlers[t] = fn; } }, document, { codec });
+    handlers.message({ source: parent, ports: [{ postMessage: () => {} }] });
+    assert.equal(typeof handlers.pagehide, "function", "a pagehide handler on the renderer's window");
+    h.apply({ t: "screen", screen: "chats" });
+    h.apply({ t: "conversations", items: [{ id: "aci:1", kind: "direct", title: "Lena", lastTs: 2, unread: 0, autoKeep: false }] });
+    const row = elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena"));
+    row.dispatchEvent(new window.Event("click"));
+    const waiting = outItem();
+    h.enqueue("aci:1", [outItem(), waiting]);
+    const jpeg = JPEG_FILE();
+    const e = new window.Event("paste", { cancelable: true, bubbles: true });
+    e.clipboardData = { files: [fileOf("IMG_1.jpg", jpeg)], types: ["Files"] };
+    document.querySelector(".composer textarea").dispatchEvent(e);
+    await settle();
+    const copies = made.filter((b) => b.byteLength === 4);
+    handlers.pagehide({});
+    assert.ok(zeroed(waiting.bytes));
+    for (const c of copies) assert.ok(zeroed(c));
+    assert.ok(zeroed(jpeg));
+  });
+});

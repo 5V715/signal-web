@@ -32,6 +32,7 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: 
         got: [], transfers: [], destroyed: false, act: (a) => onAction(a),
         post: (u, transfer) => { r.got.push(u); r.transfers.push(transfer); },
         destroy: () => { r.destroyed = true; },
+        hidden: false, hide: () => { r.hidden = true; },
         inert: false, setInert: (on) => { r.inert = on; },
       };
       env.renderers.push(r);
@@ -84,6 +85,7 @@ test("integrity_alert_locks_and_refuses_unlock", async () => {
   env.alertCb({ type: "integrity-alert" });
   assert.equal(h.screen, "integrityAlert");
   assert.deepEqual(w.sent.at(-1), { t: "lock" });
+  await sleep(0); // destroyed a task after its "wipe"
   assert.ok(r.destroyed, "renderer (and its pairing screen) removed");
   r.act({ t: "retryPair" });
   assert.ok(!w.sent.some((c) => c.t === "pair"), "pairing refused");
@@ -100,6 +102,7 @@ test("lost_lock_stops_the_client", async () => {
   env.lostCb();
   assert.equal(h.screen, "otherTab");
   assert.deepEqual(env.workers[0].sent.at(-1), { t: "lock" });
+  await sleep(0); // destroyed a task after its "wipe"
   assert.ok(env.renderers[0].destroyed);
 });
 
@@ -234,6 +237,7 @@ test("lock_remounts_a_fresh_renderer", async () => {
   first.act({ t: "lock" });
   assert.deepEqual(w.sent.at(-1), { t: "lock" });
   w.emit({ t: "state", state: "pair" });
+  await sleep(0); // destroyed a task after its "wipe"
   assert.ok(first.destroyed, "renderer that showed messages is discarded before the pair screen");
   const second = env.renderers[1];
   assert.deepEqual(screens(second), ["pair"]);
@@ -357,6 +361,7 @@ test("unlinked_shows_notice_on_the_fresh_pair_screen", async () => {
   w.emit({ t: "state", state: "chats" });
   w.emit({ t: "unlinked" });
   w.emit({ t: "state", state: "pair" });
+  await sleep(0); // destroyed a task after its "wipe"
   assert.ok(env.renderers[0].destroyed);
   const fresh = env.renderers[1];
   assert.deepEqual(fresh.got, [
@@ -502,6 +507,7 @@ test("disconnect_returns_to_pair_screen_and_clears_state_in_the_shell", async ()
   // the vault ends the session while chats are showing
   w.emit({ t: "state", state: "pair" });
   w.emit({ t: "pairState", state: "closed", reason: "terminated" });
+  await sleep(0); // destroyed a task after its "wipe"
   assert.ok(env.renderers[0].destroyed, "the renderer that held the chats is discarded");
   const fresh = env.renderers.at(-1);
   assert.deepEqual(fresh.got.slice(2), [
@@ -946,6 +952,7 @@ test("the renderer is inert while a shell dialog is open", async () => {
   w.emit(bytesEvent("save"));
   assert.equal(r.inert, true);
   w.emit({ t: "state", state: "pair" });
+  await sleep(0); // destroyed a task after its "wipe"
   assert.ok(r.destroyed);
   const fresh = env.renderers.at(-1);
   assert.notEqual(fresh, r);
@@ -1084,6 +1091,7 @@ test("reset_outcome_becomes_a_notice_on_the_fresh_pair_screen", async () => {
     w.emit({ t: "state", state: "chats" });
     w.emit({ t: "reset", ok });
     w.emit({ t: "state", state: "pair" });
+    await sleep(0); // destroyed a task after its "wipe"
     assert.ok(env.renderers[0].destroyed, "fresh renderer");
     assert.deepEqual(env.renderers[1].got.filter((u) => u.t === "notice"), [{ t: "notice", notice }]);
     // The vault session closed first: the notice goes to the pair screen at once.
@@ -1526,4 +1534,49 @@ test("a_lock_frees_the_send_slot", async () => {
   w.emit(convs("c"));
   env.renderers.at(-1).act(sendAct({ convId: "c" }));
   assert.equal(sends(w).length, 2, "a new session sends again");
+});
+
+test("lock_wipes_the_old_renderer_before_destroying_it", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  const first = env.renderers[0];
+  first.act({ t: "lock" });
+  // The session ends (the user's lock, or one from the vault): the pair screen remounts.
+  w.emit({ t: "state", state: "pair" });
+  assert.deepEqual(first.got.at(-1), { t: "wipe" }, "the old renderer is told to zero-fill first");
+  assert.equal(first.destroyed, false, "not destroyed in the same task");
+  assert.equal(first.hidden, true, "hidden at once");
+  const second = env.renderers[1];
+  assert.ok(!second.got.some((u) => u.t === "wipe"), "the fresh one gets no wipe");
+  // While it waits, the old renderer is no longer heard; a file it sends is zero-filled.
+  const a = sendAct();
+  first.act(a);
+  first.act({ t: "lock" });
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0));
+  assert.ok(!w.sent.some((c) => c.t === "sendAttachment"));
+  assert.equal(w.sent.filter((c) => c.t === "lock").length, 1, "the retired renderer's lock is ignored");
+  await sleep(0);
+  assert.equal(first.destroyed, true, "destroyed in a later task");
+});
+
+test("stop_wipes_the_renderer_before_destroying_it", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "chats" });
+  const [r] = env.renderers;
+  // The real port hides its iframe; the shell's own screen must not remove it before the wipe ran.
+  const frame = env.doc.createElement("iframe");
+  env.doc.body.appendChild(frame);
+  r.hide = () => { r.hidden = true; frame.hidden = true; };
+  env.lostCb();
+  assert.deepEqual(r.got.at(-1), { t: "wipe" });
+  assert.ok(env.doc.body.contains(frame), "the hidden frame is kept until its destroy");
+  assert.match(env.doc.body.textContent, /open in another tab/);
+  assert.equal(r.destroyed, false);
+  await sleep(0);
+  assert.equal(r.destroyed, true);
 });

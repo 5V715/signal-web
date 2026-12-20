@@ -1007,3 +1007,15 @@ test("rejected_send_buffer_reads_only_own_data", async () => {
   assert.equal(rejectedSendBuffer(o), null);
   assert.equal(read, false);
 });
+
+test("wipe_view_update_is_strict_and_shell_only", () => {
+  assert.deepEqual(parseViewUpdate({ t: "wipe" }), { t: "wipe" });
+  assert.equal(parseViewUpdate({ t: "wipe", x: 1 }), null, "no fields");
+  const getter = { t: "wipe" };
+  Object.defineProperty(getter, "x", { get: () => 1, enumerable: true });
+  assert.equal(parseViewUpdate(getter), null, "no accessor properties");
+  assert.deepEqual(parseViewUpdate(Object.assign(Object.create({ x: 1 }), { t: "wipe" })), { t: "wipe" }, "inherited keys are ignored");
+  // Only the shell makes it: a worker event or a renderer action named "wipe" is dropped.
+  assert.equal(parseWorkerEvent({ t: "wipe" }), null);
+  assert.equal(parseRendererAction({ t: "wipe" }), null);
+});
