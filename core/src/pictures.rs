@@ -59,7 +59,7 @@
 //! download keeps failing in view cannot retry every second).
 //!
 //! - Profile: `GET /v1/profile/…` on the unauthenticated chat
-//!   ([`crate::profile::fetch_avatar_path`], anonymous only, P3), then the
+//!   ([`crate::profile::fetch_profile`], anonymous only, P3), then the
 //!   blob from cdn 0 and [`crate::profile::decrypt_profile_avatar`].
 //! - Group: the blob from cdn 0 and
 //!   [`crate::groups::state::decrypt_group_avatar`] with the group's secret
@@ -92,7 +92,7 @@ use crate::groups::state::decrypt_group_avatar;
 use crate::model::{
     Event, Layout, V1, encode_tagged, exact, record_err, record_layout, unknown_version,
 };
-use crate::profile::{MAX_PICTURE_BYTES, decrypt_profile_avatar, picture_kind};
+use crate::profile::{MAX_PICTURE_BYTES, ProfileAnswer, decrypt_profile_avatar, picture_kind};
 use crate::receive::{Receiver, absent_if_undecodable, get_contact, get_group};
 use crate::store::{EncryptedStore, KvBackend};
 use async_trait::async_trait;
@@ -834,13 +834,9 @@ impl Pictures {
 /// The network side of a fetch.
 #[async_trait(?Send)]
 pub(crate) trait PictureNet {
-    /// The avatar path of contact `aci` with profile key `key`
-    /// ([`crate::profile::fetch_avatar_path`]).
-    async fn avatar_path(
-        &self,
-        aci: &Aci,
-        key: &[u8; 32],
-    ) -> Result<Option<Zeroizing<String>>, CoreError>;
+    /// The profile of contact `aci` with profile key `key`
+    /// ([`crate::profile::fetch_profile`]).
+    async fn profile(&self, aci: &Aci, key: &[u8; 32]) -> Result<Option<ProfileAnswer>, CoreError>;
 
     /// The blob at avatar `path` on cdn 0, capped at
     /// [`crate::profile::MAX_PICTURE_BLOB`] ([`crate::cdn::download_cdn0`]).
@@ -915,9 +911,11 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
     async fn fetch(&self, source: &Source) -> Fetched {
         let plain = match source {
             Source::Profile { aci, key } => {
-                let path = match self.net.avatar_path(aci, key).await {
-                    Ok(Some(p)) => p,
-                    Ok(None) => return Some(None),
+                let path = match self.net.profile(aci, key).await {
+                    Ok(Some(ProfileAnswer {
+                        avatar: Some(p), ..
+                    })) => p,
+                    Ok(_) => return Some(None),
                     Err(CoreError::Network(_)) => return None,
                     Err(_) => return Some(None),
                 };

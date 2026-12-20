@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Contact profile pictures: the avatar path from a contact's profile, the
-//! avatar's decryption, and the image types that may be shown.
+//! Contact profiles: the avatar path and the encrypted name from a
+//! contact's profile, their decryption, and the image types that may be
+//! shown.
 //!
-//! - [`fetch_avatar_path`]: `GET /v1/profile/{aci}/{version}` on the
+//! - [`fetch_profile`]: `GET /v1/profile/{aci}/{version}` on the
 //!   **unauthenticated** chat with the contact's access key, and nothing
 //!   else (signal-facts §2.8.4; ruling P3: anonymous only, no authenticated
 //!   fallback, so the server never learns who looks up whom).
+//! - [`decrypt_profile_name`]: the same cipher for the `name` (§2.2).
 //! - [`valid_avatar_path`]: the exact formats the servers issue (§2.8.2).
 //! - [`decrypt_profile_avatar`]: IV(12) ‖ AES-256-GCM ‖ tag(16) under the
 //!   profile key, no AAD (§2.8.3).
@@ -19,6 +21,7 @@ use crate::sealed::access::{UnauthAccess, access_key};
 use crate::send::Requester;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
+use base64::Engine as _;
 use libsignal_core::Aci;
 use zeroize::{Zeroize, Zeroizing};
 use zkgroup::profiles::ProfileKey;
@@ -35,6 +38,8 @@ const IV_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 /// Shortest blob Desktop accepts: IV, tag and one byte (`decryptProfile`).
 const MIN_BLOB: usize = IV_LEN + TAG_LEN + 1;
+/// Largest profile name blob accepted (1 KiB; real ones are 81 or 285).
+const MAX_NAME_BLOB: usize = 1024;
 /// Length of a base64url-encoded 16-byte object without padding.
 const OBJECT_LEN: usize = 22;
 /// Length of a base64url-encoded 32-byte group id without padding.
@@ -44,28 +49,68 @@ fn bad_profile() -> CoreError {
     CoreError::Protocol("profile: malformed answer".into())
 }
 
-/// The avatar path of the contact `aci` whose profile key is
-/// `profile_key`: `GET /v1/profile/{aci}/{version}` on `chat` (the
-/// unauthenticated chat) with exactly one header, the contact's
-/// `Unidentified-Access-Key` (module docs, P3).
+/// What one profile fetch returned: the avatar path and the encrypted
+/// name. `Debug` shows neither.
+pub(crate) struct ProfileAnswer {
+    /// The avatar path, only if [`valid_avatar_path`] accepts it under
+    /// `profiles/`; no, an empty or a malformed avatar is `None`.
+    pub avatar: Option<Zeroizing<String>>,
+    /// The `name` field.
+    pub name: NameField,
+}
+
+/// The `name` field of a 200 profile answer.
+pub(crate) enum NameField {
+    /// Missing or null: the contact has no profile name.
+    Absent,
+    /// The decoded ciphertext (at most [`MAX_NAME_BLOB`] bytes), still
+    /// encrypted ([`decrypt_profile_name`]).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the picture worker's name saving (Task 2)"
+        )
+    )]
+    Cipher(Zeroizing<Vec<u8>>),
+}
+
+impl std::fmt::Debug for ProfileAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileAnswer")
+            .field("avatar", &self.avatar.as_ref().map(|_| "<redacted>"))
+            .field(
+                "name",
+                &match self.name {
+                    NameField::Absent => "absent",
+                    NameField::Cipher(_) => "<redacted>",
+                },
+            )
+            .finish()
+    }
+}
+
+/// The profile of the contact `aci` whose profile key is `profile_key`:
+/// `GET /v1/profile/{aci}/{version}` on `chat` (the unauthenticated chat)
+/// with exactly one header, the contact's `Unidentified-Access-Key`
+/// (module docs, P3).
 ///
-/// `Some(path)` only for a path [`valid_avatar_path`] accepts under
-/// `profiles/`; no, an empty or a malformed avatar is `None`. 401, 403
-/// (wrong or stale access key, unknown account: the server never answers
-/// 404 to an unauthenticated request) and 404 are `Ok(None)`: never
-/// retried authenticated. 429 and every other status are a fixed
+/// 401, 403 (wrong or stale access key, unknown account: the server never
+/// answers 404 to an unauthenticated request) and 404 are `Ok(None)`:
+/// never retried authenticated. 429 and every other status are a fixed
 /// `Network` error; a 200 body over 64 KiB or one that does not parse is
-/// a fixed `Protocol` error.
+/// a fixed `Protocol` error, and so is a `name` that is present but not a
+/// base64 string or that decodes to over [`MAX_NAME_BLOB`] bytes.
 ///
 /// The 64 KiB cap bounds the parse only: the answer has already been
 /// received whole by then. The receive itself is bounded by the chat
 /// layer's WebSocket limits ([`crate::net::ws::MAX_FRAME_PAYLOAD`] and
 /// [`crate::net::ws::MAX_MESSAGE`], 16 MiB).
-pub(crate) async fn fetch_avatar_path(
+pub(crate) async fn fetch_profile(
     chat: &(impl Requester + ?Sized),
     aci: &Aci,
     profile_key: &[u8; 32],
-) -> Result<Option<String>, CoreError> {
+) -> Result<Option<ProfileAnswer>, CoreError> {
     let version = profile_key_version_hex(aci, profile_key);
     let (name, value) = UnauthAccess::AccessKey(access_key(profile_key)).header();
     let header = Zeroizing::new(format!("{name}:{}", value.as_str()));
@@ -88,15 +133,86 @@ pub(crate) async fn fetch_avatar_path(
         return Err(bad_profile());
     }
     // serde_json's error text can quote the input: never passed on.
-    // A JSON object; only `avatar` matters (absent or null: no avatar, a
-    // string: checked, anything else: malformed). Other fields are ignored.
+    // A JSON object; only `avatar` and `name` matter (absent or null: none,
+    // a string: checked, anything else: malformed). Other fields are ignored.
     let mut obj: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(&body).map_err(|_| bad_profile())?;
-    match obj.remove("avatar") {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(p)) => Ok(valid_avatar_path(&p, "profiles/").then_some(p)),
-        Some(_) => Err(bad_profile()),
+    let avatar = match obj.remove("avatar") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(p)) => {
+            valid_avatar_path(&p, "profiles/").then(|| Zeroizing::new(p))
+        }
+        Some(_) => return Err(bad_profile()),
+    };
+    let name = match obj.remove("name") {
+        None | Some(serde_json::Value::Null) => NameField::Absent,
+        Some(serde_json::Value::String(s)) => {
+            let s = Zeroizing::new(s);
+            // Over the cap even before decoding (4 characters per 3 bytes).
+            if s.len() > MAX_NAME_BLOB.div_ceil(3) * 4 {
+                return Err(bad_profile());
+            }
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(s.as_bytes())
+                .map_err(|_| bad_profile())?;
+            let raw = Zeroizing::new(raw);
+            if raw.len() > MAX_NAME_BLOB {
+                return Err(bad_profile());
+            }
+            NameField::Cipher(raw)
+        }
+        Some(_) => return Err(bad_profile()),
+    };
+    Ok(Some(ProfileAnswer { avatar, name }))
+}
+
+/// Decrypts a profile name blob: IV(12) ‖ AES-256-GCM ciphertext ‖ tag(16),
+/// key = the profile key, no AAD (signal-facts §2.2). The plaintext is the
+/// given name, `0x00`, the family name, then zero padding (held in
+/// `Zeroizing`). It is split at the first `0x00`, trailing NULs are
+/// stripped, and both parts go through [`crate::names::bound`]. An empty
+/// family name is `None`.
+///
+/// A blob under 29 or over [`MAX_NAME_BLOB`] bytes, a failed tag check,
+/// invalid UTF-8 and an empty given name (also once bounded) are one fixed
+/// `Protocol` error.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by the picture worker's name saving (Task 2)"
+    )
+)]
+pub(crate) fn decrypt_profile_name(
+    blob: &[u8],
+    profile_key: &[u8; 32],
+) -> Result<(String, Option<String>), CoreError> {
+    let bad = || CoreError::Protocol("profile name: cannot decrypt".into());
+    if blob.len() < MIN_BLOB || blob.len() > MAX_NAME_BLOB {
+        return Err(bad());
     }
+    let (iv, rest) = blob.split_at(IV_LEN);
+    let (ct, tag) = rest.split_at(rest.len() - TAG_LEN);
+    let cipher = Aes256Gcm::new_from_slice(profile_key).map_err(|_| bad())?;
+    let mut buf = Zeroizing::new(ct.to_vec());
+    cipher
+        .decrypt_in_place_detached(Nonce::from_slice(iv), b"", &mut buf, Tag::from_slice(tag))
+        .map_err(|_| bad())?;
+    let (given, family) = match buf.iter().position(|&b| b == 0) {
+        Some(i) => (&buf[..i], &buf[i + 1..]),
+        None => (&buf[..], &buf[..0]),
+    };
+    let family = {
+        let end = family.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        &family[..end]
+    };
+    let given = Zeroizing::new(std::str::from_utf8(given).map_err(|_| bad())?.to_owned());
+    let given_b = crate::names::bound(&given);
+    if given_b.is_empty() {
+        return Err(bad());
+    }
+    let family_b = crate::names::bound(std::str::from_utf8(family).map_err(|_| bad())?);
+    Ok((given_b, (!family_b.is_empty()).then_some(family_b)))
 }
 
 /// zkgroup's `ProfileKeyVersion` of (`profile_key`, `aci`) as 64 lowercase

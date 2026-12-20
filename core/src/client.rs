@@ -1716,14 +1716,12 @@ struct ClientPictureNet<'a, B: KvBackend + Clone, F: TransportFactory, C: Clock 
 impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> crate::pictures::PictureNet
     for ClientPictureNet<'_, B, F, C>
 {
-    async fn avatar_path(
+    async fn profile(
         &self,
         aci: &Aci,
         key: &[u8; 32],
-    ) -> Result<Option<Zeroizing<String>>, CoreError> {
-        crate::profile::fetch_avatar_path(self.unauth, aci, key)
-            .await
-            .map(|p| p.map(Zeroizing::new))
+    ) -> Result<Option<crate::profile::ProfileAnswer>, CoreError> {
+        crate::profile::fetch_profile(self.unauth, aci, key).await
     }
 
     async fn download(&self, path: &str) -> Result<Download, CoreError> {

@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::model::{ContactNames, GroupInfo};
+use crate::profile::{NameField, ProfileAnswer};
 use crate::receive::{group_conversation_id, put_contact, put_group};
 use crate::store::{MemoryBackend, crypto::TEST_PARAMS};
 use crate::stores::{IdentityScope, ProtocolStores};
@@ -111,11 +112,11 @@ impl Net {
 
 #[async_trait(?Send)]
 impl PictureNet for Net {
-    async fn avatar_path(
+    async fn profile(
         &self,
         aci: &Aci,
         _key: &[u8; 32],
-    ) -> Result<Option<Zeroizing<String>>, CoreError> {
+    ) -> Result<Option<ProfileAnswer>, CoreError> {
         self.assert_unlocked();
         let now = self.clock.borrow().as_ref().unwrap().now_ms();
         self.profile_calls.borrow_mut().push((*aci, now));
@@ -125,7 +126,12 @@ impl PictureNet for Net {
             .get(aci)
             .map(clone_result)
             .unwrap_or(Ok(None));
-        r.map(|p| p.map(Zeroizing::new))
+        r.map(|p| {
+            p.map(|p| ProfileAnswer {
+                avatar: Some(Zeroizing::new(p)),
+                name: NameField::Absent,
+            })
+        })
     }
 
     async fn download(&self, path: &str) -> Result<Download, CoreError> {
