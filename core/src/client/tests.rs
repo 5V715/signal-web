@@ -2950,6 +2950,68 @@ fn theme_record_rejects_unknown_version() {
     }
 }
 
+// ---- Notifications setting ----
+
+fn raw_notify(pool: &mut LocalPool, client: &C) -> Option<Vec<u8>> {
+    let store = client.store().unwrap();
+    pool.run_until(store.get_with(NS_SETTINGS, K_NOTIFY, |b| Ok(b.to_vec())))
+        .unwrap()
+}
+
+#[test]
+fn notify_defaults_off_and_persists() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    assert!(
+        !pool.run_until(client.get_notify()).unwrap(),
+        "off by default"
+    );
+    assert_eq!(
+        raw_notify(&mut pool, &client),
+        None,
+        "reading writes nothing"
+    );
+    e.backend.ops.borrow_mut().clear();
+    pool.run_until(client.set_notify(true)).unwrap();
+    let key = kept_key(&client, NS_SETTINGS, K_NOTIFY);
+    assert_eq!(
+        *e.backend.ops.borrow(),
+        vec![("put", key), ("flush", vec![])],
+        "written, then committed"
+    );
+    assert_eq!(raw_notify(&mut pool, &client), Some(vec![1, 1]));
+    assert!(pool.run_until(client.get_notify()).unwrap());
+
+    // Survives a lock: it is in the store, not in memory.
+    pool.run_until(client.lock());
+    assert!(pool.run_until(client.get_notify()).is_err(), "locked");
+    assert!(pool.run_until(client.set_notify(false)).is_err(), "locked");
+    let again = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    assert!(pool.run_until(again.get_notify()).unwrap());
+    pool.run_until(again.set_notify(false)).unwrap();
+    assert_eq!(raw_notify(&mut pool, &again), Some(vec![1, 0]));
+    assert!(!pool.run_until(again.get_notify()).unwrap());
+}
+
+#[test]
+fn notify_bad_record_is_an_error_not_off() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    let store = client.store().unwrap();
+    for bad in [&[2u8, 1][..], &[1, 2], &[1, 1, 0], &[1], &[]] {
+        pool.run_until(store.put_encoded(NS_SETTINGS, K_NOTIFY, bad))
+            .unwrap();
+        assert!(pool.run_until(client.get_notify()).is_err(), "{bad:?}");
+    }
+}
+
 // --- Link with history (link-and-sync transfer) ---
 
 use crate::backup::state::{ImportState, load_state};

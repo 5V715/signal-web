@@ -206,6 +206,10 @@ export class Client {
   getTheme(): Promise<"light" | "dark">;
   /** Store the theme choice in the vault; rejects for any other string or when locked. */
   setTheme(mode: "light" | "dark"): Promise<void>;
+  /** Whether notifications are on (false when none was set); rejects when locked or the record is unreadable. */
+  getNotify(): Promise<boolean>;
+  /** Store the notifications setting in the vault; rejects when locked. */
+  setNotify(on: boolean): Promise<void>;
   lock(): Promise<void>;
   free(): void;
 }

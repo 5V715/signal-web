@@ -227,8 +227,8 @@ use crate::kept::{
 use crate::media::{self, BackfillProgress, BulkCursor, BulkJob, BulkProgress, MediaBacklog};
 use crate::model::{
     AttachmentRef, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
-    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, MessageView, NotKept, ReadSyncEntry,
-    ReadSyncQueue, ThemeMode, ThemeRecord,
+    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, MessageView, NotKept, NotifyRecord,
+    ReadSyncEntry, ReadSyncQueue, ThemeMode, ThemeRecord,
 };
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
 use crate::receive::{
@@ -292,6 +292,8 @@ const READ_SYNC_MAX_ATTEMPTS: u32 = 5;
 const NS_SETTINGS: &str = "settings";
 /// [`ThemeRecord`].
 const K_THEME: &str = "theme";
+/// [`NotifyRecord`].
+const K_NOTIFY: &str = "notify";
 
 /// What the user types to confirm [`Client::reset_data`].
 pub const RESET_CONFIRM: &str = "RESET";
@@ -2779,6 +2781,28 @@ where
         let store = self.store()?;
         let bytes = ThemeRecord::V1 { mode }.encode()?;
         store.put_encoded(NS_SETTINGS, K_THEME, &bytes).await?;
+        self.inner.commit_then(&store, || {}).await
+    }
+
+    /// Whether notifications are on (`settings/notify`, [`NotifyRecord`]).
+    /// Off when none was set. Fails when locked or when the stored record
+    /// cannot be decoded (it is not read as off).
+    pub async fn get_notify(&self) -> Result<bool, CoreError> {
+        let store = self.store()?;
+        let rec = store
+            .get_with(NS_SETTINGS, K_NOTIFY, NotifyRecord::decode)
+            .await?;
+        Ok(rec.is_some_and(NotifyRecord::on))
+    }
+
+    /// Store the notifications setting as `settings/notify`
+    /// ([`NotifyRecord::V1`]) and commit it (through the receiver's commit
+    /// gate when linked). Works once the vault session is active, linked or
+    /// not; fails when locked.
+    pub async fn set_notify(&self, on: bool) -> Result<(), CoreError> {
+        let store = self.store()?;
+        let bytes = NotifyRecord::V1 { on }.encode()?;
+        store.put_encoded(NS_SETTINGS, K_NOTIFY, &bytes).await?;
         self.inner.commit_then(&store, || {}).await
     }
 
