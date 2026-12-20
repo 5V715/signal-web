@@ -225,6 +225,18 @@ async fn track_with<B: KvBackend + Clone>(
     }
 }
 
+/// Drop `m`'s index entries (timed and pending; buffered), for a message
+/// deleted outside the sweep.
+pub(crate) async fn untrack<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+) -> Result<(), CoreError> {
+    if let Some(at) = m.expires_at {
+        store.delete(NS_EXPIRY, &timed_key(at, &m.id)).await?;
+    }
+    store.delete(NS_EXPIRY, &pending_key(&m.id)).await
+}
+
 /// What a sweep did (see [`sweep_with`]).
 #[derive(Debug, Default)]
 pub(crate) struct Swept {
@@ -347,8 +359,10 @@ pub(crate) async fn sweep_with<B: KvBackend + Clone>(
 }
 
 /// Delete `m` and everything that hangs off it except its index entry
-/// (buffered).
-async fn remove<B: KvBackend + Clone>(
+/// (buffered): the sweep, and the removal of a failed message
+/// ([`crate::client::Client::remove_failed_message`], which then calls
+/// [`untrack`]). Deleted kept chunks are added to `out.chunks`.
+pub(crate) async fn remove<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
     chunk: usize,

@@ -93,7 +93,8 @@ export class Client {
   sendText(convId: string, text: string): Promise<string>;
   /**
    * Resend group message `messageId` of `convId` to the members it did not reach. Resolves
-   * and rejects like sendText ("nothing to retry" when nothing is left to resend).
+   * and rejects like sendText ("nothing to retry" when nothing is left to resend; "retry in
+   * progress" while another retry of the message, or its removeFailedMessage, runs).
    */
   retryGroupSend(convId: string, messageId: string): Promise<string>;
   /**
@@ -105,8 +106,11 @@ export class Client {
    * `height`: integers 0..65535 (0: unknown). `retryOf`: a failed direct message to send
    * again (group messages whose upload succeeded: retryGroupSend). `onProgress(sent, total)`:
    * encrypted bytes of the blob's size that left the relay socket's send buffer (`total`
-   * only once the CDN confirmed the upload). At most one upload per conversation
-   * (cancelAttachmentSend cancels it while it uploads). Resolves like sendText ("message" is
+   * only once the CDN confirmed the upload). `onStarted(messageId)`: called once with the
+   * stored message's id when the send has passed its checks (a new message: after its
+   * "Not sent" record is committed, before the first upload byte; `retryOf`: that id); never
+   * when the send is refused first. A throw of either callback is ignored. At most one
+   * upload per conversation (cancelAttachmentSend cancels it while it uploads). Resolves like sendText ("message" is
    * null when the message was delivered but its disappearing timer removed it meanwhile); rejects with an
    * Error whose message is a fixed string only: a C3 code as sendText, "too-large",
    * "cancelled", "upload in progress", "network", "locked", "identity changed", another of
@@ -114,13 +118,22 @@ export class Client {
    * "; the failed message could not be saved".
    */
   sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
-    caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void): Promise<string>;
+    caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void,
+    onStarted: (messageId: string) => void): Promise<string>;
   /**
    * Cancel the running sendAttachment upload of `convId`: it rejects with "cancelled",
    * nothing is sent and the message is stored failed. Acts only during the upload: once the
    * upload finished the send completes and a cancel is ignored. No-op when none runs.
    */
   cancelAttachmentSend(convId: string): void;
+  /**
+   * Remove the outgoing failed message `messageId` of `convId` and what hangs off it;
+   * "messageRemoved" then "conversationUpdated" follow. No network. Rejects with an Error
+   * whose message is exactly one of "not removable" (missing, incoming or not failed) |
+   * "upload in progress" (an upload of `convId` runs, or a retry of that message runs) |
+   * "locked" | "remove failed".
+   */
+  removeFailedMessage(convId: string, messageId: string): Promise<void>;
   /**
    * Decrypt attachment `index` of message `msgId` (downloaded on demand, cached in memory).
    * `bytes` is a fresh copy owned by the caller. Rejects with an Error whose message is

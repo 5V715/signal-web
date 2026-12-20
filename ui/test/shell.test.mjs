@@ -23,7 +23,7 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: 
     acquireLock: async (onLost) => { env.lostCb = onLost; return lock; },
     checkIntegrity: async (onAlert, onRefused) => { env.alertCb = onAlert; env.refusedCb = onRefused; return integrity(); },
     spawnWorker(onEvent) {
-      const w = { sent: [], terminated: false, emit: (e) => onEvent(e), post: (c) => w.sent.push(c), terminate: () => { w.terminated = true; } };
+      const w = { sent: [], transfers: [], terminated: false, emit: (e) => onEvent(e), post: (c, transfer) => { w.sent.push(c); w.transfers.push(transfer); }, terminate: () => { w.terminated = true; } };
       env.workers.push(w);
       return w;
     },
@@ -32,6 +32,7 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: 
         got: [], transfers: [], destroyed: false, act: (a) => onAction(a),
         post: (u, transfer) => { r.got.push(u); r.transfers.push(transfer); },
         destroy: () => { r.destroyed = true; },
+        hidden: false, hide: () => { r.hidden = true; },
         inert: false, setInert: (on) => { r.inert = on; },
       };
       env.renderers.push(r);
@@ -84,6 +85,7 @@ test("integrity_alert_locks_and_refuses_unlock", async () => {
   env.alertCb({ type: "integrity-alert" });
   assert.equal(h.screen, "integrityAlert");
   assert.deepEqual(w.sent.at(-1), { t: "lock" });
+  await sleep(0); // destroyed a task after its "wipe"
   assert.ok(r.destroyed, "renderer (and its pairing screen) removed");
   r.act({ t: "retryPair" });
   assert.ok(!w.sent.some((c) => c.t === "pair"), "pairing refused");
@@ -100,6 +102,7 @@ test("lost_lock_stops_the_client", async () => {
   env.lostCb();
   assert.equal(h.screen, "otherTab");
   assert.deepEqual(env.workers[0].sent.at(-1), { t: "lock" });
+  await sleep(0); // destroyed a task after its "wipe"
   assert.ok(env.renderers[0].destroyed);
 });
 
@@ -234,6 +237,7 @@ test("lock_remounts_a_fresh_renderer", async () => {
   first.act({ t: "lock" });
   assert.deepEqual(w.sent.at(-1), { t: "lock" });
   w.emit({ t: "state", state: "pair" });
+  await sleep(0); // destroyed a task after its "wipe"
   assert.ok(first.destroyed, "renderer that showed messages is discarded before the pair screen");
   const second = env.renderers[1];
   assert.deepEqual(screens(second), ["pair"]);
@@ -357,6 +361,7 @@ test("unlinked_shows_notice_on_the_fresh_pair_screen", async () => {
   w.emit({ t: "state", state: "chats" });
   w.emit({ t: "unlinked" });
   w.emit({ t: "state", state: "pair" });
+  await sleep(0); // destroyed a task after its "wipe"
   assert.ok(env.renderers[0].destroyed);
   const fresh = env.renderers[1];
   assert.deepEqual(fresh.got, [
@@ -502,6 +507,7 @@ test("disconnect_returns_to_pair_screen_and_clears_state_in_the_shell", async ()
   // the vault ends the session while chats are showing
   w.emit({ t: "state", state: "pair" });
   w.emit({ t: "pairState", state: "closed", reason: "terminated" });
+  await sleep(0); // destroyed a task after its "wipe"
   assert.ok(env.renderers[0].destroyed, "the renderer that held the chats is discarded");
   const fresh = env.renderers.at(-1);
   assert.deepEqual(fresh.got.slice(2), [
@@ -946,6 +952,7 @@ test("the renderer is inert while a shell dialog is open", async () => {
   w.emit(bytesEvent("save"));
   assert.equal(r.inert, true);
   w.emit({ t: "state", state: "pair" });
+  await sleep(0); // destroyed a task after its "wipe"
   assert.ok(r.destroyed);
   const fresh = env.renderers.at(-1);
   assert.notEqual(fresh, r);
@@ -1084,6 +1091,7 @@ test("reset_outcome_becomes_a_notice_on_the_fresh_pair_screen", async () => {
     w.emit({ t: "state", state: "chats" });
     w.emit({ t: "reset", ok });
     w.emit({ t: "state", state: "pair" });
+    await sleep(0); // destroyed a task after its "wipe"
     assert.ok(env.renderers[0].destroyed, "fresh renderer");
     assert.deepEqual(env.renderers[1].got.filter((u) => u.t === "notice"), [{ t: "notice", notice }]);
     // The vault session closed first: the notice goes to the pair screen at once.
@@ -1282,16 +1290,373 @@ test("retry_group_send_only_while_the_group_may_send", async () => {
   assert.deepEqual(w.sent.at(-1), { t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
 });
 
-test("attachment_sends_have_no_renderer_path_yet", async () => {
+const sendAct = (over = {}) => ({
+  t: "sendAttachment", convId: "c", bytes: Uint8Array.from([7, 7, 7, 7]).buffer, fileName: "a.pdf", width: 0, height: 0,
+  caption: null, retryOf: null, ...over,
+});
+
+test("renderer_send_attachment_is_forwarded_with_transfer", async () => {
   const { w, r } = await chatWithAttachments("a.png");
-  w.sent.length = 0;
-  r.act({ t: "sendAttachment", convId: "c", bytes: new ArrayBuffer(4), fileName: null, width: 0, height: 0,
-    caption: null, retryOf: null });
-  r.act({ t: "cancelAttachmentSend", convId: "c" });
+  // The open conversation and another known one (the send queue survives a chat switch).
+  for (const convId of ["c", "d"]) {
+    const a = sendAct({ convId, caption: "look", retryOf: "me.4", width: 640, height: 480 });
+    r.act(a);
+    const cmd = w.sent.at(-1);
+    assert.deepEqual({ ...cmd, bytes: null }, { ...a, bytes: null });
+    assert.equal(cmd.bytes, a.bytes, "the same buffer, never a copy");
+    assert.equal(w.transfers.at(-1).length, 1);
+    assert.equal(w.transfers.at(-1)[0], a.bytes, "moved to the worker in the transfer list");
+    assert.deepEqual([...new Uint8Array(a.bytes)], [7, 7, 7, 7], "a forwarded buffer is not wiped");
+    w.emit({ t: "attachmentSendDone", convId, notSaved: false }); // one send at a time
+  }
+  r.act({ t: "cancelAttachmentSend", convId: "d" });
+  assert.deepEqual(w.sent.at(-1), { t: "cancelAttachmentSend", convId: "d" });
+  // Nothing else is transferred.
+  assert.deepEqual(w.transfers.at(-1) ?? [], []);
+});
+
+test("refused_renderer_send_is_wiped_and_not_forwarded", async () => {
+  // Review Focus 4.
+  const { MAX_SEND_ATTACHMENT_BYTES } = await import("../build/protocol.js");
+  const { env, w, r } = await chatWithAttachments("a.png");
+  const wiped = (b) => new Uint8Array(b).every((x) => x === 0);
+  const unknown = sendAct({ convId: "attacker-aci" });
+  r.act(unknown);
+  assert.ok(wiped(unknown.bytes), "unknown conversation: wiped");
+  const extra = { ...sendAct(), contentType: "image/png" };
+  r.act(extra);
+  assert.ok(wiped(extra.bytes), "malformed: wiped");
+  const big = new ArrayBuffer(MAX_SEND_ATTACHMENT_BYTES + 1);
+  const view = new Uint8Array(big);
+  view[0] = 1; view[view.length >> 1] = 1; view[view.length - 1] = 1;
+  r.act(sendAct({ bytes: big }));
+  assert.deepEqual([view[0], view[view.length >> 1], view[view.length - 1]], [0, 0, 0], "oversize: wiped");
+  // A typed array is not a buffer of this message: refused, nothing is read through it.
+  // Its underlying ArrayBuffer is zero-filled all the same (M14), a DataView's too.
+  const typed = Uint8Array.from([5, 5]);
+  r.act(sendAct({ bytes: typed }));
+  assert.ok(wiped(typed.buffer), "typed array: its buffer wiped");
+  const dv = new DataView(Uint8Array.from([6, 6, 6]).buffer);
+  r.act(sendAct({ bytes: dv }));
+  assert.ok(wiped(dv.buffer), "DataView: its buffer wiped");
+  // A getter is never called.
+  let read = false;
+  const getter = sendAct();
+  Object.defineProperty(getter, "bytes", { get: () => { read = true; return new ArrayBuffer(4); }, enumerable: true });
+  r.act(getter);
+  assert.equal(read, false);
+  r.act({ t: "cancelAttachmentSend", convId: "attacker-aci" });
   assert.deepEqual(w.sent, []);
+  // Not on the pair screen (after a lock nothing is known either).
+  w.emit({ t: "state", state: "pair" });
+  const r2 = env.renderers.at(-1);
+  const onPair = sendAct();
+  r2.act(onPair);
+  assert.ok(wiped(onPair.bytes), "pair screen: wiped");
+  r2.act({ t: "cancelAttachmentSend", convId: "c" });
+  assert.deepEqual(w.sent, []);
+});
+
+test("send_attachment_is_refused_off_the_chats_screen_even_for_a_conversation_once_known", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "link" });
+  const a = sendAct();
+  r.act(a);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0));
+  assert.deepEqual(w.sent, []);
+});
+
+test("send_events_are_forwarded_for_known_conversations_only", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  const evs = (convId) => [
+    { t: "attachmentSendStarted", convId, messageId: "me.9" },
+    { t: "attachmentProgress", convId, sent: 1, total: 2 },
+    { t: "attachmentSendDone", convId, notSaved: false },
+    { t: "attachmentSendFailed", convId, error: "network", notSaved: true },
+  ];
+  // The open conversation and another known one.
+  for (const convId of ["c", "d"]) {
+    const n = r.got.length;
+    for (const e of evs(convId)) w.emit(e);
+    assert.deepEqual(r.got.slice(n), evs(convId));
+  }
   const n = r.got.length;
+  for (const e of evs("stranger")) w.emit(e);
+  w.emit({ t: "attachmentSendFailed", convId: "c", error: "upload: https://cdn2.signal.org/x", notSaved: false });
+  w.emit({ t: "attachmentSendStarted", convId: "c", messageId: "me.9", extra: 1 });
+  assert.equal(r.got.length, n, "unknown conversations and malformed events are dropped");
+});
+
+test("remove_failed_message_is_forwarded_only_for_a_shown_message", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  // "m1" is a shown message of the open conversation "c".
+  r.act({ t: "removeFailedMessage", convId: "c", messageId: "m1" });
+  assert.deepEqual(w.sent, [{ t: "removeFailedMessage", convId: "c", messageId: "m1" }]);
+  w.sent.length = 0;
+  r.act({ t: "removeFailedMessage", convId: "c", messageId: "not-shown" });
+  r.act({ t: "removeFailedMessage", convId: "d", messageId: "m1" }); // known, not open
+  r.act({ t: "removeFailedMessage", convId: "attacker-aci", messageId: "m1" });
+  r.act({ t: "removeFailedMessage", convId: "c", messageId: "m1", extra: 1 });
+  assert.deepEqual(w.sent, []);
+  // Each dropped (well-formed) one is answered as refused, so its Remove does not stay disabled (M7).
+  const cant = { t: "error", where: "remove", code: "failed", message: "This message can't be removed." };
+  assert.deepEqual(r.got.slice(-3), [cant, cant, cant]);
+  assert.notDeepEqual(r.got.at(-4), cant, "the malformed one is not answered");
+  // Once removed it is no longer addressable.
+  w.emit({ t: "messageRemoved", convId: "c", messageId: "m1" });
+  r.act({ t: "removeFailedMessage", convId: "c", messageId: "m1" });
+  assert.deepEqual(w.sent, []);
+  // Not after a lock.
+  w.emit({ t: "messages", convId: "c", items: [msgWith("m2", "c")], append: true });
+  w.emit({ t: "state", state: "pair" });
+  env.renderers.at(-1).act({ t: "removeFailedMessage", convId: "c", messageId: "m2" });
+  assert.deepEqual(w.sent, []);
+});
+
+test("send_after_the_shell_stopped_is_wiped_and_not_forwarded", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  env.lostCb(); // another tab took the lock: stopped
+  const n = w.sent.length; // the stop's lock
+  const a = sendAct();
+  r.act(a);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0), "wiped");
+  assert.equal(w.sent.length, n, "nothing posted to the worker");
+  assert.ok(!w.sent.some((c) => c.t === "sendAttachment"));
+});
+
+test("send_without_a_worker_is_wiped_and_answered_once", async () => {
+  const env = fakeEnv();
+  const spawn = env.spawnWorker;
+  env.spawnWorker = (cb) => { spawn.call(env, cb); return null; }; // events still arrive; no port to post to
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  const n = r.got.length;
+  const a = sendAct();
+  r.act(a);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0), "wiped");
+  assert.deepEqual(r.got.slice(n), [{ t: "attachmentSendFailed", convId: "c", error: "send failed", notSaved: false }]);
+});
+
+test("send_whose_transfer_throws_is_wiped", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  w.post = (c, transfer) => {
+    if (transfer) throw new Error("DataCloneError");
+    w.sent.push(c);
+  };
+  const n = r.got.length;
+  const a = sendAct();
+  r.act(a);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0), "wiped");
+  assert.deepEqual(w.sent, []);
+  assert.deepEqual(r.got.slice(n), [{ t: "attachmentSendFailed", convId: "c", error: "send failed", notSaved: false }],
+    "answered exactly once, so the renderer's queue moves on");
+  // Not taken as in flight: the next send is forwarded once posting works.
+  w.post = (c, transfer) => { w.sent.push(c); w.transfers.push(transfer); };
+  const b = sendAct();
+  r.act(b);
+  assert.equal(w.sent.at(-1)?.bytes, b.bytes);
+});
+
+test("send_events_are_not_forwarded_off_the_chats_screen", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "link" });
+  w.emit(convs("c")); // a conversation announced while linking
+  const r = env.renderers.at(-1);
+  const n = r.got.length;
+  for (const e of [
+    { t: "attachmentSendStarted", convId: "c", messageId: "me.9" },
+    { t: "attachmentProgress", convId: "c", sent: 1, total: 2 },
+    { t: "attachmentSendDone", convId: "c", notSaved: false },
+    { t: "attachmentSendFailed", convId: "c", error: "network", notSaved: false },
+  ]) w.emit(e);
+  assert.deepEqual(r.got.slice(n).filter((u) => u.t.startsWith("attachment")), []);
+});
+
+const busy = (convId) => ({ t: "attachmentSendFailed", convId, error: "upload in progress", notSaved: false });
+const sends = (w) => w.sent.filter((c) => c.t === "sendAttachment");
+
+test("one_attachment_send_at_a_time_across_conversations", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  r.act(sendAct({ convId: "c" }));
+  assert.equal(sends(w).length, 1);
+  const second = sendAct({ convId: "d" });
+  const n = r.got.length;
+  r.act(second);
+  assert.equal(sends(w).length, 1, "a second send is not forwarded");
+  assert.ok(new Uint8Array(second.bytes).every((x) => x === 0), "its buffer is wiped");
+  assert.deepEqual(r.got.slice(n), [busy("d")], "the renderer is told it is refused");
+  // The same conversation too.
+  r.act(sendAct({ convId: "c" }));
+  assert.equal(sends(w).length, 1);
+  assert.deepEqual(r.got.at(-1), busy("c"));
+  // Cancel is unaffected.
+  r.act({ t: "cancelAttachmentSend", convId: "c" });
+  assert.deepEqual(w.sent.at(-1), { t: "cancelAttachmentSend", convId: "c" });
+  // Progress and start do not free the slot.
+  w.emit({ t: "attachmentSendStarted", convId: "c", messageId: "me.9" });
   w.emit({ t: "attachmentProgress", convId: "c", sent: 1, total: 2 });
+  r.act(sendAct({ convId: "d" }));
+  assert.equal(sends(w).length, 1);
+});
+
+test("the_next_send_is_forwarded_after_done_or_failed", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  r.act(sendAct({ convId: "c" }));
   w.emit({ t: "attachmentSendDone", convId: "c", notSaved: false });
-  w.emit({ t: "attachmentSendFailed", convId: "c", error: "network", notSaved: false });
-  assert.equal(r.got.length, n, "progress, done and failed are not forwarded");
+  r.act(sendAct({ convId: "d" }));
+  assert.equal(sends(w).length, 2, "forwarded after done");
+  // Done for another conversation does not free d's slot.
+  w.emit({ t: "attachmentSendDone", convId: "c", notSaved: false });
+  r.act(sendAct({ convId: "c" }));
+  assert.equal(sends(w).length, 2);
+  w.emit({ t: "attachmentSendFailed", convId: "d", error: "network", notSaved: false });
+  r.act(sendAct({ convId: "c" }));
+  assert.equal(sends(w).length, 3, "forwarded after failed");
+});
+
+test("a_busy_refusal_naming_another_conversation_does_not_free_the_slot", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  r.act(sendAct({ convId: "c" }));
+  w.emit(busy("d"));
+  r.act(sendAct({ convId: "d" }));
+  assert.equal(sends(w).length, 1);
+  // A busy refusal of the in-flight conversation itself does end that send.
+  w.emit(busy("c"));
+  r.act(sendAct({ convId: "d" }));
+  assert.equal(sends(w).length, 2);
+});
+
+test("a_lock_frees_the_send_slot", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  r.act(sendAct({ convId: "c" }));
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  env.renderers.at(-1).act(sendAct({ convId: "c" }));
+  assert.equal(sends(w).length, 2, "a new session sends again");
+});
+
+test("lock_wipes_the_old_renderer_before_destroying_it", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  const first = env.renderers[0];
+  first.act({ t: "lock" });
+  // The session ends (the user's lock, or one from the vault): the pair screen remounts.
+  w.emit({ t: "state", state: "pair" });
+  assert.deepEqual(first.got.at(-1), { t: "wipe" }, "the old renderer is told to zero-fill first");
+  assert.equal(first.destroyed, false, "not destroyed in the same task");
+  assert.equal(first.hidden, true, "hidden at once");
+  const second = env.renderers[1];
+  assert.ok(!second.got.some((u) => u.t === "wipe"), "the fresh one gets no wipe");
+  // While it waits, the old renderer is no longer heard; a file it sends is zero-filled.
+  const a = sendAct();
+  first.act(a);
+  first.act({ t: "lock" });
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0));
+  assert.ok(!w.sent.some((c) => c.t === "sendAttachment"));
+  assert.equal(w.sent.filter((c) => c.t === "lock").length, 1, "the retired renderer's lock is ignored");
+  await sleep(0);
+  assert.equal(first.destroyed, true, "destroyed in a later task");
+});
+
+test("stop_wipes_the_renderer_before_destroying_it", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "chats" });
+  const [r] = env.renderers;
+  // The real port hides its iframe; the shell's own screen must not remove it before the wipe ran.
+  const frame = env.doc.createElement("iframe");
+  env.doc.body.appendChild(frame);
+  r.hide = () => { r.hidden = true; frame.hidden = true; };
+  env.lostCb();
+  assert.deepEqual(r.got.at(-1), { t: "wipe" });
+  assert.ok(env.doc.body.contains(frame), "the hidden frame is kept until its destroy");
+  assert.match(env.doc.body.textContent, /open in another tab/);
+  assert.equal(r.destroyed, false);
+  await sleep(0);
+  assert.equal(r.destroyed, true);
+});
+
+test("send_for_an_unknown_conversation_on_the_chats_screen_is_answered", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  const a = sendAct({ convId: "attacker-aci" });
+  r.act(a);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0), "wiped first");
+  assert.deepEqual(r.got.at(-1), { t: "attachmentSendFailed", convId: "attacker-aci", error: "send failed", notSaved: false },
+    "answered, so the renderer's queue does not wait for ever (M6)");
+  assert.ok(!w.sent.some((c) => c.t === "sendAttachment"));
+});
+
+/**
+ * A hidden frame in the body (as the real port's hidden iframe) and a log of every way it
+ * could leave the document: its own remove(), the body's removeChild/replaceChildren with
+ * it, or being moved (append/prepend/insertBefore/replaceChildren take it out first).
+ */
+function trackedFrame(env, r) {
+  const body = env.doc.body;
+  const frame = env.doc.createElement("iframe");
+  body.appendChild(frame);
+  r.hide = () => { r.hidden = true; frame.hidden = true; };
+  const detached = [];
+  const ownRemove = frame.remove.bind(frame);
+  frame.remove = () => { detached.push("frame.remove"); ownRemove(); };
+  for (const m of ["removeChild", "replaceChildren", "append", "prepend", "insertBefore", "replaceChild"]) {
+    const orig = body[m].bind(body);
+    body[m] = (...args) => {
+      // insertBefore(node, ref): only `node` moves; replaceChild(new, old): both leave their place.
+      const moved = m === "insertBefore" ? [args[0]] : args;
+      if (moved.includes(frame)) detached.push("body." + m);
+      return orig(...args);
+    };
+  }
+  const watch = () => { if (frame.parentNode !== body) detached.push("parent changed"); };
+  return { frame, detached, watch };
+}
+
+test("stop_never_detaches_a_retiring_frame", async () => {
+  for (const how of ["otherTab", "integrityAlert", "otherTab then integrityAlert"]) {
+    const env = fakeEnv();
+    await S.startShell(env);
+    env.workers[0].emit({ t: "state", state: "chats" });
+    const [r] = env.renderers;
+    const t = trackedFrame(env, r);
+    if (how.startsWith("otherTab")) env.lostCb();
+    else env.alertCb({ type: "integrity-alert" });
+    t.watch();
+    if (how.endsWith("then integrityAlert")) {
+      env.alertCb({ type: "integrity-alert" }); // an alert always wins: ownScreen again
+      t.watch();
+    }
+    assert.deepEqual(r.got.at(-1), { t: "wipe" }, how);
+    assert.deepEqual(t.detached, [], `${how}: the frame never left the document before its destroy`);
+    assert.ok(env.doc.body.firstElementChild?.matches("section.shell-card"), `${how}: the card is first`);
+    assert.match(env.doc.body.textContent, how.includes("integrity") ? /could not be verified/ : /open in another tab/);
+    await sleep(0);
+    assert.equal(r.destroyed, true, how);
+  }
+});
+
+test("retire_hides_the_frame_even_when_the_wipe_post_throws", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  env.workers[0].emit({ t: "state", state: "chats" });
+  const [r] = env.renderers;
+  r.post = () => { throw new Error("port closed"); };
+  env.lostCb();
+  assert.equal(r.hidden, true);
+  await sleep(0);
+  assert.equal(r.destroyed, true);
 });

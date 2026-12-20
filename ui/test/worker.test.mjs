@@ -1053,13 +1053,13 @@ test("a_failed_refresh_shows_a_group_without_state_as_unavailable", async () => 
 /** A fake core send that resolves when told to; `progress(sent, total)` drives its callback. */
 function sendFake(core) {
   const sends = [];
-  core.client.sendAttachment = (convId, bytes, fileName, width, height, caption, retryOf, onProgress) => {
+  core.client.sendAttachment = (convId, bytes, fileName, width, height, caption, retryOf, onProgress, onStarted) => {
     // The core copies the bytes, then zero-fills the caller's view.
     const copy = Uint8Array.from(bytes);
     core.calls.push(["sendAttachment", convId, copy, fileName, width, height, caption, retryOf]);
     let settle;
     const p = new Promise((res, rej) => { settle = { res, rej }; });
-    sends.push({ onProgress, settle, bytes });
+    sends.push({ onProgress, onStarted, settle, bytes });
     return p;
   };
   core.client.cancelAttachmentSend = (convId) => { core.calls.push(["cancelAttachmentSend", convId]); };
@@ -1194,10 +1194,11 @@ test("rejected_send_attachment_commands_are_wiped", async () => {
   new Uint8Array(big)[MAX_SEND] = 7;
   await h(sendCmd({ bytes: big }));
   assert.equal(new Uint8Array(big)[MAX_SEND], 0);
-  // Not a real ArrayBuffer, or another command: left alone; a getter is never called.
+  // A typed array: its real ArrayBuffer is wiped too (M14).
   const view = Uint8Array.from([1, 2]);
   await h(sendCmd({ bytes: view, extra: 1 }));
-  assert.deepEqual([...view], [1, 2]);
+  assert.deepEqual([...view], [0, 0]);
+  // Another command: left alone; a getter is never called.
   const other = Uint8Array.from([5]).buffer;
   await h({ t: "openAttachment", bytes: other });
   assert.deepEqual([...new Uint8Array(other)], [5]);
@@ -1282,6 +1283,8 @@ test("send_rejection_text_never_crosses", async () => {
     ["protocol error: message body too long", failed("message body too long")],
     ["protocol error: group state unavailable", failed("group state unavailable")],
     ["protocol error: identity changed", failed("identity changed")],
+    // A retry of that message (or its removal) runs: not a send failure.
+    ["protocol error: retry in progress", failed("retry in progress")],
     ["protocol error: nothing to retry; also failed to record status: storage error: vault k=1",
       failed("nothing to retry; the failed message could not be saved")],
     // Network and session failures: one fixed text each.
@@ -1359,4 +1362,87 @@ test("send_attachment_without_a_message_reports_done_only", async () => {
   sends[0].settle.res(JSON.stringify({ message: null, syncOk: true, persistError: null, notDelivered: null }));
   await done;
   assert.deepEqual(out.slice(n), [{ t: "attachmentSendDone", convId: "aci:1", notSaved: false }]);
+});
+
+test("send_attachment_posts_started_before_progress", async () => {
+  const { core, out, h } = await boot();
+  const sends = sendFake(core);
+  const done = h(sendCmd());
+  await tick();
+  assert.equal(typeof sends[0].onStarted, "function");
+  const n = out.length;
+  sends[0].onStarted("me.9");
+  sends[0].onProgress(10, 100);
+  assert.deepEqual(out.slice(n), [
+    { t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" },
+    { t: "attachmentProgress", convId: "aci:1", sent: 10, total: 100 },
+  ]);
+  // Once per send; a malformed id never crosses.
+  sends[0].onStarted("me.10");
+  assert.equal(out.length, n + 2);
+  sends[0].settle.rej(new Error("network"));
+  await done;
+  const bad = h(sendCmd());
+  await tick();
+  const m = out.length;
+  for (const id of ["", "x".repeat(LIMITS.id + 1), 9, null, undefined]) sends[1].onStarted(id);
+  assert.equal(out.length, m, "malformed ids are dropped");
+  sends[1].onStarted("me.11");
+  assert.deepEqual(out.at(-1), { t: "attachmentSendStarted", convId: "aci:1", messageId: "me.11" });
+  sends[1].settle.rej(new Error("network"));
+  await bad;
+  // After a lock, a late start of the old session is dropped.
+  const late = h(sendCmd());
+  await tick();
+  await h({ t: "lock" });
+  const k = out.length;
+  sends[2].onStarted("me.12");
+  assert.equal(out.length, k);
+  sends[2].settle.rej(new Error("locked"));
+  await late;
+});
+
+test("remove_failed_message_maps_errors_to_fixed_text", async () => {
+  const { core, out, h } = await boot();
+  let reject = null;
+  core.client.removeFailedMessage = async (convId, messageId) => {
+    core.calls.push(["removeFailedMessage", convId, messageId]);
+    if (reject !== null) throw reject;
+  };
+  const n = out.length;
+  await h({ t: "removeFailedMessage", convId: "aci:1", messageId: "me.5" });
+  assert.deepEqual(core.calls.at(-1), ["removeFailedMessage", "aci:1", "me.5"]);
+  assert.equal(out.length, n, "success: nothing posted (messageRemoved comes from the core)");
+  // Removal refusals have their own signal (where "remove"), not a send error.
+  const cant = { t: "error", where: "remove", code: "failed", message: "This message can't be removed." };
+  const busy = { t: "error", where: "remove", code: "failed", message: "This message is busy. Try again in a moment." };
+  for (const [rejection, want] of [
+    [new Error("upload in progress"), busy],
+    [new Error("not removable"), cant],
+    [new Error("locked"), cant],
+    [new Error("remove failed"), cant],
+    [new Error("bad conversation id"), cant],
+    [new Error("upload in progress; storage error: secret-plan.pdf"), cant],
+    [new Error("storage error: vault https://cdn2.signal.org/x secret-plan.pdf"), cant],
+    ["upload in progress", cant],
+    [{ message: "upload in progress" }, cant],
+  ]) {
+    reject = rejection;
+    await h({ t: "removeFailedMessage", convId: "aci:1", messageId: "me.5" });
+    assert.deepEqual(out.at(-1), want, String(rejection?.message ?? rejection));
+  }
+  const all = JSON.stringify(out);
+  for (const bit of ["cdn2", "secret-plan", "not removable", "remove failed", "storage"]) assert.ok(!all.includes(bit), bit);
+  // A late answer after a lock is dropped; no session: answered as refused (M7).
+  let release;
+  core.client.removeFailedMessage = () => new Promise((_, rej) => { release = rej; });
+  const pending = h({ t: "removeFailedMessage", convId: "aci:1", messageId: "me.5" });
+  await tick();
+  await h({ t: "lock" });
+  const k = out.length;
+  release(new Error("not removable"));
+  await pending;
+  assert.equal(out.length, k, "the late answer is dropped");
+  await h({ t: "removeFailedMessage", convId: "aci:1", messageId: "me.5" });
+  assert.deepEqual(out.slice(k), [cant], "no client: answered, so Remove can be pressed again");
 });

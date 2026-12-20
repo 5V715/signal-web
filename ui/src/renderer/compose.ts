@@ -1,0 +1,721 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Composing attachments (pure, no DOM): the drafts and the send queue.
+//
+// Drafts holds the files picked, pasted or dropped into a chat until Send. Photos are
+// cleaned (re-encoded without metadata) as they are added; the original stays in memory
+// only so another quality can be chosen. Every buffer it drops is zero-filled and every
+// preview URL revoked: on remove, take (URLs only: the bytes are handed over), chat
+// switch and lock. Nothing is ever written anywhere but memory.
+//
+// SendQueue is globally serial: at most one attachment send runs across all
+// conversations, the rest wait in one FIFO in enqueue order (the shell refuses a second
+// concurrent send, and one upload at a time keeps the memory rule). Before each send it
+// keeps a retry copy of up to RETRY_COPY_MAX bytes (R2), then transfers the original.
+// Every copy it drops, and every queued buffer on clearAll, is zero-filled.
+
+import {
+  MAX_DIMENSION, MAX_FILE_NAME_BYTES, MAX_SEND_ATTACHMENT_BYTES,
+  isSendBuffer, isSendCaption, isSendDimension, isSendFileName, type AttachmentSendError, type RendererAction,
+} from "../protocol.js";
+import { classify, cleanPhoto, type Codec, type Kind, type Quality } from "./clean.js";
+import { ATTACH_AGAIN_TEXT, DRAFT_TEXT, sendErrorText } from "./texts.js";
+
+/** Largest file whose bytes are copied for Retry (R2): 32 MiB. */
+export const RETRY_COPY_MAX = 32 * 1024 * 1024;
+
+/**
+ * One file to send. `label` ("Photo" or the file name) and `size` are for the sending
+ * bubble only and never leave the renderer.
+ */
+export interface Outgoing {
+  bytes: ArrayBuffer;
+  fileName: string | null;
+  w: number;
+  h: number;
+  caption: string | null;
+  label: string;
+  size: number;
+}
+
+/** What the open chat shows for the running send of a conversation. */
+export interface RunningView {
+  messageId: string | null;
+  sent: number;
+  total: number;
+  label: string;
+  size: number;
+}
+
+/** What a failed send leaves for the UI: a note to show when no stored message carries it. */
+export interface FailedOutcome {
+  convId: string;
+  /** The stored "Not sent" message, or null (refused before it was stored, or not saved). */
+  messageId: string | null;
+  /** Fixed text for the open chat when there is no message to show it on; else null. */
+  note: string | null;
+}
+
+
+interface Item {
+  convId: string;
+  out: Outgoing;
+  /** A failed message sent again, or null. */
+  retryOf: string | null;
+  /** Its chat was left while it waited: no retry copy is made for it (R6). */
+  noCopy?: boolean;
+}
+
+interface Running {
+  item: Item;
+  /** The retry copy (at most RETRY_COPY_MAX bytes), or null. */
+  copy: ArrayBuffer | null;
+  messageId: string | null;
+  sent: number;
+  total: number;
+}
+
+interface Kept {
+  /** The failed item with `out.bytes` the retry copy. */
+  item: Item;
+  error: AttachmentSendError;
+}
+
+/** Key of a message: ids ("<sender>.<ts>") are unique within a conversation only. */
+const key = (convId: string, messageId: string): string => `${convId}\n${messageId}`;
+
+/** Zero-fill `b` (a transferred, detached buffer has no bytes left: nothing to do). */
+function wipe(b: ArrayBuffer | null): void {
+  if (b === null) return;
+  try { new Uint8Array(b).fill(0); } catch { /* detached */ }
+}
+
+/** Zero-fill whatever bytes a refused item holds: a buffer, or a typed array's or view's buffer. */
+function wipeAny(v: unknown): void {
+  try {
+    if (v instanceof ArrayBuffer) wipe(v);
+    else if (ArrayBuffer.isView(v)) new Uint8Array(v.buffer).fill(0);
+  } catch { /* nothing to wipe */ }
+}
+
+/** `out` passes the shell's sendAttachment rules (the same predicates as its parser). */
+function sendable(out: Outgoing): boolean {
+  return isSendBuffer(out.bytes) && isSendDimension(out.w) && isSendDimension(out.h) &&
+    isSendFileName(out.fileName) && isSendCaption(out.caption);
+}
+
+export class SendQueue {
+  /** Posts to the shell; false (or a throw) when it was not posted. */
+  private readonly post: (a: RendererAction, transfer: Transferable[]) => boolean | void;
+  private queue: Item[] = [];
+  private run: Running | null = null;
+  /**
+   * The last send was refused with "upload in progress" (another upload holds the slot):
+   * nothing is sent until a later done/failed or enqueue, so a refusal never spins.
+   */
+  private stalled = false;
+  /** Retry copies of failed messages, by key(convId, messageId). */
+  private kept = new Map<string, Kept>();
+
+  constructor(send: (a: RendererAction, transfer: Transferable[]) => boolean | void) {
+    this.post = send;
+  }
+
+  /**
+   * Queue `items` of `convId` in order; the first goes now if no send runs anywhere. An
+   * item the shell would refuse (and so never answer) is not queued but zero-filled.
+   * Returns how many were refused (the caller shows "Not sent.").
+   */
+  enqueue(convId: string, items: Outgoing[]): number {
+    let refused = 0;
+    for (const out of items) {
+      if (!sendable(out)) {
+        wipeAny(out.bytes);
+        refused++;
+        continue;
+      }
+      this.queue.push({ convId, out, retryOf: null });
+    }
+    this.stalled = false;
+    this.pump();
+    return refused;
+  }
+
+  /** The running send of `convId` links to its stored message. */
+  onStarted(convId: string, messageId: string): void {
+    const r = this.run;
+    if (r && r.item.convId === convId) r.messageId = messageId;
+  }
+
+  onProgress(convId: string, sent: number, total: number): void {
+    const r = this.run;
+    if (!r || r.item.convId !== convId) return;
+    r.sent = sent;
+    r.total = total;
+  }
+
+  /** The running send of `convId` succeeded: its copy goes, the next item is sent. */
+  onDone(convId: string): void {
+    const r = this.run;
+    if (!r || r.item.convId !== convId) {
+      // Not ours: another upload (one that refused ours) ended, so ours may go now.
+      this.unstall();
+      return;
+    }
+    wipe(r.copy);
+    this.run = null;
+    this.pump();
+  }
+
+  /**
+   * The running send of `convId` failed. "upload in progress": it was refused before it
+   * began, so it goes back to the head (its bytes re-made from the copy) and waits.
+   * Otherwise its copy stays for Retry (if it has one and a stored message) and the
+   * queue continues. Returns what the open chat should show, or null.
+   */
+  onFailed(convId: string, error: AttachmentSendError, notSaved = false): FailedOutcome | null {
+    const r = this.run;
+    if (!r || r.item.convId !== convId) {
+      this.unstall();
+      return null;
+    }
+    this.run = null;
+    if (error === "upload in progress") {
+      this.stalled = true;
+      if (r.copy === null) {
+        // The refused buffer was wiped and nothing was kept: it cannot go again.
+        return { convId, messageId: null, note: ATTACH_AGAIN_TEXT };
+      }
+      this.queue.unshift({ ...r.item, out: { ...r.item.out, bytes: r.copy } });
+      return null;
+    }
+    const messageId = notSaved ? null : r.messageId;
+    if (messageId !== null && r.copy !== null) {
+      const k = key(convId, messageId);
+      wipe(this.kept.get(k)?.item.out.bytes ?? null);
+      this.kept.set(k, { item: { ...r.item, out: { ...r.item.out, bytes: r.copy } }, error });
+    } else {
+      wipe(r.copy);
+    }
+    const text = sendErrorText(error);
+    const note = messageId !== null ? null : text ? `Not sent: ${text}` : "Not sent.";
+    this.pump();
+    return { convId, messageId, note };
+  }
+
+  /** Send failed message `messageId` of `convId` again from its copy (queued like any send). */
+  retry(convId: string, messageId: string): boolean {
+    const k = this.kept.get(key(convId, messageId));
+    if (!k) return false;
+    this.kept.delete(key(convId, messageId));
+    this.queue.push({ ...k.item, retryOf: messageId });
+    this.stalled = false;
+    this.pump();
+    return true;
+  }
+
+  /** A copy of failed message `messageId` of `convId` is kept (and no retry of it is queued or running). */
+  canRetry(convId: string, messageId: string): boolean {
+    return this.kept.has(key(convId, messageId));
+  }
+
+  /** The error of failed message `messageId` whose copy is kept, or null. */
+  failedError(convId: string, messageId: string): AttachmentSendError | null {
+    return this.kept.get(key(convId, messageId))?.error ?? null;
+  }
+
+  /** A retry of `messageId` of `convId` is queued or running. */
+  pending(convId: string, messageId: string): boolean {
+    const r = this.run?.item;
+    if (r && r.convId === convId && r.retryOf === messageId) return true;
+    return this.queue.some((i) => i.convId === convId && i.retryOf === messageId);
+  }
+
+  /** The running send, only if it belongs to `convId`. */
+  running(convId: string): RunningView | null {
+    const r = this.run;
+    if (!r || r.item.convId !== convId) return null;
+    return { messageId: r.messageId, sent: r.sent, total: r.total, label: r.item.out.label, size: r.item.out.size };
+  }
+
+  /** Bytes the queue holds in this renderer: unposted items, the running send's copy and kept retry copies. */
+  heldBytes(): number {
+    let n = held(this.run?.copy ?? null);
+    for (const i of this.queue) n += held(i.out.bytes);
+    for (const k of this.kept.values()) n += held(k.item.out.bytes);
+    return n;
+  }
+
+  /** Items of `convId` waiting to be sent (not the running one). */
+  waiting(convId: string): number {
+    return this.queue.filter((i) => i.convId === convId).length;
+  }
+
+  /**
+   * "Cancel waiting files": the items of `convId` waiting to be sent (not the running one,
+   * which has its own Cancel) are dropped, zero-filled. A waiting retry goes too (its message
+   * then offers "Attach the file again"). Returns how many were dropped.
+   */
+  dropWaiting(convId: string): number {
+    const gone = this.queue.filter((i) => i.convId === convId);
+    this.queue = this.queue.filter((i) => i.convId !== convId);
+    for (const i of gone) wipe(i.out.bytes);
+    return gone.length;
+  }
+
+  /** Failed message `messageId` was removed: its copy goes. */
+  forget(convId: string, messageId: string): void {
+    const k = this.kept.get(key(convId, messageId));
+    if (!k) return;
+    wipe(k.item.out.bytes);
+    this.kept.delete(key(convId, messageId));
+  }
+
+  /**
+   * Chat switch (R6): every retry copy goes; the queue and the running send stay. Items of
+   * `left` (the chat that was left) still waiting get no copy when they are sent.
+   */
+  dropCopies(left: string | null = null): void {
+    for (const i of this.queue) if (i.convId === left) i.noCopy = true;
+    for (const k of this.kept.values()) wipe(k.item.out.bytes);
+    this.kept.clear();
+    if (this.run) {
+      wipe(this.run.copy);
+      this.run.copy = null;
+    }
+  }
+
+  /**
+   * `convId` was opened again: its items still waiting get their retry copy after all (a
+   * copy is only skipped for a chat that is not open when its item is sent).
+   */
+  reopened(convId: string): void {
+    for (const i of this.queue) if (i.convId === convId) delete i.noCopy;
+  }
+
+  /** Lock: everything goes, zero-filled. Late events of the dropped send are ignored. */
+  clearAll(): void {
+    this.dropCopies();
+    for (const i of this.queue) wipe(i.out.bytes);
+    this.queue = [];
+    this.run = null;
+    this.stalled = false;
+  }
+
+  private unstall(): void {
+    if (!this.stalled) return;
+    this.stalled = false;
+    this.pump();
+  }
+
+  /** Send the head item if nothing runs (and no refusal is pending). Never more than one. */
+  private pump(): void {
+    while (this.run === null && !this.stalled) {
+      const item = this.queue.shift();
+      if (!item) return;
+      const bytes = item.out.bytes;
+      const copy = !item.noCopy && bytes.byteLength <= RETRY_COPY_MAX ? bytes.slice(0) : null;
+      this.run = { item, copy, messageId: item.retryOf, sent: 0, total: 0 };
+      const o = item.out;
+      let posted: boolean | void;
+      try {
+        posted = this.post({
+          t: "sendAttachment", convId: item.convId, bytes, fileName: o.fileName, width: o.w, height: o.h,
+          caption: o.caption, retryOf: item.retryOf,
+        }, [bytes]);
+      } catch {
+        posted = false;
+      }
+      if (posted === false) {
+        // Not posted (no answer will come): drop it, zero-filled, and go on.
+        wipe(copy);
+        wipe(bytes);
+        this.run = null;
+      }
+    }
+  }
+}
+
+// ---- drafts --------------------------------------------------------------------------
+
+/** At most this many drafts at a time (R4). */
+export const MAX_DRAFTS = 10;
+
+/**
+ * Most bytes the renderer holds for sending, across all conversations: draft bytes, photo
+ * originals, preview blobs, files not yet read (their declared size) and the send queue's
+ * unposted items and retry copies. A batch that would pass it is refused.
+ */
+export const DRAFT_BUDGET_BYTES = 2 * MAX_SEND_ATTACHMENT_BYTES;
+
+/** Unchanged images up to this size get a preview (a second copy, as a Blob); larger ones show name and size. */
+export const PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+
+/** The byte length of `b` (0 for null or a detached buffer). */
+function held(b: ArrayBuffer | null): number {
+  try { return b === null ? 0 : b.byteLength; } catch { return 0; }
+}
+
+/** A file to add: its name and size (as the browser reports them) and its bytes on demand. */
+export interface DraftFile {
+  name: string;
+  size: number;
+  read(): Promise<ArrayBuffer>;
+}
+
+/** Object URLs for previews (URL.createObjectURL/revokeObjectURL in the renderer; fakes in tests). */
+export interface DraftUrls {
+  create(b: Blob): string;
+  revoke(u: string): void;
+}
+
+export interface Draft {
+  id: number;
+  /** The file's name as given (untrusted; shown as text only). */
+  name: string;
+  size: number;
+  kind: Kind;
+  quality: Quality;
+  /** The cleaned output for photos, the original for others; null while cleaning or blocked. */
+  bytes: ArrayBuffer | null;
+  /** Preview URL: photos, and unchanged images that decoded. */
+  url: string | null;
+  w: number;
+  h: number;
+  state: "cleaning" | "ready" | "blocked";
+}
+
+interface DraftEntry {
+  convId: string;
+  draft: Draft;
+  /** A photo's original, kept for setQuality (null for others and once blocked). */
+  original: ArrayBuffer | null;
+  /** Bumped by setQuality: a cleaning run whose generation is stale throws its result away. */
+  gen: number;
+  /**
+   * Counted toward the budget on top of the held buffers: the declared size while the file
+   * is not read yet, twice the original while a photo is cleaned, else 0.
+   */
+  reserved: number;
+  /** Size of the preview Blob behind `draft.url` (0 when none). */
+  previewBytes: number;
+}
+
+/** The image type of an unchanged image's preview blob, from its magic bytes. */
+function unchangedType(b: Uint8Array): string {
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return "image/gif";
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46) return "image/webp";
+  return "";
+}
+
+/** A decoded size as the send rules allow: an integer clamped to 0..MAX_DIMENSION (0 when not a number). */
+function dimension(n: number): number {
+  return Number.isFinite(n) && n > 0 ? Math.min(MAX_DIMENSION, Math.floor(n)) : 0;
+}
+
+/** `name` cut to at most MAX_FILE_NAME_BYTES UTF-8 bytes on a code point; null when empty. */
+export function sendFileName(name: string): string | null {
+  let bytes = 0;
+  let out = "";
+  for (const ch of name) {
+    const cp = ch.codePointAt(0)!;
+    // A lone surrogate encodes as U+FFFD (3 bytes), as TextEncoder and the core count it.
+    const n = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    if (bytes + n > MAX_FILE_NAME_BYTES) break;
+    bytes += n;
+    out += ch;
+  }
+  return out.length > 0 && isSendFileName(out) ? out : null;
+}
+
+export class Drafts {
+  private readonly codec: Codec;
+  private readonly urls: DraftUrls;
+  private readonly onChange: (convId: string) => void;
+  private readonly queued: () => number;
+  private readonly budget: number;
+  /** In order of adding, across conversations. */
+  private entries: DraftEntry[] = [];
+  private nextId = 1;
+  /** Files are read and cleaned one at a time (memory), in the order they were added. */
+  private work: Promise<void> = Promise.resolve();
+
+  /**
+   * `onChange(convId)`: a draft of `convId` changed after an await (cleaned, blocked, dropped).
+   * `queued()`: bytes the send queue holds (SendQueue.heldBytes), counted toward the budget.
+   * `budget`: DRAFT_BUDGET_BYTES (smaller in tests only).
+   */
+  constructor(
+    codec: Codec, urls: DraftUrls, onChange: (convId: string) => void = () => {}, queued: () => number = () => 0,
+    budget: number = DRAFT_BUDGET_BYTES,
+  ) {
+    this.codec = codec;
+    this.urls = urls;
+    this.onChange = onChange;
+    this.queued = queued;
+    this.budget = budget;
+  }
+
+  /** Bytes held for sending now: every draft's, plus the queue's (see DRAFT_BUDGET_BYTES). */
+  private heldBytes(): number {
+    let n = this.queued();
+    for (const e of this.entries) n += e.reserved + held(e.draft.bytes) + held(e.original) + e.previewBytes;
+    return n;
+  }
+
+  /**
+   * Add `files` to `convId` as drafts. The whole batch is refused (nothing read) when it
+   * would make more than MAX_DRAFTS (R4), when a file is over MAX_SEND_ATTACHMENT_BYTES, or
+   * when one is empty (R7), checked in that order. Then as many files as fit in
+   * DRAFT_BUDGET_BYTES (declared sizes), in order, are added and the rest refused, unread:
+   * "Send or remove some files first." when something was held already, else "These files
+   * are too large together." Resolves once every file added is read and cleaned, to the
+   * refusal text or null. A file whose bytes turn out empty, too large or unreadable is
+   * dropped (zero-filled) and its text returned.
+   */
+  async add(convId: string, all: DraftFile[]): Promise<string | null> {
+    if (this.list(convId).length + all.length > MAX_DRAFTS) return DRAFT_TEXT.tooMany;
+    if (all.some((f) => !(f.size <= MAX_SEND_ATTACHMENT_BYTES))) return DRAFT_TEXT.tooLarge;
+    if (all.some((f) => !(f.size > 0))) return DRAFT_TEXT.empty;
+    if (all.length === 0) return null;
+    const held = this.heldBytes();
+    let room = this.budget - held;
+    let fit = 0;
+    while (fit < all.length && all[fit]!.size <= room) room -= all[fit++]!.size;
+    const files = all.slice(0, fit);
+    const over = fit < all.length ? (held > 0 ? DRAFT_TEXT.overBudget : DRAFT_TEXT.tooLargeTogether) : null;
+    if (files.length === 0) return over;
+    const batch = files.map((f): [DraftEntry, DraftFile] => [{
+      convId, original: null, gen: 0, reserved: f.size, previewBytes: 0,
+      draft: {
+        id: this.nextId++, name: String(f.name), size: f.size, kind: { kind: "file" }, quality: "standard",
+        bytes: null, url: null, w: 0, h: 0, state: "cleaning",
+      },
+    }, f]);
+    for (const [e] of batch) this.entries.push(e);
+    let refusal: string | null = over;
+    const run = this.work.then(async () => {
+      for (const [e, f] of batch) {
+        const text = await this.prepare(e, f);
+        refusal ??= text;
+      }
+    });
+    this.work = run.catch(() => {});
+    await run;
+    return refusal;
+  }
+
+  /** Remove draft `id`: its URL is revoked, its bytes and original zero-filled. */
+  remove(id: number): void {
+    const e = this.entries.find((x) => x.draft.id === id);
+    if (!e) return;
+    this.entries = this.entries.filter((x) => x !== e);
+    this.drop(e);
+  }
+
+  /** Choose photo draft `id`'s quality: it is cleaned again from the original. */
+  async setQuality(id: number, q: Quality): Promise<void> {
+    const e = this.entries.find((x) => x.draft.id === id);
+    if (!e || e.original === null || e.draft.quality === q) return;
+    const d = e.draft;
+    const k = d.kind;
+    if (k.kind !== "photo") return;
+    const alpha = k.alpha;
+    d.quality = q;
+    d.state = "cleaning";
+    this.dropPreview(e);
+    const gen = ++e.gen;
+    const run = this.work.then(() => this.clean(e, gen, alpha));
+    this.work = run.catch(() => {});
+    await run;
+  }
+
+  /** The drafts of `convId`, in order (copies; `bytes` is the live buffer). */
+  list(convId: string): Draft[] {
+    return this.entries.filter((e) => e.convId === convId).map((e) => ({ ...e.draft }));
+  }
+
+  /** Drop every draft of `convId` (chat switch). */
+  clear(convId: string): void {
+    const gone = this.entries.filter((e) => e.convId === convId);
+    this.entries = this.entries.filter((e) => e.convId !== convId);
+    for (const e of gone) this.drop(e);
+  }
+
+  /** Drop every draft (lock, pair screen). */
+  clearAll(): void {
+    const gone = this.entries;
+    this.entries = [];
+    for (const e of gone) this.drop(e);
+  }
+
+  /**
+   * Hand the ready drafts of `convId` over, in order, the caption on the last (R3). Their
+   * URLs are revoked and they leave the list; the bytes go to the caller unwiped. Nothing
+   * is taken while a draft is still cleaning, or when `caption` is too long. Blocked
+   * drafts are never taken: they stay until removed. A blank caption is none.
+   */
+  take(convId: string, caption: string | null): Outgoing[] {
+    const mine = this.entries.filter((e) => e.convId === convId);
+    if (mine.some((e) => e.draft.state === "cleaning")) return [];
+    const cap = caption === null || caption.trim() === "" ? null : caption;
+    if (!isSendCaption(cap)) return [];
+    const ready = mine.filter((e) => e.draft.state === "ready" && e.draft.bytes !== null);
+    if (ready.length === 0) return [];
+    this.entries = this.entries.filter((e) => !ready.includes(e));
+    return ready.map((e, i): Outgoing => {
+      const d = e.draft;
+      const bytes = d.bytes!;
+      d.bytes = null;
+      this.dropPreview(e);
+      wipe(e.original);
+      e.original = null;
+      const image = d.kind.kind !== "file";
+      return {
+        bytes,
+        fileName: image ? null : sendFileName(d.name),
+        w: d.w, h: d.h,
+        caption: i === ready.length - 1 ? cap : null,
+        label: d.kind.kind === "photo" ? DRAFT_TEXT.photo : d.name || DRAFT_TEXT.file,
+        size: bytes.byteLength,
+      };
+    });
+  }
+
+  private live(e: DraftEntry): boolean {
+    return this.entries.includes(e);
+  }
+
+  /** Read and prepare one draft. Returns a refusal text, or null. */
+  private async prepare(e: DraftEntry, f: DraftFile): Promise<string | null> {
+    if (!this.live(e)) return null;
+    let bytes: ArrayBuffer;
+    try {
+      bytes = await f.read();
+    } catch {
+      return this.refuse(e, null, DRAFT_TEXT.unreadable);
+    } finally {
+      e.reserved = 0;
+    }
+    if (!(bytes instanceof ArrayBuffer)) return this.refuse(e, null, DRAFT_TEXT.unreadable);
+    if (bytes.byteLength === 0) return this.refuse(e, bytes, DRAFT_TEXT.empty);
+    if (bytes.byteLength > MAX_SEND_ATTACHMENT_BYTES) return this.refuse(e, bytes, DRAFT_TEXT.tooLarge);
+    if (!isSendBuffer(bytes)) return this.refuse(e, bytes, DRAFT_TEXT.unreadable);
+    // Again with the real length (the declared size may differ).
+    if (this.heldBytes() + bytes.byteLength > this.budget) return this.refuse(e, bytes, DRAFT_TEXT.overBudget);
+    if (!this.live(e)) {
+      wipe(bytes);
+      return null;
+    }
+    const d = e.draft;
+    d.size = bytes.byteLength;
+    const kind = classify(new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 65536)));
+    d.kind = kind;
+    if (kind.kind === "photo") {
+      e.original = bytes;
+      await this.clean(e, e.gen, kind.alpha);
+      return null;
+    }
+    d.bytes = bytes;
+    if (kind.kind === "unchanged" && kind.image && bytes.byteLength <= PREVIEW_MAX_BYTES) await this.preview(e, bytes);
+    if (this.live(e)) {
+      d.state = "ready";
+      this.onChange(e.convId);
+    }
+    return null;
+  }
+
+  /** Drop draft `e` for `text`, its bytes zero-filled. A draft already dropped reports nothing (null). */
+  private refuse(e: DraftEntry, bytes: ArrayBuffer | null, text: string): string | null {
+    wipe(bytes);
+    if (!this.live(e)) return null;
+    this.entries = this.entries.filter((x) => x !== e);
+    this.onChange(e.convId);
+    return text;
+  }
+
+  /**
+   * Clean photo draft `e` from a copy of its original (cleanPhoto wipes its input). While it
+   * runs, twice the original counts toward the budget (the copy, and the codec's Blob of it).
+   */
+  private async clean(e: DraftEntry, gen: number, alpha: boolean): Promise<void> {
+    if (!this.live(e) || e.gen !== gen || e.original === null) return;
+    e.reserved = 2 * e.original.byteLength;
+    let r: Awaited<ReturnType<typeof cleanPhoto>>;
+    try {
+      r = await cleanPhoto(e.original.slice(0), alpha, e.draft.quality, this.codec);
+    } finally {
+      e.reserved = 0;
+    }
+    if (!this.live(e) || e.gen !== gen) {
+      // Removed, cleared or re-cleaned meanwhile: this result is nobody's.
+      if (r.ok) wipe(r.bytes);
+      return;
+    }
+    const d = e.draft;
+    if (!r.ok) {
+      // C2: blocked, never sent unchanged. No other quality can help: the original goes.
+      wipe(e.original);
+      e.original = null;
+      d.state = "blocked";
+    } else {
+      d.bytes = r.bytes;
+      d.w = dimension(r.w);
+      d.h = dimension(r.h);
+      d.url = this.urls.create(new Blob([r.bytes], { type: alpha ? "image/png" : "image/jpeg" }));
+      e.previewBytes = r.bytes.byteLength;
+      d.state = "ready";
+    }
+    this.onChange(e.convId);
+  }
+
+  /**
+   * Size and preview of an unchanged image, from a copy (zero-filled after). An image that
+   * does not decode is still sent, with size 0x0 and no preview.
+   */
+  private async preview(e: DraftEntry, bytes: ArrayBuffer): Promise<void> {
+    const copy = bytes.slice(0);
+    let img: Awaited<ReturnType<Codec["decode"]>> = null;
+    try {
+      img = await this.codec.decode(copy);
+    } catch {
+      img = null;
+    } finally {
+      wipe(copy);
+    }
+    if (img === null) return;
+    try {
+      if (!this.live(e)) return;
+      const d = e.draft;
+      d.w = dimension(img.w);
+      d.h = dimension(img.h);
+      d.url = this.urls.create(new Blob([bytes], { type: unchangedType(new Uint8Array(bytes, 0, Math.min(4, bytes.byteLength))) }));
+      e.previewBytes = bytes.byteLength;
+    } finally {
+      try { img.close(); } catch { /* best effort */ }
+    }
+  }
+
+  private dropPreview(e: DraftEntry): void {
+    const d = e.draft;
+    if (d.url !== null) this.urls.revoke(d.url);
+    d.url = null;
+    e.previewBytes = 0;
+    if (d.kind.kind === "photo") {
+      // A photo's output is re-made from the original; others' bytes are the original.
+      wipe(d.bytes);
+      d.bytes = null;
+    }
+  }
+
+  private drop(e: DraftEntry): void {
+    const d = e.draft;
+    if (d.url !== null) this.urls.revoke(d.url);
+    d.url = null;
+    e.previewBytes = 0;
+    wipe(d.bytes);
+    d.bytes = null;
+    wipe(e.original);
+    e.original = null;
+  }
+}

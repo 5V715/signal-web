@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Fixed user-visible texts shared by the DOM builders (render.ts) and the pure modules
+// (compose.ts), so the pure ones need no DOM code. Every text here is static English.
+
+import { MAX_SEND_ATTACHMENT_BYTES, type AttachmentSendError, type NotKept, type SendState } from "../protocol.js";
+import { formatSize } from "../bytes.js";
+
+/** What a group chat shows in place of the composer, per sendState (constraint C3). */
+export const SEND_STATE_TEXT: Readonly<Record<Exclude<SendState, "ok">, string>> = Object.freeze({
+  loading: "Loading group…",
+  unavailable: "Can't load this group",
+  "not-member": "You're not a member of this group.",
+  "admins-only": "Only admins can send messages.",
+  pending: "Accept the invite on your phone to send messages.",
+  ended: "This group has ended.",
+});
+
+/** Why our own copy of a sent attachment is not kept (constraint C3), as a muted line. */
+export const NOT_KEPT_TEXT: Readonly<Record<NotKept, string>> = Object.freeze({
+  full: "Not kept on this device (storage full). Available for about 45 days.",
+  noCopy: "Not kept on this device. Available for about 45 days.",
+});
+
+/** A failed outgoing attachment message whose bytes are gone (constraint C1). */
+export const ATTACH_AGAIN_TEXT = "Not sent. Attach the file again to resend.";
+
+/** Fixed text per send error ("" for cancelled: "Not sent" says it all). */
+export function sendErrorText(code: AttachmentSendError): string {
+  switch (code) {
+    case "network": return "No connection. Try again.";
+    case "too-large": return "This file is too large to send.";
+    case "identity changed": return "Safety number changed. Check it, then try again.";
+    case "locked": return "Unlock to send.";
+    case "not-member": case "admins-only": case "pending": case "ended": return SEND_STATE_TEXT[code];
+    case "cancelled": return "";
+    default: return "Couldn't send. Try again.";
+  }
+}
+
+/** Fixed texts of the send queue's waiting files. */
+export const QUEUE_TEXT = Object.freeze({
+  /** Drops this chat's files waiting to send (the running one keeps its own Cancel). */
+  cancelWaiting: "Cancel waiting files",
+  /** The line shown while this chat's files wait behind another chat's upload. */
+  waitingLine: (n: number): string => `${n} ${n === 1 ? "file" : "files"} waiting to send`,
+  /** The sending bubble's count of this chat's files behind it. */
+  moreWaiting: (n: number): string => `${n} more waiting`,
+});
+
+/** Fixed texts of the draft strip and its refusals (R4, R7, C2, unchanged files). */
+export const DRAFT_TEXT = Object.freeze({
+  tooMany: "At most 10 files at a time.",
+  /** R7: the limit in the app's formatSize ("Files up to 102.2 MB can be sent."). */
+  tooLarge: `Files up to ${formatSize(MAX_SEND_ATTACHMENT_BYTES)} can be sent.`,
+  empty: "This file is empty.",
+  unreadable: "This file can't be read.",
+  captionTooLong: "Caption too long.",
+  /** The renderer's memory budget for drafts and queued sends is used up. */
+  overBudget: "Send or remove some files first.",
+  /** Nothing is held, yet the batch does not fit the budget: some of it was added. */
+  tooLargeTogether: "These files are too large together. Add fewer at a time.",
+  unchanged: "Sent unchanged. Files can contain hidden details, like location.",
+  /** C2: a still image the browser cannot decode is blocked, never sent unchanged. */
+  blocked: "This photo format can't be cleaned. Save it as JPEG and try again.",
+  preparing: "Preparing…",
+  /** Send pressed while a draft is still being read or cleaned (the typed text stays). */
+  waitReady: "Wait until the files are ready.",
+  /** Send pressed when only drafts that can't be sent are left (the typed text stays). */
+  removeBlocked: "Remove the files that can't be sent first.",
+  photo: "Photo",
+  /** A failed message's unnamed image that is not a JPEG (GIF, WebP, PNG; sent unchanged, mostly). */
+  image: "Image",
+  file: "File",
+});

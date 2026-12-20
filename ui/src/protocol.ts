@@ -136,7 +136,39 @@ export type RendererAction =
   /** Load the last `days` days of history media, at most `maxBytes` (the core caps it). */
   | { t: "loadMedia"; days: number; maxBytes: number }
   /** Stop the media load (kept media stay). */
-  | { t: "stopMediaLoad" };
+  | { t: "stopMediaLoad" }
+  /**
+   * Send a file to a known conversation (see SendAttachment): `bytes` is transferred, never
+   * copied. The shell forwards it on the chats screen only, and zero-fills a refused buffer.
+   * One send at a time across all conversations: from forwarding until the worker's
+   * attachmentSendDone or attachmentSendFailed for that conversation (or the session ends),
+   * another sendAttachment is not forwarded; its buffer is zero-filled and the shell answers
+   * `{ t: "attachmentSendFailed", convId, error: "upload in progress", notSaved: false }`
+   * with the refused send's convId.
+   */
+  | SendAttachment
+  /** Cancel the running upload of `convId`'s attachment send. */
+  | { t: "cancelAttachmentSend"; convId: string }
+  /** Remove failed message `messageId` of the open conversation `convId` (a shown message). */
+  | { t: "removeFailedMessage"; convId: string; messageId: string };
+
+/**
+ * A file to send (renderer -> shell -> worker; the same rules at both hops): `bytes` an
+ * ArrayBuffer of 1..MAX_SEND_ATTACHMENT_BYTES, transferred at every hop and zero-filled once
+ * the core has its copy (or when the message is refused). `fileName`: null or 1..255 UTF-8
+ * bytes; `width`/`height`: integers 0..MAX_DIMENSION (0: unknown); `caption`: null or
+ * 1..LIMITS.sendText code units; `retryOf`: null or a failed direct message to send again.
+ */
+export interface SendAttachment {
+  t: "sendAttachment";
+  convId: string;
+  bytes: ArrayBuffer;
+  fileName: string | null;
+  width: number;
+  height: number;
+  caption: string | null;
+  retryOf: string | null;
+}
 
 /** Why an attachment could not be opened, kept or unkept (the core's error codes). */
 export type AttachmentCode =
@@ -186,7 +218,15 @@ export interface AttachmentBytes {
   bytes: ArrayBuffer;
 }
 
-export type ErrorWhere = "link" | "send" | "core";
+/** "remove": a removeFailedMessage was refused (code "failed", one of REMOVE_ERROR_TEXTS). */
+export type ErrorWhere = "link" | "send" | "core" | "remove";
+
+/** A failed message could not be removed (any refusal but a busy one). */
+export const REMOVE_REFUSED_TEXT = "This message can't be removed.";
+/** A failed message could not be removed because an upload of its chat, or a retry of it, runs. */
+export const REMOVE_BUSY_TEXT = "This message is busy. Try again in a moment.";
+/** The only texts an error where "remove" carries. */
+const REMOVE_ERROR_TEXTS: readonly string[] = [REMOVE_REFUSED_TEXT, REMOVE_BUSY_TEXT];
 
 /** Phase of the history transfer (core `HistoryPhase`). */
 export type HistoryPhase = "waiting" | "downloading" | "verifying" | "importing" | "done" | "failed";
@@ -303,7 +343,37 @@ export type ViewUpdate =
   | { t: "mediaLoadDone"; kept: number; failed: number }
   | { t: "mediaLoadState"; state: MediaLoadState }
   /** A retryGroupSend finished (its result came as "messages" or "error" first). */
-  | { t: "retryDone"; convId: string; messageId: string };
+  | { t: "retryDone"; convId: string; messageId: string }
+  /**
+   * The attachment send of `convId` began: `messageId` is its stored message (a retry: the
+   * retried one). Posted once per send, before its first progress; never for a refused send.
+   */
+  | { t: "attachmentSendStarted"; convId: string; messageId: string }
+  /**
+   * Upload progress of the attachment send of `convId`: encrypted bytes of `total` that left
+   * the relay socket's send buffer (`total` only once the CDN confirmed the upload).
+   * Throttled by the worker.
+   */
+  | { t: "attachmentProgress"; convId: string; sent: number; total: number }
+  /**
+   * The attachment send of `convId` finished: the message was sent (its result came as
+   * "messages"). `notSaved`: sent, but it could not be saved in the vault (the core's error
+   * text never crosses).
+   */
+  | { t: "attachmentSendDone"; convId: string; notSaved: boolean }
+  /**
+   * The attachment send of `convId` failed with a fixed code; `notSaved`: its failed record
+   * could not be saved either.
+   * "upload in progress" means this send was refused while another upload for the same
+   * convId is still running: treat it as "refused", not as that upload failing.
+   */
+  | { t: "attachmentSendFailed"; convId: string; error: AttachmentSendError; notSaved: boolean }
+  /**
+   * Shell-issued, never worker data: this renderer is about to be destroyed (lock, session
+   * end, remount). It zero-fills everything it holds for sending (queue, retry copies,
+   * drafts and photo originals) before the shell removes it in a later task.
+   */
+  | { t: "wipe" };
 
 /**
  * "unlinked": the primary removed this device; the local store was wiped.
@@ -319,7 +389,8 @@ export type Channel = "release" | "ci-ephemeral";
 type Forwarded = Extract<ViewUpdate, {
   t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection" |
     "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "historyAction" | "historyHalted" |
-    "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState" | "retryDone";
+    "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState" | "retryDone" |
+    "attachmentSendStarted" | "attachmentProgress" | "attachmentSendDone" | "attachmentSendFailed";
 }>;
 
 export type WorkerEvent =
@@ -331,25 +402,7 @@ export type WorkerEvent =
   | { t: "reset"; ok: boolean }
   /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
   | (AttachmentBytes & { purpose: AttachmentPurpose })
-  /**
-   * Upload progress of the attachment send of `convId`: encrypted bytes of `total` that left
-   * the relay socket's send buffer (`total` only once the CDN confirmed the upload).
-   * Throttled by the worker; not forwarded to the renderer yet.
-   */
-  | { t: "attachmentProgress"; convId: string; sent: number; total: number }
-  /**
-   * The attachment send of `convId` finished: the message was sent (its result came as
-   * "messages"). `notSaved`: sent, but it could not be saved in the vault (the core's error
-   * text never crosses). Not forwarded to the renderer yet.
-   */
-  | { t: "attachmentSendDone"; convId: string; notSaved: boolean }
-  /**
-   * The attachment send of `convId` failed with a fixed code; `notSaved`: its failed record
-   * could not be saved either. Not forwarded to the renderer yet.
-   * "upload in progress" means this send was refused while another upload for the same
-   * convId is still running: PR 2 must treat it as "refused", not as that upload failing.
-   */
-  | { t: "attachmentSendFailed"; convId: string; error: AttachmentSendError; notSaved: boolean }
+  /** The attachment send events (attachmentSendStarted and the rest) come in Forwarded. */
   | Forwarded;
 
 export type ShellCommand =
@@ -378,19 +431,20 @@ export type ShellCommand =
   | { t: "loadMedia"; days: number; maxBytes: number }
   | { t: "stopMediaLoad" }
   /**
-   * Send a file (`bytes` transferred, never copied; zero-filled and no longer referenced by
-   * the worker once the core has its copy).
-   * `retryOf`: a failed direct message to send again. Not reachable from the renderer yet.
+   * Send a file (SendAttachment: `bytes` transferred, never copied; zero-filled and no longer
+   * referenced by the worker once the core has its copy).
    */
-  | {
-    t: "sendAttachment"; convId: string; bytes: ArrayBuffer; fileName: string | null; width: number; height: number;
-    caption: string | null; retryOf: string | null;
-  }
+  | SendAttachment
   /**
    * Cancel the running upload of conversation `convId`'s attachment send. Acts only during
    * the upload: once it finished the send completes and the cancel is ignored.
    */
-  | { t: "cancelAttachmentSend"; convId: string };
+  | { t: "cancelAttachmentSend"; convId: string }
+  /**
+   * Remove failed message `messageId` of `convId`; "messageRemoved" follows. A refusal comes
+   * as an "error" with where "remove" and a fixed text (REMOVE_ERROR_TEXTS).
+   */
+  | { t: "removeFailedMessage"; convId: string; messageId: string };
 
 /** What the user types to confirm a reset (core `RESET_CONFIRM`). */
 export const RESET_CONFIRM = "RESET";
@@ -502,7 +556,7 @@ const CORE_STATES = ["pair", "link", "chats"] as const;
 const CLOSE_REASONS = ["terminated", "denied", "locked", "failed", "wrongApp"] as const;
 const PAIR_PROGRESS = ["pairing", "awaitingApproval"] as const;
 const STATUSES = ["received", "sent", "delivered", "read", "failed"] as const;
-const WHERES = ["link", "send", "core"] as const;
+const WHERES = ["link", "send", "core", "remove"] as const;
 const SEND_REFUSALS = ["not-member", "admins-only", "pending", "ended"] as const;
 const CODES = ["failed", ...SEND_REFUSALS] as const;
 const SEND_STATES = ["ok", "loading", "unavailable", "not-member", "admins-only", "pending", "ended"] as const;
@@ -665,39 +719,84 @@ function utf8Length(s: string): number {
   return n;
 }
 
-/** An integer pixel size 0..MAX_DIMENSION, or null. */
-function dimension(o: Rec, k: string): number | null {
-  const v = ts(o, k);
-  return v !== null && v <= MAX_DIMENSION ? v : null;
+// The sendAttachment field rules, shared by the parser below and the renderer's send
+// queue (which refuses what the shell would refuse, so no send is dropped unanswered).
+
+/** A real (non-shared) ArrayBuffer of 1..MAX_SEND_ATTACHMENT_BYTES (brand-checked; no getter runs). */
+export function isSendBuffer(v: unknown): v is ArrayBuffer {
+  if (typeof v !== "object" || v === null) return false;
+  try {
+    const n = abByteLength.call(v) as number;
+    return n >= 1 && n <= MAX_SEND_ATTACHMENT_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+/** An integer pixel size 0..MAX_DIMENSION (0: unknown). */
+export function isSendDimension(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= MAX_DIMENSION;
+}
+
+/** null, or a file name of 1..MAX_FILE_NAME_BYTES UTF-8 bytes. */
+export function isSendFileName(v: unknown): v is string | null {
+  if (v === null) return true;
+  return typeof v === "string" && v.length >= 1 && v.length <= 4 * MAX_FILE_NAME_BYTES && utf8Length(v) <= MAX_FILE_NAME_BYTES;
+}
+
+/** null, or a caption of 1..LIMITS.sendText code units. */
+export function isSendCaption(v: unknown): v is string | null {
+  return v === null || (typeof v === "string" && v.length >= 1 && v.length <= LIMITS.sendText);
+}
+
+/** The intrinsic, brand-checking `buffer` getters of typed arrays and DataView. */
+const taBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype) as object, "buffer")!.get!;
+const dvBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, "buffer")!.get!;
+
+/**
+ * The ArrayBuffer under a real typed array or DataView `v`, through the intrinsic getters
+ * only (an own or inherited "buffer" of `v` is never read); null for anything else,
+ * including a view of a SharedArrayBuffer.
+ */
+function viewBuffer(v: unknown): ArrayBuffer | null {
+  if (typeof v !== "object" || v === null) return null;
+  for (const get of [taBuffer, dvBuffer]) {
+    try {
+      const b: unknown = get.call(v);
+      abByteLength.call(b); // brand check: a real ArrayBuffer (throws for a shared one)
+      return b as ArrayBuffer;
+    } catch {
+      // Not this kind of view.
+    }
+  }
+  return null;
 }
 
 /**
- * The bytes of a message whose own "t" is "sendAttachment" that parseShellCommand refused:
- * its own "bytes" data property (no getter is called) if it is a real ArrayBuffer, so the
- * worker can zero-fill it; null otherwise.
+ * The bytes of a message whose own "t" is "sendAttachment" that was refused (by a parser, or
+ * by the shell's checks): its own "bytes" data property (no getter is called) if it is a real
+ * ArrayBuffer, or the real ArrayBuffer under a typed array or DataView there, so the shell or
+ * the worker can zero-fill it; null otherwise.
  */
 export function rejectedSendBuffer(x: unknown): ArrayBuffer | null {
   const o = rec(x);
   if (!o || own(o, "t") !== "sendAttachment") return null;
-  return buffer(o, "bytes", Number.MAX_SAFE_INTEGER);
+  return buffer(o, "bytes", Number.MAX_SAFE_INTEGER) ?? viewBuffer(own(o, "bytes"));
 }
 
-/** The sendAttachment command, strictly (see ShellCommand). */
-function parseSendAttachment(o: Rec): ShellCommand | null {
+/** The sendAttachment action or command, strictly (see SendAttachment). */
+function parseSendAttachment(o: Rec): SendAttachment | null {
   if (!exactKeys(o, ["convId", "bytes", "fileName", "width", "height", "caption", "retryOf"])) return null;
   const convId = str(o, "convId", LIMITS.id);
-  const bytes = buffer(o, "bytes", MAX_SEND_ATTACHMENT_BYTES, 1);
-  const width = dimension(o, "width");
-  const height = dimension(o, "height");
-  const rawName = own(o, "fileName");
-  const fileName = rawName === null ? null : str(o, "fileName", 4 * MAX_FILE_NAME_BYTES);
-  const rawCaption = own(o, "caption");
-  const caption = rawCaption === null ? null : str(o, "caption", LIMITS.sendText);
+  const bytes = own(o, "bytes");
+  const width = own(o, "width");
+  const height = own(o, "height");
+  const fileName = own(o, "fileName");
+  const caption = own(o, "caption");
   const rawRetry = own(o, "retryOf");
   const retryOf = rawRetry === null ? null : str(o, "retryOf", LIMITS.id);
-  if (convId === null || bytes === null || width === null || height === null ||
-    (rawName !== null && (fileName === null || utf8Length(fileName) > MAX_FILE_NAME_BYTES)) ||
-    (rawCaption !== null && caption === null) || (rawRetry !== null && retryOf === null)) return null;
+  if (convId === null || !isSendBuffer(bytes) || !isSendDimension(width) || !isSendDimension(height) ||
+    !isSendFileName(fileName) || !isSendCaption(caption) || (rawRetry !== null && retryOf === null)) return null;
   return { t: "sendAttachment", convId, bytes, fileName, width, height, caption, retryOf };
 }
 
@@ -889,6 +988,8 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const message = str(o, "message", LIMITS.message, 0);
       if (!where || !code || message === null) return null;
       if (isSendRefusal(code) && (where !== "send" || message !== "")) return null;
+      // A removal refusal: code "failed" and one of the fixed texts only.
+      if (where === "remove" && (code !== "failed" || !REMOVE_ERROR_TEXTS.includes(message))) return null;
       return { t, where, code, message };
     }
     case "identityChanged": {
@@ -946,6 +1047,34 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
     case "retryDone": {
       const r = retryRef(o);
       return r ? { t, ...r } : null;
+    }
+    case "attachmentSendStarted": {
+      if (!exactKeys(o, ["convId", "messageId"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      const messageId = str(o, "messageId", LIMITS.id);
+      return convId && messageId ? { t, convId, messageId } : null;
+    }
+    case "attachmentProgress": {
+      if (!exactKeys(o, ["convId", "sent", "total"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      const sent = ts(o, "sent");
+      const total = ts(o, "total");
+      if (convId === null || sent === null || total === null || total < 1 || total > MAX_UPLOAD_BYTES ||
+        sent > total) return null;
+      return { t, convId, sent, total };
+    }
+    case "attachmentSendDone": {
+      if (!exactKeys(o, ["convId", "notSaved"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      const notSaved = bool(o, "notSaved");
+      return convId && notSaved !== null ? { t, convId, notSaved } : null;
+    }
+    case "attachmentSendFailed": {
+      if (!exactKeys(o, ["convId", "error", "notSaved"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      const error = oneOf(o, "error", ATTACHMENT_SEND_ERRORS);
+      const notSaved = bool(o, "notSaved");
+      return convId && error && notSaved !== null ? { t, convId, error, notSaved } : null;
     }
     default:
       return null;
@@ -1056,6 +1185,17 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       const a = loadArgs(o);
       return a ? { t, days: a.days, maxBytes: a.maxBytes } : null;
     }
+    case "sendAttachment":
+      return parseSendAttachment(o);
+    case "cancelAttachmentSend": {
+      if (!exactKeys(o, ["convId"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      return convId ? { t, convId } : null;
+    }
+    case "removeFailedMessage": {
+      const r = retryRef(o);
+      return r ? { t, ...r } : null;
+    }
     default:
       return null;
   }
@@ -1137,28 +1277,6 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     const purpose = oneOf(o, "purpose", PURPOSES);
     return a && purpose ? { ...a, purpose } : null;
   }
-  if (t === "attachmentProgress") {
-    if (!exactKeys(o, ["convId", "sent", "total"])) return null;
-    const convId = str(o, "convId", LIMITS.id);
-    const sent = ts(o, "sent");
-    const total = ts(o, "total");
-    if (convId === null || sent === null || total === null || total < 1 || total > MAX_UPLOAD_BYTES ||
-      sent > total) return null;
-    return { t, convId, sent, total };
-  }
-  if (t === "attachmentSendDone") {
-    if (!exactKeys(o, ["convId", "notSaved"])) return null;
-    const convId = str(o, "convId", LIMITS.id);
-    const notSaved = bool(o, "notSaved");
-    return convId && notSaved !== null ? { t, convId, notSaved } : null;
-  }
-  if (t === "attachmentSendFailed") {
-    if (!exactKeys(o, ["convId", "error", "notSaved"])) return null;
-    const convId = str(o, "convId", LIMITS.id);
-    const error = oneOf(o, "error", ATTACHMENT_SEND_ERRORS);
-    const notSaved = bool(o, "notSaved");
-    return convId && error && notSaved !== null ? { t, convId, error, notSaved } : null;
-  }
   return parseForwarded(o, t);
 }
 
@@ -1191,6 +1309,7 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     const mode = oneOf(o, "mode", THEME_MODES);
     return mode ? { t, mode } : null;
   }
+  if (t === "wipe") return exactKeys(o, []) ? { t } : null;
   if (t === "attachment") return parseAttachmentBytes(o);
   return parseForwarded(o, t);
 }
@@ -1286,6 +1405,10 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       if (!exactKeys(o, ["convId"])) return null;
       const convId = str(o, "convId", LIMITS.id);
       return convId ? { t, convId } : null;
+    }
+    case "removeFailedMessage": {
+      const r = retryRef(o);
+      return r ? { t, ...r } : null;
     }
     default:
       return null;

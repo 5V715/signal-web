@@ -1757,7 +1757,7 @@ fn member_without_endorsement_not_delivered() {
 
 // ------------------------------------------------------------ attachments
 
-use super::attachment_tests::{CdnUp, att, png, send_with};
+use super::attachment_tests::{CdnUp, att, png, send_started, send_with};
 use futures::executor::LocalPool;
 
 /// The messages member `i` (device 1) stored after reading every delivery.
@@ -1854,7 +1854,7 @@ fn group_retry_resends_same_pointer_without_upload() {
         // Retry: the stored pointer to the member that missed it, no
         // upload (the bytes given are not even looked at).
         let other = att(png(10), None, 0, 0);
-        let r = send_with(
+        let (r, started) = send_started(
             &w.sender,
             &up,
             &w.conv,
@@ -1864,8 +1864,10 @@ fn group_retry_resends_same_pointer_without_upload() {
             T0 + 60_000,
             &|| false,
         )
-        .await
-        .unwrap();
+        .await;
+        let r = r.unwrap();
+        // Reported started once, with the retried message's id.
+        assert_eq!(started, std::slice::from_ref(&first.id));
         assert!(!r.uploaded);
         assert_eq!(up.calls.get(), 1, "no new upload");
         assert!(w.us.server.form_gets.borrow().len() == 1, "no new form");
@@ -1878,8 +1880,9 @@ fn group_retry_resends_same_pointer_without_upload() {
         assert_eq!(got[0].ts, first.ts);
         assert_eq!(stored_messages(&w).await.len(), 1);
         w.assert_never_identified_to_members();
-        // Nobody left: nothing to retry, still no upload.
-        let e = send_with(
+        // Nobody left: nothing to retry, still no upload (and never
+        // reported as started).
+        let (e, started) = send_started(
             &w.sender,
             &up,
             &w.conv,
@@ -1889,9 +1892,10 @@ fn group_retry_resends_same_pointer_without_upload() {
             T0 + 70_000,
             &|| false,
         )
-        .await
-        .unwrap_err();
+        .await;
+        let e = e.unwrap_err();
         assert_eq!(perr_text(&e), "nothing to retry");
+        assert!(started.is_empty(), "{started:?}");
         assert_eq!(up.calls.get(), 1);
     });
 }
@@ -1954,10 +1958,11 @@ fn group_c3_refusal_before_upload() {
         s.terminated = true;
         w.store_state(s).await;
         let a = att(png(100), None, 0, 0);
-        let e = send_with(&w.sender, &up, &w.conv, &a, None, None, T0, &|| false)
-            .await
-            .unwrap_err();
+        let (e, started) =
+            send_started(&w.sender, &up, &w.conv, &a, None, None, T0, &|| false).await;
+        let e = e.unwrap_err();
         assert_eq!(perr_text(&e), "group ended");
+        assert!(started.is_empty(), "refused before it began");
         assert_eq!(up.calls.get(), 0);
         assert!(w.us.server.form_gets.borrow().is_empty());
         assert!(stored_messages(&w).await.is_empty());

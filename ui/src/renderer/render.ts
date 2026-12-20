@@ -10,6 +10,9 @@ import type {
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { linkify, safeText } from "./text.js";
+import { ATTACH_AGAIN_TEXT, DRAFT_TEXT, NOT_KEPT_TEXT, QUEUE_TEXT } from "./texts.js";
+import type { Draft } from "./compose.js";
+import type { Quality } from "./clean.js";
 
 /** Element with a class and optional trusted (static) text. */
 export function el<K extends keyof HTMLElementTagNameMap>(
@@ -62,15 +65,6 @@ const STATUS_LABEL: Record<MessageStatus, string> = {
   received: "", sent: "Sent", delivered: "Delivered", read: "Read", failed: "Not delivered",
 };
 
-/** What a group chat shows in place of the composer, per sendState (constraint C3). */
-export const SEND_STATE_TEXT: Readonly<Record<Exclude<SendState, "ok">, string>> = Object.freeze({
-  loading: "Loading group…",
-  unavailable: "Can't load this group",
-  "not-member": "You're not a member of this group.",
-  "admins-only": "Only admins can send messages.",
-  pending: "Accept the invite on your phone to send messages.",
-  ended: "This group has ended.",
-});
 
 /**
  * The send state of conversation `c`: a direct chat always sends; a group as the core
@@ -145,13 +139,213 @@ export function formatTime(ts: number, now = Date.now()): string {
   return d.toLocaleDateString(undefined, { day: "numeric", month: "short" });
 }
 
+/** The "Not sent" controls of a failed outgoing attachment message. */
+export interface FailedSendView {
+  /**
+   * "retry": a copy is kept (Retry and Remove); "waiting": its retry waits behind another
+   * upload (Retry disabled, no Remove); "again": no copy (Remove only).
+   */
+  mode: "retry" | "waiting" | "again";
+  /** Fixed text of the error ("" for none). */
+  error: string;
+  /** Remove was pressed and its answer is pending: Remove is disabled. */
+  removing: boolean;
+  /** "Photo" or the file name: context for the buttons' accessible names (data, not markup). */
+  label: string;
+  retry(): void;
+  remove(): void;
+}
+
+function renderFailedSend(v: FailedSendView, doc: Document): HTMLDivElement {
+  // Not a live region: a re-render would announce it again; sendNote announces outcomes.
+  const box = el("div", "send-failed", "", doc);
+  if (v.mode === "again") {
+    box.appendChild(el("span", "send-status", ATTACH_AGAIN_TEXT, doc));
+  } else {
+    box.appendChild(el("span", "send-status", "Not sent", doc));
+    const err = v.mode === "waiting" ? "Waiting to send…" : v.error;
+    if (err) box.appendChild(el("span", "send-error", err, doc));
+  }
+  const actions = el("div", "send-actions", "", doc);
+  if (v.mode !== "again") {
+    const retry = button("Retry", "secondary small", () => { if (!retry.disabled) v.retry(); }, doc);
+    retry.setAttribute("aria-label", `Retry sending ${v.label}`);
+    retry.disabled = v.mode === "waiting";
+    if (retry.disabled) retry.setAttribute("aria-busy", "true");
+    actions.appendChild(retry);
+  }
+  // No Remove while a retry of this message waits or runs (the core refuses it too).
+  if (v.mode !== "waiting") {
+    const remove = button("Remove", "secondary small", () => {
+      if (remove.disabled) return;
+      remove.disabled = true; // a second click before the re-render posts nothing
+      v.remove();
+    }, doc);
+    remove.setAttribute("aria-label", `Remove failed message ${v.label}`);
+    remove.disabled = v.removing;
+    if (v.removing) remove.setAttribute("aria-busy", "true");
+    actions.appendChild(remove);
+  }
+  box.appendChild(actions);
+  return box;
+}
+
+/** The sending bubble of the running attachment send, as the open chat shows it. */
+export interface SendingView {
+  /** "Photo" or the file name (the user's own; shown as text). */
+  label: string;
+  size: number;
+  sent: number;
+  total: number;
+  /** More files of this chat waiting behind it. */
+  waiting: number;
+}
+
+/**
+ * The bubble of the running send: label, size, a progress bar (indeterminate until the
+ * first progress) and Cancel, disabled once everything was sent (cancel acts only
+ * during the upload).
+ */
+export function renderSending(
+  v: SendingView, onCancel: () => void, doc: Document = document, onCancelWaiting: () => void = () => {},
+): HTMLDivElement {
+  const wrap = el("div", "msg out sending", "", doc);
+  const bubble = el("div", "bubble", "", doc);
+  const name = safeText(v.label, doc);
+  name.className = "att-name";
+  name.setAttribute("dir", "auto");
+  // A surface card like a received tile (same palette, readable on the bubble colour).
+  const card = el("div", "tile", "", doc);
+  const info = el("div", "att-info", "", doc);
+  info.append(name, el("span", "att-meta", `${formatSize(v.size)} · Sending…`, doc));
+  const bar = el("progress", "send-progress", "", doc);
+  bar.setAttribute("aria-label", "Upload progress");
+  // The files of this chat behind it, with "Cancel waiting files" (the running one keeps Cancel).
+  const wait = el("div", "send-waiting att-meta", "", doc);
+  wait.append(el("span", "send-waiting-text", "", doc),
+    button(QUEUE_TEXT.cancelWaiting, "secondary small send-cancel-waiting", onCancelWaiting, doc));
+  const actions = el("div", "att-actions", "", doc);
+  const cancel = button("Cancel", "secondary send-cancel", () => { if (!cancel.disabled) onCancel(); }, doc);
+  cancel.setAttribute("aria-label", `Cancel sending ${v.label}`);
+  actions.appendChild(cancel);
+  card.append(info, bar, wait, actions);
+  bubble.appendChild(card);
+  wrap.appendChild(bubble);
+  updateSending(wrap, v);
+  return wrap;
+}
+
+/**
+ * The line of `n` files of the open chat waiting behind another chat's upload, with
+ * "Cancel waiting files".
+ */
+export function renderWaiting(n: number, onCancelWaiting: () => void, doc: Document = document): HTMLDivElement {
+  const line = el("div", "send-waiting muted small", "", doc);
+  line.append(el("span", "", QUEUE_TEXT.waitingLine(n), doc),
+    button(QUEUE_TEXT.cancelWaiting, "secondary small send-cancel-waiting", onCancelWaiting, doc));
+  return line;
+}
+
+/** Bring a bubble of renderSending up to date in place (no re-render, focus stays). */
+export function updateSending(node: HTMLElement, v: SendingView): void {
+  const bar = node.querySelector("progress");
+  if (bar) {
+    if (v.total > 0) {
+      bar.setAttribute("max", String(v.total));
+      bar.setAttribute("value", String(Math.min(v.sent, v.total)));
+    } else {
+      bar.removeAttribute("value");
+      bar.removeAttribute("max");
+    }
+  }
+  const wait = node.querySelector<HTMLElement>(".send-waiting");
+  const waitText = node.querySelector<HTMLElement>(".send-waiting-text");
+  if (wait && waitText) {
+    waitText.textContent = v.waiting > 0 ? QUEUE_TEXT.moreWaiting(v.waiting) : "";
+    wait.hidden = v.waiting === 0;
+  }
+  const cancel = node.querySelector<HTMLButtonElement>(".send-cancel");
+  if (cancel) cancel.disabled = v.total > 0 && v.sent >= v.total;
+}
+
+/** A decorative 20 px paperclip in currentColor (the Attach button carries the name). */
+export function attachIcon(doc: Document = document): SVGElement {
+  const svg = svgEl("svg", {
+    viewBox: "0 0 24 24", width: "20", height: "20", fill: "none", stroke: "currentColor",
+    "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round",
+    "aria-hidden": "true", focusable: "false", "data-icon": "attach",
+  }, doc);
+  svg.appendChild(svgEl("path", {
+    d: "M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9",
+  }, doc));
+  return svg;
+}
+
+export interface DraftHandlers {
+  remove(id: number): void;
+  quality(id: number, q: Quality): void;
+}
+
+/** What a draft is called in its buttons' names: "Photo" for a photo, else its name. */
+export function draftLabel(d: Draft): string {
+  return d.kind.kind === "photo" && d.state !== "blocked" ? DRAFT_TEXT.photo : d.name || DRAFT_TEXT.file;
+}
+
+const QUALITY_LABEL: Readonly<Record<Quality, string>> = Object.freeze({ standard: "Standard", high: "High" });
+
+/**
+ * One draft of the strip above the composer: a thumbnail (photos and decoded unchanged
+ * images; alt="" as the name is in the Remove button) or the name and size, the quality
+ * choice for photos, a fixed note (unchanged, blocked or preparing) and Remove. The name is
+ * the user's own file name, shown as text only. `data-focus` keys let focus survive a re-render.
+ */
+export function renderDraft(d: Draft, h: DraftHandlers, doc: Document = document): HTMLDivElement {
+  const box = el("div", "draft", "", doc);
+  if (d.url !== null) {
+    const img = el("img", "draft-thumb", "", doc);
+    img.setAttribute("alt", "");
+    img.src = d.url;
+    box.appendChild(img);
+  } else {
+    const info = el("div", "draft-info", "", doc);
+    const name = safeText(d.name, doc);
+    name.className = "att-name";
+    name.setAttribute("dir", "auto");
+    info.append(name, el("span", "att-meta", formatSize(d.size), doc));
+    box.appendChild(info);
+  }
+  if (d.state === "cleaning") box.appendChild(el("span", "draft-note muted small", DRAFT_TEXT.preparing, doc));
+  else if (d.state === "blocked") box.appendChild(el("span", "draft-note err", DRAFT_TEXT.blocked, doc));
+  else if (d.kind.kind !== "photo") box.appendChild(el("span", "draft-note muted small", DRAFT_TEXT.unchanged, doc));
+  const actions = el("div", "draft-actions", "", doc);
+  if (d.kind.kind === "photo" && d.state !== "blocked") {
+    const group = el("div", "draft-quality", "", doc);
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", "Photo quality");
+    for (const q of ["standard", "high"] as const) {
+      const b = button(QUALITY_LABEL[q], "secondary small", () => { if (d.quality !== q) h.quality(d.id, q); }, doc);
+      b.setAttribute("aria-pressed", d.quality === q ? "true" : "false");
+      b.setAttribute("data-focus", `${d.id}:${q}`);
+      group.appendChild(b);
+    }
+    actions.appendChild(group);
+  }
+  const remove = button("Remove", "secondary small", () => h.remove(d.id), doc);
+  remove.setAttribute("aria-label", `Remove ${draftLabel(d)}`);
+  remove.setAttribute("data-focus", `${d.id}:remove`);
+  actions.appendChild(remove);
+  box.appendChild(actions);
+  return box;
+}
+
 /**
  * One message bubble; the body is isolated with dir="auto". `tile` builds the
  * element for each attachment (shown above the body; no body when it is empty).
+ * `failed`: the "Not sent" controls of a failed outgoing attachment message.
  */
 export function renderMessage(
   m: Message, onOpenLink: (url: string) => void, doc: Document = document,
-  tile?: (a: AttachmentView) => HTMLElement, notDelivered?: NotDeliveredView,
+  tile?: (a: AttachmentView) => HTMLElement, notDelivered?: NotDeliveredView, failed?: FailedSendView,
 ): HTMLDivElement {
   const wrap = el("div", m.outgoing ? "msg out" : "msg in", "", doc);
   const bubble = el("div", m.status === "failed" ? "bubble failed" : "bubble", "", doc);
@@ -159,6 +353,9 @@ export function renderMessage(
     const atts = el("div", "atts", "", doc);
     for (const a of m.attachments) atts.appendChild(tile(a));
     bubble.appendChild(atts);
+  }
+  if (m.outgoing && m.notKept !== undefined && m.attachments.length > 0) {
+    bubble.appendChild(el("div", "not-kept muted small", NOT_KEPT_TEXT[m.notKept], doc));
   }
   if (m.body !== "" || !tile || m.attachments.length === 0) {
     const body = el("div", "body", "", doc);
@@ -168,10 +365,13 @@ export function renderMessage(
   }
   const nd = m.outgoing && (m.notDelivered ?? 0) > 0;
   // "Not delivered to N" replaces a bare "Not delivered" (everybody failed).
-  const label = nd && m.status === "failed" ? "" : STATUS_LABEL[m.status];
+  // A failed attachment message says "Not sent" in its own controls instead.
+  const showFailed = failed !== undefined && m.outgoing && m.status === "failed" && m.attachments.length > 0;
+  const label = (nd && m.status === "failed") || showFailed ? "" : STATUS_LABEL[m.status];
   const meta = el("div", "meta", formatTime(m.ts) + (m.outgoing && label ? " · " + label : ""), doc);
   bubble.appendChild(meta);
   if (nd && notDelivered) bubble.appendChild(renderNotDelivered(m, notDelivered, doc));
+  if (showFailed) bubble.appendChild(renderFailedSend(failed, doc));
   wrap.appendChild(bubble);
   return wrap;
 }

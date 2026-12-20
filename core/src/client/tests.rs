@@ -7503,6 +7503,7 @@ fn kept_copy_stored() {
             None,
             |n| progress.borrow_mut().push(n),
             || false,
+            &mut |_| {},
         ))
         .unwrap();
     assert_eq!(out.message.status, MessageStatus::Sent);
@@ -7581,6 +7582,7 @@ fn over_cap_sets_not_kept_and_evicts_nothing() {
             None,
             |_| {},
             || false,
+            &mut |_| {},
         ))
         .unwrap();
     assert_eq!(out.message.status, MessageStatus::Sent);
@@ -7639,6 +7641,7 @@ fn cancelled_send_stores_failed_and_keeps_nothing() {
             None,
             |_| {},
             || true,
+            &mut |_| {},
         ))
         .unwrap_err();
     assert_eq!(send_error_code(&err), Some("cancelled"));
@@ -7677,6 +7680,7 @@ fn failed_send_emits_its_record_and_notes_a_failed_commit() {
         None,
         |_| {},
         || true,
+        &mut |_| {},
     ))
     .unwrap_err();
     let ev: Vec<Value> = events.borrow()[before..].to_vec();
@@ -7698,6 +7702,7 @@ fn failed_send_emits_its_record_and_notes_a_failed_commit() {
             None,
             |_| {},
             || false,
+            &mut |_| {},
         ))
         .unwrap_err();
     assert!(
@@ -7826,6 +7831,7 @@ fn send_attachment_json_has_the_send_text_shape_and_reports_progress() {
             Some("cap"),
             None,
             |sent, total| progress.borrow_mut().push((sent, total)),
+            &mut |_| {},
         ))
         .unwrap();
     let v: Value = serde_json::from_str(&json).unwrap();
@@ -7869,6 +7875,7 @@ fn one_attachment_upload_per_conversation() {
             None,
             None,
             |_, _| {},
+            &mut |_| {},
         ))
         .unwrap_err();
     assert!(
@@ -7889,6 +7896,7 @@ fn one_attachment_upload_per_conversation() {
         None,
         None,
         |_, _| {},
+        &mut |_| {},
     ))
     .unwrap();
 }
@@ -7910,6 +7918,7 @@ fn cancel_attachment_send_cancels_that_conversations_upload() {
             None,
             None,
             |_, _| client.cancel_attachment_send(other),
+            &mut |_| {},
         ))
         .map(drop);
     assert!(err.is_ok(), "{err:?}");
@@ -7921,6 +7930,7 @@ fn cancel_attachment_send_cancels_that_conversations_upload() {
             None,
             None,
             |_, _| client.cancel_attachment_send(&me.to_uppercase()),
+            &mut |_| {},
         ))
         .unwrap_err();
     assert_eq!(send_error_code(&err), Some("cancelled"));
@@ -7937,6 +7947,7 @@ fn cancel_attachment_send_cancels_that_conversations_upload() {
         None,
         None,
         |_, _| {},
+        &mut |_| {},
     ))
     .unwrap();
 }
@@ -8028,6 +8039,7 @@ fn attachment_send_on_a_locked_client_is_locked() {
             None,
             None,
             |_, _| {},
+            &mut |_| {},
         ))
         .unwrap_err();
     assert_eq!(attachment_send_error_text(&err), "locked");
@@ -8142,6 +8154,7 @@ fn lock_mid_upload_aborts_and_leaves_not_sent() {
             }
             progressed.set(true);
         },
+        Box::leak(Box::new(|_: &str| {})),
     );
     let mut fut = Box::pin(fut);
     run_until_flag(&mut pool, &mut fut, &progressed);
@@ -8218,6 +8231,7 @@ fn lock_mid_upload_aborts_and_leaves_not_sent() {
             Some("pending"),
             Some(&id),
             |_, _| {},
+            &mut |_| {},
         ))
         .unwrap();
     let v: Value = serde_json::from_str(&json).unwrap();
@@ -8245,6 +8259,7 @@ fn a_session_ended_during_the_upload_sends_nothing() {
         None,
         |_| progressed.set(true),
         || false,
+        Box::leak(Box::new(|_: &str| {})),
     );
     let mut fut = Box::pin(fut);
     run_until_flag(&mut pool, &mut fut, &progressed);
@@ -8268,6 +8283,7 @@ fn a_sent_attachment_replaces_its_placeholder() {
             None,
             |_| {},
             || false,
+            &mut |_| {},
         ))
         .unwrap();
     assert_eq!(out.message.status, MessageStatus::Sent);
@@ -8313,6 +8329,7 @@ fn the_upload_slot_is_free_while_the_own_copy_is_kept() {
         None,
         None,
         |_, _| p1.set(true),
+        Box::leak(Box::new(|_: &str| {})),
     ));
     run_until_flag(&mut pool, &mut first, &p1);
     // The pending record names the message: hold its first kept chunk.
@@ -8333,6 +8350,7 @@ fn the_upload_slot_is_free_while_the_own_copy_is_kept() {
         None,
         None,
         |_, _| p2.set(true),
+        Box::leak(Box::new(|_: &str| {})),
     ));
     let early = pool.run_until(futures::future::poll_fn(|cx| {
         if let std::task::Poll::Ready(r) = second.as_mut().poll(cx) {
@@ -8369,11 +8387,15 @@ fn paused_send<'a>(
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CoreError>> + 'a>>,
     String,
 ) {
-    let mut fut: std::pin::Pin<Box<dyn std::future::Future<Output = _>>> = Box::pin(
-        client.send_attachment_json(me, outgoing(png_file(600, 41)), None, None, |_, _| {
-            progressed.set(true)
-        }),
-    );
+    let mut fut: std::pin::Pin<Box<dyn std::future::Future<Output = _>>> =
+        Box::pin(client.send_attachment_json(
+            me,
+            outgoing(png_file(600, 41)),
+            None,
+            None,
+            |_, _| progressed.set(true),
+            Box::leak(Box::new(|_: &str| {})),
+        ));
     run_until_flag(pool, &mut fut, progressed);
     let msgs: Value =
         serde_json::from_str(&pool.run_until(client.messages(me, u64::MAX, 10)).unwrap()).unwrap();
@@ -8447,4 +8469,606 @@ fn a_replace_that_fails_after_delivery_reports_not_saved_only() {
     let msgs: Value =
         serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
     assert_eq!(msgs[0]["status"], "failed");
+}
+
+// ---- The message id at start, and removing a failed message ----
+
+#[test]
+fn started_reports_the_placeholder_before_upload() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let flushes = e.backend.flushes.get();
+    let seen: RefCell<Vec<(String, bool, bool)>> = RefCell::default();
+    // Cancelled once started: the record stays "Not sent" with that id.
+    let err = pool
+        .run_until(client.send_attachment(
+            &me,
+            outgoing(png_file(700, 51)),
+            Some("first"),
+            None,
+            |_| {},
+            || !seen.borrow().is_empty(),
+            &mut |id| {
+                let nothing_uploaded =
+                    e.world.uploaded.borrow().is_empty() && e.world.upload_log.borrow().is_empty();
+                let committed = e.backend.flushes.get() > flushes;
+                seen.borrow_mut()
+                    .push((id.to_owned(), nothing_uploaded, committed));
+            },
+        ))
+        .unwrap_err();
+    assert_eq!(send_error_code(&err), Some("cancelled"));
+    let seen = seen.into_inner();
+    assert_eq!(seen.len(), 1, "called once");
+    let (id, nothing_uploaded, committed) = &seen[0];
+    assert!(*nothing_uploaded, "the CDN saw a byte before");
+    assert!(*committed, "called before the placeholder was committed");
+    let store = client.store().unwrap();
+    let m = pool
+        .run_until(crate::receive::get_message(&store, &me, id))
+        .unwrap()
+        .expect("the stored record has that id");
+    assert_eq!(m.status, MessageStatus::Failed);
+    assert_eq!(m.body, "first");
+
+    // A send that goes through reports it once too: the id of the
+    // message it delivers.
+    let ids = RefCell::new(vec![]);
+    let json = pool
+        .run_until(client.send_attachment_json(
+            &me,
+            outgoing(png_file(700, 52)),
+            None,
+            None,
+            |_, _| {},
+            &mut |id| ids.borrow_mut().push(id.to_owned()),
+        ))
+        .unwrap();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(*ids.borrow(), [v["message"]["id"].as_str().unwrap()]);
+}
+
+#[test]
+fn started_not_called_when_refused() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let calls = Cell::new(0);
+    let mut started = |_: &str| calls.set(calls.get() + 1);
+    // Too large: one byte over the largest sendable file.
+    let over = crate::attachment::MAX_SEND_PLAINTEXT_BYTES as usize + 1;
+    let err = pool
+        .run_until(client.send_attachment(
+            &me,
+            outgoing(png_file(over, 53)),
+            None,
+            None,
+            |_| {},
+            || false,
+            &mut started,
+        ))
+        .unwrap_err();
+    assert_eq!(send_error_code(&err), Some("too-large"), "{err:?}");
+    // Empty.
+    let err = pool
+        .run_until(client.send_attachment(
+            &me,
+            outgoing(vec![]),
+            None,
+            None,
+            |_| {},
+            || false,
+            &mut started,
+        ))
+        .unwrap_err();
+    assert_eq!(attachment_send_error_text(&err), "empty attachment");
+    // A bad conversation id, and a retry of an unknown message.
+    pool.run_until(client.send_attachment(
+        "not a conversation",
+        outgoing(png_file(300, 54)),
+        None,
+        None,
+        |_| {},
+        || false,
+        &mut started,
+    ))
+    .unwrap_err();
+    pool.run_until(client.send_attachment(
+        &me,
+        outgoing(png_file(300, 55)),
+        None,
+        Some("me.1"),
+        |_| {},
+        || false,
+        &mut started,
+    ))
+    .unwrap_err();
+    // A second send while an upload of the conversation runs.
+    let slot = client.take_upload_slot_for_test(&me).unwrap();
+    let err = pool
+        .run_until(client.send_attachment_json(
+            &me,
+            outgoing(png_file(300, 56)),
+            None,
+            None,
+            |_, _| {},
+            &mut started,
+        ))
+        .unwrap_err();
+    assert_eq!(attachment_send_error_text(&err), "upload in progress");
+    drop(slot);
+    assert_eq!(calls.get(), 0);
+    assert!(e.world.upload_log.borrow().is_empty());
+}
+
+#[test]
+fn started_on_retry_is_the_retried_id() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    pool.run_until(client.send_attachment(
+        &me,
+        outgoing(png_file(500, 57)),
+        None,
+        None,
+        |_| {},
+        || true,
+        &mut |_| {},
+    ))
+    .unwrap_err();
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    let failed = msgs[0]["id"].as_str().unwrap().to_owned();
+    let ids = RefCell::new(vec![]);
+    let uploaded_then = Cell::new(None);
+    let json = pool
+        .run_until(client.send_attachment_json(
+            &me,
+            outgoing(png_file(500, 57)),
+            None,
+            Some(&failed),
+            |_, _| {},
+            &mut |id| {
+                uploaded_then.set(Some(e.world.uploaded.borrow().len()));
+                ids.borrow_mut().push(id.to_owned());
+            },
+        ))
+        .unwrap();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["message"]["id"], failed.as_str());
+    assert_eq!(*ids.borrow(), [failed]);
+    assert_eq!(uploaded_then.get(), Some(0), "before the upload");
+}
+
+/// A sent message, then a failed one (cancelled), to our own account: their
+/// ids and timestamps.
+fn sent_then_failed(pool: &mut LocalPool, client: &C, me: &str) -> ((String, u64), (String, u64)) {
+    let sent = pool
+        .run_until(client.send_attachment(
+            me,
+            outgoing(png_file(300, 61)),
+            None,
+            None,
+            |_| {},
+            || false,
+            &mut |_| {},
+        ))
+        .unwrap();
+    pool.run_until(client.send_attachment(
+        me,
+        outgoing(png_file(300, 62)),
+        Some("not sent"),
+        None,
+        |_| {},
+        || true,
+        &mut |_| {},
+    ))
+    .unwrap_err();
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(me, u64::MAX, 10)).unwrap()).unwrap();
+    let failed = msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["status"] == "failed")
+        .unwrap();
+    (
+        (sent.message.id.clone(), sent.message.ts),
+        (
+            failed["id"].as_str().unwrap().to_owned(),
+            failed["ts"].as_u64().unwrap(),
+        ),
+    )
+}
+
+fn conversation_of(pool: &mut LocalPool, client: &C, id: &str) -> Value {
+    let convs: Value =
+        serde_json::from_str(&pool.run_until(client.conversations()).unwrap()).unwrap();
+    convs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn remove_failed_message_deletes_it() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let ((sent, sent_ts), (failed, failed_ts)) = sent_then_failed(&mut pool, &client, &me);
+    assert!(failed_ts > sent_ts);
+    assert_eq!(
+        conversation_of(&mut pool, &client, &me)["lastTs"],
+        failed_ts
+    );
+    // Things hang off it in the keep queue and the expiry index: they go
+    // with it.
+    let store = client.store().unwrap();
+    let aid = crate::kept::attachment_id(&failed, 0);
+    let pending = format!("p.{failed}");
+    pool.run_until(async {
+        store.put(crate::kept::NS_KEEPQ, &aid, &()).await.unwrap();
+        store
+            .put(crate::expiry::NS_EXPIRY, &pending, &me)
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    let flushes = e.backend.flushes.get();
+    let before = events.borrow().len();
+    let opens = e.world.opens.borrow().len();
+    let requests = e.world.requests.borrow().len();
+
+    pool.run_until(client.remove_failed_message(&me, &failed))
+        .unwrap();
+    assert!(e.backend.flushes.get() > flushes, "committed");
+    assert_eq!(e.world.opens.borrow().len(), opens, "no network");
+    assert_eq!(e.world.requests.borrow().len(), requests, "no network");
+    assert!(
+        pool.run_until(crate::receive::get_message(&store, &me, &failed))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        pool.run_until(store.get::<String>(crate::receive::NS_MSGIDX, &failed))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        pool.run_until(store.get::<()>(crate::kept::NS_KEEPQ, &aid))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        pool.run_until(store.get::<String>(crate::expiry::NS_EXPIRY, &pending))
+            .unwrap()
+            .is_none()
+    );
+    let ev: Vec<Value> = events.borrow()[before..].to_vec();
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    assert_eq!(ev[0]["type"], "messageRemoved");
+    assert_eq!(ev[0]["convId"], me.as_str());
+    assert_eq!(ev[0]["messageId"], failed.as_str());
+    assert_eq!(ev[1]["type"], "conversationUpdated");
+    assert_eq!(ev[1]["conversation"]["id"], me.as_str());
+    // The conversation no longer shows it: its time is the sent message's.
+    assert_eq!(ev[1]["conversation"]["lastTs"], sent_ts);
+    assert_eq!(conversation_of(&mut pool, &client, &me)["lastTs"], sent_ts);
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    let ids: Vec<&str> = msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [sent.as_str()]);
+    // Gone for good: a second removal finds nothing.
+    let err = pool
+        .run_until(client.remove_failed_message(&me, &failed))
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Protocol(m) if m == "not removable"),
+        "{err:?}"
+    );
+
+    // The removal survives a reopen.
+    drop(store);
+    pool.run_until(client.lock());
+    let again = reopen(&mut pool, &e);
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(again.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
+    assert_eq!(msgs.as_array().unwrap().len(), 1, "{msgs:?}");
+    assert_eq!(msgs[0]["id"], sent.as_str());
+    assert_eq!(conversation_of(&mut pool, &again, &me)["lastTs"], sent_ts);
+}
+
+#[test]
+fn remove_failed_message_committed_despite_title_outage_is_ok() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let (_, (failed, _)) = sent_then_failed(&mut pool, &client, &me);
+    fail_name_reads(&mut pool, &e, &client, &me);
+    let before = events.borrow().len();
+    let flushes = e.backend.flushes.get();
+
+    // Committed: reported as done (the UI must not offer Remove again);
+    // only the event that needs the title is skipped.
+    pool.run_until(client.remove_failed_message(&me, &failed))
+        .unwrap();
+    assert!(e.backend.flushes.get() > flushes, "committed");
+    let store = client.store().unwrap();
+    assert!(
+        pool.run_until(crate::receive::get_message(&store, &me, &failed))
+            .unwrap()
+            .is_none()
+    );
+    let ev: Vec<Value> = events.borrow()[before..].to_vec();
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0]["type"], "messageRemoved");
+    assert_eq!(ev[0]["messageId"], failed.as_str());
+    *e.backend.fail_get.borrow_mut() = None;
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn remove_refuses_sent_incoming_and_missing() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let ((sent, _), (failed, _)) = sent_then_failed(&mut pool, &client, &me);
+    // An incoming message, even one marked failed.
+    let store = client.store().unwrap();
+    let peer = random_aci().service_id_string();
+    let incoming = format!("{peer}.7");
+    pool.run_until(async {
+        let m = Message {
+            id: incoming.clone(),
+            conv_id: me.clone(),
+            sender: peer.clone(),
+            ts: 7,
+            body: String::new(),
+            outgoing: false,
+            status: MessageStatus::Failed,
+            received_ts: 7,
+            attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
+            not_delivered: vec![],
+            not_kept: None,
+        };
+        store
+            .put(crate::receive::NS_MSGIDX, &incoming, &me)
+            .await
+            .unwrap();
+        crate::receive::put_message(&store, &m).await.unwrap();
+        store.flush().await.unwrap();
+    });
+    let msgs_before = pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap();
+    let events_before = events.borrow().len();
+    let ops_before = e.backend.ops.borrow().len();
+    for (conv, id) in [
+        (me.as_str(), sent.as_str()),
+        (me.as_str(), incoming.as_str()),
+        (me.as_str(), "me.1"),
+        // The failed message, but named in another conversation.
+        ("g:0011", failed.as_str()),
+    ] {
+        let err = pool
+            .run_until(client.remove_failed_message(conv, id))
+            .unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Protocol(m) if m == "not removable"),
+            "{id}: {err:?}"
+        );
+        // No id in the error.
+        assert!(!format!("{err:?}").contains(id));
+    }
+    assert_eq!(
+        pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap(),
+        msgs_before
+    );
+    assert_eq!(events.borrow().len(), events_before, "no event");
+    assert!(
+        !e.backend.ops.borrow()[ops_before..]
+            .iter()
+            .any(|o| o.0 == "put" || o.0 == "delete"),
+        "written"
+    );
+}
+
+#[test]
+fn remove_refuses_while_uploading() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let (_, (failed, _)) = sent_then_failed(&mut pool, &client, &me);
+    let events_before = events.borrow().len();
+    // An upload of that conversation runs (spelled differently).
+    let slot = client
+        .take_upload_slot_for_test(&me.to_uppercase())
+        .unwrap();
+    let err = pool
+        .run_until(client.remove_failed_message(&me, &failed))
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Protocol(m) if m == "upload in progress"),
+        "{err:?}"
+    );
+    assert_eq!(events.borrow().len(), events_before, "no event");
+    let store = client.store().unwrap();
+    assert!(
+        pool.run_until(crate::receive::get_message(&store, &me, &failed))
+            .unwrap()
+            .is_some()
+    );
+    // An upload of another conversation does not stop it; once the upload
+    // ends it goes.
+    drop(slot);
+    let _other = client.take_upload_slot_for_test("g:0011").unwrap();
+    pool.run_until(client.remove_failed_message(&me, &failed))
+        .unwrap();
+    assert!(
+        pool.run_until(crate::receive::get_message(&store, &me, &failed))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn remove_failed_error_texts_are_fixed() {
+    let p = |s: &str| CoreError::Protocol(s.into());
+    let cases = [
+        (p("not removable"), "not removable"),
+        (p("upload in progress"), "upload in progress"),
+        (p("not linked"), "locked"),
+        (CoreError::Storage("locked".into()), "locked"),
+        (
+            CoreError::Storage("store wiped (unlinked)".into()),
+            "locked",
+        ),
+        (
+            CoreError::Storage("disk: a.1 broke".into()),
+            "remove failed",
+        ),
+        (p("not removable; me.1"), "remove failed"),
+        (CoreError::Network("x".into()), "remove failed"),
+    ];
+    for (e, want) in cases {
+        let got = remove_failed_error_text(&e);
+        assert_eq!(got, want, "{e:?}");
+        assert!(REMOVE_FAILED_ERRORS.contains(&got));
+    }
+}
+
+// ---- A removal and a group retry of one message never overlap ----
+
+/// A failed group message of ours to `g:0011` that one member did not get
+/// (committed): its id.
+fn failed_group_message(pool: &mut LocalPool, client: &C, me: &str) -> String {
+    let store = client.store().unwrap();
+    let conv = "g:0011".to_owned();
+    let id = format!("{me}.77");
+    let m = Message {
+        id: id.clone(),
+        conv_id: conv.clone(),
+        sender: me.to_owned(),
+        ts: 77,
+        body: "to the group".into(),
+        outgoing: true,
+        status: MessageStatus::Failed,
+        received_ts: 77,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![random_aci()],
+        not_kept: None,
+    };
+    pool.run_until(async {
+        crate::receive::put_conversation(&store, &group_conv(&conv))
+            .await
+            .unwrap();
+        store
+            .put(crate::receive::NS_MSGIDX, &id, &conv)
+            .await
+            .unwrap();
+        crate::receive::put_message(&store, &m).await.unwrap();
+        store.flush().await.unwrap();
+    });
+    id
+}
+
+#[test]
+fn remove_refuses_while_a_group_retry_runs() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let id = failed_group_message(&mut pool, &client, &me);
+    let store = client.store().unwrap();
+    let before = pool
+        .run_until(crate::receive::get_message(&store, "g:0011", &id))
+        .unwrap()
+        .unwrap();
+    // The retry is held at its first read of the message.
+    let key = store.physical_key_for_test(&crate::receive::msg_ns("g:0011"), &id);
+    *e.backend.gate.watch.borrow_mut() = Some((key, 0));
+    let mut retry = Box::pin(client.retry_group_send("g:0011", &id));
+    run_until_flag(&mut pool, &mut retry, &e.backend.gate.held);
+
+    let events_before = events.borrow().len();
+    let ops_before = e.backend.ops.borrow().len();
+    let err = pool
+        .run_until(client.remove_failed_message("g:0011", &id))
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Protocol(m) if m == "upload in progress"),
+        "{err:?}"
+    );
+    assert_eq!(remove_failed_error_text(&err), "upload in progress");
+    assert_eq!(events.borrow().len(), events_before, "no event");
+    assert!(
+        !e.backend.ops.borrow()[ops_before..]
+            .iter()
+            .any(|o| o.0 == "put" || o.0 == "delete"),
+        "written"
+    );
+    e.backend.gate.release();
+    // (The retry ends as it may: this client has no group server.)
+    let _ = pool.run_until(retry);
+    let after = pool
+        .run_until(crate::receive::get_message(&store, "g:0011", &id))
+        .unwrap()
+        .expect("the record stays");
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.body, before.body);
+    // Once the retry ended the removal goes through.
+    pool.run_until(client.remove_failed_message("g:0011", &id))
+        .unwrap();
+}
+
+#[test]
+fn a_group_retry_is_refused_while_a_removal_runs() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let id = failed_group_message(&mut pool, &client, &me);
+    // The removal waits for the keep lock (a keep runs).
+    let keeping = client.inner.keep_lock.try_lock().unwrap();
+    let mut removal = Box::pin(client.remove_failed_message("g:0011", &id));
+    assert!(
+        pool.run_until(futures::future::poll_fn(|cx| std::task::Poll::Ready(
+            removal.as_mut().poll(cx).is_pending()
+        ))),
+        "the removal waits"
+    );
+    let requests = e.world.requests.borrow().len();
+    let err = pool
+        .run_until(client.retry_group_send("g:0011", &id))
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Protocol(m) if m == "retry in progress"),
+        "{err:?}"
+    );
+    assert_eq!(e.world.requests.borrow().len(), requests, "no request");
+    drop(keeping);
+    pool.run_until(removal).unwrap();
+    let store = client.store().unwrap();
+    assert!(
+        pool.run_until(crate::receive::get_message(&store, "g:0011", &id))
+            .unwrap()
+            .is_none()
+    );
+    // Gone: a retry now has nothing to retry.
+    let err = pool
+        .run_until(client.retry_group_send("g:0011", &id))
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Protocol(m) if m == "nothing to retry"),
+        "{err:?}"
+    );
 }

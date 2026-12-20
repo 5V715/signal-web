@@ -8,14 +8,15 @@
 // provides the browser implementation.
 
 import {
-  HISTORY_DAYS_DEFAULT, RESET_CONFIRM, parseRendererAction, parseWorkerEvent,
+  HISTORY_DAYS_DEFAULT, REMOVE_REFUSED_TEXT, RESET_CONFIRM, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
   type BuildRefusal, type Notice, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
 
 export interface WorkerPort {
-  post(cmd: ShellCommand): void;
+  /** `transfer`: buffers to move, not copy (a file to send). */
+  post(cmd: ShellCommand, transfer?: Transferable[]): void;
   terminate(): void;
 }
 
@@ -24,6 +25,8 @@ export interface RendererPort {
   post(u: ViewUpdate, transfer?: Transferable[]): void;
   /** Make the renderer frame inert (no focus, no clicks) while a shell dialog is open. */
   setInert(on: boolean): void;
+  /** Hide the frame (it keeps running until destroy). */
+  hide(): void;
   destroy(): void;
 }
 
@@ -83,6 +86,15 @@ function wipe(b: ArrayBuffer): void {
   new Uint8Array(b).fill(0);
 }
 
+/** Zero a file the renderer sent that is not forwarded (a detached buffer holds nothing). */
+function wipeSend(b: ArrayBuffer): void {
+  try {
+    wipe(b);
+  } catch {
+    // Detached: its bytes are gone already.
+  }
+}
+
 const UNSAFE_NAME = /[/\\:*?"<>|\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
 /**
@@ -107,6 +119,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let stopped = false; // otherTab / integrityAlert: final
   let worker: WorkerPort | null = null;
   let renderer: RendererPort | null = null;
+  /** Renderers told to "wipe" and not yet destroyed (ownScreen keeps their hidden frames). */
+  const retiring = new Set<RendererPort>();
   let release = 0;
   let channel: Channel = "release";
   let refused: BuildRefusal | null = null; // an update was refused (and why)
@@ -149,6 +163,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let backlogPending = false;
   let loadPending = false;
   let stopPending = false;
+  // The conversation whose attachment send was forwarded and not answered yet (done or
+  // failed): one send at a time across all conversations.
+  let sendingConv: string | null = null;
   // Bytes waiting in the save dialog for the user's click (dropped with the dialog).
   let saveOffer: ArrayBuffer | null = null;
   const attKey = (msgId: string, index: number): string => JSON.stringify([msgId, index]);
@@ -169,6 +186,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     backlogPending = false;
     loadPending = false;
     stopPending = false;
+    sendingConv = null;
   };
   const now = env.now ?? (() => Date.now());
   let tokens = SEND_BURST;
@@ -222,7 +240,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     p.textContent = text;
     card.append(h, p);
     closeDialog();
-    doc.body.replaceChildren(card);
+    // A retired renderer's hidden frame stays until its deferred destroy (it is wiping). It
+    // is never detached, not even briefly: moving an iframe out of the document destroys
+    // its page (and the wipe with it). Only the other children are removed.
+    const kept = (n: ChildNode): boolean =>
+      retiring.size > 0 && n.nodeName === "IFRAME" && (n as HTMLElement).hidden;
+    for (const n of Array.from(doc.body.childNodes)) if (!kept(n)) n.remove();
+    doc.body.prepend(card);
   }
 
   function stop(s: "otherTab" | "integrityAlert"): void {
@@ -231,8 +255,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     stopped = true;
-    renderer?.destroy();
-    renderer = null;
+    retire();
     themeToDefault();
     const w = worker;
     if (w) {
@@ -424,9 +447,41 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   }
 
   // ---- routing ---------------------------------------------------------------
+  /**
+   * Take the current renderer out of use: it is told to "wipe" (zero-fill its drafts, send
+   * queue and retry copies), hidden and no longer heard at once, and destroyed in a later
+   * task so the wipe can run first. Its pagehide handler wipes too (best effort).
+   */
+  function retire(): void {
+    const old = renderer;
+    renderer = null;
+    if (!old) return;
+    try {
+      old.post({ t: "wipe" });
+    } catch {
+      // Gone already: nothing left to wipe.
+    }
+    try {
+      old.hide(); // hidden even when the post failed
+    } catch {
+      // Gone already.
+    }
+    retiring.add(old);
+    setTimeout(() => {
+      retiring.delete(old);
+      old.destroy();
+    }, 0);
+  }
+
   function mount(): void {
-    renderer?.destroy();
-    renderer = env.mountRenderer(onRendererData);
+    retire();
+    let r: RendererPort | null = null;
+    // Only the current renderer is heard: a retired one's file is zero-filled, nothing else.
+    r = env.mountRenderer((data) => {
+      if (r !== null && r === renderer) onRendererData(data);
+      else dropRendererData(data);
+    });
+    renderer = r;
     shownContent = false;
     renderer.post({ t: "release", version: release, channel, signer });
     if (refused) renderer.post({ t: "buildRefused", ...refused });
@@ -603,13 +658,92 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         stopPending = true;
         toWorker({ t: a.t });
         return;
+      case "sendAttachment":
+        forwardSend(a);
+        return;
+      case "cancelAttachmentSend":
+        // Any known conversation: the send queue survives a chat switch.
+        if (screen === "chats" && known.has(a.convId)) toWorker({ t: a.t, convId: a.convId });
+        return;
+      case "removeFailedMessage":
+        // Only a shown message of the open conversation (the core checks it is a failed own one).
+        // A dropped one is answered as refused, so its Remove does not stay pending.
+        if (screen !== "chats" || a.convId !== openConv || !shownMsgs.has(a.messageId)) {
+          renderer?.post({ t: "error", where: "remove", code: "failed", message: REMOVE_REFUSED_TEXT });
+          return;
+        }
+        toWorker({ t: a.t, convId: a.convId, messageId: a.messageId });
+        return;
+    }
+  }
+
+  /**
+   * Forward a file to send to the worker, moving its buffer (no copy stays here), on the
+   * chats screen and for a known conversation only (any of them: the send queue survives a
+   * chat switch; the core checks C3). One send at a time across all conversations: while
+   * one is in flight another is refused with "upload in progress". Anything not forwarded
+   * is zero-filled; on the chats screen it is also answered ("send failed" for an unknown
+   * conversation, when there is no worker or when the post throws).
+   */
+  function forwardSend(a: Extract<RendererAction, { t: "sendAttachment" }>): void {
+    const bytes = a.bytes;
+    const w = worker;
+    if (screen !== "chats") {
+      wipeSend(bytes);
+      return;
+    }
+    if (!known.has(a.convId)) {
+      // Answered after the wipe, so the renderer's queue does not wait for ever.
+      wipeSend(bytes);
+      renderer?.post({ t: "attachmentSendFailed", convId: a.convId, error: "send failed", notSaved: false });
+      return;
+    }
+    // A send that reaches no worker is answered, so the renderer's queue does not wait forever.
+    const failed = (): void => {
+      wipeSend(bytes);
+      renderer?.post({ t: "attachmentSendFailed", convId: a.convId, error: "send failed", notSaved: false });
+    };
+    if (!w) {
+      failed();
+      return;
+    }
+    if (sendingConv !== null) {
+      wipeSend(bytes);
+      renderer?.post({ t: "attachmentSendFailed", convId: a.convId, error: "upload in progress", notSaved: false });
+      return;
+    }
+    const cmd: ShellCommand = {
+      t: "sendAttachment", convId: a.convId, bytes, fileName: a.fileName, width: a.width, height: a.height,
+      caption: a.caption, retryOf: a.retryOf,
+    };
+    try {
+      w.post(cmd, [bytes]);
+    } catch {
+      failed(); // not moved (a refused transfer): its plaintext does not stay here
+      return;
+    }
+    sendingConv = a.convId;
+  }
+
+  /** Data from a retired renderer: only a file it sent is touched (zero-filled). */
+  function dropRendererData(data: unknown): void {
+    const a = parseRendererAction(data);
+    if (a?.t === "sendAttachment") wipeSend(a.bytes);
+    else {
+      const refused = rejectedSendBuffer(data);
+      if (refused) wipeSend(refused);
     }
   }
 
   function onRendererData(data: unknown): void {
-    if (stopped) return;
-    const a = parseRendererAction(data);
-    if (a) onAction(a);
+    const a = stopped ? null : parseRendererAction(data);
+    if (a) {
+      onAction(a);
+      return;
+    }
+    // A refused (or late) file send: its plaintext does not stay here.
+    const refused = rejectedSendBuffer(data);
+    if (refused) wipeSend(refused);
   }
 
   function showState(state: CoreState): void {
@@ -698,10 +832,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         retrying.delete(e.messageId);
         renderer?.post(e);
         return;
-      case "attachmentProgress":
       case "attachmentSendDone":
       case "attachmentSendFailed":
-        // No renderer path for attachment sends yet: dropped.
+        // The send in flight ended (only an answer naming its own conversation ends it).
+        if (e.convId === sendingConv) sendingConv = null;
+        if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
+        return;
+      case "attachmentSendStarted":
+      case "attachmentProgress":
+        // Ids, numbers and fixed codes only; on the chats screen, for any known
+        // conversation (open or not).
+        if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
         return;
       case "pairOffer":
         if (screen === "pair") renderer?.post(e);

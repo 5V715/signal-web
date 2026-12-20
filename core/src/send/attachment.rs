@@ -60,6 +60,17 @@
 //! encrypted and uploaded again with a fresh key, and the send reuses the
 //! message's id and timestamp and replaces its record. Anything else is
 //! `nothing to retry`.
+//!
+//! **Started** ([`UploadCtx::started`]): called exactly once with the
+//! stored message's id, with no lock held, once the send has passed its
+//! checks: for a new message and for a retry that uploads, after the
+//! pending record is committed and before the upload form is requested
+//! (so before the first upload byte); for a group retry of a stored
+//! pointer, after the stored C3 check and the check that someone is left
+//! to resend to, before [`Sender::retry_group`]. Never for a send refused
+//! before that (a bad conversation id, a long caption, too large, empty,
+//! C3 on the stored state, `retry in progress`, `nothing to retry`, a
+//! failed commit of the pending record).
 
 use super::{MAX_BODY_BYTES, Requester, SendFailure, SendOutcome, Sender, perr};
 use crate::CoreError;
@@ -136,15 +147,18 @@ pub(crate) trait Uploader {
 
 /// The upload side of one [`Sender::send_attachment`]: the uploader,
 /// progress (blob bytes sent, see [`upload::upload`]), cancel (polled
-/// during the upload and once after it, never during the send), and the
+/// during the upload and once after it, never during the send), the
 /// local clock
 /// (the send's timestamp after the upload; server time is derived from
-/// it, never taken as such).
+/// it, never taken as such), and `started` (see the module docs).
 pub(crate) struct UploadCtx<'a> {
     pub(crate) uploader: &'a dyn Uploader,
     pub(crate) progress: &'a dyn Fn(u64),
     pub(crate) cancel: &'a dyn Fn() -> bool,
     pub(crate) now_ms: &'a dyn Fn() -> u64,
+    /// Called once with the stored message's id when the send begins
+    /// (module docs, "Started"); no lock is held then.
+    pub(crate) started: &'a dyn Fn(&str),
 }
 
 /// A delivered [`Sender::send_attachment`].
@@ -266,8 +280,11 @@ pub(crate) fn normalized_conv(conv_id: &str) -> Result<String, CoreError> {
 }
 
 /// A message id (of a conversation) with a retry in progress; removed
-/// from the set when dropped.
-struct RetryGuard<'a> {
+/// from the set when dropped. Held by an attachment retry, by
+/// [`crate::client::Client::retry_group_send`] and by
+/// [`crate::client::Client::remove_failed_message`] (so none of them
+/// overlaps another on one message).
+pub(crate) struct RetryGuard<'a> {
     set: &'a RefCell<HashSet<String>>,
     key: String,
 }
@@ -372,6 +389,14 @@ struct Meta {
 }
 
 impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
+    /// The retry guard of message `id` of `conv_id` (keyed by the
+    /// conversation id as the send paths spell it; an id that does not
+    /// normalize is used as given); `None` while it is held.
+    pub(crate) fn retry_guard(&self, conv_id: &str, id: &str) -> Option<RetryGuard<'_>> {
+        let conv = normalized_conv(conv_id).unwrap_or_else(|_| conv_id.to_owned());
+        RetryGuard::take(&self.retries_in_progress, &conv, id)
+    }
+
     /// Send `att` to `conv_id` (a contact's service id, or a group `g:…`)
     /// with `caption` as the message text: see the module docs.
     pub(crate) async fn send_attachment(
@@ -420,7 +445,15 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         {
             // Uploaded before: resend the stored pointer to whoever did
             // not get it (no upload; `nothing to retry` when nobody is
-            // left).
+            // left). Checked here too (as `retry_group` does) so that a
+            // refusal comes before `started`.
+            if r.not_delivered.is_empty() {
+                return Err(perr("nothing to retry").into());
+            }
+            // C3 on the stored state now, so that a refusal comes before
+            // `started`; `retry_group` checks it again after its refresh.
+            self.group_precheck(&conv).await?;
+            (up.started)(&r.id);
             let g = self.retry_group(&conv, &r.id, (up.now_ms)()).await?;
             return Ok(AttachmentSend {
                 outcome: g.into(),
@@ -465,6 +498,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             // Not durable: nothing is uploaded (the caller commits again).
             return Err(SendFailure::recorded(e, Ok(pending_events)));
         }
+        // Durable and no lock held: the caller learns the message's id
+        // before the first upload byte.
+        (up.started)(&pending.id);
 
         let uploaded = self.encrypt_and_upload(&att.bytes, up).await;
         let (key, digest, mut form) = match uploaded {

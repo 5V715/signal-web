@@ -91,9 +91,18 @@ test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
     const bodies = r.document.querySelectorAll(".msg .body");
     assert.equal(bodies.length, 30);
     for (const [i, b] of [...bodies].entries()) assert.equal(b.textContent, XSS_PAYLOADS[i]);
-    // The one trusted SVG is the theme toggle's icon (built by the renderer, not from payloads):
-    // exactly that icon, with exactly its shapes. Any other SVG, even inside the toggle, fails.
-    const icons = [...r.document.querySelectorAll("svg")];
+    // The trusted SVGs are the theme toggle's icon and the composer's Attach paperclip (built
+    // by the renderer, not from payloads): exactly those icons, with exactly their shapes.
+    // Any other SVG, even inside the toggle or the Attach button, fails.
+    const all = [...r.document.querySelectorAll("svg")];
+    const clips = all.filter((s) => s.getAttribute("data-icon") === "attach");
+    assert.equal(clips.length, 1, "one Attach icon");
+    const [clip] = clips;
+    assert.equal(clip.parentElement, r.document.querySelector(".composer .attach"), "the Attach button's own child");
+    assert.equal(clip.parentElement.children.length, 1, "nothing else in the Attach button");
+    assert.deepEqual([...clip.children].map((c) => c.tagName.toLowerCase()), ["path"]);
+    assert.equal(clip.children[0].children.length, 0);
+    const icons = all.filter((s) => s !== clip);
     assert.equal(icons.length, 1, "only the theme toggle icon");
     const [icon] = icons;
     assert.equal(icon.parentElement, r.document.querySelector(".side-head .theme-toggle"), "the toggle's own child");
@@ -103,7 +112,7 @@ test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
     const shapes = [...icon.children].map((c) => c.tagName.toLowerCase());
     assert.deepEqual(shapes, kind === "sun" ? ["circle", ...Array(8).fill("line")] : ["path"], "the icon's shapes only");
     for (const c of icon.children) assert.equal(c.children.length, 0, "shapes have no children");
-    const tags = new Set([...r.document.querySelectorAll("*")].filter((e) => e !== icon && e.parentElement !== icon).map((e) => e.tagName));
+    const tags = new Set([...r.document.querySelectorAll("*")].filter((e) => ![icon, clip].includes(e) && ![icon, clip].includes(e.parentElement)).map((e) => e.tagName));
     for (const t of ["IMG", "SVG", "IFRAME", "A", "OBJECT", "EMBED", "VIDEO", "AUDIO", "DETAILS", "BASE", "LINK", "TEMPLATE", "MATH"]) {
       assert.ok(!tags.has(t), `no ${t} element`);
     }
