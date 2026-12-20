@@ -15,7 +15,7 @@
 - Mirror Signal Desktop: every rule (time windows, edit count limit, author checks, early-arriving modifiers) comes from Desktop's source and is pinned in `docs/protocol/signal-facts.md` with file and line references before it is coded. Where Desktop and the protocol differ, Desktop wins.
 - Edits and deletes take effect only from the original author of the target, in the target's own conversation; our own (sync transcript) edits and deletes only for our own messages.
 - V1–V4 records keep decoding unchanged; `V5` decodes strictly; all new lists and strings bounded; `Debug` redacts body and revision content.
-- A delete removes body, attachment pointers, revisions and every other content field from the record, wipes kept media (`media::delete_for_message`), drops the message's keep-queue entries and its expiry entry (`expiry::untrack` or `remove`, whichever fits), and is not undoable. A later edit of a deleted message is ignored.
+- A delete removes body, attachment pointers, revisions and every other content field from the record, wipes kept media (`media::delete_for_message`), drops the message's keep-queue entries, and is not undoable. The tombstone keeps its disappearing timer (expiry entry), so it still disappears on schedule, as Desktop. A later edit of a deleted message is ignored.
 - Early-arriving edits/deletes (target not stored yet): as Desktop. If Desktop holds them, hold them **in memory only**, bounded (count and age as Desktop), cleared on lock; never persisted outside the vault.
 - No identifiers or content in errors, logs or `Debug`; lock order keep → aci → gate → read-sync → persist; alive/wiped checked under persist before writes and emits.
 - New user-visible texts, exactly: `"Edited"` and `"This message was deleted"`.
@@ -24,7 +24,7 @@
 ## Review Focus
 
 1. **An edit or delete from someone other than the author** (another group member, or a 1:1 peer targeting our message): ignored, nothing written.
-2. **A delete for a message with kept media and a disappearing timer:** afterwards no kept-media record, no keep-queue entry and no expiry entry exist for it, and the sweep later finds nothing to do.
+2. **A delete for a message with kept media and a disappearing timer:** afterwards no kept-media record and no keep-queue entry exist for it; the expiry entry stays, and the sweep later removes the tombstone on schedule.
 3. **An edit arriving before its message**, and a delete before its message: handled exactly as Desktop (applied when the message arrives, or dropped), never stored outside the vault.
 4. **The edit limit:** the edit past Desktop's maximum is ignored; revisions never exceed the bound.
 5. **An edit of an already deleted message:** ignored; the tombstone stays empty.
@@ -78,9 +78,9 @@
 - Consumes: Task 1's `deleted`; `media::delete_for_message`; the expiry index API.
 - Produces: `async fn apply_delete(&self, target_conv: &Target, author: &str, target_ts: u64, received_ms: u64) -> Result<Vec<Event>, CoreError>`; emits `Event::MessageUpdated` with the tombstone view.
 
-- [ ] **Step 1: Write the failing tests:** `delete_turns_message_into_tombstone` (raw record: empty body, no attachments, no revisions, `deleted`); `delete_wipes_kept_media_keep_queue_and_expiry` (Review Focus 2: check each namespace is empty for that message); `delete_from_other_sender_is_ignored`; `delete_outside_window_is_ignored` (per facts); `early_delete_follows_desktop`; `sync_transcript_delete_of_own_message_applies`; `delete_is_idempotent` (a second delete writes nothing).
+- [ ] **Step 1: Write the failing tests:** `delete_turns_message_into_tombstone` (raw record: empty body, no attachments, no revisions, `deleted`); `delete_wipes_kept_media_and_keep_queue_and_keeps_expiry` (Review Focus 2: kept media and keep queue empty for that message, expiry entry kept, a later sweep removes the tombstone); `delete_from_other_sender_is_ignored`; `delete_outside_window_is_ignored` (per facts); `early_delete_follows_desktop`; `sync_transcript_delete_of_own_message_applies`; `delete_is_idempotent` (a second delete writes nothing).
 - [ ] **Step 2: Run them** → FAIL.
-- [ ] **Step 3: Implement** `apply_delete` under aci → persist: wipe media and keep-queue entries, untrack expiry, write the tombstone, commit, emit.
+- [ ] **Step 3: Implement** `apply_delete` under aci → persist: wipe media and keep-queue entries, keep the expiry entry, write the tombstone, commit, emit.
 - [ ] **Step 4: Run** the full core checks.
 - [ ] **Step 5: Commit** `core: delete for everyone wipes the message`.
 
