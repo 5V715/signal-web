@@ -170,7 +170,8 @@ test("viewer close and tile action buttons are at least 44 px touch targets", ()
 test("theme toggle is a 44 px target with a visible focus ring", () => {
   const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
   const rule = (sel) => {
-    const at = css.indexOf("\n" + sel + " {");
+    let at = css.indexOf("\n" + sel + " {");
+    if (at < 0) at = css.indexOf("\n" + sel + ", "); // first of a selector list
     assert.ok(at >= 0, sel);
     return css.slice(at, css.indexOf("}", at));
   };
@@ -190,10 +191,19 @@ test("every renderer control is at least 44 px tall", () => {
   const CONTROLS = [".primary", ".secondary", ".secondary.small", ".att-actions .secondary", ".toggle", ".search",
     ".more", ".field input", ".field select", ".composer textarea", ".send", ".ghost", ".theme-toggle", ".viewer-close", ".conv", ".range"];
   for (const sel of CONTROLS) {
-    const at = css.indexOf("\n" + sel + " {");
+    let at = css.indexOf("\n" + sel + " {");
+    if (at < 0) at = css.indexOf("\n" + sel + ", "); // first of a selector list
     assert.ok(at >= 0, sel);
     const body = css.slice(at, css.indexOf("}", at));
     const m = /(?:^|[;{\s])(?:min-)?height:\s*(\d+)px/.exec(body);
     assert.ok(m && Number(m[1]) >= 44, `${sel} height ${m?.[1]}`);
   }
+});
+
+test("the notifications and theme toggles share one rule", () => {
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  assert.ok(css.includes("\n.theme-toggle, .notify-toggle {"), "one size rule");
+  assert.ok(css.includes("\n.theme-toggle:focus-visible, .notify-toggle:focus-visible {"), "one focus rule");
+  assert.ok(!css.includes("\n.notify-toggle {"), "no duplicate size rule");
+  assert.ok(!css.includes("\n.notify-toggle:focus-visible {"), "no duplicate focus rule");
 });
