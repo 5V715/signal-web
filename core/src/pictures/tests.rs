@@ -607,7 +607,7 @@ fn rate_limit_30_per_10_minutes() {
 }
 
 #[test]
-fn group_downloads_are_paced_but_not_counted() {
+fn group_downloads_are_paced_and_counted() {
     let mut f = Fixture::new();
     f.group(Some(GROUP_PATH));
     let a = f.contact(1, Some(profile_key(1)));
@@ -620,12 +620,40 @@ fn group_downloads_are_paced_but_not_counted() {
     assert_eq!(f.profile_calls(), 0);
     f.tick(1);
     assert_eq!(f.profile_calls(), 1);
+    // Group downloads take from the same 30-per-10-minutes window.
     let mut l = RateLimiter::default();
-    for i in 0..100 {
-        assert_eq!(l.wait_ms(false, i * 1_000), 0);
-        l.take(false, i * 1_000);
+    for i in 0..WINDOW_FETCHES as u64 {
+        assert_eq!(l.wait_ms(i * 1_000), 0);
+        l.take(i * 1_000);
     }
-    assert_eq!(l.wait_ms(true, 100_000), 0);
+    assert!(l.wait_ms(100_000) > 0);
+    assert_eq!(l.wait_ms(WINDOW_MS), 0);
+}
+
+#[test]
+fn failing_group_download_counts_in_the_window() {
+    // Fix round 1, item 5: a group whose download keeps failing (a
+    // transient error, nothing cached) while in view.
+    let mut f = Fixture::new();
+    f.group(Some(GROUP_PATH));
+    f.net.blobs.borrow_mut().insert(
+        GROUP_PATH.into(),
+        Err(CoreError::Network("cdn: HTTP 500".into())),
+    );
+    f.start();
+    let gid = f.gid.clone();
+    // Ten minutes, the last view at t0 + 599 s.
+    for _ in 0..599 {
+        f.get(&[&gid]);
+        f.tick(1_000);
+    }
+    let n = f.net.downloads.borrow().len();
+    assert!(n <= WINDOW_FETCHES, "{n} downloads in 10 minutes");
+    assert!(
+        n >= WINDOW_FETCHES - 1,
+        "{n}: still retried within the limit"
+    );
+    assert!(f.record(&gid).is_none());
 }
 
 #[test]
@@ -829,6 +857,200 @@ fn transient_failures_store_nothing() {
     assert_eq!(f.profile_calls(), 3);
 }
 
+/// A backend that fails every `put` of one physical key while set.
+#[derive(Clone, Default)]
+struct FailPut {
+    inner: MemoryBackend,
+    key: Rc<RefCell<Option<Vec<u8>>>>,
+}
+
+#[async_trait(?Send)]
+impl KvBackend for FailPut {
+    async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        self.inner.get(k).await
+    }
+    async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
+        if self.key.borrow().as_deref() == Some(k) {
+            return Err(CoreError::Storage("injected put failure".into()));
+        }
+        self.inner.put(k, v).await
+    }
+    async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
+        self.inner.put_if_absent(k, v).await
+    }
+    async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
+        self.inner.delete(k).await
+    }
+    async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+        self.inner.scan_prefix(p).await
+    }
+    async fn clear(&self) -> Result<(), CoreError> {
+        self.inner.clear().await
+    }
+}
+
+#[test]
+fn failed_index_write_leaves_no_unindexed_record() {
+    // Fix round 1, item 1: the index is written before the record, so a
+    // failure over-counts at worst and never orphans a record.
+    block_on(async {
+        let backend = FailPut::default();
+        let store = EncryptedStore::create_with(backend.clone(), "pw", TEST_PARAMS)
+            .await
+            .unwrap();
+        let rec = |n: u8| PictureRecord {
+            source_tag: [n; 16],
+            fetched_at_secs: 1_000,
+            bytes: Some(Zeroizing::new(jpeg(n, 500))),
+        };
+        store_record(&store, "a", &rec(1), 1_000).await.unwrap();
+        *backend.key.borrow_mut() = Some(store.physical_key_for_test(NS_PICTURE_INDEX, K_INDEX));
+        assert!(store_record(&store, "b", &rec(2), 1_000).await.is_err());
+        // Replacing an indexed record fails the same way: the old one stays.
+        assert!(store_record(&store, "a", &rec(3), 1_000).await.is_err());
+        *backend.key.borrow_mut() = None;
+        assert!(read_record(&store, "b").await.unwrap().is_none());
+        let a = read_record(&store, "a").await.unwrap().unwrap();
+        assert_eq!(a.source_tag, [1; 16]);
+        // Every stored record is indexed.
+        let idx = load_index(&store).await.unwrap();
+        let stored = store.list_with(NS_PICTURE, |v| Ok(v.len())).await.unwrap();
+        for (id, _) in &stored {
+            assert!(idx.entries.iter().any(|e| &e.id == id), "unindexed record");
+        }
+        assert_eq!(idx.total(), 500);
+    });
+}
+
+#[test]
+fn replacing_a_picture_updates_the_total() {
+    // Fix round 1, item 4.
+    let mut f = Fixture::new();
+    let now = f.now_secs();
+    let rec = |len: usize| PictureRecord {
+        source_tag: [0; 16],
+        fetched_at_secs: now,
+        bytes: Some(Zeroizing::new(jpeg(1, len))),
+    };
+    f.put_record("a", &rec(1_000));
+    f.put_record("b", &rec(700));
+    let total = |f: &mut Fixture| f.pool.run_until(load_index(&f.store)).unwrap().total();
+    assert_eq!(total(&mut f), 1_700);
+    f.put_record("a", &rec(300));
+    assert_eq!(total(&mut f), 1_000);
+    f.put_record("a", &rec(4_000));
+    assert_eq!(total(&mut f), 4_700);
+    // A picture replaced by a "none" costs nothing.
+    f.put_record(
+        "a",
+        &PictureRecord {
+            source_tag: [0; 16],
+            fetched_at_secs: now,
+            bytes: None,
+        },
+    );
+    assert_eq!(total(&mut f), 700);
+    let idx = f.pool.run_until(load_index(&f.store)).unwrap();
+    assert_eq!(idx.entries.len(), 2);
+}
+
+#[test]
+fn group_picture_is_refetched_only_when_its_path_changes() {
+    // Fix round 1, item 2: a stored group picture does not age (its path
+    // names it); a group "none" still retries after 24 h.
+    let mut f = Fixture::new();
+    f.group(Some(GROUP_PATH));
+    let gid = f.gid.clone();
+    let old = f.now_secs() - 30 * 86_400;
+    f.put_record(
+        &gid,
+        &PictureRecord {
+            source_tag: group_tag(GROUP_PATH),
+            fetched_at_secs: old,
+            bytes: Some(Zeroizing::new(png())),
+        },
+    );
+    assert_eq!(f.get_one(&gid), Some(png()));
+    assert!(f.state.queued().is_empty(), "not refetched on age");
+    // Unknown server time does not queue it either.
+    let (_, queue) = f
+        .pool
+        .run_until(lookup(&f.store, std::slice::from_ref(&gid), None))
+        .unwrap();
+    assert!(queue.is_empty());
+    // Another path: stale by tag.
+    const OTHER: &str = "groups/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/CCCCCCCCCCCCCCCCCCCCCC";
+    f.group(Some(OTHER));
+    assert_eq!(f.get_one(&gid), None);
+    assert_eq!(f.state.queued(), vec![gid.clone()]);
+    // A group "none" 25 h old is retried; one 23 h old is not.
+    let now = f.now_secs();
+    for (age, queued) in [(25 * 3600, true), (23 * 3600, false)] {
+        f.put_record(
+            &gid,
+            &PictureRecord {
+                source_tag: group_tag(OTHER),
+                fetched_at_secs: now - age,
+                bytes: None,
+            },
+        );
+        f.get_one(&gid);
+        assert_eq!(!f.state.queued().is_empty(), queued, "{age}");
+    }
+}
+
+#[test]
+fn fetch_time_in_the_future_is_stale() {
+    // Fix round 1, item 3: a record "fetched" more than 300 s after now
+    // (server time went back, or a damaged record) is refetched and, as a
+    // none, evicted.
+    let mut f = Fixture::new();
+    let a = f.contact(1, Some(profile_key(1)));
+    let now = f.now_secs();
+    for (ahead, queued) in [(301, true), (300, false)] {
+        f.put_record(
+            &a,
+            &PictureRecord {
+                source_tag: profile_tag(&profile_key(1)),
+                fetched_at_secs: now + ahead,
+                bytes: Some(Zeroizing::new(jpeg(1, 50))),
+            },
+        );
+        f.get_one(&a);
+        assert_eq!(!f.state.queued().is_empty(), queued, "{ahead}");
+    }
+    // Groups too, whatever their age rule.
+    f.group(Some(GROUP_PATH));
+    let gid = f.gid.clone();
+    f.put_record(
+        &gid,
+        &PictureRecord {
+            source_tag: group_tag(GROUP_PATH),
+            fetched_at_secs: now + 301,
+            bytes: Some(Zeroizing::new(png())),
+        },
+    );
+    f.get_one(&gid);
+    assert_eq!(f.state.queued(), vec![gid.clone()]);
+    // Eviction: a none from the future goes at the next write.
+    let none = |at: u64| PictureRecord {
+        source_tag: [0; 16],
+        fetched_at_secs: at,
+        bytes: None,
+    };
+    f.pool
+        .run_until(store_record(&f.store, "future-none", &none(now + 301), now))
+        .unwrap();
+    f.pool
+        .run_until(store_record(&f.store, "near-none", &none(now + 300), now))
+        .unwrap();
+    f.pool
+        .run_until(store_record(&f.store, "other", &none(now), now))
+        .unwrap();
+    assert!(f.record("future-none").is_none());
+    assert!(f.record("near-none").is_some());
+}
+
 #[test]
 fn eviction_keeps_total_under_20_mib() {
     let mut f = Fixture::new();
@@ -948,11 +1170,11 @@ fn lock_cancels_queue_and_writes_nothing() {
     assert_eq!(f.profile_calls(), 1);
     // The limiter was reset too.
     let mut l = RateLimiter::default();
-    l.take(true, 0);
-    assert!(l.wait_ms(true, 0) > 0);
+    l.take(0);
+    assert!(l.wait_ms(0) > 0);
     f.state.limiter.replace(l);
     f.state.reset();
-    assert_eq!(f.state.limiter.borrow_mut().wait_ms(true, 0), 0);
+    assert_eq!(f.state.limiter.borrow_mut().wait_ms(0), 0);
 }
 
 #[test]

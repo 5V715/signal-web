@@ -31,8 +31,10 @@
 //! At most [`MAX_IDS`] ids per call. For each id with a source (a contact
 //! with a profile key, a group with an avatar path) the stored bytes are
 //! served if the record's tag matches; the id is queued for a fetch if its
-//! record is missing, stale by tag, or at least [`REFETCH_SECS`] old by
-//! Signal server time (unknown server time: queued, the worker decides).
+//! record is missing, stale by tag, fetched more than [`MAX_AHEAD_SECS`]
+//! after now, or at least [`REFETCH_SECS`] old by Signal server time (not
+//! a group picture with bytes: its avatar path names it, so only a new
+//! path makes it stale; unknown server time: queued, the worker decides).
 //! No network call is made. The queue is replaced by each call's ids, in
 //! order (the open chat first, then the list rows): ids no longer in view
 //! leave the queue (P4).
@@ -42,8 +44,9 @@
 //! One task works the queue front to back. Before each fetch it re-checks
 //! the id with fresh server time (a record fetched meanwhile costs nothing)
 //! and waits for the [`RateLimiter`]: at most one fetch per [`PACE_MS`]
-//! (profiles and group downloads alike, so a list of groups never bursts)
-//! and at most [`WINDOW_FETCHES`] profile fetches per [`WINDOW_MS`].
+//! and at most [`WINDOW_FETCHES`] fetches per [`WINDOW_MS`], profiles and
+//! group downloads alike (a list of groups never bursts, and a group whose
+//! download keeps failing in view cannot retry every second).
 //!
 //! - Profile: `GET /v1/profile/…` on the unauthenticated chat
 //!   ([`crate::profile::fetch_avatar_path`], anonymous only, P3), then the
@@ -105,9 +108,13 @@ pub(crate) const MAX_ID_LEN: usize = 128;
 pub(crate) const TOTAL_BYTES: u64 = 20 * 1024 * 1024;
 /// A picture (or a "none") is fetched again after this long (24 h).
 pub(crate) const REFETCH_SECS: u64 = 86_400;
+/// A record fetched more than this after now (server time went back, or a
+/// damaged record) counts as stale (5 min).
+pub(crate) const MAX_AHEAD_SECS: u64 = 300;
 /// At most one fetch per this long (profiles and group downloads).
 pub(crate) const PACE_MS: u64 = 1_000;
-/// At most [`WINDOW_FETCHES`] profile fetches per this long (10 min).
+/// At most [`WINDOW_FETCHES`] fetches (profiles and group downloads) per
+/// this long (10 min).
 pub(crate) const WINDOW_MS: u64 = 10 * 60_000;
 pub(crate) const WINDOW_FETCHES: usize = 30;
 /// Most entries in the index (none records included).
@@ -324,7 +331,8 @@ impl PictureIndex {
     }
 
     /// Drop what must go and return those ids: with `now_secs`, "none"
-    /// entries at least [`REFETCH_SECS`] old; then the oldest-fetched
+    /// entries at least [`REFETCH_SECS`] old or fetched more than
+    /// [`MAX_AHEAD_SECS`] after it; then the oldest-fetched
     /// entries while the total is over [`TOTAL_BYTES`] or there are more
     /// than [`MAX_INDEX_ENTRIES`]. `keep` (the entry just written) stays.
     fn evict(&mut self, now_secs: Option<u64>, keep: Option<&str>) -> Vec<String> {
@@ -332,7 +340,9 @@ impl PictureIndex {
         let kept = |e: &IndexEntry| Some(e.id.as_str()) == keep;
         if let Some(now) = now_secs {
             self.entries.retain(|e| {
-                let old = e.len == 0 && e.fetched_at_secs.saturating_add(REFETCH_SECS) <= now;
+                let old = e.len == 0
+                    && (e.fetched_at_secs.saturating_add(REFETCH_SECS) <= now
+                        || e.fetched_at_secs > now.saturating_add(MAX_AHEAD_SECS));
                 if old && !kept(e) {
                     gone.push(e.id.clone());
                     false
@@ -437,8 +447,8 @@ async fn rebuild_index<B: KvBackend + Clone>(
     Ok(idx)
 }
 
-/// Write `record` for `id`, then evict (module docs) at server time
-/// `now_secs` and write the index. Buffered: the caller holds the persist
+/// Write `record` for `id` with its index entry, evicting (module docs) at
+/// server time `now_secs`. Buffered: the caller holds the persist
 /// lock and commits.
 pub(crate) async fn store_record<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
@@ -454,11 +464,19 @@ pub(crate) async fn store_record<B: KvBackend + Clone>(
     idx.upsert(id, record.fetched_at_secs, record.len());
     let gone = idx.evict(Some(now_secs), Some(id));
     let index = idx.encode()?;
-    store.put_encoded(NS_PICTURE, id, &bytes).await?;
+    // Order: a failure at any step leaves the index counting at least what
+    // is stored, never a record outside it. Evicted records go first (the
+    // old index still lists them), then the new index, then the record;
+    // a failed record write removes the record it was replacing.
     for g in gone {
         store.delete(NS_PICTURE, &g).await?;
     }
-    store.put_encoded(NS_PICTURE_INDEX, K_INDEX, &index).await
+    store.put_encoded(NS_PICTURE_INDEX, K_INDEX, &index).await?;
+    if let Err(e) = store.put_encoded(NS_PICTURE, id, &bytes).await {
+        let _ = store.delete(NS_PICTURE, id).await;
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Delete the picture of `id` (a group whose avatar changed or went);
@@ -547,15 +565,26 @@ pub(crate) async fn source_of<B: KvBackend + Clone>(
     }))
 }
 
-/// Whether a picture with source tag `tag` must be fetched: no record, a
-/// record made from another source, or (by server time `now_secs`; unknown:
-/// yes) one at least [`REFETCH_SECS`] old.
-fn needs_fetch(record: Option<&PictureRecord>, tag: &Tag, now_secs: Option<u64>) -> bool {
-    match (record, now_secs) {
-        (Some(r), Some(now)) if r.source_tag == *tag => {
-            now >= r.fetched_at_secs.saturating_add(REFETCH_SECS)
+/// Whether the picture of `source` must be fetched: no record, a record
+/// made from another source, or, by server time `now_secs`:
+/// - one fetched more than [`MAX_AHEAD_SECS`] after now;
+/// - one at least [`REFETCH_SECS`] old, unless it is a group picture with
+///   bytes (its avatar path names it: only a new path, a new tag, makes it
+///   stale; a group "none" ages like any other).
+///
+/// Unknown server time: yes for records that age (the worker decides with
+/// fresh time), no for a group picture with bytes.
+fn needs_fetch(record: Option<&PictureRecord>, source: &Source, now_secs: Option<u64>) -> bool {
+    let Some(r) = record.filter(|r| r.source_tag == source.tag()) else {
+        return true;
+    };
+    let ages = source.is_profile() || r.bytes.is_none();
+    match now_secs {
+        None => ages,
+        Some(now) => {
+            r.fetched_at_secs > now.saturating_add(MAX_AHEAD_SECS)
+                || (ages && now >= r.fetched_at_secs.saturating_add(REFETCH_SECS))
         }
-        _ => true,
     }
 }
 
@@ -602,7 +631,7 @@ pub(crate) async fn lookup<B: KvBackend + Clone>(
         };
         let tag = source.tag();
         let record = read_record(store, id).await?;
-        if needs_fetch(record.as_ref(), &tag, now_secs) {
+        if needs_fetch(record.as_ref(), &source, now_secs) {
             queue.push(id.clone());
         }
         let served = record
@@ -615,36 +644,36 @@ pub(crate) async fn lookup<B: KvBackend + Clone>(
 
 // ------------------------------------------------------------ queue
 
-/// The fetch rate limits (module docs), by the local clock (ms). A stamp
-/// later than now (the clock went back) counts as now.
+/// The fetch rate limits (module docs), by the local clock (ms): every
+/// fetch, profile or group download, is paced and counted in the window. A
+/// stamp later than now (the clock went back) counts as now.
 #[derive(Default)]
 pub(crate) struct RateLimiter {
     last_ms: Option<u64>,
-    profile_ms: VecDeque<u64>,
+    window_ms: VecDeque<u64>,
 }
 
 impl RateLimiter {
-    /// How long until a fetch (`profile`: a profile fetch) may start.
-    pub(crate) fn wait_ms(&mut self, profile: bool, now: u64) -> u64 {
+    /// How long until a fetch may start.
+    pub(crate) fn wait_ms(&mut self, now: u64) -> u64 {
         if let Some(last) = self.last_ms.as_mut() {
             *last = (*last).min(now);
         }
-        for t in self.profile_ms.iter_mut() {
+        for t in self.window_ms.iter_mut() {
             *t = (*t).min(now);
         }
         while self
-            .profile_ms
+            .window_ms
             .front()
             .is_some_and(|&t| t.saturating_add(WINDOW_MS) <= now)
         {
-            self.profile_ms.pop_front();
+            self.window_ms.pop_front();
         }
         let mut wait = self
             .last_ms
             .map_or(0, |last| last.saturating_add(PACE_MS).saturating_sub(now));
-        if profile
-            && self.profile_ms.len() >= WINDOW_FETCHES
-            && let Some(&oldest) = self.profile_ms.front()
+        if self.window_ms.len() >= WINDOW_FETCHES
+            && let Some(&oldest) = self.window_ms.front()
         {
             wait = wait.max(oldest.saturating_add(WINDOW_MS).saturating_sub(now));
         }
@@ -652,11 +681,9 @@ impl RateLimiter {
     }
 
     /// A fetch starts now.
-    pub(crate) fn take(&mut self, profile: bool, now: u64) {
+    pub(crate) fn take(&mut self, now: u64) {
         self.last_ms = Some(now);
-        if profile {
-            self.profile_ms.push_back(now);
-        }
+        self.window_ms.push_back(now);
     }
 }
 
@@ -758,12 +785,7 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
                     continue;
                 }
             };
-            let profile = source.is_profile();
-            let wait = self
-                .state
-                .limiter
-                .borrow_mut()
-                .wait_ms(profile, self.clock.now_ms());
+            let wait = self.state.limiter.borrow_mut().wait_ms(self.clock.now_ms());
             if wait > 0 {
                 // A new view may put another id first meanwhile.
                 let sleep = self.clock.sleep_ms(wait);
@@ -775,10 +797,7 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
             if !self.state.pop_front_if(&id) {
                 continue; // the view changed during the reads
             }
-            self.state
-                .limiter
-                .borrow_mut()
-                .take(profile, self.clock.now_ms());
+            self.state.limiter.borrow_mut().take(self.clock.now_ms());
             let Some(found) = self.fetch(&source).await else {
                 continue;
             };
@@ -792,7 +811,7 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
             return Ok(None);
         };
         let record = read_record(self.store, id).await?;
-        Ok(needs_fetch(record.as_ref(), &source.tag(), Some(now_secs)).then_some(source))
+        Ok(needs_fetch(record.as_ref(), &source, Some(now_secs)).then_some(source))
     }
 
     /// Fetch, download and decrypt (no lock held).
