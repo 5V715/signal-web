@@ -525,7 +525,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (!c || keys.length !== 2 || !keys.includes("convId") || typeof id !== "string" || id.length < 1 ||
           id.length > LIMITS.id) return;
         // Serve only: the core's view set and fetch queue stay (C1).
-        void postPictures(c, gen, [id], true, false);
+        void postPictures(c, gen, [id], false);
         return;
       }
       case "unlinked": {
@@ -543,15 +543,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   /**
    * The stored pictures of `ids` as "picture" updates, each in a fresh buffer of exactly its
    * length (transferred); the core's copies are zero-filled. Only answers naming an asked id,
-   * once each, in generation `gen`. `withNull`: also post the ids without a picture (a
-   * removed one); the first answer to a request leaves them out (the initial shows already).
-   * A refused entry (malformed, oversize) of an asked id posts null with `withNull`, so a
-   * changed picture never stays shown. Only the latest call for an id may post for it.
+   * once each, in generation `gen`. An id without a picture, and a refused entry (malformed,
+   * oversize) of an asked id, post null, on every path: a removed or changed picture never
+   * stays shown (a removal can race the pictureUpdated answer; a null for an id that shows
+   * nothing changes nothing in the renderer). Only the latest call for an id may post for it.
    * `queue` is passed to the core: true for the renderer's request (its view), false for the
    * pictureUpdated answer. A rejection posts nothing (fixed text only, and the initial stays).
    */
-  async function postPictures(c: CoreClient, gen: number, ids: string[], withNull: boolean,
-    queue: boolean): Promise<void> {
+  async function postPictures(c: CoreClient, gen: number, ids: string[], queue: boolean): Promise<void> {
     const seq = ++pictureSeq;
     for (const id of ids) pictureLatest.set(id, seq);
     let raw: unknown;
@@ -562,14 +561,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     }
     const wanted = new Set(ids);
     try {
-      if (Array.isArray(raw)) postPictureAnswer(raw, gen, seq, wanted, withNull);
+      if (Array.isArray(raw)) postPictureAnswer(raw, gen, seq, wanted);
     } finally {
       // Answered (or not): this call no longer holds its ids.
       for (const id of ids) if (pictureLatest.get(id) === seq) pictureLatest.delete(id);
     }
   }
 
-  function postPictureAnswer(raw: unknown[], gen: number, seq: number, wanted: Set<string>, withNull: boolean): void {
+  function postPictureAnswer(raw: unknown[], gen: number, seq: number, wanted: Set<string>): void {
     for (let i = 0; i < raw.length; i++) {
       const d = Object.getOwnPropertyDescriptor(raw, i);
       const x: unknown = d && "value" in d ? d.value : undefined;
@@ -581,7 +580,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       const ok = gen === generation && typeof convId === "string" && pictureLatest.get(convId) === seq &&
         wanted.delete(convId);
       if (ok && b === null) {
-        if (withNull) post({ t: "picture", convId, bytes: null });
+        post({ t: "picture", convId, bytes: null });
         continue;
       }
       if (ok && b instanceof Uint8Array && b.byteLength >= 1 && b.byteLength <= MAX_PICTURE_BYTES) {
@@ -593,8 +592,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       }
       // Not asked for, a repeat, stale, malformed, oversize or of a closed session: dropped.
       wipeOwnCopy(b);
-      // A refused entry of an asked id on the update path: back to the initial.
-      if (ok && withNull) post({ t: "picture", convId, bytes: null });
+      // A refused entry of an asked id: back to the initial.
+      if (ok) post({ t: "picture", convId, bytes: null });
     }
   }
 
@@ -1148,7 +1147,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "pictures": {
         const c = client;
         if (!c || cmd.ids.length === 0) return;
-        await postPictures(c, generation, cmd.ids, false, true);
+        await postPictures(c, generation, cmd.ids, true);
         return;
       }
       case "resetData": {

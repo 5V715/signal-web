@@ -63,7 +63,9 @@
 //! tag (else it is dropped), and committed (the commit gate) before the
 //! ACI lock is released: the order keep → aci → gate → read-sync →
 //! persist holds. [`Event::PictureUpdated`] is emitted only when the bytes
-//! [`lookup`] would serve changed. Transient network failures (the
+//! [`lookup`] would serve changed, or the stored bytes did (a picture kept
+//! under an old source tag may still be on screen: a "none" under the new
+//! tag removes it). Transient network failures (the
 //! profile fetch or the CDN unreachable, 429) store nothing: the next view
 //! queues the id again, still rate-limited.
 //!
@@ -901,10 +903,15 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
                 Ok(Some(s)) if s.tag() == *tag => {}
                 _ => return,
             }
-            let before = match read_record(self.store, id).await {
-                Ok(r) => r
-                    .filter(|r| r.source_tag == *tag)
-                    .and_then(|mut r| r.bytes.take()),
+            // Whatever tag the old record had: a picture stored under an
+            // old key may still be on screen (I2), so its removal is a
+            // change too, as is a new value of what is served.
+            let (before_served, before_stored) = match read_record(self.store, id).await {
+                Ok(r) => {
+                    let same_tag = r.as_ref().is_some_and(|r| r.source_tag == *tag);
+                    let bytes = r.and_then(|mut r| r.bytes.take());
+                    (if same_tag { bytes.clone() } else { None }, bytes)
+                }
                 Err(_) => return,
             };
             let record = PictureRecord {
@@ -921,7 +928,9 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
             {
                 return;
             }
-            before.as_deref().map(Vec::as_slice) != record.bytes.as_deref().map(Vec::as_slice)
+            let after = record.bytes.as_deref().map(Vec::as_slice);
+            before_served.as_deref().map(Vec::as_slice) != after
+                || before_stored.as_deref().map(Vec::as_slice) != after
         };
         if self.receiver.commit().await.is_err() {
             return;

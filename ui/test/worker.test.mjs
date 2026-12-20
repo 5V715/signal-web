@@ -1465,11 +1465,16 @@ test("pictures_posts_bytes_with_transfer", async () => {
   await h({ t: "pictures", ids: ["aci:1", "g:2", "aci:3"] });
   assert.deepEqual(core.calls.at(-1), ["getPictures", ["aci:1", "g:2", "aci:3"]]);
   const posted = out.slice(n);
-  assert.deepEqual(posted.map((e) => ({ ...e, bytes: [...new Uint8Array(e.bytes)] })), [
+  assert.deepEqual(posted.map((e) => ({ ...e, bytes: e.bytes && [...new Uint8Array(e.bytes)] })), [
     { t: "picture", convId: "aci:1", bytes: [0xff, 0xd8, 0xff, 1] },
+    { t: "picture", convId: "g:2", bytes: null },
     { t: "picture", convId: "aci:3", bytes: [0x89, 0x50, 0x4e, 0x47] },
-  ], "only entries with bytes, only for asked ids, once each");
+  ], "only for asked ids, once each; null crosses too (I2)");
   for (let i = n; i < out.length; i++) {
+    if (out[i].bytes === null) {
+      assert.equal(transfers[i], undefined, "no transfer list without bytes");
+      continue;
+    }
     assert.ok(out[i].bytes instanceof ArrayBuffer);
     assert.deepEqual(transfers[i], [out[i].bytes], "the buffer is in the transfer list");
   }
@@ -1484,17 +1489,23 @@ test("pictures_posts_bytes_with_transfer", async () => {
   assert.deepEqual([...new Uint8Array(out.at(-1).bytes)], [0xff, 0xd8]);
   assert.deepEqual([...backing], [5, 5, 0xff, 0xd8, 5]);
 
-  // Malformed answers post nothing; an oversize or empty picture is wiped and dropped.
+  // Malformed answers post nothing; an oversize or empty picture of an asked id is wiped and
+  // posts null (back to the initial).
   const big = new Uint8Array(524_289).fill(1);
   const m = out.length;
-  for (const r of [null, "[]", {}, [null], [{ convId: "aci:1", bytes: [1, 2] }], [{ convId: "aci:1", bytes: big }],
-    [{ convId: "aci:1", bytes: new Uint8Array(0) }], [{ convId: 1, bytes: Uint8Array.from([1]) }]]) {
+  for (const r of [null, "[]", {}, [null], [{ convId: 1, bytes: Uint8Array.from([1]) }]]) {
     core.client.getPictures = async () => r;
     await h({ t: "pictures", ids: ["aci:1"] });
   }
   core.client.getPictures = async () => { throw new Error("locked"); };
   await h({ t: "pictures", ids: ["aci:1"] });
   assert.equal(out.length, m, "nothing posted, not even an error");
+  for (const bytes of [[1, 2], big, new Uint8Array(0)]) {
+    core.client.getPictures = async () => [{ convId: "aci:1", bytes }];
+    await h({ t: "pictures", ids: ["aci:1"] });
+    assert.deepEqual(out.at(-1), { t: "picture", convId: "aci:1", bytes: null });
+  }
+  assert.equal(out.length, m + 3);
   assert.ok(big.every((x) => x === 0), "an oversize picture is zero-filled");
 });
 
@@ -1607,12 +1618,6 @@ test("picture_updated_posts_null_for_a_refused_entry", async () => {
     assert.deepEqual(out.slice(n), [{ t: "picture", convId: "aci:1", bytes: null }], String(bytes.length));
   }
   assert.ok(big.every((x) => x === 0), "the refused copy is zero-filled");
-  // The first answer to a request still leaves a refused entry out.
-  const { core: c2, out: o2, h } = await boot();
-  c2.client.getPictures = async () => [{ convId: "aci:1", bytes: new Uint8Array(0) }];
-  const n = o2.length;
-  await h({ t: "pictures", ids: ["aci:1"] });
-  assert.equal(o2.length, n);
 });
 
 test("picture_requests_set_the_view_and_updates_only_serve", async () => {
@@ -1624,4 +1629,17 @@ test("picture_requests_set_the_view_and_updates_only_serve", async () => {
   core.emit({ type: "pictureUpdated", convId: "aci:1" });
   await tick();
   assert.deepEqual(core.calls.at(-1), ["getPictures", ["aci:1"], false]);
+});
+
+test("picture_request_answer_posts_null_for_a_removed_picture", async () => {
+  // I2 (a): a request answered with null (or a refused entry) for a shown id must remove the
+  // shown image (a removal that raced the pictureUpdated answer); the renderer ignores a null
+  // for an id it shows nothing for.
+  const { core, out, h } = await boot();
+  for (const bytes of [null, new Uint8Array(0)]) {
+    core.client.getPictures = async () => [{ convId: "aci:1", bytes }];
+    const n = out.length;
+    await h({ t: "pictures", ids: ["aci:1"] });
+    assert.deepEqual(out.slice(n), [{ t: "picture", convId: "aci:1", bytes: null }]);
+  }
 });

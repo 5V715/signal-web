@@ -1253,3 +1253,51 @@ fn picture_updated_event_json() {
         r#"{"type":"pictureUpdated","convId":"c"}"#
     );
 }
+
+#[test]
+fn new_key_ending_in_none_reports_the_change() {
+    // I2 (b): a shown picture, then a new profile key whose profile has no
+    // picture (or answers 401): the stored bytes went, so the change is
+    // reported even though nothing was served under the new tag before.
+    let mut f = Fixture::new();
+    let a = f.contact_with_picture(1, &jpeg(1, 100));
+    f.start();
+    f.get_one(&a);
+    assert_eq!(f.updated(), vec![a.clone()]);
+    let mut c = ContactNames::default();
+    c.profile_key = Some(profile_key(2));
+    f.pool.run_until(put_contact(&f.store, &a, &c)).unwrap();
+    f.net.profiles.borrow_mut().insert(aci(1), Ok(None));
+    f.tick(1_000);
+    assert_eq!(f.get_one(&a), None);
+    f.tick(1_000);
+    assert_eq!(f.profile_calls(), 2);
+    let r = f.record(&a).unwrap();
+    assert!(r.bytes.is_none());
+    assert_eq!(r.source_tag, profile_tag(&profile_key(2)));
+    assert_eq!(f.updated(), vec![a.clone(), a.clone()]);
+}
+
+#[test]
+fn new_key_with_the_same_picture_reports_the_change() {
+    // I2 (b), the other side: what is served went from none (tag differs)
+    // back to the same bytes under the new key: reported too.
+    let mut f = Fixture::new();
+    let a = f.contact_with_picture(1, &jpeg(1, 100));
+    f.start();
+    f.get_one(&a);
+    let mut c = ContactNames::default();
+    c.profile_key = Some(profile_key(2));
+    f.pool.run_until(put_contact(&f.store, &a, &c)).unwrap();
+    f.net.blobs.borrow_mut().insert(
+        profile_avatar_path(1),
+        Ok(Download::Ok(encrypt_profile_avatar(
+            &jpeg(1, 100),
+            &profile_key(2),
+        ))),
+    );
+    assert_eq!(f.get_one(&a), None);
+    f.tick(1_000);
+    assert_eq!(f.get_one(&a), Some(jpeg(1, 100)));
+    assert_eq!(f.updated(), vec![a.clone(), a.clone()]);
+}

@@ -3212,6 +3212,24 @@ test("pictures_show_in_the_row_and_the_header_in_place", () => {
   } finally { u.restore(); }
 });
 
+test("a_null_picture_removes_a_shown_one_and_is_harmless_otherwise", () => {
+  // I2: the worker posts null on every path; for an id with nothing shown it changes nothing.
+  const u = trackUrls();
+  try {
+    const r = pictureChat();
+    const row = rowOf(r.document, "Max");
+    r.h.apply({ t: "picture", convId: CONV2.id, bytes: null });
+    assert.equal(u.revoked.length, 0);
+    assert.equal(rowOf(r.document, "Max"), row, "not even repainted");
+    r.h.apply({ t: "picture", convId: CONV.id, bytes: PIC_JPEG() });
+    assert.equal(imgs(r.document).length, 2);
+    // A key change: the core reports it, the refetch finds none, null crosses.
+    r.h.apply({ t: "picture", convId: CONV.id, bytes: null });
+    assert.deepEqual(u.revoked, [u.made[0].url]);
+    assert.equal(imgs(r.document).length, 0, "the old picture is gone from row and header");
+  } finally { u.restore(); }
+});
+
 test("a_picture_for_an_id_not_asked_for_is_dropped", () => {
   const u = trackUrls();
   try {
