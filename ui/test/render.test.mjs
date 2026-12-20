@@ -3074,3 +3074,16 @@ test("failed_controls_label_unchanged_images_image_and_photos_photo", () => {
   assert.deepEqual(labels, ["Remove failed message Photo", "Remove failed message Image", "Remove failed message Image",
     "Remove failed message Image", "Remove failed message a.pdf"]);
 });
+
+test("wipe_drops_notes_waiting_for_closed_chats", () => {
+  for (const how of ["wipe", "Lock"]) {
+    const r = sendChat();
+    r.h.enqueue("aci:1", [outItem()]);
+    r.click(r.row("Omar"));
+    r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "too-large", notSaved: false });
+    if (how === "wipe") r.h.apply({ t: "wipe" });
+    else r.click(r.btn("Lock"));
+    r.click(r.row("Lena"));
+    assert.deepEqual([...r.document.querySelectorAll(".note.err")].map((n) => n.textContent), [], how);
+  }
+});

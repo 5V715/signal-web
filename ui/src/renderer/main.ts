@@ -264,12 +264,15 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }, (convId) => { if (convId === st.current) refreshDrafts(); }, () => queue.heldBytes(), opts.draftBudget);
   /**
    * Zero-fill everything held for sending: the queue's waiting items and retry copies, the
-   * drafts and photo originals (their preview URLs revoked). On the Lock button, the shell's
-   * "wipe" (this frame is about to be removed) and pagehide.
+   * drafts and photo originals (their preview URLs revoked); the pending send notes go too.
+   * On the Lock button, the shell's "wipe" (this frame is about to be removed) and pagehide.
    */
   function wipeSending(): void {
     queue.clearAll();
     drafts.clearAll();
+    // Send outcomes of the session go with it.
+    st.laterNotes.clear();
+    st.openNotes = [];
   }
   // Registered before the message listener (so it is in place before any content arrives).
   win.addEventListener("pagehide", () => wipeSending());
