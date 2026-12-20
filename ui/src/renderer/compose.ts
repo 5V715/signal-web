@@ -67,6 +67,8 @@ interface Item {
   out: Outgoing;
   /** A failed message sent again, or null. */
   retryOf: string | null;
+  /** Its chat was left while it waited: no retry copy is made for it (R6). */
+  noCopy?: boolean;
 }
 
 interface Running {
@@ -253,8 +255,12 @@ export class SendQueue {
     this.kept.delete(key(convId, messageId));
   }
 
-  /** Chat switch (R6): every retry copy goes; the queue and the running send stay. */
-  dropCopies(): void {
+  /**
+   * Chat switch (R6): every retry copy goes; the queue and the running send stay. Items of
+   * `left` (the chat that was left) still waiting get no copy when they are sent.
+   */
+  dropCopies(left: string | null = null): void {
+    for (const i of this.queue) if (i.convId === left) i.noCopy = true;
     for (const k of this.kept.values()) wipe(k.item.out.bytes);
     this.kept.clear();
     if (this.run) {
@@ -284,7 +290,7 @@ export class SendQueue {
       const item = this.queue.shift();
       if (!item) return;
       const bytes = item.out.bytes;
-      const copy = bytes.byteLength <= RETRY_COPY_MAX ? bytes.slice(0) : null;
+      const copy = !item.noCopy && bytes.byteLength <= RETRY_COPY_MAX ? bytes.slice(0) : null;
       this.run = { item, copy, messageId: item.retryOf, sent: 0, total: 0 };
       const o = item.out;
       try {

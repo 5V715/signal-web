@@ -1129,7 +1129,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
   function openConversation(id: string): void {
     if (st.current === id) return;
     revokeAll();
-    queue.dropCopies();
+    queue.dropCopies(st.current);
     st.current = id;
     st.msgs.clear();
     st.retrying.clear();

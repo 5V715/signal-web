@@ -338,3 +338,28 @@ test("send_field_predicates_are_shared_with_the_parser", async () => {
   assert.equal(P.isSendCaption(null), true);
   assert.equal(P.isSendCaption(""), false);
 });
+
+test("queued_items_of_a_left_chat_get_no_copy", () => {
+  const made = [];
+  const orig = ArrayBuffer.prototype.slice;
+  const { q, sends } = queue();
+  ArrayBuffer.prototype.slice = function (...args) { const c = orig.apply(this, args); made.push(c); return c; };
+  try {
+    q.enqueue("aci:9", [item({ fileName: "run" })]); // running, copy made
+    q.enqueue("aci:1", [item({ fileName: "left" })]);
+    q.enqueue("aci:2", [item({ fileName: "other" })]);
+    assert.equal(made.length, 1);
+    q.dropCopies("aci:1");
+    q.onStarted("aci:9", "me.0");
+    q.onDone("aci:9");
+    assert.equal(sends().at(-1).a.fileName, "left");
+    assert.equal(made.length, 1, "no slice for an item of the chat that was left");
+    q.onStarted("aci:1", "me.1");
+    q.onFailed("aci:1", "network");
+    assert.equal(q.canRetry("aci:1", "me.1"), false, "so no Retry: attach again");
+    assert.equal(sends().at(-1).a.fileName, "other");
+    assert.equal(made.length, 2, "items of other chats still get their copy");
+  } finally {
+    ArrayBuffer.prototype.slice = orig;
+  }
+});
