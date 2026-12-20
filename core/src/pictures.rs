@@ -77,6 +77,24 @@
 //! profile fetch or the CDN unreachable, 429) store nothing: the next view
 //! queues the id again, still rate-limited.
 //!
+//! # Profile names
+//!
+//! The same anonymous profile fetch carries the contact's encrypted
+//! `name` ([`crate::profile::decrypt_profile_name`]); it is saved in the
+//! same step as the picture, under the same locks and checks, into the
+//! contact record's `profile_given` / `profile_family`:
+//! - a 200 answer without a `name` clears both (the contact removed it);
+//! - a name that decrypts sets both (bounded, [`crate::names::bound`]);
+//! - a 401/403/404, a network error, or a `name` that is malformed or does
+//!   not decrypt leaves them as they are.
+//!
+//! The record is written only when they change, and then
+//! [`Event::ConversationUpdated`] goes out for the contact's 1:1
+//! conversation, if one exists (a group's title does not depend on its
+//! members' names). A transient download failure after a 200 answer still
+//! saves the name; the picture stores nothing and is retried. The name
+//! follows the picture's freshness (its record's 24 h and source tag).
+//!
 //! Queue and limiter live in memory only ([`Pictures`]); teardown resets
 //! both and the session check drops results still in flight.
 //!
@@ -92,8 +110,13 @@ use crate::groups::state::decrypt_group_avatar;
 use crate::model::{
     Event, Layout, V1, encode_tagged, exact, record_err, record_layout, unknown_version,
 };
-use crate::profile::{MAX_PICTURE_BYTES, ProfileAnswer, decrypt_profile_avatar, picture_kind};
-use crate::receive::{Receiver, absent_if_undecodable, get_contact, get_group};
+use crate::profile::{
+    MAX_PICTURE_BYTES, NameField, ProfileAnswer, decrypt_profile_avatar, decrypt_profile_name,
+    picture_kind,
+};
+use crate::receive::{
+    Receiver, absent_if_undecodable, get_contact, get_conversation, get_group, put_contact, titled,
+};
 use crate::store::{EncryptedStore, KvBackend};
 use async_trait::async_trait;
 use futures::future::select;
@@ -847,6 +870,52 @@ pub(crate) trait PictureNet {
 /// `Some(None)` = a "none", `Some(Some(bytes))` = a picture.
 type Fetched = Option<Option<Zeroizing<Vec<u8>>>>;
 
+/// What a profile fetch says about the contact's profile name. `Debug`
+/// shows only the kind.
+enum NameUpdate {
+    /// No answer, a 401/403/404, or a `name` that is malformed or does not
+    /// decrypt: the stored name stays.
+    Keep,
+    /// A 200 answer without a `name`: the contact removed it.
+    Clear,
+    /// The decrypted, bounded given and family name.
+    Set(Zeroizing<String>, Option<Zeroizing<String>>),
+}
+
+impl fmt::Debug for NameUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Keep => "NameUpdate::Keep",
+            Self::Clear => "NameUpdate::Clear",
+            Self::Set(..) => "NameUpdate::Set(<redacted>)",
+        })
+    }
+}
+
+impl NameUpdate {
+    /// The update a 200 answer's `name` field asks for, under `key`.
+    fn of(name: &NameField, key: &[u8; 32]) -> Self {
+        match name {
+            NameField::Absent => Self::Clear,
+            NameField::Invalid => Self::Keep,
+            NameField::Cipher(blob) => match decrypt_profile_name(blob, key) {
+                Ok((given, family)) => Self::Set(Zeroizing::new(given), family.map(Zeroizing::new)),
+                Err(_) => Self::Keep,
+            },
+        }
+    }
+
+    /// The stored `(profile_given, profile_family)` this update leads to,
+    /// or `None` to leave them.
+    fn target(&self) -> Option<(Option<String>, Option<String>)> {
+        match self {
+            Self::Keep => None,
+            Self::Clear => Some((None, None)),
+            Self::Set(g, f) => Some((Some((**g).clone()), f.as_ref().map(|f| (**f).clone()))),
+        }
+    }
+}
+
 /// The queue's task (module docs, "Fetching"). [`Self::run`] never ends:
 /// the caller races it against the end of the connection or session.
 pub(crate) struct Worker<'a, B: KvBackend + Clone, C: Clock> {
@@ -891,10 +960,11 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
                 continue; // the view changed during the reads
             }
             self.state.limiter.borrow_mut().take(self.clock.now_ms());
-            let Some(found) = self.fetch(&source).await else {
-                continue;
-            };
-            self.save(&id, &source.tag(), found, now_secs).await;
+            let (found, name) = self.fetch(&source).await;
+            if found.is_none() && matches!(name, NameUpdate::Keep) {
+                continue; // transient: nothing to store
+            }
+            self.save(&id, &source.tag(), found, name, now_secs).await;
         }
     }
 
@@ -907,33 +977,43 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
         Ok(needs_fetch(record.as_ref(), &source, Some(now_secs)).then_some(source))
     }
 
-    /// Fetch, download and decrypt (no lock held).
-    async fn fetch(&self, source: &Source) -> Fetched {
-        let plain = match source {
+    /// Fetch, download and decrypt (no lock held): the picture and, for a
+    /// profile, its name. A name comes only from a 200 answer; a transient
+    /// download failure after it still carries the name.
+    async fn fetch(&self, source: &Source) -> (Fetched, NameUpdate) {
+        match source {
             Source::Profile { aci, key } => {
-                let path = match self.net.profile(aci, key).await {
-                    Ok(Some(ProfileAnswer {
-                        avatar: Some(p), ..
-                    })) => p,
-                    Ok(_) => return Some(None),
-                    Err(CoreError::Network(_)) => return None,
-                    Err(_) => return Some(None),
+                let answer = match self.net.profile(aci, key).await {
+                    Ok(Some(a)) => a,
+                    Ok(None) => return (Some(None), NameUpdate::Keep),
+                    Err(CoreError::Network(_)) => return (None, NameUpdate::Keep),
+                    Err(_) => return (Some(None), NameUpdate::Keep),
                 };
-                let Some(blob) = self.download(&path).await? else {
-                    return Some(None);
+                let ProfileAnswer { avatar, name } = answer;
+                let name = NameUpdate::of(&name, key);
+                let Some(path) = avatar else {
+                    return (Some(None), name);
                 };
-                decrypt_profile_avatar(&blob, key).ok()
+                let plain = match self.download(&path).await {
+                    None => return (None, name),
+                    Some(None) => return (Some(None), name),
+                    Some(Some(blob)) => decrypt_profile_avatar(&blob, key).ok(),
+                };
+                (Some(plain.filter(|p| is_picture(p))), name)
             }
             Source::Group { path, master_key } => {
-                let Some(blob) = self.download(path).await? else {
-                    return Some(None);
-                };
-                let secret =
-                    GroupSecretParams::derive_from_master_key(GroupMasterKey::new(**master_key));
-                decrypt_group_avatar(&blob, &secret)
+                (self.fetch_group(path, master_key).await, NameUpdate::Keep)
             }
+        }
+    }
+
+    /// Download and decrypt a group picture (no lock held).
+    async fn fetch_group(&self, path: &str, master_key: &[u8; 32]) -> Fetched {
+        let Some(blob) = self.download(path).await? else {
+            return Some(None);
         };
-        Some(plain.filter(|p| is_picture(p)))
+        let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master_key));
+        Some(decrypt_group_avatar(&blob, &secret).filter(|p| is_picture(p)))
     }
 
     /// The blob at `path`, in [`Fetched`]'s terms.
@@ -946,15 +1026,18 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
         }
     }
 
-    /// Store `found` for `id` if the session is alive and the source still
-    /// has `tag` (module docs for the locks); emit if what is served
-    /// changed. `fallback_secs`: server time when the fetch started, used
-    /// if no fresh time is known now.
+    /// Store `found` (if not transient) and `name` for `id` if the session
+    /// is alive and the source still has `tag` (module docs for the
+    /// locks); emit `PictureUpdated` if what is served changed and
+    /// `ConversationUpdated` (the contact's 1:1 chat, if any) if the
+    /// stored profile name did. `fallback_secs`: server time when the
+    /// fetch started, used if no fresh time is known now.
     async fn save(
         &self,
         id: &str,
         tag: &Tag,
-        found: Option<Zeroizing<Vec<u8>>>,
+        found: Fetched,
+        name: NameUpdate,
         fallback_secs: u64,
     ) {
         let now_secs = self
@@ -962,7 +1045,7 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
             .fresh_now_ms(self.clock.now_ms())
             .map_or(fallback_secs, |t| t / 1000);
         let _aci = self.receiver.aci_lock().lock().await;
-        let changed = {
+        let (changed, named) = 'saved: {
             let _p = self.receiver.persist_lock().lock().await;
             if !(self.alive)() || self.receiver.is_wiped() {
                 return;
@@ -971,6 +1054,13 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
                 Ok(Some(s)) if s.tag() == *tag => {}
                 _ => return,
             }
+            let named = match self.save_name(id, &name).await {
+                Ok(n) => n,
+                Err(_) => return,
+            };
+            let Some(found) = found else {
+                break 'saved (false, named);
+            };
             // Whatever tag the old record had: a picture stored under an
             // old key may still be on screen (I2), so its removal is a
             // change too, as is a new value of what is served.
@@ -997,18 +1087,64 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
                 return;
             }
             let after = record.bytes.as_deref().map(Vec::as_slice);
-            before_served.as_deref().map(Vec::as_slice) != after
-                || before_stored.as_deref().map(Vec::as_slice) != after
+            let changed = before_served.as_deref().map(Vec::as_slice) != after
+                || before_stored.as_deref().map(Vec::as_slice) != after;
+            (changed, named)
         };
         if self.receiver.commit().await.is_err() {
             return;
         }
         drop(_aci);
+        if named {
+            self.report_name(id).await;
+        }
         if changed && (self.alive)() {
             (self.emit)(&Event::PictureUpdated {
                 conv_id: id.to_owned(),
             });
         }
+    }
+
+    /// Write `name` into the contact record of `id` if it changes
+    /// `profile_given` / `profile_family` (buffered; the caller holds the
+    /// ACI and persist locks and commits); whether it did. No record (it
+    /// went meanwhile): nothing.
+    async fn save_name(&self, id: &str, name: &NameUpdate) -> Result<bool, CoreError> {
+        let Some((given, family)) = name.target() else {
+            return Ok(false);
+        };
+        let Some(mut c) = get_contact(self.store, id).await? else {
+            return Ok(false);
+        };
+        if c.profile_given == given && c.profile_family == family {
+            return Ok(false);
+        }
+        c.profile_given = given;
+        c.profile_family = family;
+        put_contact(self.store, id, &c).await?;
+        Ok(true)
+    }
+
+    /// Emit `ConversationUpdated` for the 1:1 conversation of `id`, if one
+    /// exists, titled from the committed name. Read and emitted under the
+    /// persist lock (taken after the commit, never across it), so another
+    /// update of the conversation lands before the read or after the
+    /// emit. A record that cannot be read: no event (never a fallback
+    /// title). Group titles do not depend on member names, so no group is
+    /// reported.
+    async fn report_name(&self, id: &str) {
+        let _p = self.receiver.persist_lock().lock().await;
+        if !(self.alive)() || self.receiver.is_wiped() {
+            return;
+        }
+        let conversation = match get_conversation(self.store, id).await {
+            Ok(Some(c)) => match titled(self.store, c).await {
+                Ok(c) => c,
+                Err(_) => return,
+            },
+            _ => return,
+        };
+        (self.emit)(&Event::ConversationUpdated { conversation });
     }
 }
 

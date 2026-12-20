@@ -68,13 +68,6 @@ pub(crate) enum NameField {
     Invalid,
     /// The decoded ciphertext (at most [`MAX_NAME_BLOB`] bytes), still
     /// encrypted ([`decrypt_profile_name`]).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the picture worker's name saving (Task 2)"
-        )
-    )]
     Cipher(Zeroizing<Vec<u8>>),
 }
 
@@ -179,13 +172,6 @@ fn decode_name(s: &str) -> NameField {
 /// A blob under 29 or over [`MAX_NAME_BLOB`] bytes, a failed tag check,
 /// invalid UTF-8 and an empty given name (also once bounded, or blank after `trim`) are one fixed
 /// `Protocol` error.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the picture worker's name saving (Task 2)"
-    )
-)]
 pub(crate) fn decrypt_profile_name(
     blob: &[u8],
     profile_key: &[u8; 32],
