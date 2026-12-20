@@ -63,6 +63,9 @@ pub(crate) struct ProfileAnswer {
 pub(crate) enum NameField {
     /// Missing or null: the contact has no profile name.
     Absent,
+    /// Present but not a base64 string, or over [`MAX_NAME_BLOB`] bytes
+    /// decoded: no usable name, but the rest of the answer stands.
+    Invalid,
     /// The decoded ciphertext (at most [`MAX_NAME_BLOB`] bytes), still
     /// encrypted ([`decrypt_profile_name`]).
     #[cfg_attr(
@@ -83,6 +86,7 @@ impl std::fmt::Debug for ProfileAnswer {
                 "name",
                 &match self.name {
                     NameField::Absent => "absent",
+                    NameField::Invalid => "invalid",
                     NameField::Cipher(_) => "<redacted>",
                 },
             )
@@ -99,8 +103,8 @@ impl std::fmt::Debug for ProfileAnswer {
 /// answers 404 to an unauthenticated request) and 404 are `Ok(None)`:
 /// never retried authenticated. 429 and every other status are a fixed
 /// `Network` error; a 200 body over 64 KiB or one that does not parse is
-/// a fixed `Protocol` error, and so is a `name` that is present but not a
-/// base64 string or that decodes to over [`MAX_NAME_BLOB`] bytes.
+/// a fixed `Protocol` error, and so is a non-string `avatar`. A bad `name` is
+/// [`NameField::Invalid`], not an error: the avatar stays usable.
 ///
 /// The 64 KiB cap bounds the parse only: the answer has already been
 /// received whole by then. The receive itself is bounded by the chat
@@ -146,24 +150,23 @@ pub(crate) async fn fetch_profile(
     };
     let name = match obj.remove("name") {
         None | Some(serde_json::Value::Null) => NameField::Absent,
-        Some(serde_json::Value::String(s)) => {
-            let s = Zeroizing::new(s);
-            // Over the cap even before decoding (4 characters per 3 bytes).
-            if s.len() > MAX_NAME_BLOB.div_ceil(3) * 4 {
-                return Err(bad_profile());
-            }
-            let raw = base64::engine::general_purpose::STANDARD
-                .decode(s.as_bytes())
-                .map_err(|_| bad_profile())?;
-            let raw = Zeroizing::new(raw);
-            if raw.len() > MAX_NAME_BLOB {
-                return Err(bad_profile());
-            }
-            NameField::Cipher(raw)
-        }
-        Some(_) => return Err(bad_profile()),
+        Some(serde_json::Value::String(s)) => decode_name(&Zeroizing::new(s)),
+        Some(_) => NameField::Invalid,
     };
     Ok(Some(ProfileAnswer { avatar, name }))
+}
+
+/// The `name` string as a [`NameField`]: `Invalid` unless it is base64 of
+/// at most [`MAX_NAME_BLOB`] bytes.
+fn decode_name(s: &str) -> NameField {
+    // Over the cap even before decoding (4 characters per 3 bytes).
+    if s.len() > MAX_NAME_BLOB.div_ceil(3) * 4 {
+        return NameField::Invalid;
+    }
+    match base64::engine::general_purpose::STANDARD.decode(s.as_bytes()) {
+        Ok(raw) if raw.len() <= MAX_NAME_BLOB => NameField::Cipher(Zeroizing::new(raw)),
+        _ => NameField::Invalid,
+    }
 }
 
 /// Decrypts a profile name blob: IV(12) ‖ AES-256-GCM ciphertext ‖ tag(16),
@@ -174,7 +177,7 @@ pub(crate) async fn fetch_profile(
 /// family name is `None`.
 ///
 /// A blob under 29 or over [`MAX_NAME_BLOB`] bytes, a failed tag check,
-/// invalid UTF-8 and an empty given name (also once bounded) are one fixed
+/// invalid UTF-8 and an empty given name (also once bounded, or blank after `trim`) are one fixed
 /// `Protocol` error.
 #[cfg_attr(
     not(test),
@@ -208,7 +211,7 @@ pub(crate) fn decrypt_profile_name(
     };
     let given = Zeroizing::new(std::str::from_utf8(given).map_err(|_| bad())?.to_owned());
     let given_b = crate::names::bound(&given);
-    if given_b.is_empty() {
+    if given_b.trim().is_empty() {
         return Err(bad());
     }
     let family_b = crate::names::bound(std::str::from_utf8(family).map_err(|_| bad())?);

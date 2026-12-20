@@ -277,25 +277,31 @@ fn profile_answer_has_name_and_avatar() {
         let a = fetch_answer(&canned(200, body)).unwrap().unwrap();
         assert!(matches!(a.name, NameField::Absent), "{body}");
     }
-    // Not a string, not base64, or empty-but-present garbage: malformed.
-    // (An empty string is a present, empty ciphertext: kept, it fails to
-    // decrypt later, which leaves the stored name unchanged.)
+    // A `name` that is not a string, not base64 or over 1 KiB decoded is
+    // `Invalid`; the answer and its avatar are kept (a bad name must not
+    // drop the picture). No name text is in Debug.
     let long = STANDARD.encode(vec![7u8; 1025]);
-    for body in [
-        r#"{"name":7}"#.to_string(),
-        r#"{"name":true}"#.into(),
-        r#"{"name":["AQID"]}"#.into(),
-        r#"{"name":{}}"#.into(),
-        r#"{"name":"not base64!!"}"#.into(),
-        format!(r#"{{"name":"{long}"}}"#),
+    for name in [
+        "7".to_string(),
+        "true".into(),
+        r#"["AQID"]"#.into(),
+        "{}".into(),
+        r#""not base64!!""#.into(),
+        format!(r#""{long}""#),
     ] {
-        let e = fetch_answer(&canned(200, body.clone())).unwrap_err();
-        let shown = format!("{e} {e:?}");
-        assert!(matches!(e, CoreError::Protocol(_)), "{body}");
-        assert!(
-            !shown.contains("AQID") && !shown.contains("base64"),
-            "{shown}"
+        let body = format!(r#"{{"name":{name},"avatar":"{}"}}"#, profile_path());
+        let a = fetch_answer(&canned(200, body)).unwrap().unwrap();
+        assert!(matches!(a.name, NameField::Invalid), "{name}");
+        assert_eq!(
+            a.avatar.as_deref().map(String::as_str),
+            Some(&*profile_path())
         );
+        let dbg = format!("{a:?}");
+        assert!(dbg.contains("invalid") && !dbg.contains("AQID"), "{dbg}");
+    }
+    // The body itself must still be a JSON object, and `avatar` a string.
+    for body in ["[]", "", r#"{"avatar":7,"name":"AQID"}"#] {
+        assert!(fetch_answer(&canned(200, body)).is_err(), "{body}");
     }
     // Exactly 1 KiB decoded is accepted.
     let ok = STANDARD.encode(vec![7u8; 1024]);
@@ -389,6 +395,9 @@ const NAME_BAD_UTF8: &str =
 /// `"A\x07d\u202ea\x7f\0Lo\x1bve"` (controls, an RTL override)
 const NAME_CTRL_RTL: &str =
     "b0b1b2b3b4b5b6b7b8b9babbd8523e496c63da2047b4f8b9bb38218fce030ebe4ef13ecc5e460757fbe8";
+/// `"   \0Lovelace"` (a blank given name)
+const NAME_BLANK_GIVEN: &str =
+    "b0b1b2b3b4b5b6b7b8b9babbb9757aaba0a2cd3a2b99f4c793d241ea446984fb6d957350798b5724";
 /// `"Ada"` (no NUL separator)
 const NAME_NO_NUL: &str = "b0b1b2b3b4b5b6b7b8b9babbd8313bb3a1ffc945ae2677d47a373fbe595aa7";
 /// `"\u202e\0x"` (the given name is only an override)
@@ -418,13 +427,15 @@ fn decrypt_profile_name_vectors() {
     assert_eq!(d(NAME_ADA_ONLY).unwrap(), ("Ada".to_string(), None));
     assert_eq!(d(NAME_NO_NUL).unwrap(), ("Ada".to_string(), None));
     // Control characters are stripped by `names::bound`; the override is
-    // kept, as for names from the history import.
+    // kept, as for names from the history import (controller ruling: names
+    // are bounded like history-import names, and the renderer's safeText
+    // shows bidi controls as visible labels).
     assert_eq!(
         d(NAME_CTRL_RTL).unwrap(),
         ("Ad\u{202e}a".to_string(), Some("Love".to_string()))
     );
     // An empty given name (also after bounding) and bad UTF-8 are errors.
-    for h in [NAME_EMPTY_GIVEN, NAME_BAD_UTF8] {
+    for h in [NAME_EMPTY_GIVEN, NAME_BLANK_GIVEN, NAME_BAD_UTF8] {
         assert!(d(h).is_err(), "{h}");
     }
     assert_eq!(
