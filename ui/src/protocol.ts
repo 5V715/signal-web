@@ -162,12 +162,14 @@ export type RendererAction =
 /**
  * Pictures to show (renderer -> shell -> worker; the same rules at both hops): 0..MAX_PICTURE_IDS
  * conversation ids of 1..LIMITS.id code units, no duplicates. The open chat first, then the
- * list rows top-down. Each request replaces the last: the shell forwards only known ids and
- * passes on a "picture" only for an id of the latest request, on the chats screen.
+ * list rows top-down. `open`: ids[0] is the open chat (never with no ids); only then does the
+ * core queue an open group's senders. Each request replaces the last: the shell forwards only
+ * known ids and passes on a "picture" only for an id of the latest request, on the chats screen.
  */
 export interface PicturesRequest {
   t: "pictures";
   ids: string[];
+  open: boolean;
 }
 
 /**
@@ -866,7 +868,9 @@ function parseAttachmentBytes(o: Rec): AttachmentBytes | null {
 
 /** The pictures request, strictly (see PicturesRequest); array items as own data properties only. */
 function parsePictures(o: Rec): PicturesRequest | null {
-  if (!exactKeys(o, ["ids"])) return null;
+  if (!exactKeys(o, ["ids", "open"])) return null;
+  const open = bool(o, "open");
+  if (open === null) return null;
   const v = own(o, "ids");
   if (!Array.isArray(v) || v.length > MAX_PICTURE_IDS) return null;
   const ids: string[] = [];
@@ -878,7 +882,8 @@ function parsePictures(o: Rec): PicturesRequest | null {
     seen.add(id);
     ids.push(id);
   }
-  return { t: "pictures", ids };
+  if (open && ids.length === 0) return null;
+  return { t: "pictures", ids, open };
 }
 
 /** The picture update, strictly (see PictureUpdate): `bytes` null or a brand-checked ArrayBuffer. */
