@@ -87,6 +87,11 @@ interface RendererState {
   retrying: Set<string>;
   /** Messages of the open conversation whose not-delivered names are shown. */
   ndOpen: Set<string>;
+  /**
+   * Failed messages of the open conversation with a Remove pending (until "messageRemoved",
+   * or the next "error" where "send", which is how a removal is refused).
+   */
+  removing: Set<string>;
 }
 
 /** Shown in the history panel during these phases: "Stop for now". */
@@ -183,7 +188,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark",
     history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
     media: null, mediaStopping: false, mediaNote: null, mediaStopped: false,
-    retrying: new Set(), ndOpen: new Set(),
+    retrying: new Set(), ndOpen: new Set(), removing: new Set(),
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
@@ -1128,6 +1133,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     st.current = id;
     st.msgs.clear();
     st.retrying.clear();
+    st.removing.clear();
     st.ndOpen.clear();
     const c = st.convs.get(id);
     send({ t: "openConversation", id });
@@ -1387,13 +1393,15 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     return {
       mode,
       error: err === null ? "" : sendErrorText(err),
+      removing: st.removing.has(id),
       retry: () => {
         if (st.current !== convId || !st.msgs.has(id)) return;
         if (queue.retry(convId, id)) refreshMessages(false);
       },
       remove: () => {
         // The copy goes once "messageRemoved" confirms it (a refusal keeps Retry).
-        if (st.current !== convId || !st.msgs.has(id) || queue.pending(convId, id)) return;
+        if (st.current !== convId || !st.msgs.has(id) || queue.pending(convId, id) || st.removing.has(id)) return;
+        st.removing.add(id);
         send({ t: "removeFailedMessage", convId, messageId: id });
       },
     };
@@ -1467,6 +1475,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
     st.convs.clear();
     st.msgs.clear();
     st.retrying.clear();
+    st.removing.clear();
     st.ndOpen.clear();
     st.safety.clear();
     st.current = null;
@@ -1604,6 +1613,7 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         return;
       case "messageRemoved": {
         queue.forget(u.convId, u.messageId);
+        if (u.convId === st.current) st.removing.delete(u.messageId);
         if (u.convId === st.current && st.msgs.delete(u.messageId)) {
           pruneTiles();
           refreshMessages(false);
@@ -1768,6 +1778,11 @@ export function startRenderer(win: RendererWindow, doc: Document): RendererHandl
         if (u.convId === st.current && st.retrying.delete(u.messageId)) refreshMessages(false);
         return;
       case "error":
+        // A removal is refused with an error where "send": the pending ones can be tried again.
+        if (u.where === "send" && st.removing.size > 0) {
+          st.removing.clear();
+          refreshMessages(false);
+        }
         if (u.where === "link") {
           st.linkStatus = "error";
           refreshLink();

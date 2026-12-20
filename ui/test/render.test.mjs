@@ -2440,3 +2440,23 @@ test("refused_item_shows_not_sent_and_the_queue_moves_on", () => {
   assert.equal([...r.document.querySelectorAll(".note.err")].at(-1)?.textContent, "Not sent.");
   assert.deepEqual(r.sent().filter((a) => a.t === "sendAttachment").map((a) => a.fileName), ["ok.pdf"]);
 });
+
+test("remove_double_click_posts_once_until_answered", () => {
+  const r = sendChat();
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+  const removes = () => r.sent().filter((a) => a.t === "removeFailedMessage");
+  r.click(r.btn("Remove"));
+  r.click(r.btn("Remove"));
+  assert.equal(removes().length, 1, "two clicks, one post");
+  assert.equal(r.btn("Remove").disabled, true, "disabled while pending");
+  // A refusal (an error where "send") ends the pending removal: it can be tried again.
+  r.h.apply({ t: "error", where: "send", code: "failed", message: "This message is busy. Try again in a moment." });
+  assert.equal(r.btn("Remove").disabled, false);
+  r.click(r.btn("Remove"));
+  assert.equal(removes().length, 2);
+  r.h.apply({ t: "messageRemoved", convId: "aci:1", messageId: "me.9" });
+  assert.equal(r.btn("Remove"), undefined);
+  // The same id again (re-sent and failed) is not stuck as removing.
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg()] });
+  assert.equal(r.btn("Remove").disabled, false);
+});

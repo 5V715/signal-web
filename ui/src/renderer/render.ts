@@ -163,6 +163,8 @@ export interface FailedSendView {
   mode: "retry" | "waiting" | "again";
   /** Fixed text of the error ("" for none). */
   error: string;
+  /** Remove was pressed and its answer is pending: Remove is disabled. */
+  removing: boolean;
   retry(): void;
   remove(): void;
 }
@@ -185,7 +187,16 @@ function renderFailedSend(v: FailedSendView, doc: Document): HTMLDivElement {
     actions.appendChild(retry);
   }
   // No Remove while a retry of this message waits or runs (the core refuses it too).
-  if (v.mode !== "waiting") actions.appendChild(button("Remove", "secondary small", () => v.remove(), doc));
+  if (v.mode !== "waiting") {
+    const remove = button("Remove", "secondary small", () => {
+      if (remove.disabled) return;
+      remove.disabled = true; // a second click before the re-render posts nothing
+      v.remove();
+    }, doc);
+    remove.disabled = v.removing;
+    if (v.removing) remove.setAttribute("aria-busy", "true");
+    actions.appendChild(remove);
+  }
   box.appendChild(actions);
   return box;
 }
