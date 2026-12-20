@@ -831,6 +831,9 @@ paths under `src/main/java/org/signal/storageservice/`; Android `ProfileApi.kt` 
   24 h. Reason: the server must not learn which account looks up which contact. The only
   picture this loses is the previous key's avatar, which must not be shown under a new
   key anyway.
+- signal-web note: the profile fetch runs on the session's unauthenticated chat, the same
+  socket as sealed sends, whose requests are serialized (`core/src/sealed/unauth.rs`): a
+  send can wait behind one profile request (at most one per second, 30 per 10 minutes).
 
 #### 2.8.5 Avatar host and auth: CONFIRMED (cdn0, no auth)
 
