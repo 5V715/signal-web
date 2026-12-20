@@ -2042,3 +2042,95 @@ fn no_sender_event_after_lock() {
     }
     assert!(saw_gate, "no budget stopped exactly before the event");
 }
+
+// ------------------------------------- which name changes refresh the open group
+
+impl Fixture {
+    /// An open group `gid` whose latest messages are from `senders`, ready to view.
+    fn group_of(&mut self, senders: &[&str]) {
+        for (i, s) in senders.iter().enumerate() {
+            self.group_message(s, 10 + i as u64);
+        }
+        self.group_conversation(9 + senders.len() as u64);
+        // As the view lookup does: the candidates are memoized for the group.
+        assert_eq!(self.senders().len(), senders.len());
+    }
+}
+
+#[test]
+fn name_change_of_a_contact_outside_the_memo_senders_emits_no_event() {
+    let mut f = Fixture::new();
+    let a = f.contact_with_picture(1, &jpeg(1, 100));
+    f.set_name(1, "Bob", "");
+    let b = f.contact(2, Some(profile_key(2)));
+    f.group_of(&[&b]);
+    assert!(!f.state.may_be_sender(&f.gid, &a), "memo lists only b");
+    let gid = f.gid.clone();
+    f.start();
+    f.view(&[&gid, &a], true);
+    assert_eq!(f.names(&a), (some("Bob"), None), "the name was saved");
+    assert!(
+        f.sender_events().is_empty(),
+        "a sends nothing to this group"
+    );
+}
+
+#[test]
+fn name_change_hidden_behind_a_nickname_emits_no_event() {
+    let mut f = Fixture::new();
+    let a = f.contact_with_picture(1, &jpeg(1, 100));
+    let mut c = f
+        .pool
+        .run_until(crate::receive::get_contact(&f.store, &a))
+        .unwrap()
+        .unwrap();
+    c.nickname_given = Some("Nick".to_owned());
+    f.pool.run_until(put_contact(&f.store, &a, &c)).unwrap();
+    f.set_name(1, "Bob", "");
+    f.group_of(&[&a]);
+    let gid = f.gid.clone();
+    f.start();
+    f.view(&[&gid, &a], true);
+    assert_eq!(
+        f.names(&a),
+        (some("Bob"), None),
+        "the profile name was saved"
+    );
+    assert!(f.sender_events().is_empty(), "the shown name stays Nick");
+}
+
+#[test]
+fn real_name_change_of_a_memo_sender_emits_the_event() {
+    let mut f = Fixture::new();
+    let a = f.contact_with_picture(1, &jpeg(1, 100));
+    f.set_name(1, "Bob", "");
+    f.group_of(&[&a]);
+    let gid = f.gid.clone();
+    f.start();
+    f.view(&[&gid, &a], true);
+    assert_eq!(f.sender_events(), vec![gid]);
+}
+
+#[test]
+fn name_saved_after_a_reset_emits_no_sender_event() {
+    // The fetch is in flight when the session's pictures are reset (the
+    // view is gone): its save still commits the name (the source tag is
+    // unchanged), but nothing is open any more, so no event follows.
+    let mut f = Fixture::new();
+    let a = f.contact_with_picture(1, &jpeg(1, 100));
+    f.set_name(1, "Bob", "");
+    f.group_of(&[&a]);
+    let gid = f.gid.clone();
+    f.start();
+    let (tx, rx) = oneshot::channel();
+    *f.net.hold.borrow_mut() = Some(rx);
+    f.view(&[&gid, &a], true);
+    assert_eq!(f.net.downloads.borrow().len(), 1, "fetch in flight");
+    assert!(f.sender_events().is_empty());
+    f.state.reset();
+    tx.send(()).unwrap();
+    f.pool.run_until_stalled();
+    f.tick(1_000);
+    assert_eq!(f.names(&a), (some("Bob"), None), "the name was committed");
+    assert!(f.sender_events().is_empty(), "no open chat after the reset");
+}

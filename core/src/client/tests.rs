@@ -519,6 +519,8 @@ struct TestBackend {
     forbidden_scans: Rc<Cell<usize>>,
     /// Every `get` of this physical key fails (a storage outage).
     fail_get: Rc<RefCell<Option<Vec<u8>>>>,
+    /// Every `get`, by physical key, in order.
+    gets: Rc<RefCell<Vec<Vec<u8>>>>,
     /// Every `flush` (a vault commit) fails while set.
     fail_flush: Rc<Cell<bool>>,
 }
@@ -584,6 +586,7 @@ impl TestBackend {
 impl KvBackend for TestBackend {
     async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
         self.before(k).await;
+        self.gets.borrow_mut().push(k.to_vec());
         if self.fail_get.borrow().as_deref() == Some(k) {
             return Err(CoreError::Storage("injected outage".into()));
         }
@@ -7561,7 +7564,20 @@ fn group_page_carries_sender_names() {
         }
         store.flush().await.unwrap();
     });
+    e.backend.gets.borrow_mut().clear();
     let json = pool.run_until(client.messages(&gid, u64::MAX, 50)).unwrap();
+    // One contact read per distinct sender (Ann sends twice), not per message.
+    for id in [&ann, &bea] {
+        let key = store.physical_key_for_test(crate::receive::NS_CONTACT, id);
+        let reads = e
+            .backend
+            .gets
+            .borrow()
+            .iter()
+            .filter(|k| **k == key)
+            .count();
+        assert_eq!(reads, 1, "one contact read per distinct sender");
+    }
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
     let names: Vec<Option<&str>> = v
         .as_array()

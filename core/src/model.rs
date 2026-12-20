@@ -2086,8 +2086,8 @@ pub enum Event {
         conv_id: String,
         message_id: String,
     },
-    /// A contact's name changed while group `conv_id` is the open chat: its
-    /// messages' sender names are stale and should be reloaded.
+    /// A sender's displayed name changed while group `conv_id` is the open
+    /// chat: its messages' sender names are stale and should be reloaded.
     SenderNamesChanged {
         conv_id: String,
     },

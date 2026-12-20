@@ -421,6 +421,10 @@ impl MemberNames {
     /// The display name of contact `id` ([`names::member_name`]): a record
     /// that cannot be read counts as absent ("Unknown member"), so a lookup
     /// never fails or blocks a view.
+    ///
+    /// A failed read (decode or storage error) is cached as "Unknown member"
+    /// for the rest of this one view build only; the next page or reload
+    /// reads again. This is intentional: no hard error, no cross-page cache.
     async fn name<B: KvBackend + Clone>(&mut self, store: &EncryptedStore<B>, id: &str) -> String {
         if let Some(n) = self.0.get(id) {
             return n.clone();

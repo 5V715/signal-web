@@ -1079,6 +1079,16 @@ impl Pictures {
         }
     }
 
+    /// Whether `id` may be a sender of group `gid`: it is among the memoized
+    /// candidates of `gid`, or there is no memo for `gid` (then yes: the
+    /// refresh is not skipped for want of knowing).
+    fn may_be_sender(&self, gid: &str, id: &str) -> bool {
+        match &*self.senders_memo.borrow() {
+            Some((g, _, all)) if g == gid => all.iter().any(|s| s == id),
+            _ => true,
+        }
+    }
+
     /// Remember `all` for (`gid`, `last_ts`) unless a reset came since
     /// `epoch`.
     fn memo_put(&self, epoch: u64, gid: &str, last_ts: u64, all: Vec<String>) {
@@ -1386,15 +1396,15 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
                 None => false,
             };
             // A failed name write (nothing buffered) leaves the stored name.
-            let named = self.save_name(id, &name).await.unwrap_or(false);
+            let named = self.save_name(id, &name).await.unwrap_or(None);
             (changed, named)
         };
         if self.receiver.commit().await.is_err() {
             return;
         }
         drop(_aci);
-        if named {
-            self.report_name(id).await;
+        if let Some(shown_changed) = named {
+            self.report_name(id, shown_changed).await;
         }
         // Only a picture the renderer shows is reported; an open group's
         // senders are stored silently. A lookup that began during the
@@ -1445,26 +1455,31 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
 
     /// Write `name` into the contact record of `id` if it changes
     /// `profile_given` / `profile_family` (buffered; the caller holds the
-    /// ACI and persist locks and commits); whether it did. No record (it
-    /// went meanwhile): nothing.
-    async fn save_name(&self, id: &str, name: &NameUpdate) -> Result<bool, CoreError> {
+    /// ACI and persist locks and commits). `Some(shown)` if it did, with
+    /// whether the member's displayed name ([`names::member_name`]) differs
+    /// before and after (a nickname or system name can hide the profile
+    /// name); `None` if nothing was written. No record (it went
+    /// meanwhile): nothing.
+    async fn save_name(&self, id: &str, name: &NameUpdate) -> Result<Option<bool>, CoreError> {
         let Some((given, family)) = name.target() else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(mut c) = get_contact(self.store, id).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         if c.profile_given.as_deref() == given && c.profile_family.as_deref() == family {
-            return Ok(false);
+            return Ok(None);
         }
         if !(self.alive)() {
-            return Ok(false);
+            return Ok(None);
         }
+        let before = crate::names::member_name(Some(&c));
         // Plain copies only here, as every contact record holds its names.
         c.profile_given = given.map(str::to_owned);
         c.profile_family = family.map(str::to_owned);
+        let shown = crate::names::member_name(Some(&c)) != before;
         put_contact(self.store, id, &c).await?;
-        Ok(true)
+        Ok(Some(shown))
     }
 
     /// Report a committed name change of `id`, under the persist lock
@@ -1473,9 +1488,11 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
     /// the 1:1 conversation of `id`, if one exists, titled from the
     /// committed name (a record that cannot be read: no event, never a
     /// fallback title; group titles do not depend on member names). Then,
-    /// if the open chat is a group, `SenderNamesChanged` for it, whether or
-    /// not `id` has a 1:1 chat: its messages' sender names may be stale.
-    async fn report_name(&self, id: &str) {
+    /// if the open chat is a group, the displayed name of `id` changed
+    /// (`shown_changed`) and `id` may be a sender there
+    /// ([`Pictures::may_be_sender`]), `SenderNamesChanged` for it, whether
+    /// or not `id` has a 1:1 chat.
+    async fn report_name(&self, id: &str, shown_changed: bool) {
         let _p = self.receiver.persist_lock().lock().await;
         if !(self.alive)() || self.receiver.is_wiped() {
             return;
@@ -1487,7 +1504,10 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
         if let Some(conversation) = conversation {
             (self.emit)(&Event::ConversationUpdated { conversation });
         }
-        if let Some(gid) = self.state.open_group() {
+        if shown_changed
+            && let Some(gid) = self.state.open_group()
+            && self.state.may_be_sender(&gid, id)
+        {
             (self.emit)(&Event::SenderNamesChanged { conv_id: gid });
         }
     }
