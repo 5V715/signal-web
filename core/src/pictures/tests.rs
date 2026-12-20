@@ -1301,3 +1301,40 @@ fn new_key_with_the_same_picture_reports_the_change() {
     assert_eq!(f.get_one(&a), Some(jpeg(1, 100)));
     assert_eq!(f.updated(), vec![a.clone(), a.clone()]);
 }
+
+#[test]
+fn failed_record_write_removes_the_replaced_record() {
+    // A record write that fails after the index was written: the record it
+    // was replacing is deleted (never an old picture under a new index
+    // entry), and every stored record stays indexed.
+    block_on(async {
+        let backend = FailPut::default();
+        let store = EncryptedStore::create_with(backend.clone(), "pw", TEST_PARAMS)
+            .await
+            .unwrap();
+        let rec = |n: u8| PictureRecord {
+            source_tag: [n; 16],
+            fetched_at_secs: 1_000,
+            bytes: Some(Zeroizing::new(jpeg(n, 500))),
+        };
+        store_record(&store, "a", &rec(1), 1_000).await.unwrap();
+        store_record(&store, "b", &rec(2), 1_000).await.unwrap();
+        *backend.key.borrow_mut() = Some(store.physical_key_for_test(NS_PICTURE, "a"));
+        assert!(store_record(&store, "a", &rec(3), 1_000).await.is_err());
+        *backend.key.borrow_mut() = None;
+        assert!(
+            read_record(&store, "a").await.unwrap().is_none(),
+            "the old one went"
+        );
+        assert_eq!(
+            read_record(&store, "b").await.unwrap().unwrap().source_tag,
+            [2; 16]
+        );
+        let idx = load_index(&store).await.unwrap();
+        let stored = store.list_with(NS_PICTURE, |v| Ok(v.len())).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        for (id, _) in &stored {
+            assert!(idx.entries.iter().any(|e| &e.id == id), "unindexed record");
+        }
+    });
+}

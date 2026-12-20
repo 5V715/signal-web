@@ -1832,3 +1832,14 @@ test("an_empty_pictures_request_is_forwarded_so_the_core_view_clears", async () 
   assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: [] }, "no known id: an empty view");
   assert.equal(w.sent.length, 3);
 });
+
+test("stop_forgets_the_session_and_its_pending_pictures", async () => {
+  // Another tab took over during a pictures window: the pending request never goes, and the
+  // stopped shell holds no ids of the session.
+  const { env, w, r } = await chatsWith();
+  r.act({ t: "pictures", ids: ["a"] });
+  r.act({ t: "pictures", ids: ["b"] });
+  env.lostCb();
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  assert.deepEqual(w.sent.filter((c) => c.t === "pictures"), [{ t: "pictures", ids: ["a"] }]);
+});

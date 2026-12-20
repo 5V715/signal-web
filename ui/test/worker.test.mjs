@@ -1593,7 +1593,8 @@ test("a_stale_picture_answer_never_overtakes_a_newer_one", async () => {
     "the older answer for aci:1 is dropped; aci:2 (not asked again) still crosses");
   assert.ok(stale.every((x) => x === 0), "the stale copy is zero-filled");
 
-  // The older answer resolving first still posts, and the newer one follows.
+  // The older answer resolving first is dropped too (a newer call holds the id by then);
+  // only the newer one posts.
   pending.length = 0;
   const q = h({ t: "pictures", ids: ["aci:1"] });
   core.emit({ type: "pictureUpdated", convId: "aci:1" });

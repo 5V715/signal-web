@@ -273,6 +273,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     }
     stopped = true;
     retire();
+    // Nothing of the session stays in the stopped shell (ids, pending pictures, timers).
+    forgetSession();
     themeToDefault();
     const w = worker;
     if (w) {
