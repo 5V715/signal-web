@@ -1771,3 +1771,47 @@ test("picture_after_the_shell_stopped_is_wiped", async () => {
   assert.ok(!r.got.some((u) => u.t === "picture"));
   assert.ok(zeroed(e.bytes));
 });
+
+test("pictures_requests_are_coalesced_to_one_per_window", async () => {
+  const { w, r } = await chatsWith("a", "b", "c", "d");
+  for (let i = 0; i < 10; i++) r.act({ t: "pictures", ids: i % 2 ? ["a", "b"] : ["c"] });
+  r.act({ t: "pictures", ids: ["d", "zz", "b"] });
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["c"] }], "the first goes at once");
+  // The set takes effect at once, before the pending request is sent.
+  const e = picture("d");
+  w.emit(e);
+  assert.equal(r.got.at(-1).bytes, e.bytes);
+  const old = picture("c");
+  w.emit(old);
+  assert.ok(zeroed(old.bytes), "no longer asked for");
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  assert.deepEqual(w.sent, [{ t: "pictures", ids: ["c"] }, { t: "pictures", ids: ["d", "b"] }],
+    "the latest set, once, when the window closes");
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  assert.equal(w.sent.length, 2, "nothing more");
+  // After a quiet window the next request goes at once again.
+  r.act({ t: "pictures", ids: ["a"] });
+  assert.deepEqual(w.sent.at(-1), { t: "pictures", ids: ["a"] });
+});
+
+test("a_lock_during_the_pictures_window_sends_nothing", async () => {
+  const { w, r } = await chatsWith();
+  r.act({ t: "pictures", ids: ["a"] });
+  r.act({ t: "pictures", ids: ["b"] });
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  assert.deepEqual(w.sent.filter((c) => c.t === "pictures"), [{ t: "pictures", ids: ["a"] }]);
+});
+
+test("unlink_and_reset_forget_the_requested_pictures", async () => {
+  for (const ev of [{ t: "unlinked" }, { t: "reset", ok: true }, { t: "reset", ok: false }]) {
+    const { w, r } = await chatsWith();
+    r.act({ t: "pictures", ids: ["a"] });
+    w.emit(ev);
+    const e = picture("a");
+    w.emit(e);
+    assert.ok(!r.got.some((u) => u.t === "picture"), ev.t);
+    assert.ok(zeroed(e.bytes), ev.t);
+  }
+});

@@ -70,6 +70,12 @@ export function confirmableUrl(raw: string): URL | null {
   return u.protocol === "https:" || u.protocol === "http:" ? u : null;
 }
 
+/**
+ * At most one "pictures" request per this many ms reaches the worker (trailing coalesce: the
+ * latest request inside a window is sent when it closes).
+ */
+export const PICTURES_INTERVAL_MS = 250;
+
 /** Attachment opens (views plus saves) the shell lets be in flight at once. */
 export const MAX_ATTACHMENTS_IN_FLIGHT = 4;
 /** How long a save's blob URL lives after the click (Firefox and Safari need a moment). */
@@ -169,6 +175,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // The renderer's latest "pictures" request, filtered to known ids: a "picture" is passed
   // on only for these (on the chats screen); anything else is zero-filled and dropped.
   let pictureIds = new Set<string>();
+  // The pictures window: open while `picturesTimer` runs; the latest request inside it
+  // (filtered) waits in `picturesPending` until it closes.
+  let picturesTimer: ReturnType<typeof setTimeout> | null = null;
+  let picturesPending: string[] | null = null;
   // Bytes waiting in the save dialog for the user's click (dropped with the dialog).
   let saveOffer: ArrayBuffer | null = null;
   const attKey = (msgId: string, index: number): string => JSON.stringify([msgId, index]);
@@ -191,6 +201,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     stopPending = false;
     sendingConv = null;
     pictureIds = new Set();
+    picturesPending = null;
+    if (picturesTimer !== null) clearTimeout(picturesTimer);
+    picturesTimer = null;
   };
   const now = env.now ?? (() => Date.now());
   let tokens = SEND_BURST;
@@ -673,8 +686,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // Each request replaces the last; only known ids reach the worker.
         if (screen !== "chats") return;
         const ids = a.ids.filter((id) => known.has(id));
-        pictureIds = new Set(ids);
-        if (ids.length > 0) toWorker({ t: "pictures", ids });
+        pictureIds = new Set(ids); // in effect at once, for the pictures passed on
+        if (picturesTimer !== null) picturesPending = ids;
+        else sendPictures(ids);
         return;
       }
       case "removeFailedMessage":
@@ -735,6 +749,21 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     sendingConv = a.convId;
+  }
+
+  /**
+   * Send a pictures request (none for no ids) and open a window: until it closes, requests
+   * only replace `picturesPending`, which is sent then (opening the next window).
+   */
+  function sendPictures(ids: string[]): void {
+    if (ids.length === 0 || screen !== "chats") return;
+    toWorker({ t: "pictures", ids });
+    picturesTimer = setTimeout(() => {
+      picturesTimer = null;
+      const next = picturesPending;
+      picturesPending = null;
+      if (next) sendPictures(next);
+    }, PICTURES_INTERVAL_MS);
   }
 
   /** Data from a retired renderer: only a file it sent is touched (zero-filled). */
