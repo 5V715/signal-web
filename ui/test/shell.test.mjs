@@ -1648,3 +1648,15 @@ test("stop_never_detaches_a_retiring_frame", async () => {
     assert.equal(r.destroyed, true, how);
   }
 });
+
+test("retire_hides_the_frame_even_when_the_wipe_post_throws", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  env.workers[0].emit({ t: "state", state: "chats" });
+  const [r] = env.renderers;
+  r.post = () => { throw new Error("port closed"); };
+  env.lostCb();
+  assert.equal(r.hidden, true);
+  await sleep(0);
+  assert.equal(r.destroyed, true);
+});

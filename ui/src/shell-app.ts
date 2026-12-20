@@ -458,9 +458,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (!old) return;
     try {
       old.post({ t: "wipe" });
-      old.hide();
     } catch {
       // Gone already: nothing left to wipe.
+    }
+    try {
+      old.hide(); // hidden even when the post failed
+    } catch {
+      // Gone already.
     }
     retiring.add(old);
     setTimeout(() => {
