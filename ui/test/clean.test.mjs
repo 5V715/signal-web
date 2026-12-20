@@ -429,3 +429,20 @@ test("cleanPhoto: a detached input does not escape as an exception", async () =>
   // A zero-length input is fine too.
   await assert.doesNotReject(C.cleanPhoto(new ArrayBuffer(0), false, "standard", codec));
 });
+
+test("hasMetadata: APP3, APP11 (JUMBF/C2PA), APP12 and APP15 are flagged", () => {
+  for (const m of [0xe3, 0xeb, 0xec, 0xef]) {
+    assert.equal(C.hasMetadata(jpeg(jseg(m, ascii("data")))), true, m.toString(16));
+  }
+  // APP0, APP2 and APP14 are still allowed.
+  for (const m of [0xe0, 0xe2, 0xee]) {
+    assert.equal(C.hasMetadata(jpeg(jseg(m, ascii("data")))), false, m.toString(16));
+  }
+});
+
+test("classify: an ftyp box declaring fewer than 16 bytes is a file", () => {
+  const small = new Uint8Array([...be32(8), ...ascii("ftyp"), ...ascii("heic"), 0, 0, 0, 0]);
+  assert.deepEqual(C.classify(small), { kind: "file" });
+  const twelve = new Uint8Array([...be32(12), ...ascii("ftyp"), ...ascii("heic"), 0, 0, 0, 0]);
+  assert.deepEqual(C.classify(twelve), { kind: "file" });
+});

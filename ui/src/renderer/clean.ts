@@ -76,6 +76,8 @@ function classifyFtyp(b: Uint8Array): Kind {
   const size = be32(b, 0);
   let hdr = 8;
   let end = b.length;
+  // A box too small to hold brand + version (2..15) is not a real ftyp.
+  if (size !== 0 && size !== 1 && size < 16) return FILE;
   if (size === 1) {
     hdr = 16;
     if (b.length < 16) return FILE;
@@ -94,6 +96,9 @@ function classifyFtyp(b: Uint8Array): Kind {
 
 /** Magic bytes only; `head` is at most the first 64 KiB. */
 export function classify(head: Uint8Array): Kind {
+  // Only the first 64 KiB is looked at. An APNG whose acTL sits beyond that is
+  // classified as a photo and flattened to its first frame: safe, because it
+  // is cleaned, but the animation is lost.
   head = head.subarray(0, 65536);
   if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
     return { kind: "photo", alpha: false };
@@ -133,7 +138,9 @@ function jpegHasMetadata(b: Uint8Array): boolean {
     const len = (b[at + 2]! << 8) | b[at + 3]!;
     if (len < 2 || at + 2 + len > b.length) return true;
     // APP1 (Exif, XMP, Extended XMP), APP13 (Photoshop/IPTC) and COM are denied.
-    if (marker === 0xe1 || marker === 0xed || marker === 0xfe) return true;
+    // Every other APPn (APP3, APP11 JUMBF/C2PA, APP12, APP15, ...) is denied too:
+    // only APP0 (JFIF), APP2 (ICC) and APP14 (Adobe colour) are allowed.
+    if (marker === 0xfe || (marker >= 0xe0 && marker <= 0xef && marker !== 0xe0 && marker !== 0xe2 && marker !== 0xee)) return true;
     at += 2 + len;
     if (marker === 0xda) {
       // Entropy-coded data: skip to the next real marker.
