@@ -294,7 +294,8 @@ impl JsClient {
 
     /// Resend group message `messageId` of `convId` to the members it did
     /// not reach; resolves and rejects like `sendText` (`nothing to retry`
-    /// when there is nothing left to resend).
+    /// when there is nothing left to resend; `retry in progress` while
+    /// another retry of the message, or its `removeFailedMessage`, runs).
     #[wasm_bindgen(js_name = retryGroupSend)]
     pub fn retry_group_send(&self, conv_id: String, message_id: String) -> Promise {
         let core = self.core.clone();
@@ -419,7 +420,8 @@ impl JsClient {
     /// hangs off it; "messageRemoved" then "conversationUpdated" follow.
     /// No network. Rejects with an `Error` whose message is exactly one of
     /// `not removable` (missing, incoming or not failed), `upload in
-    /// progress` (an upload of `convId` runs), `locked` or `remove failed`.
+    /// progress` (an upload of `convId` runs, or a retry of that message
+    /// runs), `locked` or `remove failed`.
     #[wasm_bindgen(js_name = removeFailedMessage)]
     pub fn remove_failed_message(&self, conv_id: String, message_id: String) -> Promise {
         let core = self.core.clone();

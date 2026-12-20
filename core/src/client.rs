@@ -631,7 +631,9 @@ pub fn send_error_code(e: &CoreError) -> Option<&'static str> {
 }
 
 /// [`Client::send_attachment_json`] refused: another upload of the same
-/// conversation is still running.
+/// conversation is still running. [`Client::remove_failed_message`]
+/// refused: an upload of that conversation runs, or a retry of that
+/// message runs.
 pub const ERR_UPLOAD_IN_PROGRESS: &str = "upload in progress";
 
 /// [`Client::remove_failed_message`] refused: no such message in that

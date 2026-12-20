@@ -93,7 +93,8 @@ export class Client {
   sendText(convId: string, text: string): Promise<string>;
   /**
    * Resend group message `messageId` of `convId` to the members it did not reach. Resolves
-   * and rejects like sendText ("nothing to retry" when nothing is left to resend).
+   * and rejects like sendText ("nothing to retry" when nothing is left to resend; "retry in
+   * progress" while another retry of the message, or its removeFailedMessage, runs).
    */
   retryGroupSend(convId: string, messageId: string): Promise<string>;
   /**
@@ -129,7 +130,8 @@ export class Client {
    * Remove the outgoing failed message `messageId` of `convId` and what hangs off it;
    * "messageRemoved" then "conversationUpdated" follow. No network. Rejects with an Error
    * whose message is exactly one of "not removable" (missing, incoming or not failed) |
-   * "upload in progress" (an upload of `convId` runs) | "locked" | "remove failed".
+   * "upload in progress" (an upload of `convId` runs, or a retry of that message runs) |
+   * "locked" | "remove failed".
    */
   removeFailedMessage(convId: string, messageId: string): Promise<void>;
   /**
