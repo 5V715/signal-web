@@ -1397,3 +1397,31 @@ test("remove_failed_message_is_forwarded_only_for_a_shown_message", async () => 
   env.renderers.at(-1).act({ t: "removeFailedMessage", convId: "c", messageId: "m2" });
   assert.deepEqual(w.sent, []);
 });
+
+test("send_after_the_shell_stopped_is_wiped_and_not_forwarded", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  env.lostCb(); // another tab took the lock: stopped
+  const n = w.sent.length; // the stop's lock
+  const a = sendAct();
+  r.act(a);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0), "wiped");
+  assert.equal(w.sent.length, n, "nothing posted to the worker");
+  assert.ok(!w.sent.some((c) => c.t === "sendAttachment"));
+});
+
+test("send_whose_transfer_throws_is_wiped", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  w.post = (c, transfer) => {
+    if (transfer) throw new Error("DataCloneError");
+    w.sent.push(c);
+  };
+  const a = sendAct();
+  r.act(a);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0), "wiped");
+  assert.deepEqual(w.sent, []);
+  // Not taken as in flight: the next send is forwarded once posting works.
+  w.post = (c, transfer) => { w.sent.push(c); w.transfers.push(transfer); };
+  const b = sendAct();
+  r.act(b);
+  assert.equal(w.sent.at(-1)?.bytes, b.bytes);
+});
