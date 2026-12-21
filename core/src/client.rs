@@ -1701,6 +1701,10 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     /// The vault session (see [`Client::pair`]); `None` for clients not paired
     /// with a vault, and once [`Client::lock`] or the last handle released it.
     pair: RefCell<Option<VaultSession>>,
+    /// Set when this session ended uncommitted (N1, [`Inner::end_uncommitted`]):
+    /// the vault session's `Closed` is then reported as a failed commit's
+    /// (shared with the `on_state` hook of [`Client::pair`]).
+    ended_uncommitted: Rc<Cell<bool>>,
     /// Decrypted attachments (see [`Client::open_attachment`]).
     open_cache: RefCell<OpenCache>,
     /// Downloads in flight by cache key, shared by concurrent opens.
@@ -1791,6 +1795,45 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         if let Some(s) = stop {
             s.fire();
         }
+    }
+
+    /// N1: a change of session `s` was written halfway with no way to take
+    /// it back. No later commit may make part of it durable (every commit,
+    /// so every send's write-ahead commit, is refused, and
+    /// [`Client::session`] refuses), and the session ends as after a
+    /// failed vault commit: the connection loop stops, and its end (or the
+    /// caller's [`Client::lock`], off the loop) tears the session down;
+    /// the vault's `Closed` reads `commit failed`. The next unlock starts
+    /// from the last commit.
+    pub(super) fn end_uncommitted(&self, s: &Session<B>) {
+        s.receiver.end_uncommitted();
+        self.ended_uncommitted.set(true);
+        if let Some(run) = self.running.borrow().as_ref() {
+            run.stop.fire();
+        }
+    }
+
+    /// The end of the connection loop whose stop signal is `stop`, after
+    /// [`Self::end_uncommitted`]: the teardown of [`Client::lock`] from
+    /// inside the loop's own future. Its `Running` is taken first, so the
+    /// vault session's `deactivate` does not wait for this very loop; a
+    /// lock already under way (it took the vault session) is left to
+    /// finish its own.
+    async fn end_session_from_loop(&self, stop: &Rc<Signal>) {
+        let ours = self
+            .running
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| Rc::ptr_eq(&r.stop, stop));
+        if ours {
+            drop(self.running.borrow_mut().take());
+        }
+        self.stop_linking();
+        let pair = self.pair.borrow_mut().take();
+        if let Some(p) = pair {
+            p.lock().await;
+        }
+        self.teardown();
     }
 
     /// Drop every key-bearing handle (zeroized when the last one goes).
@@ -2282,6 +2325,7 @@ where
             running: RefCell::new(None),
             link_stop: RefCell::new(None),
             pair: RefCell::new(None),
+            ended_uncommitted: Rc::default(),
             open_cache: RefCell::new(OpenCache::new(OPEN_CACHE_BYTES)),
             pending: RefCell::new(HashMap::new()),
             open_stop: RefCell::default(),
@@ -2409,11 +2453,18 @@ where
         self.inner.store.borrow().clone().ok_or_else(locked)
     }
 
+    /// The open session; refused as locked once it ended uncommitted
+    /// (N1: nothing more may be sent with its keys, see
+    /// [`Inner::end_uncommitted`]), also before it is torn down.
     fn session(&self) -> Result<Rc<Session<B>>, CoreError> {
         if self.inner.store.borrow().is_none() {
             return Err(locked());
         }
-        self.inner.session.borrow().clone().ok_or_else(not_linked)
+        let session = self.inner.session.borrow().clone().ok_or_else(not_linked)?;
+        if session.receiver.is_uncommitted() {
+            return Err(locked());
+        }
+        Ok(session)
     }
 
     /// Link this browser as a secondary device; `on_url` receives the
@@ -2577,6 +2628,11 @@ where
             };
             pin_mut!(run, history);
             select(run, history).await;
+            // Stopped by a change written halfway on this loop (N1): the
+            // session ends here, as after a failed vault commit.
+            if session.receiver.is_uncommitted() {
+                inner.end_session_from_loop(&stop).await;
+            }
         }
         .boxed_local())
     }
@@ -6436,10 +6492,20 @@ where
                 async move { inner.deactivate().await }.boxed_local()
             })
         };
+        // A session that ended uncommitted closes as a failed commit does
+        // (the vault's own `lock` would say `locked`).
+        let uncommitted = client.inner.ended_uncommitted.clone();
         let cb = SessionCallbacks::new(
             callbacks.on_offer,
             callbacks.on_sas,
-            Rc::new(move |s| on_state(pair_state(s))),
+            Rc::new(move |s| {
+                on_state(match pair_state(s) {
+                    PairState::Closed(_) if uncommitted.get() => {
+                        PairState::Closed(vault_client::CloseReason::CommitFailed.to_string())
+                    }
+                    other => other,
+                })
+            }),
         )
         .with_activate(activate)
         .with_deactivate(deactivate);

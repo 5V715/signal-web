@@ -2506,8 +2506,10 @@ what Desktop **sends** and when.
   original's timestamp matches on every holder, with or without the edits.
 - **Receive windows, CONFIRMED:** Android accepts a delete while `deleteServerTimestamp -
   target.serverTimestamp < RECEIVE_THRESHOLD`, `RECEIVE_THRESHOLD = SEND_THRESHOLD + 1 day`
-  (`SEND_THRESHOLD` = the remote config `regularDeleteThreshold`, a day by default;
-  `util/MessageConstraintsUtil.kt` L18-36), measured from the row it found: naming the original
+  (`SEND_THRESHOLD` = the remote config `regularDeleteThreshold`, key
+  `global.normalDeleteMaxAgeInSeconds`, default `1.days.inWholeSeconds`, CONFIRMED in
+  `lib/remote-config/src/main/java/org/signal/remoteconfig/RemoteConfig.kt` L1345-1350 at
+  `a564221`; the server may set another value; `util/MessageConstraintsUtil.kt` L18-36), measured from the row it found: naming the original
   measures from the original's server time (as for a delete of an unedited message; naming the
   newest edit would measure from that edit's row). signal-web's own receive window is 48 h from
   the target too (`receive/delete.rs` `DELETE_WINDOW_MS`, the delete receive rules). **Edge:** a delete is allowed up to 24 h after the original and the queue

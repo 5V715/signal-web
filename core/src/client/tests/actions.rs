@@ -1314,3 +1314,181 @@ fn a_give_up_that_fails_halfway_ends_the_session_uncommitted() {
         .run_until(c.client.set_theme(crate::model::ThemeMode::Light));
     assert!(r.is_err(), "no later commit: {r:?}");
 }
+
+// ------------------------------------------------------------ fix round 4
+
+impl Chat {
+    /// Everything the client did on the network so far: requests, opened
+    /// transports, uploads and CDN requests.
+    fn wire(&self) -> (usize, usize, usize, usize) {
+        let w = &self.e.world;
+        (
+            w.requests.borrow().len(),
+            w.opens.borrow().len(),
+            w.upload_log.borrow().len(),
+            w.cdn_paths.borrow().len(),
+        )
+    }
+
+    /// After a half-written change on the connection's worker (N1): the
+    /// session is torn down as after `lock()`, a text and an attachment
+    /// send are refused before anything goes on the wire or is committed,
+    /// and connecting again is refused as locked. Then a new unlock starts
+    /// from the last commit and its connection works.
+    fn assert_torn_down_and_sends_nothing(&mut self) {
+        let wire = self.wire();
+        let flushes = self.e.backend.flushes.get();
+        let bob = self.bob.clone();
+        let r = self.pool.run_until(
+            self.client
+                .send_text(&bob, "after the half-write", None, &[]),
+        );
+        let text = r;
+        let r = self.pool.run_until(self.client.send_attachment(
+            &bob,
+            outgoing(png_file(300, 3)),
+            Some("pic"),
+            None,
+            |_| {},
+            || false,
+            &mut |_| {},
+        ));
+        self.pool.run_until_stalled();
+        assert_eq!(self.wire(), wire, "nothing went on the wire");
+        assert_eq!(self.e.backend.flushes.get(), flushes, "nothing committed");
+        assert!(!self.client.is_linked(), "the session is gone");
+        assert!(self.client.store().is_err(), "the store handle is gone");
+        for r in [text.map(|_| ()), r.map(|_| ())] {
+            assert!(
+                matches!(&r, Err(CoreError::Storage(m)) if m == "locked"),
+                "{r:?}"
+            );
+        }
+        let (sink, _events) = events_sink();
+        let r = self.client.connect(sink).map(|_| ());
+        assert!(
+            matches!(&r, Err(CoreError::Storage(m)) if m == "locked"),
+            "{r:?}"
+        );
+        self.pool.run_until_stalled();
+        assert_eq!(self.wire(), wire, "nothing went on the wire");
+        assert_eq!(self.e.backend.flushes.get(), flushes, "nothing committed");
+        // A new unlock starts from the last commit; its connection works.
+        self.relock_and_connect();
+        self.connect();
+        assert!(self.client.is_linked());
+        assert!(self.queue().entries.is_empty(), "the entry finished now");
+        let r = self
+            .pool
+            .run_until(self.client.send_text(&bob, "next session", None, &[]));
+        assert!(r.is_ok(), "{r:?}");
+    }
+}
+
+#[test]
+fn a_half_written_give_up_tears_the_session_down_and_sends_nothing() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    status(c.pool.run_until(c.client.send_delete(&m.id)));
+    c.e.clock.advance(DAY);
+    *c.e.backend.fail_delete.borrow_mut() =
+        Some(kept_key(&c.client, crate::client::NS, "action-queue"));
+    let sends = c.sends();
+    c.connect();
+    assert_eq!(c.sends(), sends, "a give-up sends nothing");
+    c.assert_torn_down_and_sends_nothing();
+    // The next session gave it up again, completely this time.
+    assert_eq!(c.stored(&m).delete_failed, Some(m.ts));
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_half_written_done_tears_the_session_down_and_sends_nothing() {
+    let mut c = offline();
+    let m = c.theirs(T0 - 1000);
+    assert_eq!(
+        status(
+            c.pool
+                .run_until(c.client.send_reaction(&m.id, THUMBS, false))
+        ),
+        "queued"
+    );
+    *c.e.backend.fail_delete.borrow_mut() =
+        Some(kept_key(&c.client, crate::client::NS, "action-queue"));
+    let sends = c.sends();
+    c.connect();
+    assert_eq!(c.sends(), sends + 1, "the reaction went");
+    c.assert_torn_down_and_sends_nothing();
+    // The next session sent it again (same timestamp: idempotent), then
+    // the text.
+    assert_eq!(c.sends(), sends + 3);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn an_older_edit_that_gives_up_under_a_newer_one_sets_no_flag() {
+    let mut c = offline();
+    let me = c.me();
+    // Group sends fail here (no group endpoints): B stays queued.
+    let gid = c.group([0x72; 32], &[random_aci()], |_| {});
+    let g = msg(&gid, &me, T0 - 100, "group words", true);
+    c.put_group_msg(&g);
+    status(c.pool.run_until(c.client.send_edit(&g.id, "A", &[])));
+    status(c.pool.run_until(c.client.send_edit(&g.id, "B", &[])));
+    let b_ts = c.stored(&g).edited_at.unwrap();
+    let store = c.client.store().unwrap();
+    let mut q = c.queue();
+    assert_eq!(q.entries.len(), 2);
+    let a_ts = q.entries[0].ts;
+    assert_ne!(a_ts, b_ts);
+    q.entries[0].created_ms = c.e.clock.now_ms() - DAY;
+    c.pool.run_until(async {
+        store
+            .put_encoded(crate::client::NS, "action-queue", &q.encode().unwrap())
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    drop(store);
+    c.connect();
+    // A gave up; B was tried, failed and waits: between the two, no flag.
+    let q = c.queue();
+    assert_eq!(q.entries.len(), 1, "only B is left");
+    assert_eq!(q.entries[0].ts, b_ts);
+    assert!(q.entries[0].attempts >= 1, "B was tried");
+    let s = c.stored(&g);
+    assert_eq!(s.edited_at, Some(b_ts));
+    assert_eq!(s.edit_failed, None, "A is not the newest version");
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_half_write_in_a_calls_own_flush_locks_the_session() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    status(c.pool.run_until(c.client.send_delete(&m.id)));
+    c.e.clock.advance(DAY);
+    // A reaction in the same chat flushes it: the delete gives up first,
+    // and marking it failed is not written.
+    let t = c.theirs(c.e.clock.now_ms() - 10);
+    *c.e.backend.fail_put.borrow_mut() = Some(kept_key(
+        &c.client,
+        &crate::receive::msg_ns(&m.conv_id),
+        &m.id,
+    ));
+    let flushes = c.e.backend.flushes.get();
+    let r = c
+        .pool
+        .run_until(c.client.send_reaction(&t.id, THUMBS, false));
+    assert!(
+        matches!(&r, Err(CoreError::Storage(m)) if m == "locked"),
+        "{r:?}"
+    );
+    assert_eq!(
+        c.e.backend.flushes.get(),
+        flushes + 1,
+        "only the reaction's own commit"
+    );
+    c.assert_torn_down_and_sends_nothing();
+    c.pool.run_until(c.client.lock());
+}

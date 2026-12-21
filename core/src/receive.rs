@@ -1413,6 +1413,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
         self.uncommitted.set(true);
     }
 
+    /// Whether [`Self::end_uncommitted`] ended this session.
+    pub(crate) fn is_uncommitted(&self) -> bool {
+        self.uncommitted.get()
+    }
+
     fn refuse_if_uncommitted(&self) -> Result<(), CoreError> {
         if self.uncommitted.get() {
             return Err(CoreError::Storage("locked".into()));
@@ -1806,7 +1811,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// are its quote and ranges (settled and indexed when it was stored).
     /// Buffered; commit to make it durable. A missing message, or one that
     /// is not an outgoing `Failed` one of ours with that timestamp, is an
-    /// error (nothing written). The stored message and its
+    /// error (nothing written); so is a tombstone (deleted for everyone:
+    /// never brought back, and a resend never carries a delete's flag).
+    /// The stored message and its
     /// `MessageUpdated` event (with the `kept` flags).
     pub(crate) async fn replace_outgoing(
         &self,
@@ -1818,8 +1825,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         let old = get_message(&self.store, &message.conv_id, &message.id)
             .await?
+            // Never a tombstone: a resend must not bring deleted content
+            // back (the send paths refuse one under the ACI lock first,
+            // `resend_still_wanted`; this holds for every caller).
             .filter(|m| {
                 m.outgoing
+                    && !m.deleted
                     && m.status == MessageStatus::Failed
                     && m.sender == message.sender
                     && m.ts == message.ts
@@ -1848,9 +1859,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         if message.edit_failed.is_none() && message.edited_at == old.edited_at {
             message.edit_failed = old.edit_failed;
-        }
-        if message.delete_failed.is_none() && message.deleted {
-            message.delete_failed = old.delete_failed;
         }
         if message.delivered_some.is_none() {
             message.delivered_some = old.delivered_some;

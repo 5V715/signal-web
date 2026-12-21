@@ -366,6 +366,33 @@ fn a_direct_send_records_whether_it_reached_anybody() {
 }
 
 #[test]
+fn a_resend_never_replaces_a_tombstone() {
+    block_on(async {
+        let (us, bob, _) = setup().await;
+        // Our `Failed` message, deleted for everyone since (a partly
+        // delivered group message keeps `Failed`; so may a phone's delete).
+        let mut old = ours(&us, &bob, T0 - 300);
+        old.status = MessageStatus::Failed;
+        put_original(&us.store, &old).await;
+        let mut live = old.clone();
+        live.status = MessageStatus::Sent;
+        wipe_original(&us.store, &bob, &old.id).await;
+        let tomb = crate::receive::get_message(&us.store, &bob, &old.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tomb.deleted && tomb.status == MessageStatus::Failed);
+        let r = us.sender.receiver.replace_outgoing(live).await;
+        assert!(r.is_err(), "{r:?}");
+        let again = crate::receive::get_message(&us.store, &bob, &old.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again, tomb, "the tombstone stays");
+    });
+}
+
+#[test]
 fn replacing_a_failed_record_keeps_what_hangs_off_it() {
     use crate::model::{Reaction, Revision};
     block_on(async {

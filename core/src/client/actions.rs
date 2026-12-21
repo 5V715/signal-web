@@ -419,7 +419,7 @@ where
                     // commit may make part of it durable without the rest.
                     // The session ends as after a failed vault commit (its
                     // buffered writes are dropped).
-                    session.receiver.end_uncommitted();
+                    self.inner.end_uncommitted(&session);
                     drop(gate);
                     drop(aci_guard);
                     self.lock().await;
@@ -443,6 +443,12 @@ where
     ) -> Result<String, CoreError> {
         self.inner.emit_all(events);
         let _ = self.inner.flush_actions(session, Some(conv), false).await;
+        if session.receiver.is_uncommitted() {
+            // A give-up or completion in that flush was written halfway
+            // (N1): off the connection loop, so the lock can wait for it.
+            self.lock().await;
+            return Err(super::locked());
+        }
         self.inner.action_wake.bump();
         let queued = load_actions(&session.store).await?.get(ts).is_some();
         Ok(serde_json::json!({ "status": if queued { "queued" } else { "sent" } }).to_string())
@@ -547,7 +553,7 @@ where
                 Err(e) => {
                     // As a failed apply (see `act`): the session ends
                     // uncommitted.
-                    session.receiver.end_uncommitted();
+                    self.inner.end_uncommitted(&session);
                     drop(gate);
                     drop(aci_guard);
                     self.lock().await;
@@ -881,21 +887,16 @@ where
     }
 
     /// The N1 rule for a change of several buffered writes: on an error
-    /// part of it may be written with no way to take it back, so no later
-    /// commit may make it durable; the session ends as after a failed vault
-    /// commit (every later commit is refused, the connection stops; the
-    /// next unlock starts from the last commit).
+    /// part of it may be written with no way to take it back, so the
+    /// session ends uncommitted ([`Inner::end_uncommitted`]). On the
+    /// connection's worker the loop's end tears it down; from a call
+    /// (`after_queued`) the caller locks.
     fn or_end_uncommitted<T>(
         &self,
         s: &Session<B>,
         r: Result<T, CoreError>,
     ) -> Result<T, CoreError> {
-        r.inspect_err(|_| {
-            s.receiver.end_uncommitted();
-            if let Some(run) = self.running.borrow().as_ref() {
-                run.stop.fire();
-            }
-        })
+        r.inspect_err(|_| self.end_uncommitted(s))
     }
 
     /// `e` failed: one more attempt, due after the backoff; a group send

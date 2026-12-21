@@ -202,6 +202,22 @@ test("unknown_close_reasons_are_failed", async () => {
   assert.deepEqual(out.at(-1), { t: "pairState", state: "closed", reason: "failed" });
 });
 
+test("a_session_ended_uncommitted_while_online_closes_as_a_failed_commit", async () => {
+  // The core ends a session whose local change was written halfway with the
+  // vault's failed-commit reason, after "online" was posted: the worker drops
+  // the client and the shell goes back to the pair screen, as for any failed commit.
+  const { core, out, h } = await boot();
+  assert.ok(out.some((e) => e.t === "connection" && e.state === "online"));
+  core.sessionState("closed", "commit failed");
+  assert.deepEqual(out.slice(-2), [
+    { t: "state", state: "pair" },
+    { t: "pairState", state: "closed", reason: "failed" },
+  ]);
+  const n = core.calls.length;
+  await h({ t: "sendText", convId: "aci:1", text: "after" });
+  assert.equal(core.calls.length, n, "the dropped client is never called again");
+});
+
 test("retry_pairs_again_with_a_new_offer", async () => {
   const { core, out, h } = await boot({ approve: false });
   const before = out.length;

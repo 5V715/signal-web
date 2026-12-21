@@ -481,6 +481,70 @@ fn commit_failure_prevents_send() {
     assert_eq!(sends(&w), 1);
 }
 
+/// N1 over the vault: a change written halfway on the connection's worker
+/// (`Inner::end_uncommitted`, as a give-up or completion that fails
+/// partway calls it) ends the vault session from the loop's own end, and
+/// the shell hears what a failed commit says: `Closed("commit failed")`.
+/// Nothing more is sent; a new session works.
+#[test]
+fn a_session_ended_uncommitted_closes_as_a_failed_commit() {
+    use crate::send::tests::Remote;
+    let mut v = venv();
+    let w = v.e.world.clone();
+    let (c1, seen1) = v.pair();
+    let _phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    let (_push, _events, done) = connect_vault(&mut v, &c1);
+    let bob = random_aci().service_id_string();
+    let remote = run(&mut v.pool, &v.st, Remote::new(&[1]));
+    w.recipients
+        .borrow_mut()
+        .insert(bob.clone(), remote.keys_json(None));
+    let sends = |w: &World| w.requests_to("PUT", &format!("/v1/messages/{bob}")).len();
+    let connected = |w: Rc<World>, n: usize| {
+        eventually("signal connected", move || {
+            w.requests_to("GET", "/v2/keys?identity=aci").len() >= n
+        })
+    };
+    run(&mut v.pool, &v.st, connected(w.clone(), 1));
+
+    let session = c1.session().unwrap();
+    c1.inner.end_uncommitted(&session);
+    drop(session);
+    let r = run(&mut v.pool, &v.st, c1.send_text(&bob, "lost?", None, &[]));
+    assert!(
+        matches!(&r, Err(CoreError::Storage(m)) if m == "locked"),
+        "{r:?}"
+    );
+    let s = seen1.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("closed", move || s.closed().is_some()),
+    );
+    assert_eq!(seen1.closed().as_deref(), Some("commit failed"));
+    let d = done.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("loop ended", move || d.get()),
+    );
+    assert!(!c1.is_linked(), "torn down");
+    assert!(c1.store().is_err());
+    assert_eq!(sends(&w), 0, "no ciphertext reached Signal");
+
+    // A fresh session starts from the committed state and sends fine.
+    let (c2, _s2) = v.pair();
+    let (_p2, _e2, _d2) = connect_vault(&mut v, &c2);
+    run(&mut v.pool, &v.st, connected(w.clone(), 2));
+    let r = run(
+        &mut v.pool,
+        &v.st,
+        c2.send_text(&bob, "second try", None, &[]),
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(sends(&w), 1);
+}
+
 /// A flush from another task must not commit a half-handled envelope: while an
 /// envelope is being handled (here: held inside the store), commits wait.
 #[test]
