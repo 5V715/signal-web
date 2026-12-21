@@ -106,6 +106,9 @@ pub const ERR_GROUP_ENDED: &str = "group ended";
 pub const ERR_NOT_MEMBER: &str = "not a member";
 /// We are only invited to the group (its stored state).
 pub const ERR_PENDING: &str = "pending";
+/// An edit's kept range is none of the target's, or no longer fits the new
+/// text (signal-facts 6.4, [`KeepIn`]).
+pub const ERR_BAD_RANGE: &str = "bad range";
 
 /// The reaction picker's emoji: Desktop's six defaults in order, in the
 /// default skin tone (`reactions/preferredReactionEmoji.std.ts` L9-16,
@@ -123,7 +126,7 @@ pub const DEFAULT_REACTIONS: [&str; 6] = [
 
 /// The refusals that cross to the UI as they are (fixed texts that carry
 /// no data).
-pub const ACTION_REFUSALS: [&str; 17] = [
+pub const ACTION_REFUSALS: [&str; 18] = [
     ERR_BAD_TARGET,
     ERR_NOT_OWN,
     ERR_TOO_OLD,
@@ -141,11 +144,12 @@ pub const ACTION_REFUSALS: [&str; 17] = [
     ERR_BAD_MENTION,
     "empty message",
     "message body too long",
+    ERR_BAD_RANGE,
 ];
 
 /// Every text [`action_error_text`] can give (the wasm API rejects with
 /// exactly these): [`ACTION_REFUSALS`], then `locked` and `send failed`.
-pub const ACTION_ERRORS: [&str; 19] = [
+pub const ACTION_ERRORS: [&str; 20] = [
     ERR_BAD_TARGET,
     ERR_NOT_OWN,
     ERR_TOO_OLD,
@@ -163,6 +167,7 @@ pub const ACTION_ERRORS: [&str; 19] = [
     ERR_BAD_MENTION,
     "empty message",
     "message body too long",
+    ERR_BAD_RANGE,
     "locked",
     "send failed",
 ];
@@ -318,6 +323,7 @@ enum Request<'a> {
     Edit {
         text: &'a str,
         mentions: &'a [MentionIn],
+        keeps: &'a [KeepIn],
     },
     Delete,
 }
@@ -413,8 +419,35 @@ where
         text: &str,
         mentions: &[MentionIn],
     ) -> Result<String, CoreError> {
+        self.send_edit_keeping(msg_id, text, mentions, &[]).await
+    }
+
+    /// [`Self::send_edit`] that also keeps ranges of the newest version
+    /// (Desktop's edit draft keeps every body range, `setMessageToEdit`
+    /// through `processBodyRanges`): each [`KeepIn`] copies the target's own
+    /// range(s) starting at `from` to `start` of `text`, refused with
+    /// [`ERR_BAD_RANGE`] when none starts there, the new text does not hold
+    /// the same text over it (a mention: its U+FFFC), a mention names a
+    /// member who is no longer a full member (a direct chat keeps none, as
+    /// Desktop's `processBodyRanges`), or the keeps repeat a `from` or a
+    /// `start` or are more than [`MAX_RANGES`]. Nothing is stored or sent then.
+    pub async fn send_edit_keeping(
+        &self,
+        msg_id: &str,
+        text: &str,
+        mentions: &[MentionIn],
+        keeps: &[KeepIn],
+    ) -> Result<String, CoreError> {
         crate::send::check_text(text)?;
-        self.act(msg_id, Request::Edit { text, mentions }).await
+        self.act(
+            msg_id,
+            Request::Edit {
+                text,
+                mentions,
+                keeps,
+            },
+        )
+        .await
     }
 
     /// Delete our message `msg_id` for everyone (signal-facts 6.5): refused
@@ -745,7 +778,11 @@ where
                     vec![],
                 ))
             }
-            Request::Edit { text, mentions } => {
+            Request::Edit {
+                text,
+                mentions,
+                keeps,
+            } => {
                 // Desktop's `canEditMessage` and `isWithinMaxEdits`.
                 if target.deleted {
                     return Err(bad());
@@ -765,7 +802,25 @@ where
                 if target.revisions.len() >= MAX_REVISIONS {
                     return Err(perr(ERR_TOO_MANY_EDITS));
                 }
-                let ranges = mention_ranges(session, &target.conv_id, text, mentions).await?;
+                let mut ranges = mention_ranges(session, &target.conv_id, text, mentions).await?;
+                let kept = kept_ranges(target, state, text, keeps, &ranges)?;
+                ranges.extend(kept);
+                ranges.sort_by_key(|r| match r {
+                    BodyRange::Mention { start, .. } | BodyRange::Style { start, .. } => *start,
+                });
+                if ranges
+                    .iter()
+                    .filter(|r| matches!(r, BodyRange::Mention { .. }))
+                    .count()
+                    > MAX_RANGES
+                    || ranges
+                        .iter()
+                        .filter(|r| matches!(r, BodyRange::Style { .. }))
+                        .count()
+                        > MAX_RANGES
+                {
+                    return Err(perr(ERR_BAD_RANGE));
+                }
                 Ok((
                     ActionKind::Edit {
                         target: target.id.clone(),
@@ -816,6 +871,86 @@ where
 /// before it was kept), a direct chat counts as nobody, and a group as
 /// nobody only when every member of the stored state `state` (but us) is
 /// still owed it.
+/// The ranges of `target`'s newest body that `keeps` carry into the edit's
+/// `text` (see [`Client::send_edit_keeping`]); `fresh` are the edit's new
+/// mentions (a kept mention may not land on one).
+fn kept_ranges(
+    target: &Message,
+    state: Option<&crate::model::StoredGroupState>,
+    text: &str,
+    keeps: &[KeepIn],
+    fresh: &[BodyRange],
+) -> Result<Vec<BodyRange>, CoreError> {
+    let bad = || perr(ERR_BAD_RANGE);
+    if keeps.len() > MAX_RANGES {
+        return Err(bad());
+    }
+    let old: Vec<u16> = target.body.encode_utf16().collect();
+    let new: Vec<u16> = text.encode_utf16().collect();
+    let mut froms = HashSet::new();
+    let mut starts = HashSet::new();
+    let mut mention_at: HashSet<u32> = fresh
+        .iter()
+        .filter_map(|r| match r {
+            BodyRange::Mention { start, .. } => Some(*start),
+            BodyRange::Style { .. } => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for k in keeps {
+        if !froms.insert(k.from) || !starts.insert(k.start) {
+            return Err(bad());
+        }
+        let mut found = false;
+        for r in &target.ranges {
+            let (start, length) = match r {
+                BodyRange::Mention { start, length, .. }
+                | BodyRange::Style { start, length, .. } => (*start, *length),
+            };
+            if start != k.from {
+                continue;
+            }
+            found = true;
+            let (f, s, n) = (k.from as usize, k.start as usize, length as usize);
+            let same = n > 0
+                && f.checked_add(n).is_some_and(|e| e <= old.len())
+                && s.checked_add(n).is_some_and(|e| e <= new.len())
+                && old[f..f + n] == new[s..s + n];
+            if !same {
+                return Err(bad());
+            }
+            match r {
+                BodyRange::Mention { aci, .. } => {
+                    // Desktop keeps a mention only in a group and only of a
+                    // member still in it (`processBodyRanges`, `removeStaleMentions`).
+                    let member = state.is_some_and(|st| {
+                        st.members
+                            .iter()
+                            .any(|(a, _)| a.service_id_string() == *aci)
+                    });
+                    if n != 1 || new[s] != 0xFFFC || !member || !mention_at.insert(k.start) {
+                        return Err(bad());
+                    }
+                    out.push(BodyRange::Mention {
+                        start: k.start,
+                        length: 1,
+                        aci: aci.clone(),
+                    });
+                }
+                BodyRange::Style { style, .. } => out.push(BodyRange::Style {
+                    start: k.start,
+                    length,
+                    style: *style,
+                }),
+            }
+        }
+        if !found {
+            return Err(bad());
+        }
+    }
+    Ok(out)
+}
+
 fn never_reached(m: &Message, state: Option<&crate::model::StoredGroupState>, me: &str) -> bool {
     if m.status != MessageStatus::Failed {
         return false;

@@ -1525,6 +1525,9 @@ test("action_commands_are_strict_on_both_hops", async () => {
     { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F44D}\u{1F3FD}", remove: true },
     { t: "edit", convId: "g:1", msgId: "me.1", text: "new" },
     { t: "edit", convId: "g:1", msgId: "me.1", text: `hi ${OBJ}`, mentions: [{ start: 3, length: 1, member: H1 }] },
+    // Kept ranges of the newest version (the core copies its own range at `from`).
+    { t: "edit", convId: "g:1", msgId: "me.1", text: `hi ${OBJ} x`, keep: [{ start: 3, from: 3 }, { start: 5, from: 4 }] },
+    { t: "edit", convId: "g:1", msgId: "me.1", text: `hi ${OBJ}`, mentions: [{ start: 3, length: 1, member: H1 }], keep: [{ start: 0, from: 0 }] },
     { t: "delete", convId: "g:1", msgId: "me.1" },
     { t: "retry", convId: "g:1", msgId: "me.1" },
     { t: "members", convId: "g:1" },
@@ -1548,6 +1551,15 @@ test("action_commands_are_strict_on_both_hops", async () => {
       { t: "edit", convId: "g:1", msgId: "me.1", text: "x".repeat(LIMITS.sendText + 1) },
       { t: "edit", convId: "g:1", msgId: "me.1", text: "x", mentions: [{ start: 0, length: 1, member: H1 }] },
       { t: "edit", convId: "g:1", msgId: "me.1", text: "x", replyTo: "a.1" },
+      { t: "edit", convId: "g:1", msgId: "me.1", text: "x", keep: [] },
+      { t: "edit", convId: "g:1", msgId: "me.1", text: "x", keep: [{ start: 0 }] },
+      { t: "edit", convId: "g:1", msgId: "me.1", text: "x", keep: [{ start: 0, from: 0, kind: "spoiler" }] },
+      { t: "edit", convId: "g:1", msgId: "me.1", text: "x", keep: [{ start: 1, from: 0 }] },
+      { t: "edit", convId: "g:1", msgId: "me.1", text: "xy", keep: [{ start: 0, from: 0 }, { start: 1, from: 0 }] },
+      { t: "edit", convId: "g:1", msgId: "me.1", text: "xy", keep: [{ start: 0, from: 0 }, { start: 0, from: 1 }] },
+      { t: "edit", convId: "g:1", msgId: "me.1", text: "x", keep: [{ start: -1, from: 0 }] },
+      { t: "edit", convId: "g:1", msgId: "me.1", text: "x", keep: [{ start: 0, from: 0.5 }] },
+      { t: "edit", convId: "g:1", msgId: "me.1", text: "x".repeat(300), keep: Array.from({ length: 251 }, (_, i) => ({ start: i, from: i })) },
       { t: "edit", convId: "g:1", text: "x" },
       { t: "delete", convId: "g:1", msgId: "me.1", forEveryone: true },
       { t: "delete", convId: "g:1", msgId: "x".repeat(LIMITS.id + 1) },
@@ -1618,6 +1630,32 @@ test("failed_edit_and_delete_flags_are_booleans_where_they_apply", () => {
     { ...own, deleteFailed: true }, { ...df, outgoing: false, status: "received" },
     { ...df, editFailed: true },
   ]) assert.equal(parseWorkerEvent(messages([bad])), null, JSON.stringify(bad));
+});
+
+test("edit_any_time_and_edit_ranges_are_strict", () => {
+  const own = { ...msg, id: "me.1", body: "hi \uFFFC bold", outgoing: true, status: "sent", canEdit: true };
+  const ranges = [{ start: 3, length: 1, kind: "mention" }, { start: 5, length: 4, kind: "bold" }, { start: 5, length: 4, kind: "spoiler" }];
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    const m = parse(messages([{ ...own, editAnyTime: true, editRanges: ranges }])).items[0];
+    assert.equal(m.editAnyTime, true);
+    assert.deepEqual(m.editRanges, ranges);
+  }
+  for (const kind of ["italic", "strikethrough", "monospace"]) {
+    assert.ok(parseWorkerEvent(messages([{ ...own, editRanges: [{ start: 0, length: 1, kind }] }])), kind);
+  }
+  for (const bad of [
+    { ...own, editAnyTime: false }, { ...own, editAnyTime: 1 }, { ...own, canEdit: undefined, editAnyTime: true },
+    { ...own, editRanges: [] }, { ...own, editRanges: [{ start: 0, length: 0, kind: "bold" }] },
+    { ...own, editRanges: [{ start: 10, length: 4, kind: "bold" }] }, // past the body
+    { ...own, editRanges: [{ start: 0, length: 1, kind: "underline" }] },
+    { ...own, editRanges: [{ start: 0, length: 1, kind: "mention", name: "Ana" }] },
+    { ...own, editRanges: [{ start: 0, length: 1, kind: "mention", aci: "x" }] },
+    { ...own, canEdit: undefined, editRanges: ranges },
+    { ...own, editRanges: Array.from({ length: 2 * LIMITS.ranges + 1 }, () => ({ start: 0, length: 1, kind: "bold" })) },
+  ]) {
+    for (const k of Object.keys(bad)) if (bad[k] === undefined) delete bad[k];
+    assert.equal(parseWorkerEvent(messages([bad])), null, JSON.stringify(bad));
+  }
 });
 
 test("action_flags_are_true_only_on_our_own_live_messages", () => {

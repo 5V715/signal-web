@@ -7,7 +7,7 @@ import {
   ACTION_ERRORS, ATTACHMENT_SEND_ERRORS, LIMITS, parseCoreActionAnswer, parseCoreMembers, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
-  type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type MemberView, type MentionOut, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
+  type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type MemberView, type MentionOut, type EditKeep, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
   type WorkerEvent,
 } from "./protocol.js";
 
@@ -33,7 +33,7 @@ export interface CoreClient {
    */
   sendReaction(msgId: string, emoji: string, remove: boolean): Promise<string>;
   /** Edit our message `msgId` (`mentions` as sendText); resolves and rejects like sendReaction. */
-  sendEdit(msgId: string, text: string, mentions: string | null): Promise<string>;
+  sendEdit(msgId: string, text: string, mentions: string | null, keeps: string | null): Promise<string>;
   /** Delete our message `msgId` for everyone; resolves and rejects like sendReaction. */
   sendDelete(msgId: string): Promise<string>;
   /** Send a failed edit or delete of `msgId` again; resolves and rejects like sendReaction. */
@@ -196,6 +196,11 @@ export const SEND_FAILURE_TEXTS: readonly string[] = [
 export function actionError(e: unknown): ActionError {
   const m = e instanceof Error ? e.message : "";
   return (ACTION_ERRORS as readonly string[]).includes(m) ? m as ActionError : "send failed";
+}
+
+/** Keeps as the core reads them (JSON, exactly start and from), or null for none. */
+function keepsJson(k: readonly EditKeep[] | undefined): string | null {
+  return k === undefined ? null : JSON.stringify(k.map(({ start, from }) => ({ start, from })));
 }
 
 /** Mentions as the core reads them (JSON, exactly start, length, member), or null for none. */
@@ -1076,7 +1081,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         let raw: string;
         try {
           raw = await (cmd.t === "react" ? c.sendReaction(msgId, cmd.emoji, cmd.remove)
-            : cmd.t === "edit" ? c.sendEdit(msgId, cmd.text, mentionsJson(cmd.mentions))
+            : cmd.t === "edit" ? c.sendEdit(msgId, cmd.text, mentionsJson(cmd.mentions), keepsJson(cmd.keep))
             : cmd.t === "delete" ? c.sendDelete(msgId)
             : c.retryAction(msgId));
         } catch (e) {

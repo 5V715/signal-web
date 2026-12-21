@@ -21,8 +21,8 @@ use crate::CoreError;
 use crate::attachment::MAX_SEND_PLAINTEXT_BYTES;
 use crate::client::{
     AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState, action_error_text,
-    attachment_send_error_text, parse_mentions, refresh_error_text, remove_failed_error_text,
-    send_error_code,
+    attachment_send_error_text, parse_keeps, parse_mentions, refresh_error_text,
+    remove_failed_error_text, send_error_code,
 };
 use crate::groups::refresh::RefreshOutcome;
 use crate::model::ThemeMode;
@@ -335,12 +335,21 @@ impl JsClient {
         })
     }
 
-    /// Edit our message `msgId` to `text`; `mentions` as `sendText`.
-    /// Applied locally at once, then sent; resolves like `sendReaction`.
-    /// Rejects with exactly one of `ACTION_ERRORS` (`not own message`,
-    /// `too old`, `too many edits`, `not editable`, `bad mention`, ...).
+    /// Edit our message `msgId` to `text`; `mentions` as `sendText`;
+    /// `keeps` (JSON `[{"start", "from"}]` or null) carries ranges of the
+    /// newest version into the new text (the core copies its own stored
+    /// range at `from`: kind, ACI or style, length). Applied locally at
+    /// once, then sent; resolves like `sendReaction`. Rejects with exactly
+    /// one of `ACTION_ERRORS` (`not own message`, `too old`, `too many
+    /// edits`, `not editable`, `bad mention`, `bad range`, ...).
     #[wasm_bindgen(js_name = sendEdit)]
-    pub fn send_edit(&self, msg_id: String, text: String, mentions: Option<String>) -> Promise {
+    pub fn send_edit(
+        &self,
+        msg_id: String,
+        text: String,
+        mentions: Option<String>,
+        keeps: Option<String>,
+    ) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
             let err = |e: CoreError| JsValue::from(js_sys::Error::new(action_error_text(&e)));
@@ -348,8 +357,12 @@ impl JsClient {
                 None => vec![],
                 Some(j) => parse_mentions(j).map_err(err)?,
             };
+            let keeps = match keeps.as_deref() {
+                None => vec![],
+                Some(j) => parse_keeps(j).map_err(err)?,
+            };
             let json = core
-                .send_edit(&msg_id, &text, &mentions)
+                .send_edit_keeping(&msg_id, &text, &mentions, &keeps)
                 .await
                 .map_err(err)?;
             Ok(JsValue::from_str(&json))

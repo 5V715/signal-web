@@ -106,14 +106,16 @@ export class Client {
    * message" | "too old" | "too many edits" | "not editable" | "note to self" | "bad emoji" |
    * "no reaction" | "send queue full" | "not sent" | "nothing to retry" | "group ended" |
    * "not a member" | "pending" | "bad mention" | "empty message" | "message body too long" |
-   * "locked" | "send failed"; nothing is stored or sent then.
+   * "bad range" | "locked" | "send failed"; nothing is stored or sent then.
    */
   sendReaction(msgId: string, emoji: string, remove: boolean): Promise<string>;
   /**
-   * Edit our message `msgId` to `text` (`mentions` as sendText). Applied locally at once, then
-   * sent; resolves and rejects like sendReaction.
+   * Edit our message `msgId` to `text` (`mentions` as sendText). `keeps`: JSON
+   * `[{"start","from"}]` of ranges of the newest version kept at `start` of the new text (the
+   * core copies its own range at `from`; "bad range" when it does not fit). Applied locally at
+   * once, then sent; resolves and rejects like sendReaction.
    */
-  sendEdit(msgId: string, text: string, mentions?: string | null): Promise<string>;
+  sendEdit(msgId: string, text: string, mentions?: string | null, keeps?: string | null): Promise<string>;
   /**
    * Delete our message `msgId` for everyone: wiped locally at once and committed, then sent.
    * Resolves and rejects like sendReaction.

@@ -1620,3 +1620,221 @@ fn an_attachment_resend_of_a_message_deleted_meanwhile_is_nothing_to_retry() {
     }
     assert!(hit >= 1);
 }
+
+// ------------------------------------------------- Task 5 fix round 1: edit keeps
+
+use crate::client::KeepIn;
+use crate::model::{BodyRange, Style};
+
+fn keep(start: u32, from: u32) -> KeepIn {
+    KeepIn { start, from }
+}
+
+fn spoiler(start: u32, length: u32) -> BodyRange {
+    BodyRange::Style {
+        start,
+        length,
+        style: Style::Spoiler,
+    }
+}
+
+#[test]
+fn a_spoiler_survives_a_typo_edit() {
+    let mut c = connected();
+    let me = c.me();
+    // "teh secret plan": the spoiler covers "secret".
+    let mut m = msg(&c.bob.clone(), &me, T0 - 1000, "teh secret plan", true);
+    m.ranges = vec![spoiler(4, 6)];
+    c.put(&m);
+    let r =
+        c.pool.run_until(
+            c.client
+                .send_edit_keeping(&m.id, "the secret plan!", &[], &[keep(4, 4)]),
+        );
+    assert_eq!(status(r), "sent");
+    // The stored copy is the transcript that went out (`apply_own_sent`).
+    let s = c.stored(&m);
+    assert_eq!(s.body, "the secret plan!");
+    assert_eq!(s.ranges, vec![spoiler(4, 6)]);
+    let ev = c.updated(&m.id);
+    let v = &ev.last().unwrap()["message"];
+    assert_eq!(
+        v["ranges"],
+        json!([{"start": 4, "length": 6, "kind": "spoiler"}])
+    );
+    // The view tells the renderer where the ranges are, kinds only.
+    assert_eq!(
+        v["editRanges"],
+        json!([{"start": 4, "length": 6, "kind": "spoiler"}])
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_kept_mention_names_the_same_member_when_two_share_a_name() {
+    let mut c = connected();
+    let me = c.me();
+    let (x, y) = (random_aci(), random_aci());
+    // Both are called "M".
+    let gid = c.group([0x91; 32], &[x, y], |_| {});
+    let mut g = msg(&gid, &me, T0 - 100, "hi \u{FFFC}", true);
+    g.ranges = vec![BodyRange::Mention {
+        start: 3,
+        length: 1,
+        aci: y.service_id_string(),
+    }];
+    c.put_group_msg(&g);
+    status(
+        c.pool.run_until(
+            c.client
+                .send_edit_keeping(&g.id, "hey \u{FFFC}", &[], &[keep(4, 3)]),
+        ),
+    );
+    assert_eq!(
+        c.stored(&g).ranges,
+        vec![BodyRange::Mention {
+            start: 4,
+            length: 1,
+            aci: y.service_id_string()
+        }]
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_mention_of_a_member_who_left_is_not_kept_as_desktop() {
+    // Desktop's edit draft turns a mention of a member who is no longer in the group
+    // into plain "@Name" text (CompositionInput removeStaleMentions on mount).
+    let mut c = connected();
+    let me = c.me();
+    let (x, gone) = (random_aci(), random_aci());
+    let gid = c.group([0x92; 32], &[x], |_| {});
+    let mut g = msg(&gid, &me, T0 - 100, "hi \u{FFFC} and \u{FFFC}", true);
+    g.ranges = vec![
+        BodyRange::Mention {
+            start: 3,
+            length: 1,
+            aci: x.service_id_string(),
+        },
+        BodyRange::Mention {
+            start: 9,
+            length: 1,
+            aci: gone.service_id_string(),
+        },
+    ];
+    c.put_group_msg(&g);
+    let before = c.stored(&g);
+    let r = c.pool.run_until(c.client.send_edit_keeping(
+        &g.id,
+        "hi \u{FFFC} and \u{FFFC}!",
+        &[],
+        &[keep(3, 3), keep(9, 9)],
+    ));
+    assert!(is_err(&r, ERR_BAD_RANGE), "{r:?}");
+    assert_eq!(c.stored(&g), before, "nothing stored");
+    // Keeping only the member still in the group goes.
+    status(c.pool.run_until(c.client.send_edit_keeping(
+        &g.id,
+        "hi \u{FFFC} and @M!",
+        &[],
+        &[keep(3, 3)],
+    )));
+    assert_eq!(
+        c.stored(&g).ranges,
+        vec![BodyRange::Mention {
+            start: 3,
+            length: 1,
+            aci: x.service_id_string()
+        }]
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn forged_or_broken_keeps_are_refused_with_a_fixed_code() {
+    let mut c = offline();
+    let me = c.me();
+    let mut m = msg(&c.bob.clone(), &me, T0 - 1000, "teh secret plan", true);
+    m.ranges = vec![
+        spoiler(4, 6),
+        BodyRange::Style {
+            start: 0,
+            length: 3,
+            style: Style::Bold,
+        },
+    ];
+    c.put(&m);
+    let before = c.stored(&m);
+    for keeps in [
+        vec![keep(4, 5)],             // no range starts there
+        vec![keep(4, 4), keep(4, 4)], // a duplicate
+        vec![keep(4, 4), keep(5, 4)], // the same range twice
+        vec![keep(12, 4)],            // past the end of the new text
+        vec![keep(0, 0)],             // "the" no longer the bold "teh"
+        vec![keep(3, 4)],             // the spoiler's text moved: not covered
+        (0..251).map(|i| keep(i, 4)).collect(),
+    ] {
+        let r = c.pool.run_until(
+            c.client
+                .send_edit_keeping(&m.id, "the secret plan", &[], &keeps),
+        );
+        assert!(is_err(&r, ERR_BAD_RANGE), "{keeps:?}: {r:?}");
+    }
+    // A mention kept onto text that is no placeholder.
+    let y = random_aci();
+    let gid = c.group([0x93; 32], &[y], |_| {});
+    let mut g = msg(&gid, &me, T0 - 100, "hi \u{FFFC}", true);
+    g.ranges = vec![BodyRange::Mention {
+        start: 3,
+        length: 1,
+        aci: y.service_id_string(),
+    }];
+    c.put_group_msg(&g);
+    let r = c.pool.run_until(
+        c.client
+            .send_edit_keeping(&g.id, "hi x", &[], &[keep(3, 3)]),
+    );
+    assert!(is_err(&r, ERR_BAD_RANGE), "{r:?}");
+    assert_eq!(c.stored(&m), before);
+    assert!(c.queue().entries.is_empty(), "nothing queued or sent");
+    // The keeps JSON is parsed strictly.
+    for j in [
+        "[{\"start\":1}]",
+        "[{\"start\":1,\"from\":2,\"x\":3}]",
+        "{}",
+        "[{\"start\":-1,\"from\":0}]",
+    ] {
+        assert!(is_err(&crate::client::parse_keeps(j), ERR_BAD_RANGE), "{j}");
+    }
+    assert_eq!(
+        crate::client::parse_keeps("[{\"start\":1,\"from\":2}]").unwrap(),
+        vec![keep(1, 2)]
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_reply_to_our_partly_delivered_group_message_goes_as_desktop() {
+    let mut c = connected();
+    let me = c.me();
+    let x = random_aci();
+    let gid = c.group([0x94; 32], &[x], |_| {});
+    let mut part = msg(&gid, &me, T0 - 100, "partly", true);
+    part.status = MessageStatus::Failed;
+    part.delivered_some = Some(true);
+    c.put_group_msg(&part);
+    let mut none = msg(&gid, &me, T0 - 90, "nobody", true);
+    none.status = MessageStatus::Failed;
+    none.delivered_some = Some(false);
+    c.put_group_msg(&none);
+    let q = c
+        .pool
+        .run_until(c.client.compose_for(&gid, "re", Some(&part.id), &[]))
+        .unwrap();
+    assert_eq!(q.quote.unwrap().text, "partly");
+    let r = c
+        .pool
+        .run_until(c.client.compose_for(&gid, "re", Some(&none.id), &[]));
+    assert!(is_err(&r, crate::client::ERR_BAD_REPLY), "{r:?}");
+    c.pool.run_until(c.client.lock());
+}

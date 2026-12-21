@@ -562,6 +562,10 @@ pub(crate) struct MemberNames {
     /// ([`Self::with_conversation`]): quotes of an original in that
     /// conversation are answered from it, with no read.
     conv: Option<ConvIndex>,
+    /// Full members (canonical service id strings) of each group read for
+    /// an edit's kept mentions ([`crate::model::edit_ranges`]); `None`:
+    /// no stored state.
+    members: HashMap<String, Option<std::collections::HashSet<String>>>,
 }
 
 /// What [`quote_target`] needs to know of every stored message of one
@@ -584,7 +588,33 @@ impl MemberNames {
             cache: HashMap::new(),
             groups: HashMap::new(),
             conv: None,
+            members: HashMap::new(),
         }
+    }
+
+    /// The full members of group `conv_id` as stored (none for a direct
+    /// chat, a group without state or a failed read), once per build.
+    async fn full_members<B: KvBackend + Clone>(
+        &mut self,
+        store: &EncryptedStore<B>,
+        conv_id: &str,
+    ) -> Option<&std::collections::HashSet<String>> {
+        if !conv_id.starts_with("g:") {
+            return None;
+        }
+        if !self.members.contains_key(conv_id) {
+            let set = match get_group(store, conv_id).await {
+                Ok(Some(g)) => g.state.as_ref().map(|s| {
+                    s.members
+                        .iter()
+                        .map(|(a, _)| a.service_id_string())
+                        .collect()
+                }),
+                _ => None,
+            };
+            self.members.insert(conv_id.to_owned(), set);
+        }
+        self.members.get(conv_id).and_then(Option::as_ref)
     }
 
     /// Answer the quotes of an original in conversation `conv_id` from
@@ -710,6 +740,27 @@ pub(crate) async fn with_member_names<B: KvBackend + Clone>(
             None => None,
         };
         v.reactions = reactions_view(store, &m.reactions, names).await;
+        if v.can_edit {
+            let has_mention = m
+                .ranges
+                .iter()
+                .any(|r| matches!(r, crate::model::BodyRange::Mention { .. }));
+            let members = if has_mention {
+                // Boxed: kept off the stack of the (large) receive futures.
+                Box::pin(names.full_members(store, &m.conv_id))
+                    .await
+                    .cloned()
+            } else {
+                None
+            };
+            let list = crate::model::edit_ranges(m, |aci| {
+                members.as_ref().is_some_and(|s| {
+                    Aci::parse_from_service_id_string(aci)
+                        .is_some_and(|a| s.contains(&a.service_id_string()))
+                })
+            });
+            v.edit_ranges = (!list.is_empty()).then(|| Box::new(list));
+        }
     }
     v
 }

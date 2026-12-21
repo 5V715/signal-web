@@ -845,3 +845,44 @@ fn the_sweep_waits_for_a_send_holding_the_aci_lock() {
     assert!(pool.run_until(sweep).unwrap());
     assert!(!stored(&mut pool), "removed once the lock is free");
 }
+
+#[test]
+fn a_queued_attachment_reply_to_a_message_deleted_meanwhile_goes_with_a_wiped_quote() {
+    // Task 5 fix round 1, controller ruling: as the send-time check (`fresh`) does.
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let mut orig = msg(&me, &me, T0 - 1000, "", true);
+    orig.deleted = true;
+    put_msg(&mut pool, &client, &orig, ConversationKind::Direct);
+    let json = pool
+        .run_until(client.send_attachment_json(
+            &me,
+            outgoing(png_file(950, 5)),
+            Some("pic"),
+            Some(&orig.id),
+            &[],
+            None,
+            |_, _| {},
+            &mut |_| {},
+        ))
+        .unwrap();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_ne!(v["message"]["quote"]["state"], "normal", "{v}");
+    assert_eq!(v["message"]["quote"]["text"], "");
+    let id = v["message"]["id"].as_str().unwrap();
+    let store = client.store().unwrap();
+    let q = pool
+        .run_until(crate::receive::get_message(&store, &me, id))
+        .unwrap()
+        .unwrap()
+        .quote
+        .unwrap();
+    assert_eq!(q.kind, QuoteKind::Removed);
+    assert!(q.text.is_empty() && q.ranges.is_empty() && q.attachments.is_empty());
+    assert_eq!(q.target_ts, orig.ts);
+    // A text reply to it is still refused (the composer never offers one).
+    let r = pool.run_until(client.send_text(&me, "re", Some(&orig.id), &[]));
+    assert!(is_err(&r, ERR_BAD_REPLY), "{r:?}");
+    pool.run_until(client.lock());
+}

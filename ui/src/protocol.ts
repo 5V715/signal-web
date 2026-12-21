@@ -133,6 +133,33 @@ export interface Message {
    * (from `ts`): live, not in Note to Self, reached somebody.
    */
   canDelete?: true;
+  /** Only with `canEdit`, in Note to Self (present only as `true`): no 24 h window (Desktop's canEditMessage). */
+  editAnyTime?: true;
+  /**
+   * Only with `canEdit`: where the newest body's stored ranges are and their kinds (offsets and
+   * kinds only, never an id or a name), so an edit can keep them (`EditKeep`). A mention is
+   * listed only for a member still in the group.
+   */
+  editRanges?: EditRangeView[];
+}
+
+/** A stored range of the newest body (see Message.editRanges). */
+export interface EditRangeView {
+  start: number;
+  length: number;
+  kind: EditRangeKind;
+}
+export const EDIT_RANGE_KINDS = ["mention", "bold", "italic", "spoiler", "strikethrough", "monospace"] as const;
+export type EditRangeKind = typeof EDIT_RANGE_KINDS[number];
+
+/**
+ * A range an edit keeps: `from` is where one of the target's stored ranges starts in its newest
+ * body (an editRanges start), `start` where it goes in the new text. The core copies its own
+ * range(s) at `from` (kind, member or style, length), or refuses the edit ("bad range").
+ */
+export interface EditKeep {
+  start: number;
+  from: number;
 }
 
 /**
@@ -170,7 +197,7 @@ export type ActionKind = "react" | "edit" | "delete" | "retry";
 export const ACTION_ERRORS = [
   "bad target", "not own message", "too old", "too many edits", "not editable", "note to self", "bad emoji",
   "no reaction", "send queue full", "not sent", "nothing to retry", "group ended", "not a member", "pending",
-  "bad mention", "empty message", "message body too long", "locked", "send failed",
+  "bad mention", "empty message", "message body too long", "bad range", "locked", "send failed",
 ] as const;
 export type ActionError = typeof ACTION_ERRORS[number];
 
@@ -269,7 +296,7 @@ export interface SendText {
  */
 export type MessageAction =
   | { t: "react"; convId: string; msgId: string; emoji: string; remove: boolean }
-  | { t: "edit"; convId: string; msgId: string; text: string; mentions?: MentionOut[] }
+  | { t: "edit"; convId: string; msgId: string; text: string; mentions?: MentionOut[]; keep?: EditKeep[] }
   | { t: "delete"; convId: string; msgId: string }
   | { t: "retry"; convId: string; msgId: string };
 
@@ -1097,6 +1124,49 @@ function mentionsOf(o: Rec, text: string | null): MentionOut[] | null | undefine
   return out;
 }
 
+/**
+ * Own `keep` of an edit of `text` (see EditKeep): undefined when absent; null when invalid (not
+ * 1..LIMITS.ranges entries of exactly start and from, non-negative integers below 2^32, a start
+ * outside `text`, a start or a from used twice); else fresh entries.
+ */
+function keepsOf(o: Rec, text: string | null): EditKeep[] | null | undefined {
+  if (!Reflect.ownKeys(o).includes("keep")) return undefined;
+  const v = own(o, "keep");
+  if (!Array.isArray(v) || v.length < 1 || v.length > LIMITS.ranges || text === null) return null;
+  const starts = new Set<number>();
+  const froms = new Set<number>();
+  const out: EditKeep[] = [];
+  for (let i = 0; i < v.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(v, i);
+    const k = rec(d && "value" in d ? d.value : undefined);
+    if (!k || !shapeKeys(k, ["start", "from"])) return null;
+    const start = ts(k, "start");
+    const from = ts(k, "from");
+    if (start === null || from === null || from > 0xffffffff || start >= text.length || starts.has(start) || froms.has(from)) return null;
+    starts.add(start);
+    froms.add(from);
+    out.push({ start, from });
+  }
+  return out;
+}
+
+/** A message's editRanges for `body`, strictly (see EditRangeView); null when invalid. */
+function editRangesOf(v: unknown, body: string): EditRangeView[] | null {
+  if (!Array.isArray(v) || v.length < 1 || v.length > 2 * LIMITS.ranges) return null;
+  const out: EditRangeView[] = [];
+  for (let i = 0; i < v.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(v, i);
+    const r = rec(d && "value" in d ? d.value : undefined);
+    if (!r || !shapeKeys(r, ["start", "length", "kind"])) return null;
+    const start = ts(r, "start");
+    const length = ts(r, "length");
+    const kind = oneOf(r, "kind", EDIT_RANGE_KINDS);
+    if (start === null || length === null || kind === null || length < 1 || start + length > body.length) return null;
+    out.push({ start, length, kind });
+  }
+  return out;
+}
+
 /** Own `replyTo` of `o`: undefined when absent, null when not a message id of 1..LIMITS.id. */
 function replyOf(o: Rec): string | null | undefined {
   if (!Reflect.ownKeys(o).includes("replyTo")) return undefined;
@@ -1135,11 +1205,15 @@ function parseMessageAction(o: Rec, t: string): MessageAction | { t: "members"; 
       return { t, convId, msgId, emoji, remove };
     }
     case "edit": {
-      if (!exactKeys(o, ["convId", "msgId", "text"], ["mentions"])) return null;
+      if (!exactKeys(o, ["convId", "msgId", "text"], ["mentions", "keep"])) return null;
       const text = str(o, "text", LIMITS.sendText);
       const mentions = mentionsOf(o, text);
-      if (text === null || mentions === null) return null;
-      return mentions === undefined ? { t, convId, msgId, text } : { t, convId, msgId, text, mentions };
+      const keep = keepsOf(o, text);
+      if (text === null || mentions === null || keep === null) return null;
+      const out: Extract<MessageAction, { t: "edit" }> = { t, convId, msgId, text };
+      if (mentions !== undefined) out.mentions = mentions;
+      if (keep !== undefined) out.keep = keep;
+      return out;
     }
     case "delete":
     case "retry":
@@ -1280,7 +1354,7 @@ const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState"] as const;
 const MESSAGE_KEYS = ["id", "convId", "sender", "ts", "body", "outgoing", "status", "attachments"] as const;
 const MESSAGE_OPTIONAL = [
   "notDelivered", "notDeliveredNames", "notKept", "senderName", "edited", "deleted", "ranges", "quote", "reactions",
-  "deleteFailed", "editFailed", "canReact", "canEdit", "canDelete",
+  "deleteFailed", "editFailed", "canReact", "canEdit", "canDelete", "editAnyTime", "editRanges",
 ] as const;
 const RANGE_KINDS = ["mention", "spoiler"] as const;
 const QUOTE_KEYS = ["authorName", "text", "state"] as const;
@@ -1617,6 +1691,15 @@ export function parseMessage(x: unknown): Message | null {
     if (!keys.includes(k)) continue;
     if (own(o, k) !== true || !outgoing || m.deleted) return null;
     m[k] = true;
+  }
+  if (keys.includes("editAnyTime")) {
+    if (own(o, "editAnyTime") !== true || m.canEdit !== true) return null;
+    m.editAnyTime = true;
+  }
+  if (keys.includes("editRanges")) {
+    const r = editRangesOf(own(o, "editRanges"), body);
+    if (r === null || m.canEdit !== true) return null;
+    m.editRanges = r;
   }
   return m;
 }

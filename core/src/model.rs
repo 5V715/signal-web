@@ -679,6 +679,8 @@ impl fmt::Debug for MessageView {
             .field("can_react", &self.can_react)
             .field("can_edit", &self.can_edit)
             .field("can_delete", &self.can_delete)
+            .field("edit_any_time", &self.edit_any_time)
+            .field("edit_ranges", &self.edit_ranges)
             .field("ranges", &self.ranges)
             .field("quote", &self.quote)
             .field("reactions", &self.reactions)
@@ -883,6 +885,21 @@ pub struct MessageView {
     /// false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub can_delete: bool,
+    /// With [`Self::can_edit`] only, in Note to Self: the 24 h window does
+    /// not apply (Desktop's `canEditMessage`, `isNoteToSelf`). Left out of
+    /// the JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub edit_any_time: bool,
+    /// With [`Self::can_edit`] only: where the newest body's stored ranges
+    /// are and what kind each is, so the UI can ask an edit to keep them
+    /// (`KeepIn`; offsets and kinds only, never an ACI). A mention is
+    /// listed only in a group and only for a member still in it (Desktop
+    /// turns the others into plain text in the edit draft). Filled for the
+    /// UI's views ([`crate::receive::with_member_names`]); left out of the
+    /// JSON when empty.
+    /// Boxed: a view travels through many (large, debug-built) futures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_ranges: Option<Box<Vec<EditRangeView>>>,
     /// Mention and spoiler ranges of [`Self::body`], validated, sorted and
     /// without overlaps within a kind ([`valid_ranges`]); other styles are
     /// not shown. [`MessageView::from`] names every mention "Unknown
@@ -1133,6 +1150,72 @@ impl fmt::Debug for RangeView {
             .field("name", &presence(&self.name))
             .finish()
     }
+}
+
+/// What an edit can keep of a stored body range ([`EditRangeView`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EditRangeKind {
+    Mention,
+    Bold,
+    Italic,
+    Spoiler,
+    Strikethrough,
+    Monospace,
+}
+
+/// A stored range of the newest body, for an edit to keep: UTF-16 `start`
+/// and `length` within the body, and its kind. No ACI, no name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditRangeView {
+    pub start: u32,
+    pub length: u32,
+    pub kind: EditRangeKind,
+}
+
+/// The ranges of `m`'s newest body an edit can keep ([`MessageView::edit_ranges`]):
+/// those inside the body, a mention only when `member` says its ACI is
+/// still a full member; sorted by start, then kind.
+pub(crate) fn edit_ranges(m: &Message, member: impl Fn(&str) -> bool) -> Vec<EditRangeView> {
+    let len = m.body.encode_utf16().count();
+    let mut out: Vec<EditRangeView> = m
+        .ranges
+        .iter()
+        .filter_map(|r| {
+            let (start, length, kind) = match r {
+                BodyRange::Mention { start, length, aci } => {
+                    if !member(aci) {
+                        return None;
+                    }
+                    (*start, *length, EditRangeKind::Mention)
+                }
+                BodyRange::Style {
+                    start,
+                    length,
+                    style,
+                } => (
+                    *start,
+                    *length,
+                    match style {
+                        Style::Bold => EditRangeKind::Bold,
+                        Style::Italic => EditRangeKind::Italic,
+                        Style::Spoiler => EditRangeKind::Spoiler,
+                        Style::Strikethrough => EditRangeKind::Strikethrough,
+                        Style::Monospace => EditRangeKind::Monospace,
+                    },
+                ),
+            };
+            let end = (start as usize).checked_add(length as usize)?;
+            (length > 0 && end <= len).then_some(EditRangeView {
+                start,
+                length,
+                kind,
+            })
+        })
+        .collect();
+    out.sort_by_key(|r| (r.start, r.kind as u8));
+    out.dedup();
+    out
 }
 
 /// The label of a quote's attachment (Desktop's `getTypeLabel`, facts 4.6).
@@ -1590,6 +1673,13 @@ impl From<&Message> for MessageView {
             // Note to Self: the conversation is our own ACI, the sender of
             // our own messages (`client::actions`: `conv_id == me`).
             can_delete: m.outgoing && !m.deleted && m.conv_id != m.sender && !reached_nobody(m),
+            edit_any_time: m.outgoing
+                && !m.deleted
+                && !m.body.is_empty()
+                && m.revisions.len() < MAX_REVISIONS
+                && !reached_nobody(m)
+                && m.conv_id == m.sender,
+            edit_ranges: None,
             // Names are unknown here, never ids; a spoiler needs none, so
             // hiding does not depend on the names being filled in.
             ranges: if m.deleted {
@@ -5666,6 +5756,94 @@ mod tests {
         .unwrap();
         assert!(!back.can_react && !back.can_edit && !back.can_delete);
         assert!(format!("{:?}", MessageView::from(&m)).contains("can_delete: true"));
+    }
+
+    #[test]
+    fn edit_any_time_only_with_can_edit_in_note_to_self() {
+        let mut m = message(vec![]);
+        m.outgoing = true;
+        m.status = MessageStatus::Sent;
+        // Note to Self: the conversation is the sender (our ACI).
+        let v = MessageView::from(&m);
+        assert!(v.can_edit && v.edit_any_time);
+        assert_eq!(serde_json::to_value(&v).unwrap()["editAnyTime"], true);
+        m.conv_id = "aaaaaaaa-2222-4333-8444-555555555555".into();
+        let v = MessageView::from(&m);
+        assert!(v.can_edit && !v.edit_any_time);
+        assert!(
+            serde_json::to_value(&v)
+                .unwrap()
+                .get("editAnyTime")
+                .is_none()
+        );
+        let mut n = message(vec![]);
+        n.outgoing = true;
+        n.body = String::new();
+        assert!(
+            !MessageView::from(&n).edit_any_time,
+            "no edit: no window to skip"
+        );
+    }
+
+    #[test]
+    fn edit_ranges_list_offsets_and_kinds_without_ids() {
+        let mut m = message(vec![]);
+        m.body = "hi \u{FFFC} bold".into();
+        let aci = "11111111-2222-4333-8444-555555555555";
+        m.ranges = vec![
+            BodyRange::Style {
+                start: 5,
+                length: 4,
+                style: Style::Bold,
+            },
+            BodyRange::Mention {
+                start: 3,
+                length: 1,
+                aci: aci.into(),
+            },
+            BodyRange::Style {
+                start: 5,
+                length: 4,
+                style: Style::Spoiler,
+            },
+            BodyRange::Style {
+                start: 8,
+                length: 9,
+                style: Style::Italic,
+            }, // past the end
+        ];
+        let all = edit_ranges(&m, |_| true);
+        assert_eq!(
+            all,
+            vec![
+                EditRangeView {
+                    start: 3,
+                    length: 1,
+                    kind: EditRangeKind::Mention
+                },
+                EditRangeView {
+                    start: 5,
+                    length: 4,
+                    kind: EditRangeKind::Bold
+                },
+                EditRangeView {
+                    start: 5,
+                    length: 4,
+                    kind: EditRangeKind::Spoiler
+                },
+            ]
+        );
+        assert_eq!(
+            edit_ranges(&m, |_| false).len(),
+            2,
+            "a mention of nobody in the group: not listed"
+        );
+        let j = serde_json::to_string(&all).unwrap();
+        assert!(!j.contains(aci), "{j}");
+        assert!(
+            j.contains("\"kind\":\"mention\"") && j.contains("\"kind\":\"spoiler\""),
+            "{j}"
+        );
     }
 
     #[test]

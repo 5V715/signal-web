@@ -628,6 +628,48 @@ impl fmt::Debug for MentionIn {
     }
 }
 
+/// A range of the edited message kept by an edit (signal-facts 6.4): the
+/// UTF-16 `from` where it starts in the newest version's body, and `start`
+/// where the UI placed it in the new text. The core copies its own stored
+/// range(s) starting at `from` (kind, ACI or style, length); the UI never
+/// names a member or a style.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeepIn {
+    pub start: u32,
+    pub from: u32,
+}
+
+/// Longest keeps JSON [`parse_keeps`] reads (bytes).
+const MAX_KEEPS_JSON: usize = (MAX_RANGES + 1) * 40;
+
+/// The keeps of an edit from the UI: JSON `[{"start", "from"}]`, exactly
+/// these keys, integers 0..2^32, at most [`MAX_RANGES`] + 1 entries (more
+/// are refused by the edit). Anything else is
+/// [`ERR_BAD_RANGE`](actions::ERR_BAD_RANGE).
+pub fn parse_keeps(json: &str) -> Result<Vec<KeepIn>, CoreError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct In {
+        start: u32,
+        from: u32,
+    }
+    let bad = || perr(actions::ERR_BAD_RANGE);
+    if json.len() > MAX_KEEPS_JSON {
+        return Err(bad());
+    }
+    let list: Vec<In> = serde_json::from_str(json).map_err(|_| bad())?;
+    if list.len() > MAX_RANGES + 1 {
+        return Err(bad());
+    }
+    Ok(list
+        .into_iter()
+        .map(|k| KeepIn {
+            start: k.start,
+            from: k.from,
+        })
+        .collect())
+}
+
 /// Longest mentions JSON [`parse_mentions`] reads (bytes): room for
 /// [`MAX_RANGES`] + 1 entries with a handle each.
 const MAX_MENTIONS_JSON: usize = (MAX_RANGES + 1) * 96;
@@ -680,6 +722,7 @@ async fn reply_target<B: KvBackend + Clone>(
     conv_id: &str,
     id: &str,
     server_now: Option<u64>,
+    wipe_gone: bool,
 ) -> Result<Quote, CoreError> {
     let bad = || perr(ERR_BAD_REPLY);
     let conv = crate::send::attachment::normalized_conv(conv_id).map_err(|_| bad())?;
@@ -692,17 +735,27 @@ async fn reply_target<B: KvBackend + Clone>(
         Err(e) => return Err(e),
     };
     // Desktop's `canReply`: never a message deleted for everyone, and our
-    // own only once it went to somebody.
+    // own only once it went to somebody (`someRecipientSendStatus(isSent)`,
+    // `canReplyOrReact` L2494-2502: a partly delivered group message too).
     // Its timer ran out by Signal server time (the sweep's clock): gone,
     // even before the sweep removes it.
-    if orig.deleted
-        || orig.conv_id != conv
-        || (orig.outgoing && orig.status == MessageStatus::Failed)
-        || crate::send::compose::expired(&orig, server_now)
+    let gone = orig.deleted || crate::send::compose::expired(&orig, server_now);
+    if orig.conv_id != conv
+        || (orig.outgoing
+            && orig.status == MessageStatus::Failed
+            && orig.delivered_some != Some(true))
+        || (gone && !wipe_gone)
     {
         return Err(bad());
     }
-    crate::receive::reply_quote(&orig).ok_or_else(bad)
+    let mut q = crate::receive::reply_quote(&orig).ok_or_else(bad)?;
+    // An attachment reply queued in the UI before its original was deleted
+    // (or expired) goes with the quote wiped, as the send-time check
+    // (`send::compose::fresh`) wipes one (controller ruling, Task 5 fix 1).
+    if gone {
+        crate::receive::wipe_quote(&mut q);
+    }
+    Ok(q)
 }
 
 /// The body ranges of `mentions` in `text`, for a send to `conv_id`
@@ -3137,7 +3190,7 @@ where
         // The reply's quote and the mentions are resolved in the vault
         // first: a bad target or handle sends and stores nothing.
         let compose = self
-            .compose_in(&session, conv_id, text, reply_to, mentions)
+            .compose_in(&session, conv_id, text, reply_to, mentions, false)
             .await?;
         let now_ms = self.inner.clock.now_ms();
         // Groups: always sealed (`crate::send::group`); the members that did
@@ -3166,7 +3219,7 @@ where
         mentions: &[MentionIn],
     ) -> Result<crate::send::compose::Compose, CoreError> {
         let session = self.session()?;
-        self.compose_in(&session, conv_id, text, reply_to, mentions)
+        self.compose_in(&session, conv_id, text, reply_to, mentions, false)
             .await
     }
 
@@ -3183,6 +3236,7 @@ where
         text: &str,
         reply_to: Option<&str>,
         mentions: &[MentionIn],
+        wipe_gone: bool,
     ) -> Result<crate::send::compose::Compose, CoreError> {
         if reply_to.is_some() || !mentions.is_empty() {
             // A bad conversation id is reported as such, first.
@@ -3195,7 +3249,7 @@ where
                     .inner
                     .server_offset_ms
                     .fresh_now_ms(self.inner.clock.now_ms());
-                Some(reply_target(session, conv_id, id, now).await?)
+                Some(reply_target(session, conv_id, id, now, wipe_gone).await?)
             }
         };
         let ranges = mention_ranges(session, conv_id, text, mentions).await?;
@@ -3468,6 +3522,7 @@ where
                     caption.unwrap_or_default(),
                     reply_to,
                     mentions,
+                    true,
                 )
                 .await?
             }
@@ -6684,10 +6739,10 @@ mod actions;
 mod members;
 
 pub use actions::{
-    ACTION_ERRORS, ACTION_REFUSALS, DEFAULT_REACTIONS, ERR_BAD_EMOJI, ERR_BAD_TARGET,
-    ERR_GROUP_ENDED, ERR_NO_REACTION, ERR_NOT_EDITABLE, ERR_NOT_MEMBER, ERR_NOT_OWN, ERR_NOT_SENT,
-    ERR_NOTE_TO_SELF, ERR_NOTHING_TO_RETRY, ERR_PENDING, ERR_QUEUE_FULL, ERR_TOO_MANY_EDITS,
-    ERR_TOO_OLD, action_error_text,
+    ACTION_ERRORS, ACTION_REFUSALS, DEFAULT_REACTIONS, ERR_BAD_EMOJI, ERR_BAD_RANGE,
+    ERR_BAD_TARGET, ERR_GROUP_ENDED, ERR_NO_REACTION, ERR_NOT_EDITABLE, ERR_NOT_MEMBER,
+    ERR_NOT_OWN, ERR_NOT_SENT, ERR_NOTE_TO_SELF, ERR_NOTHING_TO_RETRY, ERR_PENDING, ERR_QUEUE_FULL,
+    ERR_TOO_MANY_EDITS, ERR_TOO_OLD, action_error_text,
 };
 
 #[cfg(test)]

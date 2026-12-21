@@ -1944,6 +1944,14 @@ test("send_attachment_passes_the_reply_target_and_mentions_last", async () => {
   assert.deepEqual(out.at(-1), { t: "attachmentSendFailed", convId: "aci:1", error: "bad reply target", notSaved: false });
 });
 
+test("an_edit_passes_its_keeps_to_the_core_as_json", async () => {
+  const { core, h } = await boot();
+  const got = [];
+  core.client.sendEdit = async (...args) => { got.push(args); return JSON.stringify({ status: "sent" }); };
+  await h({ t: "edit", convId: "g:1", msgId: "me.1", text: `the ${OBJ} plan`, keep: [{ start: 0, from: 0 }, { start: 4, from: 4 }] });
+  assert.deepEqual(got, [["me.1", `the ${OBJ} plan`, null, JSON.stringify([{ start: 0, from: 0 }, { start: 4, from: 4 }])]]);
+});
+
 test("message_actions_map_to_the_core_and_answer_with_fixed_codes", async () => {
   const { core, out, h } = await boot();
   const got = [];
@@ -1961,8 +1969,8 @@ test("message_actions_map_to_the_core_and_answer_with_fixed_codes", async () => 
   assert.deepEqual(got, [
     ["sendReaction", "a.1", "\u{1F44D}", false],
     ["sendReaction", "a.1", "\u{1F525}", true],
-    ["sendEdit", "me.1", "new", null],
-    ["sendEdit", "me.1", `hi ${OBJ}`, JSON.stringify([{ start: 3, length: 1, member: HA }])],
+    ["sendEdit", "me.1", "new", null, null],
+    ["sendEdit", "me.1", `hi ${OBJ}`, JSON.stringify([{ start: 3, length: 1, member: HA }]), null],
     ["sendDelete", "me.1"],
     ["retryAction", "me.1"],
   ]);
