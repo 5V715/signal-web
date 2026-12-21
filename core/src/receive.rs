@@ -2008,7 +2008,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         match content.content {
             Some(C::DataMessage(dm)) => self.on_data_message(d, client_ts, dm).await,
             Some(C::SyncMessage(sm)) => self.on_sync_message(d, client_ts, sm).await,
-            Some(C::EditMessage(em)) => self.on_edit(d, client_ts, em).await,
+            Some(C::EditMessage(mut em)) => self.on_edit(d, client_ts, &mut em).await,
             Some(C::ReceiptMessage(r)) => {
                 use sp::receipt_message::Type;
                 let status = match r.r#type.and_then(|t| Type::try_from(t).ok()) {
@@ -2311,7 +2311,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return self.on_sent_edit(d, &mut sent).await;
         }
         if sent.message.as_ref().is_some_and(|m| m.reaction.is_some()) {
-            return self.on_sent_reaction(&mut sent).await;
+            return self.on_sent_reaction(d, client_ts, &mut sent).await;
         }
         if sent.message.as_ref().is_some_and(|m| m.delete.is_some()) {
             return self.on_sent_delete(d, &mut sent).await;

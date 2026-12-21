@@ -103,6 +103,13 @@ enum Outcome {
     Applied(Box<Message>),
 }
 
+/// Wipe the emoji the wire reaction of `dm` carries.
+fn wipe_emoji(dm: &mut sp::DataMessage) {
+    if let Some(r) = dm.reaction.as_mut() {
+        r.emoji.zeroize();
+    }
+}
+
 /// Overwrite and forget a reaction's text.
 fn wipe(r: &mut Reaction) {
     r.reactor.zeroize();
@@ -172,6 +179,17 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         dm: &mut sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
+        let out = self.on_reaction_inner(d, client_ts, dm).await;
+        wipe_emoji(dm);
+        out
+    }
+
+    async fn on_reaction_inner(
+        &self,
+        d: &Decrypted,
+        client_ts: u64,
+        dm: &mut sp::DataMessage,
+    ) -> Result<Vec<Event>, CoreError> {
         // Nothing is stored from it; this also wipes any pointer key.
         let _ = Self::payload(dm, client_ts);
         // Desktop (`processDataMessage`): the message's timestamp is the
@@ -183,6 +201,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if client_ts == 0 || ts != client_ts {
             return Ok(vec![]);
         }
+        // A replayed envelope timestamp changes nothing (Desktop dedupes
+        // envelopes): an older reaction cannot replace a newer one.
+        if !self.first_delivery(d, client_ts).await? {
+            return Ok(vec![]);
+        }
         self.apply_reaction(&target, &d.sender, dm, ts, false).await
     }
 
@@ -190,18 +213,25 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// `sent`, wiped of key material.
     pub(super) async fn on_sent_reaction(
         &self,
+        d: &Decrypted,
+        client_ts: u64,
         sent: &mut sp::sync_message::Sent,
     ) -> Result<Vec<Event>, CoreError> {
         let Some(mut dm) = sent.message.take() else {
             return Ok(vec![]);
         };
-        let out = self.on_sent_reaction_inner(sent, &mut dm).await;
+        let out = self
+            .on_sent_reaction_inner(d, client_ts, sent, &mut dm)
+            .await;
+        wipe_emoji(&mut dm);
         sent.message = Some(dm);
         out
     }
 
     async fn on_sent_reaction_inner(
         &self,
+        d: &Decrypted,
+        client_ts: u64,
         sent: &sp::sync_message::Sent,
         dm: &mut sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
@@ -220,6 +250,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some(target) = data_target(dm, dest) else {
             return Ok(vec![]);
         };
+        if !self.first_delivery(d, client_ts).await? {
+            return Ok(vec![]);
+        }
         let me = self.our_aci_str();
         self.apply_reaction(&target, &me, dm, ts, true).await
     }
@@ -241,14 +274,15 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some(h) = h else {
             return Ok(vec![]);
         };
-        // An unknown group, or a newer revision, is noted for a refresh.
-        self.note_group_of(dm).await?;
         match self.try_reaction(&h).await? {
             Outcome::Missing => {
                 self.hold_reaction(h);
                 Ok(vec![])
             }
             Outcome::NeedsGroup => {
+                // Only now: an unknown group, or a newer revision, is
+                // noted for a refresh. A dropped reaction writes nothing.
+                self.note_group_of(dm).await?;
                 self.hold_reaction(HeldReaction {
                     awaiting_group: true,
                     ..h
@@ -401,6 +435,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     fn hold_reaction(&self, h: HeldReaction) {
+        // Nothing is held for a receiver that was wiped meanwhile.
+        if self.wiped.get() {
+            return;
+        }
         let mut held = self.held_reactions.borrow_mut();
         if held.iter().any(|o| o.same_as(&h)) {
             return;

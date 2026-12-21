@@ -217,10 +217,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         &self,
         d: &Decrypted,
         client_ts: u64,
-        mut em: sp::EditMessage,
+        em: &mut sp::EditMessage,
     ) -> Result<Vec<Event>, CoreError> {
-        let out = self.on_edit_inner(d, client_ts, &em).await;
-        wipe_pointer_keys(&mut em);
+        // The inner message's own profile key is never used: wiped on drop.
+        let _key = em.data_message.as_mut().and_then(take_profile_key);
+        let out = self.on_edit_inner(d, client_ts, em).await;
+        wipe_pointer_keys(em);
         out
     }
 
@@ -252,8 +254,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some(mut em) = sent.edit_message.take() else {
             return Ok(vec![]);
         };
+        let _key = em.data_message.as_mut().and_then(take_profile_key);
         let out = self.on_sent_edit_inner(d, sent, &em).await;
         wipe_pointer_keys(&mut em);
+        sent.edit_message = Some(em);
         out
     }
 

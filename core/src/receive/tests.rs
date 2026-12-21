@@ -9372,7 +9372,9 @@ fn reaction_paths_wipe_pointer_keys() {
             message: Some(dm),
             ..Default::default()
         };
-        rx.on_sent_reaction(&mut sent).await.unwrap();
+        rx.on_sent_reaction(&decrypted_from(&us.aci_str()), t, &mut sent)
+            .await
+            .unwrap();
         assert!(no_key(&sent.message.as_ref().unwrap().attachments[0]));
         let mut dm = reaction_proto(&a.aci(), T0, Some(THUMB), false, t);
         dm.attachments.push(pointer(3));
@@ -9382,7 +9384,9 @@ fn reaction_paths_wipe_pointer_keys() {
             message: Some(dm),
             ..Default::default()
         };
-        rx.on_sent_reaction(&mut sent).await.unwrap();
+        rx.on_sent_reaction(&decrypted_from(&us.aci_str()), t, &mut sent)
+            .await
+            .unwrap();
         assert!(no_key(&sent.message.as_ref().unwrap().attachments[0]));
     });
 }
@@ -9634,5 +9638,104 @@ fn full_reaction_list_refuses_a_new_reactor_but_replaces_an_old_one() {
         let m = stored(&us, &a.aci(), &a.aci(), T0).await;
         assert!(m.reactions.iter().all(|r| r.reactor != a.aci()));
         assert_eq!(m.reactions.len(), crate::model::MAX_REACTIONS);
+    });
+}
+
+#[test]
+fn dropped_reaction_with_unknown_group_writes_no_group_record() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let key = [0x55u8; 32];
+        let gid = group_conversation_id(&key);
+        let t = T0 + 10;
+        // Names Alice's 1:1 message from a group nobody knows.
+        let ev = deliver(
+            &rx,
+            &us,
+            &a,
+            &in_group(react(&a.aci(), T0, THUMB, t), key, 7),
+            t,
+        )
+        .await;
+        assert!(updated(&ev).is_empty());
+        assert!(get_group(&us.store, &gid).await.unwrap().is_none());
+        assert!(rx.take_revisions_seen().is_empty());
+        assert_eq!(rx.held_reaction_count(), 0);
+    });
+}
+
+#[test]
+fn edit_paths_take_the_inner_profile_key() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let e = T0 + 100;
+        let mut em = edit_message(T0, "hello!", e);
+        em.data_message.as_mut().unwrap().profile_key = Some(vec![9; 32]);
+        rx.on_edit(&decrypted_from(&a.aci()), e, &mut em)
+            .await
+            .unwrap();
+        assert!(em.data_message.as_ref().unwrap().profile_key.is_none());
+        // Sync.
+        let mut em = edit_message(T0, "hello!!", e + 1);
+        em.data_message.as_mut().unwrap().profile_key = Some(vec![9; 32]);
+        let mut sent = sp::sync_message::Sent {
+            destination_service_id: Some(a.aci()),
+            timestamp: Some(e + 1),
+            edit_message: Some(em),
+            ..Default::default()
+        };
+        rx.on_sent_edit(&decrypted_from(&us.aci_str()), &mut sent)
+            .await
+            .unwrap();
+        let em = sent.edit_message.as_ref().unwrap();
+        assert!(em.data_message.as_ref().unwrap().profile_key.is_none());
+    });
+}
+
+#[test]
+fn replayed_reaction_timestamp_cannot_replace_a_newer_one() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&ph, &us, 1).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let t = T0 + 100;
+        deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t), t).await;
+        deliver(&rx, &us, &a, &react(&a.aci(), T0, HEART, t + 1), t + 1).await;
+        // The first one comes again in a fresh envelope.
+        let ev = deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t), t).await;
+        assert!(updated(&ev).is_empty());
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(pairs(&m), vec![(a.aci(), HEART.into(), t + 1)]);
+        // Sync: the same.
+        let c = sync_react(&a.aci(), &a.aci(), T0, THUMB, false, t + 5);
+        assert_eq!(updated(&deliver(&rx, &us, &ph, &c, t + 5).await).len(), 1);
+        let c = sync_react(&a.aci(), &a.aci(), T0, THUMB, true, t + 5);
+        assert!(updated(&deliver(&rx, &us, &ph, &c, t + 5).await).is_empty());
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.reactions.len(), 2);
+    });
+}
+
+#[test]
+fn nothing_is_held_after_a_wipe() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        rx.wipe().await.unwrap();
+        let dm = reaction_proto(&a.aci(), T0, Some(THUMB), false, T0 + 5);
+        let _ = rx.react_for_test(&a.aci(), false, &a.aci(), dm).await;
+        assert_eq!(rx.held_reaction_count(), 0);
     });
 }

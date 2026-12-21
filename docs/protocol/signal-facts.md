@@ -1992,7 +1992,11 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   A held reaction is not duplicated (the same reactor, author, conversation, target, emoji, removal flag,
   timestamp and source are held once). A reaction naming an **edit timestamp that never arrives** (for
   instance an edit of a message that is deleted meanwhile) stays held until lock, the 128 bound or a wipe;
-  it is never persisted. A reaction held for a group's state (5.3) is replayed after the group's refresh.
+  it is never persisted. A reaction held for a group's state (5.3) is replayed after the group's refresh. A store error during a replay fails
+  that refresh (nothing is stored, the held list is not restored); nothing is held for a wiped receiver. A
+  reaction's envelope is deduplicated like a data message (`sender.device.timestamp`), so a replayed older
+  reaction cannot replace a newer one; the group is noted for a refresh only when the reaction is held for
+  its state, never for a dropped one.
   The source is explicit: a sent transcript is our own reaction (sync rules, 5.4); a live reaction, even one
   whose sender is our own ACI, follows the rules for others. The reaction message's timestamp must equal the
   envelope's (live) or the transcript's `Sent.timestamp` (sync), as `processDataMessage` L671-682 requires.
