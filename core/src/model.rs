@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V7`: the `V6` payload unchanged, then `reactions` (the reactions to the message, one per reactor, in arrival order: each the reactor's ACI string (1..=64 bytes), the emoji (1..=[`MAX_EMOJI_BYTES`] bytes), the reaction's sent ts and its arrival `order`; at most [`MAX_REACTIONS`], the `order` strictly increasing along the list, one reaction per reactor, ACIs compared without regard to case). Invariants, an error on write and read, on top of `V6`'s: reactions within these bounds; a deleted record has no reactions. Strict: no tail (not even an empty list), or bytes after it, is an error | `V6` (no reactions): the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order, `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V7`: the `V6` payload unchanged, then `reactions` (the reactions to the message, one per reactor, in arrival order: each the reactor's ACI as a canonical service id string (parsed and compared with its canonical form on write and read), the emoji (1..=[`MAX_EMOJI_BYTES`] bytes; not checked against Desktop's table) and the reaction's sent ts; list position is the arrival order; at most [`MAX_REACTIONS`], one reaction per reactor). Invariants, an error on write and read, on top of `V6`'s: reactions within these bounds; a deleted record has no reactions. Strict: no tail (not even an empty list), or bytes after it, is an error | `V6` (no reactions): the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order, `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
@@ -402,18 +402,17 @@ pub const MAX_EMOJI_BYTES: usize = 64;
 /// `Debug` redacts the reactor and the emoji.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct Reaction {
-    /// The reactor's ACI service id string (1..=64 bytes in the record; a
-    /// valid ACI is needed to be named when a view is built, else "Unknown
-    /// member"). At most one reaction per reactor in a message.
+    /// The reactor's ACI as a canonical service id string (lowercase,
+    /// hyphenated: the record checks it). At most one reaction per reactor
+    /// in a message.
     pub reactor: String,
-    /// The emoji (1..=[`MAX_EMOJI_BYTES`] bytes), text.
+    /// The emoji (1..=[`MAX_EMOJI_BYTES`] bytes), text. Whether it is in
+    /// Desktop's table ([`crate::emoji`]) is the receive path's check and
+    /// the view's filter, not the record's.
     pub emoji: String,
-    /// The reaction message's sent timestamp (ms): which of two reactions
-    /// of one reactor is newer.
+    /// The reaction message's sent timestamp (ms): chip order and the
+    /// sync rule of facts 5.4 need it.
     pub sent_ts: u64,
-    /// Arrival order within the record: strictly increasing along the
-    /// list. Breaks ties between equal timestamps.
-    pub order: u64,
 }
 
 impl fmt::Debug for Reaction {
@@ -422,28 +421,25 @@ impl fmt::Debug for Reaction {
             .field("reactor", &"<redacted>")
             .field("emoji", &"<redacted>")
             .field("sent_ts", &self.sent_ts)
-            .field("order", &self.order)
             .finish()
     }
 }
 
-/// Reactions within their bounds: at most [`MAX_REACTIONS`], reactor and
-/// emoji strings of 1..=64 bytes ([`MAX_EMOJI_BYTES`] for the emoji), one
-/// reaction per reactor (ACIs compared without regard to case) and the
-/// arrival `order` strictly increasing along the list.
+/// Reactions within their bounds: at most [`MAX_REACTIONS`], the reactor a
+/// canonical ACI string (parsed and compared with its canonical form, so
+/// one reactor has one spelling), the emoji 1..=[`MAX_EMOJI_BYTES`] bytes,
+/// one reaction per reactor. Table membership is not checked (facts 5.2).
 pub(crate) fn reactions_in_bounds(reactions: &[Reaction]) -> bool {
     if reactions.len() > MAX_REACTIONS {
         return false;
     }
     let mut seen = std::collections::HashSet::with_capacity(reactions.len());
-    let mut last: Option<u64> = None;
     reactions.iter().all(|r| {
-        let ordered = last.is_none_or(|l| r.order > l);
-        last = Some(r.order);
-        ordered
-            && (1..=MAX_ACI_STRING).contains(&r.reactor.len())
-            && (1..=MAX_EMOJI_BYTES).contains(&r.emoji.len())
-            && seen.insert(r.reactor.to_ascii_lowercase())
+        (1..=MAX_EMOJI_BYTES).contains(&r.emoji.len())
+            && r.reactor.len() <= MAX_ACI_STRING
+            && Aci::parse_from_service_id_string(&r.reactor)
+                .is_some_and(|a| a.service_id_string() == r.reactor)
+            && seen.insert(r.reactor.as_str())
     })
 }
 
@@ -747,8 +743,8 @@ pub struct Message {
     /// A tombstone has none.
     #[serde(skip)]
     pub ranges: Vec<BodyRange>,
-    /// The reactions to this message, one per reactor, in arrival order
-    /// ([`Reaction::order`] strictly increasing), at most [`MAX_REACTIONS`];
+    /// The reactions to this message, one per reactor, in arrival order (list
+    /// position, as in Desktop), at most [`MAX_REACTIONS`];
     /// empty for records older than `V7`. A tombstone has none.
     #[serde(skip)]
     pub reactions: Vec<Reaction>,
@@ -842,13 +838,18 @@ pub struct MessageView {
 
 /// One emoji chip under a message (Desktop's `module-message__reactions`,
 /// facts 5.9): the emoji shown, how many reactors it stands for (skin tones
-/// merged) and whether we are one of them. `Debug` redacts the emoji.
+/// merged), whether we are one of them and, for one other person, their
+/// name (the accessible label). `Debug` redacts the emoji and the name.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReactionChip {
     pub emoji: String,
     pub count: u32,
     pub mine: bool,
+    /// The display name of the one reactor, set only when `count == 1` and
+    /// not `mine` (`icu:Message__reaction-emoji-label--single`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl fmt::Debug for ReactionChip {
@@ -857,18 +858,21 @@ impl fmt::Debug for ReactionChip {
             .field("emoji", &"<redacted>")
             .field("count", &self.count)
             .field("mine", &self.mine)
+            .field("name", &presence(&self.name))
             .finish()
     }
 }
 
-/// One row of the reactor list (facts 5.10): who reacted with what. The
-/// name is "You" for us, a display name, or "Unknown member": never an id.
-/// `Debug` redacts both.
+/// One row of the reactor list (facts 5.10): who reacted with what, and the
+/// index into `chips` of its group (the viewer's tab). The name is "You" for
+/// us, a display name, or "Unknown member": never an id. `Debug` redacts
+/// the name and the emoji.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReactionBy {
     pub name: String,
     pub emoji: String,
+    pub group: u32,
 }
 
 impl fmt::Debug for ReactionBy {
@@ -876,90 +880,157 @@ impl fmt::Debug for ReactionBy {
         f.debug_struct("ReactionBy")
             .field("name", &"<redacted>")
             .field("emoji", &"<redacted>")
+            .field("group", &self.group)
             .finish()
     }
 }
 
-/// The reactions of a message as the UI shows them: `chips` in Desktop's
-/// order (most reactors first, then the newest) and `by`, every reactor,
-/// newest first (Desktop's "All" tab). No ids, no timestamps.
+/// The "+N" chip that replaces the third chip when there are more than three
+/// groups: the reactors of `chips[2..]` and whether we are one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionMore {
+    pub count: u32,
+    pub mine: bool,
+}
+
+/// The reactions of a message as the UI shows them: `chips`, every group in
+/// Desktop's order (most reactors first, then the newest); `by`, every
+/// reactor, newest first (Desktop's "All" tab); `tabs`, the chip indices in
+/// the viewer's tab order; `more`, the "+N" chip when there are more than
+/// three groups (the shell shows `chips[0..2]` and `more`). No ids, no
+/// timestamps.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReactionsView {
     pub chips: Vec<ReactionChip>,
     pub by: Vec<ReactionBy>,
+    pub tabs: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<ReactionMore>,
 }
 
-/// The key reactions are grouped under: the emoji without its skin-tone
-/// modifiers U+1F3FB-U+1F3FF (Desktop groups by the emoji's parent; facts
-/// 5.9, **INFERRED** without its emoji table).
-fn emoji_group_key(emoji: &str) -> String {
-    emoji
-        .chars()
-        .filter(|c| !('\u{1F3FB}'..='\u{1F3FF}').contains(c))
-        .collect()
+/// The viewer's fixed tab order (`DEFAULT_EMOJI_ORDER`,
+/// `ReactionViewer.dom.tsx` L57-65), as parents.
+const TAB_ORDER: [&str; 7] = [
+    "\u{2764}\u{fe0f}",
+    "\u{1f44d}",
+    "\u{1f44e}",
+    "\u{1f602}",
+    "\u{1f62e}",
+    "\u{1f622}",
+    "\u{1f621}",
+];
+
+/// One group of reactions of one parent emoji, while a view is built.
+struct Group<'a> {
+    parent: &'static str,
+    /// (is us, the reaction), ours first, then the newest.
+    rs: Vec<(bool, &'a Reaction)>,
 }
 
 impl ReactionsView {
-    /// The view of `reactions` (`None` when there are none), in Desktop's
-    /// order (facts 5.9, 5.10). `is_me` says whether a reactor is us,
-    /// `name` names any other (display only, never the id).
+    /// The view of `reactions` (`None` when none has an emoji of Desktop's
+    /// table: the others are skipped as Desktop skips them), in Desktop's
+    /// order (facts 5.9, 5.10). `reactions` is in arrival order (the list
+    /// order); `is_me` says whether a reactor is us, `name` names any other
+    /// (display only, never the id).
     pub(crate) fn build(
         reactions: &[Reaction],
         is_me: impl Fn(&str) -> bool,
         name: impl Fn(&str) -> String,
     ) -> Option<Self> {
-        if reactions.is_empty() {
+        // Groups by parent, in order of first appearance.
+        let mut groups: Vec<Group<'_>> = Vec::new();
+        let mut known: Vec<(bool, &Reaction)> = Vec::with_capacity(reactions.len());
+        for r in reactions {
+            let Some(parent) = crate::emoji::parent(&r.emoji) else {
+                continue;
+            };
+            let me = is_me(&r.reactor);
+            known.push((me, r));
+            match groups.iter_mut().find(|g| g.parent == parent) {
+                Some(g) => g.rs.push((me, r)),
+                None => groups.push(Group {
+                    parent,
+                    rs: vec![(me, r)],
+                }),
+            }
+        }
+        if groups.is_empty() {
             return None;
         }
-        // Arrival order is the input order Desktop's stable sorts keep.
-        let mut arrival: Vec<&Reaction> = reactions.iter().collect();
-        arrival.sort_by_key(|r| r.order);
-        let me: Vec<bool> = arrival.iter().map(|r| is_me(&r.reactor)).collect();
-        let by = {
-            let mut rows: Vec<(usize, &Reaction)> = arrival.iter().copied().enumerate().collect();
-            rows.sort_by_key(|row| std::cmp::Reverse(row.1.sent_ts));
-            rows.into_iter()
-                .map(|(i, r)| ReactionBy {
-                    name: if me[i] {
+        for g in &mut groups {
+            // Ours first, then the newest (Desktop: `orderBy` is stable).
+            g.rs.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.sent_ts.cmp(&a.1.sent_ts)));
+        }
+        // Chip order: most reactors, then the newest first reaction; stable,
+        // so ties keep the order of first appearance.
+        let mut chip_order: Vec<usize> = (0..groups.len()).collect();
+        chip_order.sort_by(|&a, &b| {
+            groups[b]
+                .rs
+                .len()
+                .cmp(&groups[a].rs.len())
+                .then(groups[b].rs[0].1.sent_ts.cmp(&groups[a].rs[0].1.sent_ts))
+        });
+        // appearance index -> chip index
+        let mut chip_of = vec![0u32; groups.len()];
+        for (chip, &g) in chip_order.iter().enumerate() {
+            chip_of[g] = u32::try_from(chip).unwrap_or(u32::MAX);
+        }
+        let chips: Vec<ReactionChip> = chip_order
+            .iter()
+            .map(|&g| {
+                let (first_me, first) = groups[g].rs[0];
+                let count = groups[g].rs.len();
+                let mine = groups[g].rs.iter().any(|(m, _)| *m);
+                ReactionChip {
+                    emoji: first.emoji.clone(),
+                    count: u32::try_from(count).unwrap_or(u32::MAX),
+                    mine,
+                    name: (count == 1 && !first_me).then(|| name(&first.reactor)),
+                }
+            })
+            .collect();
+        // Tabs: the viewer's fixed order, then first appearance (stable).
+        let mut tab_groups: Vec<usize> = (0..groups.len()).collect();
+        tab_groups.sort_by_key(|&g| {
+            TAB_ORDER
+                .iter()
+                .position(|p| *p == groups[g].parent)
+                .unwrap_or(usize::MAX)
+        });
+        let tabs = tab_groups.iter().map(|&g| chip_of[g]).collect();
+        // The reactor list: newest first, ties in list order.
+        let mut rows = known;
+        rows.sort_by_key(|(_, r)| std::cmp::Reverse(r.sent_ts));
+        let by = rows
+            .into_iter()
+            .map(|(me, r)| {
+                let parent = crate::emoji::parent(&r.emoji).unwrap_or_default();
+                let g = groups.iter().position(|g| g.parent == parent).unwrap_or(0);
+                ReactionBy {
+                    name: if me {
                         crate::names::YOU.to_owned()
                     } else {
                         name(&r.reactor)
                     },
                     emoji: r.emoji.clone(),
-                })
-                .collect()
-        };
-        // Groups by emoji parent, in order of first appearance.
-        let mut keys: Vec<String> = Vec::new();
-        let mut groups: Vec<Vec<(bool, &Reaction)>> = Vec::new();
-        for (i, r) in arrival.iter().enumerate() {
-            let key = emoji_group_key(&r.emoji);
-            let at = keys.iter().position(|k| *k == key).unwrap_or_else(|| {
-                keys.push(key);
-                groups.push(Vec::new());
-                groups.len() - 1
-            });
-            groups[at].push((me[i], r));
-        }
-        for g in &mut groups {
-            // Ours first, then the newest (Desktop: `orderBy` is stable).
-            g.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.sent_ts.cmp(&a.1.sent_ts)));
-        }
-        groups.sort_by(|a, b| {
-            b.len()
-                .cmp(&a.len())
-                .then(b[0].1.sent_ts.cmp(&a[0].1.sent_ts))
-        });
-        let chips = groups
-            .iter()
-            .map(|g| ReactionChip {
-                emoji: g[0].1.emoji.clone(),
-                count: u32::try_from(g.len()).unwrap_or(u32::MAX),
-                mine: g.iter().any(|(m, _)| *m),
+                    group: chip_of[g],
+                }
             })
             .collect();
-        Some(Self { chips, by })
+        let more = (chips.len() > 3).then(|| ReactionMore {
+            count: chips[2..].iter().map(|c| c.count).sum(),
+            mine: chips[2..].iter().any(|c| c.mine),
+        });
+        Some(Self {
+            chips,
+            by,
+            tabs,
+            more,
+        })
     }
 }
 
@@ -1751,7 +1822,6 @@ mod persist {
         reactor: &'a str,
         emoji: &'a str,
         sent_ts: u64,
-        order: u64,
     }
 
     impl<'a> From<&'a super::Reaction> for ReactionV7<'a> {
@@ -1760,7 +1830,6 @@ mod persist {
                 reactor: &r.reactor,
                 emoji: &r.emoji,
                 sent_ts: r.sent_ts,
-                order: r.order,
             }
         }
     }
@@ -6140,13 +6209,21 @@ mod tests {
 
     // ----------------------------------------------------- V7: reactions
 
-    fn reaction(reactor: &str, emoji: &str, sent_ts: u64, order: u64) -> Reaction {
+    const ACI_C: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+    fn reaction(reactor: &str, emoji: &str, sent_ts: u64) -> Reaction {
         Reaction {
             reactor: reactor.into(),
             emoji: emoji.into(),
             sent_ts,
-            order,
         }
+    }
+
+    /// The `n`th canonical ACI string.
+    fn aci_n(n: u32) -> String {
+        let mut b = [0x11u8; 16];
+        b[12..].copy_from_slice(&n.to_be_bytes());
+        Aci::from_uuid_bytes(b).service_id_string()
     }
 
     /// `m` as a `V7` record without any check (to test the read side).
@@ -6177,9 +6254,9 @@ mod tests {
     fn full_v7_message() -> Message {
         let mut m = full_v6_message();
         m.reactions = vec![
-            reaction(ACI_A, "\u{1F44D}", 1_700_000_000_500, 1),
-            reaction(ACI_B, "\u{2764}\u{FE0F}", 1_700_000_000_400, 2),
-            reaction("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "\u{1F602}", 5, 7),
+            reaction(ACI_A, "\u{1F44D}", 1_700_000_000_500),
+            reaction(ACI_B, "\u{2764}\u{FE0F}", 1_700_000_000_400),
+            reaction(ACI_C, "\u{1F602}", 5),
         ];
         m
     }
@@ -6197,6 +6274,13 @@ mod tests {
         // The V6 layout stays: a V7 payload is the V6 tuple plus the list.
         let v6 = v6_bytes(&m);
         assert!(bytes[1..].starts_with(&v6[1..]), "V6 payload unchanged");
+        // The list is its length, then (reactor, emoji, sent ts) each: no
+        // arrival counter, list position is the arrival order.
+        let tail = &bytes[v6.len()..];
+        assert_eq!(tail[0], 3, "three reactions");
+        assert_eq!(tail[1], 36, "the reactor's length, then its bytes");
+        assert_eq!(&tail[2..38], ACI_A.as_bytes());
+        assert_eq!(tail[38], 4, "the emoji's length");
         // No reactions: the list is one length byte (0).
         let mut none = m.clone();
         none.reactions.clear();
@@ -6266,76 +6350,105 @@ mod tests {
             m
         };
         let many = |n: usize| -> Vec<Reaction> {
-            (0..n as u64)
-                .map(|i| reaction(&format!("r{i}"), "\u{1F44D}", i, i + 1))
+            (0..n as u32)
+                .map(|i| reaction(&aci_n(i), "\u{1F44D}", u64::from(i)))
                 .collect()
         };
         accepted(&with(many(MAX_REACTIONS)), "exactly the bound");
         refused(&with(many(MAX_REACTIONS + 1)), "one over the bound");
-        // Emoji: 1..=MAX_EMOJI_BYTES bytes.
+        // Emoji: 1..=MAX_EMOJI_BYTES bytes; table membership is NOT part of
+        // the record (facts 5.2), so any text of that size is storable.
         accepted(
-            &with(vec![reaction(ACI_A, &"e".repeat(MAX_EMOJI_BYTES), 1, 1)]),
+            &with(vec![reaction(ACI_A, &"e".repeat(MAX_EMOJI_BYTES), 1)]),
             "emoji at the bound",
         );
         refused(
-            &with(vec![reaction(
-                ACI_A,
-                &"e".repeat(MAX_EMOJI_BYTES + 1),
-                1,
-                1,
-            )]),
+            &with(vec![reaction(ACI_A, &"e".repeat(MAX_EMOJI_BYTES + 1), 1)]),
             "emoji over the bound",
         );
-        refused(&with(vec![reaction(ACI_A, &"x".repeat(300), 1, 1)]), "300");
-        refused(&with(vec![reaction(ACI_A, "", 1, 1)]), "empty emoji");
-        // Reactor: 1..=64 bytes (a valid ACI is checked when the view is built).
+        refused(&with(vec![reaction(ACI_A, &"x".repeat(300), 1)]), "300");
+        refused(&with(vec![reaction(ACI_A, "", 1)]), "empty emoji");
         accepted(
-            &with(vec![reaction(&"a".repeat(64), "\u{1F44D}", 1, 1)]),
-            "reactor at the bound",
+            &with(vec![reaction(ACI_A, "\u{2764}", 1)]),
+            "not in the table",
         );
+        // The reactor is a canonical ACI string: lowercase and hyphenated.
+        refused(&with(vec![reaction("", "\u{1F44D}", 1)]), "no reactor");
+        refused(&with(vec![reaction("r1", "\u{1F44D}", 1)]), "not an ACI");
         refused(
-            &with(vec![reaction(&"a".repeat(65), "\u{1F44D}", 1, 1)]),
+            &with(vec![reaction(&"a".repeat(65), "\u{1F44D}", 1)]),
             "reactor over the bound",
         );
-        refused(&with(vec![reaction("", "\u{1F44D}", 1, 1)]), "no reactor");
-        // One per reactor, whatever the emoji, the timestamp or the order.
+        refused(
+            &with(vec![reaction(&ACI_A.to_uppercase(), "\u{1F44D}", 1)]),
+            "capitals are not canonical",
+        );
+        refused(
+            &with(vec![reaction(&ACI_A.replace('-', ""), "\u{1F44D}", 1)]),
+            "unhyphenated is not canonical",
+        );
+        refused(
+            &with(vec![reaction(&format!("PNI:{ACI_A}"), "\u{1F44D}", 1)]),
+            "a PNI is not an ACI",
+        );
+        // One per reactor, whatever the emoji or the timestamp.
         refused(
             &with(vec![
-                reaction(ACI_A, "\u{1F44D}", 1, 1),
-                reaction(ACI_A, "\u{2764}\u{FE0F}", 2, 2),
+                reaction(ACI_A, "\u{1F44D}", 1),
+                reaction(ACI_A, "\u{2764}\u{FE0F}", 2),
             ]),
             "the same reactor twice",
-        );
-        refused(
-            &with(vec![
-                reaction(ACI_A, "\u{1F44D}", 1, 1),
-                reaction(ACI_B, "\u{1F44D}", 1, 1),
-            ]),
-            "the same arrival order twice",
-        );
-        refused(
-            &with(vec![
-                reaction(ACI_A, "\u{1F44D}", 1, 2),
-                reaction(ACI_B, "\u{1F44D}", 1, 1),
-            ]),
-            "arrival order going backwards",
-        );
-        // The same ACI in another spelling is the same reactor.
-        refused(
-            &with(vec![
-                reaction(ACI_A, "\u{1F44D}", 1, 1),
-                reaction(&ACI_A.to_uppercase(), "\u{1F44D}", 1, 2),
-            ]),
-            "the same reactor in capitals",
         );
         // Equal timestamps are fine (they are not an identity).
         accepted(
             &with(vec![
-                reaction(ACI_A, "\u{1F44D}", 9, 1),
-                reaction(ACI_B, "\u{1F44D}", 9, 2),
+                reaction(ACI_A, "\u{1F44D}", 9),
+                reaction(ACI_B, "\u{1F44D}", 9),
             ]),
             "equal timestamps",
         );
+    }
+
+    #[test]
+    fn v7_rejects_invalid_utf8_and_an_oversized_list_length() {
+        let two = || {
+            let mut m = message(vec![]);
+            m.reactions = vec![
+                reaction(ACI_A, "\u{1F44D}", 1),
+                reaction(ACI_B, "\u{1F602}", 2),
+            ];
+            m
+        };
+        let ok = encode_message(&two()).unwrap().to_vec();
+        decode_message(&ok).unwrap();
+        // Invalid UTF-8 in a reactor and in an emoji, in the first and the
+        // last reaction of the list.
+        for needle in [
+            ACI_A.as_bytes(),
+            ACI_B.as_bytes(),
+            "\u{1F44D}".as_bytes(),
+            "\u{1F602}".as_bytes(),
+        ] {
+            let at = ok
+                .windows(needle.len())
+                .rposition(|w| w == needle)
+                .expect("needle in the record");
+            let mut bad = ok.clone();
+            bad[at] = 0xff;
+            assert!(decode_message(&bad).is_err(), "invalid UTF-8 at {at}");
+        }
+        // A list length far beyond the bound (a varint of 2^32) with nothing
+        // after it: an error, not an allocation.
+        let none = encode_message(&message(vec![])).unwrap().to_vec();
+        assert_eq!(*none.last().unwrap(), 0, "the empty list");
+        let mut huge = none[..none.len() - 1].to_vec();
+        huge.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x10]);
+        assert!(decode_message(&huge).is_err(), "huge length, no data");
+        // Just over the bound, with the data cut short: also an error.
+        let mut over = none[..none.len() - 1].to_vec();
+        over.extend_from_slice(&[0xea, 0x07]); // 1002
+        over.extend_from_slice(&[0u8; 64]);
+        assert!(decode_message(&over).is_err(), "1002 entries claimed");
     }
 
     #[test]
@@ -6351,7 +6464,7 @@ mod tests {
             tomb()
         );
         let mut t = tomb();
-        t.reactions = vec![reaction(ACI_A, "\u{1F44D}", 1, 1)];
+        t.reactions = vec![reaction(ACI_A, "\u{1F44D}", 1)];
         assert!(encode_message(&t).is_err());
         assert!(decode_message(&v7_bytes(&t)).is_err());
         // A live message with the same list is fine.
@@ -6360,14 +6473,20 @@ mod tests {
         assert!(encode_message(&t).is_ok());
         // The view of a tombstone shows none, whatever the record holds.
         let mut t = tomb();
-        t.reactions = vec![reaction(ACI_A, "\u{1F44D}", 1, 1)];
+        t.reactions = vec![reaction(ACI_A, "\u{1F44D}", 1)];
         assert!(MessageView::from(&t).reactions.is_none());
     }
 
     const THUMB: &str = "\u{1F44D}";
     const THUMB_TONE: &str = "\u{1F44D}\u{1F3FD}";
+    const THUMB_DOWN: &str = "\u{1F44E}";
     const HEART: &str = "\u{2764}\u{FE0F}";
     const JOY: &str = "\u{1F602}";
+    const WOW: &str = "\u{1F62E}";
+    const CRY: &str = "\u{1F622}";
+    const ANGRY: &str = "\u{1F621}";
+    const UNICORN: &str = "\u{1F984}";
+    const FIRE: &str = "\u{1F525}";
 
     /// Names by a table, nobody is us unless `me` says so.
     fn view_of(rs: &[Reaction], me: &[&str]) -> Option<ReactionsView> {
@@ -6391,15 +6510,14 @@ mod tests {
         // Groups by count, then by the newest first reaction; one chip for
         // every skin tone of an emoji (facts 5.9).
         let rs = [
-            reaction("a1", THUMB, 100, 1),
-            reaction("b2", HEART, 300, 2),
-            reaction("c3", THUMB_TONE, 200, 3),
-            reaction("d4", JOY, 900, 4),
-            reaction("e5", HEART, 50, 5),
-            reaction("f6", THUMB, 10, 6),
+            reaction("a1", THUMB, 100),
+            reaction("b2", HEART, 300),
+            reaction("c3", THUMB_TONE, 200),
+            reaction("d4", JOY, 900),
+            reaction("e5", HEART, 50),
+            reaction("f6", THUMB, 10),
         ];
         let v = view_of(&rs, &[]).unwrap();
-        // thumbs: 3 reactors; hearts: 2; joy: 1.
         assert_eq!(
             chips(&v),
             vec![(THUMB_TONE, 3, false), (HEART, 2, false), (JOY, 1, false)],
@@ -6407,73 +6525,186 @@ mod tests {
         );
         // Equal counts: the group whose first reaction is newer comes first.
         let rs = [
-            reaction("a1", THUMB, 100, 1),
-            reaction("b2", HEART, 300, 2),
-            reaction("c3", JOY, 200, 3),
+            reaction("a1", THUMB, 100),
+            reaction("b2", HEART, 300),
+            reaction("c3", JOY, 200),
         ];
         let v = view_of(&rs, &[]).unwrap();
         assert_eq!(
             chips(&v),
             vec![(HEART, 1, false), (JOY, 1, false), (THUMB, 1, false)]
         );
-        // Full ties keep the arrival order (`order`), whatever the list order.
+        // Full ties keep the list order (the arrival order).
         let rs = [
-            reaction("c3", JOY, 7, 3),
-            reaction("a1", THUMB, 7, 1),
-            reaction("b2", HEART, 7, 2),
+            reaction("c3", JOY, 7),
+            reaction("a1", THUMB, 7),
+            reaction("b2", HEART, 7),
         ];
         let v = view_of(&rs, &[]).unwrap();
         assert_eq!(
             chips(&v),
-            vec![(THUMB, 1, false), (HEART, 1, false), (JOY, 1, false)]
+            vec![(JOY, 1, false), (THUMB, 1, false), (HEART, 1, false)]
         );
+        // Two-person skin tones and text-style emoji group under the parent.
+        let rs = [
+            reaction("a1", "\u{270C}\u{1F3FB}", 1),
+            reaction("b2", "\u{270C}\u{FE0F}", 2),
+            reaction("c3", "\u{1FAF1}\u{1F3FB}\u{200D}\u{1FAF2}\u{1F3FC}", 3),
+            reaction("d4", "\u{1F91D}", 4),
+        ];
+        let v = view_of(&rs, &[]).unwrap();
+        assert_eq!(v.chips.len(), 2);
+        assert_eq!(v.chips[0].count, 2);
         // Mine: any reactor in the group; the chip shows our variant even
         // when someone reacted later; the count includes us.
         let rs = [
-            reaction("a1", THUMB, 100, 1),
-            reaction("b2", THUMB_TONE, 900, 2),
-            reaction("c3", HEART, 50, 3),
+            reaction("a1", THUMB, 100),
+            reaction("b2", THUMB_TONE, 900),
+            reaction("c3", HEART, 50),
         ];
         let v = view_of(&rs, &["a1"]).unwrap();
         assert_eq!(chips(&v), vec![(THUMB, 2, true), (HEART, 1, false)]);
-        // Every group is in the view (the shell shows three and "+N").
-        let rs: Vec<Reaction> = (0..10u64)
-            .map(|i| reaction(&format!("r{i}"), &format!("e{i}"), i, i + 1))
-            .collect();
-        assert_eq!(view_of(&rs, &[]).unwrap().chips.len(), 10);
-        // The reactor list: newest first, ties in arrival order; it holds
-        // every reactor, one row each.
+        // The reactor list: newest first, ties in list order; every reactor
+        // once, with the index of its chip.
         let rs = [
-            reaction("a1", THUMB, 100, 1),
-            reaction("b2", HEART, 300, 2),
-            reaction("c3", JOY, 100, 3),
-            reaction("d4", THUMB_TONE, 200, 4),
+            reaction("a1", THUMB, 100),
+            reaction("b2", HEART, 300),
+            reaction("c3", JOY, 100),
+            reaction("d4", THUMB_TONE, 200),
         ];
         let v = view_of(&rs, &["c3"]).unwrap();
-        let by: Vec<(&str, &str)> =
+        let by: Vec<(&str, &str, u32)> =
             v.by.iter()
-                .map(|r| (r.name.as_str(), r.emoji.as_str()))
+                .map(|r| (r.name.as_str(), r.emoji.as_str(), r.group))
                 .collect();
         assert_eq!(
             by,
             vec![
-                ("name-b2", HEART),
-                ("name-d4", THUMB_TONE),
-                ("name-a1", THUMB),
-                ("You", JOY),
+                ("name-b2", HEART, 1),
+                ("name-d4", THUMB_TONE, 0),
+                ("name-a1", THUMB, 0),
+                ("You", JOY, 2),
             ],
             "not mine first in the list: Desktop's All tab is by time"
         );
-        // JSON: camelCase fields, no timestamps, no ids.
+        assert_eq!(chips(&v)[0], (THUMB_TONE, 2, false));
+        // JSON: camelCase fields, no timestamps, no ids; the name only when
+        // one other person is the whole chip.
         let json = serde_json::to_value(&v).unwrap();
         assert_eq!(
             json["chips"][0],
             serde_json::json!({"emoji": THUMB_TONE, "count": 2, "mine": false})
         );
         assert_eq!(
-            json["by"][0],
-            serde_json::json!({"name": "name-b2", "emoji": HEART})
+            json["chips"][1],
+            serde_json::json!({"emoji": HEART, "count": 1, "mine": false, "name": "name-b2"})
         );
+        assert_eq!(
+            json["chips"][2],
+            serde_json::json!({"emoji": JOY, "count": 1, "mine": true})
+        );
+        assert_eq!(
+            json["by"][0],
+            serde_json::json!({"name": "name-b2", "emoji": HEART, "group": 1})
+        );
+        assert!(json.get("more").is_none(), "three groups: no more");
+        assert_eq!(json["tabs"], serde_json::json!([1, 0, 2]));
+    }
+
+    #[test]
+    fn view_skips_emoji_outside_the_table() {
+        // Desktop skips what `getParent` cannot resolve (facts 5.9).
+        let rs = [
+            reaction("a1", "\u{2764}", 3),
+            reaction("b2", "lol", 2),
+            reaction("c3", THUMB, 1),
+            reaction("d4", "\u{202E}", 4),
+        ];
+        let v = view_of(&rs, &[]).unwrap();
+        assert_eq!(chips(&v), vec![(THUMB, 1, false)]);
+        assert_eq!(v.by.len(), 1);
+        assert_eq!(v.by[0].name, "name-c3");
+        // Nothing known: no view at all.
+        assert!(view_of(&rs[..2], &[]).is_none());
+    }
+
+    #[test]
+    fn view_tabs_follow_the_viewers_order_and_more_sums_the_rest() {
+        // Tab order: the position in ❤️ 👍 👎 😂 😮 😢 😡, then the others in
+        // order of first appearance (ReactionViewer.dom.tsx L57-65, L143-159).
+        let rs = [
+            reaction("a1", UNICORN, 10),
+            reaction("b2", ANGRY, 20),
+            reaction("c3", FIRE, 30),
+            reaction("d4", CRY, 40),
+            reaction("e5", HEART, 50),
+            reaction("f6", THUMB_DOWN, 60),
+            reaction("g7", WOW, 70),
+            reaction("h8", JOY, 80),
+            reaction("i9", THUMB, 90),
+            reaction("j0", THUMB, 95),
+        ];
+        let v = view_of(&rs, &[]).unwrap();
+        let tab_emoji: Vec<&str> = v
+            .tabs
+            .iter()
+            .map(|i| v.chips[*i as usize].emoji.as_str())
+            .collect();
+        assert_eq!(
+            tab_emoji,
+            vec![
+                HEART,
+                THUMB_TONE_OR(&v),
+                THUMB_DOWN,
+                JOY,
+                WOW,
+                CRY,
+                ANGRY,
+                UNICORN,
+                FIRE
+            ]
+        );
+        let mut sorted = v.tabs.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..9).collect::<Vec<u32>>(), "each chip once");
+        // More: more than three groups; the sum and "mine" of chips[2..].
+        assert_eq!(v.chips.len(), 9);
+        let more = v.more.as_ref().unwrap();
+        let rest: u32 = v.chips[2..].iter().map(|c| c.count).sum();
+        assert_eq!((more.count, more.mine), (rest, false));
+        assert_eq!(
+            more.count, 7,
+            "10 reactors minus the first two chips (2 + 1)"
+        );
+        let mine = view_of(&rs, &["h8"]).unwrap();
+        let mine_chip = mine.chips.iter().position(|c| c.mine).unwrap();
+        assert_eq!(mine.more.as_ref().unwrap().mine, mine_chip >= 2);
+        // Ours in the first two chips: not in "more".
+        let rs = [
+            reaction("a1", THUMB, 1),
+            reaction("b2", THUMB, 2),
+            reaction("c3", HEART, 3),
+            reaction("c4", HEART, 4),
+            reaction("d4", JOY, 5),
+            reaction("e5", CRY, 6),
+        ];
+        let v = view_of(&rs, &["a1"]).unwrap();
+        assert!(v.chips[..2].iter().any(|c| c.mine) && !v.more.as_ref().unwrap().mine);
+        assert_eq!(v.more.as_ref().unwrap().count, 2);
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json["more"], serde_json::json!({"count": 2, "mine": false}));
+        // Three groups or fewer: none.
+        assert!(view_of(&rs[..5], &[]).unwrap().more.is_none());
+    }
+
+    /// The first chip of the thumbs group (whichever variant it shows).
+    #[allow(non_snake_case)]
+    fn THUMB_TONE_OR(v: &ReactionsView) -> &str {
+        v.chips
+            .iter()
+            .map(|c| c.emoji.as_str())
+            .find(|e| e.starts_with(THUMB))
+            .unwrap()
     }
 
     #[test]
@@ -6481,7 +6712,7 @@ mod tests {
         // The record-only view has no names and no account: every reactor
         // is "Unknown member", nobody is us, and no id is in the JSON.
         let mut m = message(vec![]);
-        m.reactions = vec![reaction(ACI_A, THUMB, 2, 1), reaction(ACI_B, THUMB, 1, 2)];
+        m.reactions = vec![reaction(ACI_A, THUMB, 2), reaction(ACI_B, THUMB, 1)];
         let v = MessageView::from(&m);
         let rv = v.reactions.as_ref().unwrap();
         assert_eq!(chips(rv), vec![(THUMB, 2, false)]);
@@ -6501,9 +6732,9 @@ mod tests {
 
     #[test]
     fn reaction_debug_is_redacted() {
-        let r = reaction(ACI_A, "\u{1F984}", 12345, 3);
+        let r = reaction(ACI_A, UNICORN, 12345);
         let mut m = full_v7_message();
-        m.reactions.push(reaction(ACI_B, "\u{1F984}", 1, 9));
+        m.reactions.push(reaction(&aci_n(9), UNICORN, 1));
         let v = view_of(&m.reactions, &[]).unwrap();
         let mut mv = MessageView::from(&m);
         mv.reactions = Some(v.clone());
@@ -6515,15 +6746,16 @@ mod tests {
             format!("{v:?}"),
             format!("{:?}", v.chips),
             format!("{:?}", v.by),
+            format!("{:?}", v.more),
             format!("{mv:?}"),
         ];
         for d in &all {
-            for secret in ["\u{1F984}", "aaaaaaaa", "bbbbbbbb", "cccccccc", "name-"] {
+            for secret in [UNICORN, "aaaaaaaa", "bbbbbbbb", "cccccccc", "name-"] {
                 assert!(!d.contains(secret), "{secret} in {d}");
             }
         }
-        // What may show: counts and the order, the timestamps.
-        assert!(all[0].contains("12345") && all[0].contains('3'));
+        // What may show: counts, the groups and the timestamp.
+        assert!(all[0].contains("12345"));
         assert!(all[4].contains("mine"));
     }
 }

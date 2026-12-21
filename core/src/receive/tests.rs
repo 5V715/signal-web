@@ -4329,12 +4329,11 @@ fn a_mention_of_us_without_our_own_contact_record_is_you() {
     });
 }
 
-fn a_reaction(reactor: &str, emoji: &str, sent_ts: u64, order: u64) -> crate::model::Reaction {
+fn a_reaction(reactor: &str, emoji: &str, sent_ts: u64) -> crate::model::Reaction {
     crate::model::Reaction {
         reactor: reactor.into(),
         emoji: emoji.into(),
         sent_ts,
-        order,
     }
 }
 
@@ -4355,11 +4354,11 @@ fn view_names_reactors_never_ids_and_marks_mine() {
             .unwrap();
         let mut m = sender_test_message("g:00", &sender, 10, false);
         m.reactions = vec![
-            a_reaction(&ann, "\u{1F44D}", 100, 1),
+            a_reaction(&ann, "\u{1F44D}", 100),
             // Our id in capitals is still us (canonical comparison).
-            a_reaction(&own.to_uppercase(), "\u{1F44D}\u{1F3FD}", 300, 2),
-            a_reaction(&nameless, "\u{2764}\u{FE0F}", 200, 3),
-            a_reaction("not-an-aci", "\u{1F602}", 50, 4),
+            a_reaction(&own.to_uppercase(), "\u{1F44D}\u{1F3FD}", 300),
+            a_reaction(&nameless, "\u{2764}\u{FE0F}", 200),
+            a_reaction("not-an-aci", "\u{1F602}", 50),
         ];
         let mut names = MemberNames::for_account(Some(&own));
         let v = named_view(&store, &m, &mut names).await;
@@ -4391,6 +4390,24 @@ fn view_names_reactors_never_ids_and_marks_mine() {
                 ("Ann", "\u{1F44D}"),
                 ("Unknown member", "\u{1F602}"),
             ]
+        );
+        // The chip name is for one other person only: "Unknown member" for a
+        // reactor without a name; none for ours or a chip of two.
+        assert_eq!(
+            r.chips
+                .iter()
+                .map(|c| c.name.as_deref())
+                .collect::<Vec<_>>(),
+            vec![None, Some("Unknown member"), Some("Unknown member")]
+        );
+        assert_eq!(
+            r.by.iter().map(|b| b.group).collect::<Vec<_>>(),
+            vec![0, 1, 0, 2]
+        );
+        assert_eq!(
+            r.tabs,
+            vec![1, 0, 2],
+            "heart, thumbs, laugh: the viewer's order"
         );
         // No id anywhere in what the UI gets.
         let json = serde_json::to_string(&v).unwrap();
@@ -7553,9 +7570,16 @@ fn delete_wipes_reactions_in_the_same_write() {
         establish(&a, &us, 0).await;
         alice_says(&rx, &us, &a, "hello", T0).await;
         let mut m = stored(&us, &a.aci(), &a.aci(), T0).await;
-        m.reactions = vec![a_reaction(&a.aci(), "\u{1F44D}", T0 + 5, 1)];
+        m.reactions = vec![
+            a_reaction(&a.aci(), "\u{1F44D}", T0 + 5),
+            a_reaction(
+                &random_aci().service_id_string(),
+                "\u{2764}\u{FE0F}",
+                T0 + 6,
+            ),
+        ];
         put_message(&us.store, &m).await.unwrap();
-        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.reactions.len(), 1);
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.reactions.len(), 2);
         let t2 = T0 + 200;
         deliver(&rx, &us, &a, &delete_of(T0, t2), t2).await;
         let m = stored(&us, &a.aci(), &a.aci(), T0).await;

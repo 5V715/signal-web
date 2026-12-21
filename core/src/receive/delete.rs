@@ -20,7 +20,8 @@
 //!
 //! The target becomes a tombstone ([`Message::deleted`]): the `editidx`
 //! entries, kept media (index entry, chunks, keep-queue entry) and media
-//! index entries go, and body, attachments, revisions, `edited_at` and
+//! index entries go, and body, quote, ranges, reactions (reactor and emoji
+//! zeroized, facts 5.5), attachments, revisions, `edited_at` and
 //! `not_kept` are cleared (content zeroized). The record, its `msgidx`
 //! entry, the delivery state and the **expiry fields and entry stay**, as in
 //! Desktop: the tombstone disappears on schedule. Written in one buffered
@@ -207,6 +208,10 @@ pub(crate) async fn wipe_to_tombstone<B: KvBackend + Clone>(
     }
     msg.quote = None;
     msg.ranges.clear();
+    for r in &mut msg.reactions {
+        r.reactor.zeroize();
+        r.emoji.zeroize();
+    }
     msg.reactions.clear();
     msg.attachments.clear();
     msg.edited_at = None;

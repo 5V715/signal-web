@@ -6,6 +6,7 @@ pub mod backup;
 pub mod cdn;
 pub mod chat;
 pub mod client;
+pub mod emoji;
 pub mod expiry;
 pub mod groups;
 pub mod kept;
