@@ -6664,8 +6664,8 @@ fn private_reply_copies_from_an_original_in_that_group_only() {
         m.body = "said in the group".into();
         put_message(&us.store, &m).await.unwrap();
         us.store.put(NS_MSGIDX, &m.id, &g).await.unwrap();
-        // Another message of ours with the same timestamp in a direct chat
-        // would not match; the group's does (no index backfill done yet).
+        // The group's original matches (no index backfill done yet); the
+        // direct-chat twin is `private_reply_ignores_an_original_in_the_direct_chat`.
         us.store
             .delete(crate::receive::NS_GROUPIDX, &index_key(&gid))
             .await
@@ -6857,7 +6857,8 @@ fn quote_text_bounded() {
             range_style(0, 20_000, SPOILER),
             // Starts after the cut: dropped.
             range_style(5_000, 5, SPOILER),
-            // A mention that straddles the cut or lies after it: dropped.
+            // A mention inside the kept text stays; one lying after the cut
+            // is dropped.
             range_mention(1_000, 1, &bob),
             range_mention(5_000, 1, &bob),
         ];
@@ -7455,5 +7456,307 @@ fn debug_of_received_quotes_leaks_nothing() {
         let m = stored(&us, &a.aci(), &a.aci(), T0 + 1).await;
         let dbg = format!("{m:?}");
         assert!(!dbg.contains(&bob) && !dbg.contains("very secret"));
+    });
+}
+
+// ---- Fix round 1 ----
+
+fn group_dm(mut c: sp::Content, master: [u8; 32]) -> sp::Content {
+    dm_mut(&mut c).group_v2 = Some(sp::GroupContextV2 {
+        master_key: Some(master.to_vec()),
+        revision: Some(1),
+        group_change: None,
+    });
+    c
+}
+
+#[test]
+fn held_delete_of_a_held_edit_keeps_a_waiting_reply_from_copying() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let e1 = T0 + 1;
+        // R quotes the edit's timestamp before anything of it is known.
+        let t1 = T0 + 100;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t1, quote_proto(e1, &a.aci(), "sender text")),
+            t1,
+        )
+        .await;
+        assert_eq!(quote_index(&us, &a.aci(), e1).await.len(), 1);
+        // A held edit E(T+1) and a held delete naming it, then O(T).
+        deliver(&rx, &us, &a, &edit_of(T0, "edited", e1), e1).await;
+        deliver(&rx, &us, &a, &delete_of(e1, T0 + 2), T0 + 2).await;
+        assert_eq!((rx.held_edit_count(), rx.held_delete_count()), (1, 1));
+        let ev = deliver(&rx, &us, &a, &text("orig", T0), T0).await;
+        assert!(stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert!(q.referenced_not_found);
+        assert_eq!(
+            q.text, "sender text",
+            "nothing is copied from a deleted original"
+        );
+        assert!(
+            !updated(&ev).iter().any(|v| v.id.ends_with(&t1.to_string())),
+            "the reply was not changed"
+        );
+        assert!(quote_index(&us, &a.aci(), e1).await.is_empty());
+    });
+}
+
+#[test]
+fn late_original_in_another_conversation_does_not_refresh_a_reply() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let b = alice().await;
+        establish(&a, &us, 0).await;
+        establish(&b, &us, 1).await;
+        let t1 = T0 + 100;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t1, quote_proto(T0, &b.aci(), "sender text")),
+            t1,
+        )
+        .await;
+        assert_eq!(quote_index(&us, &b.aci(), T0).await.len(), 1);
+        // The original turns up, but in the other contact's chat.
+        deliver(&rx, &us, &b, &text("real", T0), T0).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert!(q.referenced_not_found);
+        assert_eq!(q.text, "sender text");
+        assert!(quote_index(&us, &b.aci(), T0).await.is_empty());
+    });
+}
+
+#[test]
+fn late_group_original_does_not_refresh_a_private_reply_naming_another_group() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let a = alice().await;
+        establish(&a, &us, 1).await;
+        let (m1, m2) = ([11u8; 32], [12u8; 32]);
+        put_titled_group(&us.store, m1, "One").await;
+        let mut q = quote_proto(T0, &us.aci_str(), "sender text");
+        q.group_id = Some(group_identifier_of(&m1).to_vec());
+        let t1 = T0 + 100;
+        deliver(&rx, &us, &a, &reply_content("r", t1, q), t1).await;
+        assert_eq!(quote_index(&us, &us.aci_str(), T0).await.len(), 1);
+        // Our message at T arrives, in group two.
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                timestamp: Some(T0),
+                message: Some(match group_dm(text("in two", T0), m2).content {
+                    Some(sp::content::Content::DataMessage(dm)) => dm,
+                    _ => unreachable!(),
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        deliver(&rx, &us, &ph, &c, T0).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert!(q.referenced_not_found);
+        assert_eq!(q.text, "sender text");
+        assert!(quote_index(&us, &us.aci_str(), T0).await.is_empty());
+    });
+}
+
+#[test]
+fn private_reply_ignores_an_original_in_the_direct_chat() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let master = [13u8; 32];
+        put_titled_group(&us.store, master, "G").await;
+        let mut m = sender_test_message(&a.aci(), &us.aci_str(), T0, true);
+        m.body = "said in the direct chat".into();
+        put_message(&us.store, &m).await.unwrap();
+        us.store.put(NS_MSGIDX, &m.id, &a.aci()).await.unwrap();
+        let mut q = quote_proto(T0, &us.aci_str(), "forged");
+        q.group_id = Some(group_identifier_of(&master).to_vec());
+        deliver(&rx, &us, &a, &reply_content("r", T0 + 1, q), T0 + 1).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 1).await.unwrap();
+        assert!(q.referenced_not_found);
+        assert_eq!(q.text, "forged");
+    });
+}
+
+#[test]
+fn a_failed_commit_makes_the_group_index_scan_run_again() {
+    block_on(async {
+        let us = us().await;
+        let fail = Rc::new(Cell::new(false));
+        #[derive(Clone)]
+        struct FailPut(MemoryBackend, Rc<Cell<bool>>);
+        #[async_trait(?Send)]
+        impl KvBackend for FailPut {
+            async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+                self.0.get(k).await
+            }
+            async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
+                self.0.put(k, v).await
+            }
+            async fn flush(&self) -> Result<(), CoreError> {
+                if self.1.get() {
+                    return Err(CoreError::Storage("injected".into()));
+                }
+                Ok(())
+            }
+            async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
+                self.0.put_if_absent(k, v).await
+            }
+            async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
+                self.0.delete(k).await
+            }
+            async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+                self.0.scan_prefix(p).await
+            }
+            async fn clear(&self) -> Result<(), CoreError> {
+                self.0.clear().await
+            }
+        }
+        let backend = FailPut(us.backend.clone(), fail.clone());
+        let store = Rc::new(EncryptedStore::unlock(backend, "pw").await.unwrap());
+        let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, us.identity, 1234);
+        let rx = Receiver::new(store.clone(), us.aci, OUR_DEVICE, stores, None).unwrap();
+        rx.group_index_scanned.set(true);
+        store.put("scratch", "k", &1u8).await.unwrap();
+        fail.set(true);
+        assert!(rx.commit().await.is_err());
+        assert!(!rx.group_index_scanned.get(), "retried with the next scan");
+        fail.set(false);
+        rx.group_index_scanned.set(true);
+        rx.commit().await.unwrap();
+        assert!(rx.group_index_scanned.get());
+    });
+}
+
+#[test]
+fn settling_replies_propagates_storage_errors_and_keeps_the_entry() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let t1 = T0 + 100;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t1, quote_proto(T0, &a.aci(), "x")),
+            t1,
+        )
+        .await;
+        let (fk, store, rx2) = fail_key_receiver(&us).await;
+        fk.capture_next_put();
+        let reply = stored(&us, &a.aci(), &a.aci(), t1).await;
+        put_message(&store, &reply).await.unwrap();
+        let r = rx2.settle_replies(&a.aci(), T0).await;
+        assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
+        assert_eq!(quote_index(&us, &a.aci(), T0).await.len(), 1);
+    });
+}
+
+#[test]
+fn undecodable_reply_record_is_skipped_when_settling() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        for i in 0..2u64 {
+            let ts = T0 + 100 + i;
+            deliver(
+                &rx,
+                &us,
+                &a,
+                &reply_content("r", ts, quote_proto(T0, &a.aci(), "x")),
+                ts,
+            )
+            .await;
+        }
+        us.store
+            .put_encoded(
+                &msg_ns(&a.aci()),
+                &format!("{}.{}", a.aci(), T0 + 100),
+                b"junk",
+            )
+            .await
+            .unwrap();
+        deliver(&rx, &us, &a, &text("orig", T0), T0).await;
+        assert!(
+            !stored_quote(&us, &a.aci(), &a.aci(), T0 + 101)
+                .await
+                .unwrap()
+                .referenced_not_found
+        );
+        assert!(quote_index(&us, &a.aci(), T0).await.is_empty());
+    });
+}
+
+#[test]
+fn quote_index_entry_over_the_bound_reads_as_damaged() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let many: Vec<String> = (0..1000).map(|i| format!("x.{i}")).collect();
+        us.store
+            .put("quoteidx", &format!("{}.{T0}", a.aci()), &many)
+            .await
+            .unwrap();
+        let t1 = T0 + 5;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t1, quote_proto(T0, &a.aci(), "x")),
+            t1,
+        )
+        .await;
+        assert_eq!(
+            quote_index(&us, &a.aci(), T0).await,
+            vec![format!("{}.{t1}", a.aci())],
+            "rejected whole, not truncated"
+        );
+    });
+}
+
+#[test]
+fn empty_named_revision_falls_back_to_the_current_body() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        deliver(&rx, &us, &a, &data(None, T0, vec![pointer(3)]), T0).await;
+        let e1 = T0 + 1_000;
+        deliver(&rx, &us, &a, &edit_of(T0, "now with text", e1), e1).await;
+        let t1 = T0 + 2_000;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t1, quote_proto(T0, &a.aci(), "forged")),
+            t1,
+        )
+        .await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert_eq!(q.text, "now with text");
     });
 }

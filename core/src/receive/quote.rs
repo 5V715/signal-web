@@ -273,7 +273,13 @@ enum Original {
 fn copy_from(q: &mut Quote, orig: &Message) {
     // The version the quote names: an older one has no ranges (DIFFERS from
     // Desktop's old text with the new ranges).
-    let (text, current) = match orig.revisions.iter().find(|r| r.ts == q.target_ts) {
+    // An older version without a body falls back to the current one, as
+    // `getQuoteBodyText` (L19-27) does.
+    let (text, current) = match orig
+        .revisions
+        .iter()
+        .find(|r| r.ts == q.target_ts && !r.body.is_empty())
+    {
         Some(r) => (r.body.clone(), false),
         None => (orig.body.clone(), true),
     };
@@ -294,19 +300,51 @@ fn quote_key(q: &Quote) -> String {
     format!("{}.{}", q.author, q.target_ts)
 }
 
-/// The ids under a `quoteidx` key; a damaged entry is empty, and an entry
-/// longer than [`MAX_QUOTE_REPLIES`] is cut.
+/// The ids of one `quoteidx` entry: decoding rejects more than
+/// [`MAX_QUOTE_REPLIES`] of them as it goes (no allocation from a length
+/// prefix, no truncating afterwards).
+struct BoundedIds(Vec<String>);
+
+impl<'de> serde::Deserialize<'de> for BoundedIds {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = BoundedIds;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a short list of ids")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<BoundedIds, A::Error> {
+                let mut ids = Vec::new();
+                while let Some(id) = seq.next_element::<String>()? {
+                    if ids.len() >= MAX_QUOTE_REPLIES {
+                        return Err(serde::de::Error::custom("too many entries"));
+                    }
+                    ids.push(id);
+                }
+                Ok(BoundedIds(ids))
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+
+/// The ids under a `quoteidx` key. A damaged entry, or one with more than
+/// [`MAX_QUOTE_REPLIES`] ids (never written by us), reads as empty.
 async fn read_index<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     key: &str,
 ) -> Result<Vec<String>, CoreError> {
-    let ids = store
+    Ok(store
         .get_with(NS_QUOTEIDX, key, |v| {
-            Ok(postcard::from_bytes::<Vec<String>>(v).unwrap_or_default())
+            Ok(postcard::from_bytes::<BoundedIds>(v)
+                .map(|b| b.0)
+                .unwrap_or_default())
         })
         .await?
-        .unwrap_or_default();
-    Ok(ids.into_iter().take(MAX_QUOTE_REPLIES).collect())
+        .unwrap_or_default())
 }
 
 /// Index `m`'s flagged quote under its original (buffered): kept if there is
@@ -467,8 +505,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         let mut events = vec![];
         for id in ids {
-            let Ok(Some(mut reply)) = find_message(&self.store, &id).await else {
-                continue;
+            // A reply record that cannot be decoded is skipped; any other
+            // error (storage) is returned and keeps the entry.
+            let mut reply = match find_message(&self.store, &id).await {
+                Ok(Some(m)) => m,
+                Ok(None) | Err(CoreError::Decode(_)) => continue,
+                Err(e) => return Err(e),
             };
             let Some(mut q) = reply.quote.clone() else {
                 continue;

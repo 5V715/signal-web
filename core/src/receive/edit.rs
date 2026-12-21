@@ -498,6 +498,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
         now_ms: u64,
     ) -> Result<Vec<Event>, CoreError> {
         let mut events = vec![];
+        // Timestamps of the edits applied here: replies naming them are
+        // settled once the held deletes have run (a deleted message copies
+        // nothing).
+        let mut applied: Vec<u64> = vec![];
         for _ in 0..REPLAY_LIMIT {
             if self.held_edits.borrow().is_empty() {
                 break;
@@ -507,7 +511,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             };
             if let Outcome::Applied(m) = self.try_apply(&e).await? {
                 events.push(self.updated_event(&m).await?);
-                events.extend(self.settle_replies(&m.sender, e.edit_ts).await?);
+                applied.push(e.edit_ts);
                 let deleted = self.settle_held_delete_of(&m, now_ms).await?;
                 if !deleted.is_empty() {
                     events.extend(deleted);
@@ -515,6 +519,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 }
                 newest = newest_ts(&m);
             }
+        }
+        for ts in applied {
+            events.extend(self.settle_replies(author, ts).await?);
         }
         Ok(events)
     }

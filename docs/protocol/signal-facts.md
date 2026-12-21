@@ -1286,7 +1286,9 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   so the vault index `quoteidx/<author>.<target ts>` -> reply ids (at most 32 per original,
   only for an original that is **absent**) is read when a message is stored or an edit
   gives a message a new timestamp (one read), and the replies are re-copied in that write.
-  Replies beyond 32 stay flagged and are never re-copied (the view does not read the flag).
+  **Known limit (slot filling):** the first 32 replies to a missing original take the slots;
+  later ones stay flagged and are never re-copied (the view does not read the flag, so
+  they only keep the sender's text and the "not found" state resolves at view time).
   The entry goes with its reply (expiry, delete for everyone, an edit that drops the quote)
   and is deleted once the original is stored. The history import is Task 3.
 
@@ -1353,9 +1355,10 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   `deleted` when a tombstone is stored. **`not_found` and `deleted` are shown with the
   same text** (Desktop has one warning for both). DIFFERS from Desktop only in that a quote
   whose original was deleted *after* the reply arrived shows the warning (Desktop keeps
-  showing it as a normal quote) and in that a late-arriving original clears the warning
-  without rewriting the quote's text (Desktop copies the original's text then). The
-  quote's own text is shown in all states, as Desktop.
+  showing it as a normal quote). A late-arriving original is handled on receive (Task 2,
+  4.2 "Late original, bounded"): the reply's text, ranges and attachment summary are
+  re-copied from it and the flag is cleared, as Desktop does. The view still resolves the
+  original itself each time. The quote's own text is shown in all states, as Desktop.
 - **Jump, CONFIRMED** (`state/ducks/composer.preload.ts` `scrollToQuotedMessage`, L396-454;
   the click handler is `Message.dom.tsx` L2098-2128, active whenever scrolling is enabled,
   also for a quote flagged not found). The handler: (1) group missing
@@ -1592,7 +1595,7 @@ validated when the view is built, not when stored.
 | Original found | copy text (version named by the quote), attachment type and name | CONFIRMED; ranges only for the current body: DIFFERS |
 | Original missing or deleted at receive | keep the sender's text, show "Original message not found" | CONFIRMED |
 | Original deleted later | Desktop: unchanged; signal-web: warning (state `deleted`) | DIFFERS |
-| Late-arriving original | Desktop: copies its text; signal-web: warning goes, text unchanged | DIFFERS |
+| Late-arriving original | Desktop copies its text, ranges and attachment; signal-web does the same when the original is stored (bounded index, 32 replies per original; see 4.2) | CONFIRMED / bounded |
 | Edit of the quoting message | ranges follow the edit; quote kept only if the edit has one, never replaced | CONFIRMED |
 | Delete for everyone of the quoting message | quote and ranges wiped (record invariant) | signal-web rule |
 | Quote with no text, no attachment, not gift badge | no box | CONFIRMED |

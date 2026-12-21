@@ -1144,14 +1144,25 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// Callers may hold the identity locks, never the persist lock.
     pub(crate) async fn commit(&self) -> Result<(), CoreError> {
         let _gate = self.commit_gate.lock().await;
-        self.store.flush().await
+        self.flush_store().await
+    }
+
+    /// Flush the store. A failed flush may have lost the writes the
+    /// private-reply backfill buffered ([`Self::group_conv_of`]), so that
+    /// scan is allowed to run again.
+    async fn flush_store(&self) -> Result<(), CoreError> {
+        let r = self.store.flush().await;
+        if r.is_err() {
+            self.group_index_scanned.set(false);
+        }
+        r
     }
 
     /// [`Self::commit`] for a caller that already holds the commit gate
     /// (`_gate`: its guard; the history importer's batch, whose writes and
     /// commit form one unit). Never under the persist lock.
     pub(crate) async fn commit_held(&self, _gate: &MutexGuard<'_, ()>) -> Result<(), CoreError> {
-        self.store.flush().await
+        self.flush_store().await
     }
 
     /// [`Self::commit`], then `after` while still holding the commit gate
@@ -1159,7 +1170,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// made durable from the vault client's cache).
     pub(crate) async fn commit_then(&self, after: impl FnOnce()) -> Result<(), CoreError> {
         let _gate = self.commit_gate.lock().await;
-        self.store.flush().await?;
+        self.flush_store().await?;
         after();
         Ok(())
     }
