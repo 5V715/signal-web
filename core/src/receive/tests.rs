@@ -5329,6 +5329,54 @@ fn delete_turns_message_into_tombstone() {
 }
 
 #[test]
+fn delete_and_edit_clear_quote_and_ranges() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let with_extras = |mut m: Message| {
+            m.body = "hi \u{fffc}".into();
+            m.ranges = vec![q_mention(3, 1, &random_aci().service_id_string())];
+            m.quote = Some(quote_of(&random_aci().service_id_string(), 5, "SECRET"));
+            m
+        };
+        // An edit replaces the body: the old ranges never apply to it (the
+        // quote stays: it is not modified by an edit).
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let m = with_extras(stored(&us, &a.aci(), &a.aci(), T0).await);
+        put_message(&us.store, &m).await.unwrap();
+        let e1 = T0 + 1_000;
+        rx.handle(
+            &send(&a, &us, &edit_of(T0, "hello world", e1), e1).await,
+            e1,
+        )
+        .await
+        .unwrap();
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(m.body, "hello world");
+        assert!(
+            m.ranges.is_empty(),
+            "old ranges do not apply to the new body"
+        );
+        assert!(m.quote.is_some());
+        // A delete for everyone wipes both.
+        let d = T0 + 2_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert!(up[0].deleted && up[0].quote.is_none() && up[0].ranges.is_empty());
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(m.deleted && m.quote.is_none() && m.ranges.is_empty());
+        // The stored record decodes (the tombstone invariant holds).
+        assert!(has_key(&us, NS_MSGIDX, &m.id).await);
+    });
+}
+
+#[test]
 fn delete_wipes_kept_media_and_keep_queue_and_keeps_expiry() {
     use crate::kept::{KeptRecord, NS_KEPT, NS_KEPT_INDEX, chunk_key};
     block_on(async {
