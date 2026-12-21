@@ -1225,6 +1225,26 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   `group_name` suffix. The jump never leaves the current chat (`target_id` stays unset).
   signal-web does not drop a group quote for a wrong author the way Desktop does (L452-460);
   Task 2 applies that check on receive.
+  **Wrong-length `groupId` (pinned for Task 2).** Desktop reads `groupId` as
+  `Bytes.isNotEmpty(groupId) ? GroupId.decode(groupId) : null` (`processDataMessage.preload.ts`
+  L241-243): an empty one is "no group". A non-empty one that is not 32 bytes must **not**
+  become `None` (that would turn a private reply into an ordinary quote of the wrong
+  conversation). What `GroupId.decode` (`@signalapp/types`, not in the checkout) does with
+  it is UNVERIFIED. **signal-web decision: drop the quote, keep the body** (an
+  unreadable group makes the original unfindable and the box would name nothing useful).
+  **View-time guard:** a quote's `group_id` is honoured only when the quoting conversation is
+  a direct one (Desktop's `isQuoteAMatch`, `quotes.dom.ts` L82-97, and the receive-side
+  drop at `handleDataMessage.preload.ts` L442-460); in a group conversation the quote shows
+  as not found, with no group name and no `group_missing`.
+  **Group index (fix round 2).** Finding a stored group by its zkgroup identifier uses the
+  vault index `groupidx/<hex identifier>` -> `g:<hex>` conversation id, written by
+  `put_group`, removed by `delete_group`, backfilled once per session from the stored group
+  records (undecodable ones skipped) before the first page of views that has a private
+  reply; until then a lookup is unresolved.
+  **Mentions of us.** A mention of our own ACI shows our contact record's name; if there is
+  no such record the view says "Unknown member". Desktop shows our profile title there. The
+  core stores no profile name of our own, so this is **pinned for the final review**, not
+  fixed in this task.
 - **Layout, pinned now for Task 2:** `Quote` also carries `referenced_not_found: bool`
   (Desktop's `referencedMessageNotFound`, `copyQuote.preload.ts` L55-67, L81-84, L121-125).
   Task 2 sets it on receive and, when a flagged quote's original turns up later, re-copies
@@ -1331,7 +1351,15 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   tombstone is a legal target in Desktop; ours has `target_id` only when not deleted:
   DIFFERS, nothing useful to show), loading around it if needed; without one it shows
   the toast "Original message not found" (or the group variant, below) and does nothing else.
-  The jump never switches chat.
+  The jump never switches chat. **A private reply whose original was found** (`state =
+  normal`, `group_name` set, no `target_id`) **does nothing on click: no toast, no
+  navigation.** (Desktop would open the group; ours never leaves the chat.) A private reply
+  with `group_missing` shows the group toast "Original message and group not found".
+  The two toast strings are INFERRED for the toasts (the toast component is not in the
+  checkout) and certain for the quote box: `icu:originalMessageNotFound` "Original message
+  not found" (`_locales/en/messages.json` L1345) and
+  `icu:Quote__original-message-and-group-not-found` "Original message and group not found"
+  (L12214).
 - **Private reply states (signal-web, fix round 1; Desktop: `getPropsForQuote`,
   `state/selectors/message.preload.ts` L832-846, `Quote.dom.tsx` L472-489, L499-514).** For a
   quote with a `group_id`: if the group conversation is stored its title is `group_name`
@@ -1457,8 +1485,8 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   L337-374). A hidden spoiler is a
   `span[data-spoiler]` with `role=button`, `tabindex=0`, `aria-expanded=false` and
   **`aria-label` "Spoiler"** (L208-217), whose content is wrapped in an **`aria-hidden`**
-  span (L258): the text is still in the DOM but out of the accessibility tree and blurred by
-  the colour above. Click, Enter or Space reveals **that spoiler only** (L228-256).
+  span (L258): the text is still in the DOM but out of the accessibility tree and hidden by
+  the styling in "Look" below. Click, Enter or Space reveals **that spoiler only** (L228-256).
 - **A mention inside a spoiler is hidden with it, CONFIRMED:** the spoiler's children are
   rendered with `isInvisible` (L185-198), which makes `AtMention` render a non-interactive
   invisible span (`AtMention.dom.tsx` L37-50) and the text invisible. Which node a
