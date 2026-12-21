@@ -339,7 +339,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
 
     async fn updated_event(&self, m: &Message) -> Result<Event, CoreError> {
         Ok(Event::MessageUpdated {
-            message: message_view(&self.store, m).await?,
+            message: message_view(&self.store, Some(&self.our_aci_str()), m).await?,
         })
     }
 

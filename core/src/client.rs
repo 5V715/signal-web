@@ -2520,7 +2520,8 @@ where
         };
         let mut views: Vec<MessageView> = Vec::with_capacity(msgs.len());
         // One cache for the page: one contact read per distinct member.
-        let mut names = crate::receive::MemberNames::default();
+        let own = self.inner.own_aci();
+        let mut names = crate::receive::MemberNames::for_account(own.as_deref());
         for m in &msgs {
             let v = kept::view_with(m, &kept);
             views.push(crate::receive::with_member_names(&store, m, v, &mut names).await);
@@ -3371,8 +3372,9 @@ where
         // the UI's strict parser drops that message (the session is gone
         // anyway; events were emitted with names before the lock).
         // With its `kept` flags (a sent attachment's own copy).
+        let own = self.inner.own_aci();
         let view = match self.store() {
-            Ok(store) => match kept::message_view(&store, &out.message).await {
+            Ok(store) => match kept::message_view(&store, own.as_deref(), &out.message).await {
                 Ok(view) => view,
                 Err(_) => {
                     let view = MessageView::from(&out.message);
@@ -3380,7 +3382,7 @@ where
                         &store,
                         &out.message,
                         view,
-                        &mut crate::receive::MemberNames::default(),
+                        &mut crate::receive::MemberNames::for_account(own.as_deref()),
                     )
                     .await
                 }
@@ -3940,6 +3942,15 @@ where
         self.store.borrow().clone().ok_or_else(locked)
     }
 
+    /// Our own ACI (service id string) while a session exists: the views
+    /// show a quote of our own message as "You".
+    fn own_aci(&self) -> Option<String> {
+        self.session
+            .borrow()
+            .as_ref()
+            .map(|s| s.receiver.our_aci_str())
+    }
+
     /// The unauthenticated chat of a new session ([`UnauthChat`]): the
     /// chat host, [`CHAT_PATH`], through the client's
     /// [`TransportFactory`] like the authenticated chat, with the user
@@ -4484,7 +4495,8 @@ where
         else {
             return;
         };
-        if let Ok(view) = kept::message_view(store, &current).await {
+        let own = self.own_aci();
+        if let Ok(view) = kept::message_view(store, own.as_deref(), &current).await {
             emit(&sink, &Event::MessageUpdated { message: view });
         }
     }
@@ -5143,7 +5155,8 @@ where
         for id in ids {
             // Gone (expired) or unreadable: nothing to replace.
             if let Ok(Some(m)) = find_message(&s.store, id).await
-                && let Ok(message) = kept::message_view(&s.store, &m).await
+                && let Ok(message) =
+                    kept::message_view(&s.store, Some(&s.receiver.our_aci_str()), &m).await
             {
                 views.push(message);
             }

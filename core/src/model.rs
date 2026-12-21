@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V6`: the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order | `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4` ; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V6`: the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte, `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order | `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4` ; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
@@ -352,6 +352,16 @@ pub struct Quote {
     /// At most [`MAX_QUOTED_ATTACHMENTS`].
     pub attachments: Vec<QuotedAttachment>,
     pub kind: QuoteKind,
+    /// A private reply: the quoted message is in this group (the quote's
+    /// `groupId`, the zkgroup group identifier), not in the conversation of
+    /// the reply. `None` for an ordinary quote.
+    pub group_id: Option<[u8; 32]>,
+    /// Desktop's `referencedMessageNotFound`: the original was not found
+    /// (or was deleted) when the reply arrived. Set on receive; a later
+    /// receive-side pass re-copies the original's content once it turns up
+    /// (facts 4.2). The views do not read it: they look the original up
+    /// each time.
+    pub referenced_not_found: bool,
 }
 
 impl fmt::Debug for Quote {
@@ -363,6 +373,8 @@ impl fmt::Debug for Quote {
             .field("ranges", &self.ranges)
             .field("attachments", &self.attachments)
             .field("kind", &self.kind)
+            .field("group_id", &presence(&self.group_id))
+            .field("referenced_not_found", &self.referenced_not_found)
             .finish()
     }
 }
@@ -780,6 +792,8 @@ pub enum QuoteAttachmentKind {
     Photo,
     Video,
     Gif,
+    /// Audio without a file name (Desktop's legacy voice-message rule).
+    Voice,
     Audio,
     /// Anything else: shown with its file name.
     File,
@@ -823,10 +837,45 @@ pub struct QuoteView {
     #[serde(default, skip_serializing_if = "is_false")]
     pub gift_badge: bool,
     /// The original's message id, only when it is stored in this
-    /// conversation and not deleted: the jump target.
+    /// conversation and not deleted: the jump target. Never set for a
+    /// private reply (its original is in another conversation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_id: Option<String>,
     pub state: QuoteState,
+    /// A private reply: the display name of the group the original is in
+    /// (shown after the author); `None` for an ordinary quote or a group
+    /// that is not stored ([`Self::group_missing`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    /// A private reply whose group is not stored: "Unknown group" and the
+    /// warning "Original message and group not found".
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub group_missing: bool,
+}
+
+/// What the lookup of a quote's original found ([`QuoteView`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuoteLookup {
+    pub state: QuoteState,
+    pub target_id: Option<String>,
+    pub group_name: Option<String>,
+    pub group_missing: bool,
+}
+
+impl QuoteLookup {
+    /// Nothing looked up ([`MessageView::from`]): shown as found, no jump.
+    pub fn unresolved() -> Self {
+        Self::state_only(QuoteState::Normal)
+    }
+
+    pub fn state_only(state: QuoteState) -> Self {
+        Self {
+            state,
+            target_id: None,
+            group_name: None,
+            group_missing: false,
+        }
+    }
 }
 
 impl fmt::Debug for QuoteView {
@@ -838,8 +887,10 @@ impl fmt::Debug for QuoteView {
             .field("attachment", &self.attachment)
             .field("file_name", &presence(&self.file_name))
             .field("gift_badge", &self.gift_badge)
-            .field("target_id", &self.target_id)
+            .field("target_id", &presence(&self.target_id))
             .field("state", &self.state)
+            .field("group_name", &presence(&self.group_name))
+            .field("group_missing", &self.group_missing)
             .finish()
     }
 }
@@ -855,11 +906,21 @@ pub(crate) struct ValidRange {
 }
 
 /// The ranges of `text` that are shown (facts 4.7): spoilers, and mentions
-/// of a well-formed ACI. A range is dropped (never clamped) when it is
-/// empty, does not lie within the text's UTF-16 length, or overlaps an
-/// earlier kept range of the same kind; formatting other than spoilers is
-/// not shown. Sorted by start, a longer range first on a tie, the earlier
-/// one in the list first on a full tie. A spoiler may cover a mention.
+/// of a well-formed ACI. Formatting other than spoilers is not shown.
+///
+/// - A **spoiler** is clamped to the text, as Desktop does
+///   (`[min(start, len), min(start + length, len))`, UTF-16 units) and is
+///   dropped only if that is empty: a spoiler running past the end still
+///   hides all of its text.
+/// - A **mention** is strict: dropped when it is empty, starts at or after
+///   the end, or ends past it.
+/// - The cap of [`MAX_RANGES`] per kind counts the ranges in list order
+///   after the ACI check, as Desktop's `filterAndClean`.
+/// - Within a kind, a range overlapping an earlier **kept** one is dropped
+///   (sorted by start, a longer range first on a tie, then list order). A
+///   spoiler may cover a mention.
+///
+/// The result is sorted by start (same tie rule).
 pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> {
     struct Cand {
         start: u64,
@@ -871,11 +932,6 @@ pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> 
     let mut seen = [0usize; 6];
     let mut cands: Vec<Cand> = Vec::new();
     for (idx, r) in ranges.iter().enumerate() {
-        // Desktop's `MAX_PER_TYPE`: the later ranges of a kind are dropped.
-        seen[r.kind_index()] += 1;
-        if seen[r.kind_index()] > MAX_RANGES {
-            continue;
-        }
         let (start, length, mention) = match r {
             BodyRange::Mention { start, length, aci } => {
                 let Some(aci) = Aci::parse_from_service_id_string(aci) else {
@@ -890,16 +946,32 @@ pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> 
             } => (*start, *length, None),
             BodyRange::Style { .. } => continue,
         };
-        if length == 0 || u64::from(start) + u64::from(length) > len {
+        // Desktop's `MAX_PER_TYPE`: the later ranges of a kind are dropped.
+        seen[r.kind_index()] += 1;
+        if seen[r.kind_index()] > MAX_RANGES {
+            continue;
+        }
+        let (start, end) = (u64::from(start), u64::from(start) + u64::from(length));
+        let (start, end) = if mention.is_some() {
+            if start >= len || end > len || start == end {
+                continue;
+            }
+            (start, end)
+        } else {
+            (start.min(len), end.min(len))
+        };
+        if end <= start {
             continue;
         }
         cands.push(Cand {
-            start: u64::from(start),
-            length: u64::from(length),
+            start,
+            length: end - start,
             idx,
             range: ValidRange {
-                start,
-                length,
+                // Both fit: they are at most the text's length, which is
+                // within the original `u32` range after the clamp.
+                start: u32::try_from(start).unwrap_or(u32::MAX),
+                length: u32::try_from(end - start).unwrap_or(u32::MAX),
                 mention,
             },
         });
@@ -945,10 +1017,14 @@ pub(crate) fn range_views(
         .collect()
 }
 
-/// How Desktop labels a quoted attachment by its content type (facts 4.6;
-/// exact, case-sensitive matches): `None` for a long-message attachment,
-/// which is never shown.
-fn quote_attachment_kind(content_type: &str) -> Option<QuoteAttachmentKind> {
+/// How Desktop labels a quoted attachment (facts 4.6; exact, case-sensitive
+/// content-type matches): `None` for a long-message attachment, which is
+/// never shown. Audio with no (or an empty) file name is a voice message
+/// (`isVoiceMessage`, the legacy Android rule), checked before audio.
+fn quote_attachment_kind(
+    content_type: &str,
+    file_name: Option<&str>,
+) -> Option<QuoteAttachmentKind> {
     use QuoteAttachmentKind::*;
     match content_type {
         "text/x-signal-plain" => None,
@@ -965,7 +1041,13 @@ fn quote_attachment_kind(content_type: &str) -> Option<QuoteAttachmentKind> {
         | "image/x-icon"
         | "image/apng"
         | "image/png" => Some(Photo),
-        c if c.starts_with("audio/") && !c.ends_with("aiff") => Some(Audio),
+        c if c.starts_with("audio/") && !c.ends_with("aiff") => {
+            if file_name.is_none_or(str::is_empty) {
+                Some(Voice)
+            } else {
+                Some(Audio)
+            }
+        }
         _ => Some(File),
     }
 }
@@ -973,14 +1055,12 @@ fn quote_attachment_kind(content_type: &str) -> Option<QuoteAttachmentKind> {
 impl QuoteView {
     /// The view of `q`, or `None` when Desktop shows no box: no text, no
     /// attachment and not a gift badge. `mention_name` names the mentions
-    /// of the quote's ranges; `state` and `target_id` come from the lookup
-    /// of the original ([`QuoteState`]).
+    /// of the quote's ranges; `lookup` is the lookup of the original.
     pub(crate) fn build(
         q: &Quote,
         author_name: String,
         mention_name: impl FnMut(&str) -> String,
-        state: QuoteState,
-        target_id: Option<String>,
+        lookup: QuoteLookup,
     ) -> Option<Self> {
         let gift_badge = q.kind == QuoteKind::GiftBadge;
         if !gift_badge && q.text.is_empty() && q.attachments.is_empty() {
@@ -993,7 +1073,8 @@ impl QuoteView {
             range_views(&valid_ranges(text, &q.ranges), mention_name)
         };
         let first = q.attachments.first().filter(|_| !gift_badge);
-        let attachment = first.and_then(|a| quote_attachment_kind(&a.content_type));
+        let attachment =
+            first.and_then(|a| quote_attachment_kind(&a.content_type, a.file_name.as_deref()));
         let file_name = match (attachment, first) {
             (Some(QuoteAttachmentKind::File), Some(a)) => {
                 a.file_name.clone().filter(|n| !n.is_empty())
@@ -1007,8 +1088,10 @@ impl QuoteView {
             attachment,
             file_name,
             gift_badge,
-            target_id,
-            state,
+            target_id: lookup.target_id,
+            state: lookup.state,
+            group_name: lookup.group_name,
+            group_missing: lookup.group_missing,
         })
     }
 }
@@ -1114,8 +1197,7 @@ impl From<&Message> for MessageView {
                     q,
                     crate::names::UNKNOWN_MEMBER.to_owned(),
                     |_| crate::names::UNKNOWN_MEMBER.to_owned(),
-                    QuoteState::Normal,
-                    None,
+                    QuoteLookup::unresolved(),
                 )
             }),
         }
@@ -1421,6 +1503,8 @@ mod persist {
         ranges: Vec<RangeV6<'a>>,
         attachments: Vec<QuotedAttachmentV6<'a>>,
         kind: super::QuoteKind,
+        group_id: Option<[u8; 32]>,
+        referenced_not_found: bool,
     }
 
     impl<'a> From<&'a super::Quote> for QuoteV6<'a> {
@@ -1439,6 +1523,8 @@ mod persist {
                     })
                     .collect(),
                 kind: q.kind,
+                group_id: q.group_id,
+                referenced_not_found: q.referenced_not_found,
             }
         }
     }
@@ -3859,6 +3945,8 @@ mod tests {
             ranges: vec![],
             attachments: vec![],
             kind: QuoteKind::Normal,
+            group_id: None,
+            referenced_not_found: false,
         }
     }
 
@@ -4249,6 +4337,16 @@ mod tests {
         for ct in ["audio/aac", "audio/mpeg", "audio/ogg"] {
             assert_eq!(label(ct), Some((Some(Audio), None)), "{ct}");
         }
+        // Audio without a file name is a voice message (Desktop's legacy
+        // rule, `isVoiceMessage`), checked before audio; aiff never is.
+        let voice = |ct: &str, n: Option<&str>| {
+            view("", vec![att(ct, n)], QuoteKind::Normal).map(|q| (q.attachment, q.file_name))
+        };
+        assert_eq!(voice("audio/aac", None), Some((Some(Voice), None)));
+        assert_eq!(voice("audio/ogg", Some("")), Some((Some(Voice), None)));
+        assert_eq!(voice("audio/aac", Some("a.aac")), Some((Some(Audio), None)));
+        assert_eq!(voice("audio/aiff", None), Some((Some(File), None)));
+        assert_eq!(voice("image/png", None), Some((Some(Photo), None)));
         // Not playable, not supported, aiff, svg, other: a file with its name.
         for ct in [
             "video/quicktime",
@@ -4360,15 +4458,170 @@ mod tests {
         let mut v = MessageView::from(&m);
         v.quote.as_mut().unwrap().author_name = "NAME-SECRET".into();
         v.ranges[0].name = Some("MENTION-SECRET".into());
+        v.quote.as_mut().unwrap().target_id = Some("TARGET-SECRET".into());
+        v.quote.as_mut().unwrap().group_name = Some("GROUP-SECRET".into());
         let d = format!("{v:?}");
         for secret in [
             "QUOTE-SECRET",
             "NAME-SECRET",
             "MENTION-SECRET",
             "FILE-SECRET",
+            "TARGET-SECRET",
+            "GROUP-SECRET",
         ] {
             assert!(!d.contains(secret), "{secret} in {d}");
         }
+        assert!(d.contains("target_id: Some(\"<redacted>\")"), "{d}");
+        // The quote's group id is redacted in the record's Debug too.
+        let mut q = quote("x");
+        q.group_id = Some([0xab; 32]);
+        let d = format!("{q:?}");
+        assert!(!d.contains("171") && !d.contains("ab"), "{d}");
+    }
+
+    #[test]
+    fn v6_quote_group_id_and_flag_roundtrip() {
+        let mut m = message(vec![]);
+        let mut q = quote("private reply");
+        q.group_id = Some([0x5a; 32]);
+        q.referenced_not_found = true;
+        m.quote = Some(q);
+        let bytes = encode_message(&m).unwrap();
+        let d = decode_message(&bytes).unwrap();
+        assert_eq!(d, m);
+        let q = d.quote.unwrap();
+        assert_eq!(
+            (q.group_id, q.referenced_not_found),
+            (Some([0x5a; 32]), true)
+        );
+        // Layout: ... kind, group id (Some tag + 32 bytes), flag, ranges.
+        let n = bytes.len();
+        assert_eq!(
+            &bytes[n - 35..n - 2],
+            &[&[1u8][..], &[0x5a; 32]].concat()[..]
+        );
+        assert_eq!(&bytes[n - 2..], &[1, 0], "the flag, then no ranges");
+        // The flag is a strict bool, the group id's tag a strict option tag.
+        let mut bad = bytes.to_vec();
+        bad[n - 2] = 2;
+        assert!(decode_message(&bad).is_err());
+        let mut bad = bytes.to_vec();
+        bad[n - 35] = 2;
+        assert!(decode_message(&bad).is_err());
+    }
+
+    #[test]
+    fn v6_rejects_unknown_tags_and_invalid_utf8() {
+        let ok = |m: &Message| encode_message(m).unwrap().to_vec();
+        // An unknown BodyRange variant (0 mention, 1 style).
+        let mut m = message(vec![]);
+        m.ranges = vec![style(0, 1, Style::Bold)];
+        let bytes = ok(&m);
+        let n = bytes.len();
+        assert_eq!(bytes[n - 4], 1, "the Style variant");
+        let mut bad = bytes.clone();
+        bad[n - 4] = 2;
+        assert!(decode_message(&bad).is_err(), "unknown range variant");
+        // An unknown QuoteKind (0 normal, 1 gift badge).
+        let mut m = message(vec![]);
+        let mut q = quote("q");
+        q.kind = QuoteKind::GiftBadge;
+        m.quote = Some(q);
+        let bytes = ok(&m);
+        let n = bytes.len();
+        // ... kind, group id None, flag false, ranges (empty).
+        assert_eq!(&bytes[n - 4..], &[1, 0, 0, 0]);
+        let mut bad = bytes.clone();
+        bad[n - 4] = 2;
+        assert!(decode_message(&bad).is_err(), "unknown quote kind");
+        // Invalid UTF-8 in the quote text, the author, a quote mention's
+        // ACI, a body mention's ACI and a quoted attachment's strings.
+        let corrupt = |m: &Message, needle: &str| {
+            let mut bytes = ok(m);
+            let at = bytes
+                .windows(needle.len())
+                .position(|w| w == needle.as_bytes())
+                .expect("needle in the record");
+            decode_message(&bytes).unwrap();
+            bytes[at] = 0xff;
+            assert!(decode_message(&bytes).is_err(), "invalid UTF-8 in {needle}");
+        };
+        let mut m = message(vec![]);
+        m.body = "BODYTEXT".into();
+        let mut q = quote("QUOTETEXT");
+        q.ranges = vec![mention(0, 1, ACI_B)];
+        q.attachments = vec![QuotedAttachment {
+            content_type: "image/xyz".into(),
+            file_name: Some("FILENAME.png".into()),
+        }];
+        m.quote = Some(q);
+        m.ranges = vec![mention(0, 1, "cccccccc-cccc-4ccc-8ccc-cccccccccccc")];
+        for needle in [
+            "QUOTETEXT",
+            ACI_A,
+            ACI_B,
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "image/xyz",
+            "FILENAME.png",
+        ] {
+            corrupt(&m, needle);
+        }
+    }
+
+    #[test]
+    fn view_clamps_spoilers_and_keeps_mentions_strict() {
+        let mut m = message(vec![]);
+        m.body = "0123456789".into(); // 10 UTF-16 units
+        // A spoiler crossing the end hides everything up to the end.
+        m.ranges = vec![style(8, 5, Style::Spoiler)];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(8, 2, "spoiler")]);
+        m.ranges = vec![style(0, 1000, Style::Spoiler)];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(0, 10, "spoiler")]);
+        // Empty after clamping: dropped.
+        for (start, len) in [(10, 3), (100, 5), (3, 0), (u32::MAX, u32::MAX)] {
+            m.ranges = vec![style(start, len, Style::Spoiler)];
+            assert!(MessageView::from(&m).ranges.is_empty(), "{start}+{len}");
+        }
+        // The clamp counts UTF-16 units, not bytes or chars.
+        m.body = "😀😀".into(); // 4 units, 8 bytes
+        m.ranges = vec![style(2, 9, Style::Spoiler)];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(2, 2, "spoiler")]);
+        // Mentions stay strict: out of range, or starting at the end, drop.
+        m.body = "0123456789".into();
+        m.ranges = vec![
+            mention(9, 2, ACI_A),
+            mention(10, 1, ACI_A),
+            mention(8, 2, ACI_B),
+        ];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(8, 2, "mention")]);
+        // A clamped spoiler is an ordinary one for the overlap rule.
+        m.ranges = vec![style(2, 3, Style::Spoiler), style(4, 100, Style::Spoiler)];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(2, 3, "spoiler")]);
+        // The quote's text is the stored (cut) text: a spoiler that ran
+        // past its end is clamped to it, never shown in full.
+        let mut q = quote("abcd");
+        q.ranges = vec![style(1, 4096, Style::Spoiler)];
+        m.quote = Some(q);
+        let qv = MessageView::from(&m).quote.unwrap();
+        assert_eq!((qv.ranges[0].start, qv.ranges[0].length), (1, 3));
+    }
+
+    #[test]
+    fn range_cap_counts_only_ranges_with_a_valid_aci() {
+        let text = "x".repeat(2000);
+        // 300 malformed mentions do not use up the 250 slots.
+        let mut ranges: Vec<BodyRange> = (0..300).map(|i| mention(i, 1, "garbage")).collect();
+        ranges.push(mention(1000, 1, ACI_A));
+        let v = valid_ranges(&text, &ranges);
+        assert_eq!(v.len(), 1);
+        // 251 valid ones: the 251st (in list order) is dropped.
+        let ranges: Vec<BodyRange> = (0..251).map(|i| mention(i * 2, 1, ACI_A)).collect();
+        let v = valid_ranges(&text, &ranges);
+        assert_eq!(v.len(), 250);
+        assert_eq!(v.last().unwrap().start, 498);
+        // Spoilers: the cap is per kind.
+        let ranges: Vec<BodyRange> = (0..251).map(|i| style(i * 2, 1, Style::Spoiler)).collect();
+        assert_eq!(valid_ranges(&text, &ranges).len(), 250);
     }
 
     #[test]

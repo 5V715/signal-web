@@ -415,9 +415,25 @@ pub(crate) fn titled_with(mut c: Conversation, names: &Names) -> Conversation {
 /// Display names looked up so far while building views (by contact id), so
 /// one page costs one contact read per distinct member. Display text only.
 #[derive(Default)]
-pub(crate) struct MemberNames(HashMap<String, String>);
+pub(crate) struct MemberNames {
+    /// Our own ACI (canonical service id string), if known: the quote of
+    /// our own message is shown as "You", not under our name.
+    own: Option<String>,
+    cache: HashMap<String, String>,
+}
 
 impl MemberNames {
+    /// A cache for the views of the account `own_aci` (a service id string;
+    /// `None` or one that does not parse: nobody is "You").
+    pub(crate) fn for_account(own_aci: Option<&str>) -> Self {
+        Self {
+            own: own_aci
+                .and_then(Aci::parse_from_service_id_string)
+                .map(|a| a.service_id_string()),
+            cache: HashMap::new(),
+        }
+    }
+
     /// The display name of contact `id` ([`names::member_name`]): a record
     /// that cannot be read counts as absent ("Unknown member"), so a lookup
     /// never fails or blocks a view.
@@ -426,12 +442,12 @@ impl MemberNames {
     /// for the rest of this one view build only; the next page or reload
     /// reads again. This is intentional: no hard error, no cross-page cache.
     async fn name<B: KvBackend + Clone>(&mut self, store: &EncryptedStore<B>, id: &str) -> String {
-        if let Some(n) = self.0.get(id) {
+        if let Some(n) = self.cache.get(id) {
             return n.clone();
         }
         let contact = get_contact(store, id).await.ok().flatten();
         let name = names::member_name(contact.as_ref());
-        self.0.insert(id.to_owned(), name.clone());
+        self.cache.insert(id.to_owned(), name.clone());
         name
     }
 }
@@ -476,16 +492,25 @@ pub(crate) async fn with_member_names<B: KvBackend + Clone>(
     v
 }
 
-/// The display name of the member with ACI string `aci`: an ACI that does
+/// The display name of the author of a quote, ACI string `aci`: "You" when
+/// it is our own ACI (compared canonically; only quote authors, a mention
+/// of us shows our name as Desktop's `hydrateRanges` does); an ACI that does
 /// not parse is never looked up and is "Unknown member" ([`MemberNames::name`]
 /// otherwise). Display only, never the id.
-async fn member_display_name<B: KvBackend + Clone>(
+async fn quote_author_name<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     aci: &str,
     names: &mut MemberNames,
 ) -> String {
     match Aci::parse_from_service_id_string(aci) {
-        Some(a) => names.name(store, &a.service_id_string()).await,
+        Some(a) => {
+            let id = a.service_id_string();
+            if names.own.as_deref() == Some(id.as_str()) {
+                names::YOU.to_owned()
+            } else {
+                names.name(store, &id).await
+            }
+        }
         None => names::UNKNOWN_MEMBER.to_owned(),
     }
 }
@@ -526,21 +551,62 @@ fn name_in(resolved: &HashMap<String, String>, aci: &str) -> String {
         .unwrap_or_else(|| names::UNKNOWN_MEMBER.to_owned())
 }
 
-/// Where the original of quote `q` (of message `m`) stands: stored in `m`'s
-/// own conversation and not deleted (`Normal`, with its id), stored as a
-/// tombstone (`Deleted`), or anything else (`NotFound`: nothing stored, an
-/// original in another conversation, the message itself). The lookup is by
-/// `"{author}.{target_ts}"` in `msgidx`, else in `editidx` (a quote may name
-/// an edit's timestamp, signal-facts 4.3). A read error counts as not found:
-/// a view never fails.
+/// The stored group whose zkgroup identifier is `gid` (a private reply's
+/// `groupId`): its conversation id and record. The identifier is derived
+/// from each stored group's master key; only quotes with a group id pay.
+async fn group_for_identifier<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    gid: &[u8; 32],
+) -> Option<(String, crate::model::GroupInfo)> {
+    use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+    let groups = store.list_with(NS_GROUP, decode_group).await.ok()?;
+    groups.into_iter().find_map(|(_, g)| {
+        let id = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(g.master_key))
+            .get_group_identifier();
+        (id == *gid).then(|| (group_conversation_id(&g.master_key), g))
+    })
+}
+
+/// Where the original of quote `q` (of message `m`) stands: stored in the
+/// conversation it should be in and not deleted (`Normal`, with its id as
+/// the jump target), stored as a tombstone (`Deleted`), or anything else
+/// (`NotFound`: nothing stored, an original in another conversation, the
+/// message itself). That conversation is `m`'s own, or for a private reply
+/// (`group_id`) the group's: then the group's name is given, there is **no**
+/// jump target (the jump never leaves this chat), and a group that is not
+/// stored is `group_missing`. The lookup is by `"{author}.{target_ts}"` in
+/// `msgidx`, else in `editidx` (a quote may name an edit's timestamp,
+/// signal-facts 4.3). A read error counts as not found: a view never fails.
 async fn quote_target<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
     q: &crate::model::Quote,
-) -> (crate::model::QuoteState, Option<String>) {
+) -> crate::model::QuoteLookup {
+    use crate::model::QuoteLookup;
     use crate::model::QuoteState::{Deleted, Normal, NotFound};
+    let (conv, group_name) = match &q.group_id {
+        None => (m.conv_id.clone(), None),
+        Some(gid) => match group_for_identifier(store, gid).await {
+            Some((conv, g)) => {
+                let name = names::group_title(Some(&g), &conv);
+                (conv, Some(name))
+            }
+            None => {
+                return QuoteLookup {
+                    group_missing: true,
+                    ..QuoteLookup::state_only(NotFound)
+                };
+            }
+        },
+    };
+    let found = |state: crate::model::QuoteState, target_id: Option<String>| QuoteLookup {
+        state,
+        target_id: target_id.filter(|_| q.group_id.is_none()),
+        group_name: group_name.clone(),
+        group_missing: false,
+    };
     let Some(author) = Aci::parse_from_service_id_string(&q.author) else {
-        return (NotFound, None);
+        return found(NotFound, None);
     };
     let key = format!("{}.{}", author.service_id_string(), q.target_ts);
     let id = if store
@@ -554,44 +620,39 @@ async fn quote_target<B: KvBackend + Clone>(
     } else {
         match store.get::<String>(NS_EDITIDX, &key).await.ok().flatten() {
             Some(owner) => owner,
-            None => return (NotFound, None),
+            None => return found(NotFound, None),
         }
     };
     if id == m.id {
-        return (NotFound, None);
+        return found(NotFound, None);
     }
-    let conv = store.get::<String>(NS_MSGIDX, &id).await.ok().flatten();
-    if conv.as_deref() != Some(m.conv_id.as_str()) {
-        return (NotFound, None);
+    let in_conv = store.get::<String>(NS_MSGIDX, &id).await.ok().flatten();
+    if in_conv.as_deref() != Some(conv.as_str()) {
+        return found(NotFound, None);
     }
-    match get_message(store, &m.conv_id, &id).await {
-        Ok(Some(t)) if t.deleted => (Deleted, None),
-        Ok(Some(_)) => (Normal, Some(id)),
-        _ => (NotFound, None),
+    match get_message(store, &conv, &id).await {
+        Ok(Some(t)) if t.deleted => found(Deleted, None),
+        Ok(Some(_)) => found(Normal, Some(id)),
+        _ => found(NotFound, None),
     }
 }
 
-/// The quote box of `m`: the author's and the mentioned members' names
-/// ([`names::member_name`]), the validated ranges and the lookup of the
-/// original ([`quote_target`]); `None` when there is nothing to show.
+/// The quote box of `m`: the author's ("You" for us) and the mentioned
+/// members' names ([`names::member_name`]), the validated ranges and the
+/// lookup of the original ([`quote_target`]); `None` when there is nothing
+/// to show.
 async fn quote_view<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
     q: &crate::model::Quote,
     names: &mut MemberNames,
 ) -> Option<crate::model::QuoteView> {
-    let author_name = member_display_name(store, &q.author, names).await;
-    let (state, target_id) = quote_target(store, m, q).await;
+    let author_name = quote_author_name(store, &q.author, names).await;
+    let lookup = quote_target(store, m, q).await;
     // The mentions' names, by the validated ranges of the shown text.
     let valid = crate::model::valid_ranges(&q.text, &q.ranges);
     let resolved = mention_names(store, &valid, names).await;
-    crate::model::QuoteView::build(
-        q,
-        author_name,
-        |aci| name_in(&resolved, aci),
-        state,
-        target_id,
-    )
+    crate::model::QuoteView::build(q, author_name, |aci| name_in(&resolved, aci), lookup)
 }
 
 /// `c` with the title the UI sees ([`names::conversation_title`] from its
@@ -941,7 +1002,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         &self.store
     }
 
-    fn our_aci_str(&self) -> String {
+    pub(crate) fn our_aci_str(&self) -> String {
         self.our_aci.service_id_string()
     }
 
@@ -1171,7 +1232,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         put_message(&self.store, &msg).await?;
         let event = Event::MessageUpdated {
-            message: message_view(&self.store, &msg).await?,
+            message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
         };
         Ok((msg, vec![event]))
     }
@@ -1211,7 +1272,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         media::put_for_message(&self.store, &message).await?;
         put_message(&self.store, &message).await?;
         let event = Event::MessageUpdated {
-            message: message_view(&self.store, &message).await?,
+            message: message_view(&self.store, Some(&self.our_aci_str()), &message).await?,
         };
         Ok((message, vec![event]))
     }
@@ -1236,7 +1297,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         msg.not_kept = Some(reason);
         put_message(&self.store, &msg).await?;
         let event = Event::MessageUpdated {
-            message: message_view(&self.store, &msg).await?,
+            message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
         };
         Ok((msg, vec![event]))
     }
@@ -2025,7 +2086,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                     &self.store,
                     &message,
                     MessageView::from(&message),
-                    &mut MemberNames::default(),
+                    &mut MemberNames::for_account(Some(&self.our_aci_str())),
                 )
                 .await,
             },
@@ -2155,7 +2216,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             msg.status = status;
             put_message(&self.store, &msg).await?;
             events.push(Event::MessageUpdated {
-                message: message_view(&self.store, &msg).await?,
+                message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
             });
         }
         Ok(events)
@@ -2226,7 +2287,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             put_message(&self.store, &msg).await?;
             reads.push((msg.sender.clone(), msg.ts));
             events.push(Event::MessageUpdated {
-                message: message_view(&self.store, &msg).await?,
+                message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
             });
         }
         conv.unread = 0;
@@ -2256,7 +2317,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         put_conversation(&self.store, &conv).await?;
         Ok(vec![
             Event::MessageUpdated {
-                message: message_view(&self.store, &msg).await?,
+                message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
             },
             Event::ConversationUpdated {
                 conversation: titled(&self.store, conv).await?,

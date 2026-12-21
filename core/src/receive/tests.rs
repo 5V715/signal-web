@@ -4149,6 +4149,8 @@ fn quote_of(author: &str, target_ts: u64, text: &str) -> crate::model::Quote {
         ranges: vec![],
         attachments: vec![],
         kind: crate::model::QuoteKind::Normal,
+        group_id: None,
+        referenced_not_found: false,
     }
 }
 
@@ -4246,6 +4248,139 @@ fn view_names_follow_the_current_contact_records() {
         assert_eq!(
             (v.ranges[0].start, v.ranges[0].name.as_deref()),
             (7, Some("Carol"))
+        );
+    });
+}
+
+#[test]
+fn quote_of_our_own_message_is_you_and_a_mention_of_us_is_our_name() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let sender = random_aci().service_id_string();
+        let own = random_aci().service_id_string();
+        let other = random_aci().service_id_string();
+        put_contact(&store, &own, &named_contact("Silas"))
+            .await
+            .unwrap();
+        put_contact(&store, &other, &named_contact("Ann"))
+            .await
+            .unwrap();
+        let mut m = sender_test_message("g:00", &sender, 10, false);
+        m.body = "hi \u{fffc}".into();
+        m.ranges = vec![q_mention(3, 1, &own)];
+        let mut q = quote_of(&own, 5, "mine \u{fffc}");
+        q.ranges = vec![q_mention(5, 1, &own)];
+        m.quote = Some(q);
+        let mut names = MemberNames::for_account(Some(&own));
+        let v = named_view(&store, &m, &mut names).await;
+        let qv = v.quote.as_ref().unwrap();
+        assert_eq!(qv.author_name, "You");
+        // A mention of us (body and quote) is our name, as Desktop.
+        assert_eq!(v.ranges[0].name.as_deref(), Some("Silas"));
+        assert_eq!(qv.ranges[0].name.as_deref(), Some("Silas"));
+        assert!(!serde_json::to_string(&v).unwrap().contains(&own));
+        // The comparison is on the canonical ACI, not on the string.
+        let mut m2 = m.clone();
+        m2.quote = Some(quote_of(&own.to_uppercase(), 5, "x"));
+        let v2 = named_view(&store, &m2, &mut names).await;
+        assert_eq!(v2.quote.unwrap().author_name, "You");
+        // Someone else is named; without an account nobody is "You".
+        let mut m3 = m.clone();
+        m3.quote = Some(quote_of(&other, 5, "x"));
+        let v3 = named_view(&store, &m3, &mut names).await;
+        assert_eq!(v3.quote.unwrap().author_name, "Ann");
+        let v4 = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(v4.quote.unwrap().author_name, "Silas");
+    });
+}
+
+#[test]
+fn mentions_in_a_direct_chat_are_named() {
+    // Desktop drops them there (a bare U+FFFC); signal-web shows @Name.
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let peer = random_aci().service_id_string();
+        let bob = random_aci().service_id_string();
+        put_contact(&store, &bob, &named_contact("Bob"))
+            .await
+            .unwrap();
+        let mut m = sender_test_message(&peer, &peer, 10, false);
+        m.body = "\u{fffc}!".into();
+        m.ranges = vec![q_mention(0, 1, &bob)];
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(v.ranges.len(), 1);
+        assert_eq!(v.ranges[0].name.as_deref(), Some("Bob"));
+    });
+}
+
+#[test]
+fn private_reply_view_finds_the_original_in_its_group_without_a_jump() {
+    use crate::model::QuoteState;
+    use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let me = random_aci().service_id_string();
+        let author = random_aci().service_id_string();
+        let master = [7u8; 32];
+        let gid: [u8; 32] = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master))
+            .get_group_identifier();
+        let group_conv = crate::receive::group_conversation_id(&master);
+        let reply = |gid: Option<[u8; 32]>, ts: u64| {
+            let mut m = sender_test_message(&me, &me, 100, false);
+            let mut q = quote_of(&author, ts, "from the group");
+            q.group_id = gid;
+            m.quote = Some(q);
+            m
+        };
+        let result = |v: MessageView| {
+            let q = v.quote.unwrap();
+            (q.state, q.target_id, q.group_name, q.group_missing)
+        };
+        let view = |m: Message| {
+            let store = &store;
+            async move { named_view(store, &m, &mut MemberNames::default()).await }
+        };
+        // The group is unknown: "Unknown group", original not found.
+        let v = view(reply(Some(gid), 50)).await;
+        assert_eq!(result(v), (QuoteState::NotFound, None, None, true));
+        // Known group, original not stored: not found, with the title.
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Book club".into()),
+                master_key: master,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        let group = || Some("Book club".to_owned());
+        let v = view(reply(Some(gid), 50)).await;
+        assert_eq!(result(v), (QuoteState::NotFound, None, group(), false));
+        // The original is stored in that group: found, but no jump target.
+        let original = sender_test_message(&group_conv, &author, 50, false);
+        store_with_index(&store, &original).await;
+        let v = view(reply(Some(gid), 50)).await;
+        assert_eq!(result(v), (QuoteState::Normal, None, group(), false));
+        // In another conversation: not found. A deleted original: deleted.
+        let elsewhere = sender_test_message("g:ff", &author, 60, false);
+        store_with_index(&store, &elsewhere).await;
+        let v = view(reply(Some(gid), 60)).await;
+        assert_eq!(result(v), (QuoteState::NotFound, None, group(), false));
+        let mut gone = sender_test_message(&group_conv, &author, 70, false);
+        gone.body.clear();
+        gone.deleted = true;
+        store_with_index(&store, &gone).await;
+        let v = view(reply(Some(gid), 70)).await;
+        assert_eq!(result(v), (QuoteState::Deleted, None, group(), false));
+        // Without a group id the group conversation is not searched.
+        let v = view(reply(None, 50)).await;
+        assert_eq!(result(v), (QuoteState::NotFound, None, None, false));
+        // No id of the group or the author in the JSON.
+        let json = serde_json::to_string(&view(reply(Some(gid), 50)).await).unwrap();
+        assert!(
+            !json.contains(&group_conv) && !json.contains(&author),
+            "{json}"
         );
     });
 }

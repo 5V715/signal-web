@@ -7640,7 +7640,7 @@ fn messages_show_not_delivered_names_never_ids() {
 
     // The single-message view (receipts, keeps) resolves them too.
     let single = pool
-        .run_until(crate::kept::message_view(&store, &m))
+        .run_until(crate::kept::message_view(&store, None, &m))
         .unwrap();
     assert_eq!(single.not_delivered_names[0], "Ann");
     assert_eq!(

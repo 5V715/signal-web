@@ -73,6 +73,10 @@ pub fn display_name(contact: Option<&ContactNames>, service_id: &str) -> String 
         .unwrap_or_else(|| short(service_id, "PNI:"))
 }
 
+/// What the author of a quote of our own message is shown as (Desktop's
+/// `icu:you`, `_locales/en/messages.json` L1381-1384).
+pub const YOU: &str = "You";
+
 /// What a group member without a name is shown as (never its id).
 pub const UNKNOWN_MEMBER: &str = "Unknown member";
 

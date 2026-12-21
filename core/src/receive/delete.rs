@@ -172,8 +172,9 @@ pub(crate) async fn locate_target<B: KvBackend + Clone>(
 /// Turn `msg` into a tombstone (buffered): the `editidx` entries, kept
 /// media (index entry, chunks, keep-queue entry) and media index entries
 /// go; body (zeroized), quote (its text zeroized), body ranges,
-/// attachments, revisions, `edited_at` and `not_kept` are cleared; `deleted` is set and the record written. The record's other
-/// fields, its `msgidx` entry and the expiry entry stay. Deleted kept chunk
+/// attachments, revisions, `edited_at` and `not_kept` are cleared; `deleted`
+/// is set and the record written. The record's other fields, its `msgidx`
+/// entry and the expiry entry stay. Deleted kept chunk
 /// keys are added to `evict`. The caller holds the persist lock and has
 /// checked the rules (author, conversation, not already deleted).
 pub(crate) async fn wipe_to_tombstone<B: KvBackend + Clone>(
@@ -342,7 +343,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
             Outcome::Dropped => Ok(vec![]),
             Outcome::Applied(m) => Ok(vec![Event::MessageUpdated {
-                message: message_view(&self.store, &m).await?,
+                message: message_view(&self.store, Some(&self.our_aci_str()), &m).await?,
             }]),
         }
     }
@@ -522,7 +523,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             && let Outcome::Applied(m) = self.try_delete(&h).await?
         {
             events.push(Event::MessageUpdated {
-                message: message_view(&self.store, &m).await?,
+                message: message_view(&self.store, Some(&self.our_aci_str()), &m).await?,
             });
         } else {
             events.extend(self.settle_held_edits(author, conv_id, ts, now_ms).await?);
@@ -548,7 +549,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         };
         match self.try_delete(&h).await? {
             Outcome::Applied(t) => Ok(vec![Event::MessageUpdated {
-                message: message_view(&self.store, &t).await?,
+                message: message_view(&self.store, Some(&self.our_aci_str()), &t).await?,
             }]),
             _ => Ok(vec![]),
         }

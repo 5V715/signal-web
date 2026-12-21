@@ -1218,8 +1218,10 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   outgoing one). The author's conversation is created (L463-469) and `copyFromQuotedMessage`
   runs (L471-476).
   **signal-web (fix round 1).** The record keeps the group: `Quote.group_id`
-  (`Option<[u8; 32]>`, the quote's `groupId`, V6 layout). The view looks the original up
-  under that group's conversation id (`g:<hex>`); see 4.5 for the states and the
+  (`Option<[u8; 32]>`, the quote's `groupId`, which is the zkgroup group identifier, not
+  our `g:<hex>` conversation id; V6 layout). The view finds the stored group by deriving
+  the identifier from each stored group's master key and looks the original up under that
+  group's conversation id; see 4.5 for the states and the
   `group_name` suffix. The jump never leaves the current chat (`target_id` stays unset).
   signal-web does not drop a group quote for a wrong author the way Desktop does (L452-460);
   Task 2 applies that check on receive.
