@@ -605,6 +605,7 @@ fn open_group_queues_its_senders() {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
         pool.run_until(crate::receive::put_message(&store, &m))

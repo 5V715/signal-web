@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V6`: the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order | `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V7`: the `V6` payload unchanged, then `reactions` (the reactions to the message, one per reactor, in arrival order: each the reactor's ACI as a canonical service id string (parsed and compared with its canonical form on write and read), the emoji (1..=[`MAX_EMOJI_BYTES`] bytes; not checked against Desktop's table) and the reaction's sent ts; list position is the arrival order; at most [`MAX_REACTIONS`], one reaction per reactor). Invariants, an error on write and read, on top of `V6`'s: reactions within these bounds; a deleted record has no reactions. Strict: no tail (not even an empty list), or bytes after it, is an error | `V6` (no reactions): the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order, `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
@@ -385,6 +385,64 @@ impl fmt::Debug for Quote {
     }
 }
 
+/// At most this many reactions are kept on a message: one per reactor
+/// (facts 5.4) and a reactor is a member of the conversation (5.3), so a
+/// group cannot exceed its member bound. Desktop has no bound (**DIFFERS**,
+/// facts 5.8).
+pub const MAX_REACTIONS: usize = MAX_LIST_ENTRIES;
+
+/// Bound on a reaction's emoji, in bytes of UTF-8 (facts 5.2: the longest
+/// emoji sequences are about 35 bytes; Desktop's own bound on an emoji
+/// string is 20 UTF-16 code units). A bound, not the validity test:
+/// the receive path validates the emoji.
+pub const MAX_EMOJI_BYTES: usize = 64;
+
+/// One reactor's reaction to a message (facts section 5). Part of the
+/// message record (`V7`): removing the record removes its reactions.
+/// `Debug` redacts the reactor and the emoji.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct Reaction {
+    /// The reactor's ACI as a canonical service id string (lowercase,
+    /// hyphenated: the record checks it). At most one reaction per reactor
+    /// in a message.
+    pub reactor: String,
+    /// The emoji (1..=[`MAX_EMOJI_BYTES`] bytes), text. Whether it is in
+    /// Desktop's table ([`crate::emoji`]) is the receive path's check and
+    /// the view's filter, not the record's.
+    pub emoji: String,
+    /// The reaction message's sent timestamp (ms): chip order and the
+    /// sync rule of facts 5.4 need it.
+    pub sent_ts: u64,
+}
+
+impl fmt::Debug for Reaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reaction")
+            .field("reactor", &"<redacted>")
+            .field("emoji", &"<redacted>")
+            .field("sent_ts", &self.sent_ts)
+            .finish()
+    }
+}
+
+/// Reactions within their bounds: at most [`MAX_REACTIONS`], the reactor a
+/// canonical ACI string (parsed and compared with its canonical form, so
+/// one reactor has one spelling), the emoji 1..=[`MAX_EMOJI_BYTES`] bytes,
+/// one reaction per reactor. Table membership is not checked (facts 5.2).
+pub(crate) fn reactions_in_bounds(reactions: &[Reaction]) -> bool {
+    if reactions.len() > MAX_REACTIONS {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(reactions.len());
+    reactions.iter().all(|r| {
+        (1..=MAX_EMOJI_BYTES).contains(&r.emoji.len())
+            && r.reactor.len() <= MAX_ACI_STRING
+            && Aci::parse_from_service_id_string(&r.reactor)
+                .is_some_and(|a| a.service_id_string() == r.reactor)
+            && seen.insert(r.reactor.as_str())
+    })
+}
+
 /// Ranges within their bounds: at most [`MAX_RANGES`] of each kind, ACI
 /// strings of at most [`MAX_ACI_STRING`] bytes.
 pub(crate) fn ranges_in_bounds(ranges: &[BodyRange]) -> bool {
@@ -562,6 +620,7 @@ impl fmt::Debug for Message {
             .field("deleted", &self.deleted)
             .field("quote", &self.quote)
             .field("ranges", &self.ranges)
+            .field("reactions", &self.reactions)
             .finish()
     }
 }
@@ -607,6 +666,7 @@ impl fmt::Debug for MessageView {
             .field("deleted", &self.deleted)
             .field("ranges", &self.ranges)
             .field("quote", &self.quote)
+            .field("reactions", &self.reactions)
             .finish()
     }
 }
@@ -683,6 +743,11 @@ pub struct Message {
     /// A tombstone has none.
     #[serde(skip)]
     pub ranges: Vec<BodyRange>,
+    /// The reactions to this message, one per reactor, in arrival order (list
+    /// position, as in Desktop), at most [`MAX_REACTIONS`];
+    /// empty for records older than `V7`. A tombstone has none.
+    #[serde(skip)]
+    pub reactions: Vec<Reaction>,
 }
 
 /// What the UI sees of an attachment: preview metadata, no key, digest or
@@ -762,6 +827,211 @@ pub struct MessageView {
     /// there is none (or nothing to show). Never set for a deleted message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<QuoteView>,
+    /// The reactions as chips and a reactor list ([`ReactionsView`]); left
+    /// out of the JSON when there are none. Never set for a deleted message.
+    /// [`MessageView::from`] names every reactor "Unknown member" and marks
+    /// nobody as us; the views the UI gets fill the names and "You"
+    /// ([`crate::receive::with_member_names`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<ReactionsView>,
+}
+
+/// One emoji chip under a message (Desktop's `module-message__reactions`,
+/// facts 5.9): the emoji shown, how many reactors it stands for (skin tones
+/// merged), whether we are one of them and, for one other person, their
+/// name (the accessible label). `Debug` redacts the emoji and the name.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionChip {
+    pub emoji: String,
+    pub count: u32,
+    pub mine: bool,
+    /// The display name of the one reactor, set only when `count == 1` and
+    /// not `mine` (`icu:Message__reaction-emoji-label--single`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl fmt::Debug for ReactionChip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReactionChip")
+            .field("emoji", &"<redacted>")
+            .field("count", &self.count)
+            .field("mine", &self.mine)
+            .field("name", &presence(&self.name))
+            .finish()
+    }
+}
+
+/// One row of the reactor list (facts 5.10): who reacted with what, and the
+/// index into `chips` of its group (the viewer's tab). The name is "You" for
+/// us, a display name, or "Unknown member": never an id. `Debug` redacts
+/// the name and the emoji.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionBy {
+    pub name: String,
+    pub emoji: String,
+    pub group: u32,
+}
+
+impl fmt::Debug for ReactionBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReactionBy")
+            .field("name", &"<redacted>")
+            .field("emoji", &"<redacted>")
+            .field("group", &self.group)
+            .finish()
+    }
+}
+
+/// The "+N" chip that replaces the third chip when there are more than three
+/// groups: the reactors of `chips[2..]` and whether we are one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionMore {
+    pub count: u32,
+    pub mine: bool,
+}
+
+/// The reactions of a message as the UI shows them: `chips`, every group in
+/// Desktop's order (most reactors first, then the newest); `by`, every
+/// reactor, newest first (Desktop's "All" tab); `tabs`, the chip indices in
+/// the viewer's tab order; `more`, the "+N" chip when there are more than
+/// three groups (the shell shows `chips[0..2]` and `more`). No ids, no
+/// timestamps.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionsView {
+    pub chips: Vec<ReactionChip>,
+    pub by: Vec<ReactionBy>,
+    pub tabs: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<ReactionMore>,
+}
+
+/// The viewer's fixed tab order (`DEFAULT_EMOJI_ORDER`,
+/// `ReactionViewer.dom.tsx` L57-65), as parents.
+const TAB_ORDER: [&str; 7] = [
+    "\u{2764}\u{fe0f}",
+    "\u{1f44d}",
+    "\u{1f44e}",
+    "\u{1f602}",
+    "\u{1f62e}",
+    "\u{1f622}",
+    "\u{1f621}",
+];
+
+/// One group of reactions of one parent emoji, while a view is built.
+struct Group<'a> {
+    parent: &'static str,
+    /// (is us, the reaction), ours first, then the newest.
+    rs: Vec<(bool, &'a Reaction)>,
+}
+
+impl ReactionsView {
+    /// The view of `reactions` (`None` when none has an emoji of Desktop's
+    /// table: the others are skipped as Desktop skips them), in Desktop's
+    /// order (facts 5.9, 5.10). `reactions` is in arrival order (the list
+    /// order); `is_me` says whether a reactor is us, `name` names any other
+    /// (display only, never the id).
+    pub(crate) fn build(
+        reactions: &[Reaction],
+        is_me: impl Fn(&str) -> bool,
+        name: impl Fn(&str) -> String,
+    ) -> Option<Self> {
+        // Groups by parent, in order of first appearance.
+        let mut groups: Vec<Group<'_>> = Vec::new();
+        let mut known: Vec<(bool, &Reaction)> = Vec::with_capacity(reactions.len());
+        for r in reactions {
+            let Some(parent) = crate::emoji::parent(&r.emoji) else {
+                continue;
+            };
+            let me = is_me(&r.reactor);
+            known.push((me, r));
+            match groups.iter_mut().find(|g| g.parent == parent) {
+                Some(g) => g.rs.push((me, r)),
+                None => groups.push(Group {
+                    parent,
+                    rs: vec![(me, r)],
+                }),
+            }
+        }
+        if groups.is_empty() {
+            return None;
+        }
+        for g in &mut groups {
+            // Ours first, then the newest (Desktop: `orderBy` is stable).
+            g.rs.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.sent_ts.cmp(&a.1.sent_ts)));
+        }
+        // Chip order: most reactors, then the newest first reaction; stable,
+        // so ties keep the order of first appearance.
+        let mut chip_order: Vec<usize> = (0..groups.len()).collect();
+        chip_order.sort_by(|&a, &b| {
+            groups[b]
+                .rs
+                .len()
+                .cmp(&groups[a].rs.len())
+                .then(groups[b].rs[0].1.sent_ts.cmp(&groups[a].rs[0].1.sent_ts))
+        });
+        // appearance index -> chip index
+        let mut chip_of = vec![0u32; groups.len()];
+        for (chip, &g) in chip_order.iter().enumerate() {
+            chip_of[g] = u32::try_from(chip).unwrap_or(u32::MAX);
+        }
+        let chips: Vec<ReactionChip> = chip_order
+            .iter()
+            .map(|&g| {
+                let (first_me, first) = groups[g].rs[0];
+                let count = groups[g].rs.len();
+                let mine = groups[g].rs.iter().any(|(m, _)| *m);
+                ReactionChip {
+                    emoji: first.emoji.clone(),
+                    count: u32::try_from(count).unwrap_or(u32::MAX),
+                    mine,
+                    name: (count == 1 && !first_me).then(|| name(&first.reactor)),
+                }
+            })
+            .collect();
+        // Tabs: the viewer's fixed order, then first appearance (stable).
+        let mut tab_groups: Vec<usize> = (0..groups.len()).collect();
+        tab_groups.sort_by_key(|&g| {
+            TAB_ORDER
+                .iter()
+                .position(|p| *p == groups[g].parent)
+                .unwrap_or(usize::MAX)
+        });
+        let tabs = tab_groups.iter().map(|&g| chip_of[g]).collect();
+        // The reactor list: newest first, ties in list order.
+        let mut rows = known;
+        rows.sort_by_key(|(_, r)| std::cmp::Reverse(r.sent_ts));
+        let by = rows
+            .into_iter()
+            .map(|(me, r)| {
+                let parent = crate::emoji::parent(&r.emoji).unwrap_or_default();
+                let g = groups.iter().position(|g| g.parent == parent).unwrap_or(0);
+                ReactionBy {
+                    name: if me {
+                        crate::names::YOU.to_owned()
+                    } else {
+                        name(&r.reactor)
+                    },
+                    emoji: r.emoji.clone(),
+                    group: chip_of[g],
+                }
+            })
+            .collect();
+        let more = (chips.len() > 3).then(|| ReactionMore {
+            count: chips[2..].iter().map(|c| c.count).sum(),
+            mine: chips[2..].iter().any(|c| c.mine),
+        });
+        Some(Self {
+            chips,
+            by,
+            tabs,
+            more,
+        })
+    }
 }
 
 /// What a range is shown as.
@@ -1245,6 +1515,15 @@ impl From<&Message> for MessageView {
                     QuoteLookup::unresolved(),
                 )
             }),
+            reactions: if m.deleted {
+                None
+            } else {
+                ReactionsView::build(
+                    &m.reactions,
+                    |_| false,
+                    |_| crate::names::UNKNOWN_MEMBER.to_owned(),
+                )
+            },
         }
     }
 }
@@ -1261,6 +1540,7 @@ pub enum MessageRecord {
     V4(Message),
     V5(Message),
     V6(Message),
+    V7(Message),
 }
 
 /// A decoded [`Conversation`] record (`conv` namespace); `V1` and M1
@@ -1284,6 +1564,8 @@ const V4: u8 = 4;
 const V5: u8 = 5;
 /// Version tag of `V6` records (postcard discriminant 6).
 const V6: u8 = 6;
+/// Version tag of `V7` records (postcard discriminant 7).
+const V7: u8 = 7;
 /// First bytes reserved for version tags. M1 records start with their id's
 /// length varint, which is >= 36.
 const VERSION_TAGS: std::ops::RangeInclusive<u8> = 1..=31;
@@ -1529,6 +1811,25 @@ mod persist {
                     length: *length,
                     style: *style,
                 },
+            }
+        }
+    }
+
+    /// A [`Reaction`](super::Reaction) as written in a `V7` record (the same
+    /// layout the public type decodes).
+    #[derive(Serialize)]
+    pub struct ReactionV7<'a> {
+        reactor: &'a str,
+        emoji: &'a str,
+        sent_ts: u64,
+    }
+
+    impl<'a> From<&'a super::Reaction> for ReactionV7<'a> {
+        fn from(r: &'a super::Reaction) -> Self {
+            Self {
+                reactor: &r.reactor,
+                emoji: &r.emoji,
+                sent_ts: r.sent_ts,
             }
         }
     }
@@ -1994,6 +2295,7 @@ mod v1 {
                 index_ts: vec![],
                 quote: None,
                 ranges: vec![],
+                reactions: vec![],
                 deleted: false,
             }
         }
@@ -2111,23 +2413,33 @@ fn v6_invariants_hold(m: &Message) -> bool {
                 && m.ranges.is_empty()))
 }
 
-/// `MessageRecord::V6(m)` as stored bytes (postcard): the `V2` payload,
+/// The `V7` invariants between the fields: `V6`'s, the reactions within
+/// their bounds ([`reactions_in_bounds`]), and a tombstone has none.
+fn v7_invariants_hold(m: &Message) -> bool {
+    v6_invariants_hold(m)
+        && reactions_in_bounds(&m.reactions)
+        && (!m.deleted || m.reactions.is_empty())
+}
+
+/// `MessageRecord::V7(m)` as stored bytes (postcard): the `V2` payload,
 /// then `not_delivered` as 16-byte ACIs, then `not_kept`, then the
 /// revisions, `edited_at`, `deleted` and `index_ts` (the `V5` tuple), then
-/// the quote (`Option`) and the body ranges. More than [`MAX_LIST_ENTRIES`]
-/// ACIs, or revisions, quote or ranges out of bounds, is an error.
+/// the quote (`Option`), the body ranges (the `V6` tuple) and the reactions.
+/// More than [`MAX_LIST_ENTRIES`] ACIs, or revisions, quote, ranges or
+/// reactions out of bounds, is an error.
 pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     if m.not_delivered.len() > MAX_LIST_ENTRIES || !revisions_in_bounds(&m.revisions) {
         return Err(CoreError::Storage(
             "message record: too many entries".into(),
         ));
     }
-    if !v6_invariants_hold(m) {
+    if !v7_invariants_hold(m) {
         return Err(CoreError::Storage("message record: inconsistent".into()));
     }
     let revisions: Vec<persist::RevisionV5<'_>> = m.revisions.iter().map(Into::into).collect();
     let quote: Option<persist::QuoteV6<'_>> = m.quote.as_ref().map(Into::into);
     let ranges: Vec<persist::RangeV6<'_>> = m.ranges.iter().map(Into::into).collect();
+    let reactions: Vec<persist::ReactionV7<'_>> = m.reactions.iter().map(Into::into).collect();
     let not_delivered: Vec<[u8; 16]> = m
         .not_delivered
         .iter()
@@ -2135,7 +2447,7 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         .collect();
     encode_tagged(
         "message",
-        V6,
+        V7,
         &(
             persist::MessageV2::from(m),
             not_delivered,
@@ -2146,6 +2458,7 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
             &m.index_ts,
             quote,
             ranges,
+            reactions,
         ),
     )
 }
@@ -2156,14 +2469,38 @@ pub fn encode_conversation(c: &Conversation) -> Result<Zeroizing<Vec<u8>>, CoreE
 }
 
 impl MessageRecord {
-    /// Decode a stored message record (`V6`; `V5` with no quote and no
-    /// ranges; `V4` with no revisions, not
+    /// Decode a stored message record (`V7`; `V6` with no reactions; `V5`
+    /// with no quote and no ranges; `V4` with no revisions, not
     /// edited and not deleted; `V3` with `not_kept` false;
     /// `V2` with no `not_delivered` either; `V1` and M1 converted, as
     /// `V1`). A `V3`/`V4` list over [`MAX_LIST_ENTRIES`] is an error.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
         const WHAT: &str = "message";
         match record_layout(bytes) {
+            Layout::Version(V7) => {
+                let (mut m, v5, quote, ranges, reactions) = exact::<(
+                    Message,
+                    V5Tail,
+                    Option<Quote>,
+                    Vec<BodyRange>,
+                    Vec<Reaction>,
+                )>(WHAT, &bytes[1..])?;
+                // Bounds before anything is built from the lists.
+                if !ranges_in_bounds(&ranges)
+                    || !quote.as_ref().is_none_or(quote_in_bounds)
+                    || !reactions_in_bounds(&reactions)
+                {
+                    return Err(record_err(WHAT, "too many entries"));
+                }
+                v5.apply(&mut m)?;
+                m.quote = quote;
+                m.ranges = ranges;
+                m.reactions = reactions;
+                if !v7_invariants_hold(&m) {
+                    return Err(record_err(WHAT, "inconsistent"));
+                }
+                Ok(Self::V7(m))
+            }
             Layout::Version(V6) => {
                 let (mut m, v5, quote, ranges) =
                     exact::<(Message, V5Tail, Option<Quote>, Vec<BodyRange>)>(WHAT, &bytes[1..])?;
@@ -2231,6 +2568,7 @@ impl MessageRecord {
                     index_ts: vec![],
                     quote: None,
                     ranges: vec![],
+                    reactions: vec![],
                     deleted: false,
                 })
             }),
@@ -2240,7 +2578,13 @@ impl MessageRecord {
     /// The message, in the current form.
     pub fn into_message(self) -> Message {
         match self {
-            Self::V1(m) | Self::V2(m) | Self::V3(m) | Self::V4(m) | Self::V5(m) | Self::V6(m) => m,
+            Self::V1(m)
+            | Self::V2(m)
+            | Self::V3(m)
+            | Self::V4(m)
+            | Self::V5(m)
+            | Self::V6(m)
+            | Self::V7(m) => m,
         }
     }
 }
@@ -3226,6 +3570,7 @@ mod tests {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         }
     }
@@ -3329,6 +3674,7 @@ mod tests {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
         let mut v = MessageView::from(&m);
@@ -3374,6 +3720,7 @@ mod tests {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
         let mut v = MessageView::from(&m);
@@ -3420,6 +3767,7 @@ mod tests {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
         assert_eq!(
@@ -3668,9 +4016,9 @@ mod tests {
             ("old", MessageStatus::Read, 1_700_000_000_123)
         );
         assert_eq!(decode_message(&bytes).unwrap(), m);
-        // Rewriting it gives a V6 record with the same content.
+        // Rewriting it gives a V7 record with the same content.
         let again = encode_message(&m).unwrap();
-        assert_eq!(again[0], 6);
+        assert_eq!(again[0], 7);
         assert_eq!(decode_message(&again).unwrap(), m);
         // Corrupt V1 records still fail.
         assert!(decode_message(&bytes[..bytes.len() - 1]).is_err());
@@ -3723,10 +4071,10 @@ mod tests {
         m.expires_in_ms = Some(86_400_000);
         m.expires_at = Some(1_700_086_400_000);
         let bytes = encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 6, "V6 tag");
+        assert_eq!(bytes[0], 7, "V7 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V6(m.clone())
+            MessageRecord::V7(m.clone())
         );
         // Timer started or not, both directions.
         m.expires_at = None;
@@ -3810,10 +4158,10 @@ mod tests {
         let mut trailing = v3.to_vec();
         trailing.push(0);
         assert!(decode_message(&trailing).is_err());
-        // Rewriting a V2 record gives V6 with an empty list.
+        // Rewriting a V2 record gives V7 with an empty list.
         let old = decode_message(&v2).unwrap();
         let again = encode_message(&old).unwrap();
-        assert_eq!(again[0], 6);
+        assert_eq!(again[0], 7);
         assert!(decode_message(&again).unwrap().not_delivered.is_empty());
 
         // Bounded: at most MAX_LIST_ENTRIES, written or read.
@@ -3892,10 +4240,10 @@ mod tests {
         ];
         m.edited_at = Some(1_700_000_200_000);
         let bytes = encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 6, "V6 tag");
+        assert_eq!(bytes[0], 7, "V7 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V6(m.clone())
+            MessageRecord::V7(m.clone())
         );
         m.deleted = true;
         m.body.clear();
@@ -3940,8 +4288,8 @@ mod tests {
             MessageRecord::decode(&v4).unwrap(),
             MessageRecord::V4(m.clone())
         );
-        // Rewriting gives V6.
-        assert_eq!(encode_message(&decode_message(&v4).unwrap()).unwrap()[0], 6);
+        // Rewriting gives V7.
+        assert_eq!(encode_message(&decode_message(&v4).unwrap()).unwrap()[0], 7);
     }
 
     #[test]
@@ -4060,10 +4408,10 @@ mod tests {
     fn v6_roundtrip_with_quote_and_ranges() {
         let mut m = full_v6_message();
         let bytes = encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 6, "V6 tag");
+        assert_eq!(bytes[0], 7, "V7 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V6(m.clone())
+            MessageRecord::V7(m.clone())
         );
         // The V5 layout stays: a V6 payload is the V5 tuple plus the quote
         // and the ranges.
@@ -4073,7 +4421,11 @@ mod tests {
         let v5 = v5_bytes(&plain, &[]);
         let v6 = encode_message(&plain).unwrap();
         assert_eq!(&v6[1..=v5.len() - 1], &v5[1..]);
-        assert_eq!(&v6[v5.len()..], &[0u8, 0u8], "no quote, no ranges");
+        assert_eq!(
+            &v6[v5.len()..],
+            &[0u8, 0u8, 0u8],
+            "no quote, no ranges, no reactions"
+        );
         // Gift badge kind and an absent file name roundtrip too.
         let q = m.quote.as_mut().unwrap();
         q.kind = QuoteKind::GiftBadge;
@@ -4120,8 +4472,8 @@ mod tests {
             MessageRecord::decode(&v5).unwrap(),
             MessageRecord::V5(m.clone())
         );
-        // Rewriting gives V6.
-        assert_eq!(encode_message(&decode_message(&v5).unwrap()).unwrap()[0], 6);
+        // Rewriting gives V7.
+        assert_eq!(encode_message(&decode_message(&v5).unwrap()).unwrap()[0], 7);
         // V5 stays strict: a V5 payload with the V6 tail is trailing bytes.
         let mut long = v5.to_vec();
         long.extend_from_slice(&[0, 0]);
@@ -4564,6 +4916,7 @@ mod tests {
             format!("{:?}", m.quote.as_ref().unwrap().ranges),
             format!("{:?}", m.quote.as_ref().unwrap().attachments),
             format!("{:?}", MessageRecord::V6(m.clone())),
+            format!("{:?}", MessageRecord::V7(m.clone())),
         ];
         for d in &all {
             for secret in [
@@ -4622,13 +4975,14 @@ mod tests {
             (q.group_id, q.referenced_not_found),
             (Some([0x5a; 32]), true)
         );
-        // Layout: ... kind, group id (Some tag + 32 bytes), flag, ranges.
-        let n = bytes.len();
+        // Layout: ... kind, group id (Some tag + 32 bytes), flag, ranges,
+        // then the (empty) reactions list.
+        let n = bytes.len() - 1;
         assert_eq!(
             &bytes[n - 35..n - 2],
             &[&[1u8][..], &[0x5a; 32]].concat()[..]
         );
-        assert_eq!(&bytes[n - 2..], &[1, 0], "the flag, then no ranges");
+        assert_eq!(&bytes[n - 2..n], &[1, 0], "the flag, then no ranges");
         // The flag is a strict bool, the group id's tag a strict option tag.
         let mut bad = bytes.to_vec();
         bad[n - 2] = 2;
@@ -4645,7 +4999,8 @@ mod tests {
         let mut m = message(vec![]);
         m.ranges = vec![style(0, 1, Style::Bold)];
         let bytes = ok(&m);
-        let n = bytes.len();
+        // ... the Style variant, ..., then the (empty) reactions list.
+        let n = bytes.len() - 1;
         assert_eq!(bytes[n - 4], 1, "the Style variant");
         let mut bad = bytes.clone();
         bad[n - 4] = 2;
@@ -4656,9 +5011,9 @@ mod tests {
         q.kind = QuoteKind::GiftBadge;
         m.quote = Some(q);
         let bytes = ok(&m);
-        let n = bytes.len();
-        // ... kind, group id None, flag false, ranges (empty).
-        assert_eq!(&bytes[n - 4..], &[1, 0, 0, 0]);
+        let n = bytes.len() - 1;
+        // ... kind, group id None, flag false, ranges (empty), reactions.
+        assert_eq!(&bytes[n - 4..n], &[1, 0, 0, 0]);
         let mut bad = bytes.clone();
         bad[n - 4] = 3;
         assert!(decode_message(&bad).is_err(), "unknown quote kind");
@@ -4872,11 +5227,11 @@ mod tests {
         let mut m = message(vec![]);
         m.revisions = vec![revision(1, "a", vec![])];
         m.edited_at = Some(2);
-        // As a V5 record, and as a V6 one (its tail: the absent quote and
-        // the empty ranges, 2 bytes more).
+        // As a V5 record, and as a V7 one (its tail: the absent quote, the
+        // empty ranges and the empty reactions, 3 bytes more).
         let v5 = v5_bytes(&m, &m.revisions).to_vec();
         let v6 = encode_message(&m).unwrap().to_vec();
-        for (bytes, tail) in [(v5, 0), (v6, 2)] {
+        for (bytes, tail) in [(v5, 0), (v6, 3)] {
             // ... Some(2) = [1, 2], then the deleted byte and the (empty)
             // `index_ts` list.
             let n = bytes.len() - tail;
@@ -4896,9 +5251,10 @@ mod tests {
         t.deleted = true;
         let v5 = v5_bytes(&t, &[]).to_vec();
         let v6 = encode_message(&t).unwrap().to_vec();
-        for (bytes, tail) in [(v5, 0), (v6, 2)] {
+        for (bytes, tail) in [(v5, 0), (v6, 3)] {
             // ... `edited_at` None = [0], `deleted` = [1], the (empty)
-            // `index_ts` list = [0] (then, in V6, the quote and the ranges).
+            // `index_ts` list = [0] (then, in V7, the quote, the ranges and
+            // the reactions).
             let n = bytes.len() - tail;
             assert_eq!(&bytes[n - 3..n], &[0, 1, 0]);
             decode_message(&bytes).unwrap();
@@ -5359,6 +5715,7 @@ mod tests {
                 index_ts: vec![],
                 quote: None,
                 ranges: vec![],
+                reactions: vec![],
                 deleted: false,
             }
         );
@@ -5415,11 +5772,11 @@ mod tests {
     fn v1_roundtrip() {
         let m = message(vec![attachment(1), attachment(2)]);
         let bytes = encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 6, "postcard discriminant of V6");
-        assert_eq!(record_layout(&bytes), Layout::Version(6));
+        assert_eq!(bytes[0], 7, "postcard discriminant of V7");
+        assert_eq!(record_layout(&bytes), Layout::Version(7));
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V6(m.clone())
+            MessageRecord::V7(m.clone())
         );
         assert_eq!(decode_message(&bytes).unwrap(), m);
         // V5 = tag + the fields in declaration order (the private mirror
@@ -5618,7 +5975,7 @@ mod tests {
         })
         .unwrap();
         for tag in 2..=31u8 {
-            if tag > 6 {
+            if tag > 7 {
                 let mut b = m.to_vec();
                 b[0] = tag;
                 let e = decode_message(&b).unwrap_err().to_string();
@@ -5848,5 +6205,539 @@ mod tests {
         let d = format!("{:?}", rs("PNI:secret", 7));
         assert!(!d.contains("secret"));
         assert!(d.contains('7'));
+    }
+
+    // ----------------------------------------------------- V7: reactions
+
+    const ACI_C: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+    fn reaction(reactor: &str, emoji: &str, sent_ts: u64) -> Reaction {
+        Reaction {
+            reactor: reactor.into(),
+            emoji: emoji.into(),
+            sent_ts,
+        }
+    }
+
+    /// The `n`th canonical ACI string.
+    fn aci_n(n: u32) -> String {
+        let mut b = [0x11u8; 16];
+        b[12..].copy_from_slice(&n.to_be_bytes());
+        Aci::from_uuid_bytes(b).service_id_string()
+    }
+
+    /// `m` as a `V7` record without any check (to test the read side).
+    fn v7_bytes(m: &Message) -> Zeroizing<Vec<u8>> {
+        let revs: Vec<persist::RevisionV5<'_>> = m.revisions.iter().map(Into::into).collect();
+        let quote: Option<persist::QuoteV6<'_>> = m.quote.as_ref().map(Into::into);
+        let ranges: Vec<persist::RangeV6<'_>> = m.ranges.iter().map(Into::into).collect();
+        let reactions: Vec<persist::ReactionV7<'_>> = m.reactions.iter().map(Into::into).collect();
+        encode_tagged(
+            "message",
+            V7,
+            &(
+                persist::MessageV2::from(m),
+                Vec::<[u8; 16]>::new(),
+                NotKept::to_byte(m.not_kept),
+                revs,
+                m.edited_at,
+                m.deleted,
+                &m.index_ts,
+                quote,
+                ranges,
+                reactions,
+            ),
+        )
+        .unwrap()
+    }
+
+    fn full_v7_message() -> Message {
+        let mut m = full_v6_message();
+        m.reactions = vec![
+            reaction(ACI_A, "\u{1F44D}", 1_700_000_000_500),
+            reaction(ACI_B, "\u{2764}\u{FE0F}", 1_700_000_000_400),
+            reaction(ACI_C, "\u{1F602}", 5),
+        ];
+        m
+    }
+
+    #[test]
+    fn v7_roundtrip_with_reactions() {
+        let m = full_v7_message();
+        let bytes = encode_message(&m).unwrap();
+        assert_eq!(bytes[0], 7, "V7 tag");
+        assert_eq!(
+            MessageRecord::decode(&bytes).unwrap(),
+            MessageRecord::V7(m.clone())
+        );
+        assert_eq!(decode_message(&bytes).unwrap(), m);
+        // The V6 layout stays: a V7 payload is the V6 tuple plus the list.
+        let v6 = v6_bytes(&m);
+        assert!(bytes[1..].starts_with(&v6[1..]), "V6 payload unchanged");
+        // The list is its length, then (reactor, emoji, sent ts) each: no
+        // arrival counter, list position is the arrival order.
+        let tail = &bytes[v6.len()..];
+        assert_eq!(tail[0], 3, "three reactions");
+        assert_eq!(tail[1], 36, "the reactor's length, then its bytes");
+        assert_eq!(&tail[2..38], ACI_A.as_bytes());
+        assert_eq!(tail[38], 4, "the emoji's length");
+        // No reactions: the list is one length byte (0).
+        let mut none = m.clone();
+        none.reactions.clear();
+        let bytes = encode_message(&none).unwrap();
+        assert_eq!(bytes[0], 7);
+        assert_eq!(bytes.len(), v6.len() + 1);
+        assert_eq!(decode_message(&bytes).unwrap(), none);
+        // V7 is strict: no tail, or bytes after it, is an error.
+        let v7 = v7_bytes(&m);
+        assert_eq!(&v7[..], &encode_message(&m).unwrap()[..]);
+        assert!(decode_message(&v7[..v7.len() - 1]).is_err(), "truncated");
+        let mut long = v7.to_vec();
+        long.push(0);
+        assert!(decode_message(&long).is_err(), "trailing byte");
+        // A V6 payload with the V7 tail is trailing bytes; and the reverse.
+        let mut v6_long = v6.to_vec();
+        v6_long.extend_from_slice(&v7[v6.len()..]);
+        assert!(decode_message(&v6_long).is_err());
+        let mut as_v7 = v6.to_vec();
+        as_v7[0] = 7;
+        assert!(decode_message(&as_v7).is_err(), "V7 needs its list");
+    }
+
+    #[test]
+    fn v6_and_older_decode_with_no_reactions() {
+        let mut m = full_v6_message();
+        let v6 = v6_bytes(&m);
+        assert_eq!(
+            MessageRecord::decode(&v6).unwrap(),
+            MessageRecord::V6(m.clone())
+        );
+        assert!(decode_message(&v6).unwrap().reactions.is_empty());
+        m.quote = None;
+        m.ranges.clear();
+        let v5 = v5_bytes(&m, &[]);
+        assert!(matches!(
+            MessageRecord::decode(&v5).unwrap(),
+            MessageRecord::V5(_)
+        ));
+        assert!(decode_message(&v5).unwrap().reactions.is_empty());
+        // Rewriting gives V7 with the same content.
+        let rewritten = encode_message(&decode_message(&v5).unwrap()).unwrap();
+        assert_eq!(rewritten[0], 7);
+        assert_eq!(decode_message(&rewritten).unwrap(), m);
+    }
+
+    #[test]
+    fn v7_rejects_out_of_bounds_and_duplicate_reactors() {
+        assert_eq!(MAX_REACTIONS, MAX_LIST_ENTRIES, "one per group member");
+        assert_eq!(MAX_REACTIONS, 1001);
+        assert_eq!(MAX_EMOJI_BYTES, 64);
+        let refused = |m: &Message, why: &str| {
+            assert!(encode_message(m).is_err(), "write: {why}");
+            assert!(decode_message(&v7_bytes(m)).is_err(), "read: {why}");
+        };
+        let accepted = |m: &Message, why: &str| {
+            assert_eq!(
+                decode_message(&encode_message(m).unwrap()).unwrap(),
+                *m,
+                "{why}"
+            );
+            assert_eq!(decode_message(&v7_bytes(m)).unwrap(), *m, "{why}");
+        };
+        let with = |rs: Vec<Reaction>| {
+            let mut m = message(vec![]);
+            m.reactions = rs;
+            m
+        };
+        let many = |n: usize| -> Vec<Reaction> {
+            (0..n as u32)
+                .map(|i| reaction(&aci_n(i), "\u{1F44D}", u64::from(i)))
+                .collect()
+        };
+        accepted(&with(many(MAX_REACTIONS)), "exactly the bound");
+        refused(&with(many(MAX_REACTIONS + 1)), "one over the bound");
+        // Emoji: 1..=MAX_EMOJI_BYTES bytes; table membership is NOT part of
+        // the record (facts 5.2), so any text of that size is storable.
+        accepted(
+            &with(vec![reaction(ACI_A, &"e".repeat(MAX_EMOJI_BYTES), 1)]),
+            "emoji at the bound",
+        );
+        refused(
+            &with(vec![reaction(ACI_A, &"e".repeat(MAX_EMOJI_BYTES + 1), 1)]),
+            "emoji over the bound",
+        );
+        refused(&with(vec![reaction(ACI_A, &"x".repeat(300), 1)]), "300");
+        refused(&with(vec![reaction(ACI_A, "", 1)]), "empty emoji");
+        accepted(
+            &with(vec![reaction(ACI_A, "\u{2764}", 1)]),
+            "not in the table",
+        );
+        // The reactor is a canonical ACI string: lowercase and hyphenated.
+        refused(&with(vec![reaction("", "\u{1F44D}", 1)]), "no reactor");
+        refused(&with(vec![reaction("r1", "\u{1F44D}", 1)]), "not an ACI");
+        refused(
+            &with(vec![reaction(&"a".repeat(65), "\u{1F44D}", 1)]),
+            "reactor over the bound",
+        );
+        refused(
+            &with(vec![reaction(&ACI_A.to_uppercase(), "\u{1F44D}", 1)]),
+            "capitals are not canonical",
+        );
+        refused(
+            &with(vec![reaction(&ACI_A.replace('-', ""), "\u{1F44D}", 1)]),
+            "unhyphenated is not canonical",
+        );
+        refused(
+            &with(vec![reaction(&format!("PNI:{ACI_A}"), "\u{1F44D}", 1)]),
+            "a PNI is not an ACI",
+        );
+        // One per reactor, whatever the emoji or the timestamp.
+        refused(
+            &with(vec![
+                reaction(ACI_A, "\u{1F44D}", 1),
+                reaction(ACI_A, "\u{2764}\u{FE0F}", 2),
+            ]),
+            "the same reactor twice",
+        );
+        // Equal timestamps are fine (they are not an identity).
+        accepted(
+            &with(vec![
+                reaction(ACI_A, "\u{1F44D}", 9),
+                reaction(ACI_B, "\u{1F44D}", 9),
+            ]),
+            "equal timestamps",
+        );
+    }
+
+    #[test]
+    fn v7_rejects_invalid_utf8_and_an_oversized_list_length() {
+        let two = || {
+            let mut m = message(vec![]);
+            m.reactions = vec![
+                reaction(ACI_A, "\u{1F44D}", 1),
+                reaction(ACI_B, "\u{1F602}", 2),
+            ];
+            m
+        };
+        let ok = encode_message(&two()).unwrap().to_vec();
+        decode_message(&ok).unwrap();
+        // Invalid UTF-8 in a reactor and in an emoji, in the first and the
+        // last reaction of the list.
+        for needle in [
+            ACI_A.as_bytes(),
+            ACI_B.as_bytes(),
+            "\u{1F44D}".as_bytes(),
+            "\u{1F602}".as_bytes(),
+        ] {
+            let at = ok
+                .windows(needle.len())
+                .rposition(|w| w == needle)
+                .expect("needle in the record");
+            let mut bad = ok.clone();
+            bad[at] = 0xff;
+            assert!(decode_message(&bad).is_err(), "invalid UTF-8 at {at}");
+        }
+        // A list length far beyond the bound (a varint of 2^32) with nothing
+        // after it: an error, not an allocation.
+        let none = encode_message(&message(vec![])).unwrap().to_vec();
+        assert_eq!(*none.last().unwrap(), 0, "the empty list");
+        let mut huge = none[..none.len() - 1].to_vec();
+        huge.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x10]);
+        assert!(decode_message(&huge).is_err(), "huge length, no data");
+        // Just over the bound, with the data cut short: also an error.
+        let mut over = none[..none.len() - 1].to_vec();
+        over.extend_from_slice(&[0xea, 0x07]); // 1002
+        over.extend_from_slice(&[0u8; 64]);
+        assert!(decode_message(&over).is_err(), "1002 entries claimed");
+    }
+
+    #[test]
+    fn v7_tombstone_has_no_reactions() {
+        let tomb = || {
+            let mut t = message(vec![]);
+            t.body.clear();
+            t.deleted = true;
+            t
+        };
+        assert_eq!(
+            decode_message(&encode_message(&tomb()).unwrap()).unwrap(),
+            tomb()
+        );
+        let mut t = tomb();
+        t.reactions = vec![reaction(ACI_A, "\u{1F44D}", 1)];
+        assert!(encode_message(&t).is_err());
+        assert!(decode_message(&v7_bytes(&t)).is_err());
+        // A live message with the same list is fine.
+        t.deleted = false;
+        t.body = "hi".into();
+        assert!(encode_message(&t).is_ok());
+        // The view of a tombstone shows none, whatever the record holds.
+        let mut t = tomb();
+        t.reactions = vec![reaction(ACI_A, "\u{1F44D}", 1)];
+        assert!(MessageView::from(&t).reactions.is_none());
+    }
+
+    const THUMB: &str = "\u{1F44D}";
+    const THUMB_TONE: &str = "\u{1F44D}\u{1F3FD}";
+    const THUMB_DOWN: &str = "\u{1F44E}";
+    const HEART: &str = "\u{2764}\u{FE0F}";
+    const JOY: &str = "\u{1F602}";
+    const WOW: &str = "\u{1F62E}";
+    const CRY: &str = "\u{1F622}";
+    const ANGRY: &str = "\u{1F621}";
+    const UNICORN: &str = "\u{1F984}";
+    const FIRE: &str = "\u{1F525}";
+
+    /// Names by a table, nobody is us unless `me` says so.
+    fn view_of(rs: &[Reaction], me: &[&str]) -> Option<ReactionsView> {
+        ReactionsView::build(
+            rs,
+            |aci| me.contains(&aci),
+            |aci| format!("name-{}", &aci[..2]),
+        )
+    }
+
+    fn chips(v: &ReactionsView) -> Vec<(&str, u32, bool)> {
+        v.chips
+            .iter()
+            .map(|c| (c.emoji.as_str(), c.count, c.mine))
+            .collect()
+    }
+
+    #[test]
+    fn view_groups_chips_and_counts_as_desktop() {
+        assert!(view_of(&[], &[]).is_none(), "none: absent");
+        // Groups by count, then by the newest first reaction; one chip for
+        // every skin tone of an emoji (facts 5.9).
+        let rs = [
+            reaction("a1", THUMB, 100),
+            reaction("b2", HEART, 300),
+            reaction("c3", THUMB_TONE, 200),
+            reaction("d4", JOY, 900),
+            reaction("e5", HEART, 50),
+            reaction("f6", THUMB, 10),
+        ];
+        let v = view_of(&rs, &[]).unwrap();
+        assert_eq!(
+            chips(&v),
+            vec![(THUMB_TONE, 3, false), (HEART, 2, false), (JOY, 1, false)],
+            "the chip shows the newest reactor's variant"
+        );
+        // Equal counts: the group whose first reaction is newer comes first.
+        let rs = [
+            reaction("a1", THUMB, 100),
+            reaction("b2", HEART, 300),
+            reaction("c3", JOY, 200),
+        ];
+        let v = view_of(&rs, &[]).unwrap();
+        assert_eq!(
+            chips(&v),
+            vec![(HEART, 1, false), (JOY, 1, false), (THUMB, 1, false)]
+        );
+        // Full ties keep the list order (the arrival order).
+        let rs = [
+            reaction("c3", JOY, 7),
+            reaction("a1", THUMB, 7),
+            reaction("b2", HEART, 7),
+        ];
+        let v = view_of(&rs, &[]).unwrap();
+        assert_eq!(
+            chips(&v),
+            vec![(JOY, 1, false), (THUMB, 1, false), (HEART, 1, false)]
+        );
+        // Two-person skin tones and text-style emoji group under the parent.
+        let rs = [
+            reaction("a1", "\u{270C}\u{1F3FB}", 1),
+            reaction("b2", "\u{270C}\u{FE0F}", 2),
+            reaction("c3", "\u{1FAF1}\u{1F3FB}\u{200D}\u{1FAF2}\u{1F3FC}", 3),
+            reaction("d4", "\u{1F91D}", 4),
+        ];
+        let v = view_of(&rs, &[]).unwrap();
+        assert_eq!(v.chips.len(), 2);
+        assert_eq!(v.chips[0].count, 2);
+        // Mine: any reactor in the group; the chip shows our variant even
+        // when someone reacted later; the count includes us.
+        let rs = [
+            reaction("a1", THUMB, 100),
+            reaction("b2", THUMB_TONE, 900),
+            reaction("c3", HEART, 50),
+        ];
+        let v = view_of(&rs, &["a1"]).unwrap();
+        assert_eq!(chips(&v), vec![(THUMB, 2, true), (HEART, 1, false)]);
+        // The reactor list: newest first, ties in list order; every reactor
+        // once, with the index of its chip.
+        let rs = [
+            reaction("a1", THUMB, 100),
+            reaction("b2", HEART, 300),
+            reaction("c3", JOY, 100),
+            reaction("d4", THUMB_TONE, 200),
+        ];
+        let v = view_of(&rs, &["c3"]).unwrap();
+        let by: Vec<(&str, &str, u32)> =
+            v.by.iter()
+                .map(|r| (r.name.as_str(), r.emoji.as_str(), r.group))
+                .collect();
+        assert_eq!(
+            by,
+            vec![
+                ("name-b2", HEART, 1),
+                ("name-d4", THUMB_TONE, 0),
+                ("name-a1", THUMB, 0),
+                ("You", JOY, 2),
+            ],
+            "not mine first in the list: Desktop's All tab is by time"
+        );
+        assert_eq!(chips(&v)[0], (THUMB_TONE, 2, false));
+        // JSON: camelCase fields, no timestamps, no ids; the name only when
+        // one other person is the whole chip.
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(
+            json["chips"][0],
+            serde_json::json!({"emoji": THUMB_TONE, "count": 2, "mine": false})
+        );
+        assert_eq!(
+            json["chips"][1],
+            serde_json::json!({"emoji": HEART, "count": 1, "mine": false, "name": "name-b2"})
+        );
+        assert_eq!(
+            json["chips"][2],
+            serde_json::json!({"emoji": JOY, "count": 1, "mine": true})
+        );
+        assert_eq!(
+            json["by"][0],
+            serde_json::json!({"name": "name-b2", "emoji": HEART, "group": 1})
+        );
+        assert!(json.get("more").is_none(), "three groups: no more");
+        assert_eq!(json["tabs"], serde_json::json!([1, 0, 2]));
+    }
+
+    #[test]
+    fn view_skips_emoji_outside_the_table() {
+        // Desktop skips what `getParent` cannot resolve (facts 5.9).
+        let rs = [
+            reaction("a1", "\u{2764}", 3),
+            reaction("b2", "lol", 2),
+            reaction("c3", THUMB, 1),
+            reaction("d4", "\u{202E}", 4),
+        ];
+        let v = view_of(&rs, &[]).unwrap();
+        assert_eq!(chips(&v), vec![(THUMB, 1, false)]);
+        assert_eq!(v.by.len(), 1);
+        assert_eq!(v.by[0].name, "name-c3");
+        // Nothing known: no view at all.
+        assert!(view_of(&rs[..2], &[]).is_none());
+    }
+
+    #[test]
+    fn view_tabs_follow_the_viewers_order_and_more_sums_the_rest() {
+        // Tab order: the position in ❤️ 👍 👎 😂 😮 😢 😡, then the others in
+        // order of first appearance (ReactionViewer.dom.tsx L57-65, L143-159).
+        let rs = [
+            reaction("a1", UNICORN, 10),
+            reaction("b2", ANGRY, 20),
+            reaction("c3", FIRE, 30),
+            reaction("d4", CRY, 40),
+            reaction("e5", HEART, 50),
+            reaction("f6", THUMB_DOWN, 60),
+            reaction("g7", WOW, 70),
+            reaction("h8", JOY, 80),
+            reaction("i9", THUMB, 90),
+            reaction("j0", THUMB, 95),
+        ];
+        let v = view_of(&rs, &[]).unwrap();
+        let tab_emoji: Vec<&str> = v
+            .tabs
+            .iter()
+            .map(|i| v.chips[*i as usize].emoji.as_str())
+            .collect();
+        assert_eq!(
+            tab_emoji,
+            vec![
+                HEART, THUMB, THUMB_DOWN, JOY, WOW, CRY, ANGRY, UNICORN, FIRE
+            ]
+        );
+        let mut sorted = v.tabs.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..9).collect::<Vec<u32>>(), "each chip once");
+        // More: more than three groups; the sum and "mine" of chips[2..].
+        assert_eq!(v.chips.len(), 9);
+        let more = v.more.as_ref().unwrap();
+        let rest: u32 = v.chips[2..].iter().map(|c| c.count).sum();
+        assert_eq!((more.count, more.mine), (rest, false));
+        assert_eq!(
+            more.count, 7,
+            "10 reactors minus the first two chips (2 + 1)"
+        );
+        let mine = view_of(&rs, &["h8"]).unwrap();
+        let mine_chip = mine.chips.iter().position(|c| c.mine).unwrap();
+        assert_eq!(mine.more.as_ref().unwrap().mine, mine_chip >= 2);
+        // Ours in the first two chips: not in "more".
+        let rs = [
+            reaction("a1", THUMB, 1),
+            reaction("b2", THUMB, 2),
+            reaction("c3", HEART, 3),
+            reaction("c4", HEART, 4),
+            reaction("d4", JOY, 5),
+            reaction("e5", CRY, 6),
+        ];
+        let v = view_of(&rs, &["a1"]).unwrap();
+        assert!(v.chips[..2].iter().any(|c| c.mine) && !v.more.as_ref().unwrap().mine);
+        assert_eq!(v.more.as_ref().unwrap().count, 2);
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json["more"], serde_json::json!({"count": 2, "mine": false}));
+        // Three groups or fewer: none.
+        assert!(view_of(&rs[..5], &[]).unwrap().more.is_none());
+    }
+
+    #[test]
+    fn view_from_a_record_names_nobody_and_shows_no_ids() {
+        // The record-only view has no names and no account: every reactor
+        // is "Unknown member", nobody is us, and no id is in the JSON.
+        let mut m = message(vec![]);
+        m.reactions = vec![reaction(ACI_A, THUMB, 2), reaction(ACI_B, THUMB, 1)];
+        let v = MessageView::from(&m);
+        let rv = v.reactions.as_ref().unwrap();
+        assert_eq!(chips(rv), vec![(THUMB, 2, false)]);
+        assert!(rv.by.iter().all(|r| r.name == crate::names::UNKNOWN_MEMBER));
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(!json.contains("aaaaaaaa") && !json.contains("bbbbbbbb"));
+        // No reactions: the field is left out of the JSON.
+        let none = MessageView::from(&message(vec![]));
+        assert!(none.reactions.is_none());
+        assert!(
+            serde_json::to_value(&none)
+                .unwrap()
+                .get("reactions")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reaction_debug_is_redacted() {
+        let r = reaction(ACI_A, UNICORN, 12345);
+        let mut m = full_v7_message();
+        m.reactions.push(reaction(&aci_n(9), UNICORN, 1));
+        let v = view_of(&m.reactions, &[]).unwrap();
+        let mut mv = MessageView::from(&m);
+        mv.reactions = Some(v.clone());
+        let all = [
+            format!("{r:?}"),
+            format!("{:?}", m.reactions),
+            format!("{m:?}"),
+            format!("{:?}", MessageRecord::V7(m.clone())),
+            format!("{v:?}"),
+            format!("{:?}", v.chips),
+            format!("{:?}", v.by),
+            format!("{:?}", v.more),
+            format!("{mv:?}"),
+        ];
+        for d in &all {
+            for secret in [UNICORN, "aaaaaaaa", "bbbbbbbb", "cccccccc", "name-"] {
+                assert!(!d.contains(secret), "{secret} in {d}");
+            }
+        }
+        // What may show: counts, the groups and the timestamp.
+        assert!(all[0].contains("12345"));
+        assert!(all[4].contains("mine"));
     }
 }

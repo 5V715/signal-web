@@ -1796,6 +1796,7 @@ impl Fixture {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
         self.pool

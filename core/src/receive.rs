@@ -665,8 +665,45 @@ pub(crate) async fn with_member_names<B: KvBackend + Clone>(
             Some(q) => quote_view(store, m, q, names).await,
             None => None,
         };
+        v.reactions = reactions_view(store, &m.reactions, names).await;
     }
     v
+}
+
+/// The reactions of a message as chips and a reactor list
+/// ([`crate::model::ReactionsView`]): "You" for our own ACI (compared
+/// canonically), a display name for any other reactor ([`names::member_name`]),
+/// "Unknown member" for one without a name or whose id does not parse (no
+/// lookup then). Display only, never an id.
+async fn reactions_view<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    reactions: &[crate::model::Reaction],
+    names: &mut MemberNames,
+) -> Option<crate::model::ReactionsView> {
+    // Reactor (as stored) -> (is us, display name); one lookup per reactor.
+    let mut who: HashMap<&str, (bool, String)> = HashMap::with_capacity(reactions.len());
+    for r in reactions {
+        let entry = match Aci::parse_from_service_id_string(&r.reactor) {
+            Some(a) => {
+                let id = a.service_id_string();
+                if names.own.as_deref() == Some(id.as_str()) {
+                    (true, names::YOU.to_owned())
+                } else {
+                    (false, names.name(store, &id).await)
+                }
+            }
+            None => (false, names::UNKNOWN_MEMBER.to_owned()),
+        };
+        who.insert(r.reactor.as_str(), entry);
+    }
+    crate::model::ReactionsView::build(
+        reactions,
+        |reactor| who.get(reactor).is_some_and(|(me, _)| *me),
+        |reactor| {
+            who.get(reactor)
+                .map_or_else(|| names::UNKNOWN_MEMBER.to_owned(), |(_, n)| n.clone())
+        },
+    )
 }
 
 /// The display name of the author of a quote, ACI string `aci`: "You" when
@@ -1183,6 +1220,9 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// Early deletes waiting for their target; in memory only, cleared on
     /// lock and wipe (`delete` module docs).
     held_deletes: RefCell<Vec<delete::HeldDelete>>,
+    /// Early reactions waiting for their target; in memory only, cleared
+    /// on lock and wipe (`reaction` module docs).
+    held_reactions: RefCell<Vec<reaction::HeldReaction>>,
     /// Kept chunks and messages wiped by deletes since the last
     /// [`Self::take_deleted_media`], for the client's caches.
     deleted_media: RefCell<delete::DeletedMedia>,
@@ -1251,6 +1291,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             revisions_seen: RefCell::new(vec![]),
             held_edits: RefCell::new(vec![]),
             held_deletes: RefCell::new(vec![]),
+            held_reactions: RefCell::new(vec![]),
             deleted_media: RefCell::default(),
             kept_chunk: Cell::new(crate::kept::KEPT_CHUNK_BYTES),
         })
@@ -1439,12 +1480,17 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if stored_revision.is_some_and(|r| revision <= r) {
             return Ok(());
         }
+        self.note_revision(id, revision);
+        Ok(())
+    }
+
+    /// Note group `id` for a refresh up to `revision` (the highest wins).
+    fn note_revision(&self, id: String, revision: u32) {
         let mut seen = self.revisions_seen.borrow_mut();
         match seen.iter_mut().find(|(c, _)| *c == id) {
             Some((_, r)) => *r = (*r).max(revision),
             None => seen.push((id, revision)),
         }
-        Ok(())
     }
 
     /// Test hook: as if an incoming message had queued attachments.
@@ -1967,7 +2013,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         match content.content {
             Some(C::DataMessage(dm)) => self.on_data_message(d, client_ts, dm).await,
             Some(C::SyncMessage(sm)) => self.on_sync_message(d, client_ts, sm).await,
-            Some(C::EditMessage(em)) => self.on_edit(d, client_ts, em).await,
+            Some(C::EditMessage(mut em)) => self.on_edit(d, client_ts, &mut em).await,
             Some(C::ReceiptMessage(r)) => {
                 use sp::receipt_message::Type;
                 let status = match r.r#type.and_then(|t| Type::try_from(t).ok()) {
@@ -2099,6 +2145,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut dm: sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
+        if dm.reaction.is_some() {
+            return self.on_reaction(d, client_ts, &mut dm).await;
+        }
         if dm.delete.is_some() {
             return self.on_delete(d, client_ts, dm).await;
         }
@@ -2151,6 +2200,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             index_ts: vec![],
             quote: quote::parse_quote(&dm),
             ranges: quote::body_ranges(&dm),
+            reactions: vec![],
             deleted: false,
         };
         let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
@@ -2260,14 +2310,17 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut sent: sp::sync_message::Sent,
     ) -> Result<Vec<Event>, CoreError> {
+        // Our own profile key (never stored from a transcript): wiped on drop.
+        let _own_key = sent.message.as_mut().and_then(take_profile_key);
         if sent.edit_message.is_some() {
             return self.on_sent_edit(d, &mut sent).await;
+        }
+        if sent.message.as_ref().is_some_and(|m| m.reaction.is_some()) {
+            return self.on_sent_reaction(d, client_ts, &mut sent).await;
         }
         if sent.message.as_ref().is_some_and(|m| m.delete.is_some()) {
             return self.on_sent_delete(d, &mut sent).await;
         }
-        // Our own profile key (never stored from a transcript): wiped on drop.
-        let _own_key = sent.message.as_mut().and_then(take_profile_key);
         let (Some(dm), Some(ts)) = (sent.message.as_mut(), sent.timestamp) else {
             return Ok(vec![]);
         };
@@ -2327,6 +2380,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             index_ts: vec![],
             quote: quote::parse_quote(dm),
             ranges: quote::body_ranges(dm),
+            reactions: vec![],
             deleted: false,
         };
         let version = dm.expire_timer_version.unwrap_or(0);
@@ -2871,6 +2925,7 @@ async fn decrypt_prekey<B: KvBackend + Clone>(
 mod delete;
 mod edit;
 mod quote;
+mod reaction;
 #[cfg(test)]
 pub(crate) use delete::{DeletedMedia, tombstone_targets};
 pub(crate) use delete::{Located, locate_target};
@@ -2884,6 +2939,7 @@ pub(crate) use quote::{
     read_index as read_quote_index, read_quoted_by, settle_imported_quote, wipe_quote,
     write_quoted_by,
 };
+pub(crate) use reaction::{import_reactions, wipe_reactions};
 
 #[cfg(test)]
 mod tests;

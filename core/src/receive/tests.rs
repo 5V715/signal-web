@@ -351,6 +351,7 @@ fn text_message_creates_conversation_and_message() {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
         assert_eq!(m[0], MessageView::from(&expected));
@@ -485,6 +486,7 @@ fn sync_sent_is_stored_outgoing() {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1147,10 +1149,10 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(raw[0], 6, "V6 tag");
-        let crate::model::MessageRecord::V6(m) = crate::model::MessageRecord::decode(&raw).unwrap()
+        assert_eq!(raw[0], 7, "V7 tag");
+        let crate::model::MessageRecord::V7(m) = crate::model::MessageRecord::decode(&raw).unwrap()
         else {
-            panic!("rewritten as V6");
+            panic!("rewritten as V7");
         };
         assert!(m.not_delivered.is_empty());
         assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
@@ -1217,6 +1219,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 index_ts: vec![],
                 quote: None,
                 ranges: vec![],
+                reactions: vec![],
                 deleted: false,
             };
             put_message(&us.store, &m).await.unwrap();
@@ -1373,6 +1376,7 @@ fn attachment_only_message_is_stored() {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1612,6 +1616,7 @@ fn sent_sync_keeps_attachments() {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -4044,6 +4049,7 @@ fn sender_test_message(conv: &str, sender: &str, ts: u64, outgoing: bool) -> Mes
         index_ts: vec![],
         quote: None,
         ranges: vec![],
+        reactions: vec![],
         deleted: false,
     }
 }
@@ -4320,6 +4326,109 @@ fn a_mention_of_us_without_our_own_contact_record_is_you() {
         // Without an account nobody is "You".
         let v = named_view(&store, &m, &mut MemberNames::default()).await;
         assert_eq!(v.ranges[0].name.as_deref(), Some("Unknown member"));
+    });
+}
+
+fn a_reaction(reactor: &str, emoji: &str, sent_ts: u64) -> crate::model::Reaction {
+    crate::model::Reaction {
+        reactor: reactor.into(),
+        emoji: emoji.into(),
+        sent_ts,
+    }
+}
+
+#[test]
+fn view_names_reactors_never_ids_and_marks_mine() {
+    // The record now refuses non-canonical reactors (capitals, junk), so a
+    // stored list never holds them: this is a defensive test of the view,
+    // which must still name nobody by id if one ever got through.
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let sender = random_aci().service_id_string();
+        let own = random_aci().service_id_string();
+        let ann = random_aci().service_id_string();
+        let nameless = random_aci().service_id_string();
+        put_contact(&store, &ann, &named_contact("Ann"))
+            .await
+            .unwrap();
+        // Our own contact record, if any, does not rename us: "You".
+        put_contact(&store, &own, &named_contact("Silas"))
+            .await
+            .unwrap();
+        let mut m = sender_test_message("g:00", &sender, 10, false);
+        m.reactions = vec![
+            a_reaction(&ann, "\u{1F44D}", 100),
+            // Our id in capitals is still us (canonical comparison).
+            a_reaction(&own.to_uppercase(), "\u{1F44D}\u{1F3FD}", 300),
+            a_reaction(&nameless, "\u{2764}\u{FE0F}", 200),
+            a_reaction("not-an-aci", "\u{1F602}", 50),
+        ];
+        let mut names = MemberNames::for_account(Some(&own));
+        let v = named_view(&store, &m, &mut names).await;
+        let r = v.reactions.as_ref().unwrap();
+        // One chip for both thumbs (skin tones merged), ours shown and
+        // marked; then the heart, then the laugh.
+        let chips: Vec<(&str, u32, bool)> = r
+            .chips
+            .iter()
+            .map(|c| (c.emoji.as_str(), c.count, c.mine))
+            .collect();
+        assert_eq!(
+            chips,
+            vec![
+                ("\u{1F44D}\u{1F3FD}", 2, true),
+                ("\u{2764}\u{FE0F}", 1, false),
+                ("\u{1F602}", 1, false)
+            ]
+        );
+        let by: Vec<(&str, &str)> =
+            r.by.iter()
+                .map(|b| (b.name.as_str(), b.emoji.as_str()))
+                .collect();
+        assert_eq!(
+            by,
+            vec![
+                ("You", "\u{1F44D}\u{1F3FD}"),
+                ("Unknown member", "\u{2764}\u{FE0F}"),
+                ("Ann", "\u{1F44D}"),
+                ("Unknown member", "\u{1F602}"),
+            ]
+        );
+        // The chip name is for one other person only: "Unknown member" for a
+        // reactor without a name; none for ours or a chip of two.
+        assert_eq!(
+            r.chips
+                .iter()
+                .map(|c| c.name.as_deref())
+                .collect::<Vec<_>>(),
+            vec![None, Some("Unknown member"), Some("Unknown member")]
+        );
+        assert_eq!(
+            r.by.iter().map(|b| b.group).collect::<Vec<_>>(),
+            vec![0, 1, 0, 2]
+        );
+        assert_eq!(
+            r.tabs,
+            vec![1, 0, 2],
+            "heart, thumbs, laugh: the viewer's order"
+        );
+        // No id anywhere in what the UI gets.
+        let json = serde_json::to_string(&v).unwrap();
+        for id in [&ann, &own, &own.to_uppercase(), &nameless] {
+            assert!(!json.contains(id.as_str()), "an id in the view");
+        }
+        assert!(!json.contains("not-an-aci"));
+        // Without an account nobody is "You": we are named by our record.
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        let by = &v.reactions.as_ref().unwrap().by;
+        assert_eq!(by[0].name, "Silas");
+        assert!(v.reactions.as_ref().unwrap().chips.iter().all(|c| !c.mine));
+        // A tombstone shows none.
+        let mut t = m.clone();
+        t.reactions.clear();
+        t.deleted = true;
+        t.body.clear();
+        assert!(named_view(&store, &t, &mut names).await.reactions.is_none());
     });
 }
 
@@ -7455,6 +7564,33 @@ fn delete_wipes_quote_and_ranges() {
 }
 
 #[test]
+fn delete_wipes_reactions_in_the_same_write() {
+    // Facts 5.5: a tombstone has no reactions (the V7 record refuses one).
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let mut m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        m.reactions = vec![
+            a_reaction(&a.aci(), "\u{1F44D}", T0 + 5),
+            a_reaction(
+                &random_aci().service_id_string(),
+                "\u{2764}\u{FE0F}",
+                T0 + 6,
+            ),
+        ];
+        put_message(&us.store, &m).await.unwrap();
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.reactions.len(), 2);
+        let t2 = T0 + 200;
+        deliver(&rx, &us, &a, &delete_of(T0, t2), t2).await;
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(m.deleted && m.reactions.is_empty());
+    });
+}
+
+#[test]
 fn removing_a_reply_removes_its_index_entry_and_only_its_own() {
     block_on(async {
         let us = us().await;
@@ -8526,5 +8662,1305 @@ fn a_reply_leaves_the_quotedby_entry_when_it_or_its_quote_goes() {
         deliver(&rx, &us, &a, &edit_of(T0 + 12, "no quote now", e), e).await;
         assert_eq!(stored_quote(&us, &a.aci(), &a.aci(), T0 + 12).await, None);
         assert_eq!(quoted_by(&us, &a.aci(), T0).await, None, "empty: deleted");
+    });
+}
+
+// ---- Receiving reactions (signal-facts section 5) ----
+
+const THUMB: &str = "\u{1F44D}";
+const HEART: &str = "\u{2764}\u{FE0F}";
+const LAUGH: &str = "\u{1F602}";
+
+fn reaction_proto(
+    author: &str,
+    target: u64,
+    emoji: Option<&str>,
+    remove: bool,
+    ts: u64,
+) -> sp::DataMessage {
+    sp::DataMessage {
+        timestamp: Some(ts),
+        reaction: Some(sp::data_message::Reaction {
+            emoji: emoji.map(Into::into),
+            remove: Some(remove),
+            target_author_aci: Some(author.into()),
+            target_sent_timestamp: Some(target),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// A live reaction of the sender to `author`'s message `target`, sent at `ts`.
+fn react(author: &str, target: u64, emoji: &str, ts: u64) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::DataMessage(reaction_proto(
+            author,
+            target,
+            Some(emoji),
+            false,
+            ts,
+        ))),
+        ..Default::default()
+    }
+}
+
+fn unreact(author: &str, target: u64, emoji: &str, ts: u64) -> sp::Content {
+    let mut c = react(author, target, emoji, ts);
+    dm_mut(&mut c).reaction.as_mut().unwrap().remove = Some(true);
+    c
+}
+
+/// Our phone's transcript of its reaction, sent to `dest`.
+fn sync_react(
+    dest: &str,
+    author: &str,
+    target: u64,
+    emoji: &str,
+    remove: bool,
+    ts: u64,
+) -> sp::Content {
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+            destination_service_id: Some(dest.into()),
+            timestamp: Some(ts),
+            message: Some(reaction_proto(author, target, Some(emoji), remove, ts)),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+}
+
+fn pairs(m: &Message) -> Vec<(String, String, u64)> {
+    m.reactions
+        .iter()
+        .map(|r| (r.reactor.clone(), r.emoji.clone(), r.sent_ts))
+        .collect()
+}
+
+/// Give group `key` a fetched state whose members are `members`.
+async fn set_members(us: &Us, key: [u8; 32], members: &[String]) {
+    let members = members
+        .iter()
+        .map(|s| match ServiceId::parse_from_service_id_string(s) {
+            Some(ServiceId::Aci(a)) => (a, false),
+            _ => panic!("not an aci"),
+        })
+        .collect();
+    let state = crate::model::StoredGroupState {
+        revision: 1,
+        server_title: None,
+        timer_secs: None,
+        announcements_only: false,
+        terminated: false,
+        members,
+        our_status: crate::groups::state::MembershipStatus::Member { admin: false },
+        endorsements: None,
+        fetched_at_secs: 0,
+        timer_revision: 1,
+        avatar_path: None,
+    };
+    let info = GroupInfo {
+        title: None,
+        master_key: key,
+        state: Some(state),
+    };
+    put_group(&us.store, &info).await.unwrap();
+}
+
+/// Alice's "hello" at T0 in a 1:1 chat; returns (rx).
+#[test]
+fn reaction_adds_a_chip() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let t = T0 + 100;
+        let ev = deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t), t).await;
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert!(ev.iter().all(|e| !matches!(e, Event::MessageAdded { .. })));
+        let chips = up[0].reactions.as_ref().unwrap().chips.clone();
+        assert_eq!(
+            (chips.len(), chips[0].emoji.as_str(), chips[0].count),
+            (1, THUMB, 1)
+        );
+        assert!(!chips[0].mine);
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(pairs(&m), vec![(a.aci(), THUMB.into(), t)]);
+        assert_eq!(
+            us.messages(&a.aci()).await.len(),
+            1,
+            "no message of its own"
+        );
+    });
+}
+
+#[test]
+fn second_reaction_replaces_first() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let t = T0 + 100;
+        deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t), t).await;
+        let t2 = t + 100;
+        let ev = deliver(&rx, &us, &a, &react(&a.aci(), T0, HEART, t2), t2).await;
+        assert_eq!(updated(&ev).len(), 1);
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(pairs(&m), vec![(a.aci(), HEART.into(), t2)]);
+        // As Desktop: the last arrival wins, an older timestamp too.
+        let t3 = t - 50;
+        deliver(&rx, &us, &a, &react(&a.aci(), T0, LAUGH, t3), t3).await;
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(pairs(&m), vec![(a.aci(), LAUGH.into(), t3)]);
+    });
+}
+
+#[test]
+fn removal_removes_chip() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let t = T0 + 100;
+        deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t), t).await;
+        // Unconditional: the emoji and timestamp are not compared.
+        let t2 = t - 10;
+        let ev = deliver(&rx, &us, &a, &unreact(&a.aci(), T0, HEART, t2), t2).await;
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert!(up[0].reactions.is_none());
+        assert!(
+            stored(&us, &a.aci(), &a.aci(), T0)
+                .await
+                .reactions
+                .is_empty()
+        );
+        // Nothing stored: a no-op, no event.
+        let ev = deliver(&rx, &us, &a, &unreact(&a.aci(), T0, HEART, t2 + 1), t2 + 1).await;
+        assert!(updated(&ev).is_empty());
+    });
+}
+
+#[test]
+fn older_reaction_does_not_override_newer() {
+    // Facts 5.4: only our own reaction from a sync transcript.
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&ph, &us, 1).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let me = us.aci_str();
+        let react_at = |emoji: &str, remove: bool, ts: u64| {
+            sync_react(&a.aci(), &a.aci(), T0, emoji, remove, ts)
+        };
+        let t = T0 + 1_000;
+        deliver(&rx, &us, &ph, &react_at(HEART, false, t), t).await;
+        // An older add arrives late: the stored one stays.
+        let ev = deliver(&rx, &us, &ph, &react_at(LAUGH, false, t - 500), t + 1).await;
+        assert!(updated(&ev).is_empty(), "nothing changed");
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(pairs(&m), vec![(me.clone(), HEART.into(), t)]);
+        // A tie goes to the new one.
+        deliver(&rx, &us, &ph, &react_at(LAUGH, false, t), t + 2).await;
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(pairs(&m), vec![(me.clone(), LAUGH.into(), t)]);
+        // An older removal does not remove; a removal at the stored ts does.
+        deliver(&rx, &us, &ph, &react_at(LAUGH, true, t - 1), t + 3).await;
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.reactions.len(), 1);
+        let ev = deliver(&rx, &us, &ph, &react_at(LAUGH, true, t), t + 4).await;
+        assert_eq!(updated(&ev).len(), 1);
+        assert!(
+            stored(&us, &a.aci(), &a.aci(), T0)
+                .await
+                .reactions
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn winner_moves_to_the_end_even_when_stored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&ph, &us, 1).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let me = us.aci_str();
+        let t = T0 + 1_000;
+        deliver(
+            &rx,
+            &us,
+            &ph,
+            &sync_react(&a.aci(), &a.aci(), T0, HEART, false, t),
+            t,
+        )
+        .await;
+        deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t + 5), t + 5).await;
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(m.reactions[0].reactor, me);
+        // Our older add loses, the stored one is re-pushed at the end.
+        let ev = deliver(
+            &rx,
+            &us,
+            &ph,
+            &sync_react(&a.aci(), &a.aci(), T0, LAUGH, false, t - 1),
+            t + 6,
+        )
+        .await;
+        assert_eq!(updated(&ev).len(), 1);
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(
+            pairs(&m),
+            vec![(a.aci(), THUMB.into(), t + 5), (me, HEART.into(), t)]
+        );
+    });
+}
+
+#[test]
+fn non_member_reaction_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let b = alice().await;
+        let c = alice().await;
+        establish(&a, &us, 0).await;
+        establish(&b, &us, 1).await;
+        establish(&c, &us, 2).await;
+        let key = [7u8; 32];
+        let gid = group_conversation_id(&key);
+        let hi = in_group(text("from alice", T0), key, 1);
+        deliver(&rx, &us, &a, &hi, T0).await;
+        set_members(&us, key, &[a.aci(), b.aci()]).await;
+        let t = T0 + 10;
+        let ev = deliver(
+            &rx,
+            &us,
+            &c,
+            &in_group(react(&a.aci(), T0, THUMB, t), key, 1),
+            t,
+        )
+        .await;
+        assert!(updated(&ev).is_empty());
+        assert_eq!(
+            rx.held_reaction_count(),
+            0,
+            "refused with the target present: not held"
+        );
+        assert!(stored(&us, &gid, &a.aci(), T0).await.reactions.is_empty());
+        let ev = deliver(
+            &rx,
+            &us,
+            &b,
+            &in_group(react(&a.aci(), T0, THUMB, t), key, 1),
+            t,
+        )
+        .await;
+        assert_eq!(updated(&ev).len(), 1);
+        // A group whose state is not fetched: held until it is (below).
+        let key2 = [8u8; 32];
+        let gid2 = group_conversation_id(&key2);
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &in_group(text("again", T0 + 20), key2, 1),
+            T0 + 20,
+        )
+        .await;
+        let ev = deliver(
+            &rx,
+            &us,
+            &b,
+            &in_group(react(&a.aci(), T0 + 20, THUMB, t), key2, 1),
+            t,
+        )
+        .await;
+        assert!(updated(&ev).is_empty());
+        assert!(
+            stored(&us, &gid2, &a.aci(), T0 + 20)
+                .await
+                .reactions
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn reaction_in_other_conversation_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let b = alice().await;
+        establish(&a, &us, 0).await;
+        establish(&b, &us, 1).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let key = [9u8; 32];
+        set_members(&us, key, &[a.aci(), b.aci()]).await;
+        let t = T0 + 10;
+        // Bob names Alice's 1:1 message from direct chat with Bob.
+        let ev = deliver(&rx, &us, &b, &react(&a.aci(), T0, THUMB, t), t).await;
+        assert!(updated(&ev).is_empty());
+        // Alice names it from a group.
+        let ev = deliver(
+            &rx,
+            &us,
+            &a,
+            &in_group(react(&a.aci(), T0, THUMB, t), key, 1),
+            t + 1,
+        )
+        .await;
+        assert!(updated(&ev).is_empty());
+        assert!(
+            stored(&us, &a.aci(), &a.aci(), T0)
+                .await
+                .reactions
+                .is_empty()
+        );
+        assert_eq!(rx.held_reaction_count(), 0);
+    });
+}
+
+#[test]
+fn reaction_to_deleted_message_as_desktop() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let d = T0 + 50;
+        deliver(&rx, &us, &a, &delete_of(T0, d), d).await;
+        let t = T0 + 100;
+        let ev = deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t), t).await;
+        assert!(updated(&ev).is_empty());
+        assert!(
+            stored(&us, &a.aci(), &a.aci(), T0)
+                .await
+                .reactions
+                .is_empty()
+        );
+        assert_eq!(
+            rx.held_reaction_count(),
+            0,
+            "the target exists: ignored, not held"
+        );
+    });
+}
+
+#[test]
+fn delete_wipes_reactions() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let t = T0 + 100;
+        deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t), t).await;
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.reactions.len(), 1);
+        let d = T0 + 200;
+        let ev = deliver(&rx, &us, &a, &delete_of(T0, d), d).await;
+        let up = updated(&ev);
+        assert!(up[0].deleted && up[0].reactions.is_none());
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(m.deleted && m.reactions.is_empty());
+    });
+}
+
+#[test]
+fn invalid_emoji_rejected() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let long = THUMB.repeat(100);
+        let bad = [
+            "lol",
+            "\u{2764}",
+            "\u{202E}\u{1F44D}",
+            "\u{1F44D}\u{1F44D}",
+            "\u{1F44D} ",
+            "",
+            long.as_str(),
+        ];
+        for (i, e) in bad.iter().enumerate() {
+            let t = T0 + 100 + i as u64;
+            let ev = deliver(&rx, &us, &a, &react(&a.aci(), T0, e, t), t).await;
+            assert!(updated(&ev).is_empty(), "{i}");
+        }
+        // No emoji at all.
+        let c = sp::Content {
+            content: Some(sp::content::Content::DataMessage(reaction_proto(
+                &a.aci(),
+                T0,
+                None,
+                false,
+                T0 + 500,
+            ))),
+            ..Default::default()
+        };
+        assert!(updated(&deliver(&rx, &us, &a, &c, T0 + 500).await).is_empty());
+        assert!(
+            stored(&us, &a.aci(), &a.aci(), T0)
+                .await
+                .reactions
+                .is_empty()
+        );
+        // A removal with an invalid emoji removes nothing.
+        let t = T0 + 600;
+        deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t), t).await;
+        deliver(&rx, &us, &a, &unreact(&a.aci(), T0, "lol", t + 1), t + 1).await;
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.reactions.len(), 1);
+        // Missing target timestamp or author: ignored.
+        let mut c = react(&a.aci(), 0, THUMB, t + 2);
+        assert!(updated(&deliver(&rx, &us, &a, &c, t + 2).await).is_empty());
+        dm_mut(&mut c).reaction.as_mut().unwrap().target_author_aci = None;
+        dm_mut(&mut c)
+            .reaction
+            .as_mut()
+            .unwrap()
+            .target_sent_timestamp = Some(T0);
+        assert!(updated(&deliver(&rx, &us, &a, &c, t + 3).await).is_empty());
+        assert_eq!(rx.held_reaction_count(), 0);
+    });
+}
+
+#[test]
+fn early_reaction_held_and_applied() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let t = T0 + 100;
+        let ev = deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t), t).await;
+        assert!(ev.is_empty());
+        assert_eq!(rx.held_reaction_count(), 1);
+        let t2 = t + 5;
+        deliver(&rx, &us, &a, &react(&a.aci(), T0, HEART, t2), t2).await;
+        assert_eq!(rx.held_reaction_count(), 2);
+        let ev = deliver(&rx, &us, &a, &text("hello", T0), T0).await;
+        assert_eq!(rx.held_reaction_count(), 0);
+        // Replayed in arrival order: the last arrival wins.
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(pairs(&m), vec![(a.aci(), HEART.into(), t2)]);
+        let up = updated(&ev);
+        assert_eq!(
+            up.last().unwrap().reactions.as_ref().unwrap().chips[0].emoji,
+            HEART
+        );
+        // A held delete wins.
+        let t3 = T0 + 1_000;
+        deliver(&rx, &us, &a, &react(&a.aci(), t3, THUMB, t3 + 1), t3 + 1).await;
+        deliver(&rx, &us, &a, &delete_of(t3, t3 + 2), t3 + 2).await;
+        deliver(&rx, &us, &a, &text("late", t3), t3).await;
+        let m = stored(&us, &a.aci(), &a.aci(), t3).await;
+        assert!(m.deleted && m.reactions.is_empty());
+        assert_eq!(rx.held_reaction_count(), 0);
+    });
+}
+
+/// A reaction that arrived before its target was stored (held in memory) is
+/// applied when the history import stores the target, after the archive's
+/// own reactions and as a live arrival would be (the last arrival wins;
+/// for others a removal is unconditional): the changed message is reported.
+/// A held delete still wins. A held reaction for a message the archive has
+/// as deleted for everyone is dropped, not kept.
+#[test]
+fn held_live_reaction_applies_to_imported_message() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let (plain, deleted, nobody) = (T0 - 9_000, T0 - 8_000, T0 - 7_000);
+        let t = T0 + 100;
+        // Alice reacts twice to the first, once to the second, which she
+        // also deletes; a third has no reaction held.
+        deliver(&rx, &us, &a, &react(&a.aci(), plain, THUMB, t), t).await;
+        deliver(&rx, &us, &a, &react(&a.aci(), plain, HEART, t + 1), t + 1).await;
+        deliver(&rx, &us, &a, &react(&a.aci(), deleted, THUMB, t + 2), t + 2).await;
+        deliver(&rx, &us, &a, &delete_of(deleted, t + 3), t + 3).await;
+        // And one for a message the archive has as a tombstone.
+        let gone = T0 - 6_000;
+        deliver(&rx, &us, &a, &react(&a.aci(), gone, THUMB, t + 4), t + 4).await;
+        assert_eq!(rx.held_reaction_count(), 4);
+        let changed = import_items(
+            &us,
+            &rx,
+            &a,
+            vec![
+                fx::bob_with_reactions(plain, vec![fx::breaction("\u{1f602}", fx::R_SELF, 50, 1)]),
+                fx::from_bob(deleted, "to be deleted"),
+                fx::from_bob(nobody, "quiet"),
+                fx::item_frame(fx::chat_item(
+                    fx::C_BOB,
+                    fx::R_BOB,
+                    gone,
+                    fx::incoming(gone + 1, true),
+                    crate::backup::proto::chat_item::Item::RemoteDeletedMessage(
+                        crate::backup::proto::RemoteDeletedMessage {},
+                    ),
+                )),
+            ],
+            T0,
+        )
+        .await;
+        assert_eq!(rx.held_reaction_count(), 0, "applied or dropped, none left");
+        let mut want = vec![
+            format!("{}.{plain}", a.aci()),
+            format!("{}.{deleted}", a.aci()),
+        ];
+        want.sort();
+        let mut got = changed.clone();
+        got.sort();
+        got.dedup();
+        assert_eq!(got, want, "reported, the quiet one not");
+        // The archive's reaction first, then the held ones in arrival order:
+        // Alice's last arrival replaced nothing of ours and is the newest.
+        let m = stored(&us, &a.aci(), &a.aci(), plain).await;
+        assert_eq!(
+            pairs(&m),
+            vec![
+                (us.aci.service_id_string(), "\u{1f602}".into(), 50),
+                (a.aci(), HEART.into(), t + 1),
+            ]
+        );
+        let m = stored(&us, &a.aci(), &a.aci(), deleted).await;
+        assert!(m.deleted && m.reactions.is_empty(), "the held delete wins");
+        let m = stored(&us, &a.aci(), &a.aci(), nobody).await;
+        assert!(m.reactions.is_empty());
+        let m = stored(&us, &a.aci(), &a.aci(), gone).await;
+        assert!(m.deleted && m.reactions.is_empty());
+    });
+}
+
+#[test]
+fn held_reactions_are_bounded_and_cleared_on_lock() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        for i in 0..130u64 {
+            let t = T0 + 1_000 + i;
+            deliver(&rx, &us, &a, &react(&a.aci(), T0 + i, THUMB, t), t).await;
+        }
+        assert_eq!(rx.held_reaction_count(), 128);
+        // The oldest were dropped: T0 gets nothing, T0 + 129 gets its own.
+        alice_says(&rx, &us, &a, "first", T0).await;
+        alice_says(&rx, &us, &a, "last", T0 + 129).await;
+        assert!(
+            stored(&us, &a.aci(), &a.aci(), T0)
+                .await
+                .reactions
+                .is_empty()
+        );
+        assert_eq!(
+            stored(&us, &a.aci(), &a.aci(), T0 + 129)
+                .await
+                .reactions
+                .len(),
+            1
+        );
+        assert_eq!(rx.held_reaction_count(), 127);
+        rx.clear_held_state();
+        assert_eq!(rx.held_reaction_count(), 0);
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &react(&a.aci(), T0 + 500, THUMB, T0 + 5_000),
+            T0 + 5_000,
+        )
+        .await;
+        assert_eq!(rx.held_reaction_count(), 1);
+        rx.wipe().await.unwrap();
+        assert_eq!(rx.held_reaction_count(), 0);
+    });
+}
+
+#[test]
+fn sync_transcript_reaction_applies() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&ph, &us, 1).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let t = T0 + 100;
+        let c = sync_react(&a.aci(), &a.aci(), T0, THUMB, false, t);
+        let ev = deliver(&rx, &us, &ph, &c, t).await;
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert!(up[0].reactions.as_ref().unwrap().chips[0].mine);
+        // Only from our own account.
+        let ev = deliver(&rx, &us, &a, &c, t + 1).await;
+        assert!(updated(&ev).is_empty());
+        // Into another conversation: ignored.
+        let b = alice().await;
+        let c = sync_react(&b.aci(), &a.aci(), T0, HEART, false, t + 2);
+        assert!(updated(&deliver(&rx, &us, &ph, &c, t + 2).await).is_empty());
+        assert_eq!(rx.held_reaction_count(), 0);
+        // Remove ours.
+        let c = sync_react(&a.aci(), &a.aci(), T0, THUMB, true, t + 3);
+        assert_eq!(updated(&deliver(&rx, &us, &ph, &c, t + 3).await).len(), 1);
+        assert!(
+            stored(&us, &a.aci(), &a.aci(), T0)
+                .await
+                .reactions
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn reaction_to_our_outgoing_message() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&ph, &us, 1).await;
+        deliver(&rx, &us, &ph, &sync_text(&a.aci(), "mine", T0, None), T0).await;
+        let t = T0 + 100;
+        let ev = deliver(&rx, &us, &a, &react(&us.aci_str(), T0, THUMB, t), t).await;
+        assert_eq!(updated(&ev).len(), 1, "{ev:?}");
+        let m = stored(&us, &a.aci(), &us.aci_str(), T0).await;
+        assert_eq!(pairs(&m), vec![(a.aci(), THUMB.into(), t)]);
+        // No notification: only the update.
+        assert!(ev.iter().all(|e| matches!(e, Event::MessageUpdated { .. })));
+        // A failed outgoing message ignores reactions.
+        let mut m = m;
+        m.reactions.clear();
+        m.status = MessageStatus::Failed;
+        put_message(&us.store, &m).await.unwrap();
+        let ev = deliver(&rx, &us, &a, &react(&us.aci_str(), T0, HEART, t + 1), t + 1).await;
+        assert!(updated(&ev).is_empty());
+    });
+}
+
+#[test]
+fn reaction_targets_edited_message_as_desktop() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let e = T0 + 1_000;
+        deliver(&rx, &us, &a, &edit_of(T0, "hello!", e), e).await;
+        // Naming the original's timestamp, then the edit's.
+        let t = e + 10;
+        deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t), t).await;
+        assert_eq!(
+            pairs(&stored(&us, &a.aci(), &a.aci(), T0).await),
+            vec![(a.aci(), THUMB.into(), t)]
+        );
+        let t2 = t + 10;
+        deliver(&rx, &us, &a, &react(&a.aci(), e, HEART, t2), t2).await;
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(pairs(&m), vec![(a.aci(), HEART.into(), t2)]);
+        // A later edit keeps them.
+        let e2 = t2 + 10;
+        deliver(&rx, &us, &a, &edit_of(e, "hello!!", e2), e2).await;
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!((m.body.as_str(), m.reactions.len()), ("hello!!", 1));
+        // Held: a reaction naming an edit that is not there yet.
+        let t3 = e2 + 10;
+        let e3 = e2 + 20;
+        deliver(&rx, &us, &a, &react(&a.aci(), e3, LAUGH, t3), t3).await;
+        assert_eq!(rx.held_reaction_count(), 1);
+        deliver(&rx, &us, &a, &edit_of(e2, "hello!!!", e3), e3).await;
+        assert_eq!(rx.held_reaction_count(), 0);
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(pairs(&m), vec![(a.aci(), LAUGH.into(), t3)]);
+    });
+}
+
+fn no_key(p: &sp::AttachmentPointer) -> bool {
+    // `Vec::zeroize` zeroes and empties.
+    p.key.as_ref().is_none_or(|k| k.iter().all(|b| *b == 0))
+}
+
+fn decrypted_from(sender: &str) -> Decrypted {
+    Decrypted {
+        sender: sender.into(),
+        device: DeviceId::try_from(1u32).unwrap(),
+        plaintext: zeroize::Zeroizing::new(vec![]),
+        was_encrypted: true,
+        received_ms: T0,
+        has_server_ts: true,
+        replay: false,
+    }
+}
+
+#[test]
+fn reaction_paths_wipe_pointer_keys() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let t = T0 + 5;
+        // Live.
+        let mut dm = reaction_proto(&a.aci(), T0, Some(THUMB), false, t);
+        dm.attachments.push(pointer(3));
+        assert!(!no_key(&dm.attachments[0]), "the pointer carries a key");
+        rx.on_reaction(&decrypted_from(&a.aci()), t, &mut dm)
+            .await
+            .unwrap();
+        assert!(no_key(&dm.attachments[0]));
+        // Also when it is refused for its timestamp.
+        let mut dm = reaction_proto(&a.aci(), T0, Some(THUMB), false, t);
+        dm.attachments.push(pointer(3));
+        rx.on_reaction(&decrypted_from(&a.aci()), t + 1, &mut dm)
+            .await
+            .unwrap();
+        assert!(no_key(&dm.attachments[0]));
+        // Sync.
+        let mut dm = reaction_proto(&a.aci(), T0, Some(THUMB), false, t);
+        dm.attachments.push(pointer(3));
+        let mut sent = sp::sync_message::Sent {
+            destination_service_id: Some(a.aci()),
+            timestamp: Some(t),
+            message: Some(dm),
+            ..Default::default()
+        };
+        rx.on_sent_reaction(&decrypted_from(&us.aci_str()), t, &mut sent)
+            .await
+            .unwrap();
+        assert!(no_key(&sent.message.as_ref().unwrap().attachments[0]));
+        let mut dm = reaction_proto(&a.aci(), T0, Some(THUMB), false, t);
+        dm.attachments.push(pointer(3));
+        let mut sent = sp::sync_message::Sent {
+            destination_service_id: Some(a.aci()),
+            timestamp: Some(t + 1),
+            message: Some(dm),
+            ..Default::default()
+        };
+        rx.on_sent_reaction(&decrypted_from(&us.aci_str()), t, &mut sent)
+            .await
+            .unwrap();
+        assert!(no_key(&sent.message.as_ref().unwrap().attachments[0]));
+    });
+}
+
+#[test]
+fn reaction_timestamp_must_match_as_desktop() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&ph, &us, 1).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let t = T0 + 100;
+        // Live: missing, zero, and not the envelope's.
+        for dm_ts in [None, Some(0), Some(t + 1)] {
+            let mut c = react(&a.aci(), T0, THUMB, t);
+            dm_mut(&mut c).timestamp = dm_ts;
+            let ev = deliver(&rx, &us, &a, &c, t).await;
+            assert!(updated(&ev).is_empty(), "{dm_ts:?}");
+        }
+        assert!(
+            stored(&us, &a.aci(), &a.aci(), T0)
+                .await
+                .reactions
+                .is_empty()
+        );
+        // Sync: the transcript's timestamp must be the message's.
+        for (sent_ts, dm_ts) in [
+            (Some(t), None),
+            (Some(t), Some(0)),
+            (Some(t), Some(t + 1)),
+            (None, Some(t)),
+            (Some(0), Some(0)),
+        ] {
+            let mut c = sync_react(&a.aci(), &a.aci(), T0, THUMB, false, t);
+            if let Some(sp::sync_message::Content::Sent(s)) = &mut sync_content_mut(&mut c) {
+                s.timestamp = sent_ts;
+                s.message.as_mut().unwrap().timestamp = dm_ts;
+            }
+            let ev = deliver(&rx, &us, &ph, &c, t).await;
+            assert!(updated(&ev).is_empty(), "{sent_ts:?} {dm_ts:?}");
+        }
+        assert!(
+            stored(&us, &a.aci(), &a.aci(), T0)
+                .await
+                .reactions
+                .is_empty()
+        );
+        // The right ones apply.
+        deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t), t).await;
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.reactions.len(), 1);
+    });
+}
+
+fn sync_content_mut(c: &mut sp::Content) -> Option<&mut sp::sync_message::Content> {
+    match &mut c.content {
+        Some(sp::content::Content::SyncMessage(s)) => s.content.as_mut(),
+        _ => None,
+    }
+}
+
+#[test]
+fn group_without_state_holds_and_newer_revision_is_noted() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let b = alice().await;
+        establish(&a, &us, 0).await;
+        establish(&b, &us, 1).await;
+        let key = [0x31u8; 32];
+        let gid = group_conversation_id(&key);
+        deliver(&rx, &us, &a, &in_group(text("hi", T0), key, 1), T0).await;
+        let _ = rx.take_revisions_seen();
+        // No state: held, and the group is noted for a refresh.
+        let t = T0 + 10;
+        let ev = deliver(
+            &rx,
+            &us,
+            &b,
+            &in_group(react(&a.aci(), T0, THUMB, t), key, 4),
+            t,
+        )
+        .await;
+        assert!(ev.is_empty());
+        assert_eq!(rx.held_reaction_count(), 1);
+        assert_eq!(rx.take_revisions_seen(), vec![(gid.clone(), 4)]);
+        assert!(stored(&us, &gid, &a.aci(), T0).await.reactions.is_empty());
+        // The same one again: held once.
+        deliver(
+            &rx,
+            &us,
+            &b,
+            &in_group(react(&a.aci(), T0, THUMB, t), key, 4),
+            t,
+        )
+        .await;
+        assert_eq!(rx.held_reaction_count(), 1);
+        // A stored state at revision 2 without Bob: a reaction naming
+        // revision 5 is held, one naming revision 2 is ignored; a member
+        // is never held.
+        set_members(&us, key, &[a.aci()]).await;
+        let mut g = get_group(&us.store, &gid).await.unwrap().unwrap();
+        g.state.as_mut().unwrap().revision = 2;
+        put_group(&us.store, &g).await.unwrap();
+        let t2 = T0 + 20;
+        deliver(
+            &rx,
+            &us,
+            &b,
+            &in_group(react(&a.aci(), T0, HEART, t2), key, 5),
+            t2,
+        )
+        .await;
+        assert_eq!(rx.held_reaction_count(), 2);
+        assert_eq!(rx.take_revisions_seen(), vec![(gid.clone(), 5)]);
+        let t3 = T0 + 30;
+        deliver(
+            &rx,
+            &us,
+            &b,
+            &in_group(react(&a.aci(), T0, LAUGH, t3), key, 2),
+            t3,
+        )
+        .await;
+        assert_eq!(rx.held_reaction_count(), 2, "revision known: ignored");
+        let t4 = T0 + 40;
+        let ev = deliver(
+            &rx,
+            &us,
+            &a,
+            &in_group(react(&a.aci(), T0, LAUGH, t4), key, 9),
+            t4,
+        )
+        .await;
+        assert_eq!(updated(&ev).len(), 1);
+        assert_eq!(rx.held_reaction_count(), 2);
+    });
+}
+
+/// A reaction held for its target that finds the target stored but the
+/// group's state missing is held for the state, and the group is noted for
+/// a refresh then (the record exists since the target is stored): nothing
+/// else would ever schedule one.
+#[test]
+fn reaction_held_for_its_target_schedules_a_refresh_when_the_target_arrives() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let b = alice().await;
+        establish(&a, &us, 0).await;
+        establish(&b, &us, 1).await;
+        let key = [0x43u8; 32];
+        let gid = group_conversation_id(&key);
+        // Bob's reaction comes first: the target is missing, so it is held
+        // and nothing is noted.
+        let t = T0 + 10;
+        deliver(
+            &rx,
+            &us,
+            &b,
+            &in_group(react(&a.aci(), T0, THUMB, t), key, 4),
+            t,
+        )
+        .await;
+        assert_eq!(rx.held_reaction_count(), 1);
+        assert!(rx.take_revisions_seen().is_empty());
+        // The target arrives without a revision of its own.
+        let mut c = in_group(text("hi", T0), key, 0);
+        if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+            dm.group_v2.as_mut().unwrap().revision = None;
+        }
+        deliver(&rx, &us, &a, &c, T0).await;
+        assert_eq!(rx.held_reaction_count(), 1, "held for the state now");
+        assert_eq!(rx.take_revisions_seen(), vec![(gid.clone(), 4)]);
+        assert!(stored(&us, &gid, &a.aci(), T0).await.reactions.is_empty());
+    });
+}
+
+/// An incoming message costs no read for its reactions when nothing held
+/// names it (the held list is checked before the record is read).
+#[test]
+fn settling_without_a_matching_held_reaction_reads_nothing() {
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        rx.handle(&send(&a, &us, &text("hello", T0), T0).await, T0)
+            .await
+            .unwrap();
+        // Held for another message.
+        let t = T0 + 100;
+        let held = send(&a, &us, &react(&a.aci(), T0 + 99, THUMB, t), t).await;
+        rx.handle(&held, t).await.unwrap();
+        assert_eq!(rx.held_reaction_count(), 1);
+        // From now on, a read of the message's record fails and is counted.
+        let m = stored_in(&store, &a.aci(), &a.aci(), T0).await;
+        fk.capture_next_put();
+        put_message(&store, &m).await.unwrap();
+        let mut events = vec![];
+        rx.settle_held(&mut events, &a.aci(), &a.aci(), T0, t)
+            .await
+            .expect("no read of the record");
+        assert_eq!(fk.key_gets.get(), 0);
+        assert!(events.is_empty());
+        assert_eq!(rx.held_reaction_count(), 1);
+    });
+}
+
+async fn stored_in<B: crate::store::KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv: &str,
+    author: &str,
+    ts: u64,
+) -> Message {
+    get_message(store, conv, &format!("{author}.{ts}"))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A reaction held for a group's state (its target is stored) does not
+/// survive a delete for everyone of its target (facts 5.5, 5.7).
+#[test]
+fn held_reaction_is_dropped_by_a_live_delete_of_its_target() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let b = alice().await;
+        establish(&a, &us, 0).await;
+        establish(&b, &us, 1).await;
+        let key = [0x41u8; 32];
+        let gid = group_conversation_id(&key);
+        deliver(&rx, &us, &a, &in_group(text("hi", T0), key, 1), T0).await;
+        let t = T0 + 10;
+        deliver(
+            &rx,
+            &us,
+            &b,
+            &in_group(react(&a.aci(), T0, THUMB, t), key, 4),
+            t,
+        )
+        .await;
+        assert_eq!(rx.held_reaction_count(), 1, "held for the group's state");
+        let d = T0 + 20;
+        deliver(&rx, &us, &a, &in_group(delete_of(T0, d), key, 1), d).await;
+        assert!(stored(&us, &gid, &a.aci(), T0).await.deleted);
+        assert_eq!(rx.held_reaction_count(), 0, "gone with its target");
+    });
+}
+
+/// The same for the history import's tombstone over a stored copy.
+#[test]
+fn held_reaction_is_dropped_by_an_import_tombstone_of_its_target() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        // Names an edit timestamp that never arrived: held.
+        let e = T0 + 500;
+        let t = T0 + 600;
+        deliver(&rx, &us, &a, &react(&a.aci(), e, THUMB, t), t).await;
+        assert_eq!(rx.held_reaction_count(), 1);
+        let mut m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        m.index_ts.push(e);
+        put_message(&us.store, &m).await.unwrap();
+        import_items(
+            &us,
+            &rx,
+            &a,
+            vec![fx::item_frame(fx::remote_deleted(
+                T0,
+                fx::incoming(T0 + 1, true),
+                fx::R_BOB,
+            ))],
+            T0 + 1_000,
+        )
+        .await;
+        assert!(stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+        assert_eq!(rx.held_reaction_count(), 0, "gone with its target");
+    });
+}
+
+#[test]
+fn live_reaction_from_our_own_aci_follows_the_rules_for_others() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let me = us.aci_str();
+        let dm = reaction_proto(&a.aci(), T0, Some(THUMB), false, T0 + 5);
+        let ev = rx.react_for_test(&a.aci(), false, &me, dm).await.unwrap();
+        assert!(ev.is_empty(), "not the peer of the chat");
+        assert!(
+            stored(&us, &a.aci(), &a.aci(), T0)
+                .await
+                .reactions
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn group_outgoing_message_refuses_reactor_not_delivered() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let b = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&b, &us, 1).await;
+        establish(&ph, &us, 2).await;
+        let key = [0x32u8; 32];
+        let gid = group_conversation_id(&key);
+        set_members(&us, key, &[a.aci(), b.aci()]).await;
+        let mut c = sync_text(&a.aci(), "ours", T0, None);
+        if let Some(sp::sync_message::Content::Sent(s)) = sync_content_mut(&mut c) {
+            s.destination_service_id = None;
+            let dm = s.message.as_mut().unwrap();
+            dm.group_v2 = Some(sp::GroupContextV2 {
+                master_key: Some(key.to_vec()),
+                revision: Some(1),
+                group_change: None,
+            });
+        }
+        deliver(&rx, &us, &ph, &c, T0).await;
+        let mut m = stored(&us, &gid, &us.aci_str(), T0).await;
+        let bob = match ServiceId::parse_from_service_id_string(&b.aci()) {
+            Some(ServiceId::Aci(x)) => x,
+            _ => panic!(),
+        };
+        m.not_delivered = vec![bob];
+        put_message(&us.store, &m).await.unwrap();
+        let t = T0 + 10;
+        let ev = deliver(
+            &rx,
+            &us,
+            &b,
+            &in_group(react(&us.aci_str(), T0, THUMB, t), key, 1),
+            t,
+        )
+        .await;
+        assert!(updated(&ev).is_empty());
+        let ev = deliver(
+            &rx,
+            &us,
+            &a,
+            &in_group(react(&us.aci_str(), T0, THUMB, t), key, 1),
+            t,
+        )
+        .await;
+        assert_eq!(updated(&ev).len(), 1, "a member it was delivered to");
+        assert_eq!(rx.held_reaction_count(), 0);
+    });
+}
+
+#[test]
+fn full_reaction_list_refuses_a_new_reactor_but_replaces_an_old_one() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let mut m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        m.reactions = (0..crate::model::MAX_REACTIONS - 1)
+            .map(|_| a_reaction(&random_aci().service_id_string(), THUMB, T0 + 1))
+            .collect();
+        m.reactions.push(a_reaction(&a.aci(), HEART, T0 + 2));
+        put_message(&us.store, &m).await.unwrap();
+        // Alice replaces hers: the list stays at the bound.
+        let t = T0 + 50;
+        let ev = deliver(&rx, &us, &a, &react(&a.aci(), T0, LAUGH, t), t).await;
+        assert_eq!(updated(&ev).len(), 1);
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(m.reactions.len(), crate::model::MAX_REACTIONS);
+        // One more reactor than the bound (not possible in a 1:1, so the
+        // list is made full of others and Alice is the newcomer).
+        let mut m = m;
+        m.reactions.retain(|r| r.reactor != a.aci());
+        m.reactions
+            .push(a_reaction(&random_aci().service_id_string(), THUMB, T0 + 3));
+        put_message(&us.store, &m).await.unwrap();
+        let t2 = T0 + 60;
+        let ev = deliver(&rx, &us, &a, &react(&a.aci(), T0, HEART, t2), t2).await;
+        assert!(updated(&ev).is_empty());
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(m.reactions.iter().all(|r| r.reactor != a.aci()));
+        assert_eq!(m.reactions.len(), crate::model::MAX_REACTIONS);
+    });
+}
+
+#[test]
+fn dropped_reaction_with_unknown_group_writes_no_group_record() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let key = [0x55u8; 32];
+        let gid = group_conversation_id(&key);
+        let t = T0 + 10;
+        // Names Alice's 1:1 message from a group nobody knows.
+        let ev = deliver(
+            &rx,
+            &us,
+            &a,
+            &in_group(react(&a.aci(), T0, THUMB, t), key, 7),
+            t,
+        )
+        .await;
+        assert!(updated(&ev).is_empty());
+        assert!(get_group(&us.store, &gid).await.unwrap().is_none());
+        assert!(rx.take_revisions_seen().is_empty());
+        assert_eq!(rx.held_reaction_count(), 0);
+    });
+}
+
+#[test]
+fn edit_paths_take_the_inner_profile_key() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let e = T0 + 100;
+        let mut em = edit_message(T0, "hello!", e);
+        em.data_message.as_mut().unwrap().profile_key = Some(vec![9; 32]);
+        rx.on_edit(&decrypted_from(&a.aci()), e, &mut em)
+            .await
+            .unwrap();
+        assert!(em.data_message.as_ref().unwrap().profile_key.is_none());
+        // Sync.
+        let mut em = edit_message(T0, "hello!!", e + 1);
+        em.data_message.as_mut().unwrap().profile_key = Some(vec![9; 32]);
+        let mut sent = sp::sync_message::Sent {
+            destination_service_id: Some(a.aci()),
+            timestamp: Some(e + 1),
+            edit_message: Some(em),
+            ..Default::default()
+        };
+        rx.on_sent_edit(&decrypted_from(&us.aci_str()), &mut sent)
+            .await
+            .unwrap();
+        let em = sent.edit_message.as_ref().unwrap();
+        assert!(em.data_message.as_ref().unwrap().profile_key.is_none());
+    });
+}
+
+#[test]
+fn replayed_reaction_timestamp_cannot_replace_a_newer_one() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&ph, &us, 1).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let t = T0 + 100;
+        deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t), t).await;
+        deliver(&rx, &us, &a, &react(&a.aci(), T0, HEART, t + 1), t + 1).await;
+        // The first one comes again in a fresh envelope.
+        let ev = deliver(&rx, &us, &a, &react(&a.aci(), T0, THUMB, t), t).await;
+        assert!(updated(&ev).is_empty());
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(pairs(&m), vec![(a.aci(), HEART.into(), t + 1)]);
+        // Sync: the same.
+        let c = sync_react(&a.aci(), &a.aci(), T0, THUMB, false, t + 5);
+        assert_eq!(updated(&deliver(&rx, &us, &ph, &c, t + 5).await).len(), 1);
+        let c = sync_react(&a.aci(), &a.aci(), T0, THUMB, true, t + 5);
+        assert!(updated(&deliver(&rx, &us, &ph, &c, t + 5).await).is_empty());
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.reactions.len(), 2);
+    });
+}
+
+#[test]
+fn nothing_is_held_after_a_wipe() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        rx.wipe().await.unwrap();
+        let dm = reaction_proto(&a.aci(), T0, Some(THUMB), false, T0 + 5);
+        let _ = rx.react_for_test(&a.aci(), false, &a.aci(), dm).await;
+        assert_eq!(rx.held_reaction_count(), 0);
     });
 }

@@ -178,6 +178,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     pub(crate) fn clear_held_state(&self) {
         self.held_edits.borrow_mut().clear();
         self.held_deletes.borrow_mut().clear();
+        self.held_reactions.borrow_mut().clear();
         self.deleted_media.take();
     }
 
@@ -216,10 +217,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         &self,
         d: &Decrypted,
         client_ts: u64,
-        mut em: sp::EditMessage,
+        em: &mut sp::EditMessage,
     ) -> Result<Vec<Event>, CoreError> {
-        let out = self.on_edit_inner(d, client_ts, &em).await;
-        wipe_pointer_keys(&mut em);
+        // The inner message's own profile key is never used: wiped on drop.
+        let _key = em.data_message.as_mut().and_then(take_profile_key);
+        let out = self.on_edit_inner(d, client_ts, em).await;
+        wipe_pointer_keys(em);
         out
     }
 
@@ -251,8 +254,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some(mut em) = sent.edit_message.take() else {
             return Ok(vec![]);
         };
+        let _key = em.data_message.as_mut().and_then(take_profile_key);
         let out = self.on_sent_edit_inner(d, sent, &em).await;
         wipe_pointer_keys(&mut em);
+        sent.edit_message = Some(em);
         out
     }
 
@@ -344,6 +349,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 // Replies that named this edit's timestamp before it was
                 // known.
                 events.extend(self.settle_replies(&m.sender, edit_ts).await?);
+                events.extend(self.settle_held_reactions_of(&m).await?);
                 super::delete::finalize_deleted(&mut events);
                 Ok(events)
             }
@@ -517,6 +523,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                     events.extend(deleted);
                     break;
                 }
+                events.extend(self.settle_held_reactions_of(&m).await?);
                 newest = newest_ts(&m);
             }
         }

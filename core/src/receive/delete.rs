@@ -20,7 +20,8 @@
 //!
 //! The target becomes a tombstone ([`Message::deleted`]): the `editidx`
 //! entries, kept media (index entry, chunks, keep-queue entry) and media
-//! index entries go, and body, attachments, revisions, `edited_at` and
+//! index entries go, and body, quote, ranges, reactions (reactor and emoji
+//! zeroized, facts 5.5), attachments, revisions, `edited_at` and
 //! `not_kept` are cleared (content zeroized). The record, its `msgidx`
 //! entry, the delivery state and the **expiry fields and entry stay**, as in
 //! Desktop: the tombstone disappears on schedule. Written in one buffered
@@ -173,7 +174,7 @@ pub(crate) async fn locate_target<B: KvBackend + Clone>(
 
 /// Turn `msg` into a tombstone (buffered): the `editidx` entries, kept
 /// media (index entry, chunks, keep-queue entry) and media index entries
-/// go; body (zeroized), quote (its text zeroized), body ranges,
+/// go; body (zeroized), quote (its text zeroized), body ranges, reactions,
 /// attachments, revisions, `edited_at` and `not_kept` are cleared; `deleted`
 /// is set and the record written. The record's other fields, its `msgidx`
 /// entry and the expiry entry stay. Deleted kept chunk
@@ -207,6 +208,11 @@ pub(crate) async fn wipe_to_tombstone<B: KvBackend + Clone>(
     }
     msg.quote = None;
     msg.ranges.clear();
+    for r in &mut msg.reactions {
+        r.reactor.zeroize();
+        r.emoji.zeroize();
+    }
+    msg.reactions.clear();
     msg.attachments.clear();
     msg.edited_at = None;
     msg.index_ts.clear();
@@ -395,6 +401,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Ok(Outcome::Dropped);
         }
         self.drop_held_edits_of(&msg);
+        self.drop_held_reactions_of(&msg);
         let mut chunks = vec![];
         let mut replies = vec![];
         wipe_to_tombstone(
@@ -427,10 +434,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
     ///   deletes naming any of their timestamps apply now, then held early
     ///   edits naming the newest, each with its own validation (48 h
     ///   window, author, conversation) as when a live message arrives
-    ///   ([`Self::settle_held`]); `now_ms` is server time.
+    ///   ([`Self::settle_held`]); then held early reactions naming any of
+    ///   their timestamps, in arrival order, with live receive's rules
+    ///   (a tombstone ignores them); `now_ms` is server time.
     ///
     /// Returns the conversations and the messages changed (the tombstoned
-    /// ones, and those a held delete or edit changed), so the client can
+    /// ones, and those a held delete, edit or reaction changed), so the client can
     /// replace what a screen shows of them.
     pub(crate) async fn settle_imported(
         &self,
@@ -448,7 +457,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         // written messages are not read again.
         if !(deletes.is_empty()
             && self.held_deletes.borrow().is_empty()
-            && self.held_edits.borrow().is_empty())
+            && self.held_edits.borrow().is_empty()
+            && self.held_reactions.borrow().is_empty())
         {
             let mut out = DeletedMedia::default();
             let mut cleared = vec![];
@@ -456,7 +466,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 &self.store,
                 deletes,
                 self.kept_chunk.get().max(1),
-                &mut |m| self.drop_held_edits_of(m),
+                &mut |m| {
+                    self.drop_held_edits_of(m);
+                    self.drop_held_reactions_of(m);
+                },
                 &mut out,
                 &mut cleared,
             )
@@ -478,6 +491,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
                     continue;
                 };
                 if m.deleted {
+                    // A tombstone ignores reactions: none stays held.
+                    self.drop_held_reactions_of(&m);
                     continue;
                 }
                 let mut touched = false;
@@ -513,6 +528,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
                         if let Event::MessageUpdated { message } = e
                             && message.id != m.id
                         {
+                            changed.push(message.conv_id);
+                            messages.push(message.id);
+                        }
+                    }
+                }
+                // Held reactions last, after the deletes and edits (a
+                // tombstone ignores them): they follow the message's
+                // current state, as when a live message arrives.
+                for e in self.settle_held_reactions_of(&m).await? {
+                    if let Event::MessageUpdated { message } = e {
+                        if message.id == m.id {
+                            touched = true;
+                        } else {
                             changed.push(message.conv_id);
                             messages.push(message.id);
                         }
@@ -593,6 +621,18 @@ impl<B: KvBackend + Clone> Receiver<B> {
             events.extend(self.deleted_events(&m, &replies).await?);
         } else {
             events.extend(self.settle_held_edits(author, conv_id, ts, now_ms).await?);
+        }
+        // After the held deletes and edits: a deleted message ignores them.
+        // Only if one names this message: otherwise no read (edits settle
+        // the reactions that name their own timestamps).
+        if self
+            .held_reactions
+            .borrow()
+            .iter()
+            .any(|h| h.names(author, conv_id, ts))
+            && let Some(m) = get_message(&self.store, conv_id, &format!("{author}.{ts}")).await?
+        {
+            events.extend(self.settle_held_reactions_of(&m).await?);
         }
         finalize_deleted(events);
         Ok(())
