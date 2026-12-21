@@ -573,7 +573,8 @@ function chipLabel(c: ReactionsView["chips"][number]): string {
 /**
  * The chips row under the bubble (Desktop's `module-message__reactions`, facts 5.9), drawn as
  * the core sent it: every chip, or with `more` the first two and "+{more.count}" in place of
- * the third (which keeps the third chip's label, as Desktop). A chip is a button: its emoji
+ * the third. Its name is "+N" and the labels of the first three groups it stands for
+ * (DIFFERS, facts 5.9: Desktop keeps the third chip's label alone). A chip is a button: its emoji
  * and its count (only above 1) are shown, its name is a visually hidden text (Desktop's
  * aria-label strings) and the visible part is hidden from assistive technology. Ours (`mine`)
  * is highlighted. Click, Enter or Space calls `onOpen` with the chip's position.
@@ -595,7 +596,7 @@ export function renderReactions(r: ReactionsView, onOpen: ((chip: number) => voi
       pill.appendChild(e);
       if (c.count > 1) pill.appendChild(el("span", "reaction-count", String(c.count), doc));
     }
-    b.append(hiddenLabel(chipLabel(c), doc), pill);
+    b.append(hiddenLabel(plus ? REACTION_TEXT.more(r.more?.count ?? 0, r.chips.slice(2, 5).map(chipLabel)) : chipLabel(c), doc), pill);
     b.addEventListener("click", (ev) => {
       ev.stopPropagation();
       onOpen?.(i);
@@ -635,6 +636,10 @@ export function renderReactorList(r: ReactionsView, tab: number, h: ReactorListH
   const head = el("div", "reactions-head", "", doc);
   const list = el("div", "reactions-tabs", "", doc);
   list.setAttribute("role", "tablist");
+  // Named by a hidden "Reactions" (the dialog's name, icu:ReactionViewer__Label).
+  const label = el("span", "vh", REACTION_TEXT.label, doc);
+  label.id = "reactions-label";
+  list.setAttribute("aria-labelledby", label.id);
   const keys = reactorTabs(r);
   const at = Math.max(0, keys.indexOf(tab));
   keys.forEach((k, i) => {
@@ -694,7 +699,7 @@ export function renderReactorList(r: ReactionsView, tab: number, h: ReactorListH
     rows.appendChild(li);
   }
   panel.appendChild(rows);
-  box.append(head, panel);
+  box.append(label, head, panel);
   return box;
 }
 

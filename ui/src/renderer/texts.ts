@@ -132,6 +132,11 @@ export const REACTION_TEXT = Object.freeze({
   label: "Reactions",
   /** icu:ReactionsViewer--all, then thin space, middle dot, thin space and the count (ReactionViewer.dom.tsx L229). */
   all: (count: number): string => `All\u2009·\u2009${count}`,
-  /** The reactor list's close button: the renderer's existing "Close" (the image viewer's). */
+  /**
+   * The "+N" chip's accessible name (DIFFERS, facts 5.9): the literal "+N" (no string, as its
+   * visible text) and the labels above of the first three groups it stands for, ", "-separated.
+   */
+  more: (count: number, labels: readonly string[]): string => [`+${count}`, ...labels.slice(0, 3)].join(", "),
+  /** icu:close: the reactor list's close button (also the image viewer's). */
   close: "Close",
 });

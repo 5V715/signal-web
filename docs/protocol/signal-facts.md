@@ -2081,6 +2081,13 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   `module-message__reactions__reaction--is-me` (a different fill: light theme gray-25, dark theme gray-60,
   against gray-05 / gray-90; the count turns gray-15 in the dark theme, L1597-1601; the chip fill L1621-1630).
   Chip: 22 px high, min width 28 px (40 px with a count), border radius 33 px, 1 px border.
+- **"+N" accessible name, DIFFERS** (owner's sign-off). Desktop gives the "+N" button the third
+  group's own label (`aria-label={re.label}` of `toRender[2]`, L487-526, L548-549), which reads as one
+  reactor. signal-web names it `+N` (the literal, as shown) followed by the Desktop labels above of the
+  first three groups it stands for (`chips[2..5]`), joined with `", "`: e.g. `+2, Max reacted with 😂,
+  Kai reacted with 🤝`. No new string beyond the separator.
+- **Chip size, DIFFERS.** Each chip is a 44 px button (signal-web's touch-target rule) around a 28 px
+  pill (Desktop's chip is 22 px); fill and border as signal-web's measured palette pairs.
 - **signal-web view:** `MessageView.reactions: Option<ReactionsView>`, absent when none (or none
   with a known emoji): `chips` (every group, this order; `{emoji, count, mine, name?}`), `by`, `tabs` and
   `more` (5.10). No ids, no timestamps.
@@ -2106,6 +2113,14 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   the chip indices in the viewer's tab order (position in the fixed list, then first appearance, stable).
   The name is `"You"` for our own ACI, else `names::member_name` through `MemberNames` ("Unknown member"
   without a name; never an id). The shell builds "All · N" itself from `by.length`.
+- **Modal dialog, DIFFERS.** signal-web shows the list in a centred modal dialog (`role="dialog"`,
+  `aria-modal`, the rest inert, Tab trapped; Escape, a backdrop click or a Close button `icu:close`
+  closes it, focus back to the chip), not a popover anchored under the chips: the message list is
+  rebuilt on every update, and the renderer's other dialogs work the same way. Desktop has no Close
+  button. The tabs follow WAI-ARIA tabs (roving tabindex, arrows, Home, End).
+- **Selected tab after an update, DIFFERS.** Desktop keys the selected tab by the parent emoji; the view
+  carries no parent, so signal-web keys it by the chip's shown emoji: when the group's shown variant
+  changes (for example our skin-tone variant replaces the newest), it falls back to "All".
 
 ### 5.11 Notifications for reactions to our messages
 
@@ -2140,6 +2155,7 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:Message__reaction-emoji-label--single` | 4349-4352 | `{title} reacted with {emoji}` | accessible name of a chip of one other person (`{title}`: their name) |
 | `icu:Message__reaction-emoji-label--many` | 4353-4356 | `{count, plural, one {# person} other {# people}} reacted with {emoji}` | accessible name of a chip of several (count is always above 1, so "N people reacted with {emoji}") |
 | `icu:you` | 1381-1384 | `You` | our row in the reactor list |
+| `icu:close` | 6409-6411 | `Close` | the reactor list's close button (signal-web only: Desktop's list has none; the image viewer already uses it) |
 | `icu:Reactions--remove` | 4745-4748 | `Remove reaction` | the picker's title on our current emoji (only if a picker is built) |
 | `icu:Reactions--more` | 4753-4756 | `More` | the picker's "more" button (only if a picker is built) |
 | `icu:Reactions--error` | 4749-4752 | `Failed to send reaction. Please try again.` | a failed reaction send (only if sending is built) |

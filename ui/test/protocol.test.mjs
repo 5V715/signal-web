@@ -1384,6 +1384,14 @@ test("reactions_are_accepted_as_the_core_sends_them", () => {
     for (const p of both({ ...msg, outgoing: true, status: "sent", reactions: r })) assert.ok(p, "outgoing too");
   }
   assert.ok(!("reactions" in parseViewUpdate(messages([msg])).items[0]), "absent stays absent");
+  // Edge emoji: a keycap, a tag-sequence flag (England), one at the 64-unit bound.
+  const england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+  const at64 = "\u{1F468}\u200D".repeat(20) + "\u{1F468}\u{1F3FD}";
+  assert.equal(at64.length, LIMITS.emoji);
+  for (const e of ["#\uFE0F\u20E3", england, at64]) {
+    const r = { chips: [{ emoji: e, count: 1, mine: true }], by: [{ name: "You", emoji: e, group: 0 }], tabs: [0] };
+    for (const p of both({ ...msg, reactions: r })) assert.deepEqual(p, messages([{ ...msg, reactions: r }]), JSON.stringify(e));
+  }
   // The bound: LIMITS.reactions reactors.
   const n = LIMITS.reactions;
   const big = { chips: [{ emoji: "\u{1F44D}", count: n, mine: false }], by: Array.from({ length: n }, () => ({ name: "A", emoji: "\u{1F44D}", group: 0 })), tabs: [0] };

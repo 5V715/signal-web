@@ -11,7 +11,7 @@
 import {
   HISTORY_DAYS_DEFAULT, MAX_PICTURE_IDS, parseViewUpdate,
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
-  type MediaLoadProgress, type MediaLoadState, type Message, type Notice, type QuoteView, type RangeView,
+  type MediaLoadProgress, type MediaLoadState, type Message, type Notice, type QuoteView, type RangeView, type ReactionsView,
   type RendererAction, type Screen, type ThemeMode, type ViewUpdate,
   isSendCaption, isSendRefusal,
 } from "../protocol.js";
@@ -459,6 +459,32 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       .filter((e) => e.getAttribute("tabindex") !== "-1" && !(e as HTMLButtonElement).disabled);
   }
 
+  /**
+   * The keys of a modal overlay (viewer, media picker, reactor list): the overlay is focusable
+   * (tabindex=-1), so a click on a part that is not focusable leaves focus in it and Escape
+   * still reaches it; Escape calls `onEscape`; Tab and Shift+Tab cycle through the overlay's
+   * own controls only (focus outside them: Tab brings it back in).
+   */
+  function modalKeys(overlay: HTMLElement, onEscape: () => void): void {
+    overlay.setAttribute("tabindex", "-1");
+    overlay.addEventListener("keydown", (e) => {
+      const k = e as KeyboardEvent;
+      if (k.key === "Escape") {
+        e.preventDefault();
+        onEscape();
+      } else if (k.key === "Tab") {
+        e.preventDefault();
+        const items = viewerFocusables(overlay);
+        if (items.length === 0) return;
+        const i = items.indexOf(doc.activeElement as HTMLElement);
+        const next = k.shiftKey
+          ? (i <= 0 ? items[items.length - 1] : items[i - 1])
+          : (i < 0 || i === items.length - 1 ? items[0] : items[i + 1]);
+        next?.focus?.();
+      }
+    });
+  }
+
   function openViewer(key: string, msgId: string, index: number): void {
     const url = st.tiles.get(key)?.url;
     if (!url || !shownAttachment(msgId, index) || reactors) return;
@@ -468,8 +494,6 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     overlay.setAttribute("role", "dialog");
     overlay.setAttribute("aria-modal", "true");
     overlay.setAttribute("aria-label", "Image viewer");
-    // Focusable, so Escape still reaches it after a click on the image.
-    overlay.setAttribute("tabindex", "-1");
     const close = el("button", "viewer-close", "✕", doc);
     close.setAttribute("type", "button");
     close.setAttribute("aria-label", "Close");
@@ -480,24 +504,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     img.src = url;
     // The backdrop closes it; a click on the image (or the button) does not.
     overlay.addEventListener("click", (e) => { if (e.target === overlay) closeViewer(true); });
-    overlay.addEventListener("keydown", (e) => {
-      const k = e as KeyboardEvent;
-      if (k.key === "Tab") {
-        // Focus trap: Tab and Shift+Tab cycle through the viewer's own controls only.
-        e.preventDefault();
-        const items = viewerFocusables(overlay);
-        if (items.length === 0) return;
-        const i = items.indexOf(doc.activeElement as HTMLElement);
-        const next = k.shiftKey
-          ? (i <= 0 ? items[items.length - 1] : items[i - 1])
-          : (i < 0 || i === items.length - 1 ? items[0] : items[i + 1]);
-        next?.focus?.();
-        return;
-      }
-      if (k.key !== "Escape") return;
-      e.preventDefault();
-      closeViewer(true);
-    });
+    modalKeys(overlay, () => closeViewer(true));
     overlay.append(close, img);
     doc.body.appendChild(overlay);
     viewer = { key, node: overlay };
@@ -1067,23 +1074,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     row.append(notNow, load);
     box.append(title, body, row);
     overlay.appendChild(box);
-    overlay.addEventListener("keydown", (e) => {
-      const k = e as KeyboardEvent;
-      if (k.key === "Escape") {
-        e.preventDefault();
-        closeMediaDialog(true);
-      } else if (k.key === "Tab") {
-        // Focus trap: Tab and Shift+Tab stay in the dialog.
-        e.preventDefault();
-        const items = viewerFocusables(overlay);
-        if (items.length === 0) return;
-        const i = items.indexOf(doc.activeElement as HTMLElement);
-        const next = k.shiftKey
-          ? (i <= 0 ? items[items.length - 1] : items[i - 1])
-          : (i < 0 || i === items.length - 1 ? items[0] : items[i + 1]);
-        next?.focus?.();
-      }
-    });
+    modalKeys(overlay, () => closeMediaDialog(true));
     doc.body.appendChild(overlay);
     root.inert = true;
     mediaDialog = { phase: "counting", node: overlay, body, load, table: null, pick: null, backfill: null, note: null, retries: 0 };
@@ -1898,8 +1889,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   let reactors: {
     msgId: string; chip: number; tab: number; emoji: string | null; node: HTMLElement;
-    /** The view last drawn (JSON), so a re-render for another message leaves the list (and focus) alone. */
-    drawn: string;
+    /** The view last drawn (and its JSON, so a re-render for another message leaves the list and focus alone). */
+    view: ReactionsView | null; drawn: string;
   } | null = null;
 
   function openReactions(msgId: string, chip: number): void {
@@ -1910,31 +1901,22 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     overlay.setAttribute("aria-label", REACTION_TEXT.label);
     // The backdrop closes it; a click inside does not.
     overlay.addEventListener("click", (e) => { if (e.target === overlay) closeReactions("user"); });
-    overlay.addEventListener("keydown", (e) => {
-      const k = e as KeyboardEvent;
-      if (k.key === "Escape") {
-        e.preventDefault();
-        closeReactions("user");
-      } else if (k.key === "Tab") {
-        // Focus trap: Tab and Shift+Tab stay in the dialog (only the selected tab is a stop).
-        e.preventDefault();
-        const items = viewerFocusables(overlay);
-        if (items.length === 0) return;
-        const i = items.indexOf(doc.activeElement as HTMLElement);
-        const next = k.shiftKey
-          ? (i <= 0 ? items[items.length - 1] : items[i - 1])
-          : (i < 0 || i === items.length - 1 ? items[0] : items[i + 1]);
-        next?.focus?.();
-      }
-    });
+    // Only the selected tab is a tab stop of the tablist (roving tabindex).
+    modalKeys(overlay, () => closeReactions("user"));
     doc.body.appendChild(overlay);
     root.inert = true;
-    reactors = { msgId, chip, tab: -1, emoji: null, node: overlay, drawn: "" };
-    drawReactions(true);
+    reactors = { msgId, chip, tab: -1, emoji: null, node: overlay, view: null, drawn: "" };
+    drawReactions({ to: "selected" });
   }
 
-  /** (Re)build the list from the stored message; `focus`: move focus to the selected tab. */
-  function drawReactions(focus: boolean): void {
+  /**
+   * Where focus goes after a rebuild: the selected tab; a tab by its chip's emoji (null:
+   * "All"); the Close button; the tab panel; or nowhere (focus was not in the list).
+   */
+  type ReactorFocus = { to: "selected" } | { to: "tab"; emoji: string | null } | { to: "close" } | { to: "panel" } | null;
+
+  /** (Re)build the list from the stored message, then move focus as `focus` says. */
+  function drawReactions(focus: ReactorFocus): void {
     const v = reactors;
     if (!v) return;
     const m = st.msgs.get(v.msgId);
@@ -1947,31 +1929,51 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const tab = v.emoji === null ? -1 : r.chips.findIndex((c) => c.emoji === v.emoji);
     v.tab = tab;
     if (tab < 0) v.emoji = null;
+    v.view = r;
     v.drawn = JSON.stringify(r);
     v.node.replaceChildren(renderReactorList(r, v.tab, {
       select: (t) => {
         if (reactors !== v) return;
         v.emoji = t >= 0 ? r.chips[t]?.emoji ?? null : null;
         // The list is rebuilt: focus moves to the chosen tab (it had it, by click or arrow).
-        drawReactions(true);
+        drawReactions({ to: "selected" });
       },
       close: () => closeReactions("user"),
     }, doc));
-    if (focus) {
-      const at = Math.max(0, reactorTabs(r).indexOf(v.tab));
-      v.node.querySelectorAll<HTMLElement>(".reactions-tab")[at]?.focus?.();
+    if (focus === null) return;
+    const tabs = v.node.querySelectorAll<HTMLElement>(".reactions-tab");
+    const keys = reactorTabs(r);
+    let target: HTMLElement | null | undefined;
+    if (focus.to === "close") target = v.node.querySelector<HTMLElement>(".reactions-close");
+    else if (focus.to === "panel") target = v.node.querySelector<HTMLElement>(".reactions-panel");
+    else if (focus.to === "tab") {
+      const k = focus.emoji === null ? -1 : r.chips.findIndex((c) => c.emoji === focus.emoji);
+      // A tab whose group went: the selected one.
+      if (focus.emoji === null || k >= 0) target = tabs[keys.indexOf(k)];
     }
+    (target ?? tabs[Math.max(0, keys.indexOf(v.tab))])?.focus?.();
   }
 
-  /** After a re-render: follow the open list's message (focus kept in the list if it was there). */
+  /** Which control of the open list has focus (as a ReactorFocus), before it is rebuilt. */
+  function reactorFocus(v: NonNullable<typeof reactors>): ReactorFocus {
+    const active = doc.activeElement;
+    if (!((doc.hasFocus?.() ?? true) && (!active || active === doc.body || v.node.contains(active)))) return null;
+    if (!active || !v.node.contains(active) || active === v.node) return { to: "selected" };
+    if (active.classList.contains("reactions-close")) return { to: "close" };
+    if (active.classList.contains("reactions-panel")) return { to: "panel" };
+    const i = [...v.node.querySelectorAll(".reactions-tab")].indexOf(active);
+    if (i < 0 || !v.view) return { to: "selected" };
+    const k = reactorTabs(v.view)[i] ?? -1;
+    return { to: "tab", emoji: k < 0 ? null : v.view.chips[k]?.emoji ?? null };
+  }
+
+  /** After a re-render: follow the open list's message, focus kept on the same control. */
   function refreshReactions(): void {
     const v = reactors;
     if (!v) return;
     const m = st.msgs.get(v.msgId);
     if (m && m.deleted !== true && m.reactions && JSON.stringify(m.reactions) === v.drawn) return;
-    const active = doc.activeElement;
-    const had = (doc.hasFocus?.() ?? true) && (!active || active === doc.body || v.node.contains(active));
-    drawReactions(had);
+    drawReactions(reactorFocus(v));
   }
 
   /**

@@ -4143,7 +4143,8 @@ test("more_than_three_groups_show_two_chips_and_plus_n_as_desktop", () => {
   // The third is "+{more.count}" without an emoji; Desktop keeps the third group's label on it.
   assert.equal(byClass(chips[2], "reaction-emoji").length, 0);
   assert.deepEqual(byClass(chips[2], "reaction-count").map((e) => e.textContent), ["+2"]);
-  assert.equal(spoken(chips[2]), `Max reacted with ${JOY}`);
+  // DIFFERS (facts 5.9): "+N", then the labels of the groups it stands for (at most three).
+  assert.equal(spoken(chips[2]), `+2, Max reacted with ${JOY}, Kai reacted with ${SHAKE}`);
   assert.deepEqual(chips.map((b) => classesOf(b).includes("mine")), [true, false, false]);
   // `more.mine` highlights the "+N" chip.
   const mine = chipsOf(R.renderMessage(rich({ body: "hi", reactions: { ...REACTIONS, more: { count: 2, mine: true } } }), () => {}));
@@ -4182,7 +4183,6 @@ test("activating_a_chip_opens_the_reactor_list_dialog", () => {
     assert.ok(d, "open");
     assert.equal(d.getAttribute("role"), "dialog");
     assert.equal(d.getAttribute("aria-modal"), "true");
-    assert.equal(spoken(d).startsWith("Reactions") || d.getAttribute("aria-label") === "Reactions", true);
     assert.equal(d.getAttribute("aria-label"), "Reactions", "icu:ReactionViewer__Label");
     assert.ok(!appOf(r.document).contains(d) && appOf(r.document).inert, "outside the inert UI");
     // Tabs: "All · N" (thin space, middle dot, thin space), then `tabs` order with emoji and count.
@@ -4353,4 +4353,129 @@ test("an_unrelated_update_leaves_the_open_list_and_its_focus_alone", () => {
     // The image viewer and the media picker do not open over it.
     assert.equal(r.document.querySelectorAll(".viewer, .media-dialog").length, 0);
   } finally { f.restore(); r.restore(); }
+});
+
+// ---- reactions, fix round 1 ------------------------------------------------------------------
+
+test("the_plus_n_label_names_at_most_three_hidden_groups", () => {
+  const C = (emoji, over = {}) => ({ emoji, count: 1, mine: false, name: "N" + emoji, ...over });
+  const chips = [C(HEART, { count: 2, name: undefined }), C(UP), C(JOY, { mine: true, name: undefined }), C(SHAKE, { count: 3, name: undefined }), C("\u{1F62E}"), C("\u{1F622}")];
+  for (const c of chips) if (c.name === undefined) delete c.name;
+  const r = { chips, by: [], tabs: chips.map((_, i) => i), more: { count: 6, mine: true } };
+  const plus = chipsOf(R.renderMessage(rich({ body: "hi", reactions: r }), () => {}))[2];
+  assert.equal(spoken(plus), `+6, You reacted with ${JOY}, 3 people reacted with ${SHAKE}, N\u{1F62E} reacted with \u{1F62E}`);
+  assert.ok(!spoken(plus).includes("\u{1F622}"), "the fourth hidden group is not named");
+  assert.equal(byClass(plus, "reaction-count")[0].textContent, "+6", "shown: only +N");
+});
+
+test("every_modal_overlay_is_focusable_so_escape_reaches_it", () => {
+  const r = richChat([rich({ id: "a.5", ts: 5, body: "hi", reactions: THREE })]);
+  const f = trackFocus(r.document);
+  try {
+    click(r.document, chipsOf(r.document.body)[1]);
+    const d = dialogOf(r.document);
+    assert.equal(d.getAttribute("tabindex"), "-1", "a click on a non-focusable part focuses the overlay");
+    // Focus on the overlay (after a click on the box or a row): Escape still closes.
+    f.last = d;
+    const ev = key(r.document, d, "Escape");
+    assert.equal(ev.defaultPrevented, true);
+    assert.equal(dialogOf(r.document) === null, true);
+    assert.equal(f.last === chipsOf(r.document.body)[1], true, "focus back on the chip");
+    // Escape from a row inside the box bubbles to it too.
+    click(r.document, chipsOf(r.document.body)[0]);
+    key(r.document, byClass(dialogOf(r.document), "reactor")[0], "Escape");
+    assert.equal(dialogOf(r.document) === null, true);
+  } finally { f.restore(); r.restore(); }
+  // The media picker's overlay too (same helper); the viewer already was.
+  const m = mediaRenderer();
+  m.click(elements(m.document.body).find((e) => e.getAttribute?.("aria-label") === "Load media from your history"));
+  const md = m.dialog();
+  assert.equal(md.getAttribute("tabindex"), "-1");
+  key(m.document, md, "Escape");
+  assert.equal(m.document.querySelector(".media-dialog") === null, true);
+});
+
+/** A reactions chat whose document.activeElement is the last focused element. */
+function focusChat(reactions) {
+  const r = richChat([rich({ id: "a.5", ts: 5, body: "hi", reactions })]);
+  const f = trackFocus(r.document);
+  Object.defineProperty(r.document, "activeElement", { configurable: true, get: () => f.last ?? r.document.body });
+  return { ...r, f, done: () => { delete r.document.activeElement; f.restore(); r.restore(); } };
+}
+
+test("tab_cycles_tab_close_panel_both_ways", () => {
+  const r = focusChat(REACTIONS);
+  try {
+    click(r.document, chipsOf(r.document.body)[0]);
+    const d = dialogOf(r.document);
+    const [all] = tabsOf(d);
+    const close = d.querySelector(".reactions-close");
+    const panel = d.querySelector("[role=tabpanel]");
+    const tab = (node, shiftKey = false) => {
+      const ev = new r.document.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+      Object.assign(ev, { key: "Tab", shiftKey });
+      node.dispatchEvent(ev);
+      assert.equal(ev.defaultPrevented, true);
+    };
+    assert.equal(r.f.last === all, true);
+    tab(all); assert.equal(r.f.last === close, true, "tab -> Close");
+    tab(close); assert.equal(r.f.last === panel, true, "Close -> panel");
+    tab(panel); assert.equal(r.f.last === all, true, "panel -> tab (wraps)");
+    tab(all, true); assert.equal(r.f.last === panel, true, "back: tab -> panel");
+    tab(panel, true); assert.equal(r.f.last === close, true, "back: panel -> Close");
+    tab(close, true); assert.equal(r.f.last === all, true, "back: Close -> tab");
+  } finally { r.done(); }
+});
+
+test("an_update_of_the_open_reactions_keeps_focus_on_the_same_control", () => {
+  const r = focusChat(REACTIONS);
+  const upd = (by) => r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true,
+    items: [rich({ id: "a.5", ts: 5, body: "hi", reactions: { ...REACTIONS,
+      chips: [{ ...REACTIONS.chips[0], count: 2 + by }, ...REACTIONS.chips.slice(1)],
+      by: [...Array.from({ length: by }, () => ({ name: "Z", emoji: HEART, group: 0 })), ...REACTIONS.by] } })] });
+  try {
+    click(r.document, chipsOf(r.document.body)[0]);
+    r.f.last = dialogOf(r.document).querySelector(".reactions-close");
+    upd(1);
+    assert.equal(r.f.last === dialogOf(r.document).querySelector(".reactions-close"), true, "Close keeps focus");
+    r.f.last = dialogOf(r.document).querySelector("[role=tabpanel]");
+    upd(2);
+    assert.equal(r.f.last === dialogOf(r.document).querySelector("[role=tabpanel]"), true, "the panel keeps focus");
+    // A tab other than the selected one (focused by script): that tab keeps it.
+    r.f.last = tabsOf(dialogOf(r.document))[3];
+    upd(3);
+    assert.equal(r.f.last === tabsOf(dialogOf(r.document))[3], true, "the same tab keeps focus");
+  } finally { r.done(); }
+});
+
+test("lock_and_message_removed_close_the_reactor_list", () => {
+  let r = richChat([rich({ id: "a.5", ts: 5, body: "hi", reactions: THREE })]);
+  try {
+    click(r.document, chipsOf(r.document.body)[0]);
+    assert.ok(dialogOf(r.document));
+    click(r.document, elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lock")));
+    assert.equal(dialogOf(r.document) === null, true, "lock");
+    assert.equal(appOf(r.document).inert, false);
+  } finally { r.restore(); }
+  r = richChat([rich({ id: "a.5", ts: 5, body: "hi", reactions: THREE })]);
+  try {
+    click(r.document, chipsOf(r.document.body)[0]);
+    r.h.apply({ t: "messageRemoved", convId: CONV.id, messageId: "a.5" });
+    assert.equal(dialogOf(r.document) === null, true, "messageRemoved");
+    assert.equal(appOf(r.document).inert, false);
+  } finally { r.restore(); }
+});
+
+test("the_tablist_is_labelled_reactions", () => {
+  const r = richChat([rich({ id: "a.5", ts: 5, body: "hi", reactions: THREE })]);
+  try {
+    click(r.document, chipsOf(r.document.body)[0]);
+    const list = dialogOf(r.document).querySelector("[role=tablist]");
+    const id = list.getAttribute("aria-labelledby");
+    assert.ok(id);
+    const label = r.document.getElementById(id);
+    assert.ok(label && dialogOf(r.document).contains(label));
+    assert.equal(label.textContent, "Reactions");
+    assert.ok(classesOf(label).includes("vh"), "visually hidden");
+  } finally { r.restore(); }
 });
