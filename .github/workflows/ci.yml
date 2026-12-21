@@ -75,6 +75,9 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y clang
             scripts/install-build-tools.sh # pinned rustc, wasm-pack, wasm-bindgen-cli
+            # The 8 MiB wasm stack comes from .cargo/config.toml, which cargo ignores
+            # whenever one of these is set: none may be.
+            test -z "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-}"
             # Includes vault-client (feature wasm) and vault-proto from the pinned rev.
             cargo check --locked -p signal-web-core --target wasm32-unknown-unknown
             wasm-pack build core --target web --release
