@@ -43,7 +43,7 @@
 
 use super::edit::{NS_EDITIDX, drop_edit_index};
 use super::*;
-use crate::backup::import::ImportedDelete;
+use crate::backup::import::StoredRef;
 
 const DAY_MS: u64 = 86_400_000;
 /// Receive window of a delete and age limit of a held one (48 h).
@@ -83,15 +83,23 @@ fn deletable(msg: &Message, author: &str, conv_id: &str, our_aci: &str) -> bool 
     msg.conv_id == conv_id && msg.sender == author && !msg.deleted && msg.conv_id != our_aci
 }
 
-/// Tombstone the stored messages `targets` name ([`ImportedDelete`]), by
+/// The rules for an archive tombstone on a found target: the author's own
+/// message in the item's conversation, not already deleted. Unlike a live
+/// delete ([`deletable`], which refuses Note to Self as Desktop does), Note
+/// to Self is allowed: the archive comes from our own phone, which deleted
+/// our own note.
+pub(crate) fn deletable_by_import(msg: &Message, author: &str, conv_id: &str) -> bool {
+    msg.conv_id == conv_id && msg.sender == author && !msg.deleted
+}
+
+/// Tombstone the stored messages `targets` name ([`StoredRef`]), by
 /// the live delete's rules but without the receive window (buffered; the
 /// caller holds the persist lock and commits). `before` sees each message
 /// before it is wiped. What was wiped is added to `out`. Returns the
 /// conversations changed.
 pub(crate) async fn tombstone_targets<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
-    our_aci: &str,
-    targets: &[ImportedDelete],
+    targets: &[StoredRef],
     chunk: usize,
     before: &mut dyn FnMut(&Message),
     out: &mut DeletedMedia,
@@ -101,7 +109,7 @@ pub(crate) async fn tombstone_targets<B: KvBackend + Clone>(
         let Located::Found(mut msg) = locate_target(store, &t.author, t.ts).await? else {
             continue;
         };
-        if !deletable(&msg, &t.author, &t.conv_id, our_aci) {
+        if !deletable_by_import(&msg, &t.author, &t.conv_id) {
             continue;
         }
         before(&msg);
@@ -148,7 +156,9 @@ pub(crate) async fn locate_target<B: KvBackend + Clone>(
             let Some(m) = get_message(store, &conv, &orig).await? else {
                 return Ok(Located::Dropped);
             };
-            let named = m.edited_at == Some(ts) || m.revisions.iter().any(|r| r.ts == ts);
+            let named = m.edited_at == Some(ts)
+                || m.revisions.iter().any(|r| r.ts == ts)
+                || m.index_ts.contains(&ts);
             if !named {
                 return Ok(Located::Dropped);
             }
@@ -182,6 +192,7 @@ pub(crate) async fn wipe_to_tombstone<B: KvBackend + Clone>(
     msg.revisions.clear();
     msg.attachments.clear();
     msg.edited_at = None;
+    msg.index_ts.clear();
     msg.not_kept = None;
     msg.deleted = true;
     put_message(store, msg).await
@@ -318,7 +329,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             target_ts,
             received_ms,
         };
-        match self.try_delete(&h, true).await? {
+        match self.try_delete(&h).await? {
             Outcome::Missing => {
                 self.hold_delete(h);
                 Ok(vec![])
@@ -331,9 +342,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// Find the target of `h` and turn it into a tombstone (buffered).
-    /// `window`: enforce the 48 h receive window (live deletes; a delete
-    /// from the history import carries no delete time).
-    async fn try_delete(&self, h: &HeldDelete, window: bool) -> Result<Outcome, CoreError> {
+    async fn try_delete(&self, h: &HeldDelete) -> Result<Outcome, CoreError> {
         let mut msg = match locate_target(&self.store, &h.author, h.target_ts).await? {
             Located::Missing => return Ok(Outcome::Missing),
             Located::Dropped => return Ok(Outcome::Dropped),
@@ -342,15 +351,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if !deletable(&msg, &h.author, &h.conv_id, &self.our_aci_str()) {
             return Ok(Outcome::Dropped);
         }
-        if window {
-            let server_ts = if msg.received_ts > 0 {
-                msg.received_ts
-            } else {
-                msg.ts
-            };
-            if h.received_ms.abs_diff(server_ts) > DELETE_WINDOW_MS {
-                return Ok(Outcome::Dropped);
-            }
+        let server_ts = if msg.received_ts > 0 {
+            msg.received_ts
+        } else {
+            msg.ts
+        };
+        if h.received_ms.abs_diff(server_ts) > DELETE_WINDOW_MS {
+            return Ok(Outcome::Dropped);
         }
         self.drop_held_edits_of(&msg);
         let mut chunks = vec![];
@@ -368,34 +375,83 @@ impl<B: KvBackend + Clone> Receiver<B> {
         Ok(Outcome::Applied(Box::new(msg)))
     }
 
-    /// Turn the stored messages the history import found deleted in the
-    /// archive into tombstones (buffered; the caller commits and then calls
-    /// [`Self::take_deleted_media`]): each `(conversation, author, sent
-    /// timestamp)` resolves as a live delete does (the id, then an edit's
-    /// timestamp), in the same conversation, from the same author, without
-    /// the receive window. Takes the persist lock; the caller may hold the
-    /// commit gate. Returns the conversations changed.
-    pub(crate) async fn tombstone_imported(
+    /// What the history import leaves to the receiver, for one batch
+    /// (buffered; the caller commits and then calls
+    /// [`Self::take_deleted_media`]); takes the persist lock, the caller may
+    /// hold the commit gate:
+    ///
+    /// - `deletes`: stored messages the archive has as deleted for everyone
+    ///   become tombstones. Each `(conversation, author, sent timestamp)`
+    ///   resolves as a live delete does (the id, then an edit's
+    ///   timestamp), in the same conversation, from the same author,
+    ///   without the receive window; Note to Self too
+    ///   ([`deletable_by_import`]).
+    /// - `written`: messages the import stored or updated. Held early
+    ///   deletes naming any of their timestamps apply now, then held early
+    ///   edits naming the newest, each with its own validation (48 h
+    ///   window, author, conversation) as when a live message arrives
+    ///   ([`Self::settle_held`]); `now_ms` is server time.
+    ///
+    /// Returns the conversations changed.
+    pub(crate) async fn settle_imported(
         &self,
-        targets: &[ImportedDelete],
+        deletes: &[StoredRef],
+        written: &[StoredRef],
+        now_ms: u64,
     ) -> Result<Vec<String>, CoreError> {
         let _p = self.persist_lock.lock().await;
         if self.is_wiped() {
             return Err(CoreError::Storage("locked".into()));
         }
         let mut out = DeletedMedia::default();
-        let changed = tombstone_targets(
+        let mut changed = tombstone_targets(
             &self.store,
-            &self.our_aci_str(),
-            targets,
+            deletes,
             self.kept_chunk.get().max(1),
             &mut |m| self.drop_held_edits_of(m),
             &mut out,
         )
         .await?;
-        let mut gone = self.deleted_media.borrow_mut();
-        gone.chunks.extend(out.chunks);
-        gone.messages.extend(out.messages);
+        {
+            let mut gone = self.deleted_media.borrow_mut();
+            gone.chunks.extend(out.chunks);
+            gone.messages.extend(out.messages);
+        }
+        for w in written {
+            let id = format!("{}.{}", w.author, w.ts);
+            let Some(m) = get_message(&self.store, &w.conv_id, &id).await? else {
+                continue;
+            };
+            if m.deleted {
+                continue;
+            }
+            let mut touched = false;
+            // Every timestamp of the message may be named.
+            let stamps: Vec<u64> = std::iter::once(m.ts)
+                .chain(m.edited_at)
+                .chain(m.revisions.iter().map(|r| r.ts))
+                .chain(m.index_ts.iter().copied())
+                .collect();
+            if !self.held_deletes.borrow().is_empty() {
+                for ts in stamps {
+                    while let Some(h) = self.take_held_delete(&m.sender, &m.conv_id, ts, now_ms) {
+                        if let Outcome::Applied(_) = self.try_delete(&h).await? {
+                            touched = true;
+                        }
+                    }
+                }
+            }
+            if !touched {
+                let newest = m.edited_at.unwrap_or(m.ts);
+                touched = !self
+                    .settle_held_edits(&m.sender, &m.conv_id, newest, now_ms)
+                    .await?
+                    .is_empty();
+            }
+            if touched {
+                changed.push(m.conv_id.clone());
+            }
+        }
         Ok(changed)
     }
 
@@ -443,7 +499,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     ) -> Result<(), CoreError> {
         if !self.held_deletes.borrow().is_empty()
             && let Some(h) = self.take_held_delete(author, conv_id, ts, now_ms)
-            && let Outcome::Applied(m) = self.try_delete(&h, true).await?
+            && let Outcome::Applied(m) = self.try_delete(&h).await?
         {
             events.push(Event::MessageUpdated {
                 message: message_view(&self.store, &m).await?,
@@ -470,7 +526,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some(h) = self.take_held_delete(&m.sender, &m.conv_id, newest, now_ms) else {
             return Ok(vec![]);
         };
-        match self.try_delete(&h, true).await? {
+        match self.try_delete(&h).await? {
             Outcome::Applied(t) => Ok(vec![Event::MessageUpdated {
                 message: message_view(&self.store, &t).await?,
             }]),

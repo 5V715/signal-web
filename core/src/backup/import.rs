@@ -43,9 +43,15 @@
 //! then the persist lock are both held (either wait can yield) makes the
 //! importer let both go and prefetch again before it writes; should an
 //! entry still be gone, the read under the gate asks the vault: slower,
-//! still correct. Under the gate every read comes before the batch's first
-//! write, so a read that fails leaves
-//! nothing of the batch buffered for a live commit.
+//! still correct. Under the gate every read that decides what the batch
+//! writes (each message's `msgidx`, record and edit-index entries, the
+//! target of an archive tombstone) comes before the batch's first write, so
+//! a read that fails leaves nothing of the batch buffered for a live
+//! commit. What the wipes of stored copies and the held early deletes and
+//! edits read after those writes (still under the gate, before the commit,
+//! [`ImportVault::settle_stored`]) is prefetched for tombstones (the target
+//! chain, its record and kept-index entries); held early modifiers are rare
+//! and their reads may ask the vault.
 //!
 //! # Unread counts
 //!
@@ -122,12 +128,13 @@
 //! versions (`revisions`: the newest `MAX_REVISIONS`, bodies and attachment
 //! pointers bounded as the top level's; the `editidx` entries of its edits
 //! are written with it, as live edits do) and messages deleted for everyone
-//! (tombstones: no content, the timer kept). A message already stored is
+//! (tombstones: no content, the timer kept; also in Note to Self, which a live
+//! delete refuses). A message already stored is
 //! not replaced, with two exceptions: the archive's tombstone wipes a
 //! stored live copy (found by id, else through `editidx`, as Signal-Android
 //! exports a deleted edited message under its newest version's timestamp;
 //! the wipe is the live delete's, run under the batch's gate and commit by
-//! [`ImportVault::tombstone_stored`]), and a newer archive version of an
+//! [`ImportVault::settle_stored`]), and a newer archive version of an
 //! edited message replaces the stored body and revisions (its attachments
 //! stay). A stored tombstone always stays. Other chat items are counted as
 //! unsupported, malformed ones as invalid, already expired ones (Signal
@@ -211,13 +218,22 @@ pub trait ImportVault {
     /// conversations the batch touched: the live client reports them to the
     /// UI and sweeps expired messages here.
     async fn after_batch(&self, _touched: &[String], _last: bool) {}
-    /// Turn the stored messages that the archive has as deleted for
-    /// everyone into tombstones ([`ImportedDelete`]; buffered, as a live
-    /// delete does it: wiped kept media, edit index, held edits). Called
-    /// with the commit gate held, never under [`Self::persist_lock`] (it
-    /// takes that lock itself, after the gate, as the receiver does), and
-    /// before the batch's commit. Returns the conversations changed.
-    async fn tombstone_stored(&self, targets: &[ImportedDelete]) -> Result<Vec<String>, CoreError>;
+    /// After the batch's messages are written, what the live receiver's
+    /// state decides (buffered, in the batch's commit): `deletes`, stored
+    /// messages the archive has as deleted for everyone, become tombstones
+    /// as a live delete does it (wiped kept media, edit index, held
+    /// edits); for `written`, the messages the batch stored or updated,
+    /// early deletes and edits held in memory are applied. Called with the
+    /// commit gate held, never under [`Self::persist_lock`] (it takes that
+    /// lock itself, after the gate, as the receiver does), and before the
+    /// commit. `now_server_ms` is Signal server time. Returns the
+    /// conversations changed.
+    async fn settle_stored(
+        &self,
+        deletes: &[StoredRef],
+        written: &[StoredRef],
+        now_server_ms: u64,
+    ) -> Result<Vec<String>, CoreError>;
     /// Whether the store was wiped (reset or unlinked): nothing may be
     /// written any more. Checked under [`Self::persist_lock`], which a wipe
     /// holds, by the media index backfill ([`crate::media::backfill`]).
@@ -226,12 +242,14 @@ pub trait ImportVault {
     }
 }
 
-/// A message the archive has as deleted for everyone, while a copy of it is
-/// stored: `ts` is the archive item's sent timestamp, which may be the last
-/// edit's (Signal-Android exports a deleted edited message under the
-/// timestamp of its newest version), so the target is found as a live
-/// delete finds it (by id, else through `editidx`).
-pub struct ImportedDelete {
+/// A stored message the importer hands to the receiver ([`ImportVault::settle_stored`]):
+/// a message the archive has as deleted for everyone, while a copy of it is
+/// stored (`ts` is the archive item's sent timestamp, which may be the last
+/// edit's: Signal-Android exports a deleted edited message under the
+/// timestamp of its newest version, so the target is found as a live
+/// delete finds it, by id, else through `editidx`); or a message the batch
+/// wrote (`ts` is its id's).
+pub struct StoredRef {
     pub conv_id: String,
     pub author: String,
     pub ts: u64,
@@ -292,10 +310,6 @@ struct Importer<'a, V: ImportVault> {
     chats: HashMap<u64, Peer>,
     /// The current batch's messages, written when it is committed.
     staged: Vec<Message>,
-    /// Per staged message id: the timestamps of the archive's revisions it
-    /// does not keep (indexed in `editidx` all the same, at most
-    /// [`MAX_EDIT_INDEX`](crate::receive) in all).
-    edit_extra: HashMap<String, Vec<u64>>,
     /// Newest message ts per conversation in the current batch.
     last_ts: HashMap<String, u64>,
     /// Conversations the current batch created or changed (messages, names,
@@ -344,7 +358,6 @@ pub async fn import<V: ImportVault>(
         peers: HashMap::new(),
         chats: HashMap::new(),
         staged: Vec::new(),
-        edit_extra: HashMap::new(),
         last_ts: HashMap::new(),
         touched: BTreeSet::new(),
     };
@@ -851,12 +864,19 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         // Set only if a revision survived the filtering (the record's
         // invariant: `edited_at` exactly when there are revisions).
         let edited_at = (!revisions.is_empty()).then_some(ci.date_sent);
-        let extra: Vec<u64> = stamps
-            .into_iter()
-            .rev()
-            .filter(|t| !revisions.iter().any(|r| r.ts == *t) && Some(*t) != edited_at)
-            .take(MAX_EDIT_INDEX)
-            .collect();
+        // The archive's other revision timestamps, newest first, so that
+        // there are at most [`MAX_EDIT_INDEX`] index entries in all.
+        let room = MAX_EDIT_INDEX.saturating_sub(revisions.len() + 1);
+        let mut index_ts: Vec<u64> = Vec::new();
+        for t in stamps.into_iter().rev() {
+            if index_ts.len() < room
+                && Some(t) != edited_at
+                && !revisions.iter().any(|r| r.ts == t)
+                && !index_ts.contains(&t)
+            {
+                index_ts.push(t);
+            }
+        }
         let message = Message {
             id: format!("{sender}.{}", sent_ts),
             conv_id: conv_id.clone(),
@@ -873,13 +893,11 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             not_kept: None,
             revisions,
             edited_at,
+            index_ts,
             deleted,
         };
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);
-        if !extra.is_empty() {
-            self.edit_extra.insert(message.id.clone(), extra);
-        }
         // Written with its batch ([`Self::commit_batch`]).
         self.staged.push(message);
         Ok(Outcome::Message)
@@ -897,13 +915,14 @@ impl<'a, V: ImportVault> Importer<'a, V> {
     ) -> Result<Vec<String>, CoreError> {
         let staged = std::mem::take(&mut self.staged);
         let (gate, persist) = self.prefetch_then_lock(&staged, end).await?;
-        let deletes = self.write_batch(&staged, end, persist).await?;
+        let (deletes, written) = self.write_batch(&staged, end, persist).await?;
         // Stored copies the archive has as deleted: wiped in the batch's
         // commit, under the gate (the persist lock is taken again inside,
         // gate first as the receiver does), so a crash never leaves the
         // batch done and the copy alive.
-        if !deletes.is_empty() {
-            for conv in self.vault.tombstone_stored(&deletes).await? {
+        if !deletes.is_empty() || !written.is_empty() {
+            let now = self.now_server_ms;
+            for conv in self.vault.settle_stored(&deletes, &written, now).await? {
                 self.touched.insert(conv);
             }
         }
@@ -960,10 +979,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         }
         let edit_keys: Vec<String> = staged
             .iter()
-            .flat_map(|m| {
-                let extra = self.edit_extra.get(&m.id).map_or(&[][..], |v| v);
-                edit_index_keys(m, extra)
-            })
+            .flat_map(edit_index_keys)
             .chain(staged.iter().filter(|m| m.deleted).map(|m| m.id.clone()))
             .collect();
         for k in &edit_keys {
@@ -979,6 +995,70 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             return Ok(());
         }
         let keys: Vec<(&str, &str)> = keys.into_iter().collect();
+        self.store().prefetch(&keys).await?;
+        self.prefetch_tombstone_chains(staged).await
+    }
+
+    /// For the archive's tombstones: what the later wipe reads, so it is
+    /// answered from the cache under the gate. First the chain
+    /// [`locate_target`] follows (`msgidx` of the id, else `editidx` and the
+    /// original's `msgidx`), then the record found and the kept-index
+    /// entries of its attachments. Rounds of one level each, no lock held.
+    async fn prefetch_tombstone_chains(&self, staged: &[Message]) -> Result<(), CoreError> {
+        let tombs: Vec<&Message> = staged.iter().filter(|m| m.deleted).collect();
+        if tombs.is_empty() {
+            return Ok(());
+        }
+        // Level 1: the id's own entries (the first prefetch asked for
+        // `msgidx` and `editidx` of it), and the original's `msgidx`.
+        let mut originals: Vec<String> = vec![];
+        for m in &tombs {
+            if self
+                .store()
+                .get::<String>(NS_MSGIDX, &m.id)
+                .await?
+                .is_none()
+                && let Some(orig) = self.store().get::<String>(NS_EDITIDX, &m.id).await?
+            {
+                originals.push(orig);
+            }
+        }
+        let keys: Vec<(&str, &str)> = originals.iter().map(|o| (NS_MSGIDX, o.as_str())).collect();
+        self.store().prefetch(&keys).await?;
+        // Level 2: the records.
+        let mut targets: Vec<(String, String)> = vec![];
+        for m in &tombs {
+            if let Some(conv) = self.store().get::<String>(NS_MSGIDX, &m.id).await? {
+                targets.push((conv, m.id.clone()));
+            }
+        }
+        for o in &originals {
+            if let Some(conv) = self.store().get::<String>(NS_MSGIDX, o).await? {
+                targets.push((conv, o.clone()));
+            }
+        }
+        let nss: Vec<String> = targets.iter().map(|(c, _)| msg_ns(c)).collect();
+        let keys: Vec<(&str, &str)> = nss
+            .iter()
+            .zip(&targets)
+            .map(|(ns, (_, id))| (ns.as_str(), id.as_str()))
+            .collect();
+        self.store().prefetch(&keys).await?;
+        // Level 3: what wiping each record reads.
+        let mut kept: Vec<String> = vec![];
+        for (conv, id) in &targets {
+            if let Some(m) = get_message(self.store(), conv, id).await? {
+                kept.extend(
+                    (0u32..)
+                        .take(m.attachments.len().min(MAX_ATTACHMENTS_PER_MESSAGE))
+                        .map(|i| crate::kept::attachment_id(&m.id, i)),
+                );
+            }
+        }
+        let keys: Vec<(&str, &str)> = kept
+            .iter()
+            .map(|k| (crate::kept::NS_KEPT_INDEX, k.as_str()))
+            .collect();
         self.store().prefetch(&keys).await
     }
 
@@ -1004,16 +1084,14 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         staged: &[Message],
         end: End,
         persist: MutexGuard<'a, ()>,
-    ) -> Result<Vec<ImportedDelete>, CoreError> {
+    ) -> Result<(Vec<StoredRef>, Vec<StoredRef>), CoreError> {
         let _p = persist;
-        let extra = std::mem::take(&mut self.edit_extra);
-        let extra_of = |m: &Message| extra.get(&m.id).map_or(&[][..], |v| v.as_slice()).to_vec();
         // Reads.
         let mut plans = Vec::with_capacity(staged.len());
         for m in staged {
             self.store().get_with(NS_MSGIDX, &m.id, |_| Ok(())).await?;
             let stored = get_message(self.store(), &m.conv_id, &m.id).await?;
-            for k in edit_index_keys(m, &extra_of(m)) {
+            for k in edit_index_keys(m) {
                 self.store().get_with(NS_EDITIDX, &k, |_| Ok(())).await?;
             }
             plans.push(if m.deleted {
@@ -1039,7 +1117,15 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         }
         // Writes.
         let mut changed: BTreeSet<String> = BTreeSet::new();
-        let mut deletes: Vec<ImportedDelete> = vec![];
+        let mut deletes: Vec<StoredRef> = vec![];
+        // The messages written or updated here: early deletes and edits
+        // held by the receiver are applied to them afterwards.
+        let mut written_refs: Vec<StoredRef> = vec![];
+        let written_ref = |m: &Message| StoredRef {
+            conv_id: m.conv_id.clone(),
+            author: m.sender.clone(),
+            ts: m.ts,
+        };
         // An id the archive carries twice in this batch: the first copy is
         // written, the repeat is skipped (no second expiry entry, no
         // second count), as a repeat in a later batch finds it stored.
@@ -1053,7 +1139,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             // timestamp (an edit's) or alive: nothing of it is written
             // (no second record, no index entry); the stored one is wiped.
             if let Plan::Delete = plan {
-                deletes.push(ImportedDelete {
+                deletes.push(StoredRef {
                     conv_id: conv_id.clone(),
                     author: message.sender.clone(),
                     ts: message.ts,
@@ -1074,15 +1160,13 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                     // its body and revisions replace the stored ones (its
                     // attachments stay, as edits keep them). The old index
                     // entries the new set lacks go.
-                    let (old, new) = (
-                        edit_index_keys(&newer.0, &[]),
-                        edit_index_keys(&newer.1, &extra_of(message)),
-                    );
+                    let (old, new) = (edit_index_keys(&newer.0), edit_index_keys(&newer.1));
                     for k in old.iter().filter(|k| !new.contains(k)) {
                         self.store().delete(NS_EDITIDX, k).await?;
                     }
-                    put_edit_index(self.store(), &newer.1, &extra_of(message)).await?;
+                    put_edit_index(self.store(), &newer.1).await?;
                     put_message(self.store(), &newer.1).await?;
+                    written_refs.push(written_ref(message));
                     self.touched.insert(conv_id.clone());
                     continue;
                 }
@@ -1100,7 +1184,8 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             // The edits' index, as live edits write it (only for the copy
             // written here: a stored copy keeps its own, and nothing of
             // imported content comes back with it).
-            put_edit_index(self.store(), message, &extra_of(message)).await?;
+            put_edit_index(self.store(), message).await?;
+            written_refs.push(written_ref(message));
             // Unread on the phone: counted, so opening the chat marks it
             // read here (and syncs that). Read ones are imported as Read.
             if !message.outgoing
@@ -1128,7 +1213,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         for id in changed {
             put_conversation(self.store(), &convs[&id]).await?;
         }
-        Ok(deletes)
+        Ok((deletes, written_refs))
     }
 
     /// What to do with the archive's tombstone `m`, given the copy stored
@@ -1182,6 +1267,7 @@ fn refresh_of(m: &Message, s: Message) -> Option<Box<(Message, Message)>> {
     updated.body = m.body.clone();
     updated.revisions = m.revisions.clone();
     updated.edited_at = m.edited_at;
+    updated.index_ts = m.index_ts.clone();
     Some(Box::new((s, updated)))
 }
 

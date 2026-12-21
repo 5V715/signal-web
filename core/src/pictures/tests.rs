@@ -1793,6 +1793,7 @@ impl Fixture {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         };
         self.pool

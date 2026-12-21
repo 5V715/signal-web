@@ -206,7 +206,7 @@ use crate::account::{
 use crate::attachment::{
     AttachmentError, MAX_ATTACHMENT_BYTES, decrypt_attachment, max_ciphertext_len,
 };
-use crate::backup::import::{self, ImportVault, ImportedDelete};
+use crate::backup::import::{self, ImportVault, StoredRef};
 use crate::backup::state::{
     HistoryMarker, HistoryWindow, ImportCounters, ImportState, clear_state, load_marker,
     load_state, mark_requested, mark_wait_started, save_state,
@@ -1467,11 +1467,19 @@ where
     async fn pause(&self) {
         self.pacer.pause().await;
     }
-    async fn tombstone_stored(&self, targets: &[ImportedDelete]) -> Result<Vec<String>, CoreError> {
+    async fn settle_stored(
+        &self,
+        deletes: &[StoredRef],
+        written: &[StoredRef],
+        now_server_ms: u64,
+    ) -> Result<Vec<String>, CoreError> {
         self.session
             .receiver
             .set_kept_chunk(self.inner.kept_chunk.get());
-        self.session.receiver.tombstone_imported(targets).await
+        self.session
+            .receiver
+            .settle_imported(deletes, written, now_server_ms)
+            .await
     }
     fn wiped(&self) -> bool {
         self.session.receiver.is_wiped()

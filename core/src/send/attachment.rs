@@ -667,6 +667,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         };
         if let Some(at) = self.server_time.fresh_now_ms(now_ms) {

@@ -1642,6 +1642,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         };
         let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
@@ -1812,6 +1813,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         };
         let version = dm.expire_timer_version.unwrap_or(0);

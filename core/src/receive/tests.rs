@@ -348,6 +348,7 @@ fn text_message_creates_conversation_and_message() {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         };
         assert_eq!(m[0], MessageView::from(&expected));
@@ -479,6 +480,7 @@ fn sync_sent_is_stored_outgoing() {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1208,6 +1210,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 not_kept: None,
                 revisions: vec![],
                 edited_at: None,
+                index_ts: vec![],
                 deleted: false,
             };
             put_message(&us.store, &m).await.unwrap();
@@ -1361,6 +1364,7 @@ fn attachment_only_message_is_stored() {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1597,6 +1601,7 @@ fn sent_sync_keeps_attachments() {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -2827,11 +2832,15 @@ impl crate::backup::import::ImportVault for ImportVia<'_> {
         self.0.commit_held(gate).await
     }
     async fn pause(&self) {}
-    async fn tombstone_stored(
+    async fn settle_stored(
         &self,
-        targets: &[crate::backup::import::ImportedDelete],
+        deletes: &[crate::backup::import::StoredRef],
+        written: &[crate::backup::import::StoredRef],
+        now_server_ms: u64,
     ) -> Result<Vec<String>, CoreError> {
-        self.0.tombstone_imported(targets).await
+        self.0
+            .settle_imported(deletes, written, now_server_ms)
+            .await
     }
 }
 
@@ -3028,6 +3037,121 @@ fn imported_tombstone_wipes_live_copy_through_the_receiver() {
         assert!(!has_key(&us, NS_KEEPQ, &aid).await);
         let gone = rx.take_deleted_media();
         assert_eq!(gone.messages, vec![id]);
+    });
+}
+
+/// Import `items` (Bob's chat; Bob is `a`) through the receiver at server
+/// time `now`.
+async fn import_items(
+    us: &Us,
+    rx: &Receiver<MemoryBackend>,
+    a: &Peer,
+    items: Vec<crate::backup::Frame>,
+    now: u64,
+) {
+    use crate::backup::import::tests as fx;
+    use crate::backup::proto as bp;
+    let uuid = uuid::Uuid::from(Aci::parse_from_service_id_string(&a.aci()).unwrap()).into_bytes();
+    let mut frames = vec![
+        crate::backup::tests::info(),
+        fx::recipient(
+            fx::R_SELF,
+            bp::recipient::Destination::Self_(bp::Self_::default()),
+        ),
+        fx::contact(fx::R_BOB, uuid, bp::Contact::default()),
+        fx::chat(fx::C_BOB, fx::R_BOB),
+    ];
+    frames.extend(items);
+    let keys = crate::backup::derive_keys(&[7u8; 32], &us.aci).unwrap();
+    let archive = crate::backup::tests::make_archive(&keys, &frames);
+    let mut state = crate::backup::state::ImportState::new(
+        &[7u8; 32],
+        2,
+        zeroize::Zeroizing::new("archive".into()),
+        crate::backup::state::HistoryWindow::Everything,
+    );
+    let it = crate::backup::frames(&archive, &keys).unwrap();
+    crate::backup::import::import(&ImportVia(rx), &us.aci, it, &mut state, now, &|_, _| {})
+        .await
+        .unwrap();
+}
+
+/// A delete for everyone that arrived before its target was stored (held
+/// in memory) is applied when the history import stores the target: the
+/// vault ends with a tombstone and no content, whether the delete names
+/// the message, an edit's timestamp that the import keeps, or one it
+/// dropped.
+#[test]
+fn held_delete_is_applied_to_an_imported_message() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let (plain, edited, many) = (T0 - 9_000, T0 - 8_000, T0 - 7_000);
+        let d = T0 + 1_000;
+        // The latest edit of the second; a revision the bound drops of the third.
+        let latest = T0 - 500;
+        for target in [plain, latest, many + 1] {
+            rx.handle(&send(&a, &us, &delete_of(target, d), d).await, d)
+                .await
+                .unwrap();
+        }
+        assert_eq!(rx.held_delete_count(), 3);
+        let items = vec![
+            fx::from_bob(plain, "secret one"),
+            fx::item_frame(fx::many_revisions(edited, 2, latest)),
+            fx::item_frame(fx::many_revisions(many, 15, T0 - 400)),
+        ];
+        import_items(&us, &rx, &a, items, T0 + 2_000).await;
+        assert_eq!(rx.held_delete_count(), 0, "taken");
+        let msgs = us.messages(&a.aci()).await;
+        assert_eq!(msgs.len(), 3);
+        for m in &msgs {
+            let held = m.ts == plain || m.ts == edited || m.ts == many;
+            assert!(held);
+            // The third's delete named a dropped revision; the held delete
+            // of `latest` named the second's.
+            assert!(m.deleted, "{}", m.ts);
+            assert!(m.body.is_empty() && m.attachments.is_empty());
+            assert!(m.revisions.is_empty() && m.edited_at.is_none() && m.index_ts.is_empty());
+        }
+        assert!(
+            rx.store
+                .list_with("editidx", |_| Ok(()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+/// An early edit of an imported message is applied too (as live): the
+/// browser ends where the phone is.
+#[test]
+fn held_edit_is_applied_to_an_imported_message() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ts = T0 - 9_000;
+        let e = ts + 3_000;
+        rx.handle(&send(&a, &us, &edit_of(ts, "late edit", e), e).await, e)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_edit_count(), 1);
+        import_items(&us, &rx, &a, vec![fx::from_bob(ts, "original")], T0).await;
+        assert_eq!(rx.held_edit_count(), 0);
+        let m = stored(&us, &a.aci(), &a.aci(), ts).await;
+        assert!(!m.deleted);
+        assert_eq!(m.body, "late edit");
+        assert_eq!(m.edited_at, Some(e));
+        assert_eq!(m.revisions.len(), 1);
+        assert_eq!(m.revisions[0].body, "original");
+        assert!(has_key(&us, NS_EDITIDX, &format!("{}.{e}", a.aci())).await);
     });
 }
 
@@ -3852,6 +3976,7 @@ fn sender_test_message(conv: &str, sender: &str, ts: u64, outgoing: bool) -> Mes
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: false,
     }
 }

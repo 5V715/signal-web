@@ -729,6 +729,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         };
 

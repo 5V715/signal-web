@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone). Invariants, an error on write and read: `edited_at` is set exactly when there are revisions; a deleted record has an empty body, no attachments, no revisions, no `edited_at` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4` | `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: at most [`MAX_EDIT_INDEX`](crate::receive), no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants, an error on write and read: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4` | `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
@@ -362,6 +362,7 @@ impl fmt::Debug for Message {
             .field("not_kept", &self.not_kept)
             .field("revisions", &self.revisions)
             .field("edited_at", &self.edited_at)
+            .field("index_ts", &self.index_ts.len())
             .field("deleted", &self.deleted)
             .finish()
     }
@@ -459,6 +460,14 @@ pub struct Message {
     /// for records older than `V5`).
     #[serde(skip)]
     pub edited_at: Option<u64>,
+    /// Sent timestamps of edits that are indexed (`editidx`) but not kept
+    /// in [`Self::revisions`] or [`Self::edited_at`]: the history import
+    /// indexes the archive's revisions it dropped, so every index entry is
+    /// known and goes with the message. At most `MAX_EDIT_INDEX`, no
+    /// duplicates, none of the others; empty on a tombstone and for
+    /// records older than `V5`.
+    #[serde(skip)]
+    pub index_ts: Vec<u64>,
     /// Deleted for everyone: a tombstone. Body, attachments, revisions and
     /// the other content fields are empty, and it is not undoable. `false`
     /// for records older than `V5`.
@@ -1285,6 +1294,7 @@ mod v1 {
                 not_kept: None,
                 revisions: vec![],
                 edited_at: None,
+                index_ts: vec![],
                 deleted: false,
             }
         }
@@ -1327,14 +1337,28 @@ fn revisions_in_bounds(revs: &[Revision]) -> bool {
         })
 }
 
+/// [`Message::index_ts`]: at most `MAX_EDIT_INDEX`, no duplicates, none
+/// that is the message's own timestamp, a revision's or `edited_at`.
+fn index_ts_valid(m: &Message) -> bool {
+    m.index_ts.len() <= crate::receive::MAX_EDIT_INDEX
+        && m.index_ts.iter().enumerate().all(|(i, t)| {
+            *t != m.ts
+                && Some(*t) != m.edited_at
+                && !m.revisions.iter().any(|r| r.ts == *t)
+                && !m.index_ts[..i].contains(t)
+        })
+}
+
 /// The `V5` invariants between the new fields: `edited_at` is set exactly
 /// when there are revisions; a tombstone (`deleted`) has no body,
 /// attachments, revisions, `edited_at` or `not_kept`. (`not_delivered` stays:
 /// it is delivery state, not content.)
 fn v5_invariants_hold(m: &Message) -> bool {
     m.edited_at.is_some() == !m.revisions.is_empty()
+        && index_ts_valid(m)
         && (!m.deleted
-            || (m.body.is_empty()
+            || (m.index_ts.is_empty()
+                && m.body.is_empty()
                 && m.attachments.is_empty()
                 && m.revisions.is_empty()
                 && m.edited_at.is_none()
@@ -1371,6 +1395,7 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
             revisions,
             m.edited_at,
             m.deleted,
+            &m.index_ts,
         ),
     )
 }
@@ -1389,12 +1414,20 @@ impl MessageRecord {
         const WHAT: &str = "message";
         match record_layout(bytes) {
             Layout::Version(V5) => {
-                let (mut m, nd, not_kept, revisions, edited_at, deleted) =
-                    exact::<(Message, Vec<[u8; 16]>, u8, Vec<Revision>, Option<u64>, bool)>(
-                        WHAT,
-                        &bytes[1..],
-                    )?;
-                if nd.len() > MAX_LIST_ENTRIES || !revisions_in_bounds(&revisions) {
+                let (mut m, nd, not_kept, revisions, edited_at, deleted, index_ts) =
+                    exact::<(
+                        Message,
+                        Vec<[u8; 16]>,
+                        u8,
+                        Vec<Revision>,
+                        Option<u64>,
+                        bool,
+                        Vec<u64>,
+                    )>(WHAT, &bytes[1..])?;
+                if nd.len() > MAX_LIST_ENTRIES
+                    || !revisions_in_bounds(&revisions)
+                    || index_ts.len() > crate::receive::MAX_EDIT_INDEX
+                {
                     return Err(record_err(WHAT, "too many entries"));
                 }
                 m.not_delivered = nd.into_iter().map(Aci::from_uuid_bytes).collect();
@@ -1403,6 +1436,7 @@ impl MessageRecord {
                 m.revisions = revisions;
                 m.edited_at = edited_at;
                 m.deleted = deleted;
+                m.index_ts = index_ts;
                 if !v5_invariants_hold(&m) {
                     return Err(record_err(WHAT, "inconsistent"));
                 }
@@ -1449,6 +1483,7 @@ impl MessageRecord {
                     not_kept: None,
                     revisions: vec![],
                     edited_at: None,
+                    index_ts: vec![],
                     deleted: false,
                 })
             }),
@@ -2441,6 +2476,7 @@ mod tests {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         }
     }
@@ -2541,6 +2577,7 @@ mod tests {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         };
         let mut v = MessageView::from(&m);
@@ -2583,6 +2620,7 @@ mod tests {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         };
         let mut v = MessageView::from(&m);
@@ -2626,6 +2664,7 @@ mod tests {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         };
         assert_eq!(
@@ -3082,6 +3121,7 @@ mod tests {
                 revs,
                 m.edited_at,
                 m.deleted,
+                &m.index_ts,
             ),
         )
         .unwrap()
@@ -3255,18 +3295,55 @@ mod tests {
     }
 
     #[test]
+    fn v5_index_ts_is_bounded_unique_and_empty_on_a_tombstone() {
+        let max = crate::receive::MAX_EDIT_INDEX as u64;
+        let mut m = message(vec![]);
+        let base = m.ts + 1_000;
+        m.index_ts = (0..max).map(|i| base + i).collect();
+        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        // One over: an error on write and on read.
+        m.index_ts.push(base + max);
+        assert!(encode_message(&m).is_err());
+        assert!(decode_message(&v5_bytes(&m, &[])).is_err());
+        // Duplicates.
+        m.index_ts = vec![base, base];
+        assert!(encode_message(&m).is_err());
+        assert!(decode_message(&v5_bytes(&m, &[])).is_err());
+        // The message's own timestamp, a revision's, edited_at.
+        m.index_ts = vec![m.ts];
+        assert!(encode_message(&m).is_err());
+        let rev = revision(base, "old", vec![]);
+        m.revisions = vec![rev.clone()];
+        m.edited_at = Some(base + 1);
+        m.index_ts = vec![base];
+        assert!(encode_message(&m).is_err());
+        m.index_ts = vec![base + 1];
+        assert!(encode_message(&m).is_err());
+        m.index_ts = vec![base + 2];
+        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        // A tombstone has none.
+        let mut t = message(vec![]);
+        t.body.clear();
+        t.deleted = true;
+        t.index_ts = vec![base];
+        assert!(encode_message(&t).is_err());
+        assert!(decode_message(&v5_bytes(&t, &[])).is_err());
+    }
+
+    #[test]
     fn v5_rejects_bad_edited_at_option_tag() {
         let mut m = message(vec![]);
         m.revisions = vec![revision(1, "a", vec![])];
         m.edited_at = Some(2);
         let bytes = encode_message(&m).unwrap().to_vec();
-        // ... Some(2) = [1, 2], then the deleted byte.
+        // ... Some(2) = [1, 2], then the deleted byte and the (empty)
+        // `index_ts` list.
         let n = bytes.len();
-        assert_eq!(&bytes[n - 3..], &[1, 2, 0]);
+        assert_eq!(&bytes[n - 4..], &[1, 2, 0, 0]);
         let mut bad = bytes.clone();
-        bad[n - 3] = 2;
+        bad[n - 4] = 2;
         assert!(decode_message(&bad).is_err());
-        bad[n - 3] = 0xff;
+        bad[n - 4] = 0xff;
         assert!(decode_message(&bad).is_err());
     }
 
@@ -3697,6 +3774,7 @@ mod tests {
                 not_kept: None,
                 revisions: vec![],
                 edited_at: None,
+                index_ts: vec![],
                 deleted: false,
             }
         );
@@ -3762,14 +3840,19 @@ mod tests {
         assert_eq!(decode_message(&bytes).unwrap(), m);
         // V5 = tag + the fields in declaration order (the private mirror
         // writes what `Message`'s Deserialize reads) + an empty list +
-        // `not_kept` + no revisions + not edited + not deleted.
+        // `not_kept` + no revisions + not edited + not deleted + no `index_ts`.
         assert_eq!(
-            exact::<(Message, Vec<[u8; 16]>, u8, Vec<Revision>, Option<u64>, bool)>(
-                "message",
-                &bytes[1..]
-            )
+            exact::<(
+                Message,
+                Vec<[u8; 16]>,
+                u8,
+                Vec<Revision>,
+                Option<u64>,
+                bool,
+                Vec<u64>
+            )>("message", &bytes[1..])
             .unwrap(),
-            (m.clone(), vec![], 0, vec![], None, false),
+            (m.clone(), vec![], 0, vec![], None, false, vec![]),
             "payload is a plain Message, the list, the reason byte and the V5 fields"
         );
 

@@ -1158,8 +1158,18 @@ All CONFIRMED in `background.preload.ts` (checkout `8.42.0-alpha.1`, commit `2ad
   `MAX_REVISIONS` bound or by filtering too, so a delete naming one resolves;
   at most 64 entries per message (`MAX_EDIT_INDEX`). The message's own id
   timestamp is not indexed (`msgidx` resolves it), as for live edits. Entries
-  of dropped timestamps are not removed with the message (they are not in the
-  record), only its kept ones are; they hold no content.
+  of dropped timestamps are remembered in the record (`index_ts`, V5, at most
+  64, empty on a tombstone), so every `editidx` entry goes with the message
+  (expiry sweep, live delete, import wipe).
+- **signal-web, difference from Desktop: Note to Self.** A live delete for
+  everyone of a Note to Self message is refused (as Desktop). An archive
+  tombstone in Note to Self wipes the stored copy: the archive is our own
+  phone's, it deleted our own note.
+- **signal-web, early modifiers:** a delete or edit held in memory because its
+  target was not stored (3.5) is applied when the import stores or updates the
+  target, with the live rules (48 h window against the message's time, author,
+  conversation); a delete may name the id's timestamp or any edit's, dropped
+  ones included.
 - **signal-web, stale stored copy:** if the archive's newest timestamp is greater
   than the stored copy's (`edited_at`, else the original's) and the copy is not
   deleted, the stored body and revisions become the archive's; attachments stay.

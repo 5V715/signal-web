@@ -1630,6 +1630,7 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: false,
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
@@ -4301,6 +4302,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: false,
     };
     pool.run_until(async {
@@ -4466,6 +4468,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         })
         .collect();
@@ -4485,6 +4488,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: false,
     });
     pool.run_until(async {
@@ -7504,6 +7508,7 @@ fn messages_show_not_delivered_names_never_ids() {
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: false,
     };
     pool.run_until(async {
@@ -7571,6 +7576,7 @@ fn group_page_carries_sender_names() {
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: false,
     };
     pool.run_until(async {
@@ -7936,6 +7942,7 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: false,
     };
     pool.run_until(async {
@@ -9039,6 +9046,7 @@ fn remove_refuses_sent_incoming_and_missing() {
             not_kept: None,
             revisions: vec![],
             edited_at: None,
+            index_ts: vec![],
             deleted: false,
         };
         store
@@ -9169,6 +9177,7 @@ fn failed_group_message(pool: &mut LocalPool, client: &C, me: &str) -> String {
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: false,
     };
     pool.run_until(async {

@@ -433,7 +433,12 @@ impl ImportVault for TestVault {
         }
         self.store.flush().await
     }
-    async fn tombstone_stored(&self, targets: &[ImportedDelete]) -> Result<Vec<String>, CoreError> {
+    async fn settle_stored(
+        &self,
+        deletes: &[StoredRef],
+        _written: &[StoredRef],
+        _now_server_ms: u64,
+    ) -> Result<Vec<String>, CoreError> {
         // As the receiver does it: the persist lock, after the gate.
         assert!(
             self.gate.try_lock().is_none(),
@@ -441,15 +446,9 @@ impl ImportVault for TestVault {
         );
         let _p = self.lock.lock().await;
         let mut out = crate::receive::DeletedMedia::default();
-        let changed = crate::receive::tombstone_targets(
-            &self.store,
-            &sid(ME),
-            targets,
-            4096,
-            &mut |_| {},
-            &mut out,
-        )
-        .await?;
+        let changed =
+            crate::receive::tombstone_targets(&self.store, deletes, 4096, &mut |_| {}, &mut out)
+                .await?;
         self.deleted_chunks.borrow_mut().extend(out.chunks);
         Ok(changed)
     }
@@ -1007,6 +1006,7 @@ fn live_message_not_overwritten() {
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: false,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -1606,7 +1606,7 @@ fn edited_message_keeps_original_id() {
 
 /// An edited item with `n` revisions at `base`, `base + 1`, ... (bodies
 /// "rev 0", "rev 1", ...), the latest at the top level.
-fn many_revisions(base: u64, n: u64, latest: u64) -> proto::ChatItem {
+pub(crate) fn many_revisions(base: u64, n: u64, latest: u64) -> proto::ChatItem {
     let dir = incoming(NOW - 900, true);
     let mut ci = chat_item(
         C_BOB,
@@ -1747,7 +1747,7 @@ fn import_cutoff_still_uses_oldest_revision_time() {
 }
 
 /// A remote-deleted item (backup.proto field 14).
-fn remote_deleted(
+pub(crate) fn remote_deleted(
     ts: u64,
     dir: proto::chat_item::DirectionalDetails,
     author: u64,
@@ -1828,6 +1828,7 @@ fn stored_tombstone_wins_over_imported_content() {
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: true,
     };
     block_on(put_message(&vault.store, &tomb)).unwrap();
@@ -1888,6 +1889,7 @@ fn live_edited_with_media(vault: &TestVault, id_ts: u64, edit_ts: u64) -> Messag
             attachments: imported.attachments,
         }],
         edited_at: Some(edit_ts),
+        index_ts: vec![],
         deleted: false,
     };
     block_on(async {
@@ -2086,6 +2088,127 @@ fn dropped_revision_timestamps_are_indexed_up_to_the_cap() {
     assert!(editidx(&vault, &sid(BOB), base + many - 1).is_some());
 }
 
+/// The archive's revisions that are not kept are indexed and remembered in
+/// the record (`index_ts`), so no `editidx` entry outlives its message:
+/// not when it expires, not when an archive tombstone wipes it.
+#[test]
+fn every_index_entry_goes_with_its_imported_message() {
+    let base = NOW - 5000;
+    let item = || {
+        let mut ci = many_revisions(base, 15, NOW - 1000);
+        ci.expire_start_date = Some(NOW - 100);
+        ci.expires_in_ms = Some(5_100);
+        ci
+    };
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    f.push(item_frame(item()));
+    run(&vault, &f);
+    let id = format!("{}.{base}", sid(BOB));
+    let m = msg(&vault, &sid(BOB), &id).unwrap();
+    assert_eq!(m.revisions.len(), MAX_REVISIONS);
+    // 14 revision stamps besides the original's: 10 kept, 4 remembered.
+    assert_eq!(m.index_ts.len(), 4);
+    // 10 kept + edited_at + 4 remembered.
+    assert_eq!(ns_keys(&vault, "editidx").len(), 15);
+
+    // Expiry.
+    block_on(crate::expiry::sweep(&vault.store, NOW + 5000)).unwrap();
+    block_on(vault.store.flush()).unwrap();
+    assert!(msg(&vault, &sid(BOB), &id).is_none());
+    assert_eq!(ns_keys(&vault, "editidx"), Vec::<String>::new());
+
+    // An archive tombstone.
+    let vault = TestVault::new(Staged::default());
+    run(&vault, &f);
+    assert_eq!(ns_keys(&vault, "editidx").len(), 15);
+    let mut g = header();
+    g.push(item_frame(remote_deleted(
+        base,
+        incoming(base + 1, true),
+        R_BOB,
+    )));
+    run(&vault, &g);
+    assert!(msg(&vault, &sid(BOB), &id).unwrap().deleted);
+    assert_eq!(ns_keys(&vault, "editidx"), Vec::<String>::new());
+}
+
+/// Note to Self: our own data, deleted on our own devices. The live delete
+/// refuses it (as Desktop); the archive's tombstone wipes the stored copy.
+#[test]
+fn imported_tombstone_wipes_a_stored_note_to_self() {
+    use proto::send_status::{DeliveryStatus, Sent};
+    let vault = TestVault::new(Staged::default());
+    let ts = NOW - 3000;
+    let id = format!("{}.{ts}", sid(ME));
+    let note = Message {
+        id: id.clone(),
+        conv_id: sid(ME),
+        sender: sid(ME),
+        ts,
+        body: "note".into(),
+        outgoing: true,
+        status: MessageStatus::Read,
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![],
+        not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        deleted: false,
+    };
+    block_on(put_message(&vault.store, &note)).unwrap();
+    block_on(vault.store.put("msgidx", &id, &sid(ME))).unwrap();
+    block_on(vault.store.flush()).unwrap();
+    let mut f = header();
+    let mut ci = remote_deleted(ts, outgoing(DeliveryStatus::Sent(Sent::default())), R_SELF);
+    ci.chat_id = C_SELF;
+    f.push(item_frame(ci));
+    run(&vault, &f);
+    let m = msg(&vault, &sid(ME), &id).unwrap();
+    assert!(m.deleted && m.body.is_empty());
+}
+
+/// The tombstone's target chain (by edit timestamp: `msgidx`, `editidx`,
+/// the original's `msgidx` and record, its kept index) is prefetched with
+/// the batch: nothing goes to the relay while the gate is held.
+#[test]
+fn tombstone_target_chain_is_prefetched() {
+    let (ts, edit) = (NOW - 3000, NOW - 2500);
+    let first = TestVault::new(Staged::default());
+    let live = live_edited_with_media(&first, ts, edit);
+    // A kept index entry for its attachment, so the wipe reads it.
+    let aid = crate::kept::attachment_id(&live.id, 0);
+    block_on(async {
+        let rec = crate::kept::KeptRecord::V1 {
+            size: 3,
+            chunks: 1,
+            sha256: [0; 32],
+            content_type: "image/jpeg".into(),
+        };
+        first
+            .store
+            .put_encoded(crate::kept::NS_KEPT_INDEX, &aid, &rec.encode().unwrap())
+            .await
+            .unwrap();
+        first.store.flush().await.unwrap();
+    });
+    // A new session over the committed data: an empty cache.
+    let vault = TestVault::new(first.backend.reopen().with_cache());
+    let mut f = header();
+    f.push(item_frame(remote_deleted(
+        edit,
+        incoming(edit + 1, true),
+        R_BOB,
+    )));
+    run(&vault, &f);
+    assert!(msg(&vault, &sid(BOB), &live.id).unwrap().deleted);
+    assert_eq!(vault.backend.rpcs_under_gate.get(), 0);
+}
+
 #[test]
 fn stored_live_copy_gets_no_imported_edit_index() {
     let vault = TestVault::new(Staged::default());
@@ -2112,6 +2235,7 @@ fn stored_live_copy_gets_no_imported_edit_index() {
             attachments: vec![],
         }],
         edited_at: Some(latest + 100),
+        index_ts: vec![],
         deleted: false,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -2150,6 +2274,7 @@ fn edited_message_and_live_original_stay_one() {
             attachments: vec![],
         }],
         edited_at: Some(latest + 100),
+        index_ts: vec![],
         deleted: false,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -2377,6 +2502,7 @@ fn import_keeps_pending_timer_of_live_copy() {
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: false,
     };
     block_on(crate::expiry::track(&vault.store, &live)).unwrap();
@@ -2633,6 +2759,7 @@ fn live_copy_landing_mid_batch_wins_and_counts_once() {
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: false,
     };
     // Pauses are 1-based, one per frame before it is handled.
@@ -3062,7 +3189,6 @@ fn group_entries_share_one_digest() {
         peers: HashMap::new(),
         chats: HashMap::new(),
         staged: Vec::new(),
-        edit_extra: HashMap::new(),
         last_ts: HashMap::new(),
         touched: BTreeSet::new(),
     };
@@ -3201,6 +3327,7 @@ fn live_copy_keeps_its_media_entries() {
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: false,
     };
     let imported = {
@@ -3630,6 +3757,7 @@ fn live_copy_during_batch_keeps_status_and_one_copy() {
         not_kept: None,
         revisions: vec![],
         edited_at: None,
+        index_ts: vec![],
         deleted: false,
     };
     // Pauses: one per frame; frame 4 is the first message.
