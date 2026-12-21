@@ -357,16 +357,33 @@ impl JsClient {
     }
 
     /// Delete our message `msgId` for everyone (wiped locally at once and
-    /// committed, then sent); a tombstone whose delete failed is sent
-    /// again. Resolves like `sendReaction`; rejects with exactly one of
-    /// `ACTION_ERRORS` (`not own message`, `too old`, `note to self`, `bad
-    /// target`, ...).
+    /// committed, then sent; `retryAction` retries one that failed).
+    /// Resolves like `sendReaction`; rejects with exactly one of
+    /// `ACTION_ERRORS` (`not own message`, `too old`, `note to self`, `not
+    /// sent`, `bad target`, ...).
     #[wasm_bindgen(js_name = sendDelete)]
     pub fn send_delete(&self, msg_id: String) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
             let json = core
                 .send_delete(&msg_id)
+                .await
+                .map_err(|e| JsValue::from(js_sys::Error::new(action_error_text(&e))))?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// Send a failed action on `msgId` again ("Retry Send" of an edit that
+    /// gave up: the same edit; "Retry Delete for Everyone": a new delete
+    /// within 24 h). Resolves like `sendReaction`; rejects with exactly
+    /// one of `ACTION_ERRORS` (`nothing to retry` for anything without a
+    /// failed edit or delete).
+    #[wasm_bindgen(js_name = retryAction)]
+    pub fn retry_action(&self, msg_id: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let json = core
+                .retry_action(&msg_id)
                 .await
                 .map_err(|e| JsValue::from(js_sys::Error::new(action_error_text(&e))))?;
             Ok(JsValue::from_str(&json))

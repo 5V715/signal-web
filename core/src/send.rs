@@ -653,6 +653,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
 
         // The sealed-sender inputs before the ACI lock: the certificate

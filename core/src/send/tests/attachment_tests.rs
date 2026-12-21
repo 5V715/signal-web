@@ -350,7 +350,7 @@ fn stored_message_renders_like_received() {
         let bytes = crate::model::encode_message(&stored).unwrap();
         assert!(matches!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V7(_)
+            MessageRecord::V8(_)
         ));
         // What Bob received, converted by the receive path, is exactly
         // what we stored: the view (and opening) takes the same path.

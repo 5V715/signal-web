@@ -224,6 +224,20 @@ fn check_c3(state: &StoredGroupState) -> Result<(), CoreError> {
     }
 }
 
+/// C3 for our reactions, edits and deletes: the group has not ended and
+/// we are a full member. Announcement-only groups take them from every
+/// member (Desktop checks `announcementsOnly` only in `canReply`).
+pub(crate) fn check_c3_action(state: &StoredGroupState) -> Result<(), CoreError> {
+    if state.terminated {
+        return Err(perr("group ended"));
+    }
+    match state.our_status {
+        MembershipStatus::NotMember => Err(perr("not a member")),
+        MembershipStatus::Pending => Err(perr("pending")),
+        MembershipStatus::Member { .. } => Ok(()),
+    }
+}
+
 fn endorsements_ok(state: &StoredGroupState, now_secs: u64) -> bool {
     state
         .endorsements
@@ -614,9 +628,20 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// `BeforeSend` refresh (twice if the endorsements are short), C3
     /// again. The refreshed group and server time (seconds).
     async fn ready_group(&self, conv_id: &str, now_ms: u64) -> Result<(GroupInfo, u64), CoreError> {
+        self.ready_group_for(conv_id, now_ms, check_c3).await
+    }
+
+    /// [`Self::ready_group`] with the C3 check `c3` ([`check_c3`] for
+    /// messages, [`check_c3_action`] for reactions, edits and deletes).
+    async fn ready_group_for(
+        &self,
+        conv_id: &str,
+        now_ms: u64,
+        c3: fn(&StoredGroupState) -> Result<(), CoreError>,
+    ) -> Result<(GroupInfo, u64), CoreError> {
         // C3 before any network, on what we know.
         if let Some(s) = &self.load_group(conv_id).await?.state {
-            check_c3(s)?;
+            c3(s)?;
         }
         let groups = self.groups.clone().ok_or_else(state_unavailable)?;
         // BeforeSend, then once more if the endorsements are still short.
@@ -626,7 +651,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             refreshes += 1;
             let group = self.load_group(conv_id).await?;
             let state = group.state.as_ref().ok_or_else(state_unavailable)?;
-            check_c3(state)?;
+            c3(state)?;
             let now_secs = self
                 .server_time
                 .fresh_now_ms(now_ms)
@@ -788,6 +813,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             ranges: compose.ranges,
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
 
         let target = GroupTarget {
@@ -1073,7 +1099,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     ) -> Result<super::action::ActionSent, super::action::ActionFailure> {
         use super::action::{ActionFailure, ActionSent, Base};
         let conv_id = e.conv.as_str();
-        let (group, now_secs) = self.ready_group(conv_id, now_ms).await?;
+        let (group, now_secs) = self
+            .ready_group_for(conv_id, now_ms, check_c3_action)
+            .await?;
         let state = group.state.as_ref().ok_or_else(state_unavailable)?;
         let endorsements = state.endorsements.as_ref().ok_or_else(state_unavailable)?;
         let members = self.others(state);

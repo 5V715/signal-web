@@ -13,7 +13,9 @@
 //! ([`ActionSent::Cancelled`]); a delete always goes (it names a
 //! timestamp only). The sender certificate and access key are read before
 //! that lock, the group refresh under the group's send lock only, as for
-//! texts: no network call runs under the ACI lock but the send itself.
+//! texts. The delivery itself (encrypt, PUT, transcript) runs under the
+//! ACI lock, by the send paths' existing convention (the protocol stores
+//! allow one operation at a time); no other network call does.
 //!
 //! The wire shapes are Desktop's (`SendMessage.preload.ts`):
 //!
@@ -69,6 +71,18 @@ pub(crate) struct ActionFailure {
     pub(crate) delivered_any: bool,
 }
 
+/// The kind of `e` only (its text may name a host or a status).
+fn error_kind(e: &CoreError) -> &'static str {
+    match e {
+        CoreError::Network(_) => "Network",
+        CoreError::Protocol(_) => "Protocol",
+        CoreError::Storage(_) => "Storage",
+        CoreError::Decode(_) => "Decode",
+        CoreError::AuthFailed(_) => "AuthFailed",
+        _ => "Other",
+    }
+}
+
 impl std::fmt::Debug for ActionSent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -90,7 +104,7 @@ impl std::fmt::Debug for ActionSent {
 impl std::fmt::Debug for ActionFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ActionFailure")
-            .field("error", &self.error)
+            .field("error", &error_kind(&self.error))
             .field("not_delivered", &self.not_delivered.as_ref().map(Vec::len))
             .field("delivered_any", &self.delivered_any)
             .finish()
@@ -309,9 +323,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 if !m.outgoing || m.sender != self.our_name() {
                     return Ok(None);
                 }
-                // The version this edit made, and the one before it. A
-                // version that is no longer the newest lost its ranges
-                // (revisions keep body and attachments only).
+                // The version this edit made (its body and ranges, also
+                // when a later edit superseded it: Desktop's
+                // `getPropForTimestamp`), and the one before it.
                 let (body, ranges, prev) = if m.edited_at == Some(e.ts) {
                     let prev = m.revisions.last().map_or(m.ts, |r| r.ts);
                     (m.body.clone(), m.ranges.clone(), prev)
@@ -326,7 +340,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     let Some(prev) = i.checked_sub(1).map(|p| m.revisions[p].ts) else {
                         return Ok(None);
                     };
-                    (m.revisions[i].body.clone(), vec![], prev)
+                    (
+                        m.revisions[i].body.clone(),
+                        m.revisions[i].ranges.clone(),
+                        prev,
+                    )
                 };
                 let input = EditInput {
                     body: &body,

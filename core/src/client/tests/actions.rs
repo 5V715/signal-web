@@ -267,6 +267,7 @@ fn edit_refused_not_ours_too_old_or_too_many() {
             ts: T0 - 900 + i,
             body: format!("v{i}"),
             attachments: vec![],
+            ranges: vec![],
         })
         .collect();
     many.edited_at = Some(T0 - 800);
@@ -327,35 +328,10 @@ fn delete_own_message_wipes_locally_and_sends() {
     assert!(stored.deleted);
     assert!(stored.body.is_empty() && stored.attachments.is_empty());
     assert_eq!(stored.status, MessageStatus::Sent);
+    assert_eq!(stored.delete_failed, None);
     let ev = c.updated(&m.id);
     assert_eq!(ev.last().unwrap()["message"]["deleted"], true);
     assert!(c.queue().entries.is_empty());
-    // A failed message of ours can be deleted too (Desktop): its
-    // tombstone does not read as a failed delete.
-    let mut failed = c.ours(T0 - 100);
-    failed.status = MessageStatus::Failed;
-    c.put(&failed);
-    assert_eq!(
-        status(c.pool.run_until(c.client.send_delete(&failed.id))),
-        "sent"
-    );
-    let t = c.stored(&failed);
-    assert!(t.deleted);
-    assert_eq!(t.status, MessageStatus::Sent);
-    // A tombstone whose delete gave up ("Retry Delete for Everyone") is
-    // sent again, without a second local wipe; once it went, not again.
-    let mut gave_up = t.clone();
-    gave_up.status = MessageStatus::Failed;
-    c.put(&gave_up);
-    let sends = c.sends();
-    assert_eq!(
-        status(c.pool.run_until(c.client.send_delete(&gave_up.id))),
-        "sent"
-    );
-    assert_eq!(c.sends(), sends + 1);
-    assert_eq!(c.stored(&gave_up).status, MessageStatus::Sent);
-    let r = c.pool.run_until(c.client.send_delete(&gave_up.id));
-    assert!(is_err(&r, ERR_BAD_TARGET), "{r:?}");
     c.pool.run_until(c.client.lock());
 }
 
@@ -522,10 +498,12 @@ fn actions_given_up_after_a_day_fall_back_as_desktop() {
         (e.body.as_str(), e.status),
         ("changed", MessageStatus::Failed)
     );
-    // The delete stays done; its tombstone reads as a failed delete.
+    // The delete stays done; its tombstone carries the failed delete
+    // (apart from the send state), naming the version it targeted.
     let d = c.stored(&deleted);
     assert!(d.deleted);
-    assert_eq!(d.status, MessageStatus::Failed);
+    assert_eq!(d.delete_failed, Some(deleted.ts));
+    assert_eq!(d.status, MessageStatus::Sent);
     // The reaction that reached nobody is dropped: our last one shows.
     let t = c.stored(&theirs);
     assert_eq!(our_reaction(&t, &me).unwrap().emoji, HEART);
@@ -535,7 +513,7 @@ fn actions_given_up_after_a_day_fall_back_as_desktop() {
     }
     // Its retry is past the 24 h window now (Desktop's
     // `canRetrySendDeleteForEveryone` checks the age too).
-    let r = c.pool.run_until(c.client.send_delete(&deleted.id));
+    let r = c.pool.run_until(c.client.retry_action(&deleted.id));
     assert!(is_err(&r, ERR_TOO_OLD), "{r:?}");
     c.pool.run_until(c.client.lock());
 }
@@ -591,14 +569,16 @@ fn reset_wipes_the_queue() {
     let m = c.ours(T0 - 1000);
     status(c.pool.run_until(c.client.send_delete(&m.id)));
     assert_eq!(c.queue().entries.len(), 1);
-    let store = c.client.store().unwrap();
+    let key = kept_key(&c.client, crate::client::NS, "action-queue");
+    assert!(raw_has(&c.e, &key), "the queue is in the vault");
     c.pool
         .run_until(c.client.reset_data(RESET_CONFIRM))
         .unwrap();
-    let left =
-        c.pool
-            .run_until(store.get_with(crate::client::NS, "action-queue", ActionQueue::decode));
-    assert!(matches!(left, Ok(None) | Err(_)), "no queue left");
+    assert!(!raw_has(&c.e, &key), "the queue record left the vault");
+    assert!(
+        c.e.backend.inner.raw_entries().is_empty(),
+        "the vault is empty"
+    );
 }
 
 #[test]
@@ -631,8 +611,16 @@ fn group_actions_go_to_the_group() {
 
 #[test]
 fn action_errors_are_fixed_strings() {
-    for t in &ACTION_ERRORS[..12] {
-        assert_eq!(action_error_text(&CoreError::Protocol((*t).to_owned())), *t);
+    assert_eq!(
+        &ACTION_ERRORS[..ACTION_REFUSALS.len()],
+        &ACTION_REFUSALS[..]
+    );
+    assert_eq!(
+        &ACTION_ERRORS[ACTION_REFUSALS.len()..],
+        &["locked", "send failed"]
+    );
+    for t in ACTION_REFUSALS {
+        assert_eq!(action_error_text(&CoreError::Protocol(t.to_owned())), t);
     }
     let id = random_aci().service_id_string();
     for e in [
@@ -652,4 +640,467 @@ fn action_errors_are_fixed_strings() {
         action_error_text(&CoreError::Protocol("not linked".into())),
         "locked"
     );
+}
+
+// ------------------------------------------------------------ fix round 1
+
+impl Chat {
+    /// A group with us and `others` (stored state changed by `f`), and
+    /// its conversation.
+    fn group(
+        &mut self,
+        key: [u8; 32],
+        others: &[Aci],
+        f: impl FnOnce(&mut crate::model::StoredGroupState),
+    ) -> String {
+        let names: Vec<Option<&str>> = others.iter().map(|_| Some("M")).collect();
+        let gid = put_group_with(
+            &mut self.pool,
+            &self.client,
+            key,
+            self.phone.aci,
+            others,
+            &names,
+        );
+        let store = self.client.store().unwrap();
+        self.pool.run_until(async {
+            let mut g = crate::receive::get_group(&store, &gid)
+                .await
+                .unwrap()
+                .unwrap();
+            f(g.state.as_mut().unwrap());
+            crate::receive::put_group(&store, &g).await.unwrap();
+            store.flush().await.unwrap();
+        });
+        gid
+    }
+
+    fn put_group_msg(&mut self, m: &Message) {
+        put_msg(&mut self.pool, &self.client, m, ConversationKind::Group);
+    }
+}
+
+#[test]
+fn delete_of_an_edited_message_targets_its_newest_version() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    status(c.pool.run_until(c.client.send_edit(&m.id, "changed", &[])));
+    let edited_at = c.stored(&m).edited_at.unwrap();
+    let r = c.pool.run_until(c.client.send_delete(&m.id));
+    assert_eq!(status(r), "queued");
+    // Desktop: `targetSentTimestamp` = `getMessageSentTimestamp`, the
+    // newest edit; our own receive path found it by that timestamp
+    // (`editidx`) and wiped it.
+    assert!(c.stored(&m).deleted);
+    let q = c.queue();
+    let del = q
+        .entries
+        .iter()
+        .find(|e| matches!(e.kind, ActionKind::Delete { .. }))
+        .unwrap();
+    assert!(
+        matches!(&del.kind, ActionKind::Delete { target_ts, .. } if *target_ts == edited_at),
+        "{del:?}"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_failed_delete_retries_with_the_timestamp_it_named() {
+    let mut c = offline();
+    let mut t = c.ours(T0 - 1000);
+    t.deleted = true;
+    t.body.clear();
+    t.delete_failed = Some(T0 - 500);
+    c.put(&t);
+    let r = c.pool.run_until(c.client.retry_action(&t.id));
+    assert_eq!(status(r), "queued");
+    let q = c.queue();
+    assert_eq!(q.entries.len(), 1);
+    assert!(
+        matches!(&q.entries[0].kind, ActionKind::Delete { target_ts, .. } if *target_ts == T0 - 500)
+    );
+    assert!(q.entries[0].ts >= T0, "a new delete timestamp");
+    let s = c.stored(&t);
+    assert!(s.deleted && s.delete_failed.is_none(), "in flight again");
+    // Not twice.
+    let r = c.pool.run_until(c.client.retry_action(&t.id));
+    assert!(is_err(&r, ERR_NOTHING_TO_RETRY), "{r:?}");
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn retry_action_requeues_a_failed_edit_with_its_own_timestamp() {
+    let mut c = offline();
+    // Old and edited ten times: a retry is no new edit (Desktop's
+    // `retryMessageSend` checks neither window nor count).
+    let mut m = c.ours(T0 - 3 * DAY);
+    m.revisions = (0..10)
+        .map(|i| Revision {
+            ts: T0 - 3 * DAY + i,
+            body: format!("v{i}"),
+            attachments: vec![],
+            ranges: vec![],
+        })
+        .collect();
+    m.revisions[0].ts = m.ts;
+    m.edited_at = Some(T0 - 2 * DAY);
+    m.status = MessageStatus::Failed;
+    c.put(&m);
+    let r = c.pool.run_until(c.client.retry_action(&m.id));
+    assert_eq!(status(r), "queued");
+    let q = c.queue();
+    assert_eq!(q.entries.len(), 1);
+    assert_eq!(q.entries[0].ts, T0 - 2 * DAY, "the edit's own timestamp");
+    assert!(matches!(&q.entries[0].kind, ActionKind::Edit { target } if *target == m.id));
+    let s = c.stored(&m);
+    assert_eq!(s.status, MessageStatus::Sent);
+    assert_eq!(
+        (s.body.as_str(), s.revisions.len()),
+        ("my words", 10),
+        "not edited again"
+    );
+    // Nothing else is retried here: a sent message, a reaction (none in
+    // Desktop), someone else's message, a tombstone that did not fail, a
+    // never-sent message (its own resend path), a forged id.
+    let sent = c.ours(T0 - 100);
+    let theirs = c.theirs(T0 - 90);
+    let mut gone = c.ours(T0 - 80);
+    gone.deleted = true;
+    gone.body.clear();
+    c.put(&gone);
+    let mut unsent = c.ours(T0 - 70);
+    unsent.status = MessageStatus::Failed;
+    c.put(&unsent);
+    for id in [
+        &sent.id,
+        &theirs.id,
+        &gone.id,
+        &unsent.id,
+        &m.id,
+        &"x".to_owned(),
+    ] {
+        let r = c.pool.run_until(c.client.retry_action(id));
+        assert!(is_err(&r, ERR_NOTHING_TO_RETRY), "{r:?}");
+    }
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn deleting_a_message_nobody_got_is_refused() {
+    let mut c = offline();
+    let me = c.me();
+    let mut lost = c.ours(T0 - 100);
+    lost.status = MessageStatus::Failed;
+    c.put(&lost);
+    let (x, y) = (random_aci(), random_aci());
+    let gid = c.group([0x51; 32], &[x, y], |_| {});
+    let mut nobody = msg(&gid, &me, T0 - 90, "g1", true);
+    nobody.status = MessageStatus::Failed;
+    nobody.not_delivered = vec![x, y];
+    c.put_group_msg(&nobody);
+    let mut some = msg(&gid, &me, T0 - 80, "g2", true);
+    some.status = MessageStatus::Failed;
+    some.not_delivered = vec![y];
+    c.put_group_msg(&some);
+    let mut partial = msg(&gid, &me, T0 - 70, "g3", true);
+    partial.not_delivered = vec![x];
+    c.put_group_msg(&partial);
+    for m in [&lost, &nobody] {
+        let before = c.stored(m);
+        let r = c.pool.run_until(c.client.send_delete(&m.id));
+        assert!(is_err(&r, ERR_NOT_SENT), "{r:?}");
+        let r = c
+            .pool
+            .run_until(c.client.send_reaction(&m.id, THUMBS, false));
+        assert!(is_err(&r, ERR_BAD_TARGET), "{r:?}");
+        assert_eq!(c.stored(m), before);
+    }
+    // Somebody got these: a delete, a reaction and an edit all go.
+    for m in [&some, &partial] {
+        status(
+            c.pool
+                .run_until(c.client.send_reaction(&m.id, THUMBS, false)),
+        );
+        status(c.pool.run_until(c.client.send_edit(&m.id, "fixed", &[])));
+        status(c.pool.run_until(c.client.send_delete(&m.id)));
+        assert!(c.stored(m).deleted);
+    }
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn announcement_only_groups_take_actions_of_non_admins() {
+    use crate::groups::state::MembershipStatus;
+    let mut c = offline();
+    let me = c.me();
+    let x = random_aci();
+    let gid = c.group([0x52; 32], &[x], |s| {
+        s.announcements_only = true;
+        s.our_status = MembershipStatus::Member { admin: false };
+    });
+    let theirs = msg(&gid, &x.service_id_string(), T0 - 100, "news", false);
+    c.put_group_msg(&theirs);
+    let mine = msg(&gid, &me, T0 - 90, "old post", true);
+    c.put_group_msg(&mine);
+    status(
+        c.pool
+            .run_until(c.client.send_reaction(&theirs.id, THUMBS, false)),
+    );
+    status(
+        c.pool
+            .run_until(c.client.send_edit(&mine.id, "new post", &[])),
+    );
+    status(c.pool.run_until(c.client.send_delete(&mine.id)));
+    assert_eq!(c.queue().entries.len(), 3);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn ended_left_or_pending_groups_refuse_up_front() {
+    use crate::groups::state::MembershipStatus;
+    let mut c = offline();
+    let me = c.me();
+    let x = random_aci();
+    type Change = fn(&mut crate::model::StoredGroupState);
+    let cases: [(u8, &str, Change); 3] = [
+        (0x61, ERR_GROUP_ENDED, |s| s.terminated = true),
+        (0x62, ERR_NOT_MEMBER, |s| {
+            s.our_status = MembershipStatus::NotMember
+        }),
+        (0x63, ERR_PENDING, |s| {
+            s.our_status = MembershipStatus::Pending
+        }),
+    ];
+    for (k, want, f) in cases {
+        let gid = c.group([k; 32], &[x], f);
+        let theirs = msg(&gid, &x.service_id_string(), T0 - 100, "hi", false);
+        c.put_group_msg(&theirs);
+        let mine = msg(&gid, &me, T0 - 90, "mine", true);
+        c.put_group_msg(&mine);
+        let before = (c.stored(&theirs), c.stored(&mine));
+        for r in [
+            c.pool
+                .run_until(c.client.send_reaction(&theirs.id, THUMBS, false)),
+            c.pool.run_until(c.client.send_edit(&mine.id, "x", &[])),
+            c.pool.run_until(c.client.send_delete(&mine.id)),
+        ] {
+            assert!(is_err(&r, want), "{want}: {r:?}");
+        }
+        assert_eq!((c.stored(&theirs), c.stored(&mine)), before);
+    }
+    assert!(c.queue().entries.is_empty());
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_storage_error_after_the_local_apply_leaves_nothing_half_done() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    // The queue record's write fails.
+    *c.e.backend.fail_put.borrow_mut() =
+        Some(kept_key(&c.client, crate::client::NS, "action-queue"));
+    let r = c.pool.run_until(c.client.send_delete(&m.id));
+    assert!(r.is_err(), "{r:?}");
+    // Whatever commits next must not make a wipe durable without its send.
+    c.pool
+        .run_until(c.client.set_theme(crate::model::ThemeMode::Light))
+        .unwrap();
+    let s = c.stored(&m);
+    let queued = c.queue().entries.len();
+    assert!(
+        (!s.deleted && queued == 0) || (s.deleted && queued == 1),
+        "deleted {} with {queued} queued",
+        s.deleted
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn an_unreadable_queue_is_never_overwritten() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        store
+            .put_encoded(crate::client::NS, "action-queue", &[1, 0xff, 0xff])
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    let key = kept_key(&c.client, crate::client::NS, "action-queue");
+    let raw = |c: &Chat| {
+        c.e.backend
+            .inner
+            .raw_entries()
+            .into_iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+    };
+    let before = raw(&c);
+    let r = c.pool.run_until(c.client.send_delete(&m.id));
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(action_error_text(r.as_ref().unwrap_err()), "send failed");
+    assert!(!c.stored(&m).deleted, "nothing applied");
+    c.connect();
+    assert_eq!(raw(&c), before, "the record is left as it was");
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_failing_entry_backs_off_and_blocks_its_conversation_only() {
+    let mut c = connected();
+    let me = c.me();
+    // The client's test server has no group endpoints: every group send
+    // fails at its refresh.
+    let gid = c.group([0x71; 32], &[random_aci()], |_| {});
+    let g = msg(&gid, &me, T0 - 100, "group words", true);
+    c.put_group_msg(&g);
+    status(c.pool.run_until(c.client.send_edit(&g.id, "one", &[])));
+    c.pool.run_until_stalled();
+    let first = c.queue().entries[0].clone();
+    assert_eq!(first.attempts, 1);
+    assert_eq!(
+        first.due_ms,
+        c.e.clock.now_ms() + 190,
+        "Desktop's second backoff"
+    );
+    // A second action in that group waits behind it, untried; one to Bob
+    // goes at once.
+    status(c.pool.run_until(c.client.send_delete(&g.id)));
+    let b = c.theirs(T0 - 50);
+    assert_eq!(
+        status(
+            c.pool
+                .run_until(c.client.send_reaction(&b.id, THUMBS, false))
+        ),
+        "sent"
+    );
+    let q = c.queue();
+    assert_eq!(q.entries.len(), 2);
+    assert_eq!(q.entries[1].attempts, 0, "blocked behind the first");
+    // The worker's timer fires when it is due: the second failure backs
+    // off longer.
+    c.e.clock.advance(190);
+    c.pool.run_until_stalled();
+    let q = c.queue();
+    assert_eq!(q.entries[0].attempts, 2);
+    assert_eq!(q.entries[0].due_ms, c.e.clock.now_ms() + 361);
+    assert_eq!(q.entries[1].attempts, 0);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn given_up_reactions_fall_back_through_the_chain() {
+    let mut c = offline();
+    let me = c.me();
+    let mut t = c.theirs(T0 - 800);
+    t.reactions = vec![Reaction {
+        reactor: me.clone(),
+        emoji: HEART.into(),
+        sent_ts: T0 - 700,
+    }];
+    c.put(&t);
+    status(
+        c.pool
+            .run_until(c.client.send_reaction(&t.id, THUMBS, false)),
+    );
+    status(
+        c.pool
+            .run_until(c.client.send_reaction(&t.id, "\u{1F602}", false)),
+    );
+    c.e.clock.advance(DAY);
+    c.connect();
+    assert!(c.queue().entries.is_empty());
+    let r = our_reaction(&c.stored(&t), &me).unwrap();
+    assert_eq!(
+        (r.emoji.as_str(), r.sent_ts),
+        (HEART, T0 - 700),
+        "back to the last sent one"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_group_reaction_that_reached_somebody_stays_on_give_up() {
+    let mut c = offline();
+    let me = c.me();
+    let x = random_aci();
+    let gid = c.group([0x72; 32], &[x], |_| {});
+    let mut t = msg(&gid, &x.service_id_string(), T0 - 100, "hi", false);
+    t.reactions = vec![Reaction {
+        reactor: me.clone(),
+        emoji: THUMBS.into(),
+        sent_ts: T0 - 50,
+    }];
+    c.put_group_msg(&t);
+    let store = c.client.store().unwrap();
+    let q = ActionQueue {
+        entries: vec![ActionEntry {
+            conv: gid.clone(),
+            ts: T0 - 50,
+            kind: ActionKind::Reaction {
+                target: t.id.clone(),
+                target_ts: t.ts,
+                emoji: THUMBS.into(),
+                remove: false,
+                prev: None,
+            },
+            created_ms: T0 - DAY,
+            attempts: 3,
+            due_ms: 0,
+            pending: Some(vec![[9; 16]]),
+            reached: true,
+        }],
+    };
+    c.pool.run_until(async {
+        store
+            .put_encoded(crate::client::NS, "action-queue", &q.encode().unwrap())
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    c.connect();
+    assert!(c.queue().entries.is_empty(), "given up");
+    assert_eq!(
+        our_reaction(&c.stored(&t), &me).unwrap().emoji,
+        THUMBS,
+        "kept"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn group_edits_keep_each_versions_mentions() {
+    let mut c = connected();
+    let me = c.me();
+    let x = random_aci();
+    let gid = c.group([0x73; 32], &[x], |_| {});
+    let g = msg(&gid, &me, T0 - 100, "plain", true);
+    c.put_group_msg(&g);
+    let list = super::compose::members(&mut c.pool, &c.client, &gid);
+    let handle = list[0].0.clone();
+    // Edit A with a mention, then B without: both wait (no group server).
+    status(c.pool.run_until(c.client.send_edit(
+        &g.id,
+        "hi \u{FFFC}",
+        &[super::compose::mention(3, &handle)],
+    )));
+    status(c.pool.run_until(c.client.send_edit(&g.id, "bye", &[])));
+    let s = c.stored(&g);
+    assert_eq!(s.body, "bye");
+    assert_eq!(
+        s.revisions[1].ranges,
+        vec![crate::model::BodyRange::Mention {
+            start: 3,
+            length: 1,
+            aci: x.service_id_string()
+        }],
+        "A's mention stays with A's version"
+    );
+    // The queue names no member.
+    let q = c.queue();
+    assert_eq!(q.entries.len(), 2);
+    assert!(q.entries.iter().all(|e| e.pending.is_none()));
+    c.pool.run_until(c.client.lock());
 }

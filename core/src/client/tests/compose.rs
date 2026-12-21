@@ -38,6 +38,7 @@ pub(super) fn msg(conv: &str, sender: &str, ts: u64, body: &str, outgoing: bool)
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     }
 }
 
@@ -190,6 +191,7 @@ fn reply_builds_quote_as_desktop() {
         ts: T0 - 1000,
         body: "old text".into(),
         attachments: vec![],
+        ranges: vec![],
     }];
     orig.ranges = vec![
         BodyRange::Mention {

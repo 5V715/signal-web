@@ -2257,6 +2257,7 @@ pub(super) fn original(conv: &str, sender: &str, ts: u64) -> crate::model::Messa
         ],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     }
 }
 

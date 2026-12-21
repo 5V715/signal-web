@@ -1026,6 +1026,7 @@ fn live_message_not_overwritten() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
     block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
@@ -1851,6 +1852,7 @@ fn stored_tombstone_wins_over_imported_content() {
         ranges: vec![],
         reactions: vec![],
         deleted: true,
+        delete_failed: None,
     };
     block_on(put_message(&vault.store, &tomb)).unwrap();
     block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
@@ -1908,6 +1910,7 @@ fn live_edited_with_media(vault: &TestVault, id_ts: u64, edit_ts: u64) -> Messag
             ts: id_ts,
             body: "live v1".into(),
             attachments: imported.attachments,
+            ranges: vec![],
         }],
         edited_at: Some(edit_ts),
         index_ts: vec![],
@@ -1915,6 +1918,7 @@ fn live_edited_with_media(vault: &TestVault, id_ts: u64, edit_ts: u64) -> Messag
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     block_on(async {
         let s = &vault.store;
@@ -2282,6 +2286,7 @@ fn imported_tombstone_wipes_a_stored_note_to_self() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     block_on(put_message(&vault.store, &note)).unwrap();
     block_on(vault.store.put("msgidx", &id, &sid(ME))).unwrap();
@@ -2356,6 +2361,7 @@ fn stored_live_copy_gets_no_imported_edit_index() {
             ts: orig,
             body: "live v1".into(),
             attachments: vec![],
+            ranges: vec![],
         }],
         edited_at: Some(latest + 100),
         index_ts: vec![],
@@ -2363,6 +2369,7 @@ fn stored_live_copy_gets_no_imported_edit_index() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
     block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
@@ -2398,6 +2405,7 @@ fn edited_message_and_live_original_stay_one() {
             ts: orig,
             body: "live v1".into(),
             attachments: vec![],
+            ranges: vec![],
         }],
         edited_at: Some(latest + 100),
         index_ts: vec![],
@@ -2405,6 +2413,7 @@ fn edited_message_and_live_original_stay_one() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
     block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
@@ -2636,6 +2645,7 @@ fn import_keeps_pending_timer_of_live_copy() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     block_on(crate::expiry::track(&vault.store, &live)).unwrap();
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -2896,6 +2906,7 @@ fn live_copy_landing_mid_batch_wins_and_counts_once() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     // Pauses are 1-based, one per frame before it is handled.
     *vault.live_at.borrow_mut() = Some(((first + 2 + 1) as u64, live.clone()));
@@ -3468,6 +3479,7 @@ fn live_copy_keeps_its_media_entries() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     let imported = {
         let probe = TestVault::new(Staged::default());
@@ -3901,6 +3913,7 @@ fn live_copy_during_batch_keeps_status_and_one_copy() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     // Pauses: one per frame; frame 4 is the first message.
     *vault.live_at.borrow_mut() = Some((4 + 205 + 1, live.clone()));
@@ -4148,6 +4161,7 @@ fn stored_bob(vault: &TestVault, ts: u64, body: &str) -> Message {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     block_on(async {
         vault.store.put("msgidx", &m.id, &m.conv_id).await.unwrap();

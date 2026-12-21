@@ -1644,6 +1644,7 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
     crate::receive::put_message(&store, &m).await.unwrap();
@@ -4319,6 +4320,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -4488,6 +4490,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         })
         .collect();
     msgs.push(Message {
@@ -4511,6 +4514,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     });
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -5671,6 +5675,7 @@ fn import_reports_wiped_and_refreshed_messages_to_the_screen() {
                 ranges: vec![],
                 reactions: vec![],
                 deleted: false,
+                delete_failed: None,
             };
             store.put("msgidx", id, &bob).await.unwrap();
             crate::receive::put_message(&store, &m).await.unwrap();
@@ -7628,6 +7633,7 @@ fn messages_show_not_delivered_names_never_ids() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     pool.run_until(async {
         let mut c = crate::model::ContactNames::default();
@@ -7699,6 +7705,7 @@ fn group_page_carries_sender_names() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     pool.run_until(async {
         for (id, name) in [(&ann, "Ann"), (&bea, "Bea")] {
@@ -8068,6 +8075,7 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     pool.run_until(async {
         store.put("msgidx", &m.id, &conv).await.unwrap();
@@ -9205,6 +9213,7 @@ fn remove_refuses_sent_incoming_and_missing() {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
         store
             .put(crate::receive::NS_MSGIDX, &incoming, &me)
@@ -9339,6 +9348,7 @@ fn failed_group_message(pool: &mut LocalPool, client: &C, me: &str) -> String {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     };
     pool.run_until(async {
         crate::receive::put_conversation(&store, &group_conv(&conv))
@@ -9779,6 +9789,7 @@ fn old_vault_groups_are_indexed_at_unlock_and_private_replies_resolve() {
                 ranges: vec![],
                 reactions: vec![],
                 deleted: false,
+                delete_failed: None,
             };
             store.put("msgidx", &orig.id, &group_conv).await.unwrap();
             crate::receive::put_message(&store, &orig).await.unwrap();
@@ -9885,6 +9896,7 @@ fn a_page_of_replies_resolves_quotes_without_a_read_per_reply() {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
         for n in 0..50u64 {
             // The original (every fifth one deleted, one edited and quoted
@@ -9896,6 +9908,7 @@ fn a_page_of_replies_resolves_quotes_without_a_read_per_reply() {
                     ts,
                     body: "old".into(),
                     attachments: vec![],
+                    ranges: vec![],
                 }];
                 orig.edited_at = Some(ts + 1_000_000);
                 crate::receive::put_edit_index(&store, &orig).await.unwrap();

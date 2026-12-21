@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V7`: the `V6` payload unchanged, then `reactions` (the reactions to the message, one per reactor, in arrival order: each the reactor's ACI as a canonical service id string (parsed and compared with its canonical form on write and read), the emoji (1..=[`MAX_EMOJI_BYTES`] bytes; not checked against Desktop's table) and the reaction's sent ts; list position is the arrival order; at most [`MAX_REACTIONS`], one reaction per reactor). Invariants, an error on write and read, on top of `V6`'s: reactions within these bounds; a deleted record has no reactions. Strict: no tail (not even an empty list), or bytes after it, is an error | `V6` (no reactions): the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order, `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V8`: the `V7` payload unchanged, then each revision's body ranges (one list per revision, in order, each within the [`MAX_RANGES`] bounds; they belong to that version, as Desktop's `editHistory[].bodyRanges`) and `delete_failed` (`Option<u64>`: our delete for everyone of this tombstone gave up, naming that timestamp; only on our own tombstones). Invariants on top of `V7`'s: one list per revision, within bounds; `delete_failed` only when deleted and outgoing | `V7` (no revision ranges, no failed delete): the `V6` payload unchanged, then `reactions` (the reactions to the message, one per reactor, in arrival order: each the reactor's ACI as a canonical service id string (parsed and compared with its canonical form on write and read), the emoji (1..=[`MAX_EMOJI_BYTES`] bytes; not checked against Desktop's table) and the reaction's sent ts; list position is the arrival order; at most [`MAX_REACTIONS`], one reaction per reactor). Invariants, an error on write and read, on top of `V6`'s: reactions within these bounds; a deleted record has no reactions. Strict: no tail (not even an empty list), or bytes after it, is an error; `V6` (no reactions): the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order, `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
@@ -211,6 +211,11 @@ pub struct Revision {
     /// Edits keep the original's attachments (signal-facts 3.6), so this is
     /// the attachment list at the time of this version.
     pub attachments: Vec<AttachmentRef>,
+    /// The body ranges of this version (Desktop keeps them per version:
+    /// `editHistory[].bodyRanges`); empty for records older than `V8`.
+    /// Not part of the `V5` layout: the `V8` record appends them.
+    #[serde(skip)]
+    pub ranges: Vec<BodyRange>,
 }
 
 impl fmt::Debug for Revision {
@@ -222,6 +227,7 @@ impl fmt::Debug for Revision {
                 "attachments",
                 &format_args!("<{} redacted>", self.attachments.len()),
             )
+            .field("ranges", &self.ranges.len())
             .finish()
     }
 }
@@ -622,6 +628,7 @@ impl fmt::Debug for Message {
             .field("quote", &self.quote)
             .field("ranges", &self.ranges)
             .field("reactions", &self.reactions)
+            .field("delete_failed", &self.delete_failed.is_some())
             .finish()
     }
 }
@@ -749,6 +756,13 @@ pub struct Message {
     /// empty for records older than `V7`. A tombstone has none.
     #[serde(skip)]
     pub reactions: Vec<Reaction>,
+    /// Our delete for everyone of this message failed for good (Desktop's
+    /// `deletedForEveryoneFailed`): the sent timestamp it named (the
+    /// version it targeted), so "Retry Delete for Everyone" names it again.
+    /// Kept apart from [`Self::status`] (receipts never touch it). Only on
+    /// our own tombstones; `None` for records older than `V8`.
+    #[serde(skip)]
+    pub delete_failed: Option<u64>,
 }
 
 /// What the UI sees of an attachment: preview metadata, no key, digest or
@@ -1542,6 +1556,7 @@ pub enum MessageRecord {
     V5(Message),
     V6(Message),
     V7(Message),
+    V8(Message),
 }
 
 /// A decoded [`Conversation`] record (`conv` namespace); `V1` and M1
@@ -1567,6 +1582,8 @@ const V5: u8 = 5;
 const V6: u8 = 6;
 /// Version tag of `V7` records (postcard discriminant 7).
 const V7: u8 = 7;
+/// Version tag of `V8` records (postcard discriminant 8).
+const V8: u8 = 8;
 /// First bytes reserved for version tags. M1 records start with their id's
 /// length varint, which is >= 36.
 const VERSION_TAGS: std::ops::RangeInclusive<u8> = 1..=31;
@@ -2298,6 +2315,7 @@ mod v1 {
                 ranges: vec![],
                 reactions: vec![],
                 deleted: false,
+                delete_failed: None,
             }
         }
     }
@@ -2422,7 +2440,19 @@ fn v7_invariants_hold(m: &Message) -> bool {
         && (!m.deleted || m.reactions.is_empty())
 }
 
-/// `MessageRecord::V7(m)` as stored bytes (postcard): the `V2` payload,
+/// The `V8` invariants: `V7`'s, each revision's ranges within their bounds,
+/// and a failed delete only on our own tombstone.
+fn v8_invariants_hold(m: &Message) -> bool {
+    v7_invariants_hold(m)
+        && m.revisions.iter().all(|r| ranges_in_bounds(&r.ranges))
+        && (m.delete_failed.is_none() || (m.deleted && m.outgoing))
+}
+
+/// `MessageRecord::V8(m)` as stored bytes (postcard): the `V7` payload
+/// (below), then each revision's body ranges (one list per revision, in
+/// order) and `delete_failed` (`Option<u64>`).
+///
+/// The `V7` payload: the `V2` payload,
 /// then `not_delivered` as 16-byte ACIs, then `not_kept`, then the
 /// revisions, `edited_at`, `deleted` and `index_ts` (the `V5` tuple), then
 /// the quote (`Option`), the body ranges (the `V6` tuple) and the reactions.
@@ -2434,9 +2464,14 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
             "message record: too many entries".into(),
         ));
     }
-    if !v7_invariants_hold(m) {
+    if !v8_invariants_hold(m) {
         return Err(CoreError::Storage("message record: inconsistent".into()));
     }
+    let revision_ranges: Vec<Vec<persist::RangeV6<'_>>> = m
+        .revisions
+        .iter()
+        .map(|r| r.ranges.iter().map(Into::into).collect())
+        .collect();
     let revisions: Vec<persist::RevisionV5<'_>> = m.revisions.iter().map(Into::into).collect();
     let quote: Option<persist::QuoteV6<'_>> = m.quote.as_ref().map(Into::into);
     let ranges: Vec<persist::RangeV6<'_>> = m.ranges.iter().map(Into::into).collect();
@@ -2448,7 +2483,7 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         .collect();
     encode_tagged(
         "message",
-        V7,
+        V8,
         &(
             persist::MessageV2::from(m),
             not_delivered,
@@ -2460,6 +2495,8 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
             quote,
             ranges,
             reactions,
+            revision_ranges,
+            m.delete_failed,
         ),
     )
 }
@@ -2470,7 +2507,8 @@ pub fn encode_conversation(c: &Conversation) -> Result<Zeroizing<Vec<u8>>, CoreE
 }
 
 impl MessageRecord {
-    /// Decode a stored message record (`V7`; `V6` with no reactions; `V5`
+    /// Decode a stored message record (`V8`; `V7` with no revision ranges
+    /// and no failed delete; `V6` with no reactions; `V5`
     /// with no quote and no ranges; `V4` with no revisions, not
     /// edited and not deleted; `V3` with `not_kept` false;
     /// `V2` with no `not_delivered` either; `V1` and M1 converted, as
@@ -2478,6 +2516,40 @@ impl MessageRecord {
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
         const WHAT: &str = "message";
         match record_layout(bytes) {
+            Layout::Version(V8) => {
+                type V8Payload = (
+                    Message,
+                    V5Tail,
+                    Option<Quote>,
+                    Vec<BodyRange>,
+                    Vec<Reaction>,
+                    Vec<Vec<BodyRange>>,
+                    Option<u64>,
+                );
+                let (mut m, v5, quote, ranges, reactions, revision_ranges, delete_failed) =
+                    exact::<V8Payload>(WHAT, &bytes[1..])?;
+                // Bounds before anything is built from the lists.
+                if !ranges_in_bounds(&ranges)
+                    || !quote.as_ref().is_none_or(quote_in_bounds)
+                    || !reactions_in_bounds(&reactions)
+                    || revision_ranges.len() != v5.revisions.len()
+                    || !revision_ranges.iter().all(|r| ranges_in_bounds(r))
+                {
+                    return Err(record_err(WHAT, "too many entries"));
+                }
+                v5.apply(&mut m)?;
+                for (r, rr) in m.revisions.iter_mut().zip(revision_ranges) {
+                    r.ranges = rr;
+                }
+                m.quote = quote;
+                m.ranges = ranges;
+                m.reactions = reactions;
+                m.delete_failed = delete_failed;
+                if !v8_invariants_hold(&m) {
+                    return Err(record_err(WHAT, "inconsistent"));
+                }
+                Ok(Self::V8(m))
+            }
             Layout::Version(V7) => {
                 let (mut m, v5, quote, ranges, reactions) = exact::<(
                     Message,
@@ -2571,6 +2643,7 @@ impl MessageRecord {
                     ranges: vec![],
                     reactions: vec![],
                     deleted: false,
+                    delete_failed: None,
                 })
             }),
         }
@@ -2585,7 +2658,8 @@ impl MessageRecord {
             | Self::V4(m)
             | Self::V5(m)
             | Self::V6(m)
-            | Self::V7(m) => m,
+            | Self::V7(m)
+            | Self::V8(m) => m,
         }
     }
 }
@@ -3516,6 +3590,42 @@ pub struct HistoryStatus {
 
 #[cfg(test)]
 mod tests {
+    /// The `V7` writer (before `V8`): the record as it was written then,
+    /// with the same checks. The tests of the older layouts build on it.
+    fn encode_v7(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if !v7_invariants_hold(m)
+            || m.not_delivered.len() > MAX_LIST_ENTRIES
+            || !revisions_in_bounds(&m.revisions)
+        {
+            return Err(CoreError::Storage("message record: inconsistent".into()));
+        }
+        let revisions: Vec<persist::RevisionV5<'_>> = m.revisions.iter().map(Into::into).collect();
+        let quote: Option<persist::QuoteV6<'_>> = m.quote.as_ref().map(Into::into);
+        let ranges: Vec<persist::RangeV6<'_>> = m.ranges.iter().map(Into::into).collect();
+        let reactions: Vec<persist::ReactionV7<'_>> = m.reactions.iter().map(Into::into).collect();
+        let not_delivered: Vec<[u8; 16]> = m
+            .not_delivered
+            .iter()
+            .map(|a| uuid::Uuid::from(*a).into_bytes())
+            .collect();
+        encode_tagged(
+            "message",
+            V7,
+            &(
+                persist::MessageV2::from(m),
+                not_delivered,
+                NotKept::to_byte(m.not_kept),
+                revisions,
+                m.edited_at,
+                m.deleted,
+                &m.index_ts,
+                quote,
+                ranges,
+                reactions,
+            ),
+        )
+    }
+
     use super::*;
     use base64::Engine as _;
     use serde_json::{Value, json};
@@ -3573,6 +3683,7 @@ mod tests {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         }
     }
 
@@ -3677,6 +3788,7 @@ mod tests {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
         let mut v = MessageView::from(&m);
         assert_eq!(v.sender_name, None);
@@ -3723,6 +3835,7 @@ mod tests {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
         let mut v = MessageView::from(&m);
         assert_eq!(v.not_delivered, 2);
@@ -3770,6 +3883,7 @@ mod tests {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
         assert_eq!(
             j(&Event::MessageAdded {
@@ -4018,7 +4132,7 @@ mod tests {
         );
         assert_eq!(decode_message(&bytes).unwrap(), m);
         // Rewriting it gives a V7 record with the same content.
-        let again = encode_message(&m).unwrap();
+        let again = encode_v7(&m).unwrap();
         assert_eq!(again[0], 7);
         assert_eq!(decode_message(&again).unwrap(), m);
         // Corrupt V1 records still fail.
@@ -4071,7 +4185,7 @@ mod tests {
         let mut m = message(vec![attachment(6), plain]);
         m.expires_in_ms = Some(86_400_000);
         m.expires_at = Some(1_700_086_400_000);
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(bytes[0], 7, "V7 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
@@ -4079,10 +4193,10 @@ mod tests {
         );
         // Timer started or not, both directions.
         m.expires_at = None;
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(decode_message(&bytes).unwrap(), m);
         m.expires_in_ms = None;
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(decode_message(&bytes).unwrap(), m);
         let mut cut = bytes.to_vec();
         cut.pop();
@@ -4161,13 +4275,13 @@ mod tests {
         assert!(decode_message(&trailing).is_err());
         // Rewriting a V2 record gives V7 with an empty list.
         let old = decode_message(&v2).unwrap();
-        let again = encode_message(&old).unwrap();
+        let again = encode_v7(&old).unwrap();
         assert_eq!(again[0], 7);
         assert!(decode_message(&again).unwrap().not_delivered.is_empty());
 
         // Bounded: at most MAX_LIST_ENTRIES, written or read.
         m.not_delivered = vec![a; MAX_LIST_ENTRIES + 1];
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         let over: Vec<[u8; 16]> = vec![[0xa1; 16]; MAX_LIST_ENTRIES + 1];
         m.not_delivered.clear();
         let big =
@@ -4176,7 +4290,7 @@ mod tests {
         let big = encode_tagged("message", V4, &(persist::MessageV2::from(&m), over, 0u8)).unwrap();
         assert!(decode_message(&big).is_err());
         m.not_delivered = vec![a; MAX_LIST_ENTRIES];
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
 
         // Debug shows a count, never the ids.
         m.not_delivered = vec![a, b];
@@ -4209,6 +4323,7 @@ mod tests {
             ts,
             body: body.into(),
             attachments,
+            ranges: vec![],
         }
     }
 
@@ -4240,7 +4355,7 @@ mod tests {
             revision(1_700_000_100_000, "second", vec![attachment(1)]),
         ];
         m.edited_at = Some(1_700_000_200_000);
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(bytes[0], 7, "V7 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
@@ -4251,7 +4366,7 @@ mod tests {
         m.attachments.clear();
         m.revisions.clear();
         m.edited_at = None;
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(decode_message(&bytes).unwrap(), m);
         // Exactly MAX_REVISIONS is fine.
         m.deleted = false;
@@ -4259,7 +4374,7 @@ mod tests {
             .map(|i| revision(1_700_000_000_000 + i, "r", vec![]))
             .collect();
         m.edited_at = Some(1_700_000_300_000);
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
         assert_eq!(MAX_REVISIONS, 10, "Desktop MESSAGE_MAX_EDIT_COUNT");
     }
 
@@ -4290,7 +4405,7 @@ mod tests {
             MessageRecord::V4(m.clone())
         );
         // Rewriting gives V7.
-        assert_eq!(encode_message(&decode_message(&v4).unwrap()).unwrap()[0], 7);
+        assert_eq!(encode_v7(&decode_message(&v4).unwrap()).unwrap()[0], 7);
     }
 
     #[test]
@@ -4301,7 +4416,7 @@ mod tests {
             .collect();
         // Written: an error.
         m.revisions = revs.clone();
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         // Read: an error.
         m.revisions.clear();
         m.edited_at = Some(1_700_000_300_000);
@@ -4318,12 +4433,12 @@ mod tests {
         let bad = [revision(1, "r", many)];
         assert!(decode_message(&v5_bytes(&m, &bad)).is_err());
         m.revisions = bad.to_vec();
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         let long = "x".repeat(crate::receive::MAX_BODY_BYTES + 1);
         let bad = [revision(1, &long, vec![])];
         assert!(decode_message(&v5_bytes(&m, &bad)).is_err());
         m.revisions = bad.to_vec();
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
     }
 
     // ---------------------------------------------------- V6: quote, ranges
@@ -4408,7 +4523,7 @@ mod tests {
     #[test]
     fn v6_roundtrip_with_quote_and_ranges() {
         let mut m = full_v6_message();
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(bytes[0], 7, "V7 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
@@ -4420,7 +4535,7 @@ mod tests {
         plain.quote = None;
         plain.ranges.clear();
         let v5 = v5_bytes(&plain, &[]);
-        let v6 = encode_message(&plain).unwrap();
+        let v6 = encode_v7(&plain).unwrap();
         assert_eq!(&v6[1..=v5.len() - 1], &v5[1..]);
         assert_eq!(
             &v6[v5.len()..],
@@ -4431,10 +4546,10 @@ mod tests {
         let q = m.quote.as_mut().unwrap();
         q.kind = QuoteKind::GiftBadge;
         q.attachments[0].file_name = None;
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
         // Strict: trailing bytes, a cut record, a bad enum value, a bad
         // `Option` tag.
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         let mut trailing = bytes.to_vec();
         trailing.push(0);
         assert!(decode_message(&trailing).is_err());
@@ -4443,10 +4558,10 @@ mod tests {
         assert!(decode_message(&cut).is_err());
         let mut p = plain.clone();
         p.ranges = vec![style(0, 1, Style::Bold)];
-        let mut bad = encode_message(&p).unwrap().to_vec();
+        let mut bad = encode_v7(&p).unwrap().to_vec();
         *bad.last_mut().unwrap() = 5; // Style has five variants (0..=4)
         assert!(decode_message(&bad).is_err(), "unknown style");
-        let mut bad = encode_message(&plain).unwrap().to_vec();
+        let mut bad = encode_v7(&plain).unwrap().to_vec();
         let n = bad.len();
         bad[n - 2] = 2; // Option tag is 0 or 1
         assert!(decode_message(&bad).is_err(), "bad option tag");
@@ -4474,7 +4589,7 @@ mod tests {
             MessageRecord::V5(m.clone())
         );
         // Rewriting gives V7.
-        assert_eq!(encode_message(&decode_message(&v5).unwrap()).unwrap()[0], 7);
+        assert_eq!(encode_v7(&decode_message(&v5).unwrap()).unwrap()[0], 7);
         // V5 stays strict: a V5 payload with the V6 tail is trailing bytes.
         let mut long = v5.to_vec();
         long.extend_from_slice(&[0, 0]);
@@ -4487,15 +4602,11 @@ mod tests {
         assert_eq!(MAX_QUOTED_ATTACHMENTS, 1);
         // `m` is refused when written and when read.
         let refused = |m: &Message, why: &str| {
-            assert!(encode_message(m).is_err(), "write: {why}");
+            assert!(encode_v7(m).is_err(), "write: {why}");
             assert!(decode_message(&v6_bytes(m)).is_err(), "read: {why}");
         };
         let accepted = |m: &Message, why: &str| {
-            assert_eq!(
-                decode_message(&encode_message(m).unwrap()).unwrap(),
-                *m,
-                "{why}"
-            );
+            assert_eq!(decode_message(&encode_v7(m).unwrap()).unwrap(), *m, "{why}");
             assert_eq!(decode_message(&v6_bytes(m)).unwrap(), *m, "{why}");
         };
         let many = |n: usize, f: fn(u32) -> BodyRange| -> Vec<BodyRange> {
@@ -4587,7 +4698,7 @@ mod tests {
             t
         };
         assert_eq!(
-            decode_message(&encode_message(&tomb()).unwrap()).unwrap(),
+            decode_message(&encode_v7(&tomb()).unwrap()).unwrap(),
             tomb()
         );
         let mut with_quote = tomb();
@@ -4595,12 +4706,12 @@ mod tests {
         let mut with_ranges = tomb();
         with_ranges.ranges = vec![style(0, 1, Style::Spoiler)];
         for t in [&with_quote, &with_ranges] {
-            assert!(encode_message(t).is_err());
+            assert!(encode_v7(t).is_err());
             assert!(decode_message(&v6_bytes(t)).is_err());
         }
         // A live message with both is fine (the invariant is the tombstone's).
         let live = full_v6_message();
-        assert!(encode_message(&live).is_ok());
+        assert!(encode_v7(&live).is_ok());
         // The view of a tombstone shows neither, whatever the record holds.
         let mut v = MessageView::from(&with_quote);
         assert!(v.quote.is_none() && v.ranges.is_empty());
@@ -4708,7 +4819,7 @@ mod tests {
         assert!(q.text.is_empty() && q.ranges.is_empty() && q.attachments.is_empty());
         assert!(q.referenced_not_found);
         m.quote = Some(q.clone());
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(decode_message(&bytes).unwrap().quote, Some(q.clone()));
         // Any content with `Removed` breaks the invariant (write and read).
         for bad in [
@@ -4733,7 +4844,7 @@ mod tests {
             },
         ] {
             m.quote = Some(bad);
-            assert!(encode_message(&m).is_err());
+            assert!(encode_v7(&m).is_err());
         }
     }
 
@@ -4968,7 +5079,7 @@ mod tests {
         q.group_id = Some([0x5a; 32]);
         q.referenced_not_found = true;
         m.quote = Some(q);
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         let d = decode_message(&bytes).unwrap();
         assert_eq!(d, m);
         let q = d.quote.unwrap();
@@ -4995,7 +5106,7 @@ mod tests {
 
     #[test]
     fn v6_rejects_unknown_tags_and_invalid_utf8() {
-        let ok = |m: &Message| encode_message(m).unwrap().to_vec();
+        let ok = |m: &Message| encode_v7(m).unwrap().to_vec();
         // An unknown BodyRange variant (0 mention, 1 style).
         let mut m = message(vec![]);
         m.ranges = vec![style(0, 1, Style::Bold)];
@@ -5120,7 +5231,7 @@ mod tests {
         let mut m = message(vec![]);
         m.revisions = vec![revision(1, "a", vec![])];
         m.edited_at = Some(2);
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         let mut trailing = bytes.to_vec();
         trailing.push(0);
         assert!(decode_message(&trailing).is_err());
@@ -5139,14 +5250,14 @@ mod tests {
         // edited_at <=> revisions.
         let mut m = message(vec![]);
         m.edited_at = Some(5);
-        assert!(encode_message(&m).is_err(), "edited_at without revisions");
+        assert!(encode_v7(&m).is_err(), "edited_at without revisions");
         assert!(decode_message(&v5_bytes(&m, &[])).is_err());
         let mut m = message(vec![]);
         m.revisions = vec![rev.clone()];
-        assert!(encode_message(&m).is_err(), "revisions without edited_at");
+        assert!(encode_v7(&m).is_err(), "revisions without edited_at");
         assert!(decode_message(&v5_bytes(&m, std::slice::from_ref(&rev))).is_err());
         m.edited_at = Some(5);
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
 
         // A tombstone is empty.
         let tomb = || {
@@ -5156,7 +5267,7 @@ mod tests {
             t
         };
         assert_eq!(
-            decode_message(&encode_message(&tomb()).unwrap()).unwrap(),
+            decode_message(&encode_v7(&tomb()).unwrap()).unwrap(),
             tomb()
         );
         let mut bad: Vec<Message> = vec![];
@@ -5177,14 +5288,14 @@ mod tests {
         t.not_kept = Some(NotKept::Full);
         bad.push(t);
         for t in &bad {
-            assert!(encode_message(t).is_err());
+            assert!(encode_v7(t).is_err());
             let revs = t.revisions.clone();
             assert!(decode_message(&v5_bytes(t, &revs)).is_err());
         }
         // not_delivered is delivery state, not content: a tombstone keeps it.
         let mut t = tomb();
         t.not_delivered = vec![Aci::from_uuid_bytes([7; 16])];
-        assert_eq!(decode_message(&encode_message(&t).unwrap()).unwrap(), t);
+        assert_eq!(decode_message(&encode_v7(&t).unwrap()).unwrap(), t);
     }
 
     #[test]
@@ -5193,33 +5304,33 @@ mod tests {
         let mut m = message(vec![]);
         let base = m.ts + 1_000;
         m.index_ts = (0..max).map(|i| base + i).collect();
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
         // One over: an error on write and on read.
         m.index_ts.push(base + max);
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         assert!(decode_message(&v5_bytes(&m, &[])).is_err());
         // Duplicates.
         m.index_ts = vec![base, base];
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         assert!(decode_message(&v5_bytes(&m, &[])).is_err());
         // The message's own timestamp, a revision's, edited_at.
         m.index_ts = vec![m.ts];
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         let rev = revision(base, "old", vec![]);
         m.revisions = vec![rev.clone()];
         m.edited_at = Some(base + 1);
         m.index_ts = vec![base];
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         m.index_ts = vec![base + 1];
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         m.index_ts = vec![base + 2];
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
         // A tombstone has none.
         let mut t = message(vec![]);
         t.body.clear();
         t.deleted = true;
         t.index_ts = vec![base];
-        assert!(encode_message(&t).is_err());
+        assert!(encode_v7(&t).is_err());
         assert!(decode_message(&v5_bytes(&t, &[])).is_err());
     }
 
@@ -5231,7 +5342,7 @@ mod tests {
         // As a V5 record, and as a V7 one (its tail: the absent quote, the
         // empty ranges and the empty reactions, 3 bytes more).
         let v5 = v5_bytes(&m, &m.revisions).to_vec();
-        let v6 = encode_message(&m).unwrap().to_vec();
+        let v6 = encode_v7(&m).unwrap().to_vec();
         for (bytes, tail) in [(v5, 0), (v6, 3)] {
             // ... Some(2) = [1, 2], then the deleted byte and the (empty)
             // `index_ts` list.
@@ -5251,7 +5362,7 @@ mod tests {
         t.body.clear();
         t.deleted = true;
         let v5 = v5_bytes(&t, &[]).to_vec();
-        let v6 = encode_message(&t).unwrap().to_vec();
+        let v6 = encode_v7(&t).unwrap().to_vec();
         for (bytes, tail) in [(v5, 0), (v6, 3)] {
             // ... `edited_at` None = [0], `deleted` = [1], the (empty)
             // `index_ts` list = [0] (then, in V7, the quote, the ranges and
@@ -5276,12 +5387,12 @@ mod tests {
         m.revisions = vec![revision(base, "a", vec![]), revision(base + 1, "b", vec![])];
         m.edited_at = Some(base + 2);
         m.index_ts = (0..max - 3).map(|i| base + 10 + i).collect();
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
         // One more key: an error on write and on read, though each list is
         // within its own bound.
         m.index_ts.push(base + 10 + max);
         assert!(m.index_ts.len() <= crate::receive::MAX_EDIT_INDEX);
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         let revs = m.revisions.clone();
         assert!(decode_message(&v5_bytes(&m, &revs)).is_err());
     }
@@ -5297,7 +5408,7 @@ mod tests {
                 .collect(),
         )];
         m.edited_at = Some(2);
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
         assert_eq!(m.revisions[0].attachments.len(), 32);
     }
 
@@ -5718,6 +5829,7 @@ mod tests {
                 ranges: vec![],
                 reactions: vec![],
                 deleted: false,
+                delete_failed: None,
             }
         );
 
@@ -5772,7 +5884,7 @@ mod tests {
     #[test]
     fn v1_roundtrip() {
         let m = message(vec![attachment(1), attachment(2)]);
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(bytes[0], 7, "postcard discriminant of V7");
         assert_eq!(record_layout(&bytes), Layout::Version(7));
         assert_eq!(
@@ -5922,7 +6034,7 @@ mod tests {
         assert!(decode_conversation(&m1_conv).is_err());
 
         // Corrupted V1 bytes: truncated, trailing garbage, bad field.
-        let good = encode_message(&message(vec![attachment(1)])).unwrap();
+        let good = encode_v7(&message(vec![attachment(1)])).unwrap();
         assert!(decode_message(&good).is_ok());
         for cut in [1, 2, good.len() / 2, good.len() - 1] {
             assert!(decode_message(&good[..cut]).is_err(), "cut at {cut}");
@@ -5962,7 +6074,7 @@ mod tests {
 
     #[test]
     fn unknown_version_tag_is_an_error() {
-        let m = encode_message(&message(vec![])).unwrap();
+        let m = encode_v7(&message(vec![])).unwrap();
         let c = encode_conversation(&Conversation {
             id: "g:00".into(),
             kind: ConversationKind::Group,
@@ -5976,7 +6088,7 @@ mod tests {
         })
         .unwrap();
         for tag in 2..=31u8 {
-            if tag > 7 {
+            if tag > 8 {
                 let mut b = m.to_vec();
                 b[0] = tag;
                 let e = decode_message(&b).unwrap_err().to_string();
@@ -6265,7 +6377,7 @@ mod tests {
     #[test]
     fn v7_roundtrip_with_reactions() {
         let m = full_v7_message();
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(bytes[0], 7, "V7 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
@@ -6285,13 +6397,13 @@ mod tests {
         // No reactions: the list is one length byte (0).
         let mut none = m.clone();
         none.reactions.clear();
-        let bytes = encode_message(&none).unwrap();
+        let bytes = encode_v7(&none).unwrap();
         assert_eq!(bytes[0], 7);
         assert_eq!(bytes.len(), v6.len() + 1);
         assert_eq!(decode_message(&bytes).unwrap(), none);
         // V7 is strict: no tail, or bytes after it, is an error.
         let v7 = v7_bytes(&m);
-        assert_eq!(&v7[..], &encode_message(&m).unwrap()[..]);
+        assert_eq!(&v7[..], &encode_v7(&m).unwrap()[..]);
         assert!(decode_message(&v7[..v7.len() - 1]).is_err(), "truncated");
         let mut long = v7.to_vec();
         long.push(0);
@@ -6323,7 +6435,7 @@ mod tests {
         ));
         assert!(decode_message(&v5).unwrap().reactions.is_empty());
         // Rewriting gives V7 with the same content.
-        let rewritten = encode_message(&decode_message(&v5).unwrap()).unwrap();
+        let rewritten = encode_v7(&decode_message(&v5).unwrap()).unwrap();
         assert_eq!(rewritten[0], 7);
         assert_eq!(decode_message(&rewritten).unwrap(), m);
     }
@@ -6334,15 +6446,11 @@ mod tests {
         assert_eq!(MAX_REACTIONS, 1001);
         assert_eq!(MAX_EMOJI_BYTES, 64);
         let refused = |m: &Message, why: &str| {
-            assert!(encode_message(m).is_err(), "write: {why}");
+            assert!(encode_v7(m).is_err(), "write: {why}");
             assert!(decode_message(&v7_bytes(m)).is_err(), "read: {why}");
         };
         let accepted = |m: &Message, why: &str| {
-            assert_eq!(
-                decode_message(&encode_message(m).unwrap()).unwrap(),
-                *m,
-                "{why}"
-            );
+            assert_eq!(decode_message(&encode_v7(m).unwrap()).unwrap(), *m, "{why}");
             assert_eq!(decode_message(&v7_bytes(m)).unwrap(), *m, "{why}");
         };
         let with = |rs: Vec<Reaction>| {
@@ -6420,7 +6528,7 @@ mod tests {
             ];
             m
         };
-        let ok = encode_message(&two()).unwrap().to_vec();
+        let ok = encode_v7(&two()).unwrap().to_vec();
         decode_message(&ok).unwrap();
         // Invalid UTF-8 in a reactor and in an emoji, in the first and the
         // last reaction of the list.
@@ -6440,7 +6548,7 @@ mod tests {
         }
         // A list length far beyond the bound (a varint of 2^32) with nothing
         // after it: an error, not an allocation.
-        let none = encode_message(&message(vec![])).unwrap().to_vec();
+        let none = encode_v7(&message(vec![])).unwrap().to_vec();
         assert_eq!(*none.last().unwrap(), 0, "the empty list");
         let mut huge = none[..none.len() - 1].to_vec();
         huge.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x10]);
@@ -6461,17 +6569,17 @@ mod tests {
             t
         };
         assert_eq!(
-            decode_message(&encode_message(&tomb()).unwrap()).unwrap(),
+            decode_message(&encode_v7(&tomb()).unwrap()).unwrap(),
             tomb()
         );
         let mut t = tomb();
         t.reactions = vec![reaction(ACI_A, "\u{1F44D}", 1)];
-        assert!(encode_message(&t).is_err());
+        assert!(encode_v7(&t).is_err());
         assert!(decode_message(&v7_bytes(&t)).is_err());
         // A live message with the same list is fine.
         t.deleted = false;
         t.body = "hi".into();
-        assert!(encode_message(&t).is_ok());
+        assert!(encode_v7(&t).is_ok());
         // The view of a tombstone shows none, whatever the record holds.
         let mut t = tomb();
         t.reactions = vec![reaction(ACI_A, "\u{1F44D}", 1)];
@@ -6740,5 +6848,54 @@ mod tests {
         // What may show: counts, the groups and the timestamp.
         assert!(all[0].contains("12345"));
         assert!(all[4].contains("mine"));
+    }
+
+    // ------------------------------------- V8: revision ranges, failed delete
+
+    #[test]
+    fn v8_keeps_revision_ranges_and_a_failed_delete_and_reads_v7() {
+        let mut m = full_v7_message();
+        m.revisions = vec![Revision {
+            ts: m.ts,
+            body: "first".into(),
+            attachments: vec![],
+            ranges: vec![BodyRange::Style {
+                start: 0,
+                length: 1,
+                style: Style::Bold,
+            }],
+        }];
+        m.edited_at = Some(m.ts + 1);
+        let bytes = encode_message(&m).unwrap();
+        assert_eq!(bytes[0], 8, "V8 tag");
+        assert_eq!(
+            MessageRecord::decode(&bytes).unwrap(),
+            MessageRecord::V8(m.clone())
+        );
+        // The V7 payload stays the head of V8.
+        let v7 = v7_bytes(&m);
+        assert!(bytes[1..].starts_with(&v7[1..]), "V7 payload unchanged");
+        // V7 still reads: no revision ranges, no failed delete.
+        let old = decode_message(&v7).unwrap();
+        assert!(old.revisions.iter().all(|r| r.ranges.is_empty()));
+        assert_eq!(old.delete_failed, None);
+        // A failed delete only on our own tombstone.
+        let mut t = m.clone();
+        t.delete_failed = Some(5);
+        assert!(encode_message(&t).is_err(), "not a tombstone");
+        // Revision ranges out of bounds, or one list too few, are errors.
+        let mut many = m.clone();
+        many.revisions[0].ranges = (0..=MAX_RANGES as u32)
+            .map(|i| BodyRange::Style {
+                start: i,
+                length: 1,
+                style: Style::Bold,
+            })
+            .collect();
+        assert!(encode_message(&many).is_err());
+        let mut short = bytes.to_vec();
+        // Drop the failed-delete byte (None) and the last list: truncated.
+        short.truncate(short.len() - 2);
+        assert!(decode_message(&short).is_err());
     }
 }

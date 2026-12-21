@@ -977,6 +977,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             quote,
             ranges,
             reactions,
+            delete_failed: None,
         };
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);
@@ -1858,6 +1859,7 @@ fn revisions_of(items: Vec<proto::ChatItem>) -> Vec<Revision> {
                     ts: r.date_sent,
                     body,
                     attachments,
+                    ranges: vec![],
                 })
             }
             _ => None,

@@ -148,6 +148,9 @@ impl ActionEntry {
 impl Drop for ActionEntry {
     fn drop(&mut self) {
         self.conv.zeroize();
+        if let Some(p) = self.pending.as_mut() {
+            p.zeroize();
+        }
         match &mut self.kind {
             ActionKind::Reaction {
                 target,

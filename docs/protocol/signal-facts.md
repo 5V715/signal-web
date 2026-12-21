@@ -2454,13 +2454,18 @@ what Desktop **sends** and when.
 - **signal-web, Task 2 as built:** the rules are checked under the ACI lock with the target read
   there (so a delete or expiry handled meanwhile is seen); the local apply is the receive edit
   code fed the very transcript we send (`Receiver::apply_own_sent`). **DIFFERS:** our own
-  message that never went out (`Failed` and never edited) is refused (`not editable`; Desktop
-  allows it, but every recipient would hold such an edit as an early edit forever). **DIFFERS:**
-  an edit that a later edit superseded while both were queued goes with its stored revision's
-  body and no ranges (revisions keep no ranges); the newer edit carries the current ones. The
-  edit's `dataMessage` carries the stored quote (a wiped one as id and author only) and the
-  original's attachment pointers. "Retry Send" of a failed edit is a new edit (Task 4); the
-  interface has no resend of the same edit timestamp.
+  message that reached nobody (`Failed`, never edited; in a group every member still owed it) is
+  refused (`not editable`; Desktop allows it, but no recipient could apply the edit: recipients
+  hold an edit of an unknown target only in memory, Desktop too, and drop it). A partly
+  delivered group message can be edited, as on Desktop. Each revision keeps its own body ranges
+  (`MessageRecord` `V8`, as Desktop's `editHistory[].bodyRanges`), so an edit that a later edit
+  superseded while both were queued goes with its own body and ranges
+  (`getPropForTimestamp(..., 'bodyRanges', targetTimestamp)`, `sendNormalMessage.preload.ts`
+  L729-733, `util/editHelpers.std.ts` L58-87). The edit's `dataMessage` carries the stored quote
+  (a wiped one as id and author only) and the original's attachment pointers. "Retry Send" of an
+  edit that gave up is `Client::retry_action`: the same edit timestamp again, the message `Sent`
+  again, no window or count check (Desktop's `retryMessageSend`, `state/ducks/conversations.preload.ts`
+  L2499-2598).
 
 ### 6.5 Delete for everyone (send)
 
@@ -2472,8 +2477,14 @@ what Desktop **sends** and when.
   "note to self conversation", L58-60), reserved or terminated conversations. Admin deletes of
   others' messages are out of scope.
 - **What is sent, CONFIRMED** `DataMessage.delete { targetSentTimestamp }`
-  (`SendMessage.preload.ts` L561-576), `targetSentTimestamp` = the timestamp the UI passed
-  (`sendDeleteForEveryoneMessage.preload.ts` L37, L112: the message's `sent_at`).
+  (`SendMessage.preload.ts` L561-576), `targetSentTimestamp` = `getMessageSentTimestamp(message)`
+  (`jobs/helpers/sendDeleteForEveryone.preload.ts` L74): the **newest version** (an edited
+  message's last edit timestamp), not the original `sent_at` (corrected 2026-12-21, fix round 1;
+  the UI's `sent_at` in `sendDeleteForEveryoneMessage.preload.ts` L37, L112 only finds the
+  message). Receivers match an edit's timestamp too (3.4; signal-web through `editidx`).
+- **Never-received messages, CONFIRMED** (`state/selectors/message.preload.ts` L2644-2654): an
+  outgoing message is deletable for everyone only when `someSendStatus(isSent)`: somebody got
+  it.
 - **Local wipe at once, CONFIRMED:** after the job is queued, `applyDeleteForEveryone` wipes the
   message locally (L110-117) with `deleteServerTimestamp: Date.now()`, not on server ack.
 - **Failure, CONFIRMED** `jobs/helpers/sendDeleteForEveryone.preload.ts` L330-341: the message
@@ -2490,12 +2501,16 @@ what Desktop **sends** and when.
   send, so a lock or an offline send leaves the wipe done. A failed send goes to the vault-backed
   retry queue (6.1, controller ruling: bounded, up to 24 h, retried on each connection), as
   Desktop's queue; after it gives up, the "Retry Delete for Everyone" state applies.
-- **signal-web, Task 2 as built:** `deletedForEveryoneFailed` is the tombstone's status `Failed`
-  (no new record field): the local delete sets an own tombstone's status to `Sent` (a delete of
-  our own `Failed` message does not read as a failed delete), giving up sets `Failed`, and
-  `send_delete` on such a tombstone within 24 h is the retry (a new delete timestamp, no second
-  wipe), as `canRetrySendDeleteForEveryone`. Receipts may still move a tombstone's status as
-  for any message. A resend (attachment retry, group retry) of a message that a delete wiped
+- **signal-web, Task 2 as built:** the delete names `newest_ts` (`edited_at ?? ts`); a message of
+  ours that reached nobody (1:1 `Failed`; group `Failed` with every member still owed it, both
+  never edited) is refused (`not sent`); a partly delivered one is allowed.
+  `deletedForEveryoneFailed` is `Message::delete_failed` (`MessageRecord` `V8`), apart from the
+  send state: giving up sets it to the timestamp the delete named (the tombstone has lost
+  `edited_at` by then), receipts never touch a tombstone's send state, and a delete synced from
+  our phone never sets it. `Client::retry_action` on such a tombstone within 24 h
+  (`canRetrySendDeleteForEveryone`) queues a new delete (new timestamp, the stored target, no
+  second wipe) and clears the flag (Desktop's `retryDeleteForEveryone`, `conversations.preload.ts`
+  L2635-2687). A resend (attachment retry, group retry) of a message that a delete wiped
   meanwhile is refused under the ACI lock (`nothing to retry`): nothing of it goes out.
 
 ### 6.6 Reactions (send)
@@ -2538,7 +2553,16 @@ what Desktop **sends** and when.
   that reached nobody, or a removal, gives way to our reaction before it (kept in the entry),
   only while the message still shows what that entry set; a group reaction that reached some
   members stays. A removal must name our current emoji (`no reaction` otherwise), and sends it
-  with `remove: true`. A reaction to a target deleted or expired meanwhile is dropped unsent.
+  with `remove: true`. A reaction to a target deleted or expired meanwhile is dropped unsent. Our
+  own message takes reactions once somebody got it (`someRecipientSendStatus(isSent)`; a partly
+  delivered group message too), not when it reached nobody.
+- **Groups (all three actions), signal-web, Task 2 fix round 1:** refused up front with fixed
+  codes, before anything is stored, when the stored group state has ended (`group ended`; Desktop
+  `canReplyOrReact` L2479, the conversation selector L1097, `checkCommon` L61), or we are not a
+  member (`not a member`) or only invited (`pending`) (controller ruling: stricter than Desktop,
+  **DIFFERS**). Announcement-only groups take all three from every member: Desktop checks
+  `announcementsOnly` only in `canReply`; the send path uses `check_c3_action` (no admins-only
+  rule) for them.
 
 ### 6.7 Read receipts (send)
 
@@ -2643,7 +2667,7 @@ UI string.
 | Member list | GV2 groups only; full members but us, `{handle, name}`, random per-session handles, cleared on lock; sorted by name (lowercased, stable: equal names in server order) | CONFIRMED (GV2 only, picker omits us, stable title sort) / DIFFERS (no ICU collator) / signal-web rule |
 | Mention check | handle of this conversation and session, still a member, over U+FFFC, in text, no overlap, <= 250; else fixed error, nothing sent | signal-web rule (stricter) |
 | Edit | ours, not deleted, has body, 24 h (Note to Self exempt), 10 edits; `EditMessage` targets the previous version; original's attachments | CONFIRMED |
-| Delete | ours, 24 h, not Note to Self, not deleted; wiped locally before the send | CONFIRMED |
+| Delete | ours, 24 h, not Note to Self, not deleted, somebody got it; newest version; wiped locally before the send | CONFIRMED |
 | Reaction emoji | ❤️ 👍 👎 😂 😮 😢 | CONFIRMED (no customising: DIFFERS) |
 | Reaction removal | same emoji, `remove: true`; failure reverts | CONFIRMED |
 | Reaction target ts | newest version | CONFIRMED |
@@ -2651,8 +2675,13 @@ UI string.
 | Setting source | Desktop: provisioning, configuration sync, storage; signal-web: provisioning, plus the configuration sync from Task 3 (ruling) | DIFFERS until Task 3 |
 | Failure | Desktop: 24 h queue backoff, then "Not sent" / failed delete / reverted reaction; signal-web: replies and texts "Not sent" at once (user retry, as today); deletes, edits, reactions and receipts in a vault-backed retry queue (bounded, up to 24 h, each connection; Tasks 2-3), then the same failed states | CONFIRMED / ruling |
 | Retry queue | `client/action-queue`, 512 entries, references only, Desktop's backoff, every (re)connect, in order per conversation, same timestamp on retry, 24 h local clock | signal-web rule (Task 2) |
-| Failed delete state | tombstone status `Failed`; `send_delete` on it retries | signal-web mapping of `deletedForEveryoneFailed` |
-| Edit of a never-sent message | refused | DIFFERS (Desktop allows) |
+| Delete target ts | newest version (`getMessageSentTimestamp`) | CONFIRMED (corrected in fix round 1) |
+| Delete of a message nobody got | refused (`not sent`) | CONFIRMED (`someSendStatus(isSent)`) |
+| Failed delete state | `Message::delete_failed` (V8, the timestamp it named), apart from the send state; `retry_action` retries | signal-web mapping of `deletedForEveryoneFailed` |
+| Failed edit retry | `retry_action`: same edit timestamp, no window or count | CONFIRMED (`retryMessageSend`) |
+| Edit of a message nobody got | refused | DIFFERS (Desktop allows) |
+| Revision ranges | kept per revision (V8); a superseded queued edit sends its own | CONFIRMED |
+| Group actions | ended, not a member, pending: refused up front; announcement-only: allowed | CONFIRMED (ended, announcement-only) / DIFFERS (not a member, pending: stricter) |
 
 ---
 

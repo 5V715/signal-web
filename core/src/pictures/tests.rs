@@ -1798,6 +1798,7 @@ impl Fixture {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
         self.pool
             .run_until(crate::receive::put_message(&self.store, &m))

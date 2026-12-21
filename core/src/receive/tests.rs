@@ -353,6 +353,7 @@ fn text_message_creates_conversation_and_message() {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
         assert_eq!(m[0], MessageView::from(&expected));
         let conv = Conversation {
@@ -488,6 +489,7 @@ fn sync_sent_is_stored_outgoing() {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         let conv = us.conversation(&bob).await.unwrap();
@@ -1149,10 +1151,10 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(raw[0], 7, "V7 tag");
-        let crate::model::MessageRecord::V7(m) = crate::model::MessageRecord::decode(&raw).unwrap()
+        assert_eq!(raw[0], 8, "V8 tag");
+        let crate::model::MessageRecord::V8(m) = crate::model::MessageRecord::decode(&raw).unwrap()
         else {
-            panic!("rewritten as V7");
+            panic!("rewritten as V8");
         };
         assert!(m.not_delivered.is_empty());
         assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
@@ -1221,6 +1223,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 ranges: vec![],
                 reactions: vec![],
                 deleted: false,
+                delete_failed: None,
             };
             put_message(&us.store, &m).await.unwrap();
             us.store.put("msgidx", &m.id, &b.aci()).await.unwrap();
@@ -1378,6 +1381,7 @@ fn attachment_only_message_is_stored() {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&a.aci()).await, vec![expected]);
@@ -1618,6 +1622,7 @@ fn sent_sync_keeps_attachments() {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&bob).await, vec![expected]);
@@ -4051,6 +4056,7 @@ fn sender_test_message(conv: &str, sender: &str, ts: u64, outgoing: bool) -> Mes
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     }
 }
 
@@ -4903,6 +4909,7 @@ fn quote_view_target_case(listed: bool) {
             ts: 80,
             body: "old".into(),
             attachments: vec![],
+            ranges: vec![],
         }];
         edited.edited_at = Some(85);
         store_with_index(&store, &edited).await;
@@ -5155,6 +5162,7 @@ fn edit_replaces_body_and_keeps_id_and_ts() {
                 ts: T0,
                 body: "hello".into(),
                 attachments: vec![],
+                ranges: vec![],
             }]
         );
         assert_eq!(us.messages(&a.aci()).await.len(), 1);
@@ -8335,6 +8343,7 @@ fn deleting_an_original_wipes_the_copied_quotes_of_its_replies() {
             ts: T0,
             body: "SECRET before".into(),
             attachments: vec![],
+            ranges: vec![],
         }];
         orig.edited_at = Some(e1);
         store_with_index(&us.store, &orig).await;
@@ -9962,5 +9971,165 @@ fn nothing_is_held_after_a_wipe() {
         let dm = reaction_proto(&a.aci(), T0, Some(THUMB), false, T0 + 5);
         let _ = rx.react_for_test(&a.aci(), false, &a.aci(), dm).await;
         assert_eq!(rx.held_reaction_count(), 0);
+    });
+}
+
+/// Our message to Bob from the phone at `T0`, stored by a sent transcript.
+async fn sent_to_bob(us: &Us, rx: &Receiver<MemoryBackend>, ph: &Peer, b: &Peer) {
+    let c = sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+            destination_service_id: Some(b.aci()),
+            timestamp: Some(T0),
+            message: Some(sp::DataMessage {
+                body: Some("hi bob".into()),
+                timestamp: Some(T0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    rx.handle(&send(ph, us, &c, T0).await, T0).await.unwrap();
+}
+
+#[test]
+fn a_receipt_never_touches_a_failed_delete() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let b = alice().await;
+        establish(&b, &us, 1).await;
+        sent_to_bob(&us, &rx, &ph, &b).await;
+        // Our delete of it gave up: a tombstone whose delete failed.
+        let mut m = us.messages(&b.aci()).await.remove(0);
+        m.deleted = true;
+        m.body.clear();
+        m.delete_failed = Some(T0);
+        put_message(&us.store, &m).await.unwrap();
+        use sp::receipt_message::Type as R;
+        let ev = rx
+            .handle(&send(&b, &us, &receipt(R::Read, &[T0]), T0 + 2).await, T0)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty(), "{ev:?}");
+        let after = us.messages(&b.aci()).await.remove(0);
+        assert_eq!(after.delete_failed, Some(T0), "still a failed delete");
+        assert_eq!(
+            after.status,
+            MessageStatus::Sent,
+            "a tombstone's send state stays"
+        );
+    });
+}
+
+#[test]
+fn a_phone_delete_of_our_failed_message_is_not_a_failed_delete() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let b = alice().await;
+        establish(&b, &us, 1).await;
+        sent_to_bob(&us, &rx, &ph, &b).await;
+        let mut m = us.messages(&b.aci()).await.remove(0);
+        m.status = MessageStatus::Failed;
+        put_message(&us.store, &m).await.unwrap();
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(b.aci()),
+                timestamp: Some(T0 + 5),
+                message: Some(sp::DataMessage {
+                    delete: Some(sp::data_message::Delete {
+                        target_sent_timestamp: Some(T0),
+                    }),
+                    timestamp: Some(T0 + 5),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        rx.handle(&send(&ph, &us, &c, T0 + 5).await, T0 + 5)
+            .await
+            .unwrap();
+        let after = us.messages(&b.aci()).await.remove(0);
+        assert!(after.deleted);
+        assert_eq!(after.delete_failed, None);
+    });
+}
+
+#[test]
+fn an_edit_keeps_the_ranges_of_the_version_it_replaces() {
+    use crate::model::{BodyRange, Style};
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let b = alice().await;
+        let spoiler = |start| sp::BodyRange {
+            start: Some(start),
+            length: Some(2),
+            associated_value: Some(sp::body_range::AssociatedValue::Style(
+                sp::body_range::Style::Spoiler as i32,
+            )),
+        };
+        let sent = |ts: u64, dm: sp::DataMessage, edit: Option<u64>| {
+            sync(sp::SyncMessage {
+                content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                    destination_service_id: Some(b.aci()),
+                    timestamp: Some(ts),
+                    message: edit.is_none().then(|| dm.clone()),
+                    edit_message: edit.map(|t| sp::EditMessage {
+                        target_sent_timestamp: Some(t),
+                        data_message: Some(dm.clone()),
+                    }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+        };
+        let dm = |ts: u64, body: &str, at: u32| sp::DataMessage {
+            body: Some(body.into()),
+            body_ranges: vec![spoiler(at)],
+            timestamp: Some(ts),
+            ..Default::default()
+        };
+        rx.handle(
+            &send(&ph, &us, &sent(T0, dm(T0, "one two", 0), None), T0).await,
+            T0,
+        )
+        .await
+        .unwrap();
+        rx.handle(
+            &send(
+                &ph,
+                &us,
+                &sent(T0 + 1, dm(T0 + 1, "three four", 6), Some(T0)),
+                T0 + 1,
+            )
+            .await,
+            T0 + 1,
+        )
+        .await
+        .unwrap();
+        let m = us.messages(&b.aci()).await.remove(0);
+        assert_eq!(m.body, "three four");
+        assert_eq!(
+            m.revisions[0].ranges,
+            vec![BodyRange::Style {
+                start: 0,
+                length: 2,
+                style: Style::Spoiler
+            }],
+            "the original's ranges stay with it"
+        );
+        // And they survive the record (V8).
+        let bytes = crate::model::encode_message(&m).unwrap();
+        assert_eq!(bytes[0], 8, "V8 tag");
+        assert_eq!(crate::model::decode_message(&bytes).unwrap(), m);
     });
 }

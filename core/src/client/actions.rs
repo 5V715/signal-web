@@ -13,13 +13,15 @@
 //! checked; a refusal is a fixed error with no ids ([`ACTION_ERRORS`]) and
 //! nothing is stored or sent. Then, in one commit:
 //!
-//! 1. the action is applied locally exactly as the same action from our
+//! 1. an entry with references only is queued (`client/action-queue`);
+//! 2. the action is applied locally exactly as the same action from our
 //!    other device: the transcript it will send
 //!    ([`crate::send::Sender::own_transcript`]) goes through the receive
 //!    path's sent-sync handling ([`Receiver::apply_own_sent`]), so a delete
 //!    wipes at once (not on the server's answer), an edit becomes the new
-//!    version, a reaction replaces ours;
-//! 2. an entry with references only is queued (`client/action-queue`).
+//!    version, a reaction replaces ours. If that fails, the entry is
+//!    removed again: a later commit never makes a local effect durable
+//!    without its entry.
 //!
 //! After the commit (no lock held) the conversation's queue is flushed
 //! once; the answer says whether the entry went out (`{"status":"sent"}`)
@@ -40,13 +42,25 @@
 //!
 //! An entry gives up when it is a day old ([`MAX_ACTION_AGE_MS`], local
 //! clock) or the send is refused for good (C3, unknown group): an edit
-//! leaves the message `Failed` ("Not sent"), a delete leaves the tombstone
-//! `Failed` (Desktop's `deletedForEveryoneFailed`: "Retry Delete for
-//! Everyone", which [`Client::send_delete`] on that tombstone does), a
-//! reaction that reached nobody, or any removal, falls back to our
-//! reaction before it (Desktop's `markOutgoingReactionFailed`). A reaction
-//! or edit whose target was deleted, expired or removed meanwhile is
-//! dropped without a send.
+//! leaves the message `Failed` ("Not sent"), a delete marks the tombstone
+//! with [`Message::delete_failed`] (Desktop's `deletedForEveryoneFailed`,
+//! apart from the send state, so receipts never clear it), a reaction that
+//! reached nobody, or any removal, falls back to our reaction before it
+//! (Desktop's `markOutgoingReactionFailed`). [`Client::retry_action`]
+//! sends a failed edit or delete again ("Retry Send", "Retry Delete for
+//! Everyone"). A reaction or edit whose target was deleted, expired or
+//! removed meanwhile is dropped without a send.
+//!
+//! # Groups
+//!
+//! Actions in a group that ended, that we left or are only invited to are
+//! refused up front (`group ended`, `not a member`, `pending`: a stricter
+//! signal-web rule for the last two); announcement-only groups take them
+//! from every member (Desktop checks `announcementsOnly` only for
+//! replies), also on the wire ([`crate::send::group::check_c3_action`]).
+//! Our own message that reached nobody (`Failed`, never edited; in a group
+//! every member still owed it) takes no delete (`not sent`), reaction or
+//! edit; a partly delivered one takes all three.
 //!
 //! The queue lives only in the vault: a lock keeps it (and the local
 //! effects), a reset wipes it with everything else.
@@ -78,10 +92,20 @@ pub const ERR_BAD_EMOJI: &str = "bad emoji";
 pub const ERR_NO_REACTION: &str = "no reaction";
 /// The retry queue is full ([`crate::send::queue::MAX_ACTIONS`]).
 pub const ERR_QUEUE_FULL: &str = "send queue full";
+/// A delete for everyone of our own message that no recipient got.
+pub const ERR_NOT_SENT: &str = "not sent";
+/// [`Client::retry_action`] of a message with no failed action.
+pub const ERR_NOTHING_TO_RETRY: &str = "nothing to retry";
+/// The group has ended (its stored state).
+pub const ERR_GROUP_ENDED: &str = "group ended";
+/// We are not a member of the group (its stored state).
+pub const ERR_NOT_MEMBER: &str = "not a member";
+/// We are only invited to the group (its stored state).
+pub const ERR_PENDING: &str = "pending";
 
-/// Every text [`action_error_text`] can give (the wasm API rejects with
-/// exactly these).
-pub const ACTION_ERRORS: [&str; 14] = [
+/// The refusals that cross to the UI as they are (fixed texts that carry
+/// no data).
+pub const ACTION_REFUSALS: [&str; 17] = [
     ERR_BAD_TARGET,
     ERR_NOT_OWN,
     ERR_TOO_OLD,
@@ -91,6 +115,33 @@ pub const ACTION_ERRORS: [&str; 14] = [
     ERR_BAD_EMOJI,
     ERR_NO_REACTION,
     ERR_QUEUE_FULL,
+    ERR_NOT_SENT,
+    ERR_NOTHING_TO_RETRY,
+    ERR_GROUP_ENDED,
+    ERR_NOT_MEMBER,
+    ERR_PENDING,
+    ERR_BAD_MENTION,
+    "empty message",
+    "message body too long",
+];
+
+/// Every text [`action_error_text`] can give (the wasm API rejects with
+/// exactly these): [`ACTION_REFUSALS`], then `locked` and `send failed`.
+pub const ACTION_ERRORS: [&str; 19] = [
+    ERR_BAD_TARGET,
+    ERR_NOT_OWN,
+    ERR_TOO_OLD,
+    ERR_TOO_MANY_EDITS,
+    ERR_NOT_EDITABLE,
+    ERR_NOTE_TO_SELF,
+    ERR_BAD_EMOJI,
+    ERR_NO_REACTION,
+    ERR_QUEUE_FULL,
+    ERR_NOT_SENT,
+    ERR_NOTHING_TO_RETRY,
+    ERR_GROUP_ENDED,
+    ERR_NOT_MEMBER,
+    ERR_PENDING,
     ERR_BAD_MENTION,
     "empty message",
     "message body too long",
@@ -100,11 +151,11 @@ pub const ACTION_ERRORS: [&str; 14] = [
 
 /// The UI's text for a failed action: one of [`ACTION_ERRORS`] (`locked`
 /// for a locked, unlinked or wiped client; `send failed` for anything
-/// else, a storage failure), never anything taken from the error beyond
-/// picking one of them.
+/// else, a storage failure or an unreadable queue), never anything taken
+/// from the error beyond picking one of them.
 pub fn action_error_text(e: &CoreError) -> &'static str {
     match e {
-        CoreError::Protocol(m) => match ACTION_ERRORS[..12].iter().find(|t| **t == m) {
+        CoreError::Protocol(m) => match ACTION_REFUSALS.iter().find(|t| **t == m) {
             Some(t) => t,
             None if m == "not linked" => "locked",
             None => "send failed",
@@ -125,16 +176,17 @@ const DAY_MS: u64 = 86_400_000;
 /// on a conversation another flush holds, or after a storage failure.
 const ACTION_RECHECK_MS: u64 = 5_000;
 
-/// The queued actions; an unreadable record counts as empty (as the read
-/// sync queue: a damaged record must not wedge every later action).
+/// The queued actions. An unreadable record is an error
+/// ([`CoreError::Decode`]): it is never written back (its entries may
+/// still be wanted), new actions are refused (`send failed`) and nothing
+/// is flushed.
 async fn load_actions<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
 ) -> Result<ActionQueue, CoreError> {
-    match store.get_with(NS, K_ACTIONS, ActionQueue::decode).await {
-        Ok(q) => Ok(q.unwrap_or_default()),
-        Err(CoreError::Decode(_)) => Ok(ActionQueue::default()),
-        Err(e) => Err(e),
-    }
+    Ok(store
+        .get_with(NS, K_ACTIONS, ActionQueue::decode)
+        .await?
+        .unwrap_or_default())
 }
 
 /// Change the queue under the persist lock (buffered; the caller holds
@@ -216,7 +268,7 @@ where
     /// React to message `msg_id` with `emoji` (one of Desktop's,
     /// [`crate::emoji::is_emoji`]), or with `remove` take our reaction
     /// `emoji` back (signal-facts 6.6): refused for a deleted or expired
-    /// target, our own `Failed` message, an author that is not an ACI
+    /// target, our own message nobody got, an author that is not an ACI
     /// (`bad target`), a removal of an emoji that is not ours (`no
     /// reaction`). Allowed in Note to Self (transcript only). The
     /// reaction's `targetSentTimestamp` is the target's newest version.
@@ -253,10 +305,9 @@ where
 
     /// Delete our message `msg_id` for everyone (signal-facts 6.5): refused
     /// when it is not ours, in Note to Self, more than 24 h old (no grace;
-    /// `too old`) or deleted already (`bad target`); a tombstone whose
-    /// delete failed is sent again (Desktop's "Retry Delete for
-    /// Everyone"). The wipe is local and committed before the send. Module
-    /// docs for the rest.
+    /// `too old`), deleted already (`bad target`) or never received by
+    /// anybody (`not sent`). It names the newest version. The wipe is local
+    /// and committed before the send. Module docs for the rest.
     pub async fn send_delete(&self, msg_id: &str) -> Result<String, CoreError> {
         self.act(msg_id, Request::Delete).await
     }
@@ -292,12 +343,14 @@ where
                 return Err(perr(ERR_BAD_TARGET));
             }
             let me = session.account.aci.service_id_string();
-            let (kind, ranges) = self.rules(&session, &target, &me, &req, now).await?;
+            let state = group_check(&session, &target.conv_id).await?;
+            let (kind, ranges) = self
+                .rules(&session, &target, state.as_ref(), &me, &req, now)
+                .await?;
             if !load_actions(&session.store).await?.has_room() {
                 return Err(perr(ERR_QUEUE_FULL));
             }
             let ts = session.sender.next_ts(now);
-            let retried_delete = matches!(kind, ActionKind::Delete { .. }) && target.deleted;
             let entry = ActionEntry {
                 conv: target.conv_id.clone(),
                 ts,
@@ -308,76 +361,192 @@ where
                 pending: None,
                 reached: false,
             };
-            let mut events = vec![];
-            if !retried_delete {
-                let edit = match &req {
-                    Request::Edit { text, .. } => Some(EditInput {
-                        body: text,
-                        ranges: &ranges,
-                    }),
-                    _ => None,
-                };
-                let sent = session
-                    .sender
-                    .own_transcript(&entry, edit, now)
-                    .await?
-                    .ok_or_else(|| perr(ERR_BAD_TARGET))?;
-                events = session
-                    .receiver
-                    .apply_own_sent(sent, server_now.unwrap_or(now))
-                    .await?;
-                if events.is_empty() {
-                    // The receive rules did not apply it (a voice or
-                    // view-once message, a full reaction list): nothing
-                    // is queued; nothing was written but a dedupe entry.
-                    return Err(perr(match req {
-                        Request::Edit { .. } => ERR_NOT_EDITABLE,
-                        _ => ERR_BAD_TARGET,
-                    }));
-                }
-            }
-            if matches!(req, Request::Delete) {
-                // In flight: the tombstone does not read as a failed delete.
-                events.extend(
-                    session
-                        .receiver
-                        .set_own_status(&target.conv_id, &target.id, MessageStatus::Sent)
-                        .await?,
-                );
-            }
+            let edit = match &req {
+                Request::Edit { text, .. } => Some(EditInput {
+                    body: text,
+                    ranges: &ranges,
+                }),
+                _ => None,
+            };
+            let sent = session
+                .sender
+                .own_transcript(&entry, edit, now)
+                .await?
+                .ok_or_else(|| perr(ERR_BAD_TARGET))?;
             let conv = entry.conv.clone();
+            // The entry first: a write that fails after it leaves either
+            // nothing buffered but the entry (removed again below), or the
+            // entry with its local effect, never a local effect alone.
             if !change_actions(&session, |q| q.push(entry)).await? {
                 return Err(perr(ERR_QUEUE_FULL));
             }
+            let applied = session
+                .receiver
+                .apply_own_sent(sent, server_now.unwrap_or(now))
+                .await;
+            let events = match applied {
+                Ok(ev) if !ev.is_empty() => ev,
+                other => {
+                    // Not applied (the receive rules dropped it: a voice
+                    // or view-once message, a full reaction list) or the
+                    // write failed: nothing is queued.
+                    let _ = change_actions(&session, |q| q.remove(ts)).await;
+                    return Err(match other {
+                        Err(e) => e,
+                        Ok(_) => perr(match req {
+                            Request::Edit { .. } => ERR_NOT_EDITABLE,
+                            _ => ERR_BAD_TARGET,
+                        }),
+                    });
+                }
+            };
             session.receiver.commit_held(&gate).await?;
             (conv, ts, events)
         };
-        self.inner.emit_all(&events);
-        // Sent now if it can be; no lock is held.
-        let _ = self.inner.flush_actions(&session, Some(&conv), false).await;
+        self.after_queued(&session, &conv, ts, &events).await
+    }
+
+    /// Emit `events` (committed), flush `conv` once with no lock held, and
+    /// answer whether entry `ts` went out.
+    async fn after_queued(
+        &self,
+        session: &Rc<Session<B>>,
+        conv: &str,
+        ts: u64,
+        events: &[Event],
+    ) -> Result<String, CoreError> {
+        self.inner.emit_all(events);
+        let _ = self.inner.flush_actions(session, Some(conv), false).await;
         self.inner.action_wake.bump();
         let queued = load_actions(&session.store).await?.get(ts).is_some();
         Ok(serde_json::json!({ "status": if queued { "queued" } else { "sent" } }).to_string())
     }
 
-    /// The rules of `req` on `target` (module docs of each request): the
-    /// entry's kind and, for an edit, the new body's ranges. Reads only.
+    /// Send a failed action of ours on `msg_id` again (for "Retry Send" and
+    /// "Retry Delete for Everyone"): an edit that gave up goes with its own
+    /// timestamp (`edited_at`), the message `Sent` again, without the edit
+    /// window or count (Desktop's `retryMessageSend`); a delete that gave
+    /// up goes as a new delete of the timestamp it named, within 24 h
+    /// (Desktop's `retryDeleteForEveryone`, `canRetrySendDeleteForEveryone`).
+    /// Reactions have no manual retry. Anything else, also an edit already
+    /// queued, is [`ERR_NOTHING_TO_RETRY`]; the group checks of an action
+    /// apply. Resolves like [`Self::send_delete`].
+    pub async fn retry_action(&self, msg_id: &str) -> Result<String, CoreError> {
+        let session = self.session()?;
+        let nothing = || perr(ERR_NOTHING_TO_RETRY);
+        if msg_id.is_empty() || msg_id.len() > MAX_TARGET_ID {
+            return Err(nothing());
+        }
+        let (conv, ts, events) = {
+            let _aci = session.receiver.aci_lock().lock().await;
+            let gate = session.receiver.commit_gate().lock().await;
+            if session.receiver.is_wiped() {
+                return Err(crate::receive::wiped_err());
+            }
+            let now = self.inner.clock.now_ms();
+            let target = match crate::receive::find_message(&session.store, msg_id).await {
+                Ok(Some(m)) => m,
+                Ok(None) | Err(CoreError::Decode(_)) => return Err(nothing()),
+                Err(e) => return Err(e),
+            };
+            let me = session.account.aci.service_id_string();
+            if !target.outgoing || target.sender != me {
+                return Err(nothing());
+            }
+            let (ts, kind, failed_delete) = match (target.deleted, target.delete_failed) {
+                (true, Some(target_ts)) => {
+                    if now.abs_diff(target.ts) > DAY_MS {
+                        return Err(perr(ERR_TOO_OLD));
+                    }
+                    let kind = ActionKind::Delete {
+                        target: target.id.clone(),
+                        target_ts,
+                    };
+                    (None, kind, true)
+                }
+                (false, _) if target.status == MessageStatus::Failed => match target.edited_at {
+                    Some(at) => (
+                        Some(at),
+                        ActionKind::Edit {
+                            target: target.id.clone(),
+                        },
+                        false,
+                    ),
+                    None => return Err(nothing()),
+                },
+                _ => return Err(nothing()),
+            };
+            group_check(&session, &target.conv_id).await?;
+            let q = load_actions(&session.store).await?;
+            if ts.is_some_and(|t| q.get(t).is_some()) {
+                return Err(nothing());
+            }
+            if !q.has_room() {
+                return Err(perr(ERR_QUEUE_FULL));
+            }
+            drop(q);
+            let ts = ts.unwrap_or_else(|| session.sender.next_ts(now));
+            let entry = ActionEntry {
+                conv: target.conv_id.clone(),
+                ts,
+                kind,
+                created_ms: now,
+                attempts: 0,
+                due_ms: 0,
+                pending: None,
+                reached: false,
+            };
+            let conv = entry.conv.clone();
+            if !change_actions(&session, |q| q.push(entry)).await? {
+                return Err(nothing());
+            }
+            // In flight again.
+            let changed = if failed_delete {
+                session
+                    .receiver
+                    .set_own_delete_failed(&target.conv_id, &target.id, None)
+                    .await
+            } else {
+                session
+                    .receiver
+                    .set_own_status(&target.conv_id, &target.id, MessageStatus::Sent)
+                    .await
+            };
+            let events = match changed {
+                Ok(ev) => ev,
+                Err(e) => {
+                    let _ = change_actions(&session, |q| q.remove(ts)).await;
+                    return Err(e);
+                }
+            };
+            session.receiver.commit_held(&gate).await?;
+            (conv, ts, events)
+        };
+        self.after_queued(&session, &conv, ts, &events).await
+    }
+
+    /// The rules of `req` on `target` (module docs of each request; `state`:
+    /// its group's stored state): the entry's kind and, for an edit, the
+    /// new body's ranges. Reads only.
     async fn rules(
         &self,
         session: &Session<B>,
         target: &Message,
+        state: Option<&crate::model::StoredGroupState>,
         me: &str,
         req: &Request<'_>,
         now: u64,
     ) -> Result<(ActionKind, Vec<BodyRange>), CoreError> {
         let ours = target.outgoing && target.sender == me;
         let note_to_self = target.conv_id == me;
+        let nobody = ours && never_reached(target, state, me);
         let bad = || perr(ERR_BAD_TARGET);
         match *req {
             Request::Reaction { emoji, remove } => {
-                // Desktop's `canReact` (= `canReply`).
+                // Desktop's `canReact`: our own message only once somebody
+                // got it (`someRecipientSendStatus(isSent)`).
                 if target.deleted
-                    || (target.outgoing && target.status == MessageStatus::Failed)
+                    || nobody
                     || Aci::parse_from_service_id_string(&target.sender).is_none()
                 {
                     return Err(bad());
@@ -413,9 +582,9 @@ where
                 if !ours {
                     return Err(perr(ERR_NOT_OWN));
                 }
-                if target.body.is_empty()
-                    || (target.status == MessageStatus::Failed && target.edited_at.is_none())
-                {
+                // DIFFERS: not a message nobody got (Desktop allows it; no
+                // recipient could apply such an edit).
+                if target.body.is_empty() || nobody {
                     return Err(perr(ERR_NOT_EDITABLE));
                 }
                 // `isMoreRecentThan(sent_at, DAY)`, Note to Self exempt.
@@ -434,10 +603,9 @@ where
                 ))
             }
             Request::Delete => {
-                // Desktop's `canSendDeleteForEveryone`, and
-                // `canRetrySendDeleteForEveryone` for a failed one.
-                let failed_delete = target.deleted && target.status == MessageStatus::Failed;
-                if target.deleted && !(ours && failed_delete) {
+                // Desktop's `canSendDeleteForEveryone` and the menu's
+                // `someSendStatus(isSent)`.
+                if target.deleted {
                     return Err(bad());
                 }
                 if !ours {
@@ -446,20 +614,65 @@ where
                 if note_to_self {
                     return Err(perr(ERR_NOTE_TO_SELF));
                 }
+                if nobody {
+                    return Err(perr(ERR_NOT_SENT));
+                }
                 // `abs(now - sent_at) > DAY` (no grace on send).
                 if now.abs_diff(target.ts) > DAY_MS {
                     return Err(perr(ERR_TOO_OLD));
                 }
+                // `targetSentTimestamp` = `getMessageSentTimestamp`: the
+                // newest version (`sendDeleteForEveryone.preload.ts` L74).
                 Ok((
                     ActionKind::Delete {
                         target: target.id.clone(),
-                        target_ts: target.ts,
+                        target_ts: newest_ts(target),
                     },
                     vec![],
                 ))
             }
         }
     }
+}
+
+/// Whether our own message `m` reached nobody: `Failed` and never edited
+/// (an edit that gave up also leaves `Failed`), and in a group every
+/// member of the stored state `state` (but us) still owed it.
+fn never_reached(m: &Message, state: Option<&crate::model::StoredGroupState>, me: &str) -> bool {
+    if m.status != MessageStatus::Failed || m.edited_at.is_some() {
+        return false;
+    }
+    if !m.conv_id.starts_with("g:") {
+        return true;
+    }
+    state.is_none_or(|s| {
+        s.members
+            .iter()
+            .filter(|(a, _)| a.service_id_string() != me)
+            .all(|(a, _)| m.not_delivered.contains(a))
+    })
+}
+
+/// The stored state of group `conv` (none for a direct chat or a group
+/// without state), refused up front when the group ended, we left it or
+/// are only invited (`check_c3_action`; never for announcement-only
+/// groups). An unreadable record counts as no state.
+async fn group_check<B: KvBackend + Clone>(
+    session: &Session<B>,
+    conv: &str,
+) -> Result<Option<crate::model::StoredGroupState>, CoreError> {
+    if !conv.starts_with("g:") {
+        return Ok(None);
+    }
+    let state = match crate::receive::get_group(&session.store, conv).await {
+        Ok(g) => g.and_then(|mut g| g.state.take()),
+        Err(CoreError::Decode(_)) => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(s) = &state {
+        crate::send::group::check_c3_action(s)?;
+    }
+    Ok(state)
 }
 
 impl<B, F, C> Inner<B, F, C>
@@ -639,9 +852,14 @@ where
             let _aci = s.receiver.aci_lock().lock().await;
             let gate = s.receiver.commit_gate().lock().await;
             let events = match &e.kind {
-                ActionKind::Edit { target } | ActionKind::Delete { target, .. } => {
+                ActionKind::Edit { target } => {
                     s.receiver
                         .set_own_status(&e.conv, target, MessageStatus::Failed)
+                        .await?
+                }
+                ActionKind::Delete { target, target_ts } => {
+                    s.receiver
+                        .set_own_delete_failed(&e.conv, target, Some(*target_ts))
                         .await?
                 }
                 ActionKind::Reaction {

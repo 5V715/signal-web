@@ -3062,10 +3062,14 @@ where
         let now_ms = self.inner.clock.now_ms();
         // Groups: always sealed (`crate::send::group`); the members that did
         // not get it are stored, and counted for the UI (no ids).
-        let out = session
-            .sender
-            .send_text_composed(conv_id, text, &compose, now_ms)
-            .await?;
+        // Boxed: the send paths are a large future, kept off the caller's
+        // stack.
+        let out = Box::pin(
+            session
+                .sender
+                .send_text_composed(conv_id, text, &compose, now_ms),
+        )
+        .await?;
         let not_delivered = conv_id
             .starts_with("g:")
             .then_some(out.message.not_delivered.len());
@@ -6538,8 +6542,10 @@ mod actions;
 mod members;
 
 pub use actions::{
-    ACTION_ERRORS, ERR_BAD_EMOJI, ERR_BAD_TARGET, ERR_NO_REACTION, ERR_NOT_EDITABLE, ERR_NOT_OWN,
-    ERR_NOTE_TO_SELF, ERR_QUEUE_FULL, ERR_TOO_MANY_EDITS, ERR_TOO_OLD, action_error_text,
+    ACTION_ERRORS, ACTION_REFUSALS, ERR_BAD_EMOJI, ERR_BAD_TARGET, ERR_GROUP_ENDED,
+    ERR_NO_REACTION, ERR_NOT_EDITABLE, ERR_NOT_MEMBER, ERR_NOT_OWN, ERR_NOT_SENT, ERR_NOTE_TO_SELF,
+    ERR_NOTHING_TO_RETRY, ERR_PENDING, ERR_QUEUE_FULL, ERR_TOO_MANY_EDITS, ERR_TOO_OLD,
+    action_error_text,
 };
 
 #[cfg(test)]

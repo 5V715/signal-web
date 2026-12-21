@@ -139,6 +139,7 @@ fn sync_transcripts_sent_for_each() {
             ts: T0 - 400,
             body: "first".into(),
             attachments: edited.attachments.clone(),
+            ranges: vec![],
         }];
         edited.body = "second".into();
         edited.ranges = vec![];

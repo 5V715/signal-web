@@ -1613,6 +1613,37 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }])
     }
 
+    /// Our delete for everyone of our tombstone `id` of `conv_id` gave up
+    /// (`failed`: the timestamp it named) or goes again (`None`): its
+    /// `delete_failed`, apart from the send state. Takes the persist lock;
+    /// buffered. Its `MessageUpdated` event; none when it is no tombstone
+    /// of ours or nothing changed.
+    pub(crate) async fn set_own_delete_failed(
+        &self,
+        conv_id: &str,
+        id: &str,
+        failed: Option<u64>,
+    ) -> Result<Vec<Event>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let me = self.our_aci_str();
+        let Some(mut msg) = absent_if_undecodable(get_message(&self.store, conv_id, id).await)?
+            .filter(|m| m.outgoing && m.sender == me && m.deleted)
+        else {
+            return Ok(vec![]);
+        };
+        if msg.delete_failed == failed {
+            return Ok(vec![]);
+        }
+        msg.delete_failed = failed;
+        put_message(&self.store, &msg).await?;
+        Ok(vec![Event::MessageUpdated {
+            message: message_view(&self.store, Some(&me), &msg).await?,
+        }])
+    }
+
     /// A queued reaction of ours (sent timestamp `ts`; a removal when
     /// `removal`) gave up having reached nobody, or was a removal: Desktop's
     /// `markOutgoingReactionFailed` drops it, so the reaction shown is our
@@ -2348,6 +2379,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             ranges: quote::body_ranges(&dm),
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
         let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
         let mut events = self
@@ -2528,6 +2560,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             ranges: quote::body_ranges(dm),
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
         let version = dm.expire_timer_version.unwrap_or(0);
         let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
@@ -2757,7 +2790,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             let Some((conv, mut msg)) = self.load(&format!("{me}.{ts}")).await? else {
                 continue;
             };
+            // A tombstone has no send state left to show (and a failed
+            // delete lives apart, in `delete_failed`).
             if !msg.outgoing
+                || msg.deleted
                 || (conv.kind == ConversationKind::Direct && conv.id != from)
                 || !msg.status.is_upgrade(status)
             {

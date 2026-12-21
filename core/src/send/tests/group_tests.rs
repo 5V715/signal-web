@@ -2363,6 +2363,7 @@ mod actions {
                 ts: m.ts,
                 body: m.body.clone(),
                 attachments: vec![],
+                ranges: vec![],
             }];
             m.body = "hello!".into();
             m.edited_at = Some(T0 + 20);
@@ -2506,6 +2507,140 @@ mod actions {
             assert!(w.read(1, 1).await.is_empty(), "member 1 never got it");
             let stored = w.stored(&out.message.id).await;
             assert!(stored.deleted && stored.body.is_empty());
+        });
+    }
+
+    #[test]
+    fn announcement_only_groups_take_actions_of_non_admins() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let out = w.send("hello", T0).await.unwrap();
+            let mut s = w.state(&w.others.clone());
+            s.announcements_only = true;
+            s.our_status = MembershipStatus::Member { admin: false };
+            w.store_state(s).await;
+            // A text is refused (C3), as Desktop's `canReply`.
+            let e = w.send("not allowed", T0 + 5).await.unwrap_err();
+            assert_eq!(perr_text(&e), "admins only");
+            for (ts, kind) in [
+                (
+                    T0 + 10,
+                    ActionKind::Reaction {
+                        target: out.message.id.clone(),
+                        target_ts: out.ts,
+                        emoji: THUMBS.into(),
+                        remove: false,
+                        prev: None,
+                    },
+                ),
+                (
+                    T0 + 20,
+                    ActionKind::Delete {
+                        target: out.message.id.clone(),
+                        target_ts: out.ts,
+                    },
+                ),
+            ] {
+                let r = w
+                    .sender
+                    .send_action(&entry(&w, ts, kind), ts)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(r, ActionSent::Sent { ref not_delivered, .. } if not_delivered.is_empty())
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_superseded_edit_goes_with_its_own_ranges() {
+        use crate::model::BodyRange;
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let out = w.send("plain", T0).await.unwrap();
+            let id = out.message.id.clone();
+            // Edits A (with a mention) and B applied locally; A failed and
+            // is retried after B.
+            let mention = BodyRange::Mention {
+                start: 3,
+                length: 1,
+                aci: w.sid(0),
+            };
+            let mut m = w.stored(&id).await;
+            m.revisions = vec![
+                crate::model::Revision {
+                    ts: m.ts,
+                    body: "plain".into(),
+                    attachments: vec![],
+                    ranges: vec![],
+                },
+                crate::model::Revision {
+                    ts: T0 + 10,
+                    body: "hi \u{FFFC}".into(),
+                    attachments: vec![],
+                    ranges: vec![mention],
+                },
+            ];
+            m.body = "bye".into();
+            m.edited_at = Some(T0 + 20);
+            crate::receive::put_message(&w.us.store, &m).await.unwrap();
+            let mut a = entry(&w, T0 + 10, ActionKind::Edit { target: id.clone() });
+            a.attempts = 1;
+            w.sender.send_action(&a, T0 + 30).await.unwrap();
+            let own = w.us.aci_str();
+            let remotes = w.us.server.remotes.borrow();
+            let sent = sent_of(
+                &open(&w.us, &remotes[&own], 1, w.syncs().last().unwrap())
+                    .await
+                    .1,
+            );
+            let em = sent.edit_message.unwrap();
+            assert_eq!(em.target_sent_timestamp, Some(m.ts));
+            let dm = em.data_message.unwrap();
+            assert_eq!(dm.body.as_deref(), Some("hi \u{FFFC}"));
+            assert_eq!(dm.body_ranges.len(), 1, "A's mention");
+            assert_eq!(
+                dm.body_ranges[0].associated_value,
+                Some(sp::body_range::AssociatedValue::MentionAciBinary(
+                    uuid::Uuid::from(w.others[0]).as_bytes().to_vec()
+                ))
+            );
+            assert_eq!(dm.required_protocol_version, Some(6));
+        });
+    }
+
+    #[test]
+    fn a_group_resend_of_a_message_deleted_meanwhile_sends_nothing() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            // A failed attachment message of ours whose upload just
+            // finished; deleted during the refresh before the resend.
+            let mut pending = super::super::original(&w.conv, &w.us.aci_str(), T0 - 300);
+            pending.outgoing = true;
+            pending.status = MessageStatus::Failed;
+            super::super::put_original(&w.us.store, &pending).await;
+            *w.refresh.wipe.borrow_mut() = Some(pending.id.clone());
+            let before = (w.multi().len(), w.skdm_puts().len(), w.syncs().len());
+            let r = w
+                .sender
+                .send_group_message(
+                    &w.conv,
+                    &pending.body,
+                    pending.attachments.clone(),
+                    &crate::send::compose::Compose::of(&pending),
+                    T0,
+                    Some(&pending),
+                )
+                .await;
+            let f = r.unwrap_err();
+            assert_eq!(perr_text(&f.error), "nothing to retry");
+            assert_eq!(
+                (w.multi().len(), w.skdm_puts().len(), w.syncs().len()),
+                before,
+                "nothing went out"
+            );
+            assert!(w.stored(&pending.id).await.deleted);
         });
     }
 }

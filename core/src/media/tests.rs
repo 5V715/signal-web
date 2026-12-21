@@ -58,6 +58,7 @@ fn message(conv: &str, ts: u64, attachments: Vec<AttachmentRef>) -> Message {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
     }
 }
 

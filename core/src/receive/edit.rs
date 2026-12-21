@@ -443,6 +443,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             ts: newest_ts(&msg),
             body: std::mem::replace(&mut msg.body, String::clone(&e.body)),
             attachments: msg.attachments.clone(),
+            // Its own ranges go with it (Desktop's `editHistory`).
+            ranges: std::mem::take(&mut msg.ranges),
         };
         // The first revision is the original, whose timestamp is the id's
         // (for a live message; an imported one may have lost its oldest).

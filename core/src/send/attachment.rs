@@ -715,6 +715,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             ranges: compose.ranges.clone(),
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
         };
         if let Some(at) = self.server_time.fresh_now_ms(now_ms) {
             expiry::start_timer(&mut message, at);
