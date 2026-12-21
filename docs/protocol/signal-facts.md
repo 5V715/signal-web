@@ -1762,6 +1762,337 @@ maps to the live receive, it uses the same helpers (`parse_ranges`, `bound_text`
   entry too: never replaced, never added). A tombstone that wipes a stored reply drops its
   `quoteidx` entry (`wipe_to_tombstone` calls `drop_quote_index`).
 
+## 5. Reactions
+
+Checked 2026-12-21 against the local Desktop checkout `/home/claude/ref/Signal-Desktop`
+(`package.json` version `8.42.0-alpha.1`, commit `2ad75a9`). Paths are relative to `ts/`
+unless they start with `_locales/`, `protos/` or `stylesheets/`. Line numbers are as in
+these files. Status labels as at the top of this file.
+
+**Not in the checkout, so UNVERIFIED here:** `@signalapp/emoji` (the package behind
+`Emoji.isEmoji`, `Emoji.getParent`, `Emoji.getVariant`: not in the checkout, no
+`node_modules`), `models/` (`ConversationModel.hasMember`, `isBlocked`, `MessageModel`),
+`services/notifications` (the notification service) and `MessageCache`. Where a rule below
+depends on one of them it says so. Android (`/home/claude/ref/Signal-Android`) was not
+read for this section.
+
+### 5.1 Wire shape and where reactions are handled
+
+- **CONFIRMED** (`protos/SignalService.proto` L351-358). `DataMessage.Reaction { emoji = 1
+  (optional); remove = 2; targetAuthorAci = 4; targetSentTimestamp = 5; targetAuthorAciBinary
+  = 6 (16 bytes) }`. `DataMessage.reaction` is field 16 (our `core/proto/SignalService.proto`
+  L352 and L445). The reaction's own sent timestamp is the **`DataMessage.timestamp` of the
+  reaction message** (`background.preload.ts` L2816 `const { reaction, timestamp } =
+  data.message`, L3395 likewise); the target's is `targetSentTimestamp`.
+- **CONFIRMED** (`textsecure/processDataMessage.preload.ts` L472-496). The author is
+  `targetAuthorAciBinary`, else `targetAuthorAci` (`fromAciUuidBytesOrString`); `remove` is
+  `Boolean(remove)`; a missing `targetSentTimestamp` becomes 0; a missing emoji stays unset.
+- **CONFIRMED.** A data message that carries a reaction is **only** a reaction: the handler
+  returns after queueing it and stores no message of its own (live: `background.preload.ts`
+  L2806-2852; sync transcript: L3385-3428; both call `Reactions.onReaction` and return). signal-web:
+  such a data message creates no message record, whatever else it carries.
+- **CONFIRMED** (`background.preload.ts` L2807-2814, L2830-2833, L3386-3399). A reaction with
+  no `targetAuthorAci` or a zero `targetSentTimestamp` fails a `strictAssert` (Desktop errors
+  out of the handler). signal-web: ignored, nothing written.
+
+### 5.2 Emoji validity and bound
+
+- **CONFIRMED** (`background.preload.ts` L2818-2828 live, L3401-3411 sync). An unset emoji
+  (`== null`) is dropped (`log.warn`, `confirm()`); a string for which `Emoji.isEmoji` is false is
+  dropped. The check runs for **removals too** (the `remove` flag is read after it), so a removal
+  with an invalid or missing emoji is dropped and removes nothing.
+- **UNVERIFIED.** What `Emoji.isEmoji` accepts: the package is not in the checkout. It is a
+  lookup in Signal's emoji table (it is also used to validate stored preferred reactions,
+  `reactions/preferredReactionEmoji.std.ts` L38, and a label emoji, `ContactName.dom.tsx` L152);
+  Desktop never accepts free text there.
+- **CONFIRMED** (`reactions/preferredReactionEmoji.std.ts` L5-6, L50-55). Desktop bounds a
+  stored emoji string at `MAX_ITEM_LENGTH = 20` (UTF-16 `length`), at most `MAX_STORED_LENGTH = 20`
+  items. It is the only length bound on an emoji string in the checkout and is not applied to a
+  received reaction.
+- **signal-web, DIFFERS (deliberate: no emoji table in the core; the record needs a bound).**
+  An emoji is accepted when it is non-empty, at most **`MAX_EMOJI_BYTES` = 64 bytes** of UTF-8
+  (the longest sequences are well below: a flag with tag characters, 28 bytes; a kiss with five
+  skin-tone modifiers, 35 bytes), at most **20 UTF-16 code units** (Desktop's item bound), and
+  built only of characters that can be part of an emoji sequence: no control or format
+  character other than U+200D (joiner), U+FE0E/U+FE0F (variation selectors) and U+E0020-U+E007F
+  (tag characters), no whitespace, no bidi control (U+061C, U+200E, U+200F, U+202A-U+202E,
+  U+2066-U+2069), no unassigned or private-use code point. The exact test is Task 2's; the
+  record bound is Task 1's. A 300-character string, or one with a bidi control, is rejected.
+  The view's emoji are text, rendered with `safeText`, never markup.
+- **INFERRED.** A reaction whose emoji passes Desktop's check but is longer than the bounds
+  above cannot exist (the table's longest entry is under 64 bytes and 20 units).
+
+### 5.3 Target lookup
+
+- **CONFIRMED** (`messageModifiers/Reactions.preload.ts` L103-140, L142-240;
+  `util/getMessageSentTimestampSet.std.ts` L6-17). The target is a message whose `sent_at` **or
+  any `editHistory` timestamp** equals `targetSentTimestamp`, and whose **author** is the reaction's
+  `targetAuthorAci` (`getAuthor(message)`, L169-176). So a reaction may name the original's
+  timestamp or any edit's, as edits and deletes do (3.4). signal-web: `msgidx` by
+  `"{author}.{ts}"`, else `editidx` (`receive/edit.rs`).
+- **CONFIRMED** (L131-137). More than one match only logs a warning and takes the first.
+  signal-web: ids are unique per author and timestamp, so there is one.
+- **CONFIRMED.** Desktop looks the target up by sent timestamp across **all** conversations and
+  **does not use the conversation the reaction arrived in** (`getMessagesBySentAt`, L114;
+  `fromId` is the sender's own conversation, `background.preload.ts` L2836-2838 for a live
+  reaction, L3414-3416 for our own sync). The only conversation check is membership (5.4).
+  **signal-web DIFFERS (deliberate, stricter: as for deletes, 3.4):** the reaction must arrive in the
+  target's own conversation: a live reaction in the group named by its `groupV2`, or, with none, in the
+  sender's direct conversation; a sent transcript in its destination conversation. A reaction that names
+  a message of another conversation is ignored, nothing written. (Desktop's group reactions carry
+  `groupV2`: INFERRED, the same builder serves every data message, `textsecure/SendMessage.preload.ts`
+  L664-681.)
+- **CONFIRMED** (L209-213, `messageModifiers/helpers/isValidSenderAciForConversation.dom.ts`
+  L8-19). **Who may react in a group:** the reactor's ACI is ours, or the conversation `hasMember`
+  it. `hasMember` is not in the checkout: UNVERIFIED whether a pending (invited) member counts; **INFERRED
+  and adopted by signal-web: full members only** (our stored group state's members; not pending, not
+  banned). A reaction from a non-member is ignored, nothing written (and, DIFFERS from Desktop which
+  leaves it in its cache, 5.7, not held either).
+- **CONFIRMED** (L178-181). When the reactor is **us** (a sync transcript), the lookup
+  returns the message right after the author check: no membership check, no block check and no
+  send-state check. signal-web keeps that (our own reaction needs no membership), within the conversation
+  rule above.
+- **UNVERIFIED for direct chats.** `hasMember` on a direct conversation is not readable here
+  (`models/` is missing). The group guard of `handleDataMessage.preload.ts` L338-345 is explicitly
+  `!isDirectConversation(...)`, so direct chats have no member rule there. **INFERRED and adopted:** in a
+  direct conversation the reactor is the peer (the conversation's id) or us; anyone else is ignored.
+- **CONFIRMED** (L191-196). Desktop ignores a reaction when the target's conversation or the
+  reactor's conversation is **blocked**. signal-web has no blocking: not applicable.
+- **CONFIRMED** (L215-236). **A reaction to an outgoing message** needs the reactor to be in the
+  message's `sendStateByConversationId` (for the timestamp named) with a status at least `Sent`
+  (`messages/MessageSendState.std.ts` L83-84: `Sent`, `Delivered`, `Read`, `Viewed`; not `Pending`,
+  `Failed`). **A reaction to an incoming message** needs nothing more (L238-239: incoming, or an incoming
+  story). Only incoming and outgoing messages (and stories) can be reacted to. **signal-web
+  (INFERRED mapping of the send state):** a reactor to our outgoing group message must be a member and
+  not in `not_delivered`; a reactor to our outgoing direct message is the peer and the status is not
+  `Failed`. The reactor to a message they themselves wrote (an incoming message of theirs): allowed,
+  Desktop has no rule against it.
+- **CONFIRMED** (L345-356). A message with errors is ignored when it is incoming, or when it is outgoing
+  and its status is not `partial-sent`. signal-web (INFERRED mapping): an outgoing message with status
+  `Failed` ignores reactions.
+- Stories, polls and the generated story-reply messages (L306-317, L383-463): signal-web has none.
+
+### 5.4 One reaction per reactor, and which one wins
+
+- **CONFIRMED** (`reactions/util.std.ts` L106-114). A reactor has at most one reaction per normal
+  message: `isNewReactionReplacingPrevious` is `reaction.fromId === newReaction.fromId` (the emoji does
+  not matter; only stories allow more).
+- **CONFIRMED, live reaction from someone else** (`Reactions.preload.ts` L479-545). **Arrival
+  wins; the timestamp is not compared.** An add removes every earlier reaction of that reactor and
+  pushes the new one (L527-531); a removal removes every reaction of that reactor (L505-508). A reaction
+  with an older timestamp that arrives later therefore **replaces** a newer one.
+- **CONFIRMED, sync transcript of our own reaction** (`FromSync`, L498-503, L517-522). **The timestamp
+  wins.** An add keeps the newest of `{new} + {our stored}` by `timestamp` (`maxBy`; on a tie the new one,
+  the first in the list); a removal drops our reactions only when `re.timestamp <= removal.timestamp` (a
+  newer stored reaction survives). The same message from this device: `addOutgoingReaction`
+  (`reactions/util.std.ts` L34-45) appends, replacing pending unsent ones; signal-web does not send
+  reactions in this PR.
+- **CONFIRMED** (`state/selectors/message.preload.ts` L461-473). The view is defensive: even if the
+  list held several reactions of one reactor, the selector keeps the one with the highest `timestamp`
+  (the first on a tie) and drops reactions without an emoji (L474-477).
+- **signal-web DIFFERS (deliberate, owner ruling needed; the plan's review focus 2 says "as Desktop",
+  which holds for sync only).** For **every** source: a reaction replaces the reactor's stored one only
+  when its `sent_ts` is **greater than or equal to** the stored one (a tie: the later arrival wins, as
+  `maxBy` does for sync); an older one is ignored, nothing written. A removal removes the reactor's
+  reaction only when its `sent_ts` is greater than or equal to the stored one's (sync's rule, L498-503,
+  applied to all sources); an older removal is ignored. A removal of a reactor with no reaction is a no-op.
+  The record keeps `sent_ts` and `order` for this: Task 1 stores them, Task 2 decides on them.
+- A removal never needs its emoji to match the stored one (L505-508 filters by reactor only).
+- **Record:** at most one `Reaction` per reactor ACI (`v7_invariants_hold`); `order` is a per-record
+  counter of arrival (strictly increasing within a record), used to order ties.
+
+### 5.5 Reactions on edited, deleted, expired, view-once messages
+
+- **Edited, CONFIRMED / INFERRED.** The target set includes every edit's timestamp (5.3), and a reaction
+  is stored on the message, not on a version. `util/handleEditMessage.preload.ts` does not mention
+  reactions (searched), so an edit leaves them in place: **INFERRED**. signal-web: an edit keeps the
+  message's reactions.
+- **Deleted for everyone, CONFIRMED.** A reaction to a message already `deletedForEveryone` is ignored
+  (`Reactions.preload.ts` L341-343). Deleting wipes them: `reactions: []` is part of the erase
+  (`util/deleteForEveryone.preload.ts` L118-121, L125). signal-web: a tombstone has **no reactions**
+  (record invariant, V7); a reaction to a tombstone is ignored and not held (the target exists).
+- **Removed or expired, signal-web (Global Constraints).** The reactions are fields of the message
+  record: removing the record (expiry, delete for everyone, import tombstone) removes them in the
+  same write. There is no reaction index. (Desktop keeps a `reactions` table, `sql/`: not in
+  the checkout, UNVERIFIED; a foreign-key cascade is the likely mechanism, `util/deleteForEveryone.preload.ts`
+  L127-131 comments on cascades.)
+- **View-once, CONFIRMED absent.** `Reactions.preload.ts` has no view-once rule; signal-web has no
+  view-once messages.
+- **Unknown or reaction-only:** a reaction to a message that is not stored: held (5.7).
+
+### 5.6 Sync transcripts and the history import
+
+- **CONFIRMED** (`background.preload.ts` L3385-3428). A sent-sync transcript carrying a reaction is
+  our **own reaction on another device**: `fromId` is our conversation, `source` is `FromSync`, the
+  timestamp the transcript's `DataMessage.timestamp`. It follows 5.3 (no membership check for us) and the
+  sync rules of 5.4. The transcript's destination is not used by Desktop; signal-web requires it to be
+  the target's conversation (5.3).
+- **UNVERIFIED.** What Desktop's backup import (`services/backups/`, not in the checkout) does with an
+  archive's reactions. The archive's `ChatItem` carries reactions in `core/proto/Backup.proto`; the
+  import's rule is Task 3's and is pinned there. Rules it must keep: one per reactor, bounded as 5.8,
+  none on a tombstone.
+- Unread-reaction bookkeeping (`ReactionReadStatus`, `types/Reactions.std.ts`; L554-570, L636) belongs
+  to Desktop's badge and is not modelled.
+
+### 5.7 Early-arriving reactions
+
+- **CONFIRMED.** Held in a module-level `Map` keyed by `envelopeId` (`Reactions.preload.ts` L76,
+  L245): set when the reaction arrives, removed when applied, dropped on error or when "no longer a
+  match" (L292-298, L319-323). **No count limit, no age limit.** A reaction whose message never
+  arrives stays until restart. The envelope stays in Desktop's persisted receiver cache until then
+  (`removeFromMessageReceiverCache`, L64, L78-81), as for edits and deletes (3.5).
+- **CONFIRMED.** On the target's arrival `findReactionsForMessage` (L83-101: same match rules, 5.3,
+  removed from the map) feeds them to `handleReaction` (`util/modifyTargetMessage.preload.ts` L305-326),
+  in map (arrival) order, with `shouldPersist: false` (saved with the message).
+- **CONFIRMED.** A reaction that matches no stored message (a non-member sender, the wrong author, a
+  message not yet there) is handled the same: it stays in the map (L256-263).
+- **signal-web DIFFERS (deliberate, all-bounded rule; same pattern as held edits and deletes, 3.5):**
+  held **in memory only**, never persisted, cleared on lock; at most **`MAX_HELD_REACTIONS` = 128**,
+  oldest dropped first; no age bound (Desktop's reaction has no time window to expire it by).
+  Only a reaction whose **target is absent** is held; one whose target exists but is refused (a
+  non-member, a tombstone, another conversation) is ignored. Replayed in arrival order when the
+  target is stored, with the rules of 5.4 (so a held older reaction cannot override a newer one).
+  Lost on lock or reload (documented).
+
+### 5.8 What the record and the view keep
+
+| Constant | Value | Basis |
+|---|---|---|
+| `MAX_REACTIONS` | 1001 per message (= `MAX_LIST_ENTRIES`, the group member bound) | one per reactor (5.4) and a reactor is a member of the conversation (5.3), so a group cannot exceed its member bound. **DIFFERS**: Desktop has no bound. |
+| `MAX_EMOJI_BYTES` | 64 | 5.2, **DIFFERS** |
+| reactor ACI string | 1..=64 bytes in the record (an ACI string is 36); a valid ACI when the view is built, else "Unknown member" | bound only, as for mentions (4.10) |
+| `MAX_HELD_REACTIONS` | 128, in memory | 5.7, **DIFFERS** |
+| `order` | `u64`, strictly increasing within a record | tie-break |
+
+### 5.9 The chips under the bubble (`components/conversation/Message.dom.tsx`, `util/groupAndOrderReactions.std.ts`)
+
+- **Grouping, CONFIRMED** (`groupAndOrderReactions.std.ts` L44-52; call at `Message.dom.tsx` L458
+  with `'parent'`). Reactions are grouped by the emoji's **parent** (`Emoji.getParent`): one chip for
+  every skin-tone variant of an emoji. **UNVERIFIED** how `getParent` maps every sequence (package
+  missing). **signal-web DIFFERS (approximation, INFERRED):** the group key is the emoji with the five
+  skin-tone modifiers U+1F3FB-U+1F3FF removed; any other difference makes a separate chip.
+- **Order within a group, CONFIRMED** (L47-51): the viewer's own reaction first, then newest `timestamp`
+  first. Ties keep the input order, which is arrival order in Desktop (`orderBy` is stable;
+  `handleReaction` pushes new reactions last). signal-web: ties by `order` ascending.
+- **Order of the groups, CONFIRMED** (L54-59): by **count** descending, then by the **first
+  reaction's timestamp** descending (the first being "mine, else newest"). Ties: stable, input order.
+- **Chip content, CONFIRMED** (`Message.dom.tsx` L487-515, L594-606): the emoji of the **first**
+  reaction of the group (so our own variant if we reacted, else the newest's), the **count**, shown only
+  when it is above 1 (L560-562, L594); **mine** = any reactor in the group is us (L488).
+- **At most three chips, CONFIRMED** (L487 `take(ordered, 3)`, L516-523): with more than three groups the
+  **third chip is replaced by "+N"**, N = the number of reactors in the groups from the third on
+  (`drop(ordered, 2)`, L519-523, rendered `+{maybeNotRenderedTotal}` L589: no string, a literal `+`).
+  The "+N" chip is highlighted when any hidden group holds us (L524-526, L563).
+- **"Mine" highlight, CONFIRMED** (L563-566; `stylesheets/_modules.scss` L1559-1630): the chip gets
+  `module-message__reactions__reaction--is-me` (a different fill: light theme gray-25, dark theme gray-60,
+  against gray-05 / gray-90; the count turns gray-15 in the dark theme, L1597-1601; the chip fill L1621-1630). Chip: 22 px high,
+  min width 28 px (40 px with a count), border radius 33 px, 1 px border.
+- **signal-web view (Task 1):** `MessageView.reactions: Option<ReactionsView>`, absent when none:
+  `chips`: **every** group in this order, each `{emoji, count, mine}` (the shell shows the first
+  three and the "+N" rule above); `by`: **every** reactor, `{name, emoji}`, in the viewer's "All" order
+  (5.10). No ids, no timestamps.
+- **aria-labels, CONFIRMED** (L494-513): "mine": `icu:Message__reaction-emoji-label--you`; else a
+  count of 1: `--single` with the reactor's title; else `--many` with the count.
+
+### 5.10 The reactor list (`components/conversation/ReactionViewer.dom.tsx`)
+
+- **Opening, CONFIRMED** (`Message.dom.tsx` L528-533, L566-570, L611-624): clicking a chip toggles a popover
+  anchored under the chips; Escape or an outside click closes it (`useEscapeHandling`, L168);
+  `aria-label` `icu:ReactionViewer__Label` ("Reactions").
+- **Tabs, CONFIRMED** (L135-161): "All · N" first (N = all reactors), then one tab per group (by parent)
+  with its emoji (our variant if we reacted, else the newest) and count, ordered by a **fixed default
+  list** `❤️ 👍 👎 😂 😮 😢 😡` (L57-65), every other emoji after them, ties in order of first appearance.
+  Different from the chip order. The selected tab falls back to "All" when its group disappears (L173-192).
+  The tab text is `All` + thin space + middle dot + thin space + count (L229): `All · 3`.
+- **Rows, CONFIRMED** (L121-133, L245-278): within **every** tab, newest `timestamp` first (no "mine
+  first" in the viewer, unlike the chips); each row an avatar, the name and the emoji. The name is
+  `icu:you` ("You") for us, else the contact's title (L264-270). signal-web has no avatars in this list.
+- **signal-web view:** `by` is the "All" tab's order: `sent_ts` descending, ties by `order` ascending.
+  The name is `"You"` for our own ACI, else `names::member_name` through `MemberNames`
+  ("Unknown member" without a name; never an id). The renderer builds the tabs from `by`
+  (skin tones removed as in 5.9, the fixed list above, "All · N").
+
+### 5.11 Notifications for reactions to our messages
+
+- **CONFIRMED** (`Reactions.preload.ts` L533-542; `messages/maybeNotify.preload.ts` L112-118, L243-255).
+  Desktop notifies **only** for an **added** reaction (not a removal, not our own, not a sync's) **from
+  someone else** to **our outgoing** message, when the setting `reaction-notification` is on (default
+  **true**, `types/StorageKeys.std.ts` L675; settings text 5.12), and the usual conversation, mute and
+  notification-profile rules allow it (L121-142). Replacing or removing a reaction first removes that
+  reactor's earlier notification (`Reactions.preload.ts` L482-490, `notificationService.removeBy`);
+  deleting for everyone removes the message's notifications (`util/deleteForEveryone.preload.ts` L114-115).
+- **CONFIRMED.** The text (`util/getNotificationTextForMessage.preload.ts` is for the target; the
+  notification itself is `type: Reaction` with the reactor as sender, `maybeNotify.preload.ts` L175-177,
+  L190-241): sender title = the reactor's name, in a group `{sender} in {group}`
+  (`icu:notificationSenderInGroup`); body `icu:notificationReactionMessage`, "{sender} reacted {emoji} to:
+  {message}" (the string is applied in `services/notifications`: not in the checkout, UNVERIFIED how
+  `{message}` is truncated).
+- **signal-web: DIFFERS (not in this PR).** The views and events of PR 3 carry no reaction
+  notification; whether a later PR adds one is the owner's call (there is only one notification switch,
+  `NotifyRecord`). The strings are listed so the owner can decide.
+
+### 5.12 English strings (`_locales/en/messages.json`, Desktop 8.42.0-alpha.1)
+
+Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
+
+| Key | Line | English | Used for |
+|---|---|---|---|
+| `icu:ReactionsViewer--all` | 4757-4760 | `All` | first tab of the reactor list (`All · N`, thin space, middle dot, thin space, count) |
+| `icu:ReactionViewer__Label` | 4761-4764 | `Reactions` | accessible name of the reactor list |
+| `icu:Message__reaction-emoji-label--you` | 4345-4348 | `You reacted with {emoji}` | accessible name of a chip we are in |
+| `icu:Message__reaction-emoji-label--single` | 4349-4352 | `{title} reacted with {emoji}` | accessible name of a chip of one other person (`{title}`: their name) |
+| `icu:Message__reaction-emoji-label--many` | 4353-4356 | `{count, plural, one {# person} other {# people}} reacted with {emoji}` | accessible name of a chip of several (count is always above 1, so "N people reacted with {emoji}") |
+| `icu:you` | 1381-1384 | `You` | our row in the reactor list |
+| `icu:Reactions--remove` | 4745-4748 | `Remove reaction` | the picker's title on our current emoji (only if a picker is built) |
+| `icu:Reactions--more` | 4753-4756 | `More` | the picker's "more" button (only if a picker is built) |
+| `icu:Reactions--error` | 4749-4752 | `Failed to send reaction. Please try again.` | a failed reaction send (only if sending is built) |
+| `icu:notificationReactionMessage` | 3104-3106 | `{sender} reacted {emoji} to: {message}` | notification body (5.11; not used in PR 3) |
+| `icu:notificationSenderInGroup` | 3100-3103 | `{sender} in {group}` | notification title in a group (not used in PR 3) |
+| `icu:Preferences__reaction-notifications-title` | 8447-8450 | `Reaction notifications` | settings (not used in PR 3) |
+| `icu:Preferences__reaction-notifications-description` | 8451-8454 | `Notify when someone reacts to your message` | settings (not used in PR 3) |
+
+Not strings: the "+N" chip (a literal `+` and a number, `Message.dom.tsx` L589) and a chip's count.
+"Unknown member" is signal-web's existing `names::UNKNOWN_MEMBER`, not a Desktop string; "You" is
+`names::YOU` (= `icu:you`).
+
+### 5.13 Summary for the implementer
+
+| Rule | Value | Status |
+|---|---|---|
+| Reaction-only data message | stores no message | CONFIRMED |
+| Emoji missing or invalid | dropped (removals too) | CONFIRMED |
+| Emoji validity test | structural (5.2), `MAX_EMOJI_BYTES` 64, 20 UTF-16 units, no bidi/control | DIFFERS (no emoji table) / UNVERIFIED (`isEmoji`) |
+| Missing target author or ts 0 | ignored | CONFIRMED (Desktop asserts) / DIFFERS |
+| Target lookup | author + sent ts or any edit ts | CONFIRMED |
+| Conversation of the reaction | must be the target's | DIFFERS (stricter) |
+| Group reactor | full member of the group, or us | CONFIRMED (membership) / INFERRED (pending, banned: not members) |
+| Direct reactor | the peer, or us | INFERRED |
+| Reactor to our outgoing message | must have been sent it (group: member, not in `not_delivered`; direct: not `Failed`) | CONFIRMED / INFERRED mapping |
+| Outgoing message that failed | ignored | CONFIRMED / INFERRED mapping |
+| Blocked | ignored | CONFIRMED; not applicable (no blocking) |
+| One reaction per reactor | by reactor ACI | CONFIRMED |
+| Which wins | live: Desktop arrival, signal-web newest `sent_ts` (tie: later arrival); sync: newest `sent_ts` | DIFFERS (live); CONFIRMED (sync) |
+| Removal | removes the reactor's reaction, emoji not compared; only if not older | CONFIRMED (sync) / DIFFERS (live) |
+| Edited target | reactions kept | INFERRED |
+| Deleted target | ignored; delete wipes; tombstone has none | CONFIRMED |
+| Expiry | reactions go with the record | signal-web rule |
+| View-once | no rule | CONFIRMED absent; not applicable |
+| Own sync reaction | reactor us, no membership check, timestamp rules | CONFIRMED |
+| Early reactions | memory only, 128, oldest first, cleared on lock; only when the target is absent | DIFFERS (Desktop: unbounded, persisted envelope) |
+| Replay order | arrival | CONFIRMED |
+| Notifications | Desktop: added reaction from others to our message, default on; signal-web: none in PR 3 | CONFIRMED / DIFFERS |
+| Chip groups | by parent emoji (skin tones merged); count desc, then first's `sent_ts` desc | CONFIRMED / INFERRED (parent) |
+| Chip emoji | mine first, else newest | CONFIRMED |
+| Chip count | shown above 1 | CONFIRMED |
+| Mine | any reactor in the group is us | CONFIRMED |
+| Chips shown | three; with more, the third is "+N" | CONFIRMED |
+| Reactor list | `sent_ts` desc, name "You" / title | CONFIRMED |
+| Tabs | "All · N", then fixed default order, then the rest | CONFIRMED |
+| Names in the view | `names::member_name` / "You" / "Unknown member"; never an id | signal-web rule |
+| Bounds | 1001 reactions, 64 emoji bytes, 128 held | DIFFERS (bounds) |
+
+---
+
 ## Design deltas
 
 Each entry lists the fact, what the design or plan assumed, and the impact.
