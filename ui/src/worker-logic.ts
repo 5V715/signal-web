@@ -180,7 +180,7 @@ const NOTE_NOT_SAVED = "the failed message could not be saved";
  * The core's fixed texts of a failed text send or group retry that cross as they are
  * (core: send paths' protocol errors). Anything else is mapped to a fixed text.
  */
-const SEND_FAILURE_TEXTS: readonly string[] = [
+export const SEND_FAILURE_TEXTS: readonly string[] = [
   "nothing to retry", "message body too long", "empty message", "bad conversation id",
   "group state unavailable", "unknown group", "identity changed", "recipient not found",
   // Another retry of the message, or its removal, runs (retryGroupSend).
@@ -1097,9 +1097,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         try {
           if (c) items = parseCoreMembers(parseJson(await c.groupMembers(cmd.convId)));
         } catch {
-          // No list (a direct chat, no group state) or a failure: an empty answer.
+          // No list (a direct chat, no group state) or a failure: answered as failed below.
         }
-        if (gen === generation) post({ t: "members", convId: cmd.convId, items: items ?? [] });
+        // A failure carries no items: the shell keeps the chat's handles from the last answer.
+        if (gen === generation) post(items === null ? { t: "members", convId: cmd.convId, failed: true } : { t: "members", convId: cmd.convId, items });
         return;
       }
       case "cancelAttachmentSend": {

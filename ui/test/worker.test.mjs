@@ -2009,7 +2009,7 @@ test("message_actions_without_a_session_are_answered_locked", async () => {
     assert.deepEqual(out.at(-1), { t: "actionFailed", action: cmd.t, convId: "g:1", msgId: cmd.msgId, error: "locked" });
   }
   await h({ t: "members", convId: "g:1" });
-  assert.deepEqual(out.at(-1), { t: "members", convId: "g:1", items: [] });
+  assert.deepEqual(out.at(-1), { t: "members", convId: "g:1", failed: true });
 });
 
 test("action_answers_after_lock_are_dropped", async () => {
@@ -2024,7 +2024,7 @@ test("action_answers_after_lock_are_dropped", async () => {
   assert.ok(!out.some((e) => e.t === "actionDone"));
 });
 
-test("members_are_parsed_strictly_and_answered_empty_on_failure", async () => {
+test("members_are_parsed_strictly_and_a_failure_carries_no_items", async () => {
   const { core, out, h } = await boot();
   const list = [{ handle: HA, name: "Ana" }, { handle: "f".repeat(32), name: "Unknown member" }];
   core.client.groupMembers = async (c) => { core.calls.push(["groupMembers", c]); return JSON.stringify(list); };
@@ -2040,8 +2040,13 @@ test("members_are_parsed_strictly_and_answered_empty_on_failure", async () => {
   ]) {
     core.client.groupMembers = bad;
     await h({ t: "members", convId: "g:1" });
-    assert.deepEqual(out.at(-1), { t: "members", convId: "g:1", items: [] });
+    // No items: the shell keeps the chat's handles from the last good answer.
+    assert.deepEqual(out.at(-1), { t: "members", convId: "g:1", failed: true });
   }
+  // An empty list is an answer (a group of us alone), not a failure.
+  core.client.groupMembers = async () => "[]";
+  await h({ t: "members", convId: "g:1" });
+  assert.deepEqual(out.at(-1), { t: "members", convId: "g:1", items: [] });
   assert.ok(!JSON.stringify(out).includes("aci:1111"));
 });
 

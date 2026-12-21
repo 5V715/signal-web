@@ -2591,10 +2591,12 @@ test("message_actions_are_forwarded_only_for_shown_messages_of_the_open_chat", a
   r.act({ ...acts[0], emoji: "\u{1F525}" });
   r.act({ ...acts[2], extra: 1 });
   assert.deepEqual(w.sent, []);
-  // A removed message is no target any more.
+  // A removed message is no target any more: answered "bad target".
   w.emit({ t: "messageRemoved", convId: "g:abc", messageId: "a.1" });
+  const before = r.got.length;
   r.act(acts[0]);
   assert.deepEqual(w.sent, []);
+  assert.deepEqual(r.got.slice(before), [failedAnswer(acts[0], "bad target")]);
   // Another chat opened: the old chat's messages are no targets.
   r.act({ t: "openConversation", id: "c" });
   w.sent.length = 0;
@@ -2627,7 +2629,7 @@ test("message_actions_take_a_send_token", async () => {
   assert.deepEqual(r.got.slice(n), [failedAnswer(a, "send failed")]);
 });
 
-test("members_only_for_the_open_group_one_at_a_time", async () => {
+test("members_only_for_the_open_group_once_per_open", async () => {
   const { w, r } = await openGroup();
   r.act({ t: "members", convId: "c" }); // not open, not a group
   r.act({ t: "members", convId: "g:abc", x: 1 });
@@ -2642,8 +2644,16 @@ test("members_only_for_the_open_group_one_at_a_time", async () => {
   const n = r.got.length;
   w.emit({ ...answer, items: [{ handle: HB, name: "Bo" }] });
   assert.equal(r.got.length, n);
+  // One request per chat open (Task 4 review): a renderer cannot mint handles at will.
   r.act({ t: "members", convId: "g:abc" });
-  assert.equal(w.sent.length, 2);
+  assert.equal(w.sent.length, 1);
+  r.act({ t: "openConversation", id: "g:abc" });
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  w.sent.length = 0;
+  r.act({ t: "members", convId: "g:abc" });
+  assert.deepEqual(w.sent, [{ t: "members", convId: "g:abc" }]);
+  w.emit(answer);
+  w.sent.length = 0;
   // A direct chat has no member list.
   r.act({ t: "openConversation", id: "c" });
   w.sent.length = 0;
@@ -2677,7 +2687,9 @@ test("mentions_only_with_handles_the_shell_got_for_that_chat", async () => {
   assert.deepEqual(r.got.slice(n), [failedAnswer(edit, "bad mention")]);
   r.act({ ...edit, mentions: [{ start: 3, length: 1, member: HA }] });
   assert.deepEqual(w.sent.at(-1), { ...edit, mentions: [{ start: 3, length: 1, member: HA }] });
-  // A new answer replaces the chat's handles.
+  // A new answer (the next open) replaces the chat's handles.
+  r.act({ t: "openConversation", id: "g:abc" });
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
   r.act({ t: "members", convId: "g:abc" });
   w.emit({ t: "members", convId: "g:abc", items: [{ handle: HB, name: "Bo" }] });
   w.sent.length = 0;
@@ -2724,6 +2736,99 @@ test("attachment_replies_and_mentions_are_checked_for_their_chat_also_after_a_sw
     assert.deepEqual(r.got.slice(n), [{ t: "attachmentSendFailed", convId: b.convId, error, notSaved: false }], JSON.stringify(over));
   }
   assert.equal(w.sent.length, 1);
+});
+
+test("members_requests_across_chats_are_at_most_one_per_window", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  const g = (i) => ({ ...group("ok"), id: `g:${i}`, title: `T${i}` });
+  w.emit({ t: "conversations", items: [g(1), g(2), g(3)] });
+  w.sent.length = 0;
+  r.act({ t: "openConversation", id: "g:1" });
+  r.act({ t: "members", convId: "g:1" });
+  // Within the window: the next open group's request waits; a later one replaces it.
+  r.act({ t: "openConversation", id: "g:2" });
+  r.act({ t: "members", convId: "g:2" });
+  r.act({ t: "openConversation", id: "g:3" });
+  r.act({ t: "members", convId: "g:3" });
+  const asked = () => w.sent.filter((c) => c.t === "members");
+  assert.deepEqual(asked(), [{ t: "members", convId: "g:1" }]);
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  // Only the chat still open is asked for, once the window closed.
+  assert.deepEqual(asked(), [{ t: "members", convId: "g:1" }, { t: "members", convId: "g:3" }]);
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  assert.equal(asked().length, 2);
+});
+
+test("a_failed_members_answer_keeps_the_chats_handles", async () => {
+  const { w, r } = await openGroup();
+  r.act({ t: "members", convId: "g:abc" });
+  w.emit({ t: "members", convId: "g:abc", items: [{ handle: HA, name: "Ana" }] });
+  r.act({ t: "openConversation", id: "g:abc" });
+  await sleep(S.PICTURES_INTERVAL_MS + 30);
+  r.act({ t: "members", convId: "g:abc" });
+  w.emit({ t: "members", convId: "g:abc", failed: true });
+  // The renderer learns of the failure (no items), and HA still names Ana.
+  assert.deepEqual(r.got.at(-1), { t: "members", convId: "g:abc", failed: true });
+  w.sent.length = 0;
+  const send = { t: "sendText", convId: "g:abc", text: `hi ${OBJ}`, mentions: [{ start: 3, length: 1, member: HA }] };
+  r.act(send);
+  assert.deepEqual(w.sent, [send]);
+});
+
+test("a_reply_target_of_a_chat_out_of_the_last_16_is_stale", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  const d = (i) => ({ id: `c${i}`, kind: "direct", title: `C${i}`, lastTs: 1, unread: 0, autoKeep: false });
+  const others = Array.from({ length: S.TARGET_CHATS }, (_, i) => d(i));
+  w.emit({ t: "conversations", items: [group("ok"), ...others] });
+  r.act({ t: "openConversation", id: "g:abc" });
+  w.emit({ t: "messages", convId: "g:abc", append: false, items: [gmsg("a.1")] });
+  // Still within the last 16: an attachment reply after a switch goes.
+  r.act({ t: "openConversation", id: "c0" });
+  w.emit({ t: "messages", convId: "c0", append: false, items: [{ ...gmsg("x.0"), convId: "c0", senderName: undefined }].map(({ senderName: _s, ...m }) => m) });
+  w.sent.length = 0;
+  r.act(sendAct({ convId: "g:abc", caption: "re", replyTo: "a.1" }));
+  assert.equal(w.sent.length, 1);
+  w.emit({ t: "attachmentSendDone", convId: "g:abc", notSaved: false });
+  // Sixteen other chats shown since: g:abc's targets are gone.
+  for (const c of others.slice(1)) {
+    r.act({ t: "openConversation", id: c.id });
+    const { senderName: _s, ...m } = gmsg(`x.${c.id}`, { convId: c.id });
+    w.emit({ t: "messages", convId: c.id, append: false, items: [m] });
+  }
+  w.sent.length = 0;
+  const a = sendAct({ convId: "g:abc", caption: "re", replyTo: "a.1" });
+  const n = r.got.length;
+  r.act(a);
+  assert.deepEqual(w.sent, []);
+  assert.deepEqual(r.got.slice(n), [{ t: "attachmentSendFailed", convId: "g:abc", error: "bad reply target", notSaved: false }]);
+});
+
+test("the_lock_button_forgets_reply_targets_and_handles_at_once", async () => {
+  const { w, r } = await openGroup();
+  r.act({ t: "members", convId: "g:abc" });
+  w.emit({ t: "members", convId: "g:abc", items: [{ handle: HA, name: "Ana" }] });
+  r.act({ t: "lock" });
+  assert.deepEqual(w.sent.at(-1), { t: "lock" });
+  // Before the worker reports the lock, nothing of the old targets is usable.
+  w.sent.length = 0;
+  let n = r.got.length;
+  r.act({ t: "sendText", convId: "g:abc", text: `hi ${OBJ}`, mentions: [{ start: 3, length: 1, member: HA }] });
+  assert.deepEqual(r.got.slice(n), [{ t: "error", where: "send", code: "failed", message: "bad mention" }]);
+  n = r.got.length;
+  r.act({ t: "sendText", convId: "g:abc", text: "yes", replyTo: "a.1" });
+  assert.deepEqual(r.got.slice(n), [{ t: "error", where: "send", code: "failed", message: "bad reply target" }]);
+  n = r.got.length;
+  r.act(sendAct({ convId: "g:abc", caption: "re", replyTo: "a.1" }));
+  assert.deepEqual(r.got.slice(n), [{ t: "attachmentSendFailed", convId: "g:abc", error: "bad reply target", notSaved: false }]);
+  assert.deepEqual(w.sent, []);
 });
 
 test("failed_action_flags_reach_the_renderer", async () => {

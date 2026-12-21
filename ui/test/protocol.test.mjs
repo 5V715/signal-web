@@ -1569,6 +1569,8 @@ test("action_answers_and_members_are_strict_and_forwarded", async () => {
     ...ACTION_ERRORS.map((error) => ({ t: "actionFailed", action: "edit", convId: "g:1", msgId: "me.1", error })),
     { t: "members", convId: "g:1", items: [] },
     { t: "members", convId: "g:1", items: [{ handle: H1, name: "Ana" }, { handle: H2, name: "Unknown member" }] },
+    // A failed listing: no items, so the shell keeps the handles it has.
+    { t: "members", convId: "g:1", failed: true },
   ];
   for (const parse of [parseWorkerEvent, parseViewUpdate]) {
     for (const e of ok) assert.deepEqual(parse(e), e, JSON.stringify(e));
@@ -1584,6 +1586,10 @@ test("action_answers_and_members_are_strict_and_forwarded", async () => {
       { t: "members", convId: "g:1", items: [{ handle: H1, name: "Ana" }, { handle: H1, name: "Bo" }] },
       { t: "members", convId: "g:1", items: null },
       { t: "members", convId: "g:1", items: [], x: 1 },
+      { t: "members", convId: "g:1", items: [], failed: true },
+      { t: "members", convId: "g:1", failed: false },
+      { t: "members", convId: "g:1", failed: 1 },
+      { t: "members", convId: "g:1" },
     ]) assert.equal(parse(bad), null, JSON.stringify(bad));
   }
   // At most LIMITS.members (the core's MAX_LIST_ENTRIES) members.
@@ -1614,6 +1620,24 @@ test("failed_edit_and_delete_flags_are_booleans_where_they_apply", () => {
   ]) assert.equal(parseWorkerEvent(messages([bad])), null, JSON.stringify(bad));
 });
 
+test("action_flags_are_true_only_on_our_own_live_messages", () => {
+  const own = { ...msg, id: "me.1", outgoing: true, status: "sent" };
+  const all = { ...own, canReact: true, canEdit: true, canDelete: true };
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    const m = parse(messages([all])).items[0];
+    assert.deepEqual([m.canReact, m.canEdit, m.canDelete], [true, true, true]);
+    const plain = parse(messages([own])).items[0];
+    assert.ok(!["canReact", "canEdit", "canDelete"].some((k) => Object.hasOwn(plain, k)));
+  }
+  for (const k of ["canReact", "canEdit", "canDelete"]) {
+    for (const bad of [
+      { ...own, [k]: false }, { ...own, [k]: 1 }, { ...own, [k]: "true" },
+      // Only our own messages, never a tombstone.
+      { ...msg, [k]: true }, { ...own, body: "", deleted: true, [k]: true },
+    ]) assert.equal(parseWorkerEvent(messages([bad])), null, JSON.stringify(bad));
+  }
+});
+
 test("protocol_lists_match_the_core", async () => {
   // The UI's parser accepts exactly the core's fixed texts: read from the Rust source.
   const { readFile } = await import("node:fs/promises");
@@ -1635,6 +1659,20 @@ test("protocol_lists_match_the_core", async () => {
   const P = await import("../build/protocol.js");
   assert.deepEqual([...P.ACTION_ERRORS], array("ACTION_ERRORS"));
   assert.deepEqual([...P.DEFAULT_REACTIONS], array("DEFAULT_REACTIONS"));
+  // The text-send failures that cross as they are: each one a protocol refusal the core makes
+  // (a perr / CoreError::Protocol literal or an ERR_ constant), outside its tests.
+  const { readdir } = await import("node:fs/promises");
+  const files = (await readdir(root, { recursive: true })).filter((f) => f.endsWith(".rs") && !/(^|\/)tests?(\/|\.rs$)|_tests?\.rs$/.test(f));
+  let all = "";
+  for (const f of files) all += await readFile(new URL(f, root), "utf8");
+  const made = new Set([
+    ...[...all.matchAll(/(?:perr|CoreError::Protocol)\(\s*"([^"]+)"/g)].map((m) => m[1]),
+    ...[...all.matchAll(/pub(?:\(crate\))? const ERR_[A-Z_]+: &str = "([^"]*)";/g)].map((m) => m[1]),
+  ]);
+  const W = await import("../build/worker-logic.js");
+  assert.ok(W.SEND_FAILURE_TEXTS.length > 0);
+  assert.equal(new Set(W.SEND_FAILURE_TEXTS).size, W.SEND_FAILURE_TEXTS.length, "no duplicates");
+  for (const t of W.SEND_FAILURE_TEXTS) assert.ok(made.has(t), `the core refuses with "${t}"`);
   // The attachment list plus the wasm layer's own "bad dimensions" (order free).
   assert.deepEqual([...P.ATTACHMENT_SEND_ERRORS].sort(), [...array("ATTACHMENT_SEND_ERRORS"), "bad dimensions"].sort());
 });

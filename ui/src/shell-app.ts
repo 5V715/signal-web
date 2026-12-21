@@ -179,6 +179,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   const handles = new Map<string, Set<string>>();
   // Groups with a "members" request forwarded and not answered yet (one per chat).
   const membersPending = new Set<string>();
+  // One "members" request per chat open (a renderer cannot mint handles at will), and at most
+  // one per PICTURES_INTERVAL_MS across chats: a request inside the window waits in
+  // `membersWaiting` and goes when it closes, if its chat is still the open one.
+  let membersAsked = false;
+  let membersTimer: ReturnType<typeof setTimeout> | null = null;
+  let membersWaiting: string | null = null;
   // Saves asked for and not yet answered: key(msgId, index) -> file name. A save
   // started in one conversation may still finish after another was opened
   // (deliberate: the user asked for it); a lock or unlink forgets it.
@@ -257,6 +263,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     replyIds.clear();
     handles.clear();
     membersPending.clear();
+    membersAsked = false;
+    membersWaiting = null;
+    if (membersTimer !== null) clearTimeout(membersTimer);
+    membersTimer = null;
     pendingSaves.clear();
     pendingViews.clear();
     backlogPending = false;
@@ -847,6 +857,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (screen !== "chats" || !known.has(a.id)) return;
         openConv = a.id;
         refreshAllowed = groups.has(a.id);
+        membersAsked = false;
+        membersWaiting = null;
         shownMsgs.clear(); // the renderer shows only this conversation's messages now
         toWorker({ t: "openConversation", convId: a.id });
         return;
@@ -899,12 +911,18 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         forwardAction(a);
         return;
       case "members":
-        // The open group only, one request at a time (no network: the core reads its store).
-        if (screen !== "chats" || a.convId !== openConv || !groups.has(a.convId) || membersPending.has(a.convId)) return;
-        membersPending.add(a.convId);
-        toWorker({ t: "members", convId: a.convId });
+        // The open group only, once per open, one request at a time (no network: the core
+        // reads its store), at most one per window across chats.
+        if (screen !== "chats" || a.convId !== openConv || !groups.has(a.convId) || membersPending.has(a.convId) ||
+          membersAsked) return;
+        membersAsked = true;
+        if (membersTimer !== null) membersWaiting = a.convId;
+        else sendMembers(a.convId);
         return;
       case "lock":
+        // The reply targets and mention handles go at once, before the worker reports the lock.
+        replyIds.clear();
+        handles.clear();
         if (screen === "chats" || screen === "link") toWorker({ t: "lock" });
         return;
       case "openLink":
@@ -1045,6 +1063,18 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     sendingConv = a.convId;
   }
 
+  /** Ask for `convId`'s members and open the window; a request waiting at its end goes then. */
+  function sendMembers(convId: string): void {
+    membersPending.add(convId);
+    toWorker({ t: "members", convId });
+    membersTimer = setTimeout(() => {
+      membersTimer = null;
+      const next = membersWaiting;
+      membersWaiting = null;
+      if (next !== null && next === openConv && screen === "chats" && !stopped) sendMembers(next);
+    }, PICTURES_INTERVAL_MS);
+  }
+
   /**
    * Send a pictures request and open a window: until it closes, requests only replace
    * `picturesPending`, which is sent then (opening the next window), filtered against `known`
@@ -1165,10 +1195,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
         return;
       case "members": {
-        // Only an asked-for answer; its handles become that chat's mention targets.
+        // Only an asked-for answer; its handles become that chat's mention targets. A failed
+        // one changes none of them (the last good answer's handles stay valid).
         if (!membersPending.delete(e.convId)) return;
-        const set = chatEntry(handles, e.convId, true);
-        for (const m of e.items) set.add(m.handle);
+        if ("items" in e) {
+          const set = chatEntry(handles, e.convId, true);
+          for (const m of e.items) set.add(m.handle);
+        }
         if (screen === "chats" && e.convId === openConv) renderer?.post(e);
         return;
       }

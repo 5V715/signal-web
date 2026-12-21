@@ -118,6 +118,21 @@ export interface Message {
    * own live message): the edit shows "Not sent" with "Retry Send" (a "retry").
    */
   editFailed?: true;
+  /**
+   * Our own live message only (present only as `true`; core `MessageView`): it takes a
+   * reaction (this device's send reached somebody). An incoming live message always does.
+   */
+  canReact?: true;
+  /**
+   * Our own live message passes every rule of an edit but the 24 h window, which the
+   * renderer applies from `ts` (live, a body, fewer than 10 edits, reached somebody).
+   */
+  canEdit?: true;
+  /**
+   * Our own live message passes every rule of a delete for everyone but the 24 h window
+   * (from `ts`): live, not in Note to Self, reached somebody.
+   */
+  canDelete?: true;
 }
 
 /**
@@ -607,10 +622,12 @@ export type ViewUpdate =
   | { t: "actionFailed"; action: ActionKind; convId: string; msgId: string; error: ActionError }
   /**
    * The members of group `convId` a mention can name (0..LIMITS.members, unique handles):
-   * the answer to "members"; empty when there is no list (a direct chat, no group state, a
-   * failure).
+   * the answer to "members" (empty for a group of us alone); `failed` (no items) when the
+   * core could not list them (no group state, a failure), so the shell keeps the handles it
+   * has and the renderer its list.
    */
-  | { t: "members"; convId: string; items: MemberView[] };
+  | { t: "members"; convId: string; items: MemberView[] }
+  | { t: "members"; convId: string; failed: true };
 
 /**
  * "unlinked": the primary removed this device; the local store was wiped.
@@ -1263,7 +1280,7 @@ const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState"] as const;
 const MESSAGE_KEYS = ["id", "convId", "sender", "ts", "body", "outgoing", "status", "attachments"] as const;
 const MESSAGE_OPTIONAL = [
   "notDelivered", "notDeliveredNames", "notKept", "senderName", "edited", "deleted", "ranges", "quote", "reactions",
-  "deleteFailed", "editFailed",
+  "deleteFailed", "editFailed", "canReact", "canEdit", "canDelete",
 ] as const;
 const RANGE_KINDS = ["mention", "spoiler"] as const;
 const QUOTE_KEYS = ["authorName", "text", "state"] as const;
@@ -1595,6 +1612,12 @@ export function parseMessage(x: unknown): Message | null {
     if (own(o, "editFailed") !== true || !outgoing || !m.edited || m.deleted) return null;
     m.editFailed = true;
   }
+  // What our own live message takes (the core's rules but the clock): only `true`, never on a tombstone.
+  for (const k of ["canReact", "canEdit", "canDelete"] as const) {
+    if (!keys.includes(k)) continue;
+    if (own(o, k) !== true || !outgoing || m.deleted) return null;
+    m[k] = true;
+  }
   return m;
 }
 
@@ -1776,8 +1799,10 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       return error ? { t, action, convId, msgId, error } : null;
     }
     case "members": {
-      if (!exactKeys(o, ["convId", "items"])) return null;
       const convId = str(o, "convId", LIMITS.id);
+      // A failed listing: exactly `failed: true` and no items (the shell keeps its handles).
+      if (exactKeys(o, ["convId", "failed"])) return convId !== null && own(o, "failed") === true ? { t, convId, failed: true } : null;
+      if (!exactKeys(o, ["convId", "items"])) return null;
       const items = membersOf(own(o, "items"));
       return convId !== null && items !== null ? { t, convId, items } : null;
     }
