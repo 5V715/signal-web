@@ -51,10 +51,12 @@
 //! can never change. A damaged entry reads as empty.
 
 use super::*;
+use crate::backup::proto as bp;
 use crate::model::{
     BodyRange, MAX_QUOTE_TEXT, MAX_QUOTED_STRING, MAX_RANGES, Quote, QuoteKind, QuotedAttachment,
     Style, quote_in_bounds, ranges_in_bounds,
 };
+use std::collections::HashSet;
 
 /// `quoteidx`: `<author>.<target ts>` -> ids of the replies whose quote of
 /// it is flagged not found (at most [`MAX_QUOTE_REPLIES`]).
@@ -79,7 +81,7 @@ fn parse_aci(binary: Option<&[u8]>, string: Option<&str>) -> Option<String> {
 }
 
 /// The ranges of a body or quote text as stored (module docs).
-pub(super) fn parse_ranges(list: &[sp::BodyRange]) -> Vec<BodyRange> {
+pub(crate) fn parse_ranges(list: &[sp::BodyRange]) -> Vec<BodyRange> {
     use sp::body_range::{AssociatedValue as V, Style as S};
     let mut counts = [0usize; 6];
     let mut out = Vec::new();
@@ -257,8 +259,82 @@ pub(super) fn parse_quote(dm: &sp::DataMessage) -> Option<Quote> {
     })
 }
 
+/// The ranges of an archive text (`Text.bodyRanges`, also a quote's), as
+/// [`parse_ranges`] keeps those of a live message: they are mapped to the
+/// wire's shape and go through the same validation (a `NONE`, unknown or
+/// missing style, or a mention whose `mentionAci` is not 16 bytes, is
+/// dropped; at most [`MAX_RANGES`] of each kind, counted after that check;
+/// offsets are not checked here).
+pub(crate) fn import_ranges(list: &[bp::BodyRange]) -> Vec<BodyRange> {
+    use bp::body_range::{AssociatedValue as V, Style as S};
+    let live: Vec<sp::BodyRange> = list
+        .iter()
+        .filter_map(|r| {
+            let value = match r.associated_value.as_ref()? {
+                V::MentionAci(b) => sp::body_range::AssociatedValue::MentionAciBinary(b.clone()),
+                V::Style(s) => {
+                    let style = match S::try_from(*s).ok()? {
+                        S::Bold => sp::body_range::Style::Bold,
+                        S::Italic => sp::body_range::Style::Italic,
+                        S::Spoiler => sp::body_range::Style::Spoiler,
+                        S::Strikethrough => sp::body_range::Style::Strikethrough,
+                        S::Monospace => sp::body_range::Style::Monospace,
+                        S::None => return None,
+                    };
+                    sp::body_range::AssociatedValue::Style(style as i32)
+                }
+            };
+            Some(sp::BodyRange {
+                start: Some(r.start),
+                length: Some(r.length),
+                associated_value: Some(value),
+            })
+        })
+        .collect();
+    parse_ranges(&live)
+}
+
+/// The quote of an archive message as stored, bounded like a live one
+/// ([`parse_quote`]); `author` is the ACI string of the quote's `authorId`
+/// recipient, which the caller resolves (an author it cannot name drops the
+/// quote, so it is not asked here). A missing (or 0) `targetSentTimestamp`
+/// is Desktop's "not found at the time the quote was made": target 0, the
+/// sender's text kept, flagged (never indexed, nothing can match 0). The
+/// archive has no `groupId`, so there are no private replies.
+pub(crate) fn import_quote(q: &bp::Quote, author: String) -> Option<Quote> {
+    let target = q.target_sent_timestamp.filter(|t| *t > 0);
+    let (body, ranges) = match &q.text {
+        Some(t) => (t.body.clone(), import_ranges(&t.body_ranges)),
+        None => Default::default(),
+    };
+    let (text, ranges) = bound_text(body, ranges);
+    let attachments = q
+        .attachments
+        .first()
+        .map(|a| QuotedAttachment {
+            content_type: content_type_or_octet(a.content_type.as_deref()),
+            file_name: bounded_name(a.file_name.as_deref()),
+        })
+        .into_iter()
+        .collect();
+    let kind = match bp::quote::Type::try_from(q.r#type) {
+        Ok(bp::quote::Type::GiftBadge) => QuoteKind::GiftBadge,
+        _ => QuoteKind::Normal,
+    };
+    Some(Quote {
+        target_ts: target.unwrap_or(0),
+        author,
+        text,
+        ranges,
+        attachments,
+        kind,
+        group_id: None,
+        referenced_not_found: target.is_none(),
+    })
+}
+
 /// What the lookup of a quote's original found.
-enum Original {
+pub(crate) enum Original {
     /// Nothing is stored under the quote's author and timestamp.
     Missing,
     /// Something is stored, but it is not a match (another conversation or
@@ -270,7 +346,7 @@ enum Original {
 }
 
 /// Copy the original's content into `q` (module docs), and clear the flag.
-fn copy_from(q: &mut Quote, orig: &Message) {
+pub(crate) fn copy_from(q: &mut Quote, orig: &Message) {
     // The version the quote names: an older one has no ranges (DIFFERS from
     // Desktop's old text with the new ranges).
     // An older version without a body falls back to the current one, as
@@ -296,8 +372,62 @@ fn copy_from(q: &mut Quote, orig: &Message) {
     q.referenced_not_found = false;
 }
 
-fn quote_key(q: &Quote) -> String {
+/// Settle the quote of an imported message about to be stored in the
+/// conversation it carries (reads only, nothing is written): as
+/// [`Receiver::settle_quote`] does for a live one, find the original in
+/// that conversation and copy from it, else keep the sender's text flagged.
+/// `wiped` holds the ids of stored messages the same batch's tombstones are
+/// about to wipe; they count as deleted already, so nothing of them is
+/// copied. Returns `true` when the quote is flagged because the original is
+/// **absent** (the caller indexes it, [`put_quote_index`]); an original that
+/// exists but is deleted or elsewhere can never change, and a quote without
+/// a target is never looked for.
+pub(crate) async fn settle_imported_quote<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    message: &mut Message,
+    wiped: &HashSet<String>,
+) -> Result<bool, CoreError> {
+    if !ranges_in_bounds(&message.ranges) {
+        message.ranges.clear();
+    }
+    let Some(mut q) = message.quote.take() else {
+        return Ok(false);
+    };
+    let mut missing = false;
+    if q.target_ts == 0 {
+        q.referenced_not_found = true;
+    } else {
+        match lookup_original(store, &message.id, &q, &message.conv_id).await? {
+            Original::Found(orig) if !wiped.contains(&orig.id) => copy_from(&mut q, &orig),
+            Original::Missing => {
+                q.referenced_not_found = true;
+                missing = true;
+            }
+            Original::Found(_) | Original::Unmatched | Original::Deleted => {
+                q.referenced_not_found = true;
+            }
+        }
+    }
+    if !quote_in_bounds(&q) {
+        q.text.zeroize();
+        return Ok(false);
+    }
+    message.quote = Some(q);
+    Ok(missing)
+}
+
+pub(crate) fn quote_key(q: &Quote) -> String {
     format!("{}.{}", q.author, q.target_ts)
+}
+
+/// The `quoteidx` key `m`'s quote is indexed under: only a flagged quote
+/// with a target is (one without, an import's "not found", is never looked
+/// for).
+pub(crate) fn index_key_of(m: &Message) -> Option<String> {
+    m.quote
+        .as_ref()
+        .filter(|q| q.referenced_not_found && q.target_ts > 0)
+        .map(quote_key)
 }
 
 /// The ids of one `quoteidx` entry: decoding rejects more than
@@ -333,7 +463,7 @@ impl<'de> serde::Deserialize<'de> for BoundedIds {
 
 /// The ids under a `quoteidx` key. A damaged entry, or one with more than
 /// [`MAX_QUOTE_REPLIES`] ids (never written by us), reads as empty.
-async fn read_index<B: KvBackend + Clone>(
+pub(crate) async fn read_index<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     key: &str,
 ) -> Result<Vec<String>, CoreError> {
@@ -353,10 +483,9 @@ pub(crate) async fn put_quote_index<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
 ) -> Result<(), CoreError> {
-    let Some(q) = m.quote.as_ref().filter(|q| q.referenced_not_found) else {
+    let Some(key) = index_key_of(m) else {
         return Ok(());
     };
-    let key = quote_key(q);
     let mut ids = read_index(store, &key).await?;
     if ids.len() >= MAX_QUOTE_REPLIES || ids.contains(&m.id) {
         return Ok(());
@@ -372,10 +501,9 @@ pub(crate) async fn drop_quote_index<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
 ) -> Result<(), CoreError> {
-    let Some(q) = m.quote.as_ref().filter(|q| q.referenced_not_found) else {
+    let Some(key) = index_key_of(m) else {
         return Ok(());
     };
-    let key = quote_key(q);
     let mut ids = read_index(store, &key).await?;
     let Some(i) = ids.iter().position(|id| *id == m.id) else {
         return Ok(());
@@ -386,6 +514,56 @@ pub(crate) async fn drop_quote_index<B: KvBackend + Clone>(
     } else {
         store.put(NS_QUOTEIDX, &key, &ids).await
     }
+}
+
+/// The first step of looking up the original of `q`, the quote of message
+/// `reply_id`: what is stored under the quote's author and timestamp (an
+/// edit's too). `Err` is the final answer when nothing usable is there.
+async fn locate_original<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    reply_id: &str,
+    q: &Quote,
+) -> Result<Result<Box<Message>, Original>, CoreError> {
+    if quote_key(q) == reply_id {
+        return Ok(Err(Original::Unmatched));
+    }
+    Ok(match locate_target(store, &q.author, q.target_ts).await? {
+        Located::Missing => Err(Original::Missing),
+        Located::Dropped => Err(Original::Unmatched),
+        Located::Found(m) => Ok(m),
+    })
+}
+
+/// The second step: a stored `orig` is a match only if it is in
+/// conversation `want` (the reply's own, or a private reply's group; `None`:
+/// nowhere) and from the quoted author (`isQuoteAMatch`, module docs).
+fn classify_original(
+    orig: Box<Message>,
+    reply_id: &str,
+    q: &Quote,
+    want: Option<&str>,
+) -> Original {
+    if want != Some(orig.conv_id.as_str()) || orig.sender != q.author || orig.id == reply_id {
+        Original::Unmatched
+    } else if orig.deleted {
+        Original::Deleted
+    } else {
+        Original::Found(orig)
+    }
+}
+
+/// Look up the original of `q`, the quote of message `reply_id`, which
+/// must be in conversation `want` (the history import: no private replies).
+pub(crate) async fn lookup_original<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    reply_id: &str,
+    q: &Quote,
+    want: &str,
+) -> Result<Original, CoreError> {
+    Ok(match locate_original(store, reply_id, q).await? {
+        Ok(orig) => classify_original(orig, reply_id, q, Some(want)),
+        Err(o) => o,
+    })
 }
 
 impl<B: KvBackend + Clone> Receiver<B> {
@@ -410,13 +588,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         reply_id: &str,
         q: &Quote,
     ) -> Result<Original, CoreError> {
-        if quote_key(q) == reply_id {
-            return Ok(Original::Unmatched);
-        }
-        let orig = match locate_target(&self.store, &q.author, q.target_ts).await? {
-            Located::Missing => return Ok(Original::Missing),
-            Located::Dropped => return Ok(Original::Unmatched),
-            Located::Found(m) => m,
+        let orig = match locate_original(&self.store, reply_id, q).await? {
+            Ok(orig) => orig,
+            Err(o) => return Ok(o),
         };
         // A private reply looks in its group, never from a group chat.
         let want = match &q.group_id {
@@ -424,17 +598,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Some(_) if conv_id.starts_with("g:") => None,
             Some(gid) => self.group_conv_of(gid).await?,
         };
-        if want.as_deref() != Some(orig.conv_id.as_str())
-            || orig.sender != q.author
-            || orig.id == reply_id
-        {
-            return Ok(Original::Unmatched);
-        }
-        Ok(if orig.deleted {
-            Original::Deleted
-        } else {
-            Original::Found(orig)
-        })
+        Ok(classify_original(orig, reply_id, q, want.as_deref()))
     }
 
     /// Settle the quote `message` carries, as sent (module docs): drop it by
@@ -498,12 +662,26 @@ impl<B: KvBackend + Clone> Receiver<B> {
         author: &str,
         ts: u64,
     ) -> Result<Vec<Event>, CoreError> {
+        let mut events = vec![];
+        for reply in self.resettle_replies(author, ts).await? {
+            events.push(self.updated_event(&reply).await?);
+        }
+        Ok(events)
+    }
+
+    /// [`Self::settle_replies`] without the events: the replies it changed
+    /// (and wrote).
+    pub(super) async fn resettle_replies(
+        &self,
+        author: &str,
+        ts: u64,
+    ) -> Result<Vec<Message>, CoreError> {
         let key = format!("{author}.{ts}");
         let ids = read_index(&self.store, &key).await?;
         if ids.is_empty() {
             return Ok(vec![]);
         }
-        let mut events = vec![];
+        let mut changed = vec![];
         for id in ids {
             // A reply record that cannot be decoded is skipped; any other
             // error (storage) is returned and keeps the entry.
@@ -528,10 +706,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
             reply.quote = Some(q);
             put_message(&self.store, &reply).await?;
-            events.push(self.updated_event(&reply).await?);
+            changed.push(reply);
         }
         // Whatever did not match now never will (the original is stored).
         self.store.delete(NS_QUOTEIDX, &key).await?;
-        Ok(events)
+        Ok(changed)
     }
 }

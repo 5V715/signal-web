@@ -415,62 +415,79 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if self.is_wiped() {
             return Err(CoreError::Storage("locked".into()));
         }
-        // Nothing to settle: the written messages are not read again.
-        if deletes.is_empty()
+        let mut changed: Vec<String> = vec![];
+        let mut messages: Vec<String> = vec![];
+        // Held modifiers and tombstones: nothing to do for neither, and the
+        // written messages are not read again.
+        if !(deletes.is_empty()
             && self.held_deletes.borrow().is_empty()
-            && self.held_edits.borrow().is_empty()
+            && self.held_edits.borrow().is_empty())
         {
-            return Ok(Settled::default());
-        }
-        let mut out = DeletedMedia::default();
-        let mut changed = tombstone_targets(
-            &self.store,
-            deletes,
-            self.kept_chunk.get().max(1),
-            &mut |m| self.drop_held_edits_of(m),
-            &mut out,
-        )
-        .await?;
-        let mut messages = out.messages.clone();
-        {
-            let mut gone = self.deleted_media.borrow_mut();
-            gone.chunks.extend(out.chunks);
-            gone.messages.extend(out.messages);
-        }
-        for w in written {
-            let id = format!("{}.{}", w.author, w.ts);
-            let Some(m) = get_message(&self.store, &w.conv_id, &id).await? else {
-                continue;
-            };
-            if m.deleted {
-                continue;
+            let mut out = DeletedMedia::default();
+            changed = tombstone_targets(
+                &self.store,
+                deletes,
+                self.kept_chunk.get().max(1),
+                &mut |m| self.drop_held_edits_of(m),
+                &mut out,
+            )
+            .await?;
+            messages = out.messages.clone();
+            {
+                let mut gone = self.deleted_media.borrow_mut();
+                gone.chunks.extend(out.chunks);
+                gone.messages.extend(out.messages);
             }
-            let mut touched = false;
-            // Every timestamp of the message may be named.
-            let stamps: Vec<u64> = std::iter::once(m.ts)
-                .chain(m.edited_at)
-                .chain(m.revisions.iter().map(|r| r.ts))
-                .chain(m.index_ts.iter().copied())
-                .collect();
-            if !self.held_deletes.borrow().is_empty() {
-                for ts in stamps {
-                    while let Some(h) = self.take_held_delete(&m.sender, &m.conv_id, ts, now_ms) {
-                        if let Outcome::Applied(_) = self.try_delete(&h).await? {
-                            touched = true;
+            for w in written {
+                let id = format!("{}.{}", w.author, w.ts);
+                let Some(m) = get_message(&self.store, &w.conv_id, &id).await? else {
+                    continue;
+                };
+                if m.deleted {
+                    continue;
+                }
+                let mut touched = false;
+                // Every timestamp of the message may be named.
+                let stamps: Vec<u64> = std::iter::once(m.ts)
+                    .chain(m.edited_at)
+                    .chain(m.revisions.iter().map(|r| r.ts))
+                    .chain(m.index_ts.iter().copied())
+                    .collect();
+                if !self.held_deletes.borrow().is_empty() {
+                    for ts in stamps {
+                        while let Some(h) = self.take_held_delete(&m.sender, &m.conv_id, ts, now_ms)
+                        {
+                            if let Outcome::Applied(_) = self.try_delete(&h).await? {
+                                touched = true;
+                            }
                         }
                     }
                 }
+                if !touched {
+                    let newest = m.edited_at.unwrap_or(m.ts);
+                    touched = !self
+                        .settle_held_edits(&m.sender, &m.conv_id, newest, now_ms)
+                        .await?
+                        .is_empty();
+                }
+                if touched {
+                    changed.push(m.conv_id.clone());
+                    messages.push(m.id.clone());
+                }
             }
-            if !touched {
-                let newest = m.edited_at.unwrap_or(m.ts);
-                touched = !self
-                    .settle_held_edits(&m.sender, &m.conv_id, newest, now_ms)
-                    .await?
-                    .is_empty();
-            }
-            if touched {
-                changed.push(m.conv_id.clone());
-                messages.push(m.id.clone());
+        }
+        // Replies waiting for a message the batch wrote (or an edit's
+        // timestamp of it), by any of its timestamps: after the tombstones
+        // (a deleted original is never copied from) and the held modifiers
+        // (a copy has the message as it ends up), as a live write settles
+        // them. One read of `quoteidx` per timestamp, prefetched by the
+        // importer.
+        for w in written {
+            for ts in std::iter::once(w.ts).chain(w.stamps.iter().copied()) {
+                for reply in self.resettle_replies(&w.author, ts).await? {
+                    changed.push(reply.conv_id.clone());
+                    messages.push(reply.id.clone());
+                }
             }
         }
         Ok(Settled {

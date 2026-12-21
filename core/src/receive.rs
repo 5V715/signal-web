@@ -2659,9 +2659,11 @@ pub(crate) use delete::{Located, locate_target};
 pub(crate) use edit::{
     MAX_EDIT_INDEX, NS_EDITIDX, drop_edit_index, edit_index_keys, put_edit_index,
 };
-#[cfg(test)]
 pub(crate) use quote::MAX_QUOTE_REPLIES;
-pub(crate) use quote::{drop_quote_index, put_quote_index};
+pub(crate) use quote::{
+    NS_QUOTEIDX, drop_quote_index, import_quote, import_ranges, index_key_of, put_quote_index,
+    quote_key, read_index as read_quote_index, settle_imported_quote,
+};
 
 #[cfg(test)]
 mod tests;

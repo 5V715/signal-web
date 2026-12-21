@@ -1290,7 +1290,7 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   later ones stay flagged and are never re-copied (the view does not read the flag, so
   they only keep the sender's text and the "not found" state resolves at view time).
   The entry goes with its reply (expiry, delete for everyone, an edit that drops the quote)
-  and is deleted once the original is stored. The history import is Task 3.
+  and is deleted once the original is stored. The history import is 4.12.
 
 ### 4.3 Finding the original (`messages/quotes.dom.ts` `isQuoteAMatch`, L17-103)
 
@@ -1608,6 +1608,88 @@ validated when the view is built, not when stored.
 | Voice message label | audio with no file name | CONFIRMED |
 | Jump to the original | Desktop: by sent ts or edit ts, author, conversation; toast if none; jumps to a tombstone too. signal-web: only with a `target_id` (not deleted), never switches chat | CONFIRMED / DIFFERS |
 | Quote flagged not found | `referenced_not_found` in the record (Task 2 sets, re-copies later) | layout pinned |
+| Archive quote without target | kept, flagged, target 0, never indexed | INFERRED (4.12) |
+| Archive quote of an unknown author | quote dropped, body kept | DIFFERS |
+| Archive version newer than the stored copy | ranges replaced; quote dropped if the version has none, else the stored one stays | CONFIRMED (edit rule) |
+
+### 4.12 History import: quotes, mentions and spoilers (Task 3)
+
+Desktop's backup import (`ts/services/backups/`) is **not in the checkout**, so what
+Desktop does with an archive's quote is UNVERIFIED here; the archive's shape comes from
+`core/proto/Backup.proto` (L880-910, libsignal v0.108.1) and the exporter from
+Signal-Android's `ChatItemArchiveExporter.kt` (`main`, fetched 2026-12-21 for this
+section: `toRemoteQuote` L1276-1337, `toRemoteBodyRanges` L1550-1600). Where the import
+maps to the live receive, it uses the same helpers (`parse_ranges`, `bound_text`,
+`copy_from`, the lookup of the original, the `quoteidx` index), never a copy of them.
+
+- **CONFIRMED (Backup.proto, exporter).** `Quote { optional uint64 targetSentTimestamp = 1
+  ("null if the target message could not be found at time of quote insert"); uint64
+  authorId = 2 (a recipient id); optional Text text = 3; repeated QuotedAttachment
+  attachments = 4; Type type = 5 (UNKNOWN, NORMAL, GIFT_BADGE, VIEW_ONCE, POLL) }`.
+  Android exports `targetSentTimestamp` as null when the quote's original was missing
+  (`quoteMissingState`, `QUOTE_TARGET_MISSING_ID`) and omits the whole quote for an
+  empty one, a group author, or an author without ACI or e164 (L1277-1327, L1331).
+  `Text { body; repeated BodyRange bodyRanges }`; `BodyRange { start; length;
+  oneof { bytes mentionAci = 3; Style style = 4 } }`, `Style` = `NONE` 0 ("importers
+  should ignore the body range without throwing an error"), `BOLD` 1, `ITALIC` 2,
+  `SPOILER` 3, `STRIKETHROUGH` 4, `MONOSPACE` 5; `start` and `length` are UTF-16 code
+  units and "may refer to offsets in a longText attachment". Android exports a mention
+  as `mentionAci` (16 UUID bytes) and drops one whose recipient has no ACI (L1550-1558).
+- **Body ranges.** The archive's list is mapped to the wire's shape (`mentionAci` bytes
+  become `mentionAciBinary`; the five styles by name; `NONE`, an unknown style number or
+  no value are dropped) and goes through `parse_ranges`: the same ACI validation (16
+  bytes, else the range is dropped), the same 250-per-kind cap counted after that check,
+  in list order, and no offset check (the views validate). A message without text keeps
+  no ranges. Ranges stay as sent when the body is shortened (the live path does the
+  same); the views drop what falls outside. A revision's own ranges are not kept (an
+  older version has none, as `copy_from` does).
+- **Quote.** The author is the recipient `authorId` resolves to: us (our ACI) or a
+  contact with an ACI; any other (a group, a contact without ACI, an unknown id) **drops
+  the quote and keeps the body** (the same reasoning as a live quote without a readable
+  author, 4.2). `text` and its ranges pass `bound_text` (2048 bytes, spoilers clamped to
+  the cut, mentions that do not fit dropped). Only the first attachment is kept (type
+  through `getContentTypeOrOctetStream`, name cut at 256 bytes, no thumbnail). `type`
+  `GIFT_BADGE` is `GiftBadge`; `NORMAL`, `UNKNOWN`, `VIEW_ONCE` and `POLL` are `Normal`
+  (as live receive treats `POLL` and unknown types). The archive has no `groupId`, so
+  there are no private replies: the newer exporter's private-reply fields
+  (`privateReplyGroupRecipientId`, `unknownPrivateReply`, L1331-1337) are not in our
+  `Backup.proto` and are ignored, so such a quote is an ordinary one, which will not match
+  an original in the group (not found).
+- **No target: DIFFERS in mechanism, same display.** A missing (or 0) `targetSentTimestamp`
+  is Desktop's "not found at the time of the quote" (INFERRED: Desktop's
+  `referencedMessageNotFound`): the quote is kept with `target_ts` 0, the sender's
+  text, `referenced_not_found` set, and is **never indexed or looked up** (nothing can
+  match 0). The view shows it as not found with the quote's own text.
+- **Finding the original.** The same rules as live (4.3): the author's message with that
+  sent or edit timestamp, in the **reply's conversation**, from the quoted author, not
+  the reply itself, not deleted. Found: `copy_from`. Absent: the quote is flagged and
+  indexed (`quoteidx`, at most 32 per original). Present but deleted, elsewhere or not
+  a match: flagged, not indexed.
+- **Deleted originals are never copied from, import tombstones included.** A stored
+  message the same batch's tombstone is about to wipe (`Plan::Delete`) counts as deleted
+  when the batch's quotes are settled, whatever the order of the items; a tombstone
+  written into an empty slot is settled like any original (below), which finds it deleted,
+  copies nothing and removes the index entry.
+- **Late originals, both directions, one commit.** (1) A reply whose original is absent is
+  flagged and indexed in the batch (the entries it changes are read before the first
+  write and written after the messages). (2) After a batch's writes, `settle_stored`
+  (`Receiver::settle_imported`, under the commit gate, then the persist lock, before the
+  commit; after the tombstone wipes and the held deletes and edits) runs the live
+  `settle_replies` step for every message the batch wrote or refreshed, by its timestamp
+  and each of its edit timestamps (`StoredRef::stamps`): a reply stored earlier, or in the
+  same archive, in an earlier or the same batch, is re-copied and unflagged, and reported
+  as changed. This is what makes a reply and its original in one archive come out
+  copied whatever their order.
+- **Cost.** One more key per staged message is prefetched (its `quoteidx` entry, and one per
+  edit timestamp), plus the chain of each quoted original and the entry of each indexed
+  quote; nothing goes to the relay under the gate. A large import prefetches 3 keys per
+  message instead of 2.
+- **Stale stored copy (`refresh_of`).** An archive version newer than the stored copy
+  replaces body, revisions and **ranges**. The quote follows Desktop's edit rule (4.2,
+  `handleEditMessage` L194-208): a version without a quote drops the stored quote and its
+  index entry; a version with one **keeps the stored quote as it is** (flag and index
+  entry too: never replaced, never added). A tombstone that wipes a stored reply drops its
+  `quoteidx` entry (`wipe_to_tombstone` calls `drop_quote_index`).
 
 ## Design deltas
 

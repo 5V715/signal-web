@@ -3206,6 +3206,7 @@ fn settling_with_nothing_held_does_not_reread_the_written_messages() {
             conv_id: a.aci(),
             author: a.aci(),
             ts: T0,
+            stamps: vec![],
         }];
         let settled = rx.settle_imported(&[], &written, T0).await.unwrap();
         assert!(settled.conversations.is_empty() && settled.messages.is_empty());
@@ -7758,5 +7759,248 @@ fn empty_named_revision_falls_back_to_the_current_body() {
         .await;
         let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
         assert_eq!(q.text, "now with text");
+    });
+}
+
+// --- History import and flagged replies (Task 3) ---
+
+/// A live reply flagged because its original is not stored yet is settled
+/// when the history import stores the original: the reply's quote is
+/// re-copied in the import's commit, its index entry goes, and the reply
+/// is reported as changed (so a screen replaces it).
+#[test]
+fn imported_original_settles_a_stored_flagged_reply() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let t1 = T0 + 100;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t1, quote_proto(T0, &a.aci(), "sender text")),
+            t1,
+        )
+        .await;
+        let reply_id = format!("{}.{t1}", a.aci());
+        assert_eq!(quote_index(&us, &a.aci(), T0).await, vec![reply_id.clone()]);
+        let changed =
+            import_items(&us, &rx, &a, vec![fx::from_bob(T0, "real text")], T0 + 500).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert!(!q.referenced_not_found);
+        assert_eq!(q.text, "real text");
+        assert!(quote_index(&us, &a.aci(), T0).await.is_empty());
+        assert_eq!(changed, vec![reply_id]);
+    });
+}
+
+/// A reply and its original in one archive are settled as live receive
+/// settles them, whatever their order and the batch they fall in: the
+/// reply is copied from the original, no index entry is left.
+#[test]
+fn replies_and_originals_of_one_archive_are_copied_in_any_order() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let (early, late) = (T0 - 100_000, T0 - 90_000);
+        // A reply before its original, and one after; each with 250 other
+        // messages between (a batch is 200).
+        let r_before = T0 - 80_000;
+        let r_after = T0 - 70_000;
+        let mut items = vec![];
+        items.push(fx::item_frame(fx::reply_item(
+            r_before,
+            fx::bquote(Some(early), fx::R_BOB, "excerpt"),
+            "reply before",
+        )));
+        items.push(fx::from_bob(early, "first original"));
+        items.extend((0..250u64).map(|i| fx::from_bob(T0 - 50_000 + i, "filler")));
+        items.push(fx::from_bob(late, "second original"));
+        items.extend((0..250u64).map(|i| fx::from_bob(T0 - 40_000 + i, "filler")));
+        items.push(fx::item_frame(fx::reply_item(
+            r_after,
+            fx::bquote(Some(late), fx::R_BOB, "excerpt"),
+            "reply after",
+        )));
+        // The same batch, reply first.
+        let (near, r_near) = (T0 - 30_000, T0 - 31_000);
+        items.push(fx::item_frame(fx::reply_item(
+            r_near,
+            fx::bquote(Some(near), fx::R_BOB, "excerpt"),
+            "reply near",
+        )));
+        items.push(fx::from_bob(near, "near original"));
+        let changed = import_items(&us, &rx, &a, items, T0).await;
+        for (reply, want) in [
+            (r_before, "first original"),
+            (r_after, "second original"),
+            (r_near, "near original"),
+        ] {
+            let q = stored_quote(&us, &a.aci(), &a.aci(), reply).await.unwrap();
+            assert_eq!(q.text, want, "{reply}");
+            assert!(!q.referenced_not_found, "{reply}");
+        }
+        assert!(
+            us.store
+                .list_with("quoteidx", |_| Ok(()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // The settled replies are reported, a reply written after its
+        // original is not (it was never shown stale).
+        let id = |t: u64| format!("{}.{t}", a.aci());
+        assert!(changed.contains(&id(r_before)));
+        assert!(changed.contains(&id(r_near)));
+    });
+}
+
+/// A quote that names an edit's timestamp (the newest, or an older
+/// version's) is settled when the import stores the edited message: the
+/// text is the version named.
+#[test]
+fn imported_edited_original_settles_replies_naming_its_versions() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let (base, latest) = (T0 - 9_000, T0 - 500);
+        for (i, target) in [latest, base + 1].into_iter().enumerate() {
+            let ts = T0 + 100 + i as u64;
+            deliver(
+                &rx,
+                &us,
+                &a,
+                &reply_content("r", ts, quote_proto(target, &a.aci(), "sender text")),
+                ts,
+            )
+            .await;
+            assert_eq!(
+                quote_index(&us, &a.aci(), target).await,
+                vec![format!("{}.{ts}", a.aci())]
+            );
+        }
+        import_items(
+            &us,
+            &rx,
+            &a,
+            vec![fx::item_frame(fx::many_revisions(base, 2, latest))],
+            T0 + 1_000,
+        )
+        .await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 100)
+            .await
+            .unwrap();
+        assert_eq!(q.text, "latest revision");
+        let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 101)
+            .await
+            .unwrap();
+        assert_eq!(q.text, "rev 1");
+        assert!(
+            us.store
+                .list_with("quoteidx", |_| Ok(()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+/// A delete for everyone that arrived before the original (held) is applied
+/// when the import stores it, and only then are waiting replies settled: no
+/// reply is copied from the deleted original, and the entry is cleaned.
+#[test]
+fn held_delete_keeps_a_deleted_original_from_being_copied() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let (orig, reply) = (T0 - 9_000, T0 - 8_000);
+        let d = T0 + 1_000;
+        rx.handle(&send(&a, &us, &delete_of(orig, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+        import_items(
+            &us,
+            &rx,
+            &a,
+            vec![
+                fx::item_frame(fx::reply_item(
+                    reply,
+                    fx::bquote(Some(orig), fx::R_BOB, "sender excerpt"),
+                    "r",
+                )),
+                fx::from_bob(orig, "secret"),
+            ],
+            T0 + 2_000,
+        )
+        .await;
+        assert!(stored(&us, &a.aci(), &a.aci(), orig).await.deleted);
+        let q = stored_quote(&us, &a.aci(), &a.aci(), reply).await.unwrap();
+        assert_eq!(q.text, "sender excerpt");
+        assert!(q.referenced_not_found);
+        assert!(
+            us.store
+                .list_with("quoteidx", |_| Ok(()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+/// An original that the same archive has as deleted for everyone, written
+/// into an empty slot, is never copied from: the reply (before or after it)
+/// keeps the sender's text and leaves no index entry.
+#[test]
+fn imported_tombstone_in_an_empty_slot_is_not_copied_from() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let (orig, before, after) = (T0 - 9_000, T0 - 8_000, T0 - 7_000);
+        let q = || fx::bquote(Some(orig), fx::R_BOB, "sender excerpt");
+        import_items(
+            &us,
+            &rx,
+            &a,
+            vec![
+                fx::item_frame(fx::reply_item(before, q(), "r1")),
+                fx::item_frame(fx::remote_deleted(
+                    orig,
+                    fx::incoming(orig + 1, true),
+                    fx::R_BOB,
+                )),
+                fx::item_frame(fx::reply_item(after, q(), "r2")),
+            ],
+            T0,
+        )
+        .await;
+        assert!(stored(&us, &a.aci(), &a.aci(), orig).await.deleted);
+        for ts in [before, after] {
+            let q = stored_quote(&us, &a.aci(), &a.aci(), ts).await.unwrap();
+            assert_eq!(q.text, "sender excerpt");
+            assert!(q.referenced_not_found);
+        }
+        assert!(
+            us.store
+                .list_with("quoteidx", |_| Ok(()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     });
 }
