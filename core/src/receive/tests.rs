@@ -2606,7 +2606,11 @@ fn incoming_timer_starts_on_read() {
 
         // Read here at server time T0 + 500.
         let id = format!("{}.{T0}", a.aci());
-        let ev = rx.mark_read_here(&id, Some(T0 + 500)).await.unwrap();
+        let ev = rx
+            .mark_read_here(&id, Some(T0 + 500), false)
+            .await
+            .unwrap()
+            .events;
         assert_eq!(updated(&ev)[0].status, MessageStatus::Read);
         assert_eq!(conv_updates(&ev)[0].unread, 0);
         let m = us.messages(&a.aci()).await.remove(0);
@@ -2617,9 +2621,10 @@ fn incoming_timer_starts_on_read() {
         );
         // Reading again changes nothing.
         assert!(
-            rx.mark_read_here(&id, Some(T0 + 9_000))
+            rx.mark_read_here(&id, Some(T0 + 9_000), false)
                 .await
                 .unwrap()
+                .events
                 .is_empty()
         );
         assert_eq!(us.messages(&a.aci()).await[0].expires_at, Some(T0 + 60_500));
@@ -2632,7 +2637,7 @@ fn incoming_timer_starts_on_read() {
         .await
         .unwrap();
         let id2 = format!("{}.{}", a.aci(), T0 + 1);
-        rx.mark_read_here(&id2, None).await.unwrap();
+        rx.mark_read_here(&id2, None, false).await.unwrap();
         let m = get_message(&us.store, &a.aci(), &id2)
             .await
             .unwrap()

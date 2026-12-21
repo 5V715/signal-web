@@ -438,3 +438,85 @@ fn replacing_a_failed_record_keeps_what_hangs_off_it() {
         assert_eq!(again, stored);
     });
 }
+
+fn receipt(conv: &str, sender: &str, ts: u64, timestamps: &[u64]) -> ActionEntry {
+    entry(
+        conv,
+        ts,
+        ActionKind::Receipt {
+            sender: uuid::Uuid::from(Aci::parse_from_service_id_string(sender).unwrap())
+                .into_bytes(),
+            timestamps: timestamps.to_vec(),
+        },
+    )
+}
+
+/// A queued read receipt goes as Desktop's `sendReceiptMessage`: one
+/// `ReceiptMessage { READ, timestamps }` 1:1 to the sender (also for a
+/// group's message), the entry's timestamp, `urgent: false`, and no sync
+/// transcript. With the setting off at send time, or to ourselves,
+/// nothing goes.
+#[test]
+fn read_receipt_goes_one_to_one_without_transcript() {
+    block_on(async {
+        let (us, bob, _) = setup().await;
+        us.sender.receiver.set_read_receipts(true);
+        let r = us
+            .sender
+            .send_action(&receipt(&bob, &bob, T0, &[T0 - 1000, T0 - 900]), T0)
+            .await
+            .unwrap();
+        assert!(
+            matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: true, .. } if not_delivered.is_empty())
+        );
+        let puts = us.server.accepted();
+        assert_eq!(puts.len(), 1, "no transcript");
+        assert_eq!(puts[0].sid, bob);
+        assert_eq!(puts[0].body["timestamp"], T0);
+        assert_eq!(puts[0].body["urgent"], false);
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&bob], 1, &puts[0]).await;
+        assert_eq!(
+            c.content,
+            Some(sp::content::Content::ReceiptMessage(sp::ReceiptMessage {
+                r#type: Some(sp::receipt_message::Type::Read as i32),
+                timestamp: vec![T0 - 1000, T0 - 900],
+            }))
+        );
+        drop(remotes);
+
+        // A group's message: still 1:1 to its sender, no group state read
+        // (none is stored here).
+        let gid = format!("g:{}", "ab".repeat(32));
+        us.sender
+            .send_action(&receipt(&gid, &bob, T0 + 1, &[T0 - 800]), T0 + 1)
+            .await
+            .unwrap();
+        let puts = us.server.accepted();
+        assert_eq!(puts.len(), 2);
+        assert_eq!(puts[1].sid, bob);
+        // Other sends stay urgent.
+        us.sender.send_text(&bob, "hi", T0 + 2).await.unwrap();
+        assert_eq!(us.server.accepted()[2].body["urgent"], true);
+
+        // Off at send time: dropped, nothing sent.
+        us.sender.receiver.set_read_receipts(false);
+        let r = us
+            .sender
+            .send_action(&receipt(&bob, &bob, T0 + 3, &[T0 - 700]), T0 + 3)
+            .await
+            .unwrap();
+        assert_eq!(r, ActionSent::Cancelled);
+        // To ourselves: never.
+        us.sender.receiver.set_read_receipts(true);
+        let me = us.aci_str();
+        let r = us
+            .sender
+            .send_action(&receipt(&me, &me, T0 + 4, &[T0 - 600]), T0 + 4)
+            .await
+            .unwrap();
+        assert_eq!(r, ActionSent::Cancelled);
+        // (The text and its transcript, then nothing.)
+        assert_eq!(us.server.accepted().len(), 4);
+    });
+}

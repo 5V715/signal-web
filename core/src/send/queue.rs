@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The vault-backed retry queue of our own deletes for everyone, edits and
-//! reactions (`client/action-queue`, [`ActionQueue`]; signal-facts 6.1,
-//! 6.4-6.6, controller ruling of 2026-12-21).
+//! The vault-backed retry queue of our own deletes for everyone, edits,
+//! reactions and read receipts (`client/action-queue`, [`ActionQueue`];
+//! signal-facts 6.1, 6.4-6.7, controller ruling of 2026-12-21).
 //!
 //! Desktop applies each of these locally first and then queues a job of
 //! `conversationJobQueue`, which retries it with exponential backoff
@@ -10,8 +10,11 @@
 //! `MAX_RETRY_TIME = DAY` ([`MAX_ACTION_AGE_MS`],
 //! `jobs/conversationJobQueue.preload.ts` L349-350, L892) and runs the
 //! job's `markFailed` on its last attempt. signal-web has no job queue for
-//! texts; this one carries only these three kinds (read receipts follow in
-//! Task 3).
+//! texts; this one carries only these four kinds. Read receipts are
+//! Desktop's `Receipts` job of the same per-conversation queue
+//! (`util/markConversationRead.preload.ts` L263-270): queued in the
+//! conversation that was read, one entry per sender and chunk of
+//! [`MAX_RECEIPT_TIMESTAMPS`] (`util/sendReceipts.preload.ts` L21, L135).
 //!
 //! # What an entry holds
 //!
@@ -19,7 +22,8 @@
 //! conversation, the action's own sent timestamp (a retry re-uses it, so
 //! the recipients' dedupe by timestamp makes it idempotent), the target
 //! message's id and sent timestamp, and for a reaction its emoji and the
-//! reaction of ours it replaced (for Desktop's revert). An edit's body,
+//! reaction of ours it replaced (for Desktop's revert); for a read receipt
+//! the sender's ACI and the sent timestamps it names. An edit's body,
 //! ranges, quote and attachments are read again from the stored message
 //! when it is sent (the edit was applied locally first). The group members
 //! still to reach after a partial group send are kept as raw ACIs.
@@ -29,22 +33,31 @@
 //! At most [`MAX_ACTIONS`] entries: Desktop's job queue has no count
 //! bound (only the 24 h one); the vault needs one for this single record.
 //! 512 is far above what one person does in the 24 h an entry may live
-//! while offline (Desktop's own receipt batching sends at most 100
-//! timestamps per message for comparison), and keeps the record under
-//! about 100 KB, the size of the read sync queue's bound. A new action
-//! over the cap is refused before anything is stored or sent.
+//! while offline, and keeps the actions' part of the record under about
+//! 100 KB, the size of the read sync queue's bound. A new action over the
+//! cap is refused before anything is stored or sent. Read receipts may
+//! take at most [`MAX_RECEIPT_ENTRIES`] of the entries (each up to 100
+//! timestamps, under 1 KB; about 100 KB more at most), so reading never
+//! fills the queue for the user's own actions; receipts over it are not
+//! queued (Desktop has no bound and never reports a receipt failure).
 //!
-//! The record (`V1`, postcard) is checked strictly on decode: unknown
-//! versions, trailing bytes, more than [`MAX_ACTIONS`] entries, empty or
-//! over-long ids, an emoji outside 1..=[`MAX_EMOJI_BYTES`] bytes, more
-//! than [`MAX_LIST_ENTRIES`] pending members, or two entries with one
-//! timestamp are errors. Ids and emoji are wiped on drop; `Debug` shows
-//! only the kind and the attempts.
+//! The record (`V2`, postcard; `V1`, Task 2's layout without receipts,
+//! still reads) is checked strictly on decode: unknown versions, trailing
+//! bytes, more than [`MAX_ACTIONS`] entries or [`MAX_RECEIPT_ENTRIES`]
+//! receipts, a receipt in a `V1` record, empty or over-long ids, an emoji
+//! outside 1..=[`MAX_EMOJI_BYTES`] bytes, more than [`MAX_LIST_ENTRIES`]
+//! pending members, a receipt with pending members or outside
+//! 1..=[`MAX_RECEIPT_TIMESTAMPS`] timestamps, or two entries with one
+//! timestamp are errors. A build that knows only `V1` reads a `V2` record
+//! as an unknown version (an error, never rewritten), so it never
+//! mis-decodes a receipt. Ids, emoji, senders and timestamps are wiped on
+//! drop; `Debug` shows only the kind and the attempts.
 
 use crate::CoreError;
 use crate::groups::state::MAX_LIST_ENTRIES;
 use crate::model::{
-    Layout, MAX_EMOJI_BYTES, V1, encode_tagged, exact, record_err, record_layout, unknown_version,
+    Layout, MAX_EMOJI_BYTES, V1, V2, encode_tagged, exact, record_err, record_layout,
+    unknown_version,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -52,6 +65,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// Most entries the queue holds (module docs, "Bounds").
 pub const MAX_ACTIONS: usize = 512;
+/// Most read receipt entries among them (module docs, "Bounds").
+pub const MAX_RECEIPT_ENTRIES: usize = 128;
+/// Desktop's `CHUNK_SIZE`: most timestamps in one `ReceiptMessage`
+/// (`util/sendReceipts.preload.ts` L21).
+pub const MAX_RECEIPT_TIMESTAMPS: usize = 100;
 /// Desktop's `MAX_RETRY_TIME = DAY`: an entry older than this (local clock,
 /// as Desktop's `Date.now()`) is given up.
 pub const MAX_ACTION_AGE_MS: u64 = 86_400_000;
@@ -87,6 +105,13 @@ pub enum ActionKind {
     /// `EditMessage` of `target` whose edit timestamp is the entry's `ts`
     /// (built from the stored message when sent).
     Edit { target: String },
+    /// `ReceiptMessage { READ, timestamps }` 1:1 to `sender` (16-byte
+    /// ACI), whose messages of the entry's conversation they are; the
+    /// entry's `ts` is the envelope's timestamp. New in `V2`.
+    Receipt {
+        sender: [u8; 16],
+        timestamps: Vec<u64>,
+    },
 }
 
 /// One queued action.
@@ -110,13 +135,18 @@ pub struct ActionEntry {
 }
 
 impl ActionEntry {
-    /// The message the entry is about.
-    pub fn target(&self) -> &str {
+    /// The message the entry is about (none for a receipt).
+    pub fn target(&self) -> Option<&str> {
         match &self.kind {
             ActionKind::Reaction { target, .. }
             | ActionKind::Delete { target, .. }
-            | ActionKind::Edit { target } => target,
+            | ActionKind::Edit { target } => Some(target),
+            ActionKind::Receipt { .. } => None,
         }
+    }
+
+    pub fn is_receipt(&self) -> bool {
+        matches!(self.kind, ActionKind::Receipt { .. })
     }
 
     fn kind_name(&self) -> &'static str {
@@ -124,6 +154,7 @@ impl ActionEntry {
             ActionKind::Reaction { .. } => "reaction",
             ActionKind::Delete { .. } => "delete",
             ActionKind::Edit { .. } => "edit",
+            ActionKind::Receipt { .. } => "receipt",
         }
     }
 
@@ -131,7 +162,7 @@ impl ActionEntry {
         let id_ok = |s: &str| !s.is_empty() && s.len() <= MAX_ID;
         let emoji_ok = |s: &str| !s.is_empty() && s.len() <= MAX_EMOJI_BYTES;
         id_ok(&self.conv)
-            && id_ok(self.target())
+            && self.target().is_none_or(id_ok)
             && self
                 .pending
                 .as_ref()
@@ -139,6 +170,10 @@ impl ActionEntry {
             && match &self.kind {
                 ActionKind::Reaction { emoji, prev, .. } => {
                     emoji_ok(emoji) && prev.as_ref().is_none_or(|p| emoji_ok(&p.emoji))
+                }
+                ActionKind::Receipt { timestamps, .. } => {
+                    (1..=MAX_RECEIPT_TIMESTAMPS).contains(&timestamps.len())
+                        && self.pending.is_none()
                 }
                 _ => true,
             }
@@ -165,6 +200,10 @@ impl Drop for ActionEntry {
                 }
             }
             ActionKind::Delete { target, .. } | ActionKind::Edit { target } => target.zeroize(),
+            ActionKind::Receipt { sender, timestamps } => {
+                sender.zeroize();
+                timestamps.zeroize();
+            }
         }
     }
 }
@@ -186,17 +225,21 @@ pub struct ActionQueue {
 
 impl ActionQueue {
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        encode_tagged("action queue", V1, &self.entries)
+        encode_tagged("action queue", V2, &self.entries)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        let entries: Vec<ActionEntry> = match record_layout(bytes) {
-            Layout::Version(V1) => exact("action queue", &bytes[1..])?,
+        let (entries, v1): (Vec<ActionEntry>, bool) = match record_layout(bytes) {
+            Layout::Version(V1) => (exact("action queue", &bytes[1..])?, true),
+            Layout::Version(V2) => (exact("action queue", &bytes[1..])?, false),
             Layout::Version(tag) => return Err(unknown_version("action queue", tag)),
             Layout::M1 => return Err(record_err("action queue", "not a versioned record")),
         };
         let mut seen = std::collections::HashSet::new();
+        let receipts = entries.iter().filter(|e| e.is_receipt()).count();
         if entries.len() > MAX_ACTIONS
+            || receipts > MAX_RECEIPT_ENTRIES
+            || (v1 && receipts > 0)
             || entries.iter().any(|e| !e.in_bounds() || !seen.insert(e.ts))
         {
             return Err(record_err("action queue", "out of bounds"));
@@ -204,10 +247,12 @@ impl ActionQueue {
         Ok(Self { entries })
     }
 
-    /// Append `e`; `false` (nothing changed) when the queue is full, the
-    /// entry is out of bounds, or its timestamp is queued already.
+    /// Append `e`; `false` (nothing changed) when the queue is full (for a
+    /// receipt: also when [`MAX_RECEIPT_ENTRIES`] are queued), the entry
+    /// is out of bounds, or its timestamp is queued already.
     pub fn push(&mut self, e: ActionEntry) -> bool {
         if self.entries.len() >= MAX_ACTIONS
+            || (e.is_receipt() && !self.has_receipt_room())
             || !e.in_bounds()
             || self.entries.iter().any(|o| o.ts == e.ts)
         {
@@ -220,6 +265,12 @@ impl ActionQueue {
     /// Whether another entry fits.
     pub fn has_room(&self) -> bool {
         self.entries.len() < MAX_ACTIONS
+    }
+
+    /// Whether another receipt entry fits.
+    pub fn has_receipt_room(&self) -> bool {
+        self.has_room()
+            && self.entries.iter().filter(|e| e.is_receipt()).count() < MAX_RECEIPT_ENTRIES
     }
 
     /// The entry with timestamp `ts`.
@@ -314,14 +365,14 @@ mod tests {
             ],
         };
         let bytes = q.encode().unwrap();
-        assert_eq!(bytes[0], V1);
+        assert_eq!(bytes[0], V2);
         assert_eq!(ActionQueue::decode(&bytes).unwrap(), q);
         let mut extra = bytes.to_vec();
         extra.push(0);
         assert!(ActionQueue::decode(&extra).is_err(), "trailing bytes");
-        let mut v2 = bytes.to_vec();
-        v2[0] = 2;
-        assert!(ActionQueue::decode(&v2).is_err(), "unknown version");
+        let mut v9 = bytes.to_vec();
+        v9[0] = 9;
+        assert!(ActionQueue::decode(&v9).is_err(), "unknown version");
         // Two entries with one timestamp.
         let dup = ActionQueue {
             entries: vec![reaction(10), reaction(10)],
@@ -369,6 +420,79 @@ mod tests {
         );
         assert!(!d.contains("a.1") && !d.contains("g:ab") && !d.contains('\u{1F44D}'));
         assert!(!d.contains("10"), "no timestamp: {d}");
+    }
+
+    fn receipt(ts: u64, n: usize) -> ActionEntry {
+        let mut e = entry(
+            ts,
+            ActionKind::Receipt {
+                sender: [4; 16],
+                timestamps: (0..n as u64).collect(),
+            },
+        );
+        e.pending = None;
+        e.reached = false;
+        e
+    }
+
+    #[test]
+    fn receipts_roundtrip_as_v2_and_v1_still_reads() {
+        let q = ActionQueue {
+            entries: vec![reaction(10), receipt(11, MAX_RECEIPT_TIMESTAMPS)],
+        };
+        let bytes = q.encode().unwrap();
+        assert_eq!(bytes[0], 2, "V2");
+        assert_eq!(ActionQueue::decode(&bytes).unwrap(), q);
+        // A V1 record (Task 2's, no receipts) still reads.
+        let v1 = ActionQueue {
+            entries: vec![reaction(10)],
+        };
+        let mut old = v1.encode().unwrap().to_vec();
+        old[0] = V1;
+        assert_eq!(ActionQueue::decode(&old).unwrap(), v1);
+        // A V1 record never holds a receipt.
+        let mut bad = bytes.to_vec();
+        bad[0] = V1;
+        assert!(ActionQueue::decode(&bad).is_err());
+        let mut v3 = bytes.to_vec();
+        v3[0] = 3;
+        assert!(ActionQueue::decode(&v3).is_err(), "unknown version");
+    }
+
+    #[test]
+    fn receipt_entries_are_bounded() {
+        for bad in [receipt(1, 0), receipt(1, MAX_RECEIPT_TIMESTAMPS + 1), {
+            let mut e = receipt(1, 3);
+            e.pending = Some(vec![]);
+            e
+        }] {
+            let mut q = ActionQueue::default();
+            assert!(!q.push(bad.clone()));
+            let q = ActionQueue { entries: vec![bad] };
+            assert!(ActionQueue::decode(&q.encode().unwrap()).is_err());
+        }
+        // At most MAX_RECEIPT_ENTRIES receipts; actions still fit after.
+        let mut q = ActionQueue::default();
+        for ts in 0..MAX_RECEIPT_ENTRIES as u64 {
+            assert!(q.has_receipt_room());
+            assert!(q.push(receipt(ts, 1)));
+        }
+        assert!(!q.has_receipt_room());
+        assert!(!q.push(receipt(u64::MAX, 1)), "receipt cap");
+        assert!(q.has_room());
+        assert!(q.push(reaction(u64::MAX)));
+        let over = ActionQueue {
+            entries: (0..=MAX_RECEIPT_ENTRIES as u64)
+                .map(|t| receipt(t, 1))
+                .collect(),
+        };
+        assert!(ActionQueue::decode(&over.encode().unwrap()).is_err());
+        // Debug: the kind only, no sender or timestamps.
+        let d = format!("{:?}", receipt(77, 2));
+        assert!(
+            d.contains("receipt") && !d.contains("77") && !d.contains('4'),
+            "{d}"
+        );
     }
 
     #[test]

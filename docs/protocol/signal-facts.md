@@ -2648,6 +2648,23 @@ what Desktop **sends** and when.
   messages too); queued with the read in the vault-backed retry queue (6.1, up to 24 h, retried on
   each connection); edits' timestamps only if
   signal-web tracks an edit as unread (it does not today: INFERRED gap, Task 5 decides).
+- **signal-web (Task 3, built):** receipts are `ActionKind::Receipt` entries of `client/action-queue`
+  (record `V2`; `V1` still reads, never with a receipt), queued in the **read** conversation (Desktop's
+  `Receipts` job of `conversationJobQueue`, `markConversationRead` L263-270), one per sender and chunk
+  of 100, at most 128 receipt entries (receipts over it are not queued), committed with the read marks
+  and read syncs; the unread -> read transition in the message record is the at-most-once marker. The
+  setting is checked when queued (stricter than Desktop, which only checks at send) and again under the
+  ACI lock right before sending (Desktop `sendReceipts` L53-56: off cancels queued receipts). The
+  configuration sync's `readReceipts` is stored on every arrival, absent = off (`Boolean(readReceipts)`,
+  `background.preload.ts` L2482), in its own record `client/read-receipts` that wins over the account
+  record's provisioning value (DIFFERS in place only: no read-modify-write of the account record, which
+  the history job rewrites). Sent 1:1 sealed when possible, `urgent: false`, no transcript, no group
+  state read (Desktop sends receipts in terminated groups too, `jobs/helpers/sendReceipts.preload.ts`).
+  "Accepted" (DIFFERS, stricter; no message request state): we sent a message in the conversation, or a
+  1:1 chat with a system contact; a group sender also needs an accepted or empty 1:1 chat
+  (`shouldSendToDirectConversation`). No block list (DIFFERS). No error state on incoming messages
+  (Desktop's `hasErrors` filter has nothing to filter). The renderer marks read while the page is visible
+  (`visibilityState`), Desktop while the window is focused (DIFFERS, UI).
 
 ### 6.8 Note to Self
 
@@ -2717,7 +2734,7 @@ UI string.
 | Reaction removal | same emoji, `remove: true`; failure reverts | CONFIRMED |
 | Reaction target ts | newest version | CONFIRMED |
 | Read receipts | setting on; unread -> read now, incoming, no errors, accepted; per sender, 100 per message, 1:1 also for groups; at once while the window is active | CONFIRMED |
-| Setting source | Desktop: provisioning, configuration sync, storage; signal-web: provisioning, plus the configuration sync from Task 3 (ruling) | DIFFERS until Task 3 |
+| Setting source | Desktop: provisioning, configuration sync, storage; signal-web: provisioning, then each configuration sync (`client/read-receipts`, absent = off); no storage service | CONFIRMED / DIFFERS (storage service) |
 | Failure | Desktop: 24 h queue backoff, then "Not sent" / failed delete / reverted reaction; signal-web: replies and texts "Not sent" at once (user retry, as today); deletes, edits, reactions and receipts in a vault-backed retry queue (bounded, up to 24 h, each connection; Tasks 2-3), then the same failed states | CONFIRMED / ruling |
 | Retry queue | `client/action-queue`, 512 entries, references only, Desktop's backoff, every (re)connect, in order per conversation, same timestamp on retry, 24 h local clock | signal-web rule (Task 2) |
 | Delete target ts | Desktop: newest version (`getMessageSentTimestamp`); signal-web: the original `ts`, which Desktop's and Android's receive match even after edits | DIFFERS (sender) / CONFIRMED (receive) |

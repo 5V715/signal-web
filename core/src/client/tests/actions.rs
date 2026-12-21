@@ -16,16 +16,16 @@ const DAY: u64 = 86_400_000;
 
 /// A linked, connected client with Bob registered on the server (one
 /// device) and a message of his and one of ours in his chat.
-struct Chat {
-    pool: LocalPool,
-    e: Env,
-    client: C,
-    phone: Phone,
-    bob: String,
-    events: Rc<RefCell<Vec<Value>>>,
+pub(super) struct Chat {
+    pub(super) pool: LocalPool,
+    pub(super) e: Env,
+    pub(super) client: C,
+    pub(super) phone: Phone,
+    pub(super) bob: String,
+    pub(super) events: Rc<RefCell<Vec<Value>>>,
 }
 
-fn add_bob(pool: &mut LocalPool, e: &Env) -> String {
+pub(super) fn add_bob(pool: &mut LocalPool, e: &Env) -> String {
     let bob = random_aci().service_id_string();
     let remote = pool.run_until(crate::send::tests::Remote::new(&[1]));
     e.world
@@ -35,7 +35,7 @@ fn add_bob(pool: &mut LocalPool, e: &Env) -> String {
     bob
 }
 
-fn connected() -> Chat {
+pub(super) fn connected() -> Chat {
     let (mut pool, e) = env();
     let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
     let bob = add_bob(&mut pool, &e);
@@ -50,30 +50,30 @@ fn connected() -> Chat {
 }
 
 impl Chat {
-    fn me(&self) -> String {
+    pub(super) fn me(&self) -> String {
         self.phone.aci.service_id_string()
     }
 
-    fn put(&mut self, m: &Message) {
+    pub(super) fn put(&mut self, m: &Message) {
         put_msg(&mut self.pool, &self.client, m, ConversationKind::Direct);
     }
 
     /// Bob's message at `ts`.
-    fn theirs(&mut self, ts: u64) -> Message {
+    pub(super) fn theirs(&mut self, ts: u64) -> Message {
         let m = msg(&self.bob, &self.bob.clone(), ts, "hi there", false);
         self.put(&m);
         m
     }
 
     /// Our message to Bob at `ts`.
-    fn ours(&mut self, ts: u64) -> Message {
+    pub(super) fn ours(&mut self, ts: u64) -> Message {
         let me = self.me();
         let m = msg(&self.bob, &me, ts, "my words", true);
         self.put(&m);
         m
     }
 
-    fn stored(&mut self, m: &Message) -> Message {
+    pub(super) fn stored(&mut self, m: &Message) -> Message {
         let store = self.client.store().unwrap();
         self.pool
             .run_until(crate::receive::get_message(&store, &m.conv_id, &m.id))
@@ -81,18 +81,18 @@ impl Chat {
             .unwrap()
     }
 
-    fn sends(&self) -> usize {
+    pub(super) fn sends(&self) -> usize {
         self.e
             .world
             .requests_to("PUT", &format!("/v1/messages/{}", self.bob))
             .len()
     }
 
-    fn queue(&mut self) -> ActionQueue {
+    pub(super) fn queue(&mut self) -> ActionQueue {
         self.pool.run_until(self.client.queued_actions())
     }
 
-    fn updated(&self, id: &str) -> Vec<Value> {
+    pub(super) fn updated(&self, id: &str) -> Vec<Value> {
         self.events
             .borrow()
             .iter()
@@ -364,7 +364,7 @@ fn delete_refused_not_ours_or_too_old() {
 }
 
 /// A linked client that is not connected, with Bob registered.
-fn offline() -> Chat {
+pub(super) fn offline() -> Chat {
     let (mut pool, e) = env();
     let (client, phone) = pool.run_until(link(&e));
     client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
@@ -381,7 +381,7 @@ fn offline() -> Chat {
 
 impl Chat {
     /// Lock, unlock and connect again (the queue's entries come back).
-    fn relock_and_connect(&mut self) {
+    pub(super) fn relock_and_connect(&mut self) {
         self.pool.run_until(self.client.lock());
         let again = self
             .pool
@@ -397,7 +397,7 @@ impl Chat {
         self.client = again;
     }
 
-    fn connect(&mut self) {
+    pub(super) fn connect(&mut self) {
         let (_push_tx, push_rx) = mpsc::unbounded();
         *self.e.world.pushes.borrow_mut() = Some(push_rx);
         let (sink, events) = events_sink();

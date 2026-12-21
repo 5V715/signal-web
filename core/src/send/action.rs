@@ -289,6 +289,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 return Ok(Some(Built::Data(dm)));
             }
             ActionKind::Reaction { target, .. } | ActionKind::Edit { target } => target,
+            ActionKind::Receipt { .. } => return Ok(None),
         };
         let m = match crate::receive::get_message(self.receiver.store(), &e.conv, target).await {
             Ok(Some(m)) => m,
@@ -352,7 +353,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 };
                 Ok(Some(self.edit_built(&m, &input, e.ts, prev, base)))
             }
-            ActionKind::Delete { .. } => unreachable!("returned above"),
+            ActionKind::Delete { .. } | ActionKind::Receipt { .. } => {
+                unreachable!("returned above")
+            }
         }
     }
 
@@ -398,6 +401,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         e: &ActionEntry,
         now_ms: u64,
     ) -> Result<ActionSent, ActionFailure> {
+        if let ActionKind::Receipt { sender, timestamps } = &e.kind {
+            let sender = Aci::from_uuid_bytes(*sender);
+            return self
+                .send_read_receipt(e.ts, sender, timestamps, now_ms)
+                .await;
+        }
         if e.conv.starts_with("g:") {
             return self.send_group_action(e, now_ms).await;
         }
@@ -445,6 +454,59 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             not_delivered: vec![],
             delivered_any: !note_to_self,
             sync_ok,
+        })
+    }
+
+    /// A queued read receipt (signal-facts 6.7): Desktop's
+    /// `sendReceiptMessage` (`SendMessage.preload.ts` L2694-2730), one
+    /// `ReceiptMessage { READ, timestamps }` 1:1 to `sender` (sealed when
+    /// possible), also for a group's messages (no group state is read, so
+    /// no C3 or membership check can refuse it: Desktop sends receipts for
+    /// terminated groups too, `jobs/helpers/sendReceipts.preload.ts`),
+    /// `urgent: false`, envelope timestamp `ts`, no sync transcript (our
+    /// devices get the read sync). Not sent at all, and dropped from the
+    /// queue, when the read receipt setting is off by now (Desktop checks
+    /// it when the job runs, `util/sendReceipts.preload.ts` L53-56) or the
+    /// sender is our own account.
+    async fn send_read_receipt(
+        &self,
+        ts: u64,
+        sender: Aci,
+        timestamps: &[u64],
+        now_ms: u64,
+    ) -> Result<ActionSent, ActionFailure> {
+        let dest = ServiceId::from(sender);
+        let dest_str = dest.service_id_string();
+        if dest_str == self.our_name() || !self.receiver.read_receipts().await? {
+            return Ok(ActionSent::Cancelled);
+        }
+        // Before the ACI lock: the certificate fetch is a network call.
+        let sealed = match self.unauth.as_deref() {
+            Some(_) => self.sealed_inputs(&dest_str, now_ms).await,
+            None => None,
+        };
+        let _guard = self.receiver.aci_lock().lock().await;
+        if self.receiver.is_wiped() {
+            return Err(crate::receive::wiped_err().into());
+        }
+        // Again right before it goes (a configuration sync meanwhile).
+        if !self.receiver.read_receipts().await? {
+            return Ok(ActionSent::Cancelled);
+        }
+        let content = sp::Content {
+            content: Some(sp::content::Content::ReceiptMessage(sp::ReceiptMessage {
+                r#type: Some(sp::receipt_message::Type::Read as i32),
+                timestamp: timestamps.to_vec(),
+            })),
+            ..Default::default()
+        };
+        let _not_urgent = self.not_urgent();
+        self.deliver(&dest, &dest_str, &content, ts, now_ms, sealed)
+            .await?;
+        Ok(ActionSent::Sent {
+            not_delivered: vec![],
+            delivered_any: true,
+            sync_ok: true,
         })
     }
 

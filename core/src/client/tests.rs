@@ -42,6 +42,7 @@ const SERVER_NOW: u64 = 1_800_000_123_456;
 mod actions;
 mod compose;
 mod pictures;
+mod receipts;
 mod vault;
 pub(crate) mod vaultkit;
 
@@ -899,14 +900,22 @@ impl Requester for AliceNet {
 
 impl Alice {
     async fn new() -> Self {
+        Self::with(random_aci(), IdentityKeyPair::generate(&mut SystemRng)).await
+    }
+
+    /// Our own phone (device 1, our account's identity): it sends us sync
+    /// messages.
+    async fn own_phone(phone: &Phone) -> Self {
+        Self::with(phone.aci, phone.aci_identity).await
+    }
+
+    async fn with(aci: Aci, identity: IdentityKeyPair) -> Self {
         let store = Rc::new(
             EncryptedStore::create_with(MemoryBackend::new(), "x", TEST_PARAMS)
                 .await
                 .unwrap(),
         );
-        let identity = IdentityKeyPair::generate(&mut SystemRng);
         let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, 4321);
-        let aci = random_aci();
         let receiver = Rc::new(Receiver::new(store, aci, 1, stores.clone(), None).unwrap());
         let net = Rc::new(RefCell::new(AliceState::default()));
         let sender =
@@ -950,6 +959,23 @@ impl Alice {
         let to = phone.aci.service_id_string();
         self.sender
             .send_content_for_test(&to, &content, ts)
+            .await
+            .unwrap();
+        self.pushed(phone, ts)
+    }
+
+    /// Encrypt any `content` to our device and return the server push.
+    async fn content_to(
+        &self,
+        w: &World,
+        phone: &Phone,
+        content: &sp::Content,
+        ts: u64,
+    ) -> Vec<u8> {
+        self.prepare_keys(w, phone);
+        let to = phone.aci.service_id_string();
+        self.sender
+            .send_content_for_test(&to, content, ts)
             .await
             .unwrap();
         self.pushed(phone, ts)
@@ -4574,6 +4600,9 @@ fn mark_conversation_read_commits_once_and_syncs_own_devices() {
     // Signal server time is known: the timers start at it.
     push_timestamp(&push_tx, SERVER_NOW);
     pool.run_until_stalled();
+    // Read syncs only: receipts (on at link) are `receipts.rs`'s.
+    pool.run_until(client.set_read_receipts_for_test(false))
+        .unwrap();
     let (peer, ids) = put_unread(&mut pool, &client, 2);
     events.borrow_mut().clear();
     let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
@@ -4798,6 +4827,9 @@ fn read_sync_chunk_refused_with_4xx_is_dropped_after_five_tries_429_never() {
     // 403 (mapped to a network error by the send path, but permanent):
     // two chunks queued; the first is refused five times, dropped and
     // counted, and the second goes out right after.
+    // Read syncs only (receipts would add sends and commits).
+    pool.run_until(client.set_read_receipts_for_test(false))
+        .unwrap();
     let n_reads = MAX_READS_PER_SYNC as u32 + 1;
     let (peer, _) = put_unread(&mut pool, &client, n_reads);
     w.own_keys_fail_next

@@ -279,6 +279,13 @@ const QUEUE_EMPTY: &str = r#"{"type":"queueEmpty"}"#;
 pub(crate) const NS: &str = "client";
 pub(crate) const K_ACCOUNT: &str = "account";
 const K_SYNC_PENDING: &str = "sync-pending";
+/// What [`Client::read_here`] marks read.
+#[derive(Clone, Copy)]
+enum ReadTarget<'a> {
+    Message(&'a str),
+    Conversation(&'a str),
+}
+
 /// Read syncs still to send ([`ReadSyncQueue`]).
 const K_READ_SYNC: &str = "read-sync";
 /// First retry of a failed read sync; doubles per failure up to
@@ -3811,23 +3818,12 @@ where
     /// The incoming message `msg_id` was read on this device: mark it read
     /// and start its disappearing timer at Signal server time (not known
     /// yet: at the next sweep). Emits the resulting events to the `connect`
-    /// sink. Sends no read receipt or read sync. `Ok` also when there is no
-    /// such unread incoming message.
+    /// sink. Sends no read sync; with the read receipt setting on, the read
+    /// receipt it is owed is queued in the same commit (as
+    /// [`Self::mark_conversation_read`]). `Ok` also when there is no such
+    /// unread incoming message.
     pub async fn mark_read(&self, msg_id: &str) -> Result<(), CoreError> {
-        let session = self.session()?;
-        let now = self
-            .inner
-            .server_offset_ms
-            .fresh_now_ms(self.inner.clock.now_ms());
-        let events = session.receiver.mark_read_here(msg_id, now).await?;
-        session.receiver.commit().await?;
-        let sink = self.inner.sink.borrow().clone();
-        if let Some(sink) = sink {
-            for e in &events {
-                emit(&sink, e);
-            }
-        }
-        Ok(())
+        self.read_here(ReadTarget::Message(msg_id)).await
     }
 
     /// The stored pictures of conversations `ids` (at most
@@ -3918,8 +3914,10 @@ where
     /// time (not known yet: at the next sweep), and the resulting events go
     /// to the `connect` sink. Then our own devices get a read sync
     /// ([`Sender::send_read_sync`]: author and sent timestamp of each), so
-    /// the phone starts the same timers. No read receipt goes to the
-    /// senders. `Ok` also when nothing was unread. The read syncs are
+    /// the phone starts the same timers. With the read receipt setting on,
+    /// the senders' read receipts are queued in the same commit
+    /// ([`Self::read_here`]) and sent by the action worker (vault-backed
+    /// retry queue). `Ok` also when nothing was unread. The read syncs are
     /// queued in the vault (`client/read-sync`, [`ReadSyncQueue`]) in the
     /// same commit as the read marks, and sent by the connection's read
     /// sync worker, which retries failures with backoff and on every
@@ -3927,32 +3925,87 @@ where
     /// Signal's read syncs are idempotent). A failed read sync is not an
     /// error here: the messages stay read.
     pub async fn mark_conversation_read(&self, conv_id: &str) -> Result<(), CoreError> {
+        self.read_here(ReadTarget::Conversation(conv_id)).await
+    }
+
+    /// [`Self::mark_read`] and [`Self::mark_conversation_read`]: the read
+    /// marks, the read syncs (a conversation only) and the read receipts
+    /// (signal-facts 6.7: [`crate::receive::Receiver::mark_conversation_read_here`]
+    /// picks them; only with the setting on) land in one commit: no other
+    /// commit can start between them (commit gate, then the read sync
+    /// lock, then the persist lock). The read sync queue and the setting
+    /// are read before any mark is staged, so a failed read leaves nothing
+    /// behind. A failure once marks are staged ends the session as an
+    /// uncommitted write ([`Inner::end_uncommitted`]): no later commit makes
+    /// read marks durable without their receipts and read syncs. The
+    /// unread -> read transition, committed with the receipt's queue entry,
+    /// is the marker that a message got its receipt: an incoming message's
+    /// status never goes back to unread, so it never gets a second one. No
+    /// network call here: the connection's action worker sends the
+    /// receipts.
+    async fn read_here(&self, target: ReadTarget<'_>) -> Result<(), CoreError> {
         let session = self.session()?;
         let local_now = self.inner.clock.now_ms();
         let now = self.inner.server_offset_ms.fresh_now_ms(local_now);
-        let events = {
-            // The read marks and their queued read syncs land in one commit:
-            // no other commit can start between them (commit gate, then the
-            // read sync lock, then the persist lock inside
-            // `mark_conversation_read_here`). The queue is read before any
-            // mark is staged, so a failed read leaves nothing behind for the
-            // next commit.
+        let conversation = matches!(target, ReadTarget::Conversation(_));
+        let (events, receipts) = {
             let gate = session.receiver.commit_gate().lock().await;
             let _queue = session.read_sync_lock.lock().await;
-            let mut q = load_read_syncs(&session.store).await?;
-            let (events, reads) = session
-                .receiver
-                .mark_conversation_read_here(conv_id, now)
-                .await?;
-            if events.is_empty() {
+            let mut q = if conversation {
+                Some(load_read_syncs(&session.store).await?)
+            } else {
+                None
+            };
+            let receipts_on = actions::receipts_queueable(&session).await?;
+            let staged = async {
+                let read = match target {
+                    ReadTarget::Conversation(c) => {
+                        session
+                            .receiver
+                            .mark_conversation_read_here(c, now, receipts_on)
+                            .await?
+                    }
+                    ReadTarget::Message(id) => {
+                        session
+                            .receiver
+                            .mark_read_here(id, now, receipts_on)
+                            .await?
+                    }
+                };
+                if read.events.is_empty() {
+                    return Ok((read, 0));
+                }
+                let mut dropped = 0;
+                if let Some(q) = q.as_mut() {
+                    // Only ACI authors get a read sync (`send_read_sync`
+                    // skips others).
+                    dropped = q.push(read.reads.iter().filter_map(|(author, ts)| {
+                        Aci::parse_from_service_id_string(author)?;
+                        Some(ReadSyncEntry {
+                            author: author.clone(),
+                            ts: *ts,
+                        })
+                    }));
+                    store_read_syncs_unless_wiped(&session, q).await?;
+                }
+                actions::queue_receipts(&session, &read.conv_id, &read.receipts, local_now).await?;
+                Ok::<_, CoreError>((read, dropped))
+            }
+            .await;
+            let (read, dropped) = match staged {
+                Ok(r) => r,
+                Err(e) => {
+                    // Marks may be staged with no way to take them back.
+                    self.inner.end_uncommitted(&session);
+                    drop(_queue);
+                    drop(gate);
+                    self.lock().await;
+                    return Err(e);
+                }
+            };
+            if read.events.is_empty() {
                 return Ok(());
             }
-            // Only ACI authors get a read sync (`send_read_sync` skips others).
-            let dropped = q.push(reads.into_iter().filter_map(|(author, ts)| {
-                Aci::parse_from_service_id_string(&author)?;
-                Some(ReadSyncEntry { author, ts })
-            }));
-            store_read_syncs_unless_wiped(&session, &q).await?;
             session.receiver.commit_held(&gate).await?;
             self.inner.read_syncs_dropped_full.set(
                 self.inner
@@ -3960,7 +4013,7 @@ where
                     .get()
                     .saturating_add(dropped as u64),
             );
-            events
+            (read.events, !read.receipts.is_empty())
         };
         let sink = self.inner.sink.borrow().clone();
         if let Some(sink) = sink {
@@ -3968,7 +4021,12 @@ where
                 emit(&sink, e);
             }
         }
-        self.inner.read_sync_wake.bump();
+        if conversation {
+            self.inner.read_sync_wake.bump();
+        }
+        if receipts {
+            self.inner.action_wake.bump();
+        }
         Ok(())
     }
 

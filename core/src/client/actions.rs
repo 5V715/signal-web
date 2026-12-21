@@ -72,7 +72,8 @@ use super::*;
 use crate::model::{MAX_REVISIONS, Message, MessageStatus};
 use crate::send::action::{ActionSent, EditInput, newest_ts};
 use crate::send::queue::{
-    ActionEntry, ActionKind, ActionQueue, MAX_ACTION_AGE_MS, PrevReaction, backoff_ms,
+    ActionEntry, ActionKind, ActionQueue, MAX_ACTION_AGE_MS, MAX_RECEIPT_TIMESTAMPS, PrevReaction,
+    backoff_ms,
 };
 
 /// The target of an action is no message of this vault that it can name
@@ -212,6 +213,78 @@ async fn change_actions<B: KvBackend + Clone, T>(
     Ok(out)
 }
 
+/// Whether read receipts can be queued now (signal-facts 6.7): the
+/// setting is on and the queue record reads. An unreadable queue is never
+/// rewritten, so its receipts are not queued (the reads go on; Desktop
+/// never reports a receipt failure).
+pub(super) async fn receipts_queueable<B: KvBackend + Clone>(
+    s: &Session<B>,
+) -> Result<bool, CoreError> {
+    if !s.receiver.read_receipts().await? {
+        return Ok(false);
+    }
+    match load_actions(&s.store).await {
+        Ok(_) => Ok(true),
+        Err(CoreError::Decode(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Queue the read receipts `receipts` (sender, sent timestamp, oldest
+/// first) of conversation `conv` (buffered; the caller holds the commit
+/// gate and commits): Desktop's `sendReceipts` batching (L61-164), one
+/// entry per sender in order of first appearance and chunk of
+/// [`MAX_RECEIPT_TIMESTAMPS`], in the read conversation's queue (its
+/// `Receipts` job, `markConversationRead` L263-270), each with a fresh
+/// timestamp of its own. Entries over [`crate::send::queue::MAX_RECEIPT_ENTRIES`]
+/// are not queued (their messages stay read: at most one receipt each).
+pub(super) async fn queue_receipts<B: KvBackend + Clone>(
+    s: &Session<B>,
+    conv: &str,
+    receipts: &[(Aci, u64)],
+    now: u64,
+) -> Result<(), CoreError> {
+    let mut senders: Vec<(Aci, Vec<u64>)> = vec![];
+    for (a, ts) in receipts {
+        match senders.iter_mut().find(|(s, _)| s == a) {
+            Some((_, v)) => v.push(*ts),
+            None => senders.push((*a, vec![*ts])),
+        }
+    }
+    let mut entries = vec![];
+    for (a, all) in &senders {
+        for chunk in all.chunks(MAX_RECEIPT_TIMESTAMPS) {
+            entries.push(ActionEntry {
+                conv: conv.to_owned(),
+                // Unique across the queue: the sender's strictly increasing
+                // counter (a `Cell`, no await, so no lock is needed for
+                // uniqueness; the ACI lock only orders sends).
+                ts: s.sender.next_ts(now),
+                kind: ActionKind::Receipt {
+                    sender: uuid::Uuid::from(*a).into_bytes(),
+                    timestamps: chunk.to_vec(),
+                },
+                created_ms: now,
+                attempts: 0,
+                due_ms: 0,
+                pending: None,
+                reached: false,
+            });
+        }
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+    change_actions(s, |q| {
+        for e in entries {
+            if !q.push(e) {
+                break;
+            }
+        }
+    })
+    .await
+}
+
 /// What the user asked for.
 enum Request<'a> {
     Reaction {
@@ -320,6 +393,25 @@ where
     #[cfg(test)]
     pub(crate) fn queued_actions_or_locked(&self) -> Option<()> {
         self.session().ok().map(|_| ())
+    }
+
+    /// Store the read receipt setting as a configuration sync does, and
+    /// commit (tests).
+    #[cfg(test)]
+    pub(crate) async fn set_read_receipts_for_test(&self, on: bool) -> Result<(), CoreError> {
+        let s = self.session()?;
+        let gate = s.receiver.commit_gate().lock().await;
+        {
+            let _p = s.receiver.persist_lock().lock().await;
+            s.receiver.store_read_receipts(on).await?;
+        }
+        s.receiver.commit_held(&gate).await
+    }
+
+    /// The read receipt setting as the vault has it (tests).
+    #[cfg(test)]
+    pub(crate) async fn read_receipts_setting(&self) -> Result<bool, CoreError> {
+        self.session()?.receiver.read_receipts().await
     }
 
     /// The queued actions (tests).
@@ -963,7 +1055,7 @@ where
                             )
                             .await?
                     }
-                    ActionKind::Reaction { .. } => vec![],
+                    ActionKind::Reaction { .. } | ActionKind::Receipt { .. } => vec![],
                 };
                 change_actions(s, |q| {
                     q.remove(e.ts);

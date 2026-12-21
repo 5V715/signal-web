@@ -1586,7 +1586,7 @@ pub enum ConversationRecord {
 /// Version tag of `V1` records (postcard discriminant 1).
 pub(crate) const V1: u8 = 1;
 /// Version tag of `V2` records (postcard discriminant 2).
-const V2: u8 = 2;
+pub(crate) const V2: u8 = 2;
 /// Version tag of `V3` records (postcard discriminant 3).
 const V3: u8 = 3;
 /// Version tag of `V4` records (postcard discriminant 4).

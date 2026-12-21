@@ -425,6 +425,15 @@ impl SendFailure {
     }
 }
 
+/// Resets [`Sender::not_urgent`] when dropped.
+pub(crate) struct NotUrgent<'a>(&'a Cell<bool>);
+
+impl Drop for NotUrgent<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 pub struct Sender<B: KvBackend + Clone, R: Requester> {
     receiver: Rc<Receiver<B>>,
     stores: ProtocolStores<B>,
@@ -443,6 +452,10 @@ pub struct Sender<B: KvBackend + Clone, R: Requester> {
     /// [`Self::send_read_sync_reporting`] under the ACI lock, which every
     /// send holds, so it belongs to that send.
     last_http_status: Cell<Option<u16>>,
+    /// The 1:1 `PUT`s of the send in progress (ACI lock held) go with
+    /// `urgent: false` (Desktop's receipts, `SendMessage.preload.ts`
+    /// L2729); set only by [`Sender::not_urgent`].
+    not_urgent: Cell<bool>,
     /// The session's unauthenticated chat (sealed sends); `None`: every
     /// send is identified.
     unauth: Option<Rc<dyn Requester>>,
@@ -524,6 +537,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             last_ts: Cell::new(0),
             server_time: Rc::default(),
             last_http_status: Cell::new(None),
+            not_urgent: Cell::new(false),
             unauth: None,
             stale_access: RefCell::default(),
             cert_failed_at: Cell::new(None),
@@ -792,6 +806,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             let events = self.receiver.persist_outgoing(message.clone()).await?;
             Ok((message, events))
         }
+    }
+
+    /// The 1:1 `PUT`s until the guard drops go with `urgent: false`.
+    /// Call with the ACI lock held (every send holds it, so the flag
+    /// belongs to this send only).
+    pub(crate) fn not_urgent(&self) -> NotUrgent<'_> {
+        self.not_urgent.set(true);
+        NotUrgent(&self.not_urgent)
     }
 
     /// Ask our other devices (the primary) for a sync of `kind` (Desktop
@@ -1411,7 +1433,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             })).collect::<Vec<_>>(),
             "timestamp": ts,
             "online": false,
-            "urgent": true,
+            "urgent": !self.not_urgent.get(),
         });
         let mut headers = vec!["content-type:application/json".to_owned()];
         if let Some(access) = access {

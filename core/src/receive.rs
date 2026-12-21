@@ -1233,6 +1233,32 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// Plaintext bytes per kept chunk, as the client's (set before each
     /// envelope); sizes the chunks a delete wipes.
     kept_chunk: Cell<usize>,
+    /// The stored account's read receipt setting (provisioning): what
+    /// [`Self::read_receipts`] answers until a configuration sync stored
+    /// its own (`client/read-receipts`).
+    read_receipts: Cell<bool>,
+}
+
+/// Key of the read receipt setting set by the configuration sync, in the
+/// client namespace: its own record (a tagged `bool`), so no
+/// read-modify-write of the account record (the history job rewrites that
+/// without the persist lock) can lose it.
+pub(crate) const K_READ_RECEIPTS: &str = "read-receipts";
+
+/// A `V1`-tagged `bool` (the read receipt setting), strictly.
+fn decode_setting(bytes: &[u8]) -> Result<bool, CoreError> {
+    match crate::model::record_layout(bytes) {
+        crate::model::Layout::Version(crate::model::V1) => {
+            crate::model::exact("read receipts", &bytes[1..])
+        }
+        crate::model::Layout::Version(tag) => {
+            Err(crate::model::unknown_version("read receipts", tag))
+        }
+        crate::model::Layout::M1 => Err(crate::model::record_err(
+            "read receipts",
+            "not a versioned record",
+        )),
+    }
 }
 
 pub(crate) fn wiped_err() -> CoreError {
@@ -1299,6 +1325,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             held_reactions: RefCell::new(vec![]),
             deleted_media: RefCell::default(),
             kept_chunk: Cell::new(crate::kept::KEPT_CHUNK_BYTES),
+            read_receipts: Cell::new(false),
         })
     }
 
@@ -1309,7 +1336,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
         pni_stores: Option<ProtocolStores<B>>,
     ) -> Result<Self, CoreError> {
         let pni = account.pni.zip(pni_stores);
-        Self::new(store, account.aci, account.device_id, aci_stores, pni)
+        let r = Self::new(store, account.aci, account.device_id, aci_stores, pni)?;
+        // The stored account's setting (provisioning, then each
+        // configuration sync).
+        r.read_receipts.set(account.read_receipts);
+        Ok(r)
     }
 
     /// Test-only: replace the sealed-sender trust roots.
@@ -1560,6 +1591,40 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
         }
         Ok(Some(conv))
+    }
+
+    /// The read receipt setting (Desktop `read-receipt-setting`,
+    /// signal-facts 6.7), read from the vault each time: the last
+    /// configuration sync's (`client/read-receipts`), else the stored
+    /// account's (provisioning). Checked when receipts are queued and again
+    /// right before each is sent. An unreadable record counts as off.
+    pub(crate) async fn read_receipts(&self) -> Result<bool, CoreError> {
+        match self
+            .store
+            .get_with(crate::client::NS, K_READ_RECEIPTS, decode_setting)
+            .await
+        {
+            Ok(Some(on)) => Ok(on),
+            Ok(None) => Ok(self.read_receipts.get()),
+            Err(CoreError::Decode(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The stored account's setting, as [`Self::from_account`] sets it
+    /// (tests without an account record).
+    #[cfg(test)]
+    pub(crate) fn set_read_receipts(&self, on: bool) {
+        self.read_receipts.set(on);
+    }
+
+    /// Store `on` as the read receipt setting (`client/read-receipts`,
+    /// buffered: the caller commits). Caller holds the persist lock.
+    pub(crate) async fn store_read_receipts(&self, on: bool) -> Result<(), CoreError> {
+        let bytes = crate::model::encode_tagged("read receipts", crate::model::V1, &on)?;
+        self.store
+            .put_encoded(crate::client::NS, K_READ_RECEIPTS, &bytes)
+            .await
     }
 
     /// Whether the store was wiped (unlinked); senders must stop writing.
@@ -2523,6 +2588,15 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Some(sp::sync_message::Content::Sent(sent)) => {
                 events.extend(self.on_sent(d, client_ts, sent).await?);
             }
+            // Our phone's settings (Desktop `onConfiguration`,
+            // `background.preload.ts` L2470-2482): only the read receipt
+            // setting is kept, and it is always replaced, an absent field
+            // counting as off (`Boolean(readReceipts)`).
+            // (In this envelope's commit; the persist lock is held.)
+            Some(sp::sync_message::Content::Configuration(c)) => {
+                self.store_read_receipts(c.read_receipts.unwrap_or(false))
+                    .await?;
+            }
             Some(sp::sync_message::Content::Contacts(c)) => {
                 if let Some(blob) = c.blob {
                     self.store
@@ -2871,58 +2945,82 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// Read sync from our phone: incoming message `<author>.<ts>` was read
-    /// at server time `read_at` (the sync's receipt time).
+    /// at server time `read_at` (the sync's receipt time). No receipt: the
+    /// phone sends its own.
     async fn mark_read(
         &self,
         author: &str,
         ts: u64,
         read_at: Option<u64>,
     ) -> Result<Vec<Event>, CoreError> {
-        self.read_one(&format!("{author}.{ts}"), read_at).await
+        Ok(self.read_one(&format!("{author}.{ts}"), read_at).await?.0)
     }
 
     /// The incoming message `msg_id` was read on this device at Signal
     /// server time `now_server_ms` (`None`: not known yet; its timer then
-    /// starts at the next sweep). Buffered; commit to make it durable. No
-    /// read receipt or read sync is sent.
+    /// starts at the next sweep). Buffered; commit to make it durable. With
+    /// `receipts`, the read receipt it is owed ([`ReadHere::receipts`],
+    /// [`Self::receipt_targets`]). No read sync is sent.
     pub(crate) async fn mark_read_here(
         &self,
         msg_id: &str,
         now_server_ms: Option<u64>,
-    ) -> Result<Vec<Event>, CoreError> {
+        receipts: bool,
+    ) -> Result<ReadHere, CoreError> {
         let _p = self.persist_lock.lock().await;
         if self.wiped.get() {
             return Err(wiped_err());
         }
-        self.read_one(msg_id, now_server_ms).await
+        let (events, read) = self.read_one(msg_id, now_server_ms).await?;
+        let mut out = ReadHere {
+            events,
+            ..Default::default()
+        };
+        if let Some((conv, sender, ts)) = read {
+            out.conv_id = conv.clone();
+            out.reads.push((sender, ts));
+            if receipts && let Some(c) = get_conversation(&self.store, &conv).await? {
+                let sent_any = match list_messages(&self.store, &conv).await {
+                    Ok(msgs) => msgs.iter().any(|m| m.outgoing),
+                    Err(CoreError::Decode(_)) => false,
+                    Err(e) => return Err(e),
+                };
+                out.receipts = self.receipt_targets(&c, sent_any, &out.reads).await?;
+            }
+        }
+        Ok(out)
     }
 
     /// Every unread incoming message of conversation `conv_id` was read on
     /// this device at Signal server time `now_server_ms` (`None`: their
     /// timers start at the next sweep). Buffered; one commit makes it
-    /// durable. Returns the events and the (author, sent timestamp) of each
-    /// message marked, oldest first, for the read sync to our own devices.
-    /// Nothing is read or written when the conversation has no unread
-    /// message.
+    /// durable. Returns the events, the (author, sent timestamp) of each
+    /// message marked, oldest first, for the read sync to our own devices,
+    /// and with `receipts` the read receipts they are owed
+    /// ([`Self::receipt_targets`]). Nothing is read or written when the
+    /// conversation has no unread message.
     pub(crate) async fn mark_conversation_read_here(
         &self,
         conv_id: &str,
         now_server_ms: Option<u64>,
-    ) -> Result<(Vec<Event>, Vec<(String, u64)>), CoreError> {
+        receipts: bool,
+    ) -> Result<ReadHere, CoreError> {
         let _p = self.persist_lock.lock().await;
         if self.wiped.get() {
             return Err(wiped_err());
         }
+        let mut out = ReadHere::default();
         let Some(mut conv) = get_conversation(&self.store, conv_id).await? else {
-            return Ok((vec![], vec![]));
+            return Ok(out);
         };
         if conv.unread == 0 {
-            return Ok((vec![], vec![]));
+            return Ok(out);
         }
+        out.conv_id = conv_id.to_owned();
         let mut msgs = list_messages(&self.store, conv_id).await?;
         msgs.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
-        let mut events = vec![];
-        let mut reads = vec![];
+        // Desktop `hasSentMessages` (signal-facts 6.7, "accepted").
+        let sent_any = msgs.iter().any(|m| m.outgoing);
         for mut msg in msgs {
             if msg.outgoing || !msg.status.is_upgrade(MessageStatus::Read) {
                 continue;
@@ -2933,27 +3031,123 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
             expiry::track(&self.store, &msg).await?;
             put_message(&self.store, &msg).await?;
-            reads.push((msg.sender.clone(), msg.ts));
-            events.push(Event::MessageUpdated {
+            out.reads.push((msg.sender.clone(), msg.ts));
+            out.events.push(Event::MessageUpdated {
                 message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
             });
         }
         conv.unread = 0;
         put_conversation(&self.store, &conv).await?;
-        events.push(Event::ConversationUpdated {
+        if receipts {
+            out.receipts = self.receipt_targets(&conv, sent_any, &out.reads).await?;
+        }
+        out.events.push(Event::ConversationUpdated {
             conversation: titled(&self.store, conv).await?,
         });
-        Ok((events, reads))
+        Ok(out)
+    }
+
+    /// Of `reads` (messages of `conv` this device just turned from unread
+    /// to read, oldest first), those owed a read receipt, as Desktop's
+    /// `markConversationRead` and `sendReceipts` choose them (signal-facts
+    /// 6.7): never in Note to Self, never ours, only from an ACI (for a
+    /// direct chat: its peer), only in an accepted conversation, and for a
+    /// group's message only when the sender's own 1:1 chat is accepted
+    /// too (`shouldSendToDirectConversation`). signal-web keeps no message
+    /// request state, so "accepted" is the part of Desktop's
+    /// `isConversationAccepted` it can know (stricter, DIFFERS): a
+    /// conversation we sent a message in (`hasSentMessages`), a system
+    /// contact's 1:1 chat (`isInSystemContacts`), and for a sender's 1:1
+    /// chat also an empty one (`isEmptyPrivateConvo`). Profile sharing, an
+    /// accepted message request and "added by a trusted contact" are not
+    /// known here, so such chats get no receipt. No block list exists
+    /// (DIFFERS: Desktop skips blocked senders). Reads only; caller holds
+    /// the persist lock.
+    async fn receipt_targets(
+        &self,
+        conv: &Conversation,
+        sent_any: bool,
+        reads: &[(String, u64)],
+    ) -> Result<Vec<(Aci, u64)>, CoreError> {
+        let me = self.our_aci_str();
+        if conv.id == me {
+            return Ok(vec![]);
+        }
+        let group = conv.kind == ConversationKind::Group;
+        if !(sent_any || (!group && self.system_contact(&conv.id).await?)) {
+            return Ok(vec![]);
+        }
+        let mut senders: std::collections::HashMap<&str, bool> = Default::default();
+        let mut out = vec![];
+        for (sender, ts) in reads {
+            let Some(aci) = Aci::parse_from_service_id_string(sender) else {
+                continue;
+            };
+            if *sender == me || (!group && *sender != conv.id) {
+                continue;
+            }
+            let allowed = if !group {
+                true
+            } else if let Some(v) = senders.get(sender.as_str()) {
+                *v
+            } else {
+                let v = self.direct_accepted(sender).await?;
+                senders.insert(sender, v);
+                v
+            };
+            if allowed {
+                out.push((aci, *ts));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether our 1:1 chat with `sid` counts as accepted
+    /// ([`Self::receipt_targets`]): a system contact, no chat or no message
+    /// in it, or one we sent a message in. An unreadable record counts as
+    /// not accepted.
+    async fn direct_accepted(&self, sid: &str) -> Result<bool, CoreError> {
+        if self.system_contact(sid).await? {
+            return Ok(true);
+        }
+        match get_conversation(&self.store, sid).await {
+            Ok(None) => return Ok(true),
+            Ok(Some(_)) => {}
+            Err(CoreError::Decode(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        match list_messages(&self.store, sid).await {
+            Ok(msgs) => Ok(msgs.is_empty() || msgs.iter().any(|m| m.outgoing)),
+            Err(CoreError::Decode(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Desktop `isInSystemContacts`: the contact sync gave `sid` a system
+    /// name. An unreadable record counts as no.
+    async fn system_contact(&self, sid: &str) -> Result<bool, CoreError> {
+        let named = |n: &Option<String>| n.as_deref().is_some_and(|s| !s.is_empty());
+        match get_contact(&self.store, sid).await {
+            Ok(Some(c)) => Ok(named(&c.system_given) || named(&c.system_family)),
+            Ok(None) | Err(CoreError::Decode(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Mark incoming message `id` read and start its disappearing timer at
-    /// `read_at` (server time). Caller holds the persist lock.
-    async fn read_one(&self, id: &str, read_at: Option<u64>) -> Result<Vec<Event>, CoreError> {
+    /// `read_at` (server time). Caller holds the persist lock. With the
+    /// events, the message's conversation, author and sent timestamp when
+    /// it was marked (it was unread).
+    async fn read_one(
+        &self,
+        id: &str,
+        read_at: Option<u64>,
+    ) -> Result<(Vec<Event>, Option<(String, String, u64)>), CoreError> {
         let Some((mut conv, mut msg)) = self.load(id).await? else {
-            return Ok(vec![]);
+            return Ok((vec![], None));
         };
         if msg.outgoing || !msg.status.is_upgrade(MessageStatus::Read) {
-            return Ok(vec![]);
+            return Ok((vec![], None));
         }
         msg.status = MessageStatus::Read;
         if let Some(at) = read_at {
@@ -2963,14 +3157,43 @@ impl<B: KvBackend + Clone> Receiver<B> {
         expiry::track(&self.store, &msg).await?;
         put_message(&self.store, &msg).await?;
         put_conversation(&self.store, &conv).await?;
-        Ok(vec![
-            Event::MessageUpdated {
-                message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
-            },
-            Event::ConversationUpdated {
-                conversation: titled(&self.store, conv).await?,
-            },
-        ])
+        let read = (msg.conv_id.clone(), msg.sender.clone(), msg.ts);
+        Ok((
+            vec![
+                Event::MessageUpdated {
+                    message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
+                },
+                Event::ConversationUpdated {
+                    conversation: titled(&self.store, conv).await?,
+                },
+            ],
+            Some(read),
+        ))
+    }
+}
+
+/// What a read on this device marked
+/// ([`Receiver::mark_conversation_read_here`], [`Receiver::mark_read_here`]).
+/// `Debug` shows counts only.
+#[derive(Default)]
+pub(crate) struct ReadHere {
+    pub(crate) events: Vec<Event>,
+    /// The conversation read (empty when nothing was).
+    pub(crate) conv_id: String,
+    /// Author and sent timestamp of each message marked, oldest first.
+    pub(crate) reads: Vec<(String, u64)>,
+    /// Sender and sent timestamp of each message owed a read receipt,
+    /// oldest first.
+    pub(crate) receipts: Vec<(Aci, u64)>,
+}
+
+impl std::fmt::Debug for ReadHere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadHere")
+            .field("events", &self.events.len())
+            .field("reads", &self.reads.len())
+            .field("receipts", &self.receipts.len())
+            .finish()
     }
 }
 
