@@ -80,6 +80,11 @@ pub(super) struct HeldReaction {
 }
 
 impl HeldReaction {
+    /// Whether it names the message of `author` in `conv_id` sent at `ts`.
+    pub(super) fn names(&self, author: &str, conv_id: &str, ts: u64) -> bool {
+        self.author == author && self.conv_id == conv_id && self.target_ts == ts
+    }
+
     fn same_as(&self, o: &Self) -> bool {
         self.reactor == o.reactor
             && self.author == o.author
@@ -482,10 +487,18 @@ impl<B: KvBackend + Clone> Receiver<B> {
         for h in mine {
             match self.try_reaction(&h).await? {
                 Outcome::Applied(m) => last = Some(m),
-                Outcome::NeedsGroup => self.hold_reaction(HeldReaction {
-                    awaiting_group: true,
-                    ..h
-                }),
+                Outcome::NeedsGroup => {
+                    // The target is stored, so the group's record exists
+                    // (no key material needed): note it for a refresh, as
+                    // a live reaction held for the state does.
+                    if let Some(r) = h.revision {
+                        self.note_revision(h.conv_id.clone(), r);
+                    }
+                    self.hold_reaction(HeldReaction {
+                        awaiting_group: true,
+                        ..h
+                    });
+                }
                 Outcome::Missing | Outcome::Dropped => {}
             }
         }

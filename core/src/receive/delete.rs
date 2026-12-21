@@ -401,6 +401,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Ok(Outcome::Dropped);
         }
         self.drop_held_edits_of(&msg);
+        self.drop_held_reactions_of(&msg);
         let mut chunks = vec![];
         let mut replies = vec![];
         wipe_to_tombstone(
@@ -465,7 +466,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 &self.store,
                 deletes,
                 self.kept_chunk.get().max(1),
-                &mut |m| self.drop_held_edits_of(m),
+                &mut |m| {
+                    self.drop_held_edits_of(m);
+                    self.drop_held_reactions_of(m);
+                },
                 &mut out,
                 &mut cleared,
             )
@@ -619,7 +623,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
             events.extend(self.settle_held_edits(author, conv_id, ts, now_ms).await?);
         }
         // After the held deletes and edits: a deleted message ignores them.
-        if !self.held_reactions.borrow().is_empty()
+        // Only if one names this message: otherwise no read (edits settle
+        // the reactions that name their own timestamps).
+        if self
+            .held_reactions
+            .borrow()
+            .iter()
+            .any(|h| h.names(author, conv_id, ts))
             && let Some(m) = get_message(&self.store, conv_id, &format!("{author}.{ts}")).await?
         {
             events.extend(self.settle_held_reactions_of(&m).await?);

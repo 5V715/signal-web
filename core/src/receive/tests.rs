@@ -9605,6 +9605,155 @@ fn group_without_state_holds_and_newer_revision_is_noted() {
     });
 }
 
+/// A reaction held for its target that finds the target stored but the
+/// group's state missing is held for the state, and the group is noted for
+/// a refresh then (the record exists since the target is stored): nothing
+/// else would ever schedule one.
+#[test]
+fn reaction_held_for_its_target_schedules_a_refresh_when_the_target_arrives() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let b = alice().await;
+        establish(&a, &us, 0).await;
+        establish(&b, &us, 1).await;
+        let key = [0x43u8; 32];
+        let gid = group_conversation_id(&key);
+        // Bob's reaction comes first: the target is missing, so it is held
+        // and nothing is noted.
+        let t = T0 + 10;
+        deliver(
+            &rx,
+            &us,
+            &b,
+            &in_group(react(&a.aci(), T0, THUMB, t), key, 4),
+            t,
+        )
+        .await;
+        assert_eq!(rx.held_reaction_count(), 1);
+        assert!(rx.take_revisions_seen().is_empty());
+        // The target arrives without a revision of its own.
+        let mut c = in_group(text("hi", T0), key, 0);
+        if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+            dm.group_v2.as_mut().unwrap().revision = None;
+        }
+        deliver(&rx, &us, &a, &c, T0).await;
+        assert_eq!(rx.held_reaction_count(), 1, "held for the state now");
+        assert_eq!(rx.take_revisions_seen(), vec![(gid.clone(), 4)]);
+        assert!(stored(&us, &gid, &a.aci(), T0).await.reactions.is_empty());
+    });
+}
+
+/// An incoming message costs no read for its reactions when nothing held
+/// names it (the held list is checked before the record is read).
+#[test]
+fn settling_without_a_matching_held_reaction_reads_nothing() {
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        rx.handle(&send(&a, &us, &text("hello", T0), T0).await, T0)
+            .await
+            .unwrap();
+        // Held for another message.
+        let t = T0 + 100;
+        let held = send(&a, &us, &react(&a.aci(), T0 + 99, THUMB, t), t).await;
+        rx.handle(&held, t).await.unwrap();
+        assert_eq!(rx.held_reaction_count(), 1);
+        // From now on, a read of the message's record fails and is counted.
+        let m = stored_in(&store, &a.aci(), &a.aci(), T0).await;
+        fk.capture_next_put();
+        put_message(&store, &m).await.unwrap();
+        let mut events = vec![];
+        rx.settle_held(&mut events, &a.aci(), &a.aci(), T0, t)
+            .await
+            .expect("no read of the record");
+        assert_eq!(fk.key_gets.get(), 0);
+        assert!(events.is_empty());
+        assert_eq!(rx.held_reaction_count(), 1);
+    });
+}
+
+async fn stored_in<B: crate::store::KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv: &str,
+    author: &str,
+    ts: u64,
+) -> Message {
+    get_message(store, conv, &format!("{author}.{ts}"))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A reaction held for a group's state (its target is stored) does not
+/// survive a delete for everyone of its target (facts 5.5, 5.7).
+#[test]
+fn held_reaction_is_dropped_by_a_live_delete_of_its_target() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let b = alice().await;
+        establish(&a, &us, 0).await;
+        establish(&b, &us, 1).await;
+        let key = [0x41u8; 32];
+        let gid = group_conversation_id(&key);
+        deliver(&rx, &us, &a, &in_group(text("hi", T0), key, 1), T0).await;
+        let t = T0 + 10;
+        deliver(
+            &rx,
+            &us,
+            &b,
+            &in_group(react(&a.aci(), T0, THUMB, t), key, 4),
+            t,
+        )
+        .await;
+        assert_eq!(rx.held_reaction_count(), 1, "held for the group's state");
+        let d = T0 + 20;
+        deliver(&rx, &us, &a, &in_group(delete_of(T0, d), key, 1), d).await;
+        assert!(stored(&us, &gid, &a.aci(), T0).await.deleted);
+        assert_eq!(rx.held_reaction_count(), 0, "gone with its target");
+    });
+}
+
+/// The same for the history import's tombstone over a stored copy.
+#[test]
+fn held_reaction_is_dropped_by_an_import_tombstone_of_its_target() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        // Names an edit timestamp that never arrived: held.
+        let e = T0 + 500;
+        let t = T0 + 600;
+        deliver(&rx, &us, &a, &react(&a.aci(), e, THUMB, t), t).await;
+        assert_eq!(rx.held_reaction_count(), 1);
+        let mut m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        m.index_ts.push(e);
+        put_message(&us.store, &m).await.unwrap();
+        import_items(
+            &us,
+            &rx,
+            &a,
+            vec![fx::item_frame(fx::remote_deleted(
+                T0,
+                fx::incoming(T0 + 1, true),
+                fx::R_BOB,
+            ))],
+            T0 + 1_000,
+        )
+        .await;
+        assert!(stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+        assert_eq!(rx.held_reaction_count(), 0, "gone with its target");
+    });
+}
+
 #[test]
 fn live_reaction_from_our_own_aci_follows_the_rules_for_others() {
     block_on(async {

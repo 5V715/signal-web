@@ -1480,12 +1480,17 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if stored_revision.is_some_and(|r| revision <= r) {
             return Ok(());
         }
+        self.note_revision(id, revision);
+        Ok(())
+    }
+
+    /// Note group `id` for a refresh up to `revision` (the highest wins).
+    fn note_revision(&self, id: String, revision: u32) {
         let mut seen = self.revisions_seen.borrow_mut();
         match seen.iter_mut().find(|(c, _)| *c == id) {
             Some((_, r)) => *r = (*r).max(revision),
             None => seen.push((id, revision)),
         }
-        Ok(())
     }
 
     /// Test hook: as if an incoming message had queued attachments.
