@@ -106,6 +106,41 @@ export interface Message {
   ranges?: RangeView[];
   /** The quote box of a reply; never on a deleted message. */
   quote?: QuoteView;
+  /** The reactions as the core groups and orders them; absent when none; never on a deleted message. */
+  reactions?: ReactionsView;
+}
+
+/**
+ * One emoji chip (core `ReactionChip`, facts 5.9): the emoji shown (text), how many reactors it
+ * stands for, whether we are one of them and, only for one other person, their display name.
+ */
+export interface ReactionChip {
+  emoji: string;
+  count: number;
+  mine: boolean;
+  /** Exactly when `count` is 1 and not `mine`: the reactor's display name (never an id). */
+  name?: string;
+}
+
+/** One row of the reactor list (core `ReactionBy`, facts 5.10): `group` indexes `chips`. */
+export interface ReactionBy {
+  /** "You" for us, a display name, or "Unknown member": never an id. */
+  name: string;
+  emoji: string;
+  group: number;
+}
+
+/**
+ * Mirrors core/src/model.rs `ReactionsView` (facts 5.9, 5.10). The core groups and orders;
+ * the renderer only draws: `chips` in chip order, `by` the "All" tab (newest first), `tabs` the
+ * chip indices in the viewer's tab order, `more` the "+N" chip (exactly with more than three
+ * chips: then `chips[0..2]` and "+{more.count}" are shown).
+ */
+export interface ReactionsView {
+  chips: ReactionChip[];
+  by: ReactionBy[];
+  tabs: number[];
+  more?: { count: number; mine: boolean };
 }
 
 /**
@@ -599,6 +634,10 @@ export const LIMITS = Object.freeze({
   quoteText: 2048,
   /** A quoted attachment's file name in UTF-16 code units (the core keeps 256 bytes). */
   quoteFileName: 256,
+  /** Reactions (reactors) of one message (core `MAX_REACTIONS` = `MAX_LIST_ENTRIES`). */
+  reactions: 1001,
+  /** A reaction emoji in UTF-16 code units (core `MAX_EMOJI_BYTES`: 64 bytes). */
+  emoji: 64,
 });
 
 const MAX_TS = Number.MAX_SAFE_INTEGER;
@@ -985,7 +1024,7 @@ const CONVERSATION_KEYS = ["id", "kind", "title", "lastTs", "unread", "autoKeep"
 const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState"] as const;
 const MESSAGE_KEYS = ["id", "convId", "sender", "ts", "body", "outgoing", "status", "attachments"] as const;
 const MESSAGE_OPTIONAL = [
-  "notDelivered", "notDeliveredNames", "notKept", "senderName", "edited", "deleted", "ranges", "quote",
+  "notDelivered", "notDeliveredNames", "notKept", "senderName", "edited", "deleted", "ranges", "quote", "reactions",
 ] as const;
 const RANGE_KINDS = ["mention", "spoiler"] as const;
 const QUOTE_KEYS = ["authorName", "text", "state"] as const;
@@ -1115,6 +1154,84 @@ function parseQuote(x: unknown): QuoteView | null {
 const NOT_KEPT = ["full", "noCopy"] as const;
 
 /**
+ * A reaction emoji: 1..LIMITS.emoji code units with no control, whitespace, line or bidi
+ * character (none of Desktop's table has one; the core checks the table, facts 5.2).
+ */
+const EMOJI_BAD = /[\p{Cc}\p{Zs}\p{Zl}\p{Zp}\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/u;
+function emojiOf(o: Rec, k: string): string | null {
+  const e = str(o, k, LIMITS.emoji);
+  return e !== null && !EMOJI_BAD.test(e) ? e : null;
+}
+
+/** A count 1..LIMITS.reactions. */
+function countOf(o: Rec, k: string): number | null {
+  const n = ts(o, k);
+  return n !== null && n >= 1 && n <= LIMITS.reactions ? n : null;
+}
+
+function parseChip(x: unknown): ReactionChip | null {
+  const o = rec(x);
+  if (!o || !shapeKeys(o, ["emoji", "count", "mine"], ["name"])) return null;
+  const emoji = emojiOf(o, "emoji");
+  const count = countOf(o, "count");
+  const mine = bool(o, "mine");
+  if (emoji === null || count === null || mine === null) return null;
+  // The name is there exactly for one other person (core `ReactionChip.name`).
+  const named = Reflect.ownKeys(o).includes("name");
+  if (named !== (count === 1 && !mine)) return null;
+  if (!named) return { emoji, count, mine };
+  const name = str(o, "name", LIMITS.memberName);
+  return name === null ? null : { emoji, count, mine, name };
+}
+
+function parseReactionBy(x: unknown): ReactionBy | null {
+  const o = rec(x);
+  if (!o || !shapeKeys(o, ["name", "emoji", "group"])) return null;
+  const name = str(o, "name", LIMITS.memberName);
+  const emoji = emojiOf(o, "emoji");
+  const group = ts(o, "group");
+  if (name === null || emoji === null || group === null) return null;
+  return { name, emoji, group };
+}
+
+/**
+ * Strict reactions (core `ReactionsView`): at least one chip and at most LIMITS.reactions
+ * rows; every `group` indexes `chips` and each chip has exactly `count` rows (so the counts
+ * add up to the rows); `tabs` is a permutation of the chip indices; `more` exactly with more
+ * than three chips, standing for `chips[2..]`. Only checked here, never computed: the
+ * renderer draws what the core sent.
+ */
+function parseReactions(x: unknown): ReactionsView | null {
+  const o = rec(x);
+  if (!o || !shapeKeys(o, ["chips", "by", "tabs"], ["more"])) return null;
+  const chips = list(o, "chips", LIMITS.reactions, parseChip);
+  const by = list(o, "by", LIMITS.reactions, parseReactionBy);
+  const tabs = list(o, "tabs", LIMITS.reactions, (v) => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null));
+  if (chips === null || by === null || tabs === null || chips.length === 0) return null;
+  const rows = new Array<number>(chips.length).fill(0);
+  for (const b of by) {
+    if (b.group >= chips.length) return null;
+    rows[b.group] = (rows[b.group] ?? 0) + 1;
+  }
+  if (chips.some((c, i) => rows[i] !== c.count)) return null;
+  if (tabs.length !== chips.length || new Set(tabs).size !== tabs.length || tabs.some((t) => t >= chips.length)) return null;
+  const r: ReactionsView = { chips, by, tabs };
+  const hasMore = Reflect.ownKeys(o).includes("more");
+  if (hasMore !== chips.length > 3) return null;
+  if (hasMore) {
+    const m = rec(own(o, "more"));
+    if (!m || !shapeKeys(m, ["count", "mine"])) return null;
+    const count = countOf(m, "count");
+    const mine = bool(m, "mine");
+    const rest = chips.slice(2);
+    if (count === null || mine === null || count !== rest.reduce((s, c) => s + c.count, 0) ||
+      mine !== rest.some((c) => c.mine)) return null;
+    r.more = { count, mine };
+  }
+  return r;
+}
+
+/**
  * Strict: exactly the known keys. A group carries a sendState, a direct chat none;
  * expireTimerS (null or a count) is accepted and dropped.
  */
@@ -1212,9 +1329,9 @@ export function parseMessage(x: unknown): Message | null {
     m.edited = true;
   }
   if (keys.includes("deleted")) {
-    // A tombstone never keeps a quote or ranges either (core record invariant).
+    // A tombstone never keeps a quote, ranges or reactions either (core record invariant).
     if (own(o, "deleted") !== true || body !== "" || attachments.length > 0 || m.edited ||
-      keys.includes("ranges") || keys.includes("quote")) return null;
+      keys.includes("ranges") || keys.includes("quote") || keys.includes("reactions")) return null;
     m.deleted = true;
   }
   const ranges = rangesOf(o, body);
@@ -1224,6 +1341,11 @@ export function parseMessage(x: unknown): Message | null {
     const q = parseQuote(own(o, "quote"));
     if (q === null) return null;
     m.quote = q;
+  }
+  if (keys.includes("reactions")) {
+    const r = parseReactions(own(o, "reactions"));
+    if (r === null) return null;
+    m.reactions = r;
   }
   return m;
 }

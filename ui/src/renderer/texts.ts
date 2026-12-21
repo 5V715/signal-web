@@ -115,3 +115,23 @@ export const QUOTE_ATTACHMENT_TEXT = Object.freeze({
 
 /** icu:MessageTextRenderer--spoiler--label: the accessible name of a hidden spoiler. */
 export const SPOILER_LABEL = "Spoiler";
+
+/**
+ * Reactions: Desktop's English strings (`_locales/en/messages.json`, Desktop 8.42.0-alpha.1;
+ * docs/protocol/signal-facts.md 5.12). The "+N" chip and the counts are no strings (a literal
+ * "+" and a number, `Message.dom.tsx` L589).
+ */
+export const REACTION_TEXT = Object.freeze({
+  /** icu:Message__reaction-emoji-label--you: a chip we are in. */
+  you: (emoji: string): string => `You reacted with ${emoji}`,
+  /** icu:Message__reaction-emoji-label--single: a chip of one other person. */
+  single: (title: string, emoji: string): string => `${title} reacted with ${emoji}`,
+  /** icu:Message__reaction-emoji-label--many: a chip of several (the count is always above 1). */
+  many: (count: number, emoji: string): string => `${count} ${count === 1 ? "person" : "people"} reacted with ${emoji}`,
+  /** icu:ReactionViewer__Label: the reactor list's accessible name. */
+  label: "Reactions",
+  /** icu:ReactionsViewer--all, then thin space, middle dot, thin space and the count (ReactionViewer.dom.tsx L229). */
+  all: (count: number): string => `All\u2009·\u2009${count}`,
+  /** The reactor list's close button: the renderer's existing "Close" (the image viewer's). */
+  close: "Close",
+});

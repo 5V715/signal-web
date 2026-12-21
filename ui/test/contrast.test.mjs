@@ -189,7 +189,8 @@ test("every renderer control is at least 44 px tall", () => {
   // Every button, input and textarea class the renderer builds (inline text links in
   // message bodies, .link, are exempt as inline targets).
   const CONTROLS = [".primary", ".secondary", ".secondary.small", ".att-actions .secondary", ".toggle", ".search",
-    ".more", ".field input", ".field select", ".composer textarea", ".send", ".ghost", ".theme-toggle", ".viewer-close", ".conv", ".range"];
+    ".more", ".field input", ".field select", ".composer textarea", ".send", ".ghost", ".theme-toggle", ".viewer-close", ".conv", ".range",
+    ".reaction", ".reactions-tab", ".reactions-close"];
   for (const sel of CONTROLS) {
     let at = css.indexOf("\n" + sel + " {");
     if (at < 0) at = css.indexOf("\n" + sel + ", "); // first of a selector list
@@ -306,4 +307,68 @@ test("hidden spoilers are solid: no opacity, blur or see-through text that would
   // The quote's mentions are plain text in the quote colour (Desktop: a plain @name).
   assert.match(cssRule(".quote .mention"), /background:\s*none/);
   assert.match(cssRule(".quote .mention"), /color:\s*inherit/);
+});
+
+// Reaction chips and the reactor list. The chips sit under the bubble on the page (--bg), the
+// same for incoming (surface) and outgoing (primary) bubbles: their own fill carries the text,
+// their border is the boundary against the page. The list is a dialog on --surface.
+// [selector, property, colour variable, on background variable, minimum ratio]
+const REACTION_PAIRS = [
+  [".reaction-pill", "background", "surface", null, null],
+  [".reaction-pill", "color", "text", "surface", 4.5],
+  [".reaction-pill", "border", "border-strong", "bg", 3],
+  [".reaction-count", "color", "text-2", "surface", 4.5],
+  [".reaction.mine .reaction-pill", "background", "primary-soft", null, null],
+  [".reaction.mine .reaction-pill", "border-color", "accent", "bg", 3],
+  [".reaction.mine .reaction-pill", "color", "primary-soft-text", "primary-soft", 4.5],
+  [".reaction.mine .reaction-count", "color", "primary-soft-text", "primary-soft", 4.5],
+  [".reaction:focus-visible .reaction-pill", "outline", "accent", "bg", 3],
+  [".reactions-box", "background", "surface", null, null],
+  [".reactions-box", "color", "text", "surface", 4.5],
+  [".reactions-box", "border", "border", null, null],
+  [".reactions-tab", "background", "surface", null, null],
+  [".reactions-tab", "color", "text-2", "surface", 4.5],
+  [".reactions-tab[aria-selected=\"true\"]", "background", "primary-soft", null, null],
+  [".reactions-tab[aria-selected=\"true\"]", "color", "primary-soft-text", "primary-soft", 4.5],
+  [".reactions-tab[aria-selected=\"true\"]", "border-color", "accent", "surface", 3],
+  [".reactions-tab:focus-visible", "outline", "accent", "surface", 3],
+  [".reactions-panel:focus-visible", "outline", "accent", "surface", 3],
+  [".reactor-name", "color", "text", "surface", 4.5],
+  [".reactions-close", "background", "surface", null, null],
+  [".reactions-close", "color", "text", "surface", 4.5],
+  [".reactions-close", "border", "border-strong", "surface", 3],
+  [".reactions-close:focus-visible", "outline", "accent", "surface", 3],
+  [".reactions-dialog", "background", "overlay", null, null],
+];
+
+for (const [name, sel] of PALETTES) {
+  test(`${name} reaction chips and the reactor list use the measured pairs`, () => {
+    const p = palette(sel);
+    for (const [rule, prop, fg, bg, min] of REACTION_PAIRS) {
+      const body = cssRule(rule);
+      const decl = new RegExp(`(?:^|[;{\\s])${prop}:\\s*(?:[^;]*\\s)?var\\(--${fg}\\)`).exec(body);
+      assert.ok(decl, `${rule} { ${prop}: … var(--${fg}) }`);
+      if (bg) {
+        const r = contrast(p.get(fg), p.get(bg));
+        assert.ok(r >= min, `${name} ${rule} ${fg} on ${bg}: ${r.toFixed(2)}:1`);
+      }
+    }
+  });
+}
+
+test("reaction chips look the same beside both bubbles and paint nothing else", () => {
+  // No rule restyles the chips or the list by bubble direction (they never sit on the bubble).
+  for (const m of RCSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const sels = m[1].split(",").map((x) => x.trim());
+    if (sels.some((x) => /\.reaction|\.reactor/.test(x))) {
+      assert.ok(!sels.some((x) => /\.msg\.(out|in)\b|\.bubble/.test(x)), `rule "${m[1].trim()}" depends on the bubble`);
+      assert.ok(!/opacity|filter|rgba|transparent/.test(m[2]), `rule "${m[1].trim()}" fades a measured pair`);
+    }
+  }
+  // The row has no fill of its own (the page shows through) and never overlaps the bubble.
+  const row = cssRule(".reactions");
+  assert.ok(!/background/.test(row), "no background on the row");
+  assert.ok(!/margin[^:]*:\s*-/.test(row), "no negative margin");
+  // The button is only the 44 px target: its fill is transparent, the pill carries the pair.
+  assert.match(cssRule(".reaction"), /background:\s*none/);
 });

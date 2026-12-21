@@ -6,14 +6,14 @@
 import {
   validRanges,
   type AttachmentCode, type AttachmentView, type Conversation, type HistoryProgress, type MediaDay, type MediaLoadProgress,
-  type Message, type MessageStatus, type QuoteView, type RangeView, type SendState,
+  type Message, type MessageStatus, type QuoteView, type RangeView, type ReactionsView, type SendState,
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { clampTo, linkify, MAX_TEXT_BYTES, safeText } from "./text.js";
 import {
   ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
-  SPOILER_LABEL,
+  REACTION_TEXT, SPOILER_LABEL,
 } from "./texts.js";
 import type { Draft } from "./compose.js";
 import type { Quality } from "./clean.js";
@@ -550,6 +550,152 @@ export interface RichHandlers {
   reveal(i: number): void;
   /** The quote box was clicked (only called when quoteActs). */
   jump(q: QuoteView): void;
+  /** A reaction chip was activated: its position in the chips row (0..2). */
+  openReactions?(chip: number): void;
+}
+
+// ---- reactions ------------------------------------------------------------------------------
+
+/** A text only for assistive technology (visually hidden), through safeText. */
+function hiddenLabel(text: string, doc: Document): HTMLSpanElement {
+  const s = el("span", "vh", "", doc);
+  s.appendChild(safeText(text, doc));
+  return s;
+}
+
+/** A chip's accessible name (Message.dom.tsx L494-513): "mine", else one person, else many. */
+function chipLabel(c: ReactionsView["chips"][number]): string {
+  if (c.mine) return REACTION_TEXT.you(c.emoji);
+  if (c.count === 1 && c.name !== undefined) return REACTION_TEXT.single(c.name, c.emoji);
+  return REACTION_TEXT.many(c.count, c.emoji);
+}
+
+/**
+ * The chips row under the bubble (Desktop's `module-message__reactions`, facts 5.9), drawn as
+ * the core sent it: every chip, or with `more` the first two and "+{more.count}" in place of
+ * the third (which keeps the third chip's label, as Desktop). A chip is a button: its emoji
+ * and its count (only above 1) are shown, its name is a visually hidden text (Desktop's
+ * aria-label strings) and the visible part is hidden from assistive technology. Ours (`mine`)
+ * is highlighted. Click, Enter or Space calls `onOpen` with the chip's position.
+ */
+export function renderReactions(r: ReactionsView, onOpen: ((chip: number) => void) | undefined, doc: Document = document): HTMLDivElement {
+  const row = el("div", "reactions", "", doc);
+  const shown = r.more ? r.chips.slice(0, 3) : r.chips;
+  shown.forEach((c, i) => {
+    const plus = r.more !== undefined && i === 2;
+    const mine = plus ? r.more?.mine === true : c.mine;
+    const b = el("button", mine ? "reaction mine" : "reaction", "", doc);
+    b.setAttribute("type", "button");
+    const pill = el("span", "reaction-pill", "", doc);
+    pill.setAttribute("aria-hidden", "true");
+    if (plus) pill.appendChild(el("span", "reaction-count", "+" + String(r.more?.count ?? 0), doc));
+    else {
+      const e = el("span", "reaction-emoji", "", doc);
+      e.appendChild(safeText(c.emoji, doc));
+      pill.appendChild(e);
+      if (c.count > 1) pill.appendChild(el("span", "reaction-count", String(c.count), doc));
+    }
+    b.append(hiddenLabel(chipLabel(c), doc), pill);
+    b.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      onOpen?.(i);
+    });
+    b.addEventListener("keydown", (ev) => {
+      const k = (ev as KeyboardEvent).key;
+      if (k !== "Enter" && k !== " ") return;
+      // Handled here once (no click follows), as Desktop keeps Enter from the message.
+      ev.preventDefault();
+      ev.stopPropagation();
+      onOpen?.(i);
+    });
+    row.appendChild(b);
+  });
+  return row;
+}
+
+/** The reactor list's tabs: "All" (-1), then the chip indices in `tabs` order. */
+export function reactorTabs(r: ReactionsView): number[] {
+  return [-1, ...r.tabs];
+}
+
+export interface ReactorListHandlers {
+  /** A tab was chosen (-1: "All", else a chip index), by click or key; focus follows it. */
+  select(tab: number): void;
+  close(): void;
+}
+
+/**
+ * The reactor list (Desktop's ReactionViewer, facts 5.10) for the dialog: WAI-ARIA tabs ("All ·
+ * N", then one per group in `tabs` order with its emoji and count; roving tabindex; arrows,
+ * Home and End move and select), one tab panel with the rows of the selected tab (`by`, or
+ * the rows of that group, in the core's order: name and emoji, text only) and a Close button.
+ */
+export function renderReactorList(r: ReactionsView, tab: number, h: ReactorListHandlers, doc: Document = document): HTMLDivElement {
+  const box = el("div", "reactions-box", "", doc);
+  const head = el("div", "reactions-head", "", doc);
+  const list = el("div", "reactions-tabs", "", doc);
+  list.setAttribute("role", "tablist");
+  const keys = reactorTabs(r);
+  const at = Math.max(0, keys.indexOf(tab));
+  keys.forEach((k, i) => {
+    const t = el("button", "reactions-tab", "", doc);
+    t.setAttribute("type", "button");
+    t.setAttribute("role", "tab");
+    t.id = "reactions-tab-" + String(i);
+    t.setAttribute("aria-controls", "reactions-panel");
+    t.setAttribute("aria-selected", i === at ? "true" : "false");
+    t.setAttribute("tabindex", i === at ? "0" : "-1");
+    const c = k >= 0 ? r.chips[k] : undefined;
+    if (!c) t.textContent = REACTION_TEXT.all(r.by.length);
+    else {
+      const e = el("span", "reaction-emoji", "", doc);
+      e.appendChild(safeText(c.emoji, doc));
+      t.append(e, el("span", "reactions-tab-count", String(c.count), doc));
+    }
+    t.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      h.select(k);
+    });
+    t.addEventListener("keydown", (ev) => {
+      const key = (ev as KeyboardEvent).key;
+      const n = keys.length;
+      const to = key === "ArrowRight" ? (i + 1) % n : key === "ArrowLeft" ? (i - 1 + n) % n
+        : key === "Home" ? 0 : key === "End" ? n - 1 : -1;
+      if (to < 0) return;
+      ev.preventDefault();
+      h.select(keys[to] ?? -1);
+    });
+    list.appendChild(t);
+  });
+  const close = el("button", "reactions-close", "✕", doc);
+  close.setAttribute("type", "button");
+  close.setAttribute("aria-label", REACTION_TEXT.close);
+  close.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    h.close();
+  });
+  head.append(list, close);
+  const panel = el("div", "reactions-panel", "", doc);
+  panel.id = "reactions-panel";
+  panel.setAttribute("role", "tabpanel");
+  panel.setAttribute("tabindex", "0");
+  panel.setAttribute("aria-labelledby", "reactions-tab-" + String(at));
+  const rows = el("ul", "reactors", "", doc);
+  const key = keys[at] ?? -1;
+  for (const b of r.by) {
+    if (key >= 0 && b.group !== key) continue;
+    const li = el("li", "reactor", "", doc);
+    const name = el("span", "reactor-name", "", doc);
+    name.setAttribute("dir", "auto");
+    name.appendChild(safeText(b.name, doc));
+    const e = el("span", "reactor-emoji", "", doc);
+    e.appendChild(safeText(b.emoji, doc));
+    li.append(name, e);
+    rows.appendChild(li);
+  }
+  panel.appendChild(rows);
+  box.append(head, panel);
+  return box;
 }
 
 /**
@@ -613,6 +759,8 @@ export function renderMessage(
   if (nd && notDelivered) bubble.appendChild(renderNotDelivered(m, notDelivered, doc));
   if (showFailed) bubble.appendChild(renderFailedSend(failed, doc));
   wrap.appendChild(bubble);
+  // Under the bubble; a tombstone returned above and never has reactions.
+  if (m.reactions) wrap.appendChild(renderReactions(m.reactions, rich?.openReactions, doc));
   return wrap;
 }
 

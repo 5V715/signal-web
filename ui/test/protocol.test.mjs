@@ -1349,3 +1349,98 @@ test("semantically_invalid_ranges_are_dropped_and_the_message_kept", () => {
   const q = parseViewUpdate(messages([{ ...msg, quote: { ...quote, ranges: [{ ...mention, start: 20 }, { start: 4, length: 50, kind: "spoiler" }] } }]));
   assert.deepEqual(q.items[0].quote.ranges, [{ start: 4, length: 8, kind: "spoiler" }]);
 });
+
+// ---- reactions (PR 3, Task 4) ---------------------------------------------------------------
+
+// As the core sends them (core/src/model.rs ReactionsView): four groups, so `more` is set.
+const reactions = {
+  chips: [
+    { emoji: "\u2764\uFE0F", count: 2, mine: true },
+    { emoji: "\u{1F44D}", count: 1, mine: false, name: "Bea" },
+    { emoji: "\u{1F602}", count: 1, mine: false, name: "Max" },
+    { emoji: "\u{1F91D}", count: 1, mine: false, name: "Kai" },
+  ],
+  by: [
+    { name: "Kai", emoji: "\u{1F91D}", group: 3 },
+    { name: "You", emoji: "\u2764\uFE0F", group: 0 },
+    { name: "Max", emoji: "\u{1F602}", group: 2 },
+    { name: "Bea", emoji: "\u{1F44D}", group: 1 },
+    { name: "Unknown member", emoji: "\u2764\uFE0F", group: 0 },
+  ],
+  tabs: [0, 1, 2, 3],
+  more: { count: 2, mine: false },
+};
+const one = { chips: [{ emoji: "\u{1F44D}", count: 1, mine: true }], by: [{ name: "You", emoji: "\u{1F44D}", group: 0 }], tabs: [0] };
+
+test("reactions_are_accepted_as_the_core_sends_them", () => {
+  for (const r of [reactions, one,
+    { chips: [{ emoji: "\u{1F44D}", count: 1, mine: false, name: "x".repeat(LIMITS.memberName) }], by: [{ name: "Bea", emoji: "\u{1F44D}\u{1F3FD}", group: 0 }], tabs: [0] },
+    // Three groups: no `more`; tabs in the viewer's order.
+    { chips: reactions.chips.slice(0, 3), by: reactions.by.filter((b) => b.group < 3), tabs: [2, 0, 1] },
+    { chips: [{ emoji: "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}", count: 2, mine: false }],
+      by: [{ name: "A", emoji: "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}", group: 0 }, { name: "B", emoji: "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}", group: 0 }], tabs: [0] },
+  ]) {
+    for (const p of both({ ...msg, reactions: r })) assert.deepEqual(p, messages([{ ...msg, reactions: r }]), JSON.stringify(r));
+    for (const p of both({ ...msg, outgoing: true, status: "sent", reactions: r })) assert.ok(p, "outgoing too");
+  }
+  assert.ok(!("reactions" in parseViewUpdate(messages([msg])).items[0]), "absent stays absent");
+  // The bound: LIMITS.reactions reactors.
+  const n = LIMITS.reactions;
+  const big = { chips: [{ emoji: "\u{1F44D}", count: n, mine: false }], by: Array.from({ length: n }, () => ({ name: "A", emoji: "\u{1F44D}", group: 0 })), tabs: [0] };
+  for (const p of both({ ...msg, reactions: big })) assert.ok(p, "at the bound");
+  assert.equal(LIMITS.reactions, 1001);
+  assert.equal(LIMITS.emoji, 64);
+});
+
+test("malformed_reactions_reject_the_message", () => {
+  const c = reactions.chips;
+  const R = (over) => ({ ...reactions, ...over });
+  const chip0 = (over) => R({ chips: [{ ...c[0], ...over }, ...c.slice(1)] });
+  const getter = Object.defineProperty({ count: 1, mine: true }, "emoji", { get: () => "\u{1F44D}", enumerable: true });
+  const n = LIMITS.reactions + 1;
+  const bad = [
+    null, [], "r", {}, { ...reactions, extra: 1 }, { chips: c, by: reactions.by, more: reactions.more },
+    { chips: c, tabs: reactions.tabs, more: reactions.more }, { by: reactions.by, tabs: reactions.tabs },
+    // Empty: the core leaves the key out instead.
+    { chips: [], by: [], tabs: [] },
+    // Chips: shape, emoji bounds and text, counts >= 1, mine a boolean.
+    R({ chips: "x" }), R({ chips: [null, ...c.slice(1)] }), chip0({ extra: 1 }), chip0({ emoji: "" }),
+    chip0({ emoji: "x".repeat(LIMITS.emoji + 1) }), chip0({ emoji: 5 }), chip0({ emoji: "\u202E\u2764" }),
+    chip0({ emoji: "\u2764\n" }), chip0({ emoji: "\u2764 " }), chip0({ emoji: "\u0000" }), chip0({ emoji: "\u2066\u{1F44D}\u2069" }),
+    chip0({ count: 0 }), chip0({ count: -1 }), chip0({ count: 1.5 }), chip0({ count: "2" }), chip0({ count: n }),
+    chip0({ mine: 1 }), chip0({ mine: null }), chip0({ mine: "true" }),
+    // `name` only for one other person, and then always.
+    chip0({ name: "Bea" }), R({ chips: [c[0], { ...c[1], name: undefined }, c[2], c[3]] }),
+    R({ chips: [c[0], (({ name, ...x }) => x)(c[1]), c[2], c[3]] }),
+    R({ chips: [c[0], { ...c[1], name: "" }, c[2], c[3]] }), R({ chips: [c[0], { ...c[1], name: "x".repeat(LIMITS.memberName + 1) }, c[2], c[3]] }),
+    R({ chips: [c[0], { ...c[1], name: 7 }, c[2], c[3]] }), R({ chips: [c[0], { ...c[1], mine: true }, c[2], c[3]] }),
+    { ...one, chips: [{ ...one.chips[0], count: 2, mine: false, name: "Bea" }], by: [one.by[0], one.by[0]] },
+    R({ chips: [getter, ...c.slice(1)] }),
+    // Rows: shape, bounds, group inside chips, as many rows per group as its count.
+    R({ by: "x" }), R({ by: [] }), R({ by: [...reactions.by.slice(1), { ...reactions.by[0], group: 4 }] }),
+    R({ by: [...reactions.by.slice(1), { ...reactions.by[0], group: -1 }] }), R({ by: [...reactions.by.slice(1), { ...reactions.by[0], group: "3" }] }),
+    R({ by: [...reactions.by.slice(1), { ...reactions.by[0], group: 1.5 }] }), R({ by: [...reactions.by.slice(1), { ...reactions.by[0], name: "" }] }),
+    R({ by: [...reactions.by.slice(1), { ...reactions.by[0], name: "x".repeat(LIMITS.memberName + 1) }] }),
+    R({ by: [...reactions.by.slice(1), { ...reactions.by[0], emoji: "" }] }), R({ by: [...reactions.by.slice(1), { ...reactions.by[0], emoji: "a\u202Eb" }] }),
+    R({ by: [...reactions.by.slice(1), { ...reactions.by[0], extra: 1 }] }), R({ by: [...reactions.by.slice(1), (({ group, ...x }) => x)(reactions.by[0])] }),
+    R({ by: [...reactions.by, { name: "Z", emoji: "\u{1F44D}", group: 1 }] }), R({ by: reactions.by.slice(1) }),
+    R({ by: [...reactions.by.slice(1), { ...reactions.by[0], group: 0 }] }),
+    // Tabs: a permutation of the chip indices.
+    R({ tabs: [0, 1, 2] }), R({ tabs: [0, 1, 2, 3, 0] }), R({ tabs: [0, 1, 1, 3] }), R({ tabs: [0, 1, 2, 4] }),
+    R({ tabs: [0, 1, 2, -3] }), R({ tabs: [0, 1, 2, "3"] }), R({ tabs: [0, 1, 2, 3.5] }), R({ tabs: "0123" }), R({ tabs: [] }),
+    // `more`: exactly with more than three groups, for chips[2..].
+    (({ more, ...x }) => x)(reactions), { ...one, more: { count: 1, mine: true } },
+    R({ more: { count: 3, mine: false } }), R({ more: { count: 2, mine: true } }), R({ more: { count: 0, mine: false } }),
+    R({ more: { count: 2 } }), R({ more: { count: 2, mine: false, extra: 1 } }), R({ more: { count: "2", mine: false } }), R({ more: null }),
+    // Over the bound.
+    { chips: [{ emoji: "\u{1F44D}", count: n, mine: false }], by: Array.from({ length: n }, () => ({ name: "A", emoji: "\u{1F44D}", group: 0 })), tabs: [0] },
+    Object.assign(Object.create({ chips: c }), { by: reactions.by, tabs: reactions.tabs, more: reactions.more }),
+  ];
+  for (const r of bad) for (const p of both({ ...msg, reactions: r })) assert.equal(p, null, JSON.stringify(r));
+});
+
+test("a_deleted_message_never_carries_reactions", () => {
+  const del = { ...msg, body: "", deleted: true };
+  for (const p of both(del)) assert.ok(p, "a plain tombstone");
+  for (const p of both({ ...del, reactions: one })) assert.equal(p, null);
+});

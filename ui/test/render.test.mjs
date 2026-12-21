@@ -4077,3 +4077,280 @@ test("a_reveal_is_reset_when_the_edited_flag_changes", () => {
     assert.ok(!r.document.body.textContent.includes("butler"));
   } finally { r.restore(); }
 });
+
+// ---- reactions (PR 3, Task 4) ---------------------------------------------------------------
+
+const HEART = "\u2764\uFE0F", UP = "\u{1F44D}", JOY = "\u{1F602}", SHAKE = "\u{1F91D}";
+// Four groups (core ReactionsView): the renderer shows chips[0..2] and "+2" for chips[2..].
+const REACTIONS = {
+  chips: [
+    { emoji: HEART, count: 2, mine: true },
+    { emoji: UP, count: 1, mine: false, name: "Bea" },
+    { emoji: JOY, count: 1, mine: false, name: "Max" },
+    { emoji: SHAKE, count: 1, mine: false, name: "Kai" },
+  ],
+  by: [
+    { name: "Kai", emoji: SHAKE, group: 3 },
+    { name: "You", emoji: HEART, group: 0 },
+    { name: "Max", emoji: JOY, group: 2 },
+    { name: "Bea", emoji: UP, group: 1 },
+    { name: "Unknown member", emoji: HEART, group: 0 },
+  ],
+  tabs: [0, 1, 2, 3],
+  more: { count: 2, mine: false },
+};
+const THREE = {
+  chips: [{ emoji: JOY, count: 3, mine: false }, { emoji: UP, count: 1, mine: true }, { emoji: HEART, count: 1, mine: false, name: "<b>Bea</b>\u202E" }],
+  by: [{ name: "A", emoji: JOY, group: 0 }, { name: "You", emoji: UP, group: 1 }, { name: "B", emoji: JOY, group: 0 },
+    { name: "<b>Bea</b>\u202E", emoji: HEART, group: 2 }, { name: "C", emoji: JOY, group: 0 }],
+  // The viewer's fixed order: ❤️ 👍 then 😂.
+  tabs: [2, 1, 0],
+};
+const chipsOf = (b) => byClass(b, "reaction");
+const reactionsBox = (b) => byClass(b, "reactions")[0];
+
+test("reaction_chips_render_under_the_bubble_as_text_with_desktops_labels", () => {
+  const w = R.renderMessage(rich({ body: "hi", reactions: THREE }), () => {});
+  const box = reactionsBox(w);
+  assert.ok(box, "a chips row");
+  const bubble = byClass(w, "bubble")[0];
+  assert.deepEqual([...w.children], [bubble, box], "under the bubble, outside it");
+  const chips = chipsOf(w);
+  assert.equal(chips.length, 3);
+  for (const b of chips) {
+    assert.equal(b.tagName, "BUTTON");
+    assert.equal(b.getAttribute("type"), "button");
+  }
+  // Emoji as text, the count only above 1 (Desktop).
+  assert.deepEqual(chips.map((b) => byClass(b, "reaction-emoji")[0].textContent), [JOY, UP, HEART]);
+  assert.deepEqual(chips.map((b) => byClass(b, "reaction-count").map((e) => e.textContent)), [["3"], [], []]);
+  // Ours highlighted.
+  assert.deepEqual(chips.map((b) => classesOf(b).includes("mine")), [false, true, false]);
+  // icu:Message__reaction-emoji-label--many / --you / --single.
+  assert.deepEqual(chips.map(spoken), [`3 people reacted with ${JOY}`, `You reacted with ${UP}`, `<b>Bea</b>⟨U+202E⟩ reacted with ${HEART}`]);
+  assert.ok(!elements(w).some((e) => e.tagName === "B"), "names are text");
+  assertInert(elements(box), "chips");
+  // Labels are text nodes, never attributes built from content.
+  assert.ok(chips.every((b) => b.getAttribute("aria-label") === null));
+});
+
+test("more_than_three_groups_show_two_chips_and_plus_n_as_desktop", () => {
+  const chips = chipsOf(R.renderMessage(rich({ body: "hi", reactions: REACTIONS }), () => {}));
+  assert.equal(chips.length, 3);
+  assert.equal(byClass(chips[0], "reaction-emoji")[0].textContent, HEART);
+  assert.deepEqual(byClass(chips[0], "reaction-count").map((e) => e.textContent), ["2"]);
+  assert.equal(byClass(chips[1], "reaction-emoji")[0].textContent, UP);
+  // The third is "+{more.count}" without an emoji; Desktop keeps the third group's label on it.
+  assert.equal(byClass(chips[2], "reaction-emoji").length, 0);
+  assert.deepEqual(byClass(chips[2], "reaction-count").map((e) => e.textContent), ["+2"]);
+  assert.equal(spoken(chips[2]), `Max reacted with ${JOY}`);
+  assert.deepEqual(chips.map((b) => classesOf(b).includes("mine")), [true, false, false]);
+  // `more.mine` highlights the "+N" chip.
+  const mine = chipsOf(R.renderMessage(rich({ body: "hi", reactions: { ...REACTIONS, more: { count: 2, mine: true } } }), () => {}));
+  assert.ok(classesOf(mine[2]).includes("mine"));
+});
+
+test("a_deleted_message_never_shows_reactions", () => {
+  const w = R.renderMessage(rich({ body: "", deleted: true, reactions: THREE }), () => {});
+  assert.equal(reactionsBox(w), undefined);
+  assert.equal(chipsOf(w).length, 0);
+  assert.equal(reactionsBox(R.renderMessage(rich({ body: "hi" }), () => {})), undefined, "none without reactions");
+});
+
+test("long_or_bidi_emoji_and_names_stay_text_in_the_chips", () => {
+  const evil = "\u202E".repeat(3) + "x".repeat(60);
+  const w = R.renderMessage(rich({ body: "hi", reactions: { chips: [{ emoji: evil, count: 1, mine: false, name: evil }],
+    by: [{ name: evil, emoji: evil, group: 0 }], tabs: [0] } }), () => {});
+  const e = byClass(w, "reaction-emoji")[0];
+  assert.ok(e.textContent.startsWith("⟨U+202E⟩".repeat(3)), "bidi controls shown, never applied");
+  assert.equal(e.getAttribute("dir"), null);
+  assert.ok(classesOf(reactionsBox(w)).includes("reactions"));
+});
+
+const dialogOf = (document) => document.querySelector(".reactions-dialog");
+const tabsOf = (d) => byClass(d, "reactions-tab");
+const rowsOf = (d) => byClass(d, "reactor").map((r) => [byClass(r, "reactor-name")[0].textContent, byClass(r, "reactor-emoji")[0].textContent]);
+const ALL_ROWS = REACTIONS.by.map((b) => [b.name, b.emoji]);
+
+test("activating_a_chip_opens_the_reactor_list_dialog", () => {
+  const r = richChat([rich({ id: "a.5", ts: 5, body: "hi", reactions: REACTIONS })]);
+  const f = trackFocus(r.document);
+  try {
+    assert.equal(dialogOf(r.document) === null, true);
+    click(r.document, chipsOf(r.document.body)[1]);
+    const d = dialogOf(r.document);
+    assert.ok(d, "open");
+    assert.equal(d.getAttribute("role"), "dialog");
+    assert.equal(d.getAttribute("aria-modal"), "true");
+    assert.equal(spoken(d).startsWith("Reactions") || d.getAttribute("aria-label") === "Reactions", true);
+    assert.equal(d.getAttribute("aria-label"), "Reactions", "icu:ReactionViewer__Label");
+    assert.ok(!appOf(r.document).contains(d) && appOf(r.document).inert, "outside the inert UI");
+    // Tabs: "All · N" (thin space, middle dot, thin space), then `tabs` order with emoji and count.
+    const tabs = tabsOf(d);
+    assert.deepEqual(tabs.map((t) => t.textContent), ["All\u2009·\u20095", `${HEART}2`, `${UP}1`, `${JOY}1`, `${SHAKE}1`]);
+    const list = d.querySelector("[role=tablist]");
+    assert.ok(list && tabs.every((t) => t.parentNode === list && t.getAttribute("role") === "tab" && t.tagName === "BUTTON"));
+    assert.deepEqual(tabs.map((t) => t.getAttribute("aria-selected")), ["true", "false", "false", "false", "false"]);
+    assert.deepEqual(tabs.map((t) => t.getAttribute("tabindex")), ["0", "-1", "-1", "-1", "-1"], "roving tabindex");
+    const panel = d.querySelector("[role=tabpanel]");
+    assert.ok(panel);
+    assert.equal(panel.getAttribute("aria-labelledby"), tabs[0].id);
+    assert.equal(tabs[0].getAttribute("aria-controls"), panel.id);
+    // The "All" tab: every reactor, in the core's order.
+    assert.deepEqual(rowsOf(d), ALL_ROWS);
+    assert.equal(f.last, tabs[0], "focus on the All tab (Desktop)");
+    assertInert(elements(d), "dialog");
+  } finally { f.restore(); r.restore(); }
+});
+
+test("enter_and_space_on_a_chip_open_the_list", () => {
+  for (const k of ["Enter", " "]) {
+    const r = richChat([rich({ id: "a.5", ts: 5, body: "hi", reactions: THREE })]);
+    try {
+      const ev = key(r.document, chipsOf(r.document.body)[0], k);
+      assert.ok(dialogOf(r.document), k);
+      assert.equal(ev.defaultPrevented, true, `${k}: handled once`);
+    } finally { r.restore(); }
+  }
+});
+
+test("arrow_keys_move_between_tabs_and_filter_the_rows", () => {
+  const r = richChat([rich({ id: "a.5", ts: 5, body: "hi", reactions: REACTIONS })]);
+  const f = trackFocus(r.document);
+  try {
+    click(r.document, chipsOf(r.document.body)[0]);
+    const d = dialogOf(r.document);
+    const sel = () => tabsOf(dialogOf(r.document)).findIndex((t) => t.getAttribute("aria-selected") === "true");
+    key(r.document, tabsOf(d)[0], "ArrowRight");
+    assert.equal(sel(), 1);
+    assert.equal(f.last, tabsOf(dialogOf(r.document))[1]);
+    assert.deepEqual(rowsOf(dialogOf(r.document)), [["You", HEART], ["Unknown member", HEART]], "the group's rows, in order");
+    assert.deepEqual(tabsOf(dialogOf(r.document)).map((t) => t.getAttribute("tabindex")), ["-1", "0", "-1", "-1", "-1"]);
+    const panel = dialogOf(r.document).querySelector("[role=tabpanel]");
+    assert.equal(panel.getAttribute("aria-labelledby"), tabsOf(dialogOf(r.document))[1].id);
+    key(r.document, tabsOf(dialogOf(r.document))[1], "ArrowLeft");
+    assert.equal(sel(), 0);
+    key(r.document, tabsOf(dialogOf(r.document))[0], "ArrowLeft");
+    assert.equal(sel(), 4, "wraps to the last");
+    assert.deepEqual(rowsOf(dialogOf(r.document)), [["Kai", SHAKE]]);
+    key(r.document, tabsOf(dialogOf(r.document))[4], "ArrowRight");
+    assert.equal(sel(), 0, "wraps to the first");
+    key(r.document, tabsOf(dialogOf(r.document))[0], "End");
+    assert.equal(sel(), 4);
+    key(r.document, tabsOf(dialogOf(r.document))[4], "Home");
+    assert.equal(sel(), 0);
+    // A click selects too; the tabs order is the core's (`tabs`), not the chips'.
+    click(r.document, tabsOf(dialogOf(r.document))[3]);
+    assert.deepEqual(rowsOf(dialogOf(r.document)), [["Max", JOY]]);
+  } finally { f.restore(); r.restore(); }
+});
+
+test("escape_closes_the_list_and_focus_returns_to_the_chips", () => {
+  const r = richChat([rich({ id: "a.5", ts: 5, body: "hi", reactions: REACTIONS })]);
+  const f = trackFocus(r.document);
+  try {
+    click(r.document, chipsOf(r.document.body)[1]);
+    const ev = key(r.document, tabsOf(dialogOf(r.document))[0], "Escape");
+    assert.equal(ev.defaultPrevented, true);
+    assert.equal(dialogOf(r.document) === null, true, "closed");
+    assert.equal(appOf(r.document).inert, false);
+    assert.equal(f.last, chipsOf(r.document.body)[1], "the chip that opened it");
+    // The backdrop and the Close button close it too; a click inside does not.
+    click(r.document, chipsOf(r.document.body)[0]);
+    click(r.document, dialogOf(r.document).querySelector(".reactions-box"));
+    assert.ok(dialogOf(r.document));
+    click(r.document, dialogOf(r.document));
+    assert.equal(dialogOf(r.document) === null, true);
+    assert.equal(f.last, chipsOf(r.document.body)[0]);
+    click(r.document, chipsOf(r.document.body)[0]);
+    const close = dialogOf(r.document).querySelector(".reactions-close");
+    assert.equal(spoken(close), "Close");
+    assert.equal(close.getAttribute("type"), "button");
+    click(r.document, close);
+    assert.equal(dialogOf(r.document) === null, true);
+  } finally { f.restore(); r.restore(); }
+});
+
+test("tab_and_shift_tab_stay_in_the_reactor_list", () => {
+  const r = richChat([rich({ id: "a.5", ts: 5, body: "hi", reactions: THREE })]);
+  try {
+    click(r.document, chipsOf(r.document.body)[0]);
+    const ev = key(r.document, tabsOf(dialogOf(r.document))[0], "Tab");
+    assert.equal(ev.defaultPrevented, true, "focus trap");
+  } finally { r.restore(); }
+});
+
+test("the_open_list_follows_updates_and_closes_when_the_reactions_go", () => {
+  const plain = rich({ id: "a.5", ts: 5, body: "hi" });
+  const m = { ...plain, reactions: REACTIONS };
+  const r = richChat([m]);
+  const f = trackFocus(r.document);
+  const upd = (x) => r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [x] });
+  try {
+    click(r.document, chipsOf(r.document.body)[0]);
+    key(r.document, tabsOf(dialogOf(r.document))[0], "ArrowRight");
+    key(r.document, tabsOf(dialogOf(r.document))[1], "ArrowRight"); // 👍
+    // A new reactor: the list is rebuilt, the 👍 tab stays selected.
+    upd({ ...m, reactions: { ...REACTIONS, chips: [REACTIONS.chips[0], { emoji: UP, count: 2, mine: false }, ...REACTIONS.chips.slice(2)],
+      by: [{ name: "Ada", emoji: UP, group: 1 }, ...REACTIONS.by] } });
+    let d = dialogOf(r.document);
+    assert.ok(d, "still open");
+    assert.equal(tabsOf(d)[0].textContent, "All\u2009·\u20096");
+    assert.equal(tabsOf(d)[2].getAttribute("aria-selected"), "true");
+    assert.deepEqual(rowsOf(d), [["Ada", UP], ["Bea", UP]]);
+    // Its group goes: back to "All" (Desktop).
+    const joy = { chips: [{ emoji: JOY, count: 1, mine: false, name: "Max" }], by: [{ name: "Max", emoji: JOY, group: 0 }], tabs: [0] };
+    upd({ ...m, reactions: joy });
+    d = dialogOf(r.document);
+    assert.deepEqual(tabsOf(d).map((t) => t.getAttribute("aria-selected")), ["true", "false"]);
+    assert.deepEqual(rowsOf(d), [["Max", JOY]]);
+    assert.equal(f.last, tabsOf(d)[0], "focus stays in the list");
+    // Every reaction removed: the list closes, focus goes to the message list.
+    upd(plain);
+    assert.equal(dialogOf(r.document) === null, true);
+    assert.equal(appOf(r.document).inert, false);
+    assert.equal(f.last === r.document.querySelector(".messages"), true, "focus to the message list, not body");
+    // Deleted for everyone while open: closed too.
+    upd({ ...plain, reactions: THREE });
+    click(r.document, chipsOf(r.document.body)[0]);
+    upd({ ...plain, body: "", deleted: true });
+    assert.equal(dialogOf(r.document) === null, true);
+    // Switching chat closes it.
+    upd({ ...plain, reactions: THREE });
+    click(r.document, chipsOf(r.document.body)[0]);
+    click(r.document, elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max") && classesOf(e).includes("conv")));
+    assert.equal(dialogOf(r.document) === null, true);
+    assert.equal(appOf(r.document).inert, false);
+  } finally { f.restore(); r.restore(); }
+});
+
+test("the_reactor_list_rows_are_text", () => {
+  const r = richChat([rich({ id: "a.5", ts: 5, body: "hi", reactions: THREE })]);
+  try {
+    click(r.document, chipsOf(r.document.body)[0]);
+    const d = dialogOf(r.document);
+    assert.deepEqual(rowsOf(d)[3], ["<b>Bea</b>⟨U+202E⟩", HEART]);
+    assert.ok(!elements(d).some((e) => e.tagName === "B"));
+    const names = byClass(d, "reactor-name");
+    assert.ok(names.every((n) => n.getAttribute("dir") === "auto"));
+    // The tab order is `tabs`: ❤️, 👍, then 😂.
+    assert.deepEqual(tabsOf(d).map((t) => t.textContent), ["All\u2009·\u20095", `${HEART}1`, `${UP}1`, `${JOY}3`]);
+  } finally { r.restore(); }
+});
+
+test("an_unrelated_update_leaves_the_open_list_and_its_focus_alone", () => {
+  const m = rich({ id: "a.5", ts: 5, body: "hi", reactions: THREE });
+  const r = richChat([m]);
+  const f = trackFocus(r.document);
+  try {
+    click(r.document, chipsOf(r.document.body)[0]);
+    const box = dialogOf(r.document).querySelector(".reactions-box");
+    const close = dialogOf(r.document).querySelector(".reactions-close");
+    close.focus();
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [rich({ id: "a.6", ts: 6, body: "next" })] });
+    assert.equal(dialogOf(r.document).querySelector(".reactions-box") === box, true, "not rebuilt");
+    assert.equal(f.last === close, true, "focus stays");
+    // The image viewer and the media picker do not open over it.
+    assert.equal(r.document.querySelectorAll(".viewer, .media-dialog").length, 0);
+  } finally { f.restore(); r.restore(); }
+});
