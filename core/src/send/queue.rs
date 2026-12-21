@@ -41,22 +41,23 @@
 //! fills the queue for the user's own actions; receipts over it are not
 //! queued (Desktop has no bound and never reports a receipt failure).
 //!
-//! The record (`V2`, postcard; `V1`, Task 2's layout without receipts,
-//! still reads) is checked strictly on decode: unknown versions, trailing
+//! The record (`V3`, postcard, with [`ActionEntry::sync_owed`]; `V2`, Task
+//! 3's layout without it, and `V1`, Task 2's without receipts, still read,
+//! as not owed) is checked strictly on decode: unknown versions, trailing
 //! bytes, more than [`MAX_ACTIONS`] entries or [`MAX_RECEIPT_ENTRIES`]
-//! receipts, a receipt in a `V1` record, empty or over-long ids, an emoji
-//! outside 1..=[`MAX_EMOJI_BYTES`] bytes, more than [`MAX_LIST_ENTRIES`]
-//! pending members, a receipt with pending members or outside
-//! 1..=[`MAX_RECEIPT_TIMESTAMPS`] timestamps, or two entries with one
-//! timestamp are errors. A build that knows only `V1` reads a `V2` record
-//! as an unknown version (an error, never rewritten), so it never
-//! mis-decodes a receipt. Ids, emoji, senders and timestamps are wiped on
+//! receipts, a receipt in a `V1` record or owed a transcript, empty or
+//! over-long ids, an emoji outside 1..=[`MAX_EMOJI_BYTES`] bytes, more
+//! than [`MAX_LIST_ENTRIES`] pending members, a receipt with pending
+//! members or outside 1..=[`MAX_RECEIPT_TIMESTAMPS`] timestamps, or two
+//! entries with one timestamp are errors. An older build reads a newer
+//! record as an unknown version (an error, never rewritten), so it never
+//! mis-decodes one. Ids, emoji, senders and timestamps are wiped on
 //! drop; `Debug` shows only the kind and the attempts.
 
 use crate::CoreError;
 use crate::groups::state::MAX_LIST_ENTRIES;
 use crate::model::{
-    Layout, MAX_EMOJI_BYTES, V1, V2, encode_tagged, exact, record_err, record_layout,
+    Layout, MAX_EMOJI_BYTES, V1, V2, V3, encode_tagged, exact, record_err, record_layout,
     unknown_version,
 };
 use serde::{Deserialize, Serialize};
@@ -132,6 +133,57 @@ pub struct ActionEntry {
     pub pending: Option<Vec<[u8; 16]>>,
     /// Somebody got it already (Desktop keeps such a reaction on failure).
     pub reached: bool,
+    /// Its last transcript to our own devices failed (and none went
+    /// since): the entry stays (Desktop fails the job when the sync message
+    /// fails, `util/wrapWithSyncMessageSend.preload.ts` L83-97). Once every
+    /// recipient has it, a retry sends the transcript alone; the next
+    /// transcript is never a recipient update. Never set on a receipt. New
+    /// in `V3`.
+    pub sync_owed: bool,
+}
+
+/// [`ActionEntry`] as `V1` and `V2` records hold it (no `sync_owed`);
+/// wiped on drop as the entry is.
+#[derive(Serialize, Deserialize)]
+struct LegacyEntry {
+    conv: String,
+    ts: u64,
+    kind: ActionKind,
+    created_ms: u64,
+    attempts: u32,
+    due_ms: u64,
+    pending: Option<Vec<[u8; 16]>>,
+    reached: bool,
+}
+
+impl LegacyEntry {
+    /// The entry it holds, not owed a transcript (moved out; what is left
+    /// is empty).
+    fn take(&mut self) -> ActionEntry {
+        ActionEntry {
+            conv: std::mem::take(&mut self.conv),
+            ts: self.ts,
+            kind: std::mem::replace(
+                &mut self.kind,
+                ActionKind::Edit {
+                    target: String::new(),
+                },
+            ),
+            created_ms: self.created_ms,
+            attempts: self.attempts,
+            due_ms: self.due_ms,
+            pending: self.pending.take(),
+            reached: self.reached,
+            sync_owed: false,
+        }
+    }
+}
+
+impl Drop for LegacyEntry {
+    fn drop(&mut self) {
+        // The same wipe as the entry's.
+        drop(self.take());
+    }
 }
 
 impl ActionEntry {
@@ -174,6 +226,7 @@ impl ActionEntry {
                 ActionKind::Receipt { timestamps, .. } => {
                     (1..=MAX_RECEIPT_TIMESTAMPS).contains(&timestamps.len())
                         && self.pending.is_none()
+                        && !self.sync_owed
                 }
                 _ => true,
             }
@@ -225,13 +278,18 @@ pub struct ActionQueue {
 
 impl ActionQueue {
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        encode_tagged("action queue", V2, &self.entries)
+        encode_tagged("action queue", V3, &self.entries)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let legacy = |bytes: &[u8]| -> Result<Vec<ActionEntry>, CoreError> {
+            let mut old: Vec<LegacyEntry> = exact("action queue", bytes)?;
+            Ok(old.iter_mut().map(LegacyEntry::take).collect())
+        };
         let (entries, v1): (Vec<ActionEntry>, bool) = match record_layout(bytes) {
-            Layout::Version(V1) => (exact("action queue", &bytes[1..])?, true),
-            Layout::Version(V2) => (exact("action queue", &bytes[1..])?, false),
+            Layout::Version(V1) => (legacy(&bytes[1..])?, true),
+            Layout::Version(V2) => (legacy(&bytes[1..])?, false),
+            Layout::Version(V3) => (exact("action queue", &bytes[1..])?, false),
             Layout::Version(tag) => return Err(unknown_version("action queue", tag)),
             Layout::M1 => return Err(record_err("action queue", "not a versioned record")),
         };
@@ -325,6 +383,7 @@ mod tests {
             due_ms: 9,
             pending: Some(vec![[1; 16]]),
             reached: true,
+            sync_owed: false,
         }
     }
 
@@ -365,7 +424,7 @@ mod tests {
             ],
         };
         let bytes = q.encode().unwrap();
-        assert_eq!(bytes[0], V2);
+        assert_eq!(bytes[0], V3);
         assert_eq!(ActionQueue::decode(&bytes).unwrap(), q);
         let mut extra = bytes.to_vec();
         extra.push(0);
@@ -422,6 +481,23 @@ mod tests {
         assert!(!d.contains("10"), "no timestamp: {d}");
     }
 
+    /// `q`'s entries in the `V1`/`V2` layout.
+    fn legacy(q: &ActionQueue) -> Vec<LegacyEntry> {
+        q.entries
+            .iter()
+            .map(|e| LegacyEntry {
+                conv: e.conv.clone(),
+                ts: e.ts,
+                kind: e.kind.clone(),
+                created_ms: e.created_ms,
+                attempts: e.attempts,
+                due_ms: e.due_ms,
+                pending: e.pending.clone(),
+                reached: e.reached,
+            })
+            .collect()
+    }
+
     fn receipt(ts: u64, n: usize) -> ActionEntry {
         let mut e = entry(
             ts,
@@ -436,27 +512,24 @@ mod tests {
     }
 
     #[test]
-    fn receipts_roundtrip_as_v2_and_v1_still_reads() {
+    fn receipts_roundtrip_and_v1_still_reads() {
         let q = ActionQueue {
             entries: vec![reaction(10), receipt(11, MAX_RECEIPT_TIMESTAMPS)],
         };
         let bytes = q.encode().unwrap();
-        assert_eq!(bytes[0], 2, "V2");
         assert_eq!(ActionQueue::decode(&bytes).unwrap(), q);
+        let v2 = encode_tagged("action queue", V2, &legacy(&q)).unwrap();
+        assert_eq!(ActionQueue::decode(&v2).unwrap(), q);
         // A V1 record (Task 2's, no receipts) still reads.
         let v1 = ActionQueue {
             entries: vec![reaction(10)],
         };
-        let mut old = v1.encode().unwrap().to_vec();
-        old[0] = V1;
+        let old = encode_tagged("action queue", V1, &legacy(&v1)).unwrap();
         assert_eq!(ActionQueue::decode(&old).unwrap(), v1);
         // A V1 record never holds a receipt.
-        let mut bad = bytes.to_vec();
+        let mut bad = v2.to_vec();
         bad[0] = V1;
         assert!(ActionQueue::decode(&bad).is_err());
-        let mut v3 = bytes.to_vec();
-        v3[0] = 3;
-        assert!(ActionQueue::decode(&v3).is_err(), "unknown version");
     }
 
     #[test]
@@ -493,6 +566,48 @@ mod tests {
             d.contains("receipt") && !d.contains("77") && !d.contains('4'),
             "{d}"
         );
+    }
+
+    #[test]
+    fn v3_keeps_the_owed_transcript_and_v2_v1_still_read() {
+        // I1: `sync_owed` is stored (V3); V2 and V1 records read with it
+        // off; decoding stays strict.
+        let mut owed = reaction(10);
+        owed.sync_owed = true;
+        let q = ActionQueue {
+            entries: vec![owed, receipt(11, 2)],
+        };
+        let bytes = q.encode().unwrap();
+        assert_eq!(bytes[0], 3, "V3");
+        let back = ActionQueue::decode(&bytes).unwrap();
+        assert_eq!(back, q);
+        assert!(back.entries[0].sync_owed);
+        let mut extra = bytes.to_vec();
+        extra.push(0);
+        assert!(ActionQueue::decode(&extra).is_err(), "trailing bytes");
+        // A V2 record (Task 3's layout) and a V1 one still read, not owed.
+        let old = ActionQueue {
+            entries: vec![reaction(10), receipt(11, 2)],
+        };
+        let v2 = encode_tagged("action queue", V2, &legacy(&old)).unwrap();
+        assert_eq!(ActionQueue::decode(&v2).unwrap(), old);
+        let v1q = ActionQueue {
+            entries: vec![reaction(10)],
+        };
+        let v1 = encode_tagged("action queue", V1, &legacy(&v1q)).unwrap();
+        assert_eq!(ActionQueue::decode(&v1).unwrap(), v1q);
+        // A V3 record read as V2 is rejected (its layout differs), never
+        // mis-read; a receipt is never owed a transcript.
+        let mut as_v2 = bytes.to_vec();
+        as_v2[0] = V2;
+        assert!(ActionQueue::decode(&as_v2).is_err());
+        let mut bad = receipt(12, 1);
+        bad.sync_owed = true;
+        let q = ActionQueue { entries: vec![bad] };
+        assert!(ActionQueue::decode(&q.encode().unwrap()).is_err());
+        let mut v4 = bytes.to_vec();
+        v4[0] = 4;
+        assert!(ActionQueue::decode(&v4).is_err(), "unknown version");
     }
 
     #[test]

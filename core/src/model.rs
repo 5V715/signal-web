@@ -245,7 +245,8 @@ pub const MAX_RANGES: usize = 250;
 pub const MAX_EDIT_STARTS: usize = MAX_RANGES;
 
 /// The newest body's ranges start at no more than [`MAX_EDIT_STARTS`]
-/// distinct offsets, and each could be kept by an edit.
+/// distinct offsets, and each could be kept by an edit (no two mentions
+/// share a start).
 pub(crate) fn edit_starts_ok(m: &Message) -> bool {
     let mut starts: Vec<u32> = m
         .ranges
@@ -264,8 +265,16 @@ pub(crate) fn edit_starts_ok(m: &Message) -> bool {
     // of length 1 over U+FFFC. A range that does not (stored unvalidated, e.g. from our
     // other device) could not be kept, so an edit would drop it: a spoiler shown clamped
     // would go uncovered. Such a message takes no edit.
+    // Two mentions at one start could not both be kept (one U+FFFC holds
+    // one mention): no edit.
+    let mut mention_starts = std::collections::HashSet::new();
     let units: Vec<u16> = m.body.encode_utf16().collect();
     m.ranges.iter().all(|r| {
+        if let BodyRange::Mention { start, .. } = r
+            && !mention_starts.insert(*start)
+        {
+            return false;
+        }
         let (start, length) = match r {
             BodyRange::Mention { start, length, .. } | BodyRange::Style { start, length, .. } => {
                 (*start as usize, *length as usize)
@@ -1392,9 +1401,12 @@ pub(crate) struct ValidRange {
 ///   the end, or ends past it.
 /// - The cap of [`MAX_RANGES`] per kind counts the ranges in list order
 ///   after the ACI check, as Desktop's `filterAndClean`.
-/// - Within a kind, a range overlapping an earlier **kept** one is dropped
-///   (sorted by start, a longer range first on a tie, then list order). A
-///   spoiler may cover a mention.
+/// - A mention overlapping an earlier **kept** one is dropped (sorted by
+///   start, a longer range first on a tie, then list order), as Desktop.
+///   Overlapping **spoilers** merge into their union (final ruling,
+///   stricter than Desktop, which drops the later one: no covered text is
+///   ever shown uncovered); touching ones stay apart. A spoiler may cover a
+///   mention.
 ///
 /// The result is sorted by start (same tie rule).
 pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> {
@@ -1458,15 +1470,32 @@ pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> 
             .then(b.length.cmp(&a.length))
             .then(a.idx.cmp(&b.idx))
     });
-    // The end of the last kept range of each kind (mention, spoiler).
-    let mut last_end = [0u64; 2];
-    let mut out = Vec::with_capacity(cands.len());
+    // The end of the last kept mention; the last kept spoiler (its index
+    // in `out` and end).
+    let mut mention_end = 0u64;
+    let mut spoiler: Option<(usize, u64)> = None;
+    let mut out: Vec<ValidRange> = Vec::with_capacity(cands.len());
     for c in cands {
-        let kind = usize::from(c.range.mention.is_none());
-        if c.start < last_end[kind] {
-            continue;
+        let end = c.start + c.length;
+        if c.range.mention.is_some() {
+            if c.start < mention_end {
+                continue;
+            }
+            mention_end = end;
+        } else {
+            if let Some((i, last)) = spoiler.as_mut()
+                && c.start < *last
+            {
+                // Overlapping spoilers merge into their union.
+                if end > *last {
+                    *last = end;
+                    out[*i].length =
+                        u32::try_from(end - u64::from(out[*i].start)).unwrap_or(u32::MAX);
+                }
+                continue;
+            }
+            spoiler = Some((out.len(), end));
         }
-        last_end[kind] = c.start + c.length;
         out.push(c.range);
     }
     out
@@ -1785,7 +1814,7 @@ pub(crate) const V1: u8 = 1;
 /// Version tag of `V2` records (postcard discriminant 2).
 pub(crate) const V2: u8 = 2;
 /// Version tag of `V3` records (postcard discriminant 3).
-const V3: u8 = 3;
+pub(crate) const V3: u8 = 3;
 /// Version tag of `V4` records (postcard discriminant 4).
 const V4: u8 = 4;
 /// Version tag of `V5` records (postcard discriminant 5).
@@ -4998,9 +5027,9 @@ mod tests {
             mention(4, 0, ACI_A),        // empty: dropped
             mention(u32::MAX, 5, ACI_A), // overflows: dropped
             style(5, 7, Style::Spoiler),
-            style(8, 3, Style::Spoiler), // overlaps the spoiler: dropped
+            style(8, 3, Style::Spoiler),   // inside the spoiler: merged
             style(30, 20, Style::Spoiler), // out of range: dropped
-            style(0, 3, Style::Spoiler), // covers the first mention: kept
+            style(0, 3, Style::Spoiler),   // covers the first mention: kept
         ];
         let v = MessageView::from(&m);
         assert_eq!(
@@ -5437,9 +5466,10 @@ mod tests {
             mention(8, 2, ACI_B),
         ];
         assert_eq!(range_summary(&MessageView::from(&m)), [(8, 2, "mention")]);
-        // A clamped spoiler is an ordinary one for the overlap rule.
+        // A clamped spoiler is an ordinary one for the overlap rule (a
+        // merge into the union).
         m.ranges = vec![style(2, 3, Style::Spoiler), style(4, 100, Style::Spoiler)];
-        assert_eq!(range_summary(&MessageView::from(&m)), [(2, 3, "spoiler")]);
+        assert_eq!(range_summary(&MessageView::from(&m)), [(2, 8, "spoiler")]);
         // The quote's text is the stored (cut) text: a spoiler that ran
         // past its end is clamped to it, never shown in full.
         let mut q = quote("abcd");
@@ -5447,6 +5477,45 @@ mod tests {
         m.quote = Some(q);
         let qv = MessageView::from(&m).quote.unwrap();
         assert_eq!((qv.ranges[0].start, qv.ranges[0].length), (1, 3));
+    }
+
+    #[test]
+    fn overlapping_spoilers_merge_into_their_union() {
+        // Final ruling (stricter than Desktop, which drops the later one):
+        // no text a spoiler covers is ever shown uncovered.
+        let mut m = message(vec![]);
+        m.body = "0123456789".into();
+        m.ranges = vec![style(0, 5, Style::Spoiler), style(3, 5, Style::Spoiler)];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(0, 8, "spoiler")]);
+        // A chain, out of order, one inside another.
+        m.ranges = vec![
+            style(2, 2, Style::Spoiler),
+            style(0, 3, Style::Spoiler),
+            style(3, 3, Style::Spoiler),
+            style(1, 1, Style::Spoiler),
+        ];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(0, 6, "spoiler")]);
+        // Touching ones stay apart; a clamped one merges as any.
+        m.ranges = vec![style(0, 3, Style::Spoiler), style(3, 2, Style::Spoiler)];
+        assert_eq!(
+            range_summary(&MessageView::from(&m)),
+            [(0, 3, "spoiler"), (3, 2, "spoiler")]
+        );
+        m.ranges = vec![style(2, 3, Style::Spoiler), style(4, 100, Style::Spoiler)];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(2, 8, "spoiler")]);
+        // Mentions keep Desktop's rule (a later overlapping one drops); a
+        // spoiler still covers them.
+        m.body = "\u{fffc}\u{fffc} secret".into();
+        m.ranges = vec![
+            mention(0, 1, ACI_A),
+            mention(0, 1, ACI_B),
+            style(0, 4, Style::Spoiler),
+            style(3, 6, Style::Spoiler),
+        ];
+        assert_eq!(
+            range_summary(&MessageView::from(&m)),
+            [(0, 9, "spoiler"), (0, 1, "mention")]
+        );
     }
 
     #[test]

@@ -1816,6 +1816,9 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     read_syncs_dropped_full: Cell<u64>,
     /// Read receipts dropped at the queue's cap ([`Client::receipts_dropped_full`]).
     receipts_dropped_full: Cell<u64>,
+    /// Damaged action queue records moved aside in this client's lifetime
+    /// ([`Client::actions_quarantined`]).
+    pub(super) actions_quarantined: Cell<u64>,
     /// Read syncs dropped after repeated failures ([`Client::read_syncs_given_up`]).
     read_syncs_given_up: Cell<u64>,
     /// Signal server time from the chat connection (history import expiry
@@ -2413,6 +2416,7 @@ where
             action_wake: Pulse::default(),
             read_syncs_dropped_full: Cell::new(0),
             receipts_dropped_full: Cell::new(0),
+            actions_quarantined: Cell::new(0),
             read_syncs_given_up: Cell::new(0),
             server_offset_ms: Rc::default(),
             keep_wake: RefCell::new(None),
@@ -2716,17 +2720,25 @@ where
         self.inner.title_failures.get()
     }
 
-    /// Read syncs dropped in this client's lifetime because the queue was
-    /// full ([`crate::model::MAX_PENDING_READ_SYNCS`]; the oldest go).
-    /// Content-free: a count, nothing is logged.
     /// Read receipts not queued because [`crate::send::queue::MAX_RECEIPT_ENTRIES`]
-    /// were queued already (their messages stay read).
+    /// were queued already (their messages stay read). Content-free: a
+    /// count, nothing is logged.
     pub fn receipts_dropped_full(&self) -> u64 {
         self.inner.receipts_dropped_full.get()
     }
 
+    /// Read syncs dropped in this client's lifetime because the queue was
+    /// full ([`crate::model::MAX_PENDING_READ_SYNCS`]; the oldest go).
+    /// Content-free: a count, nothing is logged.
     pub fn read_syncs_dropped_full(&self) -> u64 {
         self.inner.read_syncs_dropped_full.get()
+    }
+
+    /// Damaged action queue records moved to a quarantine key in this
+    /// client's lifetime (their bytes kept there unchanged; an empty queue
+    /// started). Content-free: a count, nothing is logged.
+    pub fn actions_quarantined(&self) -> u64 {
+        self.inner.actions_quarantined.get()
     }
 
     /// Read syncs dropped in this client's lifetime after their message

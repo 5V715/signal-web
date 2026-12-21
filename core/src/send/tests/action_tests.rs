@@ -22,6 +22,7 @@ fn entry(conv: &str, ts: u64, kind: ActionKind) -> ActionEntry {
         due_ms: 0,
         pending: None,
         reached: false,
+        sync_owed: false,
     }
 }
 
@@ -75,7 +76,7 @@ fn sync_transcripts_sent_for_each() {
             .await
             .unwrap();
         assert!(
-            matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: true, sync_ok: true } if not_delivered.is_empty())
+            matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: true, sync: Some(true) } if not_delivered.is_empty())
         );
         let puts = us.server.accepted();
         assert_eq!(puts.len(), 2);
@@ -327,12 +328,13 @@ fn outcomes_debug_shows_no_member_ids() {
     let sent = ActionSent::Sent {
         not_delivered: vec![a],
         delivered_any: true,
-        sync_ok: true,
+        sync: Some(true),
     };
     let fail = ActionFailure {
         error: CoreError::Network("network".into()),
         not_delivered: Some(vec![a]),
         delivered_any: false,
+        sync: Some(false),
     };
     for d in [format!("{sent:?}"), format!("{fail:?}")] {
         assert!(!d.contains(&id) && !d.contains(&id[..8]), "{d}");
@@ -518,5 +520,214 @@ fn read_receipt_goes_one_to_one_without_transcript() {
         assert_eq!(r, ActionSent::Cancelled);
         // (The text and its transcript, then nothing.)
         assert_eq!(us.server.accepted().len(), 4);
+    });
+}
+
+// ------------------------------------------------------- final fix wave
+
+#[test]
+fn a_sync_owed_entry_sends_only_the_transcript() {
+    // I1: the recipients have it; only our devices are owed it. The
+    // transcript is rebuilt from the store with the entry's timestamp.
+    block_on(async {
+        let (us, bob, _) = setup().await;
+        let mine = ours(&us, &bob, T0 - 500);
+        put_original(&us.store, &mine).await;
+        let mut del = entry(
+            &bob,
+            T0 + 1,
+            ActionKind::Delete {
+                target: mine.id.clone(),
+                target_ts: mine.ts,
+            },
+        );
+        // The first try: Bob gets it, the transcript fails.
+        us.server.script(200, json!({}));
+        us.server.script(500, json!({}));
+        let r = us.sender.send_action(&del, T0 + 1).await.unwrap();
+        assert!(
+            matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: true, sync: Some(false) } if not_delivered.is_empty()),
+            "{r:?}"
+        );
+        let n = us.server.accepted().len();
+        del.attempts = 1;
+        del.reached = true;
+        del.sync_owed = true;
+        let r = us.sender.send_action(&del, T0 + 60_000).await.unwrap();
+        assert!(
+            matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: false, sync: Some(true) } if not_delivered.is_empty()),
+            "{r:?}"
+        );
+        let puts = us.server.accepted();
+        assert_eq!(puts.len(), n + 1, "the transcript alone");
+        let p = &puts[n];
+        assert_eq!(p.sid, us.aci_str(), "to our own devices");
+        assert_eq!(p.body["timestamp"], T0 + 1, "the entry's timestamp");
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&us.aci_str()], 1, p).await;
+        let sent = sent_of(&c);
+        assert_eq!(sent.timestamp, Some(T0 + 1));
+        assert_eq!(sent.destination_service_id.as_deref(), Some(bob.as_str()));
+        assert_eq!(sent.is_recipient_update, None);
+        let dm = sent.message.unwrap();
+        assert_eq!(dm.delete.unwrap().target_sent_timestamp, Some(mine.ts));
+        drop(remotes);
+
+        // Note to Self: an edit, its new version read from the store.
+        let me = us.aci_str();
+        let mut note = original(&me, &me, T0 - 400);
+        note.outgoing = true;
+        note.status = MessageStatus::Sent;
+        note.revisions = vec![crate::model::Revision {
+            ts: note.ts,
+            body: note.body.clone(),
+            attachments: vec![],
+            ranges: vec![],
+        }];
+        note.body = "the newer note".into();
+        note.edited_at = Some(T0 + 5);
+        put_original(&us.store, &note).await;
+        let mut ed = entry(
+            &me,
+            T0 + 5,
+            ActionKind::Edit {
+                target: note.id.clone(),
+            },
+        );
+        ed.attempts = 1;
+        ed.sync_owed = true;
+        let n = us.server.accepted().len();
+        let r = us.sender.send_action(&ed, T0 + 60_000).await.unwrap();
+        assert!(
+            matches!(
+                r,
+                ActionSent::Sent {
+                    sync: Some(true),
+                    ..
+                }
+            ),
+            "{r:?}"
+        );
+        let puts = us.server.accepted();
+        assert_eq!(puts.len(), n + 1);
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&me], 1, &puts[n]).await;
+        let sent = sent_of(&c);
+        assert_eq!(sent.timestamp, Some(T0 + 5));
+        let em = sent.edit_message.unwrap();
+        assert_eq!(em.target_sent_timestamp, Some(note.ts));
+        assert_eq!(
+            em.data_message.unwrap().body.as_deref(),
+            Some("the newer note")
+        );
+    });
+}
+
+/// `us` with server time `T0` (expiry by server time is known), no
+/// sealed sender.
+fn with_server_time(us: &mut Us) {
+    let time = Rc::new(ServerTime::default());
+    assert!(time.observe(T0, T0));
+    let receiver = Rc::new(
+        Receiver::new(
+            us.store.clone(),
+            us.aci,
+            OUR_DEVICE,
+            us.stores.clone(),
+            None,
+        )
+        .unwrap(),
+    );
+    us.sender = Sender::new(
+        receiver,
+        us.stores.clone(),
+        us.aci,
+        OUR_DEVICE,
+        PROFILE_KEY,
+        FakeChat(us.server.clone()),
+    )
+    .unwrap()
+    .with_server_time(time);
+}
+
+#[test]
+fn an_edit_never_sends_the_quote_of_a_deleted_or_expired_original() {
+    // M1: an edit carries the stored quote only while its original may
+    // still be shown (the `fresh` check of a resend): deleted for
+    // everyone or expired by now, the quote goes wiped, on the wire and in
+    // the transcript applied locally.
+    use crate::send::action::EditInput;
+    block_on(async {
+        let (mut us, bob, theirs) = setup().await;
+        with_server_time(&mut us);
+        let mut expiring = original(&bob, &bob, T0 - 900);
+        expiring.expires_in_ms = Some(60_000);
+        expiring.expires_at = Some(T0 - 1);
+        put_original(&us.store, &expiring).await;
+        // Deleted without our reply's copy being reached (no index entry:
+        // as when the index overflowed).
+        wipe_original(&us.store, &bob, &theirs.id).await;
+        for (i, orig) in [&theirs, &expiring].into_iter().enumerate() {
+            let i = i as u64;
+            let mut mine = ours(&us, &bob, T0 - 500 + i);
+            mine.attachments.clear();
+            mine.quote = Some(crate::model::Quote {
+                target_ts: orig.ts,
+                author: bob.clone(),
+                text: "secret".into(),
+                ranges: vec![],
+                attachments: vec![],
+                kind: crate::model::QuoteKind::Normal,
+                group_id: None,
+                referenced_not_found: false,
+            });
+            mine.revisions = vec![crate::model::Revision {
+                ts: mine.ts,
+                body: mine.body.clone(),
+                attachments: vec![],
+                ranges: vec![],
+            }];
+            mine.body = "edited".into();
+            mine.ranges = vec![];
+            mine.edited_at = Some(T0 + 10 + i);
+            put_original(&us.store, &mine).await;
+            let e = entry(
+                &bob,
+                T0 + 10 + i,
+                ActionKind::Edit {
+                    target: mine.id.clone(),
+                },
+            );
+            let n = us.server.accepted().len();
+            us.sender.send_action(&e, T0 + 10 + i).await.unwrap();
+            let puts = us.server.accepted();
+            let remotes = us.server.remotes.borrow();
+            let (_, c) = open(&us, &remotes[&bob], 1, &puts[n]).await;
+            let Some(sp::content::Content::EditMessage(em)) = c.content.clone() else {
+                panic!("not an edit");
+            };
+            assert_quote_wiped(&em.data_message.unwrap(), &bob, orig.ts);
+            drop(remotes);
+            // The next edit's transcript, applied locally before it goes.
+            let next = entry(
+                &bob,
+                T0 + 20 + i,
+                ActionKind::Edit {
+                    target: mine.id.clone(),
+                },
+            );
+            let input = EditInput {
+                body: "again",
+                ranges: &[],
+            };
+            let sent = us
+                .sender
+                .own_transcript(&next, Some(input), T0 + 20 + i)
+                .await
+                .unwrap()
+                .unwrap();
+            let dm = sent.edit_message.unwrap().data_message.unwrap();
+            assert_quote_wiped(&dm, &bob, orig.ts);
+        }
     });
 }

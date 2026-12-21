@@ -28,7 +28,8 @@
 //!   (`jobs/helpers/sendDeleteForEveryone.preload.ts` L139-251);
 //! - edit: `EditMessage { targetSentTimestamp: the version before this edit,
 //!   dataMessage { body, bodyRanges, the original's attachments, the
-//!   stored quote, timestamp = the edit's, profileKey, expireTimer, groupV2,
+//!   stored quote (wiped when its original is deleted or expired by now,
+//!   [`compose::check_stored_quote`]), timestamp = the edit's, profileKey, expireTimer, groupV2,
 //!   requiredProtocolVersion } }` (`SendMessage.preload.ts` L861-874,
 //!   `util/sendEditedMessage.preload.ts` L101-176).
 //!
@@ -51,11 +52,13 @@ use libsignal_core::{Aci, ServiceId};
 #[derive(PartialEq, Eq)]
 pub(crate) enum ActionSent {
     /// It went out: `not_delivered` are the group members it did not reach
-    /// (empty: done); `delivered_any`: somebody got it in this attempt.
+    /// (empty: done); `delivered_any`: somebody got it in this attempt;
+    /// `sync`: whether the transcript to our own devices went (`None`: none
+    /// was tried, nobody got it or nothing was owed).
     Sent {
         not_delivered: Vec<Aci>,
         delivered_any: bool,
-        sync_ok: bool,
+        sync: Option<bool>,
     },
     /// Its target is gone, deleted or expired: nothing was sent (the entry
     /// is dropped).
@@ -63,12 +66,14 @@ pub(crate) enum ActionSent {
 }
 
 /// A failed send of an entry: the error, the group members still not
-/// reached (`None`: nothing is known, all of them), and whether somebody
-/// got it in this attempt. `Debug` shows counts only.
+/// reached (`None`: nothing is known, all of them), whether somebody
+/// got it in this attempt, and whether its transcript went (as
+/// [`ActionSent::Sent`]). `Debug` shows counts only.
 pub(crate) struct ActionFailure {
     pub(crate) error: CoreError,
     pub(crate) not_delivered: Option<Vec<Aci>>,
     pub(crate) delivered_any: bool,
+    pub(crate) sync: Option<bool>,
 }
 
 /// The kind of `e` only (its text may name a host or a status).
@@ -89,12 +94,12 @@ impl std::fmt::Debug for ActionSent {
             Self::Sent {
                 not_delivered,
                 delivered_any,
-                sync_ok,
+                sync,
             } => f
                 .debug_struct("Sent")
                 .field("not_delivered", &not_delivered.len())
                 .field("delivered_any", delivered_any)
-                .field("sync_ok", sync_ok)
+                .field("sync", sync)
                 .finish(),
             Self::Cancelled => f.write_str("Cancelled"),
         }
@@ -107,6 +112,7 @@ impl std::fmt::Debug for ActionFailure {
             .field("error", &error_kind(&self.error))
             .field("not_delivered", &self.not_delivered.as_ref().map(Vec::len))
             .field("delivered_any", &self.delivered_any)
+            .field("sync", &self.sync)
             .finish()
     }
 }
@@ -117,6 +123,7 @@ impl From<CoreError> for ActionFailure {
             error,
             not_delivered: None,
             delivered_any: false,
+            sync: None,
         }
     }
 }
@@ -246,29 +253,37 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     }
 
     /// The edit `edit_ts` of our message `m` with the new version `input`,
-    /// naming `target_ts` (the version before it).
-    fn edit_built(
+    /// naming `target_ts` (the version before it). Caller holds the ACI
+    /// lock: the quote is checked against the store now.
+    async fn edit_built(
         &self,
         m: &Message,
         input: &EditInput<'_>,
         edit_ts: u64,
         target_ts: u64,
         base: &Base,
-    ) -> Built {
+        server_now: Option<u64>,
+    ) -> Result<Built, CoreError> {
+        // The quote stays as stored (Desktop: kept if unchanged; a wiped
+        // one goes with its author and id only), unless its original was
+        // deleted or expired by now: then wiped, as a resend's
+        // ([`compose::fresh`]).
+        let mut quote = m.quote.clone();
+        if let Some(q) = quote.as_mut() {
+            compose::check_stored_quote(self.receiver.store(), &m.conv_id, q, server_now).await?;
+        }
         let mut dm = self.action_data(edit_ts, base, true);
         dm.body = Some(input.body.to_owned());
         dm.attachments = super::attachment::pointers(&m.attachments);
-        // The quote stays as stored (Desktop: kept if unchanged; a wiped
-        // one goes with its author and id only).
         Compose {
-            quote: m.quote.clone(),
+            quote,
             ranges: input.ranges.to_vec(),
         }
         .apply(&mut dm);
-        Built::Edit(sp::EditMessage {
+        Ok(Built::Edit(sp::EditMessage {
             target_sent_timestamp: Some(target_ts),
             data_message: Some(dm),
-        })
+        }))
     }
 
     /// The message of `e` as it may go now, read from the store (caller
@@ -351,7 +366,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     body: &body,
                     ranges: &ranges,
                 };
-                Ok(Some(self.edit_built(&m, &input, e.ts, prev, base)))
+                Ok(Some(
+                    self.edit_built(&m, &input, e.ts, prev, base, server_now)
+                        .await?,
+                ))
             }
             ActionKind::Delete { .. } | ActionKind::Receipt { .. } => {
                 unreachable!("returned above")
@@ -380,7 +398,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     return Ok(None);
                 };
                 let target_ts = newest_ts(&m);
-                self.edit_built(&m, &input, e.ts, target_ts, &base)
+                let server_now = self.server_time.fresh_now_ms(now_ms);
+                self.edit_built(&m, &input, e.ts, target_ts, &base, server_now)
+                    .await?
             }
             _ => match self
                 .resolve(e, &base, self.server_time.fresh_now_ms(now_ms))
@@ -396,6 +416,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// Send the queued action `e` (module docs): 1:1 or group, then the
     /// transcript. A retry (`e.attempts > 0`) goes with the same
     /// timestamp; a group retry only to `e.pending` still in the group.
+    /// An entry whose recipients all have it but whose transcript is owed
+    /// ([`ActionEntry::sync_owed`]) sends the transcript alone, rebuilt
+    /// from the store under the ACI lock as any send.
     pub(crate) async fn send_action(
         &self,
         e: &ActionEntry,
@@ -414,9 +437,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             .ok_or_else(|| perr("bad conversation id"))?;
         let dest_str = dest.service_id_string();
         let note_to_self = dest_str == self.our_name();
+        // The recipient has it (a transcript is only tried after it did):
+        // our own devices alone are owed it.
+        let sync_only = e.sync_owed && (note_to_self || e.reached);
         // Before the ACI lock: the certificate fetch is a network call.
         let sealed = match self.unauth.as_deref() {
-            Some(_) if !note_to_self => self.sealed_inputs(&dest_str, now_ms).await,
+            Some(_) if !note_to_self && !sync_only => self.sealed_inputs(&dest_str, now_ms).await,
             _ => None,
         };
         let _guard = self.receiver.aci_lock().lock().await;
@@ -428,14 +454,15 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         let Some(built) = self.resolve(e, &base, server_now).await? else {
             return Ok(ActionSent::Cancelled);
         };
-        let sealed = if note_to_self {
+        let sealed = if note_to_self || sync_only {
             false
         } else {
             let content = built.content();
             self.deliver(&dest, &dest_str, &content.0, e.ts, now_ms, sealed)
                 .await?
         };
-        let unidentified = if note_to_self {
+        // (A transcript alone does not know how the first send went.)
+        let unidentified = if note_to_self || sync_only {
             vec![]
         } else {
             vec![sp::sync_message::sent::UnidentifiedDeliveryStatus {
@@ -452,8 +479,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             .is_ok();
         Ok(ActionSent::Sent {
             not_delivered: vec![],
-            delivered_any: !note_to_self,
-            sync_ok,
+            delivered_any: !note_to_self && !sync_only,
+            sync: Some(sync_ok),
         })
     }
 
@@ -506,7 +533,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         Ok(ActionSent::Sent {
             not_delivered: vec![],
             delivered_any: true,
-            sync_ok: true,
+            sync: None,
         })
     }
 

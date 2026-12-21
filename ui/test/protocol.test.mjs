@@ -1336,7 +1336,15 @@ test("semantically_invalid_ranges_are_dropped_and_the_message_kept", () => {
   assert.deepEqual(parsed([{ start: 9, length: 100, kind: "spoiler" }]), [spoiler]);
   assert.equal(parsed([{ start: 15, length: 4, kind: "spoiler" }]), undefined);
   assert.equal(parsed([{ start: 3, length: 0, kind: "spoiler" }]), undefined);
-  assert.deepEqual(parsed([spoiler, { start: 12, length: 2, kind: "spoiler" }]), [spoiler], "nested spoiler dropped");
+  assert.deepEqual(parsed([spoiler, { start: 12, length: 2, kind: "spoiler" }]), [spoiler], "nested spoiler merged");
+  // Overlapping spoilers merge into their union (as the core; stricter than Desktop): no covered
+  // text is ever shown uncovered. Touching ones stay apart.
+  assert.deepEqual(parsed([{ start: 5, length: 6, kind: "spoiler" }, spoiler]), [{ start: 5, length: 10, kind: "spoiler" }],
+    "partial overlap merged");
+  assert.deepEqual(parsed([{ start: 7, length: 3, kind: "spoiler" }, { start: 5, length: 3, kind: "spoiler" }, spoiler]),
+    [{ start: 5, length: 10, kind: "spoiler" }], "a chain merged");
+  assert.deepEqual(parsed([{ start: 5, length: 4, kind: "spoiler" }, spoiler]),
+    [{ start: 5, length: 4, kind: "spoiler" }, spoiler], "touching: apart");
   // A spoiler may cover a mention (different kinds overlap legally).
   assert.deepEqual(parsed([mention, { start: 0, length: 99, kind: "spoiler" }]), [{ start: 0, length: 15, kind: "spoiler" }, mention]);
   // Surrogate pairs: a mention boundary inside one is dropped; a spoiler widens to cover it.

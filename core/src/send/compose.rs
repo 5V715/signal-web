@@ -93,15 +93,8 @@ pub(crate) async fn fresh<B: KvBackend + Clone>(
         };
         // Its stored copy stays (Desktop resends the stored quote) unless
         // the original is deleted or expired by now (or unreadable).
-        if let Some(q) = c.quote.as_mut()
-            && q.kind != QuoteKind::Removed
-        {
-            match lookup_original(store, "", q, conv).await {
-                Ok(Original::Found(o)) if expired(&o, server_now) => wipe_quote(q),
-                Ok(Original::Deleted) | Err(CoreError::Decode(_)) => wipe_quote(q),
-                Ok(_) => {}
-                Err(e) => return Err(e),
-            }
+        if let Some(q) = c.quote.as_mut() {
+            check_stored_quote(store, conv, q, server_now).await?;
         }
         return Ok(c);
     }
@@ -118,6 +111,29 @@ pub(crate) async fn fresh<B: KvBackend + Clone>(
         }
     }
     Ok(c)
+}
+
+/// A stored quote `q` of conversation `conv` as it may be sent again now
+/// (a resend, an edit; the caller holds the ACI lock): the stored copy
+/// stays (Desktop sends the stored quote) unless its original is deleted
+/// for everyone, expired by `server_now` ([`expired`]) or unreadable: then
+/// it is wiped ([`wipe_quote`]). Reads only.
+pub(crate) async fn check_stored_quote<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv: &str,
+    q: &mut Quote,
+    server_now: Option<u64>,
+) -> Result<(), CoreError> {
+    if q.kind == QuoteKind::Removed {
+        return Ok(());
+    }
+    match lookup_original(store, "", q, conv).await {
+        Ok(Original::Found(o)) if expired(&o, server_now) => wipe_quote(q),
+        Ok(Original::Deleted) | Err(CoreError::Decode(_)) => wipe_quote(q),
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 /// Whether `m`'s disappearing timer ran out by Signal server time

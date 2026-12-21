@@ -8,7 +8,7 @@
 use super::compose::{is_err, message_puts, msg, put_group_with, put_msg};
 use super::*;
 use crate::model::{ConversationKind, Message, MessageStatus, Reaction, Revision};
-use crate::send::queue::{ActionEntry, ActionKind, ActionQueue, MAX_ACTIONS};
+use crate::send::queue::{ActionEntry, ActionKind, ActionQueue, MAX_ACTIONS, backoff_ms};
 
 const THUMBS: &str = "\u{1F44D}";
 const HEART: &str = "\u{2764}\u{FE0F}";
@@ -539,6 +539,7 @@ fn a_full_queue_refuses_before_anything_is_stored() {
                 due_ms: u64::MAX,
                 pending: None,
                 reached: false,
+                sync_owed: false,
             })
             .collect(),
     };
@@ -954,33 +955,72 @@ fn a_failed_queue_write_comes_before_any_local_apply() {
 }
 
 #[test]
-fn an_unreadable_queue_is_never_overwritten() {
+fn an_unreadable_queue_is_quarantined_and_a_fresh_one_starts() {
+    // M3 ruling: a damaged record no longer blocks every action for good.
+    // Its bytes move, unchanged, to a quarantine key (never rewritten or
+    // dropped), a counter goes up, and an empty queue starts.
     let mut c = offline();
     let m = c.ours(T0 - 1000);
     let store = c.client.store().unwrap();
+    let damaged = [1u8, 0xff, 0xff];
     c.pool.run_until(async {
         store
-            .put_encoded(crate::client::NS, "action-queue", &[1, 0xff, 0xff])
+            .put_encoded(crate::client::NS, "action-queue", &damaged)
             .await
             .unwrap();
         store.flush().await.unwrap();
     });
-    let key = kept_key(&c.client, crate::client::NS, "action-queue");
-    let raw = |c: &Chat| {
-        c.e.backend
-            .inner
-            .raw_entries()
-            .into_iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| v)
+    let plain = |c: &mut Chat, key: &str| {
+        let store = c.client.store().unwrap();
+        c.pool
+            .run_until(store.get_with(crate::client::NS, key, |b| Ok(b.to_vec())))
+            .unwrap()
     };
-    let before = raw(&c);
     let r = c.pool.run_until(c.client.send_delete(&m.id));
-    assert!(r.is_err(), "{r:?}");
-    assert_eq!(action_error_text(r.as_ref().unwrap_err()), "send failed");
-    assert!(!c.stored(&m).deleted, "nothing applied");
+    assert_eq!(status(r), "queued");
+    assert!(c.stored(&m).deleted);
+    assert_eq!(c.client.actions_quarantined(), 1);
+    assert_eq!(
+        plain(&mut c, "action-queue.quarantine.0").as_deref(),
+        Some(&damaged[..]),
+        "the damaged bytes, kept as they were"
+    );
+    assert_eq!(c.queue().entries.len(), 1, "a fresh queue with the delete");
+    // It survives a lock (committed with the action).
+    c.relock_and_connect();
+    assert_eq!(
+        plain(&mut c, "action-queue.quarantine.0").as_deref(),
+        Some(&damaged[..])
+    );
+    // Damaged again: the next slot, the first one kept.
+    c.pool.run_until(c.client.lock());
+    let again = Client::unlock(
+        c.e.backend.clone(),
+        c.e.factory.clone(),
+        c.e.clock.clone(),
+        PASS,
+    );
+    c.client = c.pool.run_until(again).unwrap();
+    c.client.set_test_roots(c.e.roots());
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        store
+            .put_encoded(crate::client::NS, "action-queue", &[1, 0xfe])
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
     c.connect();
-    assert_eq!(raw(&c), before, "the record is left as it was");
+    assert_eq!(c.client.actions_quarantined(), 1, "this client's own count");
+    assert_eq!(
+        plain(&mut c, "action-queue.quarantine.1").as_deref(),
+        Some(&[1u8, 0xfe][..])
+    );
+    assert_eq!(
+        plain(&mut c, "action-queue.quarantine.0").as_deref(),
+        Some(&damaged[..])
+    );
+    assert!(c.queue().entries.is_empty());
     c.pool.run_until(c.client.lock());
 }
 
@@ -1088,6 +1128,7 @@ fn a_group_reaction_that_reached_somebody_stays_on_give_up() {
             due_ms: 0,
             pending: Some(vec![[9; 16]]),
             reached: true,
+            sync_owed: false,
         }],
     };
     c.pool.run_until(async {
@@ -2015,26 +2056,216 @@ fn an_own_message_with_an_invalid_stored_range_cannot_be_edited() {
             aci: random_aci().service_id_string(),
         }, // not on U+FFFC
     ];
-    for (i, r) in bad.into_iter().enumerate() {
-        let mut m = msg(
-            &c.bob.clone(),
+    // In Bob's chat and in Note to Self (where `editAnyTime` would be set:
+    // the control below), three days old.
+    let bob = c.bob.clone();
+    for (k, conv) in [bob.as_str(), me.as_str()].into_iter().enumerate() {
+        for (i, r) in bad.iter().enumerate() {
+            let ts = T0 - 1000 + 100 * k as u64 + i as u64;
+            let mut m = msg(conv, &me, ts, "teh secret plan", true);
+            m.ranges = vec![r.clone()];
+            c.put(&m);
+            let v = MessageView::from(&c.stored(&m));
+            assert!(
+                !v.can_edit && !v.edit_any_time && v.edit_ranges.is_none(),
+                "{i}"
+            );
+            let r = c
+                .pool
+                .run_until(c.client.send_edit(&m.id, "the secret plan", &[]));
+            assert!(is_err(&r, ERR_NOT_EDITABLE), "{i}: {r:?}");
+        }
+    }
+    let mut note = msg(&me, &me, T0 - 3 * DAY, "teh secret plan", true);
+    note.ranges = vec![spoiler(4, 6)];
+    c.put(&note);
+    let v = MessageView::from(&c.stored(&note));
+    assert!(v.can_edit && v.edit_any_time, "the control: a valid range");
+    assert!(c.queue().entries.is_empty());
+    c.pool.run_until(c.client.lock());
+}
+
+// ------------------------------------------------------- final fix wave
+
+impl Chat {
+    /// Fetches of our own account's keys (each transcript to our devices
+    /// starts with one: the test server registers no other device).
+    fn own_fetches(&self) -> usize {
+        self.e
+            .world
+            .requests_to("GET", &format!("/v2/keys/{}/*", self.me()))
+            .len()
+    }
+}
+
+#[test]
+fn a_failed_transcript_keeps_a_delete_owed_and_the_retry_sends_only_it() {
+    // I1: Desktop fails the job when the sync message fails
+    // (`wrapWithSyncMessageSend` L83-97); the entry stays owed, and the
+    // retry goes to our devices only, with the same timestamp.
+    let mut c = connected();
+    let m = c.ours(T0 - 1000);
+    c.e.world.own_keys_status.set(Some(500));
+    let r = c.pool.run_until(c.client.send_delete(&m.id));
+    assert_eq!(status(r), "queued");
+    assert_eq!(c.sends(), 1, "Bob got it");
+    let q = c.queue();
+    assert_eq!(q.entries.len(), 1, "still owed to our own devices");
+    let e = q.entries[0].clone();
+    assert!(e.sync_owed && e.reached && e.attempts == 1, "{e:?}");
+    let before = c.own_fetches();
+    c.e.world.own_keys_status.set(None);
+    c.e.clock.advance(backoff_ms(2));
+    c.pool.run_until_stalled();
+    assert_eq!(c.sends(), 1, "not sent to Bob again");
+    assert_eq!(c.own_fetches(), before + 1, "the transcript went");
+    assert!(c.queue().entries.is_empty());
+    assert!(c.stored(&m).deleted);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_failed_note_to_self_transcript_keeps_the_edit_owed() {
+    // I1: in Note to Self the transcript is the only send; a failed one
+    // must not lose the edit for our other devices.
+    let mut c = connected();
+    let me = c.me();
+    let note = msg(&me, &me, T0 - 1000, "note", true);
+    c.put(&note);
+    c.e.world.own_keys_status.set(Some(500));
+    let r = c.pool.run_until(c.client.send_edit(&note.id, "note!", &[]));
+    assert_eq!(status(r), "queued");
+    let stored = c.stored(&note);
+    assert_eq!(stored.body, "note!");
+    let q = c.queue();
+    assert_eq!(q.entries.len(), 1, "still owed");
+    let e = q.entries[0].clone();
+    assert!(e.sync_owed && !e.reached, "{e:?}");
+    assert_eq!(Some(e.ts), stored.edited_at);
+    let before = c.own_fetches();
+    c.e.world.own_keys_status.set(None);
+    c.e.clock.advance(backoff_ms(2));
+    c.pool.run_until_stalled();
+    assert_eq!(c.own_fetches(), before + 1, "the transcript went");
+    assert!(c.queue().entries.is_empty());
+    assert_eq!(c.stored(&note).edit_failed, None);
+
+    // One that never reaches our devices gives up after a day, as any
+    // edit: "Not sent".
+    c.e.world.own_keys_status.set(Some(500));
+    status(
+        c.pool
+            .run_until(c.client.send_edit(&note.id, "note!!", &[])),
+    );
+    assert_eq!(c.queue().entries.len(), 1);
+    c.e.clock.advance(DAY);
+    c.pool.run_until_stalled();
+    assert!(c.queue().entries.is_empty());
+    let s = c.stored(&note);
+    assert_eq!(s.edit_failed, s.edited_at);
+    c.e.world.own_keys_status.set(None);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn the_core_refuses_an_edit_that_drops_a_stored_spoiler() {
+    // M7: the core backs the renderer's guard. A spoiler of the newest
+    // version that no identical-text keep carries over refuses the edit
+    // (`bad range`): nothing stored or sent, the spoiler never dropped.
+    let mut c = offline();
+    let me = c.me();
+    let mut m = msg(&c.bob.clone(), &me, T0 - 1000, "teh secret plan", true);
+    m.ranges = vec![
+        spoiler(4, 6),
+        BodyRange::Style {
+            start: 0,
+            length: 3,
+            style: Style::Bold,
+        },
+    ];
+    c.put(&m);
+    let before = c.stored(&m);
+    for keeps in [vec![], vec![keep(0, 0)]] {
+        let r = c.pool.run_until(
+            c.client
+                .send_edit_keeping(&m.id, "the secret plan", &[], &keeps),
+        );
+        assert!(is_err(&r, ERR_BAD_RANGE), "{keeps:?}: {r:?}");
+    }
+    assert_eq!(c.stored(&m), before);
+    assert!(c.queue().entries.is_empty());
+    // Formatting other than a spoiler may go; the spoiler kept, it goes.
+    status(
+        c.pool.run_until(
+            c.client
+                .send_edit_keeping(&m.id, "the secret plan", &[], &[keep(4, 4)]),
+        ),
+    );
+    assert_eq!(c.stored(&m).ranges, vec![spoiler(4, 6)]);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn duplicate_mention_starts_take_no_edit() {
+    // Triage: two mentions at one start (stored unvalidated) could not
+    // both be kept: no canEdit, and the edit is refused up front.
+    let mut c = connected();
+    let me = c.me();
+    let (x, y) = (random_aci(), random_aci());
+    let gid = c.group([0x97; 32], &[x, y], |_| {});
+    let mut g = msg(&gid, &me, T0 - 100, "hi \u{FFFC}", true);
+    g.ranges = [x, y]
+        .map(|a| BodyRange::Mention {
+            start: 3,
+            length: 1,
+            aci: a.service_id_string(),
+        })
+        .to_vec();
+    c.put_group_msg(&g);
+    let v = MessageView::from(&c.stored(&g));
+    assert!(!v.can_edit && v.edit_ranges.is_none(), "{v:?}");
+    let r = c.pool.run_until(c.client.send_edit(&g.id, "hey", &[]));
+    assert!(is_err(&r, ERR_NOT_EDITABLE), "{r:?}");
+    assert!(c.queue().entries.is_empty());
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_stored_mention_of_length_other_than_one_takes_no_edit() {
+    // Triage: a mention is one U+FFFC; one of another length could not be
+    // kept, so the message takes no edit (Note to Self too: `editAnyTime`
+    // is refused with `canEdit`, and is set for a well-formed note).
+    let mut c = offline();
+    let me = c.me();
+    let x = random_aci().service_id_string();
+    for (i, length) in [0u32, 2].into_iter().enumerate() {
+        let mut n = msg(
             &me,
-            T0 - 1000 + i as u64,
-            "teh secret plan",
+            &me,
+            T0 - 3 * DAY + i as u64,
+            "\u{FFFC}\u{FFFC} note",
             true,
         );
-        m.ranges = vec![r];
-        c.put(&m);
-        let v = MessageView::from(&c.stored(&m));
-        assert!(
-            !v.can_edit && !v.edit_any_time && v.edit_ranges.is_none(),
-            "{i}"
-        );
-        let r = c
-            .pool
-            .run_until(c.client.send_edit(&m.id, "the secret plan", &[]));
-        assert!(is_err(&r, ERR_NOT_EDITABLE), "{i}: {r:?}");
+        n.ranges = vec![BodyRange::Mention {
+            start: 0,
+            length,
+            aci: x.clone(),
+        }];
+        c.put(&n);
+        let v = MessageView::from(&c.stored(&n));
+        assert!(!v.can_edit && !v.edit_any_time, "length {length}");
+        let r = c.pool.run_until(c.client.send_edit(&n.id, "note", &[]));
+        assert!(is_err(&r, ERR_NOT_EDITABLE), "length {length}: {r:?}");
     }
-    assert!(c.queue().entries.is_empty());
+    // The same note well formed: editable at any time.
+    let mut ok = msg(&me, &me, T0 - 3 * DAY + 5, "\u{FFFC}\u{FFFC} note", true);
+    ok.ranges = vec![BodyRange::Mention {
+        start: 0,
+        length: 1,
+        aci: x.clone(),
+    }];
+    c.put(&ok);
+    let v = MessageView::from(&c.stored(&ok));
+    assert!(v.can_edit && v.edit_any_time);
     c.pool.run_until(c.client.lock());
 }

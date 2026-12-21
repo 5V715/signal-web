@@ -747,3 +747,69 @@ fn read_syncs_and_receipts_both_go_out() {
     assert!(c.queue().entries.is_empty());
     c.pool.run_until(c.client.lock());
 }
+
+/// Final fix wave (triage): a receipt entry whose timestamp is queued
+/// already (an entry kept from an earlier session, the clock set back) is
+/// skipped alone and counted; the next sender's still goes in, and the
+/// entry it met is left as it was.
+#[test]
+fn a_receipt_whose_timestamp_is_taken_is_skipped_alone() {
+    use crate::send::queue::{ActionEntry, ActionQueue};
+    let mut c = offline();
+    let me = c.me();
+    let (a, b) = (
+        random_aci().service_id_string(),
+        random_aci().service_id_string(),
+    );
+    let gid = put_group_with(
+        &mut c.pool,
+        &c.client,
+        [9; 32],
+        aci(&me),
+        &[aci(&a), aci(&b)],
+        &[None, None],
+    );
+    let mine = msg(&gid, &me, T0 - 10_000, "mine", true);
+    c.unread(
+        ConversationKind::Group,
+        &[
+            mine.clone(),
+            msg(&gid, &a, T0 - 5000, "x", false),
+            msg(&gid, &b, T0 - 4000, "y", false),
+        ],
+    );
+    // The first timestamp the sender hands out is taken.
+    let taken = c.e.clock.now_ms();
+    let held = ActionEntry {
+        conv: gid.clone(),
+        ts: taken,
+        kind: ActionKind::Delete {
+            target: mine.id.clone(),
+            target_ts: mine.ts,
+        },
+        created_ms: taken,
+        attempts: 3,
+        due_ms: taken + 1,
+        pending: Some(vec![]),
+        reached: true,
+        sync_owed: false,
+    };
+    let store = c.client.store().unwrap();
+    let q = ActionQueue {
+        entries: vec![held.clone()],
+    };
+    c.pool.run_until(async {
+        store
+            .put_encoded(crate::client::NS, "action-queue", &q.encode().unwrap())
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    c.read(&gid);
+    let r = c.receipts();
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!((r[0].1, r[0].2.clone()), (aci(&b), vec![T0 - 4000]));
+    assert_eq!(c.client.receipts_dropped_full(), 1, "counted");
+    assert_eq!(c.queue().get(taken), Some(&held), "left as it was");
+    c.pool.run_until(c.client.lock());
+}

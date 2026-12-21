@@ -576,6 +576,14 @@ fn ends_once_then_works(end: impl FnOnce(&mut V, &VC), wanted: &str) {
         })
     };
     run(&mut v.pool, &v.st, connected(w.clone(), 1));
+    // Every write that reached the vault's storage so far: none may follow
+    // once the session ended uncommitted (its buffered writes are dropped,
+    // never committed), whoever ends it.
+    // A buffered write the half-written change left behind.
+    let store = c1.store().unwrap();
+    run(&mut v.pool, &v.st, store.put("client", "left-behind", &1u8)).unwrap();
+    drop(store);
+    let written = v.st.knobs.mutations();
     end(&mut v, &c1);
     // Bounded: `eventually` panics after 10 s (a hang).
     let (s, d) = (seen1.clone(), done.clone());
@@ -591,6 +599,11 @@ fn ends_once_then_works(end: impl FnOnce(&mut V, &VC), wanted: &str) {
     });
     assert_eq!(seen1.closed_count(), 1, "one Closed");
     assert_eq!(seen1.closed().as_deref(), Some(wanted));
+    assert_eq!(
+        v.st.knobs.mutations(),
+        written,
+        "no commit after the half-write"
+    );
     assert!(c1.inner.session.borrow().is_none(), "keys torn down");
     assert!(c1.inner.store.borrow().is_none());
     assert!(c1.remote_backend().is_none(), "no vault backend");
@@ -612,12 +625,16 @@ fn ends_once_then_works(end: impl FnOnce(&mut V, &VC), wanted: &str) {
 #[test]
 fn a_vault_end_during_a_half_written_give_up_does_not_hang() {
     ends_once_then_works(
-        |_, c1| {
+        |v, c1| {
             // The give-up's write failed: uncommitted, but the loop's stop
             // is not fired yet when the vault's end takes it.
             let s = c1.session().unwrap();
             s.receiver.end_uncommitted();
             c1.inner.ended_uncommitted.set(true);
+            // A commit racing the end (another task's) is refused: the
+            // flush count stays pinned (checked by the caller).
+            let r = run(&mut v.pool, &v.st, s.receiver.commit());
+            assert!(r.is_err(), "{r:?}");
             drop(s);
             sever_all();
         },

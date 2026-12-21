@@ -1396,8 +1396,9 @@ const splitsPair = (s: string, i: number): boolean => i > 0 && i < s.length && i
  * The ranges of `text` as they are shown (facts 4.7, as the core's `valid_ranges`): spoilers
  * clamped to the text (never failing open; widened over a split surrogate pair) and dropped
  * only when empty; mentions dropped when empty, out of range or splitting a surrogate pair;
- * sorted by start, ties the longer first, then list order; within a kind a range overlapping
- * an earlier kept one is dropped. Mentions and spoilers may overlap each other.
+ * sorted by start, ties the longer first, then list order; a mention overlapping an earlier kept
+ * one is dropped; overlapping spoilers merge into their union (stricter than Desktop: covered text
+ * is never shown uncovered; touching ones stay apart). Mentions and spoilers may overlap each other.
  */
 export function validRanges(text: string, ranges: readonly RangeView[]): RangeView[] {
   const len = text.length;
@@ -1418,12 +1419,24 @@ export function validRanges(text: string, ranges: readonly RangeView[]): RangeVi
   }
   // Array.prototype.sort is stable: equal keys keep list order.
   fixed.sort((a, b) => a.start - b.start || b.length - a.length);
-  const ends = { mention: 0, spoiler: 0 };
-  return fixed.filter((r) => {
-    if (r.start < ends[r.kind]) return false;
-    ends[r.kind] = r.start + r.length;
-    return true;
-  });
+  let mentionEnd = 0;
+  let lastSpoiler: RangeView | null = null;
+  const out: RangeView[] = [];
+  for (const r of fixed) {
+    const end = r.start + r.length;
+    if (r.kind === "mention") {
+      if (r.start < mentionEnd) continue;
+      mentionEnd = end;
+    } else if (lastSpoiler !== null && r.start < lastSpoiler.start + lastSpoiler.length) {
+      // Overlapping spoilers: their union.
+      lastSpoiler.length = Math.max(lastSpoiler.length, end - lastSpoiler.start);
+      continue;
+    } else {
+      lastSpoiler = r;
+    }
+    out.push(r);
+  }
+  return out;
 }
 
 /**

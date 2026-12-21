@@ -2263,6 +2263,7 @@ mod actions {
             due_ms: 0,
             pending: None,
             reached: false,
+            sync_owed: false,
         }
     }
 
@@ -2354,7 +2355,7 @@ mod actions {
             );
             let sent = w.sender.send_action(&r, T0 + 10).await.unwrap();
             assert!(
-                matches!(sent, ActionSent::Sent { ref not_delivered, delivered_any: true, sync_ok: true } if not_delivered.is_empty())
+                matches!(sent, ActionSent::Sent { ref not_delivered, delivered_any: true, sync: Some(true) } if not_delivered.is_empty())
             );
             // The edit, applied locally first (the stored message is the
             // edited one), then the delete.
@@ -2416,6 +2417,54 @@ mod actions {
             );
             assert_eq!(dm.delete.unwrap().target_sent_timestamp, Some(out.ts));
             assert_eq!(sent.unidentified_status.len(), 2);
+        });
+    }
+
+    #[test]
+    fn a_sync_owed_group_entry_sends_only_the_transcript() {
+        // I1: every member has it (`pending` empty); our devices are owed
+        // the transcript, which goes alone, as a full one (not a recipient
+        // update: they never got the first).
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let out = w.send("hello", T0).await.unwrap();
+            let mut e = entry(
+                &w,
+                T0 + 10,
+                ActionKind::Delete {
+                    target: out.message.id.clone(),
+                    target_ts: out.ts,
+                },
+            );
+            e.attempts = 1;
+            e.reached = true;
+            e.sync_owed = true;
+            e.pending = Some(vec![]);
+            let multis = w.multi().len();
+            let syncs = w.syncs().len();
+            let r = w.sender.send_action(&e, T0 + 20).await.unwrap();
+            assert!(
+                matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: false, sync: Some(true) } if not_delivered.is_empty()),
+                "{r:?}"
+            );
+            assert_eq!(w.multi().len(), multis, "nothing to the members");
+            let all = w.syncs();
+            assert_eq!(all.len(), syncs + 1);
+            let own = w.us.aci_str();
+            let remotes = w.us.server.remotes.borrow();
+            let sent = sent_of(&open(&w.us, &remotes[&own], 1, &all[syncs]).await.1);
+            assert_eq!(sent.timestamp, Some(T0 + 10));
+            assert_eq!(sent.is_recipient_update, None);
+            assert_eq!(
+                sent.message.unwrap().delete.unwrap().target_sent_timestamp,
+                Some(out.ts)
+            );
+            drop(remotes);
+            // Not owed: an empty `pending` is done, nothing sent.
+            e.sync_owed = false;
+            let r = w.sender.send_action(&e, T0 + 30).await.unwrap();
+            assert!(matches!(r, ActionSent::Sent { sync: None, .. }), "{r:?}");
+            assert_eq!(w.syncs().len(), syncs + 1);
         });
     }
 

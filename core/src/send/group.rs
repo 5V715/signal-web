@@ -1121,11 +1121,16 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             }
         };
         if e.pending.is_some() && targets.is_empty() {
+            if e.sync_owed {
+                // Every member has it (or left): our own devices alone
+                // are owed its transcript.
+                return self.group_action_sync_only(e, &group, state, now_ms).await;
+            }
             // Everybody left it was still owed to: done.
             return Ok(ActionSent::Sent {
                 not_delivered: vec![],
                 delivered_any: false,
-                sync_ok: true,
+                sync: None,
             });
         }
         // The sender certificate before the ACI lock (a network call).
@@ -1171,7 +1176,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             .copied()
             .collect();
         // The transcript once anybody has it (or the group is only us).
-        let sync_ok = if targets.is_empty() || !delivered.is_empty() {
+        let sync = if targets.is_empty() || !delivered.is_empty() {
             let unidentified = delivered
                 .iter()
                 .map(|m| sp::sync_message::sent::UnidentifiedDeliveryStatus {
@@ -1180,26 +1185,69 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     ..Default::default()
                 })
                 .collect();
-            let sync = self.transcript(built.sent(e.ts, None, unidentified, e.reached));
+            // A recipient update only once our devices have the first.
+            let update = e.reached && !e.sync_owed;
+            let sync = self.transcript(built.sent(e.ts, None, unidentified, update));
             let own = self.our_name();
-            self.send_to(&own, &sync.0, e.ts, now_ms, true)
-                .await
-                .is_ok()
+            Some(
+                self.send_to(&own, &sync.0, e.ts, now_ms, true)
+                    .await
+                    .is_ok(),
+            )
         } else {
-            false
+            None
         };
         match error {
             None => Ok(ActionSent::Sent {
                 not_delivered,
                 delivered_any: !delivered.is_empty(),
-                sync_ok,
+                sync,
             }),
             Some(error) => Err(ActionFailure {
                 error,
                 not_delivered: Some(not_delivered),
                 delivered_any: !delivered.is_empty(),
+                sync,
             }),
         }
+    }
+
+    /// The transcript of group action `e` alone, to our own devices (every
+    /// member has it, [`super::queue::ActionEntry::sync_owed`]): built from
+    /// the store and sent under the ACI lock, a full transcript (never a
+    /// recipient update: our devices never got the first).
+    async fn group_action_sync_only(
+        &self,
+        e: &super::queue::ActionEntry,
+        group: &GroupInfo,
+        state: &StoredGroupState,
+        now_ms: u64,
+    ) -> Result<super::action::ActionSent, super::action::ActionFailure> {
+        use super::action::{ActionSent, Base};
+        let _guard = self.receiver.aci_lock().lock().await;
+        if self.receiver.is_wiped() {
+            return Err(crate::receive::wiped_err().into());
+        }
+        let base = Base {
+            timer: state.timer_secs.filter(|t| *t > 0),
+            version: 0,
+            group: Some((group.master_key, state.revision)),
+        };
+        let server_now = self.server_time.fresh_now_ms(now_ms);
+        let Some(built) = self.resolve(e, &base, server_now).await? else {
+            return Ok(ActionSent::Cancelled);
+        };
+        let sync = self.transcript(built.sent(e.ts, None, vec![], false));
+        let own = self.our_name();
+        let ok = self
+            .send_to(&own, &sync.0, e.ts, now_ms, true)
+            .await
+            .is_ok();
+        Ok(ActionSent::Sent {
+            not_delivered: vec![],
+            delivered_any: false,
+            sync: Some(ok),
+        })
     }
 
     /// Send `data` (sent timestamp `ts`) to `t.targets`: steps 3-7 of the

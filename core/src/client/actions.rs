@@ -36,7 +36,11 @@
 //! the connection starts (whatever the backoff says), after each wake-up
 //! and when the earliest entry is due. A failed send counts an attempt and
 //! waits [`backoff_ms`] (Desktop's). A partial group send keeps only the
-//! members still owed. A send takes the ACI lock for its delivery
+//! members still owed. A transcript to our own devices that fails keeps
+//! the entry too ([`ActionEntry::sync_owed`]; Desktop fails the job,
+//! `util/wrapWithSyncMessageSend.preload.ts` L83-97): once every recipient
+//! has it, the retry sends the transcript alone, with the same timestamp,
+//! rebuilt from the store under the ACI lock. A send takes the ACI lock for its delivery
 //! (encrypt, PUT, transcript), by the send paths' existing convention, and
 //! no other lock; the certificate fetch and the group refresh run outside
 //! it. Queue changes are made under the commit gate and the persist lock
@@ -69,7 +73,7 @@
 //! effects), a reset wipes it with everything else.
 
 use super::*;
-use crate::model::{MAX_REVISIONS, Message, MessageStatus};
+use crate::model::{MAX_REVISIONS, Message, MessageStatus, Style};
 use crate::send::action::{ActionSent, EditInput, newest_ts};
 use crate::send::queue::{
     ActionEntry, ActionKind, ActionQueue, MAX_ACTION_AGE_MS, MAX_RECEIPT_TIMESTAMPS, PrevReaction,
@@ -199,10 +203,18 @@ const DAY_MS: u64 = 86_400_000;
 /// on a conversation another flush holds, or after a storage failure.
 const ACTION_RECHECK_MS: u64 = 5_000;
 
+/// Most damaged queue records kept aside ([`Inner::quarantine_actions`]).
+const MAX_QUARANTINED: usize = 8;
+
+/// Key of quarantine slot `i` in the `client` namespace.
+fn quarantine_key(i: usize) -> String {
+    format!("{K_ACTIONS}.quarantine.{i}")
+}
+
 /// The queued actions. An unreadable record is an error
-/// ([`CoreError::Decode`]): it is never written back (its entries may
-/// still be wanted), new actions are refused (`send failed`) and nothing
-/// is flushed.
+/// ([`CoreError::Decode`]): it is never written back.
+/// [`Inner::quarantine_actions`] moves it aside (bytes unchanged) before
+/// an action is queued or the queue is flushed, so it blocks nothing.
 async fn load_actions<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
 ) -> Result<ActionQueue, CoreError> {
@@ -289,6 +301,7 @@ pub(super) async fn queue_receipts<B: KvBackend + Clone>(
                 due_ms: 0,
                 pending: None,
                 reached: false,
+                sync_owed: false,
             });
         }
     }
@@ -430,7 +443,8 @@ where
     /// the same text over it (a mention: its U+FFFC), a mention names a
     /// member who is no longer a full member (a direct chat keeps none, as
     /// Desktop's `processBodyRanges`), or the keeps repeat a `from` or a
-    /// `start` or are more than [`MAX_RANGES`]. Nothing is stored or sent then.
+    /// `start` or are more than [`MAX_RANGES`], or a spoiler of the newest
+    /// version is not kept. Nothing is stored or sent then.
     pub async fn send_edit_keeping(
         &self,
         msg_id: &str,
@@ -520,6 +534,7 @@ where
             let (kind, ranges) = self
                 .rules(&session, &target, state.as_ref(), &me, &req, now)
                 .await?;
+            self.inner.quarantine_actions(&session).await?;
             if !load_actions(&session.store).await?.has_room() {
                 return Err(perr(ERR_QUEUE_FULL));
             }
@@ -533,6 +548,7 @@ where
                 due_ms: 0,
                 pending: None,
                 reached: false,
+                sync_owed: false,
             };
             let edit = match &req {
                 Request::Edit { text, .. } => Some(EditInput {
@@ -676,6 +692,7 @@ where
                 _ => return Err(nothing()),
             };
             group_check(&session, &target.conv_id).await?;
+            self.inner.quarantine_actions(&session).await?;
             let q = load_actions(&session.store).await?;
             if ts.is_some_and(|t| q.get(t).is_some()) {
                 return Err(nothing());
@@ -694,6 +711,7 @@ where
                 due_ms: 0,
                 pending: None,
                 reached: false,
+                sync_owed: false,
             };
             let conv = entry.conv.clone();
             if !change_actions(&session, |q| q.push(entry)).await? {
@@ -862,7 +880,8 @@ where
 
 /// The ranges of `target`'s newest body that `keeps` carry into the edit's
 /// `text` (see [`Client::send_edit_keeping`]); `fresh` are the edit's new
-/// mentions (a kept mention may not land on one).
+/// mentions (a kept mention may not land on one). Refused ([`ERR_BAD_RANGE`])
+/// when a stored spoiler is not kept.
 fn kept_ranges(
     target: &Message,
     state: Option<&crate::model::StoredGroupState>,
@@ -936,6 +955,16 @@ fn kept_ranges(
         if !found {
             return Err(bad());
         }
+    }
+    // M7: the core backs the renderer's spoiler guard. Every spoiler of the
+    // newest version must be carried over by a keep (which checked that
+    // the text under it is the same): an edit can never drop one and so
+    // show what it hid (Desktop's rich editor moves spoilers; ours cannot).
+    let spoiler_dropped = target.ranges.iter().any(|r| {
+        matches!(r, BodyRange::Style { start, style: Style::Spoiler, .. } if !froms.contains(start))
+    });
+    if spoiler_dropped {
+        return Err(bad());
     }
     Ok(out)
 }
@@ -1045,7 +1074,16 @@ where
         only: Option<&str>,
         force: bool,
     ) -> Result<Option<u64>, CoreError> {
-        let q = load_actions(&s.store).await?;
+        let q = match load_actions(&s.store).await {
+            Err(CoreError::Decode(_)) => {
+                let gate = s.receiver.commit_gate().lock().await;
+                self.quarantine_actions(s).await?;
+                s.receiver.commit_held(&gate).await?;
+                drop(gate);
+                load_actions(&s.store).await?
+            }
+            r => r?,
+        };
         let mut convs: Vec<String> = vec![];
         for e in &q.entries {
             if only.is_none_or(|c| c == e.conv) && !convs.contains(&e.conv) {
@@ -1111,13 +1149,18 @@ where
                 Ok(ActionSent::Sent {
                     not_delivered,
                     delivered_any,
-                    ..
+                    sync,
                 }) => {
-                    if not_delivered.is_empty() {
+                    // A transcript that failed (and none since) keeps the
+                    // entry owed, as Desktop fails the job
+                    // (`wrapWithSyncMessageSend` L83-97): its retry sends
+                    // the transcript alone once every recipient has it.
+                    let owed = sync.map_or(e.sync_owed, |ok| !ok) && !receipt;
+                    if not_delivered.is_empty() && !owed {
                         self.done(s, &e).await?;
                     } else {
-                        self.reschedule(s, &e, Some(not_delivered), delivered_any)
-                            .await?;
+                        let pending = e.conv.starts_with("g:").then_some(not_delivered);
+                        self.reschedule(s, &e, pending, delivered_any, sync).await?;
                         return Ok(());
                     }
                 }
@@ -1126,7 +1169,7 @@ where
                     self.give_up(s, &e).await?
                 }
                 Err(f) => {
-                    self.reschedule(s, &e, f.not_delivered, f.delivered_any)
+                    self.reschedule(s, &e, f.not_delivered, f.delivered_any, f.sync)
                         .await?;
                     if receipt {
                         passed.insert(e.ts);
@@ -1164,6 +1207,53 @@ where
         Ok(())
     }
 
+    /// Move a damaged queue record aside (M3 ruling; caller holds the
+    /// commit gate and commits; takes the persist lock): its bytes, exactly
+    /// as stored, go to the first free of [`MAX_QUARANTINED`] quarantine
+    /// keys, never rewritten or dropped, and the record goes, so an empty
+    /// queue starts (the damaged entries were unsendable already); counted
+    /// ([`Client::actions_quarantined`]). Nothing happens to a readable or
+    /// absent record. With every slot taken the record stays and the error
+    /// with it (fails closed: actions are refused, `send failed`). The move
+    /// is two writes: one that fails after the copy ends the session
+    /// uncommitted.
+    pub(super) async fn quarantine_actions(&self, s: &Session<B>) -> Result<(), CoreError> {
+        let _p = s.receiver.persist_lock().lock().await;
+        if s.receiver.is_wiped() {
+            return Err(crate::receive::wiped_err());
+        }
+        match load_actions(&s.store).await {
+            Err(CoreError::Decode(_)) => {}
+            other => return other.map(|_| ()),
+        }
+        let Some(raw) = s
+            .store
+            .get_with(NS, K_ACTIONS, |b| Ok(zeroize::Zeroizing::new(b.to_vec())))
+            .await?
+        else {
+            return Ok(());
+        };
+        let mut slot = None;
+        for i in 0..MAX_QUARANTINED {
+            let k = quarantine_key(i);
+            if s.store.get_with(NS, &k, |_| Ok(())).await?.is_none() {
+                slot = Some(k);
+                break;
+            }
+        }
+        let Some(slot) = slot else {
+            return Err(CoreError::Decode(
+                "action queue record: damaged, no quarantine slot left".into(),
+            ));
+        };
+        s.store.put_encoded(NS, &slot, &raw).await?;
+        let moved = s.store.delete(NS, K_ACTIONS).await;
+        self.or_end_uncommitted(s, moved)?;
+        self.actions_quarantined
+            .set(self.actions_quarantined.get().saturating_add(1));
+        Ok(())
+    }
+
     /// The N1 rule for a change of several buffered writes: on an error
     /// part of it may be written with no way to take it back, so the
     /// session ends uncommitted ([`Inner::end_uncommitted`]). On the
@@ -1178,13 +1268,15 @@ where
     }
 
     /// `e` failed: one more attempt, due after the backoff; a group send
-    /// keeps only the members still owed (`not_delivered`).
+    /// keeps only the members still owed (`not_delivered`); `sync`: whether
+    /// its transcript went this time ([`ActionEntry::sync_owed`]).
     async fn reschedule(
         &self,
         s: &Session<B>,
         e: &ActionEntry,
         not_delivered: Option<Vec<Aci>>,
         delivered_any: bool,
+        sync: Option<bool>,
     ) -> Result<(), CoreError> {
         let now = self.clock.now_ms();
         let gate = s.receiver.commit_gate().lock().await;
@@ -1193,6 +1285,11 @@ where
                 x.attempts = x.attempts.saturating_add(1);
                 x.due_ms = now.saturating_add(backoff_ms(x.attempts.saturating_add(1)));
                 x.reached |= delivered_any;
+                if let Some(ok) = sync
+                    && !x.is_receipt()
+                {
+                    x.sync_owed = !ok;
+                }
                 if let Some(nd) = not_delivered {
                     x.pending = Some(
                         nd.iter()

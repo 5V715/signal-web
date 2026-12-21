@@ -366,6 +366,8 @@ pub(crate) struct FailKey {
     key: Rc<std::cell::RefCell<Option<Vec<u8>>>>,
     pub(crate) fail: Rc<Cell<bool>>,
     pub(crate) key_gets: Rc<Cell<usize>>,
+    /// The next `put` of this physical key fails (once).
+    pub(crate) fail_put: Rc<std::cell::RefCell<Option<Vec<u8>>>>,
 }
 
 impl FailKey {
@@ -376,6 +378,7 @@ impl FailKey {
             key: Rc::default(),
             fail: Rc::new(Cell::new(true)),
             key_gets: Rc::new(Cell::new(0)),
+            fail_put: Rc::default(),
         }
     }
 
@@ -396,6 +399,10 @@ impl KvBackend for FailKey {
         self.inner.get(k).await
     }
     async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
+        if self.fail_put.borrow().as_deref() == Some(k) {
+            self.fail_put.borrow_mut().take();
+            return Err(CoreError::Storage("injected failure".into()));
+        }
         if self.capture.replace(false) {
             *self.key.borrow_mut() = Some(k.to_vec());
         }

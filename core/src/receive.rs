@@ -266,7 +266,7 @@ async fn sent_flag<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     conv: &str,
 ) -> Result<Option<bool>, CoreError> {
-    match store.get_with(NS_SENTIN, conv, decode_setting).await {
+    match store.get_with(NS_SENTIN, conv, decode_sent_flag).await {
         Ok(v) => Ok(v),
         Err(CoreError::Decode(_)) => Ok(None),
         Err(e) => Err(e),
@@ -1343,19 +1343,22 @@ pub struct Receiver<B: KvBackend + Clone> {
 /// without the persist lock) can lose it.
 pub(crate) const K_READ_RECEIPTS: &str = "read-receipts";
 
+/// A `sentin` flag: a `V1`-tagged `bool`, strictly (errors name it).
+fn decode_sent_flag(bytes: &[u8]) -> Result<bool, CoreError> {
+    decode_flag("sent flag", bytes)
+}
+
 /// A `V1`-tagged `bool` (the read receipt setting), strictly.
 fn decode_setting(bytes: &[u8]) -> Result<bool, CoreError> {
+    decode_flag("read receipts", bytes)
+}
+
+/// A `V1`-tagged `bool` record named `what` in its errors, strictly.
+fn decode_flag(what: &str, bytes: &[u8]) -> Result<bool, CoreError> {
     match crate::model::record_layout(bytes) {
-        crate::model::Layout::Version(crate::model::V1) => {
-            crate::model::exact("read receipts", &bytes[1..])
-        }
-        crate::model::Layout::Version(tag) => {
-            Err(crate::model::unknown_version("read receipts", tag))
-        }
-        crate::model::Layout::M1 => Err(crate::model::record_err(
-            "read receipts",
-            "not a versioned record",
-        )),
+        crate::model::Layout::Version(crate::model::V1) => crate::model::exact(what, &bytes[1..]),
+        crate::model::Layout::Version(tag) => Err(crate::model::unknown_version(what, tag)),
+        crate::model::Layout::M1 => Err(crate::model::record_err(what, "not a versioned record")),
     }
 }
 
@@ -1948,19 +1951,24 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
         }
         // The retry went with the quote wiped: stored as it went out, the
-        // copy out of its index.
-        if wipe_quote
+        // copy out of its index. The message first: a write that fails
+        // after it leaves an index entry naming a wiped quote (harmless),
+        // never an unindexed copy that a later delete could not find.
+        let indexed = (wipe_quote
             && msg
                 .quote
                 .as_ref()
-                .is_some_and(|q| q.kind != crate::model::QuoteKind::Removed)
+                .is_some_and(|q| q.kind != crate::model::QuoteKind::Removed))
+        .then(|| msg.clone());
+        if indexed.is_some()
+            && let Some(q) = msg.quote.as_mut()
         {
-            drop_quote_index(&self.store, &msg).await?;
-            if let Some(q) = msg.quote.as_mut() {
-                quote::wipe_quote(q);
-            }
+            quote::wipe_quote(q);
         }
         put_message(&self.store, &msg).await?;
+        if let Some(old) = indexed {
+            drop_quote_index(&self.store, &old).await?;
+        }
         let event = Event::MessageUpdated {
             message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
         };
@@ -2027,15 +2035,18 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if message.delivered_some.is_none() {
             message.delivered_some = old.delivered_some;
         }
-        if wipes_quote(&old, &message) {
-            drop_quote_index(&self.store, &old).await?;
-        } else {
+        let wiped = wipes_quote(&old, &message);
+        if !wiped {
             message.quote = old.quote.clone();
         }
-        drop(old);
         expiry::track(&self.store, &message).await?;
         media::put_for_message(&self.store, &message).await?;
         put_message(&self.store, &message).await?;
+        // After the message (see `update_outgoing_group`).
+        if wiped {
+            drop_quote_index(&self.store, &old).await?;
+        }
+        drop(old);
         let event = Event::MessageUpdated {
             message: message_view(&self.store, Some(&self.our_aci_str()), &message).await?,
         };
@@ -2863,11 +2874,15 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Ok(vec![]);
         }
         // Read on our phone before it got here: stored read, its timer
-        // started at that read, owed no receipt.
-        if !message.outgoing
-            && let Some(read_at) =
-                self.take_held_read(&message.sender, message.ts, message.received_ts)
-        {
+        // started at that read, owed no receipt. The held read is dropped
+        // only once the message is written (below): a failed write keeps it
+        // for the redelivery.
+        let held = if message.outgoing {
+            None
+        } else {
+            self.held_read(&message.sender, message.ts, message.received_ts)
+        };
+        if let Some(read_at) = held {
             message.status = MessageStatus::Read;
             if let Some(at) = read_at {
                 expiry::start_timer(&mut message, at);
@@ -2910,6 +2925,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             quote::Settle::Unindexed => {}
         }
         put_message(&self.store, &message).await?;
+        if held.is_some() {
+            self.drop_held_read(&message.sender, message.ts);
+        }
         Ok(vec![
             // A message stored only now has nothing kept: keeping needs
             // the stored message, so `kept` is false for all attachments.
@@ -3097,16 +3115,25 @@ impl<B: KvBackend + Clone> Receiver<B> {
         held.push(h);
     }
 
-    /// The held read sync of `<author>.<ts>` (removed), after dropping the
-    /// ones older than 48 h at `now_ms`: the read time it carries.
-    fn take_held_read(&self, author: &str, ts: u64, now_ms: u64) -> Option<Option<u64>> {
+    /// The held read sync of `<author>.<ts>` (still held), after dropping
+    /// the ones older than 48 h at `now_ms`: the read time it carries.
+    fn held_read(&self, author: &str, ts: u64, now_ms: u64) -> Option<Option<u64>> {
         let mut held = self.held_reads.borrow_mut();
         if held.is_empty() {
             return None;
         }
         held.retain(|o| now_ms.saturating_sub(o.received_ms) <= HELD_READ_MS);
-        let i = held.iter().position(|o| o.author == author && o.ts == ts)?;
-        Some(held.remove(i).read_at)
+        held.iter()
+            .find(|o| o.author == author && o.ts == ts)
+            .map(|o| o.read_at)
+    }
+
+    /// Forget the held read sync of `<author>.<ts>` (its message is
+    /// stored).
+    fn drop_held_read(&self, author: &str, ts: u64) {
+        self.held_reads
+            .borrow_mut()
+            .retain(|o| o.author != author || o.ts != ts);
     }
 
     /// Held early read syncs (tests).

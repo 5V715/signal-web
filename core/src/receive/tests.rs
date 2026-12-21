@@ -10250,6 +10250,11 @@ fn early_read_sync_marks_the_message_read_when_it_arrives() {
         assert_eq!(m.status, MessageStatus::Read);
         // Its timer started at the read: the sync's server receipt time.
         assert_eq!(m.expires_at, Some(T0 + 1 + 5 + 60_000));
+        // And indexed for the sweep under that time, in the same write.
+        assert_eq!(
+            expiry_keys(&us).await,
+            vec![format!("{:020}.{}", T0 + 1 + 5 + 60_000, m.id)]
+        );
         let conv = us.conversation(&a.aci()).await.unwrap();
         assert_eq!(conv.unread, 0);
         // Already read: nothing to mark, no receipt.
@@ -10280,4 +10285,146 @@ fn early_read_sync_marks_the_message_read_when_it_arrives() {
         rx.clear_held_state();
         assert_eq!(rx.held_read_count(), 0);
     });
+}
+
+// ------------------------------------------------------- final fix wave
+
+/// Our outgoing message `ts` in `conv`, replying to `author`'s message at
+/// `T0 - 5` with a copied quote, stored and indexed in `quotedby`.
+async fn our_reply<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    me: &str,
+    conv: &str,
+    author: &str,
+    ts: u64,
+    status: MessageStatus,
+) -> Message {
+    let m = Message {
+        id: format!("{me}.{ts}"),
+        conv_id: conv.to_owned(),
+        sender: me.to_owned(),
+        ts,
+        body: "reply".into(),
+        outgoing: true,
+        status,
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![],
+        not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        quote: Some(quote_of(author, T0 - 5, "the secret")),
+        ranges: vec![],
+        reactions: vec![],
+        deleted: false,
+        delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
+    };
+    put_message(store, &m).await.unwrap();
+    quote::note_quoted_by(store, &m).await.unwrap();
+    m
+}
+
+async fn quoted_by_in<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    author: &str,
+    ts: u64,
+) -> Vec<String> {
+    quote::read_quoted_by(store, &format!("{author}.{ts}"))
+        .await
+        .unwrap()
+        .ids
+}
+
+#[test]
+fn a_failed_quote_wipe_write_keeps_the_quote_index() {
+    // M2: the message (its quote wiped) is written before its index entry
+    // goes; a failed message write leaves the entry, so a later delete of
+    // the original still finds the copy and wipes it.
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        let me = us.aci_str();
+        let author = random_aci().service_id_string();
+        let gid = format!("g:{}", "ab".repeat(32));
+        let m = our_reply(&store, &me, &gid, &author, T0, MessageStatus::Failed).await;
+        assert_eq!(
+            quoted_by_in(&store, &author, T0 - 5).await,
+            vec![m.id.clone()]
+        );
+        *fk.fail_put.borrow_mut() = Some(store.physical_key_for_test(&msg_ns(&gid), &m.id));
+        let r = rx
+            .update_outgoing_group(&gid, &m.id, vec![], true, true)
+            .await;
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(
+            quoted_by_in(&store, &author, T0 - 5).await,
+            vec![m.id.clone()],
+            "index entry kept"
+        );
+
+        // A resend that wipes the quote: the same order.
+        let bob = random_aci().service_id_string();
+        let old = our_reply(&store, &me, &bob, &author, T0 + 1, MessageStatus::Failed).await;
+        let mut new = old.clone();
+        new.status = MessageStatus::Sent;
+        quote::wipe_quote(new.quote.as_mut().unwrap());
+        new.quote.as_mut().unwrap().kind = crate::model::QuoteKind::Removed;
+        *fk.fail_put.borrow_mut() = Some(store.physical_key_for_test(&msg_ns(&bob), &old.id));
+        let r = rx.replace_outgoing(new).await;
+        assert!(r.is_err(), "{r:?}");
+        assert!(
+            quoted_by_in(&store, &author, T0 - 5)
+                .await
+                .contains(&old.id),
+            "index entry kept"
+        );
+    });
+}
+
+#[test]
+fn a_held_read_stays_held_when_its_message_write_fails() {
+    // M6: the held read sync is taken only once the message is stored.
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let read = sync(sp::SyncMessage {
+            read: vec![sp::sync_message::Read {
+                sender_aci: Some(a.aci()),
+                timestamp: Some(T0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        rx.handle(&send(&ph, &us, &read, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_read_count(), 1);
+        let id = format!("{}.{T0}", a.aci());
+        *fk.fail_put.borrow_mut() = Some(store.physical_key_for_test(&msg_ns(&a.aci()), &id));
+        let r = rx
+            .handle(&send(&a, &us, &text("early", T0), T0).await, T0 + 2)
+            .await;
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(rx.held_read_count(), 1, "still held for the redelivery");
+    });
+}
+
+#[test]
+fn a_damaged_sent_flag_is_labelled_as_such() {
+    // Triage: the `sentin` record's decode error names that record, not
+    // the read receipt setting.
+    let e = decode_sent_flag(&[9, 1]).unwrap_err();
+    assert!(e.to_string().contains("sent flag"), "{e}");
+    assert!(!e.to_string().contains("read receipts"), "{e}");
+    let e = decode_setting(&[9, 1]).unwrap_err();
+    assert!(e.to_string().contains("read receipts"), "{e}");
 }
