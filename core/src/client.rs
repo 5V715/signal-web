@@ -2514,11 +2514,8 @@ where
         limit: usize,
     ) -> Result<String, CoreError> {
         let store = self.store()?;
-        let mut msgs: Vec<Message> = list_messages(&store, conv_id)
-            .await?
-            .into_iter()
-            .filter(|m| m.ts < before_ts)
-            .collect();
+        let all: Vec<Message> = list_messages(&store, conv_id).await?;
+        let mut msgs: Vec<&Message> = all.iter().filter(|m| m.ts < before_ts).collect();
         msgs.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
         msgs.truncate(limit);
         msgs.reverse();
@@ -2529,10 +2526,15 @@ where
             HashSet::new()
         };
         let mut views: Vec<MessageView> = Vec::with_capacity(msgs.len());
-        // One cache for the page: one contact read per distinct member.
+        // One cache for the page: the quotes of an original in this
+        // conversation are answered from the listing above (no read per
+        // reply); the names, and the chain of each private reply, are
+        // prefetched together before the views are built.
         let own = self.inner.own_aci();
-        let mut names = crate::receive::MemberNames::for_account(own.as_deref());
-        for m in &msgs {
+        let mut names = crate::receive::MemberNames::for_account(own.as_deref())
+            .with_conversation(conv_id, &all);
+        crate::receive::prefetch_page(&store, &msgs).await;
+        for m in msgs {
             let v = kept::view_with(m, &kept);
             views.push(crate::receive::with_member_names(&store, m, v, &mut names).await);
         }

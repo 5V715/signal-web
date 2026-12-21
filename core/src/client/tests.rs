@@ -9786,3 +9786,117 @@ fn old_vault_groups_are_indexed_at_unlock_and_private_replies_resolve() {
     assert_eq!(q["state"], "normal");
     assert!(q.get("groupMissing").is_none());
 }
+
+/// Finding 2 (final wave): a page of 50 replies in one conversation
+/// resolves its quotes from the conversation's own listing (no read per
+/// reply) and its names in at most one prefetch round, on a vault-like
+/// backend whose cache starts cold.
+#[test]
+fn a_page_of_replies_resolves_quotes_without_a_read_per_reply() {
+    use crate::backup::import::tests::Staged;
+    let (mut pool, e) = env();
+    let backend = Staged::default();
+    let client = pool
+        .run_until(Client::create_with_params(
+            backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+            TEST_PARAMS,
+        ))
+        .unwrap();
+    let peer = random_aci().service_id_string();
+    let other = random_aci().service_id_string();
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        for who in [&peer, &other] {
+            let mut c = crate::model::ContactNames::default();
+            c.profile_given = Some(format!("N{}", &who[..4]));
+            crate::receive::put_contact(&store, who, &c).await.unwrap();
+        }
+        let base = |id: String, sender: &str, ts: u64| Message {
+            id,
+            conv_id: peer.clone(),
+            sender: sender.to_owned(),
+            ts,
+            body: format!("m{ts}"),
+            outgoing: false,
+            status: crate::model::MessageStatus::Read,
+            received_ts: ts,
+            attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
+            not_delivered: vec![],
+            not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            quote: None,
+            ranges: vec![],
+            deleted: false,
+        };
+        for n in 0..50u64 {
+            // The original (every fifth one deleted, one edited and quoted
+            // by its edit's timestamp) and its reply.
+            let ts = T0 + 2 * n;
+            let mut orig = base(format!("{peer}.{ts}"), &peer, ts);
+            if n == 7 {
+                orig.revisions = vec![crate::model::Revision {
+                    ts,
+                    body: "old".into(),
+                    attachments: vec![],
+                }];
+                orig.edited_at = Some(ts + 1_000_000);
+                crate::receive::put_edit_index(&store, &orig).await.unwrap();
+            }
+            if n % 5 == 0 {
+                orig.body.clear();
+                orig.deleted = true;
+            }
+            store.put("msgidx", &orig.id, &peer).await.unwrap();
+            crate::receive::put_message(&store, &orig).await.unwrap();
+            let rts = ts + 1;
+            let mut reply = base(format!("{other}.{rts}"), &other, rts);
+            reply.quote = Some(crate::model::Quote {
+                target_ts: if n == 7 { ts + 1_000_000 } else { ts },
+                author: peer.clone(),
+                text: format!("m{ts}"),
+                ranges: vec![],
+                attachments: vec![],
+                kind: crate::model::QuoteKind::Normal,
+                group_id: None,
+                referenced_not_found: false,
+            });
+            store.put("msgidx", &reply.id, &peer).await.unwrap();
+            crate::receive::put_message(&store, &reply).await.unwrap();
+        }
+        store.flush().await.unwrap();
+    });
+    // A cold cache: every key the page reads one by one is a round trip.
+    *backend.cache.borrow_mut() = Some(Default::default());
+    let views: Value = serde_json::from_str(
+        &pool
+            .run_until(client.messages(&peer, u64::MAX, 100))
+            .unwrap(),
+    )
+    .unwrap();
+    let views = views.as_array().unwrap();
+    assert_eq!(views.len(), 100);
+    let replies: Vec<&Value> = views.iter().filter(|v| v.get("quote").is_some()).collect();
+    assert_eq!(replies.len(), 50);
+    for (n, r) in replies.iter().enumerate() {
+        let q = &r["quote"];
+        let want = if n % 5 == 0 { "deleted" } else { "normal" };
+        assert_eq!(q["state"], want, "reply {n}: {q}");
+        assert_eq!(q["targetId"].is_string(), n % 5 != 0, "reply {n}");
+    }
+    assert_eq!(
+        backend.rpcs.get(),
+        0,
+        "no sequential per-reply (or per-name) read"
+    );
+    assert!(
+        backend.prefetch_rounds.get() <= 1,
+        "at most one prefetch round"
+    );
+}

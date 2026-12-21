@@ -502,6 +502,19 @@ pub(crate) struct MemberNames {
     /// conversation id and display name, so one page reads each distinct
     /// group once.
     groups: HashMap<[u8; 32], Option<(String, String)>>,
+    /// The whole conversation of the page, when the caller listed it
+    /// ([`Self::with_conversation`]): quotes of an original in that
+    /// conversation are answered from it, with no read.
+    conv: Option<ConvIndex>,
+}
+
+/// What [`quote_target`] needs to know of every stored message of one
+/// conversation: by id, whether it is deleted; by `editidx` key (an
+/// edit's `<author>.<ts>`), the id of the message it names.
+struct ConvIndex {
+    conv_id: String,
+    deleted: HashMap<String, bool>,
+    edits: HashMap<String, String>,
 }
 
 impl MemberNames {
@@ -514,7 +527,28 @@ impl MemberNames {
                 .map(|a| a.service_id_string()),
             cache: HashMap::new(),
             groups: HashMap::new(),
+            conv: None,
         }
+    }
+
+    /// Answer the quotes of an original in conversation `conv_id` from
+    /// `all`, every message stored there (the caller's listing), instead of
+    /// one or more reads per reply.
+    pub(crate) fn with_conversation(mut self, conv_id: &str, all: &[Message]) -> Self {
+        let mut deleted = HashMap::with_capacity(all.len());
+        let mut edits = HashMap::new();
+        for m in all.iter().filter(|m| m.conv_id == conv_id) {
+            deleted.insert(m.id.clone(), m.deleted);
+            for k in edit_index_keys(m) {
+                edits.entry(k).or_insert_with(|| m.id.clone());
+            }
+        }
+        self.conv = Some(ConvIndex {
+            conv_id: conv_id.to_owned(),
+            deleted,
+            edits,
+        });
+        self
     }
 
     /// The stored group whose zkgroup identifier is `gid` (a private reply's
@@ -691,7 +725,10 @@ fn name_in(resolved: &HashMap<String, String>, aci: &str) -> String {
 /// jump target (the jump never leaves this chat), and a group that is not
 /// stored is `group_missing`. The lookup is by `"{author}.{target_ts}"` in
 /// `msgidx`, else in `editidx` (a quote may name an edit's timestamp,
-/// signal-facts 4.3). A read error counts as not found: a view never fails.
+/// signal-facts 4.3); when `names` carries the listing of that
+/// conversation ([`MemberNames::with_conversation`], a page) it is answered
+/// from there without a read. A read error counts as not found: a view
+/// never fails.
 async fn quote_target<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
@@ -727,25 +764,38 @@ async fn quote_target<B: KvBackend + Clone>(
         return found(NotFound, None);
     };
     let key = format!("{}.{}", author.service_id_string(), q.target_ts);
-    let id = if store
-        .get::<String>(NS_MSGIDX, &key)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        key
-    } else {
-        match store.get::<String>(NS_EDITIDX, &key).await.ok().flatten() {
-            Some(owner) => owner,
-            None => return found(NotFound, None),
+    // The page's own conversation: answered from its listing, no read. An
+    // original that is not in it is not found, wherever else it is stored.
+    if let Some(local) = names.conv.as_ref().filter(|c| c.conv_id == conv) {
+        let id = if local.deleted.contains_key(&key) {
+            Some(key)
+        } else {
+            local.edits.get(&key).cloned()
+        };
+        return match id {
+            Some(id) if id != m.id => match local.deleted.get(&id) {
+                Some(true) => found(Deleted, None),
+                Some(false) => found(Normal, Some(id)),
+                None => found(NotFound, None),
+            },
+            _ => found(NotFound, None),
+        };
+    }
+    // Elsewhere (a private reply's group): by `msgidx`, else `editidx`
+    // and the owner's `msgidx` (prefetched for a page, [`prefetch_page`]).
+    let (id, in_conv) = match store.get::<String>(NS_MSGIDX, &key).await.ok().flatten() {
+        Some(c) => (key, c),
+        None => {
+            let Some(owner) = store.get::<String>(NS_EDITIDX, &key).await.ok().flatten() else {
+                return found(NotFound, None);
+            };
+            match store.get::<String>(NS_MSGIDX, &owner).await.ok().flatten() {
+                Some(c) => (owner, c),
+                None => return found(NotFound, None),
+            }
         }
     };
-    if id == m.id {
-        return found(NotFound, None);
-    }
-    let in_conv = store.get::<String>(NS_MSGIDX, &id).await.ok().flatten();
-    if in_conv.as_deref() != Some(conv.as_str()) {
+    if id == m.id || in_conv != conv {
         return found(NotFound, None);
     }
     match get_message(store, &conv, &id).await {
@@ -753,6 +803,101 @@ async fn quote_target<B: KvBackend + Clone>(
         Ok(Some(_)) => found(Normal, Some(id)),
         _ => found(NotFound, None),
     }
+}
+
+/// The contact records whose names the views of `page` show (senders of a
+/// group, not-delivered members, mentions, quote authors), and for each
+/// private reply the group index entry, the group record and the chain to
+/// the original ([`quote_target`]), loaded into the backend's cache in a
+/// few prefetch rounds for the whole page (one when there is no private
+/// reply), so building the views reads nothing one by one. Best effort: a
+/// failed prefetch only makes those reads ask the vault.
+pub(crate) async fn prefetch_page<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    page: &[&Message],
+) {
+    let canonical = |s: &str| Aci::parse_from_service_id_string(s).map(|a| a.service_id_string());
+    let mut contacts: std::collections::BTreeSet<String> = Default::default();
+    let mut groups: std::collections::BTreeSet<String> = Default::default();
+    let mut originals: std::collections::BTreeSet<String> = Default::default();
+    for m in page {
+        for a in m
+            .not_delivered
+            .iter()
+            .take(crate::model::MAX_NOT_DELIVERED_NAMES)
+        {
+            contacts.insert(a.service_id_string());
+        }
+        if !m.outgoing && m.conv_id.starts_with("g:") {
+            contacts.insert(m.sender.clone());
+        }
+        if m.deleted {
+            continue;
+        }
+        let quote_ranges = m.quote.iter().flat_map(|q| q.ranges.iter());
+        for r in m.ranges.iter().chain(quote_ranges) {
+            if let crate::model::BodyRange::Mention { aci, .. } = r {
+                contacts.extend(canonical(aci));
+            }
+        }
+        if let Some(q) = &m.quote {
+            contacts.extend(canonical(&q.author));
+            if let (Some(gid), false, Some(a)) = (
+                &q.group_id,
+                m.conv_id.starts_with("g:"),
+                canonical(&q.author),
+            ) {
+                groups.insert(hex(gid));
+                originals.insert(format!("{a}.{}", q.target_ts));
+            }
+        }
+    }
+    let mut keys: Vec<(&str, &str)> = contacts.iter().map(|c| (NS_CONTACT, c.as_str())).collect();
+    keys.extend(groups.iter().map(|g| (NS_GROUPIDX, g.as_str())));
+    for o in &originals {
+        keys.push((NS_MSGIDX, o.as_str()));
+        keys.push((NS_EDITIDX, o.as_str()));
+    }
+    if keys.is_empty() || store.prefetch(&keys).await.is_err() || groups.is_empty() {
+        return;
+    }
+    // Private replies: the next links of the chain, from the cache.
+    let mut group_convs = vec![];
+    for g in &groups {
+        if let Ok(Some(c)) = store.get::<String>(NS_GROUPIDX, g).await {
+            group_convs.push(c);
+        }
+    }
+    let mut records: Vec<(String, String)> = vec![];
+    let mut owners = vec![];
+    for o in &originals {
+        match store.get::<String>(NS_MSGIDX, o).await {
+            Ok(Some(c)) => records.push((msg_ns(&c), o.clone())),
+            Ok(None) => {
+                if let Ok(Some(owner)) = store.get::<String>(NS_EDITIDX, o).await {
+                    owners.push(owner);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let mut keys: Vec<(&str, &str)> = group_convs.iter().map(|c| (NS_GROUP, c.as_str())).collect();
+    keys.extend(records.iter().map(|(ns, id)| (ns.as_str(), id.as_str())));
+    keys.extend(owners.iter().map(|o| (NS_MSGIDX, o.as_str())));
+    if keys.is_empty() || store.prefetch(&keys).await.is_err() || owners.is_empty() {
+        return;
+    }
+    let mut records: Vec<(String, String)> = vec![];
+    for o in &owners {
+        if let Ok(Some(c)) = store.get::<String>(NS_MSGIDX, o).await {
+            records.push((msg_ns(&c), o.clone()));
+        }
+    }
+    let keys: Vec<(&str, &str)> = records
+        .iter()
+        .map(|(ns, id)| (ns.as_str(), id.as_str()))
+        .collect();
+    let _ = store.prefetch(&keys).await;
 }
 
 /// The quote box of `m`: the author's ("You" for us) and the mentioned

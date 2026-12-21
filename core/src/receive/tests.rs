@@ -4710,6 +4710,28 @@ async fn store_with_index<B: crate::store::KvBackend + Clone>(
 
 #[test]
 fn quote_view_target_only_when_stored_in_same_conversation() {
+    // By reads, and from a page's listing of the conversation (finding 2):
+    // the same answers.
+    quote_view_target_case(false);
+    quote_view_target_case(true);
+}
+
+/// `MemberNames` for one view of conversation `conv`: plain (reads), or
+/// with the listing of the conversation as a page has it.
+async fn page_names<B: crate::store::KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv: &str,
+    listed: bool,
+) -> MemberNames {
+    let names = MemberNames::default();
+    if !listed {
+        return names;
+    }
+    let all = crate::receive::list_messages(store, conv).await.unwrap();
+    names.with_conversation(conv, &all)
+}
+
+fn quote_view_target_case(listed: bool) {
     use crate::model::QuoteState;
     block_on(async {
         let store = new_store(MemoryBackend::new()).await;
@@ -4728,24 +4750,29 @@ fn quote_view_target_only_when_stored_in_same_conversation() {
 
         // Not stored: not found, nothing to jump to.
         let m = view_of(50);
-        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        let v = named_view(&store, &m, &mut page_names(&store, conv, listed).await).await;
         assert_eq!(state_of(v), (QuoteState::NotFound, None));
 
         // Stored in this conversation: found, with its id.
         let original = sender_test_message(conv, &author, 50, false);
         store_with_index(&store, &original).await;
-        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        let v = named_view(&store, &m, &mut page_names(&store, conv, listed).await).await;
         assert_eq!(state_of(v), (QuoteState::Normal, Some(original.id.clone())));
 
         // A different author with the same timestamp is another message.
         let other = view_of(51);
-        let v = named_view(&store, &other, &mut MemberNames::default()).await;
+        let v = named_view(&store, &other, &mut page_names(&store, conv, listed).await).await;
         assert_eq!(state_of(v), (QuoteState::NotFound, None));
 
         // Stored, but in another conversation: not found.
         let elsewhere = sender_test_message("g:ff", &author, 60, false);
         store_with_index(&store, &elsewhere).await;
-        let v = named_view(&store, &view_of(60), &mut MemberNames::default()).await;
+        let v = named_view(
+            &store,
+            &view_of(60),
+            &mut page_names(&store, conv, listed).await,
+        )
+        .await;
         assert_eq!(state_of(v), (QuoteState::NotFound, None));
 
         // Deleted for everyone: the deleted state, no target.
@@ -4753,7 +4780,12 @@ fn quote_view_target_only_when_stored_in_same_conversation() {
         gone.body.clear();
         gone.deleted = true;
         store_with_index(&store, &gone).await;
-        let v = named_view(&store, &view_of(70), &mut MemberNames::default()).await;
+        let v = named_view(
+            &store,
+            &view_of(70),
+            &mut page_names(&store, conv, listed).await,
+        )
+        .await;
         assert_eq!(state_of(v), (QuoteState::Deleted, None));
 
         // An edit's timestamp finds the edited message (`editidx`).
@@ -4769,9 +4801,19 @@ fn quote_view_target_only_when_stored_in_same_conversation() {
             .put(NS_EDITIDX, &format!("{author}.85"), &edited.id)
             .await
             .unwrap();
-        let v = named_view(&store, &view_of(85), &mut MemberNames::default()).await;
+        let v = named_view(
+            &store,
+            &view_of(85),
+            &mut page_names(&store, conv, listed).await,
+        )
+        .await;
         assert_eq!(state_of(v), (QuoteState::Normal, Some(edited.id.clone())));
-        let v = named_view(&store, &view_of(80), &mut MemberNames::default()).await;
+        let v = named_view(
+            &store,
+            &view_of(80),
+            &mut page_names(&store, conv, listed).await,
+        )
+        .await;
         assert_eq!(state_of(v), (QuoteState::Normal, Some(edited.id.clone())));
 
         // An `editidx` entry that points into another conversation: not found.
@@ -4779,21 +4821,26 @@ fn quote_view_target_only_when_stored_in_same_conversation() {
             .put(NS_EDITIDX, &format!("{author}.61"), &elsewhere.id)
             .await
             .unwrap();
-        let v = named_view(&store, &view_of(61), &mut MemberNames::default()).await;
+        let v = named_view(
+            &store,
+            &view_of(61),
+            &mut page_names(&store, conv, listed).await,
+        )
+        .await;
         assert_eq!(state_of(v), (QuoteState::NotFound, None));
 
         // A quote of the message itself has no target.
         let mut me_q = sender_test_message(conv, &author, 90, false);
         me_q.quote = Some(quote_of(&author, 90, "self"));
         store_with_index(&store, &me_q).await;
-        let v = named_view(&store, &me_q, &mut MemberNames::default()).await;
+        let v = named_view(&store, &me_q, &mut page_names(&store, conv, listed).await).await;
         assert_eq!(state_of(v), (QuoteState::NotFound, None));
 
         // A tombstone has no quote view at all.
         let mut t = view_of(50);
         t.deleted = true;
         t.body.clear();
-        let v = named_view(&store, &t, &mut MemberNames::default()).await;
+        let v = named_view(&store, &t, &mut page_names(&store, conv, listed).await).await;
         assert!(v.quote.is_none() && v.ranges.is_empty());
     });
 }
