@@ -43,6 +43,7 @@
 //! same as on lock or reload.
 
 use super::edit::{NS_EDITIDX, drop_edit_index};
+use super::quote::drop_quote_index;
 use super::*;
 use crate::backup::import::{Settled, StoredRef};
 
@@ -185,6 +186,8 @@ pub(crate) async fn wipe_to_tombstone<B: KvBackend + Clone>(
 ) -> Result<(), CoreError> {
     // The edit index first, while the edit timestamps are still known.
     drop_edit_index(store, msg).await?;
+    // The quote's index entry, while the quote is still known.
+    drop_quote_index(store, msg).await?;
     expiry::wipe_kept(store, msg, chunk, evict).await?;
     media::delete_for_message(store, msg).await?;
     msg.body.zeroize();

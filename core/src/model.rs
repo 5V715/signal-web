@@ -240,7 +240,7 @@ pub const MAX_QUOTE_TEXT: usize = 2048;
 pub const MAX_QUOTED_ATTACHMENTS: usize = 1;
 
 /// Bound on a quoted attachment's content type and file name (bytes each).
-const MAX_QUOTED_STRING: usize = 256;
+pub(crate) const MAX_QUOTED_STRING: usize = 256;
 
 /// Bound on an ACI string in a quote or a mention (an ACI string is 36
 /// bytes; the format is checked when a view is built).
@@ -279,7 +279,7 @@ pub enum BodyRange {
 }
 
 impl BodyRange {
-    fn kind_index(&self) -> usize {
+    pub(crate) fn kind_index(&self) -> usize {
         match self {
             Self::Mention { .. } => 0,
             Self::Style { style, .. } => 1 + *style as usize,
@@ -381,7 +381,7 @@ impl fmt::Debug for Quote {
 
 /// Ranges within their bounds: at most [`MAX_RANGES`] of each kind, ACI
 /// strings of at most [`MAX_ACI_STRING`] bytes.
-fn ranges_in_bounds(ranges: &[BodyRange]) -> bool {
+pub(crate) fn ranges_in_bounds(ranges: &[BodyRange]) -> bool {
     let mut counts = [0usize; 6];
     ranges.iter().all(|r| {
         counts[r.kind_index()] += 1;
@@ -395,7 +395,7 @@ fn ranges_in_bounds(ranges: &[BodyRange]) -> bool {
 
 /// A quote within its bounds (text, ranges, attachments and their strings,
 /// a non-empty author of at most [`MAX_ACI_STRING`] bytes).
-fn quote_in_bounds(q: &Quote) -> bool {
+pub(crate) fn quote_in_bounds(q: &Quote) -> bool {
     !q.author.is_empty()
         && q.author.len() <= MAX_ACI_STRING
         && q.text.len() <= MAX_QUOTE_TEXT

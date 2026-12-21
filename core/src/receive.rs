@@ -75,6 +75,11 @@
 //!   namespaces.
 //! - `msgidx`: message id -> conversation id (receipts and read syncs only
 //!   name the author and timestamp).
+//! - `quoteidx`: `<author>.<target ts>` of an original that is **not stored**
+//!   -> ids of the replies whose quote of it is flagged not found (at most
+//!   `MAX_QUOTE_REPLIES`). Read when an original (or an edit of one) is
+//!   stored, which re-copies its content into those replies; removed with
+//!   the reply. See the `quote` module docs.
 //! - `media`: the media index, one entry per stored attachment, written
 //!   with its message ([`crate::media`]).
 //! - `expiry`: disappearing-message timers ([`crate::expiry`]). Incoming
@@ -953,6 +958,9 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// Whether the `groupidx` backfill ran this session
     /// ([`Self::ensure_group_index`]).
     group_index_ready: Cell<bool>,
+    /// Whether a receive buffered the `groupidx` backfill this session (a
+    /// private reply needs it before [`Self::ensure_group_index`] can run).
+    group_index_scanned: Cell<bool>,
     device: DeviceId,
     trust_roots: Vec<PublicKey>,
     aci_lock: Mutex<()>,
@@ -1035,6 +1043,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             pni,
             our_aci: aci,
             group_index_ready: Cell::new(false),
+            group_index_scanned: Cell::new(false),
             device,
             trust_roots: production_trust_roots()?,
             aci_lock: Mutex::new(()),
@@ -1929,8 +1938,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
-            quote: None,
-            ranges: vec![],
+            quote: quote::parse_quote(&dm),
+            ranges: quote::body_ranges(&dm),
             deleted: false,
         };
         let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
@@ -1946,6 +1955,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 d.received_ms,
             )
             .await?;
+            // Replies that were waiting for this message (after a held
+            // delete: a message deleted meanwhile is copied from no more).
+            events.extend(self.settle_replies(&held_for.0, held_for.2).await?);
         }
         Ok(events)
     }
@@ -2102,8 +2114,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
-            quote: None,
-            ranges: vec![],
+            quote: quote::parse_quote(dm),
+            ranges: quote::body_ranges(dm),
             deleted: false,
         };
         let version = dm.expire_timer_version.unwrap_or(0);
@@ -2118,6 +2130,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 d.received_ms,
             )
             .await?;
+            // Replies that were waiting for this message (after a held
+            // delete: a message deleted meanwhile is copied from no more).
+            events.extend(self.settle_replies(&held_for.0, held_for.2).await?);
         }
         Ok(events)
     }
@@ -2140,7 +2155,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     async fn store_message(
         &self,
         target: &Target,
-        message: Message,
+        mut message: Message,
         timer_version: u32,
     ) -> Result<Vec<Event>, CoreError> {
         if get_message(&self.store, &target.id, &message.id)
@@ -2149,6 +2164,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         {
             return Ok(vec![]);
         }
+        // The quote is matched with its original now (and dropped by the
+        // private-reply rules), in this write.
+        let index_quote = self.settle_quote(&mut message).await?;
         let (mut conv, names) = self.conversation_for(target).await?;
         let timer_s = message
             .expires_in_ms
@@ -2177,6 +2195,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         expiry::track(&self.store, &message).await?;
         // The media index entries, in the same commit as the message.
         media::put_for_message(&self.store, &message).await?;
+        if index_quote {
+            put_quote_index(&self.store, &message).await?;
+        }
         put_message(&self.store, &message).await?;
         Ok(vec![
             // A message stored only now has nothing kept: keeping needs
@@ -2620,12 +2641,16 @@ async fn decrypt_prekey<B: KvBackend + Clone>(
 
 mod delete;
 mod edit;
+mod quote;
 #[cfg(test)]
 pub(crate) use delete::{DeletedMedia, tombstone_targets};
 pub(crate) use delete::{Located, locate_target};
 pub(crate) use edit::{
     MAX_EDIT_INDEX, NS_EDITIDX, drop_edit_index, edit_index_keys, put_edit_index,
 };
+#[cfg(test)]
+pub(crate) use quote::MAX_QUOTE_REPLIES;
+pub(crate) use quote::{drop_quote_index, put_quote_index};
 
 #[cfg(test)]
 mod tests;

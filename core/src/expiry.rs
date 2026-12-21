@@ -404,6 +404,7 @@ pub(crate) async fn remove<B: KvBackend + Clone>(
     wipe_kept(store, m, chunk, &mut out.chunks).await?;
     media::delete_for_message(store, m).await?;
     crate::receive::drop_edit_index(store, m).await?;
+    crate::receive::drop_quote_index(store, m).await?;
     store.delete(NS_MSGIDX, &m.id).await?;
     store.delete(&msg_ns(&m.conv_id), &m.id).await
 }

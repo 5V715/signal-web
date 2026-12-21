@@ -1264,6 +1264,32 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   edit has no quote the quote is dropped (L196-198). signal-web: same; the edit's own quote
   is never stored.
 
+**Receive decisions (Task 2, signal-web).**
+- **Target timestamp.** A quote with no `id` or `id` 0 is dropped (body kept). Desktop's
+  `copyFromQuotedMessage` `strictAssert`s a non-zero id (`copyQuote.preload.ts` L53), which
+  fails the whole message: DIFFERS, same reasoning as the missing author.
+- **Author field.** `authorAciBinary` wins when non-empty (an invalid one is **not** retried
+  with the string), else `authorAci` (`fromAciUuidBytesOrString`,
+  `util/ServiceId.node.ts` L93-105); a PNI string is not an ACI. Stored canonical.
+- **Strings.** A missing or invalid attachment content type is `application/octet-stream`
+  (`getContentTypeOrOctetStream`, `util/getContentTypeOrOctetStream.std.ts` L14-45; the
+  regexp is implemented as is); an empty file name is absent; a file name over 256 bytes is
+  **cut** at a character boundary (a label, not an identity). The sender's thumbnail is
+  never stored.
+- **Edits.** "The edit carries a quote" is the *presence* of the proto (`processQuote`
+  returns an object for any `Quote`, even an unusable one), not whether it would be
+  stored. The edit's own quote is never stored; a quote kept by an edit keeps its
+  `referenced_not_found` flag and index entry.
+- **Gift badge.** When the original is found, `kind` becomes `Normal`: our messages are never
+  gift badges (Desktop: `quote.isGiftBadge = isGiftBadge(original)`, L127-142).
+- **Late original, bounded.** Desktop re-checks at render time; the core has no render step,
+  so the vault index `quoteidx/<author>.<target ts>` -> reply ids (at most 32 per original,
+  only for an original that is **absent**) is read when a message is stored or an edit
+  gives a message a new timestamp (one read), and the replies are re-copied in that write.
+  Replies beyond 32 stay flagged and are never re-copied (the view does not read the flag).
+  The entry goes with its reply (expiry, delete for everyone, an edit that drops the quote)
+  and is deleted once the original is stored. The history import is Task 3.
+
 ### 4.3 Finding the original (`messages/quotes.dom.ts` `isQuoteAMatch`, L17-103)
 
 - **CONFIRMED.** A candidate matches only if: the quoting message is `incoming` or
