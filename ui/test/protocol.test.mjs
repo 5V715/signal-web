@@ -65,6 +65,9 @@ test("worker_events_validate", () => {
   assert.deepEqual(parseWorkerEvent({ t: "conversations", items: [conv] }), { t: "conversations", items: [conv] });
   assert.deepEqual(parseWorkerEvent({ t: "messages", convId: "aci:1", items: [msg], append: true }),
     { t: "messages", convId: "aci:1", items: [msg], append: true });
+  // An update of a stored message (never an addition) keeps its flag, and only `true` is one.
+  assert.deepEqual(parseWorkerEvent({ t: "messages", convId: "aci:1", items: [msg], append: true, update: true }),
+    { t: "messages", convId: "aci:1", items: [msg], append: true, update: true });
   const qr = { t: "qr", size: 21, modules: Array.from({ length: 21 }, () => Array(21).fill(false)) };
   assert.deepEqual(parseWorkerEvent(qr), qr);
   assert.deepEqual(parseWorkerEvent({ t: "unlinked" }), { t: "unlinked" });
@@ -85,6 +88,7 @@ test("worker_events_validate", () => {
     { t: "messages", convId: "aci:1", items: [{ ...msg, status: "x" }], append: true },
     { t: "messages", convId: "aci:1", items: [msg] },
     { t: "messages", convId: "aci:1", items: [{ ...msg, convId: "other" }], append: true },
+    ...[false, 1, 0, "true", null, {}, []].map((update) => ({ t: "messages", convId: "aci:1", items: [msg], append: true, update })),
     { t: "qr", size: 21, modules: [[true]] },
     { t: "qr", size: 21, modules: Array.from({ length: 21 }, () => Array(21).fill(1)) },
     { t: "qr", size: 400, modules: [] },
@@ -1219,5 +1223,27 @@ test("sender_name_only_on_incoming_group_messages_of_1_to_512_code_units", () =>
   ]) {
     assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
     assert.equal(parseViewUpdate(bad), null, JSON.stringify(bad));
+  }
+});
+
+test("edited_and_deleted_are_optional_and_only_true", () => {
+  const edited = { ...out, edited: true };
+  assert.deepEqual(parseWorkerEvent(gmsgs([edited])), gmsgs([edited]));
+  assert.deepEqual(parseViewUpdate(gmsgs([edited])), gmsgs([edited]));
+  const del = { ...out, body: "", deleted: true };
+  assert.deepEqual(parseWorkerEvent(gmsgs([del])), gmsgs([del]));
+  assert.deepEqual(parseViewUpdate(gmsgs([del])), gmsgs([del]));
+  const plain = parseViewUpdate(gmsgs([out]));
+  assert.ok(!("edited" in plain.items[0]) && !("deleted" in plain.items[0]), "absent stays absent");
+  const att = { index: 0, contentType: "image/png", fileName: null, size: 1, width: 1, height: 1, blurHash: null, caption: null, kept: false };
+  for (const bad of [
+    { ...out, edited: false }, { ...out, deleted: false }, { ...out, edited: 1 }, { ...out, deleted: "true" },
+    { ...out, edited: null }, { ...out, deleted: [true] },
+    { ...out, deleted: true }, // body "hi"
+    { ...out, body: "", deleted: true, attachments: [att] },
+    { ...out, body: "", edited: true, deleted: true }, // a tombstone is never edited
+  ]) {
+    assert.equal(parseWorkerEvent(gmsgs([bad])), null, JSON.stringify(bad));
+    assert.equal(parseViewUpdate(gmsgs([bad])), null, JSON.stringify(bad));
   }
 });

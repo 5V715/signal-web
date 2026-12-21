@@ -346,6 +346,10 @@ fn text_message_creates_conversation_and_message() {
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            deleted: false,
         };
         assert_eq!(m[0], MessageView::from(&expected));
         let conv = Conversation {
@@ -474,6 +478,10 @@ fn sync_sent_is_stored_outgoing() {
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         let conv = us.conversation(&bob).await.unwrap();
@@ -1127,7 +1135,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
         assert_eq!(up[0].status, MessageStatus::Delivered);
         assert!(up[0].attachments.is_empty());
 
-        // Rewritten as the current MessageRecord::V4 (M1 fields kept,
+        // Rewritten as the current MessageRecord::V5 (M1 fields kept,
         // received_ts = ts, no timers).
         let raw = us
             .store
@@ -1135,10 +1143,10 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(raw[0], 4, "V4 tag");
-        let crate::model::MessageRecord::V4(m) = crate::model::MessageRecord::decode(&raw).unwrap()
+        assert_eq!(raw[0], 5, "V5 tag");
+        let crate::model::MessageRecord::V5(m) = crate::model::MessageRecord::decode(&raw).unwrap()
         else {
-            panic!("rewritten as V4");
+            panic!("rewritten as V5");
         };
         assert!(m.not_delivered.is_empty());
         assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
@@ -1200,6 +1208,10 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 expires_at: None,
                 not_delivered: vec![],
                 not_kept: None,
+                revisions: vec![],
+                edited_at: None,
+                index_ts: vec![],
+                deleted: false,
             };
             put_message(&us.store, &m).await.unwrap();
             us.store.put("msgidx", &m.id, &b.aci()).await.unwrap();
@@ -1350,6 +1362,10 @@ fn attachment_only_message_is_stored() {
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&a.aci()).await, vec![expected]);
@@ -1583,6 +1599,10 @@ fn sent_sync_keeps_attachments() {
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&bob).await, vec![expected]);
@@ -2056,6 +2076,7 @@ fn decrypted_plaintext_is_zeroized_on_drop() {
         plaintext: v,
         was_encrypted: true,
         received_ms: 0,
+        has_server_ts: false,
         replay: false,
     };
     zeroizing(&d.plaintext);
@@ -2790,7 +2811,13 @@ fn message_timer_adopted_when_conversation_has_none() {
 
 /// The history importer writing through this receiver: its store, locks
 /// and commit, as the live client wires it.
-struct ImportVia<'a>(&'a Receiver<MemoryBackend>);
+struct ImportVia<'a>(&'a Receiver<MemoryBackend>, RefCell<Vec<String>>);
+
+impl<'a> ImportVia<'a> {
+    fn new(rx: &'a Receiver<MemoryBackend>) -> Self {
+        Self(rx, RefCell::default())
+    }
+}
 
 #[async_trait::async_trait(?Send)]
 impl crate::backup::import::ImportVault for ImportVia<'_> {
@@ -2811,6 +2838,19 @@ impl crate::backup::import::ImportVault for ImportVia<'_> {
         self.0.commit_held(gate).await
     }
     async fn pause(&self) {}
+    async fn after_batch(&self, _touched: &[String], changed: &[String], _last: bool) {
+        self.1.borrow_mut().extend_from_slice(changed);
+    }
+    async fn settle_stored(
+        &self,
+        deletes: &[crate::backup::import::StoredRef],
+        written: &[crate::backup::import::StoredRef],
+        now_server_ms: u64,
+    ) -> Result<crate::backup::import::Settled, CoreError> {
+        self.0
+            .settle_imported(deletes, written, now_server_ms)
+            .await
+    }
 }
 
 /// Import first, then live updates for the same ids: a read receipt from
@@ -2878,7 +2918,7 @@ fn live_receipt_and_read_sync_update_imported_messages() {
         );
         let it = crate::backup::frames(&archive, &keys).unwrap();
         let c = crate::backup::import::import(
-            &ImportVia(&rx),
+            &ImportVia::new(&rx),
             &us.aci,
             it,
             &mut state,
@@ -2933,6 +2973,239 @@ fn live_receipt_and_read_sync_update_imported_messages() {
             rx.store.get::<String>(NS_MSGIDX, &out_id).await.unwrap(),
             Some(bob.clone())
         );
+    });
+}
+
+/// The history import's tombstone of an edited message (the archive names
+/// the newest version's timestamp) wipes the live copy through the
+/// receiver: the same wipe as a live delete, its wiped media reported for
+/// the client's caches.
+#[test]
+fn imported_tombstone_wipes_live_copy_through_the_receiver() {
+    use crate::backup::import::tests as fx;
+    use crate::backup::proto as bp;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let hi = data(Some("v1"), T0, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &hi, T0).await, T0).await.unwrap();
+        let e = T0 + 500;
+        let em = edit_content(edit_message(T0, "v2", e));
+        rx.handle(&send(&a, &us, &em, e).await, e).await.unwrap();
+        let id = format!("{}.{T0}", a.aci());
+        let aid = attachment_id(&id, 0);
+        us.store.put(NS_KEEPQ, &aid, &()).await.unwrap();
+        assert!(has_key(&us, NS_EDITIDX, &format!("{}.{e}", a.aci())).await);
+        let uuid =
+            uuid::Uuid::from(Aci::parse_from_service_id_string(&a.aci()).unwrap()).into_bytes();
+
+        let frames = vec![
+            crate::backup::tests::info(),
+            fx::recipient(
+                fx::R_SELF,
+                bp::recipient::Destination::Self_(bp::Self_::default()),
+            ),
+            fx::contact(fx::R_BOB, uuid, bp::Contact::default()),
+            fx::chat(fx::C_BOB, fx::R_BOB),
+            fx::item_frame(fx::chat_item(
+                fx::C_BOB,
+                fx::R_BOB,
+                e,
+                fx::incoming(e + 1, true),
+                bp::chat_item::Item::RemoteDeletedMessage(bp::RemoteDeletedMessage {}),
+            )),
+        ];
+        let keys = crate::backup::derive_keys(&[7u8; 32], &us.aci).unwrap();
+        let archive = crate::backup::tests::make_archive(&keys, &frames);
+        let mut state = crate::backup::state::ImportState::new(
+            &[7u8; 32],
+            2,
+            zeroize::Zeroizing::new("archive".into()),
+            crate::backup::state::HistoryWindow::Everything,
+        );
+        let it = crate::backup::frames(&archive, &keys).unwrap();
+        let c = crate::backup::import::import(
+            &ImportVia::new(&rx),
+            &us.aci,
+            it,
+            &mut state,
+            e + 100,
+            &|_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.messages, 1);
+        let msgs = us.messages(&a.aci()).await;
+        assert_eq!(msgs.len(), 1);
+        let m = &msgs[0];
+        assert!(m.deleted && m.body.is_empty() && m.attachments.is_empty());
+        assert!(m.revisions.is_empty() && m.edited_at.is_none());
+        assert!(!has_key(&us, NS_EDITIDX, &format!("{}.{e}", a.aci())).await);
+        assert!(!has_key(&us, NS_KEEPQ, &aid).await);
+        let gone = rx.take_deleted_media();
+        assert_eq!(gone.messages, vec![id]);
+    });
+}
+
+/// Import `items` (Bob's chat; Bob is `a`) through the receiver at server
+/// time `now`.
+async fn import_items(
+    us: &Us,
+    rx: &Receiver<MemoryBackend>,
+    a: &Peer,
+    items: Vec<crate::backup::Frame>,
+    now: u64,
+) -> Vec<String> {
+    use crate::backup::import::tests as fx;
+    use crate::backup::proto as bp;
+    let uuid = uuid::Uuid::from(Aci::parse_from_service_id_string(&a.aci()).unwrap()).into_bytes();
+    let mut frames = vec![
+        crate::backup::tests::info(),
+        fx::recipient(
+            fx::R_SELF,
+            bp::recipient::Destination::Self_(bp::Self_::default()),
+        ),
+        fx::contact(fx::R_BOB, uuid, bp::Contact::default()),
+        fx::chat(fx::C_BOB, fx::R_BOB),
+    ];
+    frames.extend(items);
+    let keys = crate::backup::derive_keys(&[7u8; 32], &us.aci).unwrap();
+    let archive = crate::backup::tests::make_archive(&keys, &frames);
+    let mut state = crate::backup::state::ImportState::new(
+        &[7u8; 32],
+        2,
+        zeroize::Zeroizing::new("archive".into()),
+        crate::backup::state::HistoryWindow::Everything,
+    );
+    let it = crate::backup::frames(&archive, &keys).unwrap();
+    let vault = ImportVia::new(rx);
+    crate::backup::import::import(&vault, &us.aci, it, &mut state, now, &|_, _| {})
+        .await
+        .unwrap();
+    vault.1.take()
+}
+
+/// A delete for everyone that arrived before its target was stored (held
+/// in memory) is applied when the history import stores the target: the
+/// vault ends with a tombstone and no content, whether the delete names
+/// the message, an edit's timestamp that the import keeps, or one it
+/// dropped.
+#[test]
+fn held_delete_is_applied_to_an_imported_message() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let (plain, edited, many) = (T0 - 9_000, T0 - 8_000, T0 - 7_000);
+        let d = T0 + 1_000;
+        // The latest edit of the second; a revision the bound drops of the third.
+        let latest = T0 - 500;
+        for target in [plain, latest, many + 1] {
+            rx.handle(&send(&a, &us, &delete_of(target, d), d).await, d)
+                .await
+                .unwrap();
+        }
+        assert_eq!(rx.held_delete_count(), 3);
+        let items = vec![
+            fx::from_bob(plain, "secret one"),
+            fx::item_frame(fx::many_revisions(edited, 2, latest)),
+            fx::item_frame(fx::many_revisions(many, 15, T0 - 400)),
+        ];
+        let changed = import_items(&us, &rx, &a, items, T0 + 2_000).await;
+        assert_eq!(rx.held_delete_count(), 0, "taken");
+        // Each wiped message is reported, for the screen to drop its content.
+        let mut ids: Vec<String> = [plain, edited, many]
+            .iter()
+            .map(|t| format!("{}.{t}", a.aci()))
+            .collect();
+        ids.sort();
+        let mut got = changed.clone();
+        got.sort();
+        assert_eq!(got, ids);
+        let msgs = us.messages(&a.aci()).await;
+        assert_eq!(msgs.len(), 3);
+        for m in &msgs {
+            let held = m.ts == plain || m.ts == edited || m.ts == many;
+            assert!(held);
+            // The third's delete named a dropped revision; the held delete
+            // of `latest` named the second's.
+            assert!(m.deleted, "{}", m.ts);
+            assert!(m.body.is_empty() && m.attachments.is_empty());
+            assert!(m.revisions.is_empty() && m.edited_at.is_none() && m.index_ts.is_empty());
+        }
+        assert!(
+            rx.store
+                .list_with("editidx", |_| Ok(()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+/// An early edit of an imported message is applied too (as live): the
+/// browser ends where the phone is.
+#[test]
+fn held_edit_is_applied_to_an_imported_message() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ts = T0 - 9_000;
+        let e = ts + 3_000;
+        rx.handle(&send(&a, &us, &edit_of(ts, "late edit", e), e).await, e)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_edit_count(), 1);
+        let changed = import_items(&us, &rx, &a, vec![fx::from_bob(ts, "original")], T0).await;
+        assert_eq!(changed, vec![format!("{}.{ts}", a.aci())], "reported");
+        assert_eq!(rx.held_edit_count(), 0);
+        let m = stored(&us, &a.aci(), &a.aci(), ts).await;
+        assert!(!m.deleted);
+        assert_eq!(m.body, "late edit");
+        assert_eq!(m.edited_at, Some(e));
+        assert_eq!(m.revisions.len(), 1);
+        assert_eq!(m.revisions[0].body, "original");
+        assert!(has_key(&us, NS_EDITIDX, &format!("{}.{e}", a.aci())).await);
+    });
+}
+
+/// With no tombstone targets and nothing held, settling reads nothing of
+/// the written messages: even a record that cannot be decoded is not
+/// touched (and a damaged record is no reason to fail the batch).
+#[test]
+fn settling_with_nothing_held_does_not_reread_the_written_messages() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hi", T0).await;
+        let id = format!("{}.{T0}", a.aci());
+        us.store
+            .put_encoded(&msg_ns(&a.aci()), &id, b"not a record")
+            .await
+            .unwrap();
+        let written = [crate::backup::import::StoredRef {
+            conv_id: a.aci(),
+            author: a.aci(),
+            ts: T0,
+        }];
+        let settled = rx.settle_imported(&[], &written, T0).await.unwrap();
+        assert!(settled.conversations.is_empty() && settled.messages.is_empty());
+        // Once something is held, the written messages are read again.
+        let d = T0 + 1_000;
+        rx.handle(&send(&a, &us, &delete_of(T0 - 5, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+        assert!(rx.settle_imported(&[], &written, T0).await.is_err());
     });
 }
 
@@ -3755,6 +4028,10 @@ fn sender_test_message(conv: &str, sender: &str, ts: u64, outgoing: bool) -> Mes
         expires_at: None,
         not_delivered: vec![],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        deleted: false,
     }
 }
 
@@ -3891,5 +4168,1533 @@ fn member_names_cache_reads_each_sender_once() {
             .filter(|k| keys.contains(k))
             .count();
         assert_eq!(contact_reads, 3);
+    });
+}
+
+// ---- Receiving edits (signal-facts section 3) ----
+
+const DAY: u64 = 86_400_000;
+
+fn edit_message(target: u64, body: &str, edit_ts: u64) -> sp::EditMessage {
+    sp::EditMessage {
+        target_sent_timestamp: Some(target),
+        data_message: Some(sp::DataMessage {
+            body: Some(body.into()),
+            timestamp: Some(edit_ts),
+            ..Default::default()
+        }),
+    }
+}
+
+fn edit_content(em: sp::EditMessage) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::EditMessage(em)),
+        ..Default::default()
+    }
+}
+
+/// A live edit: the envelope's client timestamp is the edit's.
+fn edit_of(target: u64, body: &str, edit_ts: u64) -> sp::Content {
+    edit_content(edit_message(target, body, edit_ts))
+}
+
+fn edit_in(mut em: sp::EditMessage, key: [u8; 32]) -> sp::EditMessage {
+    if let Some(dm) = em.data_message.as_mut() {
+        dm.group_v2 = Some(sp::GroupContextV2 {
+            master_key: Some(key.to_vec()),
+            revision: Some(1),
+            group_change: None,
+        });
+    }
+    em
+}
+
+/// Our phone's transcript of an edit it sent to `dest`.
+fn sync_edit(dest: &str, em: sp::EditMessage, start: Option<u64>) -> sp::Content {
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+            destination_service_id: Some(dest.into()),
+            timestamp: em.data_message.as_ref().and_then(|d| d.timestamp),
+            expiration_start_timestamp: start,
+            edit_message: Some(em),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+}
+
+fn sync_text(dest: &str, body: &str, ts: u64, timer_s: Option<u32>) -> sp::Content {
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+            destination_service_id: Some(dest.into()),
+            timestamp: Some(ts),
+            message: Some(sp::DataMessage {
+                body: Some(body.into()),
+                timestamp: Some(ts),
+                expire_timer: timer_s,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+}
+
+/// `send` with the envelope's server timestamp replaced.
+async fn send_server(
+    p: &Peer,
+    us: &Us,
+    content: &sp::Content,
+    ts: u64,
+    server: Option<u64>,
+) -> Vec<u8> {
+    let bytes = send(p, us, content, ts).await;
+    let mut env = sp::Envelope::decode(&bytes[..]).unwrap();
+    env.server_timestamp = server;
+    env.encode_to_vec()
+}
+
+async fn stored(us: &Us, conv: &str, author: &str, ts: u64) -> Message {
+    get_message(&us.store, conv, &format!("{author}.{ts}"))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Alice's text `body` at `ts` arrives.
+async fn alice_says(rx: &Receiver<MemoryBackend>, us: &Us, a: &Peer, body: &str, ts: u64) {
+    rx.handle(&send(a, us, &text(body, ts), ts).await, ts)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn edit_replaces_body_and_keeps_id_and_ts() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+
+        let e1 = T0 + 1_000;
+        let ev = rx
+            .handle(
+                &send(&a, &us, &edit_of(T0, "hello world", e1), e1).await,
+                e1,
+            )
+            .await
+            .unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert!(added(&ev).is_empty());
+        assert_eq!(up[0].body, "hello world");
+        assert!(up[0].edited);
+        assert_eq!(up[0].id, format!("{}.{T0}", a.aci()));
+        assert_eq!(up[0].ts, T0);
+
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(m.body, "hello world");
+        assert_eq!(m.ts, T0);
+        assert_eq!(m.edited_at, Some(e1));
+        assert_eq!(
+            m.revisions,
+            vec![crate::model::Revision {
+                ts: T0,
+                body: "hello".into(),
+                attachments: vec![],
+            }]
+        );
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+        // An edit is not a new unread message.
+        assert_eq!(us.conversation(&a.aci()).await.unwrap().unread, 1);
+        assert_eq!(us.conversation(&a.aci()).await.unwrap().last_ts, T0);
+
+        // A chained edit names the previous version's timestamp.
+        let e2 = T0 + 2_000;
+        let ev = rx
+            .handle(&send(&a, &us, &edit_of(e1, "third", e2), e2).await, e2)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev)[0].body, "third");
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(m.edited_at, Some(e2));
+        assert_eq!(
+            m.revisions
+                .iter()
+                .map(|r| (r.ts, r.body.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(T0, "hello"), (e1, "hello world")]
+        );
+
+        // An edit naming the original again (a stale version) is ignored.
+        let e3 = T0 + 3_000;
+        let ev = rx
+            .handle(&send(&a, &us, &edit_of(T0, "stale", e3), e3).await, e3)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.body, "third");
+        assert_eq!(rx.held_edit_count(), 0, "a stale version is not held");
+    });
+}
+
+#[test]
+fn edit_from_other_sender_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let b = alice().await;
+        establish(&a, &us, 0).await;
+        establish(&b, &us, 1).await;
+        let key = [4u8; 32];
+        let gid = group_conversation_id(&key);
+        let mut hi = text("from alice", T0);
+        if let Some(sp::content::Content::DataMessage(dm)) = &mut hi.content {
+            dm.group_v2 = Some(sp::GroupContextV2 {
+                master_key: Some(key.to_vec()),
+                revision: Some(1),
+                group_change: None,
+            });
+        }
+        rx.handle(&send(&a, &us, &hi, T0).await, T0).await.unwrap();
+
+        // Bob edits Alice's message (same group, Alice's timestamp).
+        let e = T0 + 1_000;
+        let em = edit_in(edit_message(T0, "hacked", e), key);
+        let ev = rx
+            .handle(&send(&b, &us, &edit_content(em), e).await, e)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        let m = stored(&us, &gid, &a.aci(), T0).await;
+        assert_eq!((m.body.as_str(), m.edited_at), ("from alice", None));
+        assert!(m.revisions.is_empty());
+
+        // Alice "edits" our own outgoing message (1:1): no match either.
+        let ph = phone(&us).await;
+        establish(&ph, &us, 2).await;
+        let c = sync_text(&a.aci(), "mine", T0 + 5, None);
+        rx.handle(&send(&ph, &us, &c, T0 + 5).await, T0 + 5)
+            .await
+            .unwrap();
+        let e = T0 + 2_000;
+        // Alice names our message's timestamp: her own id does not exist.
+        let ev = rx
+            .handle(&send(&a, &us, &edit_of(T0 + 5, "forged", e), e).await, e)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        let m = stored(&us, &a.aci(), &us.aci_str(), T0 + 5).await;
+        assert_eq!((m.body.as_str(), m.edited_at), ("mine", None));
+    });
+}
+
+#[test]
+fn edit_in_other_conversation_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "direct", T0).await;
+        let e = T0 + 1_000;
+        let em = edit_in(edit_message(T0, "moved", e), [6u8; 32]);
+        let ev = rx
+            .handle(&send(&a, &us, &edit_content(em), e).await, e)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!((m.body.as_str(), m.edited_at), ("direct", None));
+        assert_eq!(
+            rx.held_edit_count(),
+            0,
+            "an existing target is not waited for"
+        );
+    });
+}
+
+#[test]
+fn edit_past_limit_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "v0", T0).await;
+        let mut prev = T0;
+        for i in 1..=crate::model::MAX_REVISIONS as u64 {
+            let e = T0 + i * 1_000;
+            let body = format!("v{i}");
+            let ev = rx
+                .handle(&send(&a, &us, &edit_of(prev, &body, e), e).await, e)
+                .await
+                .unwrap();
+            assert_eq!(updated(&ev).len(), 1, "edit {i}");
+            prev = e;
+        }
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(m.revisions.len(), crate::model::MAX_REVISIONS);
+        assert_eq!(m.body, "v10");
+        // The 11th edit.
+        let e = T0 + 11_000;
+        let ev = rx
+            .handle(&send(&a, &us, &edit_of(prev, "v11", e), e).await, e)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(m.revisions.len(), crate::model::MAX_REVISIONS);
+        assert_eq!((m.body.as_str(), m.edited_at), ("v10", Some(prev)));
+    });
+}
+
+#[test]
+fn edit_outside_window_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // Target's server time is T0 + 5.
+        alice_says(&rx, &us, &a, "old", T0).await;
+
+        // Just outside 48 h of the target's server time.
+        let e = T0 + 1_000;
+        let late = T0 + 5 + 2 * DAY + 1;
+        let c = edit_of(T0, "too late", e);
+        let ev = rx
+            .handle(&send_server(&a, &us, &c, e, Some(late)).await, late)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.body, "old");
+
+        // No server timestamp in the envelope: the received time is used,
+        // the check is never skipped.
+        let e = T0 + 2_000;
+        let c = edit_of(T0, "no server ts", e);
+        let ev = rx
+            .handle(&send_server(&a, &us, &c, e, None).await, late)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.body, "old");
+
+        // Exactly 48 h is inside the window.
+        let e = T0 + 3_000;
+        let edge = T0 + 5 + 2 * DAY;
+        let c = edit_of(T0, "on time", e);
+        let ev = rx
+            .handle(&send_server(&a, &us, &c, e, Some(edge)).await, edge)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev).len(), 1);
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.body, "on time");
+    });
+}
+
+#[test]
+fn note_to_self_edit_ignores_the_window() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let me = us.aci_str();
+        let c = sync_text(&me, "note", T0, None);
+        rx.handle(&send(&ph, &us, &c, T0).await, T0).await.unwrap();
+        let e = T0 + 10 * DAY;
+        let c = sync_edit(&me, edit_message(T0, "note 2", e), None);
+        let ev = rx.handle(&send(&ph, &us, &c, e).await, e).await.unwrap();
+        assert_eq!(updated(&ev).len(), 1, "{ev:?}");
+        assert_eq!(stored(&us, &me, &me, T0).await.body, "note 2");
+    });
+}
+
+#[test]
+fn edit_of_deleted_message_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "bye", T0).await;
+        let mut m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        m.body.clear();
+        m.deleted = true;
+        put_message(&us.store, &m).await.unwrap();
+
+        let e = T0 + 1_000;
+        let ev = rx
+            .handle(&send(&a, &us, &edit_of(T0, "back", e), e).await, e)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(m.deleted && m.body.is_empty() && m.revisions.is_empty());
+        assert_eq!(m.edited_at, None);
+    });
+}
+
+#[test]
+fn sync_transcript_edit_of_own_message_applies() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let me = us.aci_str();
+        let c = sync_text(&bob, "typo", T0, None);
+        rx.handle(&send(&ph, &us, &c, T0).await, T0).await.unwrap();
+
+        let e = T0 + 1_000;
+        let c = sync_edit(&bob, edit_message(T0, "fixed", e), None);
+        let ev = rx.handle(&send(&ph, &us, &c, e).await, e).await.unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert_eq!((up[0].body.as_str(), up[0].edited), ("fixed", true));
+        let m = stored(&us, &bob, &me, T0).await;
+        assert_eq!((m.body.as_str(), m.edited_at), ("fixed", Some(e)));
+        assert_eq!(m.revisions.len(), 1);
+        assert!(m.outgoing);
+        assert_eq!(m.status, MessageStatus::Sent);
+
+        // A transcript edit naming someone else's message finds no target.
+        let a = alice().await;
+        establish(&a, &us, 1).await;
+        alice_says(&rx, &us, &a, "hers", T0 + 7).await;
+        let e = T0 + 2_000;
+        let c = sync_edit(&a.aci(), edit_message(T0 + 7, "mine now", e), None);
+        let ev = rx.handle(&send(&ph, &us, &c, e).await, e).await.unwrap();
+        assert!(updated(&ev).is_empty());
+        let m = stored(&us, &a.aci(), &a.aci(), T0 + 7).await;
+        assert_eq!((m.body.as_str(), m.edited_at), ("hers", None));
+    });
+}
+
+#[test]
+fn early_edit_follows_desktop() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let e1 = T0 + 1_000;
+        let e2 = T0 + 2_000;
+        // Both edits arrive before the message, the later one first.
+        for (t, body, e) in [(e1, "third", e2), (T0, "second", e1)] {
+            let ev = rx
+                .handle(&send(&a, &us, &edit_of(t, body, e), e).await, e)
+                .await
+                .unwrap();
+            assert!(ev.is_empty(), "{ev:?}");
+        }
+        assert_eq!(rx.held_edit_count(), 2);
+        assert!(us.messages(&a.aci()).await.is_empty());
+
+        // The target arrives: stored, then every held edit is applied.
+        let ev = rx
+            .handle(&send(&a, &us, &text("first", T0), T0).await, T0 + 2_500)
+            .await
+            .unwrap();
+        assert_eq!(added(&ev).len(), 1);
+        assert_eq!(
+            added(&ev)[0].body,
+            "first",
+            "the arrival event is the original"
+        );
+        let up = updated(&ev);
+        assert_eq!(up.len(), 2, "{ev:?}");
+        assert_eq!(up[1].body, "third");
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!((m.body.as_str(), m.edited_at), ("third", Some(e2)));
+        assert_eq!(
+            m.revisions
+                .iter()
+                .map(|r| r.body.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first", "second"]
+        );
+        assert_eq!(rx.held_edit_count(), 0);
+    });
+}
+
+#[test]
+fn early_edits_are_bounded_deduplicated_and_aged() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // The same edit twice (different envelopes, same author, target and
+        // edit timestamp): held once.
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let bob = random_aci().service_id_string();
+        let em = edit_message(T0 + 77, "dup", T0 + 78);
+        for client in [T0 + 100, T0 + 101] {
+            let c = sync_edit(&bob, em.clone(), None);
+            rx.handle(&send(&ph, &us, &c, client).await, client)
+                .await
+                .unwrap();
+        }
+        assert_eq!(rx.held_edit_count(), 1);
+
+        // More than 128: the oldest go.
+        for i in 0..130u64 {
+            let e = T0 + 1_000 + i;
+            rx.handle(&send(&a, &us, &edit_of(T0 + 500 + i, "x", e), e).await, e)
+                .await
+                .unwrap();
+        }
+        assert_eq!(rx.held_edit_count(), 128);
+
+        // An entry older than 48 h (by server time) is dropped when the
+        // next one is held.
+        let e = T0 + 3 * DAY;
+        rx.handle(&send(&a, &us, &edit_of(T0 + 900, "y", e), e).await, e)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_edit_count(), 1);
+    });
+}
+
+#[test]
+fn held_edits_cleared_on_lock() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let e = T0 + 1_000;
+        rx.handle(&send(&a, &us, &edit_of(T0, "early", e), e).await, e)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_edit_count(), 1);
+        // The client's teardown (lock, logout, unlink) and a wipe both
+        // clear them.
+        rx.clear_held_state();
+        assert_eq!(rx.held_edit_count(), 0);
+
+        rx.handle(
+            &send(&a, &us, &edit_of(T0, "early", e + 1), e + 1).await,
+            e + 1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.held_edit_count(), 1);
+        rx.wipe().await.unwrap();
+        assert_eq!(rx.held_edit_count(), 0);
+    });
+}
+
+#[test]
+fn edit_keeps_expiry_as_desktop() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let me = us.aci_str();
+        let c = sync_text(&bob, "poof", T0, Some(60));
+        rx.handle(&send(&ph, &us, &c, T0).await, T0).await.unwrap();
+        let before = stored(&us, &bob, &me, T0).await;
+        assert!(before.expires_at.is_some());
+        let keys = expiry_keys(&us).await;
+        assert_eq!(keys.len(), 1);
+
+        let e = T0 + 30_000;
+        let c = sync_edit(&bob, edit_message(T0, "poof!", e), Some(e));
+        rx.handle(&send(&ph, &us, &c, e).await, e).await.unwrap();
+        let after = stored(&us, &bob, &me, T0).await;
+        assert_eq!(after.body, "poof!");
+        assert_eq!(after.expires_in_ms, before.expires_in_ms);
+        assert_eq!(after.expires_at, before.expires_at);
+        assert_eq!(expiry_keys(&us).await, keys);
+
+        // An incoming unread timed message keeps its pending timer too.
+        let a = alice().await;
+        establish(&a, &us, 1).await;
+        rx.handle(
+            &send(&a, &us, &timed_text("t", T0 + 1, 60), T0 + 1).await,
+            T0 + 1,
+        )
+        .await
+        .unwrap();
+        let e = T0 + 2_000;
+        rx.handle(&send(&a, &us, &edit_of(T0 + 1, "t2", e), e).await, e)
+            .await
+            .unwrap();
+        let m = stored(&us, &a.aci(), &a.aci(), T0 + 1).await;
+        assert_eq!(
+            (m.body.as_str(), m.expires_in_ms, m.expires_at),
+            ("t2", Some(60_000), None)
+        );
+        assert_eq!(expiry_keys(&us).await, keys);
+    });
+}
+
+/// A malformed edit of kind `kind`, sent at `e`.
+fn bad_edit(kind: usize, e: u64, target: u64) -> sp::EditMessage {
+    let mut em = edit_message(target, "bad", e);
+    let dm = em.data_message.as_mut().unwrap();
+    match kind {
+        0 => dm.timestamp = Some(e + 1),
+        1 => dm.is_view_once = Some(true),
+        2 => em.data_message = None,
+        3 => dm.body = None,
+        4 => em.target_sent_timestamp = None,
+        5 => dm.body = Some("x".repeat(crate::receive::MAX_BODY_BYTES + 1)),
+        6 => dm.body = Some(String::new()),
+        _ => em.target_sent_timestamp = Some(0),
+    }
+    em
+}
+
+#[test]
+fn edit_payload_is_validated_like_a_new_message() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "orig", T0).await;
+        for kind in 0..8usize {
+            let e = T0 + 1_000 + kind as u64;
+            let em = bad_edit(kind, e, T0);
+            let ev = rx
+                .handle(&send(&a, &us, &edit_content(em), e).await, e)
+                .await
+                .unwrap();
+            assert!(ev.is_empty(), "kind {kind}: {ev:?}");
+            let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+            assert_eq!(
+                (m.body.as_str(), m.edited_at),
+                ("orig", None),
+                "kind {kind}"
+            );
+        }
+        assert_eq!(rx.held_edit_count(), 0);
+    });
+}
+
+#[test]
+fn duplicate_edit_timestamp_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let me = us.aci_str();
+        let c = sync_text(&bob, "one", T0, None);
+        rx.handle(&send(&ph, &us, &c, T0).await, T0).await.unwrap();
+        let e1 = T0 + 1_000;
+        // Distinct envelopes (so the delivery dedupe does not decide it).
+        let c = sync_edit(&bob, edit_message(T0, "two", e1), None);
+        rx.handle(&send(&ph, &us, &c, e1).await, e1).await.unwrap();
+        // The newest version's timestamp again, and the original's.
+        for (client, target, edit_ts) in [(e1 + 1, e1, e1), (e1 + 2, e1, T0)] {
+            let mut em = edit_message(target, "three", edit_ts);
+            em.data_message.as_mut().unwrap().timestamp = Some(edit_ts);
+            let c = sync_edit(&bob, em, None);
+            let ev = rx
+                .handle(&send(&ph, &us, &c, client).await, client)
+                .await
+                .unwrap();
+            assert!(updated(&ev).is_empty(), "{ev:?}");
+        }
+        let m = stored(&us, &bob, &me, T0).await;
+        assert_eq!((m.body.as_str(), m.revisions.len()), ("two", 1));
+    });
+}
+
+/// An edit timestamp the message remembers only in `index_ts` (an imported
+/// edit that was not kept as a revision) is a known one: the edit is a
+/// duplicate and dropped, the record stays valid.
+#[test]
+fn edit_naming_an_indexed_timestamp_is_a_duplicate() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "orig", T0).await;
+        let e = T0 + 1_000;
+        let mut m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        m.index_ts = vec![e];
+        put_message(&us.store, &m).await.unwrap();
+        put_edit_index(&us.store, &m).await.unwrap();
+        rx.commit().await.unwrap();
+
+        let em = edit_message(T0, "again", e);
+        let ev = rx
+            .handle(&send(&a, &us, &edit_content(em), e).await, e)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty(), "{ev:?}");
+        let after = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(after, m, "unchanged");
+    });
+}
+
+#[test]
+fn edit_keeps_attachments_as_desktop() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let c = data(Some("pic"), T0, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let before = stored(&us, &a.aci(), &a.aci(), T0).await;
+        let media_before = media_entries(&us, &before).await;
+
+        // The edit carries other pointers: they are not taken over.
+        let e = T0 + 1_000;
+        let mut em = edit_message(T0, "pic edited", e);
+        em.data_message.as_mut().unwrap().attachments = vec![pointer(2), pointer(3)];
+        let ev = rx
+            .handle(&send(&a, &us, &edit_content(em), e).await, e)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev).len(), 1);
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(m.body, "pic edited");
+        assert_eq!(m.attachments, vec![stored_ref(1)]);
+        assert_eq!(m.revisions.len(), 1);
+        assert_eq!(m.revisions[0].attachments, vec![stored_ref(1)]);
+        assert_eq!(media_entries(&us, &m).await, media_before);
+        assert_eq!(updated(&ev)[0].attachments.len(), 1);
+    });
+}
+
+#[test]
+fn edit_of_voice_message_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut p = pointer(1);
+        p.flags = Some(1); // VOICE_MESSAGE
+        let c = data(Some("v"), T0, vec![p]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let e = T0 + 1_000;
+        let ev = rx
+            .handle(&send(&a, &us, &edit_of(T0, "edited", e), e).await, e)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.body, "v");
+    });
+}
+
+#[test]
+fn edit_index_is_wiped_with_the_message() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "a", T0).await;
+        let mut prev = T0;
+        for i in 1..=3u64 {
+            let e = T0 + i * 1_000;
+            rx.handle(&send(&a, &us, &edit_of(prev, "b", e), e).await, e)
+                .await
+                .unwrap();
+            prev = e;
+        }
+        let keys = |us: &Us| {
+            let store = us.store.clone();
+            async move {
+                store
+                    .list::<String>(crate::receive::NS_EDITIDX)
+                    .await
+                    .unwrap()
+                    .len()
+            }
+        };
+        assert_eq!(keys(&us).await, 3);
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        let mut out = crate::expiry::Swept::default();
+        crate::expiry::remove(&us.store, &m, 1024, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(keys(&us).await, 0);
+    });
+}
+
+#[test]
+fn edit_event_carries_member_names() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut c = ContactNames::default();
+        c.profile_given = Some("Alice".into());
+        put_contact(&us.store, &a.aci(), &c).await.unwrap();
+        let key = [8u8; 32];
+        let mut hi = text("hi", T0);
+        if let Some(sp::content::Content::DataMessage(dm)) = &mut hi.content {
+            dm.group_v2 = Some(sp::GroupContextV2 {
+                master_key: Some(key.to_vec()),
+                revision: Some(1),
+                group_change: None,
+            });
+        }
+        rx.handle(&send(&a, &us, &hi, T0).await, T0).await.unwrap();
+        let e = T0 + 1_000;
+        let em = edit_in(edit_message(T0, "hi!", e), key);
+        let ev = rx
+            .handle(&send(&a, &us, &edit_content(em), e).await, e)
+            .await
+            .unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert_eq!(up[0].sender_name.as_deref(), Some("Alice"));
+    });
+}
+
+#[test]
+fn edit_of_view_once_message_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let c = view_once(Some("peek"), T0, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let before = stored(&us, &a.aci(), &a.aci(), T0).await;
+        let e = T0 + 1_000;
+        let ev = rx
+            .handle(&send(&a, &us, &edit_of(T0, "edited", e), e).await, e)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await, before);
+    });
+}
+
+// ---- Receiving deletes for everyone (signal-facts section 3) ----
+
+/// A live delete (`DataMessage.delete`), sent at `ts`.
+fn delete_of(target: u64, ts: u64) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            timestamp: Some(ts),
+            delete: Some(sp::data_message::Delete {
+                target_sent_timestamp: Some(target),
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+/// Our phone's transcript of a delete it sent to `dest`.
+fn sync_delete(dest: &str, target: u64, ts: u64) -> sp::Content {
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+            destination_service_id: Some(dest.into()),
+            timestamp: Some(ts),
+            message: Some(sp::DataMessage {
+                timestamp: Some(ts),
+                delete: Some(sp::data_message::Delete {
+                    target_sent_timestamp: Some(target),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+}
+
+async fn has_key(us: &Us, ns: &str, key: &str) -> bool {
+    us.store
+        .get_with(ns, key, |_| Ok(()))
+        .await
+        .unwrap()
+        .is_some()
+}
+
+#[test]
+fn delete_turns_message_into_tombstone() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let e1 = T0 + 1_000;
+        rx.handle(
+            &send(&a, &us, &edit_of(T0, "hello world", e1), e1).await,
+            e1,
+        )
+        .await
+        .unwrap();
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(m.edited_at, Some(e1));
+        let edit_key = format!("{}.{e1}", a.aci());
+        assert!(has_key(&us, crate::receive::NS_EDITIDX, &edit_key).await);
+
+        let d = T0 + 2_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert!(up[0].deleted && up[0].body.is_empty() && !up[0].edited);
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(m.deleted);
+        assert!(m.body.is_empty() && m.attachments.is_empty() && m.revisions.is_empty());
+        assert_eq!((m.edited_at, m.not_kept), (None, None));
+        assert!(
+            !has_key(&us, crate::receive::NS_EDITIDX, &edit_key).await,
+            "the edit index goes with the content"
+        );
+        assert!(has_key(&us, NS_MSGIDX, &m.id).await, "the entry stays");
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+
+        // A delete naming an edit's timestamp matches too.
+        alice_says(&rx, &us, &a, "second", T0 + 10).await;
+        let f = T0 + 11_000;
+        rx.handle(&send(&a, &us, &edit_of(T0 + 10, "second!", f), f).await, f)
+            .await
+            .unwrap();
+        let g = T0 + 12_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(f, g), g).await, g)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev).len(), 1, "{ev:?}");
+        assert!(stored(&us, &a.aci(), &a.aci(), T0 + 10).await.deleted);
+    });
+}
+
+#[test]
+fn delete_wipes_kept_media_and_keep_queue_and_keeps_expiry() {
+    use crate::kept::{KeptRecord, NS_KEPT, NS_KEPT_INDEX, chunk_key};
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        let a = alice().await;
+        establish(&ph, &us, 0).await;
+        establish(&a, &us, 1).await;
+        // Alice's message with two attachments and a 60 s timer; the
+        // timer starts once it is read (our read sync).
+        let mut c = data(Some("pics"), T0, vec![pointer(1), pointer(2)]);
+        if let Some(sp::content::Content::DataMessage(dm)) = &mut c.content {
+            dm.expire_timer = Some(60);
+        }
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(m.attachments.len(), 2);
+        rx.mark_read(&a.aci(), T0, Some(T0 + 100)).await.unwrap();
+        let before = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(before.expires_at, Some(T0 + 100 + 60_000));
+        let keys = expiry_keys(&us).await;
+        assert_eq!(keys.len(), 1);
+
+        // Attachment 0 is kept, attachment 1 is queued.
+        let id0 = attachment_id(&m.id, 0);
+        let id1 = attachment_id(&m.id, 1);
+        for k in 0..2 {
+            us.store
+                .put(NS_KEPT, &chunk_key(&id0, k), &vec![9u8; 16])
+                .await
+                .unwrap();
+        }
+        let rec = KeptRecord::V1 {
+            size: 32,
+            chunks: 2,
+            sha256: [0; 32],
+            content_type: "image/png".into(),
+        };
+        us.store
+            .put_encoded(NS_KEPT_INDEX, &id0, &rec.encode().unwrap())
+            .await
+            .unwrap();
+        us.store.put(NS_KEEPQ, &id1, &()).await.unwrap();
+        // Another message's queue entry stays.
+        let other = attachment_id("someone.5", 0);
+        us.store.put(NS_KEEPQ, &other, &()).await.unwrap();
+        assert!(media_entries(&us, &m).await.iter().all(Option::is_some));
+
+        let d = T0 + 1_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev).len(), 1, "{ev:?}");
+        assert!(!has_key(&us, NS_KEPT_INDEX, &id0).await);
+        for k in 0..2 {
+            assert!(!has_key(&us, NS_KEPT, &chunk_key(&id0, k)).await);
+        }
+        assert!(!has_key(&us, NS_KEEPQ, &id0).await);
+        assert!(!has_key(&us, NS_KEEPQ, &id1).await);
+        assert!(has_key(&us, NS_KEEPQ, &other).await);
+        assert!(
+            media_entries(&us, &m).await.iter().all(Option::is_none),
+            "the media index goes"
+        );
+        // The chunk keys are handed to the client for eviction.
+        let gone = rx.take_deleted_media();
+        for k in 0..2 {
+            assert!(gone.chunks.contains(&chunk_key(&id0, k)));
+        }
+        assert_eq!(gone.messages, vec![m.id.clone()]);
+        assert!(rx.take_deleted_media().messages.is_empty());
+
+        // The tombstone keeps its timer and its entry...
+        let t = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(t.deleted);
+        assert_eq!(
+            (t.expires_in_ms, t.expires_at),
+            (before.expires_in_ms, before.expires_at)
+        );
+        assert_eq!(expiry_keys(&us).await, keys);
+        // ...so the sweep removes it on schedule.
+        let at = before.expires_at.unwrap();
+        let swept = crate::expiry::sweep(&us.store, at - 1).await.unwrap();
+        assert!(swept.removed.is_empty());
+        let swept = crate::expiry::sweep(&us.store, at).await.unwrap();
+        assert_eq!(swept.removed, vec![m.id.clone()]);
+        assert!(us.messages(&a.aci()).await.is_empty());
+        assert!(expiry_keys(&us).await.is_empty());
+    });
+}
+
+#[test]
+fn delete_from_other_sender_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let b = alice().await;
+        establish(&a, &us, 0).await;
+        establish(&b, &us, 1).await;
+        let key = [4u8; 32];
+        let gid = group_conversation_id(&key);
+        let hi = in_group(data(Some("from alice"), T0, vec![pointer(1)]), key, 1);
+        rx.handle(&send(&a, &us, &hi, T0).await, T0).await.unwrap();
+        let e = T0 + 500;
+        let em = edit_in(edit_message(T0, "from alice v2", e), key);
+        rx.handle(&send(&a, &us, &edit_content(em), e).await, e)
+            .await
+            .unwrap();
+        let aid = attachment_id(&format!("{}.{T0}", a.aci()), 0);
+        us.store.put(NS_KEEPQ, &aid, &()).await.unwrap();
+        let before = delete_state(&us, &gid).await;
+        assert!(before.iter().any(|(ns, _, _)| ns == "media"));
+        assert!(before.iter().any(|(ns, _, _)| ns == "editidx"));
+
+        // Bob deletes Alice's message (same group, Alice's timestamp).
+        let d = T0 + 1_000;
+        let c = in_group(delete_of(T0, d), key, 1);
+        let ev = rx.handle(&send(&b, &us, &c, d).await, d).await.unwrap();
+        assert!(updated(&ev).is_empty());
+        assert_eq!(delete_state(&us, &gid).await, before);
+        let m = stored(&us, &gid, &a.aci(), T0).await;
+        assert!(!m.deleted && m.body == "from alice v2");
+
+        // Alice "deletes" our own outgoing message (1:1): her id does not
+        // exist, and ours is not hers to delete.
+        let ph = phone(&us).await;
+        establish(&ph, &us, 2).await;
+        let c = sync_text(&a.aci(), "mine", T0 + 5, None);
+        rx.handle(&send(&ph, &us, &c, T0 + 5).await, T0 + 5)
+            .await
+            .unwrap();
+        let d = T0 + 2_000;
+        let before = delete_state(&us, &a.aci()).await;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0 + 5, d), d).await, d)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert_eq!(delete_state(&us, &a.aci()).await, before);
+        let m = stored(&us, &a.aci(), &us.aci_str(), T0 + 5).await;
+        assert!(!m.deleted && m.body == "mine");
+    });
+}
+
+#[test]
+fn delete_in_other_conversation_or_note_to_self_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let c = data(Some("direct"), T0, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let e = T0 + 500;
+        rx.handle(&send(&a, &us, &edit_of(T0, "direct v2", e), e).await, e)
+            .await
+            .unwrap();
+        let aid = attachment_id(&format!("{}.{T0}", a.aci()), 0);
+        us.store.put(NS_KEEPQ, &aid, &()).await.unwrap();
+        let before = delete_state(&us, &a.aci()).await;
+        let d = T0 + 1_000;
+        let c = in_group(delete_of(T0, d), [6u8; 32], 1);
+        let ev = rx.handle(&send(&a, &us, &c, d).await, d).await.unwrap();
+        assert!(updated(&ev).is_empty());
+        assert_eq!(delete_state(&us, &a.aci()).await, before);
+        assert!(!stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+        assert_eq!(
+            rx.held_delete_count(),
+            0,
+            "an existing target is not waited for"
+        );
+
+        // Note to Self cannot be deleted for everyone.
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let me = us.aci_str();
+        let c = sync_text(&me, "note", T0 + 7, None);
+        rx.handle(&send(&ph, &us, &c, T0 + 7).await, T0 + 7)
+            .await
+            .unwrap();
+        let before = delete_state(&us, &me).await;
+        let c = sync_delete(&me, T0 + 7, d);
+        let ev = rx.handle(&send(&ph, &us, &c, d).await, d).await.unwrap();
+        assert!(updated(&ev).is_empty());
+        assert_eq!(delete_state(&us, &me).await, before);
+        assert!(!stored(&us, &me, &me, T0 + 7).await.deleted);
+    });
+}
+
+#[test]
+fn delete_outside_window_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // The target's server time is T0 + 5.
+        alice_says(&rx, &us, &a, "old", T0).await;
+
+        let d = T0 + 1_000;
+        let late = T0 + 5 + 2 * DAY + 1;
+        let c = delete_of(T0, d);
+        let ev = rx
+            .handle(&send_server(&a, &us, &c, d, Some(late)).await, late)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert!(!stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+
+        // No server timestamp in the envelope: dropped, as Desktop.
+        let ok = T0 + 60_000;
+        let ev = rx
+            .handle(&send_server(&a, &us, &c, d, None).await, ok)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert!(!stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+        assert_eq!(rx.held_delete_count(), 0, "dropped, not held");
+
+        // Exactly 48 h is inside the window.
+        let edge = T0 + 5 + 2 * DAY;
+        let ev = rx
+            .handle(&send_server(&a, &us, &c, d, Some(edge)).await, edge)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev).len(), 1);
+        assert!(stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+    });
+}
+
+#[test]
+fn early_delete_follows_desktop() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let d = T0 + 1_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(rx.held_delete_count(), 1);
+        // An early edit of the same target is held too.
+        let e = T0 + 2_000;
+        rx.handle(&send(&a, &us, &edit_of(T0, "late edit", e), e).await, e)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_edit_count(), 1);
+        assert!(us.messages(&a.aci()).await.is_empty());
+
+        // The target arrives: stored, then deleted first; the held edit
+        // finds a deleted message and is dropped.
+        let ev = rx
+            .handle(&send(&a, &us, &text("first", T0), T0).await, T0 + 2_500)
+            .await
+            .unwrap();
+        // The arrival is announced as the tombstone: no event carries the
+        // content (the UI would notify with it).
+        let add = added(&ev);
+        assert_eq!(add.len(), 1, "{ev:?}");
+        assert!(add[0].deleted && add[0].body.is_empty());
+        assert!(updated(&ev).is_empty(), "{ev:?}");
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !json.contains("first") && !json.contains("late edit"),
+            "{json}"
+        );
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(m.deleted && m.body.is_empty() && m.revisions.is_empty());
+        assert_eq!((rx.held_delete_count(), rx.held_edit_count()), (0, 0));
+
+        // An early delete whose validation fails when the target arrives
+        // (outside 48 h) is dropped, not applied.
+        let d = T0 + 3 * DAY;
+        rx.handle(&send(&a, &us, &delete_of(T0 + 50, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+        rx.handle(
+            &send_server(&a, &us, &text("old", T0 + 50), T0 + 50, Some(T0 + 55)).await,
+            d,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.held_delete_count(), 0);
+        assert!(!stored(&us, &a.aci(), &a.aci(), T0 + 50).await.deleted);
+    });
+}
+
+#[test]
+fn early_deletes_are_bounded_deduplicated_and_aged() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // The same delete twice: held once.
+        for client in [T0 + 100, T0 + 101] {
+            rx.handle(
+                &send(&a, &us, &delete_of(T0 + 77, client), client).await,
+                client,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(rx.held_delete_count(), 1);
+        // More than 128: the oldest go.
+        for i in 0..130u64 {
+            let d = T0 + 1_000 + i;
+            rx.handle(&send(&a, &us, &delete_of(T0 + 500 + i, d), d).await, d)
+                .await
+                .unwrap();
+        }
+        assert_eq!(rx.held_delete_count(), 128);
+        // An entry older than 48 h (server time) is dropped when the next
+        // one is held.
+        let d = T0 + 3 * DAY;
+        rx.handle(&send(&a, &us, &delete_of(T0 + 900, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+    });
+}
+
+#[test]
+fn held_deletes_cleared_on_lock() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let d = T0 + 1_000;
+        rx.handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+        // The client's teardown (lock, logout, unlink) and a wipe.
+        rx.clear_held_state();
+        assert_eq!(rx.held_delete_count(), 0);
+        rx.handle(&send(&a, &us, &delete_of(T0, d + 1), d + 1).await, d + 1)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+        rx.wipe().await.unwrap();
+        assert_eq!(rx.held_delete_count(), 0);
+    });
+}
+
+#[test]
+fn sync_transcript_delete_of_own_message_applies() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let me = us.aci_str();
+        let c = sync_text(&bob, "oops", T0, None);
+        rx.handle(&send(&ph, &us, &c, T0).await, T0).await.unwrap();
+
+        let d = T0 + 1_000;
+        let c = sync_delete(&bob, T0, d);
+        let ev = rx.handle(&send(&ph, &us, &c, d).await, d).await.unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert!(up[0].deleted && up[0].outgoing);
+        let m = stored(&us, &bob, &me, T0).await;
+        assert!(m.deleted && m.body.is_empty() && m.outgoing);
+        assert_eq!(m.status, MessageStatus::Sent);
+
+        // A transcript delete naming someone else's message finds no target.
+        let a = alice().await;
+        establish(&a, &us, 1).await;
+        alice_says(&rx, &us, &a, "hers", T0 + 7).await;
+        let c = sync_delete(&a.aci(), T0 + 7, d + 1);
+        let ev = rx
+            .handle(&send(&ph, &us, &c, d + 1).await, d + 1)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert!(!stored(&us, &a.aci(), &a.aci(), T0 + 7).await.deleted);
+        // And without a server timestamp nothing is applied either.
+        alice_says(&rx, &us, &a, "mine", T0 + 8).await;
+        let c = sync_text(&bob, "again", T0 + 9, None);
+        rx.handle(&send(&ph, &us, &c, T0 + 9).await, T0 + 9)
+            .await
+            .unwrap();
+        let c = sync_delete(&bob, T0 + 9, d + 2);
+        let ev = rx
+            .handle(&send_server(&ph, &us, &c, d + 2, None).await, d + 2)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty());
+        assert!(!stored(&us, &bob, &me, T0 + 9).await.deleted);
+    });
+}
+
+#[test]
+fn delete_is_idempotent() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let c = data(Some("bye"), T0, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let e = T0 + 500;
+        rx.handle(&send(&a, &us, &edit_of(T0, "bye v2", e), e).await, e)
+            .await
+            .unwrap();
+        let d = T0 + 1_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev).len(), 1);
+        rx.commit().await.unwrap();
+        let first = stored(&us, &a.aci(), &a.aci(), T0).await;
+        let state = delete_state(&us, &a.aci()).await;
+        let _ = rx.take_deleted_media();
+
+        let d2 = T0 + 2_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0, d2), d2).await, d2)
+            .await
+            .unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await, first);
+        assert_eq!(delete_state(&us, &a.aci()).await, state);
+        assert_eq!(
+            rx.held_delete_count(),
+            0,
+            "a deleted target is not waited for"
+        );
+        let gone = rx.take_deleted_media();
+        assert!(gone.chunks.is_empty() && gone.messages.is_empty());
+    });
+}
+
+#[test]
+fn early_delete_naming_an_edit_applies_when_the_edit_does() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let e = T0 + 1_000;
+        // The delete names the edit's timestamp and comes first.
+        let d = T0 + 2_000;
+        rx.handle(&send(&a, &us, &delete_of(e, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+        // The original arrives (the delete does not name it), then the edit.
+        alice_says(&rx, &us, &a, "first", T0).await;
+        assert_eq!(rx.held_delete_count(), 1);
+        let ev = rx
+            .handle(&send(&a, &us, &edit_of(T0, "second", e), e).await, d + 1)
+            .await
+            .unwrap();
+        // One event, the tombstone: the edit's text is never announced.
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert!(up[0].deleted && up[0].body.is_empty());
+        assert!(!serde_json::to_string(&ev).unwrap().contains("second"));
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(m.deleted && m.body.is_empty() && m.revisions.is_empty());
+        assert_eq!(m.edited_at, None);
+        assert_eq!(rx.held_delete_count(), 0);
+        assert!(!has_key(&us, crate::receive::NS_EDITIDX, &format!("{}.{e}", a.aci())).await);
+
+        // The same with the edit held before the original, and a later
+        // held edit of that edit: all of them end in the tombstone, and
+        // nothing stays held.
+        let t = T0 + 10;
+        let e1 = t + 1_000;
+        let e2 = t + 2_000;
+        let d = t + 3_000;
+        rx.handle(&send(&a, &us, &delete_of(e1, d), d).await, d)
+            .await
+            .unwrap();
+        rx.handle(&send(&a, &us, &edit_of(t, "v1", e1), e1).await, e1)
+            .await
+            .unwrap();
+        rx.handle(&send(&a, &us, &edit_of(e1, "v2", e2), e2).await, e2)
+            .await
+            .unwrap();
+        assert_eq!((rx.held_delete_count(), rx.held_edit_count()), (1, 2));
+        let ev = rx
+            .handle(&send(&a, &us, &text("v0", t), t).await, d + 1)
+            .await
+            .unwrap();
+        // The arrival, the edits and the delete merge into one tombstone
+        // announcement.
+        assert_eq!((added(&ev).len(), updated(&ev).len()), (1, 0), "{ev:?}");
+        assert!(added(&ev)[0].deleted);
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(!json.contains("v0") && !json.contains("v1") && !json.contains("v2"));
+        let m = stored(&us, &a.aci(), &a.aci(), t).await;
+        assert!(m.deleted && m.body.is_empty() && m.revisions.is_empty());
+        assert_eq!((rx.held_delete_count(), rx.held_edit_count()), (0, 0));
+    });
+}
+
+/// Everything a delete may touch for `conv`, raw.
+async fn delete_state(us: &Us, conv: &str) -> Vec<(String, String, Vec<u8>)> {
+    let mut out = vec![];
+    let msgs = msg_ns(conv);
+    for ns in [
+        "media",
+        "keepq",
+        "kept",
+        "kept-index",
+        "editidx",
+        "msgidx",
+        "expiry",
+        msgs.as_str(),
+    ] {
+        for (k, v) in us.store.list_with(ns, |b| Ok(b.to_vec())).await.unwrap() {
+            out.push((ns.to_owned(), k, v));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn clearing_held_state_forgets_deleted_media_too() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let c = data(Some("x"), T0, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let d = T0 + 1_000;
+        rx.handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        rx.clear_held_state();
+        let gone = rx.take_deleted_media();
+        assert!(gone.chunks.is_empty() && gone.messages.is_empty());
+    });
+}
+
+#[test]
+fn live_edit_then_held_delete_announces_only_the_tombstone() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "orig", T0).await;
+        let e = T0 + 1_000;
+        let d = T0 + 2_000;
+        rx.handle(&send(&a, &us, &delete_of(e, d), d).await, d)
+            .await
+            .unwrap();
+        // The edit that the delete names arrives: it is applied, then
+        // deleted, within one envelope.
+        let ev = rx
+            .handle(
+                &send(&a, &us, &edit_of(T0, "secret edit", e), e).await,
+                d + 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev).len(), 1, "{ev:?}");
+        assert!(updated(&ev)[0].deleted);
+        assert!(!serde_json::to_string(&ev).unwrap().contains("secret"));
+        assert!(stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+    });
+}
+
+#[test]
+fn held_edit_chain_of_a_deleted_message_is_dropped() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // E1 names the message, E2 names E1, E3 names E2: all held.
+        let (e1, e2, e3) = (T0 + 1_000, T0 + 2_000, T0 + 3_000);
+        for (target, body, e) in [(T0, "one", e1), (e1, "two", e2), (e2, "three", e3)] {
+            rx.handle(&send(&a, &us, &edit_of(target, body, e), e).await, e)
+                .await
+                .unwrap();
+        }
+        // An unrelated held edit stays.
+        let other = T0 + 4_000;
+        rx.handle(
+            &send(&a, &us, &edit_of(T0 + 99, "other", other), other).await,
+            other,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.held_edit_count(), 4);
+        let d = T0 + 5_000;
+        rx.handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        let ev = rx
+            .handle(&send(&a, &us, &text("first", T0), T0).await, d + 1)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_edit_count(), 1, "only the unrelated edit stays");
+        assert_eq!(rx.held_delete_count(), 0);
+        assert!(!serde_json::to_string(&ev).unwrap().contains("first"));
+        assert!(stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
     });
 }

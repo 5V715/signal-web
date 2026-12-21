@@ -665,6 +665,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            deleted: false,
         };
         if let Some(at) = self.server_time.fresh_now_ms(now_ms) {
             expiry::start_timer(&mut message, at);

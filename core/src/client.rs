@@ -206,7 +206,7 @@ use crate::account::{
 use crate::attachment::{
     AttachmentError, MAX_ATTACHMENT_BYTES, decrypt_attachment, max_ciphertext_len,
 };
-use crate::backup::import::{self, ImportVault};
+use crate::backup::import::{self, ImportVault, Settled, StoredRef};
 use crate::backup::state::{
     HistoryMarker, HistoryWindow, ImportCounters, ImportState, clear_state, load_marker,
     load_state, mark_requested, mark_wait_started, save_state,
@@ -1467,10 +1467,32 @@ where
     async fn pause(&self) {
         self.pacer.pause().await;
     }
+    async fn settle_stored(
+        &self,
+        deletes: &[StoredRef],
+        written: &[StoredRef],
+        now_server_ms: u64,
+    ) -> Result<Settled, CoreError> {
+        self.session
+            .receiver
+            .set_kept_chunk(self.inner.kept_chunk.get());
+        self.session
+            .receiver
+            .settle_imported(deletes, written, now_server_ms)
+            .await
+    }
     fn wiped(&self) -> bool {
         self.session.receiver.is_wiped()
     }
-    async fn after_batch(&self, touched: &[String], last: bool) {
+    async fn after_batch(&self, touched: &[String], changed: &[String], last: bool) {
+        // Kept media the batch's tombstones wiped (now committed): out of
+        // the caches.
+        self.inner.forget_deleted(self.session);
+        // Messages the batch changed in place (wiped, refreshed, held edits
+        // and deletes applied): what the committed record says replaces
+        // what a screen shows of them, which may be older pages the
+        // reload of the latest page does not reach.
+        self.inner.report_changed(self.session, changed).await;
         // Show the batch's conversations now, not at the next unlock.
         self.inner.report_imported(self.session, touched).await;
         // Throttled by server time (no fresh time: the sweep would not run
@@ -1615,6 +1637,7 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         let session = self.session.borrow_mut().take();
         if let Some(s) = &session {
             s.unauth.close();
+            s.receiver.clear_held_state();
         }
         drop(session);
         *self.store.borrow_mut() = None;
@@ -1629,6 +1652,13 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         // Queued fetches go; one in flight is dropped with the connection
         // (and its result by the worker's session check).
         self.pictures.reset();
+    }
+
+    /// Whether message `msg_id` is stored as a tombstone.
+    async fn message_deleted(&self, msg_id: &str) -> bool {
+        let store = self.store.borrow().clone();
+        let Some(store) = store else { return false };
+        matches!(find_message(&store, msg_id).await, Ok(Some(m)) if m.deleted)
     }
 
     /// Forget every decrypted attachment and end every open in progress:
@@ -1657,6 +1687,15 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         match result {
             Some(result) if !stop.is_set() => {
                 self.pending.borrow_mut().remove(&key);
+                // A delete for everyone while this ran: the bytes are not
+                // cached (its cache wipe has passed) nor returned.
+                let gone = match kept::parse_attachment_id(&key) {
+                    Some((msg_id, _)) => self.message_deleted(msg_id).await,
+                    None => false,
+                };
+                if gone || stop.is_set() {
+                    return Err(AttachmentFailure::NotFound);
+                }
                 if let Ok(o) = &result {
                     self.open_cache.borrow_mut().insert(key, o.clone());
                 }
@@ -4167,9 +4206,16 @@ where
                 None => {}
             }
         }
-        let result = self
+        let mut result = self
             .keep_absent(msg_id, index, &id, declared, &stop, cancel, given)
             .await;
+        // A delete for everyone does not take the keep lock: if one wiped
+        // the message while this keep ran, the copy it wrote goes too
+        // (undone below like a failed keep).
+        if result.is_ok() && !stop.is_set() && self.message_deleted(msg_id).await {
+            self.kept_total.set(None);
+            result = Err(KeepFailure::NotFound);
+        }
         if result.is_err() && !stop.is_set() {
             let cleaned = match self.store() {
                 Ok(store) => store.delete(NS_KEPT_INDEX, &id).await.is_ok(),
@@ -4186,6 +4232,16 @@ where
             }
         }
         result
+    }
+
+    /// `NotFound` if message `msg_id` is stored as a tombstone.
+    async fn not_deleted(&self, msg_id: &str) -> Result<(), KeepFailure> {
+        if self.message_deleted(msg_id).await {
+            self.kept_total.set(None);
+            Err(KeepFailure::NotFound)
+        } else {
+            Ok(())
+        }
     }
 
     /// A kept copy of `msg` exists now: clear its `not_kept` reason and
@@ -4258,22 +4314,43 @@ where
                 opened.ok_or(KeepFailure::Network)??
             }
         };
+        // A delete for everyone does not take the keep lock: nothing is
+        // written once it is visible (what was committed before it is
+        // wiped by the delete, which counts the chunks by declared size).
+        self.not_deleted(msg_id).await?;
         let store = self.store().map_err(|_| KeepFailure::NotFound)?;
+        // No session (a store-only client): no receive path to race with.
+        let session = self.session.borrow().clone();
         let bytes = &opened.bytes[..];
         let chunk = self.kept_chunk.get().max(1);
         let chunks = chunk_count(bytes.len() as u64, chunk);
         let mut n = 0u32;
         for batch in bytes.chunks(chunk * KEPT_CHUNKS_PER_FLUSH) {
             let mut written = Vec::with_capacity(KEPT_CHUNKS_PER_FLUSH);
-            for part in batch.chunks(chunk) {
-                check()?;
-                let key = chunk_key(id, n);
-                store
-                    .put_encoded(NS_KEPT, &key, part)
-                    .await
-                    .map_err(|_| KeepFailure::Network)?;
-                written.push(key);
-                n += 1;
+            {
+                // Under the persist lock (keep lock -> persist, as the
+                // sweep): a delete for everyone holds it for its whole
+                // wipe, so "not deleted" stays true while this batch is
+                // written. Vault reads and buffered puts only, never
+                // held across the commit.
+                let _persist = match &session {
+                    Some(s) => Some(s.receiver.persist_lock().lock().await),
+                    None => None,
+                };
+                if session.as_ref().is_some_and(|s| s.receiver.is_wiped()) {
+                    return Err(KeepFailure::NotFound);
+                }
+                self.not_deleted(msg_id).await?;
+                for part in batch.chunks(chunk) {
+                    check()?;
+                    let key = chunk_key(id, n);
+                    store
+                        .put_encoded(NS_KEPT, &key, part)
+                        .await
+                        .map_err(|_| KeepFailure::Network)?;
+                    written.push(key);
+                    n += 1;
+                }
             }
             check()?;
             self.commit_then(&store, || {
@@ -4294,12 +4371,22 @@ where
         drop(opened);
         check()?;
         let rec = rec.encode().map_err(|_| KeepFailure::Network)?;
-        // Unknown until the record is committed.
-        self.kept_total.set(None);
-        store
-            .put_encoded(NS_KEPT_INDEX, id, &rec)
-            .await
-            .map_err(|_| KeepFailure::Network)?;
+        {
+            let _persist = match &session {
+                Some(s) => Some(s.receiver.persist_lock().lock().await),
+                None => None,
+            };
+            if session.as_ref().is_some_and(|s| s.receiver.is_wiped()) {
+                return Err(KeepFailure::NotFound);
+            }
+            self.not_deleted(msg_id).await?;
+            // Unknown until the record is committed.
+            self.kept_total.set(None);
+            store
+                .put_encoded(NS_KEPT_INDEX, id, &rec)
+                .await
+                .map_err(|_| KeepFailure::Network)?;
+        }
         // Past this point the keep completes: only a lock stops it.
         if stop.is_set() {
             return Err(KeepFailure::NotFound);
@@ -4726,6 +4813,24 @@ where
         }
     }
 
+    /// Kept media wiped by deletes for everyone (call after the commit):
+    /// out of the vault cache and the open-attachment cache.
+    fn forget_deleted(&self, s: &Session<B>) {
+        let gone = s.receiver.take_deleted_media();
+        if gone.chunks.is_empty() && gone.messages.is_empty() {
+            return;
+        }
+        for k in &gone.chunks {
+            s.store.evict(NS_KEPT, k);
+        }
+        let mut cache = self.open_cache.borrow_mut();
+        for id in &gone.messages {
+            cache.remove_message(id);
+        }
+        drop(cache);
+        self.kept_total.set(None);
+    }
+
     /// Sweep expired messages ([`expiry`]) by Signal server time, if it is
     /// known and fresh (else nothing happens: `Ok(false)`). Holds the keep
     /// lock (a keep in progress never writes media of a deleted message;
@@ -5018,6 +5123,34 @@ where
     fn count_title_failure(&self) {
         self.title_failures
             .set(self.title_failures.get().saturating_add(1));
+    }
+
+    /// Emit [`Event::MessageUpdated`] (the stored state) for each message an
+    /// import batch changed in place that still exists. Called after the
+    /// batch's commit.
+    async fn report_changed(&self, s: &Session<B>, ids: &[String]) {
+        let sink = self.sink.borrow().clone();
+        let Some(sink) = sink else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        // As [`Self::report_imported`]: the reads and the emits under the
+        // persist lock, so a live update never lands between them.
+        let _p = s.receiver.persist_lock().lock().await;
+        let mut views = Vec::with_capacity(ids.len());
+        for id in ids {
+            // Gone (expired) or unreadable: nothing to replace.
+            if let Ok(Some(m)) = find_message(&s.store, id).await
+                && let Ok(message) = kept::message_view(&s.store, &m).await
+            {
+                views.push(message);
+            }
+        }
+        for message in views {
+            emit(&sink, &Event::MessageUpdated { message });
+        }
     }
 
     /// Emit [`Event::ConversationUpdated`] (titled) for each conversation an
@@ -5707,6 +5840,7 @@ where
                     .or_else(|| self.server_offset_ms.now_ms(local))
                     .unwrap_or(local);
                 // Err: not persisted; no ack, so the server redelivers.
+                s.receiver.set_kept_chunk(self.kept_chunk.get());
                 if let Ok(evs) = s.receiver.handle(&cur.body, ts).await {
                     events.extend(evs);
                     acks.push(cur.id);
@@ -5735,6 +5869,7 @@ where
                 if s.receiver.commit().await.is_err() {
                     return;
                 }
+                self.forget_deleted(s);
                 if s.receiver.take_keep_enqueued() {
                     let _ = wake.unbounded_send(KeepWake::Enqueued);
                 }

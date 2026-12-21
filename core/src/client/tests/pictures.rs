@@ -600,6 +600,10 @@ fn open_group_queues_its_senders() {
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            deleted: false,
         };
         pool.run_until(crate::receive::put_message(&store, &m))
             .unwrap();

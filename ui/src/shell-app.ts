@@ -1120,7 +1120,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       case "messages": {
         if (e.convId === openConv) {
-          for (const m of e.items) shownMsgs.set(m.id, new Map(m.attachments.map((x) => [x.index, x.fileName])));
+          // An update of a message the renderer does not hold is dropped there; not recorded here.
+          for (const m of e.items) if (e.update !== true || shownMsgs.has(m.id)) shownMsgs.set(m.id, new Map(m.attachments.map((x) => [x.index, x.fileName])));
         }
         renderer?.post(e);
         return;

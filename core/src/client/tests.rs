@@ -503,6 +503,8 @@ struct TestBackend {
     inner: MemoryBackend,
     yield_ops: Rc<Cell<bool>>,
     gate: Rc<Gate>,
+    /// Holds the n-th `flush` (watch key `FLUSH_KEY`).
+    flush_gate: Rc<Gate>,
     /// The next `put` of this physical key fails (once).
     fail_put: Rc<RefCell<Option<Vec<u8>>>>,
     /// That failure is a vault protocol error (as `vault_err` maps
@@ -543,8 +545,15 @@ impl Gate {
     }
 }
 
+/// The watch key of [`TestBackend::flush_gate`].
+const FLUSH_KEY: &[u8] = b"flush";
+
 impl TestBackend {
     async fn before(&self, k: &[u8]) {
+        self.hold(&self.gate, k).await;
+    }
+
+    async fn hold(&self, gate: &Gate, k: &[u8]) {
         if self.yield_ops.get() {
             let mut yielded = false;
             futures::future::poll_fn(|cx| {
@@ -558,26 +567,26 @@ impl TestBackend {
             })
             .await;
         }
-        let hit = match &*self.gate.watch.borrow() {
+        let hit = match &*gate.watch.borrow() {
             Some((wk, n)) if wk.as_slice() == k => {
-                let seen = self.gate.seen.get();
-                self.gate.seen.set(seen + 1);
+                let seen = gate.seen.get();
+                gate.seen.set(seen + 1);
                 seen == *n
             }
             _ => false,
         };
         if hit {
-            self.gate.held.set(true);
+            gate.held.set(true);
             futures::future::poll_fn(|cx| {
-                if self.gate.open.get() {
+                if gate.open.get() {
                     std::task::Poll::Ready(())
                 } else {
-                    self.gate.wakers.borrow_mut().push(cx.waker().clone());
+                    gate.wakers.borrow_mut().push(cx.waker().clone());
                     std::task::Poll::Pending
                 }
             })
             .await;
-            self.gate.held.set(false);
+            gate.held.set(false);
         }
     }
 }
@@ -632,6 +641,7 @@ impl KvBackend for TestBackend {
         self.inner.clear().await
     }
     async fn flush(&self) -> Result<(), CoreError> {
+        self.hold(&self.flush_gate, FLUSH_KEY).await;
         if self.fail_flush.get() {
             return Err(CoreError::Storage("injected commit failure".into()));
         }
@@ -1618,6 +1628,10 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         expires_at: None,
         not_delivered: vec![],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        deleted: false,
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
     crate::receive::put_message(&store, &m).await.unwrap();
@@ -4286,6 +4300,10 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
         expires_at: Some(expires_at),
         not_delivered: vec![],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        deleted: false,
     };
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -4448,6 +4466,10 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            deleted: false,
         })
         .collect();
     msgs.push(Message {
@@ -4464,6 +4486,10 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
         expires_at: None,
         not_delivered: vec![],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        deleted: false,
     });
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -5580,6 +5606,97 @@ fn import_emits_conversations_per_batch() {
             .iter()
             .any(|e| e["type"] == "historyProgress" && e["phase"] == "importing")
     );
+    pool.run_until(client.lock());
+}
+
+/// An import that wipes a stored message (archive tombstone) or refreshes a
+/// stale stored copy reports each as a `messageUpdated` after its commit, so
+/// a screen that loaded the message on an older page drops the old content.
+/// No event carries the wiped body.
+#[test]
+fn import_reports_wiped_and_refreshed_messages_to_the_screen() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let bob = fx::sid(fx::BOB);
+    put_conv(&mut pool, &client, &bob, 0);
+    let (wiped_ts, stale_ts, latest) = (T0 - 20_000, T0 - 30_000, T0 - 15_000);
+    let (wiped_id, stale_id) = (format!("{bob}.{wiped_ts}"), format!("{bob}.{stale_ts}"));
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        for (id, ts, body) in [
+            (&wiped_id, wiped_ts, "secret body of the wiped one"),
+            (&stale_id, stale_ts, "stale body before the edit"),
+        ] {
+            let m = Message {
+                id: id.clone(),
+                conv_id: bob.clone(),
+                sender: bob.clone(),
+                ts,
+                body: body.into(),
+                outgoing: false,
+                status: crate::model::MessageStatus::Received,
+                received_ts: ts,
+                attachments: vec![],
+                expires_in_ms: None,
+                expires_at: None,
+                not_delivered: vec![],
+                not_kept: None,
+                revisions: vec![],
+                edited_at: None,
+                index_ts: vec![],
+                deleted: false,
+            };
+            store.put("msgidx", id, &bob).await.unwrap();
+            crate::receive::put_message(&store, &m).await.unwrap();
+        }
+        store.flush().await.unwrap();
+    });
+    let mut frames = fx::header();
+    frames.push(fx::item_frame(fx::remote_deleted(
+        wiped_ts,
+        fx::incoming(wiped_ts + 1, true),
+        fx::R_BOB,
+    )));
+    frames.push(fx::item_frame(fx::many_revisions(stale_ts, 2, latest)));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    let ev = events.borrow().clone();
+    let updates = |id: &str| -> Vec<Value> {
+        ev.iter()
+            .filter(|v| v["type"] == "messageUpdated" && v["message"]["id"] == id)
+            .cloned()
+            .collect()
+    };
+    let wiped = updates(&wiped_id);
+    assert_eq!(wiped.len(), 1, "{ev:?}");
+    assert_eq!(wiped[0]["message"]["deleted"], true);
+    assert_eq!(wiped[0]["message"]["body"], "");
+    let stale = updates(&stale_id);
+    assert_eq!(stale.len(), 1, "{ev:?}");
+    assert_eq!(stale[0]["message"]["body"], "latest revision");
+    assert_eq!(stale[0]["message"]["edited"], true);
+    // Nothing the client emitted carries the wiped content.
+    let all = serde_json::to_string(&ev).unwrap();
+    assert!(!all.contains("secret body of the wiped one"));
+    // The update comes after the batch's commit, before `done`.
+    let at = ev
+        .iter()
+        .position(|v| v["type"] == "messageUpdated" && v["message"]["id"] == wiped_id.as_str())
+        .unwrap();
+    let done_at = ev
+        .iter()
+        .position(|v| v["type"] == "historyProgress" && v["phase"] == "done")
+        .unwrap();
+    assert!(at < done_at);
     pool.run_until(client.lock());
 }
 
@@ -7480,6 +7597,10 @@ fn messages_show_not_delivered_names_never_ids() {
         expires_at: None,
         not_delivered: not_delivered.clone(),
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        deleted: false,
     };
     pool.run_until(async {
         let mut c = crate::model::ContactNames::default();
@@ -7544,6 +7665,10 @@ fn group_page_carries_sender_names() {
         expires_at: None,
         not_delivered: vec![],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        deleted: false,
     };
     pool.run_until(async {
         for (id, name) in [(&ann, "Ann"), (&bea, "Bea")] {
@@ -7906,6 +8031,10 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
         expires_at: None,
         not_delivered: vec![],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        deleted: false,
     };
     pool.run_until(async {
         store.put("msgidx", &m.id, &conv).await.unwrap();
@@ -8500,8 +8629,10 @@ fn the_upload_slot_is_free_while_the_own_copy_is_kept() {
         serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
     let id = msgs[0]["id"].as_str().unwrap().to_owned();
     let aid = crate::kept::attachment_id(&id, 0);
-    let held = kept_key(&client, "kept", &crate::kept::chunk_key(&aid, 0));
-    *e.backend.gate.watch.borrow_mut() = Some((held, 0));
+    // A kept chunk's write is a buffered put under the persist lock, so
+    // hold the keep at its second read of the index entry (no lock held).
+    let held = kept_key(&client, "kept-index", &aid);
+    *e.backend.gate.watch.borrow_mut() = Some((held, 1));
     run_until_flag(&mut pool, &mut first, &e.backend.gate.held);
 
     // Sent, keeping its own copy: a second send to the conversation is
@@ -9004,6 +9135,10 @@ fn remove_refuses_sent_incoming_and_missing() {
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            deleted: false,
         };
         store
             .put(crate::receive::NS_MSGIDX, &incoming, &me)
@@ -9131,6 +9266,10 @@ fn failed_group_message(pool: &mut LocalPool, client: &C, me: &str) -> String {
         expires_at: None,
         not_delivered: vec![random_aci()],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        deleted: false,
     };
     pool.run_until(async {
         crate::receive::put_conversation(&store, &group_conv(&conv))
@@ -9234,4 +9373,279 @@ fn a_group_retry_is_refused_while_a_removal_runs() {
         matches!(&err, CoreError::Protocol(m) if m == "nothing to retry"),
         "{err:?}"
     );
+}
+
+// ---- Deletes for everyone against keeps and opens in flight ----
+
+/// A delete for everyone of message `id` (from `conv`, which is also its
+/// author) lands now, as the receive path does it.
+async fn delete_for_everyone(client: &C, id: &str) {
+    let (conv, ts) = id.split_once('.').unwrap();
+    let ts: u64 = ts.parse().unwrap();
+    let s = client.session().unwrap();
+    let ev = s
+        .receiver
+        .delete_for_test(conv, conv, ts, ts + 1_000, CHUNK)
+        .await
+        .unwrap();
+    assert_eq!(ev.len(), 1, "the delete applied");
+    client.inner.forget_deleted(&s);
+}
+
+fn spawn_delete(pool: &mut futures::executor::LocalPool, client: &C, id: &str) {
+    let (c2, id2) = (client.clone(), id.to_owned());
+    pool.spawner()
+        .spawn_local(async move { delete_for_everyone(&c2, &id2).await })
+        .unwrap();
+    pool.run_until_stalled();
+}
+
+fn all_chunks(client: &C, id: &str, n: u32) -> Vec<Vec<u8>> {
+    let aid = crate::kept::attachment_id(id, 0);
+    (0..n)
+        .map(|k| kept_key(client, "kept", &crate::kept::chunk_key(&aid, k)))
+        .collect()
+}
+
+fn spawn_keep(
+    pool: &mut futures::executor::LocalPool,
+    client: &C,
+    id: &str,
+) -> Rc<RefCell<Option<Result<(), KeepFailure>>>> {
+    let result = Rc::new(RefCell::new(None));
+    let (c2, id2, r2) = (client.clone(), id.to_owned(), result.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *r2.borrow_mut() = Some(c2.keep_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    result
+}
+
+#[test]
+fn delete_during_keep_download_writes_nothing() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(950, 7)]));
+    let gate = Rc::new(Gate::default());
+    *e.world.cdn_gate.borrow_mut() = Some(gate.clone());
+    let result = spawn_keep(&mut pool, &client, &id);
+    assert!(result.borrow().is_none(), "the download is held");
+
+    pool.run_until(delete_for_everyone(&client, &id));
+    gate.release();
+    pool.run_until_stalled();
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap_err(),
+        KeepFailure::NotFound
+    );
+    let aid = crate::kept::attachment_id(&id, 0);
+    assert!(all_chunks(&client, &id, 10).iter().all(|k| !raw_has(&e, k)));
+    assert!(!raw_has(&e, &kept_key(&client, "kept-index", &aid)));
+}
+
+#[test]
+fn delete_during_keep_batch_then_resume_leaves_nothing() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(950, 7)]));
+    let aid = crate::kept::attachment_id(&id, 0);
+    // Held at the commit of the first batch (chunks 0-7 written).
+    e.backend.flush_gate.seen.set(0);
+    *e.backend.flush_gate.watch.borrow_mut() = Some((FLUSH_KEY.to_vec(), 0));
+    let result = spawn_keep(&mut pool, &client, &id);
+    assert!(e.backend.flush_gate.held.get());
+    let chunks = all_chunks(&client, &id, 10);
+    assert_eq!(chunks.iter().filter(|k| raw_has(&e, k)).count(), 8);
+
+    // The delete applies (its commit waits behind the held one).
+    spawn_delete(&mut pool, &client, &id);
+    e.backend.flush_gate.release();
+    pool.run_until_stalled();
+    assert!(
+        chunks.iter().all(|k| !raw_has(&e, k)),
+        "the delete wipes the committed batch"
+    );
+    assert_eq!(
+        result.borrow_mut().take().unwrap().unwrap_err(),
+        KeepFailure::NotFound
+    );
+    assert!(chunks.iter().all(|k| !raw_has(&e, k)));
+    assert!(!raw_has(&e, &kept_key(&client, "kept-index", &aid)));
+}
+
+#[test]
+fn delete_during_keep_batch_then_lock_leaves_nothing() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(950, 7)]));
+    let aid = crate::kept::attachment_id(&id, 0);
+    e.backend.flush_gate.seen.set(0);
+    *e.backend.flush_gate.watch.borrow_mut() = Some((FLUSH_KEY.to_vec(), 0));
+    let result = spawn_keep(&mut pool, &client, &id);
+    assert!(e.backend.flush_gate.held.get());
+
+    // The delete applies (its commit waits behind the held one), then
+    // the keep resumes and the session is locked.
+    spawn_delete(&mut pool, &client, &id);
+    e.backend.flush_gate.release();
+    pool.run_until(client.lock());
+    pool.run_until_stalled();
+    assert!(result.borrow_mut().take().unwrap().is_err());
+    let again = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    again.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    assert!(all_chunks(&again, &id, 10).iter().all(|k| !raw_has(&e, k)));
+    assert!(!raw_has(&e, &kept_key(&again, "kept-index", &aid)));
+}
+
+/// N1: a delete for everyone lands while the keep's last batch commits. The
+/// keep resumes; the `not_deleted` check under the persist lock must stop it
+/// before it writes the index record, because the keep's own backstop (a
+/// last read of the tombstone, then cleanup) may never run: the session is
+/// locked right before it. Nothing may survive in the next session: no
+/// kept-index record, no chunk.
+#[test]
+fn delete_during_the_last_keep_batch_then_lock_leaves_nothing() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(950, 7)]));
+    let aid = crate::kept::attachment_id(&id, 0);
+    // Ten chunks: the first batch (flush 0) holds eight, the last (flush 1)
+    // the other two. Held at the last batch's commit.
+    e.backend.flush_gate.seen.set(0);
+    *e.backend.flush_gate.watch.borrow_mut() = Some((FLUSH_KEY.to_vec(), 1));
+    let result = spawn_keep(&mut pool, &client, &id);
+    assert!(e.backend.flush_gate.held.get(), "held at the last batch");
+    let chunks = all_chunks(&client, &id, 10);
+    assert_eq!(chunks.iter().filter(|k| raw_has(&e, k)).count(), 10);
+
+    // The delete applies (its commit waits behind the held one).
+    spawn_delete(&mut pool, &client, &id);
+    // The keep's next read of the message's index entry pauses: with the
+    // check, that is the check itself; without it, the backstop's.
+    let msgidx = client.store().unwrap().physical_key_for_test("msgidx", &id);
+    e.backend.gate.seen.set(0);
+    *e.backend.gate.watch.borrow_mut() = Some((msgidx, 0));
+    e.backend.flush_gate.release();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get(), "the keep is paused at a read");
+    pool.run_until(client.lock());
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    assert!(result.borrow_mut().take().unwrap().is_err());
+    let again = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    again.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    assert!(chunks.iter().all(|k| !raw_has(&e, k)), "no chunk");
+    assert!(
+        !raw_has(&e, &kept_key(&again, "kept-index", &aid)),
+        "no kept-index record"
+    );
+}
+
+#[test]
+fn delete_during_open_download_does_not_fill_the_cache() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[b"one"]));
+    let gate = Rc::new(Gate::default());
+    *e.world.cdn_gate.borrow_mut() = Some(gate.clone());
+    let pending = Rc::new(RefCell::new(None));
+    let (c2, id2, p2) = (client.clone(), id.clone(), pending.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            *p2.borrow_mut() = Some(c2.open_attachment(&id2, 0).await);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(pending.borrow().is_none());
+
+    pool.run_until(delete_for_everyone(&client, &id));
+    gate.release();
+    pool.run_until_stalled();
+    assert_eq!(
+        pending.borrow_mut().take().unwrap().unwrap_err(),
+        AttachmentFailure::NotFound
+    );
+    assert_eq!(client.open_cache_bytes(), 0);
+}
+
+#[test]
+fn delete_paused_between_attachments_cannot_be_undone_by_a_keep() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    // Attachment 0 is ten chunks (two batches); attachment 1 is tiny.
+    let (id, _) = pool.run_until(store_with_attachments(
+        &e,
+        &client,
+        5,
+        &[&sample(950, 7), b"x"],
+    ));
+    // The keep of attachment 0 is held at the commit of its first batch.
+    e.backend.flush_gate.seen.set(0);
+    *e.backend.flush_gate.watch.borrow_mut() = Some((FLUSH_KEY.to_vec(), 0));
+    let result = spawn_keep(&mut pool, &client, &id);
+    assert!(e.backend.flush_gate.held.get(), "held at the first commit");
+
+    // The delete wipes attachment 0, then pauses reading the index of
+    // attachment 1 (a vault read in production).
+    let index1 = kept_key(&client, "kept-index", &crate::kept::attachment_id(&id, 1));
+    e.backend.gate.seen.set(0);
+    *e.backend.gate.watch.borrow_mut() = Some((index1, 0));
+    let done = Rc::new(Cell::new(false));
+    let (c2, id2, d2) = (client.clone(), id.clone(), done.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            delete_for_everyone(&c2, &id2).await;
+            d2.set(true);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get(), "the delete is paused");
+
+    // The keep resumes while the delete is paused, and the delete ends
+    // before the keep can clean up: the session is locked at once.
+    e.backend.flush_gate.release();
+    pool.run_until_stalled();
+    e.backend.gate.release();
+    pool.run_until(async {
+        while !done.get() {
+            futures::pending!();
+        }
+    });
+    pool.run_until(client.lock());
+    pool.run_until_stalled();
+
+    let again = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    again.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let aid = crate::kept::attachment_id(&id, 0);
+    assert!(all_chunks(&again, &id, 10).iter().all(|k| !raw_has(&e, k)));
+    assert!(!raw_has(&e, &kept_key(&again, "kept-index", &aid)));
+    assert!(result.borrow_mut().take().unwrap().is_err());
 }

@@ -727,6 +727,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            deleted: false,
         };
 
         let target = GroupTarget {

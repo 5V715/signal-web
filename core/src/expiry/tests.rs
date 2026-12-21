@@ -54,6 +54,10 @@ fn message(ts: u64, status: MessageStatus, expires: Option<(u64, Option<u64>)>) 
         expires_at: expires.and_then(|(_, at)| at),
         not_delivered: vec![],
         not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        deleted: false,
     }
 }
 

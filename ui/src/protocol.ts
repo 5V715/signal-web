@@ -92,6 +92,13 @@ export interface Message {
    * cap was reached; nothing was evicted) or "noCopy" (no local copy). Absent otherwise.
    */
   notKept?: NotKept;
+  /** The message was edited (present only as `true`); never together with `deleted`. */
+  edited?: true;
+  /**
+   * The message was deleted for everyone (present only as `true`): `body` is "" and there are
+   * no attachments.
+   */
+  deleted?: true;
 }
 
 /** Why our own copy of a sent attachment is not kept (core `NotKept`). */
@@ -342,8 +349,13 @@ export type ViewUpdate =
   | { t: "pairState"; state: PairProgress }
   | { t: "pairState"; state: "closed"; reason: CloseReason }
   | { t: "conversations"; items: Conversation[] }
-  /** Upsert by message id into `convId`; `append` = live/new (scroll to end), else older history. */
-  | { t: "messages"; convId: string; items: Message[]; append: boolean }
+  /**
+   * Upsert by message id into `convId`; `append` = live/new (scroll to end), else older history.
+   * `update: true` (only ever `true`): the items changed messages that were already stored
+   * (edit, delete, receipt, keep, import refresh). The renderer applies them only to messages
+   * it has loaded; an addition has no flag.
+   */
+  | { t: "messages"; convId: string; items: Message[]; append: boolean; update?: true }
   | { t: "linkStatus"; status: "waiting" | "error" }
   | { t: "error"; where: ErrorWhere; code: ErrorCode; message: string }
   | { t: "identityChanged"; convId: string }
@@ -922,7 +934,7 @@ const CONVERSATION_KEYS = ["id", "kind", "title", "lastTs", "unread", "autoKeep"
 /** `expireTimerS`: the core's timer (not shown; dropped here). */
 const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState"] as const;
 const MESSAGE_KEYS = ["id", "convId", "sender", "ts", "body", "outgoing", "status", "attachments"] as const;
-const MESSAGE_OPTIONAL = ["notDelivered", "notDeliveredNames", "notKept", "senderName"] as const;
+const MESSAGE_OPTIONAL = ["notDelivered", "notDeliveredNames", "notKept", "senderName", "edited", "deleted"] as const;
 const NOT_KEPT = ["full", "noCopy"] as const;
 
 /**
@@ -1016,6 +1028,16 @@ export function parseMessage(x: unknown): Message | null {
     if (notKept === null || !outgoing) return null;
     m.notKept = notKept;
   }
+  const keys = Reflect.ownKeys(o);
+  // Each flag only as `true`, never `false`; a tombstone is empty and never edited.
+  if (keys.includes("edited")) {
+    if (own(o, "edited") !== true) return null;
+    m.edited = true;
+  }
+  if (keys.includes("deleted")) {
+    if (own(o, "deleted") !== true || body !== "" || attachments.length > 0 || m.edited) return null;
+    m.deleted = true;
+  }
   return m;
 }
 
@@ -1073,7 +1095,11 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const items = list(o, "items", LIMITS.messages, parseMessage);
       if (convId === null || append === null || items === null) return null;
       if (items.some((m) => m.convId !== convId)) return null;
-      return { t, convId, items, append };
+      // Absent, or exactly `true`.
+      const update = own(o, "update");
+      if (update === undefined) return { t, convId, items, append };
+      if (update !== true) return null;
+      return { t, convId, items, append, update };
     }
     case "linkStatus": {
       const status = oneOf(o, "status", ["waiting", "error"] as const);

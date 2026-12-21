@@ -625,6 +625,9 @@ struct Decrypted {
     was_encrypted: bool,
     /// Server time of receipt (ms), recorded with the dedupe entry.
     received_ms: u64,
+    /// The envelope carried a `serverTimestamp` (else `received_ms` is the
+    /// request header's time or the local clock).
+    has_server_ts: bool,
     /// Processing a cached plaintext after a failed attempt: the dedupe
     /// entry may already exist and must not block it.
     replay: bool,
@@ -704,6 +707,18 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// revision, since the last [`Self::take_revisions_seen`]. In memory
     /// only; the client refreshes them after the envelopes' commit.
     revisions_seen: RefCell<Vec<(String, u32)>>,
+    /// Early edits waiting for their target; in memory only, cleared on
+    /// lock and wipe (`edit` module docs).
+    held_edits: RefCell<Vec<edit::HeldEdit>>,
+    /// Early deletes waiting for their target; in memory only, cleared on
+    /// lock and wipe (`delete` module docs).
+    held_deletes: RefCell<Vec<delete::HeldDelete>>,
+    /// Kept chunks and messages wiped by deletes since the last
+    /// [`Self::take_deleted_media`], for the client's caches.
+    deleted_media: RefCell<delete::DeletedMedia>,
+    /// Plaintext bytes per kept chunk, as the client's (set before each
+    /// envelope); sizes the chunks a delete wipes.
+    kept_chunk: Cell<usize>,
 }
 
 pub(crate) fn wiped_err() -> CoreError {
@@ -723,6 +738,7 @@ fn finish(
                 plaintext,
                 was_encrypted,
                 received_ms: 0,
+                has_server_ts: false,
                 replay: false,
             }),
             None => Decrypt::Failed(Some(sender)),
@@ -762,6 +778,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             last_prune_ms: Cell::new(None),
             keep_enqueued: Cell::new(false),
             revisions_seen: RefCell::new(vec![]),
+            held_edits: RefCell::new(vec![]),
+            held_deletes: RefCell::new(vec![]),
+            deleted_media: RefCell::default(),
+            kept_chunk: Cell::new(crate::kept::KEPT_CHUNK_BYTES),
         })
     }
 
@@ -1134,6 +1154,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let _p = self.pni_lock.lock().await;
         let _s = self.persist_lock.lock().await;
         self.wiped.set(true);
+        self.clear_held_state();
         self.store.wipe_shared().await
     }
 
@@ -1244,6 +1265,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                     plaintext,
                     was_encrypted: true,
                     received_ms: now_ms,
+                    has_server_ts: false,
                     replay: true,
                 }
             }
@@ -1254,6 +1276,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
         };
         d.received_ms = now_ms;
+        d.has_server_ts = env.server_timestamp.is_some_and(|t| t > 0);
         let key = d.key(client_ts);
         if d.was_encrypted && !d.replay {
             // Before anything else: the ratchet has advanced, so this is the
@@ -1437,6 +1460,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         match content.content {
             Some(C::DataMessage(dm)) => self.on_data_message(d, client_ts, dm).await,
             Some(C::SyncMessage(sm)) => self.on_sync_message(d, client_ts, sm).await,
+            Some(C::EditMessage(em)) => self.on_edit(d, client_ts, em).await,
             Some(C::ReceiptMessage(r)) => {
                 use sp::receipt_message::Type;
                 let status = match r.r#type.and_then(|t| Type::try_from(t).ok()) {
@@ -1447,7 +1471,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 };
                 self.apply_receipts(&d.sender, status, &r.timestamp).await
             }
-            // Typing, calls, null, stories, edits, decryption-error receipts:
+            // Typing, calls, null, stories, decryption-error receipts:
             // ignored in M1 (acked, no events).
             _ => Ok(vec![]),
         }
@@ -1568,6 +1592,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut dm: sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
+        if dm.delete.is_some() {
+            return self.on_delete(d, client_ts, dm).await;
+        }
         if is_timer_update(&dm) {
             // No content is stored from it (this also wipes any pointer key).
             let _ = Self::payload(&mut dm, client_ts);
@@ -1612,9 +1639,26 @@ impl<B: KvBackend + Clone> Receiver<B> {
             expires_at: None,
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            deleted: false,
         };
-        self.store_message(&target, message, dm.expire_timer_version.unwrap_or(0))
-            .await
+        let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
+        let mut events = self
+            .store_message(&target, message, dm.expire_timer_version.unwrap_or(0))
+            .await?;
+        if !events.is_empty() {
+            self.settle_held(
+                &mut events,
+                &held_for.0,
+                &held_for.1,
+                held_for.2,
+                d.received_ms,
+            )
+            .await?;
+        }
+        Ok(events)
     }
 
     /// Store `key` as `sender`'s profile key (`ContactNames.profile_key`)
@@ -1704,6 +1748,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut sent: sp::sync_message::Sent,
     ) -> Result<Vec<Event>, CoreError> {
+        if sent.edit_message.is_some() {
+            return self.on_sent_edit(d, &mut sent).await;
+        }
+        if sent.message.as_ref().is_some_and(|m| m.delete.is_some()) {
+            return self.on_sent_delete(d, &mut sent).await;
+        }
         // Our own profile key (never stored from a transcript): wiped on drop.
         let _own_key = sent.message.as_mut().and_then(take_profile_key);
         let (Some(dm), Some(ts)) = (sent.message.as_mut(), sent.timestamp) else {
@@ -1760,9 +1810,25 @@ impl<B: KvBackend + Clone> Receiver<B> {
             expires_at: expires_in_ms.zip(start).map(|(t, s)| s.saturating_add(t)),
             not_delivered: vec![],
             not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            deleted: false,
         };
         let version = dm.expire_timer_version.unwrap_or(0);
-        self.store_message(&target, message, version).await
+        let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
+        let mut events = self.store_message(&target, message, version).await?;
+        if !events.is_empty() {
+            self.settle_held(
+                &mut events,
+                &held_for.0,
+                &held_for.1,
+                held_for.2,
+                d.received_ms,
+            )
+            .await?;
+        }
+        Ok(events)
     }
 
     /// The fallback title stored with a new conversation of `target` (the
@@ -2260,6 +2326,15 @@ async fn decrypt_prekey<B: KvBackend + Clone>(
     .await
     .map(|r| (r.plaintext, true))
 }
+
+mod delete;
+mod edit;
+#[cfg(test)]
+pub(crate) use delete::{DeletedMedia, tombstone_targets};
+pub(crate) use delete::{Located, locate_target};
+pub(crate) use edit::{
+    MAX_EDIT_INDEX, NS_EDITIDX, drop_edit_index, edit_index_keys, put_edit_index,
+};
 
 #[cfg(test)]
 mod tests;

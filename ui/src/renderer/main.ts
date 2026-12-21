@@ -1812,7 +1812,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       const senderName = startsRun ? m.senderName : undefined;
       prev = m;
       // The running send's stored message shows as sending, not "Not sent" (R1).
-      if (run !== null && m.id === run.messageId) nodes.push(sendingBubble(convId));
+      // A message deleted for everyone is always a plain tombstone: no sending bubble, no controls.
+      if (m.deleted === true) nodes.push(renderMessage(m, openLink, doc, undefined, undefined, undefined, senderName));
+      else if (run !== null && m.id === run.messageId) nodes.push(sendingBubble(convId));
       else nodes.push(renderMessage(m, openLink, doc, (a) => tileFor(m, a), notDeliveredFor(convId, m), failedFor(convId, m), senderName));
     }
     if (run !== null && sendingEl === null) nodes.push(sendingBubble(convId));
@@ -1975,6 +1977,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         return;
       case "messages":
         if (u.convId !== st.current) return;
+        // An update of a message that is not loaded (an older page, or one an import changed)
+        // is dropped: inserted, it would sit out of context and break "Load older".
+        if (u.update === true) {
+          const loaded = u.items.filter((m) => st.msgs.has(m.id));
+          if (loaded.length === 0) return;
+          u = { ...u, items: loaded };
+        }
         for (const m of u.items) st.msgs.set(m.id, m);
         if (st.msgs.size > MAX_MESSAGES) {
           const drop = sortedMsgs().slice(0, st.msgs.size - MAX_MESSAGES);

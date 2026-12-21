@@ -1763,6 +1763,11 @@ test("incoming_is_posted_only_for_a_new_incoming_message", async () => {
   await h({ t: "loadMore", convId: "aci:1", before: 5 });
   // Updates (a keep, an edit, a receipt): no.
   core.emit({ type: "messageUpdated", message: msg() });
+  // An update posts as an update (the renderer shows it only if it has the message), an
+  // addition does not.
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [msg()], append: true, update: true });
+  core.emit({ type: "messageAdded", message: msg({ id: "o.9", outgoing: true, status: "sent" }) });
+  assert.equal("update" in out.at(-1), false);
   // Our own (sent here, or a sync transcript from the phone): no.
   core.emit({ type: "messageAdded", message: msg({ id: "o.1", outgoing: true, status: "sent" }) });
   await h({ t: "sendText", convId: "aci:1", text: "yo" });
@@ -1866,4 +1871,17 @@ test("sender_names_changed_bursts_coalesce_into_at_most_one_more_reload", async 
   for (let i = 0; i < 5; i++) await tick();
   assert.equal(reads().length - base, 4, "no reload after the lock");
   assert.ok(!out.slice(before).some((e) => e.t === "messages"));
+});
+
+test("a_deleted_incoming_message_posts_no_incoming_event", async () => {
+  const { core, out } = await boot();
+  const tomb = msg({ id: "a.9", body: "", deleted: true });
+  core.emit({ type: "messageAdded", message: tomb });
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [tomb], append: true });
+  assert.deepEqual(out.filter((e) => e.t === "incoming"), [], "no notification for a tombstone");
+  // A live incoming message still notifies; an edited one (messageUpdated) never does.
+  core.emit({ type: "messageUpdated", message: msg({ id: "a.1", edited: true }) });
+  assert.deepEqual(out.filter((e) => e.t === "incoming"), []);
+  core.emit({ type: "messageAdded", message: msg({ id: "a.10" }) });
+  assert.equal(out.filter((e) => e.t === "incoming").length, 1);
 });

@@ -1538,6 +1538,34 @@ test("display_title_treats_blank_characters_as_invisible", () => {
   assert.equal(R.displayTitle("a".repeat(300)), "a".repeat(R.MAX_TITLE_SHOWN) + "…");
 });
 
+test("an_update_for_a_message_that_is_not_loaded_is_not_shown", () => {
+  const r = chatWith([]);
+  const more = () => elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent === "Load older messages");
+  const shown = () => r.document.querySelectorAll(".msg").length;
+  assert.equal(shown(), 1);
+  // An older message the page does not hold (an import changed it): dropped, not inserted at the top.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...msgWith([], "old"), ts: 0, body: "stray" }] });
+  assert.equal(shown(), 1);
+  assert.ok(!r.document.body.textContent.includes("stray"));
+  // "Load older" still pages from the oldest loaded message, not from the dropped one.
+  const n = r.sent.length;
+  click(r.document, more());
+  assert.deepEqual(r.sent.slice(n), [{ t: "loadMore", convId: CONV.id, before: 1 }]);
+  // An update for a loaded id replaces it.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...msgWith([], "m1"), body: "edited text" }] });
+  assert.equal(shown(), 1);
+  assert.ok(r.document.body.textContent.includes("edited text"));
+  // A mixed batch applies the loaded ones only; a receipt status for a loaded message applies.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...msgWith([], "m1"), body: "edited text", outgoing: true, status: "read" }, { ...msgWith([], "gone"), ts: 0, body: "stray2" }] });
+  assert.equal(shown(), 1);
+  assert.ok(!r.document.body.textContent.includes("stray2"));
+  // An addition (and an older history page) still adds.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [{ ...msgWith([], "m2"), ts: 2, body: "second" }] });
+  r.h.apply({ t: "messages", convId: CONV.id, append: false, items: [{ ...msgWith([], "m0"), ts: 0, body: "older page" }] });
+  assert.equal(shown(), 3);
+  assert.ok(r.document.body.textContent.includes("older page"));
+});
+
 test("removed_message_leaves_the_open_view", () => {
   const r = chatWith([]);
   r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [{ ...msgWith([], "m2"), body: "second" }] });
@@ -2312,6 +2340,29 @@ test("stored_failed_message_with_the_running_id_renders_as_sending", () => {
   assert.equal(r.sending().length, 1, "one bubble, in place of the stored message");
   assert.ok(!text(r.document).includes("Not sent"));
   assert.equal(r.btn("Remove"), undefined);
+});
+
+test("deleted_message_is_a_plain_tombstone_even_when_running_or_failed", () => {
+  const tomb = () => ({ ...failedMsg(), body: "", attachments: [], deleted: true });
+  // The running send's id: no sending bubble in its place, just the tombstone.
+  const r = sendChat();
+  r.h.enqueue("aci:1", [outItem()]);
+  r.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [tomb()] });
+  assert.ok(text(r.document).includes("This message was deleted"));
+  assert.equal(r.btn("Remove"), undefined);
+  assert.equal(r.btn("Retry"), undefined);
+  assert.ok(!text(r.document).includes("Not sent"));
+  // A failed queue entry for its id: no Retry/Remove controls on the tombstone.
+  const f = sendChat();
+  f.h.enqueue("aci:1", [outItem()]);
+  f.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+  f.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false });
+  f.h.apply({ t: "messages", convId: "aci:1", append: true, items: [tomb()] });
+  assert.ok(text(f.document).includes("This message was deleted"));
+  assert.equal(f.btn("Retry"), undefined);
+  assert.equal(f.btn("Remove"), undefined);
+  assert.ok(!text(f.document).includes("Not sent"));
 });
 
 test("failed_message_with_a_copy_offers_retry_and_remove", () => {
@@ -3559,4 +3610,54 @@ test("sender_name_colour_classes_exist_in_the_stylesheet", async () => {
   const { readFileSync } = await import("node:fs");
   const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
   for (let i = 0; i < 6; i++) assert.match(css, new RegExp("\\.sender\\.s" + i + "\\b"));
+});
+
+const plainMsg = (over = {}) => ({ id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hello", outgoing: false,
+  status: "received", attachments: [], ...over });
+const metaOf = (b) => elements(b).find((e) => classesOf(e).includes("meta"));
+
+test("edited_shows_in_the_meta_line_before_the_status", () => {
+  const b = R.renderMessage(plainMsg({ outgoing: true, status: "read", edited: true }), () => {});
+  const meta = metaOf(b);
+  assert.match(meta.textContent, /^.+ · Edited · Read$/);
+  const inc = metaOf(R.renderMessage(plainMsg({ edited: true }), () => {}));
+  assert.match(inc.textContent, /^[^·]+ · Edited$/);
+  assert.ok(!metaOf(R.renderMessage(plainMsg(), () => {})).textContent.includes("Edited"));
+  assert.ok(elements(b).some((e) => e.textContent === "hello"), "body still shown");
+});
+
+test("deleted_message_shows_only_the_notice_and_the_time", () => {
+  const att = { index: 0, contentType: "image/png", fileName: null, size: 1, width: 1, height: 1, blurHash: null, caption: null, kept: true };
+  const m = plainMsg({ body: "", deleted: true, outgoing: true, status: "failed", notDelivered: 2, notDeliveredNames: ["A", "B"] });
+  let tiles = 0;
+  const nd = { open: true, retrying: false, canRetry: true, toggle() {}, retry() {} };
+  const failed = { mode: "retry", error: "", removing: false, label: "Photo", retry() {}, remove() {} };
+  const b = R.renderMessage({ ...m, attachments: [att] }, () => assert.fail("no links"), undefined,
+    () => { tiles++; return document.createElement("div"); }, nd, failed);
+  assert.equal(tiles, 0);
+  const text = b.textContent;
+  assert.ok(text.startsWith("This message was deleted"), text);
+  assert.ok(!text.includes("Not delivered") && !text.includes("Not sent") && !text.includes("Edited"), text);
+  assert.equal(elements(b).filter((e) => e.tagName === "BUTTON" || e.tagName === "A").length, 0);
+  const body = elements(b).find((e) => classesOf(e).includes("deleted"));
+  assert.ok(body, "deleted notice element");
+  assert.equal(body.textContent, "This message was deleted");
+  assert.ok(!classesOf(body).includes("body"));
+  assert.ok(metaOf(b).textContent.match(/^\S+/), "time kept");
+  assert.ok(!metaOf(b).textContent.includes("Failed") && !metaOf(b).textContent.includes("Not"), metaOf(b).textContent);
+  assert.ok(!elements(b).some((e) => e.getAttribute("aria-label")), "no aria-labels");
+});
+
+test("deleted_group_message_keeps_the_sender_name", () => {
+  const r = groupChat("ok");
+  r.h.apply({ t: "messages", convId: "g:abc", append: false, items: [inMsg("a.1", 1, "a", { body: "", deleted: true })] });
+  assert.deepEqual(senderEls(r).map((e) => e.textContent), ["Name of a"]);
+  assert.ok(r.els().some((e) => e.textContent === "This message was deleted"));
+});
+
+test("deleted_style_is_muted_italic", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  assert.match(css, /\.deleted\s*\{[^}]*font-style:\s*italic/);
+  assert.match(css, /\.msg\.out \.deleted\s*\{[^}]*color:\s*var\(--on-primary-muted\)/);
 });

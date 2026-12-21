@@ -80,3 +80,9 @@ export const NOTIFY_TEXT = Object.freeze({
   blocked: "Notifications are blocked in this browser.",
   unsupported: "Notifications can't be shown in this browser.",
 });
+
+/** The meta-line marker of an edited message. */
+export const EDITED_TEXT = "Edited";
+
+/** What a message deleted for everyone shows in place of its content. */
+export const DELETED_TEXT = "This message was deleted";
