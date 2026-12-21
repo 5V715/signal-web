@@ -1312,9 +1312,10 @@ relied on. Line numbers are as in these files. Status labels as at the top of th
 ### 4.6 The quote box (`components/conversation/Quote.dom.tsx`)
 
 - **Hidden entirely, CONFIRMED** (`validateQuote`, L88-113 and L516-518): no box when the
-  quote has no text, no attachment (a long-message attachment does not count, see below),
-  is not a gift badge, and is not a story or payment case. signal-web: such a quote has no
-  view (`quote` absent).
+  quote has no text, no attachment at all (the *raw* attachment is tested, L104-106, so a
+  long-message attachment still makes the box show, with the author line only), is not a
+  gift badge, and is not a story or payment case. signal-web: such a quote has no view
+  (`quote` absent).
 - **Author line, CONFIRMED** L466-497: the author's title, or "You" when the quote is ours
   (`isFromMe`, L467-471). signal-web: the view carries only the display name from
   `names::member_name` ("Unknown member" without a name). **DIFFERS, known gap:** the core
