@@ -119,8 +119,9 @@ interface RendererState {
 
 /** An update scrolls to the end only when the view was this close to the bottom (CSS px). */
 const NEAR_BOTTOM_PX = 80;
-/** How long a jumped-to message stays highlighted, and a toast stays shown (ms). */
+/** How long a jumped-to message stays highlighted (ms). */
 const FLASH_MS = 1500;
+/** How long a quote toast's text stays in the (visually hidden) status region before it is emptied (ms). */
 const TOAST_MS = 4000;
 
 /** At most this many notes wait per closed chat (the oldest go first). */
@@ -180,7 +181,11 @@ export interface RendererWindow {
   /** Refreshes the "up to N min" countdown while waiting (absent in tests: no countdown). */
   setInterval?(fn: () => void, ms: number): number;
   clearInterval?(id: number): void;
-  /** Ends a quote jump's highlight and hides a toast (absent in tests: they stay until replaced). */
+  /**
+   * Ends a quote jump's highlight, fills the toast status region on the next tick (so a repeat is
+   * announced again) and empties it after TOAST_MS. Absent in tests: the text is set at once and
+   * both stay until replaced.
+   */
   setTimeout?(fn: () => void, ms: number): number;
   clearTimeout?(id: number): void;
 }
