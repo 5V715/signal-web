@@ -1311,11 +1311,11 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
 - **Jump, CONFIRMED** (`state/ducks/composer.preload.ts` `scrollToQuotedMessage`, L396-454;
   the click handler is `Message.dom.tsx` L2098-2128, active whenever scrolling is enabled,
   also for a quote flagged not found). The handler: (1) group missing
-  (`isQuotedGroupMissing`) -> toast `OriginalMessageAndGroupNotFound`, stop (L410-420);
+  (`isQuotedGroupMissing`) -> toast `OriginalMessageAndGroupNotFound`, stop (L412-421);
   (2) `getMessagesBySentAt(sentAt)` (`sql/Server.node.ts` L6289-6317: the `messages` rows
   with that `sent_at` **and** the rows whose `edited_messages.sentAt` matches, i.e. an
   edit's timestamp) and the first one in the quote's conversation whose author equals the
-  quote author (L422-430); (3) none -> toast `OriginalMessageNotFound`, stop (L432-440);
+  quote author (L423-431); (3) none -> toast `OriginalMessageNotFound`, stop (L432-441);
   (4) if the selected chat changed meanwhile, stop (L442-444); (5) another chat ->
   `showConversation` there, same chat -> `scrollToMessage` (L446-453). **It does not check
   `deletedForEveryone`: Desktop jumps to a deleted original (the tombstone).** The finder
@@ -1331,7 +1331,7 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   the toast "Original message not found" (or the group variant, below) and does nothing else.
   The jump never switches chat.
 - **Private reply states (signal-web, fix round 1; Desktop: `getPropsForQuote`,
-  `state/selectors/message.preload.ts` L843-855, `Quote.dom.tsx` L472-489, L499-514).** For a
+  `state/selectors/message.preload.ts` L832-846, `Quote.dom.tsx` L472-489, L499-514).** For a
   quote with a `group_id`: if the group conversation is stored its title is `group_name`
   (the view shows " · <group_name>"); if not, the group is missing (Desktop: "Unknown group"
   and the warning "Original message and group not found"). The original is looked up as
@@ -1350,7 +1350,7 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   (`quote` absent).
 - **Author line, CONFIRMED** `Quote.dom.tsx` L466-497: the author's title, or "You" when
   the quote is ours (L467-471), where `isFromMe = authorId === ourConversationId`
-  (`state/selectors/message.preload.ts` L825-826). signal-web: `author_name` is "You"
+  (`state/selectors/message.preload.ts` L825). signal-web: `author_name` is "You"
   (`names::YOU`) when the quote's canonical author ACI is our own, else
   `names::member_name` ("Unknown member" without a name). Only the quote author is
   compared: a *mention* of us still shows our name (`hydrateRanges` uses the title,
@@ -1461,7 +1461,7 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   rendered with `isInvisible` (L185-198), which makes `AtMention` render a non-interactive
   invisible span (`AtMention.dom.tsx` L37-50) and the text invisible. Which node a
   mention belongs to is decided by its **start**: `collapseRangesToDisplayNodes` hands a
-  mention to the node containing its `start` (`BodyRange.std.ts` L303-311), so the rule is
+  mention to the node containing its `start` (`BodyRange.std.ts` L308-311), so the rule is
   **"a mention is hidden if its start lies inside a hidden spoiler"**.
 - **Look, CONFIRMED** (`stylesheets/components/MessageTextRenderer.scss` L32-101): a hidden
   spoiler has `color: transparent`, `opacity: 50%`, `border-radius: 4px`, a pointer
