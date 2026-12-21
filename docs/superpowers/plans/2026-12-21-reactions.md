@@ -24,7 +24,7 @@
 ## Review Focus
 
 1. **A reaction from someone not in the group, or to a message in another conversation:** ignored, nothing written.
-2. **The same person reacting twice, then removing:** one chip changes, then disappears; counts stay right; an older reaction (lower ts) arriving late does not override a newer one (as Desktop).
+2. **The same person reacting twice, then removing:** one chip changes, then disappears; counts stay right; as Desktop, someone else's reaction replaces the stored one in arrival order (an older timestamp arriving later still replaces); an older reaction (lower ts) arriving late does not override a newer one **only for our own reactions from a sync transcript** (Desktop's `FromSync` rule, facts 5.4).
 3. **A reaction to a message deleted for everyone, or a delete after reactions:** as Desktop (ignored / wiped), never stored on a tombstone.
 4. **A 300-character or invalid emoji, or bidi controls in it:** rejected as Desktop; nothing breaks the bubble layout.
 5. **A reaction arriving before its message:** held in memory, applied when the message arrives, lost on lock (documented).
@@ -37,11 +37,13 @@
 - Modify: `docs/protocol/signal-facts.md` (new section 5 "Reactions")
 - Modify: `core/src/model.rs` (`Reaction`, `Message.reactions`, V7, invariants, `MessageView.reactions`, `Debug`)
 - Modify: `core/src/receive.rs` (`with_member_names` fills reactor names)
+- Modify: `core/src/receive/delete.rs` (a delete for everyone clears and zeroizes the reactions; added after review: the V7 tombstone invariant needs it)
+- Create: `core/src/emoji.rs` (Desktop's emoji table, generated) and `core/tools/gen_emoji.py` (the generator, run by hand)
 - Test: `core/src/model.rs` tests, `core/src/receive/tests.rs`
 
 **Interfaces:**
-- Produces: `pub struct Reaction { pub reactor: String /* ACI */, pub emoji: String, pub sent_ts: u64, pub order: u64 }`, `Message.reactions: Vec<Reaction>`, bounds `MAX_REACTIONS`, `MAX_EMOJI_BYTES` (from facts).
-- Produces: `MessageView.reactions: Option<ReactionsView>` (absent when none): `ReactionsView { chips: Vec<{emoji, count, mine: bool}>, by: Vec<{name, emoji}> }`, ordered as Desktop orders them.
+- Produces: `pub struct Reaction { pub reactor: String /* canonical ACI */, pub emoji: String, pub sent_ts: u64 }` (list position is the arrival order), `Message.reactions: Vec<Reaction>`, bounds `MAX_REACTIONS`, `MAX_EMOJI_BYTES` (from facts).
+- Produces: `MessageView.reactions: Option<ReactionsView>` (absent when none): `ReactionsView { chips: Vec<{emoji, count, mine, name?}>, by: Vec<{name, emoji, group}>, tabs: Vec<u32>, more: Option<{count, mine}> }`, ordered as Desktop orders them.
 
 - [ ] **Step 1: Pin the facts** (Reactions.preload.ts, ts/reactions/*, the selectors and components that render reactions, `_locales/en` strings). Commit alone.
 - [ ] **Step 2: Write the failing tests:** `v7_roundtrip_with_reactions`; `v6_and_older_decode_with_no_reactions`; `v7_rejects_out_of_bounds_and_duplicate_reactors`; `v7_tombstone_has_no_reactions`; `view_groups_chips_and_counts_as_desktop`; `view_names_reactors_never_ids_and_marks_mine`; `reaction_debug_is_redacted`.

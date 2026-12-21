@@ -1769,12 +1769,12 @@ Checked 2026-12-21 against the local Desktop checkout `/home/claude/ref/Signal-D
 unless they start with `_locales/`, `protos/` or `stylesheets/`. Line numbers are as in
 these files. Status labels as at the top of this file.
 
-**Not in the checkout, so UNVERIFIED here:** `@signalapp/emoji` (the package behind
-`Emoji.isEmoji`, `Emoji.getParent`, `Emoji.getVariant`: not in the checkout, no
-`node_modules`), `models/` (`ConversationModel.hasMember`, `isBlocked`, `MessageModel`),
-`services/notifications` (the notification service) and `MessageCache`. Where a rule below
-depends on one of them it says so. Android (`/home/claude/ref/Signal-Android`) was not
-read for this section.
+**Not in the checkout, so UNVERIFIED here:** `models/` (`ConversationModel.hasMember`,
+`isBlocked`, `MessageModel`), `services/notifications` (the notification service) and
+`MessageCache`. `packages/emoji` (the emoji table behind `Emoji.isEmoji` and `Emoji.getParent`) **is**
+in the checkout since the first pass of this section; 5.2 and 5.9 are CONFIRMED from it. Where a rule
+below depends on a missing file it says so. Android (`/home/claude/ref/Signal-Android`) was not read
+for this section.
 
 ### 5.1 Wire shape and where reactions are handled
 
@@ -1797,30 +1797,50 @@ read for this section.
 
 ### 5.2 Emoji validity and bound
 
+`packages/emoji` is now in the checkout (`@signalapp/emoji`: `src/Emoji.std.ts`,
+`src/_internal/emojiData.std.ts`, `scripts/generateEmojiData.mts`,
+`data/emoji-datasource.json`). Paths in this subsection are relative to `packages/emoji/`.
+
 - **CONFIRMED** (`background.preload.ts` L2818-2828 live, L3401-3411 sync). An unset emoji
   (`== null`) is dropped (`log.warn`, `confirm()`); a string for which `Emoji.isEmoji` is false is
   dropped. The check runs for **removals too** (the `remove` flag is read after it), so a removal
   with an invalid or missing emoji is dropped and removes nothing.
-- **UNVERIFIED.** What `Emoji.isEmoji` accepts: the package is not in the checkout. It is a
-  lookup in Signal's emoji table (it is also used to validate stored preferred reactions,
-  `reactions/preferredReactionEmoji.std.ts` L38, and a label emoji, `ContactName.dom.tsx` L152);
-  Desktop never accepts free text there.
-- **CONFIRMED** (`reactions/preferredReactionEmoji.std.ts` L5-6, L50-55). Desktop bounds a
-  stored emoji string at `MAX_ITEM_LENGTH = 20` (UTF-16 `length`), at most `MAX_STORED_LENGTH = 20`
-  items. It is the only length bound on an emoji string in the checkout and is not applied to a
+- **CONFIRMED** (`src/Emoji.std.ts` L80-90; `src/_internal/emojiData.std.ts` L29-31).
+  `Emoji.isEmoji(s)` is `isParent(s) || isSkinToneVariant(s)`: an **exact** match of the whole
+  string with a key of the `emojis` table (`Object.hasOwn(EMOJI_DATA.emojis, s)`) or of the `parents`
+  table (`Object.hasOwn(EMOJI_DATA.parents, s)`). Nothing is normalised: `❤` (U+2764 alone) is not an
+  emoji, `❤️` (U+2764 U+FE0F) is; text such as `lol`, a bidi control, a combining mark or a string with
+  an emoji and something else is not.
+- **CONFIRMED** (`src/Emoji.std.ts` L107-113). `Emoji.getParent(e)` is the table's `parents[e]` for a
+  skin-tone variant, `e` itself for a parent, and an assertion failure for anything else.
+- **CONFIRMED, how the table is made** (`scripts/generateEmojiData.mts`; the source
+  `data/emoji-datasource.json` is the file the comment at L4-5 pins: greyson-signal/emoji-data commit
+  `457ad4f7a09699ec940b149c8f4e76382bb0aadf`, `emoji.json`):
+  every entry is read in `sort_order` (L142-144); `encodeUnified(unified)` is the entry's
+  **fully qualified** code point sequence (L127-132, L178; `non_qualified` is never used); the
+  category `Component` is dropped (L55, L165-168); an entry without `has_img_apple` is dropped
+  (L170-176; the three known cases are FEMALE SIGN, MALE SIGN and MEDICAL SYMBOL, L73-77); the
+  rest are **parents** (L240-243). Every `skin_variations[*].unified` (the five single tones and the
+  combined two-person keys such as `1F3FB-1F3FC`) is a **variant** pointing to its entry
+  (L207-237, `parents[variant] = emoji` at L236), each needing `has_img_apple`. The variants of a
+  dropped entry are dropped with it.
+- **CONFIRMED quirk, `isDeprecated`** (L79-110, L123-125, L181, L223, L235). `DEPRECATED_EMOJI`
+  holds *names* (`FAMILY: MAN, BOY`, ...) but `isDeprecated` is called with the **encoded emoji**
+  string, so it never matches and **nothing is dropped as deprecated**: the old family emoji stay in
+  the table. signal-web's table follows the code, not the intent.
+- **signal-web table.** The table is generated for signal-web from the same file with
+  `core/tools/gen_emoji.py` (run by hand, never at build time; it applies the rules above) into
+  `core/src/emoji.rs`, whose header pins the commit. The longest entry is within **64 bytes of UTF-8
+  and 20 UTF-16 code units** (checked by a test), so `MAX_EMOJI_BYTES` = **64** is a record bound
+  that no table entry reaches.
+- **signal-web.** A received reaction's emoji is valid exactly when `emoji::is_emoji` (the table) says
+  so: a 300-character string, a bidi control, `❤` alone are all rejected as Desktop does. The
+  **record** invariant stays a bound only (1..=64 bytes, 5.8): table membership is not part of it, so a
+  record never becomes unreadable when the table changes. When a view is built, a reaction whose emoji
+  is not in the table is **skipped** (5.9).
+- Desktop's only other length bound on an emoji string is `MAX_ITEM_LENGTH = 20` for stored preferred
+  reaction emoji (`ts/reactions/preferredReactionEmoji.std.ts` L5-6, L50-55); it is not applied to a
   received reaction.
-- **signal-web, DIFFERS (deliberate: no emoji table in the core; the record needs a bound).**
-  An emoji is accepted when it is non-empty, at most **`MAX_EMOJI_BYTES` = 64 bytes** of UTF-8
-  (the longest sequences are well below: a flag with tag characters, 28 bytes; a kiss with five
-  skin-tone modifiers, 35 bytes), at most **20 UTF-16 code units** (Desktop's item bound), and
-  built only of characters that can be part of an emoji sequence: no control or format
-  character other than U+200D (joiner), U+FE0E/U+FE0F (variation selectors) and U+E0020-U+E007F
-  (tag characters), no whitespace, no bidi control (U+061C, U+200E, U+200F, U+202A-U+202E,
-  U+2066-U+2069), no unassigned or private-use code point. The exact test is Task 2's; the
-  record bound is Task 1's. A 300-character string, or one with a bidi control, is rejected.
-  The view's emoji are text, rendered with `safeText`, never markup.
-- **INFERRED.** A reaction whose emoji passes Desktop's check but is longer than the bounds
-  above cannot exist (the table's longest entry is under 64 bytes and 20 units).
 
 ### 5.3 Target lookup
 
@@ -1874,32 +1894,37 @@ read for this section.
 
 ### 5.4 One reaction per reactor, and which one wins
 
-- **CONFIRMED** (`reactions/util.std.ts` L106-114). A reactor has at most one reaction per normal
-  message: `isNewReactionReplacingPrevious` is `reaction.fromId === newReaction.fromId` (the emoji does
-  not matter; only stories allow more).
-- **CONFIRMED, live reaction from someone else** (`Reactions.preload.ts` L479-545). **Arrival
-  wins; the timestamp is not compared.** An add removes every earlier reaction of that reactor and
-  pushes the new one (L527-531); a removal removes every reaction of that reactor (L505-508). A reaction
-  with an older timestamp that arrives later therefore **replaces** a newer one.
-- **CONFIRMED, sync transcript of our own reaction** (`FromSync`, L498-503, L517-522). **The timestamp
-  wins.** An add keeps the newest of `{new} + {our stored}` by `timestamp` (`maxBy`; on a tie the new one,
-  the first in the list); a removal drops our reactions only when `re.timestamp <= removal.timestamp` (a
-  newer stored reaction survives). The same message from this device: `addOutgoingReaction`
-  (`reactions/util.std.ts` L34-45) appends, replacing pending unsent ones; signal-web does not send
-  reactions in this PR.
-- **CONFIRMED** (`state/selectors/message.preload.ts` L461-473). The view is defensive: even if the
-  list held several reactions of one reactor, the selector keeps the one with the highest `timestamp`
-  (the first on a tie) and drops reactions without an emoji (L474-477).
-- **signal-web DIFFERS (deliberate, owner ruling needed; the plan's review focus 2 says "as Desktop",
-  which holds for sync only).** For **every** source: a reaction replaces the reactor's stored one only
-  when its `sent_ts` is **greater than or equal to** the stored one (a tie: the later arrival wins, as
-  `maxBy` does for sync); an older one is ignored, nothing written. A removal removes the reactor's
-  reaction only when its `sent_ts` is greater than or equal to the stored one's (sync's rule, L498-503,
-  applied to all sources); an older removal is ignored. A removal of a reactor with no reaction is a no-op.
-  The record keeps `sent_ts` and `order` for this: Task 1 stores them, Task 2 decides on them.
-- A removal never needs its emoji to match the stored one (L505-508 filters by reactor only).
-- **Record:** at most one `Reaction` per reactor ACI (`v7_invariants_hold`); `order` is a per-record
-  counter of arrival (strictly increasing within a record), used to order ties.
+All of this is CONFIRMED in `messageModifiers/Reactions.preload.ts` (`handleReaction`), and
+signal-web follows it (controller ruling: mirror Desktop's precedence rules).
+
+- **One per reactor** (`reactions/util.std.ts` L106-114). `isNewReactionReplacingPrevious` is
+  `reaction.fromId === newReaction.fromId`: a reactor has at most one reaction per normal message,
+  whatever the emoji (only stories allow more).
+- **The new reaction is the one written** (L365-367, L373-381): its `timestamp` is the reaction
+  message's `DataMessage.timestamp` (5.1) and is stored with it.
+- **Someone else's reaction** (`FromSomeoneElse`, L479-545):
+  - **Add** (L510-531): every earlier reaction of that reactor is removed and the new one is
+    pushed at the **end** of the list (L527-531), **whatever its timestamp**: the **last arrival
+    wins**, and an older timestamp arriving later replaces a newer one.
+  - **Removal** (L492-509): every reaction of that reactor is removed (L505-508), **unconditionally**,
+    **whatever its emoji** and timestamp. A removal when nothing is stored is a no-op (the filter
+    removes nothing).
+- **Our own reaction from a sync transcript** (`FromSync`, L498-503, L517-522):
+  - **Add:** the new reaction and our stored ones are compared by `timestamp` (`maxBy` over
+    `[new, ...stored]`, L518-522): the one with the **greater** `sent_ts` is kept, and on a **tie the
+    new one** (it is first in the list). It is pushed at the end (L527-531).
+  - **Removal:** our stored reaction is removed only when its `timestamp <= removal.timestamp`
+    (L499-503: the filter keeps `re.timestamp > reaction.timestamp`); a newer stored one survives.
+- The same message from this device (`FromThisDevice`, L468-478; `reactions/util.std.ts` L34-45)
+  appends and replaces pending unsent reactions; signal-web does not send reactions in this PR.
+- **CONFIRMED, defensive selector** (`state/selectors/message.preload.ts` L461-473): the view keeps,
+  per reactor, the reaction with the highest `timestamp` (the first on a tie) and drops reactions
+  without an emoji (L474-477). With the rules above the stored list never holds two of one reactor.
+- **Record (signal-web):** `Reaction { reactor, emoji, sent_ts }`; at most one per reactor ACI
+  (`v7_invariants_hold`); **list position is the arrival order**, as in Desktop (a written reaction goes
+  to the end; a replaced one is removed from its place first). There is no separate arrival counter
+  (controller ruling: V7 is unreleased). `sent_ts` is kept because chip ordering (5.9) and the sync
+  rule above need it.
 
 ### 5.5 Reactions on edited, deleted, expired, view-once messages
 
@@ -1951,48 +1976,56 @@ read for this section.
   oldest dropped first; no age bound (Desktop's reaction has no time window to expire it by).
   Only a reaction whose **target is absent** is held; one whose target exists but is refused (a
   non-member, a tombstone, another conversation) is ignored. Replayed in arrival order when the
-  target is stored, with the rules of 5.4 (so a held older reaction cannot override a newer one).
-  Lost on lock or reload (documented).
+  target is stored, with the rules of 5.4 (so the last arrival wins, as it would have live). Lost on lock
+  or reload (documented).
 
 ### 5.8 What the record and the view keep
 
 | Constant | Value | Basis |
 |---|---|---|
 | `MAX_REACTIONS` | 1001 per message (= `MAX_LIST_ENTRIES`, the group member bound) | one per reactor (5.4) and a reactor is a member of the conversation (5.3), so a group cannot exceed its member bound. **DIFFERS**: Desktop has no bound. |
-| `MAX_EMOJI_BYTES` | 64 | 5.2, **DIFFERS** |
-| reactor ACI string | 1..=64 bytes in the record (an ACI string is 36); a valid ACI when the view is built, else "Unknown member" | bound only, as for mentions (4.10) |
+| `MAX_EMOJI_BYTES` | 64 | record bound only; no table entry reaches it (5.2). **DIFFERS**: Desktop has no bound besides the table |
+| reactor | a **canonical** ACI service id string (lowercase, hyphenated, 36 bytes): the record parses it and compares it with its canonical form, so one reactor has one spelling | signal-web rule; the receive path writes canonical ids |
 | `MAX_HELD_REACTIONS` | 128, in memory | 5.7, **DIFFERS** |
-| `order` | `u64`, strictly increasing within a record | tie-break |
+| emoji in the record | 1..=64 bytes; **not** checked against the table | the table can change; the receive path validates (5.2) |
+| arrival order | list position (no counter) | Desktop's list order (5.4) |
 
 ### 5.9 The chips under the bubble (`components/conversation/Message.dom.tsx`, `util/groupAndOrderReactions.std.ts`)
 
-- **Grouping, CONFIRMED** (`groupAndOrderReactions.std.ts` L44-52; call at `Message.dom.tsx` L458
-  with `'parent'`). Reactions are grouped by the emoji's **parent** (`Emoji.getParent`): one chip for
-  every skin-tone variant of an emoji. **UNVERIFIED** how `getParent` maps every sequence (package
-  missing). **signal-web DIFFERS (approximation, INFERRED):** the group key is the emoji with the five
-  skin-tone modifiers U+1F3FB-U+1F3FF removed; any other difference makes a separate chip.
+- **Grouping, CONFIRMED** (`util/groupAndOrderReactions.std.ts` L44-52; call at `Message.dom.tsx`
+  L458 with `'parent'`). Reactions are grouped by the emoji's **parent** (`Emoji.getParent`, 5.2): one chip
+  for every skin-tone variant of an emoji, including the two-person variants (`🫱🏻‍🫲🏼` -> `🤝`,
+  `✌🏻` -> `✌️`). signal-web: `emoji::parent`.
+- **Unknown emoji, CONFIRMED** (L27-42): a reaction whose emoji `getParent` cannot resolve (it throws) is
+  **skipped** when the groups are built. signal-web: when a view is built a reaction whose emoji is not
+  in the table is skipped (it is stored, not shown, and not counted).
 - **Order within a group, CONFIRMED** (L47-51): the viewer's own reaction first, then newest `timestamp`
-  first. Ties keep the input order, which is arrival order in Desktop (`orderBy` is stable;
-  `handleReaction` pushes new reactions last). signal-web: ties by `order` ascending.
+  first. Ties keep the input order, which is the list (arrival) order (`orderBy` is stable;
+  `handleReaction` pushes new reactions last, 5.4). signal-web: list order.
 - **Order of the groups, CONFIRMED** (L54-59): by **count** descending, then by the **first
-  reaction's timestamp** descending (the first being "mine, else newest"). Ties: stable, input order.
+  reaction's timestamp** descending (the first being "mine, else newest"). Ties: stable, input order
+  (groups in order of first appearance, `Object.values(groupBy)`).
 - **Chip content, CONFIRMED** (`Message.dom.tsx` L487-515, L594-606): the emoji of the **first**
   reaction of the group (so our own variant if we reacted, else the newest's), the **count**, shown only
   when it is above 1 (L560-562, L594); **mine** = any reactor in the group is us (L488).
-- **At most three chips, CONFIRMED** (L487 `take(ordered, 3)`, L516-523): with more than three groups the
+- **Accessible name, CONFIRMED** (L494-513): "mine": `icu:Message__reaction-emoji-label--you`; else a
+  count of 1: `icu:Message__reaction-emoji-label--single` with the **first reactor's title**
+  (L497-501); else `--many` with the count. signal-web: the chip carries `name` (the first reactor's
+  display name) **only when `count == 1` and not mine**.
+- **At most three chips, CONFIRMED** (L487 `take(ordered, 3)`, L516-526): with more than three groups the
   **third chip is replaced by "+N"**, N = the number of reactors in the groups from the third on
   (`drop(ordered, 2)`, L519-523, rendered `+{maybeNotRenderedTotal}` L589: no string, a literal `+`).
-  The "+N" chip is highlighted when any hidden group holds us (L524-526, L563).
+  The "+N" chip is highlighted when any of those groups holds us (L524-526, L563). signal-web: the view
+  keeps **every** chip and carries `more { count, mine }` when there are more than three groups:
+  `count` = the sum of `chips[2..].count`, `mine` = any of `chips[2..].mine`; the shell shows
+  `chips[0..2]` and the "+N" chip in place of the third.
 - **"Mine" highlight, CONFIRMED** (L563-566; `stylesheets/_modules.scss` L1559-1630): the chip gets
   `module-message__reactions__reaction--is-me` (a different fill: light theme gray-25, dark theme gray-60,
-  against gray-05 / gray-90; the count turns gray-15 in the dark theme, L1597-1601; the chip fill L1621-1630). Chip: 22 px high,
-  min width 28 px (40 px with a count), border radius 33 px, 1 px border.
-- **signal-web view (Task 1):** `MessageView.reactions: Option<ReactionsView>`, absent when none:
-  `chips`: **every** group in this order, each `{emoji, count, mine}` (the shell shows the first
-  three and the "+N" rule above); `by`: **every** reactor, `{name, emoji}`, in the viewer's "All" order
-  (5.10). No ids, no timestamps.
-- **aria-labels, CONFIRMED** (L494-513): "mine": `icu:Message__reaction-emoji-label--you`; else a
-  count of 1: `--single` with the reactor's title; else `--many` with the count.
+  against gray-05 / gray-90; the count turns gray-15 in the dark theme, L1597-1601; the chip fill L1621-1630).
+  Chip: 22 px high, min width 28 px (40 px with a count), border radius 33 px, 1 px border.
+- **signal-web view:** `MessageView.reactions: Option<ReactionsView>`, absent when none (or none
+  with a known emoji): `chips` (every group, this order; `{emoji, count, mine, name?}`), `by`, `tabs` and
+  `more` (5.10). No ids, no timestamps.
 
 ### 5.10 The reactor list (`components/conversation/ReactionViewer.dom.tsx`)
 
@@ -2000,31 +2033,37 @@ read for this section.
   anchored under the chips; Escape or an outside click closes it (`useEscapeHandling`, L168);
   `aria-label` `icu:ReactionViewer__Label` ("Reactions").
 - **Tabs, CONFIRMED** (L135-161): "All · N" first (N = all reactors), then one tab per group (by parent)
-  with its emoji (our variant if we reacted, else the newest) and count, ordered by a **fixed default
-  list** `❤️ 👍 👎 😂 😮 😢 😡` (L57-65), every other emoji after them, ties in order of first appearance.
-  Different from the chip order. The selected tab falls back to "All" when its group disappears (L173-192).
-  The tab text is `All` + thin space + middle dot + thin space + count (L229): `All · 3`.
+  with its emoji (our variant if we reacted, else the newest) and count, ordered by the **position of the
+  parent in a fixed list** `❤️ 👍 👎 😂 😮 😢 😡` (`DEFAULT_EMOJI_ORDER`, L57-65, `Infinity` when absent), and
+  among the rest (and among equal positions) in the order the groups first appear in the reactions
+  (`Object.entries` of the `groupBy`, a stable sort, L143-159). Different from the chip order. The
+  selected tab falls back to "All" when its group disappears (L173-192). The tab text is `All` + thin
+  space + middle dot + thin space + count (L229): `All · 3`.
 - **Rows, CONFIRMED** (L121-133, L245-278): within **every** tab, newest `timestamp` first (no "mine
-  first" in the viewer, unlike the chips); each row an avatar, the name and the emoji. The name is
-  `icu:you` ("You") for us, else the contact's title (L264-270). signal-web has no avatars in this list.
-- **signal-web view:** `by` is the "All" tab's order: `sent_ts` descending, ties by `order` ascending.
-  The name is `"You"` for our own ACI, else `names::member_name` through `MemberNames`
-  ("Unknown member" without a name; never an id). The renderer builds the tabs from `by`
-  (skin tones removed as in 5.9, the fixed list above, "All · N").
+  first" in the viewer, unlike the chips; ties keep the list order); each row an avatar, the name and
+  the emoji. The name is `icu:you` ("You") for us, else the contact's title (L264-270). signal-web has no
+  avatars in this list.
+- **signal-web view:** `by` is the "All" tab: `{name, emoji, group}`, `sent_ts` descending, ties in list
+  order; `group` is the index into `chips` of the row's group (the shell filters a tab by it). `tabs` is
+  the chip indices in the viewer's tab order (position in the fixed list, then first appearance, stable).
+  The name is `"You"` for our own ACI, else `names::member_name` through `MemberNames` ("Unknown member"
+  without a name; never an id). The shell builds "All · N" itself from `by.length`.
 
 ### 5.11 Notifications for reactions to our messages
 
-- **CONFIRMED** (`Reactions.preload.ts` L533-542; `messages/maybeNotify.preload.ts` L112-118, L243-255).
+- **CONFIRMED** (`Reactions.preload.ts` L533-542; `messages/maybeNotify.preload.ts` L112-116 dispatch, L243-255 the rule).
   Desktop notifies **only** for an **added** reaction (not a removal, not our own, not a sync's) **from
   someone else** to **our outgoing** message, when the setting `reaction-notification` is on (default
   **true**, `types/StorageKeys.std.ts` L675; settings text 5.12), and the usual conversation, mute and
-  notification-profile rules allow it (L121-142). Replacing or removing a reaction first removes that
+  notification-profile rules allow it (L144-164), and the notification service is enabled
+  (`notificationService.isEnabled`, the early return at L103-105). Replacing or removing a reaction first removes that
   reactor's earlier notification (`Reactions.preload.ts` L482-490, `notificationService.removeBy`);
   deleting for everyone removes the message's notifications (`util/deleteForEveryone.preload.ts` L114-115).
 - **CONFIRMED.** The text (`util/getNotificationTextForMessage.preload.ts` is for the target; the
   notification itself is `type: Reaction` with the reactor as sender, `maybeNotify.preload.ts` L175-177,
-  L190-241): sender title = the reactor's name, in a group `{sender} in {group}`
-  (`icu:notificationSenderInGroup`); body `icu:notificationReactionMessage`, "{sender} reacted {emoji} to:
+  L208-240 `notificationService.add`): the title is the reactor's name, or `icu:unknownContact`
+  ("Unknown contact", `_locales/en/messages.json` L214-217) without one (L199), and in a group
+  `{sender} in {group}` (`icu:notificationSenderInGroup`, L202-205); body `icu:notificationReactionMessage`, "{sender} reacted {emoji} to:
   {message}" (the string is applied in `services/notifications`: not in the checkout, UNVERIFIED how
   `{message}` is truncated).
 - **signal-web: DIFFERS (not in this PR).** The views and events of PR 3 carry no reaction
@@ -2048,6 +2087,7 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:Reactions--error` | 4749-4752 | `Failed to send reaction. Please try again.` | a failed reaction send (only if sending is built) |
 | `icu:notificationReactionMessage` | 3104-3106 | `{sender} reacted {emoji} to: {message}` | notification body (5.11; not used in PR 3) |
 | `icu:notificationSenderInGroup` | 3100-3103 | `{sender} in {group}` | notification title in a group (not used in PR 3) |
+| `icu:unknownContact` | 214-217 | `Unknown contact` | notification title without a sender name (not used in PR 3) |
 | `icu:Preferences__reaction-notifications-title` | 8447-8450 | `Reaction notifications` | settings (not used in PR 3) |
 | `icu:Preferences__reaction-notifications-description` | 8451-8454 | `Notify when someone reacts to your message` | settings (not used in PR 3) |
 
@@ -2061,7 +2101,7 @@ Not strings: the "+N" chip (a literal `+` and a number, `Message.dom.tsx` L589) 
 |---|---|---|
 | Reaction-only data message | stores no message | CONFIRMED |
 | Emoji missing or invalid | dropped (removals too) | CONFIRMED |
-| Emoji validity test | structural (5.2), `MAX_EMOJI_BYTES` 64, 20 UTF-16 units, no bidi/control | DIFFERS (no emoji table) / UNVERIFIED (`isEmoji`) |
+| Emoji validity test | exact match with Desktop's table (`emoji::is_emoji`, generated from the pinned datasource); record bound only 1..=64 bytes | CONFIRMED (`Emoji.std.ts` L80-90, `emojiData.std.ts` L29-31, generator) |
 | Missing target author or ts 0 | ignored | CONFIRMED (Desktop asserts) / DIFFERS |
 | Target lookup | author + sent ts or any edit ts | CONFIRMED |
 | Conversation of the reaction | must be the target's | DIFFERS (stricter) |
@@ -2071,8 +2111,8 @@ Not strings: the "+N" chip (a literal `+` and a number, `Message.dom.tsx` L589) 
 | Outgoing message that failed | ignored | CONFIRMED / INFERRED mapping |
 | Blocked | ignored | CONFIRMED; not applicable (no blocking) |
 | One reaction per reactor | by reactor ACI | CONFIRMED |
-| Which wins | live: Desktop arrival, signal-web newest `sent_ts` (tie: later arrival); sync: newest `sent_ts` | DIFFERS (live); CONFIRMED (sync) |
-| Removal | removes the reactor's reaction, emoji not compared; only if not older | CONFIRMED (sync) / DIFFERS (live) |
+| Which wins | someone else: the last arrival, whatever `sent_ts`, its `sent_ts` stored; our sync reaction: the greater `sent_ts` (tie: the new one) | CONFIRMED (`Reactions.preload.ts` L479-531, L517-522) |
+| Removal | someone else: removes the reactor's reaction unconditionally, emoji not compared, no-op with none stored; our sync removal: only when stored `sent_ts` <= the removal's | CONFIRMED (L498-508) |
 | Edited target | reactions kept | INFERRED |
 | Deleted target | ignored; delete wipes; tombstone has none | CONFIRMED |
 | Expiry | reactions go with the record | signal-web rule |
@@ -2081,15 +2121,15 @@ Not strings: the "+N" chip (a literal `+` and a number, `Message.dom.tsx` L589) 
 | Early reactions | memory only, 128, oldest first, cleared on lock; only when the target is absent | DIFFERS (Desktop: unbounded, persisted envelope) |
 | Replay order | arrival | CONFIRMED |
 | Notifications | Desktop: added reaction from others to our message, default on; signal-web: none in PR 3 | CONFIRMED / DIFFERS |
-| Chip groups | by parent emoji (skin tones merged); count desc, then first's `sent_ts` desc | CONFIRMED / INFERRED (parent) |
+| Chip groups | by parent emoji (skin tones merged, `emoji::parent`); unknown emoji skipped; count desc, then first's `sent_ts` desc | CONFIRMED |
 | Chip emoji | mine first, else newest | CONFIRMED |
 | Chip count | shown above 1 | CONFIRMED |
 | Mine | any reactor in the group is us | CONFIRMED |
-| Chips shown | three; with more, the third is "+N" | CONFIRMED |
+| Chips shown | three; with more, the third is "+N" (`more`) | CONFIRMED |
 | Reactor list | `sent_ts` desc, name "You" / title | CONFIRMED |
-| Tabs | "All · N", then fixed default order, then the rest | CONFIRMED |
+| Tabs | "All · N", then the fixed default order (position of the parent), then first appearance; `tabs`, `by[].group` and `more` come from the core | CONFIRMED |
 | Names in the view | `names::member_name` / "You" / "Unknown member"; never an id | signal-web rule |
-| Bounds | 1001 reactions, 64 emoji bytes, 128 held | DIFFERS (bounds) |
+| Bounds | 1001 reactions, 64 emoji bytes, 128 held, canonical reactor ACI | DIFFERS (bounds) |
 
 ---
 
