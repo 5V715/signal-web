@@ -3783,6 +3783,8 @@ test("the_quote_box_shows_author_excerpt_and_hidden_spoilers", () => {
   assert.equal(byClass(q, "quote-author")[0].textContent, "Bea");
   const text = byClass(q, "quote-text")[0];
   assert.equal(text.textContent, "@Max said:  ⟨U+202E⟩x", "mention as @Name, spoiler hidden, bidi visible");
+  assert.ok(!spoken(q).includes("big") && !spoken(q).includes("secret"), "nor in the accessible text");
+  assert.ok(spoken(q).includes("Spoiler"));
   // Spoilers in a quote are never revealable (Desktop): no button, clicking does nothing.
   const [sp] = byClass(q, "spoiler");
   assert.ok(sp && sp.getAttribute("role") !== "button" && sp.getAttribute("tabindex") === null);
@@ -3857,7 +3859,7 @@ test("clicking_a_quote_jumps_to_a_loaded_original_and_highlights_it", () => {
     const target = r.msgs().find((e) => e.textContent.startsWith("original"));
     assert.deepEqual(r.calls, [target]);
     assert.ok(classesOf(target).includes("flash"), "briefly highlighted");
-    assert.ok(!r.toast() || r.toast().hidden, "no toast");
+    assert.equal(r.toast().textContent, "", "no toast");
     assert.ok(!r.sent.some((a) => a.t === "openConversation" && a.id !== CONV.id), "never switches chat");
   } finally { r.restore(); }
 });
@@ -3869,7 +3871,7 @@ test("a_quote_whose_target_is_not_loaded_does_nothing", () => {
     click(r.document, quoteOf(r.document.body));
     assert.deepEqual(r.calls, []);
     assert.equal(r.sent.length, n, "nothing asked for (pinned: no load-around)");
-    assert.ok(!r.toast() || r.toast().hidden);
+    assert.equal(r.toast().textContent, "");
     assert.ok(!r.msgs().some((e) => classesOf(e).includes("flash")));
   } finally { r.restore(); }
 });
@@ -3885,15 +3887,15 @@ test("a_quote_without_target_shows_the_not_found_toast_or_nothing", () => {
     click(r.document, qs[0]);
     assert.equal(r.toast().textContent, "Original message not found");
     assert.equal(r.toast().getAttribute("role"), "status");
-    assert.equal(r.toast().hidden, false);
+    assert.equal(r.toast().hidden, false, "the status region stays in the accessibility tree");
     click(r.document, byClass(r.document.body, "quote")[1]);
     assert.equal(r.toast().textContent, "Original message and group not found");
     // A found private reply: no button, no toast, no navigation.
     const priv = byClass(r.document.body, "quote")[2];
     assert.notEqual(priv.tagName, "BUTTON");
-    r.toast().hidden = true;
+    r.toast().textContent = "";
     click(r.document, priv);
-    assert.equal(r.toast().hidden, true);
+    assert.equal(r.toast().textContent, "");
     assert.deepEqual(r.calls, []);
   } finally { r.restore(); }
 });
@@ -3922,9 +3924,18 @@ test("a_reveal_survives_a_rerender_and_is_reset_by_an_edit", () => {
 test("an_update_scrolls_to_the_end_only_near_the_bottom", () => {
   const r = chatWith([]);
   const sec = r.document.querySelector("section.messages");
-  Object.defineProperty(sec, "scrollHeight", { configurable: true, get: () => 1000 });
+  // The height before the re-render and after it: the measurement must use the one before.
+  let before = 1000;
+  let after = 1000;
+  let rendered = false;
+  const orig = sec.replaceChildren.bind(sec);
+  sec.replaceChildren = (...n) => { rendered = true; return orig(...n); };
+  Object.defineProperty(sec, "scrollHeight", { configurable: true, get: () => (rendered ? after : before) });
   Object.defineProperty(sec, "clientHeight", { configurable: true, get: () => 400 });
-  const upd = (body) => r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...msgWith([], "m1"), body }] });
+  const upd = (body) => {
+    rendered = false;
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...msgWith([], "m1"), body }] });
+  };
   // Far from the bottom (reading older messages): an update does not move the view.
   sec.scrollTop = 100;
   upd("edit 1");
@@ -3937,8 +3948,20 @@ test("an_update_scrolls_to_the_end_only_near_the_bottom", () => {
   sec.scrollTop = 1000 - 400 - 80;
   upd("edit 3");
   assert.equal(sec.scrollTop, 1000);
+  // Near before, far after (the update made the content taller): still follows, to the new end.
+  after = 5000;
+  sec.scrollTop = 1000 - 400 - 80;
+  upd("a much longer edit");
+  assert.equal(sec.scrollTop, 5000, "measured before the re-render");
+  // Far before, near after (the content shrank): does not move.
+  after = 550;
+  sec.scrollTop = 100;
+  upd("short");
+  assert.equal(sec.scrollTop, 100, "measured before the re-render");
+  after = 1000;
   // An addition keeps today's behaviour: to the end, wherever the view was.
   sec.scrollTop = 100;
+  rendered = false;
   r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [{ ...msgWith([], "m2"), ts: 2, body: "new" }] });
   assert.equal(sec.scrollTop, 1000);
   // An older page does not scroll to the end.
@@ -3956,4 +3979,101 @@ test("rich_bubbles_stay_inert", () => {
     assert.deepEqual(els.filter((e) => !["DIV", "SPAN", "BUTTON"].includes(e.tagName)).map((e) => e.tagName), [], p);
     assertInert(els, p);
   }
+});
+
+// ---- fix round 1 -------------------------------------------------------------
+
+test("links_in_a_revealed_spoiler_open_with_the_keyboard", () => {
+  let opened = null;
+  const b = R.renderMessage(rich({ body: "see https://a.example/y", ranges: [{ start: 0, length: 23, kind: "spoiler" }] }), (u) => { opened = u; });
+  const [sp] = byClass(b, "spoiler");
+  assert.equal(key(document, sp, "Enter").defaultPrevented, true);
+  const link = elements(sp).find((e) => e.tagName === "BUTTON");
+  assert.ok(link, "the link is there once revealed");
+  for (const k of ["Enter", " "]) assert.equal(key(document, link, k).defaultPrevented, false, `${JSON.stringify(k)} reaches the link`);
+  click(document, link);
+  assert.equal(opened, "https://a.example/y");
+  // On the revealed span itself, too: nothing is swallowed any more.
+  assert.equal(key(document, sp, "Enter").defaultPrevented, false);
+});
+
+test("a_new_jump_clears_the_previous_highlight", () => {
+  const r = richChat([
+    rich({ id: "a.5", ts: 5, body: "first" }), rich({ id: "a.6", ts: 6, body: "second" }),
+    withQuote({ text: "first", targetId: "a.5" }, { id: "q.1", ts: 7 }), withQuote({ text: "second", targetId: "a.6" }, { id: "q.2", ts: 8 }),
+  ]);
+  try {
+    const flashed = () => r.msgs().filter((e) => classesOf(e).includes("flash")).map((e) => bodyOf(e).textContent);
+    click(r.document, byClass(r.document.body, "quote")[0]);
+    assert.deepEqual(flashed(), ["first"]);
+    click(r.document, byClass(r.document.body, "quote")[1]);
+    assert.deepEqual(flashed(), ["second"]);
+    // Also after a re-render in between.
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [rich({ id: "a.9", ts: 9, body: "more" })] });
+    assert.deepEqual(flashed(), ["second"]);
+    click(r.document, byClass(r.document.body, "quote")[0]);
+    assert.deepEqual(flashed(), ["first"]);
+  } finally { r.restore(); }
+});
+
+test("the_toast_is_announced_again_for_the_same_text", () => {
+  const { document, window } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const timers = [];
+  const win = {
+    parent, addEventListener: (t, fn) => { if (t === "message") onMsg = fn; },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].fn = null; },
+  };
+  const h = M.startRenderer(win, document);
+  onMsg({ source: parent, ports: [{ postMessage() {} }] });
+  const run = (ms) => {
+    for (const t of timers.filter((x) => x.ms === ms && x.fn)) { const f = t.fn; t.fn = null; f(); }
+  };
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [CONV] });
+  click(document, elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+  h.apply({ t: "messages", convId: CONV.id, append: true, items: [withQuote({ text: "gone", state: "not_found" })] });
+  const toast = document.querySelector(".toast");
+  assert.equal(toast.getAttribute("role"), "status");
+  assert.equal(toast.hidden, false, "the empty region stays in the accessibility tree");
+  assert.equal(toast.textContent, "");
+  click(document, byClass(document.body, "quote")[0]);
+  assert.equal(toast.textContent, "", "cleared first");
+  run(0);
+  assert.equal(toast.textContent, "Original message not found", "set on the next tick");
+  // The same text again: cleared and set again, so it is announced again.
+  click(document, byClass(document.body, "quote")[0]);
+  assert.equal(toast.textContent, "");
+  run(0);
+  assert.equal(toast.textContent, "Original message not found");
+  run(4000);
+  assert.equal(toast.textContent, "", "emptied (visually hidden) after a while");
+  assert.equal(toast.hidden, false);
+});
+
+test("combining_marks_cannot_stack_across_pieces", () => {
+  const marks = (s) => [...s].filter((c) => c === "\u0301").length;
+  // Three marks before a spoiler and three inside it, on one base character.
+  const body = "a" + "\u0301".repeat(3) + "\u0301".repeat(3) + "b";
+  const b = R.renderMessage(rich({ body, ranges: [{ start: 4, length: 3, kind: "spoiler" }] }), () => {});
+  click(document, byClass(b, "spoiler")[0]);
+  assert.equal(marks(bodyOf(b).textContent), T.MAX_COMBINING_RUN);
+  // A mention's name ending in marks, followed by more marks.
+  const m = R.renderMessage(rich({ body: "\uFFFC" + "\u0301".repeat(4), ranges: [{ start: 0, length: 1, kind: "mention", name: "e" + "\u0301".repeat(3) }] }), () => {});
+  assert.equal(marks(bodyOf(m).textContent), T.MAX_COMBINING_RUN);
+  assert.equal(T.clampTo("\u0301\u0301", 100, 3).text, "\u0301");
+  assert.equal(T.clampTo("x\u0301", 100, 3).run, 1);
+});
+
+test("a_reveal_is_reset_when_the_edited_flag_changes", () => {
+  const m = rich({ id: "a.5", ts: 5, body: "the butler", ranges: [{ start: 4, length: 6, kind: "spoiler" }] });
+  const r = richChat([m]);
+  try {
+    click(r.document, byClass(r.document.body, "spoiler")[0]);
+    assert.ok(r.document.body.textContent.includes("butler"));
+    // An edit that kept the body and ranges: the first one still resets (edited flips).
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...m, edited: true }] });
+    assert.ok(!r.document.body.textContent.includes("butler"));
+  } finally { r.restore(); }
 });

@@ -34,12 +34,14 @@ export function clampText(s: string): string {
 
 /**
  * clampText with a byte budget of `max`: the kept text (TRUNCATED_MARK appended when cut),
- * the UTF-8 bytes it used and whether it was cut. For a text rendered in pieces (ranges).
+ * the UTF-8 bytes it used, whether it was cut, and the combining-mark run at its end. For a
+ * text rendered in pieces (ranges): pass the previous piece's `run` so marks of adjacent
+ * pieces never stack past MAX_COMBINING_RUN on one base.
  */
-export function clampTo(s: string, max: number): { text: string; bytes: number; cut: boolean } {
+export function clampTo(s: string, max: number, carry = 0): { text: string; bytes: number; cut: boolean; run: number } {
   let out = "";
   let bytes = 0;
-  let run = 0;
+  let run = carry;
   for (const ch of s) {
     if (MARK.test(ch)) {
       run += 1;
@@ -48,11 +50,11 @@ export function clampTo(s: string, max: number): { text: string; bytes: number; 
       run = 0;
     }
     const n = utf8Len(ch.codePointAt(0) ?? 0);
-    if (bytes + n > max) return { text: out + TRUNCATED_MARK, bytes, cut: true };
+    if (bytes + n > max) return { text: out + TRUNCATED_MARK, bytes, cut: true, run: 0 };
     bytes += n;
     out += ch;
   }
-  return { text: out, bytes, cut: false };
+  return { text: out, bytes, cut: false, run };
 }
 
 function controlLabel(ch: string): string {

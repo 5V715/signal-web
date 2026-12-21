@@ -1466,7 +1466,6 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // A quote whose original can't be shown says so here (fixed text only).
     const toast = el("div", "toast", "", doc);
     toast.setAttribute("role", "status");
-    toast.hidden = true;
     ui.toast = toast;
     parts.push(toast);
     ui.composer = composerFor(convId, c);
@@ -1830,13 +1829,30 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let flashTimer: number | null = null;
   let toastTimer: number | null = null;
 
+  let toastTick: number | null = null;
+
+  /**
+   * Announce `text` in the pane's status region. The region stays in the accessibility tree
+   * (empty, it is visually hidden by CSS); it is emptied first and filled on the next tick,
+   * so the same text again is announced again. Emptied after TOAST_MS.
+   */
   function showToast(text: string): void {
     const t = ui.toast;
     if (!t) return;
-    t.textContent = text;
-    t.hidden = false;
+    t.textContent = "";
     if (toastTimer !== null) win.clearTimeout?.(toastTimer);
-    toastTimer = win.setTimeout ? win.setTimeout(() => { toastTimer = null; t.hidden = true; }, TOAST_MS) : null;
+    if (toastTick !== null) win.clearTimeout?.(toastTick);
+    toastTimer = null;
+    toastTick = null;
+    if (!win.setTimeout) {
+      t.textContent = text;
+      return;
+    }
+    toastTick = win.setTimeout(() => {
+      toastTick = null;
+      t.textContent = text;
+      toastTimer = win.setTimeout?.(() => { toastTimer = null; t.textContent = ""; }, TOAST_MS) ?? null;
+    }, 0);
   }
 
   /**
@@ -1849,6 +1865,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       const node = msgEls.get(q.targetId);
       if (!node) return;
       node.scrollIntoView?.({ block: "center" });
+      // One highlight at a time: the previous target's goes first.
+      if (st.flash !== null) msgEls.get(st.flash)?.classList.remove("flash");
       st.flash = q.targetId;
       node.classList.add("flash");
       if (flashTimer !== null) win.clearTimeout?.(flashTimer);
@@ -2085,9 +2103,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         const nearEnd = msgSection !== null &&
           msgSection.scrollHeight - msgSection.scrollTop - msgSection.clientHeight <= NEAR_BOTTOM_PX;
         for (const m of u.items) {
-          // An edit (new text or ranges) hides its spoilers again (Desktop resets on hasNewEdit).
+          // An edit hides its spoilers again (Desktop resets on hasNewEdit): new text or ranges,
+          // or the first edit (the flag flips). The view has no edit counter, so a later edit
+          // that keeps both body and ranges keeps the reveal (it shows the same text).
           const old = st.msgs.get(m.id);
-          if (old && (old.body !== m.body || !sameRanges(old.ranges, m.ranges))) st.revealed.delete(m.id);
+          if (old && (old.body !== m.body || old.edited !== m.edited || !sameRanges(old.ranges, m.ranges))) {
+            st.revealed.delete(m.id);
+          }
           st.msgs.set(m.id, m);
         }
         if (st.msgs.size > MAX_MESSAGES) {

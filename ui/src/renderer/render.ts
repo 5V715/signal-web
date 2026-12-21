@@ -391,7 +391,8 @@ function pieceNodes(p: Piece, o: RichOptions, doc: Document): Node[] {
  * The pieces of `text` under its (validated) ranges, in order. The text is split at the
  * ranges' UTF-16 offsets into the unmodified string (facts 4.7): a mention replaces what it
  * covers with "@" + name, and belongs to the spoiler that contains its start (facts 4.8).
- * Everything shown shares one MAX_TEXT_BYTES budget, as an unsplit text would.
+ * Everything shown shares one MAX_TEXT_BYTES budget and one combining-mark run, as an
+ * unsplit text would.
  */
 function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
   const mentions = ranges.filter((r) => r.kind === "mention");
@@ -399,6 +400,7 @@ function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
   const cuts = [...new Set(spoilers.flatMap((r) => [r.start, r.start + r.length]))].sort((a, b) => a - b);
   const out: Piece[] = [];
   let budget = MAX_TEXT_BYTES;
+  let run = 0;
   let pos = 0;
   let mi = 0;
   let ci = 0;
@@ -421,7 +423,8 @@ function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
       end = Math.min(cuts[ci] ?? text.length, m ? m.start : text.length, text.length);
       shown = text.slice(pos, end);
     }
-    const c = clampTo(shown, budget);
+    const c = clampTo(shown, budget, run);
+    run = c.run;
     out.push({ shown: c.text, mention: m !== undefined && m.start === pos, spoiler: spoilerAt(pos) });
     if (c.cut) break;
     budget -= c.bytes;
@@ -479,6 +482,8 @@ export function renderRich(text: string, ranges: readonly RangeView[], o: RichOp
       };
       span.addEventListener("click", reveal);
       span.addEventListener("keydown", (e) => {
+        // Only the hidden spoiler itself: once revealed, keys reach what is inside (links).
+        if (e.target !== span || span.getAttribute("role") !== "button") return;
         const k = (e as KeyboardEvent).key;
         if (k !== "Enter" && k !== " ") return;
         e.preventDefault();
