@@ -641,7 +641,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     }
 
     /// Our sender certificate for a send to `recipients` (none needed for
-    /// nobody). Caller holds the ACI lock.
+    /// nobody). Called before the ACI lock: a fetch is a network call.
     async fn group_cert(
         &self,
         recipients: &[Aci],
@@ -707,11 +707,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         let recipients = self.others(state);
         let timer = state.timer_secs.filter(|t| *t > 0);
 
+        // The sender certificate before the ACI lock: its fetch is a
+        // network call (a stored one serves without a request).
+        let cert = self.group_cert(&recipients, now_ms).await?;
         let _guard = self.receiver.aci_lock().lock().await;
         if self.receiver.is_wiped() {
             return Err(crate::receive::wiped_err().into());
         }
-        let cert = self.group_cert(&recipients, now_ms).await?;
 
         let (ts, skdm_ts) = match retry {
             // The replaced message keeps its timestamp; the distribution
@@ -731,7 +733,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         };
         // The quote as it may go now (module `compose`, `fresh`): read
         // under the ACI lock, before anything is built or sent.
-        let compose = super::compose::fresh(self.receiver.store(), conv_id, compose, retry).await?;
+        let compose = super::compose::fresh(
+            self.receiver.store(),
+            conv_id,
+            compose,
+            retry,
+            self.server_time.fresh_now_ms(now_ms),
+        )
+        .await?;
         let data = self.group_data(
             text,
             ts,
@@ -894,11 +903,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Err(nothing());
         }
 
+        // The sender certificate before the ACI lock (a network call).
+        let cert = self.group_cert(&targets, now_ms).await?;
         let _guard = self.receiver.aci_lock().lock().await;
         if self.receiver.is_wiped() {
             return Err(crate::receive::wiped_err());
         }
-        let cert = self.group_cert(&targets, now_ms).await?;
         let ts = stored.ts;
         // The distribution messages get a fresh timestamp.
         let skdm_ts = now_ms.max(self.last_ts.get() + 1);
@@ -910,6 +920,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             conv_id,
             &super::compose::Compose::default(),
             Some(&stored),
+            self.server_time.fresh_now_ms(now_ms),
         )
         .await?;
         let data = self.group_data(

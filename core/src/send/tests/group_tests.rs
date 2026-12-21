@@ -2165,3 +2165,21 @@ fn group_send_and_retry_drop_a_quote_deleted_meanwhile() {
         );
     });
 }
+
+#[test]
+fn the_sender_certificate_is_fetched_before_the_aci_lock() {
+    block_on(async {
+        let w = world(2, &[1]).await;
+        *w.us.server.cert_probe.borrow_mut() = Some(w.rx.clone());
+        w.send("one", T0).await.unwrap();
+        assert_eq!(w.us.server.cert_gets.get(), 1);
+        assert!(
+            !w.us.server.cert_under_aci.get(),
+            "no fetch under the ACI lock"
+        );
+        // The stored certificate serves the next send, as before.
+        w.send("two", T0 + 10).await.unwrap();
+        assert_eq!(w.us.server.cert_gets.get(), 1);
+        assert!(!w.us.server.cert_under_aci.get());
+    });
+}

@@ -661,7 +661,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         }
         // The quote as it may go now (a delete handled meanwhile under
         // this lock wiped it), read before anything is built or sent.
-        let compose = compose::fresh(self.receiver.store(), &dest_str, compose, retry).await?;
+        let compose = compose::fresh(
+            self.receiver.store(),
+            &dest_str,
+            compose,
+            retry,
+            self.server_time.fresh_now_ms(now_ms),
+        )
+        .await?;
         compose.apply(&mut data);
         message.quote = compose.quote;
         message.ranges = compose.ranges;

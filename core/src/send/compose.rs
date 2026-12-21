@@ -51,7 +51,7 @@ impl Compose {
         dm.quote = self.quote.as_ref().map(wire_quote);
         let quote_ranges = dm.quote.as_ref().is_some_and(|q| !q.body_ranges.is_empty());
         // Desktop always sets it, 0 unless a feature needs more
-        // (`SendMessage.preload.ts` L390, L553-558, L578-583, L733).
+        // (`SendMessage.preload.ts` L390, L553-558, L578-583, L734).
         dm.required_protocol_version = Some(if !dm.body_ranges.is_empty() || quote_ranges {
             PROTOCOL_MENTIONS
         } else {
@@ -67,38 +67,64 @@ impl Compose {
 /// what that record holds now (its quote settled and, if its original was
 /// deleted meanwhile, wiped); a record that is gone sends its quote wiped.
 /// A new reply looks its original up again in `conv` ([`lookup_original`]):
-/// found, its content is copied afresh; deleted, gone or unmatched, the
-/// quote is wiped ([`wipe_quote`]). Reads only.
+/// found, its content is copied afresh; deleted, gone, unmatched or
+/// expired by `server_now` ([`expired`], not yet swept), the quote is wiped
+/// ([`wipe_quote`]). Reads only.
 pub(crate) async fn fresh<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     conv: &str,
     compose: &Compose,
     retry: Option<&Message>,
+    server_now: Option<u64>,
 ) -> Result<Compose, CoreError> {
     if let Some(r) = retry {
-        return Ok(
-            match crate::receive::get_message(store, conv, &r.id).await? {
-                Some(m) => Compose::of(&m),
-                None => {
-                    let mut c = Compose::of(r);
-                    if let Some(q) = c.quote.as_mut() {
-                        wipe_quote(q);
-                    }
-                    c
+        // The record as it is now (a quote wiped meanwhile stays wiped);
+        // one that is gone or no longer decodes goes without its quote.
+        let mut c = match crate::receive::get_message(store, conv, &r.id).await {
+            Ok(Some(m)) => Compose::of(&m),
+            Ok(None) | Err(CoreError::Decode(_)) => {
+                let mut c = Compose::of(r);
+                if let Some(q) = c.quote.as_mut() {
+                    wipe_quote(q);
                 }
-            },
-        );
+                return Ok(c);
+            }
+            Err(e) => return Err(e),
+        };
+        // Its stored copy stays (Desktop resends the stored quote) unless
+        // the original is deleted or expired by now (or unreadable).
+        if let Some(q) = c.quote.as_mut()
+            && q.kind != QuoteKind::Removed
+        {
+            match lookup_original(store, "", q, conv).await {
+                Ok(Original::Found(o)) if expired(&o, server_now) => wipe_quote(q),
+                Ok(Original::Deleted) | Err(CoreError::Decode(_)) => wipe_quote(q),
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok(c);
     }
     let mut c = compose.clone();
     if let Some(q) = c.quote.as_mut()
         && q.kind != QuoteKind::Removed
     {
-        match lookup_original(store, "", q, conv).await? {
-            Original::Found(orig) => copy_from(q, &orig),
-            _ => wipe_quote(q),
+        // An original that no longer decodes is wiped too: rot never
+        // blocks a send, and wiping is the safe side.
+        match lookup_original(store, "", q, conv).await {
+            Ok(Original::Found(orig)) if !expired(&orig, server_now) => copy_from(q, &orig),
+            Ok(_) | Err(CoreError::Decode(_)) => wipe_quote(q),
+            Err(e) => return Err(e),
         }
     }
     Ok(c)
+}
+
+/// Whether `m`'s disappearing timer ran out by Signal server time
+/// `server_now` (the sweep's clock; unknown: the sweep would not run
+/// either, so not expired): it counts as gone even before the sweep.
+pub(crate) fn expired(m: &Message, server_now: Option<u64>) -> bool {
+    matches!((m.expires_at, server_now), (Some(at), Some(now)) if at <= now)
 }
 
 /// The 16 raw UUID bytes of an ACI service id string; `None` if it is not

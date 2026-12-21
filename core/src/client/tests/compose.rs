@@ -785,3 +785,59 @@ fn pool_compose(
         .unwrap()
         .ranges
 }
+
+#[test]
+fn an_expired_original_cannot_be_replied_to() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let bob = random_aci().service_id_string();
+    let mut orig = msg(&bob, &bob, SERVER_NOW - 100, "gone soon", false);
+    orig.expires_in_ms = Some(60_000);
+    orig.expires_at = Some(SERVER_NOW);
+    put_msg(&mut pool, &client, &orig, ConversationKind::Direct);
+    // Without server time nobody can tell: the sweep would not run either.
+    assert!(
+        pool.run_until(client.compose_for(&bob, "x", Some(&orig.id), &[]))
+            .is_ok()
+    );
+    // At (or after) its expiry by server time it counts as gone.
+    server_time(&client, &e, SERVER_NOW);
+    let r = pool.run_until(client.compose_for(&bob, "x", Some(&orig.id), &[]));
+    assert!(is_err(&r, ERR_BAD_REPLY), "{r:?}");
+}
+
+#[test]
+fn the_sweep_waits_for_a_send_holding_the_aci_lock() {
+    use futures::FutureExt as _;
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let bob = random_aci().service_id_string();
+    let mut orig = msg(&bob, &bob, SERVER_NOW - 100, "expiring", false);
+    orig.expires_in_ms = Some(60_000);
+    orig.expires_at = Some(SERVER_NOW - 1);
+    put_msg(&mut pool, &client, &orig, ConversationKind::Direct);
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        crate::expiry::track(&store, &orig).await.unwrap();
+        store.flush().await.unwrap();
+    });
+    server_time(&client, &e, SERVER_NOW);
+    let s = client.session().unwrap();
+    let stored = |pool: &mut LocalPool| {
+        pool.run_until(crate::receive::get_message(&store, &bob, &orig.id))
+            .unwrap()
+            .is_some()
+    };
+    // A send holds the ACI lock (its network part): the sweep removes
+    // nothing until it is released (lock order keep -> aci -> persist).
+    let held = pool.run_until(s.receiver.aci_lock().lock());
+    // The opportunistic sweep does not wait.
+    assert!(!pool.run_until(client.inner.sweep_once(&s, false)).unwrap());
+    let mut sweep = Box::pin(client.inner.sweep_once(&s, true));
+    assert!((&mut sweep).now_or_never().is_none());
+    pool.run_until_stalled();
+    assert!(stored(&mut pool), "not removed under a held ACI lock");
+    drop(held);
+    assert!(pool.run_until(sweep).unwrap());
+    assert!(!stored(&mut pool), "removed once the lock is free");
+}

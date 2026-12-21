@@ -919,6 +919,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some(mut q) = message.quote.take() else {
             return Ok(Settle::Unindexed);
         };
+        if q.kind == QuoteKind::Removed {
+            // Our own reply whose original was found gone as it was sent
+            // (`send::compose::fresh`): stored as sent, never re-copied.
+            // (A received quote is never `Removed`.)
+            message.quote = Some(q);
+            return Ok(Settle::Unindexed);
+        }
         if q.group_id.is_some() {
             // The private-reply rules (`handleDataMessage` L442-460).
             let expected = if message.outgoing {

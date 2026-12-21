@@ -173,6 +173,11 @@ struct Server {
     cert: RefCell<Option<Vec<u8>>>,
     /// Certificate requests seen.
     cert_gets: Cell<usize>,
+    /// When set: the receiver whose ACI lock a certificate request must
+    /// not find held ([`Self::cert_under_aci`] records it).
+    cert_probe: RefCell<Option<Rc<Receiver<MemoryBackend>>>>,
+    /// A certificate request came while the probe's ACI lock was held.
+    cert_under_aci: Cell<bool>,
     /// Access keys the server knows, by service id (sealed sends).
     access: RefCell<HashMap<String, [u8; 16]>>,
     /// Unauthenticated socket: requests seen (verb, path, headers).
@@ -233,6 +238,11 @@ impl Requester for FakeChat {
         if verb == "GET" && path.starts_with("/v1/certificate/delivery") {
             assert_eq!(path, "/v1/certificate/delivery?includeE164=false");
             s.cert_gets.set(s.cert_gets.get() + 1);
+            if let Some(rx) = s.cert_probe.borrow().as_ref()
+                && rx.aci_lock().try_lock().is_none()
+            {
+                s.cert_under_aci.set(true);
+            }
             return match &*s.cert.borrow() {
                 Some(c) => ok(
                     200,
@@ -2174,7 +2184,7 @@ fn sync_transcript_carries_quote_and_ranges() {
         let dm = data_of(&c);
         assert!(dm.quote.is_none() && dm.body_ranges.is_empty());
         // Desktop always sets it: 0 without ranges
-        // (`SendMessage.preload.ts` L390, L733).
+        // (`SendMessage.preload.ts` L390, L734).
         assert_eq!(dm.required_protocol_version, Some(0));
     });
 }
@@ -2322,6 +2332,59 @@ fn a_reply_whose_original_was_deleted_meanwhile_sends_no_content() {
             .unwrap()
             .unwrap();
         assert_eq!(stored.quote.unwrap().kind, QuoteKind::Removed);
+    });
+}
+
+#[test]
+fn an_expired_or_corrupt_original_is_not_quoted_and_the_send_goes_on() {
+    use crate::model::QuoteKind;
+    use crate::send::compose::Compose;
+    block_on(async {
+        // Server time T0 (the sweep's clock).
+        let us = sealed_us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        // Its timer ran out at T0 - 1, not swept yet.
+        let mut expired = original(&bob, &bob, T0 - 100);
+        expired.expires_in_ms = Some(60_000);
+        expired.expires_at = Some(T0 - 1);
+        put_original(&us.store, &expired).await;
+        // Its record no longer decodes.
+        let rotten = original(&bob, &bob, T0 - 90);
+        put_original(&us.store, &rotten).await;
+        for (i, orig) in [&expired, &rotten].into_iter().enumerate() {
+            let compose = Compose {
+                quote: crate::receive::reply_quote(orig),
+                ranges: vec![],
+            };
+            if i == 1 {
+                us.store
+                    .put_encoded(&crate::receive::msg_ns(&bob), &rotten.id, b"rot")
+                    .await
+                    .unwrap();
+                us.store.flush().await.unwrap();
+            }
+            let out = us
+                .sender
+                .send_text_composed(&bob, "re", &compose, T0 + i as u64)
+                .await
+                .unwrap();
+            let to_bob: Vec<Put> = us
+                .server
+                .accepted()
+                .into_iter()
+                .filter(|p| p.sid == bob)
+                .collect();
+            let remotes = us.server.remotes.borrow();
+            let (_, c) = open(&us, &remotes[&bob], 1, &to_bob[i]).await;
+            assert_quote_wiped(&data_of(&c), &bob, orig.ts);
+            let stored = crate::receive::get_message(&us.store, &bob, &out.message.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.quote.unwrap().kind, QuoteKind::Removed);
+        }
     });
 }
 

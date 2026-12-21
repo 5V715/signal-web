@@ -672,6 +672,7 @@ async fn reply_target<B: KvBackend + Clone>(
     session: &Session<B>,
     conv_id: &str,
     id: &str,
+    server_now: Option<u64>,
 ) -> Result<Quote, CoreError> {
     let bad = || perr(ERR_BAD_REPLY);
     let conv = crate::send::attachment::normalized_conv(conv_id).map_err(|_| bad())?;
@@ -685,9 +686,12 @@ async fn reply_target<B: KvBackend + Clone>(
     };
     // Desktop's `canReply`: never a message deleted for everyone, and our
     // own only once it went to somebody.
+    // Its timer ran out by Signal server time (the sweep's clock): gone,
+    // even before the sweep removes it.
     if orig.deleted
         || orig.conv_id != conv
         || (orig.outgoing && orig.status == MessageStatus::Failed)
+        || crate::send::compose::expired(&orig, server_now)
     {
         return Err(bad());
     }
@@ -3092,7 +3096,13 @@ where
         }
         let quote = match reply_to {
             None => None,
-            Some(id) => Some(reply_target(session, conv_id, id).await?),
+            Some(id) => {
+                let now = self
+                    .inner
+                    .server_offset_ms
+                    .fresh_now_ms(self.inner.clock.now_ms());
+                Some(reply_target(session, conv_id, id, now).await?)
+            }
         };
         let ranges = mention_ranges(session, conv_id, text, mentions).await?;
         Ok(crate::send::compose::Compose { quote, ranges })
@@ -3117,6 +3127,8 @@ where
             Err(e) => return Err(e),
         };
         let our = session.account.aci;
+        // Desktop also leaves out blocked and unregistered members; the
+        // core keeps no such state yet (signal-facts 6.3, DIFFERS).
         let mut seen = HashSet::new();
         let mut named = vec![];
         for (a, _) in &state.members {
@@ -5186,6 +5198,18 @@ where
             }
         };
         let swept = {
+            // The ACI lock (order keep -> aci -> persist): no message is
+            // removed while a send holds it, so an original cannot expire
+            // during the network part of a send that quotes it (signal-facts
+            // 6.2). The opportunistic sweep does not wait for it.
+            let _aci = if wait_keep {
+                s.receiver.aci_lock().lock().await
+            } else {
+                match s.receiver.aci_lock().try_lock() {
+                    Some(g) => g,
+                    None => return Ok(false),
+                }
+            };
             let _p = s.receiver.persist_lock().lock().await;
             if s.receiver.is_wiped() {
                 return Err(locked());

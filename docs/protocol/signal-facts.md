@@ -2314,7 +2314,7 @@ what Desktop **sends** and when.
     are never stored either). **GIF: DIFFERS (deliberate, closest to Desktop).** Desktop's sender
     quotes a GIF-flagged playable video as `image/gif` (`getQuoteAttachment` L110-125, with a
     thumbnail), but a receiver that finds the original and has **no thumbnail** copies the
-    original's raw content type (`messages/copyQuote.preload.ts` L186-195): `video/mp4`, "Video".
+    original's raw content type (`messages/copyQuote.preload.ts` L189-195): `video/mp4`, "Video".
     signal-web stores and sends no thumbnails, so it uses the raw content type on both sides (the
     shared `copy_from`, unchanged): what a Desktop receiver of our thumbnail-less quote shows anyway.
     Quotes already stored are not rewritten (nothing to rewrite: the receive rule never changed). No
@@ -2329,17 +2329,25 @@ what Desktop **sends** and when.
     its original up again (found: copied afresh; deleted, gone or unmatched: wiped,
     `QuoteKind::Removed`); an attachment send, a resend and a group retry re-read their stored
     record and send what it holds now (wiped through the `quotedby` index if the original was
-    deleted meanwhile; a record that is gone: wiped). A wiped quote goes with its author and id
-    only (no text, ranges or attachment). Envelopes on our ACI are handled under the same lock,
-    so a received delete for everyone is either seen by this check or handled after the send
-    (and then wipes the stored reply). **Bound:** the expiry sweep removes messages under the
-    persist lock only, so an original whose disappearing timer runs out *during* the network
-    part of a send still goes out once with the copy read a moment before (the stored reply is
-    wiped by the sweep, 4.5); this is the only window (Review Focus 5).
+    deleted meanwhile; a record that is gone or no longer decodes: wiped; a resend keeps its
+    stored copy unless the original is deleted, expired or unreadable by now). A wiped quote goes
+    with its author and id only (no text, ranges or attachment) and is stored as sent (`Removed`,
+    never re-copied). An original whose record no longer decodes wipes the quote and the send
+    goes on (rot never blocks a send). Envelopes on our ACI are handled under the same lock, so a
+    received delete for everyone is either seen by this check or handled after the send (and
+    then wipes the stored reply).
+  - **Expiry (fix round 2, controller ruling).** An original whose `expires_at` is at or before
+    Signal server time (the sweep's clock, `ServerTime::fresh_now_ms`; unknown server time: the
+    sweep does not run either, so not expired) counts as **gone** although not yet swept: the
+    client refuses it as a reply target (`bad reply target`) and the send-time check wipes the
+    quote. The sweep now takes the **ACI lock** between the keep lock and the persist lock
+    (order keep -> aci -> persist; the opportunistic sweep only tries it and skips when held), so
+    no original can be removed during the network part of a send that holds the ACI lock. With
+    both, no deleted or expired content leaves the vault (Review Focus 5).
   - The wire quote: `id`, `authorAciBinary` (16 bytes), `text` (absent when empty), the attachment
     summary (`contentType`, `fileName`, no thumbnail), `bodyRanges` (as Desktop), `type NORMAL`;
     `requiredProtocolVersion` **always set**: 6 when the quote or the body has ranges, else 0, as
-    Desktop (`SendMessage.preload.ts` L390 starts at 0, L553-558 and L578-583 raise it, L733 puts it
+    Desktop (`SendMessage.preload.ts` L390 starts at 0, L553-558 and L578-583 raise it, L734 puts it
     on every `DataMessage`).
 
 ### 6.3 Mentions in the composer
@@ -2375,6 +2383,11 @@ what Desktop **sends** and when.
     kept in memory (handle -> conversation and ACI) and **cleared on lock**; the same member of the
     same group keeps its handle within a session. **Order:** by name, compared lowercased, stable,
     so equal names keep the server's member order (as Desktop's stable sort; it reveals no ACI).
+    **Blocked and unregistered members: DIFFERS.** Desktop leaves them out
+    (`util/getConversationMembers.dom.ts` L35-40: `isUnregistered() || isBlocked()`); signal-web
+    keeps no block list (the blocked sync is requested at linking but not applied) and no
+    unregistered state, so nobody is left out on these grounds. When such state exists, the list
+    and the mention check must drop those members.
     DIFFERS in detail: Desktop's ICU collator (`sensitivity: 'base'`) also ignores accents and uses
     the locale's order; the core has no collator (no ICU in the wasm core), so "Émile" sorts after
     "Eve" here. Handles are never derived from ACIs. A direct
@@ -2418,7 +2431,9 @@ what Desktop **sends** and when.
   revisions already (`MAX_REVISIONS` = 10 earlier versions = 10 edits; Note to Self exempt from
   the window but **not** from the vault bound, DIFFERS); nothing is sent. The edit is applied
   locally through the receive edit code, then sent (1:1 / group), then the transcript. A failed
-  edit leaves the local edit applied and the message `Failed` ("Not sent") as other sends do.
+  edit send keeps the local edit applied and goes to the vault-backed retry queue (6.1, controller
+  ruling: bounded, up to 24 h, retried on each connection); the message becomes `Failed` ("Not
+  sent", "Retry Send") only once the queue gives up, as Desktop's `markFailed` after its retries.
 
 ### 6.5 Delete for everyone (send)
 
