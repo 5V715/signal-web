@@ -3,14 +3,18 @@
 // goes through safeText/linkify only; styling is by class names chosen here,
 // never derived from content.
 
-import type {
-  AttachmentCode, AttachmentView, Conversation, HistoryProgress, MediaDay, MediaLoadProgress, Message, MessageStatus,
-  SendState,
+import {
+  validRanges,
+  type AttachmentCode, type AttachmentView, type Conversation, type HistoryProgress, type MediaDay, type MediaLoadProgress,
+  type Message, type MessageStatus, type QuoteView, type RangeView, type SendState,
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
-import { linkify, safeText } from "./text.js";
-import { ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, QUEUE_TEXT } from "./texts.js";
+import { clampTo, linkify, MAX_TEXT_BYTES, safeText } from "./text.js";
+import {
+  ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
+  SPOILER_LABEL,
+} from "./texts.js";
 import type { Draft } from "./compose.js";
 import type { Quality } from "./clean.js";
 
@@ -353,6 +357,196 @@ export function renderDraft(d: Draft, h: DraftHandlers, doc: Document = document
   return box;
 }
 
+// ---- mentions, spoilers, quotes ----------------------------------------------
+
+/** How a text with ranges is shown: a message body (links, revealable spoilers) or a quote (neither). */
+export interface RichOptions {
+  /** Links become buttons opening through this (message bodies); absent: plain text (quotes). */
+  onOpenLink?: (url: string) => void;
+  /**
+   * Spoilers can be revealed (message bodies): the ones in `revealed` (by their order among
+   * the spoiler ranges) are shown, and `reveal(i)` is told when one is. Absent: never (quotes,
+   * as Desktop).
+   */
+  spoilers?: { revealed: ReadonlySet<number>; reveal(i: number): void };
+}
+
+/** A run of the text as shown: plain text, or "@" + name for a mention; `spoiler` its spoiler index or -1. */
+interface Piece { shown: string; mention: boolean; spoiler: number }
+
+/** Width classes of a hidden spoiler: w1..w8, by its shown length (a few characters per step). */
+const SPOILER_WIDTHS = 8;
+
+function pieceNodes(p: Piece, o: RichOptions, doc: Document): Node[] {
+  if (p.mention) {
+    const m = safeText(p.shown, doc);
+    m.className = "mention";
+    m.setAttribute("dir", "auto");
+    return [m];
+  }
+  return o.onOpenLink ? linkify(p.shown, o.onOpenLink, doc) : [safeText(p.shown, doc)];
+}
+
+/**
+ * The pieces of `text` under its (validated) ranges, in order. The text is split at the
+ * ranges' UTF-16 offsets into the unmodified string (facts 4.7): a mention replaces what it
+ * covers with "@" + name, and belongs to the spoiler that contains its start (facts 4.8).
+ * Everything shown shares one MAX_TEXT_BYTES budget, as an unsplit text would.
+ */
+function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
+  const mentions = ranges.filter((r) => r.kind === "mention");
+  const spoilers = ranges.filter((r) => r.kind === "spoiler");
+  const cuts = [...new Set(spoilers.flatMap((r) => [r.start, r.start + r.length]))].sort((a, b) => a - b);
+  const out: Piece[] = [];
+  let budget = MAX_TEXT_BYTES;
+  let pos = 0;
+  let mi = 0;
+  let ci = 0;
+  let si = 0;
+  const spoilerAt = (i: number): number => {
+    while (si < spoilers.length && spoilers[si]!.start + spoilers[si]!.length <= i) si++;
+    const s = spoilers[si];
+    return s && s.start <= i ? si : -1;
+  };
+  while (pos < text.length) {
+    const m = mentions[mi];
+    let end: number;
+    let shown: string;
+    if (m && m.start === pos) {
+      end = m.start + m.length;
+      shown = "@" + (m.kind === "mention" ? m.name : "");
+      mi++;
+    } else {
+      while (ci < cuts.length && cuts[ci]! <= pos) ci++;
+      end = Math.min(cuts[ci] ?? text.length, m ? m.start : text.length, text.length);
+      shown = text.slice(pos, end);
+    }
+    const c = clampTo(shown, budget);
+    out.push({ shown: c.text, mention: m !== undefined && m.start === pos, spoiler: spoilerAt(pos) });
+    if (c.cut) break;
+    budget -= c.bytes;
+    pos = end;
+  }
+  return out;
+}
+
+/**
+ * `text` with its mention and spoiler ranges (invalid ones dropped, as the parser does), as
+ * DOM nodes; every string goes through safeText/linkify. A hidden spoiler is an empty span
+ * with the cover look: its text is not in the DOM (so neither in textContent nor in the
+ * accessibility tree) until revealed. In a body it is a focusable button-like span ("Spoiler",
+ * aria-expanded=false) that reveals on click, Enter or Space; in a quote a labelled image that
+ * never reveals.
+ */
+export function renderRich(text: string, ranges: readonly RangeView[], o: RichOptions, doc: Document = document): Node[] {
+  const valid = validRanges(text, ranges);
+  if (valid.length === 0) return o.onOpenLink ? linkify(text, o.onOpenLink, doc) : [safeText(text, doc)];
+  const nodes: Node[] = [];
+  const pieces = piecesOf(text, valid);
+  for (let i = 0; i < pieces.length;) {
+    const idx = pieces[i]!.spoiler;
+    let j = i;
+    while (j < pieces.length && pieces[j]!.spoiler === idx) j++;
+    const group = pieces.slice(i, j);
+    i = j;
+    if (idx < 0) {
+      for (const p of group) nodes.push(...pieceNodes(p, o, doc));
+      continue;
+    }
+    const fill = (span: HTMLElement): void => {
+      span.className = "spoiler revealed";
+      for (const a of ["role", "tabindex", "aria-label", "aria-expanded"]) span.removeAttribute(a);
+      span.replaceChildren(...group.flatMap((p) => pieceNodes(p, o, doc)));
+    };
+    const span = el("span", "", "", doc);
+    if (o.spoilers?.revealed.has(idx)) {
+      fill(span);
+      nodes.push(span);
+      continue;
+    }
+    const chars = group.reduce((n, p) => n + p.shown.length, 0);
+    span.className = `spoiler w${Math.min(SPOILER_WIDTHS, Math.max(1, Math.ceil(chars / 4)))}`;
+    span.setAttribute("aria-label", SPOILER_LABEL);
+    const sp = o.spoilers;
+    if (sp) {
+      span.setAttribute("role", "button");
+      span.setAttribute("tabindex", "0");
+      span.setAttribute("aria-expanded", "false");
+      const reveal = (): void => {
+        if (span.getAttribute("role") !== "button") return;
+        fill(span);
+        sp.reveal(idx);
+      };
+      span.addEventListener("click", reveal);
+      span.addEventListener("keydown", (e) => {
+        const k = (e as KeyboardEvent).key;
+        if (k !== "Enter" && k !== " ") return;
+        e.preventDefault();
+        reveal();
+      });
+    } else {
+      span.setAttribute("role", "img");
+    }
+    nodes.push(span);
+  }
+  return nodes;
+}
+
+/** A click on the quote does something: a jump target, or a "not found" toast to show. */
+export function quoteActs(q: QuoteView): boolean {
+  return q.targetId !== undefined || q.groupMissing === true || q.state !== "normal";
+}
+
+/**
+ * The quote box of a reply (Desktop's Quote.dom.tsx, facts 4.6): the author (" · " and the
+ * group's title, or "Unknown group", for a private reply), the quote's own text with its
+ * mentions as "@Name" and spoilers hidden for good, else the attachment's type label or
+ * "Donation"; a generic file's name in addition. With `onJump` and something to do
+ * (quoteActs) it is a button; otherwise a plain box. Under it, the warning for a missing
+ * original. All strings through safeText.
+ */
+export function renderQuote(q: QuoteView, onJump: (() => void) | undefined, doc: Document = document): HTMLElement[] {
+  const clickable = onJump !== undefined && quoteActs(q);
+  const box = clickable ? el("button", "quote", "", doc) : el("div", "quote", "", doc);
+  if (clickable && onJump) {
+    box.setAttribute("type", "button");
+    box.addEventListener("click", () => onJump());
+  }
+  const author = el("span", "quote-author", "", doc);
+  author.setAttribute("dir", "auto");
+  author.appendChild(safeText(q.authorName, doc));
+  if (q.groupMissing === true) author.appendChild(doc.createTextNode(QUOTE_TEXT.separator + QUOTE_TEXT.unknownGroup));
+  else if (q.groupName !== undefined) {
+    author.append(doc.createTextNode(QUOTE_TEXT.separator), safeText(displayTitle(q.groupName), doc));
+  }
+  box.appendChild(author);
+  const line = (cls: string, nodes: Node[]): void => {
+    const e = el("span", cls, "", doc);
+    e.setAttribute("dir", "auto");
+    e.append(...nodes);
+    box.appendChild(e);
+  };
+  if (q.giftBadge === true) line("quote-text", [doc.createTextNode(QUOTE_TEXT.donation)]);
+  else if (q.text !== "") line("quote-text", renderRich(q.text, q.ranges ?? [], {}, doc));
+  else if (q.attachment !== undefined && q.attachment !== "file") {
+    line("quote-text", [doc.createTextNode(QUOTE_ATTACHMENT_TEXT[q.attachment])]);
+  }
+  if (q.attachment === "file" && q.fileName !== undefined) line("quote-file", [safeText(q.fileName, doc)]);
+  const out: HTMLElement[] = [box];
+  if (q.groupMissing === true) out.push(el("div", "quote-warn", QUOTE_TEXT.groupNotFound, doc));
+  else if (q.state !== "normal") out.push(el("div", "quote-warn", QUOTE_TEXT.notFound, doc));
+  return out;
+}
+
+/** What the open chat keeps for one message's spoilers and quote (memory only). */
+export interface RichHandlers {
+  /** Revealed spoilers of the body, by index (reset when the message is edited). */
+  revealed: ReadonlySet<number>;
+  reveal(i: number): void;
+  /** The quote box was clicked (only called when quoteActs). */
+  jump(q: QuoteView): void;
+}
+
 /**
  * One message bubble; the body is isolated with dir="auto". `tile` builds the
  * element for each attachment (shown above the body; no body when it is empty).
@@ -361,7 +555,7 @@ export function renderDraft(d: Draft, h: DraftHandlers, doc: Document = document
 export function renderMessage(
   m: Message, onOpenLink: (url: string) => void, doc: Document = document,
   tile?: (a: AttachmentView) => HTMLElement, notDelivered?: NotDeliveredView, failed?: FailedSendView,
-  senderName?: string,
+  senderName?: string, rich?: RichHandlers,
 ): HTMLDivElement {
   const wrap = el("div", m.outgoing ? "msg out" : "msg in", "", doc);
   const deleted = m.deleted === true;
@@ -380,6 +574,10 @@ export function renderMessage(
     wrap.appendChild(bubble);
     return wrap;
   }
+  if (m.quote) {
+    const q = m.quote;
+    bubble.append(...renderQuote(q, rich ? () => rich.jump(q) : undefined, doc));
+  }
   if (tile && m.attachments.length > 0) {
     const atts = el("div", "atts", "", doc);
     for (const a of m.attachments) atts.appendChild(tile(a));
@@ -391,7 +589,10 @@ export function renderMessage(
   if (m.body !== "" || !tile || m.attachments.length === 0) {
     const body = el("div", "body", "", doc);
     body.setAttribute("dir", "auto");
-    for (const n of linkify(m.body, onOpenLink, doc)) body.appendChild(n);
+    const nodes = m.ranges ? renderRich(m.body, m.ranges, {
+      onOpenLink, spoilers: rich ?? { revealed: new Set(), reveal: () => {} },
+    }, doc) : linkify(m.body, onOpenLink, doc);
+    for (const n of nodes) body.appendChild(n);
     bubble.appendChild(body);
   }
   const nd = m.outgoing && (m.notDelivered ?? 0) > 0;

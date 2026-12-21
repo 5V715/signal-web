@@ -99,6 +99,50 @@ export interface Message {
    * no attachments.
    */
   deleted?: true;
+  /**
+   * Mention and spoiler ranges of `body` (UTF-16 offsets into the unmodified body), sorted by
+   * start (ties: the longer first), never empty when present; never on a deleted message.
+   */
+  ranges?: RangeView[];
+  /** The quote box of a reply; never on a deleted message. */
+  quote?: QuoteView;
+}
+
+/**
+ * Mirrors core/src/model.rs `RangeView`: `start`/`length` in UTF-16 code units of the text it
+ * belongs to. A mention carries the member's display name (never an id) and shows as
+ * "@" + name over the covered text; a spoiler carries no name and hides the covered text.
+ */
+export type RangeView =
+  | { start: number; length: number; kind: "mention"; name: string }
+  | { start: number; length: number; kind: "spoiler" };
+
+/** The quoted attachment's label (core `QuoteAttachmentKind`, Desktop's `getTypeLabel`). */
+export type QuoteAttachmentKind = "photo" | "video" | "gif" | "voice" | "audio" | "file";
+
+/** Where a quote's original stands (core `QuoteState`): not_found and deleted read alike. */
+export type QuoteState = "normal" | "not_found" | "deleted";
+
+/** Mirrors core/src/model.rs `QuoteView` (JSON, camelCase): display data only, never ids of people. */
+export interface QuoteView {
+  /** The quoted author's display name ("You" for our own, "Unknown member" without one). */
+  authorName: string;
+  /** The quote's own text ("" for a gift badge), at most LIMITS.quoteText code units. */
+  text: string;
+  /** Ranges of `text`, as Message.ranges. */
+  ranges?: RangeView[];
+  attachment?: QuoteAttachmentKind;
+  /** Only with attachment "file": its name. */
+  fileName?: string;
+  /** A gift badge (only `true`): "Donation", no text, no attachment. */
+  giftBadge?: true;
+  /** The original's message id in this conversation (state "normal" only): the jump target. */
+  targetId?: string;
+  state: QuoteState;
+  /** A private reply: the group's title (shown after the author). */
+  groupName?: string;
+  /** A private reply whose group is not stored (only `true`): "Unknown group". */
+  groupMissing?: true;
 }
 
 /** Why our own copy of a sent attachment is not kept (core `NotKept`). */
@@ -549,6 +593,12 @@ export const LIMITS = Object.freeze({
   notDeliveredNames: 50,
   /** A member name in UTF-16 code units (the core keeps 256 chars). */
   memberName: 512,
+  /** Ranges per kind of one text (core `MAX_RANGES`, Desktop's `MAX_PER_TYPE`). */
+  ranges: 250,
+  /** A quote's text in UTF-16 code units (core `MAX_QUOTE_TEXT`: 2048 bytes). */
+  quoteText: 2048,
+  /** A quoted attachment's file name in UTF-16 code units (the core keeps 256 bytes). */
+  quoteFileName: 256,
 });
 
 const MAX_TS = Number.MAX_SAFE_INTEGER;
@@ -934,7 +984,134 @@ const CONVERSATION_KEYS = ["id", "kind", "title", "lastTs", "unread", "autoKeep"
 /** `expireTimerS`: the core's timer (not shown; dropped here). */
 const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState"] as const;
 const MESSAGE_KEYS = ["id", "convId", "sender", "ts", "body", "outgoing", "status", "attachments"] as const;
-const MESSAGE_OPTIONAL = ["notDelivered", "notDeliveredNames", "notKept", "senderName", "edited", "deleted"] as const;
+const MESSAGE_OPTIONAL = [
+  "notDelivered", "notDeliveredNames", "notKept", "senderName", "edited", "deleted", "ranges", "quote",
+] as const;
+const RANGE_KINDS = ["mention", "spoiler"] as const;
+const QUOTE_KEYS = ["authorName", "text", "state"] as const;
+const QUOTE_OPTIONAL = ["ranges", "attachment", "fileName", "giftBadge", "targetId", "groupName", "groupMissing"] as const;
+const QUOTE_ATTACHMENTS = ["photo", "video", "gif", "voice", "audio", "file"] as const;
+const QUOTE_STATES = ["normal", "not_found", "deleted"] as const;
+
+/** One range's shape: a mention with a name of 1..LIMITS.memberName, a spoiler without one. */
+function parseRange(x: unknown): RangeView | null {
+  const o = rec(x);
+  if (!o) return null;
+  const kind = oneOf(o, "kind", RANGE_KINDS);
+  if (kind === null || !shapeKeys(o, kind === "mention" ? ["start", "length", "kind", "name"] : ["start", "length", "kind"])) {
+    return null;
+  }
+  const start = ts(o, "start");
+  const length = ts(o, "length");
+  if (start === null || length === null) return null;
+  if (kind === "spoiler") return { start, length, kind };
+  const name = str(o, "name", LIMITS.memberName);
+  return name === null ? null : { start, length, kind, name };
+}
+
+const isLow = (s: string, i: number): boolean => {
+  const c = s.charCodeAt(i);
+  return c >= 0xdc00 && c <= 0xdfff;
+};
+/** Offset `i` falls between the two halves of a surrogate pair. */
+const splitsPair = (s: string, i: number): boolean => i > 0 && i < s.length && isLow(s, i) &&
+  s.charCodeAt(i - 1) >= 0xd800 && s.charCodeAt(i - 1) <= 0xdbff;
+
+/**
+ * The ranges of `text` as they are shown (facts 4.7, as the core's `valid_ranges`): spoilers
+ * clamped to the text (never failing open; widened over a split surrogate pair) and dropped
+ * only when empty; mentions dropped when empty, out of range or splitting a surrogate pair;
+ * sorted by start, ties the longer first, then list order; within a kind a range overlapping
+ * an earlier kept one is dropped. Mentions and spoilers may overlap each other.
+ */
+export function validRanges(text: string, ranges: readonly RangeView[]): RangeView[] {
+  const len = text.length;
+  const fixed: RangeView[] = [];
+  for (const r of ranges) {
+    if (r.kind === "spoiler") {
+      let start = Math.min(r.start, len);
+      let end = Math.min(r.start + r.length, len);
+      if (end <= start) continue;
+      if (splitsPair(text, start)) start -= 1;
+      if (splitsPair(text, end)) end += 1;
+      fixed.push({ start, length: end - start, kind: "spoiler" });
+    } else {
+      const end = r.start + r.length;
+      if (r.length === 0 || r.start >= len || end > len || splitsPair(text, r.start) || splitsPair(text, end)) continue;
+      fixed.push({ start: r.start, length: r.length, kind: "mention", name: r.name });
+    }
+  }
+  // Array.prototype.sort is stable: equal keys keep list order.
+  fixed.sort((a, b) => a.start - b.start || b.length - a.length);
+  const ends = { mention: 0, spoiler: 0 };
+  return fixed.filter((r) => {
+    if (r.start < ends[r.kind]) return false;
+    ends[r.kind] = r.start + r.length;
+    return true;
+  });
+}
+
+/**
+ * The `ranges` key of `o` for `text`: undefined when absent; null when malformed (not a
+ * non-empty list of at most LIMITS.ranges per kind of valid shapes); else the valid ones
+ * (possibly none).
+ */
+function rangesOf(o: Rec, text: string): RangeView[] | null | undefined {
+  if (!Reflect.ownKeys(o).includes("ranges")) return undefined;
+  const list_ = list(o, "ranges", 2 * LIMITS.ranges, parseRange);
+  if (list_ === null || list_.length === 0) return null;
+  for (const k of RANGE_KINDS) if (list_.filter((r) => r.kind === k).length > LIMITS.ranges) return null;
+  return validRanges(text, list_);
+}
+
+/**
+ * Strict quote shape (core `QuoteView`): fileName only with attachment "file"; a gift badge
+ * has no text, attachment or ranges; targetId only for state "normal" and never on a private
+ * reply; groupName and groupMissing exclude each other; flags only as `true`.
+ */
+function parseQuote(x: unknown): QuoteView | null {
+  const o = rec(x);
+  if (!o || !shapeKeys(o, QUOTE_KEYS, QUOTE_OPTIONAL)) return null;
+  const keys = Reflect.ownKeys(o);
+  const has = (k: string): boolean => keys.includes(k);
+  const authorName = str(o, "authorName", LIMITS.memberName);
+  const text = str(o, "text", LIMITS.quoteText, 0);
+  const state = oneOf(o, "state", QUOTE_STATES);
+  if (authorName === null || text === null || state === null) return null;
+  const q: QuoteView = { authorName, text, state };
+  const ranges = rangesOf(o, text);
+  if (ranges === null) return null;
+  if (ranges && ranges.length > 0) q.ranges = ranges;
+  if (has("attachment")) {
+    const a = oneOf(o, "attachment", QUOTE_ATTACHMENTS);
+    if (a === null) return null;
+    q.attachment = a;
+  }
+  if (has("fileName")) {
+    const f = str(o, "fileName", LIMITS.quoteFileName);
+    if (f === null || q.attachment !== "file") return null;
+    q.fileName = f;
+  }
+  if (has("giftBadge")) {
+    if (own(o, "giftBadge") !== true || text !== "" || has("attachment") || has("ranges")) return null;
+    q.giftBadge = true;
+  }
+  if (has("groupName")) {
+    const g = str(o, "groupName", LIMITS.title, 0);
+    if (g === null) return null;
+    q.groupName = g;
+  }
+  if (has("groupMissing")) {
+    if (own(o, "groupMissing") !== true || has("groupName")) return null;
+    q.groupMissing = true;
+  }
+  if (has("targetId")) {
+    const t = str(o, "targetId", LIMITS.id);
+    if (t === null || state !== "normal" || has("groupName") || has("groupMissing")) return null;
+    q.targetId = t;
+  }
+  return q;
+}
 const NOT_KEPT = ["full", "noCopy"] as const;
 
 /**
@@ -1035,8 +1212,18 @@ export function parseMessage(x: unknown): Message | null {
     m.edited = true;
   }
   if (keys.includes("deleted")) {
-    if (own(o, "deleted") !== true || body !== "" || attachments.length > 0 || m.edited) return null;
+    // A tombstone never keeps a quote or ranges either (core record invariant).
+    if (own(o, "deleted") !== true || body !== "" || attachments.length > 0 || m.edited ||
+      keys.includes("ranges") || keys.includes("quote")) return null;
     m.deleted = true;
+  }
+  const ranges = rangesOf(o, body);
+  if (ranges === null) return null;
+  if (ranges && ranges.length > 0) m.ranges = ranges;
+  if (keys.includes("quote")) {
+    const q = parseQuote(own(o, "quote"));
+    if (q === null) return null;
+    m.quote = q;
   }
   return m;
 }

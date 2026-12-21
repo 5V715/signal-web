@@ -29,6 +29,14 @@ function utf8Len(cp: number): number {
  * appended) and cut combining-mark runs to MAX_COMBINING_RUN.
  */
 export function clampText(s: string): string {
+  return clampTo(s, MAX_TEXT_BYTES).text;
+}
+
+/**
+ * clampText with a byte budget of `max`: the kept text (TRUNCATED_MARK appended when cut),
+ * the UTF-8 bytes it used and whether it was cut. For a text rendered in pieces (ranges).
+ */
+export function clampTo(s: string, max: number): { text: string; bytes: number; cut: boolean } {
   let out = "";
   let bytes = 0;
   let run = 0;
@@ -40,11 +48,11 @@ export function clampText(s: string): string {
       run = 0;
     }
     const n = utf8Len(ch.codePointAt(0) ?? 0);
-    if (bytes + n > MAX_TEXT_BYTES) return out + TRUNCATED_MARK;
+    if (bytes + n > max) return { text: out + TRUNCATED_MARK, bytes, cut: true };
     bytes += n;
     out += ch;
   }
-  return out;
+  return { text: out, bytes, cut: false };
 }
 
 function controlLabel(ch: string): string {

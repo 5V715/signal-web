@@ -1247,3 +1247,105 @@ test("edited_and_deleted_are_optional_and_only_true", () => {
     assert.equal(parseViewUpdate(gmsgs([bad])), null, JSON.stringify(bad));
   }
 });
+
+// ---- replies, mentions and spoilers (PR 2, Task 4) ------------------------------------------
+
+const dm = { ...msg, body: "hi \uFFFC and secret" };
+const mention = { start: 3, length: 1, kind: "mention", name: "Bea" };
+const spoiler = { start: 9, length: 6, kind: "spoiler" };
+const quote = { authorName: "Bea", text: "the original", state: "normal" };
+const both = (m) => [parseWorkerEvent(messages([m])), parseViewUpdate(messages([m]))];
+
+test("ranges_and_quote_are_accepted_as_the_core_sends_them", () => {
+  const full = {
+    ...dm, ranges: [mention, spoiler],
+    quote: { ...quote, ranges: [{ start: 0, length: 3, kind: "spoiler" }], attachment: "file", fileName: "a.pdf", targetId: "b.7" },
+  };
+  for (const p of both(full)) assert.deepEqual(p, messages([full]));
+  const variants = [
+    { ...quote, state: "not_found" }, { ...quote, state: "deleted" }, { ...quote, text: "", attachment: "photo" },
+    { ...quote, attachment: "video" }, { ...quote, attachment: "gif" }, { ...quote, attachment: "voice" },
+    { ...quote, attachment: "audio" }, { ...quote, attachment: "file" }, { ...quote, text: "", giftBadge: true },
+    { ...quote, groupName: "Team" }, { ...quote, groupName: "" }, { ...quote, state: "not_found", groupMissing: true },
+    { ...quote, text: "", authorName: "You" }, { ...quote, text: "x".repeat(LIMITS.quoteText) },
+  ];
+  for (const q of variants) {
+    for (const p of both({ ...msg, quote: q })) assert.deepEqual(p, messages([{ ...msg, quote: q }]), JSON.stringify(q));
+  }
+  const plain = parseViewUpdate(messages([msg])).items[0];
+  assert.ok(!("ranges" in plain) && !("quote" in plain), "absent stays absent");
+});
+
+test("malformed_ranges_and_quotes_reject_the_message", () => {
+  const sym = Object.assign({}, mention, { [Symbol("x")]: 1 });
+  const getter = Object.defineProperty({ start: 3, length: 1, kind: "mention" }, "name", { get: () => "Bea", enumerable: true });
+  const badRanges = [
+    [], "x", null, [null], [[]], [{ ...mention, kind: "bold" }], [{ ...mention, kind: "MENTION" }],
+    [{ ...spoiler, name: "Bea" }], [{ start: 3, length: 1, kind: "mention" }], [{ ...mention, name: "" }],
+    [{ ...mention, name: "x".repeat(LIMITS.memberName + 1) }], [{ ...mention, name: 5 }], [{ ...mention, name: null }],
+    [{ ...mention, start: 1.5 }], [{ ...mention, length: -1 }], [{ ...mention, start: "3" }], [{ ...mention, start: 2 ** 53 }],
+    [{ ...spoiler, length: null }], [{ length: 1, kind: "spoiler" }], [{ ...spoiler, extra: 1 }], [sym], [getter],
+    Array.from({ length: 251 }, () => ({ ...spoiler })), Array.from({ length: 2 * LIMITS.ranges + 1 }, () => ({ ...mention })),
+  ];
+  for (const ranges of badRanges) {
+    for (const p of both({ ...dm, ranges })) assert.equal(p, null, JSON.stringify(ranges));
+    for (const p of both({ ...msg, quote: { ...quote, ranges } })) assert.equal(p, null, `quote ${JSON.stringify(ranges)}`);
+  }
+  const badQuotes = [
+    null, "q", [], { text: "x", state: "normal" }, { authorName: "Bea", state: "normal" }, { authorName: "Bea", text: "x" },
+    { ...quote, authorName: "" }, { ...quote, authorName: "x".repeat(LIMITS.memberName + 1) }, { ...quote, text: 1 },
+    { ...quote, text: "x".repeat(LIMITS.quoteText + 1) }, { ...quote, state: "notFound" }, { ...quote, state: "gone" },
+    { ...quote, attachment: "sticker" }, { ...quote, attachment: null }, { ...quote, fileName: "a.pdf" },
+    { ...quote, attachment: "photo", fileName: "a.jpg" }, { ...quote, attachment: "file", fileName: "" },
+    { ...quote, attachment: "file", fileName: "x".repeat(LIMITS.quoteFileName + 1) },
+    { ...quote, giftBadge: false }, { ...quote, giftBadge: true }, { ...quote, text: "", giftBadge: true, attachment: "photo" },
+    { ...quote, targetId: "" }, { ...quote, targetId: 7 }, { ...quote, targetId: "x".repeat(LIMITS.id + 1) },
+    { ...quote, state: "not_found", targetId: "b.7" }, { ...quote, state: "deleted", targetId: "b.7" },
+    { ...quote, groupName: "Team", targetId: "b.7" }, { ...quote, groupName: 5 },
+    { ...quote, groupMissing: false }, { ...quote, state: "not_found", groupMissing: true, groupName: "Team" },
+    { ...quote, groupMissing: true, targetId: "b.7" }, { ...quote, extra: 1 },
+    Object.assign(Object.create({ authorName: "Bea" }), { text: "x", state: "normal" }),
+  ];
+  for (const q of badQuotes) for (const p of both({ ...msg, quote: q })) assert.equal(p, null, JSON.stringify(q));
+});
+
+test("a_deleted_message_never_carries_a_quote_or_ranges", () => {
+  const del = { ...msg, body: "", deleted: true };
+  for (const bad of [{ ...del, quote }, { ...del, ranges: [{ start: 0, length: 1, kind: "spoiler" }] }]) {
+    for (const p of both(bad)) assert.equal(p, null, JSON.stringify(bad));
+  }
+});
+
+test("semantically_invalid_ranges_are_dropped_and_the_message_kept", () => {
+  const body = dm.body; // "hi \uFFFC and secret", 15 code units
+  const parsed = (ranges, text = body) => {
+    const p = parseViewUpdate(messages([{ ...dm, body: text, ranges }]));
+    assert.ok(p, JSON.stringify(ranges));
+    // Re-parsing the parser's output gives the same (the worker's output crosses the shell).
+    assert.deepEqual(parseViewUpdate(p), p);
+    return p.items[0].ranges;
+  };
+  // Mentions: strict (out of range, empty, overlapping a kept mention: dropped).
+  assert.equal(parsed([{ ...mention, start: 15 }]), undefined, "past the end: dropped, key absent");
+  assert.equal(parsed([{ ...mention, start: 14, length: 2 }]), undefined, "runs past the end");
+  assert.equal(parsed([{ ...mention, length: 0 }]), undefined, "empty");
+  assert.deepEqual(parsed([{ ...mention, start: 3, length: 2 }, mention]), [{ ...mention, start: 3, length: 2 }],
+    "ties: the longer first, the overlapping one dropped");
+  assert.deepEqual(parsed([{ ...mention, start: 7 }, mention]), [mention, { ...mention, start: 7 }], "sorted by start");
+  // Spoilers: clamped to the text (never fail open), dropped only when empty.
+  assert.deepEqual(parsed([{ start: 9, length: 100, kind: "spoiler" }]), [spoiler]);
+  assert.equal(parsed([{ start: 15, length: 4, kind: "spoiler" }]), undefined);
+  assert.equal(parsed([{ start: 3, length: 0, kind: "spoiler" }]), undefined);
+  assert.deepEqual(parsed([spoiler, { start: 12, length: 2, kind: "spoiler" }]), [spoiler], "nested spoiler dropped");
+  // A spoiler may cover a mention (different kinds overlap legally).
+  assert.deepEqual(parsed([mention, { start: 0, length: 99, kind: "spoiler" }]), [{ start: 0, length: 15, kind: "spoiler" }, mention]);
+  // Surrogate pairs: a mention boundary inside one is dropped; a spoiler widens to cover it.
+  const emoji = "a\u{1F600}b"; // a, high, low, b
+  assert.equal(parsed([{ ...mention, start: 2, length: 1 }], emoji), undefined);
+  assert.equal(parsed([{ ...mention, start: 1, length: 1 }], emoji), undefined);
+  assert.deepEqual(parsed([{ start: 2, length: 1, kind: "spoiler" }], emoji), [{ start: 1, length: 2, kind: "spoiler" }]);
+  assert.deepEqual(parsed([{ start: 0, length: 2, kind: "spoiler" }], emoji), [{ start: 0, length: 3, kind: "spoiler" }]);
+  // Quote ranges are checked against the quote's text.
+  const q = parseViewUpdate(messages([{ ...msg, quote: { ...quote, ranges: [{ ...mention, start: 20 }, { start: 4, length: 50, kind: "spoiler" }] } }]));
+  assert.deepEqual(q.items[0].quote.ranges, [{ start: 4, length: 8, kind: "spoiler" }]);
+});

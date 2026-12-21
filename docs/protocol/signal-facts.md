@@ -1384,6 +1384,11 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   normal`, `group_name` set, no `target_id`) **does nothing on click: no toast, no
   navigation.** (Desktop would open the group; ours never leaves the chat.) A private reply
   with `group_missing` shows the group toast "Original message and group not found".
+  **Pinned (Task 4): a `target_id` that is not loaded does nothing (DIFFERS).** Desktop loads
+  the page around the original (`scrollToMessage`); the renderer has no "load around" command
+  (only "load older" from the oldest loaded message), so a click on a quote whose original
+  is stored but not in the loaded pages does nothing: no toast (it is not "not found"), no
+  request. Once the user has loaded the older pages that hold it, the click jumps.
   The two toast strings are INFERRED for the toasts (the toast component is not in the
   checkout) and certain for the quote box: `icu:originalMessageNotFound` "Original message
   not found" (`_locales/en/messages.json` L1345) and
@@ -1539,6 +1544,11 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
 - **signal-web (document in the renderer task):** hidden spoiler text is kept out of the
   DOM's text until revealed (set on reveal only), or rendered with `aria-hidden` and no
   accessible name containing it, as Desktop does; the chosen one is documented there.
+  **Chosen (Task 4): the text is set on reveal only.** A hidden spoiler is an empty span
+  (role `button`, `aria-label` "Spoiler", `aria-expanded=false` in a body; role `img`,
+  "Spoiler", never revealable, in a quote), sized by a few fixed width classes from its
+  length. **Look, DIFFERS:** the cover is solid (no 50 % opacity): faded, it would miss 3:1
+  against the outgoing bubble (measured in `ui/test/contrast.test.mjs`).
 
 ### 4.9 English strings (`_locales/en/messages.json`, Desktop 8.42.0-alpha.1)
 

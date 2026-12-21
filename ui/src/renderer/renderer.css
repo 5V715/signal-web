@@ -202,6 +202,46 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .msg.out .deleted { color: var(--on-primary-muted); }
 .meta { margin-top: 2px; font-size: 11px; text-align: right; color: var(--muted); }
 .msg.out .meta { color: var(--on-primary-muted); }
+/* Replies, mentions and spoilers. Every colour is a pair measured in test/contrast.test.mjs,
+   on the incoming (surface) and outgoing (primary) bubble and in the quote box on each. */
+.quote {
+  display: block; box-sizing: border-box; width: 100%; margin: 0 0 6px; padding: 6px 10px; border: 0;
+  border-left: 3px solid var(--accent); border-radius: 8px; background: var(--subtle); color: var(--text);
+  font: inherit; font-size: 13px; line-height: 1.4; text-align: start;
+}
+.msg.out .quote { background: var(--primary-hover); color: var(--on-primary); border-left-color: var(--on-primary); }
+button.quote { cursor: pointer; min-height: 44px; }
+button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.msg.out button.quote:focus-visible { outline-color: var(--on-primary); }
+.quote-author { display: block; font-weight: 600; overflow-wrap: anywhere; unicode-bidi: isolate; color: var(--text); }
+.msg.out .quote-author { color: var(--on-primary); }
+.quote-text, .quote-file {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+  white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate;
+}
+.quote-file { -webkit-line-clamp: 1; font-style: italic; }
+.quote-warn { margin: -2px 0 6px; font-size: 12px; color: var(--muted); }
+.msg.out .quote-warn { color: var(--on-primary-muted); }
+.mention { padding: 0 2px; border-radius: 4px; unicode-bidi: isolate; background: var(--primary-soft); color: var(--primary-soft-text); }
+.msg.out .mention { background: var(--primary-hover); color: var(--on-primary); }
+.quote .mention { padding: 0; background: none; color: inherit; }
+/* A hidden spoiler: a solid cover with no text inside (the text is added on reveal). No
+   opacity (Desktop uses 50 %): faded, the cover would miss 3:1 on the outgoing bubble. */
+.spoiler {
+  display: inline-block; max-width: 100%; height: 1em; vertical-align: -0.1em; border-radius: 4px;
+  cursor: pointer; background: var(--muted);
+}
+.msg.out .spoiler { background: var(--on-primary-muted); }
+.quote .spoiler { cursor: inherit; }
+.spoiler.w1 { width: 2ch; } .spoiler.w2 { width: 4ch; } .spoiler.w3 { width: 6ch; } .spoiler.w4 { width: 8ch; }
+.spoiler.w5 { width: 10ch; } .spoiler.w6 { width: 12ch; } .spoiler.w7 { width: 14ch; } .spoiler.w8 { width: 16ch; }
+.spoiler.revealed { display: inline; height: auto; border-radius: 0; cursor: auto; background: none; }
+.spoiler[role="button"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.msg.out .spoiler[role="button"]:focus-visible { outline-color: var(--on-primary); }
+/* The original a quote jumped to, briefly. */
+.msg.flash .bubble { outline: 2px solid var(--accent); outline-offset: 2px; }
+.toast { align-self: center; margin: 8px 24px 0; padding: 8px 14px; border-radius: 10px; font-size: 13px; background: var(--subtle); color: var(--text); }
+.toast[hidden] { display: none; }
 /* attachments: a surface card in either bubble colour (same palette as the rest) */
 .atts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 4px; }
 .tile {
