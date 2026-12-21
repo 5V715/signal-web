@@ -1812,7 +1812,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       const senderName = startsRun ? m.senderName : undefined;
       prev = m;
       // The running send's stored message shows as sending, not "Not sent" (R1).
-      if (run !== null && m.id === run.messageId) nodes.push(sendingBubble(convId));
+      // A message deleted for everyone is always a plain tombstone: no sending bubble, no controls.
+      if (m.deleted === true) nodes.push(renderMessage(m, openLink, doc, undefined, undefined, undefined, senderName));
+      else if (run !== null && m.id === run.messageId) nodes.push(sendingBubble(convId));
       else nodes.push(renderMessage(m, openLink, doc, (a) => tileFor(m, a), notDeliveredFor(convId, m), failedFor(convId, m), senderName));
     }
     if (run !== null && sendingEl === null) nodes.push(sendingBubble(convId));

@@ -2314,6 +2314,29 @@ test("stored_failed_message_with_the_running_id_renders_as_sending", () => {
   assert.equal(r.btn("Remove"), undefined);
 });
 
+test("deleted_message_is_a_plain_tombstone_even_when_running_or_failed", () => {
+  const tomb = () => ({ ...failedMsg(), body: "", attachments: [], deleted: true });
+  // The running send's id: no sending bubble in its place, just the tombstone.
+  const r = sendChat();
+  r.h.enqueue("aci:1", [outItem()]);
+  r.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [tomb()] });
+  assert.ok(text(r.document).includes("This message was deleted"));
+  assert.equal(r.btn("Remove"), undefined);
+  assert.equal(r.btn("Retry"), undefined);
+  assert.ok(!text(r.document).includes("Not sent"));
+  // A failed queue entry for its id: no Retry/Remove controls on the tombstone.
+  const f = sendChat();
+  f.h.enqueue("aci:1", [outItem()]);
+  f.h.apply({ t: "attachmentSendStarted", convId: "aci:1", messageId: "me.9" });
+  f.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false });
+  f.h.apply({ t: "messages", convId: "aci:1", append: true, items: [tomb()] });
+  assert.ok(text(f.document).includes("This message was deleted"));
+  assert.equal(f.btn("Retry"), undefined);
+  assert.equal(f.btn("Remove"), undefined);
+  assert.ok(!text(f.document).includes("Not sent"));
+});
+
 test("failed_message_with_a_copy_offers_retry_and_remove", () => {
   const r = sendChat();
   r.h.enqueue("aci:1", [outItem({ caption: "c" })]);
@@ -3604,7 +3627,7 @@ test("deleted_group_message_keeps_the_sender_name", () => {
   assert.ok(r.els().some((e) => e.textContent === "This message was deleted"));
 });
 
-test("deleted_style_is_muted_italic_and_contrast_checked", async () => {
+test("deleted_style_is_muted_italic", async () => {
   const { readFileSync } = await import("node:fs");
   const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
   assert.match(css, /\.deleted\s*\{[^}]*font-style:\s*italic/);

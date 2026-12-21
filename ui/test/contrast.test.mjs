@@ -230,3 +230,18 @@ test("the incoming bubble keeps the surface background and no rule paints the se
     }
   }
 });
+
+// Bind the deleted notice and the "Edited" label (inside .meta) to the measured pairs:
+// muted on surface (incoming), on-primary-muted on primary (outgoing).
+test("deleted notice and Edited label use the measured muted colours", () => {
+  const rule = (sel) => {
+    const m = new RegExp("(?:^|\n)" + sel.replace(/[.]/g, "\\.") + " \\{([^}]*)\\}").exec(RCSS);
+    assert.ok(m, sel);
+    return m[1];
+  };
+  assert.match(rule(".deleted"), /color:\s*var\(--muted\)/);
+  assert.match(rule(".msg.out .deleted"), /color:\s*var\(--on-primary-muted\)/);
+  assert.match(rule(".meta"), /color:\s*var\(--muted\)/);
+  assert.match(rule(".msg.out .meta"), /color:\s*var\(--on-primary-muted\)/);
+  assert.ok(!/(^|\n)\.deleted\s*\{[^}]*(background|opacity)/.test(RCSS), "no other paint on .deleted");
+});
