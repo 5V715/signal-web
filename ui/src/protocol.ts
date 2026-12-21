@@ -108,7 +108,56 @@ export interface Message {
   quote?: QuoteView;
   /** The reactions as the core groups and orders them; absent when none; never on a deleted message. */
   reactions?: ReactionsView;
+  /**
+   * Our delete for everyone of this tombstone gave up (present only as `true`, only with
+   * `deleted` on our own message): the menu offers "Retry Delete for Everyone" (a "retry").
+   */
+  deleteFailed?: true;
+  /**
+   * Our newest edit of this message gave up (present only as `true`, only with `edited` on our
+   * own live message): the edit shows "Not sent" with "Retry Send" (a "retry").
+   */
+  editFailed?: true;
 }
+
+/**
+ * A mention in a text to send (renderer -> shell -> worker): the UTF-16 offset of its U+FFFC
+ * placeholder in that text, length 1, and an opaque member handle from a "members" answer
+ * for that chat (never an id; the core resolves it, or refuses the send with "bad mention").
+ */
+export interface MentionOut {
+  start: number;
+  length: 1;
+  member: string;
+}
+
+/** A member a mention can name (a "members" answer): an opaque handle and a display name. */
+export interface MemberView {
+  /** 32 lowercase hex characters, valid for this session and this chat only; never an id. */
+  handle: string;
+  /** Display name ("Unknown member" without one), shown as text. */
+  name: string;
+}
+
+/**
+ * The reaction picker's emoji: Desktop's six defaults in order (facts 6.6; core
+ * `client::DEFAULT_REACTIONS`). A new reaction is one of these; a removal names ours.
+ */
+export const DEFAULT_REACTIONS = ["\u2764\uFE0F", "\u{1F44D}", "\u{1F44E}", "\u{1F602}", "\u{1F62E}", "\u{1F622}"] as const;
+
+/** An action on a shown message: a reaction, an edit, a delete for everyone, a retry of a failed one. */
+export type ActionKind = "react" | "edit" | "delete" | "retry";
+
+/**
+ * Why an action failed: exactly the core's fixed texts (core `ACTION_ERRORS`). Nothing else
+ * crosses; "locked" also when there is no session, "send failed" for anything unknown.
+ */
+export const ACTION_ERRORS = [
+  "bad target", "not own message", "too old", "too many edits", "not editable", "note to self", "bad emoji",
+  "no reaction", "send queue full", "not sent", "nothing to retry", "group ended", "not a member", "pending",
+  "bad mention", "empty message", "message body too long", "locked", "send failed",
+] as const;
+export type ActionError = typeof ACTION_ERRORS[number];
 
 /**
  * One emoji chip (core `ReactionChip`, facts 5.9): the emoji shown (text), how many reactors it
@@ -183,9 +232,38 @@ export interface QuoteView {
 /** Why our own copy of a sent attachment is not kept (core `NotKept`). */
 export type NotKept = "full" | "noCopy";
 
+/**
+ * A text to send: `replyTo` a message id of this chat from its view (the quote); `mentions`
+ * 1..LIMITS.mentions placeholders of `text` (see MentionOut). Both absent when unused.
+ */
+export interface SendText {
+  t: "sendText";
+  convId: string;
+  text: string;
+  replyTo?: string;
+  mentions?: MentionOut[];
+}
+
+/**
+ * The actions on a shown message of the open chat `convId` (renderer -> shell -> worker; the
+ * same rules at both hops), each answered with "actionDone" or "actionFailed":
+ * - react: `emoji` one of DEFAULT_REACTIONS, or with `remove` our current emoji (any emoji);
+ * - edit: our message to `text` (1..LIMITS.sendText) with optional mentions;
+ * - delete: our message for everyone;
+ * - retry: "Retry Send" of a failed edit, "Retry Delete for Everyone" of a failed delete.
+ */
+export type MessageAction =
+  | { t: "react"; convId: string; msgId: string; emoji: string; remove: boolean }
+  | { t: "edit"; convId: string; msgId: string; text: string; mentions?: MentionOut[] }
+  | { t: "delete"; convId: string; msgId: string }
+  | { t: "retry"; convId: string; msgId: string };
+
 export type RendererAction =
   | { t: "openConversation"; id: string }
-  | { t: "sendText"; convId: string; text: string }
+  | SendText
+  | MessageAction
+  /** The members of the open group a mention can name (answered with a "members" update). */
+  | { t: "members"; convId: string }
   | { t: "loadMore"; convId: string; before: number }
   | { t: "openLink"; url: string }
   | { t: "retryPair" }
@@ -295,6 +373,10 @@ export interface SendAttachment {
   height: number;
   caption: string | null;
   retryOf: string | null;
+  /** As SendText's, never with `retryOf` (a retry resends the stored quote). */
+  replyTo?: string;
+  /** Placeholders of `caption` (as SendText's), never with `retryOf` or without a caption. */
+  mentions?: MentionOut[];
 }
 
 /** Why an attachment could not be opened, kept or unkept (the core's error codes). */
@@ -325,7 +407,7 @@ export const MAX_FILE_NAME_BYTES = 255;
 export const ATTACHMENT_SEND_ERRORS = [
   "not-member", "admins-only", "pending", "ended", "too-large", "cancelled", "upload in progress",
   "retry in progress", "nothing to retry", "bad conversation id", "message body too long", "empty attachment",
-  "network", "locked", "identity changed", "bad dimensions", "send failed",
+  "bad reply target", "bad mention", "network", "locked", "identity changed", "bad dimensions", "send failed",
 ] as const;
 export type AttachmentSendError = typeof ATTACHMENT_SEND_ERRORS[number];
 /** Largest pixel width or height of a file to send. */
@@ -515,7 +597,20 @@ export type ViewUpdate =
    */
   | { t: "wipe" }
   /** A picture asked for by the renderer's latest "pictures" request (see PictureUpdate). */
-  | PictureUpdate;
+  | PictureUpdate
+  /**
+   * A message action went to the core: applied locally (its result came as "messages"), then
+   * "sent", or "queued" (the vault's retry queue sends it, for up to a day).
+   */
+  | { t: "actionDone"; action: ActionKind; convId: string; msgId: string; status: "sent" | "queued" }
+  /** A message action was refused or failed with a fixed code; nothing was stored or sent. */
+  | { t: "actionFailed"; action: ActionKind; convId: string; msgId: string; error: ActionError }
+  /**
+   * The members of group `convId` a mention can name (0..LIMITS.members, unique handles):
+   * the answer to "members"; empty when there is no list (a direct chat, no group state, a
+   * failure).
+   */
+  | { t: "members"; convId: string; items: MemberView[] };
 
 /**
  * "unlinked": the primary removed this device; the local store was wiped.
@@ -532,7 +627,8 @@ type Forwarded = Extract<ViewUpdate, {
   t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection" |
     "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "historyAction" | "historyHalted" |
     "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState" | "retryDone" |
-    "attachmentSendStarted" | "attachmentProgress" | "attachmentSendDone" | "attachmentSendFailed" | "picture";
+    "attachmentSendStarted" | "attachmentProgress" | "attachmentSendDone" | "attachmentSendFailed" | "picture" |
+    "actionDone" | "actionFailed" | "members";
 }>;
 
 export type WorkerEvent =
@@ -567,7 +663,12 @@ export type ShellCommand =
   | { t: "cancelAttachment"; msgId: string; index: number }
   | { t: "openConversation"; convId: string }
   | { t: "loadMore"; convId: string; before: number }
-  | { t: "sendText"; convId: string; text: string }
+  /** A text (SendText): `replyTo` a shown message of the chat, mentions with handles the shell got. */
+  | SendText
+  /** A message action (MessageAction): the message was shown in the open chat. */
+  | MessageAction
+  /** The open group's members a mention can name; answered with "members". */
+  | { t: "members"; convId: string }
   | { t: "lock" }
   | { t: "openAttachment"; msgId: string; index: number; purpose: AttachmentPurpose }
   | { t: "keepAttachment"; msgId: string; index: number }
@@ -638,6 +739,10 @@ export const LIMITS = Object.freeze({
   reactions: 1001,
   /** A reaction emoji in UTF-16 code units (core `MAX_EMOJI_BYTES`: 64 bytes). */
   emoji: 64,
+  /** Mentions of one text to send (core `MAX_RANGES`). */
+  mentions: 250,
+  /** Members of one "members" answer (core `MAX_LIST_ENTRIES`: a group's member bound). */
+  members: 1001,
 });
 
 const MAX_TS = Number.MAX_SAFE_INTEGER;
@@ -947,9 +1052,135 @@ export function rejectedSendBuffer(x: unknown): ArrayBuffer | null {
   return buffer(o, "bytes", Number.MAX_SAFE_INTEGER) ?? viewBuffer(own(o, "bytes"));
 }
 
+/** A member handle: exactly 32 lowercase hex characters (core `members`). */
+const HANDLE = /^[0-9a-f]{32}$/;
+
+/**
+ * Own `mentions` of `o` for `text` (see MentionOut): undefined when absent; null when invalid
+ * (not 1..LIMITS.mentions entries of exactly start, length 1 and a handle, a start that is not
+ * a U+FFFC of `text`, a start used twice, or no text); else fresh entries.
+ */
+function mentionsOf(o: Rec, text: string | null): MentionOut[] | null | undefined {
+  if (!Reflect.ownKeys(o).includes("mentions")) return undefined;
+  const v = own(o, "mentions");
+  if (!Array.isArray(v) || v.length < 1 || v.length > LIMITS.mentions || text === null) return null;
+  const seen = new Set<number>();
+  const out: MentionOut[] = [];
+  for (let i = 0; i < v.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(v, i);
+    const m = rec(d && "value" in d ? d.value : undefined);
+    if (!m || !shapeKeys(m, ["start", "length", "member"])) return null;
+    const start = ts(m, "start");
+    const member = own(m, "member");
+    if (start === null || own(m, "length") !== 1 || typeof member !== "string" || !HANDLE.test(member) ||
+      start >= text.length || text.charCodeAt(start) !== 0xfffc || seen.has(start)) return null;
+    seen.add(start);
+    out.push({ start, length: 1, member });
+  }
+  return out;
+}
+
+/** Own `replyTo` of `o`: undefined when absent, null when not a message id of 1..LIMITS.id. */
+function replyOf(o: Rec): string | null | undefined {
+  if (!Reflect.ownKeys(o).includes("replyTo")) return undefined;
+  return str(o, "replyTo", LIMITS.id);
+}
+
+/** The sendText action or command, strictly (see SendText). */
+function parseSendText(o: Rec): SendText | null {
+  if (!exactKeys(o, ["convId", "text"], ["replyTo", "mentions"])) return null;
+  const convId = str(o, "convId", LIMITS.id);
+  const text = str(o, "text", LIMITS.sendText);
+  const replyTo = replyOf(o);
+  const mentions = mentionsOf(o, text);
+  if (convId === null || text === null || replyTo === null || mentions === null) return null;
+  const out: SendText = { t: "sendText", convId, text };
+  if (replyTo !== undefined) out.replyTo = replyTo;
+  if (mentions !== undefined) out.mentions = mentions;
+  return out;
+}
+
+/** A message action (see MessageAction) or "members", strictly; null for anything else. */
+function parseMessageAction(o: Rec, t: string): MessageAction | { t: "members"; convId: string } | null {
+  const convId = str(o, "convId", LIMITS.id);
+  if (convId === null) return null;
+  if (t === "members") return exactKeys(o, ["convId"]) ? { t, convId } : null;
+  const msgId = str(o, "msgId", LIMITS.id);
+  if (msgId === null) return null;
+  switch (t) {
+    case "react": {
+      if (!exactKeys(o, ["convId", "msgId", "emoji", "remove"])) return null;
+      const emoji = emojiOf(o, "emoji");
+      const remove = bool(o, "remove");
+      if (emoji === null || remove === null) return null;
+      // A new reaction is one of the picker's six; a removal names ours (the core checks it).
+      if (!remove && !(DEFAULT_REACTIONS as readonly string[]).includes(emoji)) return null;
+      return { t, convId, msgId, emoji, remove };
+    }
+    case "edit": {
+      if (!exactKeys(o, ["convId", "msgId", "text"], ["mentions"])) return null;
+      const text = str(o, "text", LIMITS.sendText);
+      const mentions = mentionsOf(o, text);
+      if (text === null || mentions === null) return null;
+      return mentions === undefined ? { t, convId, msgId, text } : { t, convId, msgId, text, mentions };
+    }
+    case "delete":
+    case "retry":
+      return exactKeys(o, ["convId", "msgId"]) ? { t, convId, msgId } : null;
+    default:
+      return null;
+  }
+}
+
+/** One member of a "members" answer or of the core's groupMembers JSON: exactly handle and name. */
+function parseMember(x: unknown): MemberView | null {
+  const o = rec(x);
+  if (!o || !shapeKeys(o, ["handle", "name"])) return null;
+  const handle = own(o, "handle");
+  const name = str(o, "name", LIMITS.memberName);
+  return typeof handle === "string" && HANDLE.test(handle) && name !== null ? { handle, name } : null;
+}
+
+/** 0..LIMITS.members members with unique handles, or null. */
+function membersOf(v: unknown): MemberView[] | null {
+  if (!Array.isArray(v) || v.length > LIMITS.members) return null;
+  const out: MemberView[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < v.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(v, i);
+    const m = parseMember(d && "value" in d ? d.value : undefined);
+    if (m === null || seen.has(m.handle)) return null;
+    seen.add(m.handle);
+    out.push(m);
+  }
+  return out;
+}
+
+/**
+ * Core `groupMembers()` JSON, strictly: an array of 0..LIMITS.members objects of exactly
+ * "handle" (32 lowercase hex) and "name" (1..LIMITS.memberName), unique handles. Anything
+ * else: null. Fresh objects.
+ */
+export function parseCoreMembers(x: unknown): MemberView[] | null {
+  return membersOf(x);
+}
+
+/**
+ * Core `sendReaction` / `sendEdit` / `sendDelete` / `retryAction` JSON, strictly: exactly
+ * {"status": "sent" | "queued"}. Anything else: null.
+ */
+export function parseCoreActionAnswer(x: unknown): "sent" | "queued" | null {
+  const o = rec(x);
+  if (!o || !coreKeys(o, ["status"])) return null;
+  const status = own(o, "status");
+  return status === "sent" || status === "queued" ? status : null;
+}
+
+const ACTION_KINDS = ["react", "edit", "delete", "retry"] as const;
+
 /** The sendAttachment action or command, strictly (see SendAttachment). */
 function parseSendAttachment(o: Rec): SendAttachment | null {
-  if (!exactKeys(o, ["convId", "bytes", "fileName", "width", "height", "caption", "retryOf"])) return null;
+  if (!exactKeys(o, ["convId", "bytes", "fileName", "width", "height", "caption", "retryOf"], ["replyTo", "mentions"])) return null;
   const convId = str(o, "convId", LIMITS.id);
   const bytes = own(o, "bytes");
   const width = own(o, "width");
@@ -960,7 +1191,14 @@ function parseSendAttachment(o: Rec): SendAttachment | null {
   const retryOf = rawRetry === null ? null : str(o, "retryOf", LIMITS.id);
   if (convId === null || !isSendBuffer(bytes) || !isSendDimension(width) || !isSendDimension(height) ||
     !isSendFileName(fileName) || !isSendCaption(caption) || (rawRetry !== null && retryOf === null)) return null;
-  return { t: "sendAttachment", convId, bytes, fileName, width, height, caption, retryOf };
+  const replyTo = replyOf(o);
+  const mentions = mentionsOf(o, caption);
+  // A retry resends the stored quote and mentions: none may come with it.
+  if (replyTo === null || mentions === null || (retryOf !== null && (replyTo !== undefined || mentions !== undefined))) return null;
+  const out: SendAttachment = { t: "sendAttachment", convId, bytes, fileName, width, height, caption, retryOf };
+  if (replyTo !== undefined) out.replyTo = replyTo;
+  if (mentions !== undefined) out.mentions = mentions;
+  return out;
 }
 
 /** The attachment fields shared by the worker event and the view update. */
@@ -1025,6 +1263,7 @@ const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState"] as const;
 const MESSAGE_KEYS = ["id", "convId", "sender", "ts", "body", "outgoing", "status", "attachments"] as const;
 const MESSAGE_OPTIONAL = [
   "notDelivered", "notDeliveredNames", "notKept", "senderName", "edited", "deleted", "ranges", "quote", "reactions",
+  "deleteFailed", "editFailed",
 ] as const;
 const RANGE_KINDS = ["mention", "spoiler"] as const;
 const QUOTE_KEYS = ["authorName", "text", "state"] as const;
@@ -1347,6 +1586,15 @@ export function parseMessage(x: unknown): Message | null {
     if (r === null) return null;
     m.reactions = r;
   }
+  // The failed-action flags: only `true`, only on our own tombstone / our own edited live message.
+  if (keys.includes("deleteFailed")) {
+    if (own(o, "deleteFailed") !== true || !outgoing || !m.deleted) return null;
+    m.deleteFailed = true;
+  }
+  if (keys.includes("editFailed")) {
+    if (own(o, "editFailed") !== true || !outgoing || !m.edited || m.deleted) return null;
+    m.editFailed = true;
+  }
   return m;
 }
 
@@ -1512,6 +1760,27 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
     }
     case "picture":
       return parsePicture(o);
+    case "actionDone":
+    case "actionFailed": {
+      const last = t === "actionDone" ? "status" : "error";
+      if (!exactKeys(o, ["action", "convId", "msgId", last])) return null;
+      const action = oneOf(o, "action", ACTION_KINDS);
+      const convId = str(o, "convId", LIMITS.id);
+      const msgId = str(o, "msgId", LIMITS.id);
+      if (action === null || convId === null || msgId === null) return null;
+      if (t === "actionDone") {
+        const status = oneOf(o, "status", ["sent", "queued"] as const);
+        return status ? { t, action, convId, msgId, status } : null;
+      }
+      const error = oneOf(o, "error", ACTION_ERRORS);
+      return error ? { t, action, convId, msgId, error } : null;
+    }
+    case "members": {
+      if (!exactKeys(o, ["convId", "items"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      const items = membersOf(own(o, "items"));
+      return convId !== null && items !== null ? { t, convId, items } : null;
+    }
     default:
       return null;
   }
@@ -1535,11 +1804,14 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       const id = str(o, "id", LIMITS.id);
       return id ? { t, id } : null;
     }
-    case "sendText": {
-      const convId = str(o, "convId", LIMITS.id);
-      const text = str(o, "text", LIMITS.sendText);
-      return convId && text ? { t, convId, text } : null;
-    }
+    case "sendText":
+      return parseSendText(o);
+    case "react":
+    case "edit":
+    case "delete":
+    case "retry":
+    case "members":
+      return parseMessageAction(o, t);
     case "loadMore": {
       const convId = str(o, "convId", LIMITS.id);
       const before = ts(o, "before");
@@ -1834,11 +2106,14 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       const before = ts(o, "before");
       return convId && before !== null ? { t, convId, before } : null;
     }
-    case "sendText": {
-      const convId = str(o, "convId", LIMITS.id);
-      const text = str(o, "text", LIMITS.sendText);
-      return convId && text ? { t, convId, text } : null;
-    }
+    case "sendText":
+      return parseSendText(o);
+    case "react":
+    case "edit":
+    case "delete":
+    case "retry":
+    case "members":
+      return parseMessageAction(o, t);
     case "lock":
       return { t };
     case "openAttachment": {

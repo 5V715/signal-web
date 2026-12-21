@@ -674,6 +674,8 @@ impl fmt::Debug for MessageView {
             .field("not_kept", &self.not_kept)
             .field("edited", &self.edited)
             .field("deleted", &self.deleted)
+            .field("delete_failed", &self.delete_failed)
+            .field("edit_failed", &self.edit_failed)
             .field("ranges", &self.ranges)
             .field("quote", &self.quote)
             .field("reactions", &self.reactions)
@@ -845,6 +847,18 @@ pub struct MessageView {
     /// false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deleted: bool,
+    /// Our delete for everyone of this tombstone gave up
+    /// ([`Message::delete_failed`]: "Retry Delete for Everyone"); only on
+    /// our own tombstones. A boolean, never the timestamp; left out of the
+    /// JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub delete_failed: bool,
+    /// Our newest edit of this message gave up ([`Message::edit_failed`]
+    /// naming [`Message::edited_at`]: the edit's "Not sent" and "Retry
+    /// Send"); only on our own edited, live messages. A boolean, never the
+    /// timestamp; left out of the JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub edit_failed: bool,
     /// Mention and spoiler ranges of [`Self::body`], validated, sorted and
     /// without overlaps within a kind ([`valid_ranges`]); other styles are
     /// not shown. [`MessageView::from`] names every mention "Unknown
@@ -1528,6 +1542,11 @@ impl From<&Message> for MessageView {
             not_kept: m.not_kept,
             edited: m.edited_at.is_some() && !m.deleted,
             deleted: m.deleted,
+            delete_failed: m.delete_failed.is_some() && m.deleted && m.outgoing,
+            edit_failed: m.edit_failed.is_some()
+                && m.edit_failed == m.edited_at
+                && m.outgoing
+                && !m.deleted,
             // Names are unknown here, never ids; a spoiler needs none, so
             // hiding does not depend on the names being filled in.
             ranges: if m.deleted {
@@ -5474,6 +5493,55 @@ mod tests {
         assert!(v.attachments.is_empty());
         let json = serde_json::to_string(&v).unwrap();
         assert!(!json.contains("secret"), "{json}");
+    }
+
+    #[test]
+    fn view_failed_flags_are_booleans_only_where_they_apply() {
+        // Our own edit that gave up: "editFailed" (a boolean, never the timestamp).
+        let mut m = message(vec![]);
+        m.outgoing = true;
+        m.edited_at = Some(9);
+        m.edit_failed = Some(9);
+        let v = MessageView::from(&m);
+        assert!(v.edit_failed && !v.delete_failed);
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(j["editFailed"], true);
+        assert!(j.get("deleteFailed").is_none() && j.get("edit_failed").is_none());
+        // Not the newest version, not ours, or deleted: no flag.
+        m.edit_failed = Some(8);
+        assert!(!MessageView::from(&m).edit_failed);
+        m.edit_failed = Some(9);
+        m.outgoing = false;
+        assert!(!MessageView::from(&m).edit_failed);
+        m.outgoing = true;
+        m.deleted = true;
+        assert!(!MessageView::from(&m).edit_failed);
+        // Our delete for everyone that gave up: "deleteFailed" on our tombstone only.
+        let mut t = message(vec![]);
+        t.outgoing = true;
+        t.deleted = true;
+        t.delete_failed = Some(1);
+        let v = MessageView::from(&t);
+        assert!(v.delete_failed && !v.edit_failed);
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(j["deleteFailed"], true);
+        assert!(j.get("editFailed").is_none());
+        t.deleted = false;
+        assert!(!MessageView::from(&t).delete_failed);
+        t.deleted = true;
+        t.outgoing = false;
+        assert!(!MessageView::from(&t).delete_failed);
+        // Neither: both keys left out, and missing keys read as false.
+        let j = serde_json::to_value(MessageView::from(&message(vec![]))).unwrap();
+        assert!(j.get("editFailed").is_none() && j.get("deleteFailed").is_none());
+        let back: MessageView = serde_json::from_value(serde_json::json!({
+            "id": "a", "convId": "b", "sender": "c", "ts": 1, "body": "",
+            "outgoing": false, "status": "received", "attachments": []
+        }))
+        .unwrap();
+        assert!(!back.edit_failed && !back.delete_failed);
+        // Debug shows the flags (no ids or content in them).
+        assert!(format!("{v:?}").contains("delete_failed: true"));
     }
 
     #[test]

@@ -8,8 +8,8 @@
 //! `setAutoKeep` and `refreshGroup`, whose `Error` message is only a fixed
 //! code or string, `sendText` / `retryGroupSend`, whose C3 refusals are
 //! fixed codes, and `sendAttachment`, `removeFailedMessage`,
-//! `sendReaction`, `sendEdit` and `sendDelete`, whose every rejection is a
-//! fixed string ([`attachment_send_error_text`],
+//! `sendReaction`, `sendEdit`, `sendDelete` and `retryAction`, whose every
+//! rejection is a fixed string ([`attachment_send_error_text`],
 //! [`remove_failed_error_text`], [`action_error_text`]).
 //! Data crosses as JSON strings (see [`crate::client::Client`]).
 
@@ -821,7 +821,9 @@ impl JsClient {
 
     /// The user saw conversation `convId`: mark its unread incoming messages
     /// read (one vault commit, events to `connect`'s `onEvent`) and send a
-    /// read sync to our own devices; no read receipts to the senders.
+    /// read sync to our own devices; with the read receipt setting on, the
+    /// senders' read receipts are queued in the same commit (sent by the
+    /// vault-backed retry queue).
     /// Resolves also when nothing was unread; rejects when locked or not
     /// linked.
     #[wasm_bindgen(js_name = markConversationRead)]

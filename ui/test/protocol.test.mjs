@@ -1452,3 +1452,189 @@ test("a_deleted_message_never_carries_reactions", () => {
   for (const p of both(del)) assert.ok(p, "a plain tombstone");
   for (const p of both({ ...del, reactions: one })) assert.equal(p, null);
 });
+
+// ---- send actions (replies, mentions, reactions, edits, deletes) ----------------------------
+
+const H1 = "0123456789abcdef0123456789abcdef";
+const H2 = "fedcba9876543210fedcba9876543210";
+const OBJ = "\uFFFC";
+
+test("send_text_takes_a_reply_target_and_mentions_on_both_hops", () => {
+  const base = { t: "sendText", convId: "g:1", text: `hi ${OBJ} and ${OBJ}` };
+  const full = { ...base, replyTo: "a.1", mentions: [{ start: 3, length: 1, member: H1 }, { start: 9, length: 1, member: H2 }] };
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    assert.deepEqual(parse(base), base);
+    assert.deepEqual(parse(full), full);
+    assert.deepEqual(parse({ ...base, replyTo: "a.1" }), { ...base, replyTo: "a.1" });
+    assert.deepEqual(parse({ ...base, mentions: [full.mentions[1]] }), { ...base, mentions: [full.mentions[1]] });
+    const out = parse(full);
+    assert.notEqual(out.mentions[0], full.mentions[0], "fresh objects");
+    for (const bad of [
+      { ...base, extra: 1 },
+      { ...base, replyTo: "" }, { ...base, replyTo: null }, { ...base, replyTo: 1 }, { ...base, replyTo: "x".repeat(LIMITS.id + 1) },
+      { ...base, mentions: [] }, { ...base, mentions: null }, { ...base, mentions: {} },
+      // Not over a U+FFFC, past the text, length other than 1, repeated, malformed handle, extra key.
+      { ...base, mentions: [{ start: 0, length: 1, member: H1 }] },
+      { ...base, mentions: [{ start: 99, length: 1, member: H1 }] },
+      { ...base, mentions: [{ start: 3, length: 2, member: H1 }] },
+      { ...base, mentions: [{ start: 3, length: 0, member: H1 }] },
+      { ...base, mentions: [{ start: 3, length: 1, member: H1 }, { start: 3, length: 1, member: H2 }] },
+      { ...base, mentions: [{ start: 3, length: 1, member: H1.toUpperCase() }] },
+      { ...base, mentions: [{ start: 3, length: 1, member: H1 + "0" }] },
+      { ...base, mentions: [{ start: 3, length: 1, member: "aci:1" }] },
+      { ...base, mentions: [{ start: 3, length: 1, member: H1, aci: "x" }] },
+      { ...base, mentions: [{ start: -1, length: 1, member: H1 }] },
+      { ...base, mentions: [{ start: 3.5, length: 1, member: H1 }] },
+      { ...base, mentions: [{ start: "3", length: 1, member: H1 }] },
+      { ...base, mentions: [{ length: 1, member: H1 }] },
+    ]) assert.equal(parse(bad), null, JSON.stringify(bad));
+  }
+  // At most LIMITS.mentions (250, the core's MAX_RANGES) mentions.
+  assert.equal(LIMITS.mentions, 250);
+  const many = (n) => ({ t: "sendText", convId: "g:1", text: OBJ.repeat(n), mentions: Array.from({ length: n }, (_, i) => ({ start: i, length: 1, member: H1 })) });
+  assert.equal(parseRendererAction(many(250)).mentions.length, 250);
+  assert.equal(parseRendererAction(many(251)), null);
+  assert.equal(parseShellCommand(many(251)), null);
+});
+
+test("send_attachment_takes_a_reply_target_and_caption_mentions", () => {
+  const bytes = new ArrayBuffer(4);
+  const base = { t: "sendAttachment", convId: "g:1", bytes, fileName: null, width: 0, height: 0, caption: `${OBJ} look`, retryOf: null };
+  const full = { ...base, replyTo: "a.1", mentions: [{ start: 0, length: 1, member: H1 }] };
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    assert.deepEqual(parse(base), base);
+    assert.deepEqual(parse(full), full);
+    for (const bad of [
+      { ...full, caption: null },
+      { ...full, mentions: [{ start: 1, length: 1, member: H1 }] },
+      { ...full, retryOf: "me.1" },
+      { ...base, retryOf: "me.1", replyTo: "a.1" },
+      { ...base, replyTo: "" },
+      { ...base, mentions: [] },
+    ]) assert.equal(parse(bad), null, JSON.stringify({ ...bad, bytes: undefined }));
+  }
+});
+
+test("action_commands_are_strict_on_both_hops", async () => {
+  const { DEFAULT_REACTIONS } = await import("../build/protocol.js");
+  assert.deepEqual([...DEFAULT_REACTIONS], ["\u2764\uFE0F", "\u{1F44D}", "\u{1F44E}", "\u{1F602}", "\u{1F62E}", "\u{1F622}"]);
+  const ok = [
+    ...DEFAULT_REACTIONS.map((emoji) => ({ t: "react", convId: "g:1", msgId: "a.1", emoji, remove: false })),
+    // A removal names our current emoji, which may be any (the core checks it is ours).
+    { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F525}", remove: true },
+    { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F44D}\u{1F3FD}", remove: true },
+    { t: "edit", convId: "g:1", msgId: "me.1", text: "new" },
+    { t: "edit", convId: "g:1", msgId: "me.1", text: `hi ${OBJ}`, mentions: [{ start: 3, length: 1, member: H1 }] },
+    { t: "delete", convId: "g:1", msgId: "me.1" },
+    { t: "retry", convId: "g:1", msgId: "me.1" },
+    { t: "members", convId: "g:1" },
+  ];
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    for (const a of ok) assert.deepEqual(parse(a), a, JSON.stringify(a));
+    for (const bad of [
+      // A new reaction is one of the six only; "❤" without U+FE0F is not Desktop's heart.
+      { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F525}", remove: false },
+      { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u2764", remove: false },
+      { t: "react", convId: "g:1", msgId: "a.1", emoji: "", remove: true },
+      { t: "react", convId: "g:1", msgId: "a.1", emoji: "a b", remove: true },
+      { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u202E", remove: true },
+      { t: "react", convId: "g:1", msgId: "a.1", emoji: "x".repeat(LIMITS.emoji + 1), remove: true },
+      { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F44D}", remove: "no" },
+      { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F44D}" },
+      { t: "react", convId: "g:1", msgId: "", emoji: "\u{1F44D}", remove: false },
+      { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F44D}", remove: false, x: 1 },
+      { t: "react", msgId: "a.1", emoji: "\u{1F44D}", remove: false },
+      { t: "edit", convId: "g:1", msgId: "me.1", text: "" },
+      { t: "edit", convId: "g:1", msgId: "me.1", text: "x".repeat(LIMITS.sendText + 1) },
+      { t: "edit", convId: "g:1", msgId: "me.1", text: "x", mentions: [{ start: 0, length: 1, member: H1 }] },
+      { t: "edit", convId: "g:1", msgId: "me.1", text: "x", replyTo: "a.1" },
+      { t: "edit", convId: "g:1", text: "x" },
+      { t: "delete", convId: "g:1", msgId: "me.1", forEveryone: true },
+      { t: "delete", convId: "g:1", msgId: "x".repeat(LIMITS.id + 1) },
+      { t: "delete", convId: "", msgId: "me.1" },
+      { t: "retry", convId: "g:1" },
+      { t: "retry", convId: "g:1", msgId: 5 },
+      { t: "members", convId: "g:1", all: true },
+      { t: "members" },
+    ]) assert.equal(parse(bad), null, JSON.stringify(bad));
+  }
+});
+
+test("action_answers_and_members_are_strict_and_forwarded", async () => {
+  const { ACTION_ERRORS } = await import("../build/protocol.js");
+  const done = { t: "actionDone", action: "react", convId: "g:1", msgId: "a.1", status: "sent" };
+  const ok = [
+    done, { ...done, status: "queued" },
+    ...["react", "edit", "delete", "retry"].map((action) => ({ ...done, action })),
+    ...ACTION_ERRORS.map((error) => ({ t: "actionFailed", action: "edit", convId: "g:1", msgId: "me.1", error })),
+    { t: "members", convId: "g:1", items: [] },
+    { t: "members", convId: "g:1", items: [{ handle: H1, name: "Ana" }, { handle: H2, name: "Unknown member" }] },
+  ];
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    for (const e of ok) assert.deepEqual(parse(e), e, JSON.stringify(e));
+    for (const bad of [
+      { ...done, x: 1 }, { ...done, status: "failed" }, { ...done, action: "send" }, { ...done, msgId: "" },
+      { t: "actionFailed", action: "edit", convId: "g:1", msgId: "me.1", error: "protocol error: too old" },
+      { t: "actionFailed", action: "edit", convId: "g:1", msgId: "me.1", error: "Too old" },
+      { t: "actionFailed", action: "edit", convId: "g:1", msgId: "me.1" },
+      { t: "members", convId: "g:1", items: [{ handle: H1, name: "" }] },
+      { t: "members", convId: "g:1", items: [{ handle: "aci:x", name: "Ana" }] },
+      { t: "members", convId: "g:1", items: [{ handle: H1, name: "Ana", aci: "x" }] },
+      { t: "members", convId: "g:1", items: [{ handle: H1, name: "x".repeat(LIMITS.memberName + 1) }] },
+      { t: "members", convId: "g:1", items: [{ handle: H1, name: "Ana" }, { handle: H1, name: "Bo" }] },
+      { t: "members", convId: "g:1", items: null },
+      { t: "members", convId: "g:1", items: [], x: 1 },
+    ]) assert.equal(parse(bad), null, JSON.stringify(bad));
+  }
+  // At most LIMITS.members (the core's MAX_LIST_ENTRIES) members.
+  assert.equal(LIMITS.members, 1001);
+  const hex = (i) => i.toString(16).padStart(32, "0");
+  const big = (n) => ({ t: "members", convId: "g:1", items: Array.from({ length: n }, (_, i) => ({ handle: hex(i), name: "M" })) });
+  assert.equal(parseWorkerEvent(big(1001)).items.length, 1001);
+  assert.equal(parseWorkerEvent(big(1002)), null);
+});
+
+test("failed_edit_and_delete_flags_are_booleans_where_they_apply", () => {
+  const own = { ...msg, id: "me.1", outgoing: true, status: "sent" };
+  const ef = { ...own, edited: true, editFailed: true };
+  const df = { ...own, body: "", deleted: true, deleteFailed: true };
+  assert.equal(parseWorkerEvent(messages([ef])).items[0].editFailed, true);
+  assert.equal(parseWorkerEvent(messages([df])).items[0].deleteFailed, true);
+  assert.equal(parseViewUpdate(messages([ef])).items[0].editFailed, true);
+  assert.equal(parseViewUpdate(messages([df])).items[0].deleteFailed, true);
+  const plain = parseWorkerEvent(messages([own])).items[0];
+  assert.ok(!Object.hasOwn(plain, "editFailed") && !Object.hasOwn(plain, "deleteFailed"));
+  for (const bad of [
+    { ...ef, editFailed: false }, { ...ef, editFailed: 1766000000000 }, { ...df, deleteFailed: false },
+    { ...df, deleteFailed: 1766000000000 },
+    // Only on our own edited live message / our own tombstone.
+    { ...own, editFailed: true }, { ...ef, outgoing: false, status: "received" },
+    { ...own, deleteFailed: true }, { ...df, outgoing: false, status: "received" },
+    { ...df, editFailed: true },
+  ]) assert.equal(parseWorkerEvent(messages([bad])), null, JSON.stringify(bad));
+});
+
+test("protocol_lists_match_the_core", async () => {
+  // The UI's parser accepts exactly the core's fixed texts: read from the Rust source.
+  const { readFile } = await import("node:fs/promises");
+  const root = new URL("../../core/src/", import.meta.url);
+  const src = (await readFile(new URL("client.rs", root), "utf8")) + (await readFile(new URL("client/actions.rs", root), "utf8"));
+  const consts = new Map([...src.matchAll(/pub const (ERR_[A-Z_]+): &str = "([^"]*)";/g)].map((m) => [m[1], m[2]]));
+  const unesc = (s) => s.replace(/\\u\{([0-9A-Fa-f]+)\}/g, (_, h) => String.fromCodePoint(parseInt(h, 16)));
+  const array = (name) => {
+    const m = new RegExp(`pub const ${name}: \\[&str; (\\d+)\\] = \\[([^\\]]*)\\];`).exec(src);
+    assert.ok(m, name);
+    const items = m[2].split(",").map((s) => s.trim()).filter((s) => s && !s.startsWith("//")).map((s) => {
+      if (s.startsWith("\"")) return unesc(s.slice(1, -1));
+      assert.ok(consts.has(s), s);
+      return consts.get(s);
+    });
+    assert.equal(items.length, Number(m[1]), name);
+    return items;
+  };
+  const P = await import("../build/protocol.js");
+  assert.deepEqual([...P.ACTION_ERRORS], array("ACTION_ERRORS"));
+  assert.deepEqual([...P.DEFAULT_REACTIONS], array("DEFAULT_REACTIONS"));
+  // The attachment list plus the wasm layer's own "bad dimensions" (order free).
+  assert.deepEqual([...P.ATTACHMENT_SEND_ERRORS].sort(), [...array("ATTACHMENT_SEND_ERRORS"), "bad dimensions"].sort());
+});

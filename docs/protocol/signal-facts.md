@@ -2565,6 +2565,10 @@ what Desktop **sends** and when.
   a stored preferred list replaces them slot by slot (L28-44). signal-web stores no preferred
   list: the six defaults always (DIFFERS: no customising). The picker's "More" opens the full emoji
   picker (`ReactionPicker.dom.tsx` L128-140); signal-web: the six only unless Task 4 builds more.
+  **Task 4 (built):** the list is core `client::DEFAULT_REACTIONS`, mirrored by `ui/src/protocol.ts`
+  `DEFAULT_REACTIONS` (a UI test reads the Rust source); the UI protocol takes a new reaction only
+  from these six and a removal of any emoji (Desktop's picker shows our current non-default
+  emoji in the "More" slot to remove it, L89-90, L118-126); the core checks the table and that a removal is ours.
 - **Toggle and removal, CONFIRMED** `components/conversation/TimelineMessage.dom.tsx` L461-470:
   picking the emoji that is already ours sends `remove: true`; the selected emoji carries the
   title "Remove reaction" (`ReactionPicker.dom.tsx` L116-126). A removal sends the **removed

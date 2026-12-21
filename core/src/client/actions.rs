@@ -107,6 +107,20 @@ pub const ERR_NOT_MEMBER: &str = "not a member";
 /// We are only invited to the group (its stored state).
 pub const ERR_PENDING: &str = "pending";
 
+/// The reaction picker's emoji: Desktop's six defaults in order, in the
+/// default skin tone (`reactions/preferredReactionEmoji.std.ts` L9-16,
+/// signal-facts 6.6); signal-web stores no preferred list (DIFFERS: no
+/// customising). The UI's `protocol.ts` `DEFAULT_REACTIONS` is this list:
+/// a new reaction from the UI is one of these, a removal names ours.
+pub const DEFAULT_REACTIONS: [&str; 6] = [
+    "\u{2764}\u{FE0F}",
+    "\u{1F44D}",
+    "\u{1F44E}",
+    "\u{1F602}",
+    "\u{1F62E}",
+    "\u{1F622}",
+];
+
 /// The refusals that cross to the UI as they are (fixed texts that carry
 /// no data).
 pub const ACTION_REFUSALS: [&str; 17] = [

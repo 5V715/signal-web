@@ -4,10 +4,10 @@
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  ATTACHMENT_SEND_ERRORS, LIMITS, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
+  ACTION_ERRORS, ATTACHMENT_SEND_ERRORS, LIMITS, parseCoreActionAnswer, parseCoreMembers, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
-  type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
+  type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type MemberView, type MentionOut, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
   type WorkerEvent,
 } from "./protocol.js";
 
@@ -21,9 +21,25 @@ export interface CoreClient {
   messages(convId: string, beforeTs: number, limit: number): Promise<string>;
   /**
    * JSON `{"message","syncOk","persistError","notDelivered"}`. A group send refused by C3
-   * rejects with exactly "not-member" | "admins-only" | "pending" | "ended".
+   * rejects with exactly "not-member" | "admins-only" | "pending" | "ended". `replyTo`: null
+   * or a message id of this chat to quote; `mentions`: null or JSON `[{"start","length",
+   * "member"}]`. A bad target rejects with "protocol error: bad reply target", a bad mention
+   * with "protocol error: bad mention"; nothing is stored or sent then.
    */
-  sendText(convId: string, text: string): Promise<string>;
+  sendText(convId: string, text: string, replyTo: string | null, mentions: string | null): Promise<string>;
+  /**
+   * React to `msgId` with `emoji`, or with `remove` take our reaction `emoji` back; JSON
+   * `{"status":"sent"|"queued"}`. Rejects with exactly one of ACTION_ERRORS.
+   */
+  sendReaction(msgId: string, emoji: string, remove: boolean): Promise<string>;
+  /** Edit our message `msgId` (`mentions` as sendText); resolves and rejects like sendReaction. */
+  sendEdit(msgId: string, text: string, mentions: string | null): Promise<string>;
+  /** Delete our message `msgId` for everyone; resolves and rejects like sendReaction. */
+  sendDelete(msgId: string): Promise<string>;
+  /** Send a failed edit or delete of `msgId` again; resolves and rejects like sendReaction. */
+  retryAction(msgId: string): Promise<string>;
+  /** JSON `[{"handle","name"}]`: the group's members a mention can name; rejects for a direct chat. */
+  groupMembers(convId: string): Promise<string>;
   /** Resend a group message to the members it did not reach; resolves and rejects like sendText. */
   retryGroupSend(convId: string, messageId: string): Promise<string>;
   /**
@@ -36,7 +52,7 @@ export interface CoreClient {
    */
   sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
     caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void,
-    onStarted: (messageId: string) => void): Promise<string>;
+    onStarted: (messageId: string) => void, replyTo: string | null, mentions: string | null): Promise<string>;
   /** Cancel the running upload of `convId`'s attachment send (it rejects with "cancelled"). */
   cancelAttachmentSend(convId: string): void;
   /**
@@ -169,7 +185,23 @@ const SEND_FAILURE_TEXTS: readonly string[] = [
   "group state unavailable", "unknown group", "identity changed", "recipient not found",
   // Another retry of the message, or its removal, runs (retryGroupSend).
   "retry in progress",
+  // A reply to a message that cannot be replied to; a malformed, forged or stale mention.
+  "bad reply target", "bad mention",
 ];
+
+/**
+ * Core rejection of sendReaction / sendEdit / sendDelete / retryAction -> its fixed code:
+ * exactly one of ACTION_ERRORS, anything else (a panic, an unknown text) "send failed".
+ */
+export function actionError(e: unknown): ActionError {
+  const m = e instanceof Error ? e.message : "";
+  return (ACTION_ERRORS as readonly string[]).includes(m) ? m as ActionError : "send failed";
+}
+
+/** Mentions as the core reads them (JSON, exactly start, length, member), or null for none. */
+function mentionsJson(m: readonly MentionOut[] | undefined): string | null {
+  return m === undefined ? null : JSON.stringify(m.map(({ start, length, member }) => ({ start, length, member })));
+}
 
 
 /**
@@ -827,7 +859,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                   notifySetting = false;
                   bumpGeneration();
                   linkingGen = null;
-                  c.free?.();
+                  // The core is still running this callback: free the handle only once it
+                  // returned (freeing it here would re-enter the wasm object). Once: the
+                  // client is no longer `client`, so a repeated "closed" lands nowhere.
+                  const closed = c;
+                  queueMicrotask(() => closed.free?.());
                   postClosed(closeReason(reason));
                 }
               }
@@ -933,7 +969,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (!c) return;
         const gen = generation;
         try {
-          const out = parseJson(await c.sendText(cmd.convId, cmd.text)) as
+          const out = parseJson(await c.sendText(cmd.convId, cmd.text, cmd.replyTo ?? null, mentionsJson(cmd.mentions))) as
             { message?: unknown; persistError?: unknown } | null;
           if (gen !== generation || !out) return;
           const m = toMessage(out.message);
@@ -1003,7 +1039,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           let pending: Promise<string>;
           try {
             pending = c.sendAttachment(convId, new Uint8Array(bytes), cmd.fileName, cmd.width, cmd.height,
-              cmd.caption, cmd.retryOf, onProgress, onStarted);
+              cmd.caption, cmd.retryOf, onProgress, onStarted, cmd.replyTo ?? null, mentionsJson(cmd.mentions));
           } finally {
             wipe();
           }
@@ -1023,6 +1059,47 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         // The core's storage text never crosses: only whether it could not be saved.
         const notSaved = !!out && typeof out.persistError === "string" && out.persistError !== "";
         post({ t: "attachmentSendDone", convId, notSaved });
+        return;
+      }
+      case "react":
+      case "edit":
+      case "delete":
+      case "retry": {
+        const c = client;
+        const { t: action, convId, msgId } = cmd;
+        // No session: answered anyway, so the renderer's action does not stay pending.
+        if (!c) {
+          post({ t: "actionFailed", action, convId, msgId, error: "locked" });
+          return;
+        }
+        const gen = generation;
+        let raw: string;
+        try {
+          raw = await (cmd.t === "react" ? c.sendReaction(msgId, cmd.emoji, cmd.remove)
+            : cmd.t === "edit" ? c.sendEdit(msgId, cmd.text, mentionsJson(cmd.mentions))
+            : cmd.t === "delete" ? c.sendDelete(msgId)
+            : c.retryAction(msgId));
+        } catch (e) {
+          if (gen === generation) post({ t: "actionFailed", action, convId, msgId, error: actionError(e) });
+          return;
+        }
+        if (gen !== generation) return;
+        // The core took the action (its local effect comes as "messageUpdated"); an answer
+        // that cannot be read is never taken as "sent".
+        const status = parseCoreActionAnswer(parseJson(raw)) ?? "queued";
+        post({ t: "actionDone", action, convId, msgId, status });
+        return;
+      }
+      case "members": {
+        const c = client;
+        const gen = generation;
+        let items: MemberView[] | null = null;
+        try {
+          if (c) items = parseCoreMembers(parseJson(await c.groupMembers(cmd.convId)));
+        } catch {
+          // No list (a direct chat, no group state) or a failure: an empty answer.
+        }
+        if (gen === generation) post({ t: "members", convId: cmd.convId, items: items ?? [] });
         return;
       }
       case "cancelAttachmentSend": {

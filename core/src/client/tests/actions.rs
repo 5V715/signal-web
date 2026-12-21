@@ -610,6 +610,30 @@ fn group_actions_go_to_the_group() {
 }
 
 #[test]
+fn default_reactions_are_desktops_six_parents() {
+    // Desktop's `DEFAULT_PREFERRED_REACTION_EMOJI` in order (signal-facts
+    // 6.6), each a parent of the emoji table (the default skin tone); the
+    // UI's protocol.ts DEFAULT_REACTIONS mirrors this list.
+    assert_eq!(
+        DEFAULT_REACTIONS,
+        [
+            "\u{2764}\u{FE0F}",
+            "\u{1F44D}",
+            "\u{1F44E}",
+            "\u{1F602}",
+            "\u{1F62E}",
+            "\u{1F622}"
+        ]
+    );
+    for e in DEFAULT_REACTIONS {
+        assert!(crate::emoji::is_emoji(e));
+        assert_eq!(crate::emoji::parent(e), Some(e));
+    }
+    assert_eq!(DEFAULT_REACTIONS[0], HEART);
+    assert_eq!(DEFAULT_REACTIONS[1], THUMBS);
+}
+
+#[test]
 fn action_errors_are_fixed_strings() {
     assert_eq!(
         &ACTION_ERRORS[..ACTION_REFUSALS.len()],

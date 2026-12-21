@@ -40,6 +40,21 @@ In the renderer (`src/renderer/compose.ts`, `src/renderer/clean.ts`):
   - A still image the browser cannot decode, or whose output fails the check, is blocked: "This photo format can't be cleaned. Save it as JPEG and try again." It is never sent unchanged.
   - GIF, animated WebP, animated PNG and every other file are sent unchanged, with the note "Sent unchanged. Files can contain hidden details, like location." Photos are sent without a file name.
 
+## Replies, mentions, reactions, edits and deletes (`src/protocol.ts`)
+
+Commands (renderer to shell to worker; the same strict parser at both hops: exact keys, own data properties, fresh objects; facts 6.2-6.6):
+
+- `sendText` takes optional `replyTo` (a message id of 1..`LIMITS.id` code units) and `mentions` (1..`LIMITS.mentions` = 250 entries of exactly `{start, length: 1, member}`: `start` the UTF-16 offset of a U+FFFC of `text`, each offset once; `member` an opaque handle, exactly 32 lowercase hex characters). `sendAttachment` takes the same two (`mentions` only with a caption, and neither with `retryOf`, which resends the stored quote and mentions).
+- `react` (`convId`, `msgId`, `emoji`, `remove`): a new reaction (`remove: false`) is one of `DEFAULT_REACTIONS`, Desktop's six (❤️ 👍 👎 😂 😮 😢, core `client::DEFAULT_REACTIONS`); a removal names our current emoji (any emoji shape: no control, whitespace or bidi character, 1..64 code units; the core checks it is ours and in Desktop's table). `edit` (`convId`, `msgId`, `text` 1..`LIMITS.sendText`, optional `mentions`), `delete` (`convId`, `msgId`: delete for everyone), `retry` (`convId`, `msgId`: "Retry Send" of a failed edit, "Retry Delete for Everyone" of a failed delete) and `members` (`convId`).
+- The shell forwards an action only for a message it showed in the open chat (as for attachments), each taking a send token (the text send's rate limit); anything it refuses is answered `actionFailed` (`bad target`, `bad mention`, `send failed`) so nothing stays pending. `members` goes only for the open group, one request at a time. A reply names only a message the renderer was given in that chat, a mention only a handle of that chat's latest `members` answer; the shell remembers both for the last 16 chats (10,000 ids each), so an attachment reply queued before a chat switch still goes, and forgets them on lock. A text it refuses is answered as the core would (`error` "bad reply target" / "bad mention"), an attachment with `attachmentSendFailed` and the same codes, its buffer zero-filled. The core resolves every id and handle once more (a forged one is refused, never sent to or naming anybody).
+
+Answers (worker to shell to renderer, fixed codes and ids the renderer was given only):
+
+- `actionDone` (`action`, `convId`, `msgId`, `status`: `sent`, or `queued` when the vault's retry queue sends it, for up to a day) and `actionFailed` (`action`, `convId`, `msgId`, `error`: exactly one of `ACTION_ERRORS`, the core's list; `locked` without a session, `send failed` for anything else). The local effect (the reaction, the edit, the wipe) arrives as a `messages` update.
+- `members` (`convId`, `items`: 0..`LIMITS.members` = 1001 of exactly `{handle, name}`, unique handles; empty when there is no list or it failed). Handles are random per session and chat, never ACIs.
+- A message may carry `deleteFailed: true` (only on our own tombstone: "Retry Delete for Everyone") and `editFailed: true` (only on our own edited live message: the edit's "Not sent" and "Retry Send"); booleans, never timestamps; anything else rejects the message.
+- `ATTACHMENT_SEND_ERRORS` and the text-send failures include "bad reply target" and "bad mention". `test/protocol.test.mjs` reads `ACTION_ERRORS`, `ATTACHMENT_SEND_ERRORS` and `DEFAULT_REACTIONS` from the core's Rust source and checks the UI accepts exactly those.
+
 ## Profile and group pictures
 
 A chat shows the contact's Signal profile picture, or the group's picture, over its coloured initial (spec: `docs/superpowers/specs/2026-12-20-contact-pictures-design.md`).

@@ -213,9 +213,11 @@ test("a_session_ended_uncommitted_while_online_closes_as_a_failed_commit", async
     { t: "state", state: "pair" },
     { t: "pairState", state: "closed", reason: "failed" },
   ]);
-  const n = core.calls.length;
+  const n = core.calls.filter((c) => c[0] !== "free").length;
   await h({ t: "sendText", convId: "aci:1", text: "after" });
-  assert.equal(core.calls.length, n, "the dropped client is never called again");
+  assert.equal(core.calls.filter((c) => c[0] !== "free").length, n, "the dropped client is never called again");
+  // Freed once, after the core's callback returned.
+  assert.equal(core.calls.filter((c) => c[0] === "free").length, 1);
 });
 
 test("retry_pairs_again_with_a_new_offer", async () => {
@@ -1900,4 +1902,161 @@ test("a_deleted_incoming_message_posts_no_incoming_event", async () => {
   assert.deepEqual(out.filter((e) => e.t === "incoming"), []);
   core.emit({ type: "messageAdded", message: msg({ id: "a.10" }) });
   assert.equal(out.filter((e) => e.t === "incoming").length, 1);
+});
+
+// ---- send actions (replies, mentions, reactions, edits, deletes) ----------------------------
+
+const HA = "0123456789abcdef0123456789abcdef";
+const OBJ = "\uFFFC";
+
+test("send_text_passes_the_reply_target_and_mentions_to_the_core", async () => {
+  const { core, out, h } = await boot();
+  const got = [];
+  core.client.sendText = async (...args) => {
+    got.push(args);
+    return JSON.stringify({ message: msg({ id: "me.2", outgoing: true, status: "sent", body: args[1] }), syncOk: true, persistError: null });
+  };
+  await h({ t: "sendText", convId: "g:1", text: "plain" });
+  await h({ t: "sendText", convId: "g:1", text: `hi ${OBJ}`, replyTo: "a.1", mentions: [{ start: 3, length: 1, member: HA }] });
+  assert.deepEqual(got[0], ["g:1", "plain", null, null]);
+  assert.deepEqual(got[1], ["g:1", `hi ${OBJ}`, "a.1", JSON.stringify([{ start: 3, length: 1, member: HA }])]);
+  // The core's refusals of a reply or mention cross as their fixed texts.
+  for (const [rejection, message] of [["protocol error: bad reply target", "bad reply target"], ["protocol error: bad mention", "bad mention"]]) {
+    core.client.sendText = async () => { throw new Error(rejection); };
+    await h({ t: "sendText", convId: "g:1", text: "x", replyTo: "a.1" });
+    assert.deepEqual(out.at(-1), { t: "error", where: "send", code: "failed", message });
+  }
+});
+
+test("send_attachment_passes_the_reply_target_and_mentions_last", async () => {
+  const { core, out, h } = await boot();
+  const got = [];
+  core.client.sendAttachment = async (...args) => {
+    got.push(args.slice(9));
+    throw new Error("bad mention");
+  };
+  await h(sendCmd({ caption: `${OBJ} look`, replyTo: "a.1", mentions: [{ start: 0, length: 1, member: HA }] }));
+  assert.deepEqual(got[0], ["a.1", JSON.stringify([{ start: 0, length: 1, member: HA }])]);
+  assert.deepEqual(out.at(-1), { t: "attachmentSendFailed", convId: "aci:1", error: "bad mention", notSaved: false });
+  core.client.sendAttachment = async (...args) => { got.push(args.slice(9)); throw new Error("bad reply target"); };
+  await h(sendCmd());
+  assert.deepEqual(got[1], [null, null]);
+  assert.deepEqual(out.at(-1), { t: "attachmentSendFailed", convId: "aci:1", error: "bad reply target", notSaved: false });
+});
+
+test("message_actions_map_to_the_core_and_answer_with_fixed_codes", async () => {
+  const { core, out, h } = await boot();
+  const got = [];
+  let answer = JSON.stringify({ status: "sent" });
+  for (const name of ["sendReaction", "sendEdit", "sendDelete", "retryAction"]) {
+    core.client[name] = async (...args) => { got.push([name, ...args]); return answer; };
+  }
+  await h({ t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F44D}", remove: false });
+  await h({ t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F525}", remove: true });
+  await h({ t: "edit", convId: "g:1", msgId: "me.1", text: "new" });
+  await h({ t: "edit", convId: "g:1", msgId: "me.1", text: `hi ${OBJ}`, mentions: [{ start: 3, length: 1, member: HA }] });
+  await h({ t: "delete", convId: "g:1", msgId: "me.1" });
+  answer = JSON.stringify({ status: "queued" });
+  await h({ t: "retry", convId: "g:1", msgId: "me.1" });
+  assert.deepEqual(got, [
+    ["sendReaction", "a.1", "\u{1F44D}", false],
+    ["sendReaction", "a.1", "\u{1F525}", true],
+    ["sendEdit", "me.1", "new", null],
+    ["sendEdit", "me.1", `hi ${OBJ}`, JSON.stringify([{ start: 3, length: 1, member: HA }])],
+    ["sendDelete", "me.1"],
+    ["retryAction", "me.1"],
+  ]);
+  const dones = out.filter((e) => e.t === "actionDone");
+  assert.deepEqual(dones.map((e) => [e.action, e.msgId, e.status]), [
+    ["react", "a.1", "sent"], ["react", "a.1", "sent"], ["edit", "me.1", "sent"], ["edit", "me.1", "sent"],
+    ["delete", "me.1", "sent"], ["retry", "me.1", "queued"],
+  ]);
+  assert.deepEqual(dones[0], { t: "actionDone", action: "react", convId: "g:1", msgId: "a.1", status: "sent" });
+  // Refusals cross as the core's fixed code; anything else is "send failed"; nothing of the text.
+  const cases = [
+    ["too old", "too old"], ["not own message", "not own message"], ["send queue full", "send queue full"],
+    ["bad emoji", "bad emoji"], ["locked", "locked"], ["send failed", "send failed"],
+    ["protocol error: too old", "send failed"], ["storage error: vault k=1 secret", "send failed"],
+    ["RuntimeError: unreachable", "send failed"],
+  ];
+  for (const [rejection, error] of cases) {
+    core.client.sendEdit = async () => { throw new Error(rejection); };
+    await h({ t: "edit", convId: "g:1", msgId: "me.1", text: "x" });
+    assert.deepEqual(out.at(-1), { t: "actionFailed", action: "edit", convId: "g:1", msgId: "me.1", error }, rejection);
+  }
+  core.client.sendDelete = async () => { throw "secret"; };
+  await h({ t: "delete", convId: "g:1", msgId: "me.1" });
+  assert.equal(out.at(-1).error, "send failed");
+  // A malformed answer: the action went to the core (its local effect comes as an event),
+  // so it reads as queued, never as sent.
+  core.client.sendReaction = async () => JSON.stringify({ status: "sent", id: "a.1" });
+  await h({ t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F44D}", remove: false });
+  assert.equal(out.at(-1).status, "queued");
+  const all = JSON.stringify(out);
+  for (const bit of ["k=1", "secret", "RuntimeError", "protocol error"]) assert.ok(!all.includes(bit), bit);
+});
+
+test("message_actions_without_a_session_are_answered_locked", async () => {
+  const { core, out, h } = await boot();
+  core.sessionState("closed", "locked");
+  for (const cmd of [
+    { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F44D}", remove: false },
+    { t: "edit", convId: "g:1", msgId: "me.1", text: "x" },
+    { t: "delete", convId: "g:1", msgId: "me.1" },
+    { t: "retry", convId: "g:1", msgId: "me.1" },
+  ]) {
+    await h(cmd);
+    assert.deepEqual(out.at(-1), { t: "actionFailed", action: cmd.t, convId: "g:1", msgId: cmd.msgId, error: "locked" });
+  }
+  await h({ t: "members", convId: "g:1" });
+  assert.deepEqual(out.at(-1), { t: "members", convId: "g:1", items: [] });
+});
+
+test("action_answers_after_lock_are_dropped", async () => {
+  const { core, out, h } = await boot();
+  let settle;
+  core.client.sendDelete = () => new Promise((res) => { settle = res; });
+  const p = h({ t: "delete", convId: "g:1", msgId: "me.1" });
+  await tick();
+  await h({ t: "lock" });
+  settle(JSON.stringify({ status: "sent" }));
+  await p;
+  assert.ok(!out.some((e) => e.t === "actionDone"));
+});
+
+test("members_are_parsed_strictly_and_answered_empty_on_failure", async () => {
+  const { core, out, h } = await boot();
+  const list = [{ handle: HA, name: "Ana" }, { handle: "f".repeat(32), name: "Unknown member" }];
+  core.client.groupMembers = async (c) => { core.calls.push(["groupMembers", c]); return JSON.stringify(list); };
+  await h({ t: "members", convId: "g:1" });
+  assert.deepEqual(core.calls.at(-1), ["groupMembers", "g:1"]);
+  assert.deepEqual(out.at(-1), { t: "members", convId: "g:1", items: list });
+  for (const bad of [
+    async () => JSON.stringify([{ handle: "aci:11111111-2222-4333-8444-555555555555", name: "Ana" }]),
+    async () => JSON.stringify([{ handle: HA, name: "Ana", aci: "x" }]),
+    async () => JSON.stringify({ members: [] }),
+    async () => "not json",
+    async () => { throw new Error("protocol error: no member list"); },
+  ]) {
+    core.client.groupMembers = bad;
+    await h({ t: "members", convId: "g:1" });
+    assert.deepEqual(out.at(-1), { t: "members", convId: "g:1", items: [] });
+  }
+  assert.ok(!JSON.stringify(out).includes("aci:1111"));
+});
+
+test("a_session_closed_inside_the_core_callback_is_freed_after_it_returns_once", async () => {
+  const { core, out } = await boot();
+  let inside = false;
+  const frees = [];
+  core.client.free = () => frees.push(inside);
+  // The core calls on_state while it runs; freeing the handle there would re-enter it.
+  inside = true;
+  core.sessionState("closed", "terminated: replaced");
+  core.sessionState("closed", "terminated: replaced");
+  inside = false;
+  assert.deepEqual(frees, [], "not freed inside the callback");
+  assert.deepEqual(out.slice(-2), [{ t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "terminated" }]);
+  for (let i = 0; i < 3; i++) await tick();
+  assert.deepEqual(frees, [false], "freed once, after the callback returned");
 });

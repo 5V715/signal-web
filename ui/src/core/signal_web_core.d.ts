@@ -74,7 +74,9 @@ export class Client {
   /**
    * The user saw conversation `convId`: its unread incoming messages are marked read (one
    * vault commit; "messageUpdated"/"conversationUpdated" events follow) and a read sync goes
-   * to our own devices. No read receipts to the senders. Resolves also when nothing was unread.
+   * to our own devices; with the account's read receipt setting on, read receipts to the
+   * senders are queued in the same commit (the vault's retry queue sends them). Resolves also
+   * when nothing was unread.
    */
   markConversationRead(convId: string): Promise<void>;
   /**
