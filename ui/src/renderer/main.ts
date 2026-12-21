@@ -1977,6 +1977,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         return;
       case "messages":
         if (u.convId !== st.current) return;
+        // An update of a message that is not loaded (an older page, or one an import changed)
+        // is dropped: inserted, it would sit out of context and break "Load older".
+        if (u.update === true) {
+          const loaded = u.items.filter((m) => st.msgs.has(m.id));
+          if (loaded.length === 0) return;
+          u = { ...u, items: loaded };
+        }
         for (const m of u.items) st.msgs.set(m.id, m);
         if (st.msgs.size > MAX_MESSAGES) {
           const drop = sortedMsgs().slice(0, st.msgs.size - MAX_MESSAGES);

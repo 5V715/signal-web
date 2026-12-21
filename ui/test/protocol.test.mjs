@@ -65,6 +65,9 @@ test("worker_events_validate", () => {
   assert.deepEqual(parseWorkerEvent({ t: "conversations", items: [conv] }), { t: "conversations", items: [conv] });
   assert.deepEqual(parseWorkerEvent({ t: "messages", convId: "aci:1", items: [msg], append: true }),
     { t: "messages", convId: "aci:1", items: [msg], append: true });
+  // An update of a stored message (never an addition) keeps its flag, and only `true` is one.
+  assert.deepEqual(parseWorkerEvent({ t: "messages", convId: "aci:1", items: [msg], append: true, update: true }),
+    { t: "messages", convId: "aci:1", items: [msg], append: true, update: true });
   const qr = { t: "qr", size: 21, modules: Array.from({ length: 21 }, () => Array(21).fill(false)) };
   assert.deepEqual(parseWorkerEvent(qr), qr);
   assert.deepEqual(parseWorkerEvent({ t: "unlinked" }), { t: "unlinked" });
@@ -85,6 +88,7 @@ test("worker_events_validate", () => {
     { t: "messages", convId: "aci:1", items: [{ ...msg, status: "x" }], append: true },
     { t: "messages", convId: "aci:1", items: [msg] },
     { t: "messages", convId: "aci:1", items: [{ ...msg, convId: "other" }], append: true },
+    ...[false, 1, 0, "true", null, {}, []].map((update) => ({ t: "messages", convId: "aci:1", items: [msg], append: true, update })),
     { t: "qr", size: 21, modules: [[true]] },
     { t: "qr", size: 21, modules: Array.from({ length: 21 }, () => Array(21).fill(1)) },
     { t: "qr", size: 400, modules: [] },

@@ -349,8 +349,13 @@ export type ViewUpdate =
   | { t: "pairState"; state: PairProgress }
   | { t: "pairState"; state: "closed"; reason: CloseReason }
   | { t: "conversations"; items: Conversation[] }
-  /** Upsert by message id into `convId`; `append` = live/new (scroll to end), else older history. */
-  | { t: "messages"; convId: string; items: Message[]; append: boolean }
+  /**
+   * Upsert by message id into `convId`; `append` = live/new (scroll to end), else older history.
+   * `update: true` (only ever `true`): the items changed messages that were already stored
+   * (edit, delete, receipt, keep, import refresh). The renderer applies them only to messages
+   * it has loaded; an addition has no flag.
+   */
+  | { t: "messages"; convId: string; items: Message[]; append: boolean; update?: true }
   | { t: "linkStatus"; status: "waiting" | "error" }
   | { t: "error"; where: ErrorWhere; code: ErrorCode; message: string }
   | { t: "identityChanged"; convId: string }
@@ -1090,7 +1095,11 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const items = list(o, "items", LIMITS.messages, parseMessage);
       if (convId === null || append === null || items === null) return null;
       if (items.some((m) => m.convId !== convId)) return null;
-      return { t, convId, items, append };
+      // Absent, or exactly `true`.
+      const update = own(o, "update");
+      if (update === undefined) return { t, convId, items, append };
+      if (update !== true) return null;
+      return { t, convId, items, append, update };
     }
     case "linkStatus": {
       const status = oneOf(o, "status", ["waiting", "error"] as const);

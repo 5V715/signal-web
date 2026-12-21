@@ -1538,6 +1538,34 @@ test("display_title_treats_blank_characters_as_invisible", () => {
   assert.equal(R.displayTitle("a".repeat(300)), "a".repeat(R.MAX_TITLE_SHOWN) + "…");
 });
 
+test("an_update_for_a_message_that_is_not_loaded_is_not_shown", () => {
+  const r = chatWith([]);
+  const more = () => elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent === "Load older messages");
+  const shown = () => r.document.querySelectorAll(".msg").length;
+  assert.equal(shown(), 1);
+  // An older message the page does not hold (an import changed it): dropped, not inserted at the top.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...msgWith([], "old"), ts: 0, body: "stray" }] });
+  assert.equal(shown(), 1);
+  assert.ok(!r.document.body.textContent.includes("stray"));
+  // "Load older" still pages from the oldest loaded message, not from the dropped one.
+  const n = r.sent.length;
+  click(r.document, more());
+  assert.deepEqual(r.sent.slice(n), [{ t: "loadMore", convId: CONV.id, before: 1 }]);
+  // An update for a loaded id replaces it.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...msgWith([], "m1"), body: "edited text" }] });
+  assert.equal(shown(), 1);
+  assert.ok(r.document.body.textContent.includes("edited text"));
+  // A mixed batch applies the loaded ones only; a receipt status for a loaded message applies.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...msgWith([], "m1"), body: "edited text", outgoing: true, status: "read" }, { ...msgWith([], "gone"), ts: 0, body: "stray2" }] });
+  assert.equal(shown(), 1);
+  assert.ok(!r.document.body.textContent.includes("stray2"));
+  // An addition (and an older history page) still adds.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [{ ...msgWith([], "m2"), ts: 2, body: "second" }] });
+  r.h.apply({ t: "messages", convId: CONV.id, append: false, items: [{ ...msgWith([], "m0"), ts: 0, body: "older page" }] });
+  assert.equal(shown(), 3);
+  assert.ok(r.document.body.textContent.includes("older page"));
+});
+
 test("removed_message_leaves_the_open_view", () => {
   const r = chatWith([]);
   r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [{ ...msgWith([], "m2"), body: "second" }] });

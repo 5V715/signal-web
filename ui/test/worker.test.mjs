@@ -1763,6 +1763,11 @@ test("incoming_is_posted_only_for_a_new_incoming_message", async () => {
   await h({ t: "loadMore", convId: "aci:1", before: 5 });
   // Updates (a keep, an edit, a receipt): no.
   core.emit({ type: "messageUpdated", message: msg() });
+  // An update posts as an update (the renderer shows it only if it has the message), an
+  // addition does not.
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [msg()], append: true, update: true });
+  core.emit({ type: "messageAdded", message: msg({ id: "o.9", outgoing: true, status: "sent" }) });
+  assert.equal("update" in out.at(-1), false);
   // Our own (sent here, or a sync transcript from the phone): no.
   core.emit({ type: "messageAdded", message: msg({ id: "o.1", outgoing: true, status: "sent" }) });
   await h({ t: "sendText", convId: "aci:1", text: "yo" });

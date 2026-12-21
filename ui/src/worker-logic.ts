@@ -489,7 +489,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "messageUpdated": {
         const m = toMessage(e.message);
         if (!m) return;
-        post({ t: "messages", convId: m.convId, items: [m], append: true });
+        if (e.type === "messageUpdated") post({ t: "messages", convId: m.convId, items: [m], append: true, update: true });
+        else post({ t: "messages", convId: m.convId, items: [m], append: true });
         // A newly stored incoming message (the core emits messageAdded only from store_message:
         // live receives, deduped, and our own sends; the history import emits none). The
         // shell's notifier needs nothing else; updates (keep, edit, receipts) never count.
