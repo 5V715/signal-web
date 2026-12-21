@@ -11,9 +11,9 @@
 import {
   HISTORY_DAYS_DEFAULT, MAX_PICTURE_IDS, parseViewUpdate,
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
-  type MediaLoadProgress, type MediaLoadState, type Message, type Notice, type QuoteView, type RangeView, type ReactionsView,
-  type RendererAction, type Screen, type ThemeMode, type ViewUpdate,
-  isSendCaption, isSendRefusal,
+  type MediaLoadProgress, type MediaLoadState, type MemberView, type Message, type Notice, type QuoteView, type RangeView,
+  type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate,
+  isSendCaption, isSendRefusal, validRanges,
 } from "../protocol.js";
 import {
   ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, displayTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
@@ -22,11 +22,15 @@ import {
   sendStateOf, type MediaPick, type MediaTable, type TileView,
   renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView,
   attachIcon, renderDraft, renderAvatar, renderReactorList, reactorTabs, type RichHandlers,
+  renderActionMenu, renderReactionPicker, renderDeleteConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
+  type ActionEntry, type MessageActionsView,
 } from "./render.js";
 import { Pictures } from "./pictures.js";
-import { Drafts, SendQueue, type DraftFile, type Outgoing } from "./compose.js";
+import { Drafts, Mentions, SendQueue, matchMembers, mentionQuery, type DraftFile, type Outgoing } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
-import { DRAFT_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SEND_STATE_TEXT, sendErrorText } from "./texts.js";
+import {
+  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SEND_STATE_TEXT, actionErrorText, sendErrorText,
+} from "./texts.js";
 import { formatSize } from "../bytes.js";
 import { safeText } from "./text.js";
 
@@ -123,6 +127,9 @@ const NEAR_BOTTOM_PX = 80;
 const FLASH_MS = 1500;
 /** How long a quote toast's text stays in the (visually hidden) status region before it is emptied (ms). */
 const TOAST_MS = 4000;
+
+/** Edits and deletes for everyone: within this long of the sent time (Desktop's DAY; facts 6.4, 6.5). */
+const ACTION_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** At most this many notes wait per closed chat (the oldest go first). */
 const MAX_LATER_NOTES = 10;
@@ -308,6 +315,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    */
   function wipeSending(): void {
     forgetPictures();
+    // The reply, edit and mentions of the composer, and the open group's member names, go too.
+    forgetCompose();
+    if (ui.composerText) ui.composerText.value = "";
     queue.clearAll();
     drafts.clearAll();
     // Send outcomes of the session go with it.
@@ -409,6 +419,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     themeToggle?: HTMLButtonElement; notifyToggle?: HTMLButtonElement; notifyNote?: HTMLElement; history?: HTMLElement; withHistory?: HTMLInputElement;
     historyDays?: HTMLSelectElement;
     media?: HTMLElement; mediaEntry?: HTMLButtonElement; headAv?: HTMLElement; toast?: HTMLElement;
+    composeBar?: HTMLElement; mentionBox?: HTMLElement; sendBtn?: HTMLButtonElement; attachBtn?: HTMLButtonElement;
   } = {};
 
   /** The page is shown (not a background tab): only then is a conversation "seen". */
@@ -568,6 +579,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   /** Lock, screen or conversation change: every URL goes, and no focus is restored. */
   function revokeAll(): void {
     closeReactions("drop");
+    closeAction("drop");
     for (const key of [...st.tiles.keys()]) dropTile(key);
     refocusKey = null;
   }
@@ -1376,6 +1388,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     st.ndOpen.clear();
     st.revealed.clear();
     st.flash = null;
+    forgetCompose();
     const c = st.convs.get(id);
     send({ t: "openConversation", id });
     // A group's state (members, title, timer) is refreshed when stale; once per open.
@@ -1480,7 +1493,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     delete ui.draftStrip;
     delete ui.draftStatus;
     delete ui.composerText;
+    delete ui.composeBar;
+    delete ui.mentionBox;
+    delete ui.sendBtn;
+    delete ui.attachBtn;
+    picker = null;
     if (state !== "ok") {
+      // A chat that may not send has no composer: no reply or edit either.
+      replyTo = null;
+      editing = null;
+      mentions.reset("");
       const line = el("div", "composer state muted small", "", doc);
       line.setAttribute("role", "status");
       line.appendChild(el("span", "grow", SEND_STATE_TEXT[state], doc));
@@ -1526,20 +1548,47 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     attach.setAttribute("aria-label", "Attach files");
     attach.appendChild(attachIcon(doc));
     attach.addEventListener("click", () => {
-      if (st.current === convId && sendStateOf(st.convs.get(convId)) === "ok") input.click();
+      if (st.current === convId && sendStateOf(st.convs.get(convId)) === "ok" && editing === null) input.click();
     });
+    // The reply or edit bar, and the member list of a mention being typed.
+    const bar = el("div", "compose-bar", "", doc);
+    bar.hidden = true;
+    const mbox = el("div", "mention-box", "", doc);
+    mbox.hidden = true;
     const submit = (): void => {
       if (sendStateOf(st.convs.get(convId)) !== "ok") return;
+      if (editing !== null) { sendEdit(convId, ta); return; }
       if (drafts.list(convId).length > 0) { sendDrafts(convId, ta); return; }
-      const text = ta.value;
+      const { text, mentions: ms } = mentions.build(ta.value);
       if (!text.trim()) return;
+      const a: SendText = { t: "sendText", convId, text };
+      const quoted = replyTo !== null && st.msgs.get(replyTo)?.deleted !== true ? replyTo : null;
+      if (quoted !== null) a.replyTo = quoted;
+      if (ms.length > 0) a.mentions = ms;
       ta.value = "";
-      send({ t: "sendText", convId, text });
+      mentions.reset("");
+      closePicker();
+      if (replyTo !== null) stopReply();
+      send(a);
     };
     sendBtn.addEventListener("click", submit);
     ta.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+      if (e.isComposing) return;
+      if (pickerKey(e)) return;
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
+      else if (e.key === "Escape" && (editing !== null || replyTo !== null)) {
+        // Desktop: Escape leaves the edit (discard) or drops the reply.
+        e.preventDefault();
+        if (editing !== null) stopEdit();
+        else stopReply();
+      }
     });
+    ta.addEventListener("input", () => {
+      mentions.sync(ta.value);
+      updatePicker();
+    });
+    ta.addEventListener("click", () => updatePicker());
+    ta.addEventListener("blur", () => { if (picker) closePicker(); });
     // R5: a paste with files attaches them and pastes no text; any other paste is the textarea's.
     ta.addEventListener("paste", (e) => {
       const files = pastedFiles(e.clipboardData);
@@ -1547,17 +1596,28 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       e.preventDefault();
       addFiles(convId, files);
     });
-    form.append(strip, status, input, attach, ta, sendBtn);
+    form.append(bar, strip, status, mbox, input, attach, ta, sendBtn);
     ui.draftStrip = strip;
     ui.draftStatus = status;
     ui.composerText = ta;
+    ui.composeBar = bar;
+    ui.mentionBox = mbox;
+    ui.sendBtn = sendBtn;
+    ui.attachBtn = attach;
+    if (c?.kind === "group") ta.setAttribute("aria-autocomplete", "list");
+    // A rebuilt composer (a new title, a send state back to ok) keeps the mode: an edit gets its text again.
+    const m = editing !== null ? st.msgs.get(editing) : undefined;
+    if (m) fillEdit(m, ta);
+    else { editing = null; mentions.reset(""); }
+    refreshBars();
     refreshDrafts();
+    askMembers(convId);
     return form;
   }
 
-  /** Add picked, pasted or dropped files to `convId` as drafts, if it is open and may send. */
+  /** Add picked, pasted or dropped files to `convId` as drafts, if it is open and may send (not while editing). */
   function addFiles(convId: string, files: ArrayLike<File>): void {
-    if (st.current !== convId || sendStateOf(st.convs.get(convId)) !== "ok") return;
+    if (st.current !== convId || sendStateOf(st.convs.get(convId)) !== "ok" || editing !== null) return;
     const items: DraftFile[] = Array.from(files, (f) => ({ name: f.name, size: f.size, read: () => f.arrayBuffer() }));
     if (items.length === 0) return;
     draftStatus(convId, "");
@@ -1581,12 +1641,36 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const text = ta.value;
     const caption = text.trim() ? text : null;
     if (!isSendCaption(caption)) { draftStatus(convId, DRAFT_TEXT.captionTooLong); return; }
-    const out = drafts.take(convId, caption);
+    // The caption's mentions as placeholders; the reply and mentions go with the last file (the caption's).
+    const built = caption === null ? null : mentions.build(text);
+    const out = drafts.take(convId, built === null ? null : built.text);
     if (out.length === 0) return;
+    const last = out[out.length - 1];
+    if (last) {
+      const quoted = replyTo !== null && st.msgs.get(replyTo)?.deleted !== true ? replyTo : null;
+      if (quoted !== null) last.replyTo = quoted;
+      if (built !== null && built.mentions.length > 0 && last.caption !== null) last.mentions = built.mentions;
+    }
+    if (replyTo !== null) stopReply();
+    mentions.reset("");
+    closePicker();
     ta.value = "";
     draftStatus(convId, "");
     refreshDrafts();
     enqueue(convId, out);
+  }
+
+  /** Send the composer's text as the edit of our message `editing` (Desktop: empty edits are not sent). */
+  function sendEdit(convId: string, ta: HTMLTextAreaElement): void {
+    const id = editing;
+    const m = id === null ? undefined : st.msgs.get(id);
+    if (id === null || !m || m.deleted === true) { stopEdit(); return; }
+    const { text, mentions: ms } = mentions.build(ta.value);
+    if (!text.trim()) return;
+    const a: Extract<RendererAction, { t: "edit" }> = { t: "edit", convId, msgId: id, text };
+    if (ms.length > 0) a.mentions = ms;
+    stopEdit();
+    send(a);
   }
 
   function draftStatus(convId: string, text: string): void {
@@ -1998,6 +2082,363 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     msgSection.focus?.();
   }
 
+
+  // ---- message actions: menu, reaction picker, delete confirmation (facts 6.2-6.6) ------
+  // One overlay at a time over the renderer (like the reactor list), memory only, closed on
+  // lock, screen and chat change (revokeAll). What is offered follows Desktop's rules as the
+  // view tells them (the core's canReact / canEdit / canDelete) and the renderer's clock for
+  // the 24 h windows; the core checks everything again.
+
+  /** The open overlay; `deleted`: its message was a tombstone when it opened (a delete meanwhile closes it). */
+  let action: { kind: "menu" | "picker" | "confirm"; msgId: string; node: HTMLElement; deleted: boolean } | null = null;
+
+  /** The open chat's send state, as far as message actions go. */
+  function chatState(): ReturnType<typeof sendStateOf> {
+    return sendStateOf(st.current ? st.convs.get(st.current) : undefined);
+  }
+
+  /** Our current reaction to `m` (the chip that is ours), or null. */
+  function ourReaction(m: Message): string | null {
+    return m.reactions?.chips.find((c) => c.mine)?.emoji ?? null;
+  }
+
+  /**
+   * The menu entries for `m` now, in Desktop's order (MessageContextMenu.dom.tsx): Reply
+   * (canReply: a live message, not our own failed one, while the composer shows), React
+   * (canReact), Edit (canEditMessage: the core's flag and 24 h from the sent time), Delete
+   * (canDeleteForEveryone: the flag and 24 h), Retry Send (a failed edit), Retry Delete for
+   * Everyone (a failed delete within 24 h). A group that may not send offers only what the
+   * core takes there (admins-only: reactions, deletes and retries).
+   */
+  function entriesOf(m: Message): ActionEntry[] {
+    const state = chatState();
+    const composer = state === "ok";
+    const acts = composer || state === "admins-only";
+    if (!acts || m.convId !== st.current) return [];
+    const now = Date.now();
+    const out: ActionEntry[] = [];
+    if (m.deleted === true) {
+      if (m.outgoing && m.deleteFailed === true && Math.abs(now - m.ts) <= ACTION_WINDOW_MS) {
+        out.push({ label: ACTION_TEXT.retryDelete, act: () => doAction(m.id, (convId) => ({ t: "retry", convId, msgId: m.id })) });
+      }
+      return out;
+    }
+    if (composer && !(m.outgoing && m.status === "failed")) out.push({ label: ACTION_TEXT.reply, act: () => startReply(m.id) });
+    if (!m.outgoing || m.canReact === true) out.push({ label: ACTION_TEXT.react, act: () => openPicker(m.id) });
+    if (composer && m.outgoing && m.canEdit === true && now < m.ts + ACTION_WINDOW_MS) {
+      out.push({ label: ACTION_TEXT.edit, act: () => startEdit(m.id) });
+    }
+    if (m.outgoing && m.canDelete === true && Math.abs(now - m.ts) <= ACTION_WINDOW_MS) {
+      out.push({ label: ACTION_TEXT.delete, act: () => openConfirm(m.id) });
+    }
+    if (m.outgoing && m.editFailed === true) {
+      out.push({ label: ACTION_TEXT.retrySend, act: () => doAction(m.id, (convId) => ({ t: "retry", convId, msgId: m.id })) });
+    }
+    return out;
+  }
+
+  /** What message `m` of the open chat shows for its actions (none: no button). */
+  function actionsFor(m: Message): MessageActionsView {
+    const state = chatState();
+    const v: MessageActionsView = {};
+    if (entriesOf(m).length > 0) v.open = () => openMenu(m.id);
+    if (m.outgoing && m.editFailed === true && (state === "ok" || state === "admins-only")) {
+      v.retryEdit = () => doAction(m.id, (convId) => ({ t: "retry", convId, msgId: m.id }));
+    }
+    return v;
+  }
+
+  /** Close the menu (or picker) and post the action for `msgId` of the open chat; focus back on its button. */
+  function doAction(msgId: string, make: (convId: string) => RendererAction): void {
+    const convId = st.current;
+    closeAction("user");
+    if (convId === null || !st.msgs.has(msgId)) return;
+    send(make(convId));
+  }
+
+  /** A new overlay of `kind` for `msgId` holding `box`; Escape and the backdrop close it. */
+  function openOverlay(kind: "menu" | "picker" | "confirm", msgId: string, box: HTMLElement, cls: string): HTMLElement {
+    const overlay = el("div", cls, "", doc);
+    if (kind === "picker") {
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.setAttribute("aria-label", ACTION_TEXT.reactToMessage);
+    } else if (kind === "confirm") {
+      overlay.setAttribute("role", "alertdialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.setAttribute("aria-labelledby", "delete-title");
+      overlay.setAttribute("aria-describedby", "delete-text");
+    }
+    overlay.addEventListener("click", (e) => { if (e.target === overlay) closeAction("user"); });
+    modalKeys(overlay, () => closeAction("user"));
+    overlay.appendChild(box);
+    doc.body.appendChild(overlay);
+    root.inert = true;
+    action = { kind, msgId, node: overlay, deleted: st.msgs.get(msgId)?.deleted === true };
+    return overlay;
+  }
+
+  function busy(): boolean {
+    return action !== null || reactors !== null || viewer !== null || mediaDialog !== null;
+  }
+
+  function openMenu(msgId: string): void {
+    const m = st.msgs.get(msgId);
+    if (!m || busy()) return;
+    const entries = entriesOf(m);
+    if (entries.length === 0) return;
+    const o = openOverlay("menu", msgId, renderActionMenu(entries, doc), "action-menu");
+    o.querySelector<HTMLElement>("[role=menuitem]")?.focus?.();
+  }
+
+  function openPicker(msgId: string): void {
+    closeAction("drop");
+    const m = st.msgs.get(msgId);
+    if (!m || m.deleted === true || busy()) return;
+    const current = ourReaction(m);
+    const box = renderReactionPicker(current, (emoji, remove) => {
+      doAction(msgId, (convId) => ({ t: "react", convId, msgId, emoji, remove }));
+    }, doc);
+    const o = openOverlay("picker", msgId, box, "react-picker");
+    const buttons = [...o.querySelectorAll<HTMLElement>(".react-emoji")];
+    (buttons.find((b) => b.getAttribute("aria-pressed") === "true") ?? buttons[0])?.focus?.();
+  }
+
+  function openConfirm(msgId: string): void {
+    closeAction("drop");
+    if (!st.msgs.has(msgId) || busy()) return;
+    const box = renderDeleteConfirm(() => closeAction("user"), () => {
+      doAction(msgId, (convId) => ({ t: "delete", convId, msgId }));
+    }, doc);
+    const o = openOverlay("confirm", msgId, box, "delete-confirm");
+    o.querySelector<HTMLElement>("button")?.focus?.();
+  }
+
+  /**
+   * Close the open overlay. "user": focus back on its message's "More actions" button (or the
+   * message list once that is gone). "compose": the caller focuses the composer. "gone" (its
+   * message went): to the message list if focus was in it. "drop" (lock, screen or chat
+   * change, or the next overlay opens): no focus moves.
+   */
+  function closeAction(how: "user" | "compose" | "gone" | "drop"): void {
+    const v = action;
+    if (!v) return;
+    const active = doc.activeElement;
+    const had = (doc.hasFocus?.() ?? true) && (!active || active === doc.body || v.node.contains(active));
+    action = null;
+    v.node.remove();
+    if (!viewer && !mediaDialog && !reactors) root.inert = false;
+    if (how === "drop" || how === "compose" || (how === "gone" && !had)) return;
+    const b = how === "user" ? msgEls.get(v.msgId)?.querySelector<HTMLElement>(".msg-actions") : null;
+    if (b) { b.focus?.(); return; }
+    if (!msgSection || !doc.body.contains(msgSection)) return;
+    msgSection.setAttribute("tabindex", "-1");
+    msgSection.focus?.();
+  }
+
+  // ---- reply and edit modes, mentions (facts 6.2-6.4) -------------------------------------
+  // The open chat's composer mode: a reply to a shown message, an edit of our own, or neither;
+  // the open group's members for mentions (asked once per open), the mentions typed so far and
+  // the member list. Memory only: dropped on chat switch, lock, wipe and screen change.
+
+  let replyTo: string | null = null;
+  let editing: string | null = null;
+  let members: MemberView[] | null = null;
+  let membersAsked = false;
+  const mentions = new Mentions();
+  let picker: { items: MemberView[]; active: number; at: number; end: number; query: string } | null = null;
+
+  function forgetCompose(): void {
+    replyTo = null;
+    editing = null;
+    members = null;
+    membersAsked = false;
+    mentions.reset("");
+    picker = null;
+  }
+
+  /** The name a reply bar shows for `m`'s author: "You", the group sender, else the chat's title. */
+  function authorOf(m: Message): string {
+    if (m.outgoing) return ACTION_TEXT.you;
+    if (m.senderName !== undefined) return m.senderName;
+    const c = st.convs.get(m.convId);
+    return c?.kind === "direct" ? displayTitle(c.title) : ACTION_TEXT.unknownMember;
+  }
+
+  /** What the bar shows (the mode and the quote), to redraw it only when that changed. */
+  let barDrawn = "";
+  function barKey(): string {
+    const m = replyTo !== null ? st.msgs.get(replyTo) : undefined;
+    return JSON.stringify([replyTo, editing, m ? replyQuoteOf(m, authorOf(m)) : null]);
+  }
+
+  /** Re-render the composer's reply or edit bar, the send button's name and the Attach button. */
+  function refreshBars(): void {
+    const bar = ui.composeBar;
+    barDrawn = barKey();
+    if (!bar) return;
+    const m = replyTo !== null ? st.msgs.get(replyTo) : undefined;
+    if (replyTo !== null && m) bar.replaceChildren(renderReplyBar(replyQuoteOf(m, authorOf(m)), () => { stopReply(); ui.composerText?.focus?.(); }, doc));
+    else if (editing !== null) bar.replaceChildren(renderEditBar(() => { stopEdit(); ui.composerText?.focus?.(); }, doc));
+    else bar.replaceChildren();
+    bar.hidden = bar.childNodes.length === 0;
+    ui.sendBtn?.setAttribute("aria-label", editing !== null ? ACTION_TEXT.sendEdited : "Send");
+    if (ui.attachBtn) ui.attachBtn.disabled = editing !== null;
+  }
+
+  function startReply(msgId: string): void {
+    closeAction("compose");
+    const m = st.msgs.get(msgId);
+    if (!m || m.deleted === true || !ui.composerText) return;
+    if (editing !== null) stopEdit();
+    replyTo = msgId;
+    refreshBars();
+    ui.composerText.focus?.();
+  }
+
+  function stopReply(): void {
+    replyTo = null;
+    refreshBars();
+  }
+
+  /**
+   * The composer text of our message `m` for an edit: the body with each mention as "@Name";
+   * a mention stays one (with its handle) only when exactly one member of the open group
+   * has that name, else it is plain text (DIFFERS: Desktop keeps the member; the renderer
+   * knows names, never who). Spoilers are not kept (the composer has no styles; DIFFERS).
+   */
+  function fillEdit(m: Message, ta: HTMLTextAreaElement): void {
+    const ms = validRanges(m.body, m.ranges ?? []).filter((r) => r.kind === "mention");
+    let value = "";
+    let pos = 0;
+    const at: { start: number; text: string; name: string }[] = [];
+    for (const r of ms) {
+      if (r.kind !== "mention") continue;
+      value += m.body.slice(pos, r.start);
+      const text = "@" + r.name;
+      at.push({ start: value.length, text, name: r.name });
+      value += text;
+      pos = r.start + r.length;
+    }
+    value += m.body.slice(pos);
+    ta.value = value;
+    mentions.reset(value);
+    for (const x of at) {
+      const same = (members ?? []).filter((p) => p.name === x.name);
+      if (same.length === 1 && same[0]) mentions.keep(value, x.start, x.text, same[0].handle);
+    }
+  }
+
+  function startEdit(msgId: string): void {
+    closeAction("compose");
+    const m = st.msgs.get(msgId);
+    const ta = ui.composerText;
+    if (!m || m.deleted === true || !m.outgoing || !ta) return;
+    replyTo = null;
+    editing = msgId;
+    closePicker();
+    fillEdit(m, ta);
+    refreshBars();
+    ta.focus?.();
+  }
+
+  /** Leave the edit: the composer is empty again (Desktop's discard). */
+  function stopEdit(): void {
+    editing = null;
+    closePicker();
+    if (ui.composerText) ui.composerText.value = "";
+    mentions.reset("");
+    refreshBars();
+  }
+
+  /** The reply or edit target went (removed, deleted, unloaded): its bar goes too. */
+  function checkCompose(): void {
+    const live = (id: string | null): boolean => {
+      const m = id === null ? undefined : st.msgs.get(id);
+      return m !== undefined && m.deleted !== true;
+    };
+    if (replyTo !== null && !live(replyTo)) stopReply();
+    if (editing !== null && !live(editing)) stopEdit();
+    // Its message went, or was deleted for everyone meanwhile: what it offered no longer applies.
+    const target = action ? st.msgs.get(action.msgId) : undefined;
+    if (action && (!target || (target.deleted === true) !== action.deleted)) closeAction("gone");
+  }
+
+  /** Ask for the open group's members once per open (no network: the core reads its store). */
+  function askMembers(convId: string): void {
+    const c = st.convs.get(convId);
+    if (membersAsked || c?.kind !== "group" || convId !== st.current) return;
+    membersAsked = true;
+    send({ t: "members", convId });
+  }
+
+  function closePicker(): void {
+    picker = null;
+    drawPicker();
+  }
+
+  /** Draw the member list (or nothing) and point the composer at its selected option. */
+  function drawPicker(): void {
+    const box = ui.mentionBox;
+    const ta = ui.composerText;
+    if (!box || !ta) return;
+    if (!picker) {
+      box.replaceChildren();
+      box.hidden = true;
+      ta.removeAttribute("aria-controls");
+      ta.removeAttribute("aria-activedescendant");
+      return;
+    }
+    const p = picker;
+    box.replaceChildren(renderMentionList(p.items, p.active, (i) => pickMember(i), doc));
+    box.hidden = false;
+    ta.setAttribute("aria-controls", "mention-list");
+    ta.setAttribute("aria-activedescendant", "mention-opt-" + String(p.active));
+  }
+
+  /** After a change of the text or caret: open, filter or close the member list (groups only). */
+  function updatePicker(): void {
+    const ta = ui.composerText;
+    const c = st.current ? st.convs.get(st.current) : undefined;
+    if (!ta || c?.kind !== "group" || members === null || members.length === 0) { if (picker) closePicker(); return; }
+    const caret = typeof ta.selectionStart === "number" ? ta.selectionStart : ta.value.length;
+    const q = mentionQuery(ta.value.slice(0, caret));
+    const items = q ? matchMembers(members, q.query) : [];
+    if (!q || items.length === 0) { if (picker) closePicker(); return; }
+    const same = picker !== null && picker.query === q.query && picker.at === q.at;
+    picker = { items, active: same && picker ? Math.min(picker.active, items.length - 1) : 0, at: q.at, end: caret, query: q.query };
+    drawPicker();
+  }
+
+  function pickMember(i: number): void {
+    const ta = ui.composerText;
+    const p = picker;
+    const m = p?.items[i];
+    if (!ta || !p || !m) return;
+    const r = mentions.insert(ta.value, p.at, p.end, m);
+    ta.value = r.value;
+    ta.setSelectionRange?.(r.caret, r.caret);
+    closePicker();
+    ta.focus?.();
+  }
+
+  /** The member list's keys in the composer; true when the key was the list's. */
+  function pickerKey(e: KeyboardEvent): boolean {
+    const p = picker;
+    if (!p) return false;
+    const n = p.items.length;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      p.active = (p.active + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+      drawPicker();
+    } else if (e.key === "Enter" || e.key === "Tab") {
+      pickMember(p.active);
+    } else if (e.key === "Escape") {
+      closePicker();
+    } else return false;
+    e.preventDefault();
+    return true;
+  }
+
   function richFor(m: Message): RichHandlers {
     return {
       revealed: st.revealed.get(m.id) ?? new Set(),
@@ -2039,9 +2480,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       // The running send's stored message shows as sending, not "Not sent" (R1).
       // A message deleted for everyone is always a plain tombstone: no sending bubble, no controls.
       let node: HTMLElement;
-      if (m.deleted === true) node = renderMessage(m, openLink, doc, undefined, undefined, undefined, senderName);
+      if (m.deleted === true) node = renderMessage(m, openLink, doc, undefined, undefined, undefined, senderName, undefined, actionsFor(m));
       else if (run !== null && m.id === run.messageId) node = sendingBubble(convId);
-      else node = renderMessage(m, openLink, doc, (a) => tileFor(m, a), notDeliveredFor(convId, m), failedFor(convId, m), senderName, richFor(m));
+      else {
+        node = renderMessage(m, openLink, doc, (a) => tileFor(m, a), notDeliveredFor(convId, m), failedFor(convId, m), senderName,
+          richFor(m), actionsFor(m));
+      }
       msgEls.set(m.id, node);
       if (st.flash === m.id) node.classList.add("flash");
       nodes.push(node);
@@ -2055,6 +2499,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     msgSection.replaceChildren(...nodes);
     if (scrollToEnd) msgSection.scrollTop = msgSection.scrollHeight;
     refreshReactions();
+    checkCompose();
+    // A reply bar shows the quoted message as it is now (an edit changes its excerpt); redrawn
+    // only when it changed, so focus on its Close button stays.
+    if (replyTo !== null && barKey() !== barDrawn) refreshBars();
   }
 
   // ---- static screens ------------------------------------------------------
@@ -2116,6 +2564,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     }
     sendingEl = null;
     forgetPictures();
+    forgetCompose();
     picturesLocked = false;
     rowEls.clear();
     st.screen = screen;
@@ -2219,6 +2668,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // Measured before the re-render: was the view (nearly) at the end?
         const nearEnd = msgSection !== null &&
           msgSection.scrollHeight - msgSection.scrollTop - msgSection.clientHeight <= NEAR_BOTTOM_PX;
+        // Our delete for everyone gave up (the flag appears): said once, as Desktop's toast.
+        let deleteGaveUp = false;
+        for (const m of u.items) {
+          if (m.outgoing && m.deleteFailed === true && st.msgs.has(m.id) && st.msgs.get(m.id)?.deleteFailed !== true) deleteGaveUp = true;
+        }
         for (const m of u.items) {
           // An edit hides its spoilers again (Desktop resets on hasNewEdit): new text or ranges,
           // or the first edit (the flag flips). The view has no edit counter, so a later edit
@@ -2246,6 +2700,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // only when the view was already there, so reading older messages is not interrupted.
         refreshMessages(u.update === true ? nearEnd : u.append);
         flushViewerFocus();
+        if (deleteGaveUp) showToast(ACTION_TOAST.deleteFailed);
         // New incoming messages while the conversation is open and visible.
         if (u.append && u.items.some((m) => !m.outgoing && m.status === "received")) markSeen();
         return;
@@ -2437,6 +2892,22 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       }
       case "retryDone":
         if (u.convId === st.current && st.retrying.delete(u.messageId)) refreshMessages(false);
+        return;
+      case "actionDone":
+        // The local effect (the reaction, the edit, the wipe) comes as "messages".
+        return;
+      case "actionFailed": {
+        // A fixed toast per code, for the open chat only; never a retry state (facts 6.9).
+        if (u.convId !== st.current || st.screen !== "chats") return;
+        const text = actionErrorText(u.action, u.error, st.msgs.get(u.msgId)?.deleted === true);
+        if (text !== null) showToast(text);
+        return;
+      }
+      case "members":
+        // Only the open group's answer; a failed one keeps the list we have.
+        if (u.convId !== st.current || st.screen !== "chats") return;
+        if ("items" in u) members = u.items;
+        updatePicker();
         return;
       case "error":
         // A removal refusal (its own where): the pending ones can be tried again. No other

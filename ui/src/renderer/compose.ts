@@ -14,8 +14,9 @@
 // Every copy it drops, and every queued buffer on clearAll, is zero-filled.
 
 import {
-  MAX_DIMENSION, MAX_FILE_NAME_BYTES, MAX_SEND_ATTACHMENT_BYTES,
-  isSendBuffer, isSendCaption, isSendDimension, isSendFileName, type AttachmentSendError, type RendererAction,
+  LIMITS, MAX_DIMENSION, MAX_FILE_NAME_BYTES, MAX_SEND_ATTACHMENT_BYTES,
+  isSendBuffer, isSendCaption, isSendDimension, isSendFileName, type AttachmentSendError, type MemberView, type MentionOut,
+  type RendererAction,
 } from "../protocol.js";
 import { classify, cleanPhoto, type Codec, type Kind, type Quality } from "./clean.js";
 import { ATTACH_AGAIN_TEXT, DRAFT_TEXT, sendErrorText } from "./texts.js";
@@ -35,6 +36,10 @@ export interface Outgoing {
   caption: string | null;
   label: string;
   size: number;
+  /** A reply: the quoted message of the open chat (never with a retry). */
+  replyTo?: string;
+  /** Mentions of `caption` (only with one; never with a retry). */
+  mentions?: MentionOut[];
 }
 
 /** What the open chat shows for the running send of a conversation. */
@@ -207,7 +212,8 @@ export class SendQueue {
     const k = this.kept.get(key(convId, messageId));
     if (!k) return false;
     this.kept.delete(key(convId, messageId));
-    this.queue.push({ ...k.item, retryOf: messageId });
+    const { replyTo: _r, mentions: _m, ...out } = k.item.out;
+    this.queue.push({ ...k.item, out, retryOf: messageId });
     this.stalled = false;
     this.pump();
     return true;
@@ -321,6 +327,9 @@ export class SendQueue {
         posted = this.post({
           t: "sendAttachment", convId: item.convId, bytes, fileName: o.fileName, width: o.w, height: o.h,
           caption: o.caption, retryOf: item.retryOf,
+          // A retry resends the stored quote and mentions: none go with it.
+          ...(item.retryOf === null && o.replyTo !== undefined ? { replyTo: o.replyTo } : {}),
+          ...(item.retryOf === null && o.mentions !== undefined && o.caption !== null ? { mentions: o.mentions } : {}),
         }, [bytes]);
       } catch {
         posted = false;
@@ -717,5 +726,127 @@ export class Drafts {
     d.bytes = null;
     wipe(e.original);
     e.original = null;
+  }
+}
+
+// ---- mentions in the composer (facts 6.3) -----------------------------------------------
+
+/** The placeholder a mention is sent as (Desktop's quill: one U+FFFC per mention). */
+export const MENTION_PLACEHOLDER = "\uFFFC";
+
+/** Desktop's trigger before the caret (`quill/mentions/completion.dom.tsx` L37). */
+const MENTION_TRIGGER = /(?:^|\W)@([-+\p{L}\p{M}\p{N}]*)$/u;
+
+/** The mention being typed at the end of `before` (the text before the caret): where its "@" is and what follows it. */
+export function mentionQuery(before: string): { at: number; query: string } | null {
+  const m = MENTION_TRIGGER.exec(before);
+  if (!m) return null;
+  const query = m[1] ?? "";
+  return { at: before.length - query.length - 1, query };
+}
+
+/** Lower case without diacritics (Desktop's `removeDiacritics`; Fuse is case-insensitive). */
+function fold(s: string): string {
+  return s.normalize("NFD").replace(/\p{M}/gu, "").toLocaleLowerCase();
+}
+
+/** The word-like segments of `s` (Desktop's member search splits names so, `memberRepository.std.ts` L59-67). */
+function words(s: string): string[] {
+  const Seg = (Intl as { Segmenter?: typeof Intl.Segmenter }).Segmenter;
+  if (Seg) return Array.from(new Seg(undefined, { granularity: "word" }).segment(s), (x) => x).filter((x) => x.isWordLike).map((x) => x.segment);
+  return s.split(/[^\p{L}\p{M}\p{N}]+/u).filter((w) => w !== "");
+}
+
+/**
+ * The members a mention query offers, in the list's order: all for an empty query, else those
+ * with a word of the name starting with the query, case and diacritics ignored (Desktop's Fuse
+ * search with threshold 0 and location 0 on the name's words).
+ */
+export function matchMembers(members: readonly MemberView[], query: string): MemberView[] {
+  if (query === "") return [...members];
+  const q = fold(query);
+  return members.filter((m) => words(fold(m.name)).some((w) => w.startsWith(q)));
+}
+
+interface DraftMention { start: number; end: number; text: string; handle: string }
+
+/**
+ * The mentions of the composer's text (memory only): each picked member's "@Name" and where it
+ * is. `sync` follows every change of the text: one inside a mention turns it into plain text,
+ * one before it moves it. `build` gives the text to send (each mention one U+FFFC) and its
+ * mentions with their UTF-16 offsets. Never more than LIMITS.mentions.
+ */
+export class Mentions {
+  private list: DraftMention[] = [];
+  private value = "";
+
+  get count(): number {
+    return this.list.length;
+  }
+
+  /** Forget everything; the composer now holds `value` (with no mentions). */
+  reset(value = ""): void {
+    this.list = [];
+    this.value = value;
+  }
+
+  /** The text changed to `next` (one edit: the part between the common prefix and suffix). */
+  sync(next: string): void {
+    const old = this.value;
+    if (next === old) return;
+    let p = 0;
+    const max = Math.min(old.length, next.length);
+    while (p < max && old[p] === next[p]) p++;
+    let q = 0;
+    while (q < max - p && old[old.length - 1 - q] === next[next.length - 1 - q]) q++;
+    const oldEnd = old.length - q;
+    const delta = next.length - old.length;
+    this.list = this.list.flatMap((m) => {
+      if (m.end <= p) return [m];
+      if (m.start >= oldEnd) return [{ ...m, start: m.start + delta, end: m.end + delta }];
+      return []; // the change touched it: plain text from now on
+    });
+    this.value = next;
+  }
+
+  /**
+   * Put member `m` in place of `value`'s [at, end) (the "@query" typed), followed by a space.
+   * The new value and where the caret goes; unchanged when LIMITS.mentions are taken.
+   */
+  insert(value: string, at: number, end: number, m: MemberView): { value: string; caret: number } {
+    this.sync(value);
+    if (this.list.length >= LIMITS.mentions) return { value, caret: end };
+    const text = "@" + m.name;
+    const next = value.slice(0, at) + text + " " + value.slice(end);
+    this.sync(next);
+    // sync dropped nothing it should keep: the replaced part held no mention but this one.
+    this.list.push({ start: at, end: at + text.length, text, handle: m.handle });
+    this.list.sort((a, b) => a.start - b.start);
+    return { value: next, caret: at + text.length + 1 };
+  }
+
+  /** Add a mention already in the text (an edited message's): `value` must hold `text` at `start`. */
+  keep(value: string, start: number, text: string, handle: string): void {
+    this.sync(value);
+    if (this.list.length >= LIMITS.mentions || value.slice(start, start + text.length) !== text) return;
+    if (this.list.some((m) => m.start < start + text.length && m.end > start)) return;
+    this.list.push({ start, end: start + text.length, text, handle });
+    this.list.sort((a, b) => a.start - b.start);
+  }
+
+  /** The text to send for `value` and its mentions (a mention whose text changed is dropped). */
+  build(value: string): { text: string; mentions: MentionOut[] } {
+    this.sync(value);
+    let text = "";
+    let pos = 0;
+    const mentions: MentionOut[] = [];
+    for (const m of this.list) {
+      if (value.slice(m.start, m.end) !== m.text) continue;
+      text += value.slice(pos, m.start);
+      mentions.push({ start: text.length, length: 1, member: m.handle });
+      text += MENTION_PLACEHOLDER;
+      pos = m.end;
+    }
+    return { text: text + value.slice(pos), mentions };
   }
 }

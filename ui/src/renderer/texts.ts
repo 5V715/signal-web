@@ -2,7 +2,9 @@
 // Fixed user-visible texts shared by the DOM builders (render.ts) and the pure modules
 // (compose.ts), so the pure ones need no DOM code. Every text here is static English.
 
-import { MAX_SEND_ATTACHMENT_BYTES, type AttachmentSendError, type NotKept, type SendState } from "../protocol.js";
+import {
+  MAX_SEND_ATTACHMENT_BYTES, type ActionError, type ActionKind, type AttachmentSendError, type NotKept, type SendState,
+} from "../protocol.js";
 import { formatSize } from "../bytes.js";
 
 /** What a group chat shows in place of the composer, per sendState (constraint C3). */
@@ -140,3 +142,84 @@ export const REACTION_TEXT = Object.freeze({
   /** icu:close: the reactor list's close button (also the image viewer's). */
   close: "Close",
 });
+
+/**
+ * Message actions, the reply and edit bars, the reaction picker and the delete confirmation:
+ * Desktop's English strings (`_locales/en/messages.json`, Desktop 8.42.0-alpha.1;
+ * docs/protocol/signal-facts.md 6.9). The mention picker has no strings (member names only).
+ */
+export const ACTION_TEXT = Object.freeze({
+  /** icu:messageContextMenuButton: the per-message actions button and its menu. */
+  more: "More actions",
+  /** icu:MessageContextMenu__reply */
+  reply: "Reply",
+  /** icu:MessageContextMenu__react */
+  react: "React",
+  /** icu:edit */
+  edit: "Edit",
+  /** icu:MessageContextMenu__deleteMessage */
+  delete: "Delete",
+  /** icu:retrySend: a failed edit (the menu entry and the bubble's button). */
+  retrySend: "Retry Send",
+  /** icu:retryDeleteForEveryone */
+  retryDelete: "Retry Delete for Everyone",
+  /** icu:reactToMessage: the reaction picker's accessible name (Desktop: its react button's). */
+  reactToMessage: "React to Message",
+  /** icu:Reactions--remove: our current emoji in the picker. */
+  removeReaction: "Remove reaction",
+  /** icu:close: the reply bar's close button. */
+  close: "Close",
+  /** icu:CompositionInput__editing-message: the edit bar's title. */
+  editing: "Edit message",
+  /** icu:CompositionArea__edit-action--discard */
+  discard: "Discard message",
+  /** icu:CompositionArea__edit-action--send: the send button's name while editing. */
+  sendEdited: "Send edited message",
+  /** icu:DeleteMessagesModal--title-2 with one message. */
+  deleteTitle: "Delete selected message?",
+  /** icu:DeleteMessagesModal--description with one message. */
+  deleteText: "Who would you like to delete this message for?",
+  /** icu:DeleteMessagesModal--deleteForEveryone */
+  deleteForEveryone: "Delete for everyone",
+  /** icu:cancel */
+  cancel: "Cancel",
+  /** The failed edit's line on the bubble: the renderer's existing "Not sent" (as failed attachments). */
+  notSent: "Not sent",
+  /** icu:you: the reply bar's author for our own message (facts 4.9, as the core's quotes). */
+  you: "You",
+  /** signal-web's names::UNKNOWN_MEMBER: a group message's author without a name. */
+  unknownMember: "Unknown member",
+});
+
+/** Toasts of failed actions (Desktop's ToastManager texts; facts 6.9). */
+export const ACTION_TOAST = Object.freeze({
+  /** icu:ToastManager__CannotEditMessage_24: an edit the core refuses (Desktop's CannotEditMessage). */
+  cannotEdit: "Edits can only be applied within 24 hours from the time you sent this message.",
+  /** icu:deleteForEveryoneFailed */
+  deleteFailed: "Failed to delete message for everyone. Please retry later.",
+  /** icu:Reactions--error */
+  reactionFailed: "Failed to send reaction. Please try again.",
+  /** icu:Toast--error: anything else ("send failed", a full queue, a bad mention, ...). */
+  error: "An error has occurred",
+});
+
+/** An edit refusal Desktop shows as CannotEditMessage (`sendEditedMessage.preload.ts` L91-99). */
+const CANNOT_EDIT: ReadonlySet<ActionError> = new Set<ActionError>(["too old", "too many edits", "not editable", "not own message", "bad target"]);
+
+/**
+ * The toast for a failed action, or null for none ("locked": the lock screen follows). A
+ * refused group action says why as the composer would; `deleting` says a retry is of a delete.
+ * Every failure, a rate-limited one ("send failed") included, is a toast, never a retry state.
+ */
+export function actionErrorText(action: ActionKind, error: ActionError, deleting: boolean): string | null {
+  if (error === "locked") return null;
+  if (error === "group ended") return SEND_STATE_TEXT.ended;
+  if (error === "not a member") return SEND_STATE_TEXT["not-member"];
+  if (error === "pending") return SEND_STATE_TEXT.pending;
+  switch (action) {
+    case "react": return ACTION_TOAST.reactionFailed;
+    case "delete": return ACTION_TOAST.deleteFailed;
+    case "edit": return CANNOT_EDIT.has(error) ? ACTION_TOAST.cannotEdit : ACTION_TOAST.error;
+    case "retry": return deleting ? ACTION_TOAST.deleteFailed : ACTION_TOAST.error;
+  }
+}

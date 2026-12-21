@@ -4,15 +4,15 @@
 // never derived from content.
 
 import {
-  validRanges,
+  DEFAULT_REACTIONS, LIMITS, validRanges,
   type AttachmentCode, type AttachmentView, type Conversation, type HistoryProgress, type MediaDay, type MediaLoadProgress,
-  type Message, type MessageStatus, type QuoteView, type RangeView, type ReactionsView, type SendState,
+  type MemberView, type Message, type MessageStatus, type QuoteView, type RangeView, type ReactionsView, type SendState,
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { clampTo, linkify, MAX_TEXT_BYTES, safeText } from "./text.js";
 import {
-  ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
+  ACTION_TEXT, ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
   REACTION_TEXT, SPOILER_LABEL,
 } from "./texts.js";
 import type { Draft } from "./compose.js";
@@ -700,6 +700,212 @@ export function renderReactorList(r: ReactionsView, tab: number, h: ReactorListH
   return box;
 }
 
+// ---- message actions (facts 6.2-6.6, 6.9) ---------------------------------------------------
+
+/** What the open chat offers on one message: its menu (absent: no button) and the edit's retry. */
+export interface MessageActionsView {
+  /** Open the menu; `button` is the control that opened it (focus goes back to it). */
+  open?: (button: HTMLElement) => void;
+  /** "Retry Send" of our failed edit (absent: the chat may not send). */
+  retryEdit?: () => void;
+}
+
+/** A menu entry: its fixed label and what it does. */
+export interface ActionEntry { label: string; act(): void }
+
+/** The per-message "More actions" button (icu:messageContextMenuButton), a 44 px target. */
+export function renderActionsButton(onOpen: (button: HTMLElement) => void, doc: Document = document): HTMLButtonElement {
+  const b = el("button", "msg-actions", "\u22EF", doc);
+  b.setAttribute("type", "button");
+  b.setAttribute("aria-label", ACTION_TEXT.more);
+  b.setAttribute("aria-haspopup", "menu");
+  b.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    onOpen(b);
+  });
+  return b;
+}
+
+/** Up/Down (or Left/Right), Home and End move focus among `items` (wrapping); true when handled. */
+function rove(items: readonly HTMLElement[], at: number, k: string, keys: { next: string; prev: string }): boolean {
+  const n = items.length;
+  const to = k === keys.next ? (at + 1) % n : k === keys.prev ? (at - 1 + n) % n : k === "Home" ? 0 : k === "End" ? n - 1 : -1;
+  if (to < 0 || n === 0) return false;
+  items[to]?.focus?.();
+  return true;
+}
+
+/**
+ * The action menu's box (Desktop's MessageContextMenu, in its order): one `menuitem` button
+ * per entry; Up/Down, Home and End move focus (wrapping). The overlay carries Escape.
+ */
+export function renderActionMenu(entries: readonly ActionEntry[], doc: Document = document): HTMLDivElement {
+  const box = el("div", "action-box", "", doc);
+  box.setAttribute("role", "menu");
+  box.setAttribute("aria-label", ACTION_TEXT.more);
+  const items = entries.map((e) => {
+    const b = el("button", "action-item", e.label, doc);
+    b.setAttribute("type", "button");
+    b.setAttribute("role", "menuitem");
+    b.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      e.act();
+    });
+    return b;
+  });
+  items.forEach((b, i) => b.addEventListener("keydown", (ev) => {
+    if (rove(items, i, (ev as KeyboardEvent).key, { next: "ArrowDown", prev: "ArrowUp" })) ev.preventDefault();
+  }));
+  box.append(...items);
+  return box;
+}
+
+/**
+ * The reaction picker's box (Desktop's ReactionPicker, facts 6.6): the six defaults in order,
+ * and our current emoji after them when it is not one of them (Desktop's "More" slot shows it
+ * so it can be removed). Ours is pressed and named "Remove reaction"; the others are named by
+ * their emoji. `pick(emoji, remove)`; Left/Right, Home and End move focus.
+ */
+export function renderReactionPicker(
+  current: string | null, pick: (emoji: string, remove: boolean) => void, doc: Document = document,
+): HTMLDivElement {
+  const box = el("div", "react-box", "", doc);
+  const shown: string[] = [...DEFAULT_REACTIONS];
+  const extra = current !== null && !shown.includes(current);
+  const items = [...shown, ...(extra && current !== null ? [current] : [])].map((emoji, i) => {
+    const ours = emoji === current;
+    const b = el("button", "react-emoji", "", doc);
+    b.setAttribute("type", "button");
+    // A default emoji is our own constant; ours from the view is content: as text only.
+    if (i < shown.length) b.textContent = emoji;
+    else b.appendChild(safeText(emoji, doc));
+    b.setAttribute("aria-pressed", ours ? "true" : "false");
+    if (ours) {
+      b.setAttribute("aria-label", ACTION_TEXT.removeReaction);
+      b.setAttribute("title", ACTION_TEXT.removeReaction);
+    }
+    b.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      pick(emoji, ours);
+    });
+    return b;
+  });
+  items.forEach((b, i) => b.addEventListener("keydown", (ev) => {
+    if (rove(items, i, (ev as KeyboardEvent).key, { next: "ArrowRight", prev: "ArrowLeft" })) ev.preventDefault();
+  }));
+  box.append(...items);
+  return box;
+}
+
+/**
+ * The delete confirmation's box (Desktop's DeleteMessagesModal with one message and no
+ * "Delete for me", which signal-web does not build): title, text, Cancel and "Delete for everyone".
+ */
+export function renderDeleteConfirm(onCancel: () => void, onDelete: () => void, doc: Document = document): HTMLDivElement {
+  const box = el("div", "delete-box", "", doc);
+  const title = el("h2", "delete-title", ACTION_TEXT.deleteTitle, doc);
+  title.id = "delete-title";
+  const text = el("p", "delete-text", ACTION_TEXT.deleteText, doc);
+  text.id = "delete-text";
+  const row = el("div", "delete-actions", "", doc);
+  const cancel = button(ACTION_TEXT.cancel, "secondary", onCancel, doc);
+  const del = button(ACTION_TEXT.deleteForEveryone, "delete-everyone", onDelete, doc);
+  row.append(cancel, del);
+  box.append(title, text, row);
+  return box;
+}
+
+/** The edit's "Not sent" on the bubble, with "Retry Send" while the chat may send (facts 6.4). */
+function renderEditFailed(retry: (() => void) | undefined, doc: Document): HTMLDivElement {
+  const box = el("div", "send-failed edit-failed", "", doc);
+  box.appendChild(el("span", "send-status", ACTION_TEXT.notSent, doc));
+  if (retry) {
+    const b = button(ACTION_TEXT.retrySend, "secondary small", () => retry(), doc);
+    box.appendChild(b);
+  }
+  return box;
+}
+
+/** The type of a quoted attachment as the quote box labels it (the core's summary for a received quote). */
+function quoteKind(contentType: string): NonNullable<QuoteView["attachment"]> {
+  const base = (contentType.split(";")[0] ?? "").trim().toLowerCase();
+  if (base === "image/gif") return "gif";
+  if (base.startsWith("image/")) return "photo";
+  if (base.startsWith("video/")) return "video";
+  if (base.startsWith("audio/")) return "audio";
+  return "file";
+}
+
+/**
+ * The quote a reply to `m` will show, for the reply bar (Desktop's Quote in compose mode):
+ * `author` ("You", the sender's name or the chat's title), the current body (cut to
+ * LIMITS.quoteText, never inside a surrogate pair) with its ranges, else the first
+ * attachment's type. Only what the view already showed; the core builds the real quote.
+ */
+export function replyQuoteOf(m: Message, author: string): QuoteView {
+  let text = m.body;
+  if (text.length > LIMITS.quoteText) {
+    let end = LIMITS.quoteText;
+    const c = text.charCodeAt(end - 1);
+    if (c >= 0xd800 && c <= 0xdbff) end--;
+    text = text.slice(0, end);
+  }
+  const q: QuoteView = { authorName: author, text, state: "normal" };
+  const ranges = validRanges(text, m.ranges ?? []);
+  if (ranges.length > 0) q.ranges = ranges;
+  const a = m.attachments[0];
+  if (a) {
+    q.attachment = quoteKind(a.contentType);
+    if (q.attachment === "file" && a.fileName !== null && a.fileName !== "") q.fileName = a.fileName.slice(0, 256);
+  }
+  return q;
+}
+
+/** The reply bar above the composer: the quote box (no jump) and a close button (icu:close). */
+export function renderReplyBar(q: QuoteView, onClose: () => void, doc: Document = document): HTMLDivElement {
+  const bar = el("div", "reply-bar", "", doc);
+  const quote = el("div", "reply-quote", "", doc);
+  quote.append(...renderQuote(q, undefined, doc));
+  const close = button("\u2715", "reply-close", onClose, doc);
+  close.setAttribute("aria-label", ACTION_TEXT.close);
+  bar.append(quote, close);
+  return bar;
+}
+
+/** The edit bar above the composer: "Edit message" and a discard button. */
+export function renderEditBar(onDiscard: () => void, doc: Document = document): HTMLDivElement {
+  const bar = el("div", "edit-bar", "", doc);
+  const discard = button("\u2715", "edit-discard", onDiscard, doc);
+  discard.setAttribute("aria-label", ACTION_TEXT.discard);
+  bar.append(el("span", "edit-title", ACTION_TEXT.editing, doc), discard);
+  return bar;
+}
+
+/**
+ * The mention picker (Desktop's completion list, facts 6.3): a listbox of the members' names
+ * (text only, no ids: option ids are positions), `active` selected. A press picks (mousedown
+ * keeps the composer's focus).
+ */
+export function renderMentionList(
+  items: readonly MemberView[], active: number, pick: (i: number) => void, doc: Document = document,
+): HTMLUListElement {
+  const list = el("ul", "mention-list", "", doc);
+  list.id = "mention-list";
+  list.setAttribute("role", "listbox");
+  items.forEach((m, i) => {
+    const li = el("li", "mention-option", "", doc);
+    li.id = "mention-opt-" + String(i);
+    li.setAttribute("role", "option");
+    li.setAttribute("aria-selected", i === active ? "true" : "false");
+    li.setAttribute("dir", "auto");
+    li.appendChild(safeText(m.name, doc));
+    li.addEventListener("mousedown", (ev) => ev.preventDefault());
+    li.addEventListener("click", () => pick(i));
+    list.appendChild(li);
+  });
+  return list;
+}
+
 /**
  * One message bubble; the body is isolated with dir="auto". `tile` builds the
  * element for each attachment (shown above the body; no body when it is empty).
@@ -708,9 +914,17 @@ export function renderReactorList(r: ReactionsView, tab: number, h: ReactorListH
 export function renderMessage(
   m: Message, onOpenLink: (url: string) => void, doc: Document = document,
   tile?: (a: AttachmentView) => HTMLElement, notDelivered?: NotDeliveredView, failed?: FailedSendView,
-  senderName?: string, rich?: RichHandlers,
+  senderName?: string, rich?: RichHandlers, actions?: MessageActionsView,
 ): HTMLDivElement {
   const wrap = el("div", m.outgoing ? "msg out" : "msg in", "", doc);
+  // With actions, the bubble and its "More actions" button share a line (the button on the
+  // bubble's inner side); the chips stay under them.
+  const line = actions?.open ? el("div", "msg-line", "", doc) : wrap;
+  if (line !== wrap) wrap.appendChild(line);
+  const place = (bubble: HTMLElement): void => {
+    line.appendChild(bubble);
+    if (actions?.open) line.appendChild(renderActionsButton(actions.open, doc));
+  };
   const deleted = m.deleted === true;
   // A tombstone has no failed-send look or controls: it only says it was deleted.
   const bubble = el("div", m.status === "failed" && !deleted ? "bubble failed" : "bubble", "", doc);
@@ -724,7 +938,7 @@ export function renderMessage(
   if (deleted) {
     bubble.appendChild(el("div", "deleted", DELETED_TEXT, doc));
     bubble.appendChild(el("div", "meta", formatTime(m.ts), doc));
-    wrap.appendChild(bubble);
+    place(bubble);
     return wrap;
   }
   if (m.quote) {
@@ -760,7 +974,8 @@ export function renderMessage(
   bubble.appendChild(meta);
   if (nd && notDelivered) bubble.appendChild(renderNotDelivered(m, notDelivered, doc));
   if (showFailed) bubble.appendChild(renderFailedSend(failed, doc));
-  wrap.appendChild(bubble);
+  if (m.outgoing && m.editFailed === true) bubble.appendChild(renderEditFailed(actions?.retryEdit, doc));
+  place(bubble);
   // Under the bubble; a tombstone returned above and never has reactions.
   if (m.reactions) wrap.appendChild(renderReactions(m.reactions, rich?.openReactions, doc));
   return wrap;

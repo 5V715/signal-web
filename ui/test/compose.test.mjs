@@ -817,3 +817,68 @@ test("reopened_chat_gets_retry_copies_again_for_its_waiting_items", () => {
     ArrayBuffer.prototype.slice = orig;
   }
 });
+
+// ---- mentions in the composer (PR 4, Task 5; facts 6.3) ----------------------------------
+
+const OBJ = "\uFFFC";
+const HA = "0123456789abcdef0123456789abcdef", HB = "fedcba9876543210fedcba9876543210";
+
+test("mention_query_follows_desktops_trigger", () => {
+  assert.deepEqual(C.mentionQuery("hi @"), { at: 3, query: "" });
+  assert.deepEqual(C.mentionQuery("@an"), { at: 0, query: "an" });
+  assert.deepEqual(C.mentionQuery("(@Zoë-Ann"), { at: 1, query: "Zoë-Ann" });
+  assert.equal(C.mentionQuery("mail@an"), null, "not inside a word");
+  assert.equal(C.mentionQuery("@an "), null, "a space ends it");
+  assert.equal(C.mentionQuery("plain"), null);
+});
+
+test("member_search_is_word_prefix_without_case_or_diacritics", () => {
+  const members = [{ handle: HA, name: "Ana Lima" }, { handle: HB, name: "Émile" }];
+  assert.deepEqual(C.matchMembers(members, "").map((m) => m.name), ["Ana Lima", "Émile"], "all, in order");
+  assert.deepEqual(C.matchMembers(members, "li").map((m) => m.name), ["Ana Lima"]);
+  assert.deepEqual(C.matchMembers(members, "EMI").map((m) => m.name), ["Émile"]);
+  assert.deepEqual(C.matchMembers(members, "ma").map((m) => m.name), [], "not inside a word");
+});
+
+test("mentions_build_placeholders_at_utf16_offsets", () => {
+  const m = new C.Mentions();
+  let v = m.insert("😀 @a", 3, 5, { handle: HA, name: "Ana" });
+  assert.deepEqual(v, { value: "😀 @Ana ", caret: 8 });
+  v = m.insert(v.value + "and @", v.value.length + 4, v.value.length + 5, { handle: HB, name: "Bo" });
+  assert.equal(v.value, "😀 @Ana and @Bo ");
+  assert.deepEqual(m.build(v.value + "!"), {
+    text: `😀 ${OBJ} and ${OBJ} !`,
+    mentions: [{ start: 3, length: 1, member: HA }, { start: 9, length: 1, member: HB }],
+  });
+});
+
+test("an_edit_inside_a_mention_drops_it_and_text_around_it_shifts_it", () => {
+  const m = new C.Mentions();
+  const { value } = m.insert("x @", 2, 3, { handle: HA, name: "Ana" });
+  assert.equal(value, "x @Ana ");
+  // Text typed before it moves it.
+  m.sync("yy x @Ana ");
+  assert.deepEqual(m.build("yy x @Ana !").mentions, [{ start: 5, length: 1, member: HA }]);
+  // A character deleted inside it: it is plain text from then on.
+  m.sync("yy x @An !");
+  assert.deepEqual(m.build("yy x @An !"), { text: "yy x @An !", mentions: [] });
+  // Text typed right after it keeps it.
+  const n = new C.Mentions();
+  n.insert("@", 0, 1, { handle: HB, name: "Bo" });
+  n.sync("@Bo, ");
+  assert.deepEqual(n.build("@Bo, ").mentions, [{ start: 0, length: 1, member: HB }]);
+  // Cleared: nothing left.
+  n.sync("");
+  assert.equal(n.count, 0);
+});
+
+test("at_most_250_mentions", () => {
+  const m = new C.Mentions();
+  let v = "";
+  for (let i = 0; i < 251; i++) {
+    const r = m.insert(v + "@", v.length, v.length + 1, { handle: HA, name: "A" });
+    v = r.value;
+  }
+  assert.equal(m.count, 250);
+  assert.equal(m.build(v).mentions.length, 250);
+});

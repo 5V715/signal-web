@@ -2722,11 +2722,55 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:Reactions--remove` | 4745-4748 | `Remove reaction` | title of our current emoji in the picker |
 | `icu:Reactions--more` | 4753-4756 | `More` | the picker's "more" button, if built |
 | `icu:Reactions--error` | 4749-4752 | `Failed to send reaction. Please try again.` | failed reaction |
+| `icu:Toast--error` | 3415-3418 | `An error has occurred` | any other failed action (Task 5: a refused edit that is not `CannotEditMessage`, a full queue, a bad mention, a rate-limited action); Desktop's general error toast (mapping INFERRED, ToastManager not in the checkout) |
 
 The reply bar has no header text: it is the quote box in compose mode (author, text, close),
 using section 4.9's strings (`You`, `Photo`, ...). **The mention picker has no strings** (6.3):
 member names only ("Unknown member" is signal-web's `names::UNKNOWN_MEMBER`). Read receipts have no
 UI string.
+
+**signal-web, Task 5 (renderer, as built).**
+- One "More actions" button per message (Desktop: a hover toolbar with React and Reply plus that
+  button; DIFFERS: only the button, always shown, a 44 px target) opens the menu as a centred
+  dialog (DIFFERS: Desktop anchors a popover). Entries in Desktop's order: Reply, React, Edit,
+  Delete, Retry Send, Retry Delete for Everyone, each only when Desktop offers it: from the
+  core's view flags `canReact`, `canEdit`, `canDelete` (our own live message; every rule of
+  `client::actions` but the clock) and the renderer's clock for the 24 h windows (edit: `now <
+  ts + 24 h`; delete and retry delete: `|now - ts| <= 24 h`). Reply: a live message, not our own
+  `Failed` one, while the composer shows. A group that may not send offers only what the core
+  takes there: admins-only reactions, deletes and retries; nothing when ended, not a member,
+  pending, loading or unavailable. **DIFFERS:** Edit in Note to Self is offered only within 24 h
+  (the renderer cannot tell Note to Self; the core would allow it); an old record without
+  `delivered_some` that failed counts as reaching nobody in the view (fewer actions, never more).
+  No "Delete for me" and no "Copy text" (not built): "Delete" is offered only with delete for
+  everyone, and its confirmation has Cancel and "Delete for everyone" only.
+- The reply bar is the quote box of the shown message (author "You", the group sender, or the
+  chat's title; the current body cut to 2048 code units with its ranges, else the first
+  attachment's type) with `icu:close`; it goes when its message is deleted, removed or unloaded.
+  The edit bar says `icu:CompositionInput__editing-message` with a discard button; the send
+  button is then named `icu:CompositionArea__edit-action--send`; no attachments while editing;
+  Escape discards an edit or drops a reply. Both live in memory only and go on chat switch,
+  lock and screen change (DIFFERS: Desktop keeps a draft's quote per conversation).
+- An edit puts the body in the composer with each mention as "@Name"; a mention stays one only
+  when exactly one member of the open group has that name (the renderer knows names, never who),
+  else it becomes plain text; spoilers and other styles are not kept by an edit (the composer
+  has no styles). Both DIFFERS from Desktop, which keeps the mention and the styles.
+- Mention picker: Desktop's trigger regex; all members for an empty query, else those with a
+  word of the name starting with the query, case and diacritics ignored (Desktop's Fuse search,
+  threshold 0, location 0, on the name's words; ordering: the members' order, Fuse's ties).
+  Up/Down (wrapping), Enter or Tab picks, Escape closes; the name and a space go in. A change
+  inside a picked "@Name" turns it into plain text (Desktop deletes the whole blot). The
+  members are asked once per chat open (the shell allows no more) and a failed answer keeps the
+  list.
+- Failures are fixed toasts in the pane's status region, never a retry state: a reaction
+  `icu:Reactions--error`; a delete (and a retry of one) `icu:deleteForEveryoneFailed`; an edit
+  refused for its rules (`too old`, `too many edits`, `not editable`, `not own message`,
+  `bad target`) `icu:ToastManager__CannotEditMessage_24`; a refused group action the composer's
+  C3 line; `locked` nothing; anything else `icu:Toast--error`. A delete that gave up (the view's
+  `deleteFailed` appears) shows `icu:deleteForEveryoneFailed` once. A failed edit shows the
+  renderer's existing "Not sent" (Desktop's bubble says `icu:sendFailed`, "Send failed"; kept
+  for consistency with failed attachments) with `icu:retrySend`. A reaction the queue gave up
+  on reverts in the view without a toast (no event says so: gap).
 
 ### 6.10 Summary for the implementer
 
