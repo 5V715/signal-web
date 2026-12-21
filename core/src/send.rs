@@ -587,19 +587,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         compose: &compose::Compose,
         now_ms: u64,
     ) -> Result<SendOutcome, CoreError> {
-        if text.is_empty() {
-            return Err(perr("empty message"));
-        }
         if conv_id.starts_with("g:") {
-            if text.len() > MAX_BODY_BYTES {
-                return Err(perr("message body too long"));
-            }
             return self
-                .send_group_message(conv_id, text, vec![], compose, now_ms, None)
+                .send_group_composed(conv_id, text, compose, now_ms)
                 .await
-                .map(SendOutcome::from)
-                .map_err(|f| f.error);
+                .map(SendOutcome::from);
         }
+        check_text(text)?;
         self.send_direct(conv_id, text, vec![], compose, now_ms, None)
             .await
             .map_err(|f| f.error)
@@ -638,7 +632,6 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             expire_timer_version: Some(version).filter(|v| *v > 0),
             ..Default::default()
         };
-        compose.apply(&mut data);
         let mut message = Message {
             id: String::new(),
             conv_id: dest_str.clone(),
@@ -656,8 +649,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
-            quote: compose.quote.clone(),
-            ranges: compose.ranges.clone(),
+            quote: None,
+            ranges: vec![],
             reactions: vec![],
             deleted: false,
         };
@@ -666,6 +659,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if self.receiver.is_wiped() {
             return Err(CoreError::Storage("store wiped (unlinked)".into()).into());
         }
+        // The quote as it may go now (a delete handled meanwhile under
+        // this lock wiped it), read before anything is built or sent.
+        let compose = compose::fresh(self.receiver.store(), &dest_str, compose, retry).await?;
+        compose.apply(&mut data);
+        message.quote = compose.quote;
+        message.ranges = compose.ranges;
 
         // Strictly increasing sent timestamp (also the message id); a
         // resend keeps the replaced message's.
@@ -1418,6 +1417,18 @@ fn sync_padding() -> Vec<u8> {
     let mut padding = vec![0u8; 1 + (SystemRng.next_u32() & 0x1ff) as usize];
     SystemRng.fill_bytes(&mut padding);
     padding
+}
+
+/// The checks of a text send (direct or group): not empty, at most
+/// [`MAX_BODY_BYTES`].
+fn check_text(text: &str) -> Result<(), CoreError> {
+    if text.is_empty() {
+        return Err(perr("empty message"));
+    }
+    if text.len() > MAX_BODY_BYTES {
+        return Err(perr("message body too long"));
+    }
+    Ok(())
 }
 
 fn is_identity_changed(e: &CoreError) -> bool {

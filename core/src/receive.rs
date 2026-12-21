@@ -2939,10 +2939,10 @@ pub(crate) use edit::{
 };
 pub(crate) use quote::MAX_QUOTE_REPLIES;
 pub(crate) use quote::{
-    NS_QUOTEDBY, NS_QUOTEIDX, QuotedBy, Settle, clear_quotes_of, drop_quote_index, import_quote,
-    import_ranges, index_key_of, put_quote_index, quote_key, quoted_by_key_of, quoted_by_keys,
-    read_index as read_quote_index, read_quoted_by, reply_quote, settle_imported_quote, wipe_quote,
-    write_quoted_by,
+    NS_QUOTEDBY, NS_QUOTEIDX, Original, QuotedBy, Settle, clear_quotes_of, copy_from,
+    drop_quote_index, import_quote, import_ranges, index_key_of, lookup_original, put_quote_index,
+    quote_key, quoted_by_key_of, quoted_by_keys, read_index as read_quote_index, read_quoted_by,
+    reply_quote, settle_imported_quote, wipe_quote, write_quoted_by,
 };
 pub(crate) use reaction::{import_reactions, wipe_reactions};
 

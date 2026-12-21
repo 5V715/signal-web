@@ -243,8 +243,8 @@ fn reply_builds_quote_as_desktop() {
     assert_eq!(q.attachments[0].content_type, "application/octet-stream");
     assert_eq!(q.attachments[0].file_name, None);
 
-    // A GIF (a playable video with the GIF flag) is quoted as image/gif
-    // (`getQuoteAttachment`); a plain video stays a video.
+    // A GIF (a playable video with the GIF flag) keeps its raw type, as
+    // Desktop's `copyQuote` does without a thumbnail (signal-facts 6.2).
     let mut gif = msg(&bob, &bob, T0 - 350, "", false);
     let mut a = image("video/mp4", Some("g.mp4"));
     a.flags = 8;
@@ -256,7 +256,7 @@ fn reply_builds_quote_as_desktop() {
         .quote
         .unwrap();
     assert_eq!(q.text, "");
-    assert_eq!(q.attachments[0].content_type, "image/gif");
+    assert_eq!(q.attachments[0].content_type, "video/mp4");
     assert_eq!(q.attachments[0].file_name.as_deref(), Some("g.mp4"));
 
     // Our own sent message: author is us.
@@ -725,4 +725,63 @@ fn mentions_json_is_parsed_strictly() {
     // `Debug` of a mention shows no handle.
     let d = format!("{:?}", mention(3, "secrethandle"));
     assert!(!d.contains("secrethandle"), "{d}");
+}
+
+#[test]
+fn a_bad_conversation_id_is_reported_first() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    for conv in ["not-a-conversation", ""] {
+        let r = pool.run_until(client.send_text(conv, "x", Some("a.1"), &[]));
+        assert!(is_err(&r, "bad conversation id"), "{r:?}");
+        let r = pool.run_until(client.send_text(conv, "x \u{FFFC}", None, &[mention(2, "ab")]));
+        assert!(is_err(&r, "bad conversation id"), "{r:?}");
+    }
+}
+
+#[test]
+fn group_members_are_ordered_by_name_then_server_order() {
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let (sam1, carol, alice, sam2, nameless) = (
+        random_aci(),
+        random_aci(),
+        random_aci(),
+        random_aci(),
+        random_aci(),
+    );
+    let gid = put_group_with(
+        &mut pool,
+        &client,
+        [0x61; 32],
+        phone.aci,
+        &[sam1, carol, alice, sam2, nameless],
+        &[Some("Sam"), Some("carol"), Some("Alice"), Some("Sam"), None],
+    );
+    let list = members(&mut pool, &client, &gid);
+    let names: Vec<&str> = list.iter().map(|(_, n)| n.as_str()).collect();
+    // Case-insensitive by name; equal names keep the server's order.
+    assert_eq!(names, ["Alice", "carol", "Sam", "Sam", "Unknown member"]);
+    let mut who = |h: &str| {
+        let text = "\u{FFFC}";
+        let c = pool_compose(&mut pool, &client, &gid, text, h);
+        match &c[0] {
+            BodyRange::Mention { aci, .. } => aci.clone(),
+            BodyRange::Style { .. } => unreachable!(),
+        }
+    };
+    assert_eq!(who(&list[2].0), sam1.service_id_string());
+    assert_eq!(who(&list[3].0), sam2.service_id_string());
+}
+
+fn pool_compose(
+    pool: &mut LocalPool,
+    client: &C,
+    gid: &str,
+    text: &str,
+    h: &str,
+) -> Vec<BodyRange> {
+    pool.run_until(client.compose_for(gid, text, None, &[mention(0, h)]))
+        .unwrap()
+        .ranges
 }

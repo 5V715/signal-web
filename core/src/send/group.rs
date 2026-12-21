@@ -109,8 +109,8 @@ use zeroize::{Zeroize, Zeroizing};
 use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 
 use super::{
-    MAX_BODY_BYTES, Mismatch, Requester, SendFailure, SendOutcome, Sender, device_id,
-    padded_plaintext, perr, proto_err, store_err, systime, with_note,
+    Mismatch, Requester, SendFailure, SendOutcome, Sender, device_id, padded_plaintext, perr,
+    proto_err, store_err, systime, with_note,
 };
 use crate::CoreError;
 use crate::expiry;
@@ -476,22 +476,24 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         text: &str,
         now_ms: u64,
     ) -> Result<GroupSendOutcome, CoreError> {
-        if text.is_empty() {
-            return Err(perr("empty message"));
-        }
-        if text.len() > MAX_BODY_BYTES {
-            return Err(perr("message body too long"));
-        }
-        self.send_group_message(
-            conv_id,
-            text,
-            vec![],
-            &super::compose::Compose::default(),
-            now_ms,
-            None,
-        )
-        .await
-        .map_err(|f| f.error)
+        self.send_group_composed(conv_id, text, &super::compose::Compose::default(), now_ms)
+            .await
+    }
+
+    /// [`Self::send_group_text`] with a reply's quote and the body's
+    /// ranges: the one entry point of group texts (the text checks live
+    /// here, [`super::check_text`]).
+    pub(crate) async fn send_group_composed(
+        &self,
+        conv_id: &str,
+        text: &str,
+        compose: &super::compose::Compose,
+        now_ms: u64,
+    ) -> Result<GroupSendOutcome, CoreError> {
+        super::check_text(text)?;
+        self.send_group_message(conv_id, text, vec![], compose, now_ms, None)
+            .await
+            .map_err(|f| f.error)
     }
 
     /// [`Self::send_group_text`] of `body` (may be empty) with
@@ -727,6 +729,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 (ts, skdm_ts)
             }
         };
+        // The quote as it may go now (module `compose`, `fresh`): read
+        // under the ACI lock, before anything is built or sent.
+        let compose = super::compose::fresh(self.receiver.store(), conv_id, compose, retry).await?;
         let data = self.group_data(
             text,
             ts,
@@ -734,7 +739,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             &group,
             state.revision,
             &attachments,
-            compose,
+            &compose,
         );
         let mut message = Message {
             id: format!("{}.{ts}", self.our_name()),
@@ -753,8 +758,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
-            quote: compose.quote.clone(),
-            ranges: compose.ranges.clone(),
+            quote: compose.quote,
+            ranges: compose.ranges,
             reactions: vec![],
             deleted: false,
         };
@@ -898,7 +903,15 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // The distribution messages get a fresh timestamp.
         let skdm_ts = now_ms.max(self.last_ts.get() + 1);
         self.last_ts.set(skdm_ts);
-        // Sent as stored: a quote wiped meanwhile goes without its content.
+        // Sent as stored now: read again under the ACI lock (a quote
+        // wiped during the refresh goes without its content).
+        let compose = super::compose::fresh(
+            self.receiver.store(),
+            conv_id,
+            &super::compose::Compose::default(),
+            Some(&stored),
+        )
+        .await?;
         let data = self.group_data(
             &stored.body,
             ts,
@@ -906,7 +919,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             &group,
             state.revision,
             &stored.attachments,
-            &super::compose::Compose::of(&stored),
+            &compose,
         );
 
         let target = GroupTarget {

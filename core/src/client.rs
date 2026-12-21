@@ -602,12 +602,6 @@ pub fn refresh_error_text(e: &CoreError) -> &'static str {
         .unwrap_or("group state: refresh failed")
 }
 
-/// The fixed code of a C3 refusal of [`Client::send_text`] /
-/// [`Client::retry_group_send`] / [`Client::send_attachment`] (decided from
-/// the stored group state, without contacting the server): `not-member`,
-/// `admins-only`, `pending` or `ended`; for an attachment also
-/// `too-large` (over the send cap, or a 413) and `cancelled`. `None` for
-/// any other error (it keeps its own text).
 /// A mention in a text to send: the UTF-16 `start` and `length` of its
 /// placeholder in the text, and the member's opaque handle (from
 /// [`Client::group_members`]).
@@ -754,6 +748,12 @@ async fn mention_ranges<B: KvBackend + Clone>(
     Ok(out)
 }
 
+/// The fixed code of a C3 refusal of [`Client::send_text`] /
+/// [`Client::retry_group_send`] / [`Client::send_attachment`] (decided from
+/// the stored group state, without contacting the server): `not-member`,
+/// `admins-only`, `pending` or `ended`; for an attachment also
+/// `too-large` (over the send cap, or a 413) and `cancelled`. `None` for
+/// any other error (it keeps its own text).
 pub fn send_error_code(e: &CoreError) -> Option<&'static str> {
     // A note appended after "; " (a failed status record) keeps the code.
     let head = |m: &str| m.split("; ").next().unwrap_or_default().to_owned();
@@ -3086,6 +3086,10 @@ where
         reply_to: Option<&str>,
         mentions: &[MentionIn],
     ) -> Result<crate::send::compose::Compose, CoreError> {
+        if reply_to.is_some() || !mentions.is_empty() {
+            // A bad conversation id is reported as such, first.
+            crate::send::attachment::normalized_conv(conv_id)?;
+        }
         let quote = match reply_to {
             None => None,
             Some(id) => Some(reply_target(session, conv_id, id).await?),
@@ -3098,7 +3102,8 @@ where
     /// `[{"handle", "name"}]`: its full members but us, each with an
     /// opaque per-session handle ([`members`]; never an id, not derived
     /// from one) and its display name ([`names::member_name`]: "Unknown
-    /// member" without one), sorted by name. [`ERR_NO_MEMBERS`] for a
+    /// member" without one), sorted by name (lowercased, stable: equal
+    /// names in the server's order). [`ERR_NO_MEMBERS`] for a
     /// direct chat or a group without stored state. Reads only.
     pub async fn group_members(&self, conv_id: &str) -> Result<String, CoreError> {
         let session = self.session()?;
@@ -3125,7 +3130,15 @@ where
                 .flatten();
             named.push((*a, names::member_name(c.as_ref())));
         }
-        named.sort_by_cached_key(|(_, n)| n.to_lowercase());
+        // By name, lowercased; a stable sort, so equal names keep the
+        // server's order (Desktop's `sortConversationTitles` without the
+        // ICU collator, signal-facts 6.3).
+        let mut keyed: Vec<_> = named
+            .into_iter()
+            .map(|(a, n)| (n.to_lowercase(), a, n))
+            .collect();
+        keyed.sort_by(|x, y| x.0.cmp(&y.0));
+        let named: Vec<(Aci, String)> = keyed.into_iter().map(|(_, a, n)| (a, n)).collect();
         let mut handles = session.member_handles.borrow_mut();
         let new = named
             .iter()

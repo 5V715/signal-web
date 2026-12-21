@@ -253,6 +253,9 @@ struct FakeRefresh {
     master_key: [u8; 32],
     calls: Cell<usize>,
     next: RefCell<VecDeque<StoredGroupState>>,
+    /// A message of the group to delete for everyone during the next
+    /// refresh (a delete handled while the send waits for the network).
+    wipe: RefCell<Option<String>>,
 }
 
 #[async_trait(?Send)]
@@ -262,6 +265,10 @@ impl GroupStateRefresh for FakeRefresh {
         let next = self.next.borrow_mut().pop_front();
         if let Some(state) = next {
             put_state(&self.store, self.master_key, state).await;
+        }
+        let wipe = self.wipe.borrow_mut().take();
+        if let Some(id) = wipe {
+            super::wipe_original(&self.store, _conv_id, &id).await;
         }
         Ok(())
     }
@@ -493,6 +500,7 @@ async fn world(n: usize, devices: &[u32]) -> World {
         master_key,
         calls: Cell::new(0),
         next: RefCell::default(),
+        wipe: RefCell::default(),
     });
     let sender = Sender::new(
         rx.clone(),
@@ -2010,6 +2018,7 @@ fn group_send_and_retry_carry_quote_and_ranges() {
         // Member 1 does not get it at first.
         w.gs.keys_denied.borrow_mut().insert(w.sid(1));
         let (author, mentioned) = (w.sid(0), w.sid(1));
+        super::put_sample_original(&w.us.store, &w.conv, &author, &mentioned, T0 - 50).await;
         let compose = Compose {
             quote: Some(super::sample_quote(&author, &mentioned, T0 - 50)),
             ranges: vec![BodyRange::Mention {
@@ -2062,5 +2071,97 @@ fn group_send_and_retry_carry_quote_and_ranges() {
             sent_of(&open(&w.us, &remotes[&own], 1, &w.syncs()[1]).await.1)
         };
         super::assert_wire_compose(&sent.message.unwrap(), &author, &mentioned, T0 - 50);
+    });
+}
+
+#[test]
+fn group_send_and_retry_drop_a_quote_deleted_meanwhile() {
+    use crate::model::QuoteKind;
+    use crate::send::compose::Compose;
+    block_on(async {
+        let w = world(2, &[1]).await;
+        let author = w.sid(0);
+        let own = w.us.aci_str();
+        // A send whose original is deleted during the group refresh.
+        let orig = super::original(&w.conv, &author, T0 - 100);
+        super::put_original(&w.us.store, &orig).await;
+        let compose = Compose {
+            quote: crate::receive::reply_quote(&orig),
+            ranges: vec![],
+        };
+        *w.refresh.wipe.borrow_mut() = Some(orig.id.clone());
+        w.sender
+            .send_text_composed(&w.conv, "late", &compose, T0)
+            .await
+            .unwrap();
+        let wr = &w;
+        let theirs = |i: usize| async move {
+            let store = wr.us.server.remotes.borrow()[&wr.sid(i)]
+                .dev(1)
+                .store
+                .clone();
+            crate::receive::list_messages(&store, &wr.conv)
+                .await
+                .unwrap()
+        };
+        w.read(0, 1).await;
+        let got = theirs(0).await;
+        let q = got[0].quote.clone().unwrap();
+        assert!(q.text.is_empty() && q.attachments.is_empty() && q.ranges.is_empty());
+        let sent = {
+            let remotes = w.us.server.remotes.borrow();
+            sent_of(&open(&w.us, &remotes[&own], 1, &w.syncs()[0]).await.1)
+        };
+        super::assert_quote_wiped(&sent.message.unwrap(), &author, T0 - 100);
+
+        // A retry whose original is deleted during its refresh.
+        let w = world(2, &[1]).await;
+        let author = w.sid(0);
+        let own = w.us.aci_str();
+        let wr = &w;
+        let theirs = |i: usize| async move {
+            let store = wr.us.server.remotes.borrow()[&wr.sid(i)]
+                .dev(1)
+                .store
+                .clone();
+            crate::receive::list_messages(&store, &wr.conv)
+                .await
+                .unwrap()
+        };
+        let orig = super::original(&w.conv, &author, T0 - 50);
+        super::put_original(&w.us.store, &orig).await;
+        let compose = Compose {
+            quote: crate::receive::reply_quote(&orig),
+            ranges: vec![],
+        };
+        w.gs.keys_denied.borrow_mut().insert(w.sid(1));
+        let out = w
+            .sender
+            .send_text_composed(&w.conv, "first try", &compose, T0 + 10)
+            .await
+            .unwrap();
+        assert_eq!(out.message.not_delivered.len(), 1);
+        w.gs.keys_denied.borrow_mut().clear();
+        *w.refresh.wipe.borrow_mut() = Some(orig.id.clone());
+        w.retry(&out.message.id, T0 + 60_000).await.unwrap();
+        w.read(1, 1).await;
+        let got = theirs(1).await;
+        let r = got.iter().find(|m| m.body == "first try").unwrap();
+        let q = r.quote.clone().unwrap();
+        assert!(q.text.is_empty() && q.attachments.is_empty() && q.ranges.is_empty());
+        let syncs = w.syncs();
+        let sent = {
+            let remotes = w.us.server.remotes.borrow();
+            sent_of(
+                &open(&w.us, &remotes[&own], 1, syncs.last().unwrap())
+                    .await
+                    .1,
+            )
+        };
+        super::assert_quote_wiped(&sent.message.unwrap(), &author, T0 - 50);
+        assert_eq!(
+            w.stored(&out.message.id).await.quote.unwrap().kind,
+            QuoteKind::Removed
+        );
     });
 }

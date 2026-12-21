@@ -92,3 +92,35 @@ impl MemberHandles {
         self.by_member.clear();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflow_drops_every_handle() {
+        let mut h = MemberHandles::default();
+        let first = Aci::from_uuid_bytes([1; 16]);
+        let kept = h.handle_for("g:aa", first);
+        for i in 1..MAX_MEMBER_HANDLES {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            b[15] = 0xee;
+            h.handle_for("g:bb", Aci::from_uuid_bytes(b));
+        }
+        assert_eq!(h.by_handle.len(), MAX_MEMBER_HANDLES);
+        // Room for what fits: nothing is dropped.
+        h.reserve(0);
+        assert_eq!(h.resolve("g:aa", &kept), Some(first));
+        // One more would not fit: all go, the old ones are stale.
+        h.reserve(1);
+        assert_eq!(h.by_handle.len(), 0);
+        assert_eq!(h.resolve("g:aa", &kept), None);
+        let again = h.handle_for("g:aa", first);
+        assert_ne!(again, kept);
+        assert_eq!(h.resolve("g:aa", &again), Some(first));
+        // A handle names only its own conversation.
+        assert_eq!(h.resolve("g:bb", &again), None);
+        assert!(!format!("{h:?}").contains(&again));
+    }
+}

@@ -11,14 +11,18 @@
 //! attachment summary (content type and file name, never a thumbnail),
 //! bodyRanges, type NORMAL }` and `bodyRanges` (mentions as
 //! `mentionAciBinary`, styles as `style`), with `requiredProtocolVersion`
-//! `MENTIONS` (6) when the body or the quote has ranges
+//! `MENTIONS` (6) when the body or the quote has ranges, else 0 (always
+//! set, as Desktop)
 //! (`SendMessage.preload.ts` L530-559, L578-583, L3085-3106). A quote whose
 //! content was wiped ([`QuoteKind::Removed`]) goes with its author and id
 //! only. Building the quote of a reply is the client's (it reads the
 //! stored original); this module only maps.
 
+use crate::CoreError;
 use crate::model::{BodyRange, Message, Quote, QuoteKind, Style};
 use crate::provision::proto as sp;
+use crate::receive::{Original, copy_from, lookup_original, wipe_quote};
+use crate::store::{EncryptedStore, KvBackend};
 use libsignal_core::Aci;
 
 /// `DataMessage.ProtocolVersion.MENTIONS` (`SignalService.proto` L384).
@@ -46,10 +50,55 @@ impl Compose {
         dm.body_ranges = wire_ranges(&self.ranges);
         dm.quote = self.quote.as_ref().map(wire_quote);
         let quote_ranges = dm.quote.as_ref().is_some_and(|q| !q.body_ranges.is_empty());
-        if !dm.body_ranges.is_empty() || quote_ranges {
-            dm.required_protocol_version = Some(PROTOCOL_MENTIONS);
+        // Desktop always sets it, 0 unless a feature needs more
+        // (`SendMessage.preload.ts` L390, L553-558, L578-583, L733).
+        dm.required_protocol_version = Some(if !dm.body_ranges.is_empty() || quote_ranges {
+            PROTOCOL_MENTIONS
+        } else {
+            0
+        });
+    }
+}
+
+/// `compose` as it may be sent now, read again from `store` by a send
+/// that holds the ACI lock, right before the `DataMessage` is built (a
+/// delete for everyone handled since the quote was built must not let the
+/// deleted content go out). A resend of the stored message `retry` sends
+/// what that record holds now (its quote settled and, if its original was
+/// deleted meanwhile, wiped); a record that is gone sends its quote wiped.
+/// A new reply looks its original up again in `conv` ([`lookup_original`]):
+/// found, its content is copied afresh; deleted, gone or unmatched, the
+/// quote is wiped ([`wipe_quote`]). Reads only.
+pub(crate) async fn fresh<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv: &str,
+    compose: &Compose,
+    retry: Option<&Message>,
+) -> Result<Compose, CoreError> {
+    if let Some(r) = retry {
+        return Ok(
+            match crate::receive::get_message(store, conv, &r.id).await? {
+                Some(m) => Compose::of(&m),
+                None => {
+                    let mut c = Compose::of(r);
+                    if let Some(q) = c.quote.as_mut() {
+                        wipe_quote(q);
+                    }
+                    c
+                }
+            },
+        );
+    }
+    let mut c = compose.clone();
+    if let Some(q) = c.quote.as_mut()
+        && q.kind != QuoteKind::Removed
+    {
+        match lookup_original(store, "", q, conv).await? {
+            Original::Found(orig) => copy_from(q, &orig),
+            _ => wipe_quote(q),
         }
     }
+    Ok(c)
 }
 
 /// The 16 raw UUID bytes of an ACI service id string; `None` if it is not
