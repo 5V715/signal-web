@@ -732,6 +732,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
 

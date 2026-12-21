@@ -665,8 +665,45 @@ pub(crate) async fn with_member_names<B: KvBackend + Clone>(
             Some(q) => quote_view(store, m, q, names).await,
             None => None,
         };
+        v.reactions = reactions_view(store, &m.reactions, names).await;
     }
     v
+}
+
+/// The reactions of a message as chips and a reactor list
+/// ([`crate::model::ReactionsView`]): "You" for our own ACI (compared
+/// canonically), a display name for any other reactor ([`names::member_name`]),
+/// "Unknown member" for one without a name or whose id does not parse (no
+/// lookup then). Display only, never an id.
+async fn reactions_view<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    reactions: &[crate::model::Reaction],
+    names: &mut MemberNames,
+) -> Option<crate::model::ReactionsView> {
+    // Reactor (as stored) -> (is us, display name); one lookup per reactor.
+    let mut who: HashMap<&str, (bool, String)> = HashMap::with_capacity(reactions.len());
+    for r in reactions {
+        let entry = match Aci::parse_from_service_id_string(&r.reactor) {
+            Some(a) => {
+                let id = a.service_id_string();
+                if names.own.as_deref() == Some(id.as_str()) {
+                    (true, names::YOU.to_owned())
+                } else {
+                    (false, names.name(store, &id).await)
+                }
+            }
+            None => (false, names::UNKNOWN_MEMBER.to_owned()),
+        };
+        who.insert(r.reactor.as_str(), entry);
+    }
+    crate::model::ReactionsView::build(
+        reactions,
+        |reactor| who.get(reactor).is_some_and(|(me, _)| *me),
+        |reactor| {
+            who.get(reactor)
+                .map_or_else(|| names::UNKNOWN_MEMBER.to_owned(), |(_, n)| n.clone())
+        },
+    )
 }
 
 /// The display name of the author of a quote, ACI string `aci`: "You" when
@@ -2151,6 +2188,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             index_ts: vec![],
             quote: quote::parse_quote(&dm),
             ranges: quote::body_ranges(&dm),
+            reactions: vec![],
             deleted: false,
         };
         let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
@@ -2327,6 +2365,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             index_ts: vec![],
             quote: quote::parse_quote(dm),
             ranges: quote::body_ranges(dm),
+            reactions: vec![],
             deleted: false,
         };
         let version = dm.expire_timer_version.unwrap_or(0);

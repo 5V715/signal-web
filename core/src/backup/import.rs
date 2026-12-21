@@ -961,6 +961,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             deleted,
             quote,
             ranges,
+            reactions: vec![],
         };
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);

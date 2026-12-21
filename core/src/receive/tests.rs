@@ -351,6 +351,7 @@ fn text_message_creates_conversation_and_message() {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
         assert_eq!(m[0], MessageView::from(&expected));
@@ -485,6 +486,7 @@ fn sync_sent_is_stored_outgoing() {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1147,10 +1149,10 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(raw[0], 6, "V6 tag");
-        let crate::model::MessageRecord::V6(m) = crate::model::MessageRecord::decode(&raw).unwrap()
+        assert_eq!(raw[0], 7, "V7 tag");
+        let crate::model::MessageRecord::V7(m) = crate::model::MessageRecord::decode(&raw).unwrap()
         else {
-            panic!("rewritten as V6");
+            panic!("rewritten as V7");
         };
         assert!(m.not_delivered.is_empty());
         assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
@@ -1217,6 +1219,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 index_ts: vec![],
                 quote: None,
                 ranges: vec![],
+                reactions: vec![],
                 deleted: false,
             };
             put_message(&us.store, &m).await.unwrap();
@@ -1373,6 +1376,7 @@ fn attachment_only_message_is_stored() {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1612,6 +1616,7 @@ fn sent_sync_keeps_attachments() {
             index_ts: vec![],
             quote: None,
             ranges: vec![],
+            reactions: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -4044,6 +4049,7 @@ fn sender_test_message(conv: &str, sender: &str, ts: u64, outgoing: bool) -> Mes
         index_ts: vec![],
         quote: None,
         ranges: vec![],
+        reactions: vec![],
         deleted: false,
     }
 }
@@ -4320,6 +4326,89 @@ fn a_mention_of_us_without_our_own_contact_record_is_you() {
         // Without an account nobody is "You".
         let v = named_view(&store, &m, &mut MemberNames::default()).await;
         assert_eq!(v.ranges[0].name.as_deref(), Some("Unknown member"));
+    });
+}
+
+fn a_reaction(reactor: &str, emoji: &str, sent_ts: u64, order: u64) -> crate::model::Reaction {
+    crate::model::Reaction {
+        reactor: reactor.into(),
+        emoji: emoji.into(),
+        sent_ts,
+        order,
+    }
+}
+
+#[test]
+fn view_names_reactors_never_ids_and_marks_mine() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let sender = random_aci().service_id_string();
+        let own = random_aci().service_id_string();
+        let ann = random_aci().service_id_string();
+        let nameless = random_aci().service_id_string();
+        put_contact(&store, &ann, &named_contact("Ann"))
+            .await
+            .unwrap();
+        // Our own contact record, if any, does not rename us: "You".
+        put_contact(&store, &own, &named_contact("Silas"))
+            .await
+            .unwrap();
+        let mut m = sender_test_message("g:00", &sender, 10, false);
+        m.reactions = vec![
+            a_reaction(&ann, "\u{1F44D}", 100, 1),
+            // Our id in capitals is still us (canonical comparison).
+            a_reaction(&own.to_uppercase(), "\u{1F44D}\u{1F3FD}", 300, 2),
+            a_reaction(&nameless, "\u{2764}\u{FE0F}", 200, 3),
+            a_reaction("not-an-aci", "\u{1F602}", 50, 4),
+        ];
+        let mut names = MemberNames::for_account(Some(&own));
+        let v = named_view(&store, &m, &mut names).await;
+        let r = v.reactions.as_ref().unwrap();
+        // One chip for both thumbs (skin tones merged), ours shown and
+        // marked; then the heart, then the laugh.
+        let chips: Vec<(&str, u32, bool)> = r
+            .chips
+            .iter()
+            .map(|c| (c.emoji.as_str(), c.count, c.mine))
+            .collect();
+        assert_eq!(
+            chips,
+            vec![
+                ("\u{1F44D}\u{1F3FD}", 2, true),
+                ("\u{2764}\u{FE0F}", 1, false),
+                ("\u{1F602}", 1, false)
+            ]
+        );
+        let by: Vec<(&str, &str)> =
+            r.by.iter()
+                .map(|b| (b.name.as_str(), b.emoji.as_str()))
+                .collect();
+        assert_eq!(
+            by,
+            vec![
+                ("You", "\u{1F44D}\u{1F3FD}"),
+                ("Unknown member", "\u{2764}\u{FE0F}"),
+                ("Ann", "\u{1F44D}"),
+                ("Unknown member", "\u{1F602}"),
+            ]
+        );
+        // No id anywhere in what the UI gets.
+        let json = serde_json::to_string(&v).unwrap();
+        for id in [&ann, &own, &own.to_uppercase(), &nameless] {
+            assert!(!json.contains(id.as_str()), "an id in the view");
+        }
+        assert!(!json.contains("not-an-aci"));
+        // Without an account nobody is "You": we are named by our record.
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        let by = &v.reactions.as_ref().unwrap().by;
+        assert_eq!(by[0].name, "Silas");
+        assert!(v.reactions.as_ref().unwrap().chips.iter().all(|c| !c.mine));
+        // A tombstone shows none.
+        let mut t = m.clone();
+        t.reactions.clear();
+        t.deleted = true;
+        t.body.clear();
+        assert!(named_view(&store, &t, &mut names).await.reactions.is_none());
     });
 }
 
@@ -7451,6 +7540,26 @@ fn delete_wipes_quote_and_ranges() {
             quote_index(&us, &a.aci(), T0).await.is_empty(),
             "the index entry goes with the quote"
         );
+    });
+}
+
+#[test]
+fn delete_wipes_reactions_in_the_same_write() {
+    // Facts 5.5: a tombstone has no reactions (the V7 record refuses one).
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let mut m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        m.reactions = vec![a_reaction(&a.aci(), "\u{1F44D}", T0 + 5, 1)];
+        put_message(&us.store, &m).await.unwrap();
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.reactions.len(), 1);
+        let t2 = T0 + 200;
+        deliver(&rx, &us, &a, &delete_of(T0, t2), t2).await;
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(m.deleted && m.reactions.is_empty());
     });
 }
 

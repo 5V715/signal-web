@@ -56,6 +56,7 @@ fn message(conv: &str, ts: u64, attachments: Vec<AttachmentRef>) -> Message {
         index_ts: vec![],
         quote: None,
         ranges: vec![],
+        reactions: vec![],
         deleted: false,
     }
 }

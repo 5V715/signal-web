@@ -173,7 +173,7 @@ pub(crate) async fn locate_target<B: KvBackend + Clone>(
 
 /// Turn `msg` into a tombstone (buffered): the `editidx` entries, kept
 /// media (index entry, chunks, keep-queue entry) and media index entries
-/// go; body (zeroized), quote (its text zeroized), body ranges,
+/// go; body (zeroized), quote (its text zeroized), body ranges, reactions,
 /// attachments, revisions, `edited_at` and `not_kept` are cleared; `deleted`
 /// is set and the record written. The record's other fields, its `msgidx`
 /// entry and the expiry entry stay. Deleted kept chunk
@@ -207,6 +207,7 @@ pub(crate) async fn wipe_to_tombstone<B: KvBackend + Clone>(
     }
     msg.quote = None;
     msg.ranges.clear();
+    msg.reactions.clear();
     msg.attachments.clear();
     msg.edited_at = None;
     msg.index_ts.clear();
