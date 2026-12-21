@@ -1815,7 +1815,9 @@ for this section.
   skin-tone variant, `e` itself for a parent, and an assertion failure for anything else.
 - **CONFIRMED, how the table is made** (`scripts/generateEmojiData.mts`; the source
   `data/emoji-datasource.json` is the file the comment at L4-5 pins: greyson-signal/emoji-data commit
-  `457ad4f7a09699ec940b149c8f4e76382bb0aadf`, `emoji.json`):
+  `457ad4f7a09699ec940b149c8f4e76382bb0aadf`, `emoji.json`; SHA-256 of the file
+  `0f4bf05a9ef24d24c5a9d1b67cc39993c20a024c2e20f20fb49463e465747be3`, asserted by `core/tools/gen_emoji.py`
+  before it reads anything and recorded in the header of `core/src/emoji.rs`):
   every entry is read in `sort_order` (L142-144); `encodeUnified(unified)` is the entry's
   **fully qualified** code point sequence (L127-132, L178; `non_qualified` is never used); the
   category `Component` is dropped (L55, L165-168); an entry without `has_img_apple` is dropped
@@ -1859,14 +1861,14 @@ for this section.
   **signal-web DIFFERS (deliberate, stricter: as for deletes, 3.4):** the reaction must arrive in the
   target's own conversation: a live reaction in the group named by its `groupV2`, or, with none, in the
   sender's direct conversation; a sent transcript in its destination conversation. A reaction that names
-  a message of another conversation is ignored, nothing written. (Desktop's group reactions carry
+  a message of another conversation is ignored, nothing but the envelope dedupe entry written. (Desktop's group reactions carry
   `groupV2`: INFERRED, the same builder serves every data message, `textsecure/SendMessage.preload.ts`
   L664-681.)
 - **CONFIRMED** (L209-213, `messageModifiers/helpers/isValidSenderAciForConversation.dom.ts`
   L8-19). **Who may react in a group:** the reactor's ACI is ours, or the conversation `hasMember`
   it. `hasMember` is not in the checkout: UNVERIFIED whether a pending (invited) member counts; **INFERRED
   and adopted by signal-web: full members only** (our stored group state's members; not pending, not
-  banned). A reaction from a non-member is ignored, nothing written (and, DIFFERS from Desktop which
+  banned). A reaction from a non-member is ignored, nothing but the envelope dedupe entry written (and, DIFFERS from Desktop which
   leaves it in its cache, 5.7, not held either), **except** when our stored group state cannot settle it
   (signal-web, controller ruling): the group has **no stored state**, or the reaction's `groupV2.revision` is
   **above the stored state's revision**, and the reactor is not a member. The reaction is then **held**
@@ -1912,7 +1914,7 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   message's `DataMessage.timestamp` (5.1) and is stored with it.
 - **Someone else's reaction** (`FromSomeoneElse`, L479-545):
   - **Add** (L510-531): every earlier reaction of that reactor is removed and the new one is
-    pushed at the **end** of the list (L527-531), **whatever its timestamp**: the **last arrival
+    pushed at the **end** of the list (L530), **whatever its timestamp**: the **last arrival
     wins**, and an older timestamp arriving later replaces a newer one.
   - **Removal** (L492-509): every reaction of that reactor is removed (L505-508), **unconditionally**,
     **whatever its emoji** and timestamp. A removal when nothing is stored is a no-op (the filter
@@ -1972,6 +1974,12 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   - **Author, INFERRED.** `authorId` is a recipient id resolved as a quote's author is (4.12): us, or a
     contact with an ACI. Any other (a group, a contact without ACI, release notes, an unknown id)
     **drops that reaction**; the message and its other reactions stay.
+  - **Reactor membership, INFERRED (the import applies the live rules, 5.3).** In a **direct** chat only
+    us or the chat's peer may have reacted (live refuses any other reactor there): a third contact's
+    reaction is dropped. In a **group** the import keeps every resolved reactor: live checks the stored
+    group state, which the import does not read (the state is usually not fetched yet, and the importer
+    reads before it writes), so a group's membership is not applied (not feasible; a former member's
+    archive reaction may stay).
   - **Emoji, INFERRED.** Exactly Desktop's table (`emoji::is_emoji`, 5.2), as live. An invalid or empty
     emoji **drops that reaction** (before the next rule: an invalid later reaction of a reactor does not
     displace an earlier valid one, as an ignored live reaction leaves the stored one). The record bound
@@ -2032,7 +2040,11 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   that refresh (nothing is stored, the held list is not restored); nothing is held for a wiped receiver. A
   reaction's envelope is deduplicated like a data message (`sender.device.timestamp`), so a replayed older
   reaction cannot replace a newer one; the group is noted for a refresh only when the reaction is held for
-  its state, never for a dropped one.
+  its state, never for a dropped one (which leaves nothing but the envelope dedupe entry). A reaction held
+  for its target that finds the target stored while the group's state is missing or older than its revision
+  is noted for a refresh then (the group's record exists, as the target is stored; no key material is
+  needed). A delete for everyone of the target (live, or the import's tombstone over a stored copy) drops
+  the held reactions that name it (wiped), as it drops the held edits.
   The source is explicit: a sent transcript is our own reaction (sync rules, 5.4); a live reaction, even one
   whose sender is our own ACI, follows the rules for others. The reaction message's timestamp must equal the
   envelope's (live) or the transcript's `Sent.timestamp` (sync), as `processDataMessage` L671-682 requires.

@@ -100,7 +100,8 @@ impl HeldReaction {
 enum Outcome {
     /// No stored message carries the target timestamp.
     Missing,
-    /// Refused or nothing to change; nothing was written.
+    /// Refused or nothing to change; nothing but the envelope dedupe entry
+    /// was written.
     Dropped,
     /// The target is stored, but the group's state does not settle yet
     /// whether the reactor is a member.
@@ -287,7 +288,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
             Outcome::NeedsGroup => {
                 // Only now: an unknown group, or a newer revision, is
-                // noted for a refresh. A dropped reaction writes nothing.
+                // noted for a refresh. A dropped reaction writes nothing but the
+                // envelope dedupe entry.
                 self.note_group_of(dm).await?;
                 self.hold_reaction(HeldReaction {
                     awaiting_group: true,
@@ -388,7 +390,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 let mut w = winner;
                 wipe(&mut w);
                 // The list was changed (the reactor's old one went) only
-                // in memory; nothing is written.
+                // in memory; nothing but the envelope dedupe entry is written.
                 return Ok(Outcome::Dropped);
             }
             list.push(winner);

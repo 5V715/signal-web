@@ -23,7 +23,7 @@
 
 ## Review Focus
 
-1. **A reaction from someone not in the group, or to a message in another conversation:** ignored, nothing written.
+1. **A reaction from someone not in the group, or to a message in another conversation:** ignored, nothing but the envelope dedupe entry written.
 2. **The same person reacting twice, then removing:** one chip changes, then disappears; counts stay right; as Desktop, someone else's reaction replaces the stored one in arrival order (an older timestamp arriving later still replaces); an older reaction (lower ts) arriving late does not override a newer one **only for our own reactions from a sync transcript** (Desktop's `FromSync` rule, facts 5.4).
 3. **A reaction to a message deleted for everyone, or a delete after reactions:** as Desktop (ignored / wiped), never stored on a tombstone.
 4. **A 300-character or invalid emoji, or bidi controls in it:** rejected as Desktop; nothing breaks the bubble layout.
