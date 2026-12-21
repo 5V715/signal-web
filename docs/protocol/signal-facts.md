@@ -1641,7 +1641,7 @@ validated when the view is built, not when stored.
 | Range validation in views | spoilers clamped to the text (dropped only if empty); mentions dropped when out of range or overlapping; overlapping spoilers dropped (hidden more) | CONFIRMED (spoiler clamp) / DIFFERS (mentions, nested spoilers) |
 | Mentions in direct chats | Desktop drops them (bare U+FFFC); signal-web shows `@Name` | DIFFERS |
 | Mention hidden by a spoiler | when its start is inside a hidden spoiler | CONFIRMED |
-| Spoiler look | transparent text, 50 % opacity, solid background, no blur | CONFIRMED |
+| Spoiler look | Desktop: transparent text, 50 % opacity, solid background, no blur; signal-web: a solid cover without the 50 % opacity (contrast), no blur, the hidden text not in the DOM | CONFIRMED / DIFFERS (solid cover) |
 | Spoiler reveal | Redux only, reset by an edit; signal-web: view state | CONFIRMED |
 | Mention placeholder | U+FFFC covered by the range, replaced by `@name` | CONFIRMED |
 | Spoiler | hidden until tapped, per spoiler; mention inside hides with it; never revealable in a quote | CONFIRMED |
@@ -1737,13 +1737,24 @@ maps to the live receive, it uses the same helpers (`parse_ranges`, `bound_text`
   commit; after the tombstone wipes and the held deletes and edits) runs the live
   `settle_replies` step for every message the batch wrote or refreshed, by its timestamp
   and each of its edit timestamps (`StoredRef::stamps`): a reply stored earlier, or in the
-  same archive, in an earlier or the same batch, is re-copied and unflagged, and reported
-  as changed. This is what makes a reply and its original in one archive come out
-  copied whatever their order.
-- **Cost.** One more key per staged message is prefetched (its `quoteidx` entry, and one per
-  edit timestamp), plus the chain of each quoted original and the entry of each indexed
-  quote; nothing goes to the relay under the gate. A large import prefetches 3 keys per
-  message instead of 2.
+  same archive, in an earlier or the same batch, is re-copied and unflagged (and indexed
+  in `quotedby`), and reported as changed. Replies that a held early edit's timestamp
+  settles there are reported as changed too (final wave). This is what makes a reply and
+  its original in one archive come out copied whatever their order.
+- **Cost, and what is read under the gate (final wave, stated exactly).** Before the gate
+  (no lock held) the importer prefetches, per staged message, its `msgidx`, `msg` and
+  `quoteidx` entries (3 keys per message in a large import of plain messages) and the
+  `editidx` key of each edit; per staged quote, its `quoteidx` and `quotedby` entries and
+  the chain to its original; for each key with replies waiting in `quoteidx`, the
+  `quotedby` entry and the waiting replies' `msgidx` entries and records; for each archive
+  tombstone, the target chain, its record, its kept-index, `editidx`, `quoteidx` and
+  `quotedby` entries and the records of the replies those `quotedby` entries name. Under
+  the gate every read of the batch's writes and of `settle_stored` is then answered from
+  that cache, except: the reads of held early deletes and edits (rare; their targets'
+  records are the batch's own buffered writes, other reads may ask the vault), the scan of
+  an original's conversation when its `quotedby` entry overflowed (4.5), and any entry
+  evicted between the prefetch and the locks after the last of `PREFETCH_TRIES` retries.
+  Those reads are correct but go to the relay under the gate.
 - **Stale stored copy (`refresh_of`).** An archive version newer than the stored copy
   replaces body, revisions and **ranges**. The quote follows Desktop's edit rule (4.2,
   `handleEditMessage` L194-208): a version without a quote drops the stored quote and its
