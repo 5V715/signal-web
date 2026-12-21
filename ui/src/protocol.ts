@@ -92,6 +92,13 @@ export interface Message {
    * cap was reached; nothing was evicted) or "noCopy" (no local copy). Absent otherwise.
    */
   notKept?: NotKept;
+  /** The message was edited (present only as `true`); never together with `deleted`. */
+  edited?: true;
+  /**
+   * The message was deleted for everyone (present only as `true`): `body` is "" and there are
+   * no attachments.
+   */
+  deleted?: true;
 }
 
 /** Why our own copy of a sent attachment is not kept (core `NotKept`). */
@@ -922,7 +929,7 @@ const CONVERSATION_KEYS = ["id", "kind", "title", "lastTs", "unread", "autoKeep"
 /** `expireTimerS`: the core's timer (not shown; dropped here). */
 const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState"] as const;
 const MESSAGE_KEYS = ["id", "convId", "sender", "ts", "body", "outgoing", "status", "attachments"] as const;
-const MESSAGE_OPTIONAL = ["notDelivered", "notDeliveredNames", "notKept", "senderName"] as const;
+const MESSAGE_OPTIONAL = ["notDelivered", "notDeliveredNames", "notKept", "senderName", "edited", "deleted"] as const;
 const NOT_KEPT = ["full", "noCopy"] as const;
 
 /**
@@ -1015,6 +1022,16 @@ export function parseMessage(x: unknown): Message | null {
     const notKept = oneOf(o, "notKept", NOT_KEPT);
     if (notKept === null || !outgoing) return null;
     m.notKept = notKept;
+  }
+  const keys = Reflect.ownKeys(o);
+  // Each flag only as `true`, never `false`; a tombstone is empty and never edited.
+  if (keys.includes("edited")) {
+    if (own(o, "edited") !== true) return null;
+    m.edited = true;
+  }
+  if (keys.includes("deleted")) {
+    if (own(o, "deleted") !== true || body !== "" || attachments.length > 0 || m.edited) return null;
+    m.deleted = true;
   }
   return m;
 }

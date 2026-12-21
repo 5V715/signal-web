@@ -1221,3 +1221,25 @@ test("sender_name_only_on_incoming_group_messages_of_1_to_512_code_units", () =>
     assert.equal(parseViewUpdate(bad), null, JSON.stringify(bad));
   }
 });
+
+test("edited_and_deleted_are_optional_and_only_true", () => {
+  const edited = { ...out, edited: true };
+  assert.deepEqual(parseWorkerEvent(gmsgs([edited])), gmsgs([edited]));
+  assert.deepEqual(parseViewUpdate(gmsgs([edited])), gmsgs([edited]));
+  const del = { ...out, body: "", deleted: true };
+  assert.deepEqual(parseWorkerEvent(gmsgs([del])), gmsgs([del]));
+  assert.deepEqual(parseViewUpdate(gmsgs([del])), gmsgs([del]));
+  const plain = parseViewUpdate(gmsgs([out]));
+  assert.ok(!("edited" in plain.items[0]) && !("deleted" in plain.items[0]), "absent stays absent");
+  const att = { index: 0, contentType: "image/png", fileName: null, size: 1, width: 1, height: 1, blurHash: null, caption: null, kept: false };
+  for (const bad of [
+    { ...out, edited: false }, { ...out, deleted: false }, { ...out, edited: 1 }, { ...out, deleted: "true" },
+    { ...out, edited: null }, { ...out, deleted: [true] },
+    { ...out, deleted: true }, // body "hi"
+    { ...out, body: "", deleted: true, attachments: [att] },
+    { ...out, body: "", edited: true, deleted: true }, // a tombstone is never edited
+  ]) {
+    assert.equal(parseWorkerEvent(gmsgs([bad])), null, JSON.stringify(bad));
+    assert.equal(parseViewUpdate(gmsgs([bad])), null, JSON.stringify(bad));
+  }
+});

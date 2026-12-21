@@ -1867,3 +1867,16 @@ test("sender_names_changed_bursts_coalesce_into_at_most_one_more_reload", async 
   assert.equal(reads().length - base, 4, "no reload after the lock");
   assert.ok(!out.slice(before).some((e) => e.t === "messages"));
 });
+
+test("a_deleted_incoming_message_posts_no_incoming_event", async () => {
+  const { core, out } = await boot();
+  const tomb = msg({ id: "a.9", body: "", deleted: true });
+  core.emit({ type: "messageAdded", message: tomb });
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [tomb], append: true });
+  assert.deepEqual(out.filter((e) => e.t === "incoming"), [], "no notification for a tombstone");
+  // A live incoming message still notifies; an edited one (messageUpdated) never does.
+  core.emit({ type: "messageUpdated", message: msg({ id: "a.1", edited: true }) });
+  assert.deepEqual(out.filter((e) => e.t === "incoming"), []);
+  core.emit({ type: "messageAdded", message: msg({ id: "a.10" }) });
+  assert.equal(out.filter((e) => e.t === "incoming").length, 1);
+});

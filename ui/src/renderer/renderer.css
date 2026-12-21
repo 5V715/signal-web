@@ -196,6 +196,10 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 :root[data-theme="light"] .sender.s0 { color: #7a4fd1; } :root[data-theme="light"] .sender.s1 { color: #1f7a5a; }
 :root[data-theme="light"] .sender.s2 { color: #b4531c; } :root[data-theme="light"] .sender.s3 { color: #2c6e9e; }
 :root[data-theme="light"] .sender.s4 { color: #5f6573; } :root[data-theme="light"] .sender.s5 { color: #8a3f6b; }
+/* A message deleted for everyone: muted italic text (--muted on the incoming surface,
+   --on-primary-muted on the outgoing bubble; both pairs are in test/contrast.test.mjs). */
+.deleted { font-style: italic; color: var(--muted); overflow-wrap: anywhere; }
+.msg.out .deleted { color: var(--on-primary-muted); }
 .meta { margin-top: 2px; font-size: 11px; text-align: right; color: var(--muted); }
 .msg.out .meta { color: var(--on-primary-muted); }
 /* attachments: a surface card in either bubble colour (same palette as the rest) */

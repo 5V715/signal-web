@@ -10,7 +10,7 @@ import type {
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { linkify, safeText } from "./text.js";
-import { ATTACH_AGAIN_TEXT, DRAFT_TEXT, NOT_KEPT_TEXT, QUEUE_TEXT } from "./texts.js";
+import { ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, QUEUE_TEXT } from "./texts.js";
 import type { Draft } from "./compose.js";
 import type { Quality } from "./clean.js";
 
@@ -364,13 +364,21 @@ export function renderMessage(
   senderName?: string,
 ): HTMLDivElement {
   const wrap = el("div", m.outgoing ? "msg out" : "msg in", "", doc);
-  const bubble = el("div", m.status === "failed" ? "bubble failed" : "bubble", "", doc);
+  const deleted = m.deleted === true;
+  // A tombstone has no failed-send look or controls: it only says it was deleted.
+  const bubble = el("div", m.status === "failed" && !deleted ? "bubble failed" : "bubble", "", doc);
   if (senderName !== undefined && !m.outgoing) {
     // The start of a run in a group: the sender's name (text only), in a text colour of their avatar's bucket (own `s<N>` classes: the `c<N>` ones paint backgrounds).
     const sender = el("div", "sender s" + avatarBucket(m.sender), "", doc);
     sender.setAttribute("dir", "auto");
     sender.appendChild(safeText(senderName, doc));
     bubble.appendChild(sender);
+  }
+  if (deleted) {
+    bubble.appendChild(el("div", "deleted", DELETED_TEXT, doc));
+    bubble.appendChild(el("div", "meta", formatTime(m.ts), doc));
+    wrap.appendChild(bubble);
+    return wrap;
   }
   if (tile && m.attachments.length > 0) {
     const atts = el("div", "atts", "", doc);
@@ -391,7 +399,10 @@ export function renderMessage(
   // A failed attachment message says "Not sent" in its own controls instead.
   const showFailed = failed !== undefined && m.outgoing && m.status === "failed" && m.attachments.length > 0;
   const label = (nd && m.status === "failed") || showFailed ? "" : STATUS_LABEL[m.status];
-  const meta = el("div", "meta", formatTime(m.ts) + (m.outgoing && label ? " · " + label : ""), doc);
+  const parts = [formatTime(m.ts)];
+  if (m.edited === true) parts.push(EDITED_TEXT);
+  if (m.outgoing && label) parts.push(label);
+  const meta = el("div", "meta", parts.join(" · "), doc);
   bubble.appendChild(meta);
   if (nd && notDelivered) bubble.appendChild(renderNotDelivered(m, notDelivered, doc));
   if (showFailed) bubble.appendChild(renderFailedSend(failed, doc));
