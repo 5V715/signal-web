@@ -187,10 +187,11 @@ use crate::names;
 use crate::receive::{
     APPLICATION_OCTET_STREAM, DIGEST_LEN, Located, MAX_BLUR_HASH_CHARS, MAX_BODY_BYTES,
     MAX_CONTENT_TYPE_BYTES, MAX_EDIT_INDEX, MAX_QUOTE_REPLIES, NS_CONV, NS_EDITIDX, NS_MSGIDX,
-    NS_QUOTEIDX, Names, TimerOrder, edit_index_keys, get_contact, get_conversation, get_group,
-    get_message, group_conversation_id_of, import_quote, import_ranges, index_key_of,
-    locate_target, msg_ns, names_of, put_contact, put_conversation, put_edit_index, put_group,
-    put_message, quote_key, read_quote_index, settle_imported_quote, shorten, timer_order,
+    NS_QUOTEDBY, NS_QUOTEIDX, Names, QuotedBy, Settle, TimerOrder, edit_index_keys, get_contact,
+    get_conversation, get_group, get_message, group_conversation_id_of, import_quote,
+    import_ranges, index_key_of, locate_target, msg_ns, names_of, put_contact, put_conversation,
+    put_edit_index, put_group, put_message, quote_key, quoted_by_key_of, quoted_by_keys,
+    read_quote_index, read_quoted_by, settle_imported_quote, shorten, timer_order, write_quoted_by,
 };
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -1064,7 +1065,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             .map(quote_key)
             .collect();
         for k in &quotes {
+            // Flagged (absent original) or copied (stored original).
             keys.insert((NS_QUOTEIDX, k));
+            keys.insert((NS_QUOTEDBY, k));
         }
         let waiting: Vec<String> = staged
             .iter()
@@ -1091,8 +1094,44 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             .map(|m| m.id.clone())
             .collect();
         self.prefetch_chains(&tombs, true).await?;
+        // The replies the settle step re-copies (their `msgidx` entries and
+        // records), read under the gate after the batch's writes, and the
+        // `quotedby` entry it indexes the copied ones under: only where
+        // replies wait.
+        let mut replies: Vec<String> = vec![];
+        let mut copied_keys: Vec<&str> = vec![];
+        for k in &waiting {
+            let ids = read_quote_index(self.store(), k).await?;
+            if !ids.is_empty() {
+                copied_keys.push(k);
+                replies.extend(ids);
+            }
+        }
+        if !copied_keys.is_empty() {
+            let keys: Vec<(&str, &str)> = copied_keys.iter().map(|k| (NS_QUOTEDBY, *k)).collect();
+            self.store().prefetch(&keys).await?;
+        }
+        self.prefetch_records(&replies).await?;
         // The originals the batch's quotes look for.
         self.prefetch_chains(&quotes, false).await
+    }
+
+    /// The `msgidx` entries of the messages `ids`, then their records: two
+    /// rounds, no lock held.
+    async fn prefetch_records(&self, ids: &[String]) -> Result<(), CoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<(&str, &str)> = ids.iter().map(|id| (NS_MSGIDX, id.as_str())).collect();
+        self.store().prefetch(&keys).await?;
+        let mut records: Vec<(String, &str)> = vec![];
+        for id in ids {
+            if let Some(conv) = self.store().get::<String>(NS_MSGIDX, id).await? {
+                records.push((msg_ns(&conv), id));
+            }
+        }
+        let keys: Vec<(&str, &str)> = records.iter().map(|(ns, id)| (ns.as_str(), *id)).collect();
+        self.store().prefetch(&keys).await
     }
 
     /// The `editidx` entries of the stored copies of the staged messages (a
@@ -1102,16 +1141,19 @@ impl<'a, V: ImportVault> Importer<'a, V> {
     async fn prefetch_stored_edit_keys(&self, staged: &[Message]) -> Result<(), CoreError> {
         let mut edit_keys: Vec<String> = vec![];
         let mut quote_keys: Vec<String> = vec![];
+        let mut quoted_keys: Vec<String> = vec![];
         for m in staged {
             if let Some(s) = get_message(self.store(), &m.conv_id, &m.id).await? {
                 edit_keys.extend(edit_index_keys(&s));
                 quote_keys.extend(index_key_of(&s));
+                quoted_keys.extend(quoted_by_key_of(&s));
             }
         }
         let keys: Vec<(&str, &str)> = edit_keys
             .iter()
             .map(|k| (NS_EDITIDX, k.as_str()))
             .chain(quote_keys.iter().map(|k| (NS_QUOTEIDX, k.as_str())))
+            .chain(quoted_keys.iter().map(|k| (NS_QUOTEDBY, k.as_str())))
             .collect();
         self.store().prefetch(&keys).await
     }
@@ -1170,11 +1212,16 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         let mut kept: Vec<String> = vec![];
         let mut edit_keys: Vec<String> = vec![];
         let mut quote_keys: Vec<String> = vec![];
+        let mut quoted_keys: Vec<String> = vec![];
+        let mut own_keys: Vec<String> = vec![];
         for (conv, id) in &targets {
             if let Some(m) = get_message(self.store(), conv, id).await? {
                 // The wipe reads each `editidx` key to delete its own only.
                 edit_keys.extend(edit_index_keys(&m));
                 quote_keys.extend(index_key_of(&m));
+                // Its replies' entries, and its own as a reply.
+                quoted_keys.extend(quoted_by_keys(&m));
+                own_keys.extend(quoted_by_key_of(&m));
                 kept.extend(
                     (0u32..)
                         .take(m.attachments.len().min(MAX_ATTACHMENTS_PER_MESSAGE))
@@ -1187,8 +1234,16 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             .map(|k| (crate::kept::NS_KEPT_INDEX, k.as_str()))
             .chain(edit_keys.iter().map(|k| (NS_EDITIDX, k.as_str())))
             .chain(quote_keys.iter().map(|k| (NS_QUOTEIDX, k.as_str())))
+            .chain(quoted_keys.iter().map(|k| (NS_QUOTEDBY, k.as_str())))
+            .chain(own_keys.iter().map(|k| (NS_QUOTEDBY, k.as_str())))
             .collect();
-        self.store().prefetch(&keys).await
+        self.store().prefetch(&keys).await?;
+        // Levels 4 and 5: the replies whose copied quotes the wipe clears.
+        let mut replies: Vec<String> = vec![];
+        for k in &quoted_keys {
+            replies.extend(read_quoted_by(self.store(), k).await?.ids);
+        }
+        self.prefetch_records(&replies).await
     }
 
     /// Write the staged messages, their unread counts and `last_ts` (the
@@ -1267,15 +1322,24 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             })
             .collect();
         let mut index = QuoteIndexEdits::default();
-        let mut to_index = vec![false; staged.len()];
+        let mut quoted = QuotedByEdits::default();
+        let mut to_index = vec![Settle::Unindexed; staged.len()];
         for (i, m) in staged.iter_mut().enumerate() {
             match &plans[i] {
                 Plan::Write if m.quote.is_some() => {
                     to_index[i] = settle_imported_quote(self.store(), m, &wiped).await?;
-                    if to_index[i]
-                        && let Some(k) = index_key_of(m)
-                    {
-                        index.load(self.store(), &k).await?;
+                    match to_index[i] {
+                        Settle::Missing => {
+                            if let Some(k) = index_key_of(m) {
+                                index.load(self.store(), &k).await?;
+                            }
+                        }
+                        Settle::Copied => {
+                            if let Some(k) = quoted_by_key_of(m) {
+                                quoted.load(self.store(), &k).await?;
+                            }
+                        }
+                        Settle::Unindexed => {}
                     }
                 }
                 // A version without a quote drops the stored one, and its
@@ -1283,6 +1347,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                 Plan::Refresh(newer, _) if newer.1.quote.is_none() => {
                     if let Some(k) = index_key_of(&newer.0) {
                         index.load(self.store(), &k).await?;
+                    }
+                    if let Some(k) = quoted_by_key_of(&newer.0) {
+                        quoted.load(self.store(), &k).await?;
                     }
                 }
                 _ => {}
@@ -1353,10 +1420,13 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                     }
                     put_edit_index(self.store(), &newer.1).await?;
                     put_message(self.store(), &newer.1).await?;
-                    if newer.1.quote.is_none()
-                        && let Some(k) = index_key_of(&newer.0)
-                    {
-                        index.remove(&k, &newer.1.id);
+                    if newer.1.quote.is_none() {
+                        if let Some(k) = index_key_of(&newer.0) {
+                            index.remove(&k, &newer.1.id);
+                        }
+                        if let Some(k) = quoted_by_key_of(&newer.0) {
+                            quoted.remove(&k, &newer.1.id);
+                        }
                     }
                     written_refs.push(written_ref(message));
                     self.touched.insert(conv_id.clone());
@@ -1376,11 +1446,19 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                 continue;
             }
             // A flagged reply to a message not stored (yet) is indexed under
-            // it, as live receive does.
-            if to_index[i]
-                && let Some(k) = index_key_of(message)
-            {
-                index.add(&k, &message.id);
+            // it, a copied one under its original, as live receive does.
+            match to_index[i] {
+                Settle::Missing => {
+                    if let Some(k) = index_key_of(message) {
+                        index.add(&k, &message.id);
+                    }
+                }
+                Settle::Copied => {
+                    if let Some(k) = quoted_by_key_of(message) {
+                        quoted.add(&k, &message.id);
+                    }
+                }
+                Settle::Unindexed => {}
             }
             // The edits' index, as live edits write it (only for the copy
             // written here: a stored copy keeps its own, and nothing of
@@ -1403,6 +1481,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             self.touched.insert(conv_id.clone());
         }
         index.flush(self.store()).await?;
+        quoted.flush(self.store()).await?;
         for (id, ts) in self.last_ts.drain() {
             if let Some(c) = convs.get_mut(&id)
                 && c.last_ts < ts
@@ -1541,6 +1620,59 @@ impl QuoteIndexEdits {
     }
 }
 
+/// The `quotedby` entries a batch changes, as [`QuoteIndexEdits`] does for
+/// `quoteidx`: read before the batch's first write, changed in memory,
+/// written once at the end ([`QuotedBy`]: at most [`MAX_QUOTE_REPLIES`]
+/// ids, then the entry overflows).
+#[derive(Default)]
+struct QuotedByEdits {
+    entries: HashMap<String, QuotedBy>,
+    dirty: BTreeSet<String>,
+}
+
+impl QuotedByEdits {
+    /// Read the entry `key` (once).
+    async fn load<B: KvBackend + Clone>(
+        &mut self,
+        store: &EncryptedStore<B>,
+        key: &str,
+    ) -> Result<(), CoreError> {
+        if !self.entries.contains_key(key) {
+            self.entries
+                .insert(key.to_owned(), read_quoted_by(store, key).await?);
+        }
+        Ok(())
+    }
+
+    /// Add `id` under the loaded entry `key`.
+    fn add(&mut self, key: &str, id: &str) {
+        if let Some(e) = self.entries.get_mut(key)
+            && e.add(id)
+        {
+            self.dirty.insert(key.to_owned());
+        }
+    }
+
+    /// Take `id` out of the loaded entry `key`.
+    fn remove(&mut self, key: &str, id: &str) {
+        let Some(e) = self.entries.get_mut(key) else {
+            return;
+        };
+        if let Some(i) = e.ids.iter().position(|i| i == id) {
+            e.ids.remove(i);
+            self.dirty.insert(key.to_owned());
+        }
+    }
+
+    /// Write the changed entries (buffered).
+    async fn flush<B: KvBackend + Clone>(self, store: &EncryptedStore<B>) -> Result<(), CoreError> {
+        for key in &self.dirty {
+            write_quoted_by(store, key, &self.entries[key]).await?;
+        }
+        Ok(())
+    }
+}
+
 /// The stored copy `s` with the archive's newer version `m`'s body,
 /// revisions and `edited_at`, if `m` is newer (its newest timestamp is
 /// greater than the stored one's) and `s` is not deleted. `(s, updated)`.
@@ -1550,15 +1682,20 @@ fn refresh_of(m: &Message, s: Message) -> Option<Box<(Message, Message)>> {
         return None;
     }
     let mut updated = s.clone();
-    updated.body = m.body.clone();
     // The ranges belong to the body they came with. The quote follows an
     // edit's rule (`handleEditMessage` L194-208): a version without one
     // drops it; with one, the stored quote stays (it is never replaced, and
     // never added).
     updated.ranges = m.ranges.clone();
-    if m.quote.is_none() {
-        updated.quote = None;
+    if m.quote.is_none()
+        && let Some(mut q) = updated.quote.take()
+    {
+        // The copy's strings are dropped: wiped first.
+        crate::receive::wipe_quote(&mut q);
     }
+    let mut old_body = std::mem::take(&mut updated.body);
+    zeroize::Zeroize::zeroize(&mut old_body);
+    updated.body = m.body.clone();
     updated.revisions = m.revisions.clone();
     updated.edited_at = m.edited_at;
     updated.index_ts = m.index_ts.clone();

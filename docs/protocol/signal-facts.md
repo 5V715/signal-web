@@ -1338,7 +1338,11 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   version's text the quote carries no ranges. **DIFFERS** from the Desktop quirk, because
   ranges of another text would apply to the wrong characters. The attachment's content type
   and file name are copied from the original's first attachment. When the original is
-  deleted or missing, the sender's text, ranges and attachment are kept, as Desktop.
+  missing (or stored elsewhere), the sender's text, ranges and attachment are kept, as
+  Desktop. **When it is deleted for everyone: DIFFERS (controller ruling, final wave)** —
+  nothing of the sender's quote content is kept either (text, ranges, attachment summary
+  wiped, `QuoteKind::Removed`, see 4.5): it claims to be the deleted text, and the owner's
+  rule (deleted content and its traces must not survive) outranks phone parity.
 - Not modelled: view-once (L101-114), gift-badge originals (L127-142: text and attachments
   are dropped; signal-web does so for `QuoteKind::GiftBadge` in the view), payments
   (L144-147). signal-web has no view-once or payments.
@@ -1355,7 +1359,8 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   L384 and L473 only clear `quotedMessageId`, a different field). So the quote of a message
   deleted for everyone *later* keeps showing its stored text in Desktop.
 - **signal-web (view time, DIFFERS in the mechanism, not in what is shown):** the record
-  stores no "not found" flag. The view resolves the original each time:
+  stores `referenced_not_found` (set on receive and import, cleared when a late original is
+  copied, 4.2), but the view does not read it: it resolves the original each time:
   `state = normal` when it is stored in the same conversation and not deleted (and then
   `target_id` is its id); `not_found` when nothing is stored (or it is stored elsewhere);
   `deleted` when a tombstone is stored. **`not_found` and `deleted` are shown with the
@@ -1364,7 +1369,39 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   showing it as a normal quote). A late-arriving original is handled on receive (Task 2,
   4.2 "Late original, bounded"): the reply's text, ranges and attachment summary are
   re-copied from it and the flag is cleared, as Desktop does. The view still resolves the
-  original itself each time. The quote's own text is shown in all states, as Desktop.
+  original itself each time. The quote's own text is shown in the `normal` and
+  `not_found` states, as Desktop; never in `deleted` (below).
+- **Original deleted for everyone or expired later: DIFFERS (controller ruling, final
+  wave).** Desktop keeps the copied text (no code touches quotes on
+  `deleteForEveryone` or cleanup; `copyQuote` only flags at copy time). signal-web wipes it:
+  the owner's rule — deleted content and its traces must not survive in the vault, in
+  events or on screen — outranks phone parity. Cost: the browser shows "Original message
+  not found" where the phone still shows the old text.
+  **Mechanism.** The bounded reverse index `quotedby/<author>.<target ts>` -> reply ids (at
+  most 32, `BoundedIds` decode, plus an overflow flag) is written whenever a reply's stored
+  quote holds content copied from a stored original: live receive, sync transcripts, the
+  import, and a late original's settle. A reply leaves the entry when it is removed or
+  loses its quote (expiry, delete for everyone, an edit without a quote, an import refresh
+  without one). When an original is deleted for everyone (`wipe_to_tombstone`, live and
+  import tombstones) or removed (`expiry::remove`: the sweep, the removal of a failed
+  message), in the same buffered write under the existing locks: every reply in its entry
+  and in the entries of its edits' timestamps gets its quote's text, ranges (mention ACIs
+  too), attachment summary and file name zeroized and cleared, the author and target kept,
+  `kind = Removed` and `referenced_not_found` set; the entries are deleted. An entry that
+  overflowed makes it scan the original's conversation for the other quotes of
+  `(author, ts)`. A `MessageUpdated` per changed reply follows the commit (the UI drops
+  the ones it has not loaded; the import reports them as changed messages).
+  **Bounds.** Private replies (in 1:1 chats) beyond the 32 of an entry are not found by
+  the scan (it covers the original's conversation only); for them, and for any reply
+  stored before the index existed, the **view backstop** applies: whenever the original's
+  lookup finds a tombstone the box shows no text, ranges, attachment or file name (author
+  line and the warning only). An expired original leaves no tombstone, so only the index
+  (and the overflow scan) covers expiry.
+  **View of a removed quote.** The box stays (author and "Original message not found"),
+  with state `not_found` (or `deleted` while the tombstone exists) and no jump target,
+  although it has no text and no attachment (Desktop's `validateQuote` would hide an empty
+  quote; here the warning is the point). The record invariant: a `Removed` quote holds no
+  text, ranges or attachment and is flagged.
 - **Jump, CONFIRMED** (`state/ducks/composer.preload.ts` `scrollToQuotedMessage`, L396-454;
   the click handler is `Message.dom.tsx` L2098-2128, active whenever scrolling is enabled,
   also for a quote flagged not found). The handler: (1) group missing
@@ -1610,8 +1647,9 @@ validated when the view is built, not when stored.
 | Spoiler | hidden until tapped, per spoiler; mention inside hides with it; never revealable in a quote | CONFIRMED |
 | Original lookup | same conversation, author and (sent ts or any edit ts) | CONFIRMED |
 | Original found | copy text (version named by the quote), attachment type and name | CONFIRMED; ranges only for the current body: DIFFERS |
-| Original missing or deleted at receive | keep the sender's text, show "Original message not found" | CONFIRMED |
-| Original deleted later | Desktop: unchanged; signal-web: warning (state `deleted`) | DIFFERS |
+| Original missing at receive | keep the sender's text, show "Original message not found" | CONFIRMED |
+| Original deleted at receive | Desktop: keeps the sender's text, flagged; signal-web: quote content wiped (`Removed`), warning | DIFFERS (owner's rule) |
+| Original deleted or expired later | Desktop: copied text unchanged; signal-web: copied text wiped in every indexed reply (`quotedby`, 32 per original, overflow scan of its conversation), view hides the content of any quote whose original is a tombstone | DIFFERS (owner's rule) |
 | Late-arriving original | Desktop copies its text, ranges and attachment; signal-web does the same when the original is stored (bounded index, 32 replies per original; see 4.2) | CONFIRMED / bounded |
 | Edit of the quoting message | ranges follow the edit; quote kept only if the edit has one, never replaced | CONFIRMED |
 | Delete for everyone of the quoting message | quote and ranges wiped (record invariant) | signal-web rule |
@@ -1680,14 +1718,18 @@ maps to the live receive, it uses the same helpers (`parse_ranges`, `bound_text`
   match 0). The view shows it as not found with the quote's own text.
 - **Finding the original.** The same rules as live (4.3): the author's message with that
   sent or edit timestamp, in the **reply's conversation**, from the quoted author, not
-  the reply itself, not deleted. Found: `copy_from`. Absent: the quote is flagged and
-  indexed (`quoteidx`, at most 32 per original). Present but deleted, elsewhere or not
-  a match: flagged, not indexed.
+  the reply itself, not deleted. Found: `copy_from`, and the reply is indexed under it in
+  `quotedby` (4.5). Absent: the quote is flagged and indexed (`quoteidx`, at most 32 per
+  original). Present but deleted (or wiped by the same batch's tombstone): the quote's
+  content is wiped (`Removed`, 4.5), not indexed. Elsewhere or not a match: flagged, not
+  indexed.
 - **Deleted originals are never copied from, import tombstones included.** A stored
   message the same batch's tombstone is about to wipe (`Plan::Delete`) counts as deleted
   when the batch's quotes are settled, whatever the order of the items; a tombstone
   written into an empty slot is settled like any original (below), which finds it deleted,
-  copies nothing and removes the index entry.
+  copies nothing, wipes the waiting replies' quote content (`Removed`, 4.5) and removes
+  the index entry. An archive tombstone that wipes a stored original wipes its replies'
+  copied quotes as a live delete does (4.5).
 - **Late originals, both directions, one commit.** (1) A reply whose original is absent is
   flagged and indexed in the batch (the entries it changes are read before the first
   write and written after the messages). (2) After a batch's writes, `settle_stored`

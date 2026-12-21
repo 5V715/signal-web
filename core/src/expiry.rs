@@ -248,6 +248,10 @@ pub(crate) struct Swept {
     /// Deleted kept chunks (`kept` keys): evict them from the vault client's
     /// cache once committed.
     pub chunks: Vec<String>,
+    /// Replies whose copied quote of a removed message was wiped (their
+    /// records as written): the client emits `MessageUpdated` for each
+    /// that is not removed itself, after the commit.
+    pub cleared: Vec<Message>,
     /// Pending timers started.
     pub started: usize,
     /// A storage error reading a name record for a conversation's title.
@@ -334,6 +338,8 @@ pub(crate) async fn sweep_with<B: KvBackend + Clone>(
         }
         store.delete(NS_EXPIRY, &key).await?;
     }
+    // A reply removed later in the same sweep needs no update.
+    out.cleared.retain(|r| !out.removed.contains(&r.id));
     // Every write first (unread fix-ups), then the titles: a storage error
     // reading a name record must not lose the events of what was written.
     let mut updated = Vec::with_capacity(convs.len());
@@ -394,13 +400,23 @@ pub(crate) async fn wipe_kept<B: KvBackend + Clone>(
 /// Delete `m` and everything that hangs off it except its index entry
 /// (buffered): the sweep, and the removal of a failed message
 /// ([`crate::client::Client::remove_failed_message`], which then calls
-/// [`untrack`]). Deleted kept chunks are added to `out.chunks`.
+/// [`untrack`]). Deleted kept chunks are added to `out.chunks`; the
+/// replies whose copied quote of `m` was wiped
+/// ([`crate::receive::clear_quotes_of`]) to `out.cleared`.
 pub(crate) async fn remove<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
     chunk: usize,
     out: &mut Swept,
 ) -> Result<(), CoreError> {
+    // The replies' copies of it go first, while its timestamps are known
+    // (a tombstone's went with its delete).
+    if !m.deleted {
+        for r in crate::receive::clear_quotes_of(store, m).await? {
+            out.cleared.retain(|c| c.id != r.id);
+            out.cleared.push(r);
+        }
+    }
     wipe_kept(store, m, chunk, &mut out.chunks).await?;
     media::delete_for_message(store, m).await?;
     crate::receive::drop_edit_index(store, m).await?;

@@ -446,13 +446,25 @@ impl ImportVault for TestVault {
         );
         let _p = self.lock.lock().await;
         let mut out = crate::receive::DeletedMedia::default();
-        let changed =
-            crate::receive::tombstone_targets(&self.store, deletes, 4096, &mut |_| {}, &mut out)
-                .await?;
+        let mut cleared = vec![];
+        let mut changed = crate::receive::tombstone_targets(
+            &self.store,
+            deletes,
+            4096,
+            &mut |_| {},
+            &mut out,
+            &mut cleared,
+        )
+        .await?;
         self.deleted_chunks.borrow_mut().extend(out.chunks);
+        let mut messages = out.messages;
+        for r in cleared {
+            changed.push(r.conv_id);
+            messages.push(r.id);
+        }
         Ok(Settled {
             conversations: changed,
-            messages: out.messages,
+            messages,
         })
     }
     async fn pause(&self) {
@@ -4435,9 +4447,11 @@ fn imported_quote_text_is_bounded_with_ranges_clamped() {
 
 /// Deleted originals are never copied from: a stored tombstone, an
 /// original the same batch's tombstone wipes (before or after the reply),
-/// and a message in another conversation. Each reply keeps the sender's
-/// text, flagged. The first three are not indexed (the original exists, so
-/// that can never change).
+/// and a message in another conversation. A reply to a deleted original
+/// keeps none of the sender's text either (final wave: the owner's rule;
+/// Desktop keeps it), flagged; the reply to the foreign message keeps the
+/// sender's text, flagged. None is indexed (the original exists, so that
+/// can never change).
 #[test]
 fn imported_reply_never_copies_a_deleted_or_foreign_original() {
     let vault = TestVault::new(Staged::default());
@@ -4501,9 +4515,15 @@ fn imported_reply_never_copies_a_deleted_or_foreign_original() {
         .enumerate()
     {
         let q = bob_msg(&vault, ts).quote.unwrap();
-        assert_eq!(q.text, format!("excerpt {i}"), "reply {i}");
+        if i < 3 {
+            assert_eq!(q.text, "", "reply {i}: nothing of a deleted original");
+            assert_eq!(q.kind, crate::model::QuoteKind::Removed, "reply {i}");
+        } else {
+            assert_eq!(q.text, format!("excerpt {i}"), "reply {i}");
+        }
         assert!(q.referenced_not_found, "reply {i}");
     }
+    assert!(ns_keys(&vault, "quotedby").is_empty());
     assert!(bob_msg(&vault, t_wiped_after).deleted);
     assert!(bob_msg(&vault, t_wiped_before).deleted);
     assert!(ns_keys(&vault, "quoteidx").is_empty());

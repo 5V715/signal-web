@@ -80,6 +80,18 @@
 //!   `MAX_QUOTE_REPLIES`). Read when an original (or an edit of one) is
 //!   stored, which re-copies its content into those replies; removed with
 //!   the reply. See the `quote` module docs.
+//! - `quotedby`: `<author>.<target ts>` of a **stored** original (or of one
+//!   of its edits) -> ids of the replies whose quote holds content copied
+//!   from it (at most `MAX_QUOTE_REPLIES`) and an overflow flag. Read when
+//!   the original is deleted for everyone or removed, which wipes those
+//!   quotes in the same write; the reply leaves it when it or its quote
+//!   goes. See the `quote` module docs.
+//! - `groupidx`: lowercase hex of a group's zkgroup identifier -> its
+//!   conversation id (`g:<hex>`), written with the group record
+//!   ([`put_group`]); groups stored before it were indexed once per vault at
+//!   unlock ([`Receiver::ensure_group_index`], marker
+//!   `client/groupidx-v1`). Lets a private reply find its group with one
+//!   read.
 //! - `media`: the media index, one entry per stored attachment, written
 //!   with its message ([`crate::media`]).
 //! - `expiry`: disappearing-message timers ([`crate::expiry`]). Incoming
@@ -912,9 +924,14 @@ async fn quote_view<B: KvBackend + Clone>(
 ) -> Option<crate::model::QuoteView> {
     let author_name = quote_author_name(store, &q.author, names).await;
     let lookup = quote_target(store, m, q, names).await;
-    // The mentions' names, by the validated ranges of the shown text.
-    let valid = crate::model::valid_ranges(&q.text, &q.ranges);
-    let resolved = mention_names(store, &valid, names).await;
+    // The mentions' names, by the validated ranges of the shown text (none
+    // when the original is gone: nothing of it is shown).
+    let resolved = if crate::model::QuoteView::hides_content(q, &lookup) {
+        HashMap::new()
+    } else {
+        let valid = crate::model::valid_ranges(&q.text, &q.ranges);
+        mention_names(store, &valid, names).await
+    };
     crate::model::QuoteView::build(q, author_name, |aci| name_in(&resolved, aci), lookup)
 }
 
@@ -2352,6 +2369,22 @@ impl<B: KvBackend + Clone> Receiver<B> {
         mut message: Message,
         timer_version: u32,
     ) -> Result<Vec<Event>, CoreError> {
+        // One round for the reads that follow: the dedupe check, the
+        // replies waiting for this message (`quoteidx`, read after the
+        // write) and, for a reply, the chain to its original and the index
+        // entry it joins.
+        let ns = msg_ns(&target.id);
+        let qkey = message.quote.as_ref().map(quote::quote_key);
+        let mut keys: Vec<(&str, &str)> = vec![(&ns, &message.id), (NS_QUOTEIDX, &message.id)];
+        if let Some(k) = qkey.as_deref() {
+            keys.extend([
+                (NS_MSGIDX, k),
+                (NS_EDITIDX, k),
+                (NS_QUOTEIDX, k),
+                (quote::NS_QUOTEDBY, k),
+            ]);
+        }
+        self.store.prefetch(&keys).await?;
         if get_message(&self.store, &target.id, &message.id)
             .await?
             .is_some()
@@ -2389,8 +2422,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
         expiry::track(&self.store, &message).await?;
         // The media index entries, in the same commit as the message.
         media::put_for_message(&self.store, &message).await?;
-        if index_quote {
-            put_quote_index(&self.store, &message).await?;
+        match index_quote {
+            quote::Settle::Missing => put_quote_index(&self.store, &message).await?,
+            quote::Settle::Copied => quote::note_quoted_by(&self.store, &message).await?,
+            quote::Settle::Unindexed => {}
         }
         put_message(&self.store, &message).await?;
         Ok(vec![
@@ -2844,8 +2879,10 @@ pub(crate) use edit::{
 };
 pub(crate) use quote::MAX_QUOTE_REPLIES;
 pub(crate) use quote::{
-    NS_QUOTEIDX, drop_quote_index, import_quote, import_ranges, index_key_of, put_quote_index,
-    quote_key, read_index as read_quote_index, settle_imported_quote,
+    NS_QUOTEDBY, NS_QUOTEIDX, QuotedBy, Settle, clear_quotes_of, drop_quote_index, import_quote,
+    import_ranges, index_key_of, put_quote_index, quote_key, quoted_by_key_of, quoted_by_keys,
+    read_index as read_quote_index, read_quoted_by, settle_imported_quote, wipe_quote,
+    write_quoted_by,
 };
 
 #[cfg(test)]

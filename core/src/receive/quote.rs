@@ -49,6 +49,28 @@
 //! edit that drops the quote). A reply whose original exists but does not
 //! match (another conversation, deleted) is flagged but not indexed: that
 //! can never change. A damaged entry reads as empty.
+//!
+//! # Deleted or removed originals: the `quotedby` namespace
+//!
+//! The owner's rule (deleted content and its traces must not survive)
+//! outranks Desktop here, which keeps the copied text (signal-facts 4.5,
+//! DIFFERS). Every reply whose stored quote holds content copied from a
+//! stored original (live receive, transcripts, the import, a late
+//! original's settle) is indexed under `quotedby/<author>.<target ts>`
+//! ([`note_quoted_by`]); the entry loses it with its reply or its quote
+//! ([`drop_quote_index`]). When the original is deleted for everyone
+//! (`wipe_to_tombstone`, live and import) or removed (`expiry::remove`),
+//! [`clear_quotes_of`] wipes the quotes of the replies in the entries of
+//! its timestamp and of each of its edits' ([`wipe_quote`]: text, ranges,
+//! attachment summary and file name zeroized and cleared, author and target
+//! kept, [`QuoteKind::Removed`], shown as "Original message not found"),
+//! and deletes the entries, in the same buffered write. An entry that
+//! overflowed (more than [`MAX_QUOTE_REPLIES`] replies) makes it scan the
+//! original's conversation for the rest; private replies (in direct chats)
+//! beyond the bound are covered by the view, which never shows a quote's
+//! content when its original is a tombstone. A reply whose original is
+//! found deleted when the reply is stored or settled keeps none of the
+//! sender's text either.
 
 use super::*;
 use crate::backup::proto as bp;
@@ -61,6 +83,13 @@ use std::collections::HashSet;
 /// `quoteidx`: `<author>.<target ts>` -> ids of the replies whose quote of
 /// it is flagged not found (at most [`MAX_QUOTE_REPLIES`]).
 pub(crate) const NS_QUOTEIDX: &str = "quoteidx";
+
+/// `quotedby`: `<author>.<target ts>` of a **stored** original (or of one
+/// of its edits) -> ids of the replies whose quote holds content copied
+/// from it (at most [`MAX_QUOTE_REPLIES`]), and whether more replies were
+/// left out (overflow). Read when the original is deleted for everyone or
+/// removed ([`clear_quotes_of`]).
+pub(crate) const NS_QUOTEDBY: &str = "quotedby";
 
 /// Most replies indexed under one original.
 pub(crate) const MAX_QUOTE_REPLIES: usize = 32;
@@ -333,6 +362,41 @@ pub(crate) fn import_quote(q: &bp::Quote, author: String) -> Option<Quote> {
     })
 }
 
+/// How a settled quote is indexed when its reply is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Settle {
+    /// Not at all (no quote, no target, or nothing more can change).
+    Unindexed,
+    /// Flagged, its original absent: `quoteidx` ([`put_quote_index`]).
+    Missing,
+    /// Copied from a stored original: `quotedby` ([`note_quoted_by`]).
+    Copied,
+}
+
+/// Wipe the content `q` holds of its original (zeroized, then cleared):
+/// text, ranges (mention ACIs included), the attachment summary and its
+/// file name. The author and the target stay; the quote becomes
+/// [`QuoteKind::Removed`] and flagged not found.
+pub(crate) fn wipe_quote(q: &mut Quote) {
+    q.text.zeroize();
+    q.text.clear();
+    for r in &mut q.ranges {
+        if let BodyRange::Mention { aci, .. } = r {
+            aci.zeroize();
+        }
+    }
+    q.ranges.clear();
+    for a in &mut q.attachments {
+        a.content_type.zeroize();
+        if let Some(n) = a.file_name.as_mut() {
+            n.zeroize();
+        }
+    }
+    q.attachments.clear();
+    q.kind = QuoteKind::Removed;
+    q.referenced_not_found = true;
+}
+
 /// What the lookup of a quote's original found.
 pub(crate) enum Original {
     /// Nothing is stored under the quote's author and timestamp.
@@ -366,7 +430,12 @@ pub(crate) fn copy_from(q: &mut Quote, orig: &Message) {
     // Our messages are never gift badges: a quote claiming one is not.
     q.kind = QuoteKind::Normal;
     if let (Some(a), Some(o)) = (q.attachments.first_mut(), orig.attachments.first()) {
+        // The sender's strings are overwritten: wiped first.
+        a.content_type.zeroize();
         a.content_type = content_type_or_octet(Some(&o.content_type));
+        if let Some(n) = a.file_name.as_mut() {
+            n.zeroize();
+        }
         a.file_name = bounded_name(o.file_name.as_deref());
     }
     q.referenced_not_found = false;
@@ -378,42 +447,46 @@ pub(crate) fn copy_from(q: &mut Quote, orig: &Message) {
 /// that conversation and copy from it, else keep the sender's text flagged.
 /// `wiped` holds the ids of stored messages the same batch's tombstones are
 /// about to wipe; they count as deleted already, so nothing of them is
-/// copied. Returns `true` when the quote is flagged because the original is
-/// **absent** (the caller indexes it, [`put_quote_index`]); an original that
-/// exists but is deleted or elsewhere can never change, and a quote without
-/// a target is never looked for.
+/// copied. Returns how the caller indexes the quote ([`Settle`]): flagged
+/// because the original is **absent** ([`put_quote_index`]), or copied
+/// ([`note_quoted_by`]); an original that exists elsewhere can never
+/// change, one that is deleted (or about to be wiped) leaves none of the
+/// sender's content ([`wipe_quote`]), and a quote without a target is never
+/// looked for.
 pub(crate) async fn settle_imported_quote<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     message: &mut Message,
     wiped: &HashSet<String>,
-) -> Result<bool, CoreError> {
+) -> Result<Settle, CoreError> {
     if !ranges_in_bounds(&message.ranges) {
         message.ranges.clear();
     }
     let Some(mut q) = message.quote.take() else {
-        return Ok(false);
+        return Ok(Settle::Unindexed);
     };
-    let mut missing = false;
+    let mut settle = Settle::Unindexed;
     if q.target_ts == 0 {
         q.referenced_not_found = true;
     } else {
         match lookup_original(store, &message.id, &q, &message.conv_id).await? {
-            Original::Found(orig) if !wiped.contains(&orig.id) => copy_from(&mut q, &orig),
+            Original::Found(orig) if !wiped.contains(&orig.id) => {
+                copy_from(&mut q, &orig);
+                settle = Settle::Copied;
+            }
             Original::Missing => {
                 q.referenced_not_found = true;
-                missing = true;
+                settle = Settle::Missing;
             }
-            Original::Found(_) | Original::Unmatched | Original::Deleted => {
-                q.referenced_not_found = true;
-            }
+            Original::Found(_) | Original::Deleted => wipe_quote(&mut q),
+            Original::Unmatched => q.referenced_not_found = true,
         }
     }
     if !quote_in_bounds(&q) {
-        q.text.zeroize();
-        return Ok(false);
+        wipe_quote(&mut q);
+        return Ok(Settle::Unindexed);
     }
     message.quote = Some(q);
-    Ok(missing)
+    Ok(settle)
 }
 
 pub(crate) fn quote_key(q: &Quote) -> String {
@@ -495,12 +568,20 @@ pub(crate) async fn put_quote_index<B: KvBackend + Clone>(
 }
 
 /// Remove `m`'s entry from the index of its quote's original (buffered; the
-/// entry goes when it is empty). Call it before the quote is cleared or `m`
-/// is removed. Only flagged quotes are indexed, so others cost nothing.
+/// entry goes when it is empty): `quoteidx` for a flagged quote, `quotedby`
+/// for a copied one. Call it before the quote is cleared or `m` is removed.
+/// Other quotes are not indexed and cost nothing.
 pub(crate) async fn drop_quote_index<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
 ) -> Result<(), CoreError> {
+    if let Some(key) = quoted_by_key_of(m) {
+        let mut e = read_quoted_by(store, &key).await?;
+        if let Some(i) = e.ids.iter().position(|id| *id == m.id) {
+            e.ids.remove(i);
+            write_quoted_by(store, &key, &e).await?;
+        }
+    }
     let Some(key) = index_key_of(m) else {
         return Ok(());
     };
@@ -514,6 +595,203 @@ pub(crate) async fn drop_quote_index<B: KvBackend + Clone>(
     } else {
         store.put(NS_QUOTEIDX, &key, &ids).await
     }
+}
+
+/// The `quotedby` key `m`'s quote is indexed under: only a quote that holds
+/// copied content (not flagged, not removed, with a target).
+pub(crate) fn quoted_by_key_of(m: &Message) -> Option<String> {
+    m.quote
+        .as_ref()
+        .filter(|q| !q.referenced_not_found && q.kind != QuoteKind::Removed && q.target_ts > 0)
+        .map(quote_key)
+}
+
+/// One `quotedby` entry: the replies (at most [`MAX_QUOTE_REPLIES`]) and
+/// whether more were left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QuotedBy {
+    pub ids: Vec<String>,
+    pub overflow: bool,
+}
+
+impl QuotedBy {
+    /// Add reply `id`: kept if there is room, else the entry overflows.
+    /// Whether it changed.
+    pub(crate) fn add(&mut self, id: &str) -> bool {
+        if self.ids.iter().any(|i| i == id) {
+            return false;
+        }
+        if self.ids.len() >= MAX_QUOTE_REPLIES {
+            return !std::mem::replace(&mut self.overflow, true);
+        }
+        self.ids.push(id.to_owned());
+        true
+    }
+}
+
+/// The `quotedby` entry under `key` (empty when absent). A damaged entry,
+/// or one with more than [`MAX_QUOTE_REPLIES`] ids, reads as an empty one
+/// that overflowed: whatever it named is found by the scan.
+pub(crate) async fn read_quoted_by<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    key: &str,
+) -> Result<QuotedBy, CoreError> {
+    Ok(stored_quoted_by(store, key).await?.unwrap_or_default())
+}
+
+/// [`read_quoted_by`], `None` when no entry is stored.
+async fn stored_quoted_by<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    key: &str,
+) -> Result<Option<QuotedBy>, CoreError> {
+    store
+        .get_with(NS_QUOTEDBY, key, |v| {
+            Ok(postcard::from_bytes::<(BoundedIds, bool)>(v)
+                .map(|(ids, overflow)| QuotedBy {
+                    ids: ids.0,
+                    overflow,
+                })
+                .unwrap_or(QuotedBy {
+                    ids: vec![],
+                    overflow: true,
+                }))
+        })
+        .await
+}
+
+/// Write `e` under `key` (buffered); an empty entry that never overflowed
+/// is deleted.
+pub(crate) async fn write_quoted_by<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    key: &str,
+    e: &QuotedBy,
+) -> Result<(), CoreError> {
+    if e.ids.is_empty() && !e.overflow {
+        store.delete(NS_QUOTEDBY, key).await
+    } else {
+        store.put(NS_QUOTEDBY, key, &(&e.ids, e.overflow)).await
+    }
+}
+
+/// Index reply `m`, whose quote holds content copied from its stored
+/// original, under that original (buffered, one read).
+pub(crate) async fn note_quoted_by<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+) -> Result<(), CoreError> {
+    let Some(key) = quoted_by_key_of(m) else {
+        return Ok(());
+    };
+    let mut e = read_quoted_by(store, &key).await?;
+    if e.add(&m.id) {
+        write_quoted_by(store, &key, &e).await?;
+    }
+    Ok(())
+}
+
+/// The `quotedby` keys of `orig`: its own id and each of its edits'
+/// `<author>.<ts>` (a reply may name any version).
+pub(crate) fn quoted_by_keys(orig: &Message) -> Vec<String> {
+    let mut keys = vec![orig.id.clone()];
+    for k in edit_index_keys(orig) {
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    keys
+}
+
+/// Wipe the quote of `r` if it holds content of the original named by one
+/// of `keys` ([`wipe_quote`]); whether it did.
+fn wipe_if_quoting(r: &mut Message, keys: &[String]) -> bool {
+    if r.deleted {
+        return false;
+    }
+    match r.quote.as_mut() {
+        Some(q) if q.kind != QuoteKind::Removed && keys.contains(&quote_key(q)) => {
+            wipe_quote(q);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `orig` is about to be deleted for everyone or removed (module docs):
+/// wipe the copied quotes of the replies in its `quotedby` entries (and,
+/// for an entry that overflowed, of every reply in its conversation that
+/// quotes it), write them and delete the entries (buffered, the caller's
+/// write; the caller holds the persist lock). Call it before `orig`'s
+/// fields or index entries are cleared. Returns the replies changed (their
+/// records as written), for a `MessageUpdated` each after the commit. A
+/// reply record that cannot be decoded is skipped; a storage error is
+/// returned.
+pub(crate) async fn clear_quotes_of<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    orig: &Message,
+) -> Result<Vec<Message>, CoreError> {
+    let keys = quoted_by_keys(orig);
+    let mut changed: Vec<Message> = vec![];
+    let mut overflow = false;
+    // The entries in one round, then the replies' `msgidx` entries and
+    // records in one round each (not one read after the other per reply).
+    let ks: Vec<(&str, &str)> = keys.iter().map(|k| (NS_QUOTEDBY, k.as_str())).collect();
+    store.prefetch(&ks).await?;
+    let mut stored = vec![];
+    let mut ids: Vec<String> = vec![];
+    for key in &keys {
+        if let Some(e) = stored_quoted_by(store, key).await? {
+            overflow |= e.overflow;
+            ids.extend(
+                e.ids
+                    .iter()
+                    .filter(|i| !ids.contains(i))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+            stored.push(key);
+        }
+    }
+    if !ids.is_empty() {
+        let ks: Vec<(&str, &str)> = ids.iter().map(|i| (NS_MSGIDX, i.as_str())).collect();
+        store.prefetch(&ks).await?;
+        let mut at: Vec<(String, &str)> = vec![];
+        for id in &ids {
+            if let Some(conv) = store.get::<String>(NS_MSGIDX, id).await? {
+                at.push((msg_ns(&conv), id));
+            }
+        }
+        let ks: Vec<(&str, &str)> = at.iter().map(|(ns, id)| (ns.as_str(), *id)).collect();
+        store.prefetch(&ks).await?;
+    }
+    for id in &ids {
+        let mut r = match find_message(store, id).await {
+            Ok(Some(m)) => m,
+            Ok(None) | Err(CoreError::Decode(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if wipe_if_quoting(&mut r, &keys) {
+            put_message(store, &r).await?;
+            changed.push(r);
+        }
+    }
+    for key in stored {
+        store.delete(NS_QUOTEDBY, key).await?;
+    }
+    if overflow {
+        for (_, mut r) in store
+            .list_with_lenient(&msg_ns(&orig.conv_id), decode_message)
+            .await?
+        {
+            if r.id == orig.id || changed.iter().any(|m| m.id == r.id) {
+                continue;
+            }
+            if wipe_if_quoting(&mut r, &keys) {
+                put_message(store, &r).await?;
+                changed.push(r);
+            }
+        }
+    }
+    Ok(changed)
 }
 
 /// The first step of looking up the original of `q`, the quote of message
@@ -597,17 +875,18 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// Settle the quote `message` carries, as sent (module docs): drop it by
-    /// Desktop's group rules, find the original and copy from it, or flag it.
-    /// Returns `true` when the quote is flagged and its original is absent:
-    /// the caller indexes it ([`put_quote_index`]) when it stores `message`.
-    pub(super) async fn settle_quote(&self, message: &mut Message) -> Result<bool, CoreError> {
+    /// Desktop's group rules, find the original and copy from it, or flag it
+    /// (an original found deleted leaves none of the sender's content,
+    /// [`wipe_quote`]). Returns how the caller indexes the quote when it
+    /// stores `message` ([`Settle`]).
+    pub(super) async fn settle_quote(&self, message: &mut Message) -> Result<Settle, CoreError> {
         if !ranges_in_bounds(&message.ranges) {
             // Built within the bounds; a record that would not encode must
             // never poison the envelope.
             message.ranges.clear();
         }
         let Some(mut q) = message.quote.take() else {
-            return Ok(false);
+            return Ok(Settle::Unindexed);
         };
         if q.group_id.is_some() {
             // The private-reply rules (`handleDataMessage` L442-460).
@@ -617,35 +896,41 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 self.our_aci_str()
             };
             if message.conv_id.starts_with("g:") || q.author != expected {
-                q.text.zeroize();
-                return Ok(false);
+                wipe_quote(&mut q);
+                return Ok(Settle::Unindexed);
             }
         }
-        let missing = match self
+        let settle = match self
             .find_original(&message.conv_id, &message.id, &q)
             .await?
         {
             Original::Found(orig) => {
                 copy_from(&mut q, &orig);
-                false
+                Settle::Copied
             }
             Original::Missing => {
                 q.referenced_not_found = true;
-                true
+                Settle::Missing
             }
-            Original::Unmatched | Original::Deleted => {
+            Original::Unmatched => {
                 q.referenced_not_found = true;
-                false
+                Settle::Unindexed
+            }
+            // The original was deleted for everyone: nothing of it is kept
+            // (owner's rule; Desktop keeps the sender's text, DIFFERS).
+            Original::Deleted => {
+                wipe_quote(&mut q);
+                Settle::Unindexed
             }
         };
         if !quote_in_bounds(&q) {
             // Built within the bounds; a record that would not encode must
             // never poison the envelope.
-            q.text.zeroize();
-            return Ok(false);
+            wipe_quote(&mut q);
+            return Ok(Settle::Unindexed);
         }
         message.quote = Some(q);
-        Ok(missing)
+        Ok(settle)
     }
 
     /// The message `ts` of `author` (or an edit with that timestamp) was just
@@ -665,7 +950,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// [`Self::settle_replies`] without the events: the replies it changed
-    /// (and wrote).
+    /// (and wrote). A reply copied now is indexed in `quotedby`; one whose
+    /// original turns out deleted (an import tombstone in an empty slot)
+    /// keeps none of the sender's content ([`wipe_quote`]).
     pub(super) async fn resettle_replies(
         &self,
         author: &str,
@@ -677,6 +964,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Ok(vec![]);
         }
         let mut changed = vec![];
+        let mut copied: Vec<String> = vec![];
         for id in ids {
             // A reply record that cannot be decoded is skipped; any other
             // error (storage) is returned and keeps the entry.
@@ -691,13 +979,16 @@ impl<B: KvBackend + Clone> Receiver<B> {
             if reply.deleted || !q.referenced_not_found || q.author != author || q.target_ts != ts {
                 continue;
             }
-            let Original::Found(orig) = self.find_original(&reply.conv_id, &reply.id, &q).await?
-            else {
-                continue;
-            };
-            copy_from(&mut q, &orig);
-            if !quote_in_bounds(&q) {
-                continue;
+            match self.find_original(&reply.conv_id, &reply.id, &q).await? {
+                Original::Found(orig) => {
+                    copy_from(&mut q, &orig);
+                    if !quote_in_bounds(&q) {
+                        continue;
+                    }
+                    copied.push(reply.id.clone());
+                }
+                Original::Deleted => wipe_quote(&mut q),
+                Original::Missing | Original::Unmatched => continue,
             }
             reply.quote = Some(q);
             put_message(&self.store, &reply).await?;
@@ -705,6 +996,16 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         // Whatever did not match now never will (the original is stored).
         self.store.delete(NS_QUOTEIDX, &key).await?;
+        if !copied.is_empty() {
+            let mut e = read_quoted_by(&self.store, &key).await?;
+            let mut dirty = false;
+            for id in &copied {
+                dirty |= e.add(id);
+            }
+            if dirty {
+                write_quoted_by(&self.store, &key, &e).await?;
+            }
+        }
         Ok(changed)
     }
 }

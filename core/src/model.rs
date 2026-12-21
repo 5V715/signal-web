@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V6`: the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte, `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order | `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4` ; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V6`: the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order | `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
@@ -317,6 +317,12 @@ impl fmt::Debug for BodyRange {
 pub enum QuoteKind {
     Normal,
     GiftBadge,
+    /// The original was deleted for everyone or removed (expired): the
+    /// content the quote held of it is wiped (text, ranges and attachment
+    /// summary empty, [`Quote::referenced_not_found`] set; author and
+    /// target kept). The view shows the box with "Original message not
+    /// found" (signal-facts 4.5, DIFFERS: Desktop keeps the copied text).
+    Removed,
 }
 
 /// The first attachment of a quoted message, without thumbnail (the UI
@@ -394,9 +400,15 @@ pub(crate) fn ranges_in_bounds(ranges: &[BodyRange]) -> bool {
 }
 
 /// A quote within its bounds (text, ranges, attachments and their strings,
-/// a non-empty author of at most [`MAX_ACI_STRING`] bytes).
+/// a non-empty author of at most [`MAX_ACI_STRING`] bytes); a
+/// [`QuoteKind::Removed`] one holds no content and is flagged.
 pub(crate) fn quote_in_bounds(q: &Quote) -> bool {
-    !q.author.is_empty()
+    (q.kind != QuoteKind::Removed
+        || (q.text.is_empty()
+            && q.ranges.is_empty()
+            && q.attachments.is_empty()
+            && q.referenced_not_found))
+        && !q.author.is_empty()
         && q.author.len() <= MAX_ACI_STRING
         && q.text.len() <= MAX_QUOTE_TEXT
         && ranges_in_bounds(&q.ranges)
@@ -1053,15 +1065,48 @@ fn quote_attachment_kind(
 }
 
 impl QuoteView {
+    /// Whether the view of `q` shows none of its content: its original was
+    /// removed ([`QuoteKind::Removed`]) or the lookup found a tombstone.
+    pub(crate) fn hides_content(q: &Quote, lookup: &QuoteLookup) -> bool {
+        q.kind == QuoteKind::Removed || lookup.state == QuoteState::Deleted
+    }
+
     /// The view of `q`, or `None` when Desktop shows no box: no text, no
     /// attachment and not a gift badge. `mention_name` names the mentions
     /// of the quote's ranges; `lookup` is the lookup of the original.
+    ///
+    /// Nothing of the original's content is shown when the original is gone
+    /// ([`Self::hides_content`]): a [`QuoteKind::Removed`] quote, or a
+    /// lookup that found a tombstone (the backstop for a reply that still
+    /// holds copied text, e.g. one beyond the `quotedby` bound). Then the
+    /// box has the author only, with the "not found" warning.
     pub(crate) fn build(
         q: &Quote,
         author_name: String,
         mention_name: impl FnMut(&str) -> String,
         lookup: QuoteLookup,
     ) -> Option<Self> {
+        if Self::hides_content(q, &lookup) {
+            let shown = q.kind == QuoteKind::Removed
+                || q.kind == QuoteKind::GiftBadge
+                || !q.text.is_empty()
+                || !q.attachments.is_empty();
+            return shown.then(|| Self {
+                author_name,
+                text: String::new(),
+                ranges: vec![],
+                attachment: None,
+                file_name: None,
+                gift_badge: false,
+                target_id: None,
+                state: match lookup.state {
+                    QuoteState::Normal => QuoteState::NotFound,
+                    s => s,
+                },
+                group_name: lookup.group_name,
+                group_missing: lookup.group_missing,
+            });
+        }
         let gift_badge = q.kind == QuoteKind::GiftBadge;
         if !gift_badge && q.text.is_empty() && q.attachments.is_empty() {
             return None;
@@ -4302,6 +4347,89 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_quote_roundtrips_and_holds_nothing() {
+        let mut m = message(vec![]);
+        let mut q = quote("secret");
+        crate::receive::wipe_quote(&mut q);
+        assert_eq!(q.kind, QuoteKind::Removed);
+        assert!(q.text.is_empty() && q.ranges.is_empty() && q.attachments.is_empty());
+        assert!(q.referenced_not_found);
+        m.quote = Some(q.clone());
+        let bytes = encode_message(&m).unwrap();
+        assert_eq!(decode_message(&bytes).unwrap().quote, Some(q.clone()));
+        // Any content with `Removed` breaks the invariant (write and read).
+        for bad in [
+            Quote {
+                text: "x".into(),
+                ..q.clone()
+            },
+            Quote {
+                ranges: vec![style(0, 1, Style::Bold)],
+                ..q.clone()
+            },
+            Quote {
+                attachments: vec![QuotedAttachment {
+                    content_type: "image/png".into(),
+                    file_name: None,
+                }],
+                ..q.clone()
+            },
+            Quote {
+                referenced_not_found: false,
+                ..q.clone()
+            },
+        ] {
+            m.quote = Some(bad);
+            assert!(encode_message(&m).is_err());
+        }
+    }
+
+    #[test]
+    fn a_removed_or_deleted_original_shows_the_not_found_box_without_content() {
+        let mut q = quote("SECRET");
+        q.ranges = vec![style(0, 3, Style::Spoiler)];
+        q.attachments = vec![QuotedAttachment {
+            content_type: "application/pdf".into(),
+            file_name: Some("SECRET.pdf".into()),
+        }];
+        let lookup = |state| QuoteLookup {
+            state,
+            target_id: (state == QuoteState::Normal).then(|| "t".into()),
+            group_name: None,
+            group_missing: false,
+        };
+        let build = |q: &Quote, state| {
+            QuoteView::build(q, "Ann".into(), |_| "n".into(), lookup(state)).unwrap()
+        };
+        // The backstop: the original is a tombstone.
+        let v = build(&q, QuoteState::Deleted);
+        assert_eq!(v.author_name, "Ann");
+        assert!(v.text.is_empty() && v.ranges.is_empty());
+        assert!(v.attachment.is_none() && v.file_name.is_none() && !v.gift_badge);
+        assert_eq!(
+            (v.state, v.target_id.as_deref()),
+            (QuoteState::Deleted, None)
+        );
+        assert!(!serde_json::to_string(&v).unwrap().contains("SECRET"));
+        // A removed quote: the box with the warning, whatever the lookup.
+        crate::receive::wipe_quote(&mut q);
+        for state in [
+            QuoteState::Normal,
+            QuoteState::NotFound,
+            QuoteState::Deleted,
+        ] {
+            let v = build(&q, state);
+            assert!(v.text.is_empty() && v.target_id.is_none());
+            assert_ne!(v.state, QuoteState::Normal);
+        }
+        // Not looked up (`MessageView::from`): not found as well.
+        let mut m = message(vec![]);
+        m.quote = Some(q);
+        let v = MessageView::from(&m).quote.unwrap();
+        assert_eq!(v.state, QuoteState::NotFound);
+    }
+
+    #[test]
     fn quote_view_labels_and_visibility() {
         let view = |text: &str, atts: Vec<QuotedAttachment>, kind: QuoteKind| {
             let mut m = message(vec![]);
@@ -4532,8 +4660,15 @@ mod tests {
         // ... kind, group id None, flag false, ranges (empty).
         assert_eq!(&bytes[n - 4..], &[1, 0, 0, 0]);
         let mut bad = bytes.clone();
-        bad[n - 4] = 2;
+        bad[n - 4] = 3;
         assert!(decode_message(&bad).is_err(), "unknown quote kind");
+        // 2 is `Removed`: only valid without content and flagged.
+        let mut bad = bytes.clone();
+        bad[n - 4] = 2;
+        assert!(
+            decode_message(&bad).is_err(),
+            "a removed quote holds content"
+        );
         // Invalid UTF-8 in the quote text, the author, a quote mention's
         // ACI, a body mention's ACI and a quoted attachment's strings.
         let corrupt = |m: &Message, needle: &str| {

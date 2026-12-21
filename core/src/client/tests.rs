@@ -9900,3 +9900,76 @@ fn a_page_of_replies_resolves_quotes_without_a_read_per_reply() {
         "at most one prefetch round"
     );
 }
+
+/// Finding 1 (final wave): the sweep that removes an original emits, after
+/// its commit, a `MessageUpdated` for each reply whose copied quote it
+/// wiped; no event carries the old text.
+#[test]
+fn sweep_emits_the_replies_whose_copied_quote_it_wiped() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (conv, id) = put_timed(
+        &mut pool,
+        &client,
+        SERVER_NOW - 120_000,
+        SERVER_NOW - 60_000,
+    );
+    let store = client.store().unwrap();
+    let reply_id = pool.run_until(async {
+        let orig = crate::receive::get_message(&store, &conv, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = orig.clone();
+        r.id = format!("{}.{}", orig.sender, orig.ts + 1);
+        r.ts += 1;
+        r.body = "reply".into();
+        r.expires_in_ms = None;
+        r.expires_at = None;
+        r.quote = Some(crate::model::Quote {
+            target_ts: orig.ts,
+            author: orig.sender.clone(),
+            text: "SECRET poof".into(),
+            ranges: vec![],
+            attachments: vec![],
+            kind: crate::model::QuoteKind::Normal,
+            group_id: None,
+            referenced_not_found: false,
+        });
+        store.put("msgidx", &r.id, &conv).await.unwrap();
+        crate::receive::put_message(&store, &r).await.unwrap();
+        crate::receive::write_quoted_by(
+            &store,
+            &orig.id,
+            &crate::receive::QuotedBy {
+                ids: vec![r.id.clone()],
+                overflow: false,
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+        r.id
+    });
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *e.world.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    assert!(!stored(&mut pool, &client, &conv, &id));
+    let updates: Vec<Value> = events
+        .borrow()
+        .iter()
+        .filter(|e| e["type"] == "messageUpdated")
+        .cloned()
+        .collect();
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    let m = &updates[0]["message"];
+    assert_eq!(m["id"], json!(reply_id));
+    assert_eq!(m["quote"]["text"], json!(""));
+    assert_eq!(m["quote"]["state"], json!("not_found"));
+    let all = serde_json::to_string(&*events.borrow()).unwrap();
+    assert!(!all.contains("SECRET"), "{all}");
+    pool.run_until(client.lock());
+}

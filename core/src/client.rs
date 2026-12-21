@@ -1950,6 +1950,23 @@ fn emit(sink: &EventSink, e: &Event) {
     sink(serde_json::to_string(e).expect("events serialize"));
 }
 
+/// After a committed removal: a `MessageUpdated` for each reply whose
+/// copied quote of the removed message was wiped (`cleared`, the records
+/// as written; the UI drops the ones it has not loaded). A view whose
+/// kept flags cannot be read is skipped: the next page shows it.
+async fn emit_cleared<B: KvBackend + Clone>(
+    sink: &EventSink,
+    store: &EncryptedStore<B>,
+    own: Option<&str>,
+    cleared: &[Message],
+) {
+    for r in cleared {
+        if let Ok(message) = kept::message_view(store, own, r).await {
+            emit(sink, &Event::MessageUpdated { message });
+        }
+    }
+}
+
 /// Value of `name` in `name:value` header lines (case-insensitive).
 pub(crate) fn header_value<'a>(headers: &'a [String], name: &str) -> Option<&'a str> {
     headers.iter().find_map(|h| {
@@ -3156,7 +3173,7 @@ where
             .retry_guard(&conv, msg_id)
             .ok_or_else(|| perr(ERR_UPLOAD_IN_PROGRESS))?;
         let keeping = inner.keep_lock.lock().await;
-        let (message, conversation, chunks) = {
+        let (message, conversation, chunks, cleared) = {
             let _p = session.receiver.persist_lock().lock().await;
             if session.receiver.is_wiped() || !current() {
                 return Err(locked());
@@ -3189,7 +3206,7 @@ where
                 }
                 None => None,
             };
-            (m, conversation, swept.chunks)
+            (m, conversation, swept.chunks, swept.cleared)
         };
         session
             .receiver
@@ -3214,6 +3231,7 @@ where
         let sink = inner.sink.borrow().clone();
         if let Some(sink) = &sink {
             emit(sink, &removed);
+            emit_cleared(sink, store, inner.own_aci().as_deref(), &cleared).await;
         }
         // Committed: the removal is done whatever follows. A title that
         // cannot be read skips only ConversationUpdated (its preview shows
@@ -4915,6 +4933,8 @@ where
             for e in &swept.events {
                 emit(&sink, e);
             }
+            // Replies whose copied quote of a removed message was wiped.
+            emit_cleared(&sink, store, self.own_aci().as_deref(), &swept.cleared).await;
         }
         // A title that could not be read: reported only now, after the
         // committed removals' events are out.
