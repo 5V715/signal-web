@@ -1793,7 +1793,7 @@ for this section.
   such a data message creates no message record, whatever else it carries.
 - **CONFIRMED** (`background.preload.ts` L2807-2814, L2830-2833, L3386-3399). A reaction with
   no `targetAuthorAci` or a zero `targetSentTimestamp` fails a `strictAssert` (Desktop errors
-  out of the handler). signal-web: ignored, nothing written.
+  out of the handler). signal-web: ignored, nothing but the envelope dedupe entry.
 
 ### 5.2 Emoji validity and bound
 
@@ -1980,6 +1980,8 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
     group state, which the import does not read (the state is usually not fetched yet, and the importer
     reads before it writes), so a group's membership is not applied (not feasible; a former member's
     archive reaction may stay).
+    The import also does not apply live's refusal on our outgoing messages (5.3): a non-sync reactor on a
+    `Failed` message and, in groups, a reactor listed in `not_delivered` are kept.
   - **Emoji, INFERRED.** Exactly Desktop's table (`emoji::is_emoji`, 5.2), as live. An invalid or empty
     emoji **drops that reaction** (before the next rule: an invalid later reaction of a reactor does not
     displace an earlier valid one, as an ignored live reaction leaves the stored one). The record bound
