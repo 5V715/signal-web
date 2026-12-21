@@ -4,7 +4,7 @@
 
 **Goal:** Edited messages show their newest version with "Edited", and messages deleted for everyone show "This message was deleted" with their content wiped from the vault — for live messages, phone sync transcripts and the history import.
 
-**Architecture:** A new message record version `V5` adds `revisions` (earlier versions), `edited_at` and `deleted`. The receive path applies `EditMessage` and `DataMessage.delete` to the stored target found by its id `"{author ACI}.{sent ts}"` (`NS_MSGIDX`), under the existing locks, following Signal Desktop's rules pinned first in the facts file. A delete turns the record into a tombstone and wipes kept media, keep-queue entries and the expiry entry. The import maps backup `revisions` and `RemoteDeletedMessage` into the same fields. The view gains optional `edited` / `deleted` flags; the renderer shows them.
+**Architecture:** A new message record version `V5` adds `revisions` (earlier versions), `edited_at` and `deleted`. The receive path applies `EditMessage` and `DataMessage.delete` to the stored target found by its id `"{author ACI}.{sent ts}"` (`NS_MSGIDX`), under the existing locks, following Signal Desktop's rules pinned first in the facts file. A delete turns the record into a tombstone and wipes kept media and keep-queue entries; the tombstone keeps its expiry entry. The import maps backup `revisions` and `RemoteDeletedMessage` into the same fields. The view gains optional `edited` / `deleted` flags; the renderer shows them.
 
 **Tech Stack:** Rust core (prost protos, postcard records, encrypted store), TypeScript worker/shell/renderer, node test runner.
 

@@ -41,11 +41,13 @@
 //! An edit whose target is not stored yet is held in memory only, in
 //! [`Receiver::held_edits`]: at most [`MAX_HELD_EDITS`], dropped after 48 h
 //! of server time, a duplicate (author, target, edit timestamp) held once,
-//! cleared with [`Receiver::clear_held_edits`] (client teardown: lock,
+//! cleared with [`Receiver::clear_held_state`] (client teardown: lock,
 //! logout, unlink; and a wipe). When the target is stored, the held edits
 //! naming it are applied right after, as Desktop's second `modifyTargetMessage`
 //! run does, each against the version the previous one produced (bounded by
-//! [`REPLAY_LIMIT`]). Nothing about a held edit is persisted.
+//! [`REPLAY_LIMIT`]). Nothing about a held edit is persisted: held modifiers (edits and
+//! deletes) are lost if the envelope's commit fails, the same as on lock or
+//! reload.
 
 use super::*;
 use crate::kept::message_view;
@@ -165,7 +167,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
 
     /// Forget every held early edit and delete, and the record of wiped
     /// media.
-    pub(crate) fn clear_held_edits(&self) {
+    pub(crate) fn clear_held_state(&self) {
         self.held_edits.borrow_mut().clear();
         self.held_deletes.borrow_mut().clear();
         self.deleted_media.take();

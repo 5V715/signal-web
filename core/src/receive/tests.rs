@@ -4623,7 +4623,7 @@ fn held_edits_cleared_on_lock() {
         assert_eq!(rx.held_edit_count(), 1);
         // The client's teardown (lock, logout, unlink) and a wipe both
         // clear them.
-        rx.clear_held_edits();
+        rx.clear_held_state();
         assert_eq!(rx.held_edit_count(), 0);
 
         rx.handle(
@@ -5370,7 +5370,7 @@ fn held_deletes_cleared_on_lock() {
             .unwrap();
         assert_eq!(rx.held_delete_count(), 1);
         // The client's teardown (lock, logout, unlink) and a wipe.
-        rx.clear_held_edits();
+        rx.clear_held_state();
         assert_eq!(rx.held_delete_count(), 0);
         rx.handle(&send(&a, &us, &delete_of(T0, d + 1), d + 1).await, d + 1)
             .await
@@ -5572,7 +5572,7 @@ fn clearing_held_state_forgets_deleted_media_too() {
         rx.handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
             .await
             .unwrap();
-        rx.clear_held_edits();
+        rx.clear_held_state();
         let gone = rx.take_deleted_media();
         assert!(gone.chunks.is_empty() && gone.messages.is_empty());
     });

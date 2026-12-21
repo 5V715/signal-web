@@ -33,13 +33,14 @@
 //! [`Receiver::held_deletes`]: at most [`MAX_HELD_DELETES`] (oldest dropped
 //! first), dropped after 48 h of server time, a duplicate (author,
 //! conversation, target timestamp) held once, cleared with
-//! [`Receiver::clear_held_edits`] and on a wipe. When the target is stored,
+//! [`Receiver::clear_held_state`] and on a wipe. When the target is stored,
 //! the held delete naming it is applied right after, **before** the held
 //! edits, as Desktop's `modifyTargetMessage` does, and it is validated
 //! then. Its `MessageAdded` carries the tombstone, never the content. A
 //! held delete that names an *edit's* timestamp is applied when that edit
 //! is (live, transcript or held), and the held edits of the deleted message
-//! are dropped.
+//! are dropped. Held modifiers are lost if the envelope's commit fails, the
+//! same as on lock or reload.
 
 use super::edit::{NS_EDITIDX, drop_edit_index};
 use super::*;

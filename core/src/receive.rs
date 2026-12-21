@@ -1154,8 +1154,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let _p = self.pni_lock.lock().await;
         let _s = self.persist_lock.lock().await;
         self.wiped.set(true);
-        self.clear_held_edits();
-        self.deleted_media.take();
+        self.clear_held_state();
         self.store.wipe_shared().await
     }
 

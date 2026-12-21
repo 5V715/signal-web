@@ -1632,7 +1632,7 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         let session = self.session.borrow_mut().take();
         if let Some(s) = &session {
             s.unauth.close();
-            s.receiver.clear_held_edits();
+            s.receiver.clear_held_state();
         }
         drop(session);
         *self.store.borrow_mut() = None;
