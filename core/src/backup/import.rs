@@ -940,9 +940,13 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         });
         // The reactions: authors resolve as quotes' do (us, or a contact
         // with an ACI), the rest as live receive validates them (facts 5.6).
+        // In a direct chat only us or the peer may have reacted, as live
+        // receive refuses any other reactor; a group's membership is not
+        // known to the import (facts 5.6).
         let reactions = import_reactions(reactions_in, self.now_server_ms, |id| {
             match self.peers.get(&id)? {
                 Peer::Me => Some(self.me.clone()),
+                Peer::Contact(u) if kind == ConversationKind::Direct && peer != Some(*u) => None,
                 Peer::Contact(u) => Some(aci_string(*u)),
                 _ => None,
             }

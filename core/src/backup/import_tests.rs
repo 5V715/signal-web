@@ -4828,16 +4828,14 @@ fn imported_reactions_kept_and_ordered() {
         vec![
             breaction("\u{1f44d}", R_BOB, 300, 30),
             breaction("\u{2764}\u{fe0f}", R_SELF, 100, 10),
-            breaction("\u{1f602}", R_CAROL, 200, 20),
         ],
     ));
     // Timestamps as sort orders, and a tie: archive order.
     f.push(bob_with_reactions(
         t + 10,
         vec![
-            breaction("\u{1f44d}", R_BOB, 5_000, 1_800_000_000_500),
             breaction("\u{1f602}", R_SELF, 4_000, 1_800_000_000_100),
-            breaction("\u{1f62e}", R_CAROL, 3_000, 1_800_000_000_100),
+            breaction("\u{1f62e}", R_BOB, 3_000, 1_800_000_000_100),
         ],
     ));
     // An edited message's reactions are the top level's; a revision's go.
@@ -4853,7 +4851,7 @@ fn imported_reactions_kept_and_ordered() {
         }),
     );
     let mut old = text("original");
-    old.reactions = vec![breaction("\u{1f602}", R_CAROL, 8, 2)];
+    old.reactions = vec![breaction("\u{1f602}", R_SELF, 8, 2)];
     e.revisions = vec![chat_item(
         C_BOB,
         R_BOB,
@@ -4864,12 +4862,11 @@ fn imported_reactions_kept_and_ordered() {
     f.push(item_frame(e));
     run(&vault, &f);
 
-    let (bob, me, carol) = (sid(BOB), sid(ME), sid(CAROL));
+    let (bob, me) = (sid(BOB), sid(ME));
     assert_eq!(
         view(&bob_msg(&vault, t)),
         vec![
             (me.clone(), "\u{2764}\u{fe0f}".into(), 100),
-            (carol.clone(), "\u{1f602}".into(), 200),
             (bob.clone(), "\u{1f44d}".into(), 300),
         ]
     );
@@ -4877,14 +4874,39 @@ fn imported_reactions_kept_and_ordered() {
         view(&bob_msg(&vault, t + 10)),
         vec![
             (me, "\u{1f602}".into(), 4_000),
-            (carol, "\u{1f62e}".into(), 3_000),
-            (bob.clone(), "\u{1f44d}".into(), 5_000),
+            (bob.clone(), "\u{1f62e}".into(), 3_000),
         ],
         "a tie keeps the archive order"
     );
     // The edited message (stored under its original's id).
     let m = bob_msg(&vault, t + 30);
     assert_eq!(view(&m), vec![(bob, "\u{1f44d}".into(), 7)]);
+}
+
+/// In a direct chat the import applies live receive's membership rule
+/// (facts 5.3, 5.6): only us or the chat's peer may have reacted; a third
+/// contact's reaction is dropped (and the message and the rest stay).
+#[test]
+fn imported_reactions_in_a_direct_chat_only_from_us_or_the_peer() {
+    let vault = TestVault::new(Staged::default());
+    let t = NOW - 10_000;
+    let mut f = header();
+    f.push(bob_with_reactions(
+        t,
+        vec![
+            breaction("\u{1f44d}", R_BOB, 300, 30),
+            breaction("\u{2764}\u{fe0f}", R_SELF, 100, 10),
+            breaction("\u{1f602}", R_CAROL, 200, 20),
+        ],
+    ));
+    run(&vault, &f);
+    assert_eq!(
+        view(&bob_msg(&vault, t)),
+        vec![
+            (sid(ME), "\u{2764}\u{fe0f}".into(), 100),
+            (sid(BOB), "\u{1f44d}".into(), 300),
+        ]
+    );
 }
 
 /// Each archive reaction goes through live receive's validation (facts
@@ -4953,9 +4975,23 @@ fn imported_reactions_are_bounded() {
             i as u64 + 1,
         ));
     }
-    f.push(bob_with_reactions(t, reactions));
+    // In a group: the import has no member list to check (facts 5.6).
+    let mut sm = text("reacted to");
+    sm.reactions = reactions;
+    f.push(item_frame(chat_item(
+        C_GROUP,
+        R_BOB,
+        t,
+        incoming(t + 1, true),
+        proto::chat_item::Item::StandardMessage(sm),
+    )));
     run(&vault, &f);
-    let m = bob_msg(&vault, t);
+    let m = msg(
+        &vault,
+        &group_conversation_id(&GROUP_KEY),
+        &format!("{}.{t}", sid(BOB)),
+    )
+    .unwrap();
     assert_eq!(m.reactions.len(), MAX_REACTIONS);
     assert_eq!(m.reactions[0].sent_ts, 0);
     assert_eq!(
