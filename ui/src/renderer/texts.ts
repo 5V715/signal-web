@@ -183,8 +183,30 @@ export const ACTION_TEXT = Object.freeze({
   deleteForEveryone: "Delete for everyone",
   /** icu:cancel */
   cancel: "Cancel",
-  /** The failed edit's line on the bubble: the renderer's existing "Not sent" (as failed attachments). */
-  notSent: "Not sent",
+  /** icu:editFailed: our failed edit's metadata button. */
+  editFailed: "Edit failed, click for details",
+  /** icu:ResendMessageEdit__body */
+  resendEditText: "This edit could not be sent. Check your connection and try again",
+  /** icu:ResendMessageEdit__button */
+  sendAgain: "Send again",
+  /** icu:deleteFailedClickForDetails: our failed delete's metadata button while a retry is possible. */
+  deleteFailedDetails: "Delete failed, click for details",
+  /** icu:deleteFailed: the same once no retry is possible. */
+  deleteFailed: "Delete failed",
+  /** icu:retryDeleteForEveryone--title (screen readers only). */
+  retryDeleteTitle: "Retry failed delete?",
+  /** icu:retryDeleteForEveryone--body */
+  retryDeleteText: "Message failed to delete. Check your connection and try again.",
+  /** icu:retryDeleteForEveryone--tryAgain */
+  tryAgain: "Try again",
+  /** icu:DiscardDraftDialog__title */
+  discardDraftTitle: "Discard draft?",
+  /** icu:DiscardDraftDialog__description */
+  discardDraftText: "This action can't be undone.",
+  /** icu:discard (the dialog's action; that it reads icu:discard is INFERRED, the component is not in the checkout). */
+  discardDraft: "Discard",
+  /** The send button's name (signal-web's existing text). */
+  send: "Send",
   /** icu:you: the reply bar's author for our own message (facts 4.9, as the core's quotes). */
   you: "You",
   /** signal-web's names::UNKNOWN_MEMBER: a group message's author without a name. */

@@ -846,7 +846,8 @@ test("mentions_build_placeholders_at_utf16_offsets", () => {
   assert.deepEqual(v, { value: "😀 @Ana ", caret: 8 });
   v = m.insert(v.value + "and @", v.value.length + 4, v.value.length + 5, { handle: HB, name: "Bo" });
   assert.equal(v.value, "😀 @Ana and @Bo ");
-  assert.deepEqual(m.build(v.value + "!"), {
+  const { text, mentions } = m.build(v.value + "!");
+  assert.deepEqual({ text, mentions }, {
     text: `😀 ${OBJ} and ${OBJ} !`,
     mentions: [{ start: 3, length: 1, member: HA }, { start: 9, length: 1, member: HB }],
   });
@@ -861,7 +862,8 @@ test("an_edit_inside_a_mention_drops_it_and_text_around_it_shifts_it", () => {
   assert.deepEqual(m.build("yy x @Ana !").mentions, [{ start: 5, length: 1, member: HA }]);
   // A character deleted inside it: it is plain text from then on.
   m.sync("yy x @An !");
-  assert.deepEqual(m.build("yy x @An !"), { text: "yy x @An !", mentions: [] });
+  const b = m.build("yy x @An !");
+  assert.deepEqual({ text: b.text, mentions: b.mentions }, { text: "yy x @An !", mentions: [] });
   // Text typed right after it keeps it.
   const n = new C.Mentions();
   n.insert("@", 0, 1, { handle: HB, name: "Bo" });
@@ -881,4 +883,35 @@ test("at_most_250_mentions", () => {
   }
   assert.equal(m.count, 250);
   assert.equal(m.build(v).mentions.length, 250);
+});
+
+test("typing_right_before_a_mention_keeps_it_when_the_caret_says_where", () => {
+  const m = new C.Mentions();
+  m.insert("x @", 2, 3, { handle: HA, name: "Ana" });
+  // "@" typed at 2, before the mention: by prefix and suffix alone it looks like a change inside it.
+  m.sync("x @@Ana ", 3);
+  assert.deepEqual(m.build("x @@Ana ").mentions, [{ start: 3, length: 1, member: HA }]);
+  assert.equal(m.build("x @@Ana ").text, `x @${OBJ} `);
+  // A deletion right before it (Backspace, caret after the deletion).
+  m.sync("x @Ana ", 2);
+  assert.deepEqual(m.build("x @Ana ").mentions, [{ start: 2, length: 1, member: HA }]);
+});
+
+test("an_edit_keeps_its_original_ranges_by_place_and_flags_a_lost_spoiler", () => {
+  const m = new C.Mentions();
+  // Body "a \uFFFC secret": a mention at 2 shown as "@Bo", a spoiler at 4.
+  m.edit("a @Bo secret", "a \uFFFC secret",
+    [{ start: 2, length: 1, kind: "mention" }, { start: 4, length: 6, kind: "spoiler" }],
+    [{ at: 2, text: "@Bo", from: 2, length: 1, keep: true }]);
+  let b = m.build("A @Bo secret");
+  assert.equal(b.text, `A ${OBJ} secret`);
+  assert.deepEqual(b.keep, [{ start: 2, from: 2 }, { start: 4, from: 4 }]);
+  assert.equal(b.lostSpoiler, false);
+  assert.equal(b.unchanged, false);
+  assert.equal(m.build("a @Bo secret").unchanged, true);
+  // One change at a time (the textarea's input events): inside the spoiler now.
+  m.sync("a @Bo sekret");
+  b = m.build("a @Bo sekret");
+  assert.deepEqual(b.keep, [{ start: 2, from: 2 }]);
+  assert.equal(b.lostSpoiler, true);
 });

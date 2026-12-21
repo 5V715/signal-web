@@ -4574,8 +4574,8 @@ test("our_own_messages_offer_edit_and_delete_only_within_desktops_limits", () =>
   assert.deepEqual(entriesFor(mine({ ts: now - DAY + 60_000 })), ["Reply", "React", "Edit", "Delete"]);
   // Reached nobody: no flags, and no reply to our own failed message (canReply).
   assert.equal(entriesFor(mine({ status: "failed", canReact: undefined, canEdit: undefined, canDelete: undefined })), null);
-  // A partly delivered group message keeps react, edit and delete, but no reply (core: our own Failed).
-  assert.deepEqual(entriesFor(mine({ status: "failed" }), GROUP), ["React", "Edit", "Delete"]);
+  // A partly delivered group message takes every action, a reply too (Desktop's canReplyOrReact).
+  assert.deepEqual(entriesFor(mine({ status: "failed" }), GROUP), ["Reply", "React", "Edit", "Delete"]);
   // Incoming: never edit or delete.
   assert.deepEqual(entriesFor(rich({ id: "a.1", body: "x", ts: now, canEdit: undefined })), ["Reply", "React"]);
   // A tombstone takes nothing; our failed delete offers "Retry Delete for Everyone" within 24 h.
@@ -4732,6 +4732,11 @@ test("edit_puts_the_text_in_the_composer_with_an_editing_bar", () => {
     key(r.document, ta(r.document), "Enter");
     assert.deepEqual(sentOf(r, "edit"), [{ t: "edit", convId: CONV.id, msgId: "me.1", text: "the plan" }]);
     assert.equal(sentOf(r, "sendText").length, 0);
+    // Still editing until the core answers (a refusal keeps the text).
+    assert.ok(r.document.querySelector(".edit-bar"));
+    key(r.document, ta(r.document), "Enter");
+    assert.equal(sentOf(r, "edit").length, 1, "one at a time");
+    r.h.apply({ t: "actionDone", action: "edit", convId: CONV.id, msgId: "me.1", status: "sent" });
     assert.equal(r.document.querySelector(".edit-bar"), null);
     assert.equal(ta(r.document).value, "");
     assert.equal(r.document.querySelector(".composer .send").getAttribute("aria-label"), "Send");
@@ -4782,26 +4787,59 @@ test("delete_asks_with_desktops_confirmation", () => {
   } finally { f.restore(); }
 });
 
-test("retry_entries_and_the_failed_edit_state_send_retry", () => {
+test("a_failed_edit_shows_desktops_button_and_confirmation_and_sends_again", () => {
+  const r = actionChat([mine({ id: "me.1", body: "fixed", edited: true, editFailed: true })]);
+  const f = trackFocus(r.document);
+  try {
+    const [edited] = r.document.querySelectorAll(".msg");
+    // icu:editFailed in place of the time (MessageMetadata.dom.tsx).
+    const b = edited.querySelector(".meta-failed");
+    assert.ok(b);
+    assert.equal(b.tagName, "BUTTON");
+    assert.equal(b.textContent, "Edit failed, click for details");
+    assert.ok(!r.document.body.textContent.includes("Not sent"));
+    click(r.document, b);
+    const d = confirmOf(r.document);
+    assert.equal(d.getAttribute("role"), "alertdialog");
+    assert.equal(d.querySelector(".delete-text").textContent, "This edit could not be sent. Check your connection and try again",
+      "icu:ResendMessageEdit__body");
+    assert.deepEqual([...d.querySelectorAll("button")].map((x) => x.textContent), ["Cancel", "Send again"]);
+    click(r.document, [...d.querySelectorAll("button")][0]);
+    assert.equal(sentOf(r, "retry").length, 0);
+    assert.equal(f.last, r.document.querySelector(".meta-failed"), "focus back on the button");
+    click(r.document, r.document.querySelector(".meta-failed"));
+    click(r.document, [...confirmOf(r.document).querySelectorAll("button")][1]);
+    assert.deepEqual(sentOf(r, "retry"), [{ t: "retry", convId: CONV.id, msgId: "me.1" }]);
+    // The menu keeps "Retry Send".
+    click(r.document, r.document.querySelector(".msg-actions"));
+    assert.ok(menuItems(r.document).some((i) => i.textContent === "Retry Send"));
+  } finally { f.restore(); }
+});
+
+test("a_failed_delete_shows_desktops_button_and_alertdialog_or_just_delete_failed", () => {
   const now = Date.now();
-  const r = actionChat([
-    mine({ id: "me.1", body: "fixed", edited: true, editFailed: true }),
-    rich({ id: "me.2", sender: "me", outgoing: true, status: "sent", body: "", deleted: true, deleteFailed: true, ts: now - 1000 }),
-  ]);
-  const [edited] = r.document.querySelectorAll(".msg");
-  // The edit's "Not sent" with "Retry Send" on the bubble.
-  const box = edited.querySelector(".edit-failed");
-  assert.ok(box);
-  assert.equal(box.querySelector(".send-status").textContent, "Not sent");
-  const retry = [...box.querySelectorAll("button")].find((b) => b.textContent === "Retry Send");
-  assert.ok(retry);
-  click(r.document, retry);
-  assert.deepEqual(sentOf(r, "retry"), [{ t: "retry", convId: CONV.id, msgId: "me.1" }]);
-  const tomb = r.document.querySelectorAll(".msg")[1];
-  assert.equal(tomb.querySelector(".edit-failed"), null);
-  click(r.document, tomb.querySelector(".msg-actions"));
-  click(r.document, menuItems(r.document)[0]);
-  assert.deepEqual(sentOf(r, "retry").at(-1), { t: "retry", convId: CONV.id, msgId: "me.2" });
+  const tomb = { id: "me.2", sender: "me", outgoing: true, status: "sent", body: "", deleted: true, deleteFailed: true, ts: now - 1000 };
+  const r = actionChat([rich(tomb)]);
+  const b = r.document.querySelector(".meta-failed");
+  assert.equal(b.textContent, "Delete failed, click for details", "icu:deleteFailedClickForDetails");
+  click(r.document, b);
+  const d = confirmOf(r.document);
+  assert.equal(d.getAttribute("role"), "alertdialog");
+  const title = d.querySelector(".delete-title");
+  assert.equal(title.textContent, "Retry failed delete?", "icu:retryDeleteForEveryone--title");
+  assert.ok(classesOf(title).includes("vh"), "screen reader only");
+  assert.equal(d.getAttribute("aria-labelledby"), title.id);
+  assert.equal(d.querySelector(".delete-text").textContent, "Message failed to delete. Check your connection and try again.");
+  assert.deepEqual([...d.querySelectorAll("button")].map((x) => x.textContent), ["Cancel", "Try again"]);
+  click(r.document, [...d.querySelectorAll("button")][1]);
+  assert.deepEqual(sentOf(r, "retry"), [{ t: "retry", convId: CONV.id, msgId: "me.2" }]);
+  // The menu keeps "Retry Delete for Everyone".
+  click(r.document, r.document.querySelector(".msg-actions"));
+  assert.deepEqual(menuItems(r.document).map((i) => i.textContent), ["Retry Delete for Everyone"]);
+  // Past 24 h no retry is possible: just "Delete failed" (icu:deleteFailed), no button.
+  const old = actionChat([rich({ ...tomb, ts: now - DAY - 60_000 })]);
+  assert.equal(old.document.querySelector(".meta-failed"), null);
+  assert.equal(old.document.querySelector(".msg .meta").textContent, "Delete failed");
 });
 
 test("action_failures_are_fixed_toasts_never_a_retry_state", async () => {
@@ -4912,18 +4950,152 @@ test("member_names_in_the_list_are_text_and_a_direct_chat_has_none", () => {
   assert.equal(d.document.querySelector(".mention-list"), null);
 });
 
-test("editing_a_message_with_mentions_keeps_the_ones_it_can_name", () => {
+test("an_edit_keeps_mentions_by_their_place_also_when_names_repeat_or_before_the_members_arrive", () => {
   const body = `hi ${OBJ} and ${OBJ}`;
-  const ranges = [{ start: 3, length: 1, kind: "mention", name: "Ana" }, { start: 9, length: 1, kind: "mention", name: "Bo" }];
-  const r = actionChat([mine({ body, ranges })], GROUP);
-  // Two members are called Bo: that mention cannot be named again and stays plain text.
-  r.h.apply({ t: "members", convId: GROUP.id, items: [{ handle: HA, name: "Ana" }, { handle: HB, name: "Bo" }, { handle: HC, name: "Bo" }] });
+  const ranges = [{ start: 3, length: 1, kind: "mention", name: "Bo" }, { start: 9, length: 1, kind: "mention", name: "Ana" }];
+  // Ana left the group: the core lists only Bo's mention to keep (Desktop makes hers plain text).
+  const editRanges = [{ start: 3, length: 1, kind: "mention" }];
+  const r = actionChat([mine({ body, ranges, editRanges })], GROUP);
+  // No members answer yet, and two members are called Bo: the kept mention needs neither.
   click(r.document, r.document.querySelector(".msg-actions"));
   click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
-  assert.equal(ta(r.document).value, "hi @Ana and @Bo");
+  assert.equal(ta(r.document).value, "hi @Bo and @Ana");
+  typeIn(r.document, "hi @Bo and @Ana!");
   key(r.document, ta(r.document), "Enter");
-  assert.deepEqual(sentOf(r, "edit"), [{ t: "edit", convId: GROUP.id, msgId: "me.1", text: `hi ${OBJ} and @Bo`,
-    mentions: [{ start: 3, length: 1, member: HA }] }]);
+  assert.deepEqual(sentOf(r, "edit"), [{ t: "edit", convId: GROUP.id, msgId: "me.1", text: `hi ${OBJ} and @Ana!`,
+    keep: [{ start: 3, from: 3 }] }]);
+  assert.ok(![HA, HB].some((h) => r.document.body.toString().includes(h)));
+});
+
+test("a_spoiler_survives_a_typo_edit_and_an_edit_inside_it_is_not_sent", () => {
+  const ranges = [{ start: 4, length: 6, kind: "spoiler" }];
+  const editRanges = [{ start: 0, length: 3, kind: "bold" }, { start: 4, length: 6, kind: "spoiler" }];
+  const r = actionChat([mine({ body: "teh secret plan", ranges, editRanges })]);
+  const toast = () => r.document.querySelector(".toast");
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  assert.equal(ta(r.document).value, "teh secret plan", "the spoiler's text, ours to edit");
+  // A typo fixed outside it: the spoiler goes along (the changed bold word cannot).
+  typeIn(r.document, "the secret plan");
+  key(r.document, ta(r.document), "Enter");
+  assert.deepEqual(sentOf(r, "edit"), [{ t: "edit", convId: CONV.id, msgId: "me.1", text: "the secret plan", keep: [{ start: 4, from: 4 }] }]);
+  r.h.apply({ t: "actionDone", action: "edit", convId: CONV.id, msgId: "me.1", status: "sent" });
+  // A change inside the spoiler would send its text uncovered: nothing goes, the text stays.
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  typeIn(r.document, "teh sekret plan");
+  key(r.document, ta(r.document), "Enter");
+  assert.equal(sentOf(r, "edit").length, 1);
+  assert.ok(r.document.querySelector(".edit-bar"));
+  assert.equal(ta(r.document).value, "teh sekret plan");
+});
+
+test("an_unchanged_edit_sends_nothing", () => {
+  const editRanges = [{ start: 4, length: 6, kind: "spoiler" }];
+  const r = actionChat([mine({ body: "teh secret plan", ranges: [{ start: 4, length: 6, kind: "spoiler" }], editRanges })]);
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  key(r.document, ta(r.document), "Enter");
+  typeIn(r.document, "teh secret plan  ");
+  key(r.document, ta(r.document), "Enter");
+  assert.equal(sentOf(r, "edit").length, 0, "Desktop: not dirty (trimEnd, same ranges)");
+  assert.ok(r.document.querySelector(".edit-bar"), "still editing");
+});
+
+test("a_refused_edit_keeps_its_text", async () => {
+  const r = actionChat([mine({ body: "plan" })]);
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  typeIn(r.document, "new plan");
+  key(r.document, ta(r.document), "Enter");
+  r.h.apply({ t: "actionFailed", action: "edit", convId: CONV.id, msgId: "me.1", error: "too old" });
+  await new Promise((res) => setTimeout(res, 5));
+  assert.equal(r.document.querySelector(".toast").textContent, "Edits can only be applied within 24 hours from the time you sent this message.");
+  assert.ok(r.document.querySelector(".edit-bar"));
+  assert.equal(ta(r.document).value, "new plan");
+  // It can be sent again.
+  key(r.document, ta(r.document), "Enter");
+  assert.equal(sentOf(r, "edit").length, 2);
+});
+
+test("note_to_self_edits_have_no_24_hour_window", () => {
+  const old = Date.now() - 3 * DAY;
+  assert.deepEqual(entriesFor(mine({ ts: old, editAnyTime: true, canDelete: undefined })), ["Reply", "React", "Edit"]);
+  assert.deepEqual(entriesFor(mine({ ts: old, canDelete: undefined })), ["Reply", "React"]);
+});
+
+test("editing_over_a_draft_asks_desktops_discard_question", () => {
+  const r = actionChat([mine({ body: "plan" })]);
+  const f = trackFocus(r.document);
+  try {
+    typeIn(r.document, "my draft");
+    const edit = () => {
+      click(r.document, r.document.querySelector(".msg-actions"));
+      click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+    };
+    edit();
+    const d = confirmOf(r.document);
+    assert.ok(d, "asked first");
+    assert.equal(d.querySelector(".delete-title").textContent, "Discard draft?", "icu:DiscardDraftDialog__title");
+    assert.equal(d.querySelector(".delete-text").textContent, "This action can't be undone.", "icu:DiscardDraftDialog__description");
+    assert.deepEqual([...d.querySelectorAll("button")].map((x) => x.textContent), ["Cancel", "Discard"]);
+    click(r.document, [...d.querySelectorAll("button")][0]);
+    assert.equal(ta(r.document).value, "my draft", "Cancel keeps the draft");
+    assert.equal(r.document.querySelector(".edit-bar"), null);
+    edit();
+    click(r.document, [...confirmOf(r.document).querySelectorAll("button")][1]);
+    assert.equal(ta(r.document).value, "plan", "Discard: the edit starts");
+    assert.ok(r.document.querySelector(".edit-bar"));
+    assert.equal(f.last, ta(r.document));
+  } finally { f.restore(); }
+});
+
+test("focus_stays_on_the_same_control_when_messages_rerender", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() - 1000 }), mine({ id: "me.1" })]);
+  const f = trackFocus(r.document);
+  Object.defineProperty(r.document, "activeElement", { get: () => f.last, configurable: true });
+  try {
+    // Sorted by time: ours (a minute ago) is the first message.
+    const second = () => r.document.querySelectorAll(".msg")[0].querySelector(".msg-actions");
+    second().focus();
+    const before = second();
+    // A message arrives: the list is rebuilt, focus goes to the new node of the same control.
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [rich({ id: "a.2", body: "new", ts: Date.now() })] });
+    assert.ok(second() !== before, "rebuilt");
+    assert.ok(f.last === second(), "the same control of the same message");
+    // After an action (the delete's tombstone has no actions): the message list gets it.
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true,
+      items: [rich({ id: "me.1", sender: "me", outgoing: true, status: "sent", body: "", deleted: true, ts: Date.now() - 60_000 })] });
+    assert.ok(f.last === r.document.querySelector(".messages"), "the message list");
+  } finally { f.restore(); delete r.document.activeElement; }
+});
+
+test("a_lapsed_actions_button_goes_when_clicked", async () => {
+  const r = actionChat([mine({ ts: Date.now() - DAY + 40, canReact: undefined, canEdit: undefined })], { ...GROUP });
+  r.h.apply({ t: "conversations", items: [{ ...GROUP, sendState: "admins-only" }] });
+  assert.ok(r.document.querySelector(".msg-actions"), "Delete is still offered");
+  await new Promise((res) => setTimeout(res, 80));
+  click(r.document, r.document.querySelector(".msg-actions"));
+  assert.equal(menuOf(r.document), null);
+  assert.equal(r.document.querySelector(".msg-actions"), null, "hidden: nothing is left to offer");
+});
+
+test("the_member_list_follows_caret_moves_by_keyboard", () => {
+  const r = actionChat([], GROUP);
+  r.h.apply({ t: "members", convId: GROUP.id, items: [{ handle: HA, name: "Ana" }] });
+  typeIn(r.document, "hi @a");
+  assert.ok(r.document.querySelector(".mention-list"));
+  const t = ta(r.document);
+  t.selectionStart = 2;
+  t.dispatchEvent(Object.assign(new r.document.defaultView.Event("keyup", { bubbles: true }), { key: "ArrowLeft" }));
+  assert.equal(r.document.querySelector(".mention-list"), null, "the caret left the mention");
+  t.selectionStart = 5;
+  t.dispatchEvent(Object.assign(new r.document.defaultView.Event("keyup", { bubbles: true }), { key: "End" }));
+  assert.ok(r.document.querySelector(".mention-list"), "back at the mention");
+  // Escape closes it, and a caret move alone does not bring it back.
+  key(r.document, t, "Escape");
+  t.dispatchEvent(Object.assign(new r.document.defaultView.Event("keyup", { bubbles: true }), { key: "Escape" }));
+  assert.equal(r.document.querySelector(".mention-list"), null);
 });
 
 test("reply_edit_menus_and_the_member_list_go_on_chat_switch_and_lock", () => {

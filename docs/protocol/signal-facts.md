@@ -2315,7 +2315,8 @@ what Desktop **sends** and when.
 - **signal-web decisions (Task 1).**
   - The reply target is a **message id from the view** of the same conversation; a missing id,
     a message of another conversation, a tombstone (deleted for everyone), our own `Failed`
-    message, or a message we may not reply to otherwise is refused with one fixed error,
+    message that reached nobody (fix round 1: a partly delivered group message, `delivered_some`,
+    may be replied to, as `canReplyOrReact` L2494-2502), or a message we may not reply to otherwise is refused with one fixed error,
     nothing stored or sent. **No private replies** (no `groupId` on send): DIFFERS (Desktop: behind
     a flag).
   - The quote is built from the stored original **with the receive code** (`receive/quote.rs`
@@ -2477,6 +2478,11 @@ what Desktop **sends** and when.
   goes (its entry completes, or `retry_action` queues it again) and whenever a newer edit is
   applied, ours from this device or synced from our phone (the receive edit code).
 
+- **signal-web, Task 5 fix round 1:** `Client::send_edit_keeping` takes the UI's keeps
+  (`[{start, from}]`, `client::parse_keeps`, strict; `bad range`, a new `ACTION_ERRORS` code) and
+  the view's `editRanges` / `editAnyTime` (`model::edit_ranges`, filled in
+  `receive::with_member_names`); the renderer's side is in 6.9 ("signal-web, Task 5").
+
 ### 6.5 Delete for everyone (send)
 
 - **Who and when, CONFIRMED** `canSendDeleteForEveryone` (`util/canDeleteForEveryone.dom.ts`
@@ -2597,7 +2603,10 @@ what Desktop **sends** and when.
   when we have none; applies it locally with the receive reaction code (our ACI as reactor, the
   send timestamp as `sent_ts`), sends, then the transcript. A failed send goes to the vault-backed
   retry queue (6.1, controller ruling); when it gives up, the local state goes back to what it was
-  before (Desktop's revert) and the UI shows `icu:Reactions--error`.
+  before (Desktop's revert). **Corrected (Task 5 fix round 1):** Desktop's final failure is silent:
+  `markReactionFailed` (`jobs/helpers/sendReaction.preload.ts` L392-400) only reverts the
+  reactions, with no toast; signal-web does the same (`icu:Reactions--error` is shown only when the
+  core refuses a reaction at once).
 - **signal-web, Task 2 as built:** the revert follows `markOutgoingReactionFailed`: a reaction
   that reached nobody, or a removal, gives way to our reaction before it (kept in the entry),
   only while the message still shows what that entry set; a group reaction that reached some
@@ -2691,6 +2700,14 @@ what Desktop **sends** and when.
 - Delete for everyone: **refused** (6.5). Desktop offers "Delete for me" with a delete sync there
   (`DeleteMessagesModal.dom.tsx` L158-176, `icu:DeleteMessagesModal--noteToSelf--deleteSync`); not
   in this PR.
+- **Difference 4 (Task 5 fix round 1, recorded).** signal-web builds no "Delete for me" (the core
+  has no general local delete; only a failed message of ours can be removed) and no "Copy text"
+  (writing the clipboard would widen the renderer's sandbox, `allow-clipboard-write`). Desktop
+  always shows "Delete" in the menu (delete for me is always possible there); signal-web shows it
+  only when delete for everyone is allowed, and its confirmation offers only "Delete for
+  everyone".
+- Edits in Note to Self (Task 5 fix round 1): the view's `editAnyTime` (with `canEdit`, only in
+  Note to Self) lifts the renderer's 24 h window, as Desktop's `canEditMessage` and the core.
 
 ### 6.9 English strings (`_locales/en/messages.json`, Desktop 8.42.0-alpha.1)
 
@@ -2722,6 +2739,17 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:Reactions--remove` | 4745-4748 | `Remove reaction` | title of our current emoji in the picker |
 | `icu:Reactions--more` | 4753-4756 | `More` | the picker's "more" button, if built |
 | `icu:Reactions--error` | 4749-4752 | `Failed to send reaction. Please try again.` | failed reaction |
+| `icu:editFailed` | 3159-3162 | `Edit failed, click for details` | a failed edit's metadata button (fix round 1) |
+| `icu:ResendMessageEdit__body` | 11850-11853 | `This edit could not be sent. Check your connection and try again` | its confirmation |
+| `icu:ResendMessageEdit__button` | 11854-11857 | `Send again` | its action (retries) |
+| `icu:deleteFailedClickForDetails` | 3143-3146 | `Delete failed, click for details` | a failed delete's metadata button while a retry is possible |
+| `icu:deleteFailed` | 3139-3142 | `Delete failed` | the same once no retry is possible |
+| `icu:retryDeleteForEveryone--title` | 3147-3150 | `Retry failed delete?` | its alertdialog's title (screen readers only) |
+| `icu:retryDeleteForEveryone--body` | 3151-3154 | `Message failed to delete. Check your connection and try again.` | its text |
+| `icu:retryDeleteForEveryone--tryAgain` | 3155-3158 | `Try again` | its action (retries) |
+| `icu:DiscardDraftDialog__title` | 7554-7557 | `Discard draft?` | editing over a draft |
+| `icu:DiscardDraftDialog__description` | 7558-7561 | `This action can't be undone.` | its text |
+| `icu:discard` | 1451-1453 | `Discard` | its action (INFERRED: the dialog component is not in the checkout) |
 | `icu:Toast--error` | 3415-3418 | `An error has occurred` | any other failed action (Task 5: a refused edit that is not `CannotEditMessage`, a full queue, a bad mention, a rate-limited action); Desktop's general error toast (mapping INFERRED, ToastManager not in the checkout) |
 
 The reply bar has no header text: it is the quote box in compose mode (author, text, close),
@@ -2739,11 +2767,12 @@ UI string.
   ts + 24 h`; delete and retry delete: `|now - ts| <= 24 h`). Reply: a live message, not our own
   `Failed` one, while the composer shows. A group that may not send offers only what the core
   takes there: admins-only reactions, deletes and retries; nothing when ended, not a member,
-  pending, loading or unavailable. **DIFFERS:** Edit in Note to Self is offered only within 24 h
-  (the renderer cannot tell Note to Self; the core would allow it); an old record without
-  `delivered_some` that failed counts as reaching nobody in the view (fewer actions, never more).
-  No "Delete for me" and no "Copy text" (not built): "Delete" is offered only with delete for
-  everyone, and its confirmation has Cancel and "Delete for everyone" only.
+  pending, loading or unavailable. Edit in Note to Self has no window (`editAnyTime`, fix round
+  1). Reply to our own message once somebody got it, a partly delivered group message too
+  (`canReact`; Desktop's `canReplyOrReact` L2494-2502; the core allows it since fix round 1).
+  **DIFFERS:** an old record without `delivered_some` that failed counts as reaching nobody in
+  the view (fewer actions, never more). No "Delete for me" and no "Copy text": Difference 4
+  (6.8). A button whose entries lapsed (a 24 h window ended) goes when pressed.
 - The reply bar is the quote box of the shown message (author "You", the group sender, or the
   chat's title; the current body cut to 2048 code units with its ranges, else the first
   attachment's type) with `icu:close`; it goes when its message is deleted, removed or unloaded.
@@ -2751,10 +2780,32 @@ UI string.
   button is then named `icu:CompositionArea__edit-action--send`; no attachments while editing;
   Escape discards an edit or drops a reply. Both live in memory only and go on chat switch,
   lock and screen change (DIFFERS: Desktop keeps a draft's quote per conversation).
-- An edit puts the body in the composer with each mention as "@Name"; a mention stays one only
-  when exactly one member of the open group has that name (the renderer knows names, never who),
-  else it becomes plain text; spoilers and other styles are not kept by an edit (the composer
-  has no styles). Both DIFFERS from Desktop, which keeps the mention and the styles.
+- **Edits keep the body's ranges (fix round 1; Desktop's `setMessageToEdit` keeps every body
+  range through `processBodyRanges`, `state/ducks/conversations.preload.ts` ~L2080-2097).** The
+  view lists `editRanges` (offsets and kinds of the newest body's stored ranges; a mention only
+  of a member still in the group, none in a direct chat) and the edit sends `keep: [{start,
+  from}]`. The core copies its own stored range(s) starting at `from` (kind, ACI or style,
+  length) to `start`, refusing with `bad range` when none starts there, the new text does not
+  hold the same text over it (a mention: its U+FFFC, a member still in the group), a `from` or
+  `start` repeats, or there are more than 250; the same-kind bounds (250 each) hold after the
+  merge. No ACI or handle reaches the renderer; new mentions still use handles. **Desktop
+  checked:** a mention of a member who left is turned into plain "@Name" text when the edit
+  opens (`CompositionInput.dom.tsx` `removeStaleMentions` on mount, `quill/util.dom.ts`
+  `getDeltaToRemoveStaleMentions`), and a direct chat's draft drops mentions
+  (`processBodyRanges`); signal-web does the same (not listed, a keep naming it is refused).
+  The composer shows each mention as "@Name" (its U+FFFC without a name); a change inside a kept
+  range drops it. **DIFFERS (privacy guard):** Desktop's composer moves a style over changed
+  text; the plain textarea cannot, so an edit that changed the text under one of the message's
+  spoilers is not sent (`icu:Toast--error`, the text and the edit stay); other styles whose text
+  changed are dropped.
+- **Dirty check (fix round 1, Desktop `CompositionInput.dom.tsx` L716-727, `CompositionArea`
+  L402-416):** an edit whose text is the same after `trimEnd` and keeps every range at its place
+  with no new mention is not sent (Enter does nothing; the edit stays). A sent edit stays in edit
+  mode until the core answers: `actionDone` ends it, a refusal shows its toast and keeps the
+  text. Starting an edit over a draft (text, files or a reply) asks Desktop's discard-draft
+  question first (`TOGGLE_DISCARD_DRAFT_DIALOG`, ~L2032: `icu:DiscardDraftDialog__title`,
+  `icu:DiscardDraftDialog__description`, Cancel and `icu:discard`, INFERRED as the button: the
+  component is not in the checkout).
 - Mention picker: Desktop's trigger regex; all members for an empty query, else those with a
   word of the name starting with the query, case and diacritics ignored (Desktop's Fuse search,
   threshold 0, location 0, on the name's words; ordering: the members' order, Fuse's ties).
@@ -2767,10 +2818,22 @@ UI string.
   refused for its rules (`too old`, `too many edits`, `not editable`, `not own message`,
   `bad target`) `icu:ToastManager__CannotEditMessage_24`; a refused group action the composer's
   C3 line; `locked` nothing; anything else `icu:Toast--error`. A delete that gave up (the view's
-  `deleteFailed` appears) shows `icu:deleteForEveryoneFailed` once. A failed edit shows the
-  renderer's existing "Not sent" (Desktop's bubble says `icu:sendFailed`, "Send failed"; kept
-  for consistency with failed attachments) with `icu:retrySend`. A reaction the queue gave up
-  on reverts in the view without a toast (no event says so: gap).
+  `deleteFailed` appears) shows `icu:deleteForEveryoneFailed` once. **Failed states as Desktop
+  (fix round 1, `MessageMetadata.dom.tsx` L141-154, L201-246; corrected: an earlier note here
+  said the edit's bubble shows "Send failed", but that is `icu:sendFailed` for a failed *send*;
+  an edited message shows `icu:editFailed`):** a failed edit's metadata is a button
+  `icu:editFailed` opening a confirmation with `icu:ResendMessageEdit__body`, Cancel and
+  `icu:ResendMessageEdit__button` ("Send again", which retries); a failed delete's tombstone
+  shows the button `icu:deleteFailedClickForDetails` while a retry is possible (24 h, the chat
+  may act), opening an alertdialog with the screen-reader title `icu:retryDeleteForEveryone--title`,
+  `icu:retryDeleteForEveryone--body`, Cancel and `icu:retryDeleteForEveryone--tryAgain`, else the
+  text `icu:deleteFailed`. The menu entries stay. A reaction the queue gave up on reverts in the
+  view without a toast, as Desktop (`markReactionFailed`, `sendReaction.preload.ts` L392-400).
+- Focus (fix round 1): every re-render of the message list puts focus back on the same control
+  of the same message (by its class and position), or on the list when it is gone.
+- Replies (fix round 1, controller ruling): a queued attachment reply whose original was deleted
+  (or expired) meanwhile goes with the quote wiped (author and id only), as the send-time check
+  does; a text reply to it is still refused (the composer drops its bar first).
 
 ### 6.10 Summary for the implementer
 

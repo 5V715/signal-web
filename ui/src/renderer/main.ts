@@ -22,11 +22,13 @@ import {
   sendStateOf, type MediaPick, type MediaTable, type TileView,
   renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView,
   attachIcon, renderDraft, renderAvatar, renderReactorList, reactorTabs, type RichHandlers,
-  renderActionMenu, renderReactionPicker, renderDeleteConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
-  type ActionEntry, type MessageActionsView,
+  renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
+  type ActionEntry, type ConfirmView, type MessageActionsView,
 } from "./render.js";
 import { Pictures } from "./pictures.js";
-import { Drafts, Mentions, SendQueue, matchMembers, mentionQuery, type DraftFile, type Outgoing } from "./compose.js";
+import {
+  Drafts, Mentions, SendQueue, matchMembers, mentionQuery, type DraftFile, type EditMention, type Outgoing,
+} from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
 import {
   ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SEND_STATE_TEXT, actionErrorText, sendErrorText,
@@ -1524,7 +1526,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     ta.maxLength = 64 * 1024;
     const sendBtn = el("button", "send", "", doc);
     sendBtn.setAttribute("type", "button");
-    sendBtn.setAttribute("aria-label", "Send");
+    sendBtn.setAttribute("aria-label", ACTION_TEXT.send);
     // Drafts: the strip above the textarea, a status line for refusals, and the hidden
     // file input the Attach button opens (no <form>: the sandbox has no allow-forms).
     const strip = el("div", "drafts", "", doc);
@@ -1584,10 +1586,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       }
     });
     ta.addEventListener("input", () => {
-      mentions.sync(ta.value);
+      mentions.sync(ta.value, caretOf(ta));
+      pickerDismissed = null;
       updatePicker();
     });
     ta.addEventListener("click", () => updatePicker());
+    // Caret moves by keyboard (arrows, Home, End) follow too.
+    ta.addEventListener("keyup", () => updatePicker());
     ta.addEventListener("blur", () => { if (picker) closePicker(); });
     // R5: a paste with files attaches them and pastes no text; any other paste is the textarea's.
     ta.addEventListener("paste", (e) => {
@@ -1660,17 +1665,25 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     enqueue(convId, out);
   }
 
-  /** Send the composer's text as the edit of our message `editing` (Desktop: empty edits are not sent). */
+  /**
+   * Send the composer's text as the edit of our message `editing`, with the ranges it keeps. Not
+   * sent: an unchanged edit (Desktop's dirty check), an empty one, one that would uncover a
+   * spoiler (its text changed: the core keeps a range only over the same text), or while the
+   * last one waits for its answer. The edit stays until the core answers.
+   */
   function sendEdit(convId: string, ta: HTMLTextAreaElement): void {
     const id = editing;
     const m = id === null ? undefined : st.msgs.get(id);
     if (id === null || !m || m.deleted === true) { stopEdit(); return; }
-    const { text, mentions: ms } = mentions.build(ta.value);
-    if (!text.trim()) return;
-    const a: Extract<RendererAction, { t: "edit" }> = { t: "edit", convId, msgId: id, text };
-    if (ms.length > 0) a.mentions = ms;
-    stopEdit();
-    send(a);
+    if (editPending) return;
+    const b = mentions.build(ta.value);
+    if (b.unchanged || !b.text.trim()) return;
+    if (b.lostSpoiler) { showToast(ACTION_TOAST.error); return; }
+    const a: Extract<RendererAction, { t: "edit" }> = { t: "edit", convId, msgId: id, text: b.text };
+    if (b.mentions.length > 0) a.mentions = b.mentions;
+    if (b.keep.length > 0) a.keep = b.keep;
+    closePicker();
+    editPending = send(a);
   }
 
   function draftStatus(convId: string, text: string): void {
@@ -2090,7 +2103,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   // the 24 h windows; the core checks everything again.
 
   /** The open overlay; `deleted`: its message was a tombstone when it opened (a delete meanwhile closes it). */
-  let action: { kind: "menu" | "picker" | "confirm"; msgId: string; node: HTMLElement; deleted: boolean } | null = null;
+  let action: {
+    kind: "menu" | "picker" | "confirm"; msgId: string; node: HTMLElement; deleted: boolean;
+    /** The control of its message that gets focus back (its class). */
+    returnTo: string;
+  } | null = null;
 
   /** The open chat's send state, as far as message actions go. */
   function chatState(): ReturnType<typeof sendStateOf> {
@@ -2123,9 +2140,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       }
       return out;
     }
-    if (composer && !(m.outgoing && m.status === "failed")) out.push({ label: ACTION_TEXT.reply, act: () => startReply(m.id) });
+    // canReply: our own message once somebody got it (a partly delivered group message too).
+    if (composer && !(m.outgoing && m.status === "failed" && m.canReact !== true)) {
+      out.push({ label: ACTION_TEXT.reply, act: () => startReply(m.id) });
+    }
     if (!m.outgoing || m.canReact === true) out.push({ label: ACTION_TEXT.react, act: () => openPicker(m.id) });
-    if (composer && m.outgoing && m.canEdit === true && now < m.ts + ACTION_WINDOW_MS) {
+    // Note to Self has no window (editAnyTime; Desktop's canEditMessage).
+    if (composer && m.outgoing && m.canEdit === true && (m.editAnyTime === true || now < m.ts + ACTION_WINDOW_MS)) {
       out.push({ label: ACTION_TEXT.edit, act: () => startEdit(m.id) });
     }
     if (m.outgoing && m.canDelete === true && Math.abs(now - m.ts) <= ACTION_WINDOW_MS) {
@@ -2142,8 +2163,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const state = chatState();
     const v: MessageActionsView = {};
     if (entriesOf(m).length > 0) v.open = () => openMenu(m.id);
-    if (m.outgoing && m.editFailed === true && (state === "ok" || state === "admins-only")) {
-      v.retryEdit = () => doAction(m.id, (convId) => ({ t: "retry", convId, msgId: m.id }));
+    const acts = state === "ok" || state === "admins-only";
+    if (m.outgoing && m.editFailed === true && m.deleted !== true && acts) v.editFailed = () => openRetryEdit(m.id);
+    if (m.outgoing && m.deleted === true && m.deleteFailed === true && acts && Math.abs(Date.now() - m.ts) <= ACTION_WINDOW_MS) {
+      v.deleteFailed = () => openRetryDelete(m.id);
     }
     return v;
   }
@@ -2157,7 +2180,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   /** A new overlay of `kind` for `msgId` holding `box`; Escape and the backdrop close it. */
-  function openOverlay(kind: "menu" | "picker" | "confirm", msgId: string, box: HTMLElement, cls: string): HTMLElement {
+  function openOverlay(
+    kind: "menu" | "picker" | "confirm", msgId: string, box: HTMLElement, cls: string, returnTo = "msg-actions",
+  ): HTMLElement {
     const overlay = el("div", cls, "", doc);
     if (kind === "picker") {
       overlay.setAttribute("role", "dialog");
@@ -2166,7 +2191,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     } else if (kind === "confirm") {
       overlay.setAttribute("role", "alertdialog");
       overlay.setAttribute("aria-modal", "true");
-      overlay.setAttribute("aria-labelledby", "delete-title");
+      // Without a title the text names it (Desktop's ResendMessageEdit has none).
+      overlay.setAttribute("aria-labelledby", box.querySelector("#delete-title") ? "delete-title" : "delete-text");
       overlay.setAttribute("aria-describedby", "delete-text");
     }
     overlay.addEventListener("click", (e) => { if (e.target === overlay) closeAction("user"); });
@@ -2174,7 +2200,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     overlay.appendChild(box);
     doc.body.appendChild(overlay);
     root.inert = true;
-    action = { kind, msgId, node: overlay, deleted: st.msgs.get(msgId)?.deleted === true };
+    action = { kind, msgId, node: overlay, deleted: st.msgs.get(msgId)?.deleted === true, returnTo };
     return overlay;
   }
 
@@ -2186,7 +2212,15 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const m = st.msgs.get(msgId);
     if (!m || busy()) return;
     const entries = entriesOf(m);
-    if (entries.length === 0) return;
+    if (entries.length === 0) {
+      // What it offered lapsed (a 24 h window ended): the button goes, focus to the list.
+      refreshMessages(false);
+      if (msgSection && doc.body.contains(msgSection)) {
+        msgSection.setAttribute("tabindex", "-1");
+        msgSection.focus?.();
+      }
+      return;
+    }
     const o = openOverlay("menu", msgId, renderActionMenu(entries, doc), "action-menu");
     o.querySelector<HTMLElement>("[role=menuitem]")?.focus?.();
   }
@@ -2204,14 +2238,31 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     (buttons.find((b) => b.getAttribute("aria-pressed") === "true") ?? buttons[0])?.focus?.();
   }
 
-  function openConfirm(msgId: string): void {
+  /** A confirmation for `msgId`: Cancel closes it, the action runs `act`; focus starts on Cancel. */
+  function confirm(msgId: string, v: ConfirmView, act: () => void, returnTo = "msg-actions"): void {
     closeAction("drop");
     if (!st.msgs.has(msgId) || busy()) return;
-    const box = renderDeleteConfirm(() => closeAction("user"), () => {
-      doAction(msgId, (convId) => ({ t: "delete", convId, msgId }));
-    }, doc);
-    const o = openOverlay("confirm", msgId, box, "delete-confirm");
+    const box = renderConfirm(v, () => closeAction("user"), act, doc);
+    const o = openOverlay("confirm", msgId, box, "delete-confirm", returnTo);
     o.querySelector<HTMLElement>("button")?.focus?.();
+  }
+
+  /** Delete for everyone (DeleteMessagesModal with one message). */
+  function openConfirm(msgId: string): void {
+    confirm(msgId, { title: ACTION_TEXT.deleteTitle, text: ACTION_TEXT.deleteText, action: ACTION_TEXT.deleteForEveryone, look: "danger" },
+      () => doAction(msgId, (convId) => ({ t: "delete", convId, msgId })));
+  }
+
+  /** Our failed edit's details (MessageMetadata's EditError): "Send again" retries it. */
+  function openRetryEdit(msgId: string): void {
+    confirm(msgId, { title: null, text: ACTION_TEXT.resendEditText, action: ACTION_TEXT.sendAgain, look: "danger" },
+      () => doAction(msgId, (convId) => ({ t: "retry", convId, msgId })), "meta-failed");
+  }
+
+  /** Our failed delete's details (MessageMetadata's DeleteError): "Try again" retries it. */
+  function openRetryDelete(msgId: string): void {
+    confirm(msgId, { title: ACTION_TEXT.retryDeleteTitle, hiddenTitle: true, text: ACTION_TEXT.retryDeleteText, action: ACTION_TEXT.tryAgain,
+      look: "primary" }, () => doAction(msgId, (convId) => ({ t: "retry", convId, msgId })), "meta-failed");
   }
 
   /**
@@ -2229,7 +2280,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     v.node.remove();
     if (!viewer && !mediaDialog && !reactors) root.inert = false;
     if (how === "drop" || how === "compose" || (how === "gone" && !had)) return;
-    const b = how === "user" ? msgEls.get(v.msgId)?.querySelector<HTMLElement>(".msg-actions") : null;
+    const b = how === "user" ? msgEls.get(v.msgId)?.querySelector<HTMLElement>("." + v.returnTo) : null;
     if (b) { b.focus?.(); return; }
     if (!msgSection || !doc.body.contains(msgSection)) return;
     msgSection.setAttribute("tabindex", "-1");
@@ -2243,6 +2294,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   let replyTo: string | null = null;
   let editing: string | null = null;
+  /** The edit was sent and the core has not answered: the edit stays (a refusal keeps the text). */
+  let editPending = false;
+  /** The member list was closed with Escape at this "@": a caret move alone does not reopen it. */
+  let pickerDismissed: { at: number; query: string } | null = null;
   let members: MemberView[] | null = null;
   let membersAsked = false;
   const mentions = new Mentions();
@@ -2251,6 +2306,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   function forgetCompose(): void {
     replyTo = null;
     editing = null;
+    editPending = false;
+    pickerDismissed = null;
     members = null;
     membersAsked = false;
     mentions.reset("");
@@ -2282,7 +2339,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     else if (editing !== null) bar.replaceChildren(renderEditBar(() => { stopEdit(); ui.composerText?.focus?.(); }, doc));
     else bar.replaceChildren();
     bar.hidden = bar.childNodes.length === 0;
-    ui.sendBtn?.setAttribute("aria-label", editing !== null ? ACTION_TEXT.sendEdited : "Send");
+    ui.sendBtn?.setAttribute("aria-label", editing !== null ? ACTION_TEXT.sendEdited : ACTION_TEXT.send);
     if (ui.attachBtn) ui.attachBtn.disabled = editing !== null;
   }
 
@@ -2302,40 +2359,71 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   /**
-   * The composer text of our message `m` for an edit: the body with each mention as "@Name";
-   * a mention stays one (with its handle) only when exactly one member of the open group
-   * has that name, else it is plain text (DIFFERS: Desktop keeps the member; the renderer
-   * knows names, never who). Spoilers are not kept (the composer has no styles; DIFFERS).
+   * The composer text of our message `m` for an edit (Desktop's setMessageToEdit keeps every
+   * body range): the body with each mention as "@Name" (its U+FFFC without a name). The ranges
+   * the core lists in `editRanges` (offsets and kinds only) are followed by `mentions` and kept
+   * by their place: a kept mention needs no member list and names whom it named; a mention the
+   * core does not list (its member left) is plain text, as Desktop's draft makes it.
    */
   function fillEdit(m: Message, ta: HTMLTextAreaElement): void {
-    const ms = validRanges(m.body, m.ranges ?? []).filter((r) => r.kind === "mention");
+    const er = m.editRanges ?? [];
+    const named = new Map<number, { length: number; name: string }>();
+    for (const r of validRanges(m.body, m.ranges ?? [])) if (r.kind === "mention") named.set(r.start, { length: r.length, name: r.name });
+    const keepAt = new Map<number, number>();
+    for (const r of er) if (r.kind === "mention") keepAt.set(r.start, r.length);
+    const starts = [...new Set([...named.keys(), ...keepAt.keys()])].sort((a, b) => a - b);
     let value = "";
     let pos = 0;
-    const at: { start: number; text: string; name: string }[] = [];
-    for (const r of ms) {
-      if (r.kind !== "mention") continue;
-      value += m.body.slice(pos, r.start);
-      const text = "@" + r.name;
-      at.push({ start: value.length, text, name: r.name });
+    const shown: EditMention[] = [];
+    for (const start of starts) {
+      if (start < pos) continue;
+      const n = named.get(start);
+      const length = keepAt.get(start) ?? n?.length ?? 1;
+      value += m.body.slice(pos, start);
+      const text = n ? "@" + n.name : m.body.slice(start, start + length);
+      shown.push({ at: value.length, text, from: start, length, keep: keepAt.has(start) });
       value += text;
-      pos = r.start + r.length;
+      pos = start + length;
     }
     value += m.body.slice(pos);
     ta.value = value;
-    mentions.reset(value);
-    for (const x of at) {
-      const same = (members ?? []).filter((p) => p.name === x.name);
-      if (same.length === 1 && same[0]) mentions.keep(value, x.start, x.text, same[0].handle);
-    }
+    mentions.edit(value, m.body, er, shown);
   }
 
+  /** The composer holds something Desktop calls a draft (hasDraft: text, files or a quote). */
+  function hasDraft(): boolean {
+    const convId = st.current;
+    if (editing !== null || convId === null) return false;
+    return (ui.composerText?.value ?? "") !== "" || drafts.list(convId).length > 0 || replyTo !== null;
+  }
+
+  /** Edit our message `msgId`; over a draft Desktop asks first (TOGGLE_DISCARD_DRAFT_DIALOG). */
   function startEdit(msgId: string): void {
+    if (hasDraft()) {
+      confirm(msgId, { title: ACTION_TEXT.discardDraftTitle, text: ACTION_TEXT.discardDraftText, action: ACTION_TEXT.discardDraft,
+        look: "danger" }, () => {
+        closeAction("compose");
+        const convId = st.current;
+        if (convId !== null) drafts.clear(convId);
+        if (ui.composerText) ui.composerText.value = "";
+        mentions.reset("");
+        replyTo = null;
+        refreshDrafts();
+        beginEdit(msgId);
+      });
+      return;
+    }
+    beginEdit(msgId);
+  }
+
+  function beginEdit(msgId: string): void {
     closeAction("compose");
     const m = st.msgs.get(msgId);
     const ta = ui.composerText;
     if (!m || m.deleted === true || !m.outgoing || !ta) return;
     replyTo = null;
     editing = msgId;
+    editPending = false;
     closePicker();
     fillEdit(m, ta);
     refreshBars();
@@ -2345,6 +2433,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   /** Leave the edit: the composer is empty again (Desktop's discard). */
   function stopEdit(): void {
     editing = null;
+    editPending = false;
     closePicker();
     if (ui.composerText) ui.composerText.value = "";
     mentions.reset("");
@@ -2370,6 +2459,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (membersAsked || c?.kind !== "group" || convId !== st.current) return;
     membersAsked = true;
     send({ t: "members", convId });
+  }
+
+  /** Where the caret is (undefined when the browser does not say). */
+  function caretOf(ta: HTMLTextAreaElement): number | undefined {
+    return typeof ta.selectionStart === "number" ? ta.selectionStart : undefined;
   }
 
   function closePicker(): void {
@@ -2401,8 +2495,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const ta = ui.composerText;
     const c = st.current ? st.convs.get(st.current) : undefined;
     if (!ta || c?.kind !== "group" || members === null || members.length === 0) { if (picker) closePicker(); return; }
-    const caret = typeof ta.selectionStart === "number" ? ta.selectionStart : ta.value.length;
+    const caret = caretOf(ta) ?? ta.value.length;
     const q = mentionQuery(ta.value.slice(0, caret));
+    if (q && pickerDismissed !== null && pickerDismissed.at === q.at && pickerDismissed.query === q.query) return;
     const items = q ? matchMembers(members, q.query) : [];
     if (!q || items.length === 0) { if (picker) closePicker(); return; }
     const same = picker !== null && picker.query === q.query && picker.at === q.at;
@@ -2422,6 +2517,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     ta.focus?.();
   }
 
+  // A caret moved by any means (keyboard, pointer, selection): the member list follows it.
+  doc.addEventListener("selectionchange", () => {
+    if (ui.composerText && doc.activeElement === ui.composerText) updatePicker();
+  });
+
   /** The member list's keys in the composer; true when the key was the list's. */
   function pickerKey(e: KeyboardEvent): boolean {
     const p = picker;
@@ -2433,6 +2533,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     } else if (e.key === "Enter" || e.key === "Tab") {
       pickMember(p.active);
     } else if (e.key === "Escape") {
+      pickerDismissed = { at: p.at, query: p.query };
       closePicker();
     } else return false;
     e.preventDefault();
@@ -2453,6 +2554,30 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     };
   }
 
+  /** The focused control inside a message of the list, as (message id, class, index), or null. */
+  function focusedControl(): { id: string; cls: string; i: number } | null {
+    const a = doc.activeElement as HTMLElement | null | undefined;
+    if (!a || !msgSection || !msgSection.contains(a) || a === msgSection) return null;
+    for (const [id, node] of msgEls) {
+      if (!node.contains(a)) continue;
+      const cls = (a.getAttribute("class") ?? "").split(" ")[0] ?? "";
+      if (cls === "") return { id, cls: "", i: -1 };
+      const i = [...node.querySelectorAll<HTMLElement>("." + cls)].indexOf(a);
+      return { id, cls, i };
+    }
+    return null;
+  }
+
+  /** Focus the same control of the same message in the rebuilt list, else the list itself. */
+  function restoreFocus(was: { id: string; cls: string; i: number }): void {
+    const node = msgEls.get(was.id);
+    const again = node && was.cls !== "" ? node.querySelectorAll<HTMLElement>("." + was.cls)[was.i] : undefined;
+    if (again) { again.focus?.(); return; }
+    if (!msgSection) return;
+    msgSection.setAttribute("tabindex", "-1");
+    msgSection.focus?.();
+  }
+
   function refreshMessages(scrollToEnd: boolean): void {
     if (!msgSection || !st.current) return;
     const convId = st.current;
@@ -2465,6 +2590,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       more.addEventListener("click", () => send({ t: "loadMore", convId, before: first.ts }));
       nodes.push(more);
     }
+    // The control focused in a message (its id, the control's class and position among those of
+    // its message), to be focused again in the rebuilt node; replaceChildren destroys it.
+    const was = focusedControl();
     tileEls.clear();
     msgEls.clear();
     for (const id of st.revealed.keys()) if (!st.msgs.has(id)) st.revealed.delete(id);
@@ -2497,6 +2625,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // Outcomes that happened while this chat was closed (the list is a polite live region).
     for (const text of st.openNotes) nodes.push(el("div", "note err", text, doc));
     msgSection.replaceChildren(...nodes);
+    if (was) restoreFocus(was);
     if (scrollToEnd) msgSection.scrollTop = msgSection.scrollHeight;
     refreshReactions();
     checkCompose();
@@ -2894,9 +3023,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (u.convId === st.current && st.retrying.delete(u.messageId)) refreshMessages(false);
         return;
       case "actionDone":
-        // The local effect (the reaction, the edit, the wipe) comes as "messages".
+        // The local effect (the reaction, the edit, the wipe) comes as "messages"; a sent edit
+        // leaves the edit mode.
+        if (u.action === "edit" && u.convId === st.current && editing === u.msgId && editPending) stopEdit();
         return;
       case "actionFailed": {
+        // A refused edit keeps its text (and the edit mode).
+        if (u.action === "edit" && u.convId === st.current && editing === u.msgId) editPending = false;
         // A fixed toast per code, for the open chat only; never a retry state (facts 6.9).
         if (u.convId !== st.current || st.screen !== "chats") return;
         const text = actionErrorText(u.action, u.error, st.msgs.get(u.msgId)?.deleted === true);

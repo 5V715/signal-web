@@ -426,7 +426,9 @@ const ACTION_PAIRS = [
   [".mention-option[aria-selected=\"true\"]", "background", "primary-soft", null, null],
   [".mention-option[aria-selected=\"true\"]", "color", "primary-soft-text", "primary-soft", 4.5],
   [".mention-option[aria-selected=\"true\"]", "outline", "accent", "surface", 3],
-  [".edit-failed .send-status", "color", "on-primary", "primary", 4.5],
+  [".meta-failed", "color", "on-primary", "primary", 4.5],
+  [".meta-failed", "color", "on-primary", "danger-solid", 4.5],
+  [".meta-failed:focus-visible", "outline", "on-primary", "primary", 3],
 ];
 
 for (const [name, sel] of PALETTES) {
@@ -445,17 +447,17 @@ for (const [name, sel] of PALETTES) {
 }
 
 test("the new controls are 44 px targets and fade no measured pair", () => {
-  for (const sel of [".msg-actions", ".action-item", ".react-emoji", ".reply-close", ".edit-discard", ".delete-everyone", ".mention-option"]) {
+  for (const sel of [".msg-actions", ".action-item", ".react-emoji", ".reply-close", ".edit-discard", ".delete-everyone", ".mention-option", ".meta-failed"]) {
     const body = cssRule(sel);
     const h = /(?:^|[;{\s])(?:min-)?height:\s*(\d+)px/.exec(body);
     assert.ok(h && Number(h[1]) >= 44, `${sel} height ${h?.[1]}`);
-    if (sel !== ".action-item" && sel !== ".mention-option" && sel !== ".delete-everyone") {
+    if (![".action-item", ".mention-option", ".delete-everyone", ".meta-failed"].includes(sel)) {
       const w = /(?:^|[;{\s])(?:min-)?width:\s*(\d+)px/.exec(body);
       assert.ok(w && Number(w[1]) >= 44, `${sel} width ${w?.[1]}`);
     }
   }
   for (const m of RCSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    if (/\.(msg-actions|action-|react-|delete-|reply-|edit-|mention-)/.test(m[1])) {
+    if (/\.(msg-actions|action-|react-|delete-|reply-|edit-|mention-|meta-failed|confirm-)/.test(m[1])) {
       assert.ok(!/opacity|filter|rgba|transparent/.test(m[2]), `rule "${m[1].trim()}" fades a measured pair`);
     }
   }

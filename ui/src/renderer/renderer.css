@@ -480,8 +480,14 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   background: var(--danger-solid); color: var(--on-primary);
 }
 .delete-everyone:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-/* The failed edit's "Not sent" on our (primary) bubble. */
-.edit-failed .send-status { color: var(--on-primary); }
+/* A failed edit's or delete's metadata button (Desktop's tapable metadata), on our bubble:
+   --on-primary on --primary (and on --danger-solid for a failed bubble). */
+.meta-failed {
+  min-height: 44px; padding: 0; border: 0; background: none; font: inherit; font-size: 12px; cursor: pointer;
+  color: var(--on-primary); text-decoration: underline; text-align: end;
+}
+.meta-failed:focus-visible { outline: 2px solid var(--on-primary); outline-offset: 2px; }
+.confirm-primary { padding: 0 16px; }
 /* The reply and edit bars and the member list: in the composer, on the page (--bg). */
 .compose-bar { flex-basis: 100%; }
 .compose-bar[hidden], .mention-box[hidden] { display: none; }

@@ -706,8 +706,10 @@ export function renderReactorList(r: ReactionsView, tab: number, h: ReactorListH
 export interface MessageActionsView {
   /** Open the menu; `button` is the control that opened it (focus goes back to it). */
   open?: (button: HTMLElement) => void;
-  /** "Retry Send" of our failed edit (absent: the chat may not send). */
-  retryEdit?: () => void;
+  /** Our failed edit's "Edit failed, click for details" was pressed (absent: the chat may not send). */
+  editFailed?: (button: HTMLElement) => void;
+  /** Our failed delete's "Delete failed, click for details" was pressed (absent: no retry is possible). */
+  deleteFailed?: (button: HTMLElement) => void;
 }
 
 /** A menu entry: its fixed label and what it does. */
@@ -797,33 +799,48 @@ export function renderReactionPicker(
   return box;
 }
 
+/** What a confirmation shows (Desktop's AxoAlertDialog / AxoConfirmDialog). */
+export interface ConfirmView {
+  /** The title (null: none, the text names the dialog); `hiddenTitle`: for screen readers only. */
+  title: string | null;
+  hiddenTitle?: boolean;
+  text: string;
+  action: string;
+  /** The action's look: "danger" (Desktop's destructive variants) or "primary". */
+  look: "danger" | "primary";
+}
+
 /**
- * The delete confirmation's box (Desktop's DeleteMessagesModal with one message and no
- * "Delete for me", which signal-web does not build): title, text, Cancel and "Delete for everyone".
+ * A confirmation's box: its title, text, Cancel and the action. Used for the delete for
+ * everyone (DeleteMessagesModal with one message, no "Delete for me": not built), a failed
+ * edit's "Send again", a failed delete's "Try again" and the discard-draft question.
  */
-export function renderDeleteConfirm(onCancel: () => void, onDelete: () => void, doc: Document = document): HTMLDivElement {
+export function renderConfirm(v: ConfirmView, onCancel: () => void, onAction: () => void, doc: Document = document): HTMLDivElement {
   const box = el("div", "delete-box", "", doc);
-  const title = el("h2", "delete-title", ACTION_TEXT.deleteTitle, doc);
-  title.id = "delete-title";
-  const text = el("p", "delete-text", ACTION_TEXT.deleteText, doc);
+  if (v.title !== null) {
+    const title = el("h2", v.hiddenTitle ? "delete-title vh" : "delete-title", v.title, doc);
+    title.id = "delete-title";
+    box.appendChild(title);
+  }
+  const text = el("p", "delete-text", v.text, doc);
   text.id = "delete-text";
   const row = el("div", "delete-actions", "", doc);
   const cancel = button(ACTION_TEXT.cancel, "secondary", onCancel, doc);
-  const del = button(ACTION_TEXT.deleteForEveryone, "delete-everyone", onDelete, doc);
-  row.append(cancel, del);
-  box.append(title, text, row);
+  const act = button(v.action, v.look === "danger" ? "delete-everyone" : "primary confirm-primary", onAction, doc);
+  row.append(cancel, act);
+  box.append(text, row);
   return box;
 }
 
-/** The edit's "Not sent" on the bubble, with "Retry Send" while the chat may send (facts 6.4). */
-function renderEditFailed(retry: (() => void) | undefined, doc: Document): HTMLDivElement {
-  const box = el("div", "send-failed edit-failed", "", doc);
-  box.appendChild(el("span", "send-status", ACTION_TEXT.notSent, doc));
-  if (retry) {
-    const b = button(ACTION_TEXT.retrySend, "secondary small", () => retry(), doc);
-    box.appendChild(b);
-  }
-  return box;
+/** A metadata button of a failed action (Desktop's `module-message__metadata__tapable`). */
+function metaButton(label: string, onPress: (button: HTMLElement) => void, doc: Document): HTMLButtonElement {
+  const b = el("button", "meta-failed", label, doc);
+  b.setAttribute("type", "button");
+  b.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    onPress(b);
+  });
+  return b;
 }
 
 /** The type of a quoted attachment as the quote box labels it (the core's summary for a received quote). */
@@ -937,7 +954,14 @@ export function renderMessage(
   }
   if (deleted) {
     bubble.appendChild(el("div", "deleted", DELETED_TEXT, doc));
-    bubble.appendChild(el("div", "meta", formatTime(m.ts), doc));
+    // Our delete that gave up: Desktop's metadata says so in place of the time, as a button
+    // while a retry is possible (canRetryDeleteForEveryone), else as text.
+    const meta = el("div", "meta", "", doc);
+    if (m.outgoing && m.deleteFailed === true) {
+      if (actions?.deleteFailed) meta.appendChild(metaButton(ACTION_TEXT.deleteFailedDetails, actions.deleteFailed, doc));
+      else meta.textContent = ACTION_TEXT.deleteFailed;
+    } else meta.textContent = formatTime(m.ts);
+    bubble.appendChild(meta);
     place(bubble);
     return wrap;
   }
@@ -970,11 +994,15 @@ export function renderMessage(
   const parts = [formatTime(m.ts)];
   if (m.edited === true) parts.push(EDITED_TEXT);
   if (m.outgoing && label) parts.push(label);
-  const meta = el("div", "meta", parts.join(" · "), doc);
+  // Our edit that gave up: icu:editFailed in place of the time and status (MessageMetadata.dom.tsx).
+  const meta = el("div", "meta", "", doc);
+  if (m.outgoing && m.editFailed === true) {
+    if (actions?.editFailed) meta.appendChild(metaButton(ACTION_TEXT.editFailed, actions.editFailed, doc));
+    else meta.textContent = ACTION_TEXT.editFailed;
+  } else meta.textContent = parts.join(" · ");
   bubble.appendChild(meta);
   if (nd && notDelivered) bubble.appendChild(renderNotDelivered(m, notDelivered, doc));
   if (showFailed) bubble.appendChild(renderFailedSend(failed, doc));
-  if (m.outgoing && m.editFailed === true) bubble.appendChild(renderEditFailed(actions?.retryEdit, doc));
   place(bubble);
   // Under the bubble; a tombstone returned above and never has reactions.
   if (m.reactions) wrap.appendChild(renderReactions(m.reactions, rich?.openReactions, doc));
