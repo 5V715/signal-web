@@ -2511,7 +2511,13 @@ what Desktop **sends** and when.
   `lib/remote-config/src/main/java/org/signal/remoteconfig/RemoteConfig.kt` L1345-1350 at
   `a564221`; the server may set another value; `util/MessageConstraintsUtil.kt` L18-36), measured from the row it found: naming the original
   measures from the original's server time (as for a delete of an unedited message; naming the
-  newest edit would measure from that edit's row). signal-web's own receive window is 48 h from
+  newest edit would measure from that edit's row). **Exception, CONFIRMED:** a delete our own
+  device sent for our own outgoing message (a sync from our other device) has no receive window
+  on Android: `isValidRemoteDeleteReceive` ends with `|| (selfIsDeleteSender &&
+  targetMessage.isOutgoing)`, and in that case `messageTimestamp` is the target's `dateSent`
+  instead of its `serverTimestamp` (`util/MessageConstraintsUtil.kt` L26-37 at `a564221`). So our
+  phone applies a late delete transcript of ours whatever its age; the edge below concerns the
+  recipients. signal-web's own receive window is 48 h from
   the target too (`receive/delete.rs` `DELETE_WINDOW_MS`, the delete receive rules). **Edge:** a delete is allowed up to 24 h after the original and the queue
   retries it up to 24 h after it was queued, so a late retry can arrive up to ~48 h after the
   original, at the edge of those windows; one that lands past them is dropped by that receiver

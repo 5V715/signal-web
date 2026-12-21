@@ -686,6 +686,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if self.receiver.is_wiped() {
             return Err(crate::receive::wiped_err());
         }
+        // Deleted for everyone (or gone) since it was read: `nothing to
+        // retry`, as the other resend paths say under this lock.
+        if let Some(r) = retry {
+            super::resend_still_wanted(self.receiver.store(), conv, r).await?;
+        }
         let ts = match retry {
             Some(r) => r.ts,
             None => {

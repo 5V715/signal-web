@@ -1492,3 +1492,107 @@ fn a_half_write_in_a_calls_own_flush_locks_the_session() {
     c.assert_torn_down_and_sends_nothing();
     c.pool.run_until(c.client.lock());
 }
+
+// ------------------------------------------------------------ fix round 5
+
+/// A resend of an attachment message deleted for everyone while the retry
+/// read its conversation (before `store_failed` takes the ACI lock) is
+/// refused as `nothing to retry`: nothing is uploaded and the tombstone
+/// stays.
+#[test]
+fn an_attachment_resend_of_a_message_deleted_meanwhile_is_nothing_to_retry() {
+    let mut hit = 0;
+    for n in 0..4 {
+        let (mut pool, e) = env();
+        let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+        let me = phone.aci.service_id_string();
+        pool.run_until(client.send_attachment(
+            &me,
+            outgoing(png_file(500, 57)),
+            Some("cap"),
+            None,
+            |_| {},
+            || true,
+            &mut |_| {},
+        ))
+        .unwrap_err();
+        let store = client.store().unwrap();
+        let msgs: Value =
+            serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap())
+                .unwrap();
+        let id = msgs[0]["id"].as_str().unwrap().to_owned();
+        let conv_key = store.physical_key_for_test(crate::receive::NS_CONV, &me);
+        *e.backend.gate.watch.borrow_mut() = Some((conv_key, n));
+        e.backend.gate.seen.set(0);
+        let result: Rc<RefCell<Option<Result<(), CoreError>>>> = Rc::default();
+        let started = Rc::new(Cell::new(false));
+        let (c, r, id2, me2, st) = (
+            client.clone(),
+            result.clone(),
+            id.clone(),
+            me.clone(),
+            started.clone(),
+        );
+        pool.spawner()
+            .spawn_local(async move {
+                let out = c
+                    .send_attachment(
+                        &me2,
+                        outgoing(png_file(500, 57)),
+                        Some("cap"),
+                        Some(&id2),
+                        |_| {},
+                        || false,
+                        &mut |_| st.set(true),
+                    )
+                    .await;
+                *r.borrow_mut() = Some(out.map(|_| ()));
+            })
+            .unwrap();
+        pool.run_until_stalled();
+        if !e.backend.gate.held.get() {
+            continue;
+        }
+        hit += 1;
+        // Held before `started` (in `store_failed`): nothing may be
+        // uploaded; after it, the post-upload check still sends nothing.
+        let in_store_failed = !started.get();
+        // Deleted for everyone meanwhile (as our phone's delete would).
+        let mut m = pool
+            .run_until(crate::receive::get_message(&store, &me, &id))
+            .unwrap()
+            .unwrap();
+        pool.run_until(async {
+            let (mut evict, mut cleared) = (vec![], vec![]);
+            crate::receive::wipe_to_tombstone(&store, &mut m, 256 * 1024, &mut evict, &mut cleared)
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        });
+        e.backend.gate.release();
+        pool.run_until_stalled();
+        let r = result.borrow_mut().take().expect("finished");
+        assert!(
+            matches!(&r, Err(CoreError::Protocol(m)) if m == "nothing to retry"),
+            "n={n}: {r:?}"
+        );
+        if in_store_failed {
+            assert!(
+                e.world.uploaded.borrow().is_empty(),
+                "n={n}: nothing uploaded"
+            );
+        }
+        assert!(
+            e.world
+                .requests_to("PUT", &format!("/v1/messages/{me}"))
+                .is_empty(),
+            "n={n}: nothing sent"
+        );
+        let again = pool
+            .run_until(crate::receive::get_message(&store, &me, &id))
+            .unwrap()
+            .unwrap();
+        assert!(again.deleted, "n={n}: the tombstone stays");
+    }
+    assert!(hit >= 1);
+}

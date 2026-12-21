@@ -1815,25 +1815,33 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
 
     /// The end of the connection loop whose stop signal is `stop`, after
     /// [`Self::end_uncommitted`]: the teardown of [`Client::lock`] from
-    /// inside the loop's own future. Its `Running` is taken first, so the
-    /// vault session's `deactivate` does not wait for this very loop; a
-    /// lock already under way (it took the vault session) is left to
-    /// finish its own.
+    /// inside the loop's own future, unless somebody else already ends
+    /// the session. Exactly one owner tears down and reports `Closed`:
+    /// - Our `Running` is still there: nobody else does. It is taken (so
+    ///   the vault's `deactivate` never waits for this very loop), then
+    ///   the vault session is locked: its `deactivate` tears down and it
+    ///   reports `Closed`. Without a vault session, the teardown is here.
+    /// - It was taken: [`Client::lock`], [`Client::reset_data`] or the
+    ///   vault's own end (`deactivate`) is ending the session and waits
+    ///   for this loop's `done`, then tears down itself. Nothing here may
+    ///   wait for that owner (the vault's `lock` waits for its session
+    ///   future, which waits for this loop): return at once.
     async fn end_session_from_loop(&self, stop: &Rc<Signal>) {
         let ours = self
             .running
             .borrow()
             .as_ref()
             .is_some_and(|r| Rc::ptr_eq(&r.stop, stop));
-        if ours {
-            drop(self.running.borrow_mut().take());
+        if !ours {
+            return;
         }
+        drop(self.running.borrow_mut().take());
         self.stop_linking();
         let pair = self.pair.borrow_mut().take();
-        if let Some(p) = pair {
-            p.lock().await;
+        match pair {
+            Some(p) => p.lock().await,
+            None => self.teardown(),
         }
-        self.teardown();
     }
 
     /// Drop every key-bearing handle (zeroized when the last one goes).
@@ -6492,15 +6500,18 @@ where
                 async move { inner.deactivate().await }.boxed_local()
             })
         };
-        // A session that ended uncommitted closes as a failed commit does
-        // (the vault's own `lock` would say `locked`).
+        // A session that ended uncommitted, and that we locked for it,
+        // closes as a failed commit does (the vault's `lock` says
+        // `locked`); a vault session that ended on its own keeps its
+        // reason.
         let uncommitted = client.inner.ended_uncommitted.clone();
+        let locked_reason = vault_client::CloseReason::Locked.to_string();
         let cb = SessionCallbacks::new(
             callbacks.on_offer,
             callbacks.on_sas,
             Rc::new(move |s| {
                 on_state(match pair_state(s) {
-                    PairState::Closed(_) if uncommitted.get() => {
+                    PairState::Closed(r) if uncommitted.get() && r == locked_reason => {
                         PairState::Closed(vault_client::CloseReason::CommitFailed.to_string())
                     }
                     other => other,
