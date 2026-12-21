@@ -2242,3 +2242,270 @@ fn a_group_retry_whose_original_expired_or_rotted_stores_what_went_out() {
         });
     }
 }
+
+/// Queued reactions, edits and deletes to a group (signal-facts 6.4-6.6):
+/// sender key fan-out to every member, decrypted and applied by each
+/// member's receive code; retries reach only who is still owed.
+mod actions {
+    use super::*;
+    use crate::send::action::ActionSent;
+    use crate::send::queue::{ActionEntry, ActionKind};
+
+    const THUMBS: &str = "\u{1F44D}";
+
+    fn entry(w: &World, ts: u64, kind: ActionKind) -> ActionEntry {
+        ActionEntry {
+            conv: w.conv.clone(),
+            ts,
+            kind,
+            created_ms: ts,
+            attempts: 0,
+            due_ms: 0,
+            pending: None,
+            reached: false,
+        }
+    }
+
+    impl World {
+        /// Every event a fresh receiver on device `device` of member `i`
+        /// gets from all accepted deliveries, in order.
+        async fn read_events(&self, i: usize, device: u32) -> Vec<Event> {
+            let sid = self.sid(i);
+            let remotes = self.us.server.remotes.borrow();
+            let d = remotes[&sid].dev(device);
+            // The member knows the group (a reaction needs its members).
+            put_state(&d.store, self.master_key, self.state(&self.others)).await;
+            let rx = Receiver::new(
+                d.store.clone(),
+                self.others[i],
+                device,
+                d.stores.clone(),
+                None,
+            )
+            .unwrap()
+            .with_trust_roots(vec![self.us.root.as_ref().unwrap().public_key]);
+            let mut out = vec![];
+            for delivery in self.gs.log.borrow().iter() {
+                let (content, ts) = match delivery {
+                    Delivery::Skdm(put) if put.sid == sid => {
+                        let msgs = put.body["messages"].as_array().unwrap();
+                        let Some(m) = msgs.iter().find(|m| m["destinationDeviceId"] == device)
+                        else {
+                            continue;
+                        };
+                        (
+                            STANDARD.decode(m["content"].as_str().unwrap()).unwrap(),
+                            put.body["timestamp"].as_u64().unwrap(),
+                        )
+                    }
+                    Delivery::Multi(body, ts) => {
+                        let parsed = SealedSenderV2SentMessage::parse(body).unwrap();
+                        let Some(r) = parsed.recipients.get(&ServiceId::from(self.others[i]))
+                        else {
+                            continue;
+                        };
+                        let parts = parsed.received_message_parts_for_recipient(r);
+                        (parts.as_ref().concat(), *ts)
+                    }
+                    Delivery::Skdm(_) => continue,
+                };
+                let env = sp::Envelope {
+                    r#type: Some(sp::envelope::Type::UnidentifiedSender as i32),
+                    destination_service_id: Some(sid.clone()),
+                    client_timestamp: Some(ts),
+                    content: Some(content),
+                    server_timestamp: Some(T0 + 5),
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                out.extend(rx.handle(&env, T0 + 5).await.unwrap());
+            }
+            out
+        }
+    }
+
+    fn updates(events: &[Event]) -> Vec<crate::model::MessageView> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::MessageUpdated { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn group_sends_use_sender_keys() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let out = w.send("hello", T0).await.unwrap();
+            let id = out.message.id.clone();
+            let multis = w.multi().len();
+            let r = entry(
+                &w,
+                T0 + 10,
+                ActionKind::Reaction {
+                    target: id.clone(),
+                    target_ts: out.ts,
+                    emoji: THUMBS.into(),
+                    remove: false,
+                    prev: None,
+                },
+            );
+            let sent = w.sender.send_action(&r, T0 + 10).await.unwrap();
+            assert!(
+                matches!(sent, ActionSent::Sent { ref not_delivered, delivered_any: true, sync_ok: true } if not_delivered.is_empty())
+            );
+            // The edit, applied locally first (the stored message is the
+            // edited one), then the delete.
+            let mut m = w.stored(&id).await;
+            m.revisions = vec![crate::model::Revision {
+                ts: m.ts,
+                body: m.body.clone(),
+                attachments: vec![],
+            }];
+            m.body = "hello!".into();
+            m.edited_at = Some(T0 + 20);
+            crate::receive::put_message(&w.us.store, &m).await.unwrap();
+            let e = entry(&w, T0 + 20, ActionKind::Edit { target: id.clone() });
+            w.sender.send_action(&e, T0 + 20).await.unwrap();
+            let d = entry(
+                &w,
+                T0 + 30,
+                ActionKind::Delete {
+                    target: id.clone(),
+                    target_ts: out.ts,
+                },
+            );
+            w.sender.send_action(&d, T0 + 30).await.unwrap();
+            // One multi-recipient (sender key) send each, to both members.
+            let m = w.multi()[multis..].to_vec();
+            assert_eq!(m.len(), 3);
+            for (send, ts) in m.iter().zip([T0 + 10, T0 + 20, T0 + 30]) {
+                assert_eq!(want_acis(&send.recipients), want_acis(&w.others));
+                assert!(send.token_ok);
+                assert!(send.path.contains(&format!("ts={ts}&")));
+            }
+            w.assert_never_identified_to_members();
+            // Each member's receive code applies all three to our message.
+            for i in 0..2 {
+                let ev = w.read_events(i, 1).await;
+                let up = updates(&ev);
+                assert_eq!(up.len(), 3, "member {i}: {up:?}");
+                let chips = &up[0].reactions.as_ref().expect("reaction").chips;
+                assert_eq!(chips[0].emoji, THUMBS);
+                assert_eq!((up[1].body.as_str(), up[1].edited), ("hello!", true));
+                assert!(up[2].deleted && up[2].body.is_empty());
+            }
+            // Our phone gets a transcript of each, with the group context.
+            let syncs = w.syncs();
+            let own = w.us.aci_str();
+            let remotes = w.us.server.remotes.borrow();
+            let mut last = None;
+            for p in &syncs[syncs.len() - 3..] {
+                last = Some(sent_of(&open(&w.us, &remotes[&own], 1, p).await.1));
+            }
+            let sent = last.unwrap();
+            assert_eq!(sent.timestamp, Some(T0 + 30));
+            assert_eq!(sent.destination_service_id, None);
+            let dm = sent.message.unwrap();
+            assert_eq!(
+                dm.group_v2.unwrap().master_key.as_deref(),
+                Some(&w.master_key[..])
+            );
+            assert_eq!(dm.delete.unwrap().target_sent_timestamp, Some(out.ts));
+            assert_eq!(sent.unidentified_status.len(), 2);
+        });
+    }
+
+    #[test]
+    fn a_group_action_retry_reaches_only_who_is_owed() {
+        block_on(async {
+            let w = world(3, &[1]).await;
+            // Member 2 cannot be reached (no session, its keys refused).
+            w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+            let out = w.send("hello", T0).await.unwrap();
+            let mut e = entry(
+                &w,
+                T0 + 10,
+                ActionKind::Delete {
+                    target: out.message.id.clone(),
+                    target_ts: out.ts,
+                },
+            );
+            let r = w.sender.send_action(&e, T0 + 10).await.unwrap();
+            assert!(
+                matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: true, .. } if *not_delivered == vec![w.others[2]])
+            );
+            let multis = w.multi().len();
+            let singles = w.skdm_puts().len();
+            // Retry as the queue does: only member 2, same timestamp.
+            e.attempts = 1;
+            e.reached = true;
+            e.pending = Some(vec![uuid::Uuid::from(w.others[2]).into_bytes()]);
+            w.gs.keys_denied.borrow_mut().clear();
+            let r = w.sender.send_action(&e, T0 + 60_000).await.unwrap();
+            assert!(
+                matches!(r, ActionSent::Sent { ref not_delivered, .. } if not_delivered.is_empty())
+            );
+            let multi = w.multi()[multis..].to_vec();
+            let singles: Vec<Put> = w.skdm_puts()[singles..]
+                .iter()
+                .filter(|p| p.status == 200)
+                .cloned()
+                .collect();
+            for m in &multi {
+                assert_eq!(want_acis(&m.recipients), want_acis(&w.others[2..]));
+                assert!(m.path.contains(&format!("ts={}&", T0 + 10)));
+            }
+            for p in &singles {
+                assert_eq!(p.sid, w.sid(2), "only member 2");
+            }
+            assert!(!multi.is_empty() || !singles.is_empty(), "sent to member 2");
+            let ev = w.read_events(2, 1).await;
+            let up = updates(&ev);
+            assert_eq!(up.len(), 0, "member 2 never had the text: {up:?}");
+            assert!(
+                w.read_events(0, 1)
+                    .await
+                    .iter()
+                    .any(|e| matches!(e, Event::MessageUpdated { message } if message.deleted))
+            );
+            // A pending member who left is dropped: nothing to send.
+            let mut gone = e.clone();
+            gone.ts = T0 + 11;
+            gone.pending = Some(vec![[0x77; 16]]);
+            let before = (w.multi().len(), w.skdm_puts().len());
+            let r = w.sender.send_action(&gone, T0 + 61_000).await.unwrap();
+            assert!(
+                matches!(r, ActionSent::Sent { ref not_delivered, .. } if not_delivered.is_empty())
+            );
+            assert_eq!((w.multi().len(), w.skdm_puts().len()), before);
+        });
+    }
+
+    #[test]
+    fn a_group_retry_of_a_message_deleted_meanwhile_sends_nothing() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            w.gs.keys_denied.borrow_mut().insert(w.sid(1));
+            let out = w.send("secret", T0).await.unwrap();
+            assert_eq!(out.not_delivered, vec![w.others[1]]);
+            w.gs.keys_denied.borrow_mut().clear();
+            // Deleted for everyone while the retry waits for the refresh
+            // (before its ACI lock).
+            *w.refresh.wipe.borrow_mut() = Some(out.message.id.clone());
+            let before = (w.multi().len(), w.skdm_puts().len(), w.syncs().len());
+            let e = w.retry(&out.message.id, T0 + 1000).await.unwrap_err();
+            assert_eq!(perr_text(&e), "nothing to retry");
+            assert_eq!(
+                (w.multi().len(), w.skdm_puts().len(), w.syncs().len()),
+                before,
+                "nothing went out"
+            );
+            assert!(w.read(1, 1).await.is_empty(), "member 1 never got it");
+            let stored = w.stored(&out.message.id).await;
+            assert!(stored.deleted && stored.body.is_empty());
+        });
+    }
+}

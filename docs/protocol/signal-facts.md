@@ -2263,6 +2263,21 @@ what Desktop **sends** and when.
   Desktop's `MAX_RETRY_TIME`, retried on each connection), built in Tasks 2-3; it uses the
   existing send paths (no new network path). What each kind does on final failure is in its
   subsection.
+- **signal-web queue (Task 2, built):** `client/action-queue` (`send/queue.rs`, `ActionQueue`
+  `V1`), at most **512** entries (Desktop has no count bound; 512 is far above a day of one
+  person's offline actions and keeps the record near the read sync queue's ~100 KB; a new
+  action over it is refused, `send queue full`, before anything is stored). An entry holds
+  references only (conversation, the action's own timestamp, target id and timestamp; a
+  reaction's emoji and our reaction before it; a group send's members still owed), never
+  content: what goes out is rebuilt from the store under the ACI lock when it is sent. Backoff
+  is Desktop's `exponentialBackoffSleepTime` (0, 190 ms, then x1.9 up to 15 min;
+  `util/exponentialBackoff.std.ts`); the connection's worker flushes on every (re)connect
+  regardless of backoff, on each wake-up and when the earliest entry is due; one flush per
+  conversation at a time, in order, a failing entry blocking the later ones of its
+  conversation (Desktop's per-conversation queue). Gives up after 24 h by the local clock
+  (Desktop `Date.now()`), or at once on a C3 refusal or an unknown group. A retry re-uses the
+  action's timestamp. Lock order keep -> aci -> gate -> persist; no lock is held while it
+  sends.
 
 ### 6.2 Replies: building the quote (`util/makeQuote.preload.ts`)
 
@@ -2436,6 +2451,16 @@ what Desktop **sends** and when.
   edit send keeps the local edit applied and goes to the vault-backed retry queue (6.1, controller
   ruling: bounded, up to 24 h, retried on each connection); the message becomes `Failed` ("Not
   sent", "Retry Send") only once the queue gives up, as Desktop's `markFailed` after its retries.
+- **signal-web, Task 2 as built:** the rules are checked under the ACI lock with the target read
+  there (so a delete or expiry handled meanwhile is seen); the local apply is the receive edit
+  code fed the very transcript we send (`Receiver::apply_own_sent`). **DIFFERS:** our own
+  message that never went out (`Failed` and never edited) is refused (`not editable`; Desktop
+  allows it, but every recipient would hold such an edit as an early edit forever). **DIFFERS:**
+  an edit that a later edit superseded while both were queued goes with its stored revision's
+  body and no ranges (revisions keep no ranges); the newer edit carries the current ones. The
+  edit's `dataMessage` carries the stored quote (a wiped one as id and author only) and the
+  original's attachment pointers. "Retry Send" of a failed edit is a new edit (Task 4); the
+  interface has no resend of the same edit timestamp.
 
 ### 6.5 Delete for everyone (send)
 
@@ -2465,6 +2490,13 @@ what Desktop **sends** and when.
   send, so a lock or an offline send leaves the wipe done. A failed send goes to the vault-backed
   retry queue (6.1, controller ruling: bounded, up to 24 h, retried on each connection), as
   Desktop's queue; after it gives up, the "Retry Delete for Everyone" state applies.
+- **signal-web, Task 2 as built:** `deletedForEveryoneFailed` is the tombstone's status `Failed`
+  (no new record field): the local delete sets an own tombstone's status to `Sent` (a delete of
+  our own `Failed` message does not read as a failed delete), giving up sets `Failed`, and
+  `send_delete` on such a tombstone within 24 h is the retry (a new delete timestamp, no second
+  wipe), as `canRetrySendDeleteForEveryone`. Receipts may still move a tombstone's status as
+  for any message. A resend (attachment retry, group retry) of a message that a delete wiped
+  meanwhile is refused under the ACI lock (`nothing to retry`): nothing of it goes out.
 
 ### 6.6 Reactions (send)
 
@@ -2502,6 +2534,11 @@ what Desktop **sends** and when.
   send timestamp as `sent_ts`), sends, then the transcript. A failed send goes to the vault-backed
   retry queue (6.1, controller ruling); when it gives up, the local state goes back to what it was
   before (Desktop's revert) and the UI shows `icu:Reactions--error`.
+- **signal-web, Task 2 as built:** the revert follows `markOutgoingReactionFailed`: a reaction
+  that reached nobody, or a removal, gives way to our reaction before it (kept in the entry),
+  only while the message still shows what that entry set; a group reaction that reached some
+  members stays. A removal must name our current emoji (`no reaction` otherwise), and sends it
+  with `remove: true`. A reaction to a target deleted or expired meanwhile is dropped unsent.
 
 ### 6.7 Read receipts (send)
 
@@ -2613,6 +2650,9 @@ UI string.
 | Read receipts | setting on; unread -> read now, incoming, no errors, accepted; per sender, 100 per message, 1:1 also for groups; at once while the window is active | CONFIRMED |
 | Setting source | Desktop: provisioning, configuration sync, storage; signal-web: provisioning, plus the configuration sync from Task 3 (ruling) | DIFFERS until Task 3 |
 | Failure | Desktop: 24 h queue backoff, then "Not sent" / failed delete / reverted reaction; signal-web: replies and texts "Not sent" at once (user retry, as today); deletes, edits, reactions and receipts in a vault-backed retry queue (bounded, up to 24 h, each connection; Tasks 2-3), then the same failed states | CONFIRMED / ruling |
+| Retry queue | `client/action-queue`, 512 entries, references only, Desktop's backoff, every (re)connect, in order per conversation, same timestamp on retry, 24 h local clock | signal-web rule (Task 2) |
+| Failed delete state | tombstone status `Failed`; `send_delete` on it retries | signal-web mapping of `deletedForEveryoneFailed` |
+| Edit of a never-sent message | refused | DIFFERS (Desktop allows) |
 
 ---
 

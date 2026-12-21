@@ -1553,6 +1553,126 @@ impl<B: KvBackend + Clone> Receiver<B> {
         self.store_message(&target, message, 0).await
     }
 
+    /// Apply our own action from this device (a reaction, an edit or a
+    /// delete for everyone, signal-facts 6.4-6.6) exactly as the same
+    /// action from our other device: `sent` is the transcript it sends
+    /// ([`crate::send::Sender::own_transcript`]), handled as a received
+    /// `SyncMessage.Sent` from us at Signal server time `server_ms`. Caller
+    /// holds the ACI lock (and the commit gate); this takes the persist
+    /// lock. Buffered; the events of what changed (none: it did not apply).
+    pub(crate) async fn apply_own_sent(
+        &self,
+        sent: sp::sync_message::Sent,
+        server_ms: u64,
+    ) -> Result<Vec<Event>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let ts = sent.timestamp.unwrap_or(0);
+        let d = Decrypted {
+            sender: self.our_aci_str(),
+            device: self.device,
+            plaintext: Zeroizing::new(vec![]),
+            was_encrypted: true,
+            received_ms: server_ms,
+            has_server_ts: true,
+            replay: false,
+        };
+        self.on_sent(&d, ts, sent).await
+    }
+
+    /// A queued action of ours gave up (signal-facts 6.4, 6.5): our
+    /// outgoing message `id` of `conv_id` (an edited message, or the
+    /// tombstone of a delete for everyone) gets `status`. Takes the persist
+    /// lock; buffered. Its `MessageUpdated` event; none when there is no
+    /// such message of ours (or the status is already that).
+    pub(crate) async fn set_own_status(
+        &self,
+        conv_id: &str,
+        id: &str,
+        status: MessageStatus,
+    ) -> Result<Vec<Event>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let me = self.our_aci_str();
+        let Some(mut msg) = absent_if_undecodable(get_message(&self.store, conv_id, id).await)?
+            .filter(|m| m.outgoing && m.sender == me)
+        else {
+            return Ok(vec![]);
+        };
+        if msg.status == status {
+            return Ok(vec![]);
+        }
+        msg.status = status;
+        put_message(&self.store, &msg).await?;
+        Ok(vec![Event::MessageUpdated {
+            message: message_view(&self.store, Some(&me), &msg).await?,
+        }])
+    }
+
+    /// A queued reaction of ours (sent timestamp `ts`; a removal when
+    /// `removal`) gave up having reached nobody, or was a removal: Desktop's
+    /// `markOutgoingReactionFailed` drops it, so the reaction shown is our
+    /// last one before it, `prev` (emoji and sent timestamp; `None`: none).
+    /// Only while message `id` of `conv_id` still shows what that entry set
+    /// (a later reaction of ours stays). Takes the persist lock; buffered.
+    /// Its `MessageUpdated` event, if it changed.
+    pub(crate) async fn revert_own_reaction(
+        &self,
+        conv_id: &str,
+        id: &str,
+        ts: u64,
+        removal: bool,
+        prev: Option<(&str, u64)>,
+    ) -> Result<Vec<Event>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let me = self.our_aci_str();
+        let Some(mut msg) = absent_if_undecodable(get_message(&self.store, conv_id, id).await)?
+        else {
+            return Ok(vec![]);
+        };
+        if msg.deleted {
+            return Ok(vec![]);
+        }
+        let ours = msg.reactions.iter().position(|r| r.reactor == me);
+        let shows_it = match ours {
+            Some(i) => !removal && msg.reactions[i].sent_ts == ts,
+            None => removal,
+        };
+        if !shows_it {
+            return Ok(vec![]);
+        }
+        let restored = prev.map(|(emoji, sent_ts)| crate::model::Reaction {
+            reactor: me.clone(),
+            emoji: emoji.to_owned(),
+            sent_ts,
+        });
+        match (ours, restored) {
+            (Some(i), Some(r)) => {
+                msg.reactions[i].emoji.zeroize();
+                msg.reactions[i] = r;
+            }
+            (Some(i), None) => {
+                let mut r = msg.reactions.remove(i);
+                r.emoji.zeroize();
+            }
+            (None, Some(r)) if msg.reactions.len() < crate::model::MAX_REACTIONS => {
+                msg.reactions.push(r);
+            }
+            (None, _) => return Ok(vec![]),
+        }
+        put_message(&self.store, &msg).await?;
+        Ok(vec![Event::MessageUpdated {
+            message: message_view(&self.store, Some(&me), &msg).await?,
+        }])
+    }
+
     /// [`Self::persist_outgoing`] for a message to group conversation
     /// `message.conv_id` (its conversation created on demand; the timer is
     /// the group's, no version).

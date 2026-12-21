@@ -1244,6 +1244,10 @@ struct Session<B: KvBackend + Clone> {
     /// The mention picker's opaque member handles ([`members`]): memory
     /// only, cleared by [`Inner::teardown`].
     member_handles: RefCell<members::MemberHandles>,
+    /// Conversations whose queued actions a flush is sending now
+    /// ([`actions`]): one flush per conversation, so they go in order.
+    /// Memory only.
+    actions_busy: RefCell<HashSet<String>>,
 }
 
 impl<B: KvBackend + Clone + 'static> Session<B> {
@@ -1317,6 +1321,7 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             groups,
             unauth,
             member_handles: RefCell::default(),
+            actions_busy: RefCell::default(),
         })
     }
 }
@@ -1739,6 +1744,10 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     connections: Pulse,
     /// Bumped when read syncs were queued: the read sync worker tries at once.
     read_sync_wake: Pulse,
+    /// Bumped when an action was queued or a flush skipped a conversation
+    /// another flush held: the action worker looks again
+    /// ([`actions`]).
+    action_wake: Pulse,
     /// Read syncs dropped because the queue was full ([`Client::read_syncs_dropped_full`]).
     read_syncs_dropped_full: Cell<u64>,
     /// Read syncs dropped after repeated failures ([`Client::read_syncs_given_up`]).
@@ -2287,6 +2296,7 @@ where
             history_halt: RefCell::default(),
             connections: Pulse::default(),
             read_sync_wake: Pulse::default(),
+            action_wake: Pulse::default(),
             read_syncs_dropped_full: Cell::new(0),
             read_syncs_given_up: Cell::new(0),
             server_offset_ms: Rc::default(),
@@ -6096,9 +6106,11 @@ where
                     self.sweeper(s, &served),
                     self.read_sync_worker(s, &served),
                 ),
-                futures::future::join(
+                futures::future::join3(
                     self.group_worker(s, groups_rx, &served),
                     self.picture_worker(s, sink, &served),
+                    // Boxed: it holds the send paths, a large future.
+                    Box::pin(self.action_worker(s, &served)),
                 ),
             )
             .await;
@@ -6522,7 +6534,13 @@ where
     }
 }
 
+mod actions;
 mod members;
+
+pub use actions::{
+    ACTION_ERRORS, ERR_BAD_EMOJI, ERR_BAD_TARGET, ERR_NO_REACTION, ERR_NOT_EDITABLE, ERR_NOT_OWN,
+    ERR_NOTE_TO_SELF, ERR_QUEUE_FULL, ERR_TOO_MANY_EDITS, ERR_TOO_OLD, action_error_text,
+};
 
 #[cfg(test)]
 mod tests;

@@ -7,9 +7,10 @@
 //! except `openAttachment`, `keepAttachment`, `unkeepAttachment`,
 //! `setAutoKeep` and `refreshGroup`, whose `Error` message is only a fixed
 //! code or string, `sendText` / `retryGroupSend`, whose C3 refusals are
-//! fixed codes, and `sendAttachment` and `removeFailedMessage`, whose
-//! every rejection is a fixed string ([`attachment_send_error_text`],
-//! [`remove_failed_error_text`]).
+//! fixed codes, and `sendAttachment`, `removeFailedMessage`,
+//! `sendReaction`, `sendEdit` and `sendDelete`, whose every rejection is a
+//! fixed string ([`attachment_send_error_text`],
+//! [`remove_failed_error_text`], [`action_error_text`]).
 //! Data crosses as JSON strings (see [`crate::client::Client`]).
 
 mod transport;
@@ -19,7 +20,7 @@ pub use transport::{WebClock, WsFactory, WsTransport};
 use crate::CoreError;
 use crate::attachment::MAX_SEND_PLAINTEXT_BYTES;
 use crate::client::{
-    AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState,
+    AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState, action_error_text,
     attachment_send_error_text, parse_mentions, refresh_error_text, remove_failed_error_text,
     send_error_code,
 };
@@ -310,6 +311,64 @@ impl JsClient {
                 .send_text(&conv_id, &text, reply_to.as_deref(), &mentions)
                 .await
                 .map_err(send_err)?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// React to message `msgId` (from a view) with `emoji` (one of
+    /// Desktop's), or with `remove` take our reaction `emoji` back.
+    /// Applied locally at once ("messageUpdated"), then sent; resolves with
+    /// `{"status":"sent"|"queued"}` (queued: the vault's retry queue sends
+    /// it, for up to 24 h). Rejects with an `Error` whose message is
+    /// exactly one of `ACTION_ERRORS` (`bad target`, `bad emoji`, `no
+    /// reaction`, `send queue full`, `locked`, `send failed`, ...); nothing
+    /// is stored or sent then.
+    #[wasm_bindgen(js_name = sendReaction)]
+    pub fn send_reaction(&self, msg_id: String, emoji: String, remove: bool) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let json = core
+                .send_reaction(&msg_id, &emoji, remove)
+                .await
+                .map_err(|e| JsValue::from(js_sys::Error::new(action_error_text(&e))))?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// Edit our message `msgId` to `text`; `mentions` as `sendText`.
+    /// Applied locally at once, then sent; resolves like `sendReaction`.
+    /// Rejects with exactly one of `ACTION_ERRORS` (`not own message`,
+    /// `too old`, `too many edits`, `not editable`, `bad mention`, ...).
+    #[wasm_bindgen(js_name = sendEdit)]
+    pub fn send_edit(&self, msg_id: String, text: String, mentions: Option<String>) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let err = |e: CoreError| JsValue::from(js_sys::Error::new(action_error_text(&e)));
+            let mentions = match mentions.as_deref() {
+                None => vec![],
+                Some(j) => parse_mentions(j).map_err(err)?,
+            };
+            let json = core
+                .send_edit(&msg_id, &text, &mentions)
+                .await
+                .map_err(err)?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// Delete our message `msgId` for everyone (wiped locally at once and
+    /// committed, then sent); a tombstone whose delete failed is sent
+    /// again. Resolves like `sendReaction`; rejects with exactly one of
+    /// `ACTION_ERRORS` (`not own message`, `too old`, `note to self`, `bad
+    /// target`, ...).
+    #[wasm_bindgen(js_name = sendDelete)]
+    pub fn send_delete(&self, msg_id: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let json = core
+                .send_delete(&msg_id)
+                .await
+                .map_err(|e| JsValue::from(js_sys::Error::new(action_error_text(&e))))?;
             Ok(JsValue::from_str(&json))
         })
     }

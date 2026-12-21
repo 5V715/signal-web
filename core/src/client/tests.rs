@@ -39,6 +39,7 @@ const CDN0_HOST: &str = "cdn.signal.org";
 /// Signal server time in `X-Signal-Timestamp` of transfer-archive answers.
 const SERVER_NOW: u64 = 1_800_000_123_456;
 
+mod actions;
 mod compose;
 mod pictures;
 mod vault;

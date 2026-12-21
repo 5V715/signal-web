@@ -12,7 +12,7 @@ use crate::model::{
 };
 use crate::send::compose::Compose;
 
-fn msg(conv: &str, sender: &str, ts: u64, body: &str, outgoing: bool) -> Message {
+pub(super) fn msg(conv: &str, sender: &str, ts: u64, body: &str, outgoing: bool) -> Message {
     Message {
         id: format!("{sender}.{ts}"),
         conv_id: conv.to_owned(),
@@ -41,14 +41,14 @@ fn msg(conv: &str, sender: &str, ts: u64, body: &str, outgoing: bool) -> Message
     }
 }
 
-fn conv_record(id: &str, kind: ConversationKind) -> Conversation {
+pub(super) fn conv_record(id: &str, kind: ConversationKind) -> Conversation {
     let mut c = group_conv(id);
     c.kind = kind;
     c
 }
 
 /// Store `m` (and its conversation, `kind`) as the receive path would.
-fn put_msg(pool: &mut LocalPool, client: &C, m: &Message, kind: ConversationKind) {
+pub(super) fn put_msg(pool: &mut LocalPool, client: &C, m: &Message, kind: ConversationKind) {
     let store = client.store().unwrap();
     pool.run_until(async {
         crate::receive::put_conversation(&store, &conv_record(&m.conv_id, kind))
@@ -63,7 +63,7 @@ fn put_msg(pool: &mut LocalPool, client: &C, m: &Message, kind: ConversationKind
     });
 }
 
-fn image(content_type: &str, name: Option<&str>) -> crate::model::AttachmentRef {
+pub(super) fn image(content_type: &str, name: Option<&str>) -> crate::model::AttachmentRef {
     crate::model::AttachmentRef {
         cdn_number: 2,
         cdn_id: None,
@@ -84,7 +84,7 @@ fn image(content_type: &str, name: Option<&str>) -> crate::model::AttachmentRef 
 
 /// A group `g:…` with us and `others` as full members, its conversation,
 /// and a name for each of `others` (`names[i]`, `None`: no record).
-fn put_group_with(
+pub(super) fn put_group_with(
     pool: &mut LocalPool,
     client: &C,
     key: [u8; 32],
@@ -128,7 +128,7 @@ fn put_group_with(
 }
 
 /// The member list of `gid`: (handle, name) in order.
-fn members(pool: &mut LocalPool, client: &C, gid: &str) -> Vec<(String, String)> {
+pub(super) fn members(pool: &mut LocalPool, client: &C, gid: &str) -> Vec<(String, String)> {
     let v: Value =
         serde_json::from_str(&pool.run_until(client.group_members(gid)).unwrap()).unwrap();
     v.as_array()
@@ -149,7 +149,7 @@ fn hex_of(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn mention(start: u32, member: &str) -> MentionIn {
+pub(super) fn mention(start: u32, member: &str) -> MentionIn {
     MentionIn {
         start,
         length: 1,
@@ -157,11 +157,11 @@ fn mention(start: u32, member: &str) -> MentionIn {
     }
 }
 
-fn is_err(r: &Result<impl std::fmt::Debug, CoreError>, want: &str) -> bool {
+pub(super) fn is_err(r: &Result<impl std::fmt::Debug, CoreError>, want: &str) -> bool {
     matches!(r, Err(CoreError::Protocol(m)) if m == want)
 }
 
-fn message_puts(w: &World) -> usize {
+pub(super) fn message_puts(w: &World) -> usize {
     w.requests
         .borrow()
         .iter()
@@ -169,7 +169,7 @@ fn message_puts(w: &World) -> usize {
         .count()
 }
 
-fn stored_count(pool: &mut LocalPool, client: &C, conv: &str) -> usize {
+pub(super) fn stored_count(pool: &mut LocalPool, client: &C, conv: &str) -> usize {
     let store = client.store().unwrap();
     pool.run_until(crate::receive::list_messages(&store, conv))
         .unwrap()

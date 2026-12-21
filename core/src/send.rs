@@ -666,6 +666,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if self.receiver.is_wiped() {
             return Err(CoreError::Storage("store wiped (unlinked)".into()).into());
         }
+        // A resend of a record deleted for everyone (or gone) since is
+        // never sent.
+        if let Some(r) = retry {
+            resend_still_wanted(self.receiver.store(), &dest_str, r).await?;
+        }
         // The quote as it may go now (a delete handled meanwhile under
         // this lock wiped it), read before anything is built or sent.
         let compose = compose::fresh(
@@ -1440,7 +1445,7 @@ fn sync_padding() -> Vec<u8> {
 
 /// The checks of a text send (direct or group): not empty, at most
 /// [`MAX_BODY_BYTES`].
-fn check_text(text: &str) -> Result<(), CoreError> {
+pub(crate) fn check_text(text: &str) -> Result<(), CoreError> {
     if text.is_empty() {
         return Err(perr("empty message"));
     }
@@ -1450,13 +1455,35 @@ fn check_text(text: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// The check of a resend of the stored message `r` of `conv` under the
+/// ACI lock, right before anything is built: a record deleted for everyone
+/// since (a delete of our own `Failed` message handled while the upload or
+/// refresh ran), or one that no longer decodes, is never sent: `nothing to
+/// retry`, nothing is sent or stored. A record that is gone (its
+/// disappearing timer ran out during the upload) is still sent, without a
+/// record, as before. Reads only.
+pub(crate) async fn resend_still_wanted<B: KvBackend + Clone>(
+    store: &crate::store::EncryptedStore<B>,
+    conv: &str,
+    r: &Message,
+) -> Result<(), CoreError> {
+    match crate::receive::get_message(store, conv, &r.id).await {
+        Ok(None) => Ok(()),
+        Ok(Some(m)) if !m.deleted && m.ts == r.ts => Ok(()),
+        Ok(Some(_)) | Err(CoreError::Decode(_)) => Err(perr("nothing to retry")),
+        Err(e) => Err(e),
+    }
+}
+
 fn is_identity_changed(e: &CoreError) -> bool {
     matches!(e, CoreError::Protocol(m) if m == "identity changed")
 }
 
+pub(crate) mod action;
 pub(crate) mod attachment;
 pub(crate) mod compose;
 pub(crate) mod group;
+pub(crate) mod queue;
 pub use attachment::OutgoingAttachment;
 pub use group::GroupSendOutcome;
 

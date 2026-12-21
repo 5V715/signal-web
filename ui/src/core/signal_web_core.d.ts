@@ -97,6 +97,26 @@ export class Client {
    */
   sendText(convId: string, text: string, replyTo?: string | null, mentions?: string | null): Promise<string>;
   /**
+   * React to message `msgId` (from a view) with `emoji` (one of Desktop's), or with `remove`
+   * take our reaction `emoji` back. Applied locally at once ("messageUpdated"), then sent:
+   * JSON `{"status":"sent"|"queued"}` ("queued": the vault's retry queue sends it, for up to
+   * 24 h). Rejects with an Error whose message is exactly one of "bad target" | "not own
+   * message" | "too old" | "too many edits" | "not editable" | "note to self" | "bad emoji" |
+   * "no reaction" | "send queue full" | "bad mention" | "empty message" | "message body too
+   * long" | "locked" | "send failed"; nothing is stored or sent then.
+   */
+  sendReaction(msgId: string, emoji: string, remove: boolean): Promise<string>;
+  /**
+   * Edit our message `msgId` to `text` (`mentions` as sendText). Applied locally at once, then
+   * sent; resolves and rejects like sendReaction.
+   */
+  sendEdit(msgId: string, text: string, mentions?: string | null): Promise<string>;
+  /**
+   * Delete our message `msgId` for everyone: wiped locally at once and committed, then sent
+   * (a tombstone whose delete failed is sent again). Resolves and rejects like sendReaction.
+   */
+  sendDelete(msgId: string): Promise<string>;
+  /**
    * The members of group `convId` a mention can name: JSON `[{"handle","name"}]` (our full
    * fellow members, sorted by name; `handle` is opaque, 32 lowercase hex characters, valid
    * for this session and this group only, never an id). Rejects with "no member list" for a

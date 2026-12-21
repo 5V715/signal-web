@@ -605,8 +605,18 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             // Refused or failed before anything was stored (an identity
             // change, a group refusal that came with the refresh): the
             // pending record stays `Failed` with the placeholder (no key,
-            // no locator), so the user can retry with the same file.
-            Err(f) => Err(SendFailure::recorded(f.error, Ok(pending_events))),
+            // no locator), so the user can retry with the same file. One
+            // deleted for everyone meanwhile was not sent: its pending
+            // view (the caption) is not shown again.
+            Err(f) => {
+                let left =
+                    crate::receive::get_message(self.receiver.store(), &conv, &pending.id).await;
+                let events = match left {
+                    Ok(Some(m)) if m.deleted => vec![],
+                    _ => pending_events,
+                };
+                Err(SendFailure::recorded(f.error, Ok(events)))
+            }
         }
     }
 
