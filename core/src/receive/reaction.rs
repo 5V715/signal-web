@@ -46,6 +46,7 @@
 //! not in this PR); the only event is [`Event::MessageUpdated`].
 
 use super::*;
+use crate::backup::proto as bp;
 use crate::emoji;
 use crate::model::{MAX_REACTIONS, Reaction};
 
@@ -530,6 +531,78 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         taken
     }
+}
+
+/// The reactions of an archive's message (facts 5.6): each goes through
+/// live receive's validation (`emoji` exactly in Desktop's table; the author
+/// `resolve` names a canonical ACI, else it is dropped), ordered by
+/// `sortOrder` ascending (ties in archive order, so the last is the most
+/// recent, as list position is arrival order), one per reactor (the most
+/// recent stays), at most [`MAX_REACTIONS`] (the oldest go). Every string
+/// of the input and of what is dropped is wiped.
+pub(crate) fn import_reactions(
+    mut input: Vec<bp::Reaction>,
+    resolve: impl Fn(u64) -> Option<String>,
+) -> Vec<Reaction> {
+    // Stable: a tie keeps the archive's order.
+    input.sort_by_key(|r| r.sort_order);
+    let mut valid: Vec<Reaction> = Vec::new();
+    for mut r in input {
+        if let Some(reactor) = resolve(r.author_id).filter(|_| emoji::is_emoji(&r.emoji)) {
+            valid.push(Reaction {
+                reactor,
+                emoji: std::mem::take(&mut r.emoji),
+                sent_ts: r.sent_timestamp,
+            });
+        }
+        r.emoji.zeroize();
+    }
+    newest_per_reactor(valid)
+}
+
+/// From a list ordered oldest first: the last reaction of each reactor,
+/// in order, at most [`MAX_REACTIONS`] (the oldest go). What is dropped is
+/// wiped.
+fn newest_per_reactor(sorted: Vec<Reaction>) -> Vec<Reaction> {
+    let mut last: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(sorted.len());
+    for (i, r) in sorted.iter().enumerate() {
+        last.insert(r.reactor.as_str(), i);
+    }
+    let keep: Vec<bool> = sorted
+        .iter()
+        .enumerate()
+        .map(|(i, r)| last.get(r.reactor.as_str()) == Some(&i))
+        .collect();
+    let mut list: Vec<Reaction> = Vec::new();
+    for (mut r, keep) in sorted.into_iter().zip(keep) {
+        if keep {
+            list.push(r);
+        } else {
+            wipe(&mut r);
+        }
+    }
+    if list.len() > MAX_REACTIONS {
+        for mut r in list.drain(..list.len() - MAX_REACTIONS) {
+            wipe(&mut r);
+        }
+    }
+    list
+}
+
+/// The reactions of a refreshed message (facts 5.6): the stored ones and
+/// the archive's, one per reactor, the greater `sent_ts` winning (a tie:
+/// the stored one), ordered by `sent_ts` (the stored one after the
+/// archive's on a tie), at most [`MAX_REACTIONS`]. What loses is wiped.
+pub(crate) fn merge_reactions(stored: &[Reaction], archive: &[Reaction]) -> Vec<Reaction> {
+    // (reaction, stored): the stored copy sorts last on a tie.
+    let mut all: Vec<(Reaction, bool)> = archive
+        .iter()
+        .map(|r| (r.clone(), false))
+        .chain(stored.iter().map(|r| (r.clone(), true)))
+        .collect();
+    all.sort_by_key(|(r, stored)| (r.sent_ts, *stored));
+    newest_per_reactor(all.into_iter().map(|(r, _)| r).collect())
 }
 
 /// Whether a reactor may react.

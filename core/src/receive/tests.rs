@@ -9178,6 +9178,68 @@ fn early_reaction_held_and_applied() {
     });
 }
 
+/// A reaction that arrived before its target was stored (held in memory) is
+/// applied when the history import stores the target, after the archive's
+/// own reactions and as a live arrival would be (the last arrival wins;
+/// for others a removal is unconditional): the changed message is reported.
+/// A held delete still wins; a reaction by a reactor who may not react
+/// (not the peer) is dropped.
+#[test]
+fn held_live_reaction_applies_to_imported_message() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let (plain, deleted, nobody) = (T0 - 9_000, T0 - 8_000, T0 - 7_000);
+        let t = T0 + 100;
+        // Alice reacts twice to the first, once to the second, which she
+        // also deletes; a third has no reaction held.
+        deliver(&rx, &us, &a, &react(&a.aci(), plain, THUMB, t), t).await;
+        deliver(&rx, &us, &a, &react(&a.aci(), plain, HEART, t + 1), t + 1).await;
+        deliver(&rx, &us, &a, &react(&a.aci(), deleted, THUMB, t + 2), t + 2).await;
+        deliver(&rx, &us, &a, &delete_of(deleted, t + 3), t + 3).await;
+        assert_eq!(rx.held_reaction_count(), 3);
+        let changed = import_items(
+            &us,
+            &rx,
+            &a,
+            vec![
+                fx::bob_with_reactions(plain, vec![fx::breaction("\u{1f602}", fx::R_SELF, 50, 1)]),
+                fx::from_bob(deleted, "to be deleted"),
+                fx::from_bob(nobody, "quiet"),
+            ],
+            T0,
+        )
+        .await;
+        assert_eq!(rx.held_reaction_count(), 0);
+        let mut want = vec![
+            format!("{}.{plain}", a.aci()),
+            format!("{}.{deleted}", a.aci()),
+        ];
+        want.sort();
+        let mut got = changed.clone();
+        got.sort();
+        got.dedup();
+        assert_eq!(got, want, "reported, the quiet one not");
+        // The archive's reaction first, then the held ones in arrival order:
+        // Alice's last arrival replaced nothing of ours and is the newest.
+        let m = stored(&us, &a.aci(), &a.aci(), plain).await;
+        assert_eq!(
+            pairs(&m),
+            vec![
+                (us.aci.service_id_string(), "\u{1f602}".into(), 50),
+                (a.aci(), HEART.into(), t + 1),
+            ]
+        );
+        let m = stored(&us, &a.aci(), &a.aci(), deleted).await;
+        assert!(m.deleted && m.reactions.is_empty(), "the held delete wins");
+        let m = stored(&us, &a.aci(), &a.aci(), nobody).await;
+        assert!(m.reactions.is_empty());
+    });
+}
+
 #[test]
 fn held_reactions_are_bounded_and_cleared_on_lock() {
     block_on(async {

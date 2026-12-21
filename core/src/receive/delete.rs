@@ -433,10 +433,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
     ///   deletes naming any of their timestamps apply now, then held early
     ///   edits naming the newest, each with its own validation (48 h
     ///   window, author, conversation) as when a live message arrives
-    ///   ([`Self::settle_held`]); `now_ms` is server time.
+    ///   ([`Self::settle_held`]); then held early reactions naming any of
+    ///   their timestamps, in arrival order, with live receive's rules
+    ///   (a tombstone ignores them); `now_ms` is server time.
     ///
     /// Returns the conversations and the messages changed (the tombstoned
-    /// ones, and those a held delete or edit changed), so the client can
+    /// ones, and those a held delete, edit or reaction changed), so the client can
     /// replace what a screen shows of them.
     pub(crate) async fn settle_imported(
         &self,
@@ -454,7 +456,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         // written messages are not read again.
         if !(deletes.is_empty()
             && self.held_deletes.borrow().is_empty()
-            && self.held_edits.borrow().is_empty())
+            && self.held_edits.borrow().is_empty()
+            && self.held_reactions.borrow().is_empty())
         {
             let mut out = DeletedMedia::default();
             let mut cleared = vec![];
@@ -519,6 +522,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
                         if let Event::MessageUpdated { message } = e
                             && message.id != m.id
                         {
+                            changed.push(message.conv_id);
+                            messages.push(message.id);
+                        }
+                    }
+                }
+                // Held reactions last, after the deletes and edits (a
+                // tombstone ignores them): they follow the message's
+                // current state, as when a live message arrives.
+                for e in self.settle_held_reactions_of(&m).await? {
+                    if let Event::MessageUpdated { message } = e {
+                        if message.id == m.id {
+                            touched = true;
+                        } else {
                             changed.push(message.conv_id);
                             messages.push(message.id);
                         }

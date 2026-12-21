@@ -137,8 +137,8 @@
 //!
 //! See the mapping table in the module's tests and the task report. In
 //! short: contacts with an ACI, groups (title, master key), their chats,
-//! and standard messages (text and attachments; quotes, reactions, link
-//! previews and body ranges are dropped), an edited message's earlier
+//! and standard messages (text, attachments, quotes, body ranges and
+//! reactions; link previews are dropped), an edited message's earlier
 //! versions (`revisions`: the newest `MAX_REVISIONS`, bodies and attachment
 //! pointers bounded as the top level's; the `editidx` entries of its edits
 //! are written with it, as live edits do) and messages deleted for everyone
@@ -189,9 +189,10 @@ use crate::receive::{
     MAX_CONTENT_TYPE_BYTES, MAX_EDIT_INDEX, MAX_QUOTE_REPLIES, NS_CONV, NS_EDITIDX, NS_MSGIDX,
     NS_QUOTEDBY, NS_QUOTEIDX, Names, QuotedBy, Settle, TimerOrder, edit_index_keys, get_contact,
     get_conversation, get_group, get_message, group_conversation_id_of, import_quote,
-    import_ranges, index_key_of, locate_target, msg_ns, names_of, put_contact, put_conversation,
-    put_edit_index, put_group, put_message, quote_key, quoted_by_key_of, quoted_by_keys,
-    read_quote_index, read_quoted_by, settle_imported_quote, shorten, timer_order, write_quoted_by,
+    import_ranges, import_reactions, index_key_of, locate_target, merge_reactions, msg_ns,
+    names_of, put_contact, put_conversation, put_edit_index, put_group, put_message, quote_key,
+    quoted_by_key_of, quoted_by_keys, read_quote_index, read_quoted_by, settle_imported_quote,
+    shorten, timer_order, write_quoted_by,
 };
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -870,15 +871,16 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         }
         // The quote and the text's ranges (they are not part of the
         // payload); a tombstone has neither.
-        let (quote_in, ranges_in) = match sm.as_mut() {
+        let (quote_in, ranges_in, reactions_in) = match sm.as_mut() {
             Some(sm) => (
                 sm.quote.take(),
                 sm.text
                     .as_mut()
                     .map(|t| std::mem::take(&mut t.body_ranges))
                     .unwrap_or_default(),
+                std::mem::take(&mut sm.reactions),
             ),
-            None => (None, vec![]),
+            None => (None, vec![], vec![]),
         };
         // A tombstone has no content, whatever the item carries.
         let (body, attachments) = match sm {
@@ -936,6 +938,13 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             };
             import_quote(&q, author)
         });
+        // The reactions: authors resolve as quotes' do (us, or a contact
+        // with an ACI), the rest as live receive validates them (facts 5.6).
+        let reactions = import_reactions(reactions_in, |id| match self.peers.get(&id)? {
+            Peer::Me => Some(self.me.clone()),
+            Peer::Contact(u) => Some(aci_string(*u)),
+            _ => None,
+        });
         let ranges = if body.is_empty() {
             vec![]
         } else {
@@ -961,7 +970,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             deleted,
             quote,
             ranges,
-            reactions: vec![],
+            reactions,
         };
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);
@@ -1688,6 +1697,9 @@ fn refresh_of(m: &Message, s: Message) -> Option<Box<(Message, Message)>> {
     // drops it; with one, the stored quote stays (it is never replaced, and
     // never added).
     updated.ranges = m.ranges.clone();
+    // The reactions belong to the message, not to a version (an edit keeps
+    // them): the stored ones and the archive's are merged (facts 5.6).
+    updated.reactions = merge_reactions(&s.reactions, &m.reactions);
     if m.quote.is_none()
         && let Some(mut q) = updated.quote.take()
     {
@@ -1795,9 +1807,9 @@ fn send_status(statuses: &[proto::SendStatus]) -> MessageStatus {
 /// The body is bounded like a live one (over [`MAX_BODY_BYTES`]: shortened
 /// with the "text shortened" marker; the full text is the `longText`
 /// attachment, kept as an attachment like the live path does). At most
-/// [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments; link previews and reactions
-/// are dropped. The quote and the body ranges are taken from the item by
-/// the caller, a revision's are dropped (an older version has none, as
+/// [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments; link previews
+/// are dropped. The quote, the reactions and the body ranges are taken from
+/// the item by the caller, a revision's are dropped (an older version has none, as
 /// when live receive copies a version).
 fn payload(sm: proto::StandardMessage) -> Option<(String, Vec<AttachmentRef>)> {
     let body = sm.text.map(|t| t.body).unwrap_or_default();

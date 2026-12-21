@@ -4783,3 +4783,268 @@ fn failed_quote_lookup_buffers_nothing_of_the_batch() {
         .count();
     assert_eq!(msgs, 0);
 }
+
+/// A backup reaction of recipient `author`.
+pub(crate) fn breaction(emoji: &str, author: u64, sent: u64, sort: u64) -> proto::Reaction {
+    proto::Reaction {
+        emoji: emoji.into(),
+        author_id: author,
+        sent_timestamp: sent,
+        sort_order: sort,
+    }
+}
+
+/// Incoming text from Bob with `reactions`.
+pub(crate) fn bob_with_reactions(ts: u64, reactions: Vec<proto::Reaction>) -> Frame {
+    let mut sm = text("reacted to");
+    sm.reactions = reactions;
+    item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        ts,
+        incoming(ts + 1, true),
+        proto::chat_item::Item::StandardMessage(sm),
+    ))
+}
+
+fn view(m: &Message) -> Vec<(String, String, u64)> {
+    m.reactions
+        .iter()
+        .map(|r| (r.reactor.clone(), r.emoji.clone(), r.sent_ts))
+        .collect()
+}
+
+/// An archive's reactions are kept (facts 5.6): the author is the recipient
+/// the id resolves to, the list is ordered by `sortOrder` ascending (the
+/// last is the most recent, as the arrival order of live reactions), ties
+/// in archive order; `sentTimestamp` is kept. A tombstone and a revision
+/// carry none.
+#[test]
+fn imported_reactions_kept_and_ordered() {
+    let vault = TestVault::new(Staged::default());
+    let t = NOW - 10_000;
+    let mut f = header();
+    f.push(bob_with_reactions(
+        t,
+        vec![
+            breaction("\u{1f44d}", R_BOB, 300, 30),
+            breaction("\u{2764}\u{fe0f}", R_SELF, 100, 10),
+            breaction("\u{1f602}", R_CAROL, 200, 20),
+        ],
+    ));
+    // Timestamps as sort orders, and a tie: archive order.
+    f.push(bob_with_reactions(
+        t + 10,
+        vec![
+            breaction("\u{1f44d}", R_BOB, 5_000, 1_800_000_000_500),
+            breaction("\u{1f602}", R_SELF, 4_000, 1_800_000_000_100),
+            breaction("\u{1f62e}", R_CAROL, 3_000, 1_800_000_000_100),
+        ],
+    ));
+    // A tombstone carries no reactions.
+    let mut gone = chat_item(
+        C_BOB,
+        R_BOB,
+        t + 20,
+        incoming(t + 21, true),
+        proto::chat_item::Item::RemoteDeletedMessage(proto::RemoteDeletedMessage {}),
+    );
+    gone.revisions = vec![];
+    f.push(item_frame(gone));
+    // An edited message's reactions are the top level's; a revision's go.
+    let mut e = chat_item(
+        C_BOB,
+        R_BOB,
+        t + 40,
+        incoming(t + 41, true),
+        proto::chat_item::Item::StandardMessage({
+            let mut sm = text("latest");
+            sm.reactions = vec![breaction("\u{1f44d}", R_BOB, 7, 1)];
+            sm
+        }),
+    );
+    let mut old = text("original");
+    old.reactions = vec![breaction("\u{1f602}", R_CAROL, 8, 2)];
+    e.revisions = vec![chat_item(
+        C_BOB,
+        R_BOB,
+        t + 30,
+        incoming(t + 31, true),
+        proto::chat_item::Item::StandardMessage(old),
+    )];
+    f.push(item_frame(e));
+    run(&vault, &f);
+
+    let (bob, me, carol) = (sid(BOB), sid(ME), sid(CAROL));
+    assert_eq!(
+        view(&bob_msg(&vault, t)),
+        vec![
+            (me.clone(), "\u{2764}\u{fe0f}".into(), 100),
+            (carol.clone(), "\u{1f602}".into(), 200),
+            (bob.clone(), "\u{1f44d}".into(), 300),
+        ]
+    );
+    assert_eq!(
+        view(&bob_msg(&vault, t + 10)),
+        vec![
+            (me, "\u{1f602}".into(), 4_000),
+            (carol, "\u{1f62e}".into(), 3_000),
+            (bob.clone(), "\u{1f44d}".into(), 5_000),
+        ],
+        "a tie keeps the archive order"
+    );
+    let gone = bob_msg(&vault, t + 20);
+    assert!(gone.deleted && gone.reactions.is_empty());
+    // The edited message (stored under its original's id).
+    let m = bob_msg(&vault, t + 30);
+    assert_eq!(view(&m), vec![(bob, "\u{1f44d}".into(), 7)]);
+}
+
+/// Each archive reaction goes through live receive's validation (facts
+/// 5.6): the emoji must be exactly one of Desktop's table (a bare `❤`, text,
+/// an empty string, a skin-tone sequence the table lacks are dropped), the
+/// author a contact with an ACI or us (a group, an unknown id, a contact
+/// without ACI are dropped), and one reaction per reactor stays: the most
+/// recent by `sortOrder` among the valid ones.
+#[test]
+fn imported_reactions_validated_like_live() {
+    let vault = TestVault::new(Staged::default());
+    let t = NOW - 10_000;
+    let mut f = header();
+    f.push(bob_with_reactions(
+        t,
+        vec![
+            breaction("lol", R_BOB, 1, 1),
+            breaction("\u{2764}", R_BOB, 2, 2),
+            breaction("", R_BOB, 3, 3),
+            breaction("\u{1f44d}\u{200f}", R_BOB, 4, 4),
+            breaction(&"\u{1f44d}".repeat(100), R_BOB, 5, 5),
+            breaction("\u{1f44d}", 999, 6, 6),
+            breaction("\u{1f44d}", R_GROUP, 7, 7),
+            breaction("\u{1f44d}", R_PNI_ONLY, 8, 8),
+            breaction("\u{1f44d}", R_NOTES, 9, 9),
+            // Valid: Bob reacted twice; the higher sortOrder stays.
+            breaction("\u{1f602}", R_BOB, 20, 12),
+            breaction("\u{1f44d}", R_BOB, 10, 11),
+            // An invalid later one does not displace the valid earlier one.
+            breaction("nope", R_SELF, 30, 14),
+            breaction("\u{1f62e}", R_SELF, 25, 13),
+        ],
+    ));
+    run(&vault, &f);
+    let m = bob_msg(&vault, t);
+    assert_eq!(
+        view(&m),
+        vec![
+            (sid(BOB), "\u{1f602}".into(), 20),
+            (sid(ME), "\u{1f62e}".into(), 25)
+        ]
+    );
+}
+
+/// An archive's reactions are bounded as a record: at most `MAX_REACTIONS`
+/// of them, the oldest dropped.
+#[test]
+fn imported_reactions_are_bounded() {
+    use crate::model::MAX_REACTIONS;
+    let vault = TestVault::new(Staged::default());
+    let t = NOW - 10_000;
+    let mut f = header();
+    // One contact per reactor, ids from 100.
+    let n = MAX_REACTIONS + 5;
+    let mut reactions = vec![];
+    for i in 0..n {
+        let mut aci = [0u8; 16];
+        aci[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+        aci[8] = 0x44;
+        f.push(contact(100 + i as u64, aci, proto::Contact::default()));
+        reactions.push(breaction(
+            "\u{1f44d}",
+            100 + i as u64,
+            i as u64,
+            i as u64 + 1,
+        ));
+    }
+    f.push(bob_with_reactions(t, reactions));
+    run(&vault, &f);
+    let m = bob_msg(&vault, t);
+    assert_eq!(m.reactions.len(), MAX_REACTIONS);
+    assert_eq!(m.reactions[0].sent_ts, 5, "the five oldest went");
+    assert_eq!(m.reactions.last().unwrap().sent_ts, n as u64 - 1);
+}
+
+/// A newer archive version replaces the stored copy's body and revisions
+/// but not its reactions: the stored (live) reactions and the archive's are
+/// merged, one per reactor, the one with the greater `sent_ts` winning (a
+/// tie: the stored one), ordered by `sent_ts` (facts 5.6). An older or equal
+/// archive copy changes nothing.
+#[test]
+fn refresh_keeps_or_replaces_reactions_as_desktop() {
+    let vault = TestVault::new(Staged::default());
+    let (orig, latest) = (NOW - 3000, NOW - 1000);
+    let id = format!("{}.{orig}", sid(BOB));
+    let (bob, me, carol) = (sid(BOB), sid(ME), sid(CAROL));
+    let r = |who: &str, e: &str, ts: u64| crate::model::Reaction {
+        reactor: who.into(),
+        emoji: e.into(),
+        sent_ts: ts,
+    };
+    let mut stored = stored_bob(&vault, orig, "original");
+    stored.reactions = vec![
+        r(&bob, "\u{1f44d}", 500),
+        r(&me, "\u{1f602}", 100),
+        r(&carol, "\u{1f62e}", 300),
+    ];
+    block_on(async {
+        put_message(&vault.store, &stored).await.unwrap();
+        vault.store.flush().await.unwrap();
+    });
+    let mut item = chat_item(
+        C_BOB,
+        R_BOB,
+        latest,
+        incoming(NOW - 900, true),
+        proto::chat_item::Item::StandardMessage({
+            let mut sm = text("latest revision");
+            sm.reactions = vec![
+                // Older than the stored one: loses.
+                breaction("\u{2764}\u{fe0f}", R_BOB, 400, 1),
+                // Newer than the stored one: wins.
+                breaction("\u{1f973}", R_SELF, 200, 2),
+                // Same ts as the stored one: the stored stays.
+                breaction("\u{1f621}", R_CAROL, 300, 3),
+            ];
+            sm
+        }),
+    );
+    item.revisions = vec![chat_item(
+        C_BOB,
+        R_BOB,
+        orig,
+        incoming(NOW - 900, true),
+        proto::chat_item::Item::StandardMessage(text("original")),
+    )];
+    let mut f = header();
+    f.push(item_frame(item));
+    run(&vault, &f);
+    let m = msg(&vault, &sid(BOB), &id).unwrap();
+    assert_eq!(m.body, "latest revision");
+    assert_eq!(
+        view(&m),
+        vec![
+            (me.clone(), "\u{1f973}".into(), 200),
+            (carol.clone(), "\u{1f62e}".into(), 300),
+            (bob.clone(), "\u{1f44d}".into(), 500),
+        ]
+    );
+
+    // An archive copy that is not newer changes nothing, reactions too.
+    let before = msg(&vault, &sid(BOB), &id).unwrap();
+    let mut f = header();
+    f.push(bob_with_reactions(
+        orig,
+        vec![breaction("\u{1f44e}", R_CAROL, 9_999, 9)],
+    ));
+    run(&vault, &f);
+    assert_eq!(msg(&vault, &sid(BOB), &id).unwrap(), before);
+}

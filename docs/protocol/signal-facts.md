@@ -1964,9 +1964,40 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   sync rules of 5.4. The transcript's destination is not used by Desktop; signal-web requires it to be
   the target's conversation (5.3).
 - **UNVERIFIED.** What Desktop's backup import (`services/backups/`, not in the checkout) does with an
-  archive's reactions. The archive's `ChatItem` carries reactions in `core/proto/Backup.proto`; the
-  import's rule is Task 3's and is pinned there. Rules it must keep: one per reactor, bounded as 5.8,
-  none on a tombstone.
+  archive's reactions. The rules below are signal-web's and **INFERRED** (from `Backup.proto`
+  L924-931 and live receive's rules, 5.2-5.5), as is everything marked so.
+- **History import (Backup.proto `StandardMessage.reactions`; `Reaction { emoji, authorId, sentTimestamp,
+  sortOrder }`, "a higher sort order means that a reaction is more recent; some clients export 1, 2, 3,
+  others timestamps").**
+  - **Author, INFERRED.** `authorId` is a recipient id resolved as a quote's author is (4.12): us, or a
+    contact with an ACI. Any other (a group, a contact without ACI, release notes, an unknown id)
+    **drops that reaction**; the message and its other reactions stay.
+  - **Emoji, INFERRED.** Exactly Desktop's table (`emoji::is_emoji`, 5.2), as live. An invalid or empty
+    emoji **drops that reaction** (before the next rule: an invalid later reaction of a reactor does not
+    displace an earlier valid one, as an ignored live reaction leaves the stored one). The record bound
+    (1..=64 bytes) follows.
+  - **Order, INFERRED.** Ascending by `sortOrder`, so the last is the most recent (list position is the
+    arrival order, 5.4); a tie keeps the archive's order. `sentTimestamp` is kept as is (0 too: nothing
+    reads it for an archive reaction but the sync rule of 5.4 and the chip order).
+  - **Duplicate reactors, INFERRED.** One per reactor (the record invariant): the valid reaction with
+    the highest `sortOrder` stays, at its place; the earlier ones are dropped and wiped.
+  - **Bound, DIFFERS (5.8).** At most `MAX_REACTIONS`: the most recent stay.
+  - **Where, INFERRED.** Only the standard message's own (top-level) reactions; a revision's are
+    dropped. A tombstone has none (the archive's remote-deleted item carries none, and the record
+    refuses them). An imported **tombstone over a stored live copy** wipes the copy's reactions with the
+    record (`wipe_to_tombstone`, 5.5). A stored copy that the archive does not refresh keeps its
+    reactions and takes none of the archive's.
+  - **Refresh, INFERRED.** When the archive's copy is **newer** (its body and revisions replace the
+    stored ones, 4.12) the reactions are **merged**, not replaced: stored and archive reactions, one per
+    reactor, the greater `sent_ts` winning (a tie: the stored one), ordered by `sent_ts` ascending (the
+    stored one last on a tie), at most `MAX_REACTIONS`. Reason: reactions belong to the message, an edit
+    keeps them (5.5), and a live reaction that arrived after the archive was made must not be lost; a
+    reactor's archive entry newer than ours replaces ours. The merge reorders others' reactions by
+    `sent_ts`, not by arrival (the arrival order of the stored list is not kept for those).
+  - **Held live reactions, signal-web.** A reaction held in memory for a message the import then stores
+    or refreshes (5.7) is applied after the held deletes and edits, in arrival order, with the live rules
+    (membership, tombstone, timestamps), so it follows the archive's reactions (the last arrival wins).
+    The messages it changed are reported like those a held edit changed.
 - Unread-reaction bookkeeping (`ReactionReadStatus`, `types/Reactions.std.ts`; L554-570, L636) belongs
   to Desktop's badge and is not modelled.
 
