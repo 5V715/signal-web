@@ -171,8 +171,8 @@ pub(crate) async fn locate_target<B: KvBackend + Clone>(
 
 /// Turn `msg` into a tombstone (buffered): the `editidx` entries, kept
 /// media (index entry, chunks, keep-queue entry) and media index entries
-/// go; body (zeroized), attachments, revisions, `edited_at` and `not_kept`
-/// are cleared; `deleted` is set and the record written. The record's other
+/// go; body (zeroized), quote (its text zeroized), body ranges,
+/// attachments, revisions, `edited_at` and `not_kept` are cleared; `deleted` is set and the record written. The record's other
 /// fields, its `msgidx` entry and the expiry entry stay. Deleted kept chunk
 /// keys are added to `evict`. The caller holds the persist lock and has
 /// checked the rules (author, conversation, not already deleted).
@@ -191,6 +191,11 @@ pub(crate) async fn wipe_to_tombstone<B: KvBackend + Clone>(
         r.body.zeroize();
     }
     msg.revisions.clear();
+    if let Some(q) = msg.quote.as_mut() {
+        q.text.zeroize();
+    }
+    msg.quote = None;
+    msg.ranges.clear();
     msg.attachments.clear();
     msg.edited_at = None;
     msg.index_ts.clear();

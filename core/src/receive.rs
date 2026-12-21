@@ -465,7 +465,133 @@ pub(crate) async fn with_member_names<B: KvBackend + Clone>(
     if !m.outgoing && m.conv_id.starts_with("g:") {
         v.sender_name = Some(names.name(store, &m.sender).await);
     }
+    if !m.deleted {
+        let (body, quote) = (&m.body, m.quote.as_ref());
+        v.ranges = named_ranges(store, body, &m.ranges, names).await;
+        v.quote = match quote {
+            Some(q) => quote_view(store, m, q, names).await,
+            None => None,
+        };
+    }
     v
+}
+
+/// The display name of the member with ACI string `aci`: an ACI that does
+/// not parse is never looked up and is "Unknown member" ([`MemberNames::name`]
+/// otherwise). Display only, never the id.
+async fn member_display_name<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    aci: &str,
+    names: &mut MemberNames,
+) -> String {
+    match Aci::parse_from_service_id_string(aci) {
+        Some(a) => names.name(store, &a.service_id_string()).await,
+        None => names::UNKNOWN_MEMBER.to_owned(),
+    }
+}
+
+/// The validated ranges of `text` ([`crate::model::valid_ranges`]) with each
+/// mention named ([`names::member_name`]; "Unknown member" without a name).
+async fn named_ranges<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    text: &str,
+    ranges: &[crate::model::BodyRange],
+    names: &mut MemberNames,
+) -> Vec<crate::model::RangeView> {
+    let valid = crate::model::valid_ranges(text, ranges);
+    let resolved = mention_names(store, &valid, names).await;
+    crate::model::range_views(&valid, |aci| name_in(&resolved, aci))
+}
+
+/// The names of the members mentioned by `valid` (by canonical ACI string).
+async fn mention_names<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    valid: &[crate::model::ValidRange],
+    names: &mut MemberNames,
+) -> HashMap<String, String> {
+    let mut resolved: HashMap<String, String> = HashMap::new();
+    for aci in valid.iter().filter_map(|r| r.mention.as_deref()) {
+        if !resolved.contains_key(aci) {
+            let name = names.name(store, aci).await;
+            resolved.insert(aci.to_owned(), name);
+        }
+    }
+    resolved
+}
+
+fn name_in(resolved: &HashMap<String, String>, aci: &str) -> String {
+    resolved
+        .get(aci)
+        .cloned()
+        .unwrap_or_else(|| names::UNKNOWN_MEMBER.to_owned())
+}
+
+/// Where the original of quote `q` (of message `m`) stands: stored in `m`'s
+/// own conversation and not deleted (`Normal`, with its id), stored as a
+/// tombstone (`Deleted`), or anything else (`NotFound`: nothing stored, an
+/// original in another conversation, the message itself). The lookup is by
+/// `"{author}.{target_ts}"` in `msgidx`, else in `editidx` (a quote may name
+/// an edit's timestamp, signal-facts 4.3). A read error counts as not found:
+/// a view never fails.
+async fn quote_target<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+    q: &crate::model::Quote,
+) -> (crate::model::QuoteState, Option<String>) {
+    use crate::model::QuoteState::{Deleted, Normal, NotFound};
+    let Some(author) = Aci::parse_from_service_id_string(&q.author) else {
+        return (NotFound, None);
+    };
+    let key = format!("{}.{}", author.service_id_string(), q.target_ts);
+    let id = if store
+        .get::<String>(NS_MSGIDX, &key)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        key
+    } else {
+        match store.get::<String>(NS_EDITIDX, &key).await.ok().flatten() {
+            Some(owner) => owner,
+            None => return (NotFound, None),
+        }
+    };
+    if id == m.id {
+        return (NotFound, None);
+    }
+    let conv = store.get::<String>(NS_MSGIDX, &id).await.ok().flatten();
+    if conv.as_deref() != Some(m.conv_id.as_str()) {
+        return (NotFound, None);
+    }
+    match get_message(store, &m.conv_id, &id).await {
+        Ok(Some(t)) if t.deleted => (Deleted, None),
+        Ok(Some(_)) => (Normal, Some(id)),
+        _ => (NotFound, None),
+    }
+}
+
+/// The quote box of `m`: the author's and the mentioned members' names
+/// ([`names::member_name`]), the validated ranges and the lookup of the
+/// original ([`quote_target`]); `None` when there is nothing to show.
+async fn quote_view<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+    q: &crate::model::Quote,
+    names: &mut MemberNames,
+) -> Option<crate::model::QuoteView> {
+    let author_name = member_display_name(store, &q.author, names).await;
+    let (state, target_id) = quote_target(store, m, q).await;
+    // The mentions' names, by the validated ranges of the shown text.
+    let valid = crate::model::valid_ranges(&q.text, &q.ranges);
+    let resolved = mention_names(store, &valid, names).await;
+    crate::model::QuoteView::build(
+        q,
+        author_name,
+        |aci| name_in(&resolved, aci),
+        state,
+        target_id,
+    )
 }
 
 /// `c` with the title the UI sees ([`names::conversation_title`] from its
@@ -1642,6 +1768,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
@@ -1813,6 +1941,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         let version = dm.expire_timer_version.unwrap_or(0);

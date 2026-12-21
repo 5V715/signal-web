@@ -1631,6 +1631,8 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
@@ -4303,6 +4305,8 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     pool.run_until(async {
@@ -4469,6 +4473,8 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         })
         .collect();
@@ -4489,6 +4495,8 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     });
     pool.run_until(async {
@@ -5646,6 +5654,8 @@ fn import_reports_wiped_and_refreshed_messages_to_the_screen() {
                 revisions: vec![],
                 edited_at: None,
                 index_ts: vec![],
+                quote: None,
+                ranges: vec![],
                 deleted: false,
             };
             store.put("msgidx", id, &bob).await.unwrap();
@@ -7600,6 +7610,8 @@ fn messages_show_not_delivered_names_never_ids() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     pool.run_until(async {
@@ -7668,6 +7680,8 @@ fn group_page_carries_sender_names() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     pool.run_until(async {
@@ -8034,6 +8048,8 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     pool.run_until(async {
@@ -9138,6 +9154,8 @@ fn remove_refuses_sent_incoming_and_missing() {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         store
@@ -9269,6 +9287,8 @@ fn failed_group_message(pool: &mut LocalPool, client: &C, me: &str) -> String {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     pool.run_until(async {

@@ -349,6 +349,8 @@ fn text_message_creates_conversation_and_message() {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         assert_eq!(m[0], MessageView::from(&expected));
@@ -481,6 +483,8 @@ fn sync_sent_is_stored_outgoing() {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1135,7 +1139,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
         assert_eq!(up[0].status, MessageStatus::Delivered);
         assert!(up[0].attachments.is_empty());
 
-        // Rewritten as the current MessageRecord::V5 (M1 fields kept,
+        // Rewritten as the current MessageRecord::V6 (M1 fields kept,
         // received_ts = ts, no timers).
         let raw = us
             .store
@@ -1143,10 +1147,10 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(raw[0], 5, "V5 tag");
-        let crate::model::MessageRecord::V5(m) = crate::model::MessageRecord::decode(&raw).unwrap()
+        assert_eq!(raw[0], 6, "V6 tag");
+        let crate::model::MessageRecord::V6(m) = crate::model::MessageRecord::decode(&raw).unwrap()
         else {
-            panic!("rewritten as V5");
+            panic!("rewritten as V6");
         };
         assert!(m.not_delivered.is_empty());
         assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
@@ -1211,6 +1215,8 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 revisions: vec![],
                 edited_at: None,
                 index_ts: vec![],
+                quote: None,
+                ranges: vec![],
                 deleted: false,
             };
             put_message(&us.store, &m).await.unwrap();
@@ -1365,6 +1371,8 @@ fn attachment_only_message_is_stored() {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1602,6 +1610,8 @@ fn sent_sync_keeps_attachments() {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -4031,6 +4041,8 @@ fn sender_test_message(conv: &str, sender: &str, ts: u64, outgoing: bool) -> Mes
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     }
 }
@@ -4102,6 +4114,241 @@ fn outgoing_and_direct_messages_get_no_sender_name() {
             named_view(&store, &direct, &mut names).await.sender_name,
             None
         );
+    });
+}
+
+// ------------------------------------------------- quote and range names
+
+fn named_contact(name: &str) -> ContactNames {
+    let mut c = ContactNames::default();
+    c.profile_given = Some(name.into());
+    c
+}
+
+fn q_mention(start: u32, length: u32, aci: &str) -> crate::model::BodyRange {
+    crate::model::BodyRange::Mention {
+        start,
+        length,
+        aci: aci.into(),
+    }
+}
+
+fn q_spoiler(start: u32, length: u32) -> crate::model::BodyRange {
+    crate::model::BodyRange::Style {
+        start,
+        length,
+        style: crate::model::Style::Spoiler,
+    }
+}
+
+fn quote_of(author: &str, target_ts: u64, text: &str) -> crate::model::Quote {
+    crate::model::Quote {
+        target_ts,
+        author: author.into(),
+        text: text.into(),
+        ranges: vec![],
+        attachments: vec![],
+        kind: crate::model::QuoteKind::Normal,
+    }
+}
+
+#[test]
+fn view_resolves_quote_author_and_mention_names_never_ids() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let sender = random_aci().service_id_string();
+        let author = random_aci().service_id_string();
+        let bob = random_aci().service_id_string();
+        let carol = random_aci().service_id_string();
+        let nameless = random_aci().service_id_string();
+        put_contact(&store, &author, &named_contact("Ann"))
+            .await
+            .unwrap();
+        put_contact(&store, &bob, &named_contact("Bob"))
+            .await
+            .unwrap();
+        put_contact(&store, &carol, &named_contact("Carol"))
+            .await
+            .unwrap();
+
+        let mut m = sender_test_message("g:00", &sender, 10, false);
+        m.body = "hey \u{fffc} and \u{fffc} and \u{fffc}".into();
+        m.ranges = vec![
+            q_mention(4, 1, &bob),
+            q_mention(10, 1, &nameless),
+            q_mention(16, 1, "not-an-aci"),
+        ];
+        let mut q = quote_of(&author, 5, "quoted \u{fffc}!");
+        q.ranges = vec![q_mention(7, 1, &carol), q_spoiler(0, 6)];
+        m.quote = Some(q);
+
+        let mut names = MemberNames::default();
+        let v = named_view(&store, &m, &mut names).await;
+        let names_of = |r: &[crate::model::RangeView]| -> Vec<Option<String>> {
+            r.iter().map(|r| r.name.clone()).collect()
+        };
+        // The body: names by `member_name`; a malformed ACI is dropped.
+        assert_eq!(
+            names_of(&v.ranges),
+            [Some("Bob".into()), Some("Unknown member".into())]
+        );
+        let qv = v.quote.as_ref().unwrap();
+        assert_eq!(qv.author_name, "Ann");
+        assert_eq!(qv.text, "quoted \u{fffc}!");
+        // The quote's ranges, sorted: spoiler (no name), mention.
+        assert_eq!(names_of(&qv.ranges), [None, Some("Carol".into())]);
+        // No id anywhere in what the UI gets, except the message's own
+        // (id, sender): the author, the mentioned members and the garbage.
+        let json = serde_json::to_string(&v).unwrap();
+        for id in [&author, &bob, &carol, &nameless] {
+            assert!(!json.contains(id.as_str()), "{json}");
+        }
+        assert!(!json.contains("not-an-aci"), "{json}");
+
+        // An unreadable author (no contact): "Unknown member", not the id.
+        let mut m2 = sender_test_message("g:00", &sender, 11, false);
+        m2.quote = Some(quote_of(&nameless, 5, "x"));
+        let v2 = named_view(&store, &m2, &mut names).await;
+        assert_eq!(v2.quote.unwrap().author_name, "Unknown member");
+        // A malformed author string is never looked up and never shown.
+        let mut m3 = sender_test_message("g:00", &sender, 12, false);
+        m3.quote = Some(quote_of("garbage-author", 5, "x"));
+        let v3 = named_view(&store, &m3, &mut names).await;
+        assert_eq!(v3.quote.as_ref().unwrap().author_name, "Unknown member");
+        assert!(!serde_json::to_string(&v3).unwrap().contains("garbage"));
+    });
+}
+
+#[test]
+fn view_names_follow_the_current_contact_records() {
+    // An edit that changes mentions: the view's ranges follow the new body
+    // and ranges only (the old ones are gone from the record).
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let sender = random_aci().service_id_string();
+        let bob = random_aci().service_id_string();
+        let carol = random_aci().service_id_string();
+        put_contact(&store, &bob, &named_contact("Bob"))
+            .await
+            .unwrap();
+        put_contact(&store, &carol, &named_contact("Carol"))
+            .await
+            .unwrap();
+        let mut m = sender_test_message("g:00", &sender, 10, false);
+        m.body = "\u{fffc} first".into();
+        m.ranges = vec![q_mention(0, 1, &bob)];
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(v.ranges[0].name.as_deref(), Some("Bob"));
+        m.body = "second \u{fffc}".into();
+        m.ranges = vec![q_mention(7, 1, &carol)];
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(v.ranges.len(), 1);
+        assert_eq!(
+            (v.ranges[0].start, v.ranges[0].name.as_deref()),
+            (7, Some("Carol"))
+        );
+    });
+}
+
+/// Stores `m` and its `msgidx` entry, as receiving does.
+async fn store_with_index<B: crate::store::KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+) {
+    put_message(store, m).await.unwrap();
+    store
+        .put(NS_MSGIDX, &m.id, &m.conv_id.to_string())
+        .await
+        .unwrap();
+}
+
+#[test]
+fn quote_view_target_only_when_stored_in_same_conversation() {
+    use crate::model::QuoteState;
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let me = random_aci().service_id_string();
+        let author = random_aci().service_id_string();
+        let conv = "g:00";
+        let view_of = |target_ts: u64| {
+            let mut q = sender_test_message(conv, &me, 100, false);
+            q.quote = Some(quote_of(&author, target_ts, "text"));
+            q
+        };
+        let state_of = |v: MessageView| {
+            let q = v.quote.unwrap();
+            (q.state, q.target_id)
+        };
+
+        // Not stored: not found, nothing to jump to.
+        let m = view_of(50);
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(state_of(v), (QuoteState::NotFound, None));
+
+        // Stored in this conversation: found, with its id.
+        let original = sender_test_message(conv, &author, 50, false);
+        store_with_index(&store, &original).await;
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(state_of(v), (QuoteState::Normal, Some(original.id.clone())));
+
+        // A different author with the same timestamp is another message.
+        let other = view_of(51);
+        let v = named_view(&store, &other, &mut MemberNames::default()).await;
+        assert_eq!(state_of(v), (QuoteState::NotFound, None));
+
+        // Stored, but in another conversation: not found.
+        let elsewhere = sender_test_message("g:ff", &author, 60, false);
+        store_with_index(&store, &elsewhere).await;
+        let v = named_view(&store, &view_of(60), &mut MemberNames::default()).await;
+        assert_eq!(state_of(v), (QuoteState::NotFound, None));
+
+        // Deleted for everyone: the deleted state, no target.
+        let mut gone = sender_test_message(conv, &author, 70, false);
+        gone.body.clear();
+        gone.deleted = true;
+        store_with_index(&store, &gone).await;
+        let v = named_view(&store, &view_of(70), &mut MemberNames::default()).await;
+        assert_eq!(state_of(v), (QuoteState::Deleted, None));
+
+        // An edit's timestamp finds the edited message (`editidx`).
+        let mut edited = sender_test_message(conv, &author, 80, false);
+        edited.revisions = vec![crate::model::Revision {
+            ts: 80,
+            body: "old".into(),
+            attachments: vec![],
+        }];
+        edited.edited_at = Some(85);
+        store_with_index(&store, &edited).await;
+        store
+            .put(NS_EDITIDX, &format!("{author}.85"), &edited.id)
+            .await
+            .unwrap();
+        let v = named_view(&store, &view_of(85), &mut MemberNames::default()).await;
+        assert_eq!(state_of(v), (QuoteState::Normal, Some(edited.id.clone())));
+        let v = named_view(&store, &view_of(80), &mut MemberNames::default()).await;
+        assert_eq!(state_of(v), (QuoteState::Normal, Some(edited.id.clone())));
+
+        // An `editidx` entry that points into another conversation: not found.
+        store
+            .put(NS_EDITIDX, &format!("{author}.61"), &elsewhere.id)
+            .await
+            .unwrap();
+        let v = named_view(&store, &view_of(61), &mut MemberNames::default()).await;
+        assert_eq!(state_of(v), (QuoteState::NotFound, None));
+
+        // A quote of the message itself has no target.
+        let mut me_q = sender_test_message(conv, &author, 90, false);
+        me_q.quote = Some(quote_of(&author, 90, "self"));
+        store_with_index(&store, &me_q).await;
+        let v = named_view(&store, &me_q, &mut MemberNames::default()).await;
+        assert_eq!(state_of(v), (QuoteState::NotFound, None));
+
+        // A tombstone has no quote view at all.
+        let mut t = view_of(50);
+        t.deleted = true;
+        t.body.clear();
+        let v = named_view(&store, &t, &mut MemberNames::default()).await;
+        assert!(v.quote.is_none() && v.ranges.is_empty());
     });
 }
 

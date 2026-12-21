@@ -428,6 +428,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         // The first revision is the original, whose timestamp is the id's
         // (for a live message; an imported one may have lost its oldest).
         msg.revisions.push(previous);
+        // The old ranges belong to the old body: they never apply to the new
+        // one. (The edit's own ranges replace them where they are received.)
+        msg.ranges.clear();
         msg.edited_at = Some(e.edit_ts);
         msg.index_ts.retain(|t| *t != e.edit_ts);
         self.store.put(NS_EDITIDX, &new_key, &msg.id).await?;

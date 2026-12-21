@@ -909,6 +909,8 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             edited_at,
             index_ts,
             deleted,
+            quote: None,
+            ranges: vec![],
         };
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);
@@ -1325,6 +1327,8 @@ fn refresh_of(m: &Message, s: Message) -> Option<Box<(Message, Message)>> {
     }
     let mut updated = s.clone();
     updated.body = m.body.clone();
+    // The ranges belong to the body they came with.
+    updated.ranges = m.ranges.clone();
     updated.revisions = m.revisions.clone();
     updated.edited_at = m.edited_at;
     updated.index_ts = m.index_ts.clone();

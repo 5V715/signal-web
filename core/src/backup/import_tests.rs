@@ -1010,6 +1010,8 @@ fn live_message_not_overwritten() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -1832,6 +1834,8 @@ fn stored_tombstone_wins_over_imported_content() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: true,
     };
     block_on(put_message(&vault.store, &tomb)).unwrap();
@@ -1893,6 +1897,8 @@ fn live_edited_with_media(vault: &TestVault, id_ts: u64, edit_ts: u64) -> Messag
         }],
         edited_at: Some(edit_ts),
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     block_on(async {
@@ -2257,6 +2263,8 @@ fn imported_tombstone_wipes_a_stored_note_to_self() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     block_on(put_message(&vault.store, &note)).unwrap();
@@ -2335,6 +2343,8 @@ fn stored_live_copy_gets_no_imported_edit_index() {
         }],
         edited_at: Some(latest + 100),
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -2374,6 +2384,8 @@ fn edited_message_and_live_original_stay_one() {
         }],
         edited_at: Some(latest + 100),
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -2602,6 +2614,8 @@ fn import_keeps_pending_timer_of_live_copy() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     block_on(crate::expiry::track(&vault.store, &live)).unwrap();
@@ -2859,6 +2873,8 @@ fn live_copy_landing_mid_batch_wins_and_counts_once() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     // Pauses are 1-based, one per frame before it is handled.
@@ -3428,6 +3444,8 @@ fn live_copy_keeps_its_media_entries() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     let imported = {
@@ -3858,6 +3876,8 @@ fn live_copy_during_batch_keeps_status_and_one_copy() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     // Pauses: one per frame; frame 4 is the first message.
