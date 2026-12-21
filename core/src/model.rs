@@ -676,6 +676,9 @@ impl fmt::Debug for MessageView {
             .field("deleted", &self.deleted)
             .field("delete_failed", &self.delete_failed)
             .field("edit_failed", &self.edit_failed)
+            .field("can_react", &self.can_react)
+            .field("can_edit", &self.can_edit)
+            .field("can_delete", &self.can_delete)
             .field("ranges", &self.ranges)
             .field("quote", &self.quote)
             .field("reactions", &self.reactions)
@@ -859,6 +862,27 @@ pub struct MessageView {
     /// timestamp; left out of the JSON when false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub edit_failed: bool,
+    /// Our own live message takes a reaction (and a reply's menu entry
+    /// follows Desktop's `canReact`): this device's send reached somebody
+    /// ([`reached_nobody`] is false). Only on our own live messages; an
+    /// incoming live message always does (the UI's rule). Left out of the
+    /// JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_react: bool,
+    /// Our own message passes every rule of an edit but the 24 h window,
+    /// which the UI applies with its clock from [`Self::ts`] (Desktop's
+    /// `canEditMessage` and `isWithinMaxEdits`, as `client::actions`
+    /// checks them: live, with a body, fewer than [`MAX_REVISIONS`]
+    /// revisions, reached somebody). Left out of the JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_edit: bool,
+    /// Our own message passes every rule of a delete for everyone but the
+    /// 24 h window (the UI's clock, from [`Self::ts`]): live, not in Note
+    /// to Self, reached somebody (Desktop's `canSendDeleteForEveryone`
+    /// and the menu's `someSendStatus(isSent)`). Left out of the JSON when
+    /// false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_delete: bool,
     /// Mention and spoiler ranges of [`Self::body`], validated, sorted and
     /// without overlaps within a kind ([`valid_ranges`]); other styles are
     /// not shown. [`MessageView::from`] names every mention "Unknown
@@ -1500,6 +1524,16 @@ impl NotKept {
     }
 }
 
+/// Our own message that this device's send reached nobody, as far as the
+/// record says ([`Message::delivered_some`]; `client::actions`'
+/// `never_reached` without the group state): `Failed` and recorded as
+/// reaching nobody, or `Failed` with no record of it (a record from before
+/// `V8`; the group state that would decide it is not read for a view, so
+/// the view offers less, never more, than the core allows).
+fn reached_nobody(m: &Message) -> bool {
+    m.status == MessageStatus::Failed && !m.delivered_some.unwrap_or(false)
+}
+
 impl From<&Message> for MessageView {
     fn from(m: &Message) -> Self {
         // A tombstone shows no content, whatever the record still holds.
@@ -1547,6 +1581,15 @@ impl From<&Message> for MessageView {
                 && m.edit_failed == m.edited_at
                 && m.outgoing
                 && !m.deleted,
+            can_react: m.outgoing && !m.deleted && !reached_nobody(m),
+            can_edit: m.outgoing
+                && !m.deleted
+                && !m.body.is_empty()
+                && m.revisions.len() < MAX_REVISIONS
+                && !reached_nobody(m),
+            // Note to Self: the conversation is our own ACI, the sender of
+            // our own messages (`client::actions`: `conv_id == me`).
+            can_delete: m.outgoing && !m.deleted && m.conv_id != m.sender && !reached_nobody(m),
             // Names are unknown here, never ids; a spoiler needs none, so
             // hiding does not depend on the names being filled in.
             ranges: if m.deleted {
@@ -5542,6 +5585,87 @@ mod tests {
         assert!(!back.edit_failed && !back.delete_failed);
         // Debug shows the flags (no ids or content in them).
         assert!(format!("{v:?}").contains("delete_failed: true"));
+    }
+
+    #[test]
+    fn view_action_flags_follow_the_core_rules_but_the_clock() {
+        // Our own sent message in a direct chat: react, edit and delete (the 24 h
+        // window is the UI's, from `ts`).
+        let mut m = message(vec![]);
+        m.outgoing = true;
+        m.conv_id = "aaaaaaaa-2222-4333-8444-555555555555".into();
+        m.status = MessageStatus::Sent;
+        let v = MessageView::from(&m);
+        assert!(v.can_react && v.can_edit && v.can_delete);
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(
+            (
+                j["canReact"].clone(),
+                j["canEdit"].clone(),
+                j["canDelete"].clone()
+            ),
+            (
+                serde_json::json!(true),
+                serde_json::json!(true),
+                serde_json::json!(true)
+            )
+        );
+        // Incoming: none of the flags (the UI's own rule for reactions).
+        let mut inc = m.clone();
+        inc.outgoing = false;
+        let j = serde_json::to_value(MessageView::from(&inc)).unwrap();
+        assert!(
+            j.get("canReact").is_none()
+                && j.get("canEdit").is_none()
+                && j.get("canDelete").is_none()
+        );
+        // Reached nobody (Failed, recorded or unknown): none.
+        for d in [Some(false), None] {
+            let mut f = m.clone();
+            f.status = MessageStatus::Failed;
+            f.delivered_some = d;
+            let v = MessageView::from(&f);
+            assert!(!v.can_react && !v.can_edit && !v.can_delete, "{d:?}");
+        }
+        // A partly delivered group message takes all three.
+        let mut p = m.clone();
+        p.status = MessageStatus::Failed;
+        p.delivered_some = Some(true);
+        let v = MessageView::from(&p);
+        assert!(v.can_react && v.can_edit && v.can_delete);
+        // No body: no edit; ten edits: no edit; the others stay.
+        let mut e = m.clone();
+        e.body = String::new();
+        let v = MessageView::from(&e);
+        assert!(v.can_react && !v.can_edit && v.can_delete);
+        let mut e = m.clone();
+        e.revisions = (0..MAX_REVISIONS as u64)
+            .map(|i| revision(i + 1, "old", vec![]))
+            .collect();
+        e.edited_at = Some(99);
+        let v = MessageView::from(&e);
+        assert!(!v.can_edit && v.can_delete);
+        e.revisions.pop();
+        assert!(MessageView::from(&e).can_edit, "nine edits: one more");
+        // Note to Self (the conversation is our own ACI): no delete for everyone.
+        let mut n = m.clone();
+        n.conv_id = n.sender.clone();
+        let v = MessageView::from(&n);
+        assert!(v.can_react && v.can_edit && !v.can_delete);
+        // A tombstone: none.
+        let mut t = m.clone();
+        t.deleted = true;
+        t.body = String::new();
+        let v = MessageView::from(&t);
+        assert!(!v.can_react && !v.can_edit && !v.can_delete);
+        // Missing keys read as false; Debug shows the booleans only.
+        let back: MessageView = serde_json::from_value(serde_json::json!({
+            "id": "a", "convId": "b", "sender": "c", "ts": 1, "body": "",
+            "outgoing": true, "status": "sent", "attachments": []
+        }))
+        .unwrap();
+        assert!(!back.can_react && !back.can_edit && !back.can_delete);
+        assert!(format!("{:?}", MessageView::from(&m)).contains("can_delete: true"));
     }
 
     #[test]
