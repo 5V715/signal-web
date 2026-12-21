@@ -6653,15 +6653,7 @@ mod tests {
         assert_eq!(
             tab_emoji,
             vec![
-                HEART,
-                THUMB_TONE_OR(&v),
-                THUMB_DOWN,
-                JOY,
-                WOW,
-                CRY,
-                ANGRY,
-                UNICORN,
-                FIRE
+                HEART, THUMB, THUMB_DOWN, JOY, WOW, CRY, ANGRY, UNICORN, FIRE
             ]
         );
         let mut sorted = v.tabs.clone();
@@ -6695,16 +6687,6 @@ mod tests {
         assert_eq!(json["more"], serde_json::json!({"count": 2, "mine": false}));
         // Three groups or fewer: none.
         assert!(view_of(&rs[..5], &[]).unwrap().more.is_none());
-    }
-
-    /// The first chip of the thumbs group (whichever variant it shows).
-    #[allow(non_snake_case)]
-    fn THUMB_TONE_OR(v: &ReactionsView) -> &str {
-        v.chips
-            .iter()
-            .map(|c| c.emoji.as_str())
-            .find(|e| e.starts_with(THUMB))
-            .unwrap()
     }
 
     #[test]

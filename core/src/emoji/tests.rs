@@ -86,3 +86,86 @@ fn deprecated_family_emoji_stay_as_in_desktop() {
     // anything (generateEmojiData.mts L123-125, L181): man, boy.
     assert!(is_emoji("\u{1f468}\u{200d}\u{1f466}"));
 }
+
+/// Desktop's `EMOJI_EDGE_CASES` (`packages/emoji/src/Emoji.std.test.ts`
+/// L27-163): (label, code points, is emoji, is parent), a variant being an
+/// emoji that is not a parent. Also the UTF-16 length Desktop lists.
+#[test]
+fn desktops_edge_cases_are_classified_as_desktop_does() {
+    let cases: [(&str, &str, bool, bool, usize); 15] = [
+        ("BMP, no VS", "\u{2615}", true, true, 1),
+        ("astral", "\u{1F600}", true, true, 2),
+        ("text-default without VS16", "\u{263A}", false, false, 1),
+        ("text-default with VS16", "\u{263A}\u{FE0F}", true, true, 2),
+        ("fitzpatrick", "\u{1F44B}\u{1F3FB}", true, false, 4),
+        (
+            "ZWJ, no VS16",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            true,
+            true,
+            8,
+        ),
+        (
+            "ZWJ, VS16 mid-sequence",
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+            true,
+            true,
+            6,
+        ),
+        (
+            "ZWJ, BMP base + VS16",
+            "\u{2764}\u{FE0F}\u{200D}\u{1F525}",
+            true,
+            true,
+            5,
+        ),
+        (
+            "ZWJ, trailing VS16",
+            "\u{1F3F4}\u{200D}\u{2620}\u{FE0F}",
+            true,
+            true,
+            5,
+        ),
+        (
+            "ZWJ with skin tone",
+            "\u{1F468}\u{1F3FD}\u{200D}\u{1F4BB}",
+            true,
+            false,
+            7,
+        ),
+        (
+            "ZWJ, a tone on each person",
+            "\u{1FAF1}\u{1F3FB}\u{200D}\u{1FAF2}\u{1F3FF}",
+            true,
+            false,
+            9,
+        ),
+        ("keycap digit", "\u{31}\u{FE0F}\u{20E3}", true, true, 3),
+        ("keycap #", "\u{23}\u{FE0F}\u{20E3}", true, true, 3),
+        (
+            "flag, regional indicators",
+            "\u{1F1E8}\u{1F1E6}",
+            true,
+            true,
+            4,
+        ),
+        (
+            "flag, subdivision tags",
+            "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
+            true,
+            true,
+            14,
+        ),
+    ];
+    for (label, s, emoji, is_parent, units) in cases {
+        assert_eq!(s.encode_utf16().count(), units, "{label}: code units");
+        assert_eq!(is_emoji(s), emoji, "{label}: is_emoji");
+        assert_eq!(parent(s) == Some(s), is_parent, "{label}: is parent");
+        // A variant has a different parent; a non-emoji has none.
+        assert_eq!(
+            parent(s).is_some_and(|p| p != s),
+            emoji && !is_parent,
+            "{label}: is variant"
+        );
+    }
+}

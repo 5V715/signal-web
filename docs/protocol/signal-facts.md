@@ -1912,7 +1912,10 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
 - **Our own reaction from a sync transcript** (`FromSync`, L498-503, L517-522):
   - **Add:** the new reaction and our stored ones are compared by `timestamp` (`maxBy` over
     `[new, ...stored]`, L518-522): the one with the **greater** `sent_ts` is kept, and on a **tie the
-    new one** (it is first in the list). It is pushed at the end (L527-531).
+    new one** (it is first in the list). **The winner moves to the end even when it is the stored
+    one:** every earlier reaction of the reactor is filtered out and the `maxBy` result is pushed
+    (L527-530), so a sync add whose older timestamp loses leaves the stored reaction, re-pushed at the
+    end of the list. Task 2 follows this.
   - **Removal:** our stored reaction is removed only when its `timestamp <= removal.timestamp`
     (L499-503: the filter keeps `re.timestamp > reaction.timestamp`); a newer stored one survives.
 - The same message from this device (`FromThisDevice`, L468-478; `reactions/util.std.ts` L34-45)

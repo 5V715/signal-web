@@ -4339,6 +4339,9 @@ fn a_reaction(reactor: &str, emoji: &str, sent_ts: u64) -> crate::model::Reactio
 
 #[test]
 fn view_names_reactors_never_ids_and_marks_mine() {
+    // The record now refuses non-canonical reactors (capitals, junk), so a
+    // stored list never holds them: this is a defensive test of the view,
+    // which must still name nobody by id if one ever got through.
     block_on(async {
         let store = new_store(MemoryBackend::new()).await;
         let sender = random_aci().service_id_string();
