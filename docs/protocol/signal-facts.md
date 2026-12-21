@@ -1174,6 +1174,308 @@ All CONFIRMED in `background.preload.ts` (checkout `8.42.0-alpha.1`, commit `2ad
   than the stored copy's (`edited_at`, else the original's) and the copy is not
   deleted, the stored body and revisions become the archive's; attachments stay.
 
+## 4. Replies, mentions and spoilers
+
+Checked 2026-12-21 against the local Desktop checkout `/home/claude/ref/Signal-Desktop`
+(`package.json` version `8.42.0-alpha.1`, commit `2ad75a9`). Paths are relative to `ts/`
+unless they start with `_locales/` or `protos/`. **The checkout has no `ts/state/`, no
+`ts/sql/`, no `ts/models/`, no `ts/MessageCache` and no `stylesheets/`**: everything that lives
+there (the quote selector that builds the `Message` props, `scrollToQuotedMessage`, the
+spoiler-expanded state, `findBySentAt`, the CSS) is marked **UNVERIFIED** below and is not
+relied on. Line numbers are as in these files. Status labels as at the top of this file.
+
+### 4.1 Wire shapes
+
+- **CONFIRMED** (`protos/SignalService.proto`). `DataMessage.Quote { id = 1; authorAci = 5;
+  text = 3; repeated QuotedAttachment attachments = 4 (contentType 1, fileName 2, thumbnail 3);
+  repeated BodyRange bodyRanges = 6; type = 7 }`, `Type` = `NORMAL` 0, `GIFT_BADGE` 1,
+  `POLL` 2 (L239-258). `BodyRange { start = 1; length = 2; oneof { mentionAci = 3;
+  style = 4; mentionAciBinary = 5 } }`, `Style` = `NONE` 0, `BOLD` 1, `ITALIC` 2, `SPOILER` 3,
+  `STRIKETHROUGH` 4, `MONOSPACE` 5 (L1029-1047). `start` and `length` count UTF-16 code
+  units (comment at L1039-1040).
+- **CONFIRMED.** Desktop sends `GIFT_BADGE` for a gift-badge quote and `NORMAL` for everything
+  else, a poll quote included (`textsecure/SendMessage.preload.ts` L533-535); on receive an
+  unknown type becomes `NORMAL` (`textsecure/processDataMessage.preload.ts` L255-257).
+  signal-web: `QuoteKind` is `Normal` (also `POLL` and unknown types) or `GiftBadge`.
+- **CONFIRMED.** A body with mentions holds one U+FFFC per mention
+  (`types/Message.std.ts` L15-17 `getMentionsRegex`; `SendMessage.preload.ts` L399-410 counts
+  them); the mention range sits over that character. The renderer does not check that the
+  covered text *is* U+FFFC (`MessageTextRenderer.dom.tsx` L344-371 skips
+  `start .. start + length` whatever it holds).
+
+### 4.2 Receive: what is kept of a quote
+
+- **Parsing, CONFIRMED** (`textsecure/processDataMessage.preload.ts` L224-259):
+  `id` (0 if missing), author (`authorAciBinary`, else `authorAci`, via
+  `fromAciUuidBytesOrString`), `groupId`, `text` (`''` if missing),
+  **only the first attachment** (`.slice(0, 1)`, L245) with `contentType` (octet-stream if
+  missing or invalid), `fileName` (`''` if missing) and a thumbnail, the body ranges
+  (`filterAndClean`, below) and the type. Nothing bounds the text, the file name or the
+  content-type string beyond the envelope size.
+- **Group quotes (private replies), CONFIRMED** (`messages/handleDataMessage.preload.ts`
+  L442-460): a quote that carries a `groupId` is dropped unless the message is in a direct
+  conversation and the quote's author is us (for an incoming message) or the peer (for an
+  outgoing one). The author's conversation is created (L463-469) and `copyFromQuotedMessage`
+  runs (L471-476).
+  **signal-web DIFFERS (deliberate).** It has no cross-conversation lookup: the original of
+  a quote is only ever looked up in the quoting message's own conversation (4.3). A
+  private reply is kept (its own text, author, ranges) but its original is never found,
+  so it shows "Original message not found" (4.5); it shows no group title (Desktop adds
+  " · <group title>" or "Unknown group" there, `Quote.dom.tsx` L472-489).
+- **No author: DIFFERS.** Desktop keeps a quote whose author ACI could not be read (the quote
+  is then never matched, `quotes.dom.ts` L58-60); how its author is titled is in the
+  missing selector (UNVERIFIED). signal-web drops such a quote (the body stays): an author
+  it cannot name would have to be shown as an id or as nothing.
+- **Edits, CONFIRMED** (`util/handleEditMessage.preload.ts` L194-208, L226-237). The
+  message's `bodyRanges` become the edit's (the edit entry takes
+  `upgradedEditedMessageData.bodyRanges`, L205, and the main message `editedMessage.bodyRanges`,
+  L230), so old ranges never apply to the new body. The quote is
+  kept if the edit message carries a quote at all, and then it is the **main message's
+  original quote, not the edit's** ("quote can be removed but not modified", L207); if the
+  edit has no quote the quote is dropped (L196-198). signal-web: same; the edit's own quote
+  is never stored.
+
+### 4.3 Finding the original (`messages/quotes.dom.ts` `isQuoteAMatch`, L17-103)
+
+- **CONFIRMED.** A candidate matches only if: the quoting message is `incoming` or
+  `outgoing` (L41-43); its `sent_at` equals the quote's id **or any edit-history timestamp
+  equals it** (L47-52, so a quote of an edited message that names an edit's timestamp finds
+  the message); the quote has an author (L58-60) and the candidate's source ACI equals it
+  (L62-64); and (no `groupId`) the candidate is in the quoting conversation (L101-102). The
+  `groupId` branch (L66-99) is the private-reply case above.
+- **signal-web:** the original is `"{author}.{target_ts}"` in `msgidx`, else the `editidx`
+  entry of that key (an edit's timestamp), resolved to the stored message and required to be
+  in the same conversation. Author equality is part of the key.
+- **UNVERIFIED:** `MessageCache.findBySentAt` (the finder, not in the checkout): that it
+  reaches messages by an edit-history timestamp is inferred from `isQuoteAMatch` accepting
+  them, not seen.
+
+### 4.4 Copying from the original on receive (`messages/copyQuote.preload.ts`)
+
+- **CONFIRMED** L45-91. The quote starts as the sender's (id, author, text, attachments,
+  ranges). If no matching message exists, `referencedMessageNotFound = true` and the sender's
+  content stays (L81-84).
+- **Original deleted for everyone, CONFIRMED** L121-125: `referencedMessageNotFound = true`
+  and nothing is copied, so the quote shows the **sender's own text** with the "not found"
+  warning. (A deleted original is not a separate state in Desktop.)
+- **Original found, CONFIRMED** L149-156: `text` becomes `getQuoteBodyText` of the original
+  and `bodyRanges` the original's **current** ranges. `getQuoteBodyText`
+  (`util/getQuoteBodyText.std.ts` L8-43): if the quote's id equals an edit-history entry's
+  timestamp and that entry has a body, that entry's body (L19-27); else the current body,
+  else a contact's name, else the poll text, else a story reaction emoji (L42). So the
+  copied text is the version the quote named, but the ranges are always the newest
+  version's: a Desktop quirk (an old version's text with the new version's ranges).
+- **Attachments, CONFIRMED** L158-200: if the quote has an attachment with a content type,
+  the first attachment of the original replaces its `contentType` and `fileName` (when the
+  original has attachments; thumbnails are out of scope here).
+- **signal-web (the receive path in Task 2, pinned here):** when the original is found
+  (4.3, not deleted) the quote text is copied from it as Desktop does (so a sender cannot
+  make a quote say something the original never did), and the ranges are the original's
+  current ranges **only when the copied text is the original's current body**; for an older
+  version's text the quote carries no ranges. **DIFFERS** from the Desktop quirk, because
+  ranges of another text would apply to the wrong characters. The attachment's content type
+  and file name are copied from the original's first attachment. When the original is
+  deleted or missing, the sender's text, ranges and attachment are kept, as Desktop.
+- Not modelled: view-once (L101-114), gift-badge originals (L127-142: text and attachments
+  are dropped; signal-web does so for `QuoteKind::GiftBadge` in the view), payments
+  (L144-147). signal-web has no view-once or payments.
+
+### 4.5 When the original is missing or changes later
+
+- **CONFIRMED** (`util/doubleCheckMissingQuoteReference.preload.ts` L16-85, triggered by
+  `Quote.dom.tsx` L198-211 through `shouldTryToCopyFromQuotedMessage`,
+  `messages/helpers.std.ts` L55-78): a quote **flagged** not found is looked up again when
+  it is rendered; if the original now exists and is not deleted (L55-58) the flag is cleared
+  and the content copied (L62-77). A quote that was **not** flagged is never re-checked: an
+  original that is edited or deleted after the reply arrived does not change the quote
+  (no code in the checked files updates quotes on edit or delete; `util/cleanup.preload.ts`
+  L384 and L473 only clear `quotedMessageId`, a different field). So the quote of a message
+  deleted for everyone *later* keeps showing its stored text in Desktop.
+- **signal-web (view time, DIFFERS in the mechanism, not in what is shown):** the record
+  stores no "not found" flag. The view resolves the original each time:
+  `state = normal` when it is stored in the same conversation and not deleted (and then
+  `target_id` is its id); `not_found` when nothing is stored (or it is stored elsewhere);
+  `deleted` when a tombstone is stored. **`not_found` and `deleted` are shown with the
+  same text** (Desktop has one warning for both). DIFFERS from Desktop only in that a quote
+  whose original was deleted *after* the reply arrived shows the warning (Desktop keeps
+  showing it as a normal quote) and in that a late-arriving original clears the warning
+  without rewriting the quote's text (Desktop copies the original's text then). The
+  quote's own text is shown in all states, as Desktop.
+- **Jump, UNVERIFIED** (`scrollToQuotedMessage`, in the missing `state/ducks`): the quote
+  box is clickable whenever the message has scrolling enabled
+  (`components/conversation/Message.dom.tsx` L2098-2128, a handler that passes the quote's
+  author, conversation, sent timestamp and group flag), also when the original was not
+  found. What the handler does then is not in the checkout. signal-web: the jump exists only
+  with a `target_id` (original stored, same conversation, not deleted) and does nothing
+  otherwise; it never loads another conversation.
+
+### 4.6 The quote box (`components/conversation/Quote.dom.tsx`)
+
+- **Hidden entirely, CONFIRMED** (`validateQuote`, L88-113 and L516-518): no box when the
+  quote has no text, no attachment (a long-message attachment does not count, see below),
+  is not a gift badge, and is not a story or payment case. signal-web: such a quote has no
+  view (`quote` absent).
+- **Author line, CONFIRMED** L466-497: the author's title, or "You" when the quote is ours
+  (`isFromMe`, L467-471). signal-web: the view carries only the display name from
+  `names::member_name` ("Unknown member" without a name). **DIFFERS, known gap:** the core
+  does not know our own ACI in `with_member_names`, so our own quotes show our contact
+  name or "Unknown member", not "You" (see the report's concerns).
+- **Body, CONFIRMED** L385-428: if there is text (and it is not a gift badge) the text is
+  shown through `MessageBody` with the quote's ranges, links, big emoji and spoiler reveal
+  **disabled** (L389-397: `disableLinks`, `disableJumbomoji`, an always-empty
+  `isSpoilerExpanded`); otherwise the type label of the first attachment (below); a
+  gift badge shows "Donation" (L407-408).
+- **Generic file, CONFIRMED** L293-317: an attachment that is not a playable video, a
+  supported image, a text attachment or audio shows its **file name** with a file icon, in
+  addition to any text. A long-message attachment (`text/x-signal-plain`) is ignored
+  everywhere (`getAttachment`, L116-122, `types/MIME.std.ts` L53-54 `isLongMessage`).
+- **Type label, CONFIRMED** (`getTypeLabel`, L132-168, only used when there is no text):
+  1. content type a *playable video* (`video/mp4`, `video/ogg`, `video/webm`,
+     `util/GoogleChrome.std.ts` L31-35, `isVideoTypePlayable` L51-52): "Video";
+  2. a *supported image* (`image/avif`, `bmp`, `gif`, `jpeg`, `webp`, `x-xbitmap`,
+     `vnd.microsoft.icon`, `ico`, `icon`, `x-icon`, `apng`, `png`; `image/svg+xml` is
+     **not**, `GoogleChrome.std.ts` L9-26, `isImageTypeSupported` L28-29): "GIF" when it is
+     exactly `image/gif` (L153-155), else "Photo";
+  3. audio (`value.startsWith('audio/') && !value.endsWith('aiff')`,
+     `types/MIME.std.ts` L51-52): "Voice Message" only if the attachment is flagged as a
+     voice message (L163-165), else "Audio";
+  4. anything else: no label (the generic file name above).
+  A quote's attachment carries no voice flag in the proto (`QuotedAttachment` has only
+  content type, file name and thumbnail, L246-250), so a received audio quote reads
+  "Audio"; whether the missing selector fills the flag from the original is **UNVERIFIED**.
+  signal-web maps to `photo`, `video`, `gif`, `audio` or `file` (matching is exact and
+  case-sensitive, as Desktop's tables); `"Voice Message"` is never produced.
+- **Warning, CONFIRMED** L499-514: when `referencedMessageNotFound` (not a story) a
+  warning row with the text below is shown under the box.
+- **Author label and group title** (`authorLabel`, L482-487; `quotedGroupTitle`, L472-489):
+  member labels and group titles are out of scope.
+
+### 4.7 Body ranges: parsing, limits, validation
+
+- **Parsing, CONFIRMED** (`processDataMessage.preload.ts` L791-822, then
+  `util/BodyRange.node.ts` `filterAndClean`, L29-114): a range without a value is dropped
+  (L794-796). `start`/`length` default to 0. A range with a **non-zero** style
+  keeps the style, an unknown enum value becoming 0 (L797-807; `style = NONE` is
+  falsy, so a `NONE` range goes to the mention branch and Desktop **asserts**
+  `mentionAci != null`, L810-815, failing the message). A mention's ACI is read from the
+  binary or string field; one that is not a valid ACI is **dropped** (L80-84 of
+  `BodyRange.node.ts`); a range that is neither mention nor style is dropped (L110-111).
+  **Limit: 250 per type** (`MAX_PER_TYPE`, L26, applied at L86-89 for mentions and L97-101
+  for each style; the 251st and later of a type are dropped, in list order). There is no
+  total limit, no limit on `start`/`length` and no sorting on receive.
+  **signal-web DIFFERS:** a `NONE` or unknown-style range is dropped (no assertion, the
+  message is kept); `MAX_RANGES` = 250 per kind (mention, and each of the five styles),
+  same order rule.
+- **Display validation, CONFIRMED** (`components/conversation/MessageTextRenderer.dom.tsx`
+  L94-119 and `types/BodyRange.std.ts` `collapseRangesToDisplayNodes`, L209-335): ranges
+  are not rejected, they are **clamped** to the text (L242-247; one that ends up empty is
+  skipped, L244-246); a mention whose `start >= textLength` is skipped (L113); mentions are
+  processed in start order and "can't have children" (L93-96, L284-286). Overlapping
+  spoilers are not dropped: the later start replaces the current spoiler (L301-302).
+  Formatting other than spoilers (bold, italic, strikethrough, monospace) only wraps the
+  node (L274-282) and can never hide or break a mention or spoiler.
+- **signal-web DIFFERS (deliberate, plan constraint: strict view ranges):** a range is
+  **dropped** (never clamped) when `length` is 0, `start + length` is above the text's
+  UTF-16 length, or it overlaps an earlier **kept** range of the same kind (a mention
+  with a mention, a spoiler with a spoiler; ranges are sorted by start, ties by the longer
+  first, and the first one wins); a mention with a malformed ACI is dropped. Overlap
+  between kinds is legal: a spoiler may cover a mention. Only mentions and spoilers reach
+  the view; other styles stay in the record and are never shown. A message with more
+  ranges than the limit keeps the first ones per kind, in list order.
+- **Mention text, CONFIRMED:** the mention's replacement is `"@"` followed by the
+  conversation title (`AtMention.dom.tsx` L25-30; `util/BodyRange.node.ts` `hydrateRanges`
+  L116-136 uses the title of the mentioned conversation), shown in place of the covered
+  characters (`MessageTextRenderer.dom.tsx` L344-371); inside a quote or where links are
+  disabled it is a plain `<bdi>@name</bdi>` (L405-412). signal-web: the view's range
+  carries the **name** only, `names::member_name` ("Unknown member" without a name, never
+  an id); the UI renders `"@" + name` over the covered range.
+
+### 4.8 Spoilers (`MessageTextRenderer.dom.tsx`)
+
+- **CONFIRMED.** Each spoiler range gets an id by its order among the spoiler ranges
+  (L98-111). A spoiler is hidden unless its id is in `isSpoilerExpanded` (L110, L183-184);
+  contiguous nodes of one spoiler are grouped (L127; `types/BodyRange.std.ts`
+  L337-374). A hidden spoiler is a
+  `span[data-spoiler]` with `role=button`, `tabindex=0`, `aria-expanded=false` and
+  **`aria-label` "Spoiler"** (L208-217), whose content is wrapped in an **`aria-hidden`**
+  span (L258): the text is still in the DOM but out of the accessibility tree and blurred by
+  CSS (stylesheet **UNVERIFIED**). Click, Enter or Space reveals **that spoiler only**
+  (L228-256).
+- **A mention inside a spoiler is hidden with it, CONFIRMED:** the spoiler's children are
+  rendered with `isInvisible` (L185-198), which makes `AtMention` render a non-interactive
+  invisible span (`AtMention.dom.tsx` L37-50) and the text invisible.
+- **Quotes, CONFIRMED:** spoilers in a quote are never revealable
+  (`isSpoilerExpanded` always empty and `disableLinks`, `Quote.dom.tsx` L389-397, so the
+  spoiler is non-interactive, `MessageTextRenderer.dom.tsx` L213, L224-226).
+- **Persistence of a reveal: UNVERIFIED** (`showSpoiler(id, data)`, `Message.dom.tsx`
+  L2476, lives in the missing `state/ducks`). signal-web: a reveal is view state only; it
+  is not stored and is lost on reload.
+- **signal-web (document in the renderer task):** hidden spoiler text is kept out of the
+  DOM's text until revealed (set on reveal only), or rendered with `aria-hidden` and no
+  accessible name containing it, as Desktop does; the chosen one is documented there.
+
+### 4.9 English strings (`_locales/en/messages.json`, Desktop 8.42.0-alpha.1)
+
+Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
+
+| Key | Line | English | Used for |
+|---|---|---|---|
+| `icu:originalMessageNotFound` | 1345-1348 | `Original message not found` | the warning under a quote in state `not_found` or `deleted` |
+| `icu:photo` | 1413-1416 | `Photo` | label of an image quote without text |
+| `icu:video` | 1409-1412 | `Video` | label of a video quote without text |
+| `icu:message--getDescription--gif` | 3717-3720 | `GIF` | label of an `image/gif` quote without text |
+| `icu:audio` | 1405-1408 | `Audio` | label of an audio quote without text |
+| `icu:quote--donation` | 3793-3796 | `Donation` | label of a gift-badge quote |
+| `icu:MessageTextRenderer--spoiler--label` | 1609-1612 | `Spoiler` | accessible name of a hidden spoiler |
+| `icu:you` | 1381-1384 | `You` | not used yet (known gap, see 4.6) |
+
+Not used by signal-web: `icu:voiceMessage` ("Voice Message", L1019-1022, needs the voice
+flag a quote does not carry), `icu:Quote__original-message-and-group-not-found`
+("Original message and group not found", L12214-12217), `icu:Quote__unknown-group`
+("Unknown group", L12210-12213), `icu:Quote__story` ("Story", L11546-11549) and the
+view-once labels (L3705-3716): private-reply groups, stories and view-once are not
+modelled. "Unknown member" is signal-web's existing `names::UNKNOWN_MEMBER`, not a Desktop
+string.
+
+### 4.10 signal-web limits (record and view)
+
+| Constant | Value | Basis |
+|---|---|---|
+| `MAX_RANGES` | 250 per kind (mention, bold, italic, spoiler, strikethrough, monospace) | Desktop `MAX_PER_TYPE` (CONFIRMED); the record's list is therefore at most 1500 |
+| `MAX_QUOTE_TEXT` | 2048 bytes (= `MAX_BODY_BYTES`) | **DIFFERS**: Desktop has no bound on a received quote's text; this is Desktop's body limit (`util/longAttachment.std.ts` L7 `MAX_MESSAGE_BODY_BYTE_LENGTH` = 2 KiB), a quote copies a body |
+| `MAX_QUOTED_ATTACHMENTS` | 1 | Desktop keeps only the first (CONFIRMED, `processDataMessage.preload.ts` L245) |
+| quoted attachment strings | 256 bytes each (content type, file name) | **DIFFERS**: Desktop has no bound |
+| author / mention ACI string | 64 bytes (an ACI string is 36) | bound only; format is checked when the view is built |
+
+A received quote text over the bound is **truncated** at a character boundary (Task 2);
+the record refuses one over it. Range offsets are UTF-16 code units of the stored text,
+validated when the view is built, not when stored.
+
+### 4.11 Summary for the implementer
+
+| Rule | Value | Status |
+|---|---|---|
+| Quote attachments kept | first only | CONFIRMED |
+| Range limit | 250 per type, drop the rest in order | CONFIRMED (Desktop) |
+| Range validation on receive | only ACI validity and type; no offset checks | CONFIRMED |
+| Range validation in views | drop length 0, out of range, overlapping within a kind (never clamp) | DIFFERS (plan) |
+| Mention placeholder | U+FFFC covered by the range, replaced by `@name` | CONFIRMED |
+| Spoiler | hidden until tapped, per spoiler; mention inside hides with it; never revealable in a quote | CONFIRMED |
+| Original lookup | same conversation, author and (sent ts or any edit ts) | CONFIRMED |
+| Original found | copy text (version named by the quote), attachment type and name | CONFIRMED; ranges only for the current body: DIFFERS |
+| Original missing or deleted at receive | keep the sender's text, show "Original message not found" | CONFIRMED |
+| Original deleted later | Desktop: unchanged; signal-web: warning (state `deleted`) | DIFFERS |
+| Late-arriving original | Desktop: copies its text; signal-web: warning goes, text unchanged | DIFFERS |
+| Edit of the quoting message | ranges follow the edit; quote kept only if the edit has one, never replaced | CONFIRMED |
+| Delete for everyone of the quoting message | quote and ranges wiped (record invariant) | signal-web rule |
+| Quote with no text, no attachment, not gift badge | no box | CONFIRMED |
+| Private reply (`groupId`) | kept, original never found, no group title | DIFFERS |
+| Quote without a readable author | dropped | DIFFERS |
+| `NONE` / unknown style range | dropped (Desktop asserts and fails the message) | DIFFERS |
+| Quote text bound | 2048 bytes | DIFFERS |
+| "You" for own quotes | Desktop shows it; signal-web not yet | DIFFERS (gap) |
+| Jump to the original | only with a stored, same-conversation, non-deleted original; otherwise nothing | UNVERIFIED in Desktop |
+
 ## Design deltas
 
 Each entry lists the fact, what the design or plan assumed, and the impact.
