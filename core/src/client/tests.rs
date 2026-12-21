@@ -9509,6 +9509,58 @@ fn delete_during_keep_batch_then_lock_leaves_nothing() {
     assert!(!raw_has(&e, &kept_key(&again, "kept-index", &aid)));
 }
 
+/// N1: a delete for everyone lands while the keep's last batch commits. The
+/// keep resumes; the `not_deleted` check under the persist lock must stop it
+/// before it writes the index record, because the keep's own backstop (a
+/// last read of the tombstone, then cleanup) may never run: the session is
+/// locked right before it. Nothing may survive in the next session: no
+/// kept-index record, no chunk.
+#[test]
+fn delete_during_the_last_keep_batch_then_lock_leaves_nothing() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(950, 7)]));
+    let aid = crate::kept::attachment_id(&id, 0);
+    // Ten chunks: the first batch (flush 0) holds eight, the last (flush 1)
+    // the other two. Held at the last batch's commit.
+    e.backend.flush_gate.seen.set(0);
+    *e.backend.flush_gate.watch.borrow_mut() = Some((FLUSH_KEY.to_vec(), 1));
+    let result = spawn_keep(&mut pool, &client, &id);
+    assert!(e.backend.flush_gate.held.get(), "held at the last batch");
+    let chunks = all_chunks(&client, &id, 10);
+    assert_eq!(chunks.iter().filter(|k| raw_has(&e, k)).count(), 10);
+
+    // The delete applies (its commit waits behind the held one).
+    spawn_delete(&mut pool, &client, &id);
+    // The keep's next read of the message's index entry pauses: with the
+    // check, that is the check itself; without it, the backstop's.
+    let msgidx = client.store().unwrap().physical_key_for_test("msgidx", &id);
+    e.backend.gate.seen.set(0);
+    *e.backend.gate.watch.borrow_mut() = Some((msgidx, 0));
+    e.backend.flush_gate.release();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get(), "the keep is paused at a read");
+    pool.run_until(client.lock());
+    e.backend.gate.release();
+    pool.run_until_stalled();
+    assert!(result.borrow_mut().take().unwrap().is_err());
+    let again = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    again.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    assert!(chunks.iter().all(|k| !raw_has(&e, k)), "no chunk");
+    assert!(
+        !raw_has(&e, &kept_key(&again, "kept-index", &aid)),
+        "no kept-index record"
+    );
+}
+
 #[test]
 fn delete_during_open_download_does_not_fill_the_cache() {
     let (mut pool, e) = env();
