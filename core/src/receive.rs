@@ -535,12 +535,26 @@ impl MemberNames {
     /// A failed read (decode or storage error) is cached as "Unknown member"
     /// for the rest of this one view build only; the next page or reload
     /// reads again. This is intentional: no hard error, no cross-page cache.
+    ///
+    /// Our own ACI without a contact record of our own (or one without a
+    /// name) is "You" (controller ruling, DIFFERS: Desktop shows our
+    /// profile title, which the core does not store); with a named record
+    /// it is that name, as Desktop's `hydrateRanges`.
     async fn name<B: KvBackend + Clone>(&mut self, store: &EncryptedStore<B>, id: &str) -> String {
         if let Some(n) = self.cache.get(id) {
             return n.clone();
         }
         let contact = get_contact(store, id).await.ok().flatten();
-        let name = names::member_name(contact.as_ref());
+        let named = contact.as_ref().and_then(names::contact_name);
+        let ours = || {
+            Aci::parse_from_service_id_string(id).map(|a| a.service_id_string()) == self.own
+                && self.own.is_some()
+        };
+        let name = match named {
+            Some(n) => n,
+            None if ours() => names::YOU.to_owned(),
+            None => names::member_name(None),
+        };
         self.cache.insert(id.to_owned(), name.clone());
         name
     }

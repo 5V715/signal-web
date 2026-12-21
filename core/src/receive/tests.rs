@@ -4296,6 +4296,34 @@ fn quote_of_our_own_message_is_you_and_a_mention_of_us_is_our_name() {
 }
 
 #[test]
+fn a_mention_of_us_without_our_own_contact_record_is_you() {
+    // Controller ruling (DIFFERS: Desktop shows our profile title, which the
+    // core does not store): never "Unknown member" for ourselves.
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let sender = random_aci().service_id_string();
+        let own = random_aci().service_id_string();
+        let nameless = random_aci().service_id_string();
+        let mut m = sender_test_message("g:00", &sender, 10, false);
+        m.body = "hi \u{fffc} \u{fffc}".into();
+        m.ranges = vec![q_mention(3, 1, &own), q_mention(5, 1, &nameless)];
+        let mut q = quote_of(&sender, 5, "to \u{fffc}");
+        q.ranges = vec![q_mention(3, 1, &own.to_uppercase())];
+        m.quote = Some(q);
+        let mut names = MemberNames::for_account(Some(&own));
+        let v = named_view(&store, &m, &mut names).await;
+        assert_eq!(v.ranges[0].name.as_deref(), Some("You"));
+        assert_eq!(v.ranges[1].name.as_deref(), Some("Unknown member"));
+        let qv = v.quote.as_ref().unwrap();
+        assert_eq!(qv.ranges[0].name.as_deref(), Some("You"));
+        assert!(!serde_json::to_string(&v).unwrap().contains(&own));
+        // Without an account nobody is "You".
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(v.ranges[0].name.as_deref(), Some("Unknown member"));
+    });
+}
+
+#[test]
 fn mentions_in_a_direct_chat_are_named() {
     // Desktop drops them there (a bare U+FFFC); signal-web shows @Name.
     block_on(async {

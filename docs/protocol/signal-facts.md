@@ -1241,10 +1241,11 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   `put_group`, removed by `delete_group`, backfilled once per session from the stored group
   records (undecodable ones skipped) before the first page of views that has a private
   reply; until then a lookup is unresolved.
-  **Mentions of us.** A mention of our own ACI shows our contact record's name; if there is
-  no such record the view says "Unknown member". Desktop shows our profile title there. The
-  core stores no profile name of our own, so this is **pinned for the final review**, not
-  fixed in this task.
+  **Mentions of us: DIFFERS (controller ruling, final wave).** A mention of our own ACI
+  shows our contact record's name when that record has one; with no record (or one without
+  a name) the view says **"You"** (`names::YOU`), never "Unknown member". Desktop shows our
+  profile title there (`hydrateRanges`, `util/BodyRange.node.ts` L116-136); the core stores
+  no profile name of our own, so "You" is the closest truthful label.
 - **Layout, pinned now for Task 2:** `Quote` also carries `referenced_not_found: bool`
   (Desktop's `referencedMessageNotFound`, `copyQuote.preload.ts` L55-67, L81-84, L121-125).
   Task 2 sets it on receive and, when a flagged quote's original turns up later, re-copies
@@ -1417,8 +1418,9 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   (`state/selectors/message.preload.ts` L825). signal-web: `author_name` is "You"
   (`names::YOU`) when the quote's canonical author ACI is our own, else
   `names::member_name` ("Unknown member" without a name). Only the quote author is
-  compared: a *mention* of us still shows our name (`hydrateRanges` uses the title,
-  `util/BodyRange.node.ts` L116-136).
+  compared for the author line: a *mention* of us shows our contact record's name
+  (`hydrateRanges` uses the title, `util/BodyRange.node.ts` L116-136), or "You" when we
+  have no named record of our own (DIFFERS, 4.2).
 - **Body, CONFIRMED** L385-428: if there is text (and it is not a gift badge) the text is
   shown through `MessageBody` with the quote's ranges, links, big emoji and spoiler reveal
   **disabled** (L389-397: `disableLinks`, `disableJumbomoji`, an always-empty
@@ -1614,7 +1616,8 @@ validated when the view is built, not when stored.
 | Unknown style range | Desktop: no-op style 0, dropped by `filterAndClean`; signal-web: dropped | CONFIRMED |
 | Explicit `NONE` style range | dropped (Desktop asserts and fails the message) | DIFFERS |
 | Quote text bound | 2048 bytes | DIFFERS |
-| "You" for own quotes | quote author == our ACI -> "You"; mentions of us show our name | CONFIRMED |
+| "You" for own quotes | quote author == our ACI -> "You" | CONFIRMED |
+| Mentions of us | our contact record's name; "You" without a named record of our own (Desktop: our profile title) | DIFFERS |
 | Voice message label | audio with no file name | CONFIRMED |
 | Jump to the original | Desktop: by sent ts or edit ts, author, conversation; toast if none; jumps to a tombstone too. signal-web: only with a `target_id` (not deleted), never switches chat | CONFIRMED / DIFFERS |
 | Quote flagged not found | `referenced_not_found` in the record (Task 2 sets, re-copies later) | layout pinned |
