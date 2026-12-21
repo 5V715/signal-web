@@ -45,9 +45,9 @@
 //! logout, unlink; and a wipe). When the target is stored, the held edits
 //! naming it are applied right after, as Desktop's second `modifyTargetMessage`
 //! run does, each against the version the previous one produced (bounded by
-//! [`REPLAY_LIMIT`]). Nothing about a held edit is persisted: held modifiers (edits and
-//! deletes) are lost if the envelope's commit fails, the same as on lock or
-//! reload.
+//! [`REPLAY_LIMIT`]). Nothing about a held edit is persisted: held modifiers
+//! (edits and deletes) are lost if the envelope's commit fails, the same as
+//! on lock or reload.
 
 use super::*;
 use crate::kept::message_view;

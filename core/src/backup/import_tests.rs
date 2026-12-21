@@ -2053,6 +2053,40 @@ fn newer_archive_version_replaces_a_stale_stored_copy() {
     assert_eq!(msg(&vault, &sid(BOB), &id).unwrap(), before);
 }
 
+/// A refresh reads the owners of the stored copy's old `editidx` entries
+/// with the batch's other reads, before any write: a read that fails leaves
+/// nothing of the batch buffered for a live commit to flush.
+#[test]
+fn refresh_reads_edit_index_owners_before_any_write() {
+    let backend = Staged::default();
+    let vault = TestVault::new(backend.clone()).with_live_commits();
+    let (orig, latest) = (NOW - 3000, NOW - 1000);
+    // Stored: an edited copy older than the archive's, with its own entry.
+    let mut stored = live_edited_with_media(&vault, orig, orig + 500);
+    stored.edited_at = Some(orig + 500);
+    block_on(async {
+        put_message(&vault.store, &stored).await.unwrap();
+        vault.store.flush().await.unwrap();
+    });
+    let mut f = header();
+    // A new message first: written before the refresh in the batch, if the
+    // refresh's reads were left to the write phase.
+    f.push(from_bob(NOW - 500, "new"));
+    f.push(edited(orig, latest, incoming(NOW - 900, true), R_BOB));
+    // The owner read of the stored copy's entry the new version lacks fails.
+    let old_key = format!("editidx\0{}.{}", sid(BOB), orig + 500);
+    *backend.fail_get_prefix.borrow_mut() = Some(old_key.into_bytes());
+    let r = run_with(&vault, &f, &mut fresh_state(), NOW, &|_, _| {});
+    assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
+    let staged_keys: Vec<String> = backend
+        .staged
+        .borrow()
+        .keys()
+        .map(|k| String::from_utf8_lossy(k).into_owned())
+        .collect();
+    assert!(staged_keys.is_empty(), "{staged_keys:?}");
+}
+
 /// Every revision timestamp of the archive that maps to the message is
 /// indexed, those dropped by the bound or by filtering too, at most
 /// `MAX_EDIT_INDEX` in all.

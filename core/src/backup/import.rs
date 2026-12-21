@@ -1136,7 +1136,27 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             } else {
                 match stored {
                     None => Plan::Write,
-                    Some(s) => refresh_of(m, s).map_or(Plan::Skip, Plan::Refresh),
+                    Some(s) => match refresh_of(m, s) {
+                        None => Plan::Skip,
+                        Some(newer) => {
+                            // The stored copy's keys the new version lacks go,
+                            // but only those that name the copy (another
+                            // message may own an entry of the same timestamp):
+                            // the owners are read now, before any write.
+                            let new_keys = edit_index_keys(&newer.1);
+                            let mut drop = vec![];
+                            for k in edit_index_keys(&newer.0) {
+                                if new_keys.contains(&k) {
+                                    continue;
+                                }
+                                let owner = self.store().get::<String>(NS_EDITIDX, &k).await?;
+                                if owner.as_deref() == Some(newer.0.id.as_str()) {
+                                    drop.push(k);
+                                }
+                            }
+                            Plan::Refresh(newer, drop)
+                        }
+                    },
                 }
             });
         }
@@ -1192,19 +1212,13 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             // in between.
             match plan {
                 Plan::Skip => continue,
-                Plan::Refresh(newer) => {
+                Plan::Refresh(newer, drop) => {
                     // The archive has a newer version of the stored copy:
                     // its body and revisions replace the stored ones (its
                     // attachments stay, as edits keep them). The old index
-                    // entries the new set lacks go.
-                    let (old, new) = (edit_index_keys(&newer.0), edit_index_keys(&newer.1));
-                    for k in old.iter().filter(|k| !new.contains(k)) {
-                        // Only the stored copy's own: another message may
-                        // own an entry of the same timestamp.
-                        let owner = self.store().get::<String>(NS_EDITIDX, k).await?;
-                        if owner.as_deref() == Some(newer.0.id.as_str()) {
-                            self.store().delete(NS_EDITIDX, k).await?;
-                        }
+                    // entries the new set lacks go (`drop`, read above).
+                    for k in &drop {
+                        self.store().delete(NS_EDITIDX, k).await?;
                     }
                     put_edit_index(self.store(), &newer.1).await?;
                     put_message(self.store(), &newer.1).await?;
@@ -1296,7 +1310,9 @@ enum Plan {
     /// The archive's tombstone of a stored live message: that one is wiped.
     Delete,
     /// Stored and older than the archive's version: (stored, updated).
-    Refresh(Box<(Message, Message)>),
+    /// And the `editidx` keys of the stored copy to delete (its own, which the
+    /// new version lacks).
+    Refresh(Box<(Message, Message)>, Vec<String>),
 }
 
 /// The stored copy `s` with the archive's newer version `m`'s body,
