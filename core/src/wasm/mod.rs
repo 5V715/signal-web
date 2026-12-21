@@ -20,7 +20,8 @@ use crate::CoreError;
 use crate::attachment::MAX_SEND_PLAINTEXT_BYTES;
 use crate::client::{
     AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState,
-    attachment_send_error_text, refresh_error_text, remove_failed_error_text, send_error_code,
+    attachment_send_error_text, parse_mentions, refresh_error_text, remove_failed_error_text,
+    send_error_code,
 };
 use crate::groups::refresh::RefreshOutcome;
 use crate::model::ThemeMode;
@@ -284,11 +285,45 @@ impl JsClient {
     /// for a direct conversation; no member ids). A group send refused by
     /// C3 rejects with an `Error` whose message is exactly `not-member`,
     /// `admins-only`, `pending` or `ended`; other failures keep their text.
+    ///
+    /// `replyTo`: `null`/absent, or the id of a message of this
+    /// conversation (from its view) to quote; `mentions`: `null`/absent,
+    /// or JSON `[{"start","length","member"}]` (UTF-16 offsets of a U+FFFC
+    /// placeholder, `length` 1, `member` a handle from `groupMembers`).
+    /// A bad target rejects with `bad reply target`, a malformed, forged or
+    /// stale mention with `bad mention`; nothing is stored or sent then.
     #[wasm_bindgen(js_name = sendText)]
-    pub fn send_text(&self, conv_id: String, text: String) -> Promise {
+    pub fn send_text(
+        &self,
+        conv_id: String,
+        text: String,
+        reply_to: Option<String>,
+        mentions: Option<String>,
+    ) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
-            let json = core.send_text(&conv_id, &text).await.map_err(send_err)?;
+            let mentions = match mentions.as_deref() {
+                None => vec![],
+                Some(j) => parse_mentions(j).map_err(js_err)?,
+            };
+            let json = core
+                .send_text(&conv_id, &text, reply_to.as_deref(), &mentions)
+                .await
+                .map_err(send_err)?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// The members of group `convId` a mention can name: JSON
+    /// `[{"handle","name"}]` (our full fellow members, sorted by name;
+    /// `handle` is opaque, 32 hex characters, valid for this session and
+    /// this group only; never an id). Rejects with `no member list` for a
+    /// direct chat or a group without stored state.
+    #[wasm_bindgen(js_name = groupMembers)]
+    pub fn group_members(&self, conv_id: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let json = core.group_members(&conv_id).await.map_err(js_err)?;
             Ok(JsValue::from_str(&json))
         })
     }
@@ -317,7 +352,10 @@ impl JsClient {
     /// the caller's buffer is zero-filled before this returns, whatever
     /// the outcome. `fileName`: `null` or the name (dropped for images and
     /// videos, cleaned otherwise); `width`/`height`: integers 0..=65535
-    /// (0: unknown). `retryOf`: the id of a `Failed` direct message to send
+    /// (0: unknown). `replyTo` / `mentions`: as `sendText` (ignored with
+    /// `retryOf`: a retry resends the stored quote and mentions; a bad one
+    /// rejects with `bad reply target` / `bad mention` before anything is
+    /// stored or uploaded). `retryOf`: the id of a `Failed` direct message to send
     /// again (a group message whose upload succeeded goes through
     /// `retryGroupSend`). `onProgress(sent, total)`: encrypted bytes of the
     /// blob's size that left the relay socket's send buffer (`total` only
@@ -351,6 +389,8 @@ impl JsClient {
         retry_of: Option<String>,
         on_progress: Function,
         on_started: Function,
+        reply_to: Option<String>,
+        mentions: Option<String>,
     ) -> Promise {
         // Copied and wiped now, before the promise exists.
         let len = bytes.length();
@@ -394,11 +434,17 @@ impl JsClient {
                 // A throwing UI callback must not break the send.
                 let _ = on_started.call1(&JsValue::NULL, &JsValue::from_str(id));
             };
+            let mentions = match mentions.as_deref() {
+                None => vec![],
+                Some(j) => parse_mentions(j).map_err(|e| fail(&attachment_send_error_text(&e)))?,
+            };
             let json = core
                 .send_attachment_json(
                     &conv_id,
                     att,
                     caption.as_deref(),
+                    reply_to.as_deref(),
+                    &mentions,
                     retry_of.as_deref(),
                     progress,
                     &mut started,

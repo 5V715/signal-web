@@ -89,8 +89,20 @@ export class Client {
    * a count for a group, null for a direct chat; no member ids). A group send refused by the
    * stored group state rejects with an Error whose message is exactly "not-member" |
    * "admins-only" | "pending" | "ended"; other failures keep their own text.
+   * `replyTo`: null/absent, or the id of a message of this chat (from its view) to quote;
+   * `mentions`: null/absent, or JSON `[{"start","length","member"}]` (UTF-16 offset of a
+   * U+FFFC placeholder, `length` 1, `member` a handle from groupMembers). A bad target
+   * rejects with "bad reply target", a malformed, forged or stale mention with "bad mention";
+   * nothing is stored or sent then.
    */
-  sendText(convId: string, text: string): Promise<string>;
+  sendText(convId: string, text: string, replyTo?: string | null, mentions?: string | null): Promise<string>;
+  /**
+   * The members of group `convId` a mention can name: JSON `[{"handle","name"}]` (our full
+   * fellow members, sorted by name; `handle` is opaque, 32 lowercase hex characters, valid
+   * for this session and this group only, never an id). Rejects with "no member list" for a
+   * direct chat or a group without stored state.
+   */
+  groupMembers(convId: string): Promise<string>;
   /**
    * Resend group message `messageId` of `convId` to the members it did not reach. Resolves
    * and rejects like sendText ("nothing to retry" when nothing is left to resend; "retry in
@@ -115,11 +127,13 @@ export class Client {
    * Error whose message is a fixed string only: a C3 code as sendText, "too-large",
    * "cancelled", "upload in progress", "network", "locked", "identity changed", another of
    * ATTACHMENT_SEND_ERRORS (protocol.ts), or "send failed"; optionally followed by
-   * "; the failed message could not be saved".
+   * "; the failed message could not be saved". `replyTo` / `mentions`: as sendText (ignored
+   * with `retryOf`, which resends the stored quote and mentions); a bad one rejects with
+   * "bad reply target" / "bad mention" before anything is stored or uploaded.
    */
   sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
     caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void,
-    onStarted: (messageId: string) => void): Promise<string>;
+    onStarted: (messageId: string) => void, replyTo?: string | null, mentions?: string | null): Promise<string>;
   /**
    * Cancel the running sendAttachment upload of `convId`: it rejects with "cancelled",
    * nothing is sent and the message is stored failed. Acts only during the upload: once the

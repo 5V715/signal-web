@@ -2015,5 +2015,168 @@ fn padded_plaintext_is_one_presized_wiped_buffer() {
     }
 }
 
+// ---- Replies and mentions on the wire (signal-facts 6.2, 6.3) ----
+
+fn data_of(c: &sp::Content) -> sp::DataMessage {
+    match &c.content {
+        Some(sp::content::Content::DataMessage(d)) => d.clone(),
+        other => panic!("not a data message: {other:?}"),
+    }
+}
+
+fn uuid_bytes(sid: &str) -> Vec<u8> {
+    let a = libsignal_core::Aci::parse_from_service_id_string(sid).unwrap();
+    uuid::Uuid::from(a).as_bytes().to_vec()
+}
+
+/// A quote of `author`'s message `ts` with a spoiler and a mention of
+/// `mentioned`, and an image summary.
+pub(super) fn sample_quote(author: &str, mentioned: &str, ts: u64) -> crate::model::Quote {
+    use crate::model::{BodyRange, Quote, QuoteKind, QuotedAttachment, Style};
+    Quote {
+        target_ts: ts,
+        author: author.to_owned(),
+        text: "see \u{FFFC}".into(),
+        ranges: vec![
+            BodyRange::Style {
+                start: 0,
+                length: 3,
+                style: Style::Spoiler,
+            },
+            BodyRange::Mention {
+                start: 4,
+                length: 1,
+                aci: mentioned.to_owned(),
+            },
+        ],
+        attachments: vec![QuotedAttachment {
+            content_type: "image/png".into(),
+            file_name: Some("a.png".into()),
+        }],
+        kind: QuoteKind::Normal,
+        group_id: None,
+        referenced_not_found: false,
+    }
+}
+
+/// `dm` carries `sample_quote(author, mentioned, ts)` and one body mention
+/// of `mentioned` at 3, as Desktop sends them.
+pub(super) fn assert_wire_compose(dm: &sp::DataMessage, author: &str, mentioned: &str, ts: u64) {
+    use sp::body_range::{AssociatedValue as V, Style as S};
+    assert_eq!(
+        dm.body_ranges,
+        vec![sp::BodyRange {
+            start: Some(3),
+            length: Some(1),
+            associated_value: Some(V::MentionAciBinary(uuid_bytes(mentioned))),
+        }]
+    );
+    assert_eq!(dm.required_protocol_version, Some(6));
+    let q = dm.quote.as_ref().expect("quote");
+    assert_eq!(q.id, Some(ts));
+    assert_eq!(
+        q.author_aci_binary.as_deref(),
+        Some(&uuid_bytes(author)[..])
+    );
+    assert_eq!(q.author_aci, None);
+    assert_eq!(q.text.as_deref(), Some("see \u{FFFC}"));
+    assert_eq!(q.group_id, None);
+    assert_eq!(q.r#type, Some(0));
+    assert_eq!(q.attachments.len(), 1);
+    assert_eq!(q.attachments[0].content_type.as_deref(), Some("image/png"));
+    assert_eq!(q.attachments[0].file_name.as_deref(), Some("a.png"));
+    assert!(q.attachments[0].thumbnail.is_none(), "no thumbnail is sent");
+    assert_eq!(
+        q.body_ranges,
+        vec![
+            sp::BodyRange {
+                start: Some(0),
+                length: Some(3),
+                associated_value: Some(V::Style(S::Spoiler as i32)),
+            },
+            sp::BodyRange {
+                start: Some(4),
+                length: Some(1),
+                associated_value: Some(V::MentionAciBinary(uuid_bytes(mentioned))),
+            },
+        ]
+    );
+}
+
+#[test]
+fn sync_transcript_carries_quote_and_ranges() {
+    use crate::model::BodyRange;
+    use crate::send::compose::Compose;
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        let carol = random_aci().service_id_string();
+        let compose = Compose {
+            quote: Some(sample_quote(&bob, &carol, T0 - 50)),
+            ranges: vec![BodyRange::Mention {
+                start: 3,
+                length: 1,
+                aci: carol.clone(),
+            }],
+        };
+        let out = us
+            .sender
+            .send_text_composed(&bob, "hi \u{FFFC}", &compose, T0)
+            .await
+            .unwrap();
+        assert!(out.sync_ok);
+        let puts = us.server.accepted();
+        assert_eq!(puts.len(), 2);
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&bob], 1, &puts[0]).await;
+        let dm = data_of(&c);
+        assert_eq!(dm.body.as_deref(), Some("hi \u{FFFC}"));
+        assert_wire_compose(&dm, &bob, &carol, T0 - 50);
+        let (_, c) = open(&us, &remotes[&us.aci_str()], 1, &puts[1]).await;
+        let dm = sent_of(&c).message.unwrap();
+        assert_wire_compose(&dm, &bob, &carol, T0 - 50);
+
+        // Stored as a received reply would be: the original is not stored
+        // here, so the quote keeps its text, flagged not found.
+        let stored = crate::receive::get_message(&us.store, &bob, &out.message.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.ranges, compose.ranges);
+        let mut want = compose.quote.clone().unwrap();
+        want.referenced_not_found = true;
+        assert_eq!(stored.quote, Some(want));
+
+        // A plain send carries neither (and no protocol version).
+        drop(remotes);
+        us.sender.send_text(&bob, "plain", T0 + 1).await.unwrap();
+        let puts = us.server.accepted();
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&bob], 1, &puts[2]).await;
+        let dm = data_of(&c);
+        assert!(dm.quote.is_none() && dm.body_ranges.is_empty());
+        assert_eq!(dm.required_protocol_version, None);
+    });
+}
+
+#[test]
+fn removed_quote_is_sent_without_its_content() {
+    use crate::model::QuoteKind;
+    let author = random_aci().service_id_string();
+    let mut q = sample_quote(&author, &author, T0);
+    crate::receive::wipe_quote(&mut q);
+    assert_eq!(q.kind, QuoteKind::Removed);
+    let w = crate::send::compose::wire_quote(&q);
+    assert_eq!(w.id, Some(T0));
+    assert_eq!(
+        w.author_aci_binary.as_deref(),
+        Some(&uuid_bytes(&author)[..])
+    );
+    assert!(w.text.is_none() && w.attachments.is_empty() && w.body_ranges.is_empty());
+    assert_eq!(w.r#type, Some(0));
+}
+
 mod attachment_tests;
 mod group_tests;

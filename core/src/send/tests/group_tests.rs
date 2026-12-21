@@ -2000,3 +2000,67 @@ fn group_refusal_after_upload_stores_failed_for_retry() {
         assert!(msgs[0].not_delivered.is_empty());
     });
 }
+
+#[test]
+fn group_send_and_retry_carry_quote_and_ranges() {
+    use crate::model::BodyRange;
+    use crate::send::compose::Compose;
+    block_on(async {
+        let w = world(2, &[1]).await;
+        // Member 1 does not get it at first.
+        w.gs.keys_denied.borrow_mut().insert(w.sid(1));
+        let (author, mentioned) = (w.sid(0), w.sid(1));
+        let compose = Compose {
+            quote: Some(super::sample_quote(&author, &mentioned, T0 - 50)),
+            ranges: vec![BodyRange::Mention {
+                start: 3,
+                length: 1,
+                aci: mentioned.clone(),
+            }],
+        };
+        let out = w
+            .sender
+            .send_text_composed(&w.conv, "hi \u{FFFC}", &compose, T0)
+            .await
+            .unwrap();
+        assert_eq!(out.message.not_delivered.len(), 1);
+        // The member stores quote and ranges as sent.
+        assert_eq!(w.read(0, 1).await, vec!["hi \u{FFFC}".to_owned()]);
+        let theirs = {
+            let remotes = w.us.server.remotes.borrow();
+            crate::receive::list_messages(&remotes[&w.sid(0)].dev(1).store, &w.conv)
+                .await
+                .unwrap()
+        };
+        assert_eq!(theirs[0].ranges, compose.ranges);
+        let q = theirs[0].quote.clone().unwrap();
+        assert_eq!((q.target_ts, q.author.as_str()), (T0 - 50, author.as_str()));
+        assert_eq!(q.text, "see \u{FFFC}");
+        // The transcript to our phone carries them.
+        let own = w.us.aci_str();
+        let sent = {
+            let remotes = w.us.server.remotes.borrow();
+            sent_of(&open(&w.us, &remotes[&own], 1, &w.syncs()[0]).await.1)
+        };
+        super::assert_wire_compose(&sent.message.unwrap(), &author, &mentioned, T0 - 50);
+
+        // A retry sends the stored quote and ranges again.
+        w.gs.keys_denied.borrow_mut().clear();
+        let r = w.retry(&out.message.id, T0 + 60_000).await.unwrap();
+        assert!(r.not_delivered.is_empty());
+        assert_eq!(w.read(1, 1).await, vec!["hi \u{FFFC}".to_owned()]);
+        let theirs = {
+            let remotes = w.us.server.remotes.borrow();
+            crate::receive::list_messages(&remotes[&w.sid(1)].dev(1).store, &w.conv)
+                .await
+                .unwrap()
+        };
+        assert_eq!(theirs[0].ranges, compose.ranges);
+        assert_eq!(theirs[0].quote.as_ref().unwrap().text, "see \u{FFFC}");
+        let sent = {
+            let remotes = w.us.server.remotes.borrow();
+            sent_of(&open(&w.us, &remotes[&own], 1, &w.syncs()[1]).await.1)
+        };
+        super::assert_wire_compose(&sent.message.unwrap(), &author, &mentioned, T0 - 50);
+    });
+}

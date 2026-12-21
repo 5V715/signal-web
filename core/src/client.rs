@@ -226,10 +226,11 @@ use crate::kept::{
 };
 use crate::media::{self, BackfillProgress, BulkCursor, BulkJob, BulkProgress, MediaBacklog};
 use crate::model::{
-    AttachmentRef, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
-    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, MessageView, NotKept, NotifyRecord,
-    ReadSyncEntry, ReadSyncQueue, ThemeMode, ThemeRecord,
+    AttachmentRef, BodyRange, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
+    MAX_ATTACHMENTS_PER_MESSAGE, MAX_RANGES, Message, MessageStatus, MessageView, NotKept,
+    NotifyRecord, Quote, ReadSyncEntry, ReadSyncQueue, ThemeMode, ThemeRecord,
 };
+use crate::names;
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
 use crate::receive::{
     Receiver, find_message, get_conversation, get_message, list_messages,
@@ -254,6 +255,7 @@ use serde::{Deserialize, Serialize};
 use sha2_011::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::future::Future;
 use std::rc::{Rc, Weak};
 use std::task::{Poll, Waker};
@@ -606,6 +608,152 @@ pub fn refresh_error_text(e: &CoreError) -> &'static str {
 /// `admins-only`, `pending` or `ended`; for an attachment also
 /// `too-large` (over the send cap, or a 413) and `cancelled`. `None` for
 /// any other error (it keeps its own text).
+/// A mention in a text to send: the UTF-16 `start` and `length` of its
+/// placeholder in the text, and the member's opaque handle (from
+/// [`Client::group_members`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct MentionIn {
+    pub start: u32,
+    pub length: u32,
+    pub member: String,
+}
+
+impl fmt::Debug for MentionIn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MentionIn")
+            .field("start", &self.start)
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Longest mentions JSON [`parse_mentions`] reads (bytes): room for
+/// [`MAX_RANGES`] + 1 entries with a handle each.
+const MAX_MENTIONS_JSON: usize = (MAX_RANGES + 1) * 96;
+
+/// The mentions of a send from the UI: JSON `[{"start", "length",
+/// "member"}]`, exactly these keys, `start`/`length` integers 0..2^32,
+/// `member` a string of at most 64 bytes, at most [`MAX_RANGES`] + 1
+/// entries (more are refused by the send). Anything else is
+/// [`ERR_BAD_MENTION`] (nothing of the input is echoed).
+pub fn parse_mentions(json: &str) -> Result<Vec<MentionIn>, CoreError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct In {
+        start: u32,
+        length: u32,
+        member: String,
+    }
+    let bad = || perr(ERR_BAD_MENTION);
+    if json.len() > MAX_MENTIONS_JSON {
+        return Err(bad());
+    }
+    let list: Vec<In> = serde_json::from_str(json).map_err(|_| bad())?;
+    if list.len() > MAX_RANGES + 1 || list.iter().any(|m| m.member.len() > 64) {
+        return Err(bad());
+    }
+    Ok(list
+        .into_iter()
+        .map(|m| MentionIn {
+            start: m.start,
+            length: m.length,
+            member: m.member,
+        })
+        .collect())
+}
+
+/// The reply target of a send is not a message that can be replied to.
+pub const ERR_BAD_REPLY: &str = "bad reply target";
+/// A mention of a send is malformed, or names no member of the group.
+pub const ERR_BAD_MENTION: &str = "bad mention";
+/// [`Client::group_members`] of a conversation that has no member list.
+pub const ERR_NO_MEMBERS: &str = "no member list";
+
+/// Longest message id a reply may name (ours are `<aci>.<ts>`).
+const MAX_REPLY_ID: usize = 128;
+
+/// The quote of a reply to message `id` of `conv_id` (see
+/// [`Client::compose_in`]).
+async fn reply_target<B: KvBackend + Clone>(
+    session: &Session<B>,
+    conv_id: &str,
+    id: &str,
+) -> Result<Quote, CoreError> {
+    let bad = || perr(ERR_BAD_REPLY);
+    let conv = crate::send::attachment::normalized_conv(conv_id).map_err(|_| bad())?;
+    if id.is_empty() || id.len() > MAX_REPLY_ID {
+        return Err(bad());
+    }
+    let orig = match crate::receive::get_message(&session.store, &conv, id).await {
+        Ok(Some(m)) => m,
+        Ok(None) | Err(CoreError::Decode(_)) => return Err(bad()),
+        Err(e) => return Err(e),
+    };
+    // Desktop's `canReply`: never a message deleted for everyone, and our
+    // own only once it went to somebody.
+    if orig.deleted
+        || orig.conv_id != conv
+        || (orig.outgoing && orig.status == MessageStatus::Failed)
+    {
+        return Err(bad());
+    }
+    crate::receive::reply_quote(&orig).ok_or_else(bad)
+}
+
+/// The body ranges of `mentions` in `text`, for a send to `conv_id`
+/// (signal-facts 6.3): none without mentions. Each mention must be
+/// `length` 1 over a U+FFFC of `text` (UTF-16 offsets), on its own
+/// placeholder, at most [`MAX_RANGES`] of them, name by its handle a
+/// current full member of the group `conv_id` (not us) handed out by this
+/// session for that group. Anything else is [`ERR_BAD_MENTION`]: nothing
+/// is sent or stored, and no member is named. Sorted by offset.
+async fn mention_ranges<B: KvBackend + Clone>(
+    session: &Session<B>,
+    conv_id: &str,
+    text: &str,
+    mentions: &[MentionIn],
+) -> Result<Vec<BodyRange>, CoreError> {
+    if mentions.is_empty() {
+        return Ok(vec![]);
+    }
+    let bad = || perr(ERR_BAD_MENTION);
+    if !conv_id.starts_with("g:") || mentions.len() > MAX_RANGES {
+        return Err(bad());
+    }
+    let state = match crate::receive::get_group(&session.store, conv_id).await {
+        Ok(Some(mut g)) => g.state.take().ok_or_else(bad)?,
+        Ok(None) | Err(CoreError::Decode(_)) => return Err(bad()),
+        Err(e) => return Err(e),
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let our = session.account.aci;
+    let handles = session.member_handles.borrow();
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(mentions.len());
+    for m in mentions {
+        let at = usize::try_from(m.start)
+            .ok()
+            .filter(|i| *i < units.len())
+            .ok_or_else(bad)?;
+        if m.length != 1 || units[at] != 0xFFFC || !seen.insert(m.start) {
+            return Err(bad());
+        }
+        let aci = handles.resolve(conv_id, &m.member).ok_or_else(bad)?;
+        if aci == our || !state.members.iter().any(|(a, _)| *a == aci) {
+            return Err(bad());
+        }
+        out.push(BodyRange::Mention {
+            start: m.start,
+            length: 1,
+            aci: aci.service_id_string(),
+        });
+    }
+    out.sort_by_key(|r| match r {
+        BodyRange::Mention { start, .. } | BodyRange::Style { start, .. } => *start,
+    });
+    Ok(out)
+}
+
 pub fn send_error_code(e: &CoreError) -> Option<&'static str> {
     // A note appended after "; " (a failed status record) keeps the code.
     let head = |m: &str| m.split("; ").next().unwrap_or_default().to_owned();
@@ -672,19 +820,21 @@ const NOTE_NOT_SAVED: &str = "the failed message could not be saved";
 
 /// Protocol refusals of an attachment send that cross to the UI as is
 /// (fixed texts that carry no data).
-const ATTACHMENT_SEND_TEXTS: [&str; 6] = [
+const ATTACHMENT_SEND_TEXTS: [&str; 8] = [
     ERR_UPLOAD_IN_PROGRESS,
     "retry in progress",
     "nothing to retry",
     "bad conversation id",
     "message body too long",
     "empty attachment",
+    ERR_BAD_REPLY,
+    ERR_BAD_MENTION,
 ];
 
 /// Every text [`attachment_send_error_text`] can give (before the note);
 /// `bad dimensions` is the wasm layer's own. The UI's parser accepts
 /// exactly these.
-pub const ATTACHMENT_SEND_ERRORS: [&str; 16] = [
+pub const ATTACHMENT_SEND_ERRORS: [&str; 18] = [
     "not-member",
     "admins-only",
     "pending",
@@ -697,6 +847,8 @@ pub const ATTACHMENT_SEND_ERRORS: [&str; 16] = [
     "bad conversation id",
     "message body too long",
     "empty attachment",
+    ERR_BAD_REPLY,
+    ERR_BAD_MENTION,
     "network",
     "locked",
     "identity changed",
@@ -1085,6 +1237,9 @@ struct Session<B: KvBackend + Clone> {
     /// with the sender): connects on first use, closed by
     /// [`Inner::teardown`].
     unauth: Rc<UnauthChat>,
+    /// The mention picker's opaque member handles ([`members`]): memory
+    /// only, cleared by [`Inner::teardown`].
+    member_handles: RefCell<members::MemberHandles>,
 }
 
 impl<B: KvBackend + Clone + 'static> Session<B> {
@@ -1157,6 +1312,7 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             read_sync_strikes: Cell::new(None),
             groups,
             unauth,
+            member_handles: RefCell::default(),
         })
     }
 }
@@ -1638,6 +1794,7 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         if let Some(s) = &session {
             s.unauth.close();
             s.receiver.clear_held_state();
+            s.member_handles.borrow_mut().clear();
         }
         drop(session);
         *self.store.borrow_mut() = None;
@@ -2875,22 +3032,113 @@ where
     /// returns `{"message", "syncOk", "persistError", "notDelivered"}`
     /// (`notDelivered`: for a group, how many members did not get it;
     /// `null` for a direct conversation).
-    pub async fn send_text(&self, conv_id: &str, text: &str) -> Result<String, CoreError> {
+    pub async fn send_text(
+        &self,
+        conv_id: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        mentions: &[MentionIn],
+    ) -> Result<String, CoreError> {
         let session = self.session()?;
+        // The reply's quote and the mentions are resolved in the vault
+        // first: a bad target or handle sends and stores nothing.
+        let compose = self
+            .compose_in(&session, conv_id, text, reply_to, mentions)
+            .await?;
         let now_ms = self.inner.clock.now_ms();
         // Groups: always sealed (`crate::send::group`); the members that did
         // not get it are stored, and counted for the UI (no ids).
-        let (out, not_delivered) = if conv_id.starts_with("g:") {
-            let g = session
-                .sender
-                .send_group_text(conv_id, text, now_ms)
-                .await?;
-            let n = g.not_delivered.len();
-            (crate::send::SendOutcome::from(g), Some(n))
-        } else {
-            (session.sender.send_text(conv_id, text, now_ms).await?, None)
-        };
+        let out = session
+            .sender
+            .send_text_composed(conv_id, text, &compose, now_ms)
+            .await?;
+        let not_delivered = conv_id
+            .starts_with("g:")
+            .then_some(out.message.not_delivered.len());
         Ok(self.sent_json(&session, out, not_delivered).await)
+    }
+
+    /// The quote and ranges of a send to `conv_id` ([`Self::compose_in`]).
+    #[cfg(test)]
+    pub(crate) async fn compose_for(
+        &self,
+        conv_id: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        mentions: &[MentionIn],
+    ) -> Result<crate::send::compose::Compose, CoreError> {
+        let session = self.session()?;
+        self.compose_in(&session, conv_id, text, reply_to, mentions)
+            .await
+    }
+
+    /// The quote of a reply to `reply_to` and the ranges of `mentions` in
+    /// `text`, for a send to `conv_id` (signal-facts 6.2, 6.3). Reads only;
+    /// no lock, no network. [`ERR_BAD_REPLY`]: the target is not a stored
+    /// message of this conversation that may be replied to (missing,
+    /// deleted for everyone, our own `Failed` message, an author that is
+    /// not an ACI). [`ERR_BAD_MENTION`]: see [`Self::mention_ranges`].
+    async fn compose_in(
+        &self,
+        session: &Session<B>,
+        conv_id: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        mentions: &[MentionIn],
+    ) -> Result<crate::send::compose::Compose, CoreError> {
+        let quote = match reply_to {
+            None => None,
+            Some(id) => Some(reply_target(session, conv_id, id).await?),
+        };
+        let ranges = mention_ranges(session, conv_id, text, mentions).await?;
+        Ok(crate::send::compose::Compose { quote, ranges })
+    }
+
+    /// The members of group `conv_id` a mention can name, as JSON
+    /// `[{"handle", "name"}]`: its full members but us, each with an
+    /// opaque per-session handle ([`members`]; never an id, not derived
+    /// from one) and its display name ([`names::member_name`]: "Unknown
+    /// member" without one), sorted by name. [`ERR_NO_MEMBERS`] for a
+    /// direct chat or a group without stored state. Reads only.
+    pub async fn group_members(&self, conv_id: &str) -> Result<String, CoreError> {
+        let session = self.session()?;
+        let none = || perr(ERR_NO_MEMBERS);
+        if !conv_id.starts_with("g:") {
+            return Err(none());
+        }
+        let state = match crate::receive::get_group(&session.store, conv_id).await {
+            Ok(Some(mut g)) => g.state.take().ok_or_else(none)?,
+            Ok(None) | Err(CoreError::Decode(_)) => return Err(none()),
+            Err(e) => return Err(e),
+        };
+        let our = session.account.aci;
+        let mut seen = HashSet::new();
+        let mut named = vec![];
+        for (a, _) in &state.members {
+            if *a == our || !seen.insert(*a) || named.len() >= members::MAX_MEMBER_HANDLES {
+                continue;
+            }
+            // A record that cannot be read counts as absent.
+            let c = crate::receive::get_contact(&session.store, &a.service_id_string())
+                .await
+                .ok()
+                .flatten();
+            named.push((*a, names::member_name(c.as_ref())));
+        }
+        named.sort_by_cached_key(|(_, n)| n.to_lowercase());
+        let mut handles = session.member_handles.borrow_mut();
+        let new = named
+            .iter()
+            .filter(|(a, _)| handles.resolve_member(conv_id, *a).is_none())
+            .count();
+        handles.reserve(new);
+        let list: Vec<serde_json::Value> = named
+            .into_iter()
+            .map(|(a, name)| {
+                serde_json::json!({ "handle": handles.handle_for(conv_id, a), "name": name })
+            })
+            .collect();
+        Ok(serde_json::Value::Array(list).to_string())
     }
 
     /// Resend the outgoing group message `message_id` of group `conv_id`
@@ -2970,7 +3218,15 @@ where
         started: &mut dyn FnMut(&str),
     ) -> Result<crate::send::SendOutcome, CoreError> {
         self.send_attachment_in(
-            conv_id, att, caption, retry_of, progress, cancel, started, None,
+            conv_id,
+            att,
+            caption,
+            &Default::default(),
+            retry_of,
+            progress,
+            cancel,
+            started,
+            None,
         )
         .await
         .map(|(out, _)| out)
@@ -2987,6 +3243,7 @@ where
         conv_id: &str,
         att: OutgoingAttachment,
         caption: Option<&str>,
+        compose: &crate::send::compose::Compose,
         retry_of: Option<&str>,
         progress: impl Fn(u64),
         cancel: impl Fn() -> bool,
@@ -3019,7 +3276,7 @@ where
         };
         let sent = session
             .sender
-            .send_attachment(conv_id, &att, caption, retry_of, &ctx)
+            .send_attachment(conv_id, &att, caption, compose, retry_of, &ctx)
             .await;
         let sent = match sent {
             Ok(s) => s,
@@ -3065,11 +3322,14 @@ where
     /// delivered but its record had meanwhile been removed by its
     /// disappearing timer); errors as [`Self::send_attachment`]
     /// (for the UI: [`attachment_send_error_text`]).
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_attachment_json(
         &self,
         conv_id: &str,
         att: OutgoingAttachment,
         caption: Option<&str>,
+        reply_to: Option<&str>,
+        mentions: &[MentionIn],
         retry_of: Option<&str>,
         progress: impl Fn(u64, u64),
         started: &mut dyn FnMut(&str),
@@ -3077,6 +3337,22 @@ where
         let key = crate::send::attachment::normalized_conv(conv_id)?;
         let slot = UploadSlot::take(&self.inner.upload_slots, key)
             .ok_or_else(|| perr(ERR_UPLOAD_IN_PROGRESS))?;
+        // A retry resends what is stored; a new message resolves its reply
+        // and mentions first (a bad one uploads, stores and sends nothing).
+        let compose = match retry_of {
+            Some(_) => crate::send::compose::Compose::default(),
+            None => {
+                let session = self.session()?;
+                self.compose_in(
+                    &session,
+                    conv_id,
+                    caption.unwrap_or_default(),
+                    reply_to,
+                    mentions,
+                )
+                .await?
+            }
+        };
         let total = u32::try_from(att.bytes.len())
             .map(crate::attachment::encrypted_len)
             .unwrap_or(u64::MAX);
@@ -3088,6 +3364,7 @@ where
                 conv_id,
                 att,
                 caption,
+                &compose,
                 retry_of,
                 |sent| progress(sent, total),
                 move || cancelled.get(),
@@ -6203,6 +6480,8 @@ where
         self.teardown();
     }
 }
+
+mod members;
 
 #[cfg(test)]
 mod tests;

@@ -453,7 +453,7 @@ fn commit_failure_prevents_send() {
     // The vault cannot commit: the ratchet step is not durable, so nothing
     // may leave the device.
     v.st.knobs.fail.store(true, Ordering::SeqCst);
-    let r = run(&mut v.pool, &v.st, c1.send_text(&bob, "lost?"));
+    let r = run(&mut v.pool, &v.st, c1.send_text(&bob, "lost?", None, &[]));
     assert!(r.is_err(), "send must fail when the commit fails: {r:?}");
     assert_eq!(sends(&w), 0, "no ciphertext reached Signal");
     let s = seen1.clone();
@@ -468,9 +468,15 @@ fn commit_failure_prevents_send() {
     let (c2, _s2) = v.pair();
     let (_p2, _e2, _d2) = connect_vault(&mut v, &c2);
     run(&mut v.pool, &v.st, connected(w.clone(), 2));
-    let out: Value =
-        serde_json::from_str(&run(&mut v.pool, &v.st, c2.send_text(&bob, "second try")).unwrap())
-            .unwrap();
+    let out: Value = serde_json::from_str(
+        &run(
+            &mut v.pool,
+            &v.st,
+            c2.send_text(&bob, "second try", None, &[]),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     assert!(out["persistError"].is_null(), "{out}");
     assert_eq!(sends(&w), 1);
 }

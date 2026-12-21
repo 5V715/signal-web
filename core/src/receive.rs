@@ -1607,7 +1607,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// `message.conv_id` with `message` (a resend of an attachment message
     /// that reuses its id and timestamp): its media index entries are
     /// written again with it. A disappearing timer that already started
-    /// on the stored message is kept (its sweep entry stays valid).
+    /// on the stored message is kept (its sweep entry stays valid), and so
+    /// are its quote and ranges (settled and indexed when it was stored).
     /// Buffered; commit to make it durable. A missing message, or one that
     /// is not an outgoing `Failed` one of ours with that timestamp, is an
     /// error (nothing written). The stored message and its
@@ -1633,6 +1634,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             message.expires_in_ms = old.expires_in_ms;
             message.expires_at = old.expires_at;
         }
+        // The stored quote and ranges stay: they are settled and indexed
+        // (a quote wiped meanwhile must not come back).
+        message.quote = old.quote.clone();
+        message.ranges = old.ranges.clone();
         drop(old);
         expiry::track(&self.store, &message).await?;
         media::put_for_message(&self.store, &message).await?;
@@ -2927,7 +2932,7 @@ mod edit;
 mod quote;
 mod reaction;
 #[cfg(test)]
-pub(crate) use delete::{DeletedMedia, tombstone_targets};
+pub(crate) use delete::{DeletedMedia, tombstone_targets, wipe_to_tombstone};
 pub(crate) use delete::{Located, locate_target};
 pub(crate) use edit::{
     MAX_EDIT_INDEX, NS_EDITIDX, drop_edit_index, edit_index_keys, put_edit_index,
@@ -2936,7 +2941,7 @@ pub(crate) use quote::MAX_QUOTE_REPLIES;
 pub(crate) use quote::{
     NS_QUOTEDBY, NS_QUOTEIDX, QuotedBy, Settle, clear_quotes_of, drop_quote_index, import_quote,
     import_ranges, index_key_of, put_quote_index, quote_key, quoted_by_key_of, quoted_by_keys,
-    read_index as read_quote_index, read_quoted_by, settle_imported_quote, wipe_quote,
+    read_index as read_quote_index, read_quoted_by, reply_quote, settle_imported_quote, wipe_quote,
     write_quoted_by,
 };
 pub(crate) use reaction::{import_reactions, wipe_reactions};

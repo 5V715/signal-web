@@ -409,6 +409,52 @@ pub(crate) enum Original {
     Found(Box<Message>),
 }
 
+/// `AttachmentPointer.Flags.GIF`.
+const FLAG_GIF: u32 = 8;
+
+/// The content type a quote shows for the original's attachment `o`:
+/// `image/gif` for a GIF (a playable video with the GIF flag, Desktop's
+/// `isGIF`, `getQuoteAttachment` L110-125), else its own (octet-stream if
+/// invalid).
+fn quoted_content_type(o: &crate::model::AttachmentRef) -> String {
+    let playable = ["video/mp4", "video/ogg", "video/webm"];
+    if o.flags & FLAG_GIF != 0 && playable.contains(&o.content_type.as_str()) {
+        "image/gif".to_owned()
+    } else {
+        content_type_or_octet(Some(&o.content_type))
+    }
+}
+
+/// The quote of a reply we send to `orig` (Desktop's `makeQuote`,
+/// signal-facts 6.2): the newest version's timestamp, the original's
+/// author, and its content copied as a received quote is
+/// ([`copy_from`]: current body and ranges, bounded; first attachment's
+/// type and name). `None` when the author is not an ACI. The caller
+/// checks that `orig` may be replied to.
+pub(crate) fn reply_quote(orig: &Message) -> Option<Quote> {
+    let author = parse_aci(None, Some(&orig.sender))?;
+    let mut q = Quote {
+        target_ts: orig.edited_at.unwrap_or(orig.ts),
+        author,
+        text: String::new(),
+        ranges: vec![],
+        attachments: orig
+            .attachments
+            .first()
+            .map(|_| QuotedAttachment {
+                content_type: String::new(),
+                file_name: None,
+            })
+            .into_iter()
+            .collect(),
+        kind: QuoteKind::Normal,
+        group_id: None,
+        referenced_not_found: false,
+    };
+    copy_from(&mut q, orig);
+    quote_in_bounds(&q).then_some(q)
+}
+
 /// Copy the original's content into `q` (module docs), and clear the flag.
 pub(crate) fn copy_from(q: &mut Quote, orig: &Message) {
     // The version the quote names: an older one has no ranges (DIFFERS from
@@ -432,7 +478,7 @@ pub(crate) fn copy_from(q: &mut Quote, orig: &Message) {
     if let (Some(a), Some(o)) = (q.attachments.first_mut(), orig.attachments.first()) {
         // The sender's strings are overwritten: wiped first.
         a.content_type.zeroize();
-        a.content_type = content_type_or_octet(Some(&o.content_type));
+        a.content_type = quoted_content_type(o);
         if let Some(n) = a.file_name.as_mut() {
             n.zeroize();
         }

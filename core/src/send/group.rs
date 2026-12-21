@@ -482,27 +482,36 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if text.len() > MAX_BODY_BYTES {
             return Err(perr("message body too long"));
         }
-        self.send_group_message(conv_id, text, vec![], now_ms, None)
-            .await
-            .map_err(|f| f.error)
+        self.send_group_message(
+            conv_id,
+            text,
+            vec![],
+            &super::compose::Compose::default(),
+            now_ms,
+            None,
+        )
+        .await
+        .map_err(|f| f.error)
     }
 
     /// [`Self::send_group_text`] of `body` (may be empty) with
-    /// `attachments` (pointers to uploaded blobs, sent as stored). `retry`:
-    /// the stored `Failed` message this send replaces, with its id and
-    /// timestamp (an attachment message whose upload failed).
+    /// `attachments` (pointers to uploaded blobs, sent as stored) and
+    /// `compose` (quote and ranges). `retry`: the stored `Failed` message
+    /// this send replaces, with its id and timestamp (an attachment message
+    /// whose upload failed).
     pub(crate) async fn send_group_message(
         &self,
         conv_id: &str,
         body: &str,
         attachments: Vec<AttachmentRef>,
+        compose: &super::compose::Compose,
         now_ms: u64,
         retry: Option<&Message>,
     ) -> Result<GroupSendOutcome, SendFailure> {
         let lock = self.group_lock(conv_id);
         let result = {
             let _one = lock.lock().await;
-            self.send_group_serialized(conv_id, body, attachments, now_ms, retry)
+            self.send_group_serialized(conv_id, body, attachments, compose, now_ms, retry)
                 .await
         };
         self.release_group_lock(conv_id, lock);
@@ -650,7 +659,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
 
     /// The group `DataMessage` (body unless empty, the attachment pointers
     /// that have a CDN locator, sent timestamp, the group's timer, our
-    /// profile key, `groupV2 { masterKey, revision }`).
+    /// profile key, `groupV2 { masterKey, revision }`, the quote and
+    /// ranges of `compose`).
+    #[allow(clippy::too_many_arguments)]
     fn group_data(
         &self,
         body: &str,
@@ -659,8 +670,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         group: &GroupInfo,
         revision: u32,
         attachments: &[AttachmentRef],
+        compose: &super::compose::Compose,
     ) -> WipedContent {
-        WipedContent::data(sp::DataMessage {
+        let mut dm = sp::DataMessage {
             body: Some(body.to_owned()).filter(|b| !b.is_empty()),
             attachments: super::attachment::pointers(attachments),
             profile_key: Some(self.profile_key.to_vec()),
@@ -672,7 +684,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 group_change: None,
             }),
             ..Default::default()
-        })
+        };
+        compose.apply(&mut dm);
+        WipedContent::data(dm)
     }
 
     /// [`Self::send_group_text`] under the group's send lock.
@@ -681,6 +695,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         conv_id: &str,
         text: &str,
         attachments: Vec<AttachmentRef>,
+        compose: &super::compose::Compose,
         now_ms: u64,
         retry: Option<&Message>,
     ) -> Result<GroupSendOutcome, SendFailure> {
@@ -712,7 +727,15 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 (ts, skdm_ts)
             }
         };
-        let data = self.group_data(text, ts, timer, &group, state.revision, &attachments);
+        let data = self.group_data(
+            text,
+            ts,
+            timer,
+            &group,
+            state.revision,
+            &attachments,
+            compose,
+        );
         let mut message = Message {
             id: format!("{}.{ts}", self.our_name()),
             conv_id: conv_id.to_owned(),
@@ -730,8 +753,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
-            quote: None,
-            ranges: vec![],
+            quote: compose.quote.clone(),
+            ranges: compose.ranges.clone(),
             reactions: vec![],
             deleted: false,
         };
@@ -875,6 +898,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // The distribution messages get a fresh timestamp.
         let skdm_ts = now_ms.max(self.last_ts.get() + 1);
         self.last_ts.set(skdm_ts);
+        // Sent as stored: a quote wiped meanwhile goes without its content.
         let data = self.group_data(
             &stored.body,
             ts,
@@ -882,6 +906,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             &group,
             state.revision,
             &stored.attachments,
+            &super::compose::Compose::of(&stored),
         );
 
         let target = GroupTarget {

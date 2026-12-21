@@ -178,7 +178,7 @@ pub(super) async fn send_started(
         started: &started,
     };
     let r = sender
-        .send_attachment(conv, a, caption, retry, &ctx)
+        .send_attachment(conv, a, caption, &Default::default(), retry, &ctx)
         .await
         .map_err(|f| f.error);
     (r, ids.into_inner())
@@ -399,7 +399,7 @@ fn cancel_mid_upload_stores_failed_no_kept() {
         };
         let e = us
             .sender
-            .send_attachment(&bob, &a, Some("never"), None, &ctx)
+            .send_attachment(&bob, &a, Some("never"), &Default::default(), None, &ctx)
             .await
             .unwrap_err()
             .error;
@@ -866,7 +866,7 @@ fn identity_change_after_upload_stores_failed_for_retry() {
         };
         let f = us
             .sender
-            .send_attachment(&bob, &a, Some("hi"), None, &ctx)
+            .send_attachment(&bob, &a, Some("hi"), &Default::default(), None, &ctx)
             .await
             .unwrap_err();
         assert!(

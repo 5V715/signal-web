@@ -2308,9 +2308,13 @@ what Desktop **sends** and when.
     built exactly as a received one is copied, the stored outgoing reply equals what our phone's
     sync transcript of the same reply would store.
   - **No thumbnail is sent** (DIFFERS: signal-web uploads no thumbnails; received quote thumbnails
-    are never stored either). **GIF**: the stored content type is used as is (signal-web keeps no
-    attachment flags; a GIF-flagged video stays `video/mp4`): DIFFERS, cosmetic. No preview or
-    sticker summaries (not modelled).
+    are never stored either). **GIF, CONFIRMED rule:** a playable video (`video/mp4`, `ogg`,
+    `webm`) with the GIF flag (`AttachmentPointer.flags` 8, kept in `AttachmentRef.flags`) is
+    quoted as `image/gif`, as `getQuoteAttachment` does. The rule lives in the shared
+    `copy_from`, so a **received** reply whose original is such a GIF now also shows "GIF" (before:
+    the original's `video/mp4`, "Video"); Desktop's receiver keeps the sender's `image/gif` when the
+    quote has a thumbnail (`messages/copyQuote.preload.ts` L178-200), so this is closer to it. No
+    preview or sticker summaries (not modelled).
   - The stored reply goes through `store_message`, so its quote is settled and indexed as a
     received one (`quotedby` for a copied quote): an original deleted for everyone later wipes the
     reply's quote (4.5). A retry sends the quote **as stored**; a quote wiped meanwhile
@@ -2348,7 +2352,8 @@ what Desktop **sends** and when.
     but us** as `{handle, name}`: `name` = `names::member_name` ("Unknown member" without a name);
     `handle` = 16 random bytes (the core's RNG) as 32 lowercase hex characters, minted per session,
     kept in memory (handle -> conversation and ACI) and **cleared on lock**; the same member of the
-    same group keeps its handle within a session. Handles are never derived from ACIs. A direct
+    same group keeps its handle within a session. Sorted by name, case-insensitive (Desktop's
+    `sortedGroupMembers` order is not in the checked files: INFERRED). Handles are never derived from ACIs. A direct
     chat has no member list (refused). The map is bounded (`MAX_MEMBER_HANDLES` = 4096; when a
     listing would exceed it, the old handles are dropped first and become stale).
   - A send names mentions as `{start, length, member}` (UTF-16 offsets into the text as sent).
@@ -2546,7 +2551,7 @@ UI string.
 | Local apply | before the send, through the receive code | CONFIRMED |
 | Quote id | newest version (`edited_at ?? ts`) | CONFIRMED |
 | Quote text / ranges | current body / its ranges (signal-web: bounded as on receive) | CONFIRMED / bounds DIFFERS |
-| Quote attachment | first only, type and name; no thumbnail in signal-web | CONFIRMED / DIFFERS |
+| Quote attachment | first only, type and name (GIF-flagged playable video: `image/gif`); no thumbnail in signal-web | CONFIRMED / DIFFERS (thumbnail) |
 | Reply target | same conversation, stored, not deleted, not our `Failed`; else fixed error, nothing sent | CONFIRMED (`canReply`) / signal-web rule |
 | Private replies | Desktop: behind a flag; signal-web: none | DIFFERS |
 | Retry of a reply | stored quote; a wiped (`Removed`) quote goes without text | CONFIRMED / owner's rule |

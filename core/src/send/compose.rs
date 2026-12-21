@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What a send carries besides its body and attachments: the quote of a
+//! reply and the body's ranges (mentions), as Desktop sends them
+//! (`docs/protocol/signal-facts.md` 6.2, 6.3).
+//!
+//! [`Compose`] holds them in the record's own shapes ([`Quote`],
+//! [`BodyRange`]), so the stored outgoing message gets exactly what a
+//! received one would; [`Compose::apply`] puts them on the `DataMessage`:
+//! `Quote { id, authorAciBinary (16 bytes), text (absent when empty), the
+//! attachment summary (content type and file name, never a thumbnail),
+//! bodyRanges, type NORMAL }` and `bodyRanges` (mentions as
+//! `mentionAciBinary`, styles as `style`), with `requiredProtocolVersion`
+//! `MENTIONS` (6) when the body or the quote has ranges
+//! (`SendMessage.preload.ts` L530-559, L578-583, L3085-3106). A quote whose
+//! content was wiped ([`QuoteKind::Removed`]) goes with its author and id
+//! only. Building the quote of a reply is the client's (it reads the
+//! stored original); this module only maps.
+
+use crate::model::{BodyRange, Message, Quote, QuoteKind, Style};
+use crate::provision::proto as sp;
+use libsignal_core::Aci;
+
+/// `DataMessage.ProtocolVersion.MENTIONS` (`SignalService.proto` L384).
+const PROTOCOL_MENTIONS: u32 = 6;
+
+/// The quote and body ranges of an outgoing message (both empty for a
+/// plain send).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Compose {
+    pub(crate) quote: Option<Quote>,
+    pub(crate) ranges: Vec<BodyRange>,
+}
+
+impl Compose {
+    /// What the stored message `m` carries (a resend sends it as stored).
+    pub(crate) fn of(m: &Message) -> Self {
+        Self {
+            quote: m.quote.clone(),
+            ranges: m.ranges.clone(),
+        }
+    }
+
+    /// Put the quote and ranges on `dm` (module docs).
+    pub(crate) fn apply(&self, dm: &mut sp::DataMessage) {
+        dm.body_ranges = wire_ranges(&self.ranges);
+        dm.quote = self.quote.as_ref().map(wire_quote);
+        let quote_ranges = dm.quote.as_ref().is_some_and(|q| !q.body_ranges.is_empty());
+        if !dm.body_ranges.is_empty() || quote_ranges {
+            dm.required_protocol_version = Some(PROTOCOL_MENTIONS);
+        }
+    }
+}
+
+/// The 16 raw UUID bytes of an ACI service id string; `None` if it is not
+/// one (never sent then).
+fn aci_bytes(s: &str) -> Option<Vec<u8>> {
+    Aci::parse_from_service_id_string(s).map(|a| uuid::Uuid::from(a).as_bytes().to_vec())
+}
+
+/// `toBodyRange`: mentions as `mentionAciBinary`, styles as `style`. A
+/// mention whose ACI does not parse is left out.
+pub(crate) fn wire_ranges(ranges: &[BodyRange]) -> Vec<sp::BodyRange> {
+    use sp::body_range::{AssociatedValue as V, Style as S};
+    ranges
+        .iter()
+        .filter_map(|r| {
+            let (start, length, value) = match r {
+                BodyRange::Mention { start, length, aci } => {
+                    (*start, *length, V::MentionAciBinary(aci_bytes(aci)?))
+                }
+                BodyRange::Style {
+                    start,
+                    length,
+                    style,
+                } => {
+                    let s = match style {
+                        Style::Bold => S::Bold,
+                        Style::Italic => S::Italic,
+                        Style::Spoiler => S::Spoiler,
+                        Style::Strikethrough => S::Strikethrough,
+                        Style::Monospace => S::Monospace,
+                    };
+                    (*start, *length, V::Style(s as i32))
+                }
+            };
+            Some(sp::BodyRange {
+                start: Some(start),
+                length: Some(length),
+                associated_value: Some(value),
+            })
+        })
+        .collect()
+}
+
+/// The wire `Quote` of a stored one (module docs).
+pub(crate) fn wire_quote(q: &Quote) -> sp::data_message::Quote {
+    let removed = q.kind == QuoteKind::Removed;
+    sp::data_message::Quote {
+        id: Some(q.target_ts),
+        author_aci_binary: aci_bytes(&q.author),
+        text: Some(q.text.clone()).filter(|t| !t.is_empty() && !removed),
+        attachments: if removed {
+            vec![]
+        } else {
+            q.attachments
+                .iter()
+                .map(|a| sp::data_message::quote::QuotedAttachment {
+                    content_type: Some(a.content_type.clone()),
+                    file_name: a.file_name.clone(),
+                    thumbnail: None,
+                })
+                .collect()
+        },
+        body_ranges: if removed {
+            vec![]
+        } else {
+            wire_ranges(&q.ranges)
+        },
+        r#type: Some(match q.kind {
+            QuoteKind::GiftBadge => sp::data_message::quote::Type::GiftBadge,
+            _ => sp::data_message::quote::Type::Normal,
+        } as i32),
+        ..Default::default()
+    }
+}

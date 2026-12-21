@@ -572,29 +572,50 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         text: &str,
         now_ms: u64,
     ) -> Result<SendOutcome, CoreError> {
+        self.send_text_composed(conv_id, text, &compose::Compose::default(), now_ms)
+            .await
+    }
+
+    /// [`Self::send_text`] with a reply's quote and the body's ranges
+    /// ([`compose::Compose`]): on the `DataMessage` (so in the sync
+    /// transcript too) and on the stored message, which is stored as a
+    /// received one (its quote settled against the original).
+    pub(crate) async fn send_text_composed(
+        &self,
+        conv_id: &str,
+        text: &str,
+        compose: &compose::Compose,
+        now_ms: u64,
+    ) -> Result<SendOutcome, CoreError> {
         if text.is_empty() {
             return Err(perr("empty message"));
         }
         if conv_id.starts_with("g:") {
+            if text.len() > MAX_BODY_BYTES {
+                return Err(perr("message body too long"));
+            }
             return self
-                .send_group_text(conv_id, text, now_ms)
+                .send_group_message(conv_id, text, vec![], compose, now_ms, None)
                 .await
-                .map(SendOutcome::from);
+                .map(SendOutcome::from)
+                .map_err(|f| f.error);
         }
-        self.send_direct(conv_id, text, vec![], now_ms, None)
+        self.send_direct(conv_id, text, vec![], compose, now_ms, None)
             .await
             .map_err(|f| f.error)
     }
 
     /// [`Self::send_text`] to a direct conversation, of `body` (may be
     /// empty) with `attachments` (pointers to uploaded blobs, sent as
-    /// stored). `retry`: the stored `Failed` message this send replaces,
-    /// with its id and timestamp (an attachment message sent again).
+    /// stored) and `compose` (quote and ranges). `retry`: the stored
+    /// `Failed` message this send replaces, with its id and timestamp (an
+    /// attachment message sent again).
     pub(crate) async fn send_direct(
         &self,
         conv_id: &str,
         body: &str,
         attachments: Vec<AttachmentRef>,
+        compose: &compose::Compose,
         now_ms: u64,
         retry: Option<&Message>,
     ) -> Result<SendOutcome, SendFailure> {
@@ -609,7 +630,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // takes ours as unversioned and may roll a newer one back. The
         // sync transcript carries the same `data`.
         let (timer, version) = self.receiver.expire_timer(&dest_str).await?;
-        let data = sp::DataMessage {
+        let mut data = sp::DataMessage {
             body: Some(body.to_owned()).filter(|b| !b.is_empty()),
             attachments: attachment::pointers(&attachments),
             profile_key: Some(self.profile_key.to_vec()),
@@ -617,6 +638,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             expire_timer_version: Some(version).filter(|v| *v > 0),
             ..Default::default()
         };
+        compose.apply(&mut data);
         let mut message = Message {
             id: String::new(),
             conv_id: dest_str.clone(),
@@ -634,8 +656,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
-            quote: None,
-            ranges: vec![],
+            quote: compose.quote.clone(),
+            ranges: compose.ranges.clone(),
             reactions: vec![],
             deleted: false,
         };
@@ -659,7 +681,6 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // Outgoing: received when sent.
         message.received_ts = ts;
         message.id = format!("{}.{ts}", self.our_name());
-        let mut data = data;
         data.timestamp = Some(ts);
         // Key material (our profile key, attachment keys) is wiped on drop.
         let content = group::WipedContent::data(data);
@@ -1404,6 +1425,7 @@ fn is_identity_changed(e: &CoreError) -> bool {
 }
 
 pub(crate) mod attachment;
+pub(crate) mod compose;
 pub(crate) mod group;
 pub use attachment::OutgoingAttachment;
 pub use group::GroupSendOutcome;

@@ -72,6 +72,7 @@
 //! C3 on the stored state, `retry in progress`, `nothing to retry`, a
 //! failed commit of the pending record).
 
+use super::compose::Compose;
 use super::{MAX_BODY_BYTES, Requester, SendFailure, SendOutcome, Sender, perr};
 use crate::CoreError;
 use crate::attachment::{MAX_UPLOAD_CIPHERTEXT_BYTES, encrypt_attachment, fits_upload};
@@ -404,6 +405,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         conv_id: &str,
         att: &OutgoingAttachment,
         caption: Option<&str>,
+        compose: &Compose,
         retry_of: Option<&str>,
         up: &UploadCtx<'_>,
     ) -> Result<AttachmentSend, SendFailure> {
@@ -417,7 +419,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             ),
             None => None,
         };
-        self.send_attachment_unguarded(&conv, att, caption, retry_of, up)
+        self.send_attachment_unguarded(&conv, att, caption, compose, retry_of, up)
             .await
     }
 
@@ -426,6 +428,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         conv_id: &str,
         att: &OutgoingAttachment,
         caption: Option<&str>,
+        compose: &Compose,
         retry_of: Option<&str>,
         up: &UploadCtx<'_>,
     ) -> Result<AttachmentSend, SendFailure> {
@@ -491,9 +494,23 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // C1: the message is "Not sent" in the vault before a byte goes
         // out, so that a lock, reload or crash during the upload leaves it
         // that way (the bytes are gone then). The send replaces it.
+        // A retry sends the stored quote and ranges again.
+        let compose = match &retry {
+            Some(r) => Compose::of(r),
+            None => compose.clone(),
+        };
         let (pending, pending_events) = self
-            .store_failed(&conv, caption, &meta, retry.as_ref(), (up.now_ms)())
+            .store_failed(
+                &conv,
+                caption,
+                &meta,
+                &compose,
+                retry.as_ref(),
+                (up.now_ms)(),
+            )
             .await?;
+        // Sent as stored (the quote settled against its original).
+        let compose = Compose::of(&pending);
         if let Err(e) = self.receiver.commit().await {
             // Not durable: nothing is uploaded (the caller commits again).
             return Err(SendFailure::recorded(e, Ok(pending_events)));
@@ -533,12 +550,26 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // Sent as a resend of the pending record: same id and timestamp,
         // replacing it.
         let sent = if is_group {
-            self.send_group_message(&conv, caption, vec![stored], now_ms, Some(&pending))
-                .await
-                .map(Into::into)
+            self.send_group_message(
+                &conv,
+                caption,
+                vec![stored],
+                &compose,
+                now_ms,
+                Some(&pending),
+            )
+            .await
+            .map(Into::into)
         } else {
-            self.send_direct(&conv, caption, vec![stored], now_ms, Some(&pending))
-                .await
+            self.send_direct(
+                &conv,
+                caption,
+                vec![stored],
+                &compose,
+                now_ms,
+                Some(&pending),
+            )
+            .await
         };
         match sent {
             Ok(mut outcome) => {
@@ -622,14 +653,16 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     }
 
     /// Store the attachment message to `conv` as `Failed` with the
-    /// placeholder (nothing sent yet): new, or replacing `retry` (same id
-    /// and timestamp). Takes the ACI lock. The stored message and its
-    /// events; the caller commits.
+    /// placeholder and `compose`'s quote and ranges (nothing sent yet):
+    /// new, or replacing `retry` (same id and timestamp). Takes the ACI
+    /// lock. The message as stored (its quote settled) and its events; the
+    /// caller commits.
     async fn store_failed(
         &self,
         conv: &str,
         caption: &str,
         meta: &Meta,
+        compose: &Compose,
         retry: Option<&Message>,
         now_ms: u64,
     ) -> Result<(Message, Vec<Event>), CoreError> {
@@ -668,8 +701,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
-            quote: None,
-            ranges: vec![],
+            quote: compose.quote.clone(),
+            ranges: compose.ranges.clone(),
             reactions: vec![],
             deleted: false,
         };
@@ -686,7 +719,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             } else {
                 self.receiver.persist_outgoing(message.clone()).await?
             };
-            Ok((message, events))
+            // The record as stored (its quote settled), from the batch.
+            let stored = crate::receive::get_message(self.receiver.store(), conv, &message.id)
+                .await?
+                .unwrap_or(message);
+            Ok((stored, events))
         }
     }
 }
