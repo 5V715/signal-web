@@ -1210,6 +1210,8 @@ fn sample_message(conv: &str, author: &str, ts: u64) -> crate::model::Message {
         reactions: vec![],
         deleted: false,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     }
 }
 

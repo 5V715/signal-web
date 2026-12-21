@@ -814,6 +814,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             reactions: vec![],
             deleted: false,
             delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
 
         let target = GroupTarget {
@@ -839,6 +841,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 // Stored with everybody not known to have it: a retry can
                 // reach them.
                 message.status = MessageStatus::Failed;
+                message.delivered_some =
+                    Some(recipients.iter().any(|m| !not_delivered.contains(m)));
                 message.not_delivered = not_delivered;
                 let stored = self.persist_group_send(message, retry.is_some()).await;
                 return Err(SendFailure::recorded(e, stored.map(|(_, ev)| ev)));
@@ -852,6 +856,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if !recipients.is_empty() && delivered.is_empty() {
             message.status = MessageStatus::Failed;
         }
+        message.delivered_some = Some(recipients.is_empty() || !delivered.is_empty());
         message.not_delivered = not_delivered.clone();
         // The transcript to our devices once anybody has it (or the group
         // is only us). Its failure leaves the message as it is.

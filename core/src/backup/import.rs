@@ -978,6 +978,8 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             ranges,
             reactions,
             delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);
@@ -1854,12 +1856,23 @@ fn revisions_of(items: Vec<proto::ChatItem>) -> Vec<Revision> {
         .rev()
         .filter(|r| r.date_sent != 0)
         .filter_map(|r| match r.item {
-            Some(proto::chat_item::Item::StandardMessage(sm)) => {
+            Some(proto::chat_item::Item::StandardMessage(mut sm)) => {
+                // Its own ranges, bounded as live receive bounds them (none
+                // without text, as the top level).
+                let ranges_in = sm
+                    .text
+                    .as_mut()
+                    .map(|t| std::mem::take(&mut t.body_ranges))
+                    .unwrap_or_default();
                 payload(sm).map(|(body, attachments)| Revision {
                     ts: r.date_sent,
+                    ranges: if body.is_empty() {
+                        vec![]
+                    } else {
+                        import_ranges(&ranges_in)
+                    },
                     body,
                     attachments,
-                    ranges: vec![],
                 })
             }
             _ => None,

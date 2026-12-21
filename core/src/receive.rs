@@ -1204,6 +1204,10 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// ratchet advance and the `unprocessed` plaintext record of one envelope.
     commit_gate: Mutex<()>,
     wiped: Cell<bool>,
+    /// A write of this session failed halfway ([`Self::end_uncommitted`]):
+    /// every later commit is refused, so its buffered writes never become
+    /// durable; the client ends the session.
+    uncommitted: Cell<bool>,
     /// Server time of the last `dedupe` prune.
     last_prune_ms: Cell<Option<u64>>,
     /// An attachment was queued for auto-keep since the last
@@ -1286,6 +1290,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             persist_lock: Mutex::new(()),
             commit_gate: Mutex::new(()),
             wiped: Cell::new(false),
+            uncommitted: Cell::new(false),
             last_prune_ms: Cell::new(None),
             keep_enqueued: Cell::new(false),
             revisions_seen: RefCell::new(vec![]),
@@ -1396,13 +1401,30 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// Callers may hold the identity locks, never the persist lock.
     pub(crate) async fn commit(&self) -> Result<(), CoreError> {
         let _gate = self.commit_gate.lock().await;
+        self.refuse_if_uncommitted()?;
         self.store.flush().await
+    }
+
+    /// A buffered change failed halfway and cannot be taken back: refuse
+    /// every later commit of this session (its buffered writes are dropped
+    /// with the session, as after a failed vault commit). The caller ends
+    /// the session.
+    pub(crate) fn end_uncommitted(&self) {
+        self.uncommitted.set(true);
+    }
+
+    fn refuse_if_uncommitted(&self) -> Result<(), CoreError> {
+        if self.uncommitted.get() {
+            return Err(CoreError::Storage("locked".into()));
+        }
+        Ok(())
     }
 
     /// [`Self::commit`] for a caller that already holds the commit gate
     /// (`_gate`: its guard; the history importer's batch, whose writes and
     /// commit form one unit). Never under the persist lock.
     pub(crate) async fn commit_held(&self, _gate: &MutexGuard<'_, ()>) -> Result<(), CoreError> {
+        self.refuse_if_uncommitted()?;
         self.store.flush().await
     }
 
@@ -1411,6 +1433,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// made durable from the vault client's cache).
     pub(crate) async fn commit_then(&self, after: impl FnOnce()) -> Result<(), CoreError> {
         let _gate = self.commit_gate.lock().await;
+        self.refuse_if_uncommitted()?;
         self.store.flush().await?;
         after();
         Ok(())
@@ -1582,37 +1605,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
         self.on_sent(&d, ts, sent).await
     }
 
-    /// A queued action of ours gave up (signal-facts 6.4, 6.5): our
-    /// outgoing message `id` of `conv_id` (an edited message, or the
-    /// tombstone of a delete for everyone) gets `status`. Takes the persist
-    /// lock; buffered. Its `MessageUpdated` event; none when there is no
-    /// such message of ours (or the status is already that).
-    pub(crate) async fn set_own_status(
-        &self,
-        conv_id: &str,
-        id: &str,
-        status: MessageStatus,
-    ) -> Result<Vec<Event>, CoreError> {
-        let _p = self.persist_lock.lock().await;
-        if self.wiped.get() {
-            return Err(wiped_err());
-        }
-        let me = self.our_aci_str();
-        let Some(mut msg) = absent_if_undecodable(get_message(&self.store, conv_id, id).await)?
-            .filter(|m| m.outgoing && m.sender == me)
-        else {
-            return Ok(vec![]);
-        };
-        if msg.status == status {
-            return Ok(vec![]);
-        }
-        msg.status = status;
-        put_message(&self.store, &msg).await?;
-        Ok(vec![Event::MessageUpdated {
-            message: message_view(&self.store, Some(&me), &msg).await?,
-        }])
-    }
-
     /// Our delete for everyone of our tombstone `id` of `conv_id` gave up
     /// (`failed`: the timestamp it named) or goes again (`None`): its
     /// `delete_failed`, apart from the send state. Takes the persist lock;
@@ -1638,6 +1630,37 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Ok(vec![]);
         }
         msg.delete_failed = failed;
+        put_message(&self.store, &msg).await?;
+        Ok(vec![Event::MessageUpdated {
+            message: message_view(&self.store, Some(&me), &msg).await?,
+        }])
+    }
+
+    /// Our edit of message `id` of `conv_id` with sent timestamp `failed`
+    /// gave up (`Some`) or goes again / was superseded (`None`): its
+    /// `edit_failed`, apart from the send state. Takes the persist lock;
+    /// buffered. Its `MessageUpdated` event; none when it is no live,
+    /// edited message of ours or nothing changed.
+    pub(crate) async fn set_own_edit_failed(
+        &self,
+        conv_id: &str,
+        id: &str,
+        failed: Option<u64>,
+    ) -> Result<Vec<Event>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let me = self.our_aci_str();
+        let Some(mut msg) = absent_if_undecodable(get_message(&self.store, conv_id, id).await)?
+            .filter(|m| m.outgoing && m.sender == me && !m.deleted && m.edited_at.is_some())
+        else {
+            return Ok(vec![]);
+        };
+        if msg.edit_failed == failed {
+            return Ok(vec![]);
+        }
+        msg.edit_failed = failed;
         put_message(&self.store, &msg).await?;
         Ok(vec![Event::MessageUpdated {
             message: message_view(&self.store, Some(&me), &msg).await?,
@@ -1745,8 +1768,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
             .filter(|m| m.outgoing)
             .ok_or_else(|| CoreError::Storage("message not found".into()))?;
         msg.not_delivered = not_delivered;
-        if delivered_some && msg.status == MessageStatus::Failed {
-            msg.status = MessageStatus::Sent;
+        if delivered_some {
+            msg.delivered_some = Some(true);
+            if msg.status == MessageStatus::Failed {
+                msg.status = MessageStatus::Sent;
+            }
         }
         // The retry went with the quote wiped: stored as it went out, the
         // copy out of its index.
@@ -2380,6 +2406,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             reactions: vec![],
             deleted: false,
             delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
         let mut events = self
@@ -2561,6 +2589,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             reactions: vec![],
             deleted: false,
             delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         let version = dm.expire_timer_version.unwrap_or(0);
         let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);

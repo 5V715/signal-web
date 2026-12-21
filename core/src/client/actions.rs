@@ -36,13 +36,16 @@
 //! the connection starts (whatever the backoff says), after each wake-up
 //! and when the earliest entry is due. A failed send counts an attempt and
 //! waits [`backoff_ms`] (Desktop's). A partial group send keeps only the
-//! members still owed. No lock is held while a send runs; queue changes
-//! are made under the commit gate and the persist lock and committed at
-//! once.
+//! members still owed. A send takes the ACI lock for its delivery
+//! (encrypt, PUT, transcript), by the send paths' existing convention, and
+//! no other lock; the certificate fetch and the group refresh run outside
+//! it. Queue changes are made under the commit gate and the persist lock
+//! and committed at once.
 //!
 //! An entry gives up when it is a day old ([`MAX_ACTION_AGE_MS`], local
 //! clock) or the send is refused for good (C3, unknown group): an edit
-//! leaves the message `Failed` ("Not sent"), a delete marks the tombstone
+//! marks [`Message::edit_failed`] ("Not sent"; the send state stays the
+//! original's), a delete marks the tombstone
 //! with [`Message::delete_failed`] (Desktop's `deletedForEveryoneFailed`,
 //! apart from the send state, so receipts never clear it), a reaction that
 //! reached nobody, or any removal, falls back to our reaction before it
@@ -312,6 +315,12 @@ where
         self.act(msg_id, Request::Delete).await
     }
 
+    /// The queued actions, or `None` once the session is gone (tests).
+    #[cfg(test)]
+    pub(crate) fn queued_actions_or_locked(&self) -> Option<()> {
+        self.session().ok().map(|_| ())
+    }
+
     /// The queued actions (tests).
     #[cfg(test)]
     pub(crate) async fn queued_actions(&self) -> ActionQueue {
@@ -327,7 +336,7 @@ where
             return Err(perr(ERR_BAD_TARGET));
         }
         let (conv, ts, events) = {
-            let _aci = session.receiver.aci_lock().lock().await;
+            let aci_guard = session.receiver.aci_lock().lock().await;
             let gate = session.receiver.commit_gate().lock().await;
             if session.receiver.is_wiped() {
                 return Err(crate::receive::wiped_err());
@@ -384,20 +393,53 @@ where
                 .receiver
                 .apply_own_sent(sent, server_now.unwrap_or(now))
                 .await;
-            let events = match applied {
-                Ok(ev) if !ev.is_empty() => ev,
-                other => {
-                    // Not applied (the receive rules dropped it: a voice
-                    // or view-once message, a full reaction list) or the
-                    // write failed: nothing is queued.
-                    let _ = change_actions(&session, |q| q.remove(ts)).await;
-                    return Err(match other {
-                        Err(e) => e,
-                        Ok(_) => perr(match req {
+            let failed = match applied {
+                Ok(ev) if !ev.is_empty() => {
+                    // A new edit supersedes one that gave up.
+                    match (&req, target.edit_failed) {
+                        (Request::Edit { .. }, Some(_)) => {
+                            let mut ev = ev;
+                            match session
+                                .receiver
+                                .set_own_edit_failed(&target.conv_id, &target.id, None)
+                                .await
+                            {
+                                Ok(more) => {
+                                    ev.extend(more);
+                                    Ok(ev)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        _ => Ok(ev),
+                    }
+                }
+                // Not applied (the receive rules dropped it: a voice or
+                // view-once message, a full reaction list): nothing was
+                // written but a dedupe entry; the entry goes again.
+                Ok(_) => match change_actions(&session, |q| q.remove(ts)).await {
+                    Ok(_) => {
+                        return Err(perr(match req {
                             Request::Edit { .. } => ERR_NOT_EDITABLE,
                             _ => ERR_BAD_TARGET,
-                        }),
-                    });
+                        }));
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            let events = match failed {
+                Ok(ev) => ev,
+                Err(e) => {
+                    // Written halfway, with no way to take it back: no
+                    // commit may make part of it durable without the rest.
+                    // The session ends as after a failed vault commit (its
+                    // buffered writes are dropped).
+                    session.receiver.end_uncommitted();
+                    drop(gate);
+                    drop(aci_guard);
+                    self.lock().await;
+                    return Err(e);
                 }
             };
             session.receiver.commit_held(&gate).await?;
@@ -438,7 +480,7 @@ where
             return Err(nothing());
         }
         let (conv, ts, events) = {
-            let _aci = session.receiver.aci_lock().lock().await;
+            let aci_guard = session.receiver.aci_lock().lock().await;
             let gate = session.receiver.commit_gate().lock().await;
             if session.receiver.is_wiped() {
                 return Err(crate::receive::wiped_err());
@@ -464,7 +506,9 @@ where
                     };
                     (None, kind, true)
                 }
-                (false, _) if target.status == MessageStatus::Failed => match target.edited_at {
+                // Only the edit that gave up; a failed original keeps its
+                // own resend (`retry_group_send`, `sendAttachment`).
+                (false, _) => match target.edit_failed {
                     Some(at) => (
                         Some(at),
                         ActionKind::Edit {
@@ -509,13 +553,18 @@ where
             } else {
                 session
                     .receiver
-                    .set_own_status(&target.conv_id, &target.id, MessageStatus::Sent)
+                    .set_own_edit_failed(&target.conv_id, &target.id, None)
                     .await
             };
             let events = match changed {
                 Ok(ev) => ev,
                 Err(e) => {
-                    let _ = change_actions(&session, |q| q.remove(ts)).await;
+                    // As a failed apply (see `act`): the session ends
+                    // uncommitted.
+                    session.receiver.end_uncommitted();
+                    drop(gate);
+                    drop(aci_guard);
+                    self.lock().await;
                     return Err(e);
                 }
             };
@@ -621,12 +670,16 @@ where
                 if now.abs_diff(target.ts) > DAY_MS {
                     return Err(perr(ERR_TOO_OLD));
                 }
-                // `targetSentTimestamp` = `getMessageSentTimestamp`: the
-                // newest version (`sendDeleteForEveryone.preload.ts` L74).
+                // DIFFERS from Desktop's sender (`getMessageSentTimestamp`,
+                // the newest version): the original's timestamp, which
+                // every holder matches (Desktop's and Android's receive
+                // look a delete up by any sent timestamp of the message,
+                // the original's included; signal-facts 6.5), also when an
+                // edit was cancelled, is still queued or reached only some.
                 Ok((
                     ActionKind::Delete {
                         target: target.id.clone(),
-                        target_ts: newest_ts(target),
+                        target_ts: target.ts,
                     },
                     vec![],
                 ))
@@ -635,12 +688,18 @@ where
     }
 }
 
-/// Whether our own message `m` reached nobody: `Failed` and never edited
-/// (an edit that gave up also leaves `Failed`), and in a group every
-/// member of the stored state `state` (but us) still owed it.
+/// Whether our own message `m` reached nobody: `Failed` (an edit or
+/// delete that gave up has its own flag), and as this device recorded the
+/// send ([`Message::delivered_some`]); for a record without that (sent
+/// before it was kept), a direct chat counts as nobody, and a group as
+/// nobody only when every member of the stored state `state` (but us) is
+/// still owed it.
 fn never_reached(m: &Message, state: Option<&crate::model::StoredGroupState>, me: &str) -> bool {
-    if m.status != MessageStatus::Failed || m.edited_at.is_some() {
+    if m.status != MessageStatus::Failed {
         return false;
+    }
+    if let Some(d) = m.delivered_some {
+        return !d;
     }
     if !m.conv_id.starts_with("g:") {
         return true;
@@ -854,7 +913,7 @@ where
             let events = match &e.kind {
                 ActionKind::Edit { target } => {
                     s.receiver
-                        .set_own_status(&e.conv, target, MessageStatus::Failed)
+                        .set_own_edit_failed(&e.conv, target, Some(e.ts))
                         .await?
                 }
                 ActionKind::Delete { target, target_ts } => {

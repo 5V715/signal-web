@@ -2449,8 +2449,9 @@ what Desktop **sends** and when.
   the window but **not** from the vault bound, DIFFERS); nothing is sent. The edit is applied
   locally through the receive edit code, then sent (1:1 / group), then the transcript. A failed
   edit send keeps the local edit applied and goes to the vault-backed retry queue (6.1, controller
-  ruling: bounded, up to 24 h, retried on each connection); the message becomes `Failed` ("Not
-  sent", "Retry Send") only once the queue gives up, as Desktop's `markFailed` after its retries.
+  ruling: bounded, up to 24 h, retried on each connection); the edit is marked failed ("Not
+  sent", "Retry Send"; `Message::edit_failed`, see below) only once the queue gives up, as
+  Desktop's `markFailed` after its retries.
 - **signal-web, Task 2 as built:** the rules are checked under the ACI lock with the target read
   there (so a delete or expiry handled meanwhile is seen); the local apply is the receive edit
   code fed the very transcript we send (`Receiver::apply_own_sent`). **DIFFERS:** our own
@@ -2461,11 +2462,14 @@ what Desktop **sends** and when.
   (`MessageRecord` `V8`, as Desktop's `editHistory[].bodyRanges`), so an edit that a later edit
   superseded while both were queued goes with its own body and ranges
   (`getPropForTimestamp(..., 'bodyRanges', targetTimestamp)`, `sendNormalMessage.preload.ts`
-  L729-733, `util/editHelpers.std.ts` L58-87). The edit's `dataMessage` carries the stored quote
-  (a wiped one as id and author only) and the original's attachment pointers. "Retry Send" of an
-  edit that gave up is `Client::retry_action`: the same edit timestamp again, the message `Sent`
-  again, no window or count check (Desktop's `retryMessageSend`, `state/ducks/conversations.preload.ts`
-  L2499-2598).
+  L729-733, `util/editHelpers.std.ts` L58-87); the history import keeps each revision's ranges
+  too, bounded as live receive. The edit's `dataMessage` carries the stored quote
+  (a wiped one as id and author only) and the original's attachment pointers. An edit that gives
+  up sets `Message::edit_failed` (V8, its timestamp), apart from the send state, which stays the
+  original's (a failed original keeps its own "Not sent" and resend). "Retry Send" of that edit is
+  `Client::retry_action`: the same edit timestamp again, the flag cleared, no window or count
+  check (Desktop's `retryMessageSend`, `state/ducks/conversations.preload.ts` L2499-2598); it
+  never touches a failed original. A newer edit clears the flag.
 
 ### 6.5 Delete for everyone (send)
 
@@ -2482,6 +2486,18 @@ what Desktop **sends** and when.
   message's last edit timestamp), not the original `sent_at` (corrected 2026-12-21, fix round 1;
   the UI's `sent_at` in `sendDeleteForEveryoneMessage.preload.ts` L37, L112 only finds the
   message). Receivers match an edit's timestamp too (3.4; signal-web through `editidx`).
+- **Receive side matches the original too, CONFIRMED** (checked 2026-12-21, fix round 2):
+  Desktop looks a delete up with `DataReader.getMessagesBySentAt(targetSentTimestamp)`
+  (`messageModifiers/Deletes.preload.ts` L80-86), which is `edited_messages.sentAt = ?` UNION
+  `messages.sent_at = ?` (`sql/Server.node.ts` L6289-6316), and an edit keeps the main message's
+  `sent_at` (`util/handleEditMessage.preload.ts` L226-236: only `editMessageTimestamp` and the
+  history change); early deletes match `getMessageSentTimestampSet` = `sent_at` plus every
+  `editHistory` timestamp (`Deletes.preload.ts` L38-44, `util/getMessageSentTimestampSet.std.ts`
+  L6-16). Android (`Signal-Android` `a564221`) looks it up by `DATE_SENT` and author
+  (`DataMessageProcessor.kt` L592-596, `MessageTable.kt` `getMessageFor` L6252-6262); an edit is a
+  new row, the original row keeps its `date_sent`, and `markAsRemoteDelete` deletes the latest
+  revision and the earlier ones from the original (`MessageTable.kt` L2452-2472). So the
+  original's timestamp matches on every holder, with or without the edits.
 - **Never-received messages, CONFIRMED** (`state/selectors/message.preload.ts` L2644-2654): an
   outgoing message is deletable for everyone only when `someSendStatus(isSent)`: somebody got
   it.
@@ -2501,12 +2517,17 @@ what Desktop **sends** and when.
   send, so a lock or an offline send leaves the wipe done. A failed send goes to the vault-backed
   retry queue (6.1, controller ruling: bounded, up to 24 h, retried on each connection), as
   Desktop's queue; after it gives up, the "Retry Delete for Everyone" state applies.
-- **signal-web, Task 2 as built:** the delete names `newest_ts` (`edited_at ?? ts`); a message of
+- **signal-web, Task 2 as built:** **DIFFERS from Desktop's sender:** the delete names the
+  original's timestamp (`ts`), not the newest version, so it matches at every holder also when an
+  edit was cancelled, is still queued or reached only some members (the receive-side cites above;
+  controller ruling, fix round 2). A message of
   ours that reached nobody (1:1 `Failed`; group `Failed` with every member still owed it, both
   never edited) is refused (`not sent`); a partly delivered one is allowed.
+  "Reached nobody" is what this device recorded at the send (`Message::delivered_some`, V8), not
+  the current members (a member who joined later is not counted); a record without it falls back
+  to "every current member still owed it".
   `deletedForEveryoneFailed` is `Message::delete_failed` (`MessageRecord` `V8`), apart from the
-  send state: giving up sets it to the timestamp the delete named (the tombstone has lost
-  `edited_at` by then), receipts never touch a tombstone's send state, and a delete synced from
+  send state: giving up sets it to the timestamp the delete named, receipts never touch a tombstone's send state, and a delete synced from
   our phone never sets it. `Client::retry_action` on such a tombstone within 24 h
   (`canRetrySendDeleteForEveryone`) queues a new delete (new timestamp, the stored target, no
   second wipe) and clears the flag (Desktop's `retryDeleteForEveryone`, `conversations.preload.ts`
@@ -2675,10 +2696,10 @@ UI string.
 | Setting source | Desktop: provisioning, configuration sync, storage; signal-web: provisioning, plus the configuration sync from Task 3 (ruling) | DIFFERS until Task 3 |
 | Failure | Desktop: 24 h queue backoff, then "Not sent" / failed delete / reverted reaction; signal-web: replies and texts "Not sent" at once (user retry, as today); deletes, edits, reactions and receipts in a vault-backed retry queue (bounded, up to 24 h, each connection; Tasks 2-3), then the same failed states | CONFIRMED / ruling |
 | Retry queue | `client/action-queue`, 512 entries, references only, Desktop's backoff, every (re)connect, in order per conversation, same timestamp on retry, 24 h local clock | signal-web rule (Task 2) |
-| Delete target ts | newest version (`getMessageSentTimestamp`) | CONFIRMED (corrected in fix round 1) |
+| Delete target ts | Desktop: newest version (`getMessageSentTimestamp`); signal-web: the original `ts`, which Desktop's and Android's receive match even after edits | DIFFERS (sender) / CONFIRMED (receive) |
 | Delete of a message nobody got | refused (`not sent`) | CONFIRMED (`someSendStatus(isSent)`) |
 | Failed delete state | `Message::delete_failed` (V8, the timestamp it named), apart from the send state; `retry_action` retries | signal-web mapping of `deletedForEveryoneFailed` |
-| Failed edit retry | `retry_action`: same edit timestamp, no window or count | CONFIRMED (`retryMessageSend`) |
+| Failed edit | `Message::edit_failed` (V8), send state untouched; `retry_action`: same edit timestamp, no window or count | CONFIRMED (`retryMessageSend`) / signal-web mapping |
 | Edit of a message nobody got | refused | DIFFERS (Desktop allows) |
 | Revision ranges | kept per revision (V8); a superseded queued edit sends its own | CONFIRMED |
 | Group actions | ended, not a member, pending: refused up front; announcement-only: allowed | CONFIRMED (ended, announcement-only) / DIFFERS (not a member, pending: stricter) |

@@ -39,6 +39,8 @@ pub(super) fn msg(conv: &str, sender: &str, ts: u64, body: &str, outgoing: bool)
         reactions: vec![],
         deleted: false,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     }
 }
 

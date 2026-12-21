@@ -492,12 +492,12 @@ fn actions_given_up_after_a_day_fall_back_as_desktop() {
     c.connect();
     assert_eq!(c.sends(), 0, "nothing goes out after a day");
     assert!(c.queue().entries.is_empty());
-    // The edit stays applied, marked failed ("Not sent").
+    // The edit stays applied, marked failed ("Not sent") apart from the
+    // original's send state.
     let e = c.stored(&edited);
-    assert_eq!(
-        (e.body.as_str(), e.status),
-        ("changed", MessageStatus::Failed)
-    );
+    assert_eq!(e.body, "changed");
+    assert_eq!(e.edit_failed, e.edited_at);
+    assert_eq!(e.status, MessageStatus::Sent);
     // The delete stays done; its tombstone carries the failed delete
     // (apart from the send state), naming the version it targeted.
     let d = c.stored(&deleted);
@@ -681,17 +681,18 @@ impl Chat {
 }
 
 #[test]
-fn delete_of_an_edited_message_targets_its_newest_version() {
+fn a_delete_after_an_edit_names_the_original_and_the_edit_never_leaks() {
     let mut c = offline();
     let m = c.ours(T0 - 1000);
+    // The edit waits in the queue (offline), then the delete.
     status(c.pool.run_until(c.client.send_edit(&m.id, "changed", &[])));
-    let edited_at = c.stored(&m).edited_at.unwrap();
     let r = c.pool.run_until(c.client.send_delete(&m.id));
     assert_eq!(status(r), "queued");
-    // Desktop: `targetSentTimestamp` = `getMessageSentTimestamp`, the
-    // newest edit; our own receive path found it by that timestamp
-    // (`editidx`) and wiped it.
+    // Our own receive path wiped it.
     assert!(c.stored(&m).deleted);
+    // The delete names the original: every holder matches it (Desktop
+    // and Android look a delete up by any sent timestamp of the message,
+    // the original's included), even one that never got the edit.
     let q = c.queue();
     let del = q
         .entries
@@ -699,9 +700,20 @@ fn delete_of_an_edited_message_targets_its_newest_version() {
         .find(|e| matches!(e.kind, ActionKind::Delete { .. }))
         .unwrap();
     assert!(
-        matches!(&del.kind, ActionKind::Delete { target_ts, .. } if *target_ts == edited_at),
+        matches!(&del.kind, ActionKind::Delete { target_ts, .. } if *target_ts == m.ts),
         "{del:?}"
     );
+    let del_ts = del.ts;
+    // Both flushed: the edit's target is a tombstone now, so it is
+    // dropped unsent; only the delete goes.
+    c.connect();
+    assert!(c.queue().entries.is_empty());
+    let puts =
+        c.e.world
+            .requests_to("PUT", &format!("/v1/messages/{}", c.bob));
+    assert_eq!(puts.len(), 1, "nothing of the edit went out");
+    let body: Value = serde_json::from_slice(&puts[0].1).unwrap();
+    assert_eq!(body["timestamp"], del_ts);
     c.pool.run_until(c.client.lock());
 }
 
@@ -745,7 +757,7 @@ fn retry_action_requeues_a_failed_edit_with_its_own_timestamp() {
         .collect();
     m.revisions[0].ts = m.ts;
     m.edited_at = Some(T0 - 2 * DAY);
-    m.status = MessageStatus::Failed;
+    m.edit_failed = m.edited_at;
     c.put(&m);
     let r = c.pool.run_until(c.client.retry_action(&m.id));
     assert_eq!(status(r), "queued");
@@ -755,6 +767,7 @@ fn retry_action_requeues_a_failed_edit_with_its_own_timestamp() {
     assert!(matches!(&q.entries[0].kind, ActionKind::Edit { target } if *target == m.id));
     let s = c.stored(&m);
     assert_eq!(s.status, MessageStatus::Sent);
+    assert_eq!(s.edit_failed, None, "in flight again");
     assert_eq!(
         (s.body.as_str(), s.revisions.len()),
         ("my words", 10),
@@ -894,7 +907,7 @@ fn ended_left_or_pending_groups_refuse_up_front() {
 }
 
 #[test]
-fn a_storage_error_after_the_local_apply_leaves_nothing_half_done() {
+fn a_failed_queue_write_comes_before_any_local_apply() {
     let mut c = offline();
     let m = c.ours(T0 - 1000);
     // The queue record's write fails.
@@ -1103,4 +1116,122 @@ fn group_edits_keep_each_versions_mentions() {
     assert_eq!(q.entries.len(), 2);
     assert!(q.entries.iter().all(|e| e.pending.is_none()));
     c.pool.run_until(c.client.lock());
+}
+
+// ------------------------------------------------------------ fix round 2
+
+#[test]
+fn a_member_who_joined_after_the_send_does_not_count_as_reached() {
+    let mut c = offline();
+    let me = c.me();
+    let (x, y) = (random_aci(), random_aci());
+    // `y` joined after the send; nobody of those it went to got it.
+    let gid = c.group([0x81; 32], &[x, y], |_| {});
+    let mut m = msg(&gid, &me, T0 - 100, "lost", true);
+    m.status = MessageStatus::Failed;
+    m.not_delivered = vec![x];
+    m.delivered_some = Some(false);
+    c.put_group_msg(&m);
+    let before = c.stored(&m);
+    let r = c.pool.run_until(c.client.send_delete(&m.id));
+    assert!(is_err(&r, ERR_NOT_SENT), "{r:?}");
+    let r = c.pool.run_until(c.client.send_edit(&m.id, "x", &[]));
+    assert!(is_err(&r, ERR_NOT_EDITABLE), "{r:?}");
+    let r = c
+        .pool
+        .run_until(c.client.send_reaction(&m.id, THUMBS, false));
+    assert!(is_err(&r, ERR_BAD_TARGET), "{r:?}");
+    assert_eq!(c.stored(&m), before);
+    assert!(c.queue().entries.is_empty());
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn retry_action_leaves_a_failed_original_to_its_own_resend() {
+    let mut c = offline();
+    let me = c.me();
+    let x = random_aci();
+    let gid = c.group([0x82; 32], &[x, random_aci()], |_| {});
+    // The original reached some members and failed for the others; a
+    // later edit of it went fine.
+    let mut m = msg(&gid, &me, T0 - 100, "now", true);
+    m.status = MessageStatus::Failed;
+    m.not_delivered = vec![x];
+    m.delivered_some = Some(true);
+    m.revisions = vec![Revision {
+        ts: m.ts,
+        body: "then".into(),
+        attachments: vec![],
+        ranges: vec![],
+    }];
+    m.edited_at = Some(T0 - 50);
+    c.put_group_msg(&m);
+    let r = c.pool.run_until(c.client.retry_action(&m.id));
+    assert!(is_err(&r, ERR_NOTHING_TO_RETRY), "{r:?}");
+    let s = c.stored(&m);
+    assert_eq!(
+        s.status,
+        MessageStatus::Failed,
+        "the original's Not sent stays"
+    );
+    assert_eq!(s.not_delivered, vec![x]);
+    assert!(c.queue().entries.is_empty());
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_dropped_local_apply_takes_its_entry_back() {
+    let mut c = offline();
+    // A full reaction list: the receive rules drop our new reaction.
+    let mut t = c.theirs(T0 - 100);
+    t.reactions = (0..crate::model::MAX_REACTIONS)
+        .map(|i| Reaction {
+            reactor: random_aci().service_id_string(),
+            emoji: HEART.into(),
+            sent_ts: T0 - 90 + i as u64,
+        })
+        .collect();
+    c.put(&t);
+    let r = c
+        .pool
+        .run_until(c.client.send_reaction(&t.id, THUMBS, false));
+    assert!(is_err(&r, ERR_BAD_TARGET), "{r:?}");
+    assert!(c.queue().entries.is_empty(), "the entry was taken back");
+    assert_eq!(c.stored(&t), t);
+    assert_eq!(c.sends(), 0);
+    // When taking it back fails too, the session ends without another
+    // commit: the entry never becomes durable.
+    let flushes = c.e.backend.flushes.get();
+    *c.e.backend.fail_delete.borrow_mut() =
+        Some(kept_key(&c.client, crate::client::NS, "action-queue"));
+    let r = c
+        .pool
+        .run_until(c.client.send_reaction(&t.id, THUMBS, false));
+    assert!(r.is_err(), "{r:?}");
+    assert!(
+        c.client.queued_actions_or_locked().is_none(),
+        "the session ended"
+    );
+    assert_eq!(c.e.backend.flushes.get(), flushes, "nothing was committed");
+}
+
+#[test]
+fn a_local_apply_that_fails_partway_ends_the_session_uncommitted() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    let flushes = c.e.backend.flushes.get();
+    // The tombstone's write fails, after the delete wrote its index
+    // changes.
+    *c.e.backend.fail_put.borrow_mut() = Some(kept_key(
+        &c.client,
+        &crate::receive::msg_ns(&m.conv_id),
+        &m.id,
+    ));
+    let r = c.pool.run_until(c.client.send_delete(&m.id));
+    assert!(r.is_err(), "{r:?}");
+    assert!(
+        c.client.queued_actions_or_locked().is_none(),
+        "the session ended"
+    );
+    assert_eq!(c.e.backend.flushes.get(), flushes, "nothing was committed");
 }

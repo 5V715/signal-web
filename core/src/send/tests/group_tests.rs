@@ -2643,4 +2643,45 @@ mod actions {
             assert!(w.stored(&pending.id).await.deleted);
         });
     }
+
+    #[test]
+    fn a_delete_after_a_partly_delivered_edit_matches_everywhere() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let out = w.send("hello", T0).await.unwrap();
+            let id = out.message.id.clone();
+            // The edit, applied locally, reached member 0 only.
+            let mut m = w.stored(&id).await;
+            m.revisions = vec![crate::model::Revision {
+                ts: m.ts,
+                body: "hello".into(),
+                attachments: vec![],
+                ranges: vec![],
+            }];
+            m.body = "hello!".into();
+            m.edited_at = Some(T0 + 10);
+            crate::receive::put_message(&w.us.store, &m).await.unwrap();
+            let mut e = entry(&w, T0 + 10, ActionKind::Edit { target: id.clone() });
+            e.pending = Some(vec![uuid::Uuid::from(w.others[0]).into_bytes()]);
+            e.attempts = 1;
+            w.sender.send_action(&e, T0 + 10).await.unwrap();
+            // The delete names the original's timestamp.
+            let d = entry(
+                &w,
+                T0 + 20,
+                ActionKind::Delete {
+                    target: id.clone(),
+                    target_ts: out.ts,
+                },
+            );
+            w.sender.send_action(&d, T0 + 20).await.unwrap();
+            // Member 0 (it has the edit) and member 1 (only the original)
+            // both wipe it.
+            for i in 0..2 {
+                let up = updates(&w.read_events(i, 1).await);
+                assert!(up.last().is_some_and(|v| v.deleted), "member {i}: {up:?}");
+                assert_eq!(up.iter().any(|v| v.edited), i == 0, "member {i} edit");
+            }
+        });
+    }
 }

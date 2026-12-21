@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V8`: the `V7` payload unchanged, then each revision's body ranges (one list per revision, in order, each within the [`MAX_RANGES`] bounds; they belong to that version, as Desktop's `editHistory[].bodyRanges`) and `delete_failed` (`Option<u64>`: our delete for everyone of this tombstone gave up, naming that timestamp; only on our own tombstones). Invariants on top of `V7`'s: one list per revision, within bounds; `delete_failed` only when deleted and outgoing | `V7` (no revision ranges, no failed delete): the `V6` payload unchanged, then `reactions` (the reactions to the message, one per reactor, in arrival order: each the reactor's ACI as a canonical service id string (parsed and compared with its canonical form on write and read), the emoji (1..=[`MAX_EMOJI_BYTES`] bytes; not checked against Desktop's table) and the reaction's sent ts; list position is the arrival order; at most [`MAX_REACTIONS`], one reaction per reactor). Invariants, an error on write and read, on top of `V6`'s: reactions within these bounds; a deleted record has no reactions. Strict: no tail (not even an empty list), or bytes after it, is an error; `V6` (no reactions): the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order, `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V8`: the `V7` payload unchanged, then each revision's body ranges (one list per revision, in order, each within the [`MAX_RANGES`] bounds; they belong to that version, as Desktop's `editHistory[].bodyRanges`) `delete_failed` (`Option<u64>`: our delete for everyone of this tombstone gave up, naming that timestamp; only on our own tombstones), `edit_failed` (`Option<u64>`: our edit of that timestamp gave up; only on our own edited, live messages) and `delivered_some` (`Option<bool>`: whether our send reached anybody; only outgoing). Invariants on top of `V7`'s: one list per revision, within bounds; the three flags only where stated | `V7` (no revision ranges, no failed delete): the `V6` payload unchanged, then `reactions` (the reactions to the message, one per reactor, in arrival order: each the reactor's ACI as a canonical service id string (parsed and compared with its canonical form on write and read), the emoji (1..=[`MAX_EMOJI_BYTES`] bytes; not checked against Desktop's table) and the reaction's sent ts; list position is the arrival order; at most [`MAX_REACTIONS`], one reaction per reactor). Invariants, an error on write and read, on top of `V6`'s: reactions within these bounds; a deleted record has no reactions. Strict: no tail (not even an empty list), or bytes after it, is an error; `V6` (no reactions): the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order, `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
@@ -629,6 +629,8 @@ impl fmt::Debug for Message {
             .field("ranges", &self.ranges)
             .field("reactions", &self.reactions)
             .field("delete_failed", &self.delete_failed.is_some())
+            .field("edit_failed", &self.edit_failed.is_some())
+            .field("delivered_some", &self.delivered_some)
             .finish()
     }
 }
@@ -763,6 +765,19 @@ pub struct Message {
     /// our own tombstones; `None` for records older than `V8`.
     #[serde(skip)]
     pub delete_failed: Option<u64>,
+    /// Our edit with this sent timestamp gave up (Desktop marks the
+    /// message failed after the edit's retries): "Retry Send" sends that
+    /// edit again. Apart from [`Self::status`], which stays the original's.
+    /// Only on our own, edited, not deleted messages; `None` for records
+    /// older than `V8`.
+    #[serde(skip)]
+    pub edit_failed: Option<u64>,
+    /// Our own message reached somebody (`Some(true)`) or nobody
+    /// (`Some(false)`) when this device sent it; `None`: not known (sent
+    /// elsewhere, imported, or a record older than `V8`). Only on outgoing
+    /// messages.
+    #[serde(skip)]
+    pub delivered_some: Option<bool>,
 }
 
 /// What the UI sees of an attachment: preview metadata, no key, digest or
@@ -2316,6 +2331,8 @@ mod v1 {
                 reactions: vec![],
                 deleted: false,
                 delete_failed: None,
+                delivered_some: None,
+                edit_failed: None,
             }
         }
     }
@@ -2446,6 +2463,8 @@ fn v8_invariants_hold(m: &Message) -> bool {
     v7_invariants_hold(m)
         && m.revisions.iter().all(|r| ranges_in_bounds(&r.ranges))
         && (m.delete_failed.is_none() || (m.deleted && m.outgoing))
+        && (m.edit_failed.is_none() || (m.outgoing && !m.deleted && m.edited_at.is_some()))
+        && (m.delivered_some.is_none() || m.outgoing)
 }
 
 /// `MessageRecord::V8(m)` as stored bytes (postcard): the `V7` payload
@@ -2497,6 +2516,8 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
             reactions,
             revision_ranges,
             m.delete_failed,
+            m.edit_failed,
+            m.delivered_some,
         ),
     )
 }
@@ -2525,9 +2546,20 @@ impl MessageRecord {
                     Vec<Reaction>,
                     Vec<Vec<BodyRange>>,
                     Option<u64>,
+                    Option<u64>,
+                    Option<bool>,
                 );
-                let (mut m, v5, quote, ranges, reactions, revision_ranges, delete_failed) =
-                    exact::<V8Payload>(WHAT, &bytes[1..])?;
+                let (
+                    mut m,
+                    v5,
+                    quote,
+                    ranges,
+                    reactions,
+                    revision_ranges,
+                    delete_failed,
+                    edit_failed,
+                    delivered_some,
+                ) = exact::<V8Payload>(WHAT, &bytes[1..])?;
                 // Bounds before anything is built from the lists.
                 if !ranges_in_bounds(&ranges)
                     || !quote.as_ref().is_none_or(quote_in_bounds)
@@ -2545,6 +2577,8 @@ impl MessageRecord {
                 m.ranges = ranges;
                 m.reactions = reactions;
                 m.delete_failed = delete_failed;
+                m.edit_failed = edit_failed;
+                m.delivered_some = delivered_some;
                 if !v8_invariants_hold(&m) {
                     return Err(record_err(WHAT, "inconsistent"));
                 }
@@ -2644,6 +2678,8 @@ impl MessageRecord {
                     reactions: vec![],
                     deleted: false,
                     delete_failed: None,
+                    delivered_some: None,
+                    edit_failed: None,
                 })
             }),
         }
@@ -3684,6 +3720,8 @@ mod tests {
             reactions: vec![],
             deleted: false,
             delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         }
     }
 
@@ -3789,6 +3827,8 @@ mod tests {
             reactions: vec![],
             deleted: false,
             delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         let mut v = MessageView::from(&m);
         assert_eq!(v.sender_name, None);
@@ -3836,6 +3876,8 @@ mod tests {
             reactions: vec![],
             deleted: false,
             delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         let mut v = MessageView::from(&m);
         assert_eq!(v.not_delivered, 2);
@@ -3884,6 +3926,8 @@ mod tests {
             reactions: vec![],
             deleted: false,
             delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         assert_eq!(
             j(&Event::MessageAdded {
@@ -5830,6 +5874,8 @@ mod tests {
                 reactions: vec![],
                 deleted: false,
                 delete_failed: None,
+                delivered_some: None,
+                edit_failed: None,
             }
         );
 
@@ -6894,8 +6940,8 @@ mod tests {
             .collect();
         assert!(encode_message(&many).is_err());
         let mut short = bytes.to_vec();
-        // Drop the failed-delete byte (None) and the last list: truncated.
-        short.truncate(short.len() - 2);
+        // Drop the last three option bytes and the last list: truncated.
+        short.truncate(short.len() - 4);
         assert!(decode_message(&short).is_err());
     }
 }

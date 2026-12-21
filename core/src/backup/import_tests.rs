@@ -1027,6 +1027,8 @@ fn live_message_not_overwritten() {
         reactions: vec![],
         deleted: false,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
     block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
@@ -1853,6 +1855,8 @@ fn stored_tombstone_wins_over_imported_content() {
         reactions: vec![],
         deleted: true,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     block_on(put_message(&vault.store, &tomb)).unwrap();
     block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
@@ -1919,6 +1923,8 @@ fn live_edited_with_media(vault: &TestVault, id_ts: u64, edit_ts: u64) -> Messag
         reactions: vec![],
         deleted: false,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     block_on(async {
         let s = &vault.store;
@@ -2287,6 +2293,8 @@ fn imported_tombstone_wipes_a_stored_note_to_self() {
         reactions: vec![],
         deleted: false,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     block_on(put_message(&vault.store, &note)).unwrap();
     block_on(vault.store.put("msgidx", &id, &sid(ME))).unwrap();
@@ -2370,6 +2378,8 @@ fn stored_live_copy_gets_no_imported_edit_index() {
         reactions: vec![],
         deleted: false,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
     block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
@@ -2414,6 +2424,8 @@ fn edited_message_and_live_original_stay_one() {
         reactions: vec![],
         deleted: false,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
     block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
@@ -2646,6 +2658,8 @@ fn import_keeps_pending_timer_of_live_copy() {
         reactions: vec![],
         deleted: false,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     block_on(crate::expiry::track(&vault.store, &live)).unwrap();
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -2907,6 +2921,8 @@ fn live_copy_landing_mid_batch_wins_and_counts_once() {
         reactions: vec![],
         deleted: false,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     // Pauses are 1-based, one per frame before it is handled.
     *vault.live_at.borrow_mut() = Some(((first + 2 + 1) as u64, live.clone()));
@@ -3480,6 +3496,8 @@ fn live_copy_keeps_its_media_entries() {
         reactions: vec![],
         deleted: false,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     let imported = {
         let probe = TestVault::new(Staged::default());
@@ -3914,6 +3932,8 @@ fn live_copy_during_batch_keeps_status_and_one_copy() {
         reactions: vec![],
         deleted: false,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     // Pauses: one per frame; frame 4 is the first message.
     *vault.live_at.borrow_mut() = Some((4 + 205 + 1, live.clone()));
@@ -4162,6 +4182,8 @@ fn stored_bob(vault: &TestVault, ts: u64, body: &str) -> Message {
         reactions: vec![],
         deleted: false,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     block_on(async {
         vault.store.put("msgidx", &m.id, &m.conv_id).await.unwrap();
@@ -5139,4 +5161,37 @@ fn imported_reaction_timestamp_is_clamped_to_now() {
         .map(|r| r.sent_ts)
         .collect();
     assert_eq!(got, vec![NOW, NOW - 5]);
+}
+
+/// Each imported revision keeps its own body ranges, bounded as live
+/// receive bounds them (a revision without text has none).
+#[test]
+fn imported_revisions_keep_their_ranges() {
+    use proto::body_range::Style as S;
+    let vault = TestVault::new(Staged::default());
+    let (orig, latest) = (NOW - 3000, NOW - 1000);
+    let mut ci = many_revisions(orig, 2, latest);
+    let mut first = text("hi \u{fffc}");
+    first.text.as_mut().unwrap().body_ranges = vec![brange_mention(3, 1, &CAROL)];
+    ci.revisions[0].item = Some(proto::chat_item::Item::StandardMessage(first));
+    let mut second = text("secret");
+    // Over the bound: the extra spoilers go, as live receive drops them.
+    second.text.as_mut().unwrap().body_ranges =
+        (0..300).map(|i| brange_style(i, 1, S::Spoiler)).collect();
+    ci.revisions[1].item = Some(proto::chat_item::Item::StandardMessage(second));
+    let mut f = header();
+    f.push(item_frame(ci));
+    run(&vault, &f);
+    let id = format!("{}.{orig}", sid(BOB));
+    let m = msg(&vault, &sid(BOB), &id).unwrap();
+    use crate::model::BodyRange as B;
+    assert_eq!(
+        m.revisions[0].ranges,
+        vec![B::Mention {
+            start: 3,
+            length: 1,
+            aci: sid(CAROL)
+        }]
+    );
+    assert_eq!(m.revisions[1].ranges.len(), crate::model::MAX_RANGES);
 }

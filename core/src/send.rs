@@ -654,6 +654,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             reactions: vec![],
             deleted: false,
             delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
 
         // The sealed-sender inputs before the ACI lock: the certificate
@@ -717,11 +719,15 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         }
         let replace = retry.is_some();
         let sealed = match delivered {
-            Ok(sealed) => sealed,
+            Ok(sealed) => {
+                message.delivered_some = Some(true);
+                sealed
+            }
             // Nothing was sent: leave no trace, the UI shows the change.
             Err(e) if is_identity_changed(&e) => return Err(e.into()),
             Err(e) => {
                 message.status = MessageStatus::Failed;
+                message.delivered_some = Some(false);
                 // Keep the original error if recording the failure fails too.
                 let stored = self.persist_direct(message, replace).await;
                 return Err(SendFailure::recorded(e, stored.map(|(_, ev)| ev)));

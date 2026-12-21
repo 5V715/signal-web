@@ -354,6 +354,8 @@ fn text_message_creates_conversation_and_message() {
             reactions: vec![],
             deleted: false,
             delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         assert_eq!(m[0], MessageView::from(&expected));
         let conv = Conversation {
@@ -490,6 +492,8 @@ fn sync_sent_is_stored_outgoing() {
             reactions: vec![],
             deleted: false,
             delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         let conv = us.conversation(&bob).await.unwrap();
@@ -1224,6 +1228,8 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 reactions: vec![],
                 deleted: false,
                 delete_failed: None,
+                delivered_some: None,
+                edit_failed: None,
             };
             put_message(&us.store, &m).await.unwrap();
             us.store.put("msgidx", &m.id, &b.aci()).await.unwrap();
@@ -1382,6 +1388,8 @@ fn attachment_only_message_is_stored() {
             reactions: vec![],
             deleted: false,
             delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&a.aci()).await, vec![expected]);
@@ -1623,6 +1631,8 @@ fn sent_sync_keeps_attachments() {
             reactions: vec![],
             deleted: false,
             delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&bob).await, vec![expected]);
@@ -4057,6 +4067,8 @@ fn sender_test_message(conv: &str, sender: &str, ts: u64, outgoing: bool) -> Mes
         reactions: vec![],
         deleted: false,
         delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     }
 }
 
