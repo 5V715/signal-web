@@ -636,10 +636,7 @@ export function renderReactorList(r: ReactionsView, tab: number, h: ReactorListH
   const head = el("div", "reactions-head", "", doc);
   const list = el("div", "reactions-tabs", "", doc);
   list.setAttribute("role", "tablist");
-  // Named by a hidden "Reactions" (the dialog's name, icu:ReactionViewer__Label).
-  const label = el("span", "vh", REACTION_TEXT.label, doc);
-  label.id = "reactions-label";
-  list.setAttribute("aria-labelledby", label.id);
+  // The dialog carries the name (icu:ReactionViewer__Label), so the tablist has none.
   const keys = reactorTabs(r);
   const at = Math.max(0, keys.indexOf(tab));
   keys.forEach((k, i) => {
@@ -699,7 +696,7 @@ export function renderReactorList(r: ReactionsView, tab: number, h: ReactorListH
     rows.appendChild(li);
   }
   panel.appendChild(rows);
-  box.append(label, head, panel);
+  box.append(head, panel);
   return box;
 }
 

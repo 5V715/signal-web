@@ -4466,16 +4466,14 @@ test("lock_and_message_removed_close_the_reactor_list", () => {
   } finally { r.restore(); }
 });
 
-test("the_tablist_is_labelled_reactions", () => {
+test("the_dialog_carries_the_reactions_name_not_the_tablist", () => {
   const r = richChat([rich({ id: "a.5", ts: 5, body: "hi", reactions: THREE })]);
   try {
     click(r.document, chipsOf(r.document.body)[0]);
-    const list = dialogOf(r.document).querySelector("[role=tablist]");
-    const id = list.getAttribute("aria-labelledby");
-    assert.ok(id);
-    const label = r.document.getElementById(id);
-    assert.ok(label && dialogOf(r.document).contains(label));
-    assert.equal(label.textContent, "Reactions");
-    assert.ok(classesOf(label).includes("vh"), "visually hidden");
+    const dialog = dialogOf(r.document);
+    assert.equal(dialog.getAttribute("aria-label"), "Reactions");
+    const list = dialog.querySelector("[role=tablist]");
+    assert.equal(list.getAttribute("aria-labelledby"), null, "named by the dialog");
+    assert.equal(dialog.querySelector(".vh"), null, "no hidden duplicate label");
   } finally { r.restore(); }
 });
