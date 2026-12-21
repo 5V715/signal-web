@@ -1997,3 +1997,44 @@ fn a_kept_mention_compares_member_acis_canonically() {
     );
     c.pool.run_until(c.client.lock());
 }
+
+// ------------------------------------------------- Task 5 fix round 3
+
+#[test]
+fn an_own_message_with_an_invalid_stored_range_cannot_be_edited() {
+    // Ranges are not validated when stored (a sync from our other device): an overrunning
+    // spoiler is shown clamped, so an edit could not keep it; the message takes no edit.
+    let mut c = offline();
+    let me = c.me();
+    let bad = [
+        spoiler(4, 50), // overruns the body
+        spoiler(4, 0),  // empty
+        BodyRange::Mention {
+            start: 0,
+            length: 1,
+            aci: random_aci().service_id_string(),
+        }, // not on U+FFFC
+    ];
+    for (i, r) in bad.into_iter().enumerate() {
+        let mut m = msg(
+            &c.bob.clone(),
+            &me,
+            T0 - 1000 + i as u64,
+            "teh secret plan",
+            true,
+        );
+        m.ranges = vec![r];
+        c.put(&m);
+        let v = MessageView::from(&c.stored(&m));
+        assert!(
+            !v.can_edit && !v.edit_any_time && v.edit_ranges.is_none(),
+            "{i}"
+        );
+        let r = c
+            .pool
+            .run_until(c.client.send_edit(&m.id, "the secret plan", &[]));
+        assert!(is_err(&r, ERR_NOT_EDITABLE), "{i}: {r:?}");
+    }
+    assert!(c.queue().entries.is_empty());
+    c.pool.run_until(c.client.lock());
+}

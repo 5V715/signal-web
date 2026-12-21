@@ -245,7 +245,7 @@ pub const MAX_RANGES: usize = 250;
 pub const MAX_EDIT_STARTS: usize = MAX_RANGES;
 
 /// The newest body's ranges start at no more than [`MAX_EDIT_STARTS`]
-/// distinct offsets.
+/// distinct offsets, and each could be kept by an edit.
 pub(crate) fn edit_starts_ok(m: &Message) -> bool {
     let mut starts: Vec<u32> = m
         .ranges
@@ -256,7 +256,28 @@ pub(crate) fn edit_starts_ok(m: &Message) -> bool {
         .collect();
     starts.sort_unstable();
     starts.dedup();
-    starts.len() <= MAX_EDIT_STARTS
+    if starts.len() > MAX_EDIT_STARTS {
+        return false;
+    }
+    // Fix round 3 (fail closed): every stored range passes the checks an edit's keeps get
+    // (`edit_ranges`, `client::actions::kept_ranges`): not empty, inside the body, a mention
+    // of length 1 over U+FFFC. A range that does not (stored unvalidated, e.g. from our
+    // other device) could not be kept, so an edit would drop it: a spoiler shown clamped
+    // would go uncovered. Such a message takes no edit.
+    let units: Vec<u16> = m.body.encode_utf16().collect();
+    m.ranges.iter().all(|r| {
+        let (start, length) = match r {
+            BodyRange::Mention { start, length, .. } | BodyRange::Style { start, length, .. } => {
+                (*start as usize, *length as usize)
+            }
+        };
+        let inside = length > 0 && start.checked_add(length).is_some_and(|e| e <= units.len());
+        inside
+            && match r {
+                BodyRange::Mention { .. } => length == 1 && units[start] == 0xFFFC,
+                BodyRange::Style { .. } => true,
+            }
+    })
 }
 
 /// At most this many bytes of quote text are kept (the body limit,

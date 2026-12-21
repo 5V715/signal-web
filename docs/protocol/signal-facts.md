@@ -2494,6 +2494,14 @@ what Desktop **sends** and when.
   editable there; the receive bound of 250 per kind is Desktop's). The failed edit's
   `icu:editFailed` button shows whenever the edit failed, as Desktop (the retry still goes
   through the core's checks).
+- **signal-web, Task 5 fix round 3 (controller ruling, fail closed):** ranges are not validated
+  when stored (a sync from our other device can carry any), and `valid_ranges` shows an
+  overrunning spoiler clamped, while an edit could not keep it. So a message whose newest
+  version has any stored range that a keep could not carry (empty, past the body, or a mention
+  not of length 1 over U+FFFC) gets no `canEdit`, no `editAnyTime` and no `editRanges`, and the
+  core refuses its edit (`not editable`; `model::edit_starts_ok`). **Note:** an edit that keeps
+  250 starts and adds mentions can end with more than 250 starts; that message cannot be
+  edited again (also fail closed).
 
 ### 6.5 Delete for everyone (send)
 
