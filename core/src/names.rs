@@ -77,6 +77,10 @@ pub fn display_name(contact: Option<&ContactNames>, service_id: &str) -> String 
 /// `icu:you`, `_locales/en/messages.json` L1381-1384).
 pub const YOU: &str = "You";
 
+/// What a group without a title is called where no id may be shown (a
+/// private reply's group, Desktop's `icu:Quote__unknown-group`).
+pub const UNKNOWN_GROUP: &str = "Unknown group";
+
 /// What a group member without a name is shown as (never its id).
 pub const UNKNOWN_MEMBER: &str = "Unknown member";
 

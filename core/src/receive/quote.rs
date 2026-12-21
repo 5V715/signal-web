@@ -567,16 +567,11 @@ pub(crate) async fn lookup_original<B: KvBackend + Clone>(
 }
 
 impl<B: KvBackend + Clone> Receiver<B> {
-    /// The conversation of the stored group with zkgroup identifier `gid`.
-    /// Groups saved before the `groupidx` index existed are indexed first
-    /// (once per session, buffered under the persist lock the caller holds,
-    /// committed with the envelope): see [`Self::ensure_group_index`], which
-    /// cannot run inside [`Self::handle`] (it commits).
+    /// The conversation of the stored group with zkgroup identifier `gid`
+    /// (one `groupidx` read). Groups saved before the index existed got
+    /// their entry at unlock ([`Self::ensure_group_index`]), so nothing is
+    /// scanned here.
     async fn group_conv_of(&self, gid: &[u8; 32]) -> Result<Option<String>, CoreError> {
-        if !self.group_index_ready.get() && !self.group_index_scanned.get() {
-            backfill_group_index(&self.store).await?;
-            self.group_index_scanned.set(true);
-        }
         self.store.get::<String>(NS_GROUPIDX, &hex(gid)).await
     }
 

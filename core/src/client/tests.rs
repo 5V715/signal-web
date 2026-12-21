@@ -9669,3 +9669,120 @@ fn delete_paused_between_attachments_cannot_be_undone_by_a_keep() {
     assert!(!raw_has(&e, &kept_key(&again, "kept-index", &aid)));
     assert!(result.borrow_mut().take().unwrap().is_err());
 }
+
+/// Finding 3 (final wave): an old vault (groups stored before `groupidx`,
+/// no marker) is indexed at unlock, under the normal write path, so a
+/// private reply resolves on the first page after unlock, before any
+/// connection.
+#[test]
+fn old_vault_groups_are_indexed_at_unlock_and_private_replies_resolve() {
+    use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let me = phone.aci.service_id_string();
+    let peer = random_aci().service_id_string();
+    let master = [5u8; 32];
+    let gid = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master))
+        .get_group_identifier();
+    let gkey: String = gid.iter().map(|b| format!("{b:02x}")).collect();
+    let group_conv = crate::receive::group_conversation_id(&master);
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            crate::receive::put_group(
+                &store,
+                &crate::model::GroupInfo {
+                    title: Some("Club".into()),
+                    master_key: master,
+                    state: None,
+                },
+            )
+            .await
+            .unwrap();
+            // As an old vault has it: no index entry, no marker.
+            store
+                .delete(crate::receive::NS_GROUPIDX, &gkey)
+                .await
+                .unwrap();
+            store
+                .delete(crate::client::NS, crate::receive::K_GROUPIDX_MARKER)
+                .await
+                .unwrap();
+            // The original (ours, in the group) and the peer's private reply.
+            let mut orig = Message {
+                id: format!("{me}.{T0}"),
+                conv_id: group_conv.clone(),
+                sender: me.clone(),
+                ts: T0,
+                body: "in the group".into(),
+                outgoing: true,
+                status: crate::model::MessageStatus::Sent,
+                received_ts: T0,
+                attachments: vec![],
+                expires_in_ms: None,
+                expires_at: None,
+                not_delivered: vec![],
+                not_kept: None,
+                revisions: vec![],
+                edited_at: None,
+                index_ts: vec![],
+                quote: None,
+                ranges: vec![],
+                deleted: false,
+            };
+            store.put("msgidx", &orig.id, &group_conv).await.unwrap();
+            crate::receive::put_message(&store, &orig).await.unwrap();
+            orig.id = format!("{peer}.{}", T0 + 1);
+            orig.conv_id = peer.clone();
+            orig.sender = peer.clone();
+            orig.ts = T0 + 1;
+            orig.outgoing = false;
+            orig.body = "private".into();
+            orig.quote = Some(crate::model::Quote {
+                target_ts: T0,
+                author: me.clone(),
+                text: "in the group".into(),
+                ranges: vec![],
+                attachments: vec![],
+                kind: crate::model::QuoteKind::Normal,
+                group_id: Some(gid),
+                referenced_not_found: false,
+            });
+            store.put("msgidx", &orig.id, &peer).await.unwrap();
+            crate::receive::put_message(&store, &orig).await.unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    pool.run_until(client.lock());
+    let again = reopen(&mut pool, &e);
+    let store = again.store().unwrap();
+    let (entry, marker) = pool.run_until(async {
+        (
+            store
+                .get::<String>(crate::receive::NS_GROUPIDX, &gkey)
+                .await
+                .unwrap(),
+            store
+                .get::<()>(crate::client::NS, crate::receive::K_GROUPIDX_MARKER)
+                .await
+                .unwrap(),
+        )
+    });
+    assert_eq!(
+        entry.as_deref(),
+        Some(group_conv.as_str()),
+        "indexed at unlock"
+    );
+    assert!(marker.is_some(), "the marker is persisted");
+    // Committed: a reload of the raw vault has them too.
+    drop(store);
+    pool.run_until(again.lock());
+    let third = reopen(&mut pool, &e);
+    let views: Value =
+        serde_json::from_str(&pool.run_until(third.messages(&peer, u64::MAX, 10)).unwrap())
+            .unwrap();
+    let q = &views[0]["quote"];
+    assert_eq!(q["groupName"], "Club", "{q}");
+    assert_eq!(q["state"], "normal");
+    assert!(q.get("groupMissing").is_none());
+}

@@ -1236,11 +1236,16 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   a direct one (Desktop's `isQuoteAMatch`, `quotes.dom.ts` L82-97, and the receive-side
   drop at `handleDataMessage.preload.ts` L442-460); in a group conversation the quote shows
   as not found, with no group name and no `group_missing`.
-  **Group index (fix round 2).** Finding a stored group by its zkgroup identifier uses the
-  vault index `groupidx/<hex identifier>` -> `g:<hex>` conversation id, written by
-  `put_group`, removed by `delete_group`, backfilled once per session from the stored group
-  records (undecodable ones skipped) before the first page of views that has a private
-  reply; until then a lookup is unresolved.
+  **Group index (`groupidx`, final wave).** Finding a stored group by its zkgroup identifier
+  uses the vault index `groupidx/<hex identifier>` -> `g:<hex>` conversation id: one entry
+  per stored group, written by `put_group` with the group record (same buffered write), and
+  removed with it (`delete_group`, test-only: no production path deletes a group record
+  yet). Groups stored before the index existed are indexed **once per vault**, at unlock
+  (and after linking, and before each connection until it has succeeded), by one scan of
+  the group records (undecodable ones skipped) under the persist lock, then a commit; the
+  persisted marker `client/groupidx-v1` (written in the same commit) keeps every later
+  session from scanning again. Views and `Receiver::handle` never scan: a lookup is one
+  `groupidx` read. An entry whose group record is gone (dangling) counts as group missing.
   **Mentions of us: DIFFERS (controller ruling, final wave).** A mention of our own ACI
   shows our contact record's name when that record has one; with no record (or one without
   a name) the view says **"You"** (`names::YOU`), never "Unknown member". Desktop shows our

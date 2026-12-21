@@ -195,8 +195,13 @@ pub(crate) const NS_GROUP: &str = "group";
 /// `groupidx`: lowercase hex of a group's zkgroup identifier -> its
 /// conversation id (`g:<hex>`). Lets a private reply's `groupId` find the
 /// stored group with one read. Written by [`put_group`], removed by
-/// [`delete_group`], rebuilt by [`backfill_group_index`].
+/// `delete_group` (test-only), backfilled once per vault by
+/// [`backfill_group_index`] ([`Receiver::ensure_group_index`]).
 pub(crate) const NS_GROUPIDX: &str = "groupidx";
+/// Key (in the `client` namespace) of the persisted marker: every group
+/// stored before `groupidx` existed has its entry
+/// ([`Receiver::ensure_group_index`]).
+pub(crate) const K_GROUPIDX_MARKER: &str = "groupidx-v1";
 
 pub(crate) fn msg_ns(conv_id: &str) -> String {
     format!("msg/{conv_id}")
@@ -357,7 +362,9 @@ fn group_index_key(master_key: &[u8; 32]) -> String {
 /// Remove group conversation `conv_id`'s record and its `groupidx` entries
 /// (every entry that points at it, so a record that no longer decodes
 /// leaves none behind). Not an error if it is not stored. Callers hold the
-/// persist lock and commit.
+/// persist lock and commit. Test-only: no production path deletes a group
+/// record yet; one that does must remove the index entries this way.
+#[cfg(test)]
 pub async fn delete_group<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     conv_id: &str,
@@ -375,7 +382,7 @@ pub async fn delete_group<B: KvBackend + Clone>(
     store.delete(NS_GROUP, conv_id).await
 }
 
-/// Write the `groupidx` entry of every stored group (once per session, see
+/// Write the `groupidx` entry of every stored group (once per vault, see
 /// [`Receiver::ensure_group_index`]): one scan of the group records, those
 /// that cannot be read skipped, so one damaged record never hides the
 /// others. Buffered; the caller holds the persist lock and commits.
@@ -390,6 +397,17 @@ pub(crate) async fn backfill_group_index<B: KvBackend + Clone>(
             .await?;
     }
     Ok(())
+}
+
+/// Whether the `groupidx` backfill marker ([`K_GROUPIDX_MARKER`]) is
+/// stored (any value: only its presence counts).
+async fn group_index_marked<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<bool, CoreError> {
+    Ok(store
+        .get_with(crate::client::NS, K_GROUPIDX_MARKER, |_| Ok(()))
+        .await?
+        .is_some())
 }
 
 /// Apply a fetched group timer (`secs`; `None` = off) to the stored
@@ -502,10 +520,13 @@ impl MemberNames {
     /// The stored group whose zkgroup identifier is `gid` (a private reply's
     /// `groupId`): its conversation id and display name. One `groupidx`
     /// read plus one group read, once per distinct identifier per build; no
-    /// scan (the index is filled by [`put_group`] and
-    /// [`Receiver::ensure_group_index`]). A group missing from the index, or
-    /// not readable, is `None`; a record that does not decode still resolves
-    /// (under its fallback title).
+    /// scan (the index is filled by [`put_group`] and, for groups stored
+    /// before it, [`Receiver::ensure_group_index`] at unlock). `None` (group
+    /// missing) when the index has no entry, when the entry dangles (its
+    /// group record is gone: `Ok(None)`), or when a read fails. A record
+    /// that is stored but does not decode still resolves. The name is the
+    /// group's own ([`names::group_name`]), else "Unknown group": never
+    /// derived from an id.
     async fn group<B: KvBackend + Clone>(
         &mut self,
         store: &EncryptedStore<B>,
@@ -515,13 +536,15 @@ impl MemberNames {
             return r.clone();
         }
         let r = match store.get::<String>(NS_GROUPIDX, &hex(gid)).await {
-            Ok(Some(conv)) => {
-                let info = absent_if_undecodable(get_group(store, &conv).await)
-                    .ok()
-                    .flatten();
-                let name = names::group_title(info.as_ref(), &conv);
-                Some((conv, name))
-            }
+            Ok(Some(conv)) => match get_group(store, &conv).await {
+                Ok(Some(info)) => {
+                    let name =
+                        names::group_name(&info).unwrap_or_else(|| names::UNKNOWN_GROUP.to_owned());
+                    Some((conv, name))
+                }
+                Err(CoreError::Decode(_)) => Some((conv, names::UNKNOWN_GROUP.to_owned())),
+                Ok(None) | Err(_) => None,
+            },
             _ => None,
         };
         self.groups.insert(*gid, r.clone());
@@ -969,12 +992,9 @@ pub struct Receiver<B: KvBackend + Clone> {
     aci: ProtocolStores<B>,
     pni: Option<(Pni, ProtocolStores<B>)>,
     our_aci: Aci,
-    /// Whether the `groupidx` backfill ran this session
-    /// ([`Self::ensure_group_index`]).
+    /// Whether this session knows the `groupidx` backfill is done (its
+    /// persisted marker was read or written, [`Self::ensure_group_index`]).
     group_index_ready: Cell<bool>,
-    /// Whether a receive buffered the `groupidx` backfill this session (a
-    /// private reply needs it before [`Self::ensure_group_index`] can run).
-    group_index_scanned: Cell<bool>,
     device: DeviceId,
     trust_roots: Vec<PublicKey>,
     aci_lock: Mutex<()>,
@@ -1057,7 +1077,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
             pni,
             our_aci: aci,
             group_index_ready: Cell::new(false),
-            group_index_scanned: Cell::new(false),
             device,
             trust_roots: production_trust_roots()?,
             aci_lock: Mutex::new(()),
@@ -1134,21 +1153,37 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// Make sure every stored group has its `groupidx` entry (groups saved
-    /// before the index existed): once per session, one scan of the group
-    /// records ([`backfill_group_index`], damaged ones skipped), written
-    /// under the persist lock and committed after it is released (the lock
-    /// order: never commit under it). The flag is set only on success, so a
-    /// failure is retried on the next call. Views never call this
-    /// (they stay read-only): the caller that loads a page does.
+    /// before the index existed): once per vault, gated by the persisted
+    /// marker [`K_GROUPIDX_MARKER`]. The client runs it at unlock (and after
+    /// linking, and before each connection while it has not succeeded), so
+    /// views and [`Self::handle`] never scan. Without the marker: one scan
+    /// of the group records ([`backfill_group_index`], damaged ones
+    /// skipped) and the marker, written under the persist lock (after a
+    /// wiped check) and committed after it is released (the lock order:
+    /// never commit under it). The in-memory flag is set only on success,
+    /// so a failure is retried by the next call.
     pub(crate) async fn ensure_group_index(&self) -> Result<(), CoreError> {
         if self.group_index_ready.get() {
             return Ok(());
         }
-        {
-            let _p = self.persist_lock.lock().await;
-            backfill_group_index(&self.store).await?;
+        if !group_index_marked(&self.store).await? {
+            {
+                let _p = self.persist_lock.lock().await;
+                if self.wiped.get() {
+                    return Err(wiped_err());
+                }
+                // Read again under the lock (answered from the cache).
+                if !group_index_marked(&self.store).await? {
+                    backfill_group_index(&self.store).await?;
+                    self.store
+                        .put(crate::client::NS, K_GROUPIDX_MARKER, &())
+                        .await?;
+                }
+            }
+            self.commit().await?;
+        } else if self.wiped.get() {
+            return Err(wiped_err());
         }
-        self.commit().await?;
         self.group_index_ready.set(true);
         Ok(())
     }
@@ -1158,25 +1193,14 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// Callers may hold the identity locks, never the persist lock.
     pub(crate) async fn commit(&self) -> Result<(), CoreError> {
         let _gate = self.commit_gate.lock().await;
-        self.flush_store().await
-    }
-
-    /// Flush the store. A failed flush may have lost the writes the
-    /// private-reply backfill buffered ([`Self::group_conv_of`]), so that
-    /// scan is allowed to run again.
-    async fn flush_store(&self) -> Result<(), CoreError> {
-        let r = self.store.flush().await;
-        if r.is_err() {
-            self.group_index_scanned.set(false);
-        }
-        r
+        self.store.flush().await
     }
 
     /// [`Self::commit`] for a caller that already holds the commit gate
     /// (`_gate`: its guard; the history importer's batch, whose writes and
     /// commit form one unit). Never under the persist lock.
     pub(crate) async fn commit_held(&self, _gate: &MutexGuard<'_, ()>) -> Result<(), CoreError> {
-        self.flush_store().await
+        self.store.flush().await
     }
 
     /// [`Self::commit`], then `after` while still holding the commit gate
@@ -1184,7 +1208,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// made durable from the vault client's cache).
     pub(crate) async fn commit_then(&self, after: impl FnOnce()) -> Result<(), CoreError> {
         let _gate = self.commit_gate.lock().await;
-        self.flush_store().await?;
+        self.store.flush().await?;
         after();
         Ok(())
     }

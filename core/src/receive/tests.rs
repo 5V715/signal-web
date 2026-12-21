@@ -4552,6 +4552,46 @@ fn a_damaged_group_record_does_not_break_other_lookups() {
 }
 
 #[test]
+fn a_dangling_group_index_entry_is_group_missing_and_an_untitled_group_is_unknown() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let author = random_aci().service_id_string();
+        let me = random_aci().service_id_string();
+        // An entry whose group record is gone: group missing.
+        let gone = [7u8; 32];
+        put_titled_group(&store, gone, "Gone").await;
+        store
+            .delete(NS_GROUP, &crate::receive::group_conversation_id(&gone))
+            .await
+            .unwrap();
+        let mut names = MemberNames::default();
+        let m = private_reply_in(&me, &author, group_identifier_of(&gone), 5);
+        let q = named_view(&store, &m, &mut names).await.quote.unwrap();
+        assert!(q.group_missing && q.group_name.is_none(), "{q:?}");
+        // A stored group without a title: "Unknown group", never an id.
+        let untitled = [8u8; 32];
+        put_group(
+            &store,
+            &GroupInfo {
+                title: None,
+                master_key: untitled,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        let conv = crate::receive::group_conversation_id(&untitled);
+        let m = private_reply_in(&me, &author, group_identifier_of(&untitled), 6);
+        let v = named_view(&store, &m, &mut names).await;
+        let q = v.quote.as_ref().unwrap();
+        assert_eq!(q.group_name.as_deref(), Some("Unknown group"));
+        assert!(!q.group_missing);
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(!json.contains(&conv[2..10]), "{json}");
+    });
+}
+
+#[test]
 fn ensure_group_index_backfills_once_under_the_locks() {
     block_on(async {
         let us = us().await;
@@ -4559,6 +4599,7 @@ fn ensure_group_index_backfills_once_under_the_locks() {
         let master = [9u8; 32];
         put_titled_group(&us.store, master, "Old").await;
         let k = index_key(&group_identifier_of(&master));
+        // An old vault: the group without its entry, no marker.
         us.store
             .delete(crate::receive::NS_GROUPIDX, &k)
             .await
@@ -4567,8 +4608,15 @@ fn ensure_group_index_backfills_once_under_the_locks() {
         let conv = crate::receive::group_conversation_id(&master);
         let stored: Option<String> = us.store.get(crate::receive::NS_GROUPIDX, &k).await.unwrap();
         assert_eq!(stored, Some(conv));
-        // Once per session: a second call writes nothing, even if the entry
-        // is gone again.
+        let marker: Option<()> = us
+            .store
+            .get(crate::client::NS, crate::receive::K_GROUPIDX_MARKER)
+            .await
+            .unwrap();
+        assert!(marker.is_some(), "the persisted marker");
+        // Durable: committed (the memory backend keeps what was flushed).
+        // A second call (and a new session, below) writes nothing, even if
+        // the entry is gone again.
         us.store
             .delete(crate::receive::NS_GROUPIDX, &k)
             .await
@@ -4576,6 +4624,44 @@ fn ensure_group_index_backfills_once_under_the_locks() {
         rx.ensure_group_index().await.unwrap();
         let stored: Option<String> = us.store.get(crate::receive::NS_GROUPIDX, &k).await.unwrap();
         assert_eq!(stored, None);
+    });
+}
+
+#[test]
+fn the_group_index_marker_prevents_a_second_scan_in_a_new_session() {
+    block_on(async {
+        let backend = CountReads::default();
+        let store = Rc::new(
+            EncryptedStore::create_with(backend.clone(), "pw", TEST_PARAMS)
+                .await
+                .unwrap(),
+        );
+        let identity = IdentityKeyPair::generate(&mut SystemRng);
+        let aci = random_aci();
+        let session = |store: Rc<EncryptedStore<CountReads>>| {
+            let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, 1234);
+            Receiver::new(store, aci, OUR_DEVICE, stores, None).unwrap()
+        };
+        put_titled_group(&store, [4u8; 32], "Club").await;
+        let rx = session(store.clone());
+        backend.scans.set(0);
+        rx.ensure_group_index().await.unwrap();
+        assert_eq!(backend.scans.get(), 1, "one scan of the group records");
+        // The next session (unlock) finds the marker: no scan.
+        let rx = session(store.clone());
+        backend.scans.set(0);
+        rx.ensure_group_index().await.unwrap();
+        assert_eq!(backend.scans.get(), 0, "the marker prevents a second scan");
+    });
+}
+
+#[test]
+fn ensure_group_index_refuses_a_wiped_store() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        rx.wipe().await.unwrap();
+        assert!(rx.ensure_group_index().await.is_err());
     });
 }
 
@@ -6693,12 +6779,14 @@ fn private_reply_copies_from_an_original_in_that_group_only() {
         m.body = "said in the group".into();
         put_message(&us.store, &m).await.unwrap();
         us.store.put(NS_MSGIDX, &m.id, &g).await.unwrap();
-        // The group's original matches (no index backfill done yet); the
-        // direct-chat twin is `private_reply_ignores_an_original_in_the_direct_chat`.
+        // The group's original matches (a group stored before the index,
+        // indexed by the unlock-time backfill); the direct-chat twin is
+        // `private_reply_ignores_an_original_in_the_direct_chat`.
         us.store
             .delete(crate::receive::NS_GROUPIDX, &index_key(&gid))
             .await
             .unwrap();
+        rx.ensure_group_index().await.unwrap();
         let mut q = quote_proto(T0, &us.aci_str(), "forged");
         q.group_id = Some(gid.to_vec());
         deliver(&rx, &us, &a, &reply_content("r", T0 + 1, q), T0 + 1).await;
@@ -7621,56 +7709,6 @@ fn private_reply_ignores_an_original_in_the_direct_chat() {
         let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 1).await.unwrap();
         assert!(q.referenced_not_found);
         assert_eq!(q.text, "forged");
-    });
-}
-
-#[test]
-fn a_failed_commit_makes_the_group_index_scan_run_again() {
-    block_on(async {
-        let us = us().await;
-        let fail = Rc::new(Cell::new(false));
-        #[derive(Clone)]
-        struct FailPut(MemoryBackend, Rc<Cell<bool>>);
-        #[async_trait(?Send)]
-        impl KvBackend for FailPut {
-            async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
-                self.0.get(k).await
-            }
-            async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
-                self.0.put(k, v).await
-            }
-            async fn flush(&self) -> Result<(), CoreError> {
-                if self.1.get() {
-                    return Err(CoreError::Storage("injected".into()));
-                }
-                Ok(())
-            }
-            async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
-                self.0.put_if_absent(k, v).await
-            }
-            async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
-                self.0.delete(k).await
-            }
-            async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
-                self.0.scan_prefix(p).await
-            }
-            async fn clear(&self) -> Result<(), CoreError> {
-                self.0.clear().await
-            }
-        }
-        let backend = FailPut(us.backend.clone(), fail.clone());
-        let store = Rc::new(EncryptedStore::unlock(backend, "pw").await.unwrap());
-        let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, us.identity, 1234);
-        let rx = Receiver::new(store.clone(), us.aci, OUR_DEVICE, stores, None).unwrap();
-        rx.group_index_scanned.set(true);
-        store.put("scratch", "k", &1u8).await.unwrap();
-        fail.set(true);
-        assert!(rx.commit().await.is_err());
-        assert!(!rx.group_index_scanned.get(), "retried with the next scan");
-        fail.set(false);
-        rx.group_index_scanned.set(true);
-        rx.commit().await.unwrap();
-        assert!(rx.group_index_scanned.get());
     });
 }
 

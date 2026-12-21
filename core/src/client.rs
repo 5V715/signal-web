@@ -2201,7 +2201,14 @@ where
                 ClientGroupEnv::shared(&client.inner),
                 client.inner.unauth_chat(),
             )?;
-            *client.inner.session.borrow_mut() = Some(Rc::new(session));
+            let session = Rc::new(session);
+            *client.inner.session.borrow_mut() = Some(session.clone());
+            // Groups stored before the `groupidx` index existed get their
+            // entry now, once per vault (a persisted marker), so a private
+            // reply resolves on the first page. A failure (storage) is
+            // retried before each connection ([`Inner::run`]); unlocking
+            // does not fail for it.
+            let _ = session.receiver.ensure_group_index().await;
         }
         Ok(client)
     }
@@ -2318,6 +2325,9 @@ where
             return Err(locked());
         }
         *inner.session.borrow_mut() = Some(session.clone());
+        // A new vault has no group before the index: this only writes the
+        // marker ([`Receiver::ensure_group_index`]).
+        let _ = session.receiver.ensure_group_index().await;
         inner
             .history_no_key
             .set(with_history && data.ephemeral_backup_key.is_none());
@@ -2518,19 +2528,6 @@ where
         } else {
             HashSet::new()
         };
-        // Groups saved before the `groupidx` index existed get their entry
-        // now (once per session), before any private reply is resolved.
-        // Views stay read-only; a failure here leaves such a reply
-        // unresolved ("group missing") and is retried with the next page.
-        if msgs
-            .iter()
-            .any(|m| m.quote.as_ref().is_some_and(|q| q.group_id.is_some()))
-        {
-            let session = self.inner.session.borrow().clone();
-            if let Some(s) = session {
-                let _ = s.receiver.ensure_group_index().await;
-            }
-        }
         let mut views: Vec<MessageView> = Vec::with_capacity(msgs.len());
         // One cache for the page: one contact read per distinct member.
         let own = self.inner.own_aci();
@@ -3540,7 +3537,7 @@ where
             // `mark_conversation_read_here`). The queue is read before any
             // mark is staged, so a failed read leaves nothing behind for the
             // next commit.
-            let _gate = session.receiver.commit_gate().lock().await;
+            let gate = session.receiver.commit_gate().lock().await;
             let _queue = session.read_sync_lock.lock().await;
             let mut q = load_read_syncs(&session.store).await?;
             let (events, reads) = session
@@ -3556,8 +3553,7 @@ where
                 Some(ReadSyncEntry { author, ts })
             }));
             store_read_syncs_unless_wiped(&session, &q).await?;
-            // `Receiver::commit` with the gate already held.
-            session.store.flush().await?;
+            session.receiver.commit_held(&gate).await?;
             self.inner.read_syncs_dropped_full.set(
                 self.inner
                     .read_syncs_dropped_full
@@ -5132,13 +5128,12 @@ where
                 }
             }
             // Gate before the read sync lock (as in `mark_conversation_read`).
-            let _gate = s.receiver.commit_gate().lock().await;
+            let gate = s.receiver.commit_gate().lock().await;
             let _queue = s.read_sync_lock.lock().await;
             let mut q = load_read_syncs(&s.store).await?;
             q.remove(chunk);
             store_read_syncs_unless_wiped(s, &q).await?;
-            // `Receiver::commit` with the gate already held.
-            s.store.flush().await?;
+            s.receiver.commit_held(&gate).await?;
         }
         Ok(())
     }
@@ -5682,6 +5677,12 @@ where
     async fn run(self: &Rc<Self>, s: &Rc<Session<B>>, stop: &Signal, sink: &EventSink) {
         let mut backoff = Backoff::new();
         loop {
+            // The `groupidx` backfill if unlock could not finish it (a
+            // no-op once done): before any envelope is handled, so
+            // `Receiver::handle` never scans. A failure does not hold up
+            // the connection (private replies to such old groups stay
+            // unresolved until it succeeds).
+            let _ = s.receiver.ensure_group_index().await;
             match self.connection(s, stop, sink).await {
                 Conn::Stopped | Conn::Unlinked => return,
                 Conn::Dropped { connected } => {
