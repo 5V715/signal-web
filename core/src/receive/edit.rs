@@ -71,7 +71,7 @@ pub(super) struct HeldEdit {
     conv_id: String,
     target_ts: u64,
     edit_ts: u64,
-    body: String,
+    body: Zeroizing<String>,
     /// The edit's server time (the received time when it has none).
     received_ms: u64,
 }
@@ -129,11 +129,29 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// Drop the held edits that name any version of `m` (it is being
     /// deleted: they would find a deleted message).
     pub(super) fn drop_held_edits_of(&self, m: &Message) {
-        let stamps: Vec<u64> = std::iter::once(m.ts)
+        let mut stamps: Vec<u64> = std::iter::once(m.ts)
             .chain(m.edited_at)
             .chain(m.revisions.iter().map(|r| r.ts))
             .collect();
-        self.held_edits.borrow_mut().retain(|h| {
+        let mut held = self.held_edits.borrow_mut();
+        // Held edits chain: E3 names E2, E2 names E1, E1 names the message.
+        // Everything reachable goes (a fixpoint over the held targets).
+        loop {
+            let before = stamps.len();
+            for h in held.iter() {
+                if h.author == m.sender
+                    && h.conv_id == m.conv_id
+                    && stamps.contains(&h.target_ts)
+                    && !stamps.contains(&h.edit_ts)
+                {
+                    stamps.push(h.edit_ts);
+                }
+            }
+            if stamps.len() == before {
+                break;
+            }
+        }
+        held.retain(|h| {
             !(h.author == m.sender && h.conv_id == m.conv_id && stamps.contains(&h.target_ts))
         });
     }
@@ -247,7 +265,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             conv_id: target_conv.id.clone(),
             target_ts,
             edit_ts,
-            body,
+            body: Zeroizing::new(body),
             received_ms,
         };
         match self.try_apply(&e).await? {
@@ -266,6 +284,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                     self.settle_held_edits(&m.sender, &m.conv_id, newest_ts(&m), received_ms)
                         .await?,
                 );
+                super::delete::finalize_deleted(&mut events);
                 Ok(events)
             }
         }
@@ -355,7 +374,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         let previous = Revision {
             ts: newest_ts(&msg),
-            body: std::mem::replace(&mut msg.body, e.body.clone()),
+            body: std::mem::replace(&mut msg.body, String::clone(&e.body)),
             attachments: msg.attachments.clone(),
         };
         // The first revision is the original, whose timestamp is the id's.

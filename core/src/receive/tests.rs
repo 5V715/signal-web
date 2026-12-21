@@ -5260,9 +5260,11 @@ fn early_delete_naming_an_edit_applies_when_the_edit_does() {
             .handle(&send(&a, &us, &edit_of(T0, "second", e), e).await, d + 1)
             .await
             .unwrap();
+        // One event, the tombstone: the edit's text is never announced.
         let up = updated(&ev);
-        assert_eq!(up.len(), 2, "{ev:?}");
-        assert!(up[1].deleted && up[1].body.is_empty());
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert!(up[0].deleted && up[0].body.is_empty());
+        assert!(!serde_json::to_string(&ev).unwrap().contains("second"));
         let m = stored(&us, &a.aci(), &a.aci(), T0).await;
         assert!(m.deleted && m.body.is_empty() && m.revisions.is_empty());
         assert_eq!(m.edited_at, None);
@@ -5286,9 +5288,16 @@ fn early_delete_naming_an_edit_applies_when_the_edit_does() {
             .await
             .unwrap();
         assert_eq!((rx.held_delete_count(), rx.held_edit_count()), (1, 2));
-        rx.handle(&send(&a, &us, &text("v0", t), t).await, d + 1)
+        let ev = rx
+            .handle(&send(&a, &us, &text("v0", t), t).await, d + 1)
             .await
             .unwrap();
+        // The arrival, the edits and the delete merge into one tombstone
+        // announcement.
+        assert_eq!((added(&ev).len(), updated(&ev).len()), (1, 0), "{ev:?}");
+        assert!(added(&ev)[0].deleted);
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(!json.contains("v0") && !json.contains("v1") && !json.contains("v2"));
         let m = stored(&us, &a.aci(), &a.aci(), t).await;
         assert!(m.deleted && m.body.is_empty() && m.revisions.is_empty());
         assert_eq!((rx.held_delete_count(), rx.held_edit_count()), (0, 0));
@@ -5333,5 +5342,72 @@ fn clearing_held_state_forgets_deleted_media_too() {
         rx.clear_held_edits();
         let gone = rx.take_deleted_media();
         assert!(gone.chunks.is_empty() && gone.messages.is_empty());
+    });
+}
+
+#[test]
+fn live_edit_then_held_delete_announces_only_the_tombstone() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "orig", T0).await;
+        let e = T0 + 1_000;
+        let d = T0 + 2_000;
+        rx.handle(&send(&a, &us, &delete_of(e, d), d).await, d)
+            .await
+            .unwrap();
+        // The edit that the delete names arrives: it is applied, then
+        // deleted, within one envelope.
+        let ev = rx
+            .handle(
+                &send(&a, &us, &edit_of(T0, "secret edit", e), e).await,
+                d + 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated(&ev).len(), 1, "{ev:?}");
+        assert!(updated(&ev)[0].deleted);
+        assert!(!serde_json::to_string(&ev).unwrap().contains("secret"));
+        assert!(stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+    });
+}
+
+#[test]
+fn held_edit_chain_of_a_deleted_message_is_dropped() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // E1 names the message, E2 names E1, E3 names E2: all held.
+        let (e1, e2, e3) = (T0 + 1_000, T0 + 2_000, T0 + 3_000);
+        for (target, body, e) in [(T0, "one", e1), (e1, "two", e2), (e2, "three", e3)] {
+            rx.handle(&send(&a, &us, &edit_of(target, body, e), e).await, e)
+                .await
+                .unwrap();
+        }
+        // An unrelated held edit stays.
+        let other = T0 + 4_000;
+        rx.handle(
+            &send(&a, &us, &edit_of(T0 + 99, "other", other), other).await,
+            other,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.held_edit_count(), 4);
+        let d = T0 + 5_000;
+        rx.handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        let ev = rx
+            .handle(&send(&a, &us, &text("first", T0), T0).await, d + 1)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_edit_count(), 1, "only the unrelated edit stays");
+        assert_eq!(rx.held_delete_count(), 0);
+        assert!(!serde_json::to_string(&ev).unwrap().contains("first"));
+        assert!(stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
     });
 }

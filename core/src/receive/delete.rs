@@ -318,10 +318,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
 
     /// Apply the held modifiers of a message just stored (`ts` is its
     /// timestamp) after `events` (what storing it produced): the delete
-    /// first, then the edits, as Desktop. `now_ms` is server time. A delete
-    /// that applies replaces the message's `MessageAdded` by one with the
-    /// tombstone, so nothing announces the content (Desktop deletes before
-    /// saving).
+    /// first, then the edits, as Desktop. `now_ms` is server time. Events
+    /// of a message that ends deleted are merged ([`finalize_deleted`]), so
+    /// nothing announces its content (Desktop deletes before saving).
     pub(super) async fn settle_held(
         &self,
         events: &mut Vec<Event>,
@@ -334,18 +333,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
             && let Some(h) = self.take_held_delete(author, conv_id, ts, now_ms)
             && let Outcome::Applied(m) = self.try_delete(&h).await?
         {
-            let view = message_view(&self.store, &m).await?;
-            let added = events.iter_mut().find_map(|e| match e {
-                Event::MessageAdded { message } if message.id == m.id => Some(message),
-                _ => None,
+            events.push(Event::MessageUpdated {
+                message: message_view(&self.store, &m).await?,
             });
-            match added {
-                Some(slot) => *slot = view,
-                None => events.push(Event::MessageUpdated { message: view }),
-            }
-            return Ok(());
+        } else {
+            events.extend(self.settle_held_edits(author, conv_id, ts, now_ms).await?);
         }
-        events.extend(self.settle_held_edits(author, conv_id, ts, now_ms).await?);
+        finalize_deleted(events);
         Ok(())
     }
 
@@ -370,5 +364,52 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }]),
             _ => Ok(vec![]),
         }
+    }
+}
+
+/// Merge the events of every message that ends deleted in `events`: its
+/// `MessageAdded` (if any) becomes the tombstone, every `MessageUpdated` of
+/// it goes (a lone one is replaced by the last tombstone), so no event
+/// carries content that was deleted within the same batch.
+pub(super) fn finalize_deleted(events: &mut Vec<Event>) {
+    let tomb = |e: &Event| match e {
+        Event::MessageAdded { message } | Event::MessageUpdated { message } if message.deleted => {
+            Some(message.clone())
+        }
+        _ => None,
+    };
+    let ids: Vec<String> = events
+        .iter()
+        .filter_map(|e| tomb(e).map(|m| m.id))
+        .collect();
+    for id in ids {
+        let Some(last) = events
+            .iter()
+            .rev()
+            .find_map(|e| tomb(e).filter(|m| m.id == id))
+        else {
+            continue;
+        };
+        let has_added = events
+            .iter()
+            .any(|e| matches!(e, Event::MessageAdded { message } if message.id == id));
+        let mut placed = false;
+        events.retain_mut(|e| match e {
+            Event::MessageAdded { message } if message.id == id => {
+                *message = last.clone();
+                placed = true;
+                true
+            }
+            Event::MessageUpdated { message } if message.id == id => {
+                if has_added || placed {
+                    false
+                } else {
+                    *message = last.clone();
+                    placed = true;
+                    true
+                }
+            }
+            _ => true,
+        });
     }
 }

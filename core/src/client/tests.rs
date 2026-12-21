@@ -503,6 +503,8 @@ struct TestBackend {
     inner: MemoryBackend,
     yield_ops: Rc<Cell<bool>>,
     gate: Rc<Gate>,
+    /// Holds the n-th `flush` (watch key `FLUSH_KEY`).
+    flush_gate: Rc<Gate>,
     /// The next `put` of this physical key fails (once).
     fail_put: Rc<RefCell<Option<Vec<u8>>>>,
     /// That failure is a vault protocol error (as `vault_err` maps
@@ -543,8 +545,15 @@ impl Gate {
     }
 }
 
+/// The watch key of [`TestBackend::flush_gate`].
+const FLUSH_KEY: &[u8] = b"flush";
+
 impl TestBackend {
     async fn before(&self, k: &[u8]) {
+        self.hold(&self.gate, k).await;
+    }
+
+    async fn hold(&self, gate: &Gate, k: &[u8]) {
         if self.yield_ops.get() {
             let mut yielded = false;
             futures::future::poll_fn(|cx| {
@@ -558,26 +567,26 @@ impl TestBackend {
             })
             .await;
         }
-        let hit = match &*self.gate.watch.borrow() {
+        let hit = match &*gate.watch.borrow() {
             Some((wk, n)) if wk.as_slice() == k => {
-                let seen = self.gate.seen.get();
-                self.gate.seen.set(seen + 1);
+                let seen = gate.seen.get();
+                gate.seen.set(seen + 1);
                 seen == *n
             }
             _ => false,
         };
         if hit {
-            self.gate.held.set(true);
+            gate.held.set(true);
             futures::future::poll_fn(|cx| {
-                if self.gate.open.get() {
+                if gate.open.get() {
                     std::task::Poll::Ready(())
                 } else {
-                    self.gate.wakers.borrow_mut().push(cx.waker().clone());
+                    gate.wakers.borrow_mut().push(cx.waker().clone());
                     std::task::Poll::Pending
                 }
             })
             .await;
-            self.gate.held.set(false);
+            gate.held.set(false);
         }
     }
 }
@@ -632,6 +641,7 @@ impl KvBackend for TestBackend {
         self.inner.clear().await
     }
     async fn flush(&self) -> Result<(), CoreError> {
+        self.hold(&self.flush_gate, FLUSH_KEY).await;
         if self.fail_flush.get() {
             return Err(CoreError::Storage("injected commit failure".into()));
         }
@@ -8521,8 +8531,10 @@ fn the_upload_slot_is_free_while_the_own_copy_is_kept() {
         serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap()).unwrap();
     let id = msgs[0]["id"].as_str().unwrap().to_owned();
     let aid = crate::kept::attachment_id(&id, 0);
-    let held = kept_key(&client, "kept", &crate::kept::chunk_key(&aid, 0));
-    *e.backend.gate.watch.borrow_mut() = Some((held, 0));
+    // A kept chunk's write is a buffered put under the persist lock, so
+    // hold the keep at its second read of the index entry (no lock held).
+    let held = kept_key(&client, "kept-index", &aid);
+    *e.backend.gate.watch.borrow_mut() = Some((held, 1));
     run_until_flag(&mut pool, &mut first, &e.backend.gate.held);
 
     // Sent, keeping its own copy: a second send to the conversation is
@@ -9280,6 +9292,14 @@ async fn delete_for_everyone(client: &C, id: &str) {
     client.inner.forget_deleted(&s);
 }
 
+fn spawn_delete(pool: &mut futures::executor::LocalPool, client: &C, id: &str) {
+    let (c2, id2) = (client.clone(), id.to_owned());
+    pool.spawner()
+        .spawn_local(async move { delete_for_everyone(&c2, &id2).await })
+        .unwrap();
+    pool.run_until_stalled();
+}
+
 fn all_chunks(client: &C, id: &str, n: u32) -> Vec<Vec<u8>> {
     let aid = crate::kept::attachment_id(id, 0);
     (0..n)
@@ -9333,21 +9353,22 @@ fn delete_during_keep_batch_then_resume_leaves_nothing() {
     client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
     let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(950, 7)]));
     let aid = crate::kept::attachment_id(&id, 0);
-    // Hold the write of chunk 8: the first batch (0-7) is committed.
-    let held = kept_key(&client, "kept", &crate::kept::chunk_key(&aid, 8));
-    *e.backend.gate.watch.borrow_mut() = Some((held, 0));
+    // Held at the commit of the first batch (chunks 0-7 written).
+    e.backend.flush_gate.seen.set(0);
+    *e.backend.flush_gate.watch.borrow_mut() = Some((FLUSH_KEY.to_vec(), 0));
     let result = spawn_keep(&mut pool, &client, &id);
-    assert!(e.backend.gate.held.get());
+    assert!(e.backend.flush_gate.held.get());
     let chunks = all_chunks(&client, &id, 10);
     assert_eq!(chunks.iter().filter(|k| raw_has(&e, k)).count(), 8);
 
-    pool.run_until(delete_for_everyone(&client, &id));
+    // The delete applies (its commit waits behind the held one).
+    spawn_delete(&mut pool, &client, &id);
+    e.backend.flush_gate.release();
+    pool.run_until_stalled();
     assert!(
         chunks.iter().all(|k| !raw_has(&e, k)),
         "the delete wipes the committed batch"
     );
-    e.backend.gate.release();
-    pool.run_until_stalled();
     assert_eq!(
         result.borrow_mut().take().unwrap().unwrap_err(),
         KeepFailure::NotFound
@@ -9356,53 +9377,23 @@ fn delete_during_keep_batch_then_resume_leaves_nothing() {
     assert!(!raw_has(&e, &kept_key(&client, "kept-index", &aid)));
 }
 
-/// Reads of message `id`'s record so far.
-fn record_reads(client: &C, e: &Env, id: &str) -> usize {
-    let (conv, _) = id.split_once('.').unwrap();
-    let key = client
-        .store()
-        .unwrap()
-        .physical_key_for_test(&format!("msg/{conv}"), id);
-    e.backend
-        .gets
-        .borrow()
-        .iter()
-        .filter(|k| **k == key)
-        .count()
-}
-
 #[test]
 fn delete_during_keep_batch_then_lock_leaves_nothing() {
     let (mut pool, e) = env();
     let (client, _phone) = pool.run_until(link(&e));
     client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
-    // A dry run counts the reads of the message record a keep makes; the
-    // last four are the checks at the start of batch 2, before its
-    // commit, before the index write, and the final one.
-    let (probe, _) = pool.run_until(store_with_attachments(&e, &client, 4, &[&sample(950, 7)]));
-    let before = record_reads(&client, &e, &probe);
-    pool.run_until(client.keep_attachment(&probe, 0)).unwrap();
-    let reads = record_reads(&client, &e, &probe) - before;
-
     let (id, _) = pool.run_until(store_with_attachments(&e, &client, 5, &[&sample(950, 7)]));
     let aid = crate::kept::attachment_id(&id, 0);
-    let (conv, _) = id.split_once('.').unwrap();
-    let rec = client
-        .store()
-        .unwrap()
-        .physical_key_for_test(&format!("msg/{conv}"), &id);
-    e.backend.gate.seen.set(0);
-    *e.backend.gate.watch.borrow_mut() = Some((rec, reads - 4));
+    e.backend.flush_gate.seen.set(0);
+    *e.backend.flush_gate.watch.borrow_mut() = Some((FLUSH_KEY.to_vec(), 0));
     let result = spawn_keep(&mut pool, &client, &id);
-    assert!(e.backend.gate.held.get(), "paused at the start of batch 2");
-    let chunks = all_chunks(&client, &id, 10);
-    assert_eq!(chunks.iter().filter(|k| raw_has(&e, k)).count(), 8);
+    assert!(e.backend.flush_gate.held.get());
 
-    // The delete lands (the gate holds only the keep's one read), then
-    // the session is locked and the keep resumes.
-    pool.run_until(delete_for_everyone(&client, &id));
+    // The delete applies (its commit waits behind the held one), then
+    // the keep resumes and the session is locked.
+    spawn_delete(&mut pool, &client, &id);
+    e.backend.flush_gate.release();
     pool.run_until(client.lock());
-    e.backend.gate.release();
     pool.run_until_stalled();
     assert!(result.borrow_mut().take().unwrap().is_err());
     let again = pool
@@ -9443,4 +9434,66 @@ fn delete_during_open_download_does_not_fill_the_cache() {
         AttachmentFailure::NotFound
     );
     assert_eq!(client.open_cache_bytes(), 0);
+}
+
+#[test]
+fn delete_paused_between_attachments_cannot_be_undone_by_a_keep() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    client.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    // Attachment 0 is ten chunks (two batches); attachment 1 is tiny.
+    let (id, _) = pool.run_until(store_with_attachments(
+        &e,
+        &client,
+        5,
+        &[&sample(950, 7), b"x"],
+    ));
+    // The keep of attachment 0 is held at the commit of its first batch.
+    e.backend.flush_gate.seen.set(0);
+    *e.backend.flush_gate.watch.borrow_mut() = Some((FLUSH_KEY.to_vec(), 0));
+    let result = spawn_keep(&mut pool, &client, &id);
+    assert!(e.backend.flush_gate.held.get(), "held at the first commit");
+
+    // The delete wipes attachment 0, then pauses reading the index of
+    // attachment 1 (a vault read in production).
+    let index1 = kept_key(&client, "kept-index", &crate::kept::attachment_id(&id, 1));
+    e.backend.gate.seen.set(0);
+    *e.backend.gate.watch.borrow_mut() = Some((index1, 0));
+    let done = Rc::new(Cell::new(false));
+    let (c2, id2, d2) = (client.clone(), id.clone(), done.clone());
+    pool.spawner()
+        .spawn_local(async move {
+            delete_for_everyone(&c2, &id2).await;
+            d2.set(true);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(e.backend.gate.held.get(), "the delete is paused");
+
+    // The keep resumes while the delete is paused, and the delete ends
+    // before the keep can clean up: the session is locked at once.
+    e.backend.flush_gate.release();
+    pool.run_until_stalled();
+    e.backend.gate.release();
+    pool.run_until(async {
+        while !done.get() {
+            futures::pending!();
+        }
+    });
+    pool.run_until(client.lock());
+    pool.run_until_stalled();
+
+    let again = pool
+        .run_until(Client::unlock(
+            e.backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    again.set_kept_limits(KEPT_CAP_BYTES, CHUNK);
+    let aid = crate::kept::attachment_id(&id, 0);
+    assert!(all_chunks(&again, &id, 10).iter().all(|k| !raw_has(&e, k)));
+    assert!(!raw_has(&e, &kept_key(&again, "kept-index", &aid)));
+    assert!(result.borrow_mut().take().unwrap().is_err());
 }

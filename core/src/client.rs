@@ -4297,25 +4297,40 @@ where
         // wiped by the delete, which counts the chunks by declared size).
         self.not_deleted(msg_id).await?;
         let store = self.store().map_err(|_| KeepFailure::NotFound)?;
+        // No session (a store-only client): no receive path to race with.
+        let session = self.session.borrow().clone();
         let bytes = &opened.bytes[..];
         let chunk = self.kept_chunk.get().max(1);
         let chunks = chunk_count(bytes.len() as u64, chunk);
         let mut n = 0u32;
         for batch in bytes.chunks(chunk * KEPT_CHUNKS_PER_FLUSH) {
-            self.not_deleted(msg_id).await?;
             let mut written = Vec::with_capacity(KEPT_CHUNKS_PER_FLUSH);
-            for part in batch.chunks(chunk) {
-                check()?;
-                let key = chunk_key(id, n);
-                store
-                    .put_encoded(NS_KEPT, &key, part)
-                    .await
-                    .map_err(|_| KeepFailure::Network)?;
-                written.push(key);
-                n += 1;
+            {
+                // Under the persist lock (keep lock -> persist, as the
+                // sweep): a delete for everyone holds it for its whole
+                // wipe, so "not deleted" stays true while this batch is
+                // written. Vault reads and buffered puts only, never
+                // held across the commit.
+                let _persist = match &session {
+                    Some(s) => Some(s.receiver.persist_lock().lock().await),
+                    None => None,
+                };
+                if session.as_ref().is_some_and(|s| s.receiver.is_wiped()) {
+                    return Err(KeepFailure::NotFound);
+                }
+                self.not_deleted(msg_id).await?;
+                for part in batch.chunks(chunk) {
+                    check()?;
+                    let key = chunk_key(id, n);
+                    store
+                        .put_encoded(NS_KEPT, &key, part)
+                        .await
+                        .map_err(|_| KeepFailure::Network)?;
+                    written.push(key);
+                    n += 1;
+                }
             }
             check()?;
-            self.not_deleted(msg_id).await?;
             self.commit_then(&store, || {
                 for k in &written {
                     store.evict(NS_KEPT, k);
@@ -4333,14 +4348,23 @@ where
         let new_total = total.saturating_add(bytes.len() as u64);
         drop(opened);
         check()?;
-        self.not_deleted(msg_id).await?;
         let rec = rec.encode().map_err(|_| KeepFailure::Network)?;
-        // Unknown until the record is committed.
-        self.kept_total.set(None);
-        store
-            .put_encoded(NS_KEPT_INDEX, id, &rec)
-            .await
-            .map_err(|_| KeepFailure::Network)?;
+        {
+            let _persist = match &session {
+                Some(s) => Some(s.receiver.persist_lock().lock().await),
+                None => None,
+            };
+            if session.as_ref().is_some_and(|s| s.receiver.is_wiped()) {
+                return Err(KeepFailure::NotFound);
+            }
+            self.not_deleted(msg_id).await?;
+            // Unknown until the record is committed.
+            self.kept_total.set(None);
+            store
+                .put_encoded(NS_KEPT_INDEX, id, &rec)
+                .await
+                .map_err(|_| KeepFailure::Network)?;
+        }
         // Past this point the keep completes: only a lock stops it.
         if stop.is_set() {
             return Err(KeepFailure::NotFound);
