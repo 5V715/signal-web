@@ -898,7 +898,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if targets.is_empty() {
             // Everybody left: nothing to send; the list is cleared.
             self.receiver
-                .update_outgoing_group(conv_id, message_id, vec![], false)
+                .update_outgoing_group(conv_id, message_id, vec![], false, false)
                 .await?;
             return Err(nothing());
         }
@@ -923,6 +923,15 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             self.server_time.fresh_now_ms(now_ms),
         )
         .await?;
+        // Whether it goes with the stored copy wiped (stored so after it).
+        let wiped = compose
+            .quote
+            .as_ref()
+            .is_some_and(|q| q.kind == crate::model::QuoteKind::Removed)
+            && stored
+                .quote
+                .as_ref()
+                .is_some_and(|q| q.kind != crate::model::QuoteKind::Removed);
         let data = self.group_data(
             &stored.body,
             ts,
@@ -955,7 +964,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 if not_delivered.len() < targets.len()
                     && let Err(pe) = self
                         .receiver
-                        .update_outgoing_group(conv_id, message_id, not_delivered, true)
+                        .update_outgoing_group(conv_id, message_id, not_delivered, true, wiped)
                         .await
                 {
                     return Err(with_note(
@@ -985,7 +994,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         drop(data);
         let (message, events, mut persist_error) = match self
             .receiver
-            .update_outgoing_group(conv_id, message_id, still.clone(), !delivered.is_empty())
+            .update_outgoing_group(
+                conv_id,
+                message_id,
+                still.clone(),
+                !delivered.is_empty(),
+                wiped,
+            )
             .await
         {
             Ok((m, ev)) => (m, ev, None),

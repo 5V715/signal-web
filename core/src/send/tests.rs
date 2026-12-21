@@ -2388,5 +2388,54 @@ fn an_expired_or_corrupt_original_is_not_quoted_and_the_send_goes_on() {
     });
 }
 
+/// Make the stored `id` of `conv` expired by `at` (its timer ran out, not
+/// swept), or, with `None`, a record that no longer decodes.
+pub(super) async fn spoil_original(
+    store: &EncryptedStore<MemoryBackend>,
+    conv: &str,
+    id: &str,
+    at: Option<u64>,
+) {
+    match at {
+        Some(at) => {
+            let mut m = crate::receive::get_message(store, conv, id)
+                .await
+                .unwrap()
+                .unwrap();
+            m.expires_in_ms = Some(60_000);
+            m.expires_at = Some(at);
+            crate::receive::put_message(store, &m).await.unwrap();
+        }
+        None => store
+            .put_encoded(&crate::receive::msg_ns(conv), id, b"rot")
+            .await
+            .unwrap(),
+    }
+    store.flush().await.unwrap();
+}
+
+#[test]
+fn the_sealed_sender_certificate_is_fetched_before_the_aci_lock() {
+    block_on(async {
+        let us = sealed_us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        *us.server.cert_probe.borrow_mut() = Some(us.sender.receiver.clone());
+        us.sender.send_text(&bob, "one", T0).await.unwrap();
+        assert_eq!(us.server.unauth_puts.borrow().len(), 1, "sealed");
+        assert_eq!(us.server.cert_gets.get(), 1);
+        assert!(
+            !us.server.cert_under_aci.get(),
+            "no fetch under the ACI lock"
+        );
+        // The stored certificate serves the next send, as before.
+        us.sender.send_text(&bob, "two", T0 + 1).await.unwrap();
+        assert_eq!(us.server.unauth_puts.borrow().len(), 2, "sealed");
+        assert_eq!(us.server.cert_gets.get(), 1);
+        assert!(!us.server.cert_under_aci.get());
+    });
+}
+
 mod attachment_tests;
 mod group_tests;

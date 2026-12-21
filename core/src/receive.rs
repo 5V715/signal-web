@@ -1575,7 +1575,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// After a group retry: the stored outgoing message `id` of `conv_id`
     /// gets `not_delivered`; a `Failed` one becomes `Sent` when
     /// `delivered_some` (other statuses stay: receipts may have moved it
-    /// on). Buffered; commit to make it durable. The updated message and
+    /// on); with `wipe_quote` its quote is wiped (the retry sent it so). Buffered; commit to make it durable. The updated message and
     /// its `MessageUpdated` event.
     pub(crate) async fn update_outgoing_group(
         &self,
@@ -1583,6 +1583,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         id: &str,
         not_delivered: Vec<Aci>,
         delivered_some: bool,
+        wipe_quote: bool,
     ) -> Result<(Message, Vec<Event>), CoreError> {
         let _p = self.persist_lock.lock().await;
         if self.wiped.get() {
@@ -1595,6 +1596,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
         msg.not_delivered = not_delivered;
         if delivered_some && msg.status == MessageStatus::Failed {
             msg.status = MessageStatus::Sent;
+        }
+        // The retry went with the quote wiped: stored as it went out, the
+        // copy out of its index.
+        if wipe_quote
+            && msg
+                .quote
+                .as_ref()
+                .is_some_and(|q| q.kind != crate::model::QuoteKind::Removed)
+        {
+            drop_quote_index(&self.store, &msg).await?;
+            if let Some(q) = msg.quote.as_mut() {
+                quote::wipe_quote(q);
+            }
         }
         put_message(&self.store, &msg).await?;
         let event = Event::MessageUpdated {
@@ -1635,9 +1649,16 @@ impl<B: KvBackend + Clone> Receiver<B> {
             message.expires_at = old.expires_at;
         }
         // The stored quote and ranges stay: they are settled and indexed
-        // (a quote wiped meanwhile must not come back).
-        message.quote = old.quote.clone();
+        // (a quote wiped meanwhile must not come back), unless the resend
+        // went with the quote wiped (its original deleted, expired or
+        // unreadable by then): then that is stored, as it went out, and
+        // the copy leaves its index.
         message.ranges = old.ranges.clone();
+        if wipes_quote(&old, &message) {
+            drop_quote_index(&self.store, &old).await?;
+        } else {
+            message.quote = old.quote.clone();
+        }
         drop(old);
         expiry::track(&self.store, &message).await?;
         media::put_for_message(&self.store, &message).await?;
@@ -2925,6 +2946,18 @@ async fn decrypt_prekey<B: KvBackend + Clone>(
     )
     .await
     .map(|r| (r.plaintext, true))
+}
+
+/// Whether resending `new` in place of the stored `old` wipes `old`'s
+/// quote (it went out wiped, `send::compose::fresh`).
+fn wipes_quote(old: &Message, new: &Message) -> bool {
+    old.quote
+        .as_ref()
+        .is_some_and(|q| q.kind != crate::model::QuoteKind::Removed)
+        && new
+            .quote
+            .as_ref()
+            .is_some_and(|q| q.kind == crate::model::QuoteKind::Removed)
 }
 
 mod delete;

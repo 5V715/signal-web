@@ -1101,6 +1101,9 @@ struct WipeUp {
     store: Rc<crate::store::EncryptedStore<MemoryBackend>>,
     conv: String,
     id: String,
+    /// Instead of deleting it: expire it by this time (`Some`) or make its
+    /// record undecodable (`Some(None)`).
+    spoil: Option<Option<u64>>,
 }
 
 #[async_trait(?Send)]
@@ -1112,7 +1115,10 @@ impl Uploader for WipeUp {
         progress: &dyn Fn(u64),
         _cancel: &dyn Fn() -> bool,
     ) -> Result<(), CoreError> {
-        super::wipe_original(&self.store, &self.conv, &self.id).await;
+        match self.spoil {
+            None => super::wipe_original(&self.store, &self.conv, &self.id).await,
+            Some(at) => super::spoil_original(&self.store, &self.conv, &self.id, at).await,
+        }
         progress(ciphertext.len() as u64);
         Ok(())
     }
@@ -1138,6 +1144,7 @@ fn an_original_deleted_during_the_upload_is_not_quoted() {
             store: us.store.clone(),
             conv: bob.clone(),
             id: orig.id.clone(),
+            spoil: None,
         };
         let a = att(png(900), None, 1, 1);
         let now_ms = move || NOW;
@@ -1166,5 +1173,72 @@ fn an_original_deleted_during_the_upload_is_not_quoted() {
             .unwrap()
             .unwrap();
         assert_eq!(stored.quote.unwrap().kind, QuoteKind::Removed);
+    });
+}
+
+#[test]
+fn a_resend_whose_original_expired_or_rotted_meanwhile_stores_what_went_out() {
+    use crate::model::QuoteKind;
+    use crate::send::compose::Compose;
+    let mut pool = LocalPool::new();
+    // Server time NOW + SERVER_AHEAD: the sweep's clock.
+    let us = pool.run_until(us_ahead());
+    let bob = bob_name();
+    pool.run_until(async {
+        with_phone(&us).await;
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        for (i, spoil) in [Some(NOW), None].into_iter().enumerate() {
+            let orig = super::original(&bob, &bob, T0 - 100 + i as u64);
+            super::put_original(&us.store, &orig).await;
+            let compose = Compose {
+                quote: crate::receive::reply_quote(&orig),
+                ranges: vec![],
+            };
+            // The upload's pending record is resent once the bytes are up
+            // (`retry` = the pending record): meanwhile the original ran out
+            // or rotted.
+            let up = WipeUp {
+                store: us.store.clone(),
+                conv: bob.clone(),
+                id: orig.id.clone(),
+                spoil: Some(spoil),
+            };
+            let a = att(png(900), None, 1, 1);
+            let now_ms = move || NOW + i as u64;
+            let progress = |_n: u64| {};
+            let started = |_: &str| {};
+            let ctx = UploadCtx {
+                uploader: &up,
+                progress: &progress,
+                cancel: &|| false,
+                now_ms: &now_ms,
+                started: &started,
+            };
+            let out = us
+                .sender
+                .send_attachment(&bob, &a, Some("pic"), &compose, None, &ctx)
+                .await
+                .map_err(|f| f.error)
+                .unwrap();
+            super::assert_quote_wiped(&bob_got(&us, &bob, i).await, &bob, orig.ts);
+            let own = auth_puts_to(&us, &us.aci_str());
+            {
+                let remotes = us.server.remotes.borrow();
+                let (_, c) = open(&us, &remotes[&us.aci_str()], 1, &own[i]).await;
+                super::assert_quote_wiped(&sent_of(&c).message.unwrap(), &bob, orig.ts);
+            }
+            let stored = crate::receive::get_message(&us.store, &bob, &out.outcome.message.id)
+                .await
+                .unwrap()
+                .unwrap();
+            let q = stored.quote.unwrap();
+            assert_eq!(q.kind, QuoteKind::Removed, "stored as sent");
+            assert!(q.text.is_empty() && q.attachments.is_empty() && q.ranges.is_empty());
+            // No index entry is left for the wiped copy.
+            let by = crate::receive::read_quoted_by(&us.store, &orig.id)
+                .await
+                .unwrap();
+            assert!(by.ids.is_empty(), "{:?}", by.ids.len());
+        }
     });
 }

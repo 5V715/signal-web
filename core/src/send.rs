@@ -655,6 +655,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             deleted: false,
         };
 
+        // The sealed-sender inputs before the ACI lock: the certificate
+        // fetch is a network call (a stored one serves without a request).
+        let note_to_self = dest_str == self.our_name();
+        let sealed = match self.unauth.as_deref() {
+            Some(_) if !note_to_self => self.sealed_inputs(&dest_str, now_ms).await,
+            _ => None,
+        };
         let _guard = self.receiver.aci_lock().lock().await;
         if self.receiver.is_wiped() {
             return Err(CoreError::Storage("store wiped (unlinked)".into()).into());
@@ -691,11 +698,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // Key material (our profile key, attachment keys) is wiped on drop.
         let content = group::WipedContent::data(data);
 
-        let note_to_self = dest_str == self.our_name();
         let delivered = if note_to_self {
             Ok(false)
         } else {
-            self.deliver(&dest, &dest_str, &content.0, ts, now_ms).await
+            self.deliver(&dest, &dest_str, &content.0, ts, now_ms, sealed)
+                .await
         };
         // Outgoing timers start at send time (Signal server time; the send
         // just refreshed it). Unknown: the next sweep starts it.
@@ -945,10 +952,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     }
 
     /// Deliver a 1:1 `content` to `dest` (`dest_str`): sealed when the
-    /// module's conditions hold, else identified. `Ok(true)`: it went
-    /// sealed. On a 401 of the sealed send the contact's access key is
-    /// marked stale and the identified send runs once; any other sealed
-    /// failure is returned as is (no identified resend).
+    /// module's conditions hold (`sealed`: [`Self::sealed_inputs`], read by
+    /// the caller before it took the ACI lock; an access key marked stale
+    /// since is not used), else identified. `Ok(true)`: it went sealed. On a
+    /// 401 of the sealed send the contact's access key is marked stale and
+    /// the identified send runs once; any other sealed failure is returned
+    /// as is (no identified resend).
     async fn deliver(
         &self,
         dest: &ServiceId,
@@ -956,9 +965,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         content: &sp::Content,
         ts: u64,
         now_ms: u64,
+        sealed: Option<(UnauthAccess, SenderCertificate)>,
     ) -> Result<bool, CoreError> {
         if let Some(unauth) = self.unauth.as_deref()
-            && let Some((access, cert)) = self.sealed_inputs(dest_str, now_ms).await
+            && let Some((access, cert)) = sealed
+            && !self.stale_access.borrow().contains(dest_str)
         {
             let plaintext = padded_plaintext(content)?;
             // `ts` (the sent timestamp) is the envelope timestamp, as the
@@ -980,7 +991,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     }
 
     /// The access key and our sender certificate for a sealed send to
-    /// `dest_str`, or `None` (identified send): its access key is stale in
+    /// `dest_str`, or `None` (identified send); called before the ACI lock
+    /// (the certificate fetch is a network call): its access key is stale in
     /// this session, server time is not fresh, no profile key is known (or
     /// the contact record cannot be read), or the certificate is
     /// unavailable (its error is dropped: identified is today's path).

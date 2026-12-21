@@ -2183,3 +2183,62 @@ fn the_sender_certificate_is_fetched_before_the_aci_lock() {
         assert!(!w.us.server.cert_under_aci.get());
     });
 }
+
+#[test]
+fn a_group_retry_whose_original_expired_or_rotted_stores_what_went_out() {
+    use crate::model::QuoteKind;
+    use crate::send::compose::Compose;
+    for spoil in [Some(T0), None] {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let author = w.sid(0);
+            let own = w.us.aci_str();
+            let orig = super::original(&w.conv, &author, T0 - 50);
+            super::put_original(&w.us.store, &orig).await;
+            let compose = Compose {
+                quote: crate::receive::reply_quote(&orig),
+                ranges: vec![],
+            };
+            w.gs.keys_denied.borrow_mut().insert(w.sid(1));
+            let out = w
+                .sender
+                .send_text_composed(&w.conv, "first try", &compose, T0 - 10)
+                .await
+                .unwrap();
+            assert_eq!(out.message.not_delivered.len(), 1);
+            // The original runs out (server time T0) or rots before the retry.
+            super::spoil_original(&w.us.store, &w.conv, &orig.id, spoil).await;
+            w.gs.keys_denied.borrow_mut().clear();
+            w.retry(&out.message.id, T0 + 60_000).await.unwrap();
+            w.read(1, 1).await;
+            let store = w.us.server.remotes.borrow()[&w.sid(1)].dev(1).store.clone();
+            let got = crate::receive::list_messages(&store, &w.conv)
+                .await
+                .unwrap();
+            let q = got
+                .iter()
+                .find(|m| m.body == "first try")
+                .unwrap()
+                .quote
+                .clone()
+                .unwrap();
+            assert!(q.text.is_empty() && q.attachments.is_empty() && q.ranges.is_empty());
+            let sent = {
+                let remotes = w.us.server.remotes.borrow();
+                sent_of(
+                    &open(&w.us, &remotes[&own], 1, w.syncs().last().unwrap())
+                        .await
+                        .1,
+                )
+            };
+            super::assert_quote_wiped(&sent.message.unwrap(), &author, T0 - 50);
+            let q = w.stored(&out.message.id).await.quote.unwrap();
+            assert_eq!(q.kind, QuoteKind::Removed, "stored as sent");
+            assert!(q.text.is_empty() && q.attachments.is_empty() && q.ranges.is_empty());
+            let by = crate::receive::read_quoted_by(&w.us.store, &orig.id)
+                .await
+                .unwrap();
+            assert!(by.ids.is_empty());
+        });
+    }
+}

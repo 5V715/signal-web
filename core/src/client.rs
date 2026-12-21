@@ -5177,8 +5177,12 @@ where
     /// Sweep expired messages ([`expiry`]) by Signal server time, if it is
     /// known and fresh (else nothing happens: `Ok(false)`). Holds the keep
     /// lock (a keep in progress never writes media of a deleted message;
-    /// `wait_keep = false`: skip the sweep if a keep runs) and the persist
-    /// lock, commits, evicts deleted chunks and dropped decrypted
+    /// `wait_keep = false`: skip the sweep if a keep runs), then the ACI
+    /// lock (no message is removed while a send holds it, so a quoted
+    /// original cannot expire during a send's network part;
+    /// `wait_keep = false`: skip the sweep if it is held), then the persist
+    /// lock (order keep -> aci -> persist; the ACI and persist locks are
+    /// released before the commit), commits, evicts deleted chunks and dropped decrypted
     /// attachments of deleted messages from the caches, then emits the
     /// events.
     async fn sweep_once(&self, s: &Session<B>, wait_keep: bool) -> Result<bool, CoreError> {

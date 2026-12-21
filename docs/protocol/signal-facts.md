@@ -2330,7 +2330,9 @@ what Desktop **sends** and when.
     `QuoteKind::Removed`); an attachment send, a resend and a group retry re-read their stored
     record and send what it holds now (wiped through the `quotedby` index if the original was
     deleted meanwhile; a record that is gone or no longer decodes: wiped; a resend keeps its
-    stored copy unless the original is deleted, expired or unreadable by now). A wiped quote goes
+    stored copy unless the original is deleted, expired or unreadable by now, and then the
+    wiped quote is stored too, so the stored message equals what went out: the 1:1 resend's
+    `replace_outgoing` and the group retry's `update_outgoing_group`). A wiped quote goes
     with its author and id only (no text, ranges or attachment) and is stored as sent (`Removed`,
     never re-copied). An original whose record no longer decodes wipes the quote and the send
     goes on (rot never blocks a send). Envelopes on our ACI are handled under the same lock, so a
@@ -2594,7 +2596,7 @@ UI string.
 | Quote id | newest version (`edited_at ?? ts`) | CONFIRMED |
 | Quote text / ranges | current body / its ranges (signal-web: bounded as on receive) | CONFIRMED / bounds DIFFERS |
 | Quote attachment | first only, raw type and name; no thumbnail in signal-web, so no `image/gif` for a GIF (as Desktop's receiver without a thumbnail) | CONFIRMED / DIFFERS (thumbnail, GIF) |
-| Deleted original meanwhile | quote re-read under the ACI lock right before the `DataMessage` is built: wiped, author and id only | owner's rule (bound: expiry during the network part) |
+| Deleted, expired or corrupt original meanwhile | quote re-read under the ACI lock right before the `DataMessage` is built: wiped, author and id only, and stored as sent (new sends, resends, group retries); expired = `expires_at` <= server time; the sweep takes the ACI lock, so nothing expires during a send's network part | owner's rule (window closed) |
 | `requiredProtocolVersion` | always set: 6 with ranges, else 0 | CONFIRMED |
 | Reply target | same conversation, stored, not deleted, not our `Failed`; else fixed error, nothing sent | CONFIRMED (`canReply`) / signal-web rule |
 | Private replies | Desktop: behind a flag; signal-web: none | DIFFERS |
