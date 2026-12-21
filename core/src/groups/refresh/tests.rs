@@ -1184,3 +1184,93 @@ fn stored_invalid_avatar_path_still_loads_and_refreshes() {
         assert_eq!(raw[0], 3);
     });
 }
+
+// ---- Held reactions wait for the group state ----
+
+fn sample_message(conv: &str, author: &str, ts: u64) -> crate::model::Message {
+    crate::model::Message {
+        id: format!("{author}.{ts}"),
+        conv_id: conv.into(),
+        sender: author.into(),
+        ts,
+        body: "hi".into(),
+        outgoing: false,
+        status: crate::model::MessageStatus::Received,
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![],
+        not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        quote: None,
+        ranges: vec![],
+        reactions: vec![],
+        deleted: false,
+    }
+}
+
+fn reaction_dm(author: &str, target: u64, ts: u64) -> crate::provision::proto::DataMessage {
+    use crate::provision::proto as sp;
+    sp::DataMessage {
+        timestamp: Some(ts),
+        reaction: Some(sp::data_message::Reaction {
+            emoji: Some("\u{1F44D}".into()),
+            remove: Some(false),
+            target_author_aci: Some(author.into()),
+            target_sent_timestamp: Some(target),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn held_reactions_apply_after_the_refresh_and_non_members_are_dropped() {
+    block_on(async {
+        let f = fixture(None).await;
+        let rx = f.env.receiver.borrow().clone().unwrap();
+        let member = Aci::from_uuid_bytes([0x02; 16]).service_id_string();
+        let stranger = Aci::from_uuid_bytes([0x09; 16]).service_id_string();
+        let author = Aci::from_uuid_bytes([0x07; 16]).service_id_string();
+        let ts = 1_800_000_000_000u64;
+        let m = sample_message(&f.gid, &author, ts);
+        crate::receive::put_message(&f.store, &m).await.unwrap();
+        f.store
+            .put(crate::receive::NS_MSGIDX, &m.id, &f.gid)
+            .await
+            .unwrap();
+        // No state yet: both are held.
+        for (who, at) in [(&member, ts + 1), (&stranger, ts + 2)] {
+            let ev = rx
+                .react_for_test(&f.gid, true, who, reaction_dm(&author, ts, at))
+                .await
+                .unwrap();
+            assert!(ev.is_empty());
+        }
+        assert_eq!(rx.held_reaction_count(), 2);
+        f.at(FETCHED + 10);
+        f.answer(Ok(fetched(3, None)));
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(rx.held_reaction_count(), 0, "settled either way");
+        let got = crate::receive::get_message(&f.store, &f.gid, &m.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.reactions.len(), 1);
+        assert_eq!(got.reactions[0].reactor, member);
+        let updated = f
+            .env
+            .events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, Event::MessageUpdated { .. }))
+            .count();
+        assert_eq!(updated, 1);
+    });
+}

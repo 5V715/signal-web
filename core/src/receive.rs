@@ -2141,7 +2141,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         mut dm: sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
         if dm.reaction.is_some() {
-            return self.on_reaction(d, dm).await;
+            return self.on_reaction(d, client_ts, &mut dm).await;
         }
         if dm.delete.is_some() {
             return self.on_delete(d, client_ts, dm).await;
@@ -2305,17 +2305,17 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut sent: sp::sync_message::Sent,
     ) -> Result<Vec<Event>, CoreError> {
+        // Our own profile key (never stored from a transcript): wiped on drop.
+        let _own_key = sent.message.as_mut().and_then(take_profile_key);
         if sent.edit_message.is_some() {
             return self.on_sent_edit(d, &mut sent).await;
         }
-        if let Some(dm) = sent.message.as_ref().filter(|m| m.reaction.is_some()) {
-            return self.on_sent_reaction(&sent, dm).await;
+        if sent.message.as_ref().is_some_and(|m| m.reaction.is_some()) {
+            return self.on_sent_reaction(&mut sent).await;
         }
         if sent.message.as_ref().is_some_and(|m| m.delete.is_some()) {
             return self.on_sent_delete(d, &mut sent).await;
         }
-        // Our own profile key (never stored from a transcript): wiped on drop.
-        let _own_key = sent.message.as_mut().and_then(take_profile_key);
         let (Some(dm), Some(ts)) = (sent.message.as_mut(), sent.timestamp) else {
             return Ok(vec![]);
         };

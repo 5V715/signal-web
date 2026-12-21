@@ -1867,7 +1867,12 @@ for this section.
   it. `hasMember` is not in the checkout: UNVERIFIED whether a pending (invited) member counts; **INFERRED
   and adopted by signal-web: full members only** (our stored group state's members; not pending, not
   banned). A reaction from a non-member is ignored, nothing written (and, DIFFERS from Desktop which
-  leaves it in its cache, 5.7, not held either).
+  leaves it in its cache, 5.7, not held either), **except** when our stored group state cannot settle it
+  (signal-web, controller ruling): the group has **no stored state**, or the reaction's `groupV2.revision` is
+  **above the stored state's revision**, and the reactor is not a member. The reaction is then **held**
+  (memory only, same bound as 5.7) and the group is noted for a refresh (`note_group`, as for messages);
+  once the refresh has stored the state, the held reactions of that group are replayed under the normal
+  locks, and a reactor who is **still not a member is dropped**.
 - **CONFIRMED** (L178-181). When the reactor is **us** (a sync transcript), the lookup
   returns the message right after the author check: no membership check, no block check and no
   send-state check. signal-web keeps that (our own reaction needs no membership), within the conversation
@@ -1885,7 +1890,10 @@ for this section.
   story). Only incoming and outgoing messages (and stories) can be reacted to. **signal-web
   (INFERRED mapping of the send state):** a reactor to our outgoing group message must be a member and
   not in `not_delivered`; a reactor to our outgoing direct message is the peer and the status is not
-  `Failed`. The reactor to a message they themselves wrote (an incoming message of theirs): allowed,
+  `Failed`. **DIFFERS (known gap):** Desktop needs a `sendStateByConversationId` entry, i.e. the reactor was a
+  recipient at send time; signal-web stores only `not_delivered`, not the recipients, so a member who joined
+  after the send (and so is not in `not_delivered`) may react. Mirroring Desktop would need the recipient list
+  in the record. The reactor to a message they themselves wrote (an incoming message of theirs): allowed,
   Desktop has no rule against it.
 - **CONFIRMED** (L345-356). A message with errors is ignored when it is incoming, or when it is outgoing
   and its status is not `partial-sent`. signal-web (INFERRED mapping): an outgoing message with status
@@ -1981,6 +1989,13 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   non-member, a tombstone, another conversation) is ignored. Replayed in arrival order when the
   target is stored, with the rules of 5.4 (so the last arrival wins, as it would have live). Lost on lock
   or reload (documented).
+  A held reaction is not duplicated (the same reactor, author, conversation, target, emoji, removal flag,
+  timestamp and source are held once). A reaction naming an **edit timestamp that never arrives** (for
+  instance an edit of a message that is deleted meanwhile) stays held until lock, the 128 bound or a wipe;
+  it is never persisted. A reaction held for a group's state (5.3) is replayed after the group's refresh.
+  The source is explicit: a sent transcript is our own reaction (sync rules, 5.4); a live reaction, even one
+  whose sender is our own ACI, follows the rules for others. The reaction message's timestamp must equal the
+  envelope's (live) or the transcript's `Sent.timestamp` (sync), as `processDataMessage` L671-682 requires.
 
 ### 5.8 What the record and the view keep
 

@@ -444,7 +444,7 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
             .await?;
 
         let gate = self.receiver.commit_gate().lock().await;
-        let picture_dropped = {
+        let (picture_dropped, reacted) = {
             let _p = self.receiver.persist_lock().lock().await;
             if self.receiver.is_wiped() {
                 return Err(wiped_err());
@@ -486,10 +486,19 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
                 state: Some(state),
             };
             put_group(&self.store, &record).await?;
-            picture_dropped
+            // Reactions that waited for this state (memory only; lost with
+            // the commit if it fails, as every held modifier).
+            let reacted = self
+                .receiver
+                .settle_held_reactions_of_group(conv_id)
+                .await?;
+            (picture_dropped, reacted)
         };
         self.receiver.commit_held(&gate).await?;
         drop(gate);
+        for e in &reacted {
+            self.env.emit(e);
+        }
         if picture_dropped {
             self.env.emit(&Event::PictureUpdated {
                 conv_id: conv_id.to_owned(),
