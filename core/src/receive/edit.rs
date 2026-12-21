@@ -98,20 +98,28 @@ fn edit_key(author: &str, ts: u64) -> String {
     format!("{author}.{ts}")
 }
 
+/// Most `editidx` entries of one message (the history import indexes the
+/// timestamps of revisions it does not keep, too; live messages have at
+/// most [`MAX_REVISIONS`]).
+pub(crate) const MAX_EDIT_INDEX: usize = 64;
+
 /// The `editidx` keys of `m`'s edits: its revisions' timestamps and
-/// `edited_at`, except the one that is the message id's own (the original,
-/// resolved through `msgidx`). Deduplicated, in order.
-pub(crate) fn edit_index_keys(m: &Message) -> Vec<String> {
+/// `edited_at`, then `extra` (timestamps of edits the history import did
+/// not keep as revisions), except the one that is the message id's own (the
+/// original, resolved through `msgidx`). Deduplicated, in order, at most
+/// [`MAX_EDIT_INDEX`].
+pub(crate) fn edit_index_keys(m: &Message, extra: &[u64]) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     for ts in m
         .revisions
         .iter()
         .map(|r| r.ts)
         .chain(m.edited_at)
+        .chain(extra.iter().copied())
         .filter(|ts| *ts != m.ts)
     {
         let key = edit_key(&m.sender, ts);
-        if !keys.contains(&key) {
+        if keys.len() < MAX_EDIT_INDEX && !keys.contains(&key) {
             keys.push(key);
         }
     }
@@ -125,8 +133,9 @@ pub(crate) fn edit_index_keys(m: &Message) -> Vec<String> {
 pub(crate) async fn put_edit_index<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
+    extra: &[u64],
 ) -> Result<(), CoreError> {
-    for key in edit_index_keys(m) {
+    for key in edit_index_keys(m, extra) {
         store.put_if_absent(NS_EDITIDX, &key, &m.id).await?;
     }
     Ok(())
@@ -414,7 +423,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             body: std::mem::replace(&mut msg.body, String::clone(&e.body)),
             attachments: msg.attachments.clone(),
         };
-        // The first revision is the original, whose timestamp is the id's.
+        // The first revision is the original, whose timestamp is the id's
+        // (for a live message; an imported one may have lost its oldest).
         msg.revisions.push(previous);
         msg.edited_at = Some(e.edit_ts);
         self.store.put(NS_EDITIDX, &new_key, &msg.id).await?;

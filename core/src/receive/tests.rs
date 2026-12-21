@@ -2827,6 +2827,12 @@ impl crate::backup::import::ImportVault for ImportVia<'_> {
         self.0.commit_held(gate).await
     }
     async fn pause(&self) {}
+    async fn tombstone_stored(
+        &self,
+        targets: &[crate::backup::import::ImportedDelete],
+    ) -> Result<Vec<String>, CoreError> {
+        self.0.tombstone_imported(targets).await
+    }
 }
 
 /// Import first, then live updates for the same ids: a read receipt from
@@ -2949,6 +2955,79 @@ fn live_receipt_and_read_sync_update_imported_messages() {
             rx.store.get::<String>(NS_MSGIDX, &out_id).await.unwrap(),
             Some(bob.clone())
         );
+    });
+}
+
+/// The history import's tombstone of an edited message (the archive names
+/// the newest version's timestamp) wipes the live copy through the
+/// receiver: the same wipe as a live delete, its wiped media reported for
+/// the client's caches.
+#[test]
+fn imported_tombstone_wipes_live_copy_through_the_receiver() {
+    use crate::backup::import::tests as fx;
+    use crate::backup::proto as bp;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let hi = data(Some("v1"), T0, vec![pointer(1)]);
+        rx.handle(&send(&a, &us, &hi, T0).await, T0).await.unwrap();
+        let e = T0 + 500;
+        let em = edit_content(edit_message(T0, "v2", e));
+        rx.handle(&send(&a, &us, &em, e).await, e).await.unwrap();
+        let id = format!("{}.{T0}", a.aci());
+        let aid = attachment_id(&id, 0);
+        us.store.put(NS_KEEPQ, &aid, &()).await.unwrap();
+        assert!(has_key(&us, NS_EDITIDX, &format!("{}.{e}", a.aci())).await);
+        let uuid =
+            uuid::Uuid::from(Aci::parse_from_service_id_string(&a.aci()).unwrap()).into_bytes();
+
+        let frames = vec![
+            crate::backup::tests::info(),
+            fx::recipient(
+                fx::R_SELF,
+                bp::recipient::Destination::Self_(bp::Self_::default()),
+            ),
+            fx::contact(fx::R_BOB, uuid, bp::Contact::default()),
+            fx::chat(fx::C_BOB, fx::R_BOB),
+            fx::item_frame(fx::chat_item(
+                fx::C_BOB,
+                fx::R_BOB,
+                e,
+                fx::incoming(e + 1, true),
+                bp::chat_item::Item::RemoteDeletedMessage(bp::RemoteDeletedMessage {}),
+            )),
+        ];
+        let keys = crate::backup::derive_keys(&[7u8; 32], &us.aci).unwrap();
+        let archive = crate::backup::tests::make_archive(&keys, &frames);
+        let mut state = crate::backup::state::ImportState::new(
+            &[7u8; 32],
+            2,
+            zeroize::Zeroizing::new("archive".into()),
+            crate::backup::state::HistoryWindow::Everything,
+        );
+        let it = crate::backup::frames(&archive, &keys).unwrap();
+        let c = crate::backup::import::import(
+            &ImportVia(&rx),
+            &us.aci,
+            it,
+            &mut state,
+            e + 100,
+            &|_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.messages, 1);
+        let msgs = us.messages(&a.aci()).await;
+        assert_eq!(msgs.len(), 1);
+        let m = &msgs[0];
+        assert!(m.deleted && m.body.is_empty() && m.attachments.is_empty());
+        assert!(m.revisions.is_empty() && m.edited_at.is_none());
+        assert!(!has_key(&us, NS_EDITIDX, &format!("{}.{e}", a.aci())).await);
+        assert!(!has_key(&us, NS_KEEPQ, &aid).await);
+        let gone = rx.take_deleted_media();
+        assert_eq!(gone.messages, vec![id]);
     });
 }
 

@@ -2328,7 +2328,12 @@ async fn decrypt_prekey<B: KvBackend + Clone>(
 
 mod delete;
 mod edit;
-pub(crate) use edit::{NS_EDITIDX, drop_edit_index, edit_index_keys, put_edit_index};
+#[cfg(test)]
+pub(crate) use delete::{DeletedMedia, tombstone_targets};
+pub(crate) use delete::{Located, locate_target};
+pub(crate) use edit::{
+    MAX_EDIT_INDEX, NS_EDITIDX, drop_edit_index, edit_index_keys, put_edit_index,
+};
 
 #[cfg(test)]
 mod tests;

@@ -41,9 +41,10 @@
 //! [`crate::store::PREFETCH_IN_FLIGHT`] reads in flight) and its commit.
 //! An eviction counted between the prefetch and the moment the gate and
 //! then the persist lock are both held (either wait can yield) makes the
-//! importer let both go and prefetch again before it writes; should an entry still be
-//! gone, the read under the gate asks the vault: slower, still correct. Under the gate every read
-//! comes before the batch's first write, so a read that fails leaves
+//! importer let both go and prefetch again before it writes; should an
+//! entry still be gone, the read under the gate asks the vault: slower,
+//! still correct. Under the gate every read comes before the batch's first
+//! write, so a read that fails leaves
 //! nothing of the batch buffered for a live commit.
 //!
 //! # Unread counts
@@ -121,11 +122,17 @@
 //! versions (`revisions`: the newest `MAX_REVISIONS`, bodies and attachment
 //! pointers bounded as the top level's; the `editidx` entries of its edits
 //! are written with it, as live edits do) and messages deleted for everyone
-//! (tombstones: no content, the timer kept). A message already stored (a
-//! tombstone included) is never replaced and gets no edit index from the
-//! archive. Other chat items are counted as unsupported, malformed ones as invalid, already expired ones
-//! (Signal server time) as expired; any chat item sent before the window's
-//! cutoff counts as out of window instead. The self recipient, release notes and
+//! (tombstones: no content, the timer kept). A message already stored is
+//! not replaced, with two exceptions: the archive's tombstone wipes a
+//! stored live copy (found by id, else through `editidx`, as Signal-Android
+//! exports a deleted edited message under its newest version's timestamp;
+//! the wipe is the live delete's, run under the batch's gate and commit by
+//! [`ImportVault::tombstone_stored`]), and a newer archive version of an
+//! edited message replaces the stored body and revisions (its attachments
+//! stay). A stored tombstone always stays. Other chat items are counted as
+//! unsupported, malformed ones as invalid, already expired ones (Signal
+//! server time) as expired; any chat item sent before the window's cutoff
+//! counts as out of window instead. The self recipient, release notes and
 //! frames that are not chat items (settings, sticker packs, call log,
 //! notification profiles, chat folders) are skipped without a count.
 //!
@@ -157,10 +164,11 @@ use crate::model::{
 };
 use crate::names;
 use crate::receive::{
-    APPLICATION_OCTET_STREAM, DIGEST_LEN, MAX_BLUR_HASH_CHARS, MAX_BODY_BYTES,
-    MAX_CONTENT_TYPE_BYTES, NS_CONV, NS_EDITIDX, NS_MSGIDX, Names, TimerOrder, edit_index_keys,
-    get_contact, get_conversation, get_group, group_conversation_id_of, msg_ns, names_of,
-    put_contact, put_conversation, put_edit_index, put_group, shorten, timer_order,
+    APPLICATION_OCTET_STREAM, DIGEST_LEN, Located, MAX_BLUR_HASH_CHARS, MAX_BODY_BYTES,
+    MAX_CONTENT_TYPE_BYTES, MAX_EDIT_INDEX, NS_CONV, NS_EDITIDX, NS_MSGIDX, Names, TimerOrder,
+    edit_index_keys, get_contact, get_conversation, get_group, get_message,
+    group_conversation_id_of, locate_target, msg_ns, names_of, put_contact, put_conversation,
+    put_edit_index, put_group, put_message, shorten, timer_order,
 };
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -203,12 +211,30 @@ pub trait ImportVault {
     /// conversations the batch touched: the live client reports them to the
     /// UI and sweeps expired messages here.
     async fn after_batch(&self, _touched: &[String], _last: bool) {}
+    /// Turn the stored messages that the archive has as deleted for
+    /// everyone into tombstones ([`ImportedDelete`]; buffered, as a live
+    /// delete does it: wiped kept media, edit index, held edits). Called
+    /// with the commit gate held, never under [`Self::persist_lock`] (it
+    /// takes that lock itself, after the gate, as the receiver does), and
+    /// before the batch's commit. Returns the conversations changed.
+    async fn tombstone_stored(&self, targets: &[ImportedDelete]) -> Result<Vec<String>, CoreError>;
     /// Whether the store was wiped (reset or unlinked): nothing may be
     /// written any more. Checked under [`Self::persist_lock`], which a wipe
     /// holds, by the media index backfill ([`crate::media::backfill`]).
     fn wiped(&self) -> bool {
         false
     }
+}
+
+/// A message the archive has as deleted for everyone, while a copy of it is
+/// stored: `ts` is the archive item's sent timestamp, which may be the last
+/// edit's (Signal-Android exports a deleted edited message under the
+/// timestamp of its newest version), so the target is found as a live
+/// delete finds it (by id, else through `editidx`).
+pub struct ImportedDelete {
+    pub conv_id: String,
+    pub author: String,
+    pub ts: u64,
 }
 
 /// What an archive recipient id stands for; a chat id stands for its
@@ -266,6 +292,10 @@ struct Importer<'a, V: ImportVault> {
     chats: HashMap<u64, Peer>,
     /// The current batch's messages, written when it is committed.
     staged: Vec<Message>,
+    /// Per staged message id: the timestamps of the archive's revisions it
+    /// does not keep (indexed in `editidx` all the same, at most
+    /// [`MAX_EDIT_INDEX`](crate::receive) in all).
+    edit_extra: HashMap<String, Vec<u64>>,
     /// Newest message ts per conversation in the current batch.
     last_ts: HashMap<String, u64>,
     /// Conversations the current batch created or changed (messages, names,
@@ -314,6 +344,7 @@ pub async fn import<V: ImportVault>(
         peers: HashMap::new(),
         chats: HashMap::new(),
         staged: Vec::new(),
+        edit_extra: HashMap::new(),
         last_ts: HashMap::new(),
         touched: BTreeSet::new(),
     };
@@ -801,12 +832,31 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         // that are well formed (a send time, some content), bodies and
         // attachments as bounded as the top level's. The top level is the
         // newest version; its send time is the last edit's.
+        // Every revision's timestamp is indexed (`editidx`), kept or not, so
+        // a delete naming a dropped one still finds the message.
+        let stamps: Vec<u64> = if deleted {
+            vec![]
+        } else {
+            ci.revisions
+                .iter()
+                .map(|r| r.date_sent)
+                .filter(|t| *t != 0 && *t != sent_ts)
+                .collect()
+        };
         let revisions = if deleted {
             vec![]
         } else {
             revisions_of(ci.revisions)
         };
+        // Set only if a revision survived the filtering (the record's
+        // invariant: `edited_at` exactly when there are revisions).
         let edited_at = (!revisions.is_empty()).then_some(ci.date_sent);
+        let extra: Vec<u64> = stamps
+            .into_iter()
+            .rev()
+            .filter(|t| !revisions.iter().any(|r| r.ts == *t) && Some(*t) != edited_at)
+            .take(MAX_EDIT_INDEX)
+            .collect();
         let message = Message {
             id: format!("{sender}.{}", sent_ts),
             conv_id: conv_id.clone(),
@@ -827,6 +877,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         };
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);
+        if !extra.is_empty() {
+            self.edit_extra.insert(message.id.clone(), extra);
+        }
         // Written with its batch ([`Self::commit_batch`]).
         self.staged.push(message);
         Ok(Outcome::Message)
@@ -844,7 +897,16 @@ impl<'a, V: ImportVault> Importer<'a, V> {
     ) -> Result<Vec<String>, CoreError> {
         let staged = std::mem::take(&mut self.staged);
         let (gate, persist) = self.prefetch_then_lock(&staged, end).await?;
-        self.write_batch(&staged, end, persist).await?;
+        let deletes = self.write_batch(&staged, end, persist).await?;
+        // Stored copies the archive has as deleted: wiped in the batch's
+        // commit, under the gate (the persist lock is taken again inside,
+        // gate first as the receiver does), so a crash never leaves the
+        // batch done and the copy alive.
+        if !deletes.is_empty() {
+            for conv in self.vault.tombstone_stored(&deletes).await? {
+                self.touched.insert(conv);
+            }
+        }
         match end {
             End::Save => save_state(self.store(), state).await?,
             End::Clear => clear_state(self.store()).await?,
@@ -896,7 +958,14 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             keys.insert((NS_MSGIDX, &m.id));
             keys.insert((ns, &m.id));
         }
-        let edit_keys: Vec<String> = staged.iter().flat_map(edit_index_keys).collect();
+        let edit_keys: Vec<String> = staged
+            .iter()
+            .flat_map(|m| {
+                let extra = self.edit_extra.get(&m.id).map_or(&[][..], |v| v);
+                edit_index_keys(m, extra)
+            })
+            .chain(staged.iter().filter(|m| m.deleted).map(|m| m.id.clone()))
+            .collect();
         for k in &edit_keys {
             keys.insert((NS_EDITIDX, k));
         }
@@ -935,20 +1004,26 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         staged: &[Message],
         end: End,
         persist: MutexGuard<'a, ()>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<ImportedDelete>, CoreError> {
         let _p = persist;
+        let extra = std::mem::take(&mut self.edit_extra);
+        let extra_of = |m: &Message| extra.get(&m.id).map_or(&[][..], |v| v.as_slice()).to_vec();
         // Reads.
-        let mut stored = Vec::with_capacity(staged.len());
+        let mut plans = Vec::with_capacity(staged.len());
         for m in staged {
             self.store().get_with(NS_MSGIDX, &m.id, |_| Ok(())).await?;
-            let s = self
-                .store()
-                .get_with(&msg_ns(&m.conv_id), &m.id, |_| Ok(()))
-                .await?;
-            stored.push(s.is_some());
-            for k in edit_index_keys(m) {
+            let stored = get_message(self.store(), &m.conv_id, &m.id).await?;
+            for k in edit_index_keys(m, &extra_of(m)) {
                 self.store().get_with(NS_EDITIDX, &k, |_| Ok(())).await?;
             }
+            plans.push(if m.deleted {
+                self.plan_tombstone(m, stored).await?
+            } else {
+                match stored {
+                    None => Plan::Write,
+                    Some(s) => refresh_of(m, s).map_or(Plan::Skip, Plan::Refresh),
+                }
+            });
         }
         let mut convs: HashMap<String, Conversation> = HashMap::new();
         for id in self.last_ts.keys() {
@@ -964,23 +1039,55 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         }
         // Writes.
         let mut changed: BTreeSet<String> = BTreeSet::new();
+        let mut deletes: Vec<ImportedDelete> = vec![];
         // An id the archive carries twice in this batch: the first copy is
         // written, the repeat is skipped (no second expiry entry, no
         // second count), as a repeat in a later batch finds it stored.
         let mut handled: HashSet<&str> = HashSet::new();
-        for (message, stored) in staged.iter().zip(stored) {
+        for (message, plan) in staged.iter().zip(plans) {
             if !handled.insert(&message.id) {
                 continue;
             }
             let conv_id = &message.conv_id;
+            // The archive's tombstone of a message stored under another
+            // timestamp (an edit's) or alive: nothing of it is written
+            // (no second record, no index entry); the stored one is wiped.
+            if let Plan::Delete = plan {
+                deletes.push(ImportedDelete {
+                    conv_id: conv_id.clone(),
+                    author: message.sender.clone(),
+                    ts: message.ts,
+                });
+                continue;
+            }
             self.store()
                 .put_if_absent(NS_MSGIDX, &message.id, conv_id)
                 .await?;
-            // A stored copy (live) wins and keeps its own timer entries.
-            // Else the timer is indexed before the message is written; the
-            // gate keeps a live copy from landing in between.
-            if stored {
-                continue;
+            // A stored copy (live) wins and keeps its own timer entries,
+            // a tombstone stays one. Else the timer is indexed before the
+            // message is written; the gate keeps a live copy from landing
+            // in between.
+            match plan {
+                Plan::Skip => continue,
+                Plan::Refresh(newer) => {
+                    // The archive has a newer version of the stored copy:
+                    // its body and revisions replace the stored ones (its
+                    // attachments stay, as edits keep them). The old index
+                    // entries the new set lacks go.
+                    let (old, new) = (
+                        edit_index_keys(&newer.0, &[]),
+                        edit_index_keys(&newer.1, &extra_of(message)),
+                    );
+                    for k in old.iter().filter(|k| !new.contains(k)) {
+                        self.store().delete(NS_EDITIDX, k).await?;
+                    }
+                    put_edit_index(self.store(), &newer.1, &extra_of(message)).await?;
+                    put_message(self.store(), &newer.1).await?;
+                    self.touched.insert(conv_id.clone());
+                    continue;
+                }
+                Plan::Write => {}
+                Plan::Delete => unreachable!("handled above"),
             }
             expiry::track_new(self.store(), message).await?;
             let written = self
@@ -991,9 +1098,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                 continue;
             }
             // The edits' index, as live edits write it (only for the copy
-            // written here: a stored copy, a tombstone included, keeps its
-            // own, and nothing of imported content comes back with it).
-            put_edit_index(self.store(), message).await?;
+            // written here: a stored copy keeps its own, and nothing of
+            // imported content comes back with it).
+            put_edit_index(self.store(), message, &extra_of(message)).await?;
             // Unread on the phone: counted, so opening the chat marks it
             // read here (and syncs that). Read ones are imported as Read.
             if !message.outgoing
@@ -1021,8 +1128,61 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         for id in changed {
             put_conversation(self.store(), &convs[&id]).await?;
         }
-        Ok(())
+        Ok(deletes)
     }
+
+    /// What to do with the archive's tombstone `m`, given the copy stored
+    /// under its own id (if any): a stored tombstone stays; a stored live
+    /// copy, found by id or through `editidx` (the archive's timestamp may
+    /// be the last edit's), is wiped by the caller; else `m` is written.
+    async fn plan_tombstone(
+        &self,
+        m: &Message,
+        stored: Option<Message>,
+    ) -> Result<Plan, CoreError> {
+        let found = match stored {
+            Some(s) => Some(s),
+            None => match locate_target(self.store(), &m.sender, m.ts).await? {
+                Located::Found(s) => Some(*s),
+                _ => None,
+            },
+        };
+        Ok(match found {
+            None => Plan::Write,
+            Some(s) if s.deleted => Plan::Skip,
+            Some(s) if s.conv_id == m.conv_id && s.sender == m.sender => Plan::Delete,
+            // Not that conversation's or author's: as any other id clash,
+            // the first write wins.
+            Some(_) => Plan::Write,
+        })
+    }
+}
+
+/// What the batch does with one staged message.
+enum Plan {
+    /// Not stored: written.
+    Write,
+    /// Stored (a live copy, or a tombstone): left as it is.
+    Skip,
+    /// The archive's tombstone of a stored live message: that one is wiped.
+    Delete,
+    /// Stored and older than the archive's version: (stored, updated).
+    Refresh(Box<(Message, Message)>),
+}
+
+/// The stored copy `s` with the archive's newer version `m`'s body,
+/// revisions and `edited_at`, if `m` is newer (its newest timestamp is
+/// greater than the stored one's) and `s` is not deleted. `(s, updated)`.
+fn refresh_of(m: &Message, s: Message) -> Option<Box<(Message, Message)>> {
+    let newest = |m: &Message| m.edited_at.unwrap_or(m.ts);
+    if s.deleted || newest(m) <= newest(&s) {
+        return None;
+    }
+    let mut updated = s.clone();
+    updated.body = m.body.clone();
+    updated.revisions = m.revisions.clone();
+    updated.edited_at = m.edited_at;
+    Some(Box::new((s, updated)))
 }
 
 /// The UUID bytes of the contact's ACI, if it has a valid one.

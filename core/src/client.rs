@@ -206,7 +206,7 @@ use crate::account::{
 use crate::attachment::{
     AttachmentError, MAX_ATTACHMENT_BYTES, decrypt_attachment, max_ciphertext_len,
 };
-use crate::backup::import::{self, ImportVault};
+use crate::backup::import::{self, ImportVault, ImportedDelete};
 use crate::backup::state::{
     HistoryMarker, HistoryWindow, ImportCounters, ImportState, clear_state, load_marker,
     load_state, mark_requested, mark_wait_started, save_state,
@@ -1467,10 +1467,19 @@ where
     async fn pause(&self) {
         self.pacer.pause().await;
     }
+    async fn tombstone_stored(&self, targets: &[ImportedDelete]) -> Result<Vec<String>, CoreError> {
+        self.session
+            .receiver
+            .set_kept_chunk(self.inner.kept_chunk.get());
+        self.session.receiver.tombstone_imported(targets).await
+    }
     fn wiped(&self) -> bool {
         self.session.receiver.is_wiped()
     }
     async fn after_batch(&self, touched: &[String], last: bool) {
+        // Kept media the batch's tombstones wiped (now committed): out of
+        // the caches.
+        self.inner.forget_deleted(self.session);
         // Show the batch's conversations now, not at the next unlock.
         self.inner.report_imported(self.session, touched).await;
         // Throttled by server time (no fresh time: the sweep would not run

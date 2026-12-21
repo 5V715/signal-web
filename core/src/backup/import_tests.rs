@@ -344,6 +344,8 @@ pub(crate) struct TestVault {
     /// gate is held, these keys are evicted first (as if another task
     /// evicted them while the importer waited for the persist lock).
     pub(crate) evict_at_persist_under_gate: RefCell<(usize, Vec<Vec<u8>>)>,
+    /// Kept chunk keys the importer's tombstones deleted.
+    pub(crate) deleted_chunks: RefCell<Vec<String>>,
 }
 
 impl TestVault {
@@ -364,6 +366,7 @@ impl TestVault {
             wipe_at: Cell::new(None),
             wiped: Cell::new(false),
             evict_at_persist_under_gate: RefCell::new((0, vec![])),
+            deleted_chunks: RefCell::new(vec![]),
         }
     }
 
@@ -429,6 +432,26 @@ impl ImportVault for TestVault {
             return Err(CoreError::Storage("crashed".into()));
         }
         self.store.flush().await
+    }
+    async fn tombstone_stored(&self, targets: &[ImportedDelete]) -> Result<Vec<String>, CoreError> {
+        // As the receiver does it: the persist lock, after the gate.
+        assert!(
+            self.gate.try_lock().is_none(),
+            "tombstones without the gate"
+        );
+        let _p = self.lock.lock().await;
+        let mut out = crate::receive::DeletedMedia::default();
+        let changed = crate::receive::tombstone_targets(
+            &self.store,
+            &sid(ME),
+            targets,
+            4096,
+            &mut |_| {},
+            &mut out,
+        )
+        .await?;
+        self.deleted_chunks.borrow_mut().extend(out.chunks);
+        Ok(changed)
     }
     async fn pause(&self) {
         let n = self.pauses.get() + 1;
@@ -1659,9 +1682,11 @@ fn imported_revisions_keep_the_newest_bounded() {
     assert_eq!(m.revisions[0].ts, base + 5);
     assert_eq!(m.revisions.last().unwrap().body, format!("rev {}", n - 1));
     assert_eq!(m.edited_at, Some(NOW - 1000));
-    // Only what is kept is indexed.
-    assert_eq!(editidx(&vault, &sid(BOB), base + 4), None);
+    // The kept ones are indexed, and the dropped too (a delete naming
+    // one still resolves); the original's ts is the id's.
+    assert_eq!(editidx(&vault, &sid(BOB), base + 4), Some(id.clone()));
     assert_eq!(editidx(&vault, &sid(BOB), base + 5), Some(id));
+    assert_eq!(editidx(&vault, &sid(BOB), base), None);
 }
 
 #[test]
@@ -1748,7 +1773,7 @@ fn imported_remote_deleted_message_is_a_tombstone() {
     stray.revisions = vec![chat_item(
         C_BOB,
         R_BOB,
-        ts + 2,
+        ts + 9,
         incoming(NOW - 700, true),
         proto::chat_item::Item::StandardMessage(text("secret")),
     )];
@@ -1824,40 +1849,241 @@ fn stored_tombstone_wins_over_imported_content() {
     assert_eq!(msg(&vault, &sid(BOB), &id).unwrap(), tomb);
 }
 
-#[test]
-fn imported_tombstone_does_not_replace_live_message() {
-    let vault = TestVault::new(Staged::default());
-    let ts = NOW - 3000;
-    let id = format!("{}.{ts}", sid(BOB));
-    let live = Message {
+/// A stored live message with kept media, a keep-queue entry, a timer,
+/// revisions and edit-index entries, as live edits and keeps leave it.
+/// `id_ts` is the id's timestamp (the original's), `edit_ts` the newest
+/// edit's.
+fn live_edited_with_media(vault: &TestVault, id_ts: u64, edit_ts: u64) -> Message {
+    let id = format!("{}.{id_ts}", sid(BOB));
+    let imported = {
+        let probe = TestVault::new(Staged::default());
+        let mut f = header();
+        f.push(item_frame(chat_item(
+            C_BOB,
+            R_BOB,
+            id_ts,
+            incoming(id_ts + 1, true),
+            with_attachments("probe", vec![pointer(Some(locator(2, "abc")))]),
+        )));
+        run(&probe, &f);
+        msg(&probe, &sid(BOB), &id).unwrap()
+    };
+    let m = Message {
         id: id.clone(),
         conv_id: sid(BOB),
         sender: sid(BOB),
-        ts,
-        body: "live".into(),
+        ts: id_ts,
+        body: "live v2".into(),
         outgoing: false,
         status: MessageStatus::Read,
-        received_ts: ts,
-        attachments: vec![],
-        expires_in_ms: None,
-        expires_at: None,
+        received_ts: id_ts,
+        attachments: imported.attachments.clone(),
+        expires_in_ms: Some(DAY_MS),
+        expires_at: Some(NOW + DAY_MS),
         not_delivered: vec![],
         not_kept: None,
-        revisions: vec![],
-        edited_at: None,
+        revisions: vec![crate::model::Revision {
+            ts: id_ts,
+            body: "live v1".into(),
+            attachments: imported.attachments,
+        }],
+        edited_at: Some(edit_ts),
         deleted: false,
     };
-    block_on(put_message(&vault.store, &live)).unwrap();
-    block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
-    block_on(vault.store.flush()).unwrap();
+    block_on(async {
+        let s = &vault.store;
+        s.put("msgidx", &id, &sid(BOB)).await.unwrap();
+        s.put("editidx", &format!("{}.{edit_ts}", sid(BOB)), &id)
+            .await
+            .unwrap();
+        crate::expiry::track_new(s, &m).await.unwrap();
+        crate::media::put_for_message(s, &m).await.unwrap();
+        put_message(s, &m).await.unwrap();
+        // Kept: the queue entry, and a kept chunk with its index entry.
+        let aid = crate::kept::attachment_id(&id, 0);
+        s.put(crate::kept::NS_KEEPQ, &aid, &()).await.unwrap();
+        s.put(crate::kept::NS_KEPT, &format!("{aid}.0"), &vec![1u8, 2, 3])
+            .await
+            .unwrap();
+        s.flush().await.unwrap();
+    });
+    m
+}
+
+fn ns_keys(vault: &TestVault, ns: &str) -> Vec<String> {
+    let mut k: Vec<String> = block_on(vault.store.list_with(ns, |_| Ok(())))
+        .unwrap()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    k.sort();
+    k
+}
+
+/// The archive says a message is deleted for everyone; a live copy with
+/// everything attached is stored: it becomes an empty tombstone, its
+/// edit index, media index and keep-queue entry and kept chunks go, its
+/// expiry entry stays.
+#[test]
+fn imported_tombstone_wipes_a_stored_live_copy() {
+    let vault = TestVault::new(Staged::default());
+    let ts = NOW - 3000;
+    let live = live_edited_with_media(&vault, ts, ts + 500);
+    let expiry_before = ns_keys(&vault, "expiry");
+    assert!(!expiry_before.is_empty());
     let mut f = header();
     f.push(item_frame(remote_deleted(
         ts,
         incoming(ts + 1, true),
         R_BOB,
     )));
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 1);
+    let m = msg(&vault, &sid(BOB), &live.id).unwrap();
+    assert!(m.deleted);
+    assert!(m.body.is_empty() && m.attachments.is_empty());
+    assert!(m.revisions.is_empty() && m.edited_at.is_none() && m.not_kept.is_none());
+    // Timer fields and expiry entry stay: it disappears on schedule.
+    assert_eq!(
+        (m.expires_in_ms, m.expires_at),
+        (live.expires_in_ms, live.expires_at)
+    );
+    assert_eq!(ns_keys(&vault, "expiry"), expiry_before);
+    assert!(ns_keys(&vault, "editidx").is_empty());
+    assert!(media_entries(&vault).is_empty());
+    assert!(ns_keys(&vault, crate::kept::NS_KEEPQ).is_empty());
+    assert!(ns_keys(&vault, crate::kept::NS_KEPT).is_empty());
+    assert!(!vault.deleted_chunks.borrow().is_empty(), "chunks evicted");
+    assert_eq!(unread_of(&vault, &sid(BOB)), 0);
+}
+
+/// An edited message deleted for everyone: Signal-Android exports the
+/// tombstone under the newest version's timestamp, not the original's.
+/// The stored copy (under the original's id) is found through `editidx`
+/// and no second record is written.
+#[test]
+fn imported_tombstone_under_an_edit_timestamp_wipes_the_original() {
+    let vault = TestVault::new(Staged::default());
+    let (ts, edit) = (NOW - 3000, NOW - 2500);
+    let live = live_edited_with_media(&vault, ts, edit);
+    let mut f = header();
+    f.push(item_frame(remote_deleted(
+        edit,
+        incoming(edit + 1, true),
+        R_BOB,
+    )));
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 1);
+    let m = msg(&vault, &sid(BOB), &live.id).unwrap();
+    assert!(m.deleted && m.body.is_empty() && m.revisions.is_empty());
+    assert!(ns_keys(&vault, "editidx").is_empty());
+    assert!(media_entries(&vault).is_empty());
+    assert!(ns_keys(&vault, crate::kept::NS_KEEPQ).is_empty());
+    // One record, no duplicate under the edit's timestamp.
+    assert_eq!(
+        block_on(list_messages(&vault.store, &sid(BOB)))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(msgidx(&vault, &format!("{}.{edit}", sid(BOB))).is_none());
+}
+
+/// Another conversation's or author's message is never wiped by an
+/// archive tombstone.
+#[test]
+fn imported_tombstone_in_another_conversation_wipes_nothing() {
+    let vault = TestVault::new(Staged::default());
+    let ts = NOW - 3000;
+    let live = live_edited_with_media(&vault, ts, ts + 500);
+    // The same author and timestamp, in the group chat.
+    let mut f = header();
+    let mut ci = remote_deleted(ts, incoming(ts + 1, true), R_BOB);
+    ci.chat_id = C_GROUP;
+    f.push(item_frame(ci));
     run(&vault, &f);
-    assert_eq!(msg(&vault, &sid(BOB), &id).unwrap(), live);
+    assert_eq!(msg(&vault, &sid(BOB), &live.id).unwrap(), live);
+}
+
+/// The archive's version is newer than the stored copy's: body and
+/// revisions are the archive's, the stored attachments stay, the edit
+/// index follows. A stored copy that is newer or equal stays as it is.
+#[test]
+fn newer_archive_version_replaces_a_stale_stored_copy() {
+    let vault = TestVault::new(Staged::default());
+    let (orig, latest) = (NOW - 3000, NOW - 1000);
+    let id = format!("{}.{orig}", sid(BOB));
+    // Stored: the original only, with an attachment.
+    let mut stored = live_edited_with_media(&vault, orig, orig + 500);
+    stored.body = "original".into();
+    stored.revisions.clear();
+    stored.edited_at = None;
+    block_on(async {
+        // As a copy stored before any edit arrived.
+        vault
+            .store
+            .delete("editidx", &format!("{}.{}", sid(BOB), orig + 500))
+            .await
+            .unwrap();
+        put_message(&vault.store, &stored).await.unwrap();
+        vault.store.flush().await.unwrap();
+    });
+    let mut f = header();
+    f.push(edited(orig, latest, incoming(NOW - 900, true), R_BOB));
+    run(&vault, &f);
+    let m = msg(&vault, &sid(BOB), &id).unwrap();
+    assert_eq!(m.body, "latest revision");
+    assert_eq!(m.edited_at, Some(latest));
+    let got: Vec<&str> = m.revisions.iter().map(|r| r.body.as_str()).collect();
+    assert_eq!(got, vec!["original", "first revision"]);
+    assert_eq!(m.attachments, stored.attachments, "attachments stay");
+    assert_eq!(editidx(&vault, &sid(BOB), latest), Some(id.clone()));
+    assert_eq!(editidx(&vault, &sid(BOB), orig + 1), Some(id.clone()));
+
+    // A stored copy at least as new is left alone.
+    let before = msg(&vault, &sid(BOB), &id).unwrap();
+    let mut f = header();
+    f.push(edited(orig, latest - 10, incoming(NOW - 900, true), R_BOB));
+    run(&vault, &f);
+    assert_eq!(msg(&vault, &sid(BOB), &id).unwrap(), before);
+}
+
+/// Every revision timestamp of the archive that maps to the message is
+/// indexed, those dropped by the bound or by filtering too, at most
+/// `MAX_EDIT_INDEX` in all.
+#[test]
+fn dropped_revision_timestamps_are_indexed_up_to_the_cap() {
+    let vault = TestVault::new(Staged::default());
+    let base = NOW - 5000;
+    let n = MAX_REVISIONS as u64 + 5;
+    let mut ci = many_revisions(base, n, NOW - 1000);
+    // One without content: dropped by filtering.
+    ci.revisions[7].item = Some(proto::chat_item::Item::StandardMessage(text("")));
+    let mut f = header();
+    f.push(item_frame(ci));
+    run(&vault, &f);
+    let id = format!("{}.{base}", sid(BOB));
+    // Dropped by the bound (rev 1..4) and by filtering (rev 7).
+    for i in [1, 4, 7] {
+        assert_eq!(
+            editidx(&vault, &sid(BOB), base + i),
+            Some(id.clone()),
+            "{i}"
+        );
+    }
+
+    let vault = TestVault::new(Staged::default());
+    let many = crate::receive::MAX_EDIT_INDEX as u64 * 2;
+    let mut f = header();
+    f.push(item_frame(many_revisions(base, many, NOW - 1000)));
+    run(&vault, &f);
+    assert_eq!(
+        ns_keys(&vault, "editidx").len(),
+        crate::receive::MAX_EDIT_INDEX
+    );
+    // The newest are kept in the index.
+    assert!(editidx(&vault, &sid(BOB), NOW - 1000).is_some());
+    assert!(editidx(&vault, &sid(BOB), base + many - 1).is_some());
 }
 
 #[test]
@@ -1879,8 +2105,13 @@ fn stored_live_copy_gets_no_imported_edit_index() {
         expires_at: None,
         not_delivered: vec![],
         not_kept: None,
-        revisions: vec![],
-        edited_at: None,
+        // Newer than the archive's version (a live edit after the backup).
+        revisions: vec![crate::model::Revision {
+            ts: orig,
+            body: "live v1".into(),
+            attachments: vec![],
+        }],
+        edited_at: Some(latest + 100),
         deleted: false,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -1913,8 +2144,12 @@ fn edited_message_and_live_original_stay_one() {
         expires_at: None,
         not_delivered: vec![],
         not_kept: None,
-        revisions: vec![],
-        edited_at: None,
+        revisions: vec![crate::model::Revision {
+            ts: orig,
+            body: "live v1".into(),
+            attachments: vec![],
+        }],
+        edited_at: Some(latest + 100),
         deleted: false,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -2827,6 +3062,7 @@ fn group_entries_share_one_digest() {
         peers: HashMap::new(),
         chats: HashMap::new(),
         staged: Vec::new(),
+        edit_extra: HashMap::new(),
         last_ts: HashMap::new(),
         touched: BTreeSet::new(),
     };

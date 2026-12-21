@@ -1138,6 +1138,32 @@ All CONFIRMED in `background.preload.ts` (checkout `8.42.0-alpha.1`, commit `2ad
 
 ---
 
+### 3.10 History import: edited and deleted messages
+
+- **CONFIRMED (Signal-Android `ChatItemArchiveExporter.kt`, `main`).** A message
+  deleted for everyone (`record.deletedBy != null`, deleter is the author) is
+  exported as `remoteDeletedMessage = RemoteDeletedMessage()` with the common
+  `dateSent = record.dateSent`. For an edited message the head row (the newest
+  version) carries that `dateSent`, so **the tombstone is under the newest
+  edit's timestamp, not the original's**; its `revisions` are not exported
+  (`repairRevisions` returns none for a non-standard item). Edit rows are
+  filtered and attached to the head only (`previousEdits`).
+- **signal-web:** an archive tombstone resolves its stored target as a live delete
+  does (by id, else the `editidx` entry of an edit's timestamp), in the same
+  conversation and from the same author, without the 48 h receive window (it
+  carries no delete time), and wipes it with the live delete's code. If nothing is
+  stored the tombstone is written under its own id. A stored tombstone stays.
+- **signal-web, `editidx` from the import:** every revision timestamp of the
+  archive item that maps to the message is indexed, those dropped by the
+  `MAX_REVISIONS` bound or by filtering too, so a delete naming one resolves;
+  at most 64 entries per message (`MAX_EDIT_INDEX`). The message's own id
+  timestamp is not indexed (`msgidx` resolves it), as for live edits. Entries
+  of dropped timestamps are not removed with the message (they are not in the
+  record), only its kept ones are; they hold no content.
+- **signal-web, stale stored copy:** if the archive's newest timestamp is greater
+  than the stored copy's (`edited_at`, else the original's) and the copy is not
+  deleted, the stored body and revisions become the archive's; attachments stay.
+
 ## Design deltas
 
 Each entry lists the fact, what the design or plan assumed, and the impact.
