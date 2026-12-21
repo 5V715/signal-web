@@ -446,13 +446,25 @@ impl ImportVault for TestVault {
         );
         let _p = self.lock.lock().await;
         let mut out = crate::receive::DeletedMedia::default();
-        let changed =
-            crate::receive::tombstone_targets(&self.store, deletes, 4096, &mut |_| {}, &mut out)
-                .await?;
+        let mut cleared = vec![];
+        let mut changed = crate::receive::tombstone_targets(
+            &self.store,
+            deletes,
+            4096,
+            &mut |_| {},
+            &mut out,
+            &mut cleared,
+        )
+        .await?;
         self.deleted_chunks.borrow_mut().extend(out.chunks);
+        let mut messages = out.messages;
+        for r in cleared {
+            changed.push(r.conv_id);
+            messages.push(r.id);
+        }
         Ok(Settled {
             conversations: changed,
-            messages: out.messages,
+            messages,
         })
     }
     async fn pause(&self) {
@@ -1010,6 +1022,8 @@ fn live_message_not_overwritten() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -1832,6 +1846,8 @@ fn stored_tombstone_wins_over_imported_content() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: true,
     };
     block_on(put_message(&vault.store, &tomb)).unwrap();
@@ -1893,6 +1909,8 @@ fn live_edited_with_media(vault: &TestVault, id_ts: u64, edit_ts: u64) -> Messag
         }],
         edited_at: Some(edit_ts),
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     block_on(async {
@@ -2257,6 +2275,8 @@ fn imported_tombstone_wipes_a_stored_note_to_self() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     block_on(put_message(&vault.store, &note)).unwrap();
@@ -2335,6 +2355,8 @@ fn stored_live_copy_gets_no_imported_edit_index() {
         }],
         edited_at: Some(latest + 100),
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -2374,6 +2396,8 @@ fn edited_message_and_live_original_stay_one() {
         }],
         edited_at: Some(latest + 100),
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     block_on(put_message(&vault.store, &live)).unwrap();
@@ -2602,6 +2626,8 @@ fn import_keeps_pending_timer_of_live_copy() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     block_on(crate::expiry::track(&vault.store, &live)).unwrap();
@@ -2859,6 +2885,8 @@ fn live_copy_landing_mid_batch_wins_and_counts_once() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     // Pauses are 1-based, one per frame before it is handled.
@@ -3428,6 +3456,8 @@ fn live_copy_keeps_its_media_entries() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     let imported = {
@@ -3858,6 +3888,8 @@ fn live_copy_during_batch_keeps_status_and_one_copy() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     // Pauses: one per frame; frame 4 is the first message.
@@ -3894,19 +3926,20 @@ fn batch_round_trips_are_prefetched_not_per_message() {
     // Outside the gate, as before: Bob's contact record (the name merge)
     // and his conversation (`create_conversation`'s put-if-absent).
     assert_eq!(b.rpcs.get(), 2);
-    // Prefetched: msgidx + msg per message, and the account for the last
-    // batch. Bob's conversation is not among them: created in this
-    // session, the cache knows it already.
-    assert_eq!(b.prefetched.get(), 2 * 398 + 1);
-    // In groups of 64: batch one 400 keys (7 rounds), batch two 396 (7),
+    // Prefetched: msgidx + msg + the `quoteidx` entry of replies waiting for
+    // the message, per message, and the account for the last batch. Bob's
+    // conversation is not among them: created in this session, the cache
+    // knows it already.
+    assert_eq!(b.prefetched.get(), 3 * 398 + 1);
+    // In groups of 64: batch one 600 keys (10 rounds), batch two 594 (10),
     // the last batch the account (1).
     assert_eq!(crate::store::PREFETCH_IN_FLIGHT, 64);
-    assert_eq!(b.prefetch_rounds.get(), 7 + 7 + 1);
+    assert_eq!(b.prefetch_rounds.get(), 10 + 10 + 1);
     // One commit per batch: 2 full batches and the last.
     assert_eq!(vault.import_commits.get(), 3);
     // Sequential round trips besides the commits: 799 before; now 2
-    // single calls and 15 prefetch rounds.
-    assert_eq!(b.rpcs.get() + b.prefetch_rounds.get(), 17);
+    // single calls and 21 prefetch rounds.
+    assert_eq!(b.rpcs.get() + b.prefetch_rounds.get(), 23);
 
     // A re-import finds everything in the cache already (same session):
     // no prefetch round trip, nothing written.
@@ -3990,9 +4023,9 @@ fn eviction_before_the_gate_is_prefetched_again() {
     let c = run(&vault, &f);
     assert_eq!(c.messages, 3);
     assert_eq!(backend.rpcs_under_gate.get(), 0);
-    // The only (last) batch: 6 keys and the account in one round, then
+    // The only (last) batch: 9 keys and the account in one round, then
     // the evicted key again in a second.
-    assert_eq!(backend.prefetched.get(), 6 + 1 + 1);
+    assert_eq!(backend.prefetched.get(), 9 + 1 + 1);
     assert_eq!(backend.prefetch_rounds.get(), 2);
     assert_eq!(ids_of(&vault, &sid(BOB)).len(), 3);
 }
@@ -4012,8 +4045,8 @@ fn eviction_while_waiting_for_the_persist_lock_is_prefetched_again() {
     assert_eq!(c.messages, 3);
     assert_eq!(vault.evict_at_persist_under_gate.borrow().0, 0, "evicted");
     assert_eq!(backend.rpcs_under_gate.get(), 0);
-    // 6 keys and the account in one round, then the evicted key again.
-    assert_eq!(backend.prefetched.get(), 6 + 1 + 1);
+    // 9 keys and the account in one round, then the evicted key again.
+    assert_eq!(backend.prefetched.get(), 9 + 1 + 1);
     assert_eq!(backend.prefetch_rounds.get(), 2);
     assert_eq!(ids_of(&vault, &sid(BOB)).len(), 3);
     assert_eq!(unread_of(&vault, &sid(BOB)), 3);
@@ -4036,4 +4069,706 @@ fn endless_evictions_fall_back_to_reads_under_the_gate() {
     assert_eq!(backend.rpcs_under_gate.get(), 1);
     assert_eq!(ids_of(&vault, &sid(BOB)).len(), 1);
     assert_eq!(unread_of(&vault, &sid(BOB)), 1);
+}
+
+// --- Replies, mentions and spoilers (facts 4.12) ---
+
+/// A backup quote of `author` (a recipient id) at `target` with `body`.
+pub(crate) fn bquote(target: Option<u64>, author: u64, body: &str) -> proto::Quote {
+    proto::Quote {
+        target_sent_timestamp: target,
+        author_id: author,
+        text: Some(proto::Text {
+            body: body.into(),
+            body_ranges: vec![],
+        }),
+        ..Default::default()
+    }
+}
+
+/// An incoming reply from Bob in his chat quoting `quote`.
+pub(crate) fn reply_item(ts: u64, quote: proto::Quote, body: &str) -> proto::ChatItem {
+    let mut sm = text(body);
+    sm.quote = Some(quote);
+    chat_item(
+        C_BOB,
+        R_BOB,
+        ts,
+        incoming(ts + 1, true),
+        proto::chat_item::Item::StandardMessage(sm),
+    )
+}
+
+fn brange_style(start: u32, length: u32, style: proto::body_range::Style) -> proto::BodyRange {
+    proto::BodyRange {
+        start,
+        length,
+        associated_value: Some(proto::body_range::AssociatedValue::Style(style as i32)),
+    }
+}
+
+fn brange_mention(start: u32, length: u32, aci: &[u8]) -> proto::BodyRange {
+    proto::BodyRange {
+        start,
+        length,
+        associated_value: Some(proto::body_range::AssociatedValue::MentionAci(aci.to_vec())),
+    }
+}
+
+/// A live Bob message stored in his chat (id, index, record, committed).
+fn stored_bob(vault: &TestVault, ts: u64, body: &str) -> Message {
+    let m = Message {
+        id: format!("{}.{ts}", sid(BOB)),
+        conv_id: sid(BOB),
+        sender: sid(BOB),
+        ts,
+        body: body.into(),
+        outgoing: false,
+        status: MessageStatus::Read,
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![],
+        not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        quote: None,
+        ranges: vec![],
+        deleted: false,
+    };
+    block_on(async {
+        vault.store.put("msgidx", &m.id, &m.conv_id).await.unwrap();
+        put_message(&vault.store, &m).await.unwrap();
+        vault.store.flush().await.unwrap();
+    });
+    m
+}
+
+fn bob_msg(vault: &TestVault, ts: u64) -> Message {
+    msg(vault, &sid(BOB), &format!("{}.{ts}", sid(BOB))).unwrap()
+}
+
+/// The ids under `quoteidx/<author>.<ts>` (empty if none).
+fn quote_idx(vault: &TestVault, author: &str, ts: u64) -> Vec<String> {
+    block_on(
+        vault
+            .store
+            .get::<Vec<String>>("quoteidx", &format!("{author}.{ts}")),
+    )
+    .unwrap()
+    .unwrap_or_default()
+}
+
+/// A backup reply keeps its quote (facts 4.12): the author is the archive
+/// recipient's ACI; an original that is stored in the chat is copied
+/// (live receive's `copy_from`); one that is not stored keeps the sender's
+/// text, is flagged and indexed; a missing target (Desktop's "not found")
+/// keeps the text, is flagged and never indexed; an author the archive
+/// cannot name drops the quote and keeps the body.
+#[test]
+fn imported_reply_keeps_quote() {
+    let vault = TestVault::new(Staged::default());
+    let t = NOW - 10_000;
+    stored_bob(&vault, t, "the original body");
+    let mut found = bquote(Some(t), R_BOB, "stale excerpt");
+    found.attachments = vec![proto::quote::QuotedAttachment {
+        content_type: Some("image/png".into()),
+        file_name: Some("x.png".into()),
+        thumbnail: None,
+    }];
+    let mut f = header();
+    f.push(item_frame(reply_item(NOW - 900, found, "r found")));
+    f.push(item_frame(reply_item(
+        NOW - 800,
+        bquote(Some(t - 5), R_BOB, "not stored"),
+        "r missing",
+    )));
+    f.push(item_frame(reply_item(
+        NOW - 700,
+        bquote(None, R_BOB, "no target"),
+        "r null",
+    )));
+    f.push(item_frame(reply_item(
+        NOW - 600,
+        bquote(Some(t), 999, "stranger"),
+        "r no author",
+    )));
+    f.push(item_frame(reply_item(
+        NOW - 500,
+        bquote(Some(t), R_SELF, "quotes me"),
+        "r self",
+    )));
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 5);
+
+    let r = bob_msg(&vault, NOW - 900);
+    let q = r.quote.unwrap();
+    assert_eq!((q.target_ts, q.author.as_str()), (t, sid(BOB).as_str()));
+    assert_eq!(q.text, "the original body", "copied from the original");
+    assert!(!q.referenced_not_found);
+    assert_eq!(q.kind, crate::model::QuoteKind::Normal);
+    // No attachment on the original: the quote's own summary stays.
+    assert_eq!(q.attachments.len(), 1);
+    assert_eq!(q.attachments[0].content_type, "image/png");
+    assert_eq!(q.attachments[0].file_name.as_deref(), Some("x.png"));
+
+    let r = bob_msg(&vault, NOW - 800);
+    let q = r.quote.unwrap();
+    assert_eq!((q.text.as_str(), q.target_ts), ("not stored", t - 5));
+    assert!(q.referenced_not_found);
+    assert_eq!(quote_idx(&vault, &sid(BOB), t - 5), vec![r.id.clone()]);
+
+    let r = bob_msg(&vault, NOW - 700);
+    let q = r.quote.unwrap();
+    assert_eq!((q.text.as_str(), q.target_ts), ("no target", 0));
+    assert!(q.referenced_not_found);
+    assert!(
+        ns_keys(&vault, "quoteidx")
+            .iter()
+            .all(|k| !k.ends_with(".0"))
+    );
+
+    let r = bob_msg(&vault, NOW - 600);
+    assert!(r.quote.is_none());
+    assert_eq!(r.body, "r no author");
+
+    // A quote of one of our messages names us.
+    let r = bob_msg(&vault, NOW - 500);
+    let q = r.quote.unwrap();
+    assert_eq!(q.author, sid(ME));
+    assert!(q.referenced_not_found, "nothing of ours is stored");
+    assert_eq!(quote_idx(&vault, &sid(ME), t), vec![r.id.clone()]);
+    // Only the flagged, absent originals are indexed.
+    assert_eq!(ns_keys(&vault, "quoteidx").len(), 2);
+}
+
+/// Mentions and spoilers of the body, and of a quote's text, are kept as
+/// live receive keeps them: the mention ACI as the canonical service id,
+/// other styles too (the views ignore them), the order of the archive.
+#[test]
+fn imported_mentions_and_spoilers_kept() {
+    use proto::body_range::Style as S;
+    let vault = TestVault::new(Staged::default());
+    let ts = NOW - 5_000;
+    let mut sm = text("hi \u{fffc} secret bold");
+    sm.text.as_mut().unwrap().body_ranges = vec![
+        brange_mention(3, 1, &CAROL),
+        brange_style(5, 6, S::Spoiler),
+        brange_style(12, 4, S::Bold),
+    ];
+    let mut q = bquote(Some(ts - 100), R_BOB, "quoted \u{fffc} hidden");
+    q.text.as_mut().unwrap().body_ranges =
+        vec![brange_mention(7, 1, &CAROL), brange_style(9, 6, S::Spoiler)];
+    sm.quote = Some(q);
+    let mut f = header();
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        ts,
+        incoming(ts + 1, true),
+        proto::chat_item::Item::StandardMessage(sm),
+    )));
+    run(&vault, &f);
+    let m = bob_msg(&vault, ts);
+    use crate::model::{BodyRange as B, Style};
+    assert_eq!(
+        m.ranges,
+        vec![
+            B::Mention {
+                start: 3,
+                length: 1,
+                aci: sid(CAROL)
+            },
+            B::Style {
+                start: 5,
+                length: 6,
+                style: Style::Spoiler
+            },
+            B::Style {
+                start: 12,
+                length: 4,
+                style: Style::Bold
+            },
+        ]
+    );
+    let q = m.quote.unwrap();
+    assert_eq!(
+        q.ranges,
+        vec![
+            B::Mention {
+                start: 7,
+                length: 1,
+                aci: sid(CAROL)
+            },
+            B::Style {
+                start: 9,
+                length: 6,
+                style: Style::Spoiler
+            },
+        ]
+    );
+}
+
+/// The archive's ranges go through the live receive's validation
+/// (`parse_ranges`): no value, `NONE` or unknown style, a mention whose ACI
+/// is not 16 bytes (or empty) are dropped; at most 250 of each kind are
+/// kept, counted **after** the ACI check, in list order; offsets are not
+/// checked here (the views do). A body without text keeps no ranges.
+#[test]
+fn imported_ranges_validated_like_live() {
+    use proto::body_range::Style as S;
+    let vault = TestVault::new(Staged::default());
+    let ts = NOW - 5_000;
+    let mut ranges = vec![
+        proto::BodyRange {
+            start: 0,
+            length: 1,
+            associated_value: None,
+        },
+        brange_style(0, 1, S::None),
+        proto::BodyRange {
+            start: 0,
+            length: 1,
+            associated_value: Some(proto::body_range::AssociatedValue::Style(99)),
+        },
+        brange_mention(0, 1, &[1; 15]),
+        brange_mention(0, 1, &[]),
+        // Far outside the text: kept (no offset check on receive).
+        brange_style(1_000_000, 5, S::Spoiler),
+    ];
+    // 10 bad mentions first must not use up the 250: the cap counts valid
+    // ones. Then 251 good ones: the last goes.
+    ranges.extend((0..10).map(|i| brange_mention(i, 1, &[2; 17])));
+    ranges.extend((0..251).map(|i| brange_mention(i, 1, &BOB)));
+    ranges.extend((0..251).map(|i| brange_style(i, 1, S::Spoiler)));
+    let mut sm = text(&"\u{fffc}".repeat(300));
+    sm.text.as_mut().unwrap().body_ranges = ranges.clone();
+    // Attachment-only (no text): no ranges.
+    let mut bare = with_attachments("", vec![pointer(None)]);
+    if let proto::chat_item::Item::StandardMessage(b) = &mut bare {
+        b.text.as_mut().unwrap().body_ranges = ranges;
+    }
+    let mut f = header();
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        ts,
+        incoming(ts + 1, true),
+        proto::chat_item::Item::StandardMessage(sm),
+    )));
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        ts + 1,
+        incoming(ts + 2, true),
+        bare,
+    )));
+    run(&vault, &f);
+    use crate::model::BodyRange as B;
+    let m = bob_msg(&vault, ts);
+    let mentions = m
+        .ranges
+        .iter()
+        .filter(|r| matches!(r, B::Mention { .. }))
+        .count();
+    let spoilers = m
+        .ranges
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                B::Style {
+                    style: crate::model::Style::Spoiler,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!((mentions, spoilers), (250, 250));
+    // The far spoiler came first of its kind and stays; the 250th spoiler
+    // of the list (index 248 of the 251) is the last kept.
+    assert!(m.ranges.contains(&B::Style {
+        start: 1_000_000,
+        length: 5,
+        style: crate::model::Style::Spoiler
+    }));
+    assert!(!m.ranges.contains(&B::Style {
+        start: 249,
+        length: 1,
+        style: crate::model::Style::Spoiler
+    }));
+    assert!(
+        m.ranges
+            .iter()
+            .all(|r| !matches!(r, B::Mention { aci, .. } if *aci != sid(BOB)))
+    );
+    assert!(bob_msg(&vault, ts + 1).ranges.is_empty());
+}
+
+/// A quote text over the bound is cut at 2048 bytes as live receive cuts
+/// it (`bound_text`): a spoiler running past the cut is clamped to it, so
+/// it still hides every kept character; a mention that does not fit goes.
+#[test]
+fn imported_quote_text_is_bounded_with_ranges_clamped() {
+    use proto::body_range::Style as S;
+    let vault = TestVault::new(Staged::default());
+    let ts = NOW - 5_000;
+    // 10,000 characters with a bidi override, two bytes each after the
+    // first run of ASCII.
+    let long = format!("{}\u{202e}{}", "a".repeat(100), "é".repeat(5_000));
+    let mut q = bquote(Some(ts - 100), R_BOB, &long);
+    q.text.as_mut().unwrap().body_ranges = vec![
+        brange_style(50, 9_000, S::Spoiler),
+        brange_mention(1_000, 1, &CAROL),
+        brange_mention(5_000, 1, &CAROL),
+    ];
+    let mut f = header();
+    f.push(item_frame(reply_item(ts, q, "r")));
+    run(&vault, &f);
+    let q = bob_msg(&vault, ts).quote.unwrap();
+    assert!(q.text.len() <= crate::model::MAX_QUOTE_TEXT);
+    let len = q.text.encode_utf16().count() as u32;
+    use crate::model::{BodyRange as B, Style};
+    assert!(q.ranges.contains(&B::Style {
+        start: 50,
+        length: len - 50,
+        style: Style::Spoiler
+    }));
+    let mentions: Vec<_> = q
+        .ranges
+        .iter()
+        .filter(|r| matches!(r, B::Mention { .. }))
+        .collect();
+    assert_eq!(mentions.len(), 1, "{mentions:?}");
+    assert!(matches!(mentions[0], B::Mention { start: 1_000, .. }));
+}
+
+/// Deleted originals are never copied from: a stored tombstone, an
+/// original the same batch's tombstone wipes (before or after the reply),
+/// and a message in another conversation. A reply to a deleted original
+/// keeps none of the sender's text either (final wave: the owner's rule;
+/// Desktop keeps it), flagged; the reply to the foreign message keeps the
+/// sender's text, flagged. None is indexed (the original exists, so that
+/// can never change).
+#[test]
+fn imported_reply_never_copies_a_deleted_or_foreign_original() {
+    let vault = TestVault::new(Staged::default());
+    let (t_stored_dead, t_wiped_after, t_wiped_before, t_foreign) =
+        (NOW - 40_000, NOW - 30_000, NOW - 20_000, NOW - 10_000);
+    let mut dead = stored_bob(&vault, t_stored_dead, "x");
+    dead.body = String::new();
+    dead.deleted = true;
+    block_on(async {
+        put_message(&vault.store, &dead).await.unwrap();
+        vault.store.flush().await.unwrap();
+    });
+    stored_bob(&vault, t_wiped_after, "secret one");
+    stored_bob(&vault, t_wiped_before, "secret two");
+    let mut foreign = stored_bob(&vault, t_foreign, "elsewhere");
+    block_on(async {
+        // Moved to a group conversation.
+        foreign.conv_id = "g:ab".into();
+        vault
+            .store
+            .put("msgidx", &foreign.id, &foreign.conv_id)
+            .await
+            .unwrap();
+        vault
+            .store
+            .delete(&msg_ns(&sid(BOB)), &foreign.id)
+            .await
+            .unwrap();
+        put_message(&vault.store, &foreign).await.unwrap();
+        vault.store.flush().await.unwrap();
+    });
+    let mut f = header();
+    let tomb = |ts: u64| item_frame(remote_deleted(ts, incoming(ts + 1, true), R_BOB));
+    f.push(item_frame(reply_item(
+        NOW - 900,
+        bquote(Some(t_stored_dead), R_BOB, "excerpt 0"),
+        "r0",
+    )));
+    // The tombstone comes after the reply in the archive...
+    f.push(item_frame(reply_item(
+        NOW - 800,
+        bquote(Some(t_wiped_after), R_BOB, "excerpt 1"),
+        "r1",
+    )));
+    f.push(tomb(t_wiped_after));
+    // ...and before it.
+    f.push(tomb(t_wiped_before));
+    f.push(item_frame(reply_item(
+        NOW - 700,
+        bquote(Some(t_wiped_before), R_BOB, "excerpt 2"),
+        "r2",
+    )));
+    f.push(item_frame(reply_item(
+        NOW - 600,
+        bquote(Some(t_foreign), R_BOB, "excerpt 3"),
+        "r3",
+    )));
+    run(&vault, &f);
+    for (i, ts) in [NOW - 900, NOW - 800, NOW - 700, NOW - 600]
+        .into_iter()
+        .enumerate()
+    {
+        let q = bob_msg(&vault, ts).quote.unwrap();
+        if i < 3 {
+            assert_eq!(q.text, "", "reply {i}: nothing of a deleted original");
+            assert_eq!(q.kind, crate::model::QuoteKind::Removed, "reply {i}");
+        } else {
+            assert_eq!(q.text, format!("excerpt {i}"), "reply {i}");
+        }
+        assert!(q.referenced_not_found, "reply {i}");
+    }
+    assert!(ns_keys(&vault, "quotedby").is_empty());
+    assert!(bob_msg(&vault, t_wiped_after).deleted);
+    assert!(bob_msg(&vault, t_wiped_before).deleted);
+    assert!(ns_keys(&vault, "quoteidx").is_empty());
+}
+
+/// An imported tombstone that wipes a stored reply also drops the reply's
+/// `quoteidx` entry (`wipe_to_tombstone` does it); one reply stays indexed.
+#[test]
+fn imported_tombstone_of_a_flagged_reply_drops_its_index_entry() {
+    let vault = TestVault::new(Staged::default());
+    let (gone, other) = (NOW - 900, NOW - 800);
+    let t = NOW - 10_000;
+    let mut f = header();
+    f.push(item_frame(reply_item(
+        gone,
+        bquote(Some(t), R_BOB, "q"),
+        "a",
+    )));
+    f.push(item_frame(reply_item(
+        other,
+        bquote(Some(t), R_BOB, "q"),
+        "b",
+    )));
+    run(&vault, &f);
+    let ids = quote_idx(&vault, &sid(BOB), t);
+    assert_eq!(ids.len(), 2);
+
+    let vault2 = TestVault::new(vault.backend.reopen().with_cache());
+    let mut f = header();
+    f.push(item_frame(remote_deleted(
+        gone,
+        incoming(gone + 1, true),
+        R_BOB,
+    )));
+    run(&vault2, &f);
+    let m = bob_msg(&vault2, gone);
+    assert!(m.deleted && m.quote.is_none() && m.ranges.is_empty());
+    assert_eq!(
+        quote_idx(&vault2, &sid(BOB), t),
+        vec![format!("{}.{other}", sid(BOB))]
+    );
+    assert_eq!(vault2.backend.rpcs_under_gate.get(), 0);
+}
+
+/// Two copies of a flagged reply in one batch index it once.
+#[test]
+fn duplicate_flagged_reply_is_indexed_once() {
+    let vault = TestVault::new(Staged::default());
+    let t = NOW - 10_000;
+    let mut f = header();
+    f.push(item_frame(reply_item(
+        NOW - 900,
+        bquote(Some(t), R_BOB, "q"),
+        "a",
+    )));
+    f.push(item_frame(reply_item(
+        NOW - 900,
+        bquote(Some(t), R_BOB, "q"),
+        "a",
+    )));
+    run(&vault, &f);
+    assert_eq!(quote_idx(&vault, &sid(BOB), t).len(), 1);
+}
+
+/// More than 32 flagged replies to one missing original: the first 32 are
+/// indexed (live receive's bound), the rest stay flagged unindexed.
+#[test]
+fn imported_index_is_bounded_per_original() {
+    let vault = TestVault::new(Staged::default());
+    let t = NOW - 10_000;
+    let mut f = header();
+    for i in 0..40u64 {
+        f.push(item_frame(reply_item(
+            NOW - 5_000 + i,
+            bquote(Some(t), R_BOB, "q"),
+            "a",
+        )));
+    }
+    run(&vault, &f);
+    assert_eq!(
+        quote_idx(&vault, &sid(BOB), t).len(),
+        crate::receive::MAX_QUOTE_REPLIES
+    );
+}
+
+/// An archive version newer than the stored copy replaces the body and its
+/// ranges, and the quote follows an edit's rule (Desktop `handleEditMessage`
+/// L194-208, facts 4.2): a version without a quote drops the stored one
+/// (and its index entry); a version with one keeps the stored quote as it
+/// is (never replaced, never added).
+#[test]
+fn newer_archive_version_replaces_ranges_and_follows_edit_rule_for_quote() {
+    use proto::body_range::Style as S;
+    let vault = TestVault::new(Staged::default());
+    let (orig, latest) = (NOW - 3000, NOW - 1000);
+    let id = format!("{}.{orig}", sid(BOB));
+    let t_old = NOW - 20_000;
+    let mut stored = stored_bob(&vault, orig, "stale body");
+    stored.ranges = vec![crate::model::BodyRange::Style {
+        start: 0,
+        length: 5,
+        style: crate::model::Style::Spoiler,
+    }];
+    let quote = crate::model::Quote {
+        target_ts: t_old,
+        author: sid(BOB),
+        text: "old excerpt".into(),
+        ranges: vec![],
+        attachments: vec![],
+        kind: crate::model::QuoteKind::Normal,
+        group_id: None,
+        referenced_not_found: true,
+    };
+    stored.quote = Some(quote.clone());
+    let reset = |stored: &Message| {
+        block_on(async {
+            put_message(&vault.store, stored).await.unwrap();
+            vault
+                .store
+                .put(
+                    "quoteidx",
+                    &format!("{}.{t_old}", sid(BOB)),
+                    &vec![stored.id.clone()],
+                )
+                .await
+                .unwrap();
+            vault.store.flush().await.unwrap();
+        });
+    };
+    reset(&stored);
+    let mut ci = chat_item(
+        C_BOB,
+        R_BOB,
+        latest,
+        incoming(NOW - 900, true),
+        proto::chat_item::Item::StandardMessage(text("fresh body")),
+    );
+    if let Some(proto::chat_item::Item::StandardMessage(sm)) = &mut ci.item {
+        sm.text.as_mut().unwrap().body_ranges = vec![brange_style(1, 3, S::Spoiler)];
+    }
+    ci.revisions = vec![chat_item(
+        C_BOB,
+        R_BOB,
+        orig,
+        incoming(NOW - 900, true),
+        proto::chat_item::Item::StandardMessage(text("first")),
+    )];
+    let spoiler = vec![crate::model::BodyRange::Style {
+        start: 1,
+        length: 3,
+        style: crate::model::Style::Spoiler,
+    }];
+
+    // 1: the newer version has ranges and no quote: the quote and its
+    // index entry go.
+    let mut f = header();
+    f.push(item_frame(ci.clone()));
+    run(&vault, &f);
+    let m = msg(&vault, &sid(BOB), &id).unwrap();
+    assert_eq!(m.body, "fresh body");
+    assert_eq!(m.ranges, spoiler);
+    assert!(m.quote.is_none());
+    assert!(ns_keys(&vault, "quoteidx").is_empty());
+
+    // 2: with a quote (even another one): the stored quote stays, flag and
+    // index entry too; the ranges are still the version's.
+    reset(&stored);
+    let mut with_q = ci.clone();
+    if let Some(proto::chat_item::Item::StandardMessage(sm)) = &mut with_q.item {
+        sm.quote = Some(bquote(Some(t_old + 7), R_BOB, "another excerpt"));
+    }
+    let mut f = header();
+    f.push(item_frame(with_q.clone()));
+    run(&vault, &f);
+    let m = msg(&vault, &sid(BOB), &id).unwrap();
+    assert_eq!(m.body, "fresh body");
+    assert_eq!(m.ranges, spoiler);
+    assert_eq!(m.quote, Some(quote));
+    assert_eq!(quote_idx(&vault, &sid(BOB), t_old), vec![id.clone()]);
+    assert!(quote_idx(&vault, &sid(BOB), t_old + 7).is_empty());
+
+    // 3: a stored copy without a quote does not get the version's.
+    stored.quote = None;
+    reset(&stored);
+    let mut f = header();
+    f.push(item_frame(with_q));
+    run(&vault, &f);
+    let m = msg(&vault, &sid(BOB), &id).unwrap();
+    assert_eq!(m.body, "fresh body");
+    assert!(m.quote.is_none());
+}
+
+/// The quote lookups of a batch are prefetched (the original's chain, the
+/// index entries): nothing takes a relay round trip under the gate, in a
+/// fresh session over the committed data.
+#[test]
+fn quote_lookups_are_prefetched() {
+    let first = TestVault::new(Staged::default());
+    let t = NOW - 10_000;
+    stored_bob(&first, t, "original");
+    let vault = TestVault::new(first.backend.reopen().with_cache());
+    let mut f = header();
+    f.push(item_frame(reply_item(
+        NOW - 900,
+        bquote(Some(t), R_BOB, "q"),
+        "found",
+    )));
+    f.push(item_frame(reply_item(
+        NOW - 800,
+        bquote(Some(t + 1), R_BOB, "q"),
+        "missing",
+    )));
+    run(&vault, &f);
+    assert_eq!(vault.backend.rpcs_under_gate.get(), 0);
+    assert_eq!(bob_msg(&vault, NOW - 900).quote.unwrap().text, "original");
+    assert_eq!(quote_idx(&vault, &sid(BOB), t + 1).len(), 1);
+}
+
+/// A failed read of the original's chain comes before any write of the
+/// batch (reads before writes): nothing is left buffered.
+#[test]
+fn failed_quote_lookup_buffers_nothing_of_the_batch() {
+    let backend = Staged::default();
+    let vault = TestVault::new(backend.clone()).with_live_commits();
+    let t = NOW - 10_000;
+    stored_bob(&vault, t, "original");
+    let mut f = header();
+    f.push(from_bob(NOW - 1_000, "plain"));
+    f.push(item_frame(reply_item(
+        NOW - 900,
+        bquote(Some(t), R_BOB, "q"),
+        "r",
+    )));
+    backend.staged.borrow_mut().clear();
+    backend.writes.borrow_mut().clear();
+    // The original's record: only a quote lookup reads it.
+    *backend.fail_get_prefix.borrow_mut() =
+        Some(format!("msg/{}\0{}.{t}", sid(BOB), sid(BOB)).into_bytes());
+    let r = run_with(&vault, &f, &mut fresh_state(), NOW, &|_, _| {});
+    assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
+    let msgs = backend
+        .writes
+        .borrow()
+        .iter()
+        .filter(|k| k.starts_with(b"msg"))
+        .count();
+    assert_eq!(msgs, 0);
 }

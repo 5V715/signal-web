@@ -43,6 +43,7 @@
 //! same as on lock or reload.
 
 use super::edit::{NS_EDITIDX, drop_edit_index};
+use super::quote::{clear_quotes_of, drop_quote_index};
 use super::*;
 use crate::backup::import::{Settled, StoredRef};
 
@@ -104,6 +105,7 @@ pub(crate) async fn tombstone_targets<B: KvBackend + Clone>(
     chunk: usize,
     before: &mut dyn FnMut(&Message),
     out: &mut DeletedMedia,
+    cleared: &mut Vec<Message>,
 ) -> Result<Vec<String>, CoreError> {
     let mut changed = vec![];
     for t in targets {
@@ -114,7 +116,7 @@ pub(crate) async fn tombstone_targets<B: KvBackend + Clone>(
             continue;
         }
         before(&msg);
-        wipe_to_tombstone(store, &mut msg, chunk, &mut out.chunks).await?;
+        wipe_to_tombstone(store, &mut msg, chunk, &mut out.chunks, cleared).await?;
         out.messages.push(msg.id.clone());
         changed.push(msg.conv_id.clone());
     }
@@ -171,19 +173,28 @@ pub(crate) async fn locate_target<B: KvBackend + Clone>(
 
 /// Turn `msg` into a tombstone (buffered): the `editidx` entries, kept
 /// media (index entry, chunks, keep-queue entry) and media index entries
-/// go; body (zeroized), attachments, revisions, `edited_at` and `not_kept`
-/// are cleared; `deleted` is set and the record written. The record's other
-/// fields, its `msgidx` entry and the expiry entry stay. Deleted kept chunk
-/// keys are added to `evict`. The caller holds the persist lock and has
-/// checked the rules (author, conversation, not already deleted).
+/// go; body (zeroized), quote (its text zeroized), body ranges,
+/// attachments, revisions, `edited_at` and `not_kept` are cleared; `deleted`
+/// is set and the record written. The record's other fields, its `msgidx`
+/// entry and the expiry entry stay. Deleted kept chunk
+/// keys are added to `evict`. The replies quoting it lose the content
+/// they copied ([`clear_quotes_of`]); they are added to `cleared` (a
+/// `MessageUpdated` each after the commit). The caller holds the persist
+/// lock and has checked the rules (author, conversation, not already
+/// deleted).
 pub(crate) async fn wipe_to_tombstone<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     msg: &mut Message,
     chunk: usize,
     evict: &mut Vec<String>,
+    cleared: &mut Vec<Message>,
 ) -> Result<(), CoreError> {
+    // The replies' copies first, while every timestamp is still known.
+    cleared.extend(clear_quotes_of(store, msg).await?);
     // The edit index first, while the edit timestamps are still known.
     drop_edit_index(store, msg).await?;
+    // The quote's index entry, while the quote is still known.
+    drop_quote_index(store, msg).await?;
     expiry::wipe_kept(store, msg, chunk, evict).await?;
     media::delete_for_message(store, msg).await?;
     msg.body.zeroize();
@@ -191,6 +202,11 @@ pub(crate) async fn wipe_to_tombstone<B: KvBackend + Clone>(
         r.body.zeroize();
     }
     msg.revisions.clear();
+    if let Some(q) = msg.quote.as_mut() {
+        super::quote::wipe_quote(q);
+    }
+    msg.quote = None;
+    msg.ranges.clear();
     msg.attachments.clear();
     msg.edited_at = None;
     msg.index_ts.clear();
@@ -204,7 +220,8 @@ enum Outcome {
     Missing,
     /// The delete does not apply (or already did); nothing was written.
     Dropped,
-    Applied(Box<Message>),
+    /// The tombstone, and the replies whose copied quote of it was wiped.
+    Applied(Box<Message>, Vec<Message>),
 }
 
 impl<B: KvBackend + Clone> Receiver<B> {
@@ -336,10 +353,27 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 Ok(vec![])
             }
             Outcome::Dropped => Ok(vec![]),
-            Outcome::Applied(m) => Ok(vec![Event::MessageUpdated {
-                message: message_view(&self.store, &m).await?,
-            }]),
+            Outcome::Applied(m, replies) => self.deleted_events(&m, &replies).await,
         }
+    }
+
+    /// The events of a delete applied to `m`: its tombstone, then one
+    /// `MessageUpdated` per reply whose copied quote of it was wiped.
+    async fn deleted_events(
+        &self,
+        m: &Message,
+        replies: &[Message],
+    ) -> Result<Vec<Event>, CoreError> {
+        let own = self.our_aci_str();
+        let mut events = vec![Event::MessageUpdated {
+            message: message_view(&self.store, Some(&own), m).await?,
+        }];
+        for r in replies {
+            events.push(Event::MessageUpdated {
+                message: message_view(&self.store, Some(&own), r).await?,
+            });
+        }
+        Ok(events)
     }
 
     /// Find the target of `h` and turn it into a tombstone (buffered).
@@ -362,18 +396,20 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         self.drop_held_edits_of(&msg);
         let mut chunks = vec![];
+        let mut replies = vec![];
         wipe_to_tombstone(
             &self.store,
             &mut msg,
             self.kept_chunk.get().max(1),
             &mut chunks,
+            &mut replies,
         )
         .await?;
         let mut gone = self.deleted_media.borrow_mut();
         gone.chunks.extend(chunks);
         gone.messages.push(msg.id.clone());
         drop(gone);
-        Ok(Outcome::Applied(Box::new(msg)))
+        Ok(Outcome::Applied(Box::new(msg), replies))
     }
 
     /// What the history import leaves to the receiver, for one batch
@@ -406,62 +442,100 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if self.is_wiped() {
             return Err(CoreError::Storage("locked".into()));
         }
-        // Nothing to settle: the written messages are not read again.
-        if deletes.is_empty()
+        let mut changed: Vec<String> = vec![];
+        let mut messages: Vec<String> = vec![];
+        // Held modifiers and tombstones: nothing to do for neither, and the
+        // written messages are not read again.
+        if !(deletes.is_empty()
             && self.held_deletes.borrow().is_empty()
-            && self.held_edits.borrow().is_empty()
+            && self.held_edits.borrow().is_empty())
         {
-            return Ok(Settled::default());
-        }
-        let mut out = DeletedMedia::default();
-        let mut changed = tombstone_targets(
-            &self.store,
-            deletes,
-            self.kept_chunk.get().max(1),
-            &mut |m| self.drop_held_edits_of(m),
-            &mut out,
-        )
-        .await?;
-        let mut messages = out.messages.clone();
-        {
-            let mut gone = self.deleted_media.borrow_mut();
-            gone.chunks.extend(out.chunks);
-            gone.messages.extend(out.messages);
-        }
-        for w in written {
-            let id = format!("{}.{}", w.author, w.ts);
-            let Some(m) = get_message(&self.store, &w.conv_id, &id).await? else {
-                continue;
-            };
-            if m.deleted {
-                continue;
+            let mut out = DeletedMedia::default();
+            let mut cleared = vec![];
+            changed = tombstone_targets(
+                &self.store,
+                deletes,
+                self.kept_chunk.get().max(1),
+                &mut |m| self.drop_held_edits_of(m),
+                &mut out,
+                &mut cleared,
+            )
+            .await?;
+            messages = out.messages.clone();
+            // Replies whose copied quote of a wiped message went.
+            for r in cleared {
+                changed.push(r.conv_id);
+                messages.push(r.id);
             }
-            let mut touched = false;
-            // Every timestamp of the message may be named.
-            let stamps: Vec<u64> = std::iter::once(m.ts)
-                .chain(m.edited_at)
-                .chain(m.revisions.iter().map(|r| r.ts))
-                .chain(m.index_ts.iter().copied())
-                .collect();
-            if !self.held_deletes.borrow().is_empty() {
-                for ts in stamps {
-                    while let Some(h) = self.take_held_delete(&m.sender, &m.conv_id, ts, now_ms) {
-                        if let Outcome::Applied(_) = self.try_delete(&h).await? {
-                            touched = true;
+            {
+                let mut gone = self.deleted_media.borrow_mut();
+                gone.chunks.extend(out.chunks);
+                gone.messages.extend(out.messages);
+            }
+            for w in written {
+                let id = format!("{}.{}", w.author, w.ts);
+                let Some(m) = get_message(&self.store, &w.conv_id, &id).await? else {
+                    continue;
+                };
+                if m.deleted {
+                    continue;
+                }
+                let mut touched = false;
+                // Every timestamp of the message may be named.
+                let stamps: Vec<u64> = std::iter::once(m.ts)
+                    .chain(m.edited_at)
+                    .chain(m.revisions.iter().map(|r| r.ts))
+                    .chain(m.index_ts.iter().copied())
+                    .collect();
+                if !self.held_deletes.borrow().is_empty() {
+                    for ts in stamps {
+                        while let Some(h) = self.take_held_delete(&m.sender, &m.conv_id, ts, now_ms)
+                        {
+                            if let Outcome::Applied(_, replies) = self.try_delete(&h).await? {
+                                touched = true;
+                                for r in replies {
+                                    changed.push(r.conv_id);
+                                    messages.push(r.id);
+                                }
+                            }
                         }
                     }
                 }
+                if !touched {
+                    let newest = m.edited_at.unwrap_or(m.ts);
+                    let events = self
+                        .settle_held_edits(&m.sender, &m.conv_id, newest, now_ms)
+                        .await?;
+                    touched = !events.is_empty();
+                    // The message itself, and any reply a held edit's
+                    // timestamp settled (or a held delete's wipe cleared).
+                    for e in events {
+                        if let Event::MessageUpdated { message } = e
+                            && message.id != m.id
+                        {
+                            changed.push(message.conv_id);
+                            messages.push(message.id);
+                        }
+                    }
+                }
+                if touched {
+                    changed.push(m.conv_id.clone());
+                    messages.push(m.id.clone());
+                }
             }
-            if !touched {
-                let newest = m.edited_at.unwrap_or(m.ts);
-                touched = !self
-                    .settle_held_edits(&m.sender, &m.conv_id, newest, now_ms)
-                    .await?
-                    .is_empty();
-            }
-            if touched {
-                changed.push(m.conv_id.clone());
-                messages.push(m.id.clone());
+        }
+        // Replies waiting for a message the batch wrote (or an edit's
+        // timestamp of it), by any of its timestamps: after the tombstones
+        // (a deleted original is never copied from) and the held modifiers
+        // (a copy has the message as it ends up), as a live write settles
+        // them. One read of `quoteidx` per timestamp, prefetched by the
+        // importer.
+        for w in written {
+            for ts in std::iter::once(w.ts).chain(w.stamps.iter().copied()) {
+                for reply in self.resettle_replies(&w.author, ts).await? {
+                    changed.push(reply.conv_id.clone());
+                    messages.push(reply.id.clone());
+                }
             }
         }
         Ok(Settled {
@@ -514,11 +588,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
     ) -> Result<(), CoreError> {
         if !self.held_deletes.borrow().is_empty()
             && let Some(h) = self.take_held_delete(author, conv_id, ts, now_ms)
-            && let Outcome::Applied(m) = self.try_delete(&h).await?
+            && let Outcome::Applied(m, replies) = self.try_delete(&h).await?
         {
-            events.push(Event::MessageUpdated {
-                message: message_view(&self.store, &m).await?,
-            });
+            events.extend(self.deleted_events(&m, &replies).await?);
         } else {
             events.extend(self.settle_held_edits(author, conv_id, ts, now_ms).await?);
         }
@@ -542,9 +614,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Ok(vec![]);
         };
         match self.try_delete(&h).await? {
-            Outcome::Applied(t) => Ok(vec![Event::MessageUpdated {
-                message: message_view(&self.store, &t).await?,
-            }]),
+            Outcome::Applied(t, replies) => self.deleted_events(&t, &replies).await,
             _ => Ok(vec![]),
         }
     }

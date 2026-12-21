@@ -86,3 +86,32 @@ export const EDITED_TEXT = "Edited";
 
 /** What a message deleted for everyone shows in place of its content. */
 export const DELETED_TEXT = "This message was deleted";
+
+/**
+ * Replies, mentions and spoilers: Desktop's English strings (`_locales/en/messages.json`,
+ * Desktop 8.42.0-alpha.1; docs/protocol/signal-facts.md 4.9).
+ */
+export const QUOTE_TEXT = Object.freeze({
+  /** icu:originalMessageNotFound: under a quote whose original is not stored or deleted; the jump toast. */
+  notFound: "Original message not found",
+  /** icu:Quote__original-message-and-group-not-found: a private reply whose group is not stored. */
+  groupNotFound: "Original message and group not found",
+  /** icu:Quote__unknown-group: after the author of such a private reply. */
+  unknownGroup: "Unknown group",
+  /** icu:quote--donation: a gift-badge quote. */
+  donation: "Donation",
+  /** The " · " between the author and the group title (Quote.dom.tsx `&middot;`). */
+  separator: " · ",
+});
+
+/** Type labels of a quoted attachment without text (Desktop's `getTypeLabel`); "file" shows its name. */
+export const QUOTE_ATTACHMENT_TEXT = Object.freeze({
+  photo: "Photo", // icu:photo
+  video: "Video", // icu:video
+  gif: "GIF", // icu:message--getDescription--gif
+  audio: "Audio", // icu:audio
+  voice: "Voice Message", // icu:voiceMessage
+});
+
+/** icu:MessageTextRenderer--spoiler--label: the accessible name of a hidden spoiler. */
+export const SPOILER_LABEL = "Spoiler";

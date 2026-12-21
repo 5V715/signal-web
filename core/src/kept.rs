@@ -235,6 +235,7 @@ pub(crate) fn view_with(m: &Message, kept: &HashSet<String>) -> MessageView {
 /// not-delivered member names ([`crate::receive::with_member_names`]).
 pub(crate) async fn message_view<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
+    own_aci: Option<&str>,
     m: &Message,
 ) -> Result<MessageView, CoreError> {
     let mut v = MessageView::from(m);
@@ -244,10 +245,13 @@ pub(crate) async fn message_view<B: KvBackend + Clone>(
             .await?
             .is_some();
     }
-    Ok(
-        crate::receive::with_member_names(store, m, v, &mut crate::receive::MemberNames::default())
-            .await,
+    Ok(crate::receive::with_member_names(
+        store,
+        m,
+        v,
+        &mut crate::receive::MemberNames::for_account(own_aci),
     )
+    .await)
 }
 
 #[cfg(test)]

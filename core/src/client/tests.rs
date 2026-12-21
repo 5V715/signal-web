@@ -1631,6 +1631,8 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
@@ -4303,6 +4305,8 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     pool.run_until(async {
@@ -4469,6 +4473,8 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         })
         .collect();
@@ -4489,6 +4495,8 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     });
     pool.run_until(async {
@@ -5646,6 +5654,8 @@ fn import_reports_wiped_and_refreshed_messages_to_the_screen() {
                 revisions: vec![],
                 edited_at: None,
                 index_ts: vec![],
+                quote: None,
+                ranges: vec![],
                 deleted: false,
             };
             store.put("msgidx", id, &bob).await.unwrap();
@@ -7600,6 +7610,8 @@ fn messages_show_not_delivered_names_never_ids() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     pool.run_until(async {
@@ -7628,7 +7640,7 @@ fn messages_show_not_delivered_names_never_ids() {
 
     // The single-message view (receipts, keeps) resolves them too.
     let single = pool
-        .run_until(crate::kept::message_view(&store, &m))
+        .run_until(crate::kept::message_view(&store, None, &m))
         .unwrap();
     assert_eq!(single.not_delivered_names[0], "Ann");
     assert_eq!(
@@ -7668,6 +7680,8 @@ fn group_page_carries_sender_names() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     pool.run_until(async {
@@ -8034,6 +8048,8 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     pool.run_until(async {
@@ -9138,6 +9154,8 @@ fn remove_refuses_sent_incoming_and_missing() {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         store
@@ -9269,6 +9287,8 @@ fn failed_group_message(pool: &mut LocalPool, client: &C, me: &str) -> String {
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     };
     pool.run_until(async {
@@ -9648,4 +9668,308 @@ fn delete_paused_between_attachments_cannot_be_undone_by_a_keep() {
     assert!(all_chunks(&again, &id, 10).iter().all(|k| !raw_has(&e, k)));
     assert!(!raw_has(&e, &kept_key(&again, "kept-index", &aid)));
     assert!(result.borrow_mut().take().unwrap().is_err());
+}
+
+/// Finding 3 (final wave): an old vault (groups stored before `groupidx`,
+/// no marker) is indexed at unlock, under the normal write path, so a
+/// private reply resolves on the first page after unlock, before any
+/// connection.
+#[test]
+fn old_vault_groups_are_indexed_at_unlock_and_private_replies_resolve() {
+    use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let me = phone.aci.service_id_string();
+    let peer = random_aci().service_id_string();
+    let master = [5u8; 32];
+    let gid = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master))
+        .get_group_identifier();
+    let gkey: String = gid.iter().map(|b| format!("{b:02x}")).collect();
+    let group_conv = crate::receive::group_conversation_id(&master);
+    {
+        let store = client.store().unwrap();
+        pool.run_until(async {
+            crate::receive::put_group(
+                &store,
+                &crate::model::GroupInfo {
+                    title: Some("Club".into()),
+                    master_key: master,
+                    state: None,
+                },
+            )
+            .await
+            .unwrap();
+            // As an old vault has it: no index entry, no marker.
+            store
+                .delete(crate::receive::NS_GROUPIDX, &gkey)
+                .await
+                .unwrap();
+            store
+                .delete(crate::client::NS, crate::receive::K_GROUPIDX_MARKER)
+                .await
+                .unwrap();
+            // The original (ours, in the group) and the peer's private reply.
+            let mut orig = Message {
+                id: format!("{me}.{T0}"),
+                conv_id: group_conv.clone(),
+                sender: me.clone(),
+                ts: T0,
+                body: "in the group".into(),
+                outgoing: true,
+                status: crate::model::MessageStatus::Sent,
+                received_ts: T0,
+                attachments: vec![],
+                expires_in_ms: None,
+                expires_at: None,
+                not_delivered: vec![],
+                not_kept: None,
+                revisions: vec![],
+                edited_at: None,
+                index_ts: vec![],
+                quote: None,
+                ranges: vec![],
+                deleted: false,
+            };
+            store.put("msgidx", &orig.id, &group_conv).await.unwrap();
+            crate::receive::put_message(&store, &orig).await.unwrap();
+            orig.id = format!("{peer}.{}", T0 + 1);
+            orig.conv_id = peer.clone();
+            orig.sender = peer.clone();
+            orig.ts = T0 + 1;
+            orig.outgoing = false;
+            orig.body = "private".into();
+            orig.quote = Some(crate::model::Quote {
+                target_ts: T0,
+                author: me.clone(),
+                text: "in the group".into(),
+                ranges: vec![],
+                attachments: vec![],
+                kind: crate::model::QuoteKind::Normal,
+                group_id: Some(gid),
+                referenced_not_found: false,
+            });
+            store.put("msgidx", &orig.id, &peer).await.unwrap();
+            crate::receive::put_message(&store, &orig).await.unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+    pool.run_until(client.lock());
+    let again = reopen(&mut pool, &e);
+    let store = again.store().unwrap();
+    let (entry, marker) = pool.run_until(async {
+        (
+            store
+                .get::<String>(crate::receive::NS_GROUPIDX, &gkey)
+                .await
+                .unwrap(),
+            store
+                .get::<()>(crate::client::NS, crate::receive::K_GROUPIDX_MARKER)
+                .await
+                .unwrap(),
+        )
+    });
+    assert_eq!(
+        entry.as_deref(),
+        Some(group_conv.as_str()),
+        "indexed at unlock"
+    );
+    assert!(marker.is_some(), "the marker is persisted");
+    // Committed: a reload of the raw vault has them too.
+    drop(store);
+    pool.run_until(again.lock());
+    let third = reopen(&mut pool, &e);
+    let views: Value =
+        serde_json::from_str(&pool.run_until(third.messages(&peer, u64::MAX, 10)).unwrap())
+            .unwrap();
+    let q = &views[0]["quote"];
+    assert_eq!(q["groupName"], "Club", "{q}");
+    assert_eq!(q["state"], "normal");
+    assert!(q.get("groupMissing").is_none());
+}
+
+/// Finding 2 (final wave): a page of 50 replies in one conversation
+/// resolves its quotes from the conversation's own listing (no read per
+/// reply) and its names in at most one prefetch round, on a vault-like
+/// backend whose cache starts cold.
+#[test]
+fn a_page_of_replies_resolves_quotes_without_a_read_per_reply() {
+    use crate::backup::import::tests::Staged;
+    let (mut pool, e) = env();
+    let backend = Staged::default();
+    let client = pool
+        .run_until(Client::create_with_params(
+            backend.clone(),
+            e.factory.clone(),
+            e.clock.clone(),
+            PASS,
+            TEST_PARAMS,
+        ))
+        .unwrap();
+    let peer = random_aci().service_id_string();
+    let other = random_aci().service_id_string();
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        for who in [&peer, &other] {
+            let mut c = crate::model::ContactNames::default();
+            c.profile_given = Some(format!("N{}", &who[..4]));
+            crate::receive::put_contact(&store, who, &c).await.unwrap();
+        }
+        let base = |id: String, sender: &str, ts: u64| Message {
+            id,
+            conv_id: peer.clone(),
+            sender: sender.to_owned(),
+            ts,
+            body: format!("m{ts}"),
+            outgoing: false,
+            status: crate::model::MessageStatus::Read,
+            received_ts: ts,
+            attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
+            not_delivered: vec![],
+            not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            quote: None,
+            ranges: vec![],
+            deleted: false,
+        };
+        for n in 0..50u64 {
+            // The original (every fifth one deleted, one edited and quoted
+            // by its edit's timestamp) and its reply.
+            let ts = T0 + 2 * n;
+            let mut orig = base(format!("{peer}.{ts}"), &peer, ts);
+            if n == 7 {
+                orig.revisions = vec![crate::model::Revision {
+                    ts,
+                    body: "old".into(),
+                    attachments: vec![],
+                }];
+                orig.edited_at = Some(ts + 1_000_000);
+                crate::receive::put_edit_index(&store, &orig).await.unwrap();
+            }
+            if n % 5 == 0 {
+                orig.body.clear();
+                orig.deleted = true;
+            }
+            store.put("msgidx", &orig.id, &peer).await.unwrap();
+            crate::receive::put_message(&store, &orig).await.unwrap();
+            let rts = ts + 1;
+            let mut reply = base(format!("{other}.{rts}"), &other, rts);
+            reply.quote = Some(crate::model::Quote {
+                target_ts: if n == 7 { ts + 1_000_000 } else { ts },
+                author: peer.clone(),
+                text: format!("m{ts}"),
+                ranges: vec![],
+                attachments: vec![],
+                kind: crate::model::QuoteKind::Normal,
+                group_id: None,
+                referenced_not_found: false,
+            });
+            store.put("msgidx", &reply.id, &peer).await.unwrap();
+            crate::receive::put_message(&store, &reply).await.unwrap();
+        }
+        store.flush().await.unwrap();
+    });
+    // A cold cache: every key the page reads one by one is a round trip.
+    *backend.cache.borrow_mut() = Some(Default::default());
+    let views: Value = serde_json::from_str(
+        &pool
+            .run_until(client.messages(&peer, u64::MAX, 100))
+            .unwrap(),
+    )
+    .unwrap();
+    let views = views.as_array().unwrap();
+    assert_eq!(views.len(), 100);
+    let replies: Vec<&Value> = views.iter().filter(|v| v.get("quote").is_some()).collect();
+    assert_eq!(replies.len(), 50);
+    for (n, r) in replies.iter().enumerate() {
+        let q = &r["quote"];
+        let want = if n % 5 == 0 { "deleted" } else { "normal" };
+        assert_eq!(q["state"], want, "reply {n}: {q}");
+        assert_eq!(q["targetId"].is_string(), n % 5 != 0, "reply {n}");
+    }
+    assert_eq!(
+        backend.rpcs.get(),
+        0,
+        "no sequential per-reply (or per-name) read"
+    );
+    assert!(
+        backend.prefetch_rounds.get() <= 1,
+        "at most one prefetch round"
+    );
+}
+
+/// Finding 1 (final wave): the sweep that removes an original emits, after
+/// its commit, a `MessageUpdated` for each reply whose copied quote it
+/// wiped; no event carries the old text.
+#[test]
+fn sweep_emits_the_replies_whose_copied_quote_it_wiped() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let (conv, id) = put_timed(
+        &mut pool,
+        &client,
+        SERVER_NOW - 120_000,
+        SERVER_NOW - 60_000,
+    );
+    let store = client.store().unwrap();
+    let reply_id = pool.run_until(async {
+        let orig = crate::receive::get_message(&store, &conv, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = orig.clone();
+        r.id = format!("{}.{}", orig.sender, orig.ts + 1);
+        r.ts += 1;
+        r.body = "reply".into();
+        r.expires_in_ms = None;
+        r.expires_at = None;
+        r.quote = Some(crate::model::Quote {
+            target_ts: orig.ts,
+            author: orig.sender.clone(),
+            text: "SECRET poof".into(),
+            ranges: vec![],
+            attachments: vec![],
+            kind: crate::model::QuoteKind::Normal,
+            group_id: None,
+            referenced_not_found: false,
+        });
+        store.put("msgidx", &r.id, &conv).await.unwrap();
+        crate::receive::put_message(&store, &r).await.unwrap();
+        crate::receive::write_quoted_by(
+            &store,
+            &orig.id,
+            &crate::receive::QuotedBy {
+                ids: vec![r.id.clone()],
+                overflow: false,
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+        r.id
+    });
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *e.world.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    push_timestamp(&push_tx, SERVER_NOW);
+    pool.run_until_stalled();
+    assert!(!stored(&mut pool, &client, &conv, &id));
+    let updates: Vec<Value> = events
+        .borrow()
+        .iter()
+        .filter(|e| e["type"] == "messageUpdated")
+        .cloned()
+        .collect();
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    let m = &updates[0]["message"];
+    assert_eq!(m["id"], json!(reply_id));
+    assert_eq!(m["quote"]["text"], json!(""));
+    assert_eq!(m["quote"]["state"], json!("not_found"));
+    let all = serde_json::to_string(&*events.borrow()).unwrap();
+    assert!(!all.contains("SECRET"), "{all}");
+    pool.run_until(client.lock());
 }

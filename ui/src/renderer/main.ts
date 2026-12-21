@@ -11,7 +11,7 @@
 import {
   HISTORY_DAYS_DEFAULT, MAX_PICTURE_IDS, parseViewUpdate,
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
-  type MediaLoadProgress, type MediaLoadState, type Message, type Notice,
+  type MediaLoadProgress, type MediaLoadState, type Message, type Notice, type QuoteView, type RangeView,
   type RendererAction, type Screen, type ThemeMode, type ViewUpdate,
   isSendCaption, isSendRefusal,
 } from "../protocol.js";
@@ -21,12 +21,12 @@ import {
   mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon, bellIcon,
   sendStateOf, type MediaPick, type MediaTable, type TileView,
   renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView,
-  attachIcon, renderDraft, renderAvatar,
+  attachIcon, renderDraft, renderAvatar, type RichHandlers,
 } from "./render.js";
 import { Pictures } from "./pictures.js";
 import { Drafts, SendQueue, type DraftFile, type Outgoing } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
-import { DRAFT_TEXT, NOTIFY_TEXT, SEND_STATE_TEXT, sendErrorText } from "./texts.js";
+import { DRAFT_TEXT, NOTIFY_TEXT, QUOTE_TEXT, SEND_STATE_TEXT, sendErrorText } from "./texts.js";
 import { formatSize } from "../bytes.js";
 import { safeText } from "./text.js";
 
@@ -108,7 +108,21 @@ interface RendererState {
   laterNotes: Map<string, string[]>;
   /** The open chat's notes from laterNotes: kept across re-renders until it is left. */
   openNotes: string[];
+  /**
+   * Revealed spoilers of the open chat's loaded messages, by message id (memory only, as
+   * Desktop's Redux state): lost on chat switch and reload, reset when the message is edited.
+   */
+  revealed: Map<string, Set<number>>;
+  /** The message a quote jump just highlighted (until its timer ends), or null. */
+  flash: string | null;
 }
+
+/** An update scrolls to the end only when the view was this close to the bottom (CSS px). */
+const NEAR_BOTTOM_PX = 80;
+/** How long a jumped-to message stays highlighted (ms). */
+const FLASH_MS = 1500;
+/** How long a quote toast's text stays in the (visually hidden) status region before it is emptied (ms). */
+const TOAST_MS = 4000;
 
 /** At most this many notes wait per closed chat (the oldest go first). */
 const MAX_LATER_NOTES = 10;
@@ -127,6 +141,17 @@ const HISTORY_NOTES = {
 const PAUSED_NOTES: ReadonlySet<string> = new Set([HISTORY_NOTES.stopped, HISTORY_NOTES.halted]);
 
 const tileKey = (msgId: string, index: number): string => `${index}:${msgId}`;
+
+/** The same ranges (both absent counts as the same). */
+function sameRanges(a: readonly RangeView[] | undefined, b: readonly RangeView[] | undefined): boolean {
+  const x = a ?? [];
+  const y = b ?? [];
+  return x.length === y.length && x.every((r, i) => {
+    const o = y[i]!;
+    return r.start === o.start && r.length === o.length && r.kind === o.kind &&
+      (r.kind === "mention" ? o.kind === "mention" && r.name === o.name : true);
+  });
+}
 
 /** Where the pair screen is: QR, code comparison, waiting, or ended. */
 interface PairView {
@@ -156,6 +181,13 @@ export interface RendererWindow {
   /** Refreshes the "up to N min" countdown while waiting (absent in tests: no countdown). */
   setInterval?(fn: () => void, ms: number): number;
   clearInterval?(id: number): void;
+  /**
+   * Ends a quote jump's highlight, fills the toast status region on the next tick (so a repeat is
+   * announced again) and empties it after TOAST_MS. Absent in tests: the text is set at once and
+   * both stay until replaced.
+   */
+  setTimeout?(fn: () => void, ms: number): number;
+  clearTimeout?(id: number): void;
 }
 
 /** Injected for tests: the photo codec (default: the browser's). */
@@ -239,6 +271,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
     media: null, mediaStopping: false, mediaNote: null, mediaStopped: false,
     retrying: new Set(), ndOpen: new Set(), removing: new Set(), laterNotes: new Map(), openNotes: [],
+    revealed: new Map(), flash: null,
   };
   const root = el("div", "app", "", doc);
   doc.body.appendChild(root);
@@ -375,7 +408,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement;
     themeToggle?: HTMLButtonElement; notifyToggle?: HTMLButtonElement; notifyNote?: HTMLElement; history?: HTMLElement; withHistory?: HTMLInputElement;
     historyDays?: HTMLSelectElement;
-    media?: HTMLElement; mediaEntry?: HTMLButtonElement; headAv?: HTMLElement;
+    media?: HTMLElement; mediaEntry?: HTMLButtonElement; headAv?: HTMLElement; toast?: HTMLElement;
   } = {};
 
   /** The page is shown (not a background tab): only then is a conversation "seen". */
@@ -1349,6 +1382,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     st.retrying.clear();
     st.removing.clear();
     st.ndOpen.clear();
+    st.revealed.clear();
+    st.flash = null;
     const c = st.convs.get(id);
     send({ t: "openConversation", id });
     // A group's state (members, title, timer) is refreshed when stale; once per open.
@@ -1433,6 +1468,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     msgSection.setAttribute("aria-label", "Messages");
     msgSection.setAttribute("aria-live", "polite");
     parts.push(msgSection);
+    // A quote whose original can't be shown says so here (fixed text only).
+    const toast = el("div", "toast", "", doc);
+    toast.setAttribute("role", "status");
+    ui.toast = toast;
+    parts.push(toast);
     ui.composer = composerFor(convId, c);
     parts.push(ui.composer);
     ui.pane.replaceChildren(...parts);
@@ -1789,6 +1829,78 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (refused > 0) sendNote(convId, "Not sent.");
   }
 
+  // The open chat's message nodes by id (the jump target lookup; ids never reach the DOM).
+  const msgEls = new Map<string, HTMLElement>();
+  let flashTimer: number | null = null;
+  let toastTimer: number | null = null;
+
+  let toastTick: number | null = null;
+
+  /**
+   * Announce `text` in the pane's status region. The region stays in the accessibility tree
+   * (empty, it is visually hidden by CSS); it is emptied first and filled on the next tick,
+   * so the same text again is announced again. Emptied after TOAST_MS.
+   */
+  function showToast(text: string): void {
+    const t = ui.toast;
+    if (!t) return;
+    t.textContent = "";
+    if (toastTimer !== null) win.clearTimeout?.(toastTimer);
+    if (toastTick !== null) win.clearTimeout?.(toastTick);
+    toastTimer = null;
+    toastTick = null;
+    if (!win.setTimeout) {
+      t.textContent = text;
+      return;
+    }
+    toastTick = win.setTimeout(() => {
+      toastTick = null;
+      t.textContent = text;
+      toastTimer = win.setTimeout?.(() => { toastTimer = null; t.textContent = ""; }, TOAST_MS) ?? null;
+    }, 0);
+  }
+
+  /**
+   * A quote was clicked (facts 4.5): a loaded original is scrolled to and highlighted; one
+   * that is not loaded does nothing (pinned: no load-around); without a target the toast
+   * says the original (and group) is not found. Never switches chat.
+   */
+  function jumpTo(q: QuoteView): void {
+    if (q.targetId !== undefined) {
+      const node = msgEls.get(q.targetId);
+      if (!node) return;
+      node.scrollIntoView?.({ block: "center" });
+      // One highlight at a time: the previous target's goes first.
+      if (st.flash !== null) msgEls.get(st.flash)?.classList.remove("flash");
+      st.flash = q.targetId;
+      node.classList.add("flash");
+      if (flashTimer !== null) win.clearTimeout?.(flashTimer);
+      flashTimer = win.setTimeout ? win.setTimeout(() => {
+        flashTimer = null;
+        if (st.flash === q.targetId) st.flash = null;
+        // The node may have been re-rendered meanwhile: clear the one shown now too.
+        node.classList.remove("flash");
+        if (q.targetId !== undefined) msgEls.get(q.targetId)?.classList.remove("flash");
+      }, FLASH_MS) : null;
+      return;
+    }
+    if (q.groupMissing === true) showToast(QUOTE_TEXT.groupNotFound);
+    else if (q.state !== "normal") showToast(QUOTE_TEXT.notFound);
+  }
+
+  function richFor(m: Message): RichHandlers {
+    return {
+      revealed: st.revealed.get(m.id) ?? new Set(),
+      reveal: (i) => {
+        if (!st.msgs.has(m.id)) return;
+        const set = st.revealed.get(m.id) ?? new Set<number>();
+        set.add(i);
+        st.revealed.set(m.id, set);
+      },
+      jump: jumpTo,
+    };
+  }
+
   function refreshMessages(scrollToEnd: boolean): void {
     if (!msgSection || !st.current) return;
     const convId = st.current;
@@ -1802,6 +1914,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       nodes.push(more);
     }
     tileEls.clear();
+    msgEls.clear();
+    for (const id of st.revealed.keys()) if (!st.msgs.has(id)) st.revealed.delete(id);
     sendingEl = null;
     const run = queue.running(convId);
     // A run starts at an incoming message with a name whose predecessor in the sorted list
@@ -1813,9 +1927,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       prev = m;
       // The running send's stored message shows as sending, not "Not sent" (R1).
       // A message deleted for everyone is always a plain tombstone: no sending bubble, no controls.
-      if (m.deleted === true) nodes.push(renderMessage(m, openLink, doc, undefined, undefined, undefined, senderName));
-      else if (run !== null && m.id === run.messageId) nodes.push(sendingBubble(convId));
-      else nodes.push(renderMessage(m, openLink, doc, (a) => tileFor(m, a), notDeliveredFor(convId, m), failedFor(convId, m), senderName));
+      let node: HTMLElement;
+      if (m.deleted === true) node = renderMessage(m, openLink, doc, undefined, undefined, undefined, senderName);
+      else if (run !== null && m.id === run.messageId) node = sendingBubble(convId);
+      else node = renderMessage(m, openLink, doc, (a) => tileFor(m, a), notDeliveredFor(convId, m), failedFor(convId, m), senderName, richFor(m));
+      msgEls.set(m.id, node);
+      if (st.flash === m.id) node.classList.add("flash");
+      nodes.push(node);
     }
     if (run !== null && sendingEl === null) nodes.push(sendingBubble(convId));
     else if (run === null && queue.waiting(convId) > 0) {
@@ -1847,6 +1965,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     st.removing.clear();
     st.laterNotes.clear();
     st.openNotes = [];
+    st.revealed.clear();
+    st.flash = null;
     st.ndOpen.clear();
     st.safety.clear();
     st.current = null;
@@ -1984,7 +2104,19 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           if (loaded.length === 0) return;
           u = { ...u, items: loaded };
         }
-        for (const m of u.items) st.msgs.set(m.id, m);
+        // Measured before the re-render: was the view (nearly) at the end?
+        const nearEnd = msgSection !== null &&
+          msgSection.scrollHeight - msgSection.scrollTop - msgSection.clientHeight <= NEAR_BOTTOM_PX;
+        for (const m of u.items) {
+          // An edit hides its spoilers again (Desktop resets on hasNewEdit): new text or ranges,
+          // or the first edit (the flag flips). The view has no edit counter, so a later edit
+          // that keeps both body and ranges keeps the reveal (it shows the same text).
+          const old = st.msgs.get(m.id);
+          if (old && (old.body !== m.body || old.edited !== m.edited || !sameRanges(old.ranges, m.ranges))) {
+            st.revealed.delete(m.id);
+          }
+          st.msgs.set(m.id, m);
+        }
         if (st.msgs.size > MAX_MESSAGES) {
           const drop = sortedMsgs().slice(0, st.msgs.size - MAX_MESSAGES);
           for (const m of drop) st.msgs.delete(m.id);
@@ -1998,7 +2130,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           }
         }
         pruneTiles();
-        refreshMessages(u.append);
+        // An addition follows to the end as before; an update (edit, delete, receipt, keep)
+        // only when the view was already there, so reading older messages is not interrupted.
+        refreshMessages(u.update === true ? nearEnd : u.append);
         flushViewerFocus();
         // New incoming messages while the conversation is open and visible.
         if (u.append && u.items.some((m) => !m.outgoing && m.status === "received")) markSeen();

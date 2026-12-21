@@ -245,3 +245,65 @@ test("deleted notice and Edited label use the measured muted colours", () => {
   assert.match(rule(".msg.out .meta"), /color:\s*var\(--on-primary-muted\)/);
   assert.ok(!/(^|\n)\.deleted\s*\{[^}]*(background|opacity)/.test(RCSS), "no other paint on .deleted");
 });
+
+// Replies, mentions and spoilers: each rule is bound to the colour pair measured here, on the
+// incoming (surface) and outgoing (primary) bubble and inside the quote box on each, both themes.
+// [selector, property, colour variable, on background variable, minimum ratio]
+const RICH_PAIRS = [
+  [".quote", "background", "subtle", null, null],
+  [".quote", "color", "text", "subtle", 4.5],
+  [".msg.out .quote", "background", "primary-hover", null, null],
+  [".msg.out .quote", "color", "on-primary", "primary-hover", 4.5],
+  [".quote-author", "color", "text", "subtle", 4.5],
+  [".msg.out .quote-author", "color", "on-primary", "primary-hover", 4.5],
+  [".quote-warn", "color", "muted", "surface", 4.5],
+  [".msg.out .quote-warn", "color", "on-primary-muted", "primary", 4.5],
+  [".mention", "background", "primary-soft", null, null],
+  [".mention", "color", "primary-soft-text", "primary-soft", 4.5],
+  [".msg.out .mention", "background", "primary-hover", null, null],
+  [".msg.out .mention", "color", "on-primary", "primary-hover", 4.5],
+  // The cover is a UI component (3:1 against what it sits on).
+  [".spoiler", "background", "muted", "surface", 3],
+  [".spoiler", "background", "muted", "subtle", 3],
+  [".msg.out .spoiler", "background", "on-primary-muted", "primary", 3],
+  [".msg.out .spoiler", "background", "on-primary-muted", "primary-hover", 3],
+  [".spoiler[role=\"button\"]:focus-visible", "outline", "accent", "surface", 3],
+  [".msg.out .spoiler[role=\"button\"]:focus-visible", "outline-color", "on-primary", "primary", 3],
+  ["button.quote:focus-visible", "outline", "accent", "surface", 3],
+  [".msg.out button.quote:focus-visible", "outline-color", "on-primary", "primary", 3],
+  [".msg.flash .bubble", "outline", "accent", "bg", 3],
+  [".toast", "background", "subtle", null, null],
+  [".toast", "color", "text", "subtle", 4.5],
+];
+
+function cssRule(sel) {
+  const m = new RegExp("(?:^|\n)" + sel.replace(/[.[\]"()=:]/g, "\\$&") + " \\{([^}]*)\\}").exec(RCSS);
+  assert.ok(m, `rule ${sel}`);
+  return m[1];
+}
+
+for (const [name, sel] of PALETTES) {
+  test(`${name} quote box, mention and spoiler colours are the measured pairs`, () => {
+    const p = palette(sel);
+    for (const [rule, prop, fg, bg, min] of RICH_PAIRS) {
+      const body = cssRule(rule);
+      const decl = new RegExp(`(?:^|[;{\\s])${prop}:\\s*(?:[^;]*\\s)?var\\(--${fg}\\)`).exec(body);
+      assert.ok(decl, `${rule} { ${prop}: … var(--${fg}) }`);
+      if (bg) {
+        const r = contrast(p.get(fg), p.get(bg));
+        assert.ok(r >= min, `${name} ${rule} ${fg} on ${bg}: ${r.toFixed(2)}:1`);
+      }
+    }
+  });
+}
+
+test("hidden spoilers are solid: no opacity, blur or see-through text that would change the measured pairs", () => {
+  for (const rule of [".spoiler", ".msg.out .spoiler"]) {
+    const body = cssRule(rule);
+    assert.ok(!/opacity|filter|blur|transparent|rgba/.test(body), `${rule}: ${body}`);
+  }
+  assert.ok(!/\.spoiler[^{]*\{[^}]*(opacity|filter)/.test(RCSS), "no other spoiler rule fades it");
+  // The quote's mentions are plain text in the quote colour (Desktop: a plain @name).
+  assert.match(cssRule(".quote .mention"), /background:\s*none/);
+  assert.match(cssRule(".quote .mention"), /color:\s*inherit/);
+});

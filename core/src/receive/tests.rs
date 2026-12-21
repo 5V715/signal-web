@@ -349,6 +349,8 @@ fn text_message_creates_conversation_and_message() {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         assert_eq!(m[0], MessageView::from(&expected));
@@ -481,6 +483,8 @@ fn sync_sent_is_stored_outgoing() {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1135,7 +1139,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
         assert_eq!(up[0].status, MessageStatus::Delivered);
         assert!(up[0].attachments.is_empty());
 
-        // Rewritten as the current MessageRecord::V5 (M1 fields kept,
+        // Rewritten as the current MessageRecord::V6 (M1 fields kept,
         // received_ts = ts, no timers).
         let raw = us
             .store
@@ -1143,10 +1147,10 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(raw[0], 5, "V5 tag");
-        let crate::model::MessageRecord::V5(m) = crate::model::MessageRecord::decode(&raw).unwrap()
+        assert_eq!(raw[0], 6, "V6 tag");
+        let crate::model::MessageRecord::V6(m) = crate::model::MessageRecord::decode(&raw).unwrap()
         else {
-            panic!("rewritten as V5");
+            panic!("rewritten as V6");
         };
         assert!(m.not_delivered.is_empty());
         assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
@@ -1211,6 +1215,8 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 revisions: vec![],
                 edited_at: None,
                 index_ts: vec![],
+                quote: None,
+                ranges: vec![],
                 deleted: false,
             };
             put_message(&us.store, &m).await.unwrap();
@@ -1365,6 +1371,8 @@ fn attachment_only_message_is_stored() {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1602,6 +1610,8 @@ fn sent_sync_keeps_attachments() {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -3196,6 +3206,7 @@ fn settling_with_nothing_held_does_not_reread_the_written_messages() {
             conv_id: a.aci(),
             author: a.aci(),
             ts: T0,
+            stamps: vec![],
         }];
         let settled = rx.settle_imported(&[], &written, T0).await.unwrap();
         assert!(settled.conversations.is_empty() && settled.messages.is_empty());
@@ -4031,6 +4042,8 @@ fn sender_test_message(conv: &str, sender: &str, ts: u64, outgoing: bool) -> Mes
         revisions: vec![],
         edited_at: None,
         index_ts: vec![],
+        quote: None,
+        ranges: vec![],
         deleted: false,
     }
 }
@@ -4105,11 +4118,740 @@ fn outgoing_and_direct_messages_get_no_sender_name() {
     });
 }
 
+// ------------------------------------------------- quote and range names
+
+fn named_contact(name: &str) -> ContactNames {
+    let mut c = ContactNames::default();
+    c.profile_given = Some(name.into());
+    c
+}
+
+fn q_mention(start: u32, length: u32, aci: &str) -> crate::model::BodyRange {
+    crate::model::BodyRange::Mention {
+        start,
+        length,
+        aci: aci.into(),
+    }
+}
+
+fn q_spoiler(start: u32, length: u32) -> crate::model::BodyRange {
+    crate::model::BodyRange::Style {
+        start,
+        length,
+        style: crate::model::Style::Spoiler,
+    }
+}
+
+fn quote_of(author: &str, target_ts: u64, text: &str) -> crate::model::Quote {
+    crate::model::Quote {
+        target_ts,
+        author: author.into(),
+        text: text.into(),
+        ranges: vec![],
+        attachments: vec![],
+        kind: crate::model::QuoteKind::Normal,
+        group_id: None,
+        referenced_not_found: false,
+    }
+}
+
+#[test]
+fn view_resolves_quote_author_and_mention_names_never_ids() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let sender = random_aci().service_id_string();
+        let author = random_aci().service_id_string();
+        let bob = random_aci().service_id_string();
+        let carol = random_aci().service_id_string();
+        let nameless = random_aci().service_id_string();
+        put_contact(&store, &author, &named_contact("Ann"))
+            .await
+            .unwrap();
+        put_contact(&store, &bob, &named_contact("Bob"))
+            .await
+            .unwrap();
+        put_contact(&store, &carol, &named_contact("Carol"))
+            .await
+            .unwrap();
+
+        let mut m = sender_test_message("g:00", &sender, 10, false);
+        m.body = "hey \u{fffc} and \u{fffc} and \u{fffc}".into();
+        m.ranges = vec![
+            q_mention(4, 1, &bob),
+            q_mention(10, 1, &nameless),
+            q_mention(16, 1, "not-an-aci"),
+        ];
+        let mut q = quote_of(&author, 5, "quoted \u{fffc}!");
+        q.ranges = vec![q_mention(7, 1, &carol), q_spoiler(0, 6)];
+        m.quote = Some(q);
+
+        let mut names = MemberNames::default();
+        let v = named_view(&store, &m, &mut names).await;
+        let names_of = |r: &[crate::model::RangeView]| -> Vec<Option<String>> {
+            r.iter().map(|r| r.name.clone()).collect()
+        };
+        // The body: names by `member_name`; a malformed ACI is dropped.
+        assert_eq!(
+            names_of(&v.ranges),
+            [Some("Bob".into()), Some("Unknown member".into())]
+        );
+        let qv = v.quote.as_ref().unwrap();
+        assert_eq!(qv.author_name, "Ann");
+        assert_eq!(qv.text, "quoted \u{fffc}!");
+        // The quote's ranges, sorted: spoiler (no name), mention.
+        assert_eq!(names_of(&qv.ranges), [None, Some("Carol".into())]);
+        // No id anywhere in what the UI gets, except the message's own
+        // (id, sender): the author, the mentioned members and the garbage.
+        let json = serde_json::to_string(&v).unwrap();
+        for id in [&author, &bob, &carol, &nameless] {
+            assert!(!json.contains(id.as_str()), "{json}");
+        }
+        assert!(!json.contains("not-an-aci"), "{json}");
+
+        // An unreadable author (no contact): "Unknown member", not the id.
+        let mut m2 = sender_test_message("g:00", &sender, 11, false);
+        m2.quote = Some(quote_of(&nameless, 5, "x"));
+        let v2 = named_view(&store, &m2, &mut names).await;
+        assert_eq!(v2.quote.unwrap().author_name, "Unknown member");
+        // A malformed author string is never looked up and never shown.
+        let mut m3 = sender_test_message("g:00", &sender, 12, false);
+        m3.quote = Some(quote_of("garbage-author", 5, "x"));
+        let v3 = named_view(&store, &m3, &mut names).await;
+        assert_eq!(v3.quote.as_ref().unwrap().author_name, "Unknown member");
+        assert!(!serde_json::to_string(&v3).unwrap().contains("garbage"));
+    });
+}
+
+#[test]
+fn view_names_follow_the_current_contact_records() {
+    // An edit that changes mentions: the view's ranges follow the new body
+    // and ranges only (the old ones are gone from the record).
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let sender = random_aci().service_id_string();
+        let bob = random_aci().service_id_string();
+        let carol = random_aci().service_id_string();
+        put_contact(&store, &bob, &named_contact("Bob"))
+            .await
+            .unwrap();
+        put_contact(&store, &carol, &named_contact("Carol"))
+            .await
+            .unwrap();
+        let mut m = sender_test_message("g:00", &sender, 10, false);
+        m.body = "\u{fffc} first".into();
+        m.ranges = vec![q_mention(0, 1, &bob)];
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(v.ranges[0].name.as_deref(), Some("Bob"));
+        m.body = "second \u{fffc}".into();
+        m.ranges = vec![q_mention(7, 1, &carol)];
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(v.ranges.len(), 1);
+        assert_eq!(
+            (v.ranges[0].start, v.ranges[0].name.as_deref()),
+            (7, Some("Carol"))
+        );
+    });
+}
+
+#[test]
+fn quote_of_our_own_message_is_you_and_a_mention_of_us_is_our_name() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let sender = random_aci().service_id_string();
+        let own = random_aci().service_id_string();
+        let other = random_aci().service_id_string();
+        put_contact(&store, &own, &named_contact("Silas"))
+            .await
+            .unwrap();
+        put_contact(&store, &other, &named_contact("Ann"))
+            .await
+            .unwrap();
+        let mut m = sender_test_message("g:00", &sender, 10, false);
+        m.body = "hi \u{fffc}".into();
+        m.ranges = vec![q_mention(3, 1, &own)];
+        let mut q = quote_of(&own, 5, "mine \u{fffc}");
+        q.ranges = vec![q_mention(5, 1, &own)];
+        m.quote = Some(q);
+        let mut names = MemberNames::for_account(Some(&own));
+        let v = named_view(&store, &m, &mut names).await;
+        let qv = v.quote.as_ref().unwrap();
+        assert_eq!(qv.author_name, "You");
+        // A mention of us (body and quote) is our name, as Desktop.
+        assert_eq!(v.ranges[0].name.as_deref(), Some("Silas"));
+        assert_eq!(qv.ranges[0].name.as_deref(), Some("Silas"));
+        assert!(!serde_json::to_string(&v).unwrap().contains(&own));
+        // The comparison is on the canonical ACI, not on the string.
+        let mut m2 = m.clone();
+        m2.quote = Some(quote_of(&own.to_uppercase(), 5, "x"));
+        let v2 = named_view(&store, &m2, &mut names).await;
+        assert_eq!(v2.quote.unwrap().author_name, "You");
+        // Someone else is named; without an account nobody is "You".
+        let mut m3 = m.clone();
+        m3.quote = Some(quote_of(&other, 5, "x"));
+        let v3 = named_view(&store, &m3, &mut names).await;
+        assert_eq!(v3.quote.unwrap().author_name, "Ann");
+        let v4 = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(v4.quote.unwrap().author_name, "Silas");
+    });
+}
+
+#[test]
+fn a_mention_of_us_without_our_own_contact_record_is_you() {
+    // Controller ruling (DIFFERS: Desktop shows our profile title, which the
+    // core does not store): never "Unknown member" for ourselves.
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let sender = random_aci().service_id_string();
+        let own = random_aci().service_id_string();
+        let nameless = random_aci().service_id_string();
+        let mut m = sender_test_message("g:00", &sender, 10, false);
+        m.body = "hi \u{fffc} \u{fffc}".into();
+        m.ranges = vec![q_mention(3, 1, &own), q_mention(5, 1, &nameless)];
+        let mut q = quote_of(&sender, 5, "to \u{fffc}");
+        q.ranges = vec![q_mention(3, 1, &own.to_uppercase())];
+        m.quote = Some(q);
+        let mut names = MemberNames::for_account(Some(&own));
+        let v = named_view(&store, &m, &mut names).await;
+        assert_eq!(v.ranges[0].name.as_deref(), Some("You"));
+        assert_eq!(v.ranges[1].name.as_deref(), Some("Unknown member"));
+        let qv = v.quote.as_ref().unwrap();
+        assert_eq!(qv.ranges[0].name.as_deref(), Some("You"));
+        assert!(!serde_json::to_string(&v).unwrap().contains(&own));
+        // Without an account nobody is "You".
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(v.ranges[0].name.as_deref(), Some("Unknown member"));
+    });
+}
+
+#[test]
+fn mentions_in_a_direct_chat_are_named() {
+    // Desktop drops them there (a bare U+FFFC); signal-web shows @Name.
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let peer = random_aci().service_id_string();
+        let bob = random_aci().service_id_string();
+        put_contact(&store, &bob, &named_contact("Bob"))
+            .await
+            .unwrap();
+        let mut m = sender_test_message(&peer, &peer, 10, false);
+        m.body = "\u{fffc}!".into();
+        m.ranges = vec![q_mention(0, 1, &bob)];
+        let v = named_view(&store, &m, &mut MemberNames::default()).await;
+        assert_eq!(v.ranges.len(), 1);
+        assert_eq!(v.ranges[0].name.as_deref(), Some("Bob"));
+    });
+}
+
+#[test]
+fn private_reply_view_finds_the_original_in_its_group_without_a_jump() {
+    use crate::model::QuoteState;
+    use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let me = random_aci().service_id_string();
+        let author = random_aci().service_id_string();
+        let master = [7u8; 32];
+        let gid: [u8; 32] = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master))
+            .get_group_identifier();
+        let group_conv = crate::receive::group_conversation_id(&master);
+        let reply = |gid: Option<[u8; 32]>, ts: u64| {
+            let mut m = sender_test_message(&me, &me, 100, false);
+            let mut q = quote_of(&author, ts, "from the group");
+            q.group_id = gid;
+            m.quote = Some(q);
+            m
+        };
+        let result = |v: MessageView| {
+            let q = v.quote.unwrap();
+            (q.state, q.target_id, q.group_name, q.group_missing)
+        };
+        let view = |m: Message| {
+            let store = &store;
+            async move { named_view(store, &m, &mut MemberNames::default()).await }
+        };
+        // The group is unknown: "Unknown group", original not found.
+        let v = view(reply(Some(gid), 50)).await;
+        assert_eq!(result(v), (QuoteState::NotFound, None, None, true));
+        // Known group, original not stored: not found, with the title.
+        put_group(
+            &store,
+            &GroupInfo {
+                title: Some("Book club".into()),
+                master_key: master,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        let group = || Some("Book club".to_owned());
+        let v = view(reply(Some(gid), 50)).await;
+        assert_eq!(result(v), (QuoteState::NotFound, None, group(), false));
+        // The original is stored in that group: found, but no jump target.
+        let original = sender_test_message(&group_conv, &author, 50, false);
+        store_with_index(&store, &original).await;
+        let v = view(reply(Some(gid), 50)).await;
+        assert_eq!(result(v), (QuoteState::Normal, None, group(), false));
+        // In another conversation: not found. A deleted original: deleted.
+        let elsewhere = sender_test_message("g:ff", &author, 60, false);
+        store_with_index(&store, &elsewhere).await;
+        let v = view(reply(Some(gid), 60)).await;
+        assert_eq!(result(v), (QuoteState::NotFound, None, group(), false));
+        let mut gone = sender_test_message(&group_conv, &author, 70, false);
+        gone.body.clear();
+        gone.deleted = true;
+        store_with_index(&store, &gone).await;
+        let v = view(reply(Some(gid), 70)).await;
+        assert_eq!(result(v), (QuoteState::Deleted, None, group(), false));
+        // Without a group id the group conversation is not searched.
+        let v = view(reply(None, 50)).await;
+        assert_eq!(result(v), (QuoteState::NotFound, None, None, false));
+        // No id of the group or the author in the JSON.
+        let json = serde_json::to_string(&view(reply(Some(gid), 50)).await).unwrap();
+        assert!(
+            !json.contains(&group_conv) && !json.contains(&author),
+            "{json}"
+        );
+    });
+}
+
+fn group_identifier_of(master: &[u8; 32]) -> [u8; 32] {
+    use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+    GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master)).get_group_identifier()
+}
+
+fn index_key(gid: &[u8; 32]) -> String {
+    gid.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn put_titled_group<B: crate::store::KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    master: [u8; 32],
+    title: &str,
+) {
+    put_group(
+        store,
+        &GroupInfo {
+            title: Some(title.into()),
+            master_key: master,
+            state: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn private_reply_in(conv: &str, author: &str, gid: [u8; 32], ts: u64) -> Message {
+    let mut m = sender_test_message(conv, conv, 100 + ts, false);
+    let mut q = quote_of(author, ts, "from the group");
+    q.group_id = Some(gid);
+    m.quote = Some(q);
+    m
+}
+
+#[test]
+fn group_index_is_written_with_the_group_and_removed_with_it() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let master = [3u8; 32];
+        let gid = group_identifier_of(&master);
+        let conv = crate::receive::group_conversation_id(&master);
+        put_titled_group(&store, master, "Club").await;
+        let stored: Option<String> = store
+            .get(crate::receive::NS_GROUPIDX, &index_key(&gid))
+            .await
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some(conv.as_str()));
+        // Deleting the group removes the record and its index entry.
+        crate::receive::delete_group(&store, &conv).await.unwrap();
+        assert!(get_group(&store, &conv).await.unwrap().is_none());
+        let stored: Option<String> = store
+            .get(crate::receive::NS_GROUPIDX, &index_key(&gid))
+            .await
+            .unwrap();
+        assert_eq!(stored, None);
+        // Deleting an unknown group is not an error.
+        crate::receive::delete_group(&store, "g:00").await.unwrap();
+    });
+}
+
+#[test]
+fn private_replies_read_one_index_entry_per_group_and_never_scan() {
+    block_on(async {
+        let backend = CountReads::default();
+        let store = EncryptedStore::create_with(backend.clone(), "pw", TEST_PARAMS)
+            .await
+            .unwrap();
+        let author = random_aci().service_id_string();
+        let me = random_aci().service_id_string();
+        let masters: Vec<[u8; 32]> = (1..=3u8).map(|i| [i; 32]).collect();
+        for (i, m) in masters.iter().enumerate() {
+            put_titled_group(&store, *m, &format!("Group {i}")).await;
+        }
+        // Groups stored before the index existed: no entries, then the
+        // backfill (one scan) writes them.
+        for m in &masters {
+            let k = index_key(&group_identifier_of(m));
+            store.delete(crate::receive::NS_GROUPIDX, &k).await.unwrap();
+        }
+        crate::receive::backfill_group_index(&store).await.unwrap();
+        assert_eq!(backend.scans.get(), 1, "the backfill is one scan");
+        let keys: Vec<Vec<u8>> = masters
+            .iter()
+            .map(|m| {
+                let k = index_key(&group_identifier_of(m));
+                store.physical_key_for_test(crate::receive::NS_GROUPIDX, &k)
+            })
+            .collect();
+        backend.reads.borrow_mut().clear();
+        backend.scans.set(0);
+        // A page: 9 private replies over 3 groups, one cache.
+        let mut names = MemberNames::default();
+        for n in 0..9u64 {
+            let g = (n % 3) as usize;
+            let m = private_reply_in(&me, &author, group_identifier_of(&masters[g]), 10 + n);
+            let v = named_view(&store, &m, &mut names).await;
+            let q = v.quote.unwrap();
+            assert_eq!(q.group_name, Some(format!("Group {g}")));
+            assert!(!q.group_missing);
+        }
+        for k in &keys {
+            let n = backend.reads.borrow().iter().filter(|r| *r == k).count();
+            assert_eq!(n, 1, "one index read per distinct group");
+        }
+        assert_eq!(backend.scans.get(), 0, "no scan after the backfill");
+    });
+}
+
+#[test]
+fn a_damaged_group_record_does_not_break_other_lookups() {
+    block_on(async {
+        let backend = MemoryBackend::new();
+        let store = new_store(backend.clone()).await;
+        let author = random_aci().service_id_string();
+        let me = random_aci().service_id_string();
+        let (good, bad) = ([1u8; 32], [2u8; 32]);
+        put_titled_group(&store, good, "Good").await;
+        put_titled_group(&store, bad, "Bad").await;
+        for m in [good, bad] {
+            let k = index_key(&group_identifier_of(&m));
+            store.delete(crate::receive::NS_GROUPIDX, &k).await.unwrap();
+        }
+        let bad_conv = crate::receive::group_conversation_id(&bad);
+        let key = store.physical_key_for_test(NS_GROUP, &bad_conv);
+        backend.put(&key, b"garbage").await.unwrap();
+        crate::receive::backfill_group_index(&store).await.unwrap();
+        let mut names = MemberNames::default();
+        let m = private_reply_in(&me, &author, group_identifier_of(&good), 5);
+        let q = named_view(&store, &m, &mut names).await.quote.unwrap();
+        assert_eq!(q.group_name.as_deref(), Some("Good"));
+        // The damaged one is unresolved (group missing), not an error.
+        let m = private_reply_in(&me, &author, group_identifier_of(&bad), 6);
+        let q = named_view(&store, &m, &mut names).await.quote.unwrap();
+        assert!(q.group_missing && q.group_name.is_none());
+    });
+}
+
+#[test]
+fn a_dangling_group_index_entry_is_group_missing_and_an_untitled_group_is_unknown() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let author = random_aci().service_id_string();
+        let me = random_aci().service_id_string();
+        // An entry whose group record is gone: group missing.
+        let gone = [7u8; 32];
+        put_titled_group(&store, gone, "Gone").await;
+        store
+            .delete(NS_GROUP, &crate::receive::group_conversation_id(&gone))
+            .await
+            .unwrap();
+        let mut names = MemberNames::default();
+        let m = private_reply_in(&me, &author, group_identifier_of(&gone), 5);
+        let q = named_view(&store, &m, &mut names).await.quote.unwrap();
+        assert!(q.group_missing && q.group_name.is_none(), "{q:?}");
+        // A stored group without a title: "Unknown group", never an id.
+        let untitled = [8u8; 32];
+        put_group(
+            &store,
+            &GroupInfo {
+                title: None,
+                master_key: untitled,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        let conv = crate::receive::group_conversation_id(&untitled);
+        let m = private_reply_in(&me, &author, group_identifier_of(&untitled), 6);
+        let v = named_view(&store, &m, &mut names).await;
+        let q = v.quote.as_ref().unwrap();
+        assert_eq!(q.group_name.as_deref(), Some("Unknown group"));
+        assert!(!q.group_missing);
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(!json.contains(&conv[2..10]), "{json}");
+    });
+}
+
+#[test]
+fn ensure_group_index_backfills_once_under_the_locks() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let master = [9u8; 32];
+        put_titled_group(&us.store, master, "Old").await;
+        let k = index_key(&group_identifier_of(&master));
+        // An old vault: the group without its entry, no marker.
+        us.store
+            .delete(crate::receive::NS_GROUPIDX, &k)
+            .await
+            .unwrap();
+        rx.ensure_group_index().await.unwrap();
+        let conv = crate::receive::group_conversation_id(&master);
+        let stored: Option<String> = us.store.get(crate::receive::NS_GROUPIDX, &k).await.unwrap();
+        assert_eq!(stored, Some(conv));
+        let marker: Option<()> = us
+            .store
+            .get(crate::client::NS, crate::receive::K_GROUPIDX_MARKER)
+            .await
+            .unwrap();
+        assert!(marker.is_some(), "the persisted marker");
+        // Durable: committed (the memory backend keeps what was flushed).
+        // A second call (and a new session, below) writes nothing, even if
+        // the entry is gone again.
+        us.store
+            .delete(crate::receive::NS_GROUPIDX, &k)
+            .await
+            .unwrap();
+        rx.ensure_group_index().await.unwrap();
+        let stored: Option<String> = us.store.get(crate::receive::NS_GROUPIDX, &k).await.unwrap();
+        assert_eq!(stored, None);
+    });
+}
+
+#[test]
+fn the_group_index_marker_prevents_a_second_scan_in_a_new_session() {
+    block_on(async {
+        let backend = CountReads::default();
+        let store = Rc::new(
+            EncryptedStore::create_with(backend.clone(), "pw", TEST_PARAMS)
+                .await
+                .unwrap(),
+        );
+        let identity = IdentityKeyPair::generate(&mut SystemRng);
+        let aci = random_aci();
+        let session = |store: Rc<EncryptedStore<CountReads>>| {
+            let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, 1234);
+            Receiver::new(store, aci, OUR_DEVICE, stores, None).unwrap()
+        };
+        put_titled_group(&store, [4u8; 32], "Club").await;
+        let rx = session(store.clone());
+        backend.scans.set(0);
+        rx.ensure_group_index().await.unwrap();
+        assert_eq!(backend.scans.get(), 1, "one scan of the group records");
+        // The next session (unlock) finds the marker: no scan.
+        let rx = session(store.clone());
+        backend.scans.set(0);
+        rx.ensure_group_index().await.unwrap();
+        assert_eq!(backend.scans.get(), 0, "the marker prevents a second scan");
+    });
+}
+
+#[test]
+fn ensure_group_index_refuses_a_wiped_store() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        rx.wipe().await.unwrap();
+        assert!(rx.ensure_group_index().await.is_err());
+    });
+}
+
+#[test]
+fn group_id_is_honoured_only_in_a_direct_conversation() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let author = random_aci().service_id_string();
+        let master = [4u8; 32];
+        let gid = group_identifier_of(&master);
+        let conv = crate::receive::group_conversation_id(&master);
+        put_titled_group(&store, master, "Club").await;
+        store_with_index(&store, &sender_test_message(&conv, &author, 50, false)).await;
+        // In a direct chat the original is found...
+        let direct = private_reply_in(&random_aci().service_id_string(), &author, gid, 50);
+        let q = named_view(&store, &direct, &mut MemberNames::default())
+            .await
+            .quote
+            .unwrap();
+        assert_eq!(q.state, crate::model::QuoteState::Normal);
+        // ...in a group conversation the quote is simply not found.
+        let in_group = private_reply_in("g:ff", &author, gid, 50);
+        let q = named_view(&store, &in_group, &mut MemberNames::default())
+            .await
+            .quote
+            .unwrap();
+        assert_eq!(q.state, crate::model::QuoteState::NotFound);
+        assert_eq!(
+            (q.group_name, q.group_missing, q.target_id),
+            (None, false, None)
+        );
+    });
+}
+
+/// Stores `m` and its `msgidx` entry, as receiving does.
+async fn store_with_index<B: crate::store::KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+) {
+    put_message(store, m).await.unwrap();
+    store
+        .put(NS_MSGIDX, &m.id, &m.conv_id.to_string())
+        .await
+        .unwrap();
+}
+
+#[test]
+fn quote_view_target_only_when_stored_in_same_conversation() {
+    // By reads, and from a page's listing of the conversation (finding 2):
+    // the same answers.
+    quote_view_target_case(false);
+    quote_view_target_case(true);
+}
+
+/// `MemberNames` for one view of conversation `conv`: plain (reads), or
+/// with the listing of the conversation as a page has it.
+async fn page_names<B: crate::store::KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv: &str,
+    listed: bool,
+) -> MemberNames {
+    let names = MemberNames::default();
+    if !listed {
+        return names;
+    }
+    let all = crate::receive::list_messages(store, conv).await.unwrap();
+    names.with_conversation(conv, &all)
+}
+
+fn quote_view_target_case(listed: bool) {
+    use crate::model::QuoteState;
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let me = random_aci().service_id_string();
+        let author = random_aci().service_id_string();
+        let conv = "g:00";
+        let view_of = |target_ts: u64| {
+            let mut q = sender_test_message(conv, &me, 100, false);
+            q.quote = Some(quote_of(&author, target_ts, "text"));
+            q
+        };
+        let state_of = |v: MessageView| {
+            let q = v.quote.unwrap();
+            (q.state, q.target_id)
+        };
+
+        // Not stored: not found, nothing to jump to.
+        let m = view_of(50);
+        let v = named_view(&store, &m, &mut page_names(&store, conv, listed).await).await;
+        assert_eq!(state_of(v), (QuoteState::NotFound, None));
+
+        // Stored in this conversation: found, with its id.
+        let original = sender_test_message(conv, &author, 50, false);
+        store_with_index(&store, &original).await;
+        let v = named_view(&store, &m, &mut page_names(&store, conv, listed).await).await;
+        assert_eq!(state_of(v), (QuoteState::Normal, Some(original.id.clone())));
+
+        // A different author with the same timestamp is another message.
+        let other = view_of(51);
+        let v = named_view(&store, &other, &mut page_names(&store, conv, listed).await).await;
+        assert_eq!(state_of(v), (QuoteState::NotFound, None));
+
+        // Stored, but in another conversation: not found.
+        let elsewhere = sender_test_message("g:ff", &author, 60, false);
+        store_with_index(&store, &elsewhere).await;
+        let v = named_view(
+            &store,
+            &view_of(60),
+            &mut page_names(&store, conv, listed).await,
+        )
+        .await;
+        assert_eq!(state_of(v), (QuoteState::NotFound, None));
+
+        // Deleted for everyone: the deleted state, no target.
+        let mut gone = sender_test_message(conv, &author, 70, false);
+        gone.body.clear();
+        gone.deleted = true;
+        store_with_index(&store, &gone).await;
+        let v = named_view(
+            &store,
+            &view_of(70),
+            &mut page_names(&store, conv, listed).await,
+        )
+        .await;
+        assert_eq!(state_of(v), (QuoteState::Deleted, None));
+
+        // An edit's timestamp finds the edited message (`editidx`).
+        let mut edited = sender_test_message(conv, &author, 80, false);
+        edited.revisions = vec![crate::model::Revision {
+            ts: 80,
+            body: "old".into(),
+            attachments: vec![],
+        }];
+        edited.edited_at = Some(85);
+        store_with_index(&store, &edited).await;
+        store
+            .put(NS_EDITIDX, &format!("{author}.85"), &edited.id)
+            .await
+            .unwrap();
+        let v = named_view(
+            &store,
+            &view_of(85),
+            &mut page_names(&store, conv, listed).await,
+        )
+        .await;
+        assert_eq!(state_of(v), (QuoteState::Normal, Some(edited.id.clone())));
+        let v = named_view(
+            &store,
+            &view_of(80),
+            &mut page_names(&store, conv, listed).await,
+        )
+        .await;
+        assert_eq!(state_of(v), (QuoteState::Normal, Some(edited.id.clone())));
+
+        // An `editidx` entry that points into another conversation: not found.
+        store
+            .put(NS_EDITIDX, &format!("{author}.61"), &elsewhere.id)
+            .await
+            .unwrap();
+        let v = named_view(
+            &store,
+            &view_of(61),
+            &mut page_names(&store, conv, listed).await,
+        )
+        .await;
+        assert_eq!(state_of(v), (QuoteState::NotFound, None));
+
+        // A quote of the message itself has no target.
+        let mut me_q = sender_test_message(conv, &author, 90, false);
+        me_q.quote = Some(quote_of(&author, 90, "self"));
+        store_with_index(&store, &me_q).await;
+        let v = named_view(&store, &me_q, &mut page_names(&store, conv, listed).await).await;
+        assert_eq!(state_of(v), (QuoteState::NotFound, None));
+
+        // A tombstone has no quote view at all.
+        let mut t = view_of(50);
+        t.deleted = true;
+        t.body.clear();
+        let v = named_view(&store, &t, &mut page_names(&store, conv, listed).await).await;
+        assert!(v.quote.is_none() && v.ranges.is_empty());
+    });
+}
+
 /// Counts the reads of one physical key.
 #[derive(Clone, Default)]
 struct CountReads {
     inner: MemoryBackend,
     reads: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// How many prefix scans ran.
+    scans: Rc<Cell<usize>>,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -4128,6 +4870,7 @@ impl crate::store::KvBackend for CountReads {
         self.inner.delete(k).await
     }
     async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+        self.scans.set(self.scans.get() + 1);
         self.inner.scan_prefix(p).await
     }
     async fn clear(&self) -> Result<(), CoreError> {
@@ -5082,6 +5825,55 @@ fn delete_turns_message_into_tombstone() {
 }
 
 #[test]
+fn delete_and_edit_clear_quote_and_ranges() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let with_extras = |mut m: Message| {
+            m.body = "hi \u{fffc}".into();
+            m.ranges = vec![q_mention(3, 1, &random_aci().service_id_string())];
+            m.quote = Some(quote_of(&random_aci().service_id_string(), 5, "SECRET"));
+            m
+        };
+        // An edit replaces the body: the old ranges never apply to it (the
+        // quote stays when the edit carries one: it is not modified by an
+        // edit; without one it goes, see
+        // `edit_keeps_the_original_quote_only_if_the_edit_has_one`).
+        alice_says(&rx, &us, &a, "hello", T0).await;
+        let m = with_extras(stored(&us, &a.aci(), &a.aci(), T0).await);
+        put_message(&us.store, &m).await.unwrap();
+        let e1 = T0 + 1_000;
+        let mut em = edit_message(T0, "hello world", e1);
+        em.data_message.as_mut().unwrap().quote = Some(quote_proto(5, &a.aci(), "other"));
+        rx.handle(&send(&a, &us, &edit_content(em), e1).await, e1)
+            .await
+            .unwrap();
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(m.body, "hello world");
+        assert!(
+            m.ranges.is_empty(),
+            "old ranges do not apply to the new body"
+        );
+        assert!(m.quote.is_some());
+        // A delete for everyone wipes both.
+        let d = T0 + 2_000;
+        let ev = rx
+            .handle(&send(&a, &us, &delete_of(T0, d), d).await, d)
+            .await
+            .unwrap();
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1, "{ev:?}");
+        assert!(up[0].deleted && up[0].quote.is_none() && up[0].ranges.is_empty());
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert!(m.deleted && m.quote.is_none() && m.ranges.is_empty());
+        // The stored record decodes (the tombstone invariant holds).
+        assert!(has_key(&us, NS_MSGIDX, &m.id).await);
+    });
+}
+
+#[test]
 fn delete_wipes_kept_media_and_keep_queue_and_keeps_expiry() {
     use crate::kept::{KeptRecord, NS_KEPT, NS_KEPT_INDEX, chunk_key};
     block_on(async {
@@ -5696,5 +6488,2043 @@ fn held_edit_chain_of_a_deleted_message_is_dropped() {
         assert_eq!(rx.held_delete_count(), 0);
         assert!(!serde_json::to_string(&ev).unwrap().contains("first"));
         assert!(stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+    });
+}
+
+// ---- Receiving quotes and body ranges (signal-facts section 4) ----
+
+use crate::model::{BodyRange, Quote, QuoteKind, QuotedAttachment, Style};
+
+fn quote_proto(target: u64, author: &str, text: &str) -> sp::data_message::Quote {
+    sp::data_message::Quote {
+        id: Some(target),
+        author_aci: Some(author.into()),
+        text: Some(text.into()),
+        ..Default::default()
+    }
+}
+
+fn aci_bytes(aci: &str) -> Vec<u8> {
+    uuid::Uuid::parse_str(aci).unwrap().into_bytes().to_vec()
+}
+
+fn range_style(start: u32, length: u32, style: i32) -> sp::BodyRange {
+    sp::BodyRange {
+        start: Some(start),
+        length: Some(length),
+        associated_value: Some(sp::body_range::AssociatedValue::Style(style)),
+    }
+}
+
+fn range_mention(start: u32, length: u32, aci: &str) -> sp::BodyRange {
+    sp::BodyRange {
+        start: Some(start),
+        length: Some(length),
+        associated_value: Some(sp::body_range::AssociatedValue::MentionAci(aci.into())),
+    }
+}
+
+const SPOILER: i32 = sp::body_range::Style::Spoiler as i32;
+const BOLD: i32 = sp::body_range::Style::Bold as i32;
+
+fn dm_mut(c: &mut sp::Content) -> &mut sp::DataMessage {
+    match &mut c.content {
+        Some(sp::content::Content::DataMessage(dm)) => dm,
+        _ => panic!("not a data message"),
+    }
+}
+
+fn reply_content(body: &str, ts: u64, q: sp::data_message::Quote) -> sp::Content {
+    let mut c = text(body, ts);
+    dm_mut(&mut c).quote = Some(q);
+    c
+}
+
+fn with_ranges(mut c: sp::Content, r: Vec<sp::BodyRange>) -> sp::Content {
+    dm_mut(&mut c).body_ranges = r;
+    c
+}
+
+async fn deliver(
+    rx: &Receiver<MemoryBackend>,
+    us: &Us,
+    p: &Peer,
+    c: &sp::Content,
+    ts: u64,
+) -> Vec<Event> {
+    rx.handle(&send(p, us, c, ts).await, ts).await.unwrap()
+}
+
+async fn quote_index(us: &Us, author: &str, ts: u64) -> Vec<String> {
+    us.store
+        .get::<Vec<String>>("quoteidx", &format!("{author}.{ts}"))
+        .await
+        .unwrap()
+        .unwrap_or_default()
+}
+
+async fn stored_quote(us: &Us, conv: &str, author: &str, ts: u64) -> Option<Quote> {
+    stored(us, conv, author, ts).await.quote
+}
+
+#[test]
+fn incoming_reply_stores_quote() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "the original", T0).await;
+
+        let t1 = T0 + 100;
+        let mut q = quote_proto(T0, &a.aci(), "forged text");
+        q.attachments
+            .push(sp::data_message::quote::QuotedAttachment {
+                content_type: Some("image/png".into()),
+                file_name: Some("x.png".into()),
+                thumbnail: Some(pointer(1)),
+            });
+        q.attachments
+            .push(sp::data_message::quote::QuotedAttachment {
+                content_type: Some("audio/aac".into()),
+                ..Default::default()
+            });
+        let ev = deliver(&rx, &us, &a, &reply_content("answer", t1, q), t1).await;
+        let m = stored(&us, &a.aci(), &a.aci(), t1).await;
+        // The text comes from the original, not from the sender; the
+        // attachment summary (first one only, no thumbnail) stays as sent
+        // when the original has none.
+        assert_eq!(
+            m.quote,
+            Some(Quote {
+                target_ts: T0,
+                author: a.aci(),
+                text: "the original".into(),
+                ranges: vec![],
+                attachments: vec![QuotedAttachment {
+                    content_type: "image/png".into(),
+                    file_name: Some("x.png".into()),
+                }],
+                kind: QuoteKind::Normal,
+                group_id: None,
+                referenced_not_found: false,
+            })
+        );
+        assert!(m.ranges.is_empty());
+        let v = &added(&ev)[0];
+        assert_eq!(v.body, "answer");
+        let qv = v.quote.as_ref().unwrap();
+        assert_eq!(qv.text, "the original");
+        assert_eq!(qv.target_id.as_deref(), Some(&*format!("{}.{T0}", a.aci())));
+        assert!(quote_index(&us, &a.aci(), T0).await.is_empty());
+    });
+}
+
+#[test]
+fn reply_to_an_unknown_original_keeps_the_senders_text_and_is_flagged() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut q = quote_proto(T0, &us.aci_str(), "what I said");
+        q.attachments
+            .push(sp::data_message::quote::QuotedAttachment {
+                content_type: None,
+                file_name: Some("f".repeat(400)),
+                thumbnail: None,
+            });
+        q.r#type = Some(1);
+        let t1 = T0 + 100;
+        deliver(&rx, &us, &a, &reply_content("answer", t1, q), t1).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert_eq!(q.text, "what I said");
+        assert_eq!(q.author, us.aci_str());
+        assert!(q.referenced_not_found);
+        assert_eq!(q.kind, QuoteKind::GiftBadge);
+        // A missing content type is octet-stream; the file name is bounded.
+        assert_eq!(q.attachments[0].content_type, "application/octet-stream");
+        assert_eq!(q.attachments[0].file_name, Some("f".repeat(256)));
+        // Indexed for a late original, under the reply's id.
+        assert_eq!(
+            quote_index(&us, &us.aci_str(), T0).await,
+            vec![format!("{}.{t1}", a.aci())]
+        );
+    });
+}
+
+#[test]
+fn quote_with_bad_author_or_ts_follows_desktop() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let good = random_aci().service_id_string();
+        let mut n = 0u64;
+        let mut quote_after = |q: sp::data_message::Quote| {
+            n += 1;
+            (T0 + n * 10, reply_content("body", T0 + n * 10, q))
+        };
+        let mut cases: Vec<(&str, sp::data_message::Quote, bool)> = vec![];
+        let mut q = quote_proto(T0, &good, "t");
+        q.author_aci = None;
+        cases.push(("no author", q, false));
+        cases.push(("garbage author", quote_proto(T0, "not-an-aci", "t"), false));
+        cases.push((
+            "PNI author",
+            quote_proto(
+                T0,
+                &format!("PNI:{}", random_aci().service_id_string()),
+                "t",
+            ),
+            false,
+        ));
+        let mut q = quote_proto(T0, &good, "t");
+        q.author_aci_binary = Some(vec![1; 15]);
+        cases.push(("short binary author", q, false));
+        // The binary form wins over the string; an invalid string next to a
+        // valid binary is fine.
+        let mut q = quote_proto(T0, "garbage", "t");
+        q.author_aci_binary = Some(aci_bytes(&good));
+        cases.push(("binary author", q, true));
+        cases.push(("zero target", quote_proto(0, &good, "t"), false));
+        let mut q = quote_proto(T0, &good, "t");
+        q.id = None;
+        cases.push(("no target", q, false));
+        cases.push(("valid", quote_proto(T0, &good.to_uppercase(), "t"), true));
+        let mut q = quote_proto(T0, &good, "t");
+        q.group_id = Some(vec![7; 31]);
+        cases.push(("short group id", q, false));
+        let mut q = quote_proto(T0, &good, "t");
+        q.group_id = Some(vec![7; 33]);
+        cases.push(("long group id", q, false));
+        let mut q = quote_proto(T0, &good, "t");
+        q.group_id = Some(vec![]);
+        cases.push(("empty group id is none", q, true));
+        let mut q = quote_proto(T0, &good, "t");
+        q.r#type = Some(2);
+        cases.push(("poll is normal", q, true));
+        let mut q = quote_proto(T0, &good, "t");
+        q.r#type = Some(77);
+        cases.push(("unknown type is normal", q, true));
+        for (name, q, kept) in cases {
+            let (ts, c) = quote_after(q);
+            deliver(&rx, &us, &a, &c, ts).await;
+            let m = stored(&us, &a.aci(), &a.aci(), ts).await;
+            assert_eq!(m.body, "body", "{name}: the body always stays");
+            assert_eq!(m.quote.is_some(), kept, "{name}");
+            if let Some(q) = m.quote {
+                assert_eq!(q.author, good, "{name}: canonical author");
+                assert_eq!(q.group_id, None, "{name}");
+                assert_eq!(q.kind, QuoteKind::Normal, "{name}");
+            }
+        }
+    });
+}
+
+#[test]
+fn group_quotes_follow_desktops_author_and_conversation_rules() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let master = [5u8; 32];
+        let gid = group_identifier_of(&master);
+        let other = random_aci().service_id_string();
+
+        // Incoming in a direct chat: the quoted author must be us.
+        let mut ok = quote_proto(T0, &us.aci_str(), "in the group");
+        ok.group_id = Some(gid.to_vec());
+        let mut wrong = quote_proto(T0, &other, "in the group");
+        wrong.group_id = Some(gid.to_vec());
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("ok", T0 + 1, ok.clone()),
+            T0 + 1,
+        )
+        .await;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("wrong", T0 + 2, wrong.clone()),
+            T0 + 2,
+        )
+        .await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 1).await.unwrap();
+        assert_eq!(q.group_id, Some(gid));
+        assert_eq!(q.author, us.aci_str());
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0 + 2).await.quote, None);
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0 + 2).await.body, "wrong");
+
+        // In a group conversation a group quote is dropped.
+        let mut c = reply_content("g", T0 + 3, ok.clone());
+        dm_mut(&mut c).group_v2 = Some(sp::GroupContextV2 {
+            master_key: Some(master.to_vec()),
+            revision: Some(1),
+            group_change: None,
+        });
+        deliver(&rx, &us, &a, &c, T0 + 3).await;
+        let g = crate::receive::group_conversation_id(&master);
+        assert_eq!(stored(&us, &g, &a.aci(), T0 + 3).await.quote, None);
+
+        // Outgoing (transcript) in a direct chat: the quoted author must be
+        // the peer (the destination).
+        let mut peer_q = quote_proto(T0, &a.aci(), "theirs");
+        peer_q.group_id = Some(gid.to_vec());
+        let mut own_q = quote_proto(T0, &us.aci_str(), "mine");
+        own_q.group_id = Some(gid.to_vec());
+        for (i, q) in [peer_q, own_q].into_iter().enumerate() {
+            let ts = T0 + 10 + i as u64;
+            let c = sync(sp::SyncMessage {
+                content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                    destination_service_id: Some(a.aci()),
+                    timestamp: Some(ts),
+                    message: Some(sp::DataMessage {
+                        body: Some("r".into()),
+                        timestamp: Some(ts),
+                        quote: Some(q),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            deliver(&rx, &us, &ph, &c, ts).await;
+        }
+        assert!(
+            stored_quote(&us, &a.aci(), &us.aci_str(), T0 + 10)
+                .await
+                .is_some()
+        );
+        assert!(
+            stored_quote(&us, &a.aci(), &us.aci_str(), T0 + 11)
+                .await
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn private_reply_copies_from_an_original_in_that_group_only() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let master = [6u8; 32];
+        let gid = group_identifier_of(&master);
+        put_titled_group(&us.store, master, "G").await;
+        let g = crate::receive::group_conversation_id(&master);
+        let mut m = sender_test_message(&g, &us.aci_str(), T0, true);
+        m.body = "said in the group".into();
+        put_message(&us.store, &m).await.unwrap();
+        us.store.put(NS_MSGIDX, &m.id, &g).await.unwrap();
+        // The group's original matches (a group stored before the index,
+        // indexed by the unlock-time backfill); the direct-chat twin is
+        // `private_reply_ignores_an_original_in_the_direct_chat`.
+        us.store
+            .delete(crate::receive::NS_GROUPIDX, &index_key(&gid))
+            .await
+            .unwrap();
+        rx.ensure_group_index().await.unwrap();
+        let mut q = quote_proto(T0, &us.aci_str(), "forged");
+        q.group_id = Some(gid.to_vec());
+        deliver(&rx, &us, &a, &reply_content("r", T0 + 1, q), T0 + 1).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 1).await.unwrap();
+        assert_eq!(q.text, "said in the group");
+        assert!(!q.referenced_not_found);
+        assert_eq!(q.group_id, Some(gid));
+    });
+}
+
+#[test]
+fn mentions_and_spoilers_stored_from_body_ranges() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let carol = random_aci().service_id_string();
+        let body = "\u{FFFC} and \u{FFFC} secret bold";
+        let mut by_binary = sp::BodyRange {
+            start: Some(6),
+            length: Some(1),
+            associated_value: Some(sp::body_range::AssociatedValue::MentionAciBinary(
+                aci_bytes(&carol),
+            )),
+        };
+        by_binary.length = Some(1);
+        let c = with_ranges(
+            text(body, T0),
+            vec![
+                range_mention(0, 1, &bob.to_uppercase()),
+                by_binary,
+                range_style(8, 6, SPOILER),
+                range_style(15, 4, BOLD),
+                range_style(0, 2, sp::body_range::Style::Monospace as i32),
+            ],
+        );
+        let ev = deliver(&rx, &us, &a, &c, T0).await;
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(
+            m.ranges,
+            vec![
+                BodyRange::Mention {
+                    start: 0,
+                    length: 1,
+                    aci: bob.clone()
+                },
+                BodyRange::Mention {
+                    start: 6,
+                    length: 1,
+                    aci: carol.clone()
+                },
+                BodyRange::Style {
+                    start: 8,
+                    length: 6,
+                    style: Style::Spoiler
+                },
+                BodyRange::Style {
+                    start: 15,
+                    length: 4,
+                    style: Style::Bold
+                },
+                BodyRange::Style {
+                    start: 0,
+                    length: 2,
+                    style: Style::Monospace
+                },
+            ]
+        );
+        // The view carries mentions and spoilers only, never an id.
+        let v = &added(&ev)[0];
+        assert_eq!(v.ranges.len(), 3);
+        assert!(!format!("{ev:?}").contains(&bob));
+    });
+}
+
+#[test]
+fn malformed_ranges_dropped_as_desktop() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let mut ranges = vec![
+            // No value: dropped.
+            sp::BodyRange {
+                start: Some(0),
+                length: Some(1),
+                associated_value: None,
+            },
+            // An explicit NONE style and an unknown style: dropped (the
+            // message is kept, DIFFERS from Desktop's assert for NONE).
+            range_style(0, 1, 0),
+            range_style(0, 1, 99),
+            // Malformed ACIs, string and binary: dropped, and they do not
+            // use up a slot of the cap.
+            range_mention(0, 1, "not-an-aci"),
+            range_mention(0, 1, &format!("PNI:{bob}")),
+            sp::BodyRange {
+                start: Some(0),
+                length: Some(1),
+                associated_value: Some(sp::body_range::AssociatedValue::MentionAciBinary(vec![
+                    3;
+                    17
+                ])),
+            },
+            // Offsets are not validated on receive.
+            range_style(1_000_000, 5, SPOILER),
+            sp::BodyRange {
+                start: None,
+                length: None,
+                associated_value: Some(sp::body_range::AssociatedValue::Style(BOLD)),
+            },
+        ];
+        // 251 valid mentions: the 251st is dropped, in list order.
+        for i in 0..251u32 {
+            ranges.push(range_mention(i, 1, &bob));
+        }
+        let c = with_ranges(text("x", T0), ranges);
+        deliver(&rx, &us, &a, &c, T0).await;
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        let styles: Vec<_> = m
+            .ranges
+            .iter()
+            .filter(|r| matches!(r, BodyRange::Style { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            styles,
+            vec![
+                BodyRange::Style {
+                    start: 1_000_000,
+                    length: 5,
+                    style: Style::Spoiler
+                },
+                BodyRange::Style {
+                    start: 0,
+                    length: 0,
+                    style: Style::Bold
+                },
+            ]
+        );
+        let mentions: Vec<u32> = m
+            .ranges
+            .iter()
+            .filter_map(|r| match r {
+                BodyRange::Mention { start, .. } => Some(*start),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mentions, (0..250).collect::<Vec<u32>>());
+    });
+}
+
+#[test]
+fn ranges_without_a_body_are_not_stored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut c = data(None, T0, vec![pointer(2)]);
+        dm_mut(&mut c).body_ranges = vec![range_style(0, 1, SPOILER)];
+        deliver(&rx, &us, &a, &c, T0).await;
+        assert!(stored(&us, &a.aci(), &a.aci(), T0).await.ranges.is_empty());
+    });
+}
+
+#[test]
+fn quote_text_bounded() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        // 10,000 characters with bidi controls, 2 bytes each after the
+        // first: the cut must land on a character boundary.
+        let long: String = format!("\u{202E}{}\u{2067}", "é".repeat(10_000));
+        let mut q = quote_proto(T0, &bob, &long);
+        q.body_ranges = vec![
+            // Runs past the cut: clamped, still hides every kept character.
+            range_style(0, 20_000, SPOILER),
+            // Starts after the cut: dropped.
+            range_style(5_000, 5, SPOILER),
+            // A mention inside the kept text stays; one lying after the cut
+            // is dropped.
+            range_mention(1_000, 1, &bob),
+            range_mention(5_000, 1, &bob),
+        ];
+        let t1 = T0 + 1;
+        deliver(&rx, &us, &a, &reply_content("r", t1, q), t1).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert!(q.text.len() <= 2048 && q.text.len() > 2040);
+        assert!(long.starts_with(&q.text));
+        let len16 = q.text.encode_utf16().count() as u32;
+        assert_eq!(
+            q.ranges,
+            vec![
+                BodyRange::Style {
+                    start: 0,
+                    length: len16,
+                    style: Style::Spoiler
+                },
+                BodyRange::Mention {
+                    start: 1_000,
+                    length: 1,
+                    aci: bob.clone()
+                },
+            ]
+        );
+        // A text within the bound is not touched, even at the limit.
+        let exact = "a".repeat(2048);
+        let t2 = T0 + 2;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t2, quote_proto(T0, &bob, &exact)),
+            t2,
+        )
+        .await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t2).await.unwrap();
+        assert_eq!(q.text, exact);
+    });
+}
+
+#[test]
+fn sync_transcript_reply_stores_quote() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let a = alice().await;
+        establish(&a, &us, 1).await;
+        alice_says(&rx, &us, &a, "hi from alice", T0).await;
+        let bob = random_aci().service_id_string();
+        let t1 = T0 + 500;
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(a.aci()),
+                timestamp: Some(t1),
+                message: Some(sp::DataMessage {
+                    body: Some("\u{FFFC} sure".into()),
+                    timestamp: Some(t1),
+                    quote: Some(quote_proto(T0, &a.aci(), "whatever")),
+                    body_ranges: vec![range_mention(0, 1, &bob), range_style(2, 4, SPOILER)],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let ev = deliver(&rx, &us, &ph, &c, t1).await;
+        let m = stored(&us, &a.aci(), &us.aci_str(), t1).await;
+        let q = m.quote.unwrap();
+        assert_eq!(q.text, "hi from alice");
+        assert_eq!(q.author, a.aci());
+        assert!(!q.referenced_not_found);
+        assert_eq!(m.ranges.len(), 2);
+        assert_eq!(added(&ev)[0].quote.as_ref().unwrap().text, "hi from alice");
+
+        // A transcript reply to an original we do not have: flagged.
+        let t2 = T0 + 600;
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(a.aci()),
+                timestamp: Some(t2),
+                message: Some(sp::DataMessage {
+                    body: Some("again".into()),
+                    timestamp: Some(t2),
+                    quote: Some(quote_proto(T0 - 5, &a.aci(), "old")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        deliver(&rx, &us, &ph, &c, t2).await;
+        let q = stored_quote(&us, &a.aci(), &us.aci_str(), t2)
+            .await
+            .unwrap();
+        assert!(q.referenced_not_found && q.text == "old");
+    });
+}
+
+#[test]
+fn quote_copies_the_version_it_names_and_ranges_only_of_the_current_body() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let c = with_ranges(text("v1 text", T0), vec![range_style(0, 2, SPOILER)]);
+        deliver(&rx, &us, &a, &c, T0).await;
+        let e1 = T0 + 1_000;
+        let mut ed = edit_message(T0, "v2 text", e1);
+        ed.data_message.as_mut().unwrap().body_ranges = vec![range_style(3, 4, SPOILER)];
+        deliver(&rx, &us, &a, &edit_content(ed), e1).await;
+        for (i, (target, text_, ranges)) in [
+            (T0, "v1 text", vec![]),
+            (
+                e1,
+                "v2 text",
+                vec![BodyRange::Style {
+                    start: 3,
+                    length: 4,
+                    style: Style::Spoiler,
+                }],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = T0 + 5_000 + i as u64;
+            deliver(
+                &rx,
+                &us,
+                &a,
+                &reply_content("r", ts, quote_proto(target, &a.aci(), "forged")),
+                ts,
+            )
+            .await;
+            let q = stored_quote(&us, &a.aci(), &a.aci(), ts).await.unwrap();
+            assert_eq!((q.text.as_str(), &q.ranges), (text_, &ranges));
+            assert!(!q.referenced_not_found);
+        }
+    });
+}
+
+#[test]
+fn quote_attachment_summary_is_copied_from_the_original() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        deliver(&rx, &us, &a, &data(Some("pic"), T0, vec![pointer(4)]), T0).await;
+        let mut q = quote_proto(T0, &a.aci(), "pic");
+        q.attachments
+            .push(sp::data_message::quote::QuotedAttachment {
+                content_type: Some("application/pdf".into()),
+                file_name: Some("fake.pdf".into()),
+                thumbnail: None,
+            });
+        deliver(&rx, &us, &a, &reply_content("r", T0 + 1, q), T0 + 1).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 1).await.unwrap();
+        assert_eq!(
+            q.attachments,
+            vec![QuotedAttachment {
+                content_type: "image/jpeg".into(),
+                file_name: Some("p4.jpg".into()),
+            }]
+        );
+        // No attachment in the quote: none is added.
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", T0 + 2, quote_proto(T0, &a.aci(), "pic")),
+            T0 + 2,
+        )
+        .await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 2).await.unwrap();
+        assert!(q.attachments.is_empty());
+    });
+}
+
+#[test]
+fn original_deleted_or_elsewhere_is_flagged_and_not_indexed() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // Deleted for everyone before the reply arrives.
+        alice_says(&rx, &us, &a, "gone soon", T0).await;
+        deliver(&rx, &us, &a, &delete_of(T0, T0 + 10), T0 + 10).await;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r1", T0 + 20, quote_proto(T0, &a.aci(), "sender text")),
+            T0 + 20,
+        )
+        .await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 20)
+            .await
+            .unwrap();
+        // Nothing is copied from a tombstone, and the sender's text of a
+        // deleted original is not kept either (final wave, DIFFERS).
+        assert_wiped(&q, &a.aci(), T0);
+        assert!(quote_index(&us, &a.aci(), T0).await.is_empty());
+
+        // The original lives in a group; the reply is in the direct chat.
+        let mut g = text("in group", T0 + 100);
+        dm_mut(&mut g).group_v2 = Some(sp::GroupContextV2 {
+            master_key: Some([8u8; 32].to_vec()),
+            revision: Some(1),
+            group_change: None,
+        });
+        deliver(&rx, &us, &a, &g, T0 + 100).await;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r2", T0 + 110, quote_proto(T0 + 100, &a.aci(), "claimed")),
+            T0 + 110,
+        )
+        .await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 110)
+            .await
+            .unwrap();
+        assert!(q.referenced_not_found);
+        assert_eq!(q.text, "claimed");
+        assert!(quote_index(&us, &a.aci(), T0 + 100).await.is_empty());
+
+        // Quoting itself finds nothing and is not indexed.
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r3", T0 + 120, quote_proto(T0 + 120, &a.aci(), "me")),
+            T0 + 120,
+        )
+        .await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 120)
+            .await
+            .unwrap();
+        assert!(q.referenced_not_found);
+        assert!(quote_index(&us, &a.aci(), T0 + 120).await.is_empty());
+    });
+}
+
+#[test]
+fn late_original_fills_in_flagged_replies_in_the_same_write() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let mut q = quote_proto(T0, &a.aci(), "sender text");
+        q.attachments
+            .push(sp::data_message::quote::QuotedAttachment {
+                content_type: Some("application/octet-stream".into()),
+                file_name: None,
+                thumbnail: None,
+            });
+        let t1 = T0 + 100;
+        let ev = deliver(&rx, &us, &a, &reply_content("r", t1, q), t1).await;
+        let reply_id = format!("{}.{t1}", a.aci());
+        assert!(added(&ev)[0].quote.as_ref().unwrap().target_id.is_none());
+        assert_eq!(quote_index(&us, &a.aci(), T0).await, vec![reply_id.clone()]);
+
+        // The original turns up, with a spoiler and an attachment.
+        let mut c = data(Some("real text"), T0, vec![pointer(9)]);
+        dm_mut(&mut c).body_ranges = vec![range_style(0, 4, SPOILER)];
+        let ev = deliver(&rx, &us, &a, &c, T0).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert!(!q.referenced_not_found);
+        assert_eq!(q.text, "real text");
+        assert_eq!(
+            q.ranges,
+            vec![BodyRange::Style {
+                start: 0,
+                length: 4,
+                style: Style::Spoiler
+            }]
+        );
+        assert_eq!(q.attachments[0].content_type, "image/jpeg");
+        assert_eq!(q.attachments[0].file_name.as_deref(), Some("p9.jpg"));
+        assert!(quote_index(&us, &a.aci(), T0).await.is_empty());
+        // The UI is told about both the new message and the changed reply.
+        assert_eq!(added(&ev).len(), 1);
+        let up = updated(&ev);
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0].id, reply_id);
+        assert_eq!(up[0].quote.as_ref().unwrap().text, "real text");
+        assert_eq!(
+            up[0].quote.as_ref().unwrap().target_id.as_deref(),
+            Some(&*format!("{}.{T0}", a.aci()))
+        );
+    });
+}
+
+#[test]
+fn late_original_arriving_as_an_edit_fills_in_replies_naming_that_edit() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "first", T0).await;
+        let e1 = T0 + 1_000;
+        // A reply to the edited version arrives before the edit.
+        let t1 = T0 + 1_100;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t1, quote_proto(e1, &a.aci(), "claimed")),
+            t1,
+        )
+        .await;
+        assert!(
+            stored_quote(&us, &a.aci(), &a.aci(), t1)
+                .await
+                .unwrap()
+                .referenced_not_found
+        );
+        let mut ed = edit_message(T0, "second", e1);
+        ed.data_message.as_mut().unwrap().body_ranges = vec![range_style(0, 3, SPOILER)];
+        let ev = deliver(&rx, &us, &a, &edit_content(ed), e1).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert!(!q.referenced_not_found);
+        assert_eq!(q.text, "second");
+        assert_eq!(q.ranges.len(), 1);
+        assert_eq!(updated(&ev).len(), 2, "the edit and the reply");
+        assert!(quote_index(&us, &a.aci(), e1).await.is_empty());
+    });
+}
+
+#[test]
+fn quote_index_is_bounded_per_original() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let n = crate::receive::MAX_QUOTE_REPLIES as u64;
+        for i in 0..=n {
+            let ts = T0 + 10 + i;
+            deliver(
+                &rx,
+                &us,
+                &a,
+                &reply_content("r", ts, quote_proto(T0, &a.aci(), "x")),
+                ts,
+            )
+            .await;
+        }
+        assert_eq!(quote_index(&us, &a.aci(), T0).await.len() as u64, n);
+        deliver(&rx, &us, &a, &text("orig", T0), T0).await;
+        let mut fixed = 0;
+        let mut flagged = 0;
+        for i in 0..=n {
+            let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 10 + i)
+                .await
+                .unwrap();
+            if q.referenced_not_found {
+                flagged += 1;
+            } else {
+                fixed += 1;
+            }
+        }
+        assert_eq!((fixed, flagged), (n, 1), "only the indexed ones are fixed");
+        assert!(quote_index(&us, &a.aci(), T0).await.is_empty());
+    });
+}
+
+#[test]
+fn damaged_quote_index_entry_never_blocks_receiving() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let key = format!("{}.{T0}", a.aci());
+        // Authentic but not a list of ids.
+        us.store
+            .put("quoteidx", &key, &vec![0xFFu8; 20])
+            .await
+            .unwrap();
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", T0 + 5, quote_proto(T0, &a.aci(), "x")),
+            T0 + 5,
+        )
+        .await;
+        assert_eq!(quote_index(&us, &a.aci(), T0).await.len(), 1);
+        deliver(&rx, &us, &a, &text("o", T0), T0).await;
+        assert!(
+            !stored_quote(&us, &a.aci(), &a.aci(), T0 + 5)
+                .await
+                .unwrap()
+                .referenced_not_found
+        );
+    });
+}
+
+#[test]
+fn delete_wipes_quote_and_ranges() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let t1 = T0 + 100;
+        let c = with_ranges(
+            reply_content("secret reply", t1, quote_proto(T0, &a.aci(), "q")),
+            vec![range_style(0, 3, SPOILER)],
+        );
+        deliver(&rx, &us, &a, &c, t1).await;
+        assert_eq!(quote_index(&us, &a.aci(), T0).await.len(), 1);
+        let t2 = T0 + 200;
+        deliver(&rx, &us, &a, &delete_of(t1, t2), t2).await;
+        let m = stored(&us, &a.aci(), &a.aci(), t1).await;
+        assert!(m.deleted && m.quote.is_none() && m.ranges.is_empty());
+        assert!(
+            quote_index(&us, &a.aci(), T0).await.is_empty(),
+            "the index entry goes with the quote"
+        );
+    });
+}
+
+#[test]
+fn removing_a_reply_removes_its_index_entry_and_only_its_own() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        for i in 0..2u64 {
+            let ts = T0 + 10 + i;
+            deliver(
+                &rx,
+                &us,
+                &a,
+                &reply_content("r", ts, quote_proto(T0, &a.aci(), "x")),
+                ts,
+            )
+            .await;
+        }
+        assert_eq!(quote_index(&us, &a.aci(), T0).await.len(), 2);
+        let m = stored(&us, &a.aci(), &a.aci(), T0 + 10).await;
+        let mut swept = expiry::Swept::default();
+        expiry::remove(&us.store, &m, 1 << 20, &mut swept)
+            .await
+            .unwrap();
+        assert_eq!(
+            quote_index(&us, &a.aci(), T0).await,
+            vec![format!("{}.{}", a.aci(), T0 + 11)]
+        );
+        let m = stored(&us, &a.aci(), &a.aci(), T0 + 11).await;
+        expiry::remove(&us.store, &m, 1 << 20, &mut swept)
+            .await
+            .unwrap();
+        let raw: Option<Vec<String>> = us
+            .store
+            .get("quoteidx", &format!("{}.{T0}", a.aci()))
+            .await
+            .unwrap();
+        assert_eq!(raw, None, "an empty entry is deleted");
+    });
+}
+
+#[test]
+fn edit_replaces_ranges() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let c = with_ranges(
+            text("\u{FFFC} hello", T0),
+            vec![range_mention(0, 1, &bob), range_style(2, 5, SPOILER)],
+        );
+        deliver(&rx, &us, &a, &c, T0).await;
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), T0).await.ranges.len(), 2);
+
+        // The edit's own ranges replace them; the old ones never apply.
+        let e1 = T0 + 1_000;
+        let mut ed = edit_message(T0, "hello there", e1);
+        ed.data_message.as_mut().unwrap().body_ranges = vec![range_style(6, 5, SPOILER)];
+        let ev = deliver(&rx, &us, &a, &edit_content(ed), e1).await;
+        let m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(
+            m.ranges,
+            vec![BodyRange::Style {
+                start: 6,
+                length: 5,
+                style: Style::Spoiler
+            }]
+        );
+        assert_eq!(updated(&ev)[0].ranges.len(), 1);
+
+        // An edit with no ranges leaves none; a held (early) edit carries
+        // its ranges too.
+        let e2 = T0 + 2_000;
+        deliver(&rx, &us, &a, &edit_of(e1, "plain", e2), e2).await;
+        assert!(stored(&us, &a.aci(), &a.aci(), T0).await.ranges.is_empty());
+
+        let early_target = T0 + 5_000;
+        let e3 = early_target + 1_000;
+        let mut ed = edit_message(early_target, "early edit", e3);
+        ed.data_message.as_mut().unwrap().body_ranges = vec![range_style(0, 5, SPOILER)];
+        deliver(&rx, &us, &a, &edit_content(ed), e3).await;
+        assert_eq!(rx.held_edit_count(), 1);
+        alice_says(&rx, &us, &a, "orig", early_target).await;
+        let m = stored(&us, &a.aci(), &a.aci(), early_target).await;
+        assert_eq!(m.body, "early edit");
+        assert_eq!(m.ranges.len(), 1);
+    });
+}
+
+#[test]
+fn edit_keeps_the_original_quote_only_if_the_edit_has_one() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "orig", T0).await;
+        for (i, edit_has_quote) in [true, false].into_iter().enumerate() {
+            let ts = T0 + 100 + 1_000 * i as u64;
+            deliver(
+                &rx,
+                &us,
+                &a,
+                &reply_content("r", ts, quote_proto(T0, &a.aci(), "x")),
+                ts,
+            )
+            .await;
+            let before = stored_quote(&us, &a.aci(), &a.aci(), ts).await.unwrap();
+            assert_eq!(before.text, "orig");
+            let e = ts + 500;
+            let mut ed = edit_message(ts, "edited reply", e);
+            if edit_has_quote {
+                // Not stored: a quote cannot be modified by an edit.
+                ed.data_message.as_mut().unwrap().quote =
+                    Some(quote_proto(T0 + 1, &a.aci(), "changed"));
+            }
+            deliver(&rx, &us, &a, &edit_content(ed), e).await;
+            let m = stored(&us, &a.aci(), &a.aci(), ts).await;
+            assert_eq!(m.body, "edited reply");
+            if edit_has_quote {
+                assert_eq!(m.quote, Some(before));
+            } else {
+                assert_eq!(m.quote, None);
+            }
+        }
+    });
+}
+
+#[test]
+fn edit_dropping_a_flagged_quote_removes_its_index_entry() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ts = T0 + 100;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", ts, quote_proto(T0, &a.aci(), "x")),
+            ts,
+        )
+        .await;
+        assert_eq!(quote_index(&us, &a.aci(), T0).await.len(), 1);
+        deliver(&rx, &us, &a, &edit_of(ts, "no quote now", ts + 10), ts + 10).await;
+        assert_eq!(stored(&us, &a.aci(), &a.aci(), ts).await.quote, None);
+        assert!(quote_index(&us, &a.aci(), T0).await.is_empty());
+    });
+}
+
+#[test]
+fn debug_of_received_quotes_leaks_nothing() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let bob = random_aci().service_id_string();
+        let mut q = quote_proto(T0, &bob, "very secret quote");
+        q.body_ranges = vec![range_mention(0, 1, &bob)];
+        deliver(&rx, &us, &a, &reply_content("r", T0 + 1, q), T0 + 1).await;
+        let m = stored(&us, &a.aci(), &a.aci(), T0 + 1).await;
+        let dbg = format!("{m:?}");
+        assert!(!dbg.contains(&bob) && !dbg.contains("very secret"));
+    });
+}
+
+// ---- Fix round 1 ----
+
+fn group_dm(mut c: sp::Content, master: [u8; 32]) -> sp::Content {
+    dm_mut(&mut c).group_v2 = Some(sp::GroupContextV2 {
+        master_key: Some(master.to_vec()),
+        revision: Some(1),
+        group_change: None,
+    });
+    c
+}
+
+#[test]
+fn held_delete_of_a_held_edit_keeps_a_waiting_reply_from_copying() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let e1 = T0 + 1;
+        // R quotes the edit's timestamp before anything of it is known.
+        let t1 = T0 + 100;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t1, quote_proto(e1, &a.aci(), "sender text")),
+            t1,
+        )
+        .await;
+        assert_eq!(quote_index(&us, &a.aci(), e1).await.len(), 1);
+        // A held edit E(T+1) and a held delete naming it, then O(T).
+        deliver(&rx, &us, &a, &edit_of(T0, "edited", e1), e1).await;
+        deliver(&rx, &us, &a, &delete_of(e1, T0 + 2), T0 + 2).await;
+        assert_eq!((rx.held_edit_count(), rx.held_delete_count()), (1, 1));
+        let ev = deliver(&rx, &us, &a, &text("orig", T0), T0).await;
+        assert!(stored(&us, &a.aci(), &a.aci(), T0).await.deleted);
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert!(q.referenced_not_found);
+        assert_eq!(
+            q.text, "sender text",
+            "nothing is copied from a deleted original"
+        );
+        assert!(
+            !updated(&ev).iter().any(|v| v.id.ends_with(&t1.to_string())),
+            "the reply was not changed"
+        );
+        assert!(quote_index(&us, &a.aci(), e1).await.is_empty());
+    });
+}
+
+#[test]
+fn late_original_in_another_conversation_does_not_refresh_a_reply() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let b = alice().await;
+        establish(&a, &us, 0).await;
+        establish(&b, &us, 1).await;
+        let t1 = T0 + 100;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t1, quote_proto(T0, &b.aci(), "sender text")),
+            t1,
+        )
+        .await;
+        assert_eq!(quote_index(&us, &b.aci(), T0).await.len(), 1);
+        // The original turns up, but in the other contact's chat.
+        deliver(&rx, &us, &b, &text("real", T0), T0).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert!(q.referenced_not_found);
+        assert_eq!(q.text, "sender text");
+        assert!(quote_index(&us, &b.aci(), T0).await.is_empty());
+    });
+}
+
+#[test]
+fn late_group_original_does_not_refresh_a_private_reply_naming_another_group() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let a = alice().await;
+        establish(&a, &us, 1).await;
+        let (m1, m2) = ([11u8; 32], [12u8; 32]);
+        put_titled_group(&us.store, m1, "One").await;
+        let mut q = quote_proto(T0, &us.aci_str(), "sender text");
+        q.group_id = Some(group_identifier_of(&m1).to_vec());
+        let t1 = T0 + 100;
+        deliver(&rx, &us, &a, &reply_content("r", t1, q), t1).await;
+        assert_eq!(quote_index(&us, &us.aci_str(), T0).await.len(), 1);
+        // Our message at T arrives, in group two.
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                timestamp: Some(T0),
+                message: Some(match group_dm(text("in two", T0), m2).content {
+                    Some(sp::content::Content::DataMessage(dm)) => dm,
+                    _ => unreachable!(),
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        deliver(&rx, &us, &ph, &c, T0).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert!(q.referenced_not_found);
+        assert_eq!(q.text, "sender text");
+        assert!(quote_index(&us, &us.aci_str(), T0).await.is_empty());
+    });
+}
+
+#[test]
+fn private_reply_ignores_an_original_in_the_direct_chat() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let master = [13u8; 32];
+        put_titled_group(&us.store, master, "G").await;
+        let mut m = sender_test_message(&a.aci(), &us.aci_str(), T0, true);
+        m.body = "said in the direct chat".into();
+        put_message(&us.store, &m).await.unwrap();
+        us.store.put(NS_MSGIDX, &m.id, &a.aci()).await.unwrap();
+        let mut q = quote_proto(T0, &us.aci_str(), "forged");
+        q.group_id = Some(group_identifier_of(&master).to_vec());
+        deliver(&rx, &us, &a, &reply_content("r", T0 + 1, q), T0 + 1).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 1).await.unwrap();
+        assert!(q.referenced_not_found);
+        assert_eq!(q.text, "forged");
+    });
+}
+
+#[test]
+fn settling_replies_propagates_storage_errors_and_keeps_the_entry() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let t1 = T0 + 100;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t1, quote_proto(T0, &a.aci(), "x")),
+            t1,
+        )
+        .await;
+        let (fk, store, rx2) = fail_key_receiver(&us).await;
+        fk.capture_next_put();
+        let reply = stored(&us, &a.aci(), &a.aci(), t1).await;
+        put_message(&store, &reply).await.unwrap();
+        let r = rx2.settle_replies(&a.aci(), T0).await;
+        assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
+        assert_eq!(quote_index(&us, &a.aci(), T0).await.len(), 1);
+    });
+}
+
+#[test]
+fn undecodable_reply_record_is_skipped_when_settling() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        for i in 0..2u64 {
+            let ts = T0 + 100 + i;
+            deliver(
+                &rx,
+                &us,
+                &a,
+                &reply_content("r", ts, quote_proto(T0, &a.aci(), "x")),
+                ts,
+            )
+            .await;
+        }
+        us.store
+            .put_encoded(
+                &msg_ns(&a.aci()),
+                &format!("{}.{}", a.aci(), T0 + 100),
+                b"junk",
+            )
+            .await
+            .unwrap();
+        deliver(&rx, &us, &a, &text("orig", T0), T0).await;
+        assert!(
+            !stored_quote(&us, &a.aci(), &a.aci(), T0 + 101)
+                .await
+                .unwrap()
+                .referenced_not_found
+        );
+        assert!(quote_index(&us, &a.aci(), T0).await.is_empty());
+    });
+}
+
+#[test]
+fn quote_index_entry_over_the_bound_reads_as_damaged() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let many: Vec<String> = (0..1000).map(|i| format!("x.{i}")).collect();
+        us.store
+            .put("quoteidx", &format!("{}.{T0}", a.aci()), &many)
+            .await
+            .unwrap();
+        let t1 = T0 + 5;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t1, quote_proto(T0, &a.aci(), "x")),
+            t1,
+        )
+        .await;
+        assert_eq!(
+            quote_index(&us, &a.aci(), T0).await,
+            vec![format!("{}.{t1}", a.aci())],
+            "rejected whole, not truncated"
+        );
+    });
+}
+
+#[test]
+fn empty_named_revision_falls_back_to_the_current_body() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        deliver(&rx, &us, &a, &data(None, T0, vec![pointer(3)]), T0).await;
+        let e1 = T0 + 1_000;
+        deliver(&rx, &us, &a, &edit_of(T0, "now with text", e1), e1).await;
+        let t1 = T0 + 2_000;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t1, quote_proto(T0, &a.aci(), "forged")),
+            t1,
+        )
+        .await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert_eq!(q.text, "now with text");
+    });
+}
+
+// --- History import and flagged replies (Task 3) ---
+
+/// A live reply flagged because its original is not stored yet is settled
+/// when the history import stores the original: the reply's quote is
+/// re-copied in the import's commit, its index entry goes, and the reply
+/// is reported as changed (so a screen replaces it).
+#[test]
+fn imported_original_settles_a_stored_flagged_reply() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let t1 = T0 + 100;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", t1, quote_proto(T0, &a.aci(), "sender text")),
+            t1,
+        )
+        .await;
+        let reply_id = format!("{}.{t1}", a.aci());
+        assert_eq!(quote_index(&us, &a.aci(), T0).await, vec![reply_id.clone()]);
+        let changed =
+            import_items(&us, &rx, &a, vec![fx::from_bob(T0, "real text")], T0 + 500).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), t1).await.unwrap();
+        assert!(!q.referenced_not_found);
+        assert_eq!(q.text, "real text");
+        assert!(quote_index(&us, &a.aci(), T0).await.is_empty());
+        assert_eq!(changed, vec![reply_id]);
+    });
+}
+
+/// A reply and its original in one archive are settled as live receive
+/// settles them, whatever their order and the batch they fall in: the
+/// reply is copied from the original, no index entry is left.
+#[test]
+fn replies_and_originals_of_one_archive_are_copied_in_any_order() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let (early, late) = (T0 - 100_000, T0 - 90_000);
+        // A reply before its original, and one after; each with 250 other
+        // messages between (a batch is 200).
+        let r_before = T0 - 80_000;
+        let r_after = T0 - 70_000;
+        let mut items = vec![];
+        items.push(fx::item_frame(fx::reply_item(
+            r_before,
+            fx::bquote(Some(early), fx::R_BOB, "excerpt"),
+            "reply before",
+        )));
+        items.push(fx::from_bob(early, "first original"));
+        items.extend((0..250u64).map(|i| fx::from_bob(T0 - 50_000 + i, "filler")));
+        items.push(fx::from_bob(late, "second original"));
+        items.extend((0..250u64).map(|i| fx::from_bob(T0 - 40_000 + i, "filler")));
+        items.push(fx::item_frame(fx::reply_item(
+            r_after,
+            fx::bquote(Some(late), fx::R_BOB, "excerpt"),
+            "reply after",
+        )));
+        // The same batch, reply first.
+        let (near, r_near) = (T0 - 30_000, T0 - 31_000);
+        items.push(fx::item_frame(fx::reply_item(
+            r_near,
+            fx::bquote(Some(near), fx::R_BOB, "excerpt"),
+            "reply near",
+        )));
+        items.push(fx::from_bob(near, "near original"));
+        let changed = import_items(&us, &rx, &a, items, T0).await;
+        for (reply, want) in [
+            (r_before, "first original"),
+            (r_after, "second original"),
+            (r_near, "near original"),
+        ] {
+            let q = stored_quote(&us, &a.aci(), &a.aci(), reply).await.unwrap();
+            assert_eq!(q.text, want, "{reply}");
+            assert!(!q.referenced_not_found, "{reply}");
+        }
+        assert!(
+            us.store
+                .list_with("quoteidx", |_| Ok(()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // The settled replies are reported, a reply written after its
+        // original is not (it was never shown stale).
+        let id = |t: u64| format!("{}.{t}", a.aci());
+        assert!(changed.contains(&id(r_before)));
+        assert!(changed.contains(&id(r_near)));
+    });
+}
+
+/// A quote that names an edit's timestamp (the newest, or an older
+/// version's) is settled when the import stores the edited message: the
+/// text is the version named.
+#[test]
+fn imported_edited_original_settles_replies_naming_its_versions() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let (base, latest) = (T0 - 9_000, T0 - 500);
+        for (i, target) in [latest, base + 1].into_iter().enumerate() {
+            let ts = T0 + 100 + i as u64;
+            deliver(
+                &rx,
+                &us,
+                &a,
+                &reply_content("r", ts, quote_proto(target, &a.aci(), "sender text")),
+                ts,
+            )
+            .await;
+            assert_eq!(
+                quote_index(&us, &a.aci(), target).await,
+                vec![format!("{}.{ts}", a.aci())]
+            );
+        }
+        import_items(
+            &us,
+            &rx,
+            &a,
+            vec![fx::item_frame(fx::many_revisions(base, 2, latest))],
+            T0 + 1_000,
+        )
+        .await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 100)
+            .await
+            .unwrap();
+        assert_eq!(q.text, "latest revision");
+        let q = stored_quote(&us, &a.aci(), &a.aci(), T0 + 101)
+            .await
+            .unwrap();
+        assert_eq!(q.text, "rev 1");
+        assert!(
+            us.store
+                .list_with("quoteidx", |_| Ok(()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+/// A delete for everyone that arrived before the original (held) is applied
+/// when the import stores it, and only then are waiting replies settled: no
+/// reply is copied from the deleted original, and the entry is cleaned.
+#[test]
+fn held_delete_keeps_a_deleted_original_from_being_copied() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let (orig, reply) = (T0 - 9_000, T0 - 8_000);
+        let d = T0 + 1_000;
+        rx.handle(&send(&a, &us, &delete_of(orig, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+        import_items(
+            &us,
+            &rx,
+            &a,
+            vec![
+                fx::item_frame(fx::reply_item(
+                    reply,
+                    fx::bquote(Some(orig), fx::R_BOB, "sender excerpt"),
+                    "r",
+                )),
+                fx::from_bob(orig, "secret"),
+            ],
+            T0 + 2_000,
+        )
+        .await;
+        assert!(stored(&us, &a.aci(), &a.aci(), orig).await.deleted);
+        let q = stored_quote(&us, &a.aci(), &a.aci(), reply).await.unwrap();
+        // Nothing of a deleted original, not even the sender's excerpt.
+        assert_wiped(&q, &a.aci(), orig);
+        assert!(
+            us.store
+                .list_with("quoteidx", |_| Ok(()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+/// An original that the same archive has as deleted for everyone, written
+/// into an empty slot, is never copied from: the reply (before or after it)
+/// keeps none of the sender's text either (final wave) and leaves no index
+/// entry.
+#[test]
+fn imported_tombstone_in_an_empty_slot_is_not_copied_from() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let (orig, before, after) = (T0 - 9_000, T0 - 8_000, T0 - 7_000);
+        let q = || fx::bquote(Some(orig), fx::R_BOB, "sender excerpt");
+        import_items(
+            &us,
+            &rx,
+            &a,
+            vec![
+                fx::item_frame(fx::reply_item(before, q(), "r1")),
+                fx::item_frame(fx::remote_deleted(
+                    orig,
+                    fx::incoming(orig + 1, true),
+                    fx::R_BOB,
+                )),
+                fx::item_frame(fx::reply_item(after, q(), "r2")),
+            ],
+            T0,
+        )
+        .await;
+        assert!(stored(&us, &a.aci(), &a.aci(), orig).await.deleted);
+        for ts in [before, after] {
+            let q = stored_quote(&us, &a.aci(), &a.aci(), ts).await.unwrap();
+            assert_wiped(&q, &a.aci(), orig);
+        }
+        assert!(
+            us.store
+                .list_with("quotedby", |_| Ok(()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            us.store
+                .list_with("quoteidx", |_| Ok(()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+// ------------------------------------------------ final wave: `quotedby`
+
+/// The `quotedby` entry under `<author>.<ts>`: (reply ids, overflowed).
+async fn quoted_by(us: &Us, author: &str, ts: u64) -> Option<(Vec<String>, bool)> {
+    us.store
+        .get::<(Vec<String>, bool)>("quotedby", &format!("{author}.{ts}"))
+        .await
+        .unwrap()
+}
+
+/// A quote whose copied content is gone: author and target kept, text,
+/// ranges and attachment summary cleared, flagged not found.
+fn assert_wiped(q: &Quote, author: &str, target_ts: u64) {
+    assert_eq!((q.author.as_str(), q.target_ts), (author, target_ts));
+    assert!(q.text.is_empty(), "text wiped");
+    assert!(q.ranges.is_empty(), "ranges wiped");
+    assert!(q.attachments.is_empty(), "attachment summary wiped");
+    assert!(q.referenced_not_found, "shown as not found");
+}
+
+/// The quote box a page shows for `m`: Desktop's not-found state, nothing
+/// of the original's content.
+async fn assert_not_found_view(us: &Us, m: &Message) {
+    let v = named_view(&us.store, m, &mut MemberNames::default()).await;
+    let q = v.quote.expect("the box stays (author and warning)");
+    assert!(q.text.is_empty() && q.ranges.is_empty());
+    assert!(q.attachment.is_none() && q.file_name.is_none());
+    assert_ne!(q.state, crate::model::QuoteState::Normal);
+    assert!(q.target_id.is_none());
+}
+
+fn group_ctx(master: [u8; 32]) -> sp::GroupContextV2 {
+    sp::GroupContextV2 {
+        master_key: Some(master.to_vec()),
+        revision: Some(1),
+        group_change: None,
+    }
+}
+
+fn quote_with_file(target: u64, author: &str, text: &str) -> sp::data_message::Quote {
+    let mut q = quote_proto(target, author, text);
+    q.attachments = vec![sp::data_message::quote::QuotedAttachment {
+        content_type: Some("application/pdf".into()),
+        file_name: Some("SECRET-plan.pdf".into()),
+        thumbnail: None,
+    }];
+    q
+}
+
+#[test]
+fn deleting_an_original_wipes_the_copied_quotes_of_its_replies() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let master = [5u8; 32];
+        let gid = group_identifier_of(&master);
+        put_titled_group(&us.store, master, "Club").await;
+        let g = crate::receive::group_conversation_id(&master);
+        // Our message in the group, edited once (a reply may name either
+        // version), with a spoiler.
+        let me = us.aci_str();
+        let e1 = T0 + 50;
+        let mut orig = sender_test_message(&g, &me, T0, true);
+        orig.body = "SECRET now".into();
+        orig.ranges = vec![q_spoiler(0, 6)];
+        orig.revisions = vec![crate::model::Revision {
+            ts: T0,
+            body: "SECRET before".into(),
+            attachments: vec![],
+        }];
+        orig.edited_at = Some(e1);
+        store_with_index(&us.store, &orig).await;
+        crate::receive::put_edit_index(&us.store, &orig)
+            .await
+            .unwrap();
+        // Alice in the group, Alice privately (1:1), Alice naming the edit.
+        let mut c = reply_content("r1", T0 + 100, quote_with_file(T0, &me, "x"));
+        dm_mut(&mut c).group_v2 = Some(group_ctx(master));
+        deliver(&rx, &us, &a, &c, T0 + 100).await;
+        let mut pq = quote_with_file(T0, &me, "x");
+        pq.group_id = Some(gid.to_vec());
+        deliver(&rx, &us, &a, &reply_content("r2", T0 + 101, pq), T0 + 101).await;
+        let mut c = reply_content("r3", T0 + 102, quote_proto(e1, &me, "x"));
+        dm_mut(&mut c).group_v2 = Some(group_ctx(master));
+        deliver(&rx, &us, &a, &c, T0 + 102).await;
+        let replies = [
+            (g.clone(), T0 + 100, T0),
+            (a.aci(), T0 + 101, T0),
+            (g.clone(), T0 + 102, e1),
+        ];
+        for (conv, ts, _) in &replies {
+            let q = stored_quote(&us, conv, &a.aci(), *ts).await.unwrap();
+            assert!(q.text.starts_with("SECRET"), "copied from the original");
+        }
+        let ids =
+            |ts: &[u64]| -> Vec<String> { ts.iter().map(|t| format!("{}.{t}", a.aci())).collect() };
+        assert_eq!(
+            quoted_by(&us, &me, T0).await,
+            Some((ids(&[T0 + 100, T0 + 101]), false))
+        );
+        assert_eq!(
+            quoted_by(&us, &me, e1).await,
+            Some((ids(&[T0 + 102]), false))
+        );
+
+        // Our phone deletes it for everyone.
+        let d = T0 + 2_000;
+        let mut del = sync_delete(&g, T0, d);
+        if let Some(sp::content::Content::SyncMessage(sm)) = &mut del.content
+            && let Some(sp::sync_message::Content::Sent(s)) = &mut sm.content
+        {
+            s.message.as_mut().unwrap().group_v2 = Some(group_ctx(master));
+        }
+        let ev = deliver(&rx, &us, &ph, &del, d).await;
+        assert!(stored(&us, &g, &me, T0).await.deleted);
+        for (conv, ts, target) in &replies {
+            let m = stored(&us, conv, &a.aci(), *ts).await;
+            assert_wiped(m.quote.as_ref().unwrap(), &me, *target);
+            assert_not_found_view(&us, &m).await;
+        }
+        // One MessageUpdated per reply (and the tombstone); nothing of the
+        // deleted text anywhere in the events.
+        let up = updated(&ev);
+        assert_eq!(up.len(), 4, "{ev:?}");
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(!json.contains("SECRET"), "{json}");
+        assert_eq!(quoted_by(&us, &me, T0).await, None, "entry gone");
+        assert_eq!(quoted_by(&us, &me, e1).await, None, "edit's entry gone");
+    });
+}
+
+#[test]
+fn an_expired_original_wipes_the_copied_quotes_of_its_replies() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        alice_says(&rx, &us, &a, "SECRET original", T0).await;
+        let mut orig = stored(&us, &a.aci(), &a.aci(), T0).await;
+        // Alice's reply and our own (a transcript from the phone).
+        let q = || quote_with_file(T0, &a.aci(), "x");
+        deliver(&rx, &us, &a, &reply_content("r1", T0 + 1, q()), T0 + 1).await;
+        let mut c = sync_text(&a.aci(), "r2", T0 + 2, None);
+        if let Some(sp::content::Content::SyncMessage(sm)) = &mut c.content
+            && let Some(sp::sync_message::Content::Sent(s)) = &mut sm.content
+        {
+            s.message.as_mut().unwrap().quote = Some(q());
+        }
+        deliver(&rx, &us, &ph, &c, T0 + 2).await;
+        let r1 = format!("{}.{}", a.aci(), T0 + 1);
+        let r2 = format!("{}.{}", us.aci_str(), T0 + 2);
+        assert_eq!(
+            quoted_by(&us, &a.aci(), T0).await,
+            Some((vec![r1.clone(), r2.clone()], false))
+        );
+        // The original's timer runs out.
+        orig.expires_in_ms = Some(1_000);
+        orig.expires_at = Some(T0 + 10);
+        put_message(&us.store, &orig).await.unwrap();
+        crate::expiry::track(&us.store, &orig).await.unwrap();
+        let out = crate::expiry::sweep_with(&us.store, T0 + 20, 1024)
+            .await
+            .unwrap();
+        assert_eq!(out.removed, vec![orig.id.clone()]);
+        for (author, ts) in [(a.aci(), T0 + 1), (us.aci_str(), T0 + 2)] {
+            let m = stored(&us, &a.aci(), &author, ts).await;
+            assert_wiped(m.quote.as_ref().unwrap(), &a.aci(), T0);
+            assert_not_found_view(&us, &m).await;
+        }
+        let mut cleared: Vec<String> = out.cleared.iter().map(|m| m.id.clone()).collect();
+        cleared.sort();
+        let mut want = vec![r1, r2];
+        want.sort();
+        assert_eq!(cleared, want, "the client emits MessageUpdated for these");
+        assert!(
+            out.cleared
+                .iter()
+                .all(|m| m.quote.as_ref().unwrap().text.is_empty())
+        );
+        assert!(
+            !serde_json::to_string(&out.events)
+                .unwrap()
+                .contains("SECRET")
+        );
+        assert_eq!(quoted_by(&us, &a.aci(), T0).await, None, "entry gone");
+    });
+}
+
+#[test]
+fn an_import_tombstone_wipes_the_copied_quotes_of_stored_replies() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let t = T0 - 9_000;
+        alice_says(&rx, &us, &a, "SECRET original", t).await;
+        let q = || quote_with_file(t, &a.aci(), "x");
+        deliver(&rx, &us, &a, &reply_content("r1", T0 + 1, q()), T0 + 1).await;
+        let mut c = sync_text(&a.aci(), "r2", T0 + 2, None);
+        if let Some(sp::content::Content::SyncMessage(sm)) = &mut c.content
+            && let Some(sp::sync_message::Content::Sent(s)) = &mut sm.content
+        {
+            s.message.as_mut().unwrap().quote = Some(q());
+        }
+        deliver(&rx, &us, &ph, &c, T0 + 2).await;
+        let r1 = format!("{}.{}", a.aci(), T0 + 1);
+        let r2 = format!("{}.{}", us.aci_str(), T0 + 2);
+        assert_eq!(
+            quoted_by(&us, &a.aci(), t).await,
+            Some((vec![r1.clone(), r2.clone()], false))
+        );
+        // The archive has the original as deleted for everyone.
+        let changed = import_items(
+            &us,
+            &rx,
+            &a,
+            vec![fx::item_frame(fx::remote_deleted(
+                t,
+                fx::incoming(t + 1, true),
+                fx::R_BOB,
+            ))],
+            T0 + 500,
+        )
+        .await;
+        assert!(stored(&us, &a.aci(), &a.aci(), t).await.deleted);
+        for (author, ts) in [(a.aci(), T0 + 1), (us.aci_str(), T0 + 2)] {
+            let m = stored(&us, &a.aci(), &author, ts).await;
+            assert_wiped(m.quote.as_ref().unwrap(), &a.aci(), t);
+            assert_not_found_view(&us, &m).await;
+        }
+        // Reported as changed: the client replaces what a screen shows.
+        for id in [&r1, &r2] {
+            assert!(changed.contains(id), "{changed:?}");
+        }
+        assert_eq!(quoted_by(&us, &a.aci(), t).await, None, "entry gone");
+    });
+}
+
+#[test]
+fn an_overflowed_quotedby_entry_scans_the_originals_conversation() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "SECRET original", T0).await;
+        let n = crate::receive::MAX_QUOTE_REPLIES as u64 + 3;
+        for i in 0..n {
+            let ts = T0 + 1 + i;
+            let c = reply_content("r", ts, quote_proto(T0, &a.aci(), "x"));
+            deliver(&rx, &us, &a, &c, ts).await;
+        }
+        let (ids, overflow) = quoted_by(&us, &a.aci(), T0).await.unwrap();
+        assert_eq!(ids.len(), crate::receive::MAX_QUOTE_REPLIES);
+        assert!(overflow, "the entry records that replies were left out");
+        let d = T0 + 2_000;
+        let ev = deliver(&rx, &us, &a, &delete_of(T0, d), d).await;
+        for i in 0..n {
+            let m = stored(&us, &a.aci(), &a.aci(), T0 + 1 + i).await;
+            assert_wiped(m.quote.as_ref().unwrap(), &a.aci(), T0);
+        }
+        assert_eq!(
+            updated(&ev).len() as u64,
+            n + 1,
+            "every reply, and the tombstone"
+        );
+        assert!(!serde_json::to_string(&ev).unwrap().contains("SECRET"));
+        assert_eq!(quoted_by(&us, &a.aci(), T0).await, None);
+    });
+}
+
+#[test]
+fn the_view_hides_a_quote_whose_original_is_a_tombstone() {
+    // The backstop: a reply that kept the original's text (stored before
+    // the index, or beyond its bound) shows nothing of it once the original
+    // is a tombstone.
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let author = random_aci().service_id_string();
+        let me = random_aci().service_id_string();
+        let conv = "g:00";
+        let mut gone = sender_test_message(conv, &author, 70, false);
+        gone.body.clear();
+        gone.deleted = true;
+        store_with_index(&store, &gone).await;
+        let mut r = sender_test_message(conv, &me, 100, false);
+        let mut q = quote_of(&author, 70, "SECRET \u{fffc}");
+        q.ranges = vec![q_spoiler(0, 6), q_mention(7, 1, &me)];
+        q.attachments = vec![crate::model::QuotedAttachment {
+            content_type: "application/pdf".into(),
+            file_name: Some("SECRET.pdf".into()),
+        }];
+        r.quote = Some(q);
+        for listed in [false, true] {
+            let mut names = page_names(&store, conv, listed).await;
+            let v = named_view(&store, &r, &mut names).await;
+            let qv = v.quote.as_ref().expect("the box with its warning");
+            assert_eq!(qv.state, crate::model::QuoteState::Deleted);
+            assert!(qv.text.is_empty() && qv.ranges.is_empty());
+            assert!(qv.attachment.is_none() && qv.file_name.is_none());
+            assert!(!serde_json::to_string(&v).unwrap().contains("SECRET"));
+        }
+    });
+}
+
+/// Minor 4 (final wave): a reply that a held edit's timestamp settles when
+/// the import stores the edited original is reported as changed.
+#[test]
+fn import_reports_replies_settled_by_a_held_edit() {
+    use crate::backup::import::tests as fx;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let (orig, e) = (T0 - 9_000, T0 - 8_000);
+        // The edit arrives before its original (held), then a reply naming
+        // the edit's timestamp (flagged, indexed under it).
+        deliver(&rx, &us, &a, &edit_of(orig, "edited text", e), e).await;
+        assert_eq!(rx.held_edit_count(), 1);
+        let r = T0 + 10;
+        deliver(
+            &rx,
+            &us,
+            &a,
+            &reply_content("r", r, quote_proto(e, &a.aci(), "x")),
+            r,
+        )
+        .await;
+        let reply_id = format!("{}.{r}", a.aci());
+        assert_eq!(quote_index(&us, &a.aci(), e).await, vec![reply_id.clone()]);
+        let changed = import_items(&us, &rx, &a, vec![fx::from_bob(orig, "first")], T0 + 500).await;
+        let q = stored_quote(&us, &a.aci(), &a.aci(), r).await.unwrap();
+        assert_eq!(q.text, "edited text", "settled by the held edit");
+        assert!(changed.contains(&reply_id), "{changed:?}");
+        // Copied now: indexed under the edit's timestamp.
+        assert_eq!(
+            quoted_by(&us, &a.aci(), e).await,
+            Some((vec![reply_id], false))
+        );
+    });
+}
+
+/// A reply leaves its original's `quotedby` entry with it (delete, expiry)
+/// or with its quote (an edit without one); an empty entry is deleted.
+#[test]
+fn a_reply_leaves_the_quotedby_entry_when_it_or_its_quote_goes() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "original", T0).await;
+        for i in 0..3u64 {
+            let ts = T0 + 10 + i;
+            let c = reply_content("r", ts, quote_proto(T0, &a.aci(), "x"));
+            deliver(&rx, &us, &a, &c, ts).await;
+        }
+        let id = |i: u64| format!("{}.{}", a.aci(), T0 + 10 + i);
+        assert_eq!(
+            quoted_by(&us, &a.aci(), T0).await,
+            Some((vec![id(0), id(1), id(2)], false))
+        );
+        // Deleted for everyone.
+        let d = T0 + 1_000;
+        deliver(&rx, &us, &a, &delete_of(T0 + 10, d), d).await;
+        assert_eq!(
+            quoted_by(&us, &a.aci(), T0).await,
+            Some((vec![id(1), id(2)], false))
+        );
+        // Expired.
+        let m = stored(&us, &a.aci(), &a.aci(), T0 + 11).await;
+        let mut swept = expiry::Swept::default();
+        expiry::remove(&us.store, &m, 1 << 20, &mut swept)
+            .await
+            .unwrap();
+        assert!(
+            swept.cleared.is_empty(),
+            "a reply's removal wipes no other quote"
+        );
+        assert_eq!(
+            quoted_by(&us, &a.aci(), T0).await,
+            Some((vec![id(2)], false))
+        );
+        // Edited without a quote.
+        let e = T0 + 2_000;
+        deliver(&rx, &us, &a, &edit_of(T0 + 12, "no quote now", e), e).await;
+        assert_eq!(stored_quote(&us, &a.aci(), &a.aci(), T0 + 12).await, None);
+        assert_eq!(quoted_by(&us, &a.aci(), T0).await, None, "empty: deleted");
     });
 }

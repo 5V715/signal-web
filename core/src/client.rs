@@ -1950,6 +1950,23 @@ fn emit(sink: &EventSink, e: &Event) {
     sink(serde_json::to_string(e).expect("events serialize"));
 }
 
+/// After a committed removal: a `MessageUpdated` for each reply whose
+/// copied quote of the removed message was wiped (`cleared`, the records
+/// as written; the UI drops the ones it has not loaded). A view whose
+/// kept flags cannot be read is skipped: the next page shows it.
+async fn emit_cleared<B: KvBackend + Clone>(
+    sink: &EventSink,
+    store: &EncryptedStore<B>,
+    own: Option<&str>,
+    cleared: &[Message],
+) {
+    for r in cleared {
+        if let Ok(message) = kept::message_view(store, own, r).await {
+            emit(sink, &Event::MessageUpdated { message });
+        }
+    }
+}
+
 /// Value of `name` in `name:value` header lines (case-insensitive).
 pub(crate) fn header_value<'a>(headers: &'a [String], name: &str) -> Option<&'a str> {
     headers.iter().find_map(|h| {
@@ -2201,7 +2218,14 @@ where
                 ClientGroupEnv::shared(&client.inner),
                 client.inner.unauth_chat(),
             )?;
-            *client.inner.session.borrow_mut() = Some(Rc::new(session));
+            let session = Rc::new(session);
+            *client.inner.session.borrow_mut() = Some(session.clone());
+            // Groups stored before the `groupidx` index existed get their
+            // entry now, once per vault (a persisted marker), so a private
+            // reply resolves on the first page. A failure (storage) is
+            // retried before each connection ([`Inner::run`]); unlocking
+            // does not fail for it.
+            let _ = session.receiver.ensure_group_index().await;
         }
         Ok(client)
     }
@@ -2318,6 +2342,9 @@ where
             return Err(locked());
         }
         *inner.session.borrow_mut() = Some(session.clone());
+        // A new vault has no group before the index: this only writes the
+        // marker ([`Receiver::ensure_group_index`]).
+        let _ = session.receiver.ensure_group_index().await;
         inner
             .history_no_key
             .set(with_history && data.ephemeral_backup_key.is_none());
@@ -2504,11 +2531,8 @@ where
         limit: usize,
     ) -> Result<String, CoreError> {
         let store = self.store()?;
-        let mut msgs: Vec<Message> = list_messages(&store, conv_id)
-            .await?
-            .into_iter()
-            .filter(|m| m.ts < before_ts)
-            .collect();
+        let all: Vec<Message> = list_messages(&store, conv_id).await?;
+        let mut msgs: Vec<&Message> = all.iter().filter(|m| m.ts < before_ts).collect();
         msgs.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
         msgs.truncate(limit);
         msgs.reverse();
@@ -2519,9 +2543,15 @@ where
             HashSet::new()
         };
         let mut views: Vec<MessageView> = Vec::with_capacity(msgs.len());
-        // One cache for the page: one contact read per distinct member.
-        let mut names = crate::receive::MemberNames::default();
-        for m in &msgs {
+        // One cache for the page: the quotes of an original in this
+        // conversation are answered from the listing above (no read per
+        // reply); the names, and the chain of each private reply, are
+        // prefetched together before the views are built.
+        let own = self.inner.own_aci();
+        let mut names = crate::receive::MemberNames::for_account(own.as_deref())
+            .with_conversation(conv_id, &all);
+        crate::receive::prefetch_page(&store, &msgs).await;
+        for m in msgs {
             let v = kept::view_with(m, &kept);
             views.push(crate::receive::with_member_names(&store, m, v, &mut names).await);
         }
@@ -3143,7 +3173,7 @@ where
             .retry_guard(&conv, msg_id)
             .ok_or_else(|| perr(ERR_UPLOAD_IN_PROGRESS))?;
         let keeping = inner.keep_lock.lock().await;
-        let (message, conversation, chunks) = {
+        let (message, conversation, chunks, cleared) = {
             let _p = session.receiver.persist_lock().lock().await;
             if session.receiver.is_wiped() || !current() {
                 return Err(locked());
@@ -3176,7 +3206,7 @@ where
                 }
                 None => None,
             };
-            (m, conversation, swept.chunks)
+            (m, conversation, swept.chunks, swept.cleared)
         };
         session
             .receiver
@@ -3201,6 +3231,7 @@ where
         let sink = inner.sink.borrow().clone();
         if let Some(sink) = &sink {
             emit(sink, &removed);
+            emit_cleared(sink, store, inner.own_aci().as_deref(), &cleared).await;
         }
         // Committed: the removal is done whatever follows. A title that
         // cannot be read skips only ConversationUpdated (its preview shows
@@ -3371,8 +3402,9 @@ where
         // the UI's strict parser drops that message (the session is gone
         // anyway; events were emitted with names before the lock).
         // With its `kept` flags (a sent attachment's own copy).
+        let own = self.inner.own_aci();
         let view = match self.store() {
-            Ok(store) => match kept::message_view(&store, &out.message).await {
+            Ok(store) => match kept::message_view(&store, own.as_deref(), &out.message).await {
                 Ok(view) => view,
                 Err(_) => {
                     let view = MessageView::from(&out.message);
@@ -3380,7 +3412,7 @@ where
                         &store,
                         &out.message,
                         view,
-                        &mut crate::receive::MemberNames::default(),
+                        &mut crate::receive::MemberNames::for_account(own.as_deref()),
                     )
                     .await
                 }
@@ -3525,7 +3557,7 @@ where
             // `mark_conversation_read_here`). The queue is read before any
             // mark is staged, so a failed read leaves nothing behind for the
             // next commit.
-            let _gate = session.receiver.commit_gate().lock().await;
+            let gate = session.receiver.commit_gate().lock().await;
             let _queue = session.read_sync_lock.lock().await;
             let mut q = load_read_syncs(&session.store).await?;
             let (events, reads) = session
@@ -3541,8 +3573,7 @@ where
                 Some(ReadSyncEntry { author, ts })
             }));
             store_read_syncs_unless_wiped(&session, &q).await?;
-            // `Receiver::commit` with the gate already held.
-            session.store.flush().await?;
+            session.receiver.commit_held(&gate).await?;
             self.inner.read_syncs_dropped_full.set(
                 self.inner
                     .read_syncs_dropped_full
@@ -3938,6 +3969,15 @@ where
 {
     fn store(&self) -> Result<Rc<EncryptedStore<B>>, CoreError> {
         self.store.borrow().clone().ok_or_else(locked)
+    }
+
+    /// Our own ACI (service id string) while a session exists: the views
+    /// show a quote of our own message as "You".
+    fn own_aci(&self) -> Option<String> {
+        self.session
+            .borrow()
+            .as_ref()
+            .map(|s| s.receiver.our_aci_str())
     }
 
     /// The unauthenticated chat of a new session ([`UnauthChat`]): the
@@ -4484,7 +4524,8 @@ where
         else {
             return;
         };
-        if let Ok(view) = kept::message_view(store, &current).await {
+        let own = self.own_aci();
+        if let Ok(view) = kept::message_view(store, own.as_deref(), &current).await {
             emit(&sink, &Event::MessageUpdated { message: view });
         }
     }
@@ -4892,6 +4933,8 @@ where
             for e in &swept.events {
                 emit(&sink, e);
             }
+            // Replies whose copied quote of a removed message was wiped.
+            emit_cleared(&sink, store, self.own_aci().as_deref(), &swept.cleared).await;
         }
         // A title that could not be read: reported only now, after the
         // committed removals' events are out.
@@ -5107,13 +5150,12 @@ where
                 }
             }
             // Gate before the read sync lock (as in `mark_conversation_read`).
-            let _gate = s.receiver.commit_gate().lock().await;
+            let gate = s.receiver.commit_gate().lock().await;
             let _queue = s.read_sync_lock.lock().await;
             let mut q = load_read_syncs(&s.store).await?;
             q.remove(chunk);
             store_read_syncs_unless_wiped(s, &q).await?;
-            // `Receiver::commit` with the gate already held.
-            s.store.flush().await?;
+            s.receiver.commit_held(&gate).await?;
         }
         Ok(())
     }
@@ -5143,7 +5185,8 @@ where
         for id in ids {
             // Gone (expired) or unreadable: nothing to replace.
             if let Ok(Some(m)) = find_message(&s.store, id).await
-                && let Ok(message) = kept::message_view(&s.store, &m).await
+                && let Ok(message) =
+                    kept::message_view(&s.store, Some(&s.receiver.our_aci_str()), &m).await
             {
                 views.push(message);
             }
@@ -5656,6 +5699,12 @@ where
     async fn run(self: &Rc<Self>, s: &Rc<Session<B>>, stop: &Signal, sink: &EventSink) {
         let mut backoff = Backoff::new();
         loop {
+            // The `groupidx` backfill if unlock could not finish it (a
+            // no-op once done): before any envelope is handled, so
+            // `Receiver::handle` never scans. A failure does not hold up
+            // the connection (private replies to such old groups stay
+            // unresolved until it succeeds).
+            let _ = s.receiver.ensure_group_index().await;
             match self.connection(s, stop, sink).await {
                 Conn::Stopped | Conn::Unlinked => return,
                 Conn::Dropped { connected } => {

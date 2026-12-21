@@ -363,6 +363,38 @@ impl<B: KvBackend + Clone> EncryptedStore<B> {
         Ok(out)
     }
 
+    /// [`list_with`](Self::list_with) that **skips** a record that cannot be
+    /// read (damaged, not decryptable, or `decode` fails) instead of failing
+    /// the whole listing; a backend error still fails it. For index rebuilds,
+    /// where one bad record must not hide the others. Which records were
+    /// skipped is not reported (it would name content).
+    pub async fn list_with_lenient<T>(
+        &self,
+        ns: &str,
+        mut decode: impl FnMut(&[u8]) -> Result<T, CoreError>,
+    ) -> Result<Vec<(String, T)>, CoreError> {
+        let prefix = match &self.mode {
+            Mode::Sealed(keys) => self.ns_tag(&keys.mac, ns).to_vec(),
+            Mode::Transparent => {
+                let mut p = self.physical_key(ns, "")?;
+                p.truncate(ns.len() + 1);
+                p
+            }
+        };
+        let mut out = Vec::new();
+        for (pk, blob) in self.backend.scan_prefix(&prefix).await? {
+            let blob = Zeroizing::new(blob);
+            let Ok((k, v)) = self.decode(&pk, &blob, &mut decode) else {
+                continue;
+            };
+            let Some(k) = k.or_else(|| String::from_utf8(pk[prefix.len()..].to_vec()).ok()) else {
+                continue;
+            };
+            out.push((k, v));
+        }
+        Ok(out)
+    }
+
     /// The logical key is recovered from the record itself in sealed mode
     /// (`Some`); in transparent mode it is part of the physical key (`None`).
     /// `value` decodes the value's postcard bytes.

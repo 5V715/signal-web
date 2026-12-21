@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants, an error on write and read: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4` | `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V6`: the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order | `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
@@ -225,6 +225,202 @@ impl fmt::Debug for Revision {
     }
 }
 
+/// At most this many body ranges of each kind (mention, and each of the
+/// five styles) are kept in a message or a quote. Desktop's `MAX_PER_TYPE`
+/// (`docs/protocol/signal-facts.md` section 4.7).
+pub const MAX_RANGES: usize = 250;
+
+/// At most this many bytes of quote text are kept (the body limit,
+/// [`crate::receive`]'s `MAX_BODY_BYTES`). Desktop has no bound on received
+/// quote text; signal-web needs one (facts 4.10).
+pub const MAX_QUOTE_TEXT: usize = 2048;
+
+/// At most this many attachment summaries are kept in a quote: Desktop keeps
+/// only the first (`processQuote`, facts 4.2).
+pub const MAX_QUOTED_ATTACHMENTS: usize = 1;
+
+/// Bound on a quoted attachment's content type and file name (bytes each).
+pub(crate) const MAX_QUOTED_STRING: usize = 256;
+
+/// Bound on an ACI string in a quote or a mention (an ACI string is 36
+/// bytes; the format is checked when a view is built).
+const MAX_ACI_STRING: usize = 64;
+
+/// Desktop's text styles (`BodyRange.Style` without `NONE`). The declaration
+/// order is the stored layout (postcard variant index): never reorder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Style {
+    Bold,
+    Italic,
+    Spoiler,
+    Strikethrough,
+    Monospace,
+}
+
+/// A range of a body or quote text, in UTF-16 code units of that text
+/// (`start`, `length`: as Signal sends them, not validated when stored).
+/// Persisted only, through [`encode_message`] (no `Serialize`: a mention
+/// holds an ACI); `Debug` redacts the mentioned ACI. The declaration order
+/// is the stored layout.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub enum BodyRange {
+    /// A mention of the member with this ACI (service id string); the text
+    /// holds a placeholder (U+FFFC) over the range.
+    Mention {
+        start: u32,
+        length: u32,
+        aci: String,
+    },
+    Style {
+        start: u32,
+        length: u32,
+        style: Style,
+    },
+}
+
+impl BodyRange {
+    pub(crate) fn kind_index(&self) -> usize {
+        match self {
+            Self::Mention { .. } => 0,
+            Self::Style { style, .. } => 1 + *style as usize,
+        }
+    }
+}
+
+impl fmt::Debug for BodyRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mention { start, length, .. } => f
+                .debug_struct("Mention")
+                .field("start", start)
+                .field("length", length)
+                .field("aci", &"<redacted>")
+                .finish(),
+            Self::Style {
+                start,
+                length,
+                style,
+            } => f
+                .debug_struct("Style")
+                .field("start", start)
+                .field("length", length)
+                .field("style", style)
+                .finish(),
+        }
+    }
+}
+
+/// What a quote stands for (`DataMessage.Quote.Type`; `POLL` and unknown
+/// types are `Normal`, as Desktop treats them). The declaration order is
+/// the stored layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuoteKind {
+    Normal,
+    GiftBadge,
+    /// The original was deleted for everyone or removed (expired): the
+    /// content the quote held of it is wiped (text, ranges and attachment
+    /// summary empty, [`Quote::referenced_not_found`] set; author and
+    /// target kept). The view shows the box with "Original message not
+    /// found" (signal-facts 4.5, DIFFERS: Desktop keeps the copied text).
+    Removed,
+}
+
+/// The first attachment of a quoted message, without thumbnail (the UI
+/// shows a label, not a picture). `Debug` redacts the file name.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct QuotedAttachment {
+    pub content_type: String,
+    pub file_name: Option<String>,
+}
+
+impl fmt::Debug for QuotedAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuotedAttachment")
+            .field("content_type", &self.content_type)
+            .field("file_name", &presence(&self.file_name))
+            .finish()
+    }
+}
+
+/// The quote of a reply: what the sender said it replies to. Persisted only
+/// (no `Serialize`, it holds an ACI); the UI gets a [`QuoteView`]. `Debug`
+/// redacts the author, the text and the ranges' targets.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct Quote {
+    /// Sent timestamp (ms) of the quoted message, or of one of its edits.
+    pub target_ts: u64,
+    /// The quoted message's author (ACI service id string).
+    pub author: String,
+    /// At most [`MAX_QUOTE_TEXT`] bytes.
+    pub text: String,
+    /// Ranges of [`Self::text`]; at most [`MAX_RANGES`] of each kind.
+    pub ranges: Vec<BodyRange>,
+    /// At most [`MAX_QUOTED_ATTACHMENTS`].
+    pub attachments: Vec<QuotedAttachment>,
+    pub kind: QuoteKind,
+    /// A private reply: the quoted message is in this group (the quote's
+    /// `groupId`, the zkgroup group identifier), not in the conversation of
+    /// the reply. `None` for an ordinary quote.
+    pub group_id: Option<[u8; 32]>,
+    /// Desktop's `referencedMessageNotFound`: the original was not found
+    /// (or was deleted) when the reply arrived. Set on receive; a later
+    /// receive-side pass re-copies the original's content once it turns up
+    /// (facts 4.2). The views do not read it: they look the original up
+    /// each time.
+    pub referenced_not_found: bool,
+}
+
+impl fmt::Debug for Quote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Quote")
+            .field("target_ts", &self.target_ts)
+            .field("author", &"<redacted>")
+            .field("text", &"<redacted>")
+            .field("ranges", &self.ranges)
+            .field("attachments", &self.attachments)
+            .field("kind", &self.kind)
+            .field("group_id", &presence(&self.group_id))
+            .field("referenced_not_found", &self.referenced_not_found)
+            .finish()
+    }
+}
+
+/// Ranges within their bounds: at most [`MAX_RANGES`] of each kind, ACI
+/// strings of at most [`MAX_ACI_STRING`] bytes.
+pub(crate) fn ranges_in_bounds(ranges: &[BodyRange]) -> bool {
+    let mut counts = [0usize; 6];
+    ranges.iter().all(|r| {
+        counts[r.kind_index()] += 1;
+        counts[r.kind_index()] <= MAX_RANGES
+            && match r {
+                BodyRange::Mention { aci, .. } => aci.len() <= MAX_ACI_STRING,
+                BodyRange::Style { .. } => true,
+            }
+    })
+}
+
+/// A quote within its bounds (text, ranges, attachments and their strings,
+/// a non-empty author of at most [`MAX_ACI_STRING`] bytes); a
+/// [`QuoteKind::Removed`] one holds no content and is flagged.
+pub(crate) fn quote_in_bounds(q: &Quote) -> bool {
+    (q.kind != QuoteKind::Removed
+        || (q.text.is_empty()
+            && q.ranges.is_empty()
+            && q.attachments.is_empty()
+            && q.referenced_not_found))
+        && !q.author.is_empty()
+        && q.author.len() <= MAX_ACI_STRING
+        && q.text.len() <= MAX_QUOTE_TEXT
+        && ranges_in_bounds(&q.ranges)
+        && q.attachments.len() <= MAX_QUOTED_ATTACHMENTS
+        && q.attachments.iter().all(|a| {
+            a.content_type.len() <= MAX_QUOTED_STRING
+                && a.file_name
+                    .as_ref()
+                    .is_none_or(|n| n.len() <= MAX_QUOTED_STRING)
+        })
+}
+
 /// How a downloaded attachment is checked before its plaintext is used.
 /// Persisted only (no `Serialize`, see the module docs); `Debug` redacts the
 /// hash.
@@ -364,6 +560,8 @@ impl fmt::Debug for Message {
             .field("edited_at", &self.edited_at)
             .field("index_ts", &self.index_ts.len())
             .field("deleted", &self.deleted)
+            .field("quote", &self.quote)
+            .field("ranges", &self.ranges)
             .finish()
     }
 }
@@ -407,6 +605,8 @@ impl fmt::Debug for MessageView {
             .field("not_kept", &self.not_kept)
             .field("edited", &self.edited)
             .field("deleted", &self.deleted)
+            .field("ranges", &self.ranges)
+            .field("quote", &self.quote)
             .finish()
     }
 }
@@ -473,6 +673,16 @@ pub struct Message {
     /// for records older than `V5`.
     #[serde(skip)]
     pub deleted: bool,
+    /// The message this one replies to ([`Quote`]); `None` for records
+    /// older than `V6`. A tombstone has none.
+    #[serde(skip)]
+    pub quote: Option<Quote>,
+    /// Mention and style ranges of [`Self::body`] (UTF-16 offsets), at most
+    /// [`MAX_RANGES`] of each kind; empty for records older than `V6`. They
+    /// belong to the current body: an edit replaces them with the edit's.
+    /// A tombstone has none.
+    #[serde(skip)]
+    pub ranges: Vec<BodyRange>,
 }
 
 /// What the UI sees of an attachment: preview metadata, no key, digest or
@@ -540,6 +750,395 @@ pub struct MessageView {
     /// false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deleted: bool,
+    /// Mention and spoiler ranges of [`Self::body`], validated, sorted and
+    /// without overlaps within a kind ([`valid_ranges`]); other styles are
+    /// not shown. [`MessageView::from`] names every mention "Unknown
+    /// member"; the views the UI gets fill the names
+    /// ([`crate::receive::with_member_names`]). Left out of the JSON when
+    /// empty. `Debug` redacts the names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<RangeView>,
+    /// The quote of a reply ([`QuoteView`]); left out of the JSON when
+    /// there is none (or nothing to show). Never set for a deleted message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<QuoteView>,
+}
+
+/// What a range is shown as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RangeKind {
+    /// "@" + [`RangeView::name`] replaces the covered text.
+    Mention,
+    /// The covered text is hidden until revealed.
+    Spoiler,
+}
+
+/// A validated range of a displayed text: UTF-16 `start` and `length`
+/// within the text. `name` is the mentioned member's display name
+/// ([`crate::names::member_name`], never an id) of a mention.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RangeView {
+    pub start: u32,
+    pub length: u32,
+    pub kind: RangeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl fmt::Debug for RangeView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RangeView")
+            .field("start", &self.start)
+            .field("length", &self.length)
+            .field("kind", &self.kind)
+            .field("name", &presence(&self.name))
+            .finish()
+    }
+}
+
+/// The label of a quote's attachment (Desktop's `getTypeLabel`, facts 4.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuoteAttachmentKind {
+    Photo,
+    Video,
+    Gif,
+    /// Audio without a file name (Desktop's legacy voice-message rule).
+    Voice,
+    Audio,
+    /// Anything else: shown with its file name.
+    File,
+}
+
+/// Where a quote's original stands (facts 4.5). The UI shows `NotFound`
+/// and `Deleted` alike ("Original message not found").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuoteState {
+    /// The original is stored here and not deleted, or nothing was looked
+    /// up ([`MessageView::from`]).
+    Normal,
+    /// The original is not stored in this conversation.
+    NotFound,
+    /// The original is stored as a tombstone (deleted for everyone).
+    Deleted,
+}
+
+/// The quote box of a reply, display only (JSON, camelCase). `Debug`
+/// redacts the author name, the text and the file name.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuoteView {
+    /// The quoted author's display name ([`crate::names::member_name`]:
+    /// "Unknown member" without a name; never an id).
+    pub author_name: String,
+    /// The quote's own text (empty for a gift badge), at most
+    /// [`MAX_QUOTE_TEXT`] bytes.
+    pub text: String,
+    /// Validated ranges of [`Self::text`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<RangeView>,
+    /// The label of the quoted attachment, if it has one that is shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<QuoteAttachmentKind>,
+    /// The quoted attachment's file name, for `file` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    /// A gift-badge quote: the UI shows the "Donation" label, no text.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gift_badge: bool,
+    /// The original's message id, only when it is stored in this
+    /// conversation and not deleted: the jump target. Never set for a
+    /// private reply (its original is in another conversation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    pub state: QuoteState,
+    /// A private reply: the display name of the group the original is in
+    /// (shown after the author); `None` for an ordinary quote or a group
+    /// that is not stored ([`Self::group_missing`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    /// A private reply whose group is not stored: "Unknown group" and the
+    /// warning "Original message and group not found".
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub group_missing: bool,
+}
+
+/// What the lookup of a quote's original found ([`QuoteView`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuoteLookup {
+    pub state: QuoteState,
+    pub target_id: Option<String>,
+    pub group_name: Option<String>,
+    pub group_missing: bool,
+}
+
+impl QuoteLookup {
+    /// Nothing looked up ([`MessageView::from`]): shown as found, no jump.
+    pub fn unresolved() -> Self {
+        Self::state_only(QuoteState::Normal)
+    }
+
+    pub fn state_only(state: QuoteState) -> Self {
+        Self {
+            state,
+            target_id: None,
+            group_name: None,
+            group_missing: false,
+        }
+    }
+}
+
+impl fmt::Debug for QuoteView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuoteView")
+            .field("author_name", &"<redacted>")
+            .field("text", &"<redacted>")
+            .field("ranges", &self.ranges)
+            .field("attachment", &self.attachment)
+            .field("file_name", &presence(&self.file_name))
+            .field("gift_badge", &self.gift_badge)
+            .field("target_id", &presence(&self.target_id))
+            .field("state", &self.state)
+            .field("group_name", &presence(&self.group_name))
+            .field("group_missing", &self.group_missing)
+            .finish()
+    }
+}
+
+/// A range that passed [`valid_ranges`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ValidRange {
+    pub start: u32,
+    pub length: u32,
+    /// A mention's ACI, as the canonical service id string; `None` for a
+    /// spoiler.
+    pub mention: Option<String>,
+}
+
+/// The ranges of `text` that are shown (facts 4.7): spoilers, and mentions
+/// of a well-formed ACI. Formatting other than spoilers is not shown.
+///
+/// - A **spoiler** is clamped to the text, as Desktop does
+///   (`[min(start, len), min(start + length, len))`, UTF-16 units) and is
+///   dropped only if that is empty: a spoiler running past the end still
+///   hides all of its text.
+/// - A **mention** is strict: dropped when it is empty, starts at or after
+///   the end, or ends past it.
+/// - The cap of [`MAX_RANGES`] per kind counts the ranges in list order
+///   after the ACI check, as Desktop's `filterAndClean`.
+/// - Within a kind, a range overlapping an earlier **kept** one is dropped
+///   (sorted by start, a longer range first on a tie, then list order). A
+///   spoiler may cover a mention.
+///
+/// The result is sorted by start (same tie rule).
+pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> {
+    struct Cand {
+        start: u64,
+        length: u64,
+        idx: usize,
+        range: ValidRange,
+    }
+    let len = text.encode_utf16().count() as u64;
+    let mut seen = [0usize; 6];
+    let mut cands: Vec<Cand> = Vec::new();
+    for (idx, r) in ranges.iter().enumerate() {
+        let (start, length, mention) = match r {
+            BodyRange::Mention { start, length, aci } => {
+                let Some(aci) = Aci::parse_from_service_id_string(aci) else {
+                    continue;
+                };
+                (*start, *length, Some(aci.service_id_string()))
+            }
+            BodyRange::Style {
+                start,
+                length,
+                style: Style::Spoiler,
+            } => (*start, *length, None),
+            BodyRange::Style { .. } => continue,
+        };
+        // Desktop's `MAX_PER_TYPE`: the later ranges of a kind are dropped.
+        seen[r.kind_index()] += 1;
+        if seen[r.kind_index()] > MAX_RANGES {
+            continue;
+        }
+        let (start, end) = (u64::from(start), u64::from(start) + u64::from(length));
+        let (start, end) = if mention.is_some() {
+            if start >= len || end > len || start == end {
+                continue;
+            }
+            (start, end)
+        } else {
+            (start.min(len), end.min(len))
+        };
+        if end <= start {
+            continue;
+        }
+        cands.push(Cand {
+            start,
+            length: end - start,
+            idx,
+            range: ValidRange {
+                // Both fit: they are at most the text's length, which is
+                // within the original `u32` range after the clamp.
+                start: u32::try_from(start).unwrap_or(u32::MAX),
+                length: u32::try_from(end - start).unwrap_or(u32::MAX),
+                mention,
+            },
+        });
+    }
+    cands.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then(b.length.cmp(&a.length))
+            .then(a.idx.cmp(&b.idx))
+    });
+    // The end of the last kept range of each kind (mention, spoiler).
+    let mut last_end = [0u64; 2];
+    let mut out = Vec::with_capacity(cands.len());
+    for c in cands {
+        let kind = usize::from(c.range.mention.is_none());
+        if c.start < last_end[kind] {
+            continue;
+        }
+        last_end[kind] = c.start + c.length;
+        out.push(c.range);
+    }
+    out
+}
+
+/// [`valid_ranges`] as views, each mention named by `name_of` (given its
+/// canonical ACI string).
+pub(crate) fn range_views(
+    valid: &[ValidRange],
+    mut name_of: impl FnMut(&str) -> String,
+) -> Vec<RangeView> {
+    valid
+        .iter()
+        .map(|r| RangeView {
+            start: r.start,
+            length: r.length,
+            kind: if r.mention.is_some() {
+                RangeKind::Mention
+            } else {
+                RangeKind::Spoiler
+            },
+            name: r.mention.as_deref().map(&mut name_of),
+        })
+        .collect()
+}
+
+/// How Desktop labels a quoted attachment (facts 4.6; exact, case-sensitive
+/// content-type matches): `None` for a long-message attachment, which is
+/// never shown. Audio with no (or an empty) file name is a voice message
+/// (`isVoiceMessage`, the legacy Android rule), checked before audio.
+fn quote_attachment_kind(
+    content_type: &str,
+    file_name: Option<&str>,
+) -> Option<QuoteAttachmentKind> {
+    use QuoteAttachmentKind::*;
+    match content_type {
+        "text/x-signal-plain" => None,
+        "video/mp4" | "video/ogg" | "video/webm" => Some(Video),
+        "image/gif" => Some(Gif),
+        "image/avif"
+        | "image/bmp"
+        | "image/jpeg"
+        | "image/webp"
+        | "image/x-xbitmap"
+        | "image/vnd.microsoft.icon"
+        | "image/ico"
+        | "image/icon"
+        | "image/x-icon"
+        | "image/apng"
+        | "image/png" => Some(Photo),
+        c if c.starts_with("audio/") && !c.ends_with("aiff") => {
+            if file_name.is_none_or(str::is_empty) {
+                Some(Voice)
+            } else {
+                Some(Audio)
+            }
+        }
+        _ => Some(File),
+    }
+}
+
+impl QuoteView {
+    /// Whether the view of `q` shows none of its content: its original was
+    /// removed ([`QuoteKind::Removed`]) or the lookup found a tombstone.
+    pub(crate) fn hides_content(q: &Quote, lookup: &QuoteLookup) -> bool {
+        q.kind == QuoteKind::Removed || lookup.state == QuoteState::Deleted
+    }
+
+    /// The view of `q`, or `None` when Desktop shows no box: no text, no
+    /// attachment and not a gift badge. `mention_name` names the mentions
+    /// of the quote's ranges; `lookup` is the lookup of the original.
+    ///
+    /// Nothing of the original's content is shown when the original is gone
+    /// ([`Self::hides_content`]): a [`QuoteKind::Removed`] quote, or a
+    /// lookup that found a tombstone (the backstop for a reply that still
+    /// holds copied text, e.g. one beyond the `quotedby` bound). Then the
+    /// box has the author only, with the "not found" warning.
+    pub(crate) fn build(
+        q: &Quote,
+        author_name: String,
+        mention_name: impl FnMut(&str) -> String,
+        lookup: QuoteLookup,
+    ) -> Option<Self> {
+        if Self::hides_content(q, &lookup) {
+            let shown = q.kind == QuoteKind::Removed
+                || q.kind == QuoteKind::GiftBadge
+                || !q.text.is_empty()
+                || !q.attachments.is_empty();
+            return shown.then(|| Self {
+                author_name,
+                text: String::new(),
+                ranges: vec![],
+                attachment: None,
+                file_name: None,
+                gift_badge: false,
+                target_id: None,
+                state: match lookup.state {
+                    QuoteState::Normal => QuoteState::NotFound,
+                    s => s,
+                },
+                group_name: lookup.group_name,
+                group_missing: lookup.group_missing,
+            });
+        }
+        let gift_badge = q.kind == QuoteKind::GiftBadge;
+        if !gift_badge && q.text.is_empty() && q.attachments.is_empty() {
+            return None;
+        }
+        let text = if gift_badge { "" } else { &q.text };
+        let ranges = if gift_badge {
+            vec![]
+        } else {
+            range_views(&valid_ranges(text, &q.ranges), mention_name)
+        };
+        let first = q.attachments.first().filter(|_| !gift_badge);
+        let attachment =
+            first.and_then(|a| quote_attachment_kind(&a.content_type, a.file_name.as_deref()));
+        let file_name = match (attachment, first) {
+            (Some(QuoteAttachmentKind::File), Some(a)) => {
+                a.file_name.clone().filter(|n| !n.is_empty())
+            }
+            _ => None,
+        };
+        Some(Self {
+            author_name,
+            text: text.to_owned(),
+            ranges,
+            attachment,
+            file_name,
+            gift_badge,
+            target_id: lookup.target_id,
+            state: lookup.state,
+            group_name: lookup.group_name,
+            group_missing: lookup.group_missing,
+        })
+    }
 }
 
 /// Most not-delivered member names a [`MessageView`] carries; the UI shows
@@ -629,6 +1228,23 @@ impl From<&Message> for MessageView {
             not_kept: m.not_kept,
             edited: m.edited_at.is_some() && !m.deleted,
             deleted: m.deleted,
+            // Names are unknown here, never ids; a spoiler needs none, so
+            // hiding does not depend on the names being filled in.
+            ranges: if m.deleted {
+                vec![]
+            } else {
+                range_views(&valid_ranges(&m.body, &m.ranges), |_| {
+                    crate::names::UNKNOWN_MEMBER.to_owned()
+                })
+            },
+            quote: m.quote.as_ref().filter(|_| !m.deleted).and_then(|q| {
+                QuoteView::build(
+                    q,
+                    crate::names::UNKNOWN_MEMBER.to_owned(),
+                    |_| crate::names::UNKNOWN_MEMBER.to_owned(),
+                    QuoteLookup::unresolved(),
+                )
+            }),
         }
     }
 }
@@ -644,6 +1260,7 @@ pub enum MessageRecord {
     V3(Message),
     V4(Message),
     V5(Message),
+    V6(Message),
 }
 
 /// A decoded [`Conversation`] record (`conv` namespace); `V1` and M1
@@ -665,6 +1282,8 @@ const V3: u8 = 3;
 const V4: u8 = 4;
 /// Version tag of `V5` records (postcard discriminant 5).
 const V5: u8 = 5;
+/// Version tag of `V6` records (postcard discriminant 6).
+const V6: u8 = 6;
 /// First bytes reserved for version tags. M1 records start with their id's
 /// length varint, which is >= 36.
 const VERSION_TAGS: std::ops::RangeInclusive<u8> = 1..=31;
@@ -873,6 +1492,84 @@ mod persist {
                 ts: r.ts,
                 body: &r.body,
                 attachments: r.attachments.iter().map(Into::into).collect(),
+            }
+        }
+    }
+
+    /// A [`BodyRange`](super::BodyRange) as written in a `V6` record (the
+    /// same layout the public type decodes).
+    #[derive(Serialize)]
+    pub enum RangeV6<'a> {
+        Mention {
+            start: u32,
+            length: u32,
+            aci: &'a str,
+        },
+        Style {
+            start: u32,
+            length: u32,
+            style: super::Style,
+        },
+    }
+
+    impl<'a> From<&'a super::BodyRange> for RangeV6<'a> {
+        fn from(r: &'a super::BodyRange) -> Self {
+            match r {
+                super::BodyRange::Mention { start, length, aci } => Self::Mention {
+                    start: *start,
+                    length: *length,
+                    aci,
+                },
+                super::BodyRange::Style {
+                    start,
+                    length,
+                    style,
+                } => Self::Style {
+                    start: *start,
+                    length: *length,
+                    style: *style,
+                },
+            }
+        }
+    }
+
+    #[derive(Serialize)]
+    struct QuotedAttachmentV6<'a> {
+        content_type: &'a str,
+        file_name: Option<&'a str>,
+    }
+
+    /// A [`Quote`](super::Quote) as written in a `V6` record.
+    #[derive(Serialize)]
+    pub struct QuoteV6<'a> {
+        target_ts: u64,
+        author: &'a str,
+        text: &'a str,
+        ranges: Vec<RangeV6<'a>>,
+        attachments: Vec<QuotedAttachmentV6<'a>>,
+        kind: super::QuoteKind,
+        group_id: Option<[u8; 32]>,
+        referenced_not_found: bool,
+    }
+
+    impl<'a> From<&'a super::Quote> for QuoteV6<'a> {
+        fn from(q: &'a super::Quote) -> Self {
+            Self {
+                target_ts: q.target_ts,
+                author: &q.author,
+                text: &q.text,
+                ranges: q.ranges.iter().map(Into::into).collect(),
+                attachments: q
+                    .attachments
+                    .iter()
+                    .map(|a| QuotedAttachmentV6 {
+                        content_type: &a.content_type,
+                        file_name: a.file_name.as_deref(),
+                    })
+                    .collect(),
+                kind: q.kind,
+                group_id: q.group_id,
+                referenced_not_found: q.referenced_not_found,
             }
         }
     }
@@ -1295,6 +1992,8 @@ mod v1 {
                 revisions: vec![],
                 edited_at: None,
                 index_ts: vec![],
+                quote: None,
+                ranges: vec![],
                 deleted: false,
             }
         }
@@ -1353,37 +2052,82 @@ fn index_ts_valid(m: &Message) -> bool {
         })
 }
 
-/// The `V5` invariants between the new fields: `edited_at` is set exactly
-/// when there are revisions; a tombstone (`deleted`) has no body,
-/// attachments, revisions, `edited_at` or `not_kept`. (`not_delivered` stays:
-/// it is delivery state, not content.)
-fn v5_invariants_hold(m: &Message) -> bool {
+/// The part of a `V5`/`V6` payload after the `V2` message: postcard has no
+/// framing, so a struct reads the same bytes as the flat tuple of its fields.
+#[derive(Deserialize)]
+struct V5Tail {
+    not_delivered: Vec<[u8; 16]>,
+    not_kept: u8,
+    revisions: Vec<Revision>,
+    edited_at: Option<u64>,
+    deleted: bool,
+    index_ts: Vec<u64>,
+}
+
+impl V5Tail {
+    /// Bounds-check this tail and set its fields on `m`.
+    fn apply(self, m: &mut Message) -> Result<(), CoreError> {
+        const WHAT: &str = "message";
+        if self.not_delivered.len() > MAX_LIST_ENTRIES
+            || !revisions_in_bounds(&self.revisions)
+            || self.index_ts.len() > crate::receive::MAX_EDIT_INDEX
+        {
+            return Err(record_err(WHAT, "too many entries"));
+        }
+        m.not_delivered = self
+            .not_delivered
+            .into_iter()
+            .map(Aci::from_uuid_bytes)
+            .collect();
+        m.not_kept = NotKept::from_byte(self.not_kept)
+            .map_err(|()| record_err(WHAT, "bad not-kept reason"))?;
+        m.revisions = self.revisions;
+        m.edited_at = self.edited_at;
+        m.deleted = self.deleted;
+        m.index_ts = self.index_ts;
+        Ok(())
+    }
+}
+
+/// The `V6` invariants between the fields (`V5`'s, plus the quote and the
+/// ranges): `edited_at` is set exactly when there are revisions; the quote
+/// and the ranges are within their bounds ([`quote_in_bounds`],
+/// [`ranges_in_bounds`]); a tombstone (`deleted`) has no body, attachments,
+/// revisions, `edited_at`, `not_kept`, quote or ranges. (`not_delivered`
+/// stays: it is delivery state, not content.)
+fn v6_invariants_hold(m: &Message) -> bool {
     m.edited_at.is_some() == !m.revisions.is_empty()
         && index_ts_valid(m)
+        && m.quote.as_ref().is_none_or(quote_in_bounds)
+        && ranges_in_bounds(&m.ranges)
         && (!m.deleted
             || (m.index_ts.is_empty()
                 && m.body.is_empty()
                 && m.attachments.is_empty()
                 && m.revisions.is_empty()
                 && m.edited_at.is_none()
-                && m.not_kept.is_none()))
+                && m.not_kept.is_none()
+                && m.quote.is_none()
+                && m.ranges.is_empty()))
 }
 
-/// `MessageRecord::V5(m)` as stored bytes (postcard): the `V2` payload,
+/// `MessageRecord::V6(m)` as stored bytes (postcard): the `V2` payload,
 /// then `not_delivered` as 16-byte ACIs, then `not_kept`, then the
-/// revisions, `edited_at` and `deleted`. More than [`MAX_LIST_ENTRIES`]
-/// ACIs, or revisions out of bounds ([`MAX_REVISIONS`], body and attachment
-/// limits), is an error.
+/// revisions, `edited_at`, `deleted` and `index_ts` (the `V5` tuple), then
+/// the quote (`Option`) and the body ranges. More than [`MAX_LIST_ENTRIES`]
+/// ACIs, or revisions, quote or ranges out of bounds, is an error.
 pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     if m.not_delivered.len() > MAX_LIST_ENTRIES || !revisions_in_bounds(&m.revisions) {
         return Err(CoreError::Storage(
             "message record: too many entries".into(),
         ));
     }
-    if !v5_invariants_hold(m) {
+    if !v6_invariants_hold(m) {
         return Err(CoreError::Storage("message record: inconsistent".into()));
     }
     let revisions: Vec<persist::RevisionV5<'_>> = m.revisions.iter().map(Into::into).collect();
+    let quote: Option<persist::QuoteV6<'_>> = m.quote.as_ref().map(Into::into);
+    let ranges: Vec<persist::RangeV6<'_>> = m.ranges.iter().map(Into::into).collect();
     let not_delivered: Vec<[u8; 16]> = m
         .not_delivered
         .iter()
@@ -1391,7 +2135,7 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         .collect();
     encode_tagged(
         "message",
-        V5,
+        V6,
         &(
             persist::MessageV2::from(m),
             not_delivered,
@@ -1400,6 +2144,8 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
             m.edited_at,
             m.deleted,
             &m.index_ts,
+            quote,
+            ranges,
         ),
     )
 }
@@ -1410,38 +2156,33 @@ pub fn encode_conversation(c: &Conversation) -> Result<Zeroizing<Vec<u8>>, CoreE
 }
 
 impl MessageRecord {
-    /// Decode a stored message record (`V5`; `V4` with no revisions, not
+    /// Decode a stored message record (`V6`; `V5` with no quote and no
+    /// ranges; `V4` with no revisions, not
     /// edited and not deleted; `V3` with `not_kept` false;
     /// `V2` with no `not_delivered` either; `V1` and M1 converted, as
     /// `V1`). A `V3`/`V4` list over [`MAX_LIST_ENTRIES`] is an error.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
         const WHAT: &str = "message";
         match record_layout(bytes) {
-            Layout::Version(V5) => {
-                let (mut m, nd, not_kept, revisions, edited_at, deleted, index_ts) =
-                    exact::<(
-                        Message,
-                        Vec<[u8; 16]>,
-                        u8,
-                        Vec<Revision>,
-                        Option<u64>,
-                        bool,
-                        Vec<u64>,
-                    )>(WHAT, &bytes[1..])?;
-                if nd.len() > MAX_LIST_ENTRIES
-                    || !revisions_in_bounds(&revisions)
-                    || index_ts.len() > crate::receive::MAX_EDIT_INDEX
-                {
+            Layout::Version(V6) => {
+                let (mut m, v5, quote, ranges) =
+                    exact::<(Message, V5Tail, Option<Quote>, Vec<BodyRange>)>(WHAT, &bytes[1..])?;
+                // Bounds before anything is built from the lists.
+                if !ranges_in_bounds(&ranges) || !quote.as_ref().is_none_or(quote_in_bounds) {
                     return Err(record_err(WHAT, "too many entries"));
                 }
-                m.not_delivered = nd.into_iter().map(Aci::from_uuid_bytes).collect();
-                m.not_kept = NotKept::from_byte(not_kept)
-                    .map_err(|()| record_err(WHAT, "bad not-kept reason"))?;
-                m.revisions = revisions;
-                m.edited_at = edited_at;
-                m.deleted = deleted;
-                m.index_ts = index_ts;
-                if !v5_invariants_hold(&m) {
+                v5.apply(&mut m)?;
+                m.quote = quote;
+                m.ranges = ranges;
+                if !v6_invariants_hold(&m) {
+                    return Err(record_err(WHAT, "inconsistent"));
+                }
+                Ok(Self::V6(m))
+            }
+            Layout::Version(V5) => {
+                let (mut m, v5) = exact::<(Message, V5Tail)>(WHAT, &bytes[1..])?;
+                v5.apply(&mut m)?;
+                if !v6_invariants_hold(&m) {
                     return Err(record_err(WHAT, "inconsistent"));
                 }
                 Ok(Self::V5(m))
@@ -1488,6 +2229,8 @@ impl MessageRecord {
                     revisions: vec![],
                     edited_at: None,
                     index_ts: vec![],
+                    quote: None,
+                    ranges: vec![],
                     deleted: false,
                 })
             }),
@@ -1497,7 +2240,7 @@ impl MessageRecord {
     /// The message, in the current form.
     pub fn into_message(self) -> Message {
         match self {
-            Self::V1(m) | Self::V2(m) | Self::V3(m) | Self::V4(m) | Self::V5(m) => m,
+            Self::V1(m) | Self::V2(m) | Self::V3(m) | Self::V4(m) | Self::V5(m) | Self::V6(m) => m,
         }
     }
 }
@@ -2481,6 +3224,8 @@ mod tests {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         }
     }
@@ -2582,6 +3327,8 @@ mod tests {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         let mut v = MessageView::from(&m);
@@ -2625,6 +3372,8 @@ mod tests {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         let mut v = MessageView::from(&m);
@@ -2669,6 +3418,8 @@ mod tests {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
+            quote: None,
+            ranges: vec![],
             deleted: false,
         };
         assert_eq!(
@@ -2917,9 +3668,9 @@ mod tests {
             ("old", MessageStatus::Read, 1_700_000_000_123)
         );
         assert_eq!(decode_message(&bytes).unwrap(), m);
-        // Rewriting it gives a V5 record with the same content.
+        // Rewriting it gives a V6 record with the same content.
         let again = encode_message(&m).unwrap();
-        assert_eq!(again[0], 5);
+        assert_eq!(again[0], 6);
         assert_eq!(decode_message(&again).unwrap(), m);
         // Corrupt V1 records still fail.
         assert!(decode_message(&bytes[..bytes.len() - 1]).is_err());
@@ -2972,10 +3723,10 @@ mod tests {
         m.expires_in_ms = Some(86_400_000);
         m.expires_at = Some(1_700_086_400_000);
         let bytes = encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 5, "V5 tag");
+        assert_eq!(bytes[0], 6, "V6 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V5(m.clone())
+            MessageRecord::V6(m.clone())
         );
         // Timer started or not, both directions.
         m.expires_at = None;
@@ -3059,10 +3810,10 @@ mod tests {
         let mut trailing = v3.to_vec();
         trailing.push(0);
         assert!(decode_message(&trailing).is_err());
-        // Rewriting a V2 record gives V5 with an empty list.
+        // Rewriting a V2 record gives V6 with an empty list.
         let old = decode_message(&v2).unwrap();
         let again = encode_message(&old).unwrap();
-        assert_eq!(again[0], 5);
+        assert_eq!(again[0], 6);
         assert!(decode_message(&again).unwrap().not_delivered.is_empty());
 
         // Bounded: at most MAX_LIST_ENTRIES, written or read.
@@ -3141,10 +3892,10 @@ mod tests {
         ];
         m.edited_at = Some(1_700_000_200_000);
         let bytes = encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 5, "V5 tag");
+        assert_eq!(bytes[0], 6, "V6 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V5(m.clone())
+            MessageRecord::V6(m.clone())
         );
         m.deleted = true;
         m.body.clear();
@@ -3189,8 +3940,8 @@ mod tests {
             MessageRecord::decode(&v4).unwrap(),
             MessageRecord::V4(m.clone())
         );
-        // Rewriting gives V5.
-        assert_eq!(encode_message(&decode_message(&v4).unwrap()).unwrap()[0], 5);
+        // Rewriting gives V6.
+        assert_eq!(encode_message(&decode_message(&v4).unwrap()).unwrap()[0], 6);
     }
 
     #[test]
@@ -3224,6 +3975,788 @@ mod tests {
         assert!(decode_message(&v5_bytes(&m, &bad)).is_err());
         m.revisions = bad.to_vec();
         assert!(encode_message(&m).is_err());
+    }
+
+    // ---------------------------------------------------- V6: quote, ranges
+
+    const ACI_A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const ACI_B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+    fn quote(text: &str) -> Quote {
+        Quote {
+            target_ts: 1_699_999_999_000,
+            author: ACI_A.into(),
+            text: text.into(),
+            ranges: vec![],
+            attachments: vec![],
+            kind: QuoteKind::Normal,
+            group_id: None,
+            referenced_not_found: false,
+        }
+    }
+
+    fn mention(start: u32, length: u32, aci: &str) -> BodyRange {
+        BodyRange::Mention {
+            start,
+            length,
+            aci: aci.into(),
+        }
+    }
+
+    fn style(start: u32, length: u32, style: Style) -> BodyRange {
+        BodyRange::Style {
+            start,
+            length,
+            style,
+        }
+    }
+
+    /// `m` as a `V6` record without any check (to test the read side).
+    fn v6_bytes(m: &Message) -> Zeroizing<Vec<u8>> {
+        let revs: Vec<persist::RevisionV5<'_>> = m.revisions.iter().map(Into::into).collect();
+        let quote: Option<persist::QuoteV6<'_>> = m.quote.as_ref().map(Into::into);
+        let ranges: Vec<persist::RangeV6<'_>> = m.ranges.iter().map(Into::into).collect();
+        encode_tagged(
+            "message",
+            V6,
+            &(
+                persist::MessageV2::from(m),
+                Vec::<[u8; 16]>::new(),
+                NotKept::to_byte(m.not_kept),
+                revs,
+                m.edited_at,
+                m.deleted,
+                &m.index_ts,
+                quote,
+                ranges,
+            ),
+        )
+        .unwrap()
+    }
+
+    fn full_v6_message() -> Message {
+        let mut m = message(vec![attachment(1)]);
+        m.body = "hi \u{fffc} and \u{fffc} spoiler".into();
+        m.ranges = vec![
+            mention(3, 1, ACI_A),
+            mention(9, 1, ACI_B),
+            style(11, 7, Style::Spoiler),
+            style(0, 2, Style::Bold),
+            style(0, 2, Style::Italic),
+            style(0, 2, Style::Strikethrough),
+            style(0, 2, Style::Monospace),
+        ];
+        let mut q = quote("quoted \u{fffc} text");
+        q.ranges = vec![mention(7, 1, ACI_B), style(0, 6, Style::Spoiler)];
+        q.attachments = vec![QuotedAttachment {
+            content_type: "image/png".into(),
+            file_name: Some("a.png".into()),
+        }];
+        m.quote = Some(q);
+        m
+    }
+
+    #[test]
+    fn v6_roundtrip_with_quote_and_ranges() {
+        let mut m = full_v6_message();
+        let bytes = encode_message(&m).unwrap();
+        assert_eq!(bytes[0], 6, "V6 tag");
+        assert_eq!(
+            MessageRecord::decode(&bytes).unwrap(),
+            MessageRecord::V6(m.clone())
+        );
+        // The V5 layout stays: a V6 payload is the V5 tuple plus the quote
+        // and the ranges.
+        let mut plain = m.clone();
+        plain.quote = None;
+        plain.ranges.clear();
+        let v5 = v5_bytes(&plain, &[]);
+        let v6 = encode_message(&plain).unwrap();
+        assert_eq!(&v6[1..=v5.len() - 1], &v5[1..]);
+        assert_eq!(&v6[v5.len()..], &[0u8, 0u8], "no quote, no ranges");
+        // Gift badge kind and an absent file name roundtrip too.
+        let q = m.quote.as_mut().unwrap();
+        q.kind = QuoteKind::GiftBadge;
+        q.attachments[0].file_name = None;
+        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        // Strict: trailing bytes, a cut record, a bad enum value, a bad
+        // `Option` tag.
+        let bytes = encode_message(&m).unwrap();
+        let mut trailing = bytes.to_vec();
+        trailing.push(0);
+        assert!(decode_message(&trailing).is_err());
+        let mut cut = bytes.to_vec();
+        cut.pop();
+        assert!(decode_message(&cut).is_err());
+        let mut p = plain.clone();
+        p.ranges = vec![style(0, 1, Style::Bold)];
+        let mut bad = encode_message(&p).unwrap().to_vec();
+        *bad.last_mut().unwrap() = 5; // Style has five variants (0..=4)
+        assert!(decode_message(&bad).is_err(), "unknown style");
+        let mut bad = encode_message(&plain).unwrap().to_vec();
+        let n = bad.len();
+        bad[n - 2] = 2; // Option tag is 0 or 1
+        assert!(decode_message(&bad).is_err(), "bad option tag");
+    }
+
+    #[test]
+    fn v5_and_older_decode_with_no_quote_or_ranges() {
+        let m = message(vec![attachment(2)]);
+        let v2 = encode_tagged("message", V2, &persist::MessageV2::from(&m)).unwrap();
+        let v3 = encode_tagged(
+            "message",
+            V3,
+            &(persist::MessageV2::from(&m), Vec::<[u8; 16]>::new()),
+        )
+        .unwrap();
+        let v4 = v4_bytes(&m);
+        let v5 = v5_bytes(&m, &[]);
+        for bytes in [&v2, &v3, &v4, &v5, &v1_bytes(&v1_message(vec![]))] {
+            let d = decode_message(bytes).unwrap();
+            assert_eq!(d.quote, None);
+            assert!(d.ranges.is_empty());
+        }
+        assert_eq!(
+            MessageRecord::decode(&v5).unwrap(),
+            MessageRecord::V5(m.clone())
+        );
+        // Rewriting gives V6.
+        assert_eq!(encode_message(&decode_message(&v5).unwrap()).unwrap()[0], 6);
+        // V5 stays strict: a V5 payload with the V6 tail is trailing bytes.
+        let mut long = v5.to_vec();
+        long.extend_from_slice(&[0, 0]);
+        assert!(decode_message(&long).is_err());
+    }
+
+    #[test]
+    fn v6_rejects_out_of_bounds_lists_and_strings() {
+        assert_eq!(MAX_RANGES, 250, "Desktop MAX_PER_TYPE, per kind");
+        assert_eq!(MAX_QUOTED_ATTACHMENTS, 1);
+        // `m` is refused when written and when read.
+        let refused = |m: &Message, why: &str| {
+            assert!(encode_message(m).is_err(), "write: {why}");
+            assert!(decode_message(&v6_bytes(m)).is_err(), "read: {why}");
+        };
+        let accepted = |m: &Message, why: &str| {
+            assert_eq!(
+                decode_message(&encode_message(m).unwrap()).unwrap(),
+                *m,
+                "{why}"
+            );
+            assert_eq!(decode_message(&v6_bytes(m)).unwrap(), *m, "{why}");
+        };
+        let many = |n: usize, f: fn(u32) -> BodyRange| -> Vec<BodyRange> {
+            (0..n as u32).map(f).collect()
+        };
+        let mentions = |i| mention(i, 1, ACI_A);
+        let spoilers = |i| style(i, 1, Style::Spoiler);
+        let bolds = |i| style(i, 1, Style::Bold);
+
+        // The range list: at most MAX_RANGES of each kind.
+        let mut m = message(vec![]);
+        let mut all = many(MAX_RANGES, mentions);
+        all.extend(many(MAX_RANGES, spoilers));
+        all.extend(many(MAX_RANGES, bolds));
+        m.ranges = all;
+        accepted(&m, "250 of each of three kinds");
+        for f in [mentions, spoilers, bolds] {
+            m.ranges = many(MAX_RANGES + 1, f);
+            refused(&m, "251 of one kind");
+        }
+        // The same limits inside the quote.
+        let mut m = message(vec![]);
+        let mut q = quote("q");
+        q.ranges = many(MAX_RANGES, spoilers);
+        m.quote = Some(q.clone());
+        accepted(&m, "250 quote ranges");
+        q.ranges = many(MAX_RANGES + 1, spoilers);
+        m.quote = Some(q);
+        refused(&m, "251 quote ranges");
+
+        // Strings.
+        let mut m = message(vec![]);
+        let with = |f: &dyn Fn(&mut Quote)| {
+            let mut m = message(vec![]);
+            let mut q = quote("q");
+            f(&mut q);
+            m.quote = Some(q);
+            m
+        };
+        accepted(
+            &with(&|q| q.text = "x".repeat(MAX_QUOTE_TEXT)),
+            "text at the bound",
+        );
+        refused(
+            &with(&|q| q.text = "x".repeat(MAX_QUOTE_TEXT + 1)),
+            "text over the bound",
+        );
+        // The bound is in bytes: 683 three-byte characters are 2049 bytes.
+        refused(
+            &with(&|q| q.text = "€".repeat(MAX_QUOTE_TEXT / 3 + 1)),
+            "multi-byte text over the bound",
+        );
+        refused(&with(&|q| q.author = String::new()), "empty author");
+        refused(&with(&|q| q.author = "a".repeat(65)), "long author");
+        refused(
+            &with(&|q| q.ranges = vec![mention(0, 1, &"a".repeat(65))]),
+            "long mention aci in the quote",
+        );
+        let att = |ct: &str, name: Option<&str>| QuotedAttachment {
+            content_type: ct.into(),
+            file_name: name.map(Into::into),
+        };
+        accepted(
+            &with(&|q| q.attachments = vec![att(&"c".repeat(256), Some(&"f".repeat(256)))]),
+            "attachment strings at the bound",
+        );
+        refused(
+            &with(&|q| q.attachments = vec![att(&"c".repeat(257), None)]),
+            "long content type",
+        );
+        refused(
+            &with(&|q| q.attachments = vec![att("image/png", Some(&"f".repeat(257)))]),
+            "long file name",
+        );
+        refused(
+            &with(&|q| q.attachments = vec![att("a/b", None), att("a/b", None)]),
+            "two quoted attachments",
+        );
+        m.ranges = vec![mention(0, 1, &"a".repeat(65))];
+        refused(&m, "long mention aci in the body");
+    }
+
+    #[test]
+    fn v6_tombstone_has_no_quote_or_ranges() {
+        let tomb = || {
+            let mut t = message(vec![]);
+            t.body.clear();
+            t.deleted = true;
+            t
+        };
+        assert_eq!(
+            decode_message(&encode_message(&tomb()).unwrap()).unwrap(),
+            tomb()
+        );
+        let mut with_quote = tomb();
+        with_quote.quote = Some(quote("q"));
+        let mut with_ranges = tomb();
+        with_ranges.ranges = vec![style(0, 1, Style::Spoiler)];
+        for t in [&with_quote, &with_ranges] {
+            assert!(encode_message(t).is_err());
+            assert!(decode_message(&v6_bytes(t)).is_err());
+        }
+        // A live message with both is fine (the invariant is the tombstone's).
+        let live = full_v6_message();
+        assert!(encode_message(&live).is_ok());
+        // The view of a tombstone shows neither, whatever the record holds.
+        let mut v = MessageView::from(&with_quote);
+        assert!(v.quote.is_none() && v.ranges.is_empty());
+        v = MessageView::from(&with_ranges);
+        assert!(v.quote.is_none() && v.ranges.is_empty());
+    }
+
+    fn range_summary(v: &MessageView) -> Vec<(u32, u32, &'static str)> {
+        v.ranges
+            .iter()
+            .map(|r| {
+                (
+                    r.start,
+                    r.length,
+                    match r.kind {
+                        RangeKind::Mention => "mention",
+                        RangeKind::Spoiler => "spoiler",
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn view_drops_invalid_and_overlapping_ranges() {
+        // UTF-16: the emoji is two code units, so the body is 3 long.
+        let mut m = message(vec![]);
+        m.body = "😀\u{fffc}".into();
+        m.ranges = vec![mention(2, 1, ACI_A)];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(2, 1, "mention")]);
+        m.ranges = vec![mention(3, 1, ACI_A)];
+        assert!(MessageView::from(&m).ranges.is_empty(), "starts at the end");
+        m.ranges = vec![mention(2, 2, ACI_A)];
+        assert!(MessageView::from(&m).ranges.is_empty(), "ends past the end");
+
+        m.body = "a\u{fffc}b\u{fffc}c spoiler text here".into();
+        m.ranges = vec![
+            mention(1, 1, ACI_A),
+            mention(1, 1, ACI_B),        // overlaps the first: dropped
+            mention(3, 1, "not-an-aci"), // malformed ACI: dropped
+            mention(3, 1, &format!("PNI:{ACI_B}")), // not an ACI: dropped
+            mention(100, 1, ACI_A),      // outside the body: dropped
+            mention(4, 0, ACI_A),        // empty: dropped
+            mention(u32::MAX, 5, ACI_A), // overflows: dropped
+            style(5, 7, Style::Spoiler),
+            style(8, 3, Style::Spoiler), // overlaps the spoiler: dropped
+            style(30, 20, Style::Spoiler), // out of range: dropped
+            style(0, 3, Style::Spoiler), // covers the first mention: kept
+        ];
+        let v = MessageView::from(&m);
+        assert_eq!(
+            range_summary(&v),
+            [(0, 3, "spoiler"), (1, 1, "mention"), (5, 7, "spoiler")]
+        );
+        assert!(
+            v.ranges
+                .iter()
+                .all(|r| (r.kind == RangeKind::Mention) == r.name.is_some()),
+            "a mention has a name, a spoiler none"
+        );
+        // From alone cannot know names: never the id.
+        assert_eq!(v.ranges[1].name.as_deref(), Some("Unknown member"));
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(!json.contains(ACI_A) && !json.contains(ACI_B), "{json}");
+        // The same rules hold in the quote, against the quote's text.
+        let mut q = quote("ab");
+        q.ranges = vec![style(0, 2, Style::Spoiler), style(1, 5, Style::Spoiler)];
+        m.quote = Some(q);
+        let qv = MessageView::from(&m).quote.unwrap();
+        assert_eq!(qv.ranges.len(), 1);
+        assert_eq!((qv.ranges[0].start, qv.ranges[0].length), (0, 2));
+    }
+
+    #[test]
+    fn view_keeps_only_spoiler_styles() {
+        let mut m = message(vec![]);
+        m.body = "bold italic strike mono spoiler".into();
+        m.ranges = vec![
+            style(0, 4, Style::Bold),
+            style(5, 6, Style::Italic),
+            style(12, 6, Style::Strikethrough),
+            style(19, 4, Style::Monospace),
+            style(24, 7, Style::Spoiler),
+        ];
+        let v = MessageView::from(&m);
+        assert_eq!(range_summary(&v), [(24, 7, "spoiler")]);
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(
+            json["ranges"],
+            json!([{"start": 24, "length": 7, "kind": "spoiler"}])
+        );
+        // Nothing to show: the keys are absent.
+        m.ranges = vec![style(0, 4, Style::Bold)];
+        let json = serde_json::to_value(MessageView::from(&m)).unwrap();
+        assert!(json.get("ranges").is_none());
+        assert!(json.get("quote").is_none());
+    }
+
+    #[test]
+    fn a_removed_quote_roundtrips_and_holds_nothing() {
+        let mut m = message(vec![]);
+        let mut q = quote("secret");
+        crate::receive::wipe_quote(&mut q);
+        assert_eq!(q.kind, QuoteKind::Removed);
+        assert!(q.text.is_empty() && q.ranges.is_empty() && q.attachments.is_empty());
+        assert!(q.referenced_not_found);
+        m.quote = Some(q.clone());
+        let bytes = encode_message(&m).unwrap();
+        assert_eq!(decode_message(&bytes).unwrap().quote, Some(q.clone()));
+        // Any content with `Removed` breaks the invariant (write and read).
+        for bad in [
+            Quote {
+                text: "x".into(),
+                ..q.clone()
+            },
+            Quote {
+                ranges: vec![style(0, 1, Style::Bold)],
+                ..q.clone()
+            },
+            Quote {
+                attachments: vec![QuotedAttachment {
+                    content_type: "image/png".into(),
+                    file_name: None,
+                }],
+                ..q.clone()
+            },
+            Quote {
+                referenced_not_found: false,
+                ..q.clone()
+            },
+        ] {
+            m.quote = Some(bad);
+            assert!(encode_message(&m).is_err());
+        }
+    }
+
+    #[test]
+    fn a_removed_or_deleted_original_shows_the_not_found_box_without_content() {
+        let mut q = quote("SECRET");
+        q.ranges = vec![style(0, 3, Style::Spoiler)];
+        q.attachments = vec![QuotedAttachment {
+            content_type: "application/pdf".into(),
+            file_name: Some("SECRET.pdf".into()),
+        }];
+        let lookup = |state| QuoteLookup {
+            state,
+            target_id: (state == QuoteState::Normal).then(|| "t".into()),
+            group_name: None,
+            group_missing: false,
+        };
+        let build = |q: &Quote, state| {
+            QuoteView::build(q, "Ann".into(), |_| "n".into(), lookup(state)).unwrap()
+        };
+        // The backstop: the original is a tombstone.
+        let v = build(&q, QuoteState::Deleted);
+        assert_eq!(v.author_name, "Ann");
+        assert!(v.text.is_empty() && v.ranges.is_empty());
+        assert!(v.attachment.is_none() && v.file_name.is_none() && !v.gift_badge);
+        assert_eq!(
+            (v.state, v.target_id.as_deref()),
+            (QuoteState::Deleted, None)
+        );
+        assert!(!serde_json::to_string(&v).unwrap().contains("SECRET"));
+        // A removed quote: the box with the warning, whatever the lookup.
+        crate::receive::wipe_quote(&mut q);
+        for state in [
+            QuoteState::Normal,
+            QuoteState::NotFound,
+            QuoteState::Deleted,
+        ] {
+            let v = build(&q, state);
+            assert!(v.text.is_empty() && v.target_id.is_none());
+            assert_ne!(v.state, QuoteState::Normal);
+        }
+        // Not looked up (`MessageView::from`): not found as well.
+        let mut m = message(vec![]);
+        m.quote = Some(q);
+        let v = MessageView::from(&m).quote.unwrap();
+        assert_eq!(v.state, QuoteState::NotFound);
+    }
+
+    #[test]
+    fn quote_view_labels_and_visibility() {
+        let view = |text: &str, atts: Vec<QuotedAttachment>, kind: QuoteKind| {
+            let mut m = message(vec![]);
+            let mut q = quote(text);
+            q.attachments = atts;
+            q.kind = kind;
+            m.quote = Some(q);
+            MessageView::from(&m).quote
+        };
+        let att = |ct: &str, n: Option<&str>| QuotedAttachment {
+            content_type: ct.into(),
+            file_name: n.map(Into::into),
+        };
+        let label = |ct: &str| {
+            view("", vec![att(ct, Some("n.bin"))], QuoteKind::Normal)
+                .map(|q| (q.attachment, q.file_name))
+        };
+        use QuoteAttachmentKind::*;
+        // Desktop's tables (signal-facts 4.6), exact match.
+        for ct in ["video/mp4", "video/ogg", "video/webm"] {
+            assert_eq!(label(ct), Some((Some(Video), None)), "{ct}");
+        }
+        for ct in [
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "image/avif",
+            "image/apng",
+        ] {
+            assert_eq!(label(ct), Some((Some(Photo), None)), "{ct}");
+        }
+        assert_eq!(label("image/gif"), Some((Some(Gif), None)));
+        for ct in ["audio/aac", "audio/mpeg", "audio/ogg"] {
+            assert_eq!(label(ct), Some((Some(Audio), None)), "{ct}");
+        }
+        // Audio without a file name is a voice message (Desktop's legacy
+        // rule, `isVoiceMessage`), checked before audio; aiff never is.
+        let voice = |ct: &str, n: Option<&str>| {
+            view("", vec![att(ct, n)], QuoteKind::Normal).map(|q| (q.attachment, q.file_name))
+        };
+        assert_eq!(voice("audio/aac", None), Some((Some(Voice), None)));
+        assert_eq!(voice("audio/ogg", Some("")), Some((Some(Voice), None)));
+        assert_eq!(voice("audio/aac", Some("a.aac")), Some((Some(Audio), None)));
+        assert_eq!(voice("audio/aiff", None), Some((Some(File), None)));
+        assert_eq!(voice("image/png", None), Some((Some(Photo), None)));
+        // Not playable, not supported, aiff, svg, other: a file with its name.
+        for ct in [
+            "video/quicktime",
+            "image/svg+xml",
+            "audio/aiff",
+            "audio/x-aiff",
+            "application/pdf",
+            "IMAGE/PNG",
+            "",
+        ] {
+            assert_eq!(
+                label(ct),
+                Some((Some(File), Some("n.bin".to_owned()))),
+                "{ct}"
+            );
+        }
+        // A long-message attachment is never labelled; with no text the box
+        // still shows (Desktop's `validateQuote` looks at the raw attachment),
+        // with the author line only.
+        let q = view(
+            "",
+            vec![att("text/x-signal-plain", None)],
+            QuoteKind::Normal,
+        )
+        .unwrap();
+        assert_eq!(
+            (q.attachment, q.file_name, q.text.as_str()),
+            (None, None, "")
+        );
+        let q = view(
+            "t",
+            vec![att("text/x-signal-plain", None)],
+            QuoteKind::Normal,
+        )
+        .unwrap();
+        assert_eq!(q.attachment, None);
+        // Nothing to show: no box. Text alone, or an attachment alone, shows.
+        assert_eq!(view("", vec![], QuoteKind::Normal), None);
+        assert!(view("t", vec![], QuoteKind::Normal).is_some());
+        // Text and attachment: both are in the view (the UI shows the text).
+        let q = view("t", vec![att("image/png", None)], QuoteKind::Normal).unwrap();
+        assert_eq!((q.text.as_str(), q.attachment), ("t", Some(Photo)));
+        // A gift badge: no text, no ranges, no attachment; always a box.
+        let mut m = message(vec![]);
+        let mut gq = quote("secret text");
+        gq.kind = QuoteKind::GiftBadge;
+        gq.ranges = vec![style(0, 3, Style::Spoiler)];
+        gq.attachments = vec![att("image/png", None)];
+        m.quote = Some(gq);
+        let q = MessageView::from(&m).quote.unwrap();
+        assert!(q.gift_badge && q.text.is_empty() && q.ranges.is_empty());
+        assert_eq!(q.attachment, None);
+        // JSON: camelCase, absent when empty, state in snake_case.
+        let mut m = message(vec![]);
+        let mut jq = quote("hi");
+        jq.attachments = vec![att("application/pdf", Some("a.pdf"))];
+        m.quote = Some(jq);
+        let json = serde_json::to_value(MessageView::from(&m)).unwrap();
+        assert_eq!(
+            json["quote"],
+            json!({
+                "authorName": "Unknown member",
+                "text": "hi",
+                "attachment": "file",
+                "fileName": "a.pdf",
+                "state": "normal"
+            })
+        );
+        let mut qv = MessageView::from(&m).quote.unwrap();
+        qv.state = QuoteState::NotFound;
+        assert_eq!(serde_json::to_value(&qv).unwrap()["state"], "not_found");
+        qv.state = QuoteState::Deleted;
+        assert_eq!(serde_json::to_value(&qv).unwrap()["state"], "deleted");
+    }
+
+    #[test]
+    fn quote_debug_is_redacted() {
+        let mut m = full_v6_message();
+        m.body = "BODY-SECRET".into();
+        let q = m.quote.as_mut().unwrap();
+        q.text = "QUOTE-SECRET".into();
+        q.attachments[0].file_name = Some("FILE-SECRET.png".into());
+        let all = [
+            format!("{m:?}"),
+            format!("{:?}", m.quote.as_ref().unwrap()),
+            format!("{:?}", m.ranges),
+            format!("{:?}", m.quote.as_ref().unwrap().ranges),
+            format!("{:?}", m.quote.as_ref().unwrap().attachments),
+            format!("{:?}", MessageRecord::V6(m.clone())),
+        ];
+        for d in &all {
+            for secret in [
+                "QUOTE-SECRET",
+                "BODY-SECRET",
+                "FILE-SECRET",
+                ACI_A,
+                ACI_B,
+                "aaaaaaaa",
+                "bbbbbbbb",
+            ] {
+                assert!(!d.contains(secret), "{secret} in {d}");
+            }
+        }
+        // Counts and offsets are not secrets.
+        assert!(all[0].contains("quote: Some"), "{}", all[0]);
+        let r = format!("{:?}", mention(3, 1, ACI_A));
+        assert!(r.contains("Mention") && r.contains('3'), "{r}");
+        // The views redact text and names too.
+        let mut v = MessageView::from(&m);
+        v.quote.as_mut().unwrap().author_name = "NAME-SECRET".into();
+        v.ranges[0].name = Some("MENTION-SECRET".into());
+        v.quote.as_mut().unwrap().target_id = Some("TARGET-SECRET".into());
+        v.quote.as_mut().unwrap().group_name = Some("GROUP-SECRET".into());
+        let d = format!("{v:?}");
+        for secret in [
+            "QUOTE-SECRET",
+            "NAME-SECRET",
+            "MENTION-SECRET",
+            "FILE-SECRET",
+            "TARGET-SECRET",
+            "GROUP-SECRET",
+        ] {
+            assert!(!d.contains(secret), "{secret} in {d}");
+        }
+        assert!(d.contains("target_id: Some(\"<redacted>\")"), "{d}");
+        // The quote's group id is redacted in the record's Debug too.
+        let mut q = quote("x");
+        q.group_id = Some([0xab; 32]);
+        let d = format!("{q:?}");
+        assert!(!d.contains("171") && !d.contains("ab"), "{d}");
+    }
+
+    #[test]
+    fn v6_quote_group_id_and_flag_roundtrip() {
+        let mut m = message(vec![]);
+        let mut q = quote("private reply");
+        q.group_id = Some([0x5a; 32]);
+        q.referenced_not_found = true;
+        m.quote = Some(q);
+        let bytes = encode_message(&m).unwrap();
+        let d = decode_message(&bytes).unwrap();
+        assert_eq!(d, m);
+        let q = d.quote.unwrap();
+        assert_eq!(
+            (q.group_id, q.referenced_not_found),
+            (Some([0x5a; 32]), true)
+        );
+        // Layout: ... kind, group id (Some tag + 32 bytes), flag, ranges.
+        let n = bytes.len();
+        assert_eq!(
+            &bytes[n - 35..n - 2],
+            &[&[1u8][..], &[0x5a; 32]].concat()[..]
+        );
+        assert_eq!(&bytes[n - 2..], &[1, 0], "the flag, then no ranges");
+        // The flag is a strict bool, the group id's tag a strict option tag.
+        let mut bad = bytes.to_vec();
+        bad[n - 2] = 2;
+        assert!(decode_message(&bad).is_err());
+        let mut bad = bytes.to_vec();
+        bad[n - 35] = 2;
+        assert!(decode_message(&bad).is_err());
+    }
+
+    #[test]
+    fn v6_rejects_unknown_tags_and_invalid_utf8() {
+        let ok = |m: &Message| encode_message(m).unwrap().to_vec();
+        // An unknown BodyRange variant (0 mention, 1 style).
+        let mut m = message(vec![]);
+        m.ranges = vec![style(0, 1, Style::Bold)];
+        let bytes = ok(&m);
+        let n = bytes.len();
+        assert_eq!(bytes[n - 4], 1, "the Style variant");
+        let mut bad = bytes.clone();
+        bad[n - 4] = 2;
+        assert!(decode_message(&bad).is_err(), "unknown range variant");
+        // An unknown QuoteKind (0 normal, 1 gift badge).
+        let mut m = message(vec![]);
+        let mut q = quote("q");
+        q.kind = QuoteKind::GiftBadge;
+        m.quote = Some(q);
+        let bytes = ok(&m);
+        let n = bytes.len();
+        // ... kind, group id None, flag false, ranges (empty).
+        assert_eq!(&bytes[n - 4..], &[1, 0, 0, 0]);
+        let mut bad = bytes.clone();
+        bad[n - 4] = 3;
+        assert!(decode_message(&bad).is_err(), "unknown quote kind");
+        // 2 is `Removed`: only valid without content and flagged.
+        let mut bad = bytes.clone();
+        bad[n - 4] = 2;
+        assert!(
+            decode_message(&bad).is_err(),
+            "a removed quote holds content"
+        );
+        // Invalid UTF-8 in the quote text, the author, a quote mention's
+        // ACI, a body mention's ACI and a quoted attachment's strings.
+        let corrupt = |m: &Message, needle: &str| {
+            let mut bytes = ok(m);
+            let at = bytes
+                .windows(needle.len())
+                .position(|w| w == needle.as_bytes())
+                .expect("needle in the record");
+            decode_message(&bytes).unwrap();
+            bytes[at] = 0xff;
+            assert!(decode_message(&bytes).is_err(), "invalid UTF-8 in {needle}");
+        };
+        let mut m = message(vec![]);
+        m.body = "BODYTEXT".into();
+        let mut q = quote("QUOTETEXT");
+        q.ranges = vec![mention(0, 1, ACI_B)];
+        q.attachments = vec![QuotedAttachment {
+            content_type: "image/xyz".into(),
+            file_name: Some("FILENAME.png".into()),
+        }];
+        m.quote = Some(q);
+        m.ranges = vec![mention(0, 1, "cccccccc-cccc-4ccc-8ccc-cccccccccccc")];
+        for needle in [
+            "QUOTETEXT",
+            ACI_A,
+            ACI_B,
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "image/xyz",
+            "FILENAME.png",
+        ] {
+            corrupt(&m, needle);
+        }
+    }
+
+    #[test]
+    fn view_clamps_spoilers_and_keeps_mentions_strict() {
+        let mut m = message(vec![]);
+        m.body = "0123456789".into(); // 10 UTF-16 units
+        // A spoiler crossing the end hides everything up to the end.
+        m.ranges = vec![style(8, 5, Style::Spoiler)];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(8, 2, "spoiler")]);
+        m.ranges = vec![style(0, 1000, Style::Spoiler)];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(0, 10, "spoiler")]);
+        // Empty after clamping: dropped.
+        for (start, len) in [(10, 3), (100, 5), (3, 0), (u32::MAX, u32::MAX)] {
+            m.ranges = vec![style(start, len, Style::Spoiler)];
+            assert!(MessageView::from(&m).ranges.is_empty(), "{start}+{len}");
+        }
+        // The clamp counts UTF-16 units, not bytes or chars.
+        m.body = "😀😀".into(); // 4 units, 8 bytes
+        m.ranges = vec![style(2, 9, Style::Spoiler)];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(2, 2, "spoiler")]);
+        // Mentions stay strict: out of range, or starting at the end, drop.
+        m.body = "0123456789".into();
+        m.ranges = vec![
+            mention(9, 2, ACI_A),
+            mention(10, 1, ACI_A),
+            mention(8, 2, ACI_B),
+        ];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(8, 2, "mention")]);
+        // A clamped spoiler is an ordinary one for the overlap rule.
+        m.ranges = vec![style(2, 3, Style::Spoiler), style(4, 100, Style::Spoiler)];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(2, 3, "spoiler")]);
+        // The quote's text is the stored (cut) text: a spoiler that ran
+        // past its end is clamped to it, never shown in full.
+        let mut q = quote("abcd");
+        q.ranges = vec![style(1, 4096, Style::Spoiler)];
+        m.quote = Some(q);
+        let qv = MessageView::from(&m).quote.unwrap();
+        assert_eq!((qv.ranges[0].start, qv.ranges[0].length), (1, 3));
+    }
+
+    #[test]
+    fn range_cap_counts_only_ranges_with_a_valid_aci() {
+        let text = "x".repeat(2000);
+        // 300 malformed mentions do not use up the 250 slots.
+        let mut ranges: Vec<BodyRange> = (0..300).map(|i| mention(i, 1, "garbage")).collect();
+        ranges.push(mention(1000, 1, ACI_A));
+        let v = valid_ranges(&text, &ranges);
+        assert_eq!(v.len(), 1);
+        // 251 valid ones: the 251st (in list order) is dropped.
+        let ranges: Vec<BodyRange> = (0..251).map(|i| mention(i * 2, 1, ACI_A)).collect();
+        let v = valid_ranges(&text, &ranges);
+        assert_eq!(v.len(), 250);
+        assert_eq!(v.last().unwrap().start, 498);
+        // Spoilers: the cap is per kind.
+        let ranges: Vec<BodyRange> = (0..251).map(|i| style(i * 2, 1, Style::Spoiler)).collect();
+        assert_eq!(valid_ranges(&text, &ranges).len(), 250);
     }
 
     #[test]
@@ -3339,16 +4872,21 @@ mod tests {
         let mut m = message(vec![]);
         m.revisions = vec![revision(1, "a", vec![])];
         m.edited_at = Some(2);
-        let bytes = encode_message(&m).unwrap().to_vec();
-        // ... Some(2) = [1, 2], then the deleted byte and the (empty)
-        // `index_ts` list.
-        let n = bytes.len();
-        assert_eq!(&bytes[n - 4..], &[1, 2, 0, 0]);
-        let mut bad = bytes.clone();
-        bad[n - 4] = 2;
-        assert!(decode_message(&bad).is_err());
-        bad[n - 4] = 0xff;
-        assert!(decode_message(&bad).is_err());
+        // As a V5 record, and as a V6 one (its tail: the absent quote and
+        // the empty ranges, 2 bytes more).
+        let v5 = v5_bytes(&m, &m.revisions).to_vec();
+        let v6 = encode_message(&m).unwrap().to_vec();
+        for (bytes, tail) in [(v5, 0), (v6, 2)] {
+            // ... Some(2) = [1, 2], then the deleted byte and the (empty)
+            // `index_ts` list.
+            let n = bytes.len() - tail;
+            assert_eq!(&bytes[n - 4..n], &[1, 2, 0, 0]);
+            let mut bad = bytes.clone();
+            bad[n - 4] = 2;
+            assert!(decode_message(&bad).is_err());
+            bad[n - 4] = 0xff;
+            assert!(decode_message(&bad).is_err());
+        }
     }
 
     #[test]
@@ -3356,17 +4894,20 @@ mod tests {
         let mut t = message(vec![]);
         t.body.clear();
         t.deleted = true;
-        let bytes = encode_message(&t).unwrap().to_vec();
-        // ... `edited_at` None = [0], `deleted` = [1], the (empty) `index_ts`
-        // list = [0].
-        let n = bytes.len();
-        assert_eq!(&bytes[n - 3..], &[0, 1, 0]);
-        decode_message(&bytes).unwrap();
-        let mut bad = bytes.clone();
-        bad[n - 2] = 2;
-        assert!(decode_message(&bad).is_err());
-        bad[n - 2] = 0xff;
-        assert!(decode_message(&bad).is_err());
+        let v5 = v5_bytes(&t, &[]).to_vec();
+        let v6 = encode_message(&t).unwrap().to_vec();
+        for (bytes, tail) in [(v5, 0), (v6, 2)] {
+            // ... `edited_at` None = [0], `deleted` = [1], the (empty)
+            // `index_ts` list = [0] (then, in V6, the quote and the ranges).
+            let n = bytes.len() - tail;
+            assert_eq!(&bytes[n - 3..n], &[0, 1, 0]);
+            decode_message(&bytes).unwrap();
+            let mut bad = bytes.clone();
+            bad[n - 2] = 2;
+            assert!(decode_message(&bad).is_err());
+            bad[n - 2] = 0xff;
+            assert!(decode_message(&bad).is_err());
+        }
     }
 
     #[test]
@@ -3816,6 +5357,8 @@ mod tests {
                 revisions: vec![],
                 edited_at: None,
                 index_ts: vec![],
+                quote: None,
+                ranges: vec![],
                 deleted: false,
             }
         );
@@ -3872,11 +5415,11 @@ mod tests {
     fn v1_roundtrip() {
         let m = message(vec![attachment(1), attachment(2)]);
         let bytes = encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 5, "postcard discriminant of V5");
-        assert_eq!(record_layout(&bytes), Layout::Version(5));
+        assert_eq!(bytes[0], 6, "postcard discriminant of V6");
+        assert_eq!(record_layout(&bytes), Layout::Version(6));
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V5(m.clone())
+            MessageRecord::V6(m.clone())
         );
         assert_eq!(decode_message(&bytes).unwrap(), m);
         // V5 = tag + the fields in declaration order (the private mirror
@@ -3891,10 +5434,15 @@ mod tests {
                 Option<u64>,
                 bool,
                 Vec<u64>
-            )>("message", &bytes[1..])
+            )>("message", &v5_bytes(&m, &[])[1..])
             .unwrap(),
             (m.clone(), vec![], 0, vec![], None, false, vec![]),
             "payload is a plain Message, the list, the reason byte and the V5 fields"
+        );
+        assert_eq!(
+            &bytes[bytes.len() - 2..],
+            &[0, 0],
+            "V6: no quote, no ranges"
         );
 
         let c = Conversation {
@@ -4070,7 +5618,7 @@ mod tests {
         })
         .unwrap();
         for tag in 2..=31u8 {
-            if tag > 5 {
+            if tag > 6 {
                 let mut b = m.to_vec();
                 b[0] = tag;
                 let e = decode_message(&b).unwrap_err().to_string();

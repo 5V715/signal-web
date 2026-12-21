@@ -3661,3 +3661,419 @@ test("deleted_style_is_muted_italic", async () => {
   assert.match(css, /\.deleted\s*\{[^}]*font-style:\s*italic/);
   assert.match(css, /\.msg\.out \.deleted\s*\{[^}]*color:\s*var\(--on-primary-muted\)/);
 });
+
+// ---- replies, mentions and spoilers (PR 2, Task 4) ------------------------------------------
+
+const rich = (over = {}) => ({ id: "a.1", convId: CONV.id, sender: "a", ts: 1, body: "", outgoing: false, status: "received", attachments: [], ...over });
+const bodyOf = (b) => elements(b).find((e) => classesOf(e).includes("body"));
+const byClass = (node, cls) => elements(node).filter((e) => classesOf(e).includes(cls));
+const key = (document, node, k) => {
+  const ev = new document.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+  Object.assign(ev, { key: k });
+  node.dispatchEvent(ev);
+  return ev;
+};
+// What a screen reader is given for an element: its aria-label, else its text, skipping aria-hidden subtrees.
+const spoken = (n) => {
+  if (n.nodeType === 3) return n.textContent;
+  if (n.nodeType !== 1 || n.getAttribute("aria-hidden") === "true") return "";
+  return n.getAttribute("aria-label") ?? [...n.childNodes].map(spoken).join("");
+};
+
+test("mentions_render_as_highlighted_at_name_over_the_original_offsets", () => {
+  // Two placeholders, an emoji before them: offsets are UTF-16 into the unmodified body.
+  const body = "\u{1F600} \uFFFC, \uFFFC: hi";
+  const b = R.renderMessage(rich({ body, ranges: [
+    { start: 3, length: 1, kind: "mention", name: "Bea" }, { start: 6, length: 1, kind: "mention", name: "<b>Max</b>" },
+  ] }), () => {});
+  assert.equal(bodyOf(b).textContent, "\u{1F600} @Bea, @<b>Max</b>: hi");
+  const ms = byClass(b, "mention");
+  assert.deepEqual(ms.map((e) => e.textContent), ["@Bea", "@<b>Max</b>"]);
+  assert.ok(ms.every((e) => e.tagName === "SPAN" && e.getAttribute("dir") === "auto"));
+  assert.ok(!elements(b).some((e) => e.tagName === "B"), "names are text");
+  // Links still work around mentions.
+  let opened = null;
+  const l = R.renderMessage(rich({ body: "\uFFFC see https://a.example/x", ranges: [{ start: 0, length: 1, kind: "mention", name: "Bea" }] }), (u) => { opened = u; });
+  const link = elements(l).find((e) => e.tagName === "BUTTON" && classesOf(e).includes("link"));
+  click(document, link);
+  assert.equal(opened, "https://a.example/x");
+});
+
+test("a_spoiler_is_hidden_and_out_of_the_text_until_revealed", () => {
+  for (const how of ["click", "Enter", " "]) {
+    const b = R.renderMessage(rich({ body: "plot: the end is near", ranges: [{ start: 6, length: 15, kind: "spoiler" }] }), () => {});
+    const [sp] = byClass(b, "spoiler");
+    assert.ok(sp, "a spoiler element");
+    assert.ok(!b.textContent.includes("end is near"), `hidden text not in textContent (${b.textContent})`);
+    assert.ok(!spoken(b).includes("end"), "nor in the accessible text");
+    assert.equal(sp.getAttribute("role"), "button");
+    assert.equal(sp.getAttribute("tabindex"), "0");
+    assert.equal(sp.getAttribute("aria-label"), "Spoiler");
+    assert.equal(sp.getAttribute("aria-expanded"), "false");
+    assert.equal(sp.childNodes.length, 0, "no content at all while hidden");
+    assert.equal(key(document, sp, "a").defaultPrevented, false, "other keys do nothing");
+    assert.ok(!b.textContent.includes("end is near"));
+    if (how === "click") click(document, sp);
+    else assert.equal(key(document, sp, how).defaultPrevented, true, "Enter/Space are handled");
+    assert.equal(bodyOf(b).textContent, "plot: the end is near", how);
+    assert.equal(sp.getAttribute("role"), null, "no longer a button");
+    assert.equal(sp.getAttribute("tabindex"), null);
+    assert.equal(sp.getAttribute("aria-label"), null);
+    assert.ok(classesOf(sp).includes("revealed"));
+  }
+});
+
+test("each_spoiler_reveals_alone_and_a_mention_inside_hides_with_it", () => {
+  // Review Focus 2: "\uFFFC" at 0 is inside the first spoiler; the second spoiler is separate.
+  const body = "\uFFFC knows. Also x";
+  const ranges = [
+    { start: 0, length: 8, kind: "spoiler" }, { start: 0, length: 1, kind: "mention", name: "Bea" },
+    { start: 14, length: 1, kind: "spoiler" },
+  ];
+  const b = R.renderMessage(rich({ body, ranges }), () => {});
+  assert.ok(!b.textContent.includes("Bea") && !spoken(b).includes("Bea"), "the name is hidden with the spoiler");
+  assert.equal(bodyOf(b).textContent, " Also ");
+  const sps = byClass(b, "spoiler");
+  assert.equal(sps.length, 2);
+  click(document, sps[0]);
+  assert.equal(bodyOf(b).textContent, "@Bea knows. Also ");
+  assert.equal(byClass(b, "mention")[0].textContent, "@Bea");
+  click(document, sps[1]);
+  assert.equal(bodyOf(b).textContent, "@Bea knows. Also x");
+  // A mention that starts inside a spoiler and ends after it is hidden with it too.
+  const edge = R.renderMessage(rich({ body: "ab\uFFFCcd", ranges: [
+    { start: 1, length: 2, kind: "spoiler" }, { start: 2, length: 2, kind: "mention", name: "Bea" }] }), () => {});
+  assert.equal(bodyOf(edge).textContent, "ad");
+  // Same start: the mention's start is inside the spoiler, so it is hidden.
+  const same = R.renderMessage(rich({ body: "a\uFFFCbc", ranges: [
+    { start: 1, length: 1, kind: "mention", name: "Bea" }, { start: 1, length: 3, kind: "spoiler" }] }), () => {});
+  assert.equal(bodyOf(same).textContent, "a");
+  // A mention that starts before a spoiler and runs into it stays visible; the spoiler hides the rest.
+  const into = R.renderMessage(rich({ body: "a\uFFFCbc", ranges: [
+    { start: 1, length: 2, kind: "mention", name: "Bea" }, { start: 2, length: 2, kind: "spoiler" }] }), () => {});
+  assert.equal(bodyOf(into).textContent, "a@Bea");
+  assert.equal(byClass(into, "spoiler").length, 1);
+  const after = R.renderMessage(rich({ body: "a\uFFFCbc", ranges: [
+    { start: 1, length: 1, kind: "mention", name: "Bea" }, { start: 2, length: 2, kind: "spoiler" }] }), () => {});
+  assert.equal(bodyOf(after).textContent, "a@Bea");
+});
+
+test("invalid_ranges_are_ignored_and_the_body_still_renders", () => {
+  const body = "hello there";
+  const shown = (ranges) => bodyOf(R.renderMessage(rich({ body, ranges }), () => {})).textContent;
+  for (const ranges of [
+    [{ start: 50, length: 1, kind: "mention", name: "Bea" }], [{ start: 10, length: 5, kind: "mention", name: "Bea" }],
+    [{ start: 0, length: 0, kind: "mention", name: "Bea" }], [{ start: 99, length: 2, kind: "spoiler" }],
+    [{ start: 0, length: 0, kind: "spoiler" }],
+  ]) assert.equal(shown(ranges), body, JSON.stringify(ranges));
+  // Overlapping mentions: the later one is dropped.
+  assert.equal(shown([{ start: 0, length: 2, kind: "mention", name: "A" }, { start: 1, length: 2, kind: "mention", name: "B" }]), "@Allo there");
+  // A spoiler past the end is clamped (hidden), never shown.
+  assert.equal(shown([{ start: 6, length: 99, kind: "spoiler" }]), "hello ");
+});
+
+const quoteOf = (b) => byClass(b, "quote")[0];
+const withQuote = (q, over = {}) => rich({ id: "b.2", ts: 2, body: "my reply", quote: { authorName: "Bea", text: "", state: "normal", ...q }, ...over });
+
+test("the_quote_box_shows_author_excerpt_and_hidden_spoilers", () => {
+  const b = R.renderMessage(withQuote({ text: "\uFFFC said: big secret ‮x", ranges: [
+    { start: 0, length: 1, kind: "mention", name: "Max" }, { start: 8, length: 10, kind: "spoiler" }] }), () => {});
+  const q = quoteOf(b);
+  assert.ok(q, "a quote box");
+  assert.equal(byClass(q, "quote-author")[0].textContent, "Bea");
+  const text = byClass(q, "quote-text")[0];
+  assert.equal(text.textContent, "@Max said:  ⟨U+202E⟩x", "mention as @Name, spoiler hidden, bidi visible");
+  assert.ok(!spoken(q).includes("big") && !spoken(q).includes("secret"), "nor in the accessible text");
+  assert.ok(spoken(q).includes("Spoiler"));
+  // Spoilers in a quote are never revealable (Desktop): no button, clicking does nothing.
+  const [sp] = byClass(q, "spoiler");
+  assert.ok(sp && sp.getAttribute("role") !== "button" && sp.getAttribute("tabindex") === null);
+  assert.equal(sp.getAttribute("aria-label"), "Spoiler");
+  click(document, sp);
+  assert.ok(!b.textContent.includes("big secret"));
+  // The box comes before the body; the body stays.
+  const kids = elements(b);
+  assert.ok(kids.indexOf(q) < kids.indexOf(bodyOf(b)));
+  assert.equal(bodyOf(b).textContent, "my reply");
+  // Long text with bidi controls: bounded by the parser, shown via safeText.
+  const evil = "‮".repeat(5) + "<img src=x onerror=alert(1)>" + "x".repeat(2000);
+  const e = R.renderMessage(withQuote({ text: evil }), () => {});
+  assert.ok(!elements(e).some((x) => x.tagName === "IMG"));
+  assert.ok(byClass(e, "quote-text")[0].textContent.startsWith("⟨U+202E⟩".repeat(5) + "<img"));
+});
+
+test("the_quote_box_labels_attachments_as_desktop", () => {
+  const label = (q) => byClass(quoteOf(R.renderMessage(withQuote(q), () => {})), "quote-text")[0]?.textContent;
+  assert.equal(label({ attachment: "photo" }), "Photo");
+  assert.equal(label({ attachment: "video" }), "Video");
+  assert.equal(label({ attachment: "gif" }), "GIF");
+  assert.equal(label({ attachment: "audio" }), "Audio");
+  assert.equal(label({ attachment: "voice" }), "Voice Message");
+  assert.equal(label({ giftBadge: true }), "Donation");
+  // A label only without text; with text the text is shown.
+  assert.equal(label({ attachment: "photo", text: "look" }), "look");
+  // A generic file shows its name, with or without text; no type label.
+  const f = quoteOf(R.renderMessage(withQuote({ attachment: "file", fileName: "report‮fdp.exe", text: "see" }), () => {}));
+  assert.equal(byClass(f, "quote-file")[0].textContent, "report⟨U+202E⟩fdp.exe");
+  assert.equal(byClass(f, "quote-text")[0].textContent, "see");
+  const nameless = quoteOf(R.renderMessage(withQuote({ attachment: "file" }), () => {}));
+  assert.equal(byClass(nameless, "quote-file").length, 0);
+  assert.equal(byClass(nameless, "quote-text").length, 0);
+});
+
+test("the_quote_box_states_and_group_suffix_follow_the_facts", () => {
+  const box = (q) => R.renderMessage(withQuote({ text: "orig", ...q }), () => {});
+  const warn = (b) => byClass(b, "quote-warn").map((e) => e.textContent);
+  assert.deepEqual(warn(box({})), []);
+  assert.deepEqual(warn(box({ state: "not_found" })), ["Original message not found"]);
+  assert.deepEqual(warn(box({ state: "deleted" })), ["Original message not found"], "deleted reads as not found");
+  assert.equal(byClass(box({ state: "deleted" }), "quote-text")[0].textContent, "orig", "the quote's own text stays");
+  const g = box({ groupName: "Team ‮" });
+  assert.equal(byClass(g, "quote-author")[0].textContent, "Bea · Team ⟨U+202E⟩");
+  assert.deepEqual(warn(g), []);
+  const gm = box({ state: "not_found", groupMissing: true });
+  assert.equal(byClass(gm, "quote-author")[0].textContent, "Bea · Unknown group");
+  assert.deepEqual(warn(gm), ["Original message and group not found"]);
+  assert.equal(byClass(box({ groupName: "" }), "quote-author")[0].textContent, "Bea · Unknown", "an empty title as elsewhere");
+});
+
+/** A chat with `items` loaded; scrollIntoView calls are recorded. */
+function richChat(items) {
+  const r = chatWith([]);
+  const calls = [];
+  const proto = Object.getPrototypeOf(r.document.createElement("div"));
+  proto.scrollIntoView = function () { calls.push(this); };
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items });
+  const msgs = () => [...r.document.querySelectorAll(".msg")];
+  const toast = () => r.document.querySelector(".toast");
+  return { ...r, calls, msgs, toast, restore: () => { delete proto.scrollIntoView; } };
+}
+
+test("clicking_a_quote_jumps_to_a_loaded_original_and_highlights_it", () => {
+  const r = richChat([rich({ id: "a.5", ts: 5, body: "original" }), withQuote({ text: "original", targetId: "a.5" }, { ts: 6 })]);
+  try {
+    const q = quoteOf(r.document.body);
+    assert.equal(q.tagName, "BUTTON");
+    assert.equal(q.getAttribute("type"), "button");
+    click(r.document, q);
+    const target = r.msgs().find((e) => e.textContent.startsWith("original"));
+    assert.deepEqual(r.calls, [target]);
+    assert.ok(classesOf(target).includes("flash"), "briefly highlighted");
+    assert.equal(r.toast().textContent, "", "no toast");
+    assert.ok(!r.sent.some((a) => a.t === "openConversation" && a.id !== CONV.id), "never switches chat");
+  } finally { r.restore(); }
+});
+
+test("a_quote_whose_target_is_not_loaded_does_nothing", () => {
+  const r = richChat([withQuote({ text: "older", targetId: "a.0" }, { ts: 6 })]);
+  try {
+    const n = r.sent.length;
+    click(r.document, quoteOf(r.document.body));
+    assert.deepEqual(r.calls, []);
+    assert.equal(r.sent.length, n, "nothing asked for (pinned: no load-around)");
+    assert.equal(r.toast().textContent, "");
+    assert.ok(!r.msgs().some((e) => classesOf(e).includes("flash")));
+  } finally { r.restore(); }
+});
+
+test("a_quote_without_target_shows_the_not_found_toast_or_nothing", () => {
+  const r = richChat([
+    withQuote({ text: "gone", state: "not_found" }, { id: "q.1", ts: 6 }),
+    withQuote({ text: "g", state: "not_found", groupMissing: true }, { id: "q.2", ts: 7 }),
+    withQuote({ text: "private", groupName: "Team" }, { id: "q.3", ts: 8 }),
+  ]);
+  try {
+    const qs = byClass(r.document.body, "quote");
+    click(r.document, qs[0]);
+    assert.equal(r.toast().textContent, "Original message not found");
+    assert.equal(r.toast().getAttribute("role"), "status");
+    assert.equal(r.toast().hidden, false, "the status region stays in the accessibility tree");
+    click(r.document, byClass(r.document.body, "quote")[1]);
+    assert.equal(r.toast().textContent, "Original message and group not found");
+    // A found private reply: no button, no toast, no navigation.
+    const priv = byClass(r.document.body, "quote")[2];
+    assert.notEqual(priv.tagName, "BUTTON");
+    r.toast().textContent = "";
+    click(r.document, priv);
+    assert.equal(r.toast().textContent, "");
+    assert.deepEqual(r.calls, []);
+  } finally { r.restore(); }
+});
+
+test("a_reveal_survives_a_rerender_and_is_reset_by_an_edit", () => {
+  const m = rich({ id: "a.5", ts: 5, body: "the butler", ranges: [{ start: 4, length: 6, kind: "spoiler" }] });
+  const r = richChat([m]);
+  try {
+    const sp = () => byClass(r.document.body, "spoiler")[0];
+    assert.ok(!r.document.body.textContent.includes("butler"));
+    click(r.document, sp());
+    assert.ok(r.document.body.textContent.includes("butler"));
+    // Another message arrives (full re-render): still revealed.
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [rich({ id: "a.6", ts: 6, body: "next" })] });
+    assert.ok(r.document.body.textContent.includes("butler"));
+    // A receipt-like update with the same body and ranges keeps it.
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...m }] });
+    assert.ok(r.document.body.textContent.includes("butler"));
+    // An edit: hidden again.
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...m, body: "the gardener", edited: true, ranges: [{ start: 4, length: 8, kind: "spoiler" }] }] });
+    assert.ok(!r.document.body.textContent.includes("gardener"));
+    assert.equal(sp().getAttribute("aria-expanded"), "false");
+  } finally { r.restore(); }
+});
+
+test("an_update_scrolls_to_the_end_only_near_the_bottom", () => {
+  const r = chatWith([]);
+  const sec = r.document.querySelector("section.messages");
+  // The height before the re-render and after it: the measurement must use the one before.
+  let before = 1000;
+  let after = 1000;
+  let rendered = false;
+  const orig = sec.replaceChildren.bind(sec);
+  sec.replaceChildren = (...n) => { rendered = true; return orig(...n); };
+  Object.defineProperty(sec, "scrollHeight", { configurable: true, get: () => (rendered ? after : before) });
+  Object.defineProperty(sec, "clientHeight", { configurable: true, get: () => 400 });
+  const upd = (body) => {
+    rendered = false;
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...msgWith([], "m1"), body }] });
+  };
+  // Far from the bottom (reading older messages): an update does not move the view.
+  sec.scrollTop = 100;
+  upd("edit 1");
+  assert.equal(sec.scrollTop, 100);
+  // 81 px away: still not.
+  sec.scrollTop = 1000 - 400 - 81;
+  upd("edit 2");
+  assert.equal(sec.scrollTop, 519);
+  // Within 80 px: follows to the end.
+  sec.scrollTop = 1000 - 400 - 80;
+  upd("edit 3");
+  assert.equal(sec.scrollTop, 1000);
+  // Near before, far after (the update made the content taller): still follows, to the new end.
+  after = 5000;
+  sec.scrollTop = 1000 - 400 - 80;
+  upd("a much longer edit");
+  assert.equal(sec.scrollTop, 5000, "measured before the re-render");
+  // Far before, near after (the content shrank): does not move.
+  after = 550;
+  sec.scrollTop = 100;
+  upd("short");
+  assert.equal(sec.scrollTop, 100, "measured before the re-render");
+  after = 1000;
+  // An addition keeps today's behaviour: to the end, wherever the view was.
+  sec.scrollTop = 100;
+  rendered = false;
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [{ ...msgWith([], "m2"), ts: 2, body: "new" }] });
+  assert.equal(sec.scrollTop, 1000);
+  // An older page does not scroll to the end.
+  sec.scrollTop = 100;
+  r.h.apply({ t: "messages", convId: CONV.id, append: false, items: [{ ...msgWith([], "m0"), ts: 0, body: "old" }] });
+  assert.equal(sec.scrollTop, 100);
+});
+
+test("rich_bubbles_stay_inert", () => {
+  for (const p of XSS_PAYLOADS) {
+    const b = R.renderMessage(withQuote({ text: p, attachment: "file", fileName: p, groupName: p, authorName: p }, {
+      body: "\uFFFC " + p, ranges: [{ start: 0, length: 1, kind: "mention", name: p }, { start: 2, length: p.length, kind: "spoiler" }],
+    }), () => {});
+    const els = elements(b);
+    assert.deepEqual(els.filter((e) => !["DIV", "SPAN", "BUTTON"].includes(e.tagName)).map((e) => e.tagName), [], p);
+    assertInert(els, p);
+  }
+});
+
+// ---- fix round 1 -------------------------------------------------------------
+
+test("links_in_a_revealed_spoiler_open_with_the_keyboard", () => {
+  let opened = null;
+  const b = R.renderMessage(rich({ body: "see https://a.example/y", ranges: [{ start: 0, length: 23, kind: "spoiler" }] }), (u) => { opened = u; });
+  const [sp] = byClass(b, "spoiler");
+  assert.equal(key(document, sp, "Enter").defaultPrevented, true);
+  const link = elements(sp).find((e) => e.tagName === "BUTTON");
+  assert.ok(link, "the link is there once revealed");
+  for (const k of ["Enter", " "]) assert.equal(key(document, link, k).defaultPrevented, false, `${JSON.stringify(k)} reaches the link`);
+  click(document, link);
+  assert.equal(opened, "https://a.example/y");
+  // On the revealed span itself, too: nothing is swallowed any more.
+  assert.equal(key(document, sp, "Enter").defaultPrevented, false);
+});
+
+test("a_new_jump_clears_the_previous_highlight", () => {
+  const r = richChat([
+    rich({ id: "a.5", ts: 5, body: "first" }), rich({ id: "a.6", ts: 6, body: "second" }),
+    withQuote({ text: "first", targetId: "a.5" }, { id: "q.1", ts: 7 }), withQuote({ text: "second", targetId: "a.6" }, { id: "q.2", ts: 8 }),
+  ]);
+  try {
+    const flashed = () => r.msgs().filter((e) => classesOf(e).includes("flash")).map((e) => bodyOf(e).textContent);
+    click(r.document, byClass(r.document.body, "quote")[0]);
+    assert.deepEqual(flashed(), ["first"]);
+    click(r.document, byClass(r.document.body, "quote")[1]);
+    assert.deepEqual(flashed(), ["second"]);
+    // Also after a re-render in between.
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [rich({ id: "a.9", ts: 9, body: "more" })] });
+    assert.deepEqual(flashed(), ["second"]);
+    click(r.document, byClass(r.document.body, "quote")[0]);
+    assert.deepEqual(flashed(), ["first"]);
+  } finally { r.restore(); }
+});
+
+test("the_toast_is_announced_again_for_the_same_text", () => {
+  const { document, window } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const timers = [];
+  const win = {
+    parent, addEventListener: (t, fn) => { if (t === "message") onMsg = fn; },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].fn = null; },
+  };
+  const h = M.startRenderer(win, document);
+  onMsg({ source: parent, ports: [{ postMessage() {} }] });
+  const run = (ms) => {
+    for (const t of timers.filter((x) => x.ms === ms && x.fn)) { const f = t.fn; t.fn = null; f(); }
+  };
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [CONV] });
+  click(document, elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+  h.apply({ t: "messages", convId: CONV.id, append: true, items: [withQuote({ text: "gone", state: "not_found" })] });
+  const toast = document.querySelector(".toast");
+  assert.equal(toast.getAttribute("role"), "status");
+  assert.equal(toast.hidden, false, "the empty region stays in the accessibility tree");
+  assert.equal(toast.textContent, "");
+  click(document, byClass(document.body, "quote")[0]);
+  assert.equal(toast.textContent, "", "cleared first");
+  run(0);
+  assert.equal(toast.textContent, "Original message not found", "set on the next tick");
+  // The same text again: cleared and set again, so it is announced again.
+  click(document, byClass(document.body, "quote")[0]);
+  assert.equal(toast.textContent, "");
+  run(0);
+  assert.equal(toast.textContent, "Original message not found");
+  run(4000);
+  assert.equal(toast.textContent, "", "emptied (visually hidden) after a while");
+  assert.equal(toast.hidden, false);
+});
+
+test("combining_marks_cannot_stack_across_pieces", () => {
+  const marks = (s) => [...s].filter((c) => c === "\u0301").length;
+  // Three marks before a spoiler and three inside it, on one base character.
+  const body = "a" + "\u0301".repeat(3) + "\u0301".repeat(3) + "b";
+  const b = R.renderMessage(rich({ body, ranges: [{ start: 4, length: 3, kind: "spoiler" }] }), () => {});
+  click(document, byClass(b, "spoiler")[0]);
+  assert.equal(marks(bodyOf(b).textContent), T.MAX_COMBINING_RUN);
+  // A mention's name ending in marks, followed by more marks.
+  const m = R.renderMessage(rich({ body: "\uFFFC" + "\u0301".repeat(4), ranges: [{ start: 0, length: 1, kind: "mention", name: "e" + "\u0301".repeat(3) }] }), () => {});
+  assert.equal(marks(bodyOf(m).textContent), T.MAX_COMBINING_RUN);
+  assert.equal(T.clampTo("\u0301\u0301", 100, 3).text, "\u0301");
+  assert.equal(T.clampTo("x\u0301", 100, 3).run, 1);
+});
+
+test("a_reveal_is_reset_when_the_edited_flag_changes", () => {
+  const m = rich({ id: "a.5", ts: 5, body: "the butler", ranges: [{ start: 4, length: 6, kind: "spoiler" }] });
+  const r = richChat([m]);
+  try {
+    click(r.document, byClass(r.document.body, "spoiler")[0]);
+    assert.ok(r.document.body.textContent.includes("butler"));
+    // An edit that kept the body and ranges: the first one still resets (edited flips).
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...m, edited: true }] });
+    assert.ok(!r.document.body.textContent.includes("butler"));
+  } finally { r.restore(); }
+});

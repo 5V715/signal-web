@@ -49,8 +49,10 @@
 //! (edits and deletes) are lost if the envelope's commit fails, the same as
 //! on lock or reload.
 
+use super::quote::drop_quote_index;
 use super::*;
 use crate::kept::message_view;
+use crate::model::BodyRange;
 use crate::model::{MAX_REVISIONS, Revision};
 
 /// `editidx`: `<author>.<edit ts>` -> id of the edited message.
@@ -74,6 +76,12 @@ pub(super) struct HeldEdit {
     target_ts: u64,
     edit_ts: u64,
     body: Zeroizing<String>,
+    /// The edit's own body ranges (they replace the message's).
+    ranges: Vec<BodyRange>,
+    /// Whether the edit carries a quote at all: if not, the message loses
+    /// its quote (Desktop: "quote can be removed but not modified"); the
+    /// edit's own quote is never stored.
+    has_quote: bool,
     /// The edit's server time (the received time when it has none).
     received_ms: u64,
 }
@@ -313,6 +321,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             target_ts,
             edit_ts,
             body: Zeroizing::new(body),
+            ranges: super::quote::body_ranges(dm),
+            has_quote: dm.quote.is_some(),
             received_ms,
         };
         match self.try_apply(&e).await? {
@@ -331,15 +341,18 @@ impl<B: KvBackend + Clone> Receiver<B> {
                     self.settle_held_edits(&m.sender, &m.conv_id, newest_ts(&m), received_ms)
                         .await?,
                 );
+                // Replies that named this edit's timestamp before it was
+                // known.
+                events.extend(self.settle_replies(&m.sender, edit_ts).await?);
                 super::delete::finalize_deleted(&mut events);
                 Ok(events)
             }
         }
     }
 
-    async fn updated_event(&self, m: &Message) -> Result<Event, CoreError> {
+    pub(super) async fn updated_event(&self, m: &Message) -> Result<Event, CoreError> {
         Ok(Event::MessageUpdated {
-            message: message_view(&self.store, m).await?,
+            message: message_view(&self.store, Some(&self.our_aci_str()), m).await?,
         })
     }
 
@@ -428,6 +441,16 @@ impl<B: KvBackend + Clone> Receiver<B> {
         // The first revision is the original, whose timestamp is the id's
         // (for a live message; an imported one may have lost its oldest).
         msg.revisions.push(previous);
+        // The old ranges belong to the old body: they never apply to the new
+        // one; the edit's own ranges replace them.
+        msg.ranges = e.ranges.clone();
+        if !e.has_quote && msg.quote.is_some() {
+            drop_quote_index(&self.store, &msg).await?;
+            if let Some(q) = msg.quote.as_mut() {
+                q.text.zeroize();
+            }
+            msg.quote = None;
+        }
         msg.edited_at = Some(e.edit_ts);
         msg.index_ts.retain(|t| *t != e.edit_ts);
         self.store.put(NS_EDITIDX, &new_key, &msg.id).await?;
@@ -475,6 +498,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
         now_ms: u64,
     ) -> Result<Vec<Event>, CoreError> {
         let mut events = vec![];
+        // Timestamps of the edits applied here: replies naming them are
+        // settled once the held deletes have run (a deleted message copies
+        // nothing).
+        let mut applied: Vec<u64> = vec![];
         for _ in 0..REPLAY_LIMIT {
             if self.held_edits.borrow().is_empty() {
                 break;
@@ -484,6 +511,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             };
             if let Outcome::Applied(m) = self.try_apply(&e).await? {
                 events.push(self.updated_event(&m).await?);
+                applied.push(e.edit_ts);
                 let deleted = self.settle_held_delete_of(&m, now_ms).await?;
                 if !deleted.is_empty() {
                     events.extend(deleted);
@@ -491,6 +519,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 }
                 newest = newest_ts(&m);
             }
+        }
+        for ts in applied {
+            events.extend(self.settle_replies(author, ts).await?);
         }
         Ok(events)
     }
