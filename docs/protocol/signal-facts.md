@@ -2221,6 +2221,350 @@ Not strings: the "+N" chip (a literal `+` and a number, `Message.dom.tsx` L589) 
 
 ---
 
+## 6. Sending: replies, mentions, edits, deletes, reactions, read receipts
+
+Checked 2026-12-21 against the local Desktop checkout `/home/claude/ref/Signal-Desktop`
+(`package.json` version `8.42.0-alpha.1`, commit `2ad75a9`). For this section `ts/jobs/`,
+`ts/quill/`, `ts/util/markConversationRead.preload.ts`, `ts/util/isPrivateReplySendEnabled.dom.ts`,
+`ts/util/isMessageNoteToSelf.dom.ts`, `ts/components/CompositionArea.dom.tsx`,
+`ts/components/CompositionInput.dom.tsx`, `ts/components/DeleteMessagesModal.dom.tsx`,
+`ts/components/DeleteMessagesConfirmationDialog.dom.tsx` and `ts/components/ReactionPickerPicker.dom.tsx`
+were added to it from the same commit (sparse checkout). Still **not** in it: `ts/models/`,
+`ts/services/`, the toast components (`ToastManager`) and the `Axo` dialog components. Paths are
+relative to `ts/` unless they start with `_locales/` or `protos/`. Status labels as at the top of
+this file. The receive-side rules these sends must satisfy are sections 3-5; this section pins
+what Desktop **sends** and when.
+
+### 6.1 The send pipeline (all kinds)
+
+- **CONFIRMED.** Every send in this section is applied to the local message **first** and then
+  queued as a job of `conversationJobQueue` (`jobs/conversationJobQueue.preload.ts`): an edit
+  (`util/sendEditedMessage.preload.ts` L187-194 apply, L199-221 queue), a delete
+  (`util/sendDeleteForEveryoneMessage.preload.ts` L84-101 queue, L110-117 apply), a reaction
+  (`reactions/enqueueReactionForSend.preload.ts` L246-260, `handleReaction` with source
+  `FromThisDevice`, which queues the job), read receipts (`util/markConversationRead.preload.ts`
+  L263-270).
+- **Retry, CONFIRMED.** The queue retries a failing job with exponential backoff for at most
+  `MAX_RETRY_TIME = DAY` (`conversationJobQueue.preload.ts` L349-350, L869, L892); on the final
+  attempt the job's `markFailed` runs (per kind, below).
+- **Sync transcripts, CONFIRMED.** A send that reached at least one recipient sends a
+  `SyncMessage.Sent` to our own devices (`messages/send.preload.ts` L265-268); a send with no
+  other recipient (Note to Self) sends the transcript only (`sendSyncMessageOnly`, L275-301), and
+  nothing when we have no other devices (L343). The transcript carries the same `DataMessage`
+  or, for an edit, the `EditMessage` (`textsecure/SendMessage.preload.ts` L1555-1572,
+  `editMessage` at L1640).
+- **signal-web (existing, DIFFERS in mechanism).** There is no job queue: a text or attachment
+  send goes out at once through `Sender::send_direct` / `send_group_message` (1:1 sealed sender,
+  groups sender key) and the sync transcript follows; a failure stores the message `Failed`
+  ("Not sent"), and the user retries (`retry_group_send`, `sendAttachment` with `retryOf`). No
+  automatic 24 h backoff. Read syncs have their own persisted queue (`client/read-sync`,
+  `ReadSyncQueue`). The PR keeps these mechanisms (Global Constraints: no new network path);
+  what each new kind does on failure is in its subsection.
+
+### 6.2 Replies: building the quote (`util/makeQuote.preload.ts`)
+
+- **CONFIRMED** `makeQuote` L55-101: `authorAci` = the quoted message's author's ACI
+  (`getAuthor`, `getCheckedAci`, L59-61, L86); `id` = `getMessageSentTimestamp(quoted)` (L72),
+  i.e. **the newest version's timestamp**, `editMessageTimestamp ?? sent_at`
+  (`util/getMessageSentTimestamp.std.ts` L24-30); `text` = `getQuoteBodyText` with that id
+  (L79-83), which for the newest timestamp is the **current body** (`util/getQuoteBodyText.std.ts`
+  L8-43); `bodyRanges` = the quoted message's own ranges, all of them (mentions and styles,
+  L65, L91); `groupId` only when the quoted message is in another conversation (a private reply,
+  L74-77, L31-53); `isGiftBadge`, `isViewOnce`, `isPoll`; `referencedMessageNotFound: false`.
+- **Attachment summary, CONFIRMED** `getQuoteAttachment` L103-140: the **first** attachment only
+  (`take(attachments, 1)`), with its `contentType` (`image/gif` when `isGIF`: a video with the
+  GIF flag, `util/Attachment.std.ts` L291-302), `fileName` and `thumbnail`; with no attachment the
+  first link-preview image (L142-165), else a sticker (L167-183), else none. View-once quotes say
+  `image/jpeg` (L87-89).
+- **Wire, CONFIRMED** `textsecure/SendMessage.preload.ts` L530-559: `Quote { type: GIFT_BADGE if
+  gift badge else NORMAL; id; authorAciBinary = the 16 raw UUID bytes; authorAci = null; groupId;
+  text (null if absent); attachments [{contentType, fileName, thumbnail}]; bodyRanges }`, ranges
+  through `toBodyRange` (L3085-3106: mentions as `mentionAciBinary` = 16 raw UUID bytes, styles as
+  `style`). A quote with ranges raises `requiredProtocolVersion` to `MENTIONS` (= 6,
+  `protos/SignalService.proto` L383; L553-558).
+- **Who can be replied to, CONFIRMED** `canReply` (`state/selectors/message.preload.ts`
+  L2522-2544) -> `canReplyOrReact` (L2441-2520): not when the conversation is terminated, is an
+  announcement-only group and we are not admin, needs a message request accepted, is blocked or
+  reserved; never to a message **deleted for everyone** (L2483-2485) or SMS; an **outgoing** message
+  only if it went to at least one recipient or is Note to Self (L2495-2504); any incoming one.
+- **Retry, CONFIRMED.** The quote is stored on the outgoing message and the job sends the stored
+  one (`jobs/helpers/sendNormalMessage.preload.ts` L851-939 `uploadMessageQuote`, read with
+  `getPropForTimestamp`), uploading its thumbnail first; a failed send is "Not sent" with
+  "Retry Send" (6.10).
+- **Private replies (send): CONFIRMED gated.** Desktop sends a quote with a `groupId` only behind
+  the remote flags `desktop.privateReply.send.beta/prod` (`util/isPrivateReplySendEnabled.dom.ts`
+  L6-11, used at `sendEditedMessage.preload.ts` L120).
+- **signal-web decisions (Task 1).**
+  - The reply target is a **message id from the view** of the same conversation; a missing id,
+    a message of another conversation, a tombstone (deleted for everyone), our own `Failed`
+    message, or a message we may not reply to otherwise is refused with one fixed error,
+    nothing stored or sent. **No private replies** (no `groupId` on send): DIFFERS (Desktop: behind
+    a flag).
+  - The quote is built from the stored original **with the receive code** (`receive/quote.rs`
+    `copy_from`): `target_ts` = `edited_at ?? ts` (the newest version, as `getMessageSentTimestamp`),
+    author = the original's sender ACI, text = the current body cut at `MAX_QUOTE_TEXT` (2048 bytes)
+    with the original's current ranges adjusted to the cut (`bound_text`), first attachment's content
+    type (octet-stream if invalid) and file name (cut at 256 bytes), kind `Normal`. Because a quote is
+    built exactly as a received one is copied, the stored outgoing reply equals what our phone's
+    sync transcript of the same reply would store.
+  - **No thumbnail is sent** (DIFFERS: signal-web uploads no thumbnails; received quote thumbnails
+    are never stored either). **GIF**: the stored content type is used as is (signal-web keeps no
+    attachment flags; a GIF-flagged video stays `video/mp4`): DIFFERS, cosmetic. No preview or
+    sticker summaries (not modelled).
+  - The stored reply goes through `store_message`, so its quote is settled and indexed as a
+    received one (`quotedby` for a copied quote): an original deleted for everyone later wipes the
+    reply's quote (4.5). A retry sends the quote **as stored**; a quote wiped meanwhile
+    (`QuoteKind::Removed`) is sent with its author and id only (no text, ranges or attachment),
+    so no deleted text leaves the vault (Review Focus 5).
+  - The wire quote: `id`, `authorAciBinary` (16 bytes), `text` (absent when empty), the attachment
+    summary (`contentType`, `fileName`, no thumbnail), `bodyRanges` (as Desktop), `type NORMAL`;
+    `requiredProtocolVersion` 6 when the quote or the body has ranges.
+
+### 6.3 Mentions in the composer
+
+- **Building the ranges, CONFIRMED** `quill/util.dom.ts` `getTextAndRangesFromOps` L143-250: each
+  mention blot becomes one **U+FFFC** in the text and a range `{ start, length: 1, mentionAci,
+  replacementText }` at that offset (L181-190); offsets are UTF-16 (JS string length). Then the text
+  is **trimmed** (leading whitespace kept only for leading monospace, trailing removed, L198-208) and
+  every range is shifted by what was trimmed, dropped when it starts at or after the end, and
+  clipped to the text (L211-247).
+- **The picker, CONFIRMED** `quill/mentions/completion.dom.tsx`: it opens on
+  `/(?:^|\W)@([-+\p{L}\p{M}\p{N}]*)$/u` before the caret (L37, L150-158); with nothing after `@` it
+  lists all members, else a Fuse search (L161-177) on `name`, `firstName`, `profileName`, `title`
+  split into words, threshold 0, diacritics removed (`quill/memberRepository.std.ts` L42-70,
+  L112-120); **we are left out** (`ourConversationId`, L166-176); members without an ACI are left
+  out (L21-40). Each option shows the avatar and the member's title (L315-340); the list is a
+  `listbox` (L309-313); **there is no text string in the picker**. The members are the
+  conversation's `sortedGroupMembers` (`components/CompositionInput.dom.tsx` L806-815); when they
+  change, mentions of members who left are removed from the draft (`removeStaleMentions`, L811-813).
+  That direct chats have no member list (`sortedGroupMembers` null) is INFERRED (the selector is
+  not in the checked files' callers).
+- **Wire, CONFIRMED** `SendMessage.preload.ts` L3085-3106 (`mentionAciBinary`), L663
+  (`bodyRanges` on the `DataMessage`), L578-583 (`requiredProtocolVersion` = `MENTIONS` when the
+  body has ranges); L399-416 only logs the counts of mentions and placeholders (no check that they
+  match). There is no send-side limit on the number of mentions beyond the body size.
+- **signal-web decisions (Task 1).**
+  - The renderer never sees an ACI. `group_members(conv_id)` lists the open group's **full members
+    but us** as `{handle, name}`: `name` = `names::member_name` ("Unknown member" without a name);
+    `handle` = 16 random bytes (the core's RNG) as 32 lowercase hex characters, minted per session,
+    kept in memory (handle -> conversation and ACI) and **cleared on lock**; the same member of the
+    same group keeps its handle within a session. Handles are never derived from ACIs. A direct
+    chat has no member list (refused). The map is bounded (`MAX_MEMBER_HANDLES` = 4096; when a
+    listing would exceed it, the old handles are dropped first and become stale).
+  - A send names mentions as `{start, length, member}` (UTF-16 offsets into the text as sent).
+    Each must be: `length` 1, over a **U+FFFC** of the text, inside the text, not overlapping
+    another mention, at most `MAX_RANGES` (250, Desktop's receive bound) of them, a handle of
+    **this** conversation from this session, whose member is **still a full member** of the stored
+    group state (Desktop drops stale mentions from the draft). Anything else is refused with one
+    fixed error and **nothing is sent or stored** (a forged or stale handle never names anybody).
+    Mentions in a direct chat are refused (no member list). DIFFERS from Desktop in strictness
+    only: Desktop's composer cannot produce anything else.
+  - The text is **not trimmed** by the core (the composer's job; the core sends what it is given,
+    within `MAX_BODY_BYTES`).
+
+### 6.4 Edits (send)
+
+- **Who and when, CONFIRMED** (3.1, 3.2): `canEditMessage` (`util/canEditMessage.dom.ts` L12-23):
+  our own outgoing message, not SMS, **not deleted**, not a poll, **with a body** (an attachment
+  without caption cannot be edited), and `sent_at` within **24 h** (`isMoreRecentThan(sent_at,
+  DAY)`) **or Note to Self**; `isWithinMaxEdits` (L25-32): `editHistory.length <= 10` (Note to
+  Self exempt), i.e. **10 edits** at most. Refused edits throw with toast `CannotEditMessage`
+  (`sendEditedMessage.preload.ts` L91-99).
+- **What is sent, CONFIRMED** `sendEditedMessage.preload.ts` L101-221 and
+  `jobs/helpers/sendNormalMessage.preload.ts` L300-320: a new `DataMessage` with `timestamp` =
+  **now** (the edit's own timestamp, L101), the new `body` and `bodyRanges`, the **original's
+  attachments** (L163, L171-176), the quote **kept if unchanged** or re-made (L113-139), wrapped in
+  `EditMessage { targetSentTimestamp, dataMessage }` (`SendMessage.preload.ts` L861-874) where
+  `targetSentTimestamp` is the version **before** this edit (`targetOfThisEditTimestamp`,
+  `util/editHelpers.std.ts` L518-553; section 3.4). The sync transcript carries the
+  `EditMessage` (6.1).
+- **Local apply, CONFIRMED:** before the job, `handleEditMessage` applies it as a received edit
+  (L187-194), so history, body and ranges change at once; the send state is reset to pending
+  (L196-197).
+- **Failure, CONFIRMED:** after the queue's retries the message is marked failed
+  (`sendNormalMessage.preload.ts` L484-488, L1169-1170): "Not sent" on the bubble, retried with
+  "Retry Send".
+- **signal-web (Task 2 codes from this):** the core refuses (not only the UI) a target that is
+  not ours, deleted, without body, older than 24 h by `ts` (Note to Self exempt), or with 10
+  revisions already (`MAX_REVISIONS` = 10 earlier versions = 10 edits; Note to Self exempt from
+  the window but **not** from the vault bound, DIFFERS); nothing is sent. The edit is applied
+  locally through the receive edit code, then sent (1:1 / group), then the transcript. A failed
+  edit leaves the local edit applied and the message `Failed` ("Not sent") as other sends do.
+
+### 6.5 Delete for everyone (send)
+
+- **Who and when, CONFIRMED** `canSendDeleteForEveryone` (`util/canDeleteForEveryone.dom.ts`
+  L141-176, `checkCommon` L50-74, `canUseNormalDelete` L76-95): **our own message** (deleter ==
+  author), age `abs(now - (serverTimestamp ?? sent_at)) <= 24 h` (no grace on send;
+  `getNormalDeleteMaxAgeMs` default `DAY`, `util/getDeleteMaxAgeMs.std.ts` L8-22), not already
+  deleted, not SMS, an incoming/outgoing/story type, and **not in Note to Self** (`isMe` ->
+  "note to self conversation", L58-60), reserved or terminated conversations. Admin deletes of
+  others' messages are out of scope.
+- **What is sent, CONFIRMED** `DataMessage.delete { targetSentTimestamp }`
+  (`SendMessage.preload.ts` L561-576), `targetSentTimestamp` = the timestamp the UI passed
+  (`sendDeleteForEveryoneMessage.preload.ts` L37, L112: the message's `sent_at`).
+- **Local wipe at once, CONFIRMED:** after the job is queued, `applyDeleteForEveryone` wipes the
+  message locally (L110-117) with `deleteServerTimestamp: Date.now()`, not on server ack.
+- **Failure, CONFIRMED** `jobs/helpers/sendDeleteForEveryone.preload.ts` L330-341: the message
+  (already a tombstone) gets `deletedForEveryoneFailed: true`; the menu then offers "Retry Delete
+  for Everyone" (`canRetrySendDeleteForEveryone`, `canDeleteForEveryone.dom.ts` L189-230;
+  `components/conversation/MessageContextMenu.dom.tsx` L195), and the toast
+  `DeleteForEveryoneFailed` exists (`types/Toast.std.ts` L39); that it shows
+  `icu:deleteForEveryoneFailed` is INFERRED (ToastManager not in the checkout). In Note to Self
+  the job sends only a sync (`sendDeleteForEveryone.preload.ts` L149-160), unreachable from the UI
+  since `checkCommon` refuses Note to Self.
+- **signal-web (Task 3 codes from this):** refused in the core: not ours, older than 24 h by `ts`
+  (signal-web has no server timestamp for our own messages: `ts`), already deleted, Note to Self;
+  nothing sent. The wipe is the receive delete code (`wipe_to_tombstone`), committed **before** the
+  send, so a lock or an offline send leaves the wipe done. Desktop retries in its persisted queue;
+  signal-web has no message queue (6.1), so a failed delete is reported and retried by the user
+  (the tombstone stays): DIFFERS in mechanism, owner to confirm in Task 3's review.
+
+### 6.6 Reactions (send)
+
+- **Picker emoji, CONFIRMED** `reactions/preferredReactionEmoji.std.ts` L270-277: the six
+  defaults, in order **❤️ (U+2764 U+FE0F), 👍, 👎, 😂, 😮, 😢**, in the default skin tone (L279-287);
+  a stored preferred list replaces them slot by slot (L289-305). signal-web stores no preferred
+  list: the six defaults always (DIFFERS: no customising). The picker's "More" opens the full emoji
+  picker (`ReactionPicker.dom.tsx` L128-140); signal-web: the six only unless Task 4 builds more.
+- **Toggle and removal, CONFIRMED** `components/conversation/TimelineMessage.dom.tsx` L461-470:
+  picking the emoji that is already ours sends `remove: true`; the selected emoji carries the
+  title "Remove reaction" (`ReactionPicker.dom.tsx` L116-126). A removal sends the **removed
+  emoji** with `remove: true` (`jobs/helpers/sendReaction.preload.ts` L153-171: `emoji: emoji ||
+  emojiToRemove`, `remove: !emoji`).
+- **What is sent, CONFIRMED** `sendReaction.preload.ts` L153-218: `DataMessage.reaction { emoji,
+  remove, targetAuthorAci (the incoming message's sender, our ACI for our own), targetSentTimestamp
+  }` with the message's own `timestamp` = the reaction's timestamp (`Date.now()` at enqueue,
+  `enqueueReactionForSend.preload.ts` L179, L246-258), the conversation's timer, `groupV2` for a
+  group, our profile key. `targetSentTimestamp` is `getMessageSentTimestamp` of the target: **the
+  newest version** (`enqueueReactionForSend.preload.ts` L171-177). 1:1 to the peer or group fan-out, then the sync transcript; Note to
+  Self or no other recipient: sync only (L197-226).
+- **Who can react, CONFIRMED** `canReact` (`state/selectors/message.preload.ts` L2579-2593) =
+  `canReplyOrReact` (6.2: not deleted, outgoing only when sent to someone or Note to Self, ...).
+  Checked again by the job (L89-94).
+- **Local apply first, CONFIRMED:** `handleReaction` with `FromThisDevice` adds it as pending
+  (`reactions/util.std.ts` L34-45 `addOutgoingReaction`); when fully sent the previous reaction is
+  replaced (L127-175 `markOutgoingReactionSent`).
+- **Failure, CONFIRMED** `markOutgoingReactionFailed` (`reactions/util.std.ts` L115-124): a
+  reaction that reached nobody, or any removal, is **dropped from the list** (the reaction shown
+  goes back to the last sent state); one that reached some recipients stays without its pending
+  marks. Toast text `icu:Reactions--error` (section 5.12; that it is shown here is INFERRED).
+- **signal-web (Task 3 codes from this):** the core refuses a reaction to a deleted message, to our
+  own `Failed` message, with an emoji not in Desktop's table (`emoji::is_emoji`), or a removal
+  when we have none; applies it locally with the receive reaction code (our ACI as reactor, the
+  send timestamp as `sent_ts`), sends, then the transcript. On failure the local state goes back
+  to what it was before (Desktop's revert), and the UI shows `icu:Reactions--error`.
+
+### 6.7 Read receipts (send)
+
+- **The setting, CONFIRMED.** Read (and viewed) receipts need `read-receipt-setting`
+  (`util/sendReceipts.preload.ts` L32-57); delivery receipts do not. It comes from the provisioning
+  message (`textsecure/ProvisioningCipher.node.ts` L105, `readReceipts ?? false`;
+  `AccountManager.preload.ts` L1380), the configuration sync (`background.preload.ts` L2470-2482) and
+  storage service. signal-web: `account.read_receipts` from the provisioning message
+  (`provision.rs`: `msg.read_receipts.unwrap_or(false)`); the configuration sync is requested after
+  linking but **not applied**, and the archive's `AccountData.readReceipts` is not read: the setting
+  is the one at link time (DIFFERS; flagged for Task 5, owner to decide whether to apply the
+  configuration sync).
+- **Which messages, CONFIRMED** `util/markConversationRead.preload.ts`: the messages marked read now
+  (`getUnreadByConversationAndMarkRead`: unseen, not stories, `received_at` up to the read message,
+  `sql/Server.node.ts` L3810-3821; `type IS NOT 'outgoing'` in its expiry part, L3777) **plus**
+  unread edits (`getUnreadEditedMessagesAndMarkRead`, L9795-9866: an edit's own `sentAt`), mapped to
+  `{senderAci, timestamp: sent_at}` (L161-214); kept only with a sender, whose **original read
+  status was Unread** (so never twice, and never our own), and **without errors** (L235-240).
+  Sent only when `sendReadReceipts` (L251) and the conversation is **accepted** (message request,
+  L263-270). An edited message gets a receipt for the **edit's timestamp** (the edit is unread
+  again, 3.6).
+- **When, CONFIRMED** `state/ducks/conversations.preload.ts` L1518-1545 `markMessageRead`: only
+  while the window is active (`activeWindowService.isActive()`, L1528-1530) and not in a full-screen
+  call; called with `sendReadReceipts: true`. The receipt job is queued at once (no delay).
+- **Batching and who, CONFIRMED** `util/sendReceipts.preload.ts` L61-164: grouped by conversation
+  and **sender**, chunks of **100** timestamps (`CHUNK_SIZE`, L21, L135), one
+  `ReceiptMessage { type: READ, timestamp: [...] }` per chunk (`SendMessage.preload.ts`
+  L2656-2730), always **1:1 to the sender** (`sendIndividualProto` to `senderAci`), for group
+  messages too (`isDirectConversation` only adds a PNI signature, L2712-2720); `urgent: false`,
+  content hint resendable. Senders that are reserved, or to whom we may not send
+  (`shouldSendToDirectConversation`), are skipped (L109-119).
+- **Read syncs, CONFIRMED:** separate from receipts (`readSyncJobQueue`, L251-261, only with other
+  devices); signal-web keeps its existing read sync unchanged.
+- **signal-web (Task 5 codes from this):** receipts only when `account.read_receipts`; only for
+  incoming messages that `mark_conversation_read` / `mark_read` turned from unread to read on this
+  device (never ours, at most once each: the unread->read transition is the guard), with a sender
+  ACI; per sender, at most 100 timestamps per `ReceiptMessage`, 1:1 sealed to the sender (group
+  messages too); queued with the read and retried like the read syncs; edits' timestamps only if
+  signal-web tracks an edit as unread (it does not today: INFERRED gap, Task 5 decides).
+
+### 6.8 Note to Self
+
+- Replies and reactions: allowed (`canReplyOrReact`, L2495-2499), sync only (6.1).
+- Edits: allowed with no 24 h window and no count limit in Desktop (6.4); signal-web keeps the
+  `MAX_REVISIONS` vault bound.
+- Delete for everyone: **refused** (6.5). Desktop offers "Delete for me" with a delete sync there
+  (`DeleteMessagesModal.dom.tsx` L158-176, `icu:DeleteMessagesModal--noteToSelf--deleteSync`); not
+  in this PR.
+
+### 6.9 English strings (`_locales/en/messages.json`, Desktop 8.42.0-alpha.1)
+
+Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
+
+| Key | Line | English | Used for |
+|---|---|---|---|
+| `icu:messageContextMenuButton` | 414-417 | `More actions` | accessible name of the message's action-menu button (`TimelineMessage.dom.tsx` L552) |
+| `icu:MessageContextMenu__reply` | 1625-1628 | `Reply` | menu item (`MessageContextMenu.dom.tsx` L92) |
+| `icu:MessageContextMenu__react` | 1629-1632 | `React` | menu item (L110) |
+| `icu:edit` | 1463-1466 | `Edit` | menu item (L152) |
+| `icu:copy` | 1601-1604 | `Copy text` | menu item (L162), if built |
+| `icu:MessageContextMenu__deleteMessage` | 1637-1640 | `Delete` | menu item (L182) |
+| `icu:retrySend` | 1613-1616 | `Retry Send` | menu item on a failed reply or edit (L187) |
+| `icu:retryDeleteForEveryone` | 1617-1620 | `Retry Delete for Everyone` | menu item on a failed delete (L195) |
+| `icu:reactToMessage` | 1337-1340 | `React to Message` | accessible name of the hover react button (`TimelineMessage.dom.tsx` L450, L587) |
+| `icu:replyToMessage` | 1341-1344 | `Reply to Message` | accessible name of the hover reply button (L639) |
+| `icu:close` | 6409-6411 | `Close` | the reply bar's close button (`Quote.dom.tsx` L452-460, compose mode) |
+| `icu:CompositionInput__editing-message` | 6773-6776 | `Edit message` | the edit bar's header (`CompositionInput.dom.tsx` L1061-1065) |
+| `icu:CompositionArea__edit-action--discard` | 6737-6740 | `Discard message` | edit bar: cancel the edit (`CompositionArea.dom.tsx` L877-882) |
+| `icu:CompositionArea__edit-action--send` | 6741-6744 | `Send edited message` | edit bar: send (L883-889) |
+| `icu:ToastManager__CannotEditMessage_24` | 3451-3454 | `Edits can only be applied within 24 hours from the time you sent this message.` | refused edit (toast `CannotEditMessage`; mapping INFERRED, ToastManager not in the checkout) |
+| `icu:DeleteMessagesModal--title-2` | 7513-7516 | `Delete selected {count, plural, one {message} other {# messages}}?` | delete confirmation title; one message: `Delete selected message?` (`DeleteMessagesModal.dom.tsx` L152-156; opened from the menu with one id, `TimelineMessage.dom.tsx` L362-366) |
+| `icu:DeleteMessagesModal--description` | 7517-7520 | `Who would you like to delete {count, plural, one {this message} other {these messages}} for?` | its text; one message: `Who would you like to delete this message for?` (L163-165) |
+| `icu:DeleteMessagesModal--deleteForMe` | 7525-7528 | `Delete for me` | its button (L170-177), only if "delete for me" is built |
+| `icu:DeleteMessagesModal--deleteForEveryone` | 7529-7532 | `Delete for everyone` | its button (L178-185), only when allowed (not Note to Self) |
+| `icu:cancel` | 1448-1450 | `Cancel` | its cancel button (`AxoAlertDialog.Cancel`, L169: the component is not in the checkout, that it reads `icu:cancel` is INFERRED; the admin variant uses it explicitly, L240) |
+| `icu:deleteForEveryoneFailed` | 7846-7849 | `Failed to delete message for everyone. Please retry later.` | failed delete (toast `DeleteForEveryoneFailed`, mapping INFERRED) |
+| `icu:Reactions--remove` | 4745-4748 | `Remove reaction` | title of our current emoji in the picker |
+| `icu:Reactions--more` | 4753-4756 | `More` | the picker's "more" button, if built |
+| `icu:Reactions--error` | 4749-4752 | `Failed to send reaction. Please try again.` | failed reaction |
+
+The reply bar has no header text: it is the quote box in compose mode (author, text, close),
+using section 4.9's strings (`You`, `Photo`, ...). **The mention picker has no strings** (6.3):
+member names only ("Unknown member" is signal-web's `names::UNKNOWN_MEMBER`). Read receipts have no
+UI string.
+
+### 6.10 Summary for the implementer
+
+| Rule | Value | Status |
+|---|---|---|
+| Local apply | before the send, through the receive code | CONFIRMED |
+| Quote id | newest version (`edited_at ?? ts`) | CONFIRMED |
+| Quote text / ranges | current body / its ranges (signal-web: bounded as on receive) | CONFIRMED / bounds DIFFERS |
+| Quote attachment | first only, type and name; no thumbnail in signal-web | CONFIRMED / DIFFERS |
+| Reply target | same conversation, stored, not deleted, not our `Failed`; else fixed error, nothing sent | CONFIRMED (`canReply`) / signal-web rule |
+| Private replies | Desktop: behind a flag; signal-web: none | DIFFERS |
+| Retry of a reply | stored quote; a wiped (`Removed`) quote goes without text | CONFIRMED / owner's rule |
+| Mention placeholder | U+FFFC, length 1, UTF-16 offsets | CONFIRMED |
+| Mention wire | `mentionAciBinary`, protocol version 6 | CONFIRMED |
+| Member list | full members but us, `{handle, name}`, random per-session handles, cleared on lock | CONFIRMED (picker omits us) / signal-web rule |
+| Mention check | handle of this conversation and session, still a member, over U+FFFC, in text, no overlap, <= 250; else fixed error, nothing sent | signal-web rule (stricter) |
+| Edit | ours, not deleted, has body, 24 h (Note to Self exempt), 10 edits; `EditMessage` targets the previous version; original's attachments | CONFIRMED |
+| Delete | ours, 24 h, not Note to Self, not deleted; wiped locally before the send | CONFIRMED |
+| Reaction emoji | ❤️ 👍 👎 😂 😮 😢 | CONFIRMED (no customising: DIFFERS) |
+| Reaction removal | same emoji, `remove: true`; failure reverts | CONFIRMED |
+| Reaction target ts | newest version | CONFIRMED |
+| Read receipts | setting on; unread -> read now, incoming, no errors, accepted; per sender, 100 per message, 1:1 also for groups; at once while the window is active | CONFIRMED |
+| Setting source | Desktop: provisioning, configuration sync, storage; signal-web: provisioning only | DIFFERS (Task 5) |
+| Failure | Desktop: 24 h queue backoff, then "Not sent" / failed delete / reverted reaction; signal-web: no queue, failure reported at once | CONFIRMED / DIFFERS (mechanism) |
+
+---
+
 ## Design deltas
 
 Each entry lists the fact, what the design or plan assumed, and the impact.
