@@ -4760,6 +4760,35 @@ fn duplicate_edit_timestamp_is_ignored() {
     });
 }
 
+/// An edit timestamp the message remembers only in `index_ts` (an imported
+/// edit that was not kept as a revision) is a known one: the edit is a
+/// duplicate and dropped, the record stays valid.
+#[test]
+fn edit_naming_an_indexed_timestamp_is_a_duplicate() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "orig", T0).await;
+        let e = T0 + 1_000;
+        let mut m = stored(&us, &a.aci(), &a.aci(), T0).await;
+        m.index_ts = vec![e];
+        put_message(&us.store, &m).await.unwrap();
+        put_edit_index(&us.store, &m).await.unwrap();
+        rx.commit().await.unwrap();
+
+        let em = edit_message(T0, "again", e);
+        let ev = rx
+            .handle(&send(&a, &us, &edit_content(em), e).await, e)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty(), "{ev:?}");
+        let after = stored(&us, &a.aci(), &a.aci(), T0).await;
+        assert_eq!(after, m, "unchanged");
+    });
+}
+
 #[test]
 fn edit_keeps_attachments_as_desktop() {
     block_on(async {

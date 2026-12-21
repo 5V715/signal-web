@@ -139,14 +139,19 @@ pub(crate) async fn put_edit_index<B: KvBackend + Clone>(
     Ok(())
 }
 
-/// Delete every `editidx` entry of `m` ([`edit_index_keys`]; buffered,
-/// with the message's removal).
+/// Delete the `editidx` entries of `m`'s edits ([`edit_index_keys`];
+/// buffered, with the message's removal), only those that name `m`: an
+/// entry another message of the author owns (the history import writes
+/// put-if-absent, so two messages may name one timestamp) stays. One read
+/// per key (the history import prefetches them).
 pub(crate) async fn drop_edit_index<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
 ) -> Result<(), CoreError> {
     for key in edit_index_keys(m) {
-        store.delete(NS_EDITIDX, &key).await?;
+        if store.get::<String>(NS_EDITIDX, &key).await?.as_deref() == Some(m.id.as_str()) {
+            store.delete(NS_EDITIDX, &key).await?;
+        }
     }
     Ok(())
 }
@@ -383,7 +388,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         let known = e.edit_ts == msg.ts
             || msg.edited_at == Some(e.edit_ts)
-            || msg.revisions.iter().any(|r| r.ts == e.edit_ts);
+            || msg.revisions.iter().any(|r| r.ts == e.edit_ts)
+            || msg.index_ts.contains(&e.edit_ts);
         if known
             || msg.revisions.len() >= MAX_REVISIONS
             || msg.body.len() > MAX_BODY_BYTES

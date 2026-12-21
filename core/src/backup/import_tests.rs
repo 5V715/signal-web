@@ -2133,6 +2133,64 @@ fn every_index_entry_goes_with_its_imported_message() {
     assert_eq!(ns_keys(&vault, "editidx"), Vec::<String>::new());
 }
 
+/// Two messages of one author share an edit timestamp (put-if-absent: the
+/// first written owns the `editidx` entry). Removing the other one must not
+/// delete the entry the first owns.
+#[test]
+fn removing_a_message_keeps_a_shared_edit_index_entry_of_another() {
+    let (a, b, shared) = (NOW - 5000, NOW - 4000, NOW - 1000);
+    let (id_a, id_b) = (format!("{}.{a}", sid(BOB)), format!("{}.{b}", sid(BOB)));
+    let mut f = header();
+    f.push(edited(a, shared, incoming(NOW - 900, true), R_BOB));
+    f.push(edited(b, shared, incoming(NOW - 800, true), R_BOB));
+    let setup = || {
+        let vault = TestVault::new(Staged::default());
+        run(&vault, &f);
+        assert_eq!(editidx(&vault, &sid(BOB), shared), Some(id_a.clone()));
+        assert_eq!(editidx(&vault, &sid(BOB), b + 1), Some(id_b.clone()));
+        vault
+    };
+
+    // An archive tombstone wipes B.
+    let vault = setup();
+    let mut g = header();
+    g.push(item_frame(remote_deleted(b, incoming(b + 1, true), R_BOB)));
+    run(&vault, &g);
+    assert!(msg(&vault, &sid(BOB), &id_b).unwrap().deleted);
+    assert_eq!(editidx(&vault, &sid(BOB), b + 1), None, "B's own entry goes");
+    assert_eq!(
+        editidx(&vault, &sid(BOB), shared),
+        Some(id_a.clone()),
+        "A's entry stays"
+    );
+
+    // The expiry sweep removes B.
+    let vault = setup();
+    let mb = msg(&vault, &sid(BOB), &id_b).unwrap();
+    block_on(async {
+        let mut out = crate::expiry::Swept::default();
+        crate::expiry::remove(&vault.store, &mb, 1, &mut out)
+            .await
+            .unwrap();
+        vault.store.flush().await.unwrap();
+    });
+    assert_eq!(editidx(&vault, &sid(BOB), b + 1), None);
+    assert_eq!(editidx(&vault, &sid(BOB), shared), Some(id_a.clone()));
+
+    // Removing A, the owner, takes the entry.
+    let vault = setup();
+    let ma = msg(&vault, &sid(BOB), &id_a).unwrap();
+    block_on(async {
+        let mut out = crate::expiry::Swept::default();
+        crate::expiry::remove(&vault.store, &ma, 1, &mut out)
+            .await
+            .unwrap();
+        vault.store.flush().await.unwrap();
+    });
+    assert_eq!(editidx(&vault, &sid(BOB), shared), None);
+    assert_eq!(editidx(&vault, &sid(BOB), b + 1), Some(id_b));
+}
+
 /// Note to Self: our own data, deleted on our own devices. The live delete
 /// refuses it (as Desktop); the archive's tombstone wipes the stored copy.
 #[test]

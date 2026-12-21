@@ -996,7 +996,22 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         }
         let keys: Vec<(&str, &str)> = keys.into_iter().collect();
         self.store().prefetch(&keys).await?;
+        self.prefetch_stored_edit_keys(staged).await?;
         self.prefetch_tombstone_chains(staged).await
+    }
+
+    /// The `editidx` entries of the stored copies of the staged messages (a
+    /// refresh drops the keys the new version lacks, and only those that
+    /// name the copy: one read per key).
+    async fn prefetch_stored_edit_keys(&self, staged: &[Message]) -> Result<(), CoreError> {
+        let mut edit_keys: Vec<String> = vec![];
+        for m in staged {
+            if let Some(s) = get_message(self.store(), &m.conv_id, &m.id).await? {
+                edit_keys.extend(edit_index_keys(&s));
+            }
+        }
+        let keys: Vec<(&str, &str)> = edit_keys.iter().map(|k| (NS_EDITIDX, k.as_str())).collect();
+        self.store().prefetch(&keys).await
     }
 
     /// For the archive's tombstones: what the later wipe reads, so it is
@@ -1046,8 +1061,11 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         self.store().prefetch(&keys).await?;
         // Level 3: what wiping each record reads.
         let mut kept: Vec<String> = vec![];
+        let mut edit_keys: Vec<String> = vec![];
         for (conv, id) in &targets {
             if let Some(m) = get_message(self.store(), conv, id).await? {
+                // The wipe reads each `editidx` key to delete its own only.
+                edit_keys.extend(edit_index_keys(&m));
                 kept.extend(
                     (0u32..)
                         .take(m.attachments.len().min(MAX_ATTACHMENTS_PER_MESSAGE))
@@ -1058,6 +1076,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         let keys: Vec<(&str, &str)> = kept
             .iter()
             .map(|k| (crate::kept::NS_KEPT_INDEX, k.as_str()))
+            .chain(edit_keys.iter().map(|k| (NS_EDITIDX, k.as_str())))
             .collect();
         self.store().prefetch(&keys).await
     }
@@ -1162,7 +1181,12 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                     // entries the new set lacks go.
                     let (old, new) = (edit_index_keys(&newer.0), edit_index_keys(&newer.1));
                     for k in old.iter().filter(|k| !new.contains(k)) {
-                        self.store().delete(NS_EDITIDX, k).await?;
+                        // Only the stored copy's own: another message may
+                        // own an entry of the same timestamp.
+                        let owner = self.store().get::<String>(NS_EDITIDX, k).await?;
+                        if owner.as_deref() == Some(newer.0.id.as_str()) {
+                            self.store().delete(NS_EDITIDX, k).await?;
+                        }
                     }
                     put_edit_index(self.store(), &newer.1).await?;
                     put_message(self.store(), &newer.1).await?;
