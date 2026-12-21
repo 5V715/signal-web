@@ -2665,6 +2665,19 @@ what Desktop **sends** and when.
   (`shouldSendToDirectConversation`). No block list (DIFFERS). No error state on incoming messages
   (Desktop's `hasErrors` filter has nothing to filter). The renderer marks read while the page is visible
   (`visibilityState`), Desktop while the window is focused (DIFFERS, UI).
+- **signal-web (Task 3 fix round 1):** a receipt whose sender the server does not know (`recipient not
+  found`, `recipient has no devices`, HTTP 404) gives up at once (Desktop marks them unregistered and ends
+  the job, `util/handleMessageSend.dom.ts` L131-160; `shouldSendToConversation.dom.ts` L88-96). A receipt
+  never blocks the entries behind it in its conversation (DIFFERS, ruling: Desktop's queue is strictly
+  ordered): one not due or failing is passed over and rescheduled; deletes, edits and reactions keep their
+  strict order among themselves. Receipts over the 128-entry cap are counted
+  (`Client::receipts_dropped_full`). "We sent here" is a per-conversation flag (`sentin`, set with every
+  message of ours, never lowered, as Desktop's `sentMessageCount`); a chat stored before it is listed once.
+  A group sender's 1:1 chat that exists but has no message left counts as not empty (stricter). A read
+  sync that comes before its message is held in memory (128, 48 h, cleared on lock and wipe) and applied
+  when the message is stored: it arrives read, not counted unread, and gets no receipt
+  (`messageModifiers/ReadSyncs.preload.ts` L50, L168). `mark_read` of one message queues its read sync too
+  (Desktop always sends both).
 
 ### 6.8 Note to Self
 
@@ -2734,6 +2747,8 @@ UI string.
 | Reaction removal | same emoji, `remove: true`; failure reverts | CONFIRMED |
 | Reaction target ts | newest version | CONFIRMED |
 | Read receipts | setting on; unread -> read now, incoming, no errors, accepted; per sender, 100 per message, 1:1 also for groups; at once while the window is active | CONFIRMED |
+| Receipt failures | unknown sender (404, no devices): given up at once; a failing receipt never holds back later actions of its conversation | CONFIRMED (give-up) / DIFFERS (order, ruling) |
+| Early read sync | held (128, 48 h, memory), message stored read, no receipt | CONFIRMED |
 | Setting source | Desktop: provisioning, configuration sync, storage; signal-web: provisioning, then each configuration sync (`client/read-receipts`, absent = off); no storage service | CONFIRMED / DIFFERS (storage service) |
 | Failure | Desktop: 24 h queue backoff, then "Not sent" / failed delete / reverted reaction; signal-web: replies and texts "Not sent" at once (user retry, as today); deletes, edits, reactions and receipts in a vault-backed retry queue (bounded, up to 24 h, each connection; Tasks 2-3), then the same failed states | CONFIRMED / ruling |
 | Retry queue | `client/action-queue`, 512 entries, references only, Desktop's backoff, every (re)connect, in order per conversation, same timestamp on retry, 24 h local clock | signal-web rule (Task 2) |

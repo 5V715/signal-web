@@ -506,3 +506,244 @@ fn read_sync_unchanged() {
     assert!(c.queue().entries.is_empty());
     c.pool.run_until(c.client.lock());
 }
+
+// ------------------------------------------------------------ fix round 1
+
+/// I1 (a): a receipt to a sender the server does not know gives up at
+/// once (Desktop marks them unregistered and ends the job,
+/// `handleMessageSend.dom.ts` L131-160).
+#[test]
+fn a_receipt_to_an_unregistered_sender_gives_up_at_once() {
+    let mut c = offline();
+    let me = c.me();
+    let gone = random_aci().service_id_string();
+    c.e.world.unregistered.borrow_mut().insert(gone.clone());
+    let gid = put_group_with(
+        &mut c.pool,
+        &c.client,
+        [7; 32],
+        aci(&me),
+        &[aci(&c.bob.clone()), aci(&gone)],
+        &[None, None],
+    );
+    c.unread(
+        ConversationKind::Group,
+        &[
+            msg(&gid, &me, T0 - 3000, "mine", true),
+            msg(&gid, &gone, T0 - 2000, "bye", false),
+        ],
+    );
+    c.read(&gid);
+    assert_eq!(c.receipts().len(), 1);
+    c.connect();
+    assert!(c.queue().entries.is_empty(), "given up, not retried");
+    assert!(c.puts_to(&gone).is_empty());
+    c.pool.run_until(c.client.lock());
+}
+
+/// I1 (a)+(b): a receipt answered 404 gives up, and our delete queued
+/// after it in the same conversation still goes out at once. (The client
+/// test server has no group endpoints, so the per-conversation order is
+/// shown in a direct chat; the rule is the same for groups.)
+#[test]
+fn a_404_receipt_does_not_hold_back_a_later_delete() {
+    let mut c = offline();
+    let me = c.me();
+    let bob = c.bob.clone();
+    let mine = msg(&bob, &me, T0 - 3000, "mine", true);
+    c.unread(
+        ConversationKind::Direct,
+        &[mine.clone(), msg(&bob, &bob, T0 - 2000, "a", false)],
+    );
+    c.read(&bob);
+    let r = c.pool.run_until(c.client.send_delete(&mine.id));
+    assert!(r.is_ok(), "{r:?}");
+    let q = c.queue();
+    assert_eq!(q.entries.len(), 2);
+    assert!(q.entries[0].is_receipt(), "the receipt is first");
+    c.e.world.fail_not_urgent.set(Some(404));
+    c.connect();
+    assert!(c.queue().entries.is_empty());
+    let puts = c.puts_to(&bob);
+    let urgent: Vec<bool> = puts
+        .iter()
+        .map(|p| serde_json::from_slice::<Value>(&p.1).unwrap()["urgent"] == json!(true))
+        .collect();
+    assert_eq!(
+        urgent,
+        [false, true],
+        "the receipt (refused), then the delete"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+/// I1 (b): a receipt that fails for now is retried later on its own; the
+/// delete behind it does not wait for it.
+#[test]
+fn a_failing_receipt_does_not_delay_a_later_delete() {
+    let mut c = offline();
+    let me = c.me();
+    let bob = c.bob.clone();
+    let mine = msg(&bob, &me, T0 - 3000, "mine", true);
+    c.unread(
+        ConversationKind::Direct,
+        &[mine.clone(), msg(&bob, &bob, T0 - 2000, "a", false)],
+    );
+    c.read(&bob);
+    c.pool.run_until(c.client.send_delete(&mine.id)).unwrap();
+    c.e.world.fail_not_urgent.set(Some(500));
+    c.connect();
+    let q = c.queue();
+    assert_eq!(q.entries.len(), 1, "only the receipt waits");
+    assert!(q.entries[0].is_receipt());
+    // (Tried offline when the delete was queued, then once connected.)
+    assert_eq!(q.entries[0].attempts, 2);
+    assert_eq!(c.puts_to(&bob).len(), 2, "receipt tried, delete sent");
+    // It goes on its own later.
+    c.e.world.fail_not_urgent.set(None);
+    c.e.clock.advance(60_000);
+    c.pool.run_until_stalled();
+    assert!(c.queue().entries.is_empty());
+    assert_eq!(c.puts_to(&bob).len(), 3);
+    c.pool.run_until(c.client.lock());
+}
+
+/// M1: a write that fails once read marks are staged ends the session: no
+/// commit, locked, nothing sent; after unlocking the message is still
+/// unread and gets exactly one receipt.
+#[test]
+fn a_half_written_read_ends_the_session() {
+    let mut c = offline();
+    let me = c.me();
+    let bob = c.bob.clone();
+    let a = msg(&bob, &bob, T0 - 2000, "a", false);
+    c.unread(
+        ConversationKind::Direct,
+        &[msg(&bob, &me, T0 - 3000, "mine", true), a.clone()],
+    );
+    *c.e.backend.fail_put.borrow_mut() =
+        Some(kept_key(&c.client, crate::client::NS, "action-queue"));
+    let flushes = c.e.backend.flushes.get();
+    // The committed state (the test backend writes through; the vault keeps
+    // staged writes until a commit and drops them when the session ends).
+    let committed = c.e.backend.inner.raw_entries();
+    let r = c.pool.run_until(c.client.mark_conversation_read(&bob));
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(c.e.backend.flushes.get(), flushes, "nothing committed");
+    assert!(c.client.session().is_err(), "locked");
+    assert!(c.puts_to(&bob).is_empty());
+    // What the vault keeps of an uncommitted session: its last commit.
+    c.pool.run_until(async {
+        c.e.backend.inner.clear().await.unwrap();
+        for (k, v) in committed {
+            c.e.backend.inner.put(&k, &v).await.unwrap();
+        }
+    });
+    c.relock_and_connect();
+    assert_eq!(c.stored(&a).status, MessageStatus::Received, "still unread");
+    c.connect();
+    c.read(&bob);
+    assert_eq!(c.puts_to(&bob).len(), 1, "one receipt");
+    assert_eq!(c.stored(&a).status, MessageStatus::Read);
+    c.pool.run_until(c.client.lock());
+}
+
+/// M2: receipts over the cap are counted, and the cap stops queuing.
+#[test]
+fn receipts_over_the_cap_are_counted() {
+    use crate::send::queue::MAX_RECEIPT_ENTRIES;
+    let mut c = offline();
+    let me = c.me();
+    let senders: Vec<String> = (0..=MAX_RECEIPT_ENTRIES)
+        .map(|_| random_aci().service_id_string())
+        .collect();
+    let acis: Vec<Aci> = senders.iter().map(|s| aci(s)).collect();
+    let names: Vec<Option<&str>> = senders.iter().map(|_| None).collect();
+    let gid = put_group_with(&mut c.pool, &c.client, [8; 32], aci(&me), &acis, &names);
+    let mut msgs = vec![msg(&gid, &me, T0 - 10_000, "mine", true)];
+    for (i, s) in senders.iter().enumerate() {
+        msgs.push(msg(&gid, s, T0 - 5000 + i as u64, "x", false));
+    }
+    c.unread(ConversationKind::Group, &msgs);
+    assert_eq!(c.client.receipts_dropped_full(), 0);
+    c.read(&gid);
+    assert_eq!(c.receipts().len(), MAX_RECEIPT_ENTRIES);
+    assert_eq!(c.client.receipts_dropped_full(), 1);
+    c.pool.run_until(c.client.lock());
+}
+
+/// M3: whether we wrote in a chat is known without listing it once any
+/// message of ours was stored there.
+#[test]
+fn reading_one_message_does_not_list_the_chat() {
+    let mut c = offline();
+    let me = c.me();
+    let bob = c.bob.clone();
+    let a = msg(&bob, &bob, T0 - 2000, "a", false);
+    c.unread(
+        ConversationKind::Direct,
+        &[msg(&bob, &me, T0 - 3000, "mine", true), a.clone()],
+    );
+    let scans = c.e.backend.scans.borrow().len();
+    c.pool.run_until(c.client.mark_read(&a.id)).unwrap();
+    assert_eq!(c.e.backend.scans.borrow().len(), scans, "no listing");
+    assert_eq!(c.receipts().len(), 1);
+    c.pool.run_until(c.client.lock());
+}
+
+/// M5: reading one message also queues its read sync (Desktop always
+/// sends both).
+#[test]
+fn reading_one_message_queues_its_read_sync() {
+    let mut c = offline();
+    let me = c.me();
+    let bob = c.bob.clone();
+    let a = msg(&bob, &bob, T0 - 2000, "a", false);
+    c.unread(
+        ConversationKind::Direct,
+        &[msg(&bob, &me, T0 - 3000, "mine", true), a.clone()],
+    );
+    c.pool.run_until(c.client.mark_read(&a.id)).unwrap();
+    let syncs = read_syncs(&mut c.pool, &c.client);
+    assert_eq!(syncs.len(), 1);
+    assert_eq!(
+        (syncs[0].author.as_str(), syncs[0].ts),
+        (bob.as_str(), a.ts)
+    );
+    assert_eq!(c.receipts().len(), 1);
+    c.pool.run_until(c.client.lock());
+}
+
+/// M6: one connected session sends both the read syncs (to our phone)
+/// and the receipts (to Bob); both queues empty.
+#[test]
+fn read_syncs_and_receipts_both_go_out() {
+    let mut c = offline();
+    let own = c.phone.aci.service_id_string();
+    let phone_dev = c.pool.run_until(crate::send::tests::Remote::with_identity(
+        &[1],
+        c.phone.aci_identity,
+    ));
+    c.e.world
+        .recipients
+        .borrow_mut()
+        .insert(own.clone(), phone_dev.keys_json(None));
+    c.connect();
+    let me = c.me();
+    let bob = c.bob.clone();
+    c.unread(
+        ConversationKind::Direct,
+        &[
+            msg(&bob, &me, T0 - 3000, "mine", true),
+            msg(&bob, &bob, T0 - 2000, "a", false),
+            msg(&bob, &bob, T0 - 1000, "b", false),
+        ],
+    );
+    let before = c.puts_to(&own).len();
+    c.read(&bob);
+    assert_eq!(c.puts_to(&own).len(), before + 1, "the read sync");
+    assert_eq!(c.puts_to(&bob).len(), 1, "the receipt");
+    assert!(read_syncs(&mut c.pool, &c.client).is_empty());
+    assert!(c.queue().entries.is_empty());
+    c.pool.run_until(c.client.lock());
+}

@@ -6026,7 +6026,9 @@ fn delete_wipes_kept_media_and_keep_queue_and_keeps_expiry() {
         rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
         let m = stored(&us, &a.aci(), &a.aci(), T0).await;
         assert_eq!(m.attachments.len(), 2);
-        rx.mark_read(&a.aci(), T0, Some(T0 + 100)).await.unwrap();
+        rx.mark_read(&a.aci(), T0, Some(T0 + 100), T0 + 100)
+            .await
+            .unwrap();
         let before = stored(&us, &a.aci(), &a.aci(), T0).await;
         assert_eq!(before.expires_at, Some(T0 + 100 + 60_000));
         let keys = expiry_keys(&us).await;
@@ -10206,5 +10208,76 @@ fn an_edit_synced_from_our_phone_clears_a_failed_edit() {
         let after = us.messages(&b.aci()).await.remove(0);
         assert_eq!(after.body, "hi Bob");
         assert_eq!(after.edit_failed, None);
+    });
+}
+
+/// A read sync from our phone that comes before its message (Desktop
+/// `messageModifiers/ReadSyncs.preload.ts` L50, L168): held in memory
+/// (at most 128, 48 h, cleared on lock), applied when the message is
+/// stored: it arrives read (not counted unread, its timer started at the
+/// read time) and so is owed no read receipt.
+#[test]
+fn early_read_sync_marks_the_message_read_when_it_arrives() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let read_sync = |ts: u64| {
+            sync(sp::SyncMessage {
+                read: vec![sp::sync_message::Read {
+                    sender_aci: Some(a.aci()),
+                    timestamp: Some(ts),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        rx.handle(&send(&ph, &us, &read_sync(T0), T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_read_count(), 1);
+        rx.handle(
+            &send(&a, &us, &timed_text("early", T0, 60), T0).await,
+            T0 + 2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.held_read_count(), 0, "applied");
+        let m = us.messages(&a.aci()).await.remove(0);
+        assert_eq!(m.status, MessageStatus::Read);
+        // Its timer started at the read: the sync's server receipt time.
+        assert_eq!(m.expires_at, Some(T0 + 1 + 5 + 60_000));
+        let conv = us.conversation(&a.aci()).await.unwrap();
+        assert_eq!(conv.unread, 0);
+        // Already read: nothing to mark, no receipt.
+        let r = rx
+            .mark_conversation_read_here(&a.aci(), Some(T0 + 3), true)
+            .await
+            .unwrap();
+        assert!(r.receipts.is_empty() && r.events.is_empty());
+
+        // Bounded: 128 held, the oldest dropped first; a duplicate once.
+        for i in 0..130u64 {
+            rx.handle(
+                &send(&ph, &us, &read_sync(T0 + 100 + i), T0 + 10 + i).await,
+                T0 + 10 + i,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(rx.held_read_count(), 128);
+        // Older than 48 h: dropped.
+        rx.handle(
+            &send(&ph, &us, &read_sync(T0 + 999), T0 + 49 * 3_600_000).await,
+            T0 + 49 * 3_600_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.held_read_count(), 1);
+        rx.clear_held_state();
+        assert_eq!(rx.held_read_count(), 0);
     });
 }

@@ -109,7 +109,12 @@ pub(crate) struct Remote {
 
 impl Remote {
     pub(crate) async fn new(ids: &[u32]) -> Self {
-        let identity = IdentityKeyPair::generate(&mut SystemRng);
+        Self::with_identity(ids, IdentityKeyPair::generate(&mut SystemRng)).await
+    }
+
+    /// Devices `ids` of an account with `identity` (our own account's
+    /// other devices).
+    pub(crate) async fn with_identity(ids: &[u32], identity: IdentityKeyPair) -> Self {
         let mut devs = vec![];
         for &i in ids {
             devs.push(dev("", i, 1000 + i, identity).await);

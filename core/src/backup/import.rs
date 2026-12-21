@@ -1468,6 +1468,10 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             if !written {
                 continue;
             }
+            // We wrote in this chat (`sentin`, as live sends note it).
+            if message.outgoing {
+                crate::receive::note_sent_in(self.store(), conv_id).await?;
+            }
             // A flagged reply to a message not stored (yet) is indexed under
             // it, a copied one under its original, as live receive does.
             match to_index[i] {

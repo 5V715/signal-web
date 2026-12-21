@@ -237,13 +237,14 @@ pub(super) async fn receipts_queueable<B: KvBackend + Clone>(
 /// [`MAX_RECEIPT_TIMESTAMPS`], in the read conversation's queue (its
 /// `Receipts` job, `markConversationRead` L263-270), each with a fresh
 /// timestamp of its own. Entries over [`crate::send::queue::MAX_RECEIPT_ENTRIES`]
-/// are not queued (their messages stay read: at most one receipt each).
+/// are not queued (their messages stay read: at most one receipt each);
+/// how many were not is returned ([`Client::receipts_dropped_full`]).
 pub(super) async fn queue_receipts<B: KvBackend + Clone>(
     s: &Session<B>,
     conv: &str,
     receipts: &[(Aci, u64)],
     now: u64,
-) -> Result<(), CoreError> {
+) -> Result<usize, CoreError> {
     let mut senders: Vec<(Aci, Vec<u64>)> = vec![];
     for (a, ts) in receipts {
         match senders.iter_mut().find(|(s, _)| s == a) {
@@ -273,14 +274,23 @@ pub(super) async fn queue_receipts<B: KvBackend + Clone>(
         }
     }
     if entries.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
+    // At the cap the rest is not queued; an entry that cannot go in for
+    // another reason (its timestamp taken) is skipped alone. All counted.
     change_actions(s, |q| {
-        for e in entries {
-            if !q.push(e) {
+        let mut dropped = 0;
+        let n = entries.len();
+        for (i, e) in entries.into_iter().enumerate() {
+            if !q.has_receipt_room() {
+                dropped += n - i;
                 break;
             }
+            if !q.push(e) {
+                dropped += 1;
+            }
         }
+        dropped
     })
     .await
 }
@@ -320,6 +330,20 @@ fn is_permanent(e: &CoreError) -> bool {
         "unknown group",
         "bad conversation id",
     ].contains(&m.as_str()))
+}
+
+/// Refusals that end a read receipt at once (Desktop marks the sender
+/// unregistered and ends the job, `util/handleMessageSend.dom.ts`
+/// L131-160, then `shouldSendToDirectConversation` refuses them,
+/// `jobs/helpers/shouldSendToConversation.dom.ts` L88-96): the server does
+/// not know the sender (`404` on the key fetch or the send) or they have
+/// no device.
+fn receipt_gone(e: &CoreError) -> bool {
+    match e {
+        CoreError::Protocol(m) => m == "recipient not found" || m == "recipient has no devices",
+        CoreError::Network(m) => m == "send failed: HTTP 404",
+        _ => false,
+    }
 }
 
 /// Removes a conversation from `Session::actions_busy` when the flush of
@@ -899,18 +923,25 @@ where
             .min())
     }
 
+    /// Flush conversation `conv`'s entries in order. A read receipt never
+    /// holds back what comes after it (receipts are best-effort; deletes,
+    /// edits and reactions must not wait on them): one that is not due or
+    /// fails is passed over (a failure rescheduled) and the flush goes on.
+    /// The other entries keep their strict order: one that is not due or
+    /// fails ends the flush (receipts behind it wait too).
     async fn flush_conversation(
         &self,
         s: &Session<B>,
         conv: &str,
         force: bool,
     ) -> Result<(), CoreError> {
+        let mut passed: HashSet<u64> = HashSet::new();
         loop {
             let Some(e) = load_actions(&s.store)
                 .await?
                 .entries
                 .iter()
-                .find(|e| e.conv == conv)
+                .find(|e| e.conv == conv && !passed.contains(&e.ts))
                 .cloned()
             else {
                 return Ok(());
@@ -920,7 +951,12 @@ where
                 self.give_up(s, &e).await?;
                 continue;
             }
+            let receipt = e.is_receipt();
             if !force && e.due_ms > now {
+                if receipt {
+                    passed.insert(e.ts);
+                    continue;
+                }
                 return Ok(());
             }
             // Boxed: the send paths are a large future, kept off the
@@ -942,10 +978,16 @@ where
                     }
                 }
                 Err(f) if stops_flush(&f.error) => return Err(f.error),
-                Err(f) if is_permanent(&f.error) => self.give_up(s, &e).await?,
+                Err(f) if is_permanent(&f.error) || (receipt && receipt_gone(&f.error)) => {
+                    self.give_up(s, &e).await?
+                }
                 Err(f) => {
                     self.reschedule(s, &e, f.not_delivered, f.delivered_any)
                         .await?;
+                    if receipt {
+                        passed.insert(e.ts);
+                        continue;
+                    }
                     return Ok(());
                 }
             }

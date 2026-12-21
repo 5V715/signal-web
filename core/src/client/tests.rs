@@ -113,6 +113,11 @@ struct World {
     own_keys_status: Cell<Option<u16>>,
     /// The next this many own-key fetches answer this status (then normal).
     own_keys_fail_next: Cell<(u16, usize)>,
+    /// Accounts the server does not know: their key fetches answer 404.
+    unregistered: RefCell<std::collections::HashSet<String>>,
+    /// While set, `PUT /v1/messages/…` with `urgent: false` (receipts)
+    /// answers this status.
+    fail_not_urgent: Cell<Option<u16>>,
     /// Chat sockets without an `Authorization` header (link, sealed
     /// sender) whose client side went away.
     unauth_ended: Cell<usize>,
@@ -229,7 +234,7 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
     let body = r.body.clone().unwrap_or_default();
     w.requests
         .borrow_mut()
-        .push((verb.clone(), path.clone(), r.headers.clone(), body));
+        .push((verb.clone(), path.clone(), r.headers.clone(), body.clone()));
     let id = r.id.unwrap();
     if verb == "GET" && path.starts_with("/v1/devices/transfer_archive?") {
         // Nothing queued: the long poll stays open.
@@ -274,7 +279,23 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
             (200, json!({"count": c, "pqCount": pq}))
         }
         ("PUT", p) if p.starts_with("/v2/keys?identity=") => (200, json!({})),
+        ("PUT", p)
+            if p.starts_with("/v1/messages/")
+                && w.fail_not_urgent.get().is_some()
+                && serde_json::from_slice::<Value>(&body)
+                    .is_ok_and(|v| v["urgent"] == json!(false)) =>
+        {
+            (w.fail_not_urgent.get().unwrap(), json!({}))
+        }
         ("PUT", p) if p.starts_with("/v1/messages/") => (200, json!({})),
+        ("GET", p)
+            if p.starts_with("/v2/keys/") && p.ends_with("/*") && {
+                let sid = &p["/v2/keys/".len()..p.len() - 2];
+                w.unregistered.borrow().contains(sid)
+            } =>
+        {
+            (404, json!({}))
+        }
         ("GET", p) if p.starts_with("/v4/attachments/form/upload?") => (
             200,
             serde_json::from_str(&crate::upload::tests::cdn2_json()).unwrap(),
