@@ -187,6 +187,11 @@ const NS_PENDING: &str = "pending";
 pub(crate) const NS_UNPROCESSED: &str = "unprocessed";
 pub(crate) const NS_CONTACT: &str = "contact";
 pub(crate) const NS_GROUP: &str = "group";
+/// `groupidx`: lowercase hex of a group's zkgroup identifier -> its
+/// conversation id (`g:<hex>`). Lets a private reply's `groupId` find the
+/// stored group with one read. Written by [`put_group`], removed by
+/// [`delete_group`], rebuilt by [`backfill_group_index`].
+pub(crate) const NS_GROUPIDX: &str = "groupidx";
 
 pub(crate) fn msg_ns(conv_id: &str) -> String {
     format!("msg/{conv_id}")
@@ -329,7 +334,57 @@ pub async fn put_group<B: KvBackend + Clone>(
     if let Some(t) = b.state.as_mut().and_then(|s| s.server_title.as_mut()) {
         *t = names::bound(t);
     }
-    store.put_encoded(NS_GROUP, &id, &encode_group(&b)?).await
+    store.put_encoded(NS_GROUP, &id, &encode_group(&b)?).await?;
+    store
+        .put(NS_GROUPIDX, &group_index_key(&b.master_key), &id)
+        .await
+}
+
+/// The `groupidx` key of the group with `master_key`: its zkgroup
+/// identifier in hex (one derivation).
+fn group_index_key(master_key: &[u8; 32]) -> String {
+    use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+    let id = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master_key))
+        .get_group_identifier();
+    hex(&id)
+}
+
+/// Remove group conversation `conv_id`'s record and its `groupidx` entries
+/// (every entry that points at it, so a record that no longer decodes
+/// leaves none behind). Not an error if it is not stored. Callers hold the
+/// persist lock and commit.
+pub async fn delete_group<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv_id: &str,
+) -> Result<(), CoreError> {
+    let entries = store
+        .list_with_lenient(NS_GROUPIDX, |v| {
+            postcard::from_bytes::<String>(v).map_err(|e| CoreError::Storage(e.to_string()))
+        })
+        .await?;
+    for (key, target) in entries {
+        if target == conv_id {
+            store.delete(NS_GROUPIDX, &key).await?;
+        }
+    }
+    store.delete(NS_GROUP, conv_id).await
+}
+
+/// Write the `groupidx` entry of every stored group (once per session, see
+/// [`Receiver::ensure_group_index`]): one scan of the group records, those
+/// that cannot be read skipped, so one damaged record never hides the
+/// others. Buffered; the caller holds the persist lock and commits.
+pub(crate) async fn backfill_group_index<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<(), CoreError> {
+    let groups = store.list_with_lenient(NS_GROUP, decode_group).await?;
+    for (_, g) in groups {
+        let id = group_conversation_id(&g.master_key);
+        store
+            .put(NS_GROUPIDX, &group_index_key(&g.master_key), &id)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Apply a fetched group timer (`secs`; `None` = off) to the stored
@@ -420,6 +475,10 @@ pub(crate) struct MemberNames {
     /// our own message is shown as "You", not under our name.
     own: Option<String>,
     cache: HashMap<String, String>,
+    /// Resolved private-reply group identifiers (negative results too):
+    /// conversation id and display name, so one page reads each distinct
+    /// group once.
+    groups: HashMap<[u8; 32], Option<(String, String)>>,
 }
 
 impl MemberNames {
@@ -431,7 +490,37 @@ impl MemberNames {
                 .and_then(Aci::parse_from_service_id_string)
                 .map(|a| a.service_id_string()),
             cache: HashMap::new(),
+            groups: HashMap::new(),
         }
+    }
+
+    /// The stored group whose zkgroup identifier is `gid` (a private reply's
+    /// `groupId`): its conversation id and display name. One `groupidx`
+    /// read plus one group read, once per distinct identifier per build; no
+    /// scan (the index is filled by [`put_group`] and
+    /// [`Receiver::ensure_group_index`]). A group missing from the index, or
+    /// not readable, is `None`; a record that does not decode still resolves
+    /// (under its fallback title).
+    async fn group<B: KvBackend + Clone>(
+        &mut self,
+        store: &EncryptedStore<B>,
+        gid: &[u8; 32],
+    ) -> Option<(String, String)> {
+        if let Some(r) = self.groups.get(gid) {
+            return r.clone();
+        }
+        let r = match store.get::<String>(NS_GROUPIDX, &hex(gid)).await {
+            Ok(Some(conv)) => {
+                let info = absent_if_undecodable(get_group(store, &conv).await)
+                    .ok()
+                    .flatten();
+                let name = names::group_title(info.as_ref(), &conv);
+                Some((conv, name))
+            }
+            _ => None,
+        };
+        self.groups.insert(*gid, r.clone());
+        r
     }
 
     /// The display name of contact `id` ([`names::member_name`]): a record
@@ -551,22 +640,6 @@ fn name_in(resolved: &HashMap<String, String>, aci: &str) -> String {
         .unwrap_or_else(|| names::UNKNOWN_MEMBER.to_owned())
 }
 
-/// The stored group whose zkgroup identifier is `gid` (a private reply's
-/// `groupId`): its conversation id and record. The identifier is derived
-/// from each stored group's master key; only quotes with a group id pay.
-async fn group_for_identifier<B: KvBackend + Clone>(
-    store: &EncryptedStore<B>,
-    gid: &[u8; 32],
-) -> Option<(String, crate::model::GroupInfo)> {
-    use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
-    let groups = store.list_with(NS_GROUP, decode_group).await.ok()?;
-    groups.into_iter().find_map(|(_, g)| {
-        let id = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(g.master_key))
-            .get_group_identifier();
-        (id == *gid).then(|| (group_conversation_id(&g.master_key), g))
-    })
-}
-
 /// Where the original of quote `q` (of message `m`) stands: stored in the
 /// conversation it should be in and not deleted (`Normal`, with its id as
 /// the jump target), stored as a tombstone (`Deleted`), or anything else
@@ -581,16 +654,19 @@ async fn quote_target<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
     q: &crate::model::Quote,
+    names: &mut MemberNames,
 ) -> crate::model::QuoteLookup {
     use crate::model::QuoteLookup;
     use crate::model::QuoteState::{Deleted, Normal, NotFound};
+    // A group id is honoured only in a direct conversation (Desktop
+    // `isQuoteAMatch`): in a group chat the quote is looked up nowhere else.
+    if q.group_id.is_some() && m.conv_id.starts_with("g:") {
+        return QuoteLookup::state_only(NotFound);
+    }
     let (conv, group_name) = match &q.group_id {
         None => (m.conv_id.clone(), None),
-        Some(gid) => match group_for_identifier(store, gid).await {
-            Some((conv, g)) => {
-                let name = names::group_title(Some(&g), &conv);
-                (conv, Some(name))
-            }
+        Some(gid) => match names.group(store, gid).await {
+            Some((conv, name)) => (conv, Some(name)),
             None => {
                 return QuoteLookup {
                     group_missing: true,
@@ -648,7 +724,7 @@ async fn quote_view<B: KvBackend + Clone>(
     names: &mut MemberNames,
 ) -> Option<crate::model::QuoteView> {
     let author_name = quote_author_name(store, &q.author, names).await;
-    let lookup = quote_target(store, m, q).await;
+    let lookup = quote_target(store, m, q, names).await;
     // The mentions' names, by the validated ranges of the shown text.
     let valid = crate::model::valid_ranges(&q.text, &q.ranges);
     let resolved = mention_names(store, &valid, names).await;
@@ -874,6 +950,9 @@ pub struct Receiver<B: KvBackend + Clone> {
     aci: ProtocolStores<B>,
     pni: Option<(Pni, ProtocolStores<B>)>,
     our_aci: Aci,
+    /// Whether the `groupidx` backfill ran this session
+    /// ([`Self::ensure_group_index`]).
+    group_index_ready: Cell<bool>,
     device: DeviceId,
     trust_roots: Vec<PublicKey>,
     aci_lock: Mutex<()>,
@@ -955,6 +1034,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             aci: aci_stores,
             pni,
             our_aci: aci,
+            group_index_ready: Cell::new(false),
             device,
             trust_roots: production_trust_roots()?,
             aci_lock: Mutex::new(()),
@@ -1028,6 +1108,26 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// holding it become durable together. Taken before the persist lock.
     pub(crate) fn commit_gate(&self) -> &Mutex<()> {
         &self.commit_gate
+    }
+
+    /// Make sure every stored group has its `groupidx` entry (groups saved
+    /// before the index existed): once per session, one scan of the group
+    /// records ([`backfill_group_index`], damaged ones skipped), written
+    /// under the persist lock and committed after it is released (the lock
+    /// order: never commit under it). The flag is set only on success, so a
+    /// failure is retried on the next call. Views never call this
+    /// (they stay read-only): the caller that loads a page does.
+    pub(crate) async fn ensure_group_index(&self) -> Result<(), CoreError> {
+        if self.group_index_ready.get() {
+            return Ok(());
+        }
+        {
+            let _p = self.persist_lock.lock().await;
+            backfill_group_index(&self.store).await?;
+        }
+        self.commit().await?;
+        self.group_index_ready.set(true);
+        Ok(())
     }
 
     /// Make all buffered writes durable (a vault commit), waiting for any

@@ -4385,6 +4385,202 @@ fn private_reply_view_finds_the_original_in_its_group_without_a_jump() {
     });
 }
 
+fn group_identifier_of(master: &[u8; 32]) -> [u8; 32] {
+    use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+    GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master)).get_group_identifier()
+}
+
+fn index_key(gid: &[u8; 32]) -> String {
+    gid.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn put_titled_group<B: crate::store::KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    master: [u8; 32],
+    title: &str,
+) {
+    put_group(
+        store,
+        &GroupInfo {
+            title: Some(title.into()),
+            master_key: master,
+            state: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn private_reply_in(conv: &str, author: &str, gid: [u8; 32], ts: u64) -> Message {
+    let mut m = sender_test_message(conv, conv, 100 + ts, false);
+    let mut q = quote_of(author, ts, "from the group");
+    q.group_id = Some(gid);
+    m.quote = Some(q);
+    m
+}
+
+#[test]
+fn group_index_is_written_with_the_group_and_removed_with_it() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let master = [3u8; 32];
+        let gid = group_identifier_of(&master);
+        let conv = crate::receive::group_conversation_id(&master);
+        put_titled_group(&store, master, "Club").await;
+        let stored: Option<String> = store
+            .get(crate::receive::NS_GROUPIDX, &index_key(&gid))
+            .await
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some(conv.as_str()));
+        // Deleting the group removes the record and its index entry.
+        crate::receive::delete_group(&store, &conv).await.unwrap();
+        assert!(get_group(&store, &conv).await.unwrap().is_none());
+        let stored: Option<String> = store
+            .get(crate::receive::NS_GROUPIDX, &index_key(&gid))
+            .await
+            .unwrap();
+        assert_eq!(stored, None);
+        // Deleting an unknown group is not an error.
+        crate::receive::delete_group(&store, "g:00").await.unwrap();
+    });
+}
+
+#[test]
+fn private_replies_read_one_index_entry_per_group_and_never_scan() {
+    block_on(async {
+        let backend = CountReads::default();
+        let store = EncryptedStore::create_with(backend.clone(), "pw", TEST_PARAMS)
+            .await
+            .unwrap();
+        let author = random_aci().service_id_string();
+        let me = random_aci().service_id_string();
+        let masters: Vec<[u8; 32]> = (1..=3u8).map(|i| [i; 32]).collect();
+        for (i, m) in masters.iter().enumerate() {
+            put_titled_group(&store, *m, &format!("Group {i}")).await;
+        }
+        // Groups stored before the index existed: no entries, then the
+        // backfill (one scan) writes them.
+        for m in &masters {
+            let k = index_key(&group_identifier_of(m));
+            store.delete(crate::receive::NS_GROUPIDX, &k).await.unwrap();
+        }
+        crate::receive::backfill_group_index(&store).await.unwrap();
+        assert_eq!(backend.scans.get(), 1, "the backfill is one scan");
+        let keys: Vec<Vec<u8>> = masters
+            .iter()
+            .map(|m| {
+                let k = index_key(&group_identifier_of(m));
+                store.physical_key_for_test(crate::receive::NS_GROUPIDX, &k)
+            })
+            .collect();
+        backend.reads.borrow_mut().clear();
+        backend.scans.set(0);
+        // A page: 9 private replies over 3 groups, one cache.
+        let mut names = MemberNames::default();
+        for n in 0..9u64 {
+            let g = (n % 3) as usize;
+            let m = private_reply_in(&me, &author, group_identifier_of(&masters[g]), 10 + n);
+            let v = named_view(&store, &m, &mut names).await;
+            let q = v.quote.unwrap();
+            assert_eq!(q.group_name, Some(format!("Group {g}")));
+            assert!(!q.group_missing);
+        }
+        for k in &keys {
+            let n = backend.reads.borrow().iter().filter(|r| *r == k).count();
+            assert_eq!(n, 1, "one index read per distinct group");
+        }
+        assert_eq!(backend.scans.get(), 0, "no scan after the backfill");
+    });
+}
+
+#[test]
+fn a_damaged_group_record_does_not_break_other_lookups() {
+    block_on(async {
+        let backend = MemoryBackend::new();
+        let store = new_store(backend.clone()).await;
+        let author = random_aci().service_id_string();
+        let me = random_aci().service_id_string();
+        let (good, bad) = ([1u8; 32], [2u8; 32]);
+        put_titled_group(&store, good, "Good").await;
+        put_titled_group(&store, bad, "Bad").await;
+        for m in [good, bad] {
+            let k = index_key(&group_identifier_of(&m));
+            store.delete(crate::receive::NS_GROUPIDX, &k).await.unwrap();
+        }
+        let bad_conv = crate::receive::group_conversation_id(&bad);
+        let key = store.physical_key_for_test(NS_GROUP, &bad_conv);
+        backend.put(&key, b"garbage").await.unwrap();
+        crate::receive::backfill_group_index(&store).await.unwrap();
+        let mut names = MemberNames::default();
+        let m = private_reply_in(&me, &author, group_identifier_of(&good), 5);
+        let q = named_view(&store, &m, &mut names).await.quote.unwrap();
+        assert_eq!(q.group_name.as_deref(), Some("Good"));
+        // The damaged one is unresolved (group missing), not an error.
+        let m = private_reply_in(&me, &author, group_identifier_of(&bad), 6);
+        let q = named_view(&store, &m, &mut names).await.quote.unwrap();
+        assert!(q.group_missing && q.group_name.is_none());
+    });
+}
+
+#[test]
+fn ensure_group_index_backfills_once_under_the_locks() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let master = [9u8; 32];
+        put_titled_group(&us.store, master, "Old").await;
+        let k = index_key(&group_identifier_of(&master));
+        us.store
+            .delete(crate::receive::NS_GROUPIDX, &k)
+            .await
+            .unwrap();
+        rx.ensure_group_index().await.unwrap();
+        let conv = crate::receive::group_conversation_id(&master);
+        let stored: Option<String> = us.store.get(crate::receive::NS_GROUPIDX, &k).await.unwrap();
+        assert_eq!(stored, Some(conv));
+        // Once per session: a second call writes nothing, even if the entry
+        // is gone again.
+        us.store
+            .delete(crate::receive::NS_GROUPIDX, &k)
+            .await
+            .unwrap();
+        rx.ensure_group_index().await.unwrap();
+        let stored: Option<String> = us.store.get(crate::receive::NS_GROUPIDX, &k).await.unwrap();
+        assert_eq!(stored, None);
+    });
+}
+
+#[test]
+fn group_id_is_honoured_only_in_a_direct_conversation() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let author = random_aci().service_id_string();
+        let master = [4u8; 32];
+        let gid = group_identifier_of(&master);
+        let conv = crate::receive::group_conversation_id(&master);
+        put_titled_group(&store, master, "Club").await;
+        store_with_index(&store, &sender_test_message(&conv, &author, 50, false)).await;
+        // In a direct chat the original is found...
+        let direct = private_reply_in(&random_aci().service_id_string(), &author, gid, 50);
+        let q = named_view(&store, &direct, &mut MemberNames::default())
+            .await
+            .quote
+            .unwrap();
+        assert_eq!(q.state, crate::model::QuoteState::Normal);
+        // ...in a group conversation the quote is simply not found.
+        let in_group = private_reply_in("g:ff", &author, gid, 50);
+        let q = named_view(&store, &in_group, &mut MemberNames::default())
+            .await
+            .quote
+            .unwrap();
+        assert_eq!(q.state, crate::model::QuoteState::NotFound);
+        assert_eq!(
+            (q.group_name, q.group_missing, q.target_id),
+            (None, false, None)
+        );
+    });
+}
+
 /// Stores `m` and its `msgidx` entry, as receiving does.
 async fn store_with_index<B: crate::store::KvBackend + Clone>(
     store: &EncryptedStore<B>,
@@ -4492,6 +4688,8 @@ fn quote_view_target_only_when_stored_in_same_conversation() {
 struct CountReads {
     inner: MemoryBackend,
     reads: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// How many prefix scans ran.
+    scans: Rc<Cell<usize>>,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -4510,6 +4708,7 @@ impl crate::store::KvBackend for CountReads {
         self.inner.delete(k).await
     }
     async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+        self.scans.set(self.scans.get() + 1);
         self.inner.scan_prefix(p).await
     }
     async fn clear(&self) -> Result<(), CoreError> {

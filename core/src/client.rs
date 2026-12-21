@@ -2518,6 +2518,19 @@ where
         } else {
             HashSet::new()
         };
+        // Groups saved before the `groupidx` index existed get their entry
+        // now (once per session), before any private reply is resolved.
+        // Views stay read-only; a failure here leaves such a reply
+        // unresolved ("group missing") and is retried with the next page.
+        if msgs
+            .iter()
+            .any(|m| m.quote.as_ref().is_some_and(|q| q.group_id.is_some()))
+        {
+            let session = self.inner.session.borrow().clone();
+            if let Some(s) = session {
+                let _ = s.receiver.ensure_group_index().await;
+            }
+        }
         let mut views: Vec<MessageView> = Vec::with_capacity(msgs.len());
         // One cache for the page: one contact read per distinct member.
         let own = self.inner.own_aci();
