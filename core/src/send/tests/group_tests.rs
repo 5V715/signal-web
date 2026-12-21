@@ -2684,4 +2684,29 @@ mod actions {
             }
         });
     }
+
+    #[test]
+    fn a_group_send_records_whether_it_reached_anybody() {
+        block_on(async {
+            let w = world(3, &[1]).await;
+            w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+            let out = w.send("partial", T0).await.unwrap();
+            assert_eq!(w.stored(&out.message.id).await.delivered_some, Some(true));
+            for i in 0..3 {
+                w.gs.keys_denied.borrow_mut().insert(w.sid(i));
+            }
+            // Members 0 and 1 have sessions now: deny the payload instead.
+            w.gs.multi_script
+                .borrow_mut()
+                .push_back((500, String::new()));
+            let e = w.send("nobody", T0 + 10).await.unwrap_err();
+            assert!(matches!(e, CoreError::Network(_)), "{e:?}");
+            let lost = stored_messages(&w)
+                .await
+                .into_iter()
+                .find(|m| m.status == MessageStatus::Failed)
+                .unwrap();
+            assert_eq!(lost.delivered_some, Some(false));
+        });
+    }
 }

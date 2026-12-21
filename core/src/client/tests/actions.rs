@@ -1235,3 +1235,82 @@ fn a_local_apply_that_fails_partway_ends_the_session_uncommitted() {
     );
     assert_eq!(c.e.backend.flushes.get(), flushes, "nothing was committed");
 }
+
+// ------------------------------------------------------------ fix round 3
+
+#[test]
+fn an_older_edit_that_gave_up_leaves_no_flag_once_a_newer_one_went() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    status(c.pool.run_until(c.client.send_edit(&m.id, "A", &[])));
+    status(c.pool.run_until(c.client.send_edit(&m.id, "B", &[])));
+    let b_ts = c.stored(&m).edited_at.unwrap();
+    // A is a day old (it gives up at the next flush); B is not, and goes.
+    let store = c.client.store().unwrap();
+    let mut q = c.queue();
+    q.entries[0].created_ms = c.e.clock.now_ms() - DAY;
+    c.pool.run_until(async {
+        store
+            .put_encoded(crate::client::NS, "action-queue", &q.encode().unwrap())
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    c.connect();
+    assert!(c.queue().entries.is_empty());
+    assert_eq!(c.sends(), 1, "only B went");
+    let s = c.stored(&m);
+    assert_eq!(s.edited_at, Some(b_ts));
+    assert_eq!(
+        s.edit_failed, None,
+        "B, the newest version, reached everyone"
+    );
+    let r = c.pool.run_until(c.client.retry_action(&m.id));
+    assert!(is_err(&r, ERR_NOTHING_TO_RETRY), "{r:?}");
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn the_newest_edit_that_gave_up_is_retried_as_that_version() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    status(c.pool.run_until(c.client.send_edit(&m.id, "A", &[])));
+    status(c.pool.run_until(c.client.send_edit(&m.id, "B", &[])));
+    let b_ts = c.stored(&m).edited_at.unwrap();
+    // Both give up after a day.
+    c.e.clock.advance(DAY);
+    c.connect();
+    assert!(c.queue().entries.is_empty());
+    let s = c.stored(&m);
+    assert_eq!(s.edit_failed, Some(b_ts), "the newest edit failed");
+    // Its retry sends B (its own timestamp), and goes now.
+    let r = c.pool.run_until(c.client.retry_action(&m.id));
+    assert_eq!(status(r), "sent");
+    let puts =
+        c.e.world
+            .requests_to("PUT", &format!("/v1/messages/{}", c.bob));
+    assert_eq!(puts.len(), 1);
+    let body: Value = serde_json::from_slice(&puts[0].1).unwrap();
+    assert_eq!(body["timestamp"], b_ts);
+    assert_eq!(c.stored(&m).edit_failed, None);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_give_up_that_fails_halfway_ends_the_session_uncommitted() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    status(c.pool.run_until(c.client.send_delete(&m.id)));
+    c.e.clock.advance(DAY);
+    let flushes = c.e.backend.flushes.get();
+    // Marking the failed delete works; taking the entry out of the queue
+    // (its last one: the record is deleted) fails.
+    *c.e.backend.fail_delete.borrow_mut() =
+        Some(kept_key(&c.client, crate::client::NS, "action-queue"));
+    c.connect();
+    assert_eq!(c.e.backend.flushes.get(), flushes, "nothing was committed");
+    let r = c
+        .pool
+        .run_until(c.client.set_theme(crate::model::ThemeMode::Light));
+    assert!(r.is_err(), "no later commit: {r:?}");
+}

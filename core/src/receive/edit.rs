@@ -460,6 +460,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             msg.quote = None;
         }
         msg.edited_at = Some(e.edit_ts);
+        // A newer version supersedes an edit of ours that gave up (ours from
+        // this device or from the phone).
+        msg.edit_failed = None;
         msg.index_ts.retain(|t| *t != e.edit_ts);
         self.store.put(NS_EDITIDX, &new_key, &msg.id).await?;
         put_message(&self.store, &msg).await?;

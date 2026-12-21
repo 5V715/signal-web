@@ -10145,3 +10145,61 @@ fn an_edit_keeps_the_ranges_of_the_version_it_replaces() {
         assert_eq!(crate::model::decode_message(&bytes).unwrap(), m);
     });
 }
+
+#[test]
+fn an_edit_synced_from_our_phone_clears_a_failed_edit() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let b = alice().await;
+        establish(&b, &us, 1).await;
+        sent_to_bob(&us, &rx, &ph, &b).await;
+        // Our edit from this device (T0 + 1) gave up.
+        let mut m = us.messages(&b.aci()).await.remove(0);
+        m.revisions = vec![crate::model::Revision {
+            ts: T0,
+            body: "hi bob".into(),
+            attachments: vec![],
+            ranges: vec![],
+        }];
+        m.body = "hi bob!".into();
+        m.edited_at = Some(T0 + 1);
+        m.edit_failed = Some(T0 + 1);
+        put_message(&us.store, &m).await.unwrap();
+        // Indexed as the edit code indexes it.
+        us.store
+            .put(
+                crate::receive::edit::NS_EDITIDX,
+                &format!("{}.{}", m.sender, T0 + 1),
+                &m.id,
+            )
+            .await
+            .unwrap();
+        // The phone edits it again: the newest version went out from there.
+        let dm = sp::DataMessage {
+            body: Some("hi Bob".into()),
+            timestamp: Some(T0 + 2),
+            ..Default::default()
+        };
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(b.aci()),
+                timestamp: Some(T0 + 2),
+                edit_message: Some(sp::EditMessage {
+                    target_sent_timestamp: Some(T0 + 1),
+                    data_message: Some(dm),
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        rx.handle(&send(&ph, &us, &c, T0 + 2).await, T0 + 2)
+            .await
+            .unwrap();
+        let after = us.messages(&b.aci()).await.remove(0);
+        assert_eq!(after.body, "hi Bob");
+        assert_eq!(after.edit_failed, None);
+    });
+}

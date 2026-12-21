@@ -2455,7 +2455,8 @@ what Desktop **sends** and when.
 - **signal-web, Task 2 as built:** the rules are checked under the ACI lock with the target read
   there (so a delete or expiry handled meanwhile is seen); the local apply is the receive edit
   code fed the very transcript we send (`Receiver::apply_own_sent`). **DIFFERS:** our own
-  message that reached nobody (`Failed`, never edited; in a group every member still owed it) is
+  message that reached nobody (`Failed`, and this device's send reached no recipient:
+  `Message::delivered_some`) is
   refused (`not editable`; Desktop allows it, but no recipient could apply the edit: recipients
   hold an edit of an unknown target only in memory, Desktop too, and drop it). A partly
   delivered group message can be edited, as on Desktop. Each revision keeps its own body ranges
@@ -2469,7 +2470,12 @@ what Desktop **sends** and when.
   original's (a failed original keeps its own "Not sent" and resend). "Retry Send" of that edit is
   `Client::retry_action`: the same edit timestamp again, the flag cleared, no window or count
   check (Desktop's `retryMessageSend`, `state/ducks/conversations.preload.ts` L2499-2598); it
-  never touches a failed original. A newer edit clears the flag.
+  never touches a failed original. The flag is set only when the edit that gave up is the newest
+  version (`edit_failed == edited_at`): an older edit that gave up under a newer one leaves no
+  flag (retrying it would make receivers show the older version as current: Desktop's
+  `handleEditMessage` unshifts a late edit as the newest). It is cleared when the newest edit
+  goes (its entry completes, or `retry_action` queues it again) and whenever a newer edit is
+  applied, ours from this device or synced from our phone (the receive edit code).
 
 ### 6.5 Delete for everyone (send)
 
@@ -2498,6 +2504,16 @@ what Desktop **sends** and when.
   new row, the original row keeps its `date_sent`, and `markAsRemoteDelete` deletes the latest
   revision and the earlier ones from the original (`MessageTable.kt` L2452-2472). So the
   original's timestamp matches on every holder, with or without the edits.
+- **Receive windows, CONFIRMED:** Android accepts a delete while `deleteServerTimestamp -
+  target.serverTimestamp < RECEIVE_THRESHOLD`, `RECEIVE_THRESHOLD = SEND_THRESHOLD + 1 day`
+  (`SEND_THRESHOLD` = the remote config `regularDeleteThreshold`, a day by default;
+  `util/MessageConstraintsUtil.kt` L18-36), measured from the row it found: naming the original
+  measures from the original's server time (as for a delete of an unedited message; naming the
+  newest edit would measure from that edit's row). signal-web's own receive window is 48 h from
+  the target too (`receive/delete.rs` `DELETE_WINDOW_MS`, the delete receive rules). **Edge:** a delete is allowed up to 24 h after the original and the queue
+  retries it up to 24 h after it was queued, so a late retry can arrive up to ~48 h after the
+  original, at the edge of those windows; one that lands past them is dropped by that receiver
+  (the local wipe stays). signal-web does not shorten the queue's 24 h for deletes.
 - **Never-received messages, CONFIRMED** (`state/selectors/message.preload.ts` L2644-2654): an
   outgoing message is deletable for everyone only when `someSendStatus(isSent)`: somebody got
   it.
@@ -2521,8 +2537,8 @@ what Desktop **sends** and when.
   original's timestamp (`ts`), not the newest version, so it matches at every holder also when an
   edit was cancelled, is still queued or reached only some members (the receive-side cites above;
   controller ruling, fix round 2). A message of
-  ours that reached nobody (1:1 `Failed`; group `Failed` with every member still owed it, both
-  never edited) is refused (`not sent`); a partly delivered one is allowed.
+  ours that reached nobody (`Failed`, and this device's send reached no recipient) is refused
+  (`not sent`); a partly delivered one is allowed.
   "Reached nobody" is what this device recorded at the send (`Message::delivered_some`, V8), not
   the current members (a member who joined later is not counted); a record without it falls back
   to "every current member still owed it".
@@ -2688,7 +2704,7 @@ UI string.
 | Member list | GV2 groups only; full members but us, `{handle, name}`, random per-session handles, cleared on lock; sorted by name (lowercased, stable: equal names in server order) | CONFIRMED (GV2 only, picker omits us, stable title sort) / DIFFERS (no ICU collator) / signal-web rule |
 | Mention check | handle of this conversation and session, still a member, over U+FFFC, in text, no overlap, <= 250; else fixed error, nothing sent | signal-web rule (stricter) |
 | Edit | ours, not deleted, has body, 24 h (Note to Self exempt), 10 edits; `EditMessage` targets the previous version; original's attachments | CONFIRMED |
-| Delete | ours, 24 h, not Note to Self, not deleted, somebody got it; newest version; wiped locally before the send | CONFIRMED |
+| Delete | ours, 24 h, not Note to Self, not deleted, somebody got it; wiped locally before the send; names the original `ts` (next rows) | CONFIRMED / DIFFERS (target ts) |
 | Reaction emoji | ❤️ 👍 👎 😂 😮 😢 | CONFIRMED (no customising: DIFFERS) |
 | Reaction removal | same emoji, `remove: true`; failure reverts | CONFIRMED |
 | Reaction target ts | newest version | CONFIRMED |

@@ -1636,24 +1636,28 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }])
     }
 
-    /// Our edit of message `id` of `conv_id` with sent timestamp `failed`
-    /// gave up (`Some`) or goes again / was superseded (`None`): its
-    /// `edit_failed`, apart from the send state. Takes the persist lock;
-    /// buffered. Its `MessageUpdated` event; none when it is no live,
-    /// edited message of ours or nothing changed.
+    /// Our edit `edit_ts` of message `id` of `conv_id` gave up (`failed`)
+    /// or went (or goes again): its `edit_failed`, apart from the send
+    /// state. Only while that edit is the newest version (`edited_at`): an
+    /// older edit that gave up while a newer one is applied changes
+    /// nothing (the newer one carries the current version). Takes the
+    /// persist lock; buffered. Its `MessageUpdated` event; none when it is
+    /// no live, edited message of ours or nothing changed.
     pub(crate) async fn set_own_edit_failed(
         &self,
         conv_id: &str,
         id: &str,
-        failed: Option<u64>,
+        edit_ts: u64,
+        failed: bool,
     ) -> Result<Vec<Event>, CoreError> {
+        let failed = failed.then_some(edit_ts);
         let _p = self.persist_lock.lock().await;
         if self.wiped.get() {
             return Err(wiped_err());
         }
         let me = self.our_aci_str();
         let Some(mut msg) = absent_if_undecodable(get_message(&self.store, conv_id, id).await)?
-            .filter(|m| m.outgoing && m.sender == me && !m.deleted && m.edited_at.is_some())
+            .filter(|m| m.outgoing && m.sender == me && !m.deleted && m.edited_at == Some(edit_ts))
         else {
             return Ok(vec![]);
         };
@@ -1831,6 +1835,26 @@ impl<B: KvBackend + Clone> Receiver<B> {
         // unreadable by then): then that is stored, as it went out, and
         // the copy leaves its index.
         message.ranges = old.ranges.clone();
+        // What hangs off the stored record stays unless this send sets it
+        // (a resend never meets an edited or reacted record today; if that
+        // ever changes, nothing of it is dropped).
+        if message.revisions.is_empty() && !old.revisions.is_empty() {
+            message.revisions = old.revisions.clone();
+            message.edited_at = old.edited_at;
+            message.index_ts = old.index_ts.clone();
+        }
+        if message.reactions.is_empty() {
+            message.reactions = old.reactions.clone();
+        }
+        if message.edit_failed.is_none() && message.edited_at == old.edited_at {
+            message.edit_failed = old.edit_failed;
+        }
+        if message.delete_failed.is_none() && message.deleted {
+            message.delete_failed = old.delete_failed;
+        }
+        if message.delivered_some.is_none() {
+            message.delivered_some = old.delivered_some;
+        }
         if wipes_quote(&old, &message) {
             drop_quote_index(&self.store, &old).await?;
         } else {

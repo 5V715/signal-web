@@ -338,3 +338,76 @@ fn outcomes_debug_shows_no_member_ids() {
         assert!(!d.contains(&id) && !d.contains(&id[..8]), "{d}");
     }
 }
+
+#[test]
+fn a_direct_send_records_whether_it_reached_anybody() {
+    block_on(async {
+        let (us, bob, _) = setup().await;
+        let out = us.sender.send_text(&bob, "hi", T0).await.unwrap();
+        let stored = crate::receive::get_message(&us.store, &bob, &out.message.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.delivered_some, Some(true));
+        us.server.script(500, json!({}));
+        us.sender
+            .send_text(&bob, "lost", T0 + 10)
+            .await
+            .unwrap_err();
+        let lost = crate::receive::list_messages(&us.store, &bob)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.body == "lost")
+            .unwrap();
+        assert_eq!(lost.status, MessageStatus::Failed);
+        assert_eq!(lost.delivered_some, Some(false));
+    });
+}
+
+#[test]
+fn replacing_a_failed_record_keeps_what_hangs_off_it() {
+    use crate::model::{Reaction, Revision};
+    block_on(async {
+        let (us, bob, _) = setup().await;
+        // The stored `Failed` record, with state of its own (today a resend
+        // never meets these; the replace must not drop them if it ever
+        // does).
+        let mut old = ours(&us, &bob, T0 - 300);
+        old.status = MessageStatus::Failed;
+        old.revisions = vec![Revision {
+            ts: old.ts,
+            body: "before".into(),
+            attachments: vec![],
+            ranges: vec![],
+        }];
+        old.edited_at = Some(T0 - 200);
+        old.edit_failed = Some(T0 - 200);
+        old.reactions = vec![Reaction {
+            reactor: bob.clone(),
+            emoji: THUMBS.into(),
+            sent_ts: T0 - 100,
+        }];
+        old.delivered_some = Some(false);
+        put_original(&us.store, &old).await;
+        let mut new = old.clone();
+        new.status = MessageStatus::Sent;
+        new.revisions.clear();
+        new.edited_at = None;
+        new.edit_failed = None;
+        new.reactions.clear();
+        new.delivered_some = Some(true);
+        let (stored, _) = us.sender.receiver.replace_outgoing(new).await.unwrap();
+        assert_eq!(stored.revisions, old.revisions);
+        assert_eq!(stored.edited_at, old.edited_at);
+        assert_eq!(stored.edit_failed, old.edit_failed);
+        assert_eq!(stored.reactions, old.reactions);
+        assert_eq!(stored.delivered_some, Some(true), "the new send's own");
+        assert_eq!(stored.status, MessageStatus::Sent);
+        let again = crate::receive::get_message(&us.store, &bob, &old.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again, stored);
+    });
+}

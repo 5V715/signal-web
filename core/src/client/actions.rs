@@ -61,8 +61,8 @@
 //! signal-web rule for the last two); announcement-only groups take them
 //! from every member (Desktop checks `announcementsOnly` only for
 //! replies), also on the wire ([`crate::send::group::check_c3_action`]).
-//! Our own message that reached nobody (`Failed`, never edited; in a group
-//! every member still owed it) takes no delete (`not sent`), reaction or
+//! Our own message that reached nobody (`Failed`, and this device's send
+//! reached no recipient: [`Message::delivered_some`]) takes no delete (`not sent`), reaction or
 //! edit; a partly delivered one takes all three.
 //!
 //! The queue lives only in the vault: a lock keeps it (and the local
@@ -309,7 +309,8 @@ where
     /// Delete our message `msg_id` for everyone (signal-facts 6.5): refused
     /// when it is not ours, in Note to Self, more than 24 h old (no grace;
     /// `too old`), deleted already (`bad target`) or never received by
-    /// anybody (`not sent`). It names the newest version. The wipe is local
+    /// anybody (`not sent`). It names the original's sent timestamp (which
+    /// every holder matches, signal-facts 6.5). The wipe is local
     /// and committed before the send. Module docs for the rest.
     pub async fn send_delete(&self, msg_id: &str) -> Result<String, CoreError> {
         self.act(msg_id, Request::Delete).await
@@ -394,26 +395,9 @@ where
                 .apply_own_sent(sent, server_now.unwrap_or(now))
                 .await;
             let failed = match applied {
-                Ok(ev) if !ev.is_empty() => {
-                    // A new edit supersedes one that gave up.
-                    match (&req, target.edit_failed) {
-                        (Request::Edit { .. }, Some(_)) => {
-                            let mut ev = ev;
-                            match session
-                                .receiver
-                                .set_own_edit_failed(&target.conv_id, &target.id, None)
-                                .await
-                            {
-                                Ok(more) => {
-                                    ev.extend(more);
-                                    Ok(ev)
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                        _ => Ok(ev),
-                    }
-                }
+                // (A new edit clears an edit of ours that gave up: the
+                // receive edit code does, for every newer version.)
+                Ok(ev) if !ev.is_empty() => Ok(ev),
                 // Not applied (the receive rules dropped it: a voice or
                 // view-once message, a full reaction list): nothing was
                 // written but a dedupe entry; the entry goes again.
@@ -465,8 +449,9 @@ where
     }
 
     /// Send a failed action of ours on `msg_id` again (for "Retry Send" and
-    /// "Retry Delete for Everyone"): an edit that gave up goes with its own
-    /// timestamp (`edited_at`), the message `Sent` again, without the edit
+    /// "Retry Delete for Everyone"): the newest edit, when it gave up
+    /// (`edit_failed == edited_at`), goes again with its own timestamp, its
+    /// flag cleared (the send state is untouched), without the edit
     /// window or count (Desktop's `retryMessageSend`); a delete that gave
     /// up goes as a new delete of the timestamp it named, within 24 h
     /// (Desktop's `retryDeleteForEveryone`, `canRetrySendDeleteForEveryone`).
@@ -506,9 +491,10 @@ where
                     };
                     (None, kind, true)
                 }
-                // Only the edit that gave up; a failed original keeps its
-                // own resend (`retry_group_send`, `sendAttachment`).
-                (false, _) => match target.edit_failed {
+                // Only the newest edit, when it gave up; a failed original
+                // keeps its own resend (`retry_group_send`,
+                // `sendAttachment`).
+                (false, _) => match target.edit_failed.filter(|t| target.edited_at == Some(*t)) {
                     Some(at) => (
                         Some(at),
                         ActionKind::Edit {
@@ -553,7 +539,7 @@ where
             } else {
                 session
                     .receiver
-                    .set_own_edit_failed(&target.conv_id, &target.id, None)
+                    .set_own_edit_failed(&target.conv_id, &target.id, ts, false)
                     .await
             };
             let events = match changed {
@@ -870,9 +856,46 @@ where
 
     /// `e` went out (or need not): it leaves the queue.
     async fn done(&self, s: &Session<B>, e: &ActionEntry) -> Result<(), CoreError> {
-        let gate = s.receiver.commit_gate().lock().await;
-        change_actions(s, |q| q.remove(e.ts)).await?;
-        s.receiver.commit_held(&gate).await
+        let events = {
+            let gate = s.receiver.commit_gate().lock().await;
+            let changed = async {
+                // The newest edit went: no "Not sent" for it any more.
+                let events = match &e.kind {
+                    ActionKind::Edit { target } => {
+                        s.receiver
+                            .set_own_edit_failed(&e.conv, target, e.ts, false)
+                            .await?
+                    }
+                    _ => vec![],
+                };
+                change_actions(s, |q| q.remove(e.ts)).await?;
+                Ok::<_, CoreError>(events)
+            }
+            .await;
+            let events = self.or_end_uncommitted(s, changed)?;
+            s.receiver.commit_held(&gate).await?;
+            events
+        };
+        self.emit_all(&events);
+        Ok(())
+    }
+
+    /// The N1 rule for a change of several buffered writes: on an error
+    /// part of it may be written with no way to take it back, so no later
+    /// commit may make it durable; the session ends as after a failed vault
+    /// commit (every later commit is refused, the connection stops; the
+    /// next unlock starts from the last commit).
+    fn or_end_uncommitted<T>(
+        &self,
+        s: &Session<B>,
+        r: Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        r.inspect_err(|_| {
+            s.receiver.end_uncommitted();
+            if let Some(run) = self.running.borrow().as_ref() {
+                run.stop.fire();
+            }
+        })
     }
 
     /// `e` failed: one more attempt, due after the backoff; a group send
@@ -910,55 +933,61 @@ where
         let events = {
             let _aci = s.receiver.aci_lock().lock().await;
             let gate = s.receiver.commit_gate().lock().await;
-            let events = match &e.kind {
-                ActionKind::Edit { target } => {
-                    s.receiver
-                        .set_own_edit_failed(&e.conv, target, Some(e.ts))
-                        .await?
-                }
-                ActionKind::Delete { target, target_ts } => {
-                    s.receiver
-                        .set_own_delete_failed(&e.conv, target, Some(*target_ts))
-                        .await?
-                }
-                ActionKind::Reaction {
-                    target,
-                    remove,
-                    prev,
-                    ..
-                } if *remove || !e.reached => {
-                    s.receiver
-                        .revert_own_reaction(
-                            &e.conv,
-                            target,
-                            e.ts,
-                            *remove,
-                            prev.as_ref().map(|p| (p.emoji.as_str(), p.sent_ts)),
-                        )
-                        .await?
-                }
-                ActionKind::Reaction { .. } => vec![],
-            };
-            change_actions(s, |q| {
-                q.remove(e.ts);
-                // A later reaction that replaced this one now replaces
-                // what this one replaced.
-                if let ActionKind::Reaction { target, prev, .. } = &e.kind
-                    && (!e.reached)
-                {
-                    for later in &mut q.entries {
-                        if let ActionKind::Reaction {
-                            target: t, prev: p, ..
-                        } = &mut later.kind
-                            && t == target
-                            && p.as_ref().is_some_and(|p| p.sent_ts == e.ts)
-                        {
-                            *p = prev.clone();
+            let changed = async {
+                let events = match &e.kind {
+                    // Only while it is the newest version (signal-facts 6.4).
+                    ActionKind::Edit { target } => {
+                        s.receiver
+                            .set_own_edit_failed(&e.conv, target, e.ts, true)
+                            .await?
+                    }
+                    ActionKind::Delete { target, target_ts } => {
+                        s.receiver
+                            .set_own_delete_failed(&e.conv, target, Some(*target_ts))
+                            .await?
+                    }
+                    ActionKind::Reaction {
+                        target,
+                        remove,
+                        prev,
+                        ..
+                    } if *remove || !e.reached => {
+                        s.receiver
+                            .revert_own_reaction(
+                                &e.conv,
+                                target,
+                                e.ts,
+                                *remove,
+                                prev.as_ref().map(|p| (p.emoji.as_str(), p.sent_ts)),
+                            )
+                            .await?
+                    }
+                    ActionKind::Reaction { .. } => vec![],
+                };
+                change_actions(s, |q| {
+                    q.remove(e.ts);
+                    // A later reaction that replaced this one now replaces
+                    // what this one replaced.
+                    if let ActionKind::Reaction { target, prev, .. } = &e.kind
+                        && (!e.reached)
+                    {
+                        for later in &mut q.entries {
+                            if let ActionKind::Reaction {
+                                target: t, prev: p, ..
+                            } = &mut later.kind
+                                && t == target
+                                && p.as_ref().is_some_and(|p| p.sent_ts == e.ts)
+                            {
+                                *p = prev.clone();
+                            }
                         }
                     }
-                }
-            })
-            .await?;
+                })
+                .await?;
+                Ok::<_, CoreError>(events)
+            }
+            .await;
+            let events = self.or_end_uncommitted(s, changed)?;
             s.receiver.commit_held(&gate).await?;
             events
         };
