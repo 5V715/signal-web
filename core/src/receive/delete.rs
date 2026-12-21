@@ -44,7 +44,7 @@
 
 use super::edit::{NS_EDITIDX, drop_edit_index};
 use super::*;
-use crate::backup::import::StoredRef;
+use crate::backup::import::{Settled, StoredRef};
 
 const DAY_MS: u64 = 86_400_000;
 /// Receive window of a delete and age limit of a held one (48 h).
@@ -393,16 +393,25 @@ impl<B: KvBackend + Clone> Receiver<B> {
     ///   window, author, conversation) as when a live message arrives
     ///   ([`Self::settle_held`]); `now_ms` is server time.
     ///
-    /// Returns the conversations changed.
+    /// Returns the conversations and the messages changed (the tombstoned
+    /// ones, and those a held delete or edit changed), so the client can
+    /// replace what a screen shows of them.
     pub(crate) async fn settle_imported(
         &self,
         deletes: &[StoredRef],
         written: &[StoredRef],
         now_ms: u64,
-    ) -> Result<Vec<String>, CoreError> {
+    ) -> Result<Settled, CoreError> {
         let _p = self.persist_lock.lock().await;
         if self.is_wiped() {
             return Err(CoreError::Storage("locked".into()));
+        }
+        // Nothing to settle: the written messages are not read again.
+        if deletes.is_empty()
+            && self.held_deletes.borrow().is_empty()
+            && self.held_edits.borrow().is_empty()
+        {
+            return Ok(Settled::default());
         }
         let mut out = DeletedMedia::default();
         let mut changed = tombstone_targets(
@@ -413,6 +422,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             &mut out,
         )
         .await?;
+        let mut messages = out.messages.clone();
         {
             let mut gone = self.deleted_media.borrow_mut();
             gone.chunks.extend(out.chunks);
@@ -451,9 +461,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
             if touched {
                 changed.push(m.conv_id.clone());
+                messages.push(m.id.clone());
             }
         }
-        Ok(changed)
+        Ok(Settled {
+            conversations: changed,
+            messages,
+        })
     }
 
     fn hold_delete(&self, h: HeldDelete) {

@@ -438,7 +438,7 @@ impl ImportVault for TestVault {
         deletes: &[StoredRef],
         _written: &[StoredRef],
         _now_server_ms: u64,
-    ) -> Result<Vec<String>, CoreError> {
+    ) -> Result<Settled, CoreError> {
         // As the receiver does it: the persist lock, after the gate.
         assert!(
             self.gate.try_lock().is_none(),
@@ -450,7 +450,10 @@ impl ImportVault for TestVault {
             crate::receive::tombstone_targets(&self.store, deletes, 4096, &mut |_| {}, &mut out)
                 .await?;
         self.deleted_chunks.borrow_mut().extend(out.chunks);
-        Ok(changed)
+        Ok(Settled {
+            conversations: changed,
+            messages: out.messages,
+        })
     }
     async fn pause(&self) {
         let n = self.pauses.get() + 1;
@@ -498,7 +501,7 @@ impl ImportVault for TestVault {
     fn wiped(&self) -> bool {
         self.wiped.get()
     }
-    async fn after_batch(&self, touched: &[String], last: bool) {
+    async fn after_batch(&self, touched: &[String], _changed: &[String], last: bool) {
         self.batches.borrow_mut().push((touched.to_vec(), last));
     }
 }
@@ -2157,7 +2160,11 @@ fn removing_a_message_keeps_a_shared_edit_index_entry_of_another() {
     g.push(item_frame(remote_deleted(b, incoming(b + 1, true), R_BOB)));
     run(&vault, &g);
     assert!(msg(&vault, &sid(BOB), &id_b).unwrap().deleted);
-    assert_eq!(editidx(&vault, &sid(BOB), b + 1), None, "B's own entry goes");
+    assert_eq!(
+        editidx(&vault, &sid(BOB), b + 1),
+        None,
+        "B's own entry goes"
+    );
     assert_eq!(
         editidx(&vault, &sid(BOB), shared),
         Some(id_a.clone()),
@@ -3249,6 +3256,7 @@ fn group_entries_share_one_digest() {
         staged: Vec::new(),
         last_ts: HashMap::new(),
         touched: BTreeSet::new(),
+        changed: BTreeSet::new(),
     };
     let item = |f: Frame| match f {
         Frame::Item(f) => f.item.unwrap(),

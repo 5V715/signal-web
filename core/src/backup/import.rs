@@ -215,9 +215,12 @@ pub trait ImportVault {
     /// work now and then (the implementation decides how often).
     async fn pause(&self);
     /// Called after each committed batch (`last`: the final one) with the
-    /// conversations the batch touched: the live client reports them to the
-    /// UI and sweeps expired messages here.
-    async fn after_batch(&self, _touched: &[String], _last: bool) {}
+    /// conversations the batch touched and the ids of the stored messages it
+    /// changed in place (wiped by a tombstone, refreshed to a newer version,
+    /// changed by a held edit or delete; a screen may still show their old
+    /// content): the live client reports them to the UI and sweeps expired
+    /// messages here.
+    async fn after_batch(&self, _touched: &[String], _changed: &[String], _last: bool) {}
     /// After the batch's messages are written, what the live receiver's
     /// state decides (buffered, in the batch's commit): `deletes`, stored
     /// messages the archive has as deleted for everyone, become tombstones
@@ -227,19 +230,27 @@ pub trait ImportVault {
     /// commit gate held, never under [`Self::persist_lock`] (it takes that
     /// lock itself, after the gate, as the receiver does), and before the
     /// commit. `now_server_ms` is Signal server time. Returns the
-    /// conversations changed.
+    /// conversations and messages changed ([`Settled`]).
     async fn settle_stored(
         &self,
         deletes: &[StoredRef],
         written: &[StoredRef],
         now_server_ms: u64,
-    ) -> Result<Vec<String>, CoreError>;
+    ) -> Result<Settled, CoreError>;
     /// Whether the store was wiped (reset or unlinked): nothing may be
     /// written any more. Checked under [`Self::persist_lock`], which a wipe
     /// holds, by the media index backfill ([`crate::media::backfill`]).
     fn wiped(&self) -> bool {
         false
     }
+}
+
+/// What [`ImportVault::settle_stored`] changed: the conversations and the ids
+/// of the stored messages (wiped, or changed by a held delete or edit).
+#[derive(Default)]
+pub struct Settled {
+    pub conversations: Vec<String>,
+    pub messages: Vec<String>,
 }
 
 /// A stored message the importer hands to the receiver ([`ImportVault::settle_stored`]):
@@ -315,6 +326,8 @@ struct Importer<'a, V: ImportVault> {
     /// Conversations the current batch created or changed (messages, names,
     /// timer).
     touched: BTreeSet<String>,
+    /// Ids of the stored messages the current batch changed in place.
+    changed: BTreeSet<String>,
 }
 
 fn archive_err(e: BackupError) -> CoreError {
@@ -360,6 +373,7 @@ pub async fn import<V: ImportVault>(
         staged: Vec::new(),
         last_ts: HashMap::new(),
         touched: BTreeSet::new(),
+        changed: BTreeSet::new(),
     };
     let mut pending = 0usize;
     // Frames read (at or past `next_frame`) since the last commit.
@@ -375,8 +389,8 @@ pub async fn import<V: ImportVault>(
                 // (module docs), then end.
                 if pending > 0 {
                     state.next_frame = next_index;
-                    let touched = im.commit_batch(state, End::Save).await?;
-                    vault.after_batch(&touched, true).await;
+                    let (touched, changed) = im.commit_batch(state, End::Save).await?;
+                    vault.after_batch(&touched, &changed, true).await;
                 }
                 return Err(archive_err(e));
             }
@@ -419,16 +433,16 @@ pub async fn import<V: ImportVault>(
         }
         if pending >= IMPORT_BATCH || since_commit >= COMMIT_FRAMES {
             state.next_frame = next_index;
-            let touched = im.commit_batch(state, End::Save).await?;
+            let (touched, changed) = im.commit_batch(state, End::Save).await?;
             pending = 0;
             since_commit = 0;
             let (done, total) = progress(&state.counters);
             on_progress(done, total);
-            vault.after_batch(&touched, false).await;
+            vault.after_batch(&touched, &changed, false).await;
         }
     }
-    let touched = im.commit_batch(state, End::Clear).await?;
-    vault.after_batch(&touched, true).await;
+    let (touched, changed) = im.commit_batch(state, End::Clear).await?;
+    vault.after_batch(&touched, &changed, true).await;
     Ok(state.counters)
 }
 
@@ -907,12 +921,13 @@ impl<'a, V: ImportVault> Importer<'a, V> {
     /// under the commit gate write the staged messages, the unread counts,
     /// `last_ts` and `import/state` (or delete it, `End::Clear`), and
     /// commit once before the gate is let go (module docs). Returns the
-    /// conversations the batch touched (sorted) and starts the next batch.
+    /// conversations the batch touched and the messages it changed in place
+    /// (both sorted) and starts the next batch.
     async fn commit_batch(
         &mut self,
         state: &ImportState,
         end: End,
-    ) -> Result<Vec<String>, CoreError> {
+    ) -> Result<(Vec<String>, Vec<String>), CoreError> {
         let staged = std::mem::take(&mut self.staged);
         let (gate, persist) = self.prefetch_then_lock(&staged, end).await?;
         let (deletes, written) = self.write_batch(&staged, end, persist).await?;
@@ -922,9 +937,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         // batch done and the copy alive.
         if !deletes.is_empty() || !written.is_empty() {
             let now = self.now_server_ms;
-            for conv in self.vault.settle_stored(&deletes, &written, now).await? {
-                self.touched.insert(conv);
-            }
+            let settled = self.vault.settle_stored(&deletes, &written, now).await?;
+            self.touched.extend(settled.conversations);
+            self.changed.extend(settled.messages);
         }
         match end {
             End::Save => save_state(self.store(), state).await?,
@@ -932,7 +947,10 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         }
         self.vault.commit_held(&gate).await?;
         drop(gate);
-        Ok(std::mem::take(&mut self.touched).into_iter().collect())
+        Ok((
+            std::mem::take(&mut self.touched).into_iter().collect(),
+            std::mem::take(&mut self.changed).into_iter().collect(),
+        ))
     }
 
     /// Prefetch, then take the commit gate and the persist lock (in that
@@ -1192,6 +1210,8 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                     put_message(self.store(), &newer.1).await?;
                     written_refs.push(written_ref(message));
                     self.touched.insert(conv_id.clone());
+                    // A screen may still show the stale copy.
+                    self.changed.insert(newer.1.id.clone());
                     continue;
                 }
                 Plan::Write => {}

@@ -206,7 +206,7 @@ use crate::account::{
 use crate::attachment::{
     AttachmentError, MAX_ATTACHMENT_BYTES, decrypt_attachment, max_ciphertext_len,
 };
-use crate::backup::import::{self, ImportVault, StoredRef};
+use crate::backup::import::{self, ImportVault, Settled, StoredRef};
 use crate::backup::state::{
     HistoryMarker, HistoryWindow, ImportCounters, ImportState, clear_state, load_marker,
     load_state, mark_requested, mark_wait_started, save_state,
@@ -1472,7 +1472,7 @@ where
         deletes: &[StoredRef],
         written: &[StoredRef],
         now_server_ms: u64,
-    ) -> Result<Vec<String>, CoreError> {
+    ) -> Result<Settled, CoreError> {
         self.session
             .receiver
             .set_kept_chunk(self.inner.kept_chunk.get());
@@ -1484,10 +1484,15 @@ where
     fn wiped(&self) -> bool {
         self.session.receiver.is_wiped()
     }
-    async fn after_batch(&self, touched: &[String], last: bool) {
+    async fn after_batch(&self, touched: &[String], changed: &[String], last: bool) {
         // Kept media the batch's tombstones wiped (now committed): out of
         // the caches.
         self.inner.forget_deleted(self.session);
+        // Messages the batch changed in place (wiped, refreshed, held edits
+        // and deletes applied): what the committed record says replaces
+        // what a screen shows of them, which may be older pages the
+        // reload of the latest page does not reach.
+        self.inner.report_changed(self.session, changed).await;
         // Show the batch's conversations now, not at the next unlock.
         self.inner.report_imported(self.session, touched).await;
         // Throttled by server time (no fresh time: the sweep would not run
@@ -5118,6 +5123,34 @@ where
     fn count_title_failure(&self) {
         self.title_failures
             .set(self.title_failures.get().saturating_add(1));
+    }
+
+    /// Emit [`Event::MessageUpdated`] (the stored state) for each message an
+    /// import batch changed in place that still exists. Called after the
+    /// batch's commit.
+    async fn report_changed(&self, s: &Session<B>, ids: &[String]) {
+        let sink = self.sink.borrow().clone();
+        let Some(sink) = sink else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        // As [`Self::report_imported`]: the reads and the emits under the
+        // persist lock, so a live update never lands between them.
+        let _p = s.receiver.persist_lock().lock().await;
+        let mut views = Vec::with_capacity(ids.len());
+        for id in ids {
+            // Gone (expired) or unreadable: nothing to replace.
+            if let Ok(Some(m)) = find_message(&s.store, id).await
+                && let Ok(message) = kept::message_view(&s.store, &m).await
+            {
+                views.push(message);
+            }
+        }
+        for message in views {
+            emit(&sink, &Event::MessageUpdated { message });
+        }
     }
 
     /// Emit [`Event::ConversationUpdated`] (titled) for each conversation an

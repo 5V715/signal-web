@@ -5609,6 +5609,97 @@ fn import_emits_conversations_per_batch() {
     pool.run_until(client.lock());
 }
 
+/// An import that wipes a stored message (archive tombstone) or refreshes a
+/// stale stored copy reports each as a `messageUpdated` after its commit, so
+/// a screen that loaded the message on an older page drops the old content.
+/// No event carries the wiped body.
+#[test]
+fn import_reports_wiped_and_refreshed_messages_to_the_screen() {
+    use crate::backup::import::tests as fx;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let bob = fx::sid(fx::BOB);
+    put_conv(&mut pool, &client, &bob, 0);
+    let (wiped_ts, stale_ts, latest) = (T0 - 20_000, T0 - 30_000, T0 - 15_000);
+    let (wiped_id, stale_id) = (format!("{bob}.{wiped_ts}"), format!("{bob}.{stale_ts}"));
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        for (id, ts, body) in [
+            (&wiped_id, wiped_ts, "secret body of the wiped one"),
+            (&stale_id, stale_ts, "stale body before the edit"),
+        ] {
+            let m = Message {
+                id: id.clone(),
+                conv_id: bob.clone(),
+                sender: bob.clone(),
+                ts,
+                body: body.into(),
+                outgoing: false,
+                status: crate::model::MessageStatus::Received,
+                received_ts: ts,
+                attachments: vec![],
+                expires_in_ms: None,
+                expires_at: None,
+                not_delivered: vec![],
+                not_kept: None,
+                revisions: vec![],
+                edited_at: None,
+                index_ts: vec![],
+                deleted: false,
+            };
+            store.put("msgidx", id, &bob).await.unwrap();
+            crate::receive::put_message(&store, &m).await.unwrap();
+        }
+        store.flush().await.unwrap();
+    });
+    let mut frames = fx::header();
+    frames.push(fx::item_frame(fx::remote_deleted(
+        wiped_ts,
+        fx::incoming(wiped_ts + 1, true),
+        fx::R_BOB,
+    )));
+    frames.push(fx::item_frame(fx::many_revisions(stale_ts, 2, latest)));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+
+    let ev = events.borrow().clone();
+    let updates = |id: &str| -> Vec<Value> {
+        ev.iter()
+            .filter(|v| v["type"] == "messageUpdated" && v["message"]["id"] == id)
+            .cloned()
+            .collect()
+    };
+    let wiped = updates(&wiped_id);
+    assert_eq!(wiped.len(), 1, "{ev:?}");
+    assert_eq!(wiped[0]["message"]["deleted"], true);
+    assert_eq!(wiped[0]["message"]["body"], "");
+    let stale = updates(&stale_id);
+    assert_eq!(stale.len(), 1, "{ev:?}");
+    assert_eq!(stale[0]["message"]["body"], "latest revision");
+    assert_eq!(stale[0]["message"]["edited"], true);
+    // Nothing the client emitted carries the wiped content.
+    let all = serde_json::to_string(&ev).unwrap();
+    assert!(!all.contains("secret body of the wiped one"));
+    // The update comes after the batch's commit, before `done`.
+    let at = ev
+        .iter()
+        .position(|v| v["type"] == "messageUpdated" && v["message"]["id"] == wiped_id.as_str())
+        .unwrap();
+    let done_at = ev
+        .iter()
+        .position(|v| v["type"] == "historyProgress" && v["phase"] == "done")
+        .unwrap();
+    assert!(at < done_at);
+    pool.run_until(client.lock());
+}
+
 /// I1: an archive declared over `MAX_ARCHIVE_BYTES` ends the transfer with
 /// its own detail (`too_large`, not "could not be verified"); it is final,
 /// so the key goes.

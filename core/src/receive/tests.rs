@@ -2811,7 +2811,13 @@ fn message_timer_adopted_when_conversation_has_none() {
 
 /// The history importer writing through this receiver: its store, locks
 /// and commit, as the live client wires it.
-struct ImportVia<'a>(&'a Receiver<MemoryBackend>);
+struct ImportVia<'a>(&'a Receiver<MemoryBackend>, RefCell<Vec<String>>);
+
+impl<'a> ImportVia<'a> {
+    fn new(rx: &'a Receiver<MemoryBackend>) -> Self {
+        Self(rx, RefCell::default())
+    }
+}
 
 #[async_trait::async_trait(?Send)]
 impl crate::backup::import::ImportVault for ImportVia<'_> {
@@ -2832,12 +2838,15 @@ impl crate::backup::import::ImportVault for ImportVia<'_> {
         self.0.commit_held(gate).await
     }
     async fn pause(&self) {}
+    async fn after_batch(&self, _touched: &[String], changed: &[String], _last: bool) {
+        self.1.borrow_mut().extend_from_slice(changed);
+    }
     async fn settle_stored(
         &self,
         deletes: &[crate::backup::import::StoredRef],
         written: &[crate::backup::import::StoredRef],
         now_server_ms: u64,
-    ) -> Result<Vec<String>, CoreError> {
+    ) -> Result<crate::backup::import::Settled, CoreError> {
         self.0
             .settle_imported(deletes, written, now_server_ms)
             .await
@@ -2909,7 +2918,7 @@ fn live_receipt_and_read_sync_update_imported_messages() {
         );
         let it = crate::backup::frames(&archive, &keys).unwrap();
         let c = crate::backup::import::import(
-            &ImportVia(&rx),
+            &ImportVia::new(&rx),
             &us.aci,
             it,
             &mut state,
@@ -3018,7 +3027,7 @@ fn imported_tombstone_wipes_live_copy_through_the_receiver() {
         );
         let it = crate::backup::frames(&archive, &keys).unwrap();
         let c = crate::backup::import::import(
-            &ImportVia(&rx),
+            &ImportVia::new(&rx),
             &us.aci,
             it,
             &mut state,
@@ -3048,7 +3057,7 @@ async fn import_items(
     a: &Peer,
     items: Vec<crate::backup::Frame>,
     now: u64,
-) {
+) -> Vec<String> {
     use crate::backup::import::tests as fx;
     use crate::backup::proto as bp;
     let uuid = uuid::Uuid::from(Aci::parse_from_service_id_string(&a.aci()).unwrap()).into_bytes();
@@ -3071,9 +3080,11 @@ async fn import_items(
         crate::backup::state::HistoryWindow::Everything,
     );
     let it = crate::backup::frames(&archive, &keys).unwrap();
-    crate::backup::import::import(&ImportVia(rx), &us.aci, it, &mut state, now, &|_, _| {})
+    let vault = ImportVia::new(rx);
+    crate::backup::import::import(&vault, &us.aci, it, &mut state, now, &|_, _| {})
         .await
         .unwrap();
+    vault.1.take()
 }
 
 /// A delete for everyone that arrived before its target was stored (held
@@ -3104,8 +3115,17 @@ fn held_delete_is_applied_to_an_imported_message() {
             fx::item_frame(fx::many_revisions(edited, 2, latest)),
             fx::item_frame(fx::many_revisions(many, 15, T0 - 400)),
         ];
-        import_items(&us, &rx, &a, items, T0 + 2_000).await;
+        let changed = import_items(&us, &rx, &a, items, T0 + 2_000).await;
         assert_eq!(rx.held_delete_count(), 0, "taken");
+        // Each wiped message is reported, for the screen to drop its content.
+        let mut ids: Vec<String> = [plain, edited, many]
+            .iter()
+            .map(|t| format!("{}.{t}", a.aci()))
+            .collect();
+        ids.sort();
+        let mut got = changed.clone();
+        got.sort();
+        assert_eq!(got, ids);
         let msgs = us.messages(&a.aci()).await;
         assert_eq!(msgs.len(), 3);
         for m in &msgs {
@@ -3143,7 +3163,8 @@ fn held_edit_is_applied_to_an_imported_message() {
             .await
             .unwrap();
         assert_eq!(rx.held_edit_count(), 1);
-        import_items(&us, &rx, &a, vec![fx::from_bob(ts, "original")], T0).await;
+        let changed = import_items(&us, &rx, &a, vec![fx::from_bob(ts, "original")], T0).await;
+        assert_eq!(changed, vec![format!("{}.{ts}", a.aci())], "reported");
         assert_eq!(rx.held_edit_count(), 0);
         let m = stored(&us, &a.aci(), &a.aci(), ts).await;
         assert!(!m.deleted);
@@ -3152,6 +3173,39 @@ fn held_edit_is_applied_to_an_imported_message() {
         assert_eq!(m.revisions.len(), 1);
         assert_eq!(m.revisions[0].body, "original");
         assert!(has_key(&us, NS_EDITIDX, &format!("{}.{e}", a.aci())).await);
+    });
+}
+
+/// With no tombstone targets and nothing held, settling reads nothing of
+/// the written messages: even a record that cannot be decoded is not
+/// touched (and a damaged record is no reason to fail the batch).
+#[test]
+fn settling_with_nothing_held_does_not_reread_the_written_messages() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        alice_says(&rx, &us, &a, "hi", T0).await;
+        let id = format!("{}.{T0}", a.aci());
+        us.store
+            .put_encoded(&msg_ns(&a.aci()), &id, b"not a record")
+            .await
+            .unwrap();
+        let written = [crate::backup::import::StoredRef {
+            conv_id: a.aci(),
+            author: a.aci(),
+            ts: T0,
+        }];
+        let settled = rx.settle_imported(&[], &written, T0).await.unwrap();
+        assert!(settled.conversations.is_empty() && settled.messages.is_empty());
+        // Once something is held, the written messages are read again.
+        let d = T0 + 1_000;
+        rx.handle(&send(&a, &us, &delete_of(T0 - 5, d), d).await, d)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_delete_count(), 1);
+        assert!(rx.settle_imported(&[], &written, T0).await.is_err());
     });
 }
 
