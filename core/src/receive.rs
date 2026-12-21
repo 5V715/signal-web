@@ -1220,6 +1220,9 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// Early deletes waiting for their target; in memory only, cleared on
     /// lock and wipe (`delete` module docs).
     held_deletes: RefCell<Vec<delete::HeldDelete>>,
+    /// Early reactions waiting for their target; in memory only, cleared
+    /// on lock and wipe (`reaction` module docs).
+    held_reactions: RefCell<Vec<reaction::HeldReaction>>,
     /// Kept chunks and messages wiped by deletes since the last
     /// [`Self::take_deleted_media`], for the client's caches.
     deleted_media: RefCell<delete::DeletedMedia>,
@@ -1288,6 +1291,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             revisions_seen: RefCell::new(vec![]),
             held_edits: RefCell::new(vec![]),
             held_deletes: RefCell::new(vec![]),
+            held_reactions: RefCell::new(vec![]),
             deleted_media: RefCell::default(),
             kept_chunk: Cell::new(crate::kept::KEPT_CHUNK_BYTES),
         })
@@ -2136,6 +2140,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         mut dm: sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
+        if dm.reaction.is_some() {
+            return self.on_reaction(d, dm).await;
+        }
         if dm.delete.is_some() {
             return self.on_delete(d, client_ts, dm).await;
         }
@@ -2300,6 +2307,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
     ) -> Result<Vec<Event>, CoreError> {
         if sent.edit_message.is_some() {
             return self.on_sent_edit(d, &mut sent).await;
+        }
+        if let Some(dm) = sent.message.as_ref().filter(|m| m.reaction.is_some()) {
+            return self.on_sent_reaction(&sent, dm).await;
         }
         if sent.message.as_ref().is_some_and(|m| m.delete.is_some()) {
             return self.on_sent_delete(d, &mut sent).await;
@@ -2910,6 +2920,7 @@ async fn decrypt_prekey<B: KvBackend + Clone>(
 mod delete;
 mod edit;
 mod quote;
+mod reaction;
 #[cfg(test)]
 pub(crate) use delete::{DeletedMedia, tombstone_targets};
 pub(crate) use delete::{Located, locate_target};

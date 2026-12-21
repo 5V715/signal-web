@@ -178,6 +178,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     pub(crate) fn clear_held_state(&self) {
         self.held_edits.borrow_mut().clear();
         self.held_deletes.borrow_mut().clear();
+        self.held_reactions.borrow_mut().clear();
         self.deleted_media.take();
     }
 
@@ -344,6 +345,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 // Replies that named this edit's timestamp before it was
                 // known.
                 events.extend(self.settle_replies(&m.sender, edit_ts).await?);
+                events.extend(self.settle_held_reactions_of(&m).await?);
                 super::delete::finalize_deleted(&mut events);
                 Ok(events)
             }
@@ -517,6 +519,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                     events.extend(deleted);
                     break;
                 }
+                events.extend(self.settle_held_reactions_of(&m).await?);
                 newest = newest_ts(&m);
             }
         }
