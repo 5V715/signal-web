@@ -19,10 +19,14 @@ The rules are those of packages/emoji/scripts/generateEmojiData.mts (L159-244):
     *names*, so it never matches and nothing is dropped as deprecated: the old
     family emoji stay (a quirk of Desktop, followed here).
 """
+import hashlib
 import json
 import sys
 
 COMMIT = "457ad4f7a09699ec940b149c8f4e76382bb0aadf"
+# SHA-256 of `emoji-datasource.json` (Signal-Desktop 8.42.0-alpha.1): the input is
+# checked against it before anything is read from it.
+SHA256 = "0f4bf05a9ef24d24c5a9d1b67cc39993c20a024c2e20f20fb49463e465747be3"
 KNOWN_MISSING_APPLE_IMG = {"FEMALE SIGN", "MALE SIGN", "MEDICAL SYMBOL"}
 CATEGORIES = {
     "Smileys & Emotion", "People & Body", "Component", "Animals & Nature",
@@ -40,7 +44,10 @@ def lit(s):
 
 
 def main(path):
-    src = json.load(open(path, encoding="utf-8"))
+    raw = open(path, "rb").read()
+    got = hashlib.sha256(raw).hexdigest()
+    assert got == SHA256, f"emoji-datasource.json: SHA-256 {got}, expected {SHA256}"
+    src = json.loads(raw.decode("utf-8"))
     src.sort(key=lambda e: e["sort_order"])  # stable, as toSorted
     parents, variants = set(), {}
     for e in src:
@@ -71,7 +78,8 @@ def main(path):
     w("//")
     w("// Signal Desktop's emoji table (`packages/emoji`, Signal-Desktop 8.42.0-alpha.1),")
     w("// made from its datasource `data/emoji-datasource.json`, which is")
-    w(f"// greyson-signal/emoji-data commit {COMMIT} (`emoji.json`).")
+    w(f"// greyson-signal/emoji-data commit {COMMIT} (`emoji.json`),")
+    w(f"// SHA-256 {SHA256}.")
     w("// emoji-data is by Cal Henderson and is MIT licensed:")
     w("// Copyright (c) 2013 Cal Henderson; permission is granted, free of charge, to")
     w("// use, copy, modify and distribute it, provided the copyright and permission")

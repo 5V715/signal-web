@@ -4,7 +4,8 @@
 //
 // Signal Desktop's emoji table (`packages/emoji`, Signal-Desktop 8.42.0-alpha.1),
 // made from its datasource `data/emoji-datasource.json`, which is
-// greyson-signal/emoji-data commit 457ad4f7a09699ec940b149c8f4e76382bb0aadf (`emoji.json`).
+// greyson-signal/emoji-data commit 457ad4f7a09699ec940b149c8f4e76382bb0aadf (`emoji.json`),
+// SHA-256 0f4bf05a9ef24d24c5a9d1b67cc39993c20a024c2e20f20fb49463e465747be3.
 // emoji-data is by Cal Henderson and is MIT licensed:
 // Copyright (c) 2013 Cal Henderson; permission is granted, free of charge, to
 // use, copy, modify and distribute it, provided the copyright and permission
