@@ -9182,8 +9182,8 @@ fn early_reaction_held_and_applied() {
 /// applied when the history import stores the target, after the archive's
 /// own reactions and as a live arrival would be (the last arrival wins;
 /// for others a removal is unconditional): the changed message is reported.
-/// A held delete still wins; a reaction by a reactor who may not react
-/// (not the peer) is dropped.
+/// A held delete still wins. A held reaction for a message the archive has
+/// as deleted for everyone is dropped, not kept.
 #[test]
 fn held_live_reaction_applies_to_imported_message() {
     use crate::backup::import::tests as fx;
@@ -9200,7 +9200,10 @@ fn held_live_reaction_applies_to_imported_message() {
         deliver(&rx, &us, &a, &react(&a.aci(), plain, HEART, t + 1), t + 1).await;
         deliver(&rx, &us, &a, &react(&a.aci(), deleted, THUMB, t + 2), t + 2).await;
         deliver(&rx, &us, &a, &delete_of(deleted, t + 3), t + 3).await;
-        assert_eq!(rx.held_reaction_count(), 3);
+        // And one for a message the archive has as a tombstone.
+        let gone = T0 - 6_000;
+        deliver(&rx, &us, &a, &react(&a.aci(), gone, THUMB, t + 4), t + 4).await;
+        assert_eq!(rx.held_reaction_count(), 4);
         let changed = import_items(
             &us,
             &rx,
@@ -9209,11 +9212,20 @@ fn held_live_reaction_applies_to_imported_message() {
                 fx::bob_with_reactions(plain, vec![fx::breaction("\u{1f602}", fx::R_SELF, 50, 1)]),
                 fx::from_bob(deleted, "to be deleted"),
                 fx::from_bob(nobody, "quiet"),
+                fx::item_frame(fx::chat_item(
+                    fx::C_BOB,
+                    fx::R_BOB,
+                    gone,
+                    fx::incoming(gone + 1, true),
+                    crate::backup::proto::chat_item::Item::RemoteDeletedMessage(
+                        crate::backup::proto::RemoteDeletedMessage {},
+                    ),
+                )),
             ],
             T0,
         )
         .await;
-        assert_eq!(rx.held_reaction_count(), 0);
+        assert_eq!(rx.held_reaction_count(), 0, "applied or dropped, none left");
         let mut want = vec![
             format!("{}.{plain}", a.aci()),
             format!("{}.{deleted}", a.aci()),
@@ -9237,6 +9249,8 @@ fn held_live_reaction_applies_to_imported_message() {
         assert!(m.deleted && m.reactions.is_empty(), "the held delete wins");
         let m = stored(&us, &a.aci(), &a.aci(), nobody).await;
         assert!(m.reactions.is_empty());
+        let m = stored(&us, &a.aci(), &a.aci(), gone).await;
+        assert!(m.deleted && m.reactions.is_empty());
     });
 }
 

@@ -189,10 +189,10 @@ use crate::receive::{
     MAX_CONTENT_TYPE_BYTES, MAX_EDIT_INDEX, MAX_QUOTE_REPLIES, NS_CONV, NS_EDITIDX, NS_MSGIDX,
     NS_QUOTEDBY, NS_QUOTEIDX, Names, QuotedBy, Settle, TimerOrder, edit_index_keys, get_contact,
     get_conversation, get_group, get_message, group_conversation_id_of, import_quote,
-    import_ranges, import_reactions, index_key_of, locate_target, merge_reactions, msg_ns,
-    names_of, put_contact, put_conversation, put_edit_index, put_group, put_message, quote_key,
-    quoted_by_key_of, quoted_by_keys, read_quote_index, read_quoted_by, settle_imported_quote,
-    shorten, timer_order, write_quoted_by,
+    import_ranges, import_reactions, index_key_of, locate_target, msg_ns, names_of, put_contact,
+    put_conversation, put_edit_index, put_group, put_message, quote_key, quoted_by_key_of,
+    quoted_by_keys, read_quote_index, read_quoted_by, settle_imported_quote, shorten, timer_order,
+    wipe_reactions, write_quoted_by,
 };
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -940,10 +940,12 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         });
         // The reactions: authors resolve as quotes' do (us, or a contact
         // with an ACI), the rest as live receive validates them (facts 5.6).
-        let reactions = import_reactions(reactions_in, |id| match self.peers.get(&id)? {
-            Peer::Me => Some(self.me.clone()),
-            Peer::Contact(u) => Some(aci_string(*u)),
-            _ => None,
+        let reactions = import_reactions(reactions_in, self.now_server_ms, |id| {
+            match self.peers.get(&id)? {
+                Peer::Me => Some(self.me.clone()),
+                Peer::Contact(u) => Some(aci_string(*u)),
+                _ => None,
+            }
         });
         let ranges = if body.is_empty() {
             vec![]
@@ -993,6 +995,10 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         let mut staged = std::mem::take(&mut self.staged);
         let (gate, persist) = self.prefetch_then_lock(&staged, end).await?;
         let (deletes, written) = self.write_batch(&mut staged, end, persist).await?;
+        // What was skipped, replaced or written is no longer needed here.
+        staged
+            .iter_mut()
+            .for_each(|m| wipe_reactions(&mut m.reactions));
         // Stored copies the archive has as deleted: wiped in the batch's
         // commit, under the gate (the persist lock is taken again inside,
         // gate first as the receiver does), so a crash never leaves the
@@ -1697,9 +1703,8 @@ fn refresh_of(m: &Message, s: Message) -> Option<Box<(Message, Message)>> {
     // drops it; with one, the stored quote stays (it is never replaced, and
     // never added).
     updated.ranges = m.ranges.clone();
-    // The reactions belong to the message, not to a version (an edit keeps
-    // them): the stored ones and the archive's are merged (facts 5.6).
-    updated.reactions = merge_reactions(&s.reactions, &m.reactions);
+    // The stored copy's reactions stay: they are the fresher state (facts
+    // 5.6), and `updated` is its clone.
     if m.quote.is_none()
         && let Some(mut q) = updated.quote.take()
     {

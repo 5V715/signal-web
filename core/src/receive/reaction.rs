@@ -461,6 +461,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if self.held_reactions.borrow().is_empty() {
             return Ok(vec![]);
         }
+        // Nothing held names this message: no read.
+        if !self.held_reactions.borrow().iter().any(|h| {
+            h.author == m.sender && h.conv_id == m.conv_id && names_message(m, h.target_ts)
+        }) {
+            return Ok(vec![]);
+        }
         let Some(fresh) = get_message(&self.store, &m.conv_id, &m.id).await? else {
             return Ok(vec![]);
         };
@@ -487,6 +493,18 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Some(m) => Ok(vec![self.updated_event(&m).await?]),
             None => Ok(vec![]),
         }
+    }
+
+    /// Drop (and wipe) the held reactions that name any timestamp of `m`,
+    /// a message deleted for everyone: a tombstone ignores them.
+    pub(crate) fn drop_held_reactions_of(&self, m: &Message) {
+        if self.held_reactions.borrow().is_empty() {
+            return;
+        }
+        // `HeldReaction.emoji` is `Zeroizing`: dropped wiped.
+        drop(self.take_held_reactions(|h| {
+            h.author == m.sender && h.conv_id == m.conv_id && names_message(m, h.target_ts)
+        }));
     }
 
     /// The group `conv_id`'s state was just stored (the caller holds the
@@ -538,10 +556,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
 /// `resolve` names a canonical ACI, else it is dropped), ordered by
 /// `sortOrder` ascending (ties in archive order, so the last is the most
 /// recent, as list position is arrival order), one per reactor (the most
-/// recent stays), at most [`MAX_REACTIONS`] (the oldest go). Every string
-/// of the input and of what is dropped is wiped.
+/// recent stays), at most [`MAX_REACTIONS`]: as live refuses a new reactor
+/// when the list is full, the first by `sortOrder` stay and the newest are
+/// dropped. `sentTimestamp` is clamped to `now_ms`. Every string of the
+/// input and of what is dropped is wiped.
 pub(crate) fn import_reactions(
     mut input: Vec<bp::Reaction>,
+    now_ms: u64,
     resolve: impl Fn(u64) -> Option<String>,
 ) -> Vec<Reaction> {
     // Stable: a tie keeps the archive's order.
@@ -552,18 +573,23 @@ pub(crate) fn import_reactions(
             valid.push(Reaction {
                 reactor,
                 emoji: std::mem::take(&mut r.emoji),
-                sent_ts: r.sent_timestamp,
+                sent_ts: r.sent_timestamp.min(now_ms),
             });
         }
         r.emoji.zeroize();
     }
-    newest_per_reactor(valid)
+    let mut list = last_per_reactor(valid);
+    if list.len() > MAX_REACTIONS {
+        for mut r in list.drain(MAX_REACTIONS..) {
+            wipe(&mut r);
+        }
+    }
+    list
 }
 
-/// From a list ordered oldest first: the last reaction of each reactor,
-/// in order, at most [`MAX_REACTIONS`] (the oldest go). What is dropped is
-/// wiped.
-fn newest_per_reactor(sorted: Vec<Reaction>) -> Vec<Reaction> {
+/// From a list ordered oldest first: the last reaction of each reactor, in
+/// order. What is dropped is wiped.
+fn last_per_reactor(sorted: Vec<Reaction>) -> Vec<Reaction> {
     let mut last: std::collections::HashMap<&str, usize> =
         std::collections::HashMap::with_capacity(sorted.len());
     for (i, r) in sorted.iter().enumerate() {
@@ -582,27 +608,22 @@ fn newest_per_reactor(sorted: Vec<Reaction>) -> Vec<Reaction> {
             wipe(&mut r);
         }
     }
-    if list.len() > MAX_REACTIONS {
-        for mut r in list.drain(..list.len() - MAX_REACTIONS) {
-            wipe(&mut r);
-        }
-    }
     list
 }
 
-/// The reactions of a refreshed message (facts 5.6): the stored ones and
-/// the archive's, one per reactor, the greater `sent_ts` winning (a tie:
-/// the stored one), ordered by `sent_ts` (the stored one after the
-/// archive's on a tie), at most [`MAX_REACTIONS`]. What loses is wiped.
-pub(crate) fn merge_reactions(stored: &[Reaction], archive: &[Reaction]) -> Vec<Reaction> {
-    // (reaction, stored): the stored copy sorts last on a tie.
-    let mut all: Vec<(Reaction, bool)> = archive
-        .iter()
-        .map(|r| (r.clone(), false))
-        .chain(stored.iter().map(|r| (r.clone(), true)))
-        .collect();
-    all.sort_by_key(|(r, stored)| (r.sent_ts, *stored));
-    newest_per_reactor(all.into_iter().map(|(r, _)| r).collect())
+/// Overwrite and forget a reaction list (a staged message's, once written
+/// or skipped).
+pub(crate) fn wipe_reactions(list: &mut Vec<Reaction>) {
+    list.iter_mut().for_each(wipe);
+    list.clear();
+}
+
+/// Whether `ts` is the message's timestamp or one of its edits'.
+fn names_message(m: &Message, ts: u64) -> bool {
+    m.ts == ts
+        || m.edited_at == Some(ts)
+        || m.revisions.iter().any(|r| r.ts == ts)
+        || m.index_ts.contains(&ts)
 }
 
 /// Whether a reactor may react.

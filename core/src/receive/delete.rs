@@ -487,6 +487,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
                     continue;
                 };
                 if m.deleted {
+                    // A tombstone ignores reactions: none stays held.
+                    self.drop_held_reactions_of(&m);
                     continue;
                 }
                 let mut touched = false;
