@@ -117,8 +117,13 @@
 //! See the mapping table in the module's tests and the task report. In
 //! short: contacts with an ACI, groups (title, master key), their chats,
 //! and standard messages (text and attachments; quotes, reactions, link
-//! previews, body ranges and edit history are dropped). Other chat items are
-//! counted as unsupported, malformed ones as invalid, already expired ones
+//! previews and body ranges are dropped), an edited message's earlier
+//! versions (`revisions`: the newest `MAX_REVISIONS`, bodies and attachment
+//! pointers bounded as the top level's; the `editidx` entries of its edits
+//! are written with it, as live edits do) and messages deleted for everyone
+//! (tombstones: no content, the timer kept). A message already stored (a
+//! tombstone included) is never replaced and gets no edit index from the
+//! archive. Other chat items are counted as unsupported, malformed ones as invalid, already expired ones
 //! (Signal server time) as expired; any chat item sent before the window's
 //! cutoff counts as out of window instead. The self recipient, release notes and
 //! frames that are not chat items (settings, sticker packs, call log,
@@ -147,14 +152,15 @@ use crate::expiry;
 use crate::media;
 use crate::model::{
     AttachmentRef, ContactNames, Conversation, ConversationKind, GroupInfo, Integrity,
-    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, encode_conversation, encode_message,
+    MAX_ATTACHMENTS_PER_MESSAGE, MAX_REVISIONS, Message, MessageStatus, Revision,
+    encode_conversation, encode_message,
 };
 use crate::names;
 use crate::receive::{
     APPLICATION_OCTET_STREAM, DIGEST_LEN, MAX_BLUR_HASH_CHARS, MAX_BODY_BYTES,
-    MAX_CONTENT_TYPE_BYTES, NS_CONV, NS_MSGIDX, Names, TimerOrder, get_contact, get_conversation,
-    get_group, group_conversation_id_of, msg_ns, names_of, put_contact, put_conversation,
-    put_group, shorten, timer_order,
+    MAX_CONTENT_TYPE_BYTES, NS_CONV, NS_EDITIDX, NS_MSGIDX, Names, TimerOrder, edit_index_keys,
+    get_contact, get_conversation, get_group, group_conversation_id_of, msg_ns, names_of,
+    put_contact, put_conversation, put_edit_index, put_group, shorten, timer_order,
 };
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -712,8 +718,10 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                 None => return Ok(Outcome::Unsupported),
             },
         };
-        let sm = match ci.item {
-            Some(Item::StandardMessage(sm)) => sm,
+        let (sm, deleted) = match ci.item {
+            Some(Item::StandardMessage(sm)) => (Some(sm), false),
+            // Deleted for everyone: a tombstone (below).
+            Some(Item::RemoteDeletedMessage(_)) => (None, true),
             // Everything else (and unknown future item types) is not shown.
             _ => return Ok(Outcome::Unsupported),
         };
@@ -780,9 +788,25 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         if expires_at.is_some_and(|at| at <= self.now_server_ms) {
             return Ok(Outcome::Expired);
         }
-        let Some((body, attachments)) = payload(sm) else {
-            return Ok(Outcome::Invalid);
+        // A tombstone has no content, whatever the item carries.
+        let (body, attachments) = match sm {
+            Some(sm) => match payload(sm) {
+                Some(p) => p,
+                None => return Ok(Outcome::Invalid),
+            },
+            None => (String::new(), vec![]),
         };
+        // The earlier versions of an edited message (`ci.revisions` of a
+        // standard message, oldest first): the newest [`MAX_REVISIONS`]
+        // that are well formed (a send time, some content), bodies and
+        // attachments as bounded as the top level's. The top level is the
+        // newest version; its send time is the last edit's.
+        let revisions = if deleted {
+            vec![]
+        } else {
+            revisions_of(ci.revisions)
+        };
+        let edited_at = (!revisions.is_empty()).then_some(ci.date_sent);
         let message = Message {
             id: format!("{sender}.{}", sent_ts),
             conv_id: conv_id.clone(),
@@ -797,9 +821,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             expires_at,
             not_delivered: vec![],
             not_kept: None,
-            revisions: vec![],
-            edited_at: None,
-            deleted: false,
+            revisions,
+            edited_at,
+            deleted,
         };
         let ts = self.last_ts.entry(conv_id).or_insert(0);
         *ts = (*ts).max(message.ts);
@@ -872,6 +896,10 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             keys.insert((NS_MSGIDX, &m.id));
             keys.insert((ns, &m.id));
         }
+        let edit_keys: Vec<String> = staged.iter().flat_map(edit_index_keys).collect();
+        for k in &edit_keys {
+            keys.insert((NS_EDITIDX, k));
+        }
         for id in self.last_ts.keys() {
             keys.insert((NS_CONV, id));
         }
@@ -918,6 +946,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                 .get_with(&msg_ns(&m.conv_id), &m.id, |_| Ok(()))
                 .await?;
             stored.push(s.is_some());
+            for k in edit_index_keys(m) {
+                self.store().get_with(NS_EDITIDX, &k, |_| Ok(())).await?;
+            }
         }
         let mut convs: HashMap<String, Conversation> = HashMap::new();
         for id in self.last_ts.keys() {
@@ -959,9 +990,14 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             if !written {
                 continue;
             }
+            // The edits' index, as live edits write it (only for the copy
+            // written here: a stored copy, a tombstone included, keeps its
+            // own, and nothing of imported content comes back with it).
+            put_edit_index(self.store(), message).await?;
             // Unread on the phone: counted, so opening the chat marks it
             // read here (and syncs that). Read ones are imported as Read.
             if !message.outgoing
+                && !message.deleted
                 && message.status == MessageStatus::Received
                 && let Some(c) = convs.get_mut(conv_id)
             {
@@ -1103,6 +1139,32 @@ fn payload(sm: proto::StandardMessage) -> Option<(String, Vec<AttachmentRef>)> {
         return None;
     }
     Some((body, attachments))
+}
+
+/// The revisions of an edited standard message from the archive's
+/// `revisions` (oldest first): the newest [`MAX_REVISIONS`] of those with a
+/// send time and a standard message with a body or attachments (payload
+/// rules of the top level).
+fn revisions_of(items: Vec<proto::ChatItem>) -> Vec<Revision> {
+    // From the newest, stopping at the bound.
+    let mut revs: Vec<Revision> = items
+        .into_iter()
+        .rev()
+        .filter(|r| r.date_sent != 0)
+        .filter_map(|r| match r.item {
+            Some(proto::chat_item::Item::StandardMessage(sm)) => {
+                payload(sm).map(|(body, attachments)| Revision {
+                    ts: r.date_sent,
+                    body,
+                    attachments,
+                })
+            }
+            _ => None,
+        })
+        .take(MAX_REVISIONS)
+        .collect();
+    revs.reverse();
+    revs
 }
 
 /// `MessageAttachment.Flag` → `AttachmentPointer.flags` bits (voice 1,

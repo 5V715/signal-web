@@ -2328,9 +2328,7 @@ async fn decrypt_prekey<B: KvBackend + Clone>(
 
 mod delete;
 mod edit;
-#[cfg(test)]
-pub(crate) use edit::NS_EDITIDX;
-pub(crate) use edit::drop_edit_index;
+pub(crate) use edit::{NS_EDITIDX, drop_edit_index, edit_index_keys, put_edit_index};
 
 #[cfg(test)]
 mod tests;

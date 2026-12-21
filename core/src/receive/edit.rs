@@ -93,6 +93,45 @@ enum Outcome {
     Applied(Box<Message>),
 }
 
+/// The `editidx` key of an edit: `<author>.<edit ts>`.
+fn edit_key(author: &str, ts: u64) -> String {
+    format!("{author}.{ts}")
+}
+
+/// The `editidx` keys of `m`'s edits: its revisions' timestamps and
+/// `edited_at`, except the one that is the message id's own (the original,
+/// resolved through `msgidx`). Deduplicated, in order.
+pub(crate) fn edit_index_keys(m: &Message) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for ts in m
+        .revisions
+        .iter()
+        .map(|r| r.ts)
+        .chain(m.edited_at)
+        .filter(|ts| *ts != m.ts)
+    {
+        let key = edit_key(&m.sender, ts);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// Write the `editidx` entries of `m`'s edits (buffered), as live edits
+/// do, so a later edit or delete naming one of their timestamps finds the
+/// message. An entry that exists is kept. For a message written by the
+/// history import.
+pub(crate) async fn put_edit_index<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+) -> Result<(), CoreError> {
+    for key in edit_index_keys(m) {
+        store.put_if_absent(NS_EDITIDX, &key, &m.id).await?;
+    }
+    Ok(())
+}
+
 /// Delete the `editidx` entries of `m`'s edits (buffered, with the
 /// message's removal).
 pub(crate) async fn drop_edit_index<B: KvBackend + Clone>(
@@ -104,9 +143,7 @@ pub(crate) async fn drop_edit_index<B: KvBackend + Clone>(
         .into_iter()
         .chain(m.revisions.iter().map(|r| r.ts));
     for ts in stamps {
-        store
-            .delete(NS_EDITIDX, &format!("{}.{ts}", m.sender))
-            .await?;
+        store.delete(NS_EDITIDX, &edit_key(&m.sender, ts)).await?;
     }
     Ok(())
 }
@@ -358,7 +395,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         // The edit's timestamp must not be another message's id, or the
         // edit index of another message.
-        let new_key = format!("{}.{}", e.author, e.edit_ts);
+        let new_key = edit_key(&e.author, e.edit_ts);
         if self
             .store
             .get::<String>(NS_MSGIDX, &new_key)

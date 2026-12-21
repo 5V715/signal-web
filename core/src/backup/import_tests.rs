@@ -20,7 +20,8 @@ use crate::backup::state::{DAY_MS, HistoryWindow, ImportCounters, ImportState, l
 use crate::backup::tests::{info, make_archive};
 use crate::backup::{BackupKeys, Frame, derive_keys, frames, proto};
 use crate::model::{
-    AttachmentRef, ContactNames, ConversationKind, GroupInfo, Integrity, Message, MessageStatus,
+    AttachmentRef, ContactNames, ConversationKind, GroupInfo, Integrity, MAX_REVISIONS, Message,
+    MessageStatus,
 };
 use crate::receive::{
     get_contact, get_conversation, get_group, get_message, group_conversation_id, list_messages,
@@ -1263,7 +1264,7 @@ fn unsupported_items_counted() {
     let mut f = header();
     let unsupported = [
         Item::StickerMessage(Default::default()),
-        Item::RemoteDeletedMessage(Default::default()),
+        // (`RemoteDeletedMessage` is imported as a tombstone.)
         Item::UpdateMessage(Default::default()),
         Item::PaymentNotification(Default::default()),
         Item::GiftBadge(Default::default()),
@@ -1578,6 +1579,318 @@ fn edited_message_keeps_original_id() {
     assert_eq!(m.body, "latest revision");
     assert_eq!(msgidx(&vault, &m.id), Some(sid(BOB)));
     assert!(msgidx(&vault, &format!("{}.{latest}", sid(BOB))).is_none());
+}
+
+/// An edited item with `n` revisions at `base`, `base + 1`, ... (bodies
+/// "rev 0", "rev 1", ...), the latest at the top level.
+fn many_revisions(base: u64, n: u64, latest: u64) -> proto::ChatItem {
+    let dir = incoming(NOW - 900, true);
+    let mut ci = chat_item(
+        C_BOB,
+        R_BOB,
+        latest,
+        dir.clone(),
+        proto::chat_item::Item::StandardMessage(text("latest revision")),
+    );
+    ci.revisions = (0..n)
+        .map(|i| {
+            chat_item(
+                C_BOB,
+                R_BOB,
+                base + i,
+                dir.clone(),
+                proto::chat_item::Item::StandardMessage(text(&format!("rev {i}"))),
+            )
+        })
+        .collect();
+    ci
+}
+
+fn editidx(vault: &TestVault, author: &str, ts: u64) -> Option<String> {
+    block_on(
+        vault
+            .store
+            .get::<String>("editidx", &format!("{author}.{ts}")),
+    )
+    .unwrap()
+}
+
+#[test]
+fn imported_edited_message_keeps_revisions() {
+    let vault = TestVault::new(Staged::default());
+    let (orig, latest) = (NOW - 3000, NOW - 1000);
+    let mut f = header();
+    f.push(edited(orig, latest, incoming(NOW - 900, true), R_BOB));
+    run(&vault, &f);
+    let id = format!("{}.{orig}", sid(BOB));
+    let m = msg(&vault, &sid(BOB), &id).unwrap();
+    assert_eq!(m.body, "latest revision");
+    assert_eq!(m.ts, orig);
+    assert_eq!(m.edited_at, Some(latest));
+    assert!(!m.deleted);
+    let got: Vec<(u64, &str)> = m
+        .revisions
+        .iter()
+        .map(|r| (r.ts, r.body.as_str()))
+        .collect();
+    assert_eq!(got, vec![(orig, "original"), (orig + 1, "first revision")]);
+    // As live edits: a later edit or delete naming an imported edit's ts
+    // finds the message.
+    assert_eq!(editidx(&vault, &sid(BOB), latest), Some(id.clone()));
+    assert_eq!(editidx(&vault, &sid(BOB), orig + 1), Some(id));
+    // The original's ts is the id itself, resolved through `msgidx`.
+    assert_eq!(editidx(&vault, &sid(BOB), orig), None);
+}
+
+#[test]
+fn imported_revisions_keep_the_newest_bounded() {
+    let vault = TestVault::new(Staged::default());
+    let base = NOW - 5000;
+    let n = MAX_REVISIONS as u64 + 5;
+    let mut f = header();
+    f.push(item_frame(many_revisions(base, n, NOW - 1000)));
+    run(&vault, &f);
+    // Identified by the oldest revision, even though it is dropped.
+    let id = format!("{}.{base}", sid(BOB));
+    let m = msg(&vault, &sid(BOB), &id).unwrap();
+    assert_eq!(m.ts, base);
+    assert_eq!(m.revisions.len(), MAX_REVISIONS);
+    assert_eq!(m.revisions[0].body, "rev 5");
+    assert_eq!(m.revisions[0].ts, base + 5);
+    assert_eq!(m.revisions.last().unwrap().body, format!("rev {}", n - 1));
+    assert_eq!(m.edited_at, Some(NOW - 1000));
+    // Only what is kept is indexed.
+    assert_eq!(editidx(&vault, &sid(BOB), base + 4), None);
+    assert_eq!(editidx(&vault, &sid(BOB), base + 5), Some(id));
+}
+
+#[test]
+fn imported_revisions_bound_bodies_and_keep_pointers() {
+    let vault = TestVault::new(Staged::default());
+    let (orig, latest) = (NOW - 3000, NOW - 1000);
+    let long = "x".repeat(MAX_BODY_BYTES + 100);
+    let mut ci = many_revisions(orig, 2, latest);
+    ci.revisions[1].item = Some(proto::chat_item::Item::StandardMessage(text(&long)));
+    ci.revisions[0].item = Some(with_attachments(
+        "with media",
+        vec![pointer(Some(locator(2, "k1"))), pointer(None)],
+    ));
+    let mut f = header();
+    f.push(item_frame(ci));
+    run(&vault, &f);
+    let m = msg(&vault, &sid(BOB), &format!("{}.{orig}", sid(BOB))).unwrap();
+    assert_eq!(m.revisions.len(), 2);
+    assert!(m.revisions[1].body.len() <= MAX_BODY_BYTES);
+    assert_ne!(m.revisions[1].body, long);
+    let a = &m.revisions[0].attachments;
+    assert_eq!(a.len(), 2);
+    assert!(!a[0].is_unavailable(), "usable locator kept as a pointer");
+    assert!(a[1].is_unavailable());
+}
+
+#[test]
+fn imported_revision_without_content_is_skipped() {
+    let vault = TestVault::new(Staged::default());
+    let (orig, latest) = (NOW - 3000, NOW - 1000);
+    let mut ci = many_revisions(orig, 3, latest);
+    ci.revisions[1].item = Some(proto::chat_item::Item::StandardMessage(text("")));
+    let mut f = header();
+    f.push(item_frame(ci));
+    run(&vault, &f);
+    let m = msg(&vault, &sid(BOB), &format!("{}.{orig}", sid(BOB))).unwrap();
+    let got: Vec<u64> = m.revisions.iter().map(|r| r.ts).collect();
+    assert_eq!(got, vec![orig, orig + 2]);
+}
+
+#[test]
+fn import_cutoff_still_uses_oldest_revision_time() {
+    let vault = TestVault::new(Staged::default());
+    let cutoff = NOW - 7 * DAY_MS;
+    let mut f = header();
+    // The oldest of 15 revisions is before the cutoff; the 10 kept ones and
+    // the latest are inside. Still out of window.
+    f.push(item_frame(many_revisions(cutoff - 1, 15, NOW - 1000)));
+    // Oldest exactly at the cutoff: in.
+    let mut inside = many_revisions(cutoff, 15, NOW - 500);
+    inside.date_sent = NOW - 500;
+    f.push(item_frame(inside));
+    let mut state = window_state(HistoryWindow::Days(7));
+    let c = run_with(&vault, &f, &mut state, NOW, &|_, _| {}).unwrap();
+    assert_eq!((c.messages, c.skipped_out_of_window), (1, 1));
+    assert!(msgidx(&vault, &format!("{}.{}", sid(BOB), cutoff - 1)).is_none());
+    assert!(msgidx(&vault, &format!("{}.{cutoff}", sid(BOB))).is_some());
+}
+
+/// A remote-deleted item (backup.proto field 14).
+fn remote_deleted(
+    ts: u64,
+    dir: proto::chat_item::DirectionalDetails,
+    author: u64,
+) -> proto::ChatItem {
+    chat_item(
+        C_BOB,
+        author,
+        ts,
+        dir,
+        proto::chat_item::Item::RemoteDeletedMessage(proto::RemoteDeletedMessage {}),
+    )
+}
+
+#[test]
+fn imported_remote_deleted_message_is_a_tombstone() {
+    let vault = TestVault::new(Staged::default());
+    let ts = NOW - 3000;
+    let mut timed = remote_deleted(ts + 1, incoming(NOW - 800, false), R_BOB);
+    timed.expire_start_date = Some(NOW - 100);
+    timed.expires_in_ms = Some(DAY_MS);
+    // Even if a (malformed) exporter left revisions on it.
+    let mut stray = remote_deleted(ts + 2, incoming(NOW - 700, true), R_BOB);
+    stray.revisions = vec![chat_item(
+        C_BOB,
+        R_BOB,
+        ts + 2,
+        incoming(NOW - 700, true),
+        proto::chat_item::Item::StandardMessage(text("secret")),
+    )];
+    let mut f = header();
+    f.push(item_frame(remote_deleted(
+        ts,
+        incoming(NOW - 900, true),
+        R_BOB,
+    )));
+    f.push(item_frame(timed));
+    f.push(item_frame(stray));
+    let c = run(&vault, &f);
+    assert_eq!(
+        (c.messages, c.skipped_unsupported, c.skipped_invalid),
+        (3, 0, 0)
+    );
+    let m = msg(&vault, &sid(BOB), &format!("{}.{ts}", sid(BOB))).unwrap();
+    assert!(m.deleted);
+    assert!(m.body.is_empty() && m.attachments.is_empty());
+    assert!(m.revisions.is_empty() && m.edited_at.is_none() && m.not_kept.is_none());
+    assert_eq!(m.sender, sid(BOB));
+    assert_eq!(m.ts, ts);
+    assert_eq!(msgidx(&vault, &m.id), Some(sid(BOB)));
+    // Its timer survives (it disappears on schedule).
+    let t = msg(&vault, &sid(BOB), &format!("{}.{}", sid(BOB), ts + 1)).unwrap();
+    assert!(t.deleted);
+    assert_eq!(t.expires_in_ms, Some(DAY_MS));
+    assert_eq!(t.expires_at, Some(NOW - 100 + DAY_MS));
+    let s = msg(&vault, &sid(BOB), &format!("{}.{}", sid(BOB), ts + 2)).unwrap();
+    assert!(s.deleted && s.revisions.is_empty() && s.edited_at.is_none());
+    assert_eq!(unread_of(&vault, &sid(BOB)), 0, "a tombstone is not unread");
+}
+
+#[test]
+fn stored_tombstone_wins_over_imported_content() {
+    let vault = TestVault::new(Staged::default());
+    let (orig, latest) = (NOW - 3000, NOW - 1000);
+    let id = format!("{}.{orig}", sid(BOB));
+    let tomb = Message {
+        id: id.clone(),
+        conv_id: sid(BOB),
+        sender: sid(BOB),
+        ts: orig,
+        body: String::new(),
+        outgoing: false,
+        status: MessageStatus::Read,
+        received_ts: orig,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![],
+        not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        deleted: true,
+    };
+    block_on(put_message(&vault.store, &tomb)).unwrap();
+    block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
+    block_on(vault.store.flush()).unwrap();
+    let mut f = header();
+    f.push(edited(orig, latest, incoming(NOW - 900, true), R_BOB));
+    f.push(from_bob(orig + 5, "other"));
+    let c = run(&vault, &f);
+    assert_eq!(c.messages, 2, "counted as imported (it is there)");
+    assert_eq!(msg(&vault, &sid(BOB), &id).unwrap(), tomb);
+    // No content, and no edit index, came back with it.
+    assert_eq!(editidx(&vault, &sid(BOB), latest), None);
+    assert_eq!(editidx(&vault, &sid(BOB), orig + 1), None);
+    // Same for a plain imported copy.
+    let mut f = header();
+    f.push(from_bob(orig, "plain copy"));
+    run(&vault, &f);
+    assert_eq!(msg(&vault, &sid(BOB), &id).unwrap(), tomb);
+}
+
+#[test]
+fn imported_tombstone_does_not_replace_live_message() {
+    let vault = TestVault::new(Staged::default());
+    let ts = NOW - 3000;
+    let id = format!("{}.{ts}", sid(BOB));
+    let live = Message {
+        id: id.clone(),
+        conv_id: sid(BOB),
+        sender: sid(BOB),
+        ts,
+        body: "live".into(),
+        outgoing: false,
+        status: MessageStatus::Read,
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![],
+        not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        deleted: false,
+    };
+    block_on(put_message(&vault.store, &live)).unwrap();
+    block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
+    block_on(vault.store.flush()).unwrap();
+    let mut f = header();
+    f.push(item_frame(remote_deleted(
+        ts,
+        incoming(ts + 1, true),
+        R_BOB,
+    )));
+    run(&vault, &f);
+    assert_eq!(msg(&vault, &sid(BOB), &id).unwrap(), live);
+}
+
+#[test]
+fn stored_live_copy_gets_no_imported_edit_index() {
+    let vault = TestVault::new(Staged::default());
+    let (orig, latest) = (NOW - 3000, NOW - 1000);
+    let id = format!("{}.{orig}", sid(BOB));
+    let live = Message {
+        id: id.clone(),
+        conv_id: sid(BOB),
+        sender: sid(BOB),
+        ts: orig,
+        body: "live".into(),
+        outgoing: false,
+        status: MessageStatus::Read,
+        received_ts: orig,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![],
+        not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        deleted: false,
+    };
+    block_on(put_message(&vault.store, &live)).unwrap();
+    block_on(vault.store.put("msgidx", &id, &sid(BOB))).unwrap();
+    block_on(vault.store.flush()).unwrap();
+    let mut f = header();
+    f.push(edited(orig, latest, incoming(NOW - 900, true), R_BOB));
+    run(&vault, &f);
+    assert_eq!(msg(&vault, &sid(BOB), &id).unwrap(), live);
+    assert_eq!(editidx(&vault, &sid(BOB), latest), None);
 }
 
 #[test]
