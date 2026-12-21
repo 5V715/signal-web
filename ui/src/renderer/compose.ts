@@ -796,6 +796,8 @@ export interface BuiltText {
   lostSpoiler: boolean;
   /** An edit that changes nothing (Desktop's dirty check: trimEnd, the same ranges, no new mention). */
   unchanged: boolean;
+  /** More keeps than an edit may send (only from a view past the core's bound): refused, never cut. */
+  tooMany: boolean;
 }
 
 /**
@@ -921,7 +923,7 @@ export class Mentions {
     }
     text += value.slice(pos);
     const o = this.orig;
-    if (!o) return { text, mentions, keep: [], lostSpoiler: false, unchanged: false };
+    if (!o) return { text, mentions, keep: [], lostSpoiler: false, unchanged: false, tooMany: false };
     const toOut = (i: number): number => i - shrink.filter((x) => x.end <= i).reduce((n, x) => n + x.by, 0);
     const keep: EditKeep[] = [];
     const froms = [...new Set([...keptAt.keys(), ...this.styles.map((g) => g.from)])].sort((a, b) => a - b);
@@ -940,6 +942,6 @@ export class Mentions {
     const all = new Set(o.ranges.map((r) => r.start));
     const unchanged = text.trimEnd() === o.body.trimEnd() && mentions.length === 0 && kept.size === all.size &&
       keep.every((k) => k.start === k.from);
-    return { text, mentions, keep: keep.slice(0, LIMITS.ranges), lostSpoiler, unchanged };
+    return { text, mentions, keep, lostSpoiler, unchanged, tooMany: keep.length > LIMITS.editStarts };
   }
 }

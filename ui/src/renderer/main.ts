@@ -1678,7 +1678,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (editPending) return;
     const b = mentions.build(ta.value);
     if (b.unchanged || !b.text.trim()) return;
-    if (b.lostSpoiler) { showToast(ACTION_TOAST.error); return; }
+    // Never sent with a range cut away (a spoiler would go uncovered): refused here, as the spoiler guard.
+    if (b.lostSpoiler || b.tooMany) { showToast(ACTION_TOAST.error); return; }
     const a: Extract<RendererAction, { t: "edit" }> = { t: "edit", convId, msgId: id, text: b.text };
     if (b.mentions.length > 0) a.mentions = b.mentions;
     if (b.keep.length > 0) a.keep = b.keep;
@@ -2164,7 +2165,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const v: MessageActionsView = {};
     if (entriesOf(m).length > 0) v.open = () => openMenu(m.id);
     const acts = state === "ok" || state === "admins-only";
-    if (m.outgoing && m.editFailed === true && m.deleted !== true && acts) v.editFailed = () => openRetryEdit(m.id);
+    // Desktop shows icu:editFailed whenever the edit failed; the core checks the retry.
+    if (m.outgoing && m.editFailed === true && m.deleted !== true) v.editFailed = () => openRetryEdit(m.id);
     if (m.outgoing && m.deleted === true && m.deleteFailed === true && acts && Math.abs(Date.now() - m.ts) <= ACTION_WINDOW_MS) {
       v.deleteFailed = () => openRetryDelete(m.id);
     }

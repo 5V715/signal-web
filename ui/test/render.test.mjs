@@ -5138,3 +5138,14 @@ test("an_open_menu_or_picker_closes_when_its_message_is_deleted_or_removed", () 
   assert.equal(menuOf(s.document), null, "removed");
   assert.equal(appOf(s.document).inert, false);
 });
+
+test("a_failed_edit_shows_its_button_even_when_the_chat_may_not_send", () => {
+  const r = actionChat([mine({ id: "me.1", body: "fixed", edited: true, editFailed: true })], GROUP);
+  r.h.apply({ t: "conversations", items: [{ ...GROUP, sendState: "ended" }] });
+  const b = r.document.querySelector(".meta-failed");
+  assert.ok(b, "Desktop shows icu:editFailed whenever the edit failed");
+  click(r.document, b);
+  click(r.document, [...confirmOf(r.document).querySelectorAll("button")][1]);
+  // The core checks the retry (a refusal comes back as a toast).
+  assert.deepEqual(sentOf(r, "retry"), [{ t: "retry", convId: GROUP.id, msgId: "me.1" }]);
+});

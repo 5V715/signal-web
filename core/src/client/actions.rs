@@ -802,23 +802,18 @@ where
                 if target.revisions.len() >= MAX_REVISIONS {
                     return Err(perr(ERR_TOO_MANY_EDITS));
                 }
+                // More distinct range starts than an edit can keep: no edit (fix round 2).
+                if !crate::model::edit_starts_ok(target) {
+                    return Err(perr(ERR_NOT_EDITABLE));
+                }
                 let mut ranges = mention_ranges(session, &target.conv_id, text, mentions).await?;
                 let kept = kept_ranges(target, state, text, keeps, &ranges)?;
                 ranges.extend(kept);
                 ranges.sort_by_key(|r| match r {
                     BodyRange::Mention { start, .. } | BodyRange::Style { start, .. } => *start,
                 });
-                if ranges
-                    .iter()
-                    .filter(|r| matches!(r, BodyRange::Mention { .. }))
-                    .count()
-                    > MAX_RANGES
-                    || ranges
-                        .iter()
-                        .filter(|r| matches!(r, BodyRange::Style { .. }))
-                        .count()
-                        > MAX_RANGES
-                {
+                // Per kind (mentions, each style), as the store and Desktop count them.
+                if !crate::model::ranges_in_bounds(&ranges) {
                     return Err(perr(ERR_BAD_RANGE));
                 }
                 Ok((
@@ -865,12 +860,6 @@ where
     }
 }
 
-/// Whether our own message `m` reached nobody: `Failed` (an edit or
-/// delete that gave up has its own flag), and as this device recorded the
-/// send ([`Message::delivered_some`]); for a record without that (sent
-/// before it was kept), a direct chat counts as nobody, and a group as
-/// nobody only when every member of the stored state `state` (but us) is
-/// still owed it.
 /// The ranges of `target`'s newest body that `keeps` carry into the edit's
 /// `text` (see [`Client::send_edit_keeping`]); `fresh` are the edit's new
 /// mentions (a kept mention may not land on one).
@@ -923,10 +912,10 @@ fn kept_ranges(
                 BodyRange::Mention { aci, .. } => {
                     // Desktop keeps a mention only in a group and only of a
                     // member still in it (`processBodyRanges`, `removeStaleMentions`).
-                    let member = state.is_some_and(|st| {
-                        st.members
-                            .iter()
-                            .any(|(a, _)| a.service_id_string() == *aci)
+                    // Compared as ACIs (canonical forms), as the view does.
+                    let who = Aci::parse_from_service_id_string(aci);
+                    let member = who.is_some_and(|w| {
+                        state.is_some_and(|st| st.members.iter().any(|(a, _)| *a == w))
                     });
                     if n != 1 || new[s] != 0xFFFC || !member || !mention_at.insert(k.start) {
                         return Err(bad());
@@ -934,7 +923,7 @@ fn kept_ranges(
                     out.push(BodyRange::Mention {
                         start: k.start,
                         length: 1,
-                        aci: aci.clone(),
+                        aci: who.map(|w| w.service_id_string()).unwrap_or_default(),
                     });
                 }
                 BodyRange::Style { style, .. } => out.push(BodyRange::Style {
@@ -951,6 +940,12 @@ fn kept_ranges(
     Ok(out)
 }
 
+/// Whether our own message `m` reached nobody: `Failed` (an edit or
+/// delete that gave up has its own flag), and as this device recorded the
+/// send ([`Message::delivered_some`]); for a record without that (sent
+/// before it was kept), a direct chat counts as nobody, and a group as
+/// nobody only when every member of the stored state `state` (but us) is
+/// still owed it.
 fn never_reached(m: &Message, state: Option<&crate::model::StoredGroupState>, me: &str) -> bool {
     if m.status != MessageStatus::Failed {
         return false;

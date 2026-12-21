@@ -2482,6 +2482,18 @@ what Desktop **sends** and when.
   (`[{start, from}]`, `client::parse_keeps`, strict; `bad range`, a new `ACTION_ERRORS` code) and
   the view's `editRanges` / `editAnyTime` (`model::edit_ranges`, filled in
   `receive::with_member_names`); the renderer's side is in 6.9 ("signal-web, Task 5").
+- **signal-web, Task 5 fix round 2 (controller ruling):** `canEdit` (and so `editAnyTime`) only
+  when the newest body has at most `model::MAX_EDIT_STARTS` (= `MAX_RANGES`, 250) distinct range
+  starts, and the core refuses an edit of one with more (`not editable`): fails closed, so every
+  range can be kept and `editRanges` (only with `canEdit`) stays within the UI parser's bound
+  (the same constant, read by a drift test: at most 250 distinct starts, six kinds at each). The
+  merged ranges are counted per kind (mentions and each style, `ranges_in_bounds`), as the store
+  and Desktop do. A kept mention's member is compared as an ACI (canonical form) and stored
+  canonical. The renderer never cuts keeps: more than 250 is refused locally, as the spoiler
+  guard. **DIFFERS:** Desktop has no start bound (a message with more than 250 range starts is
+  editable there; the receive bound of 250 per kind is Desktop's). The failed edit's
+  `icu:editFailed` button shows whenever the edit failed, as Desktop (the retry still goes
+  through the core's checks).
 
 ### 6.5 Delete for everyone (send)
 

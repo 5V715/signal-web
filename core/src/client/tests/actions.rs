@@ -1625,6 +1625,7 @@ fn an_attachment_resend_of_a_message_deleted_meanwhile_is_nothing_to_retry() {
 
 use crate::client::KeepIn;
 use crate::model::{BodyRange, Style};
+use crate::model::{MAX_EDIT_STARTS, MessageView};
 
 fn keep(start: u32, from: u32) -> KeepIn {
     KeepIn { start, from }
@@ -1836,5 +1837,163 @@ fn a_reply_to_our_partly_delivered_group_message_goes_as_desktop() {
         .pool
         .run_until(c.client.compose_for(&gid, "re", Some(&none.id), &[]));
     assert!(is_err(&r, crate::client::ERR_BAD_REPLY), "{r:?}");
+    c.pool.run_until(c.client.lock());
+}
+
+// ------------------------------------------------- Task 5 fix round 2
+
+#[test]
+fn a_kept_spoiler_goes_on_the_wire() {
+    let mut c = connected();
+    let me = c.me();
+    let carol = random_aci().service_id_string();
+    let remote = c.pool.run_until(crate::send::tests::Remote::new(&[1]));
+    c.e.world
+        .recipients
+        .borrow_mut()
+        .insert(carol.clone(), remote.keys_json(None));
+    let mut m = msg(&carol, &me, T0 - 1000, "teh secret plan", true);
+    m.ranges = vec![spoiler(4, 6)];
+    c.put(&m);
+    let puts = |c: &Chat| {
+        c.e.world
+            .requests_to("PUT", &format!("/v1/messages/{carol}"))
+    };
+    let before = puts(&c).len();
+    status(
+        c.pool.run_until(
+            c.client
+                .send_edit_keeping(&m.id, "the secret plan", &[], &[keep(4, 4)]),
+        ),
+    );
+    let all = puts(&c);
+    assert_eq!(all.len(), before + 1);
+    let body: Value = serde_json::from_slice(&all.last().unwrap().1).unwrap();
+    let from = libsignal_protocol::ProtocolAddress::new(
+        me.clone(),
+        libsignal_protocol::DeviceId::try_from(OUR_DEVICE).unwrap(),
+    );
+    let content = c.pool.run_until(remote.open_put(&from, &carol, 1, &body));
+    let Some(crate::provision::proto::content::Content::EditMessage(em)) = content.content else {
+        panic!("not an EditMessage");
+    };
+    let dm = em.data_message.unwrap();
+    assert_eq!(dm.body.as_deref(), Some("the secret plan"));
+    assert_eq!(dm.body_ranges.len(), 1);
+    let r = &dm.body_ranges[0];
+    assert_eq!((r.start, r.length), (Some(4), Some(6)));
+    assert_eq!(
+        r.associated_value,
+        Some(crate::provision::proto::body_range::AssociatedValue::Style(
+            crate::provision::proto::body_range::Style::Spoiler as i32
+        ))
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+/// Our message to Bob with `n` distinct range starts: a bold and an italic one character
+/// each at every even offset (two kinds per start).
+fn formatted(c: &mut Chat, n: u32) -> Message {
+    let me = c.me();
+    let mut m = msg(
+        &c.bob.clone(),
+        &me,
+        T0 - 1000,
+        &"ab".repeat(n as usize),
+        true,
+    );
+    m.ranges = (0..n)
+        .flat_map(|i| {
+            [Style::Bold, Style::Italic].map(|style| BodyRange::Style {
+                start: 2 * i,
+                length: 1,
+                style,
+            })
+        })
+        .collect();
+    c.put(&m);
+    m
+}
+
+#[test]
+fn a_heavily_formatted_message_just_under_the_limit_edits_with_every_range() {
+    let mut c = offline();
+    let m = formatted(&mut c, MAX_EDIT_STARTS as u32);
+    let keeps: Vec<KeepIn> = (0..MAX_EDIT_STARTS as u32)
+        .map(|i| keep(2 * i, 2 * i))
+        .collect();
+    let text = format!("{}!", "ab".repeat(MAX_EDIT_STARTS));
+    status(
+        c.pool
+            .run_until(c.client.send_edit_keeping(&m.id, &text, &[], &keeps)),
+    );
+    // 250 bold and 250 italic: counted per style, as the store and Desktop do.
+    let s = c.stored(&m);
+    assert_eq!(s.ranges.len(), 2 * MAX_EDIT_STARTS);
+    assert!(crate::model::ranges_in_bounds(&s.ranges));
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_message_over_the_limit_of_range_starts_cannot_be_edited() {
+    let mut c = offline();
+    let me = c.me();
+    // 250 bold starts and one italic start: within the store's per-kind bound, 251 starts.
+    let mut m = msg(
+        &c.bob.clone(),
+        &me,
+        T0 - 1000,
+        &"ab".repeat(MAX_EDIT_STARTS),
+        true,
+    );
+    m.ranges = (0..MAX_EDIT_STARTS as u32)
+        .map(|i| BodyRange::Style {
+            start: 2 * i,
+            length: 1,
+            style: Style::Bold,
+        })
+        .chain([BodyRange::Style {
+            start: 1,
+            length: 1,
+            style: Style::Italic,
+        }])
+        .collect();
+    c.put(&m);
+    let v = MessageView::from(&c.stored(&m));
+    assert!(!v.can_edit && !v.edit_any_time && v.edit_ranges.is_none());
+    let r = c.pool.run_until(c.client.send_edit(&m.id, "x", &[]));
+    assert!(is_err(&r, ERR_NOT_EDITABLE), "{r:?}");
+    assert!(c.queue().entries.is_empty());
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_kept_mention_compares_member_acis_canonically() {
+    let mut c = connected();
+    let me = c.me();
+    let x = random_aci();
+    let gid = c.group([0x95; 32], &[x], |_| {});
+    let mut g = msg(&gid, &me, T0 - 100, "hi \u{FFFC}", true);
+    // Stored in another spelling of the same ACI.
+    g.ranges = vec![BodyRange::Mention {
+        start: 3,
+        length: 1,
+        aci: x.service_id_string().to_uppercase(),
+    }];
+    c.put_group_msg(&g);
+    status(
+        c.pool.run_until(
+            c.client
+                .send_edit_keeping(&g.id, "hey \u{FFFC}", &[], &[keep(4, 3)]),
+        ),
+    );
+    assert_eq!(
+        c.stored(&g).ranges,
+        vec![BodyRange::Mention {
+            start: 4,
+            length: 1,
+            aci: x.service_id_string()
+        }]
+    );
     c.pool.run_until(c.client.lock());
 }

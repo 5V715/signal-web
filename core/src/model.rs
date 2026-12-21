@@ -237,6 +237,28 @@ impl fmt::Debug for Revision {
 /// (`docs/protocol/signal-facts.md` section 4.7).
 pub const MAX_RANGES: usize = 250;
 
+/// Most distinct range starts the newest body of a message we may edit has
+/// (Task 5 fix round 2, controller ruling): every one can be kept by an
+/// edit (at most [`MAX_RANGES`] keeps), and the view's
+/// [`MessageView::edit_ranges`] stays within the UI parser's bound. A body
+/// with more takes no edit (fails closed).
+pub const MAX_EDIT_STARTS: usize = MAX_RANGES;
+
+/// The newest body's ranges start at no more than [`MAX_EDIT_STARTS`]
+/// distinct offsets.
+pub(crate) fn edit_starts_ok(m: &Message) -> bool {
+    let mut starts: Vec<u32> = m
+        .ranges
+        .iter()
+        .map(|r| match r {
+            BodyRange::Mention { start, .. } | BodyRange::Style { start, .. } => *start,
+        })
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    starts.len() <= MAX_EDIT_STARTS
+}
+
 /// At most this many bytes of quote text are kept (the body limit,
 /// [`crate::receive`]'s `MAX_BODY_BYTES`). Desktop has no bound on received
 /// quote text; signal-web needs one (facts 4.10).
@@ -1669,7 +1691,8 @@ impl From<&Message> for MessageView {
                 && !m.deleted
                 && !m.body.is_empty()
                 && m.revisions.len() < MAX_REVISIONS
-                && !reached_nobody(m),
+                && !reached_nobody(m)
+                && edit_starts_ok(m),
             // Note to Self: the conversation is our own ACI, the sender of
             // our own messages (`client::actions`: `conv_id == me`).
             can_delete: m.outgoing && !m.deleted && m.conv_id != m.sender && !reached_nobody(m),
@@ -1678,6 +1701,7 @@ impl From<&Message> for MessageView {
                 && !m.body.is_empty()
                 && m.revisions.len() < MAX_REVISIONS
                 && !reached_nobody(m)
+                && edit_starts_ok(m)
                 && m.conv_id == m.sender,
             edit_ranges: None,
             // Names are unknown here, never ids; a spoiler needs none, so

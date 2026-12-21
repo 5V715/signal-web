@@ -915,3 +915,15 @@ test("an_edit_keeps_its_original_ranges_by_place_and_flags_a_lost_spoiler", () =
   assert.deepEqual(b.keep, [{ start: 2, from: 2 }]);
   assert.equal(b.lostSpoiler, true);
 });
+
+test("an_edit_with_more_keeps_than_the_limit_is_refused_not_cut", () => {
+  // 251 starts can only come from a forged view (the core lists at most 250); never truncated.
+  const n = 251;
+  const body = "ab".repeat(n);
+  const ranges = Array.from({ length: n }, (_, i) => ({ start: 2 * i, length: 1, kind: i === n - 1 ? "spoiler" : "bold" }));
+  const m = new C.Mentions();
+  m.edit(body, body, ranges, []);
+  const b = m.build(body + "!");
+  assert.equal(b.tooMany, true);
+  assert.equal(b.keep.length, n, "nothing dropped silently");
+});

@@ -126,6 +126,48 @@ impl Remote {
         self.devs.iter().find(|d| d.id == id).unwrap()
     }
 
+    /// Open the message for `device` in a `PUT /v1/messages` JSON `body` sent
+    /// by `from` (an authenticated 1:1 send: PreKey or Signal message) to
+    /// account `to`, as the recipient does; the unpadded `Content`.
+    pub(crate) async fn open_put(
+        &self,
+        from: &ProtocolAddress,
+        to: &str,
+        device: u32,
+        body: &Value,
+    ) -> sp::Content {
+        let msgs = body["messages"].as_array().unwrap();
+        let m = msgs
+            .iter()
+            .find(|m| m["destinationDeviceId"] == device)
+            .unwrap();
+        let bytes = STANDARD.decode(m["content"].as_str().unwrap()).unwrap();
+        let ct = match m["type"].as_i64().unwrap() {
+            3 => CiphertextMessage::PreKeySignalMessage(
+                PreKeySignalMessage::try_from(&bytes[..]).unwrap(),
+            ),
+            1 => CiphertextMessage::SignalMessage(SignalMessage::try_from(&bytes[..]).unwrap()),
+            t => panic!("unexpected type {t}"),
+        };
+        let me = ProtocolAddress::new(to.to_owned(), DeviceId::try_from(device).unwrap());
+        let mut s = self.dev(device).stores.clone();
+        let plain = message_decrypt(
+            &ct,
+            from,
+            &me,
+            &mut s.clone(),
+            &mut s.clone(),
+            &mut s.clone(),
+            &s.clone(),
+            &mut s,
+            &mut SystemRng,
+        )
+        .await
+        .unwrap();
+        let i = plain.iter().rposition(|b| *b != 0).unwrap();
+        sp::Content::decode(&plain[..i]).unwrap()
+    }
+
     pub(crate) fn keys_json(&self, only: Option<u32>) -> Value {
         let b64 = |b: &[u8]| STANDARD_NO_PAD.encode(b);
         let devices: Vec<Value> = self

@@ -785,6 +785,8 @@ export const LIMITS = Object.freeze({
   emoji: 64,
   /** Mentions of one text to send (core `MAX_RANGES`). */
   mentions: 250,
+  /** Distinct range starts of a body an edit may keep (core `model::MAX_EDIT_STARTS`); editRanges list at most six kinds at each. */
+  editStarts: 250,
   /** Members of one "members" answer (core `MAX_LIST_ENTRIES`: a group's member bound). */
   members: 1001,
 });
@@ -1152,8 +1154,10 @@ function keepsOf(o: Rec, text: string | null): EditKeep[] | null | undefined {
 
 /** A message's editRanges for `body`, strictly (see EditRangeView); null when invalid. */
 function editRangesOf(v: unknown, body: string): EditRangeView[] | null {
-  if (!Array.isArray(v) || v.length < 1 || v.length > 2 * LIMITS.ranges) return null;
+  // The core's bound exactly: at most LIMITS.editStarts distinct starts, six kinds at each.
+  if (!Array.isArray(v) || v.length < 1 || v.length > EDIT_RANGE_KINDS.length * LIMITS.editStarts) return null;
   const out: EditRangeView[] = [];
+  const starts = new Set<number>();
   for (let i = 0; i < v.length; i++) {
     const d = Object.getOwnPropertyDescriptor(v, i);
     const r = rec(d && "value" in d ? d.value : undefined);
@@ -1162,6 +1166,8 @@ function editRangesOf(v: unknown, body: string): EditRangeView[] | null {
     const length = ts(r, "length");
     const kind = oneOf(r, "kind", EDIT_RANGE_KINDS);
     if (start === null || length === null || kind === null || length < 1 || start + length > body.length) return null;
+    starts.add(start);
+    if (starts.size > LIMITS.editStarts) return null;
     out.push({ start, length, kind });
   }
   return out;

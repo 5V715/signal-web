@@ -1651,11 +1651,30 @@ test("edit_any_time_and_edit_ranges_are_strict", () => {
     { ...own, editRanges: [{ start: 0, length: 1, kind: "mention", name: "Ana" }] },
     { ...own, editRanges: [{ start: 0, length: 1, kind: "mention", aci: "x" }] },
     { ...own, canEdit: undefined, editRanges: ranges },
-    { ...own, editRanges: Array.from({ length: 2 * LIMITS.ranges + 1 }, () => ({ start: 0, length: 1, kind: "bold" })) },
+    // More distinct starts than the core's MAX_EDIT_STARTS (it then sends no canEdit, no editRanges).
+    { ...own, body: "x".repeat(600), editRanges: Array.from({ length: LIMITS.editStarts + 1 }, (_, i) => ({ start: i, length: 1, kind: "bold" })) },
+    // More entries than six kinds at each start.
+    { ...own, editRanges: Array.from({ length: 6 * LIMITS.editStarts + 1 }, () => ({ start: 0, length: 1, kind: "bold" })) },
   ]) {
     for (const k of Object.keys(bad)) if (bad[k] === undefined) delete bad[k];
     assert.equal(parseWorkerEvent(messages([bad])), null, JSON.stringify(bad));
   }
+});
+
+test("edit_ranges_bound_matches_the_core_and_a_big_message_keeps_the_page", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const src = await readFile(new URL("../../core/src/model.rs", import.meta.url), "utf8");
+  const ranges = Number(/pub const MAX_RANGES: usize = (\d+);/.exec(src)?.[1]);
+  assert.match(src, /pub const MAX_EDIT_STARTS: usize = MAX_RANGES;/);
+  assert.equal(LIMITS.editStarts, ranges, "the parser's bound is the core's");
+  // Exactly at the bound: 250 starts with two kinds each parse.
+  const body = "ab".repeat(250);
+  const er = Array.from({ length: 250 }, (_, i) => [{ start: 2 * i, length: 1, kind: "bold" }, { start: 2 * i, length: 1, kind: "italic" }]).flat();
+  const own = { ...msg, id: "me.1", body, outgoing: true, status: "sent", canEdit: true, editRanges: er };
+  assert.equal(parseWorkerEvent(messages([own])).items[0].editRanges.length, 500);
+  // Over it the core sends neither: such a message (no canEdit) does not break the page.
+  const big = { ...msg, id: "me.2", body: "ab".repeat(251), outgoing: true, status: "sent", canReact: true, canDelete: true };
+  assert.equal(parseWorkerEvent(messages([own, big])).items.length, 2);
 });
 
 test("action_flags_are_true_only_on_our_own_live_messages", () => {
