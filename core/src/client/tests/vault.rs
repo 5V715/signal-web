@@ -576,26 +576,33 @@ fn ends_once_then_works(end: impl FnOnce(&mut V, &VC), wanted: &str) {
         })
     };
     run(&mut v.pool, &v.st, connected(w.clone(), 1));
-    // Every write that reached the vault's storage so far: none may follow
-    // once the session ended uncommitted (its buffered writes are dropped,
-    // never committed), whoever ends it.
     // A buffered write the half-written change left behind.
     let store = c1.store().unwrap();
     run(&mut v.pool, &v.st, store.put("client", "left-behind", &1u8)).unwrap();
     drop(store);
-    // Settle first: an earlier commit's writes and its garbage collection
-    // may still be landing (counted until they stop).
+
+    // Every write that reached the vault's storage so far: none may follow
+    // once the session ended uncommitted (its buffered writes are dropped,
+    // never committed), whoever ends it. Settle first: an earlier commit's
+    // writes and its garbage collection may still be landing (counted until
+    // they stop; bounded, so a vault that never goes quiet fails).
     let mut written = v.st.knobs.mutations();
-    loop {
+    let mut settled = false;
+    for _ in 0..40 {
         run(&mut v.pool, &v.st, async {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         });
         let now = v.st.knobs.mutations();
         if now == written {
+            settled = true;
             break;
         }
         written = now;
     }
+    assert!(
+        settled,
+        "vault storage never went quiet (6 s): cannot pin the flush count"
+    );
     end(&mut v, &c1);
     // Bounded: `eventually` panics after 10 s (a hang).
     let (s, d) = (seen1.clone(), done.clone());

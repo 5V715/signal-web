@@ -245,9 +245,10 @@ async fn change_actions<B: KvBackend + Clone, T>(
 }
 
 /// Whether read receipts can be queued now (signal-facts 6.7): the
-/// setting is on and the queue record reads. An unreadable queue is never
-/// rewritten, so its receipts are not queued (the reads go on; Desktop
-/// never reports a receipt failure).
+/// setting is on and the queue record reads. An unreadable queue's
+/// receipts are not queued (the reads go on; Desktop never reports a
+/// receipt failure); the next flush quarantines it
+/// ([`Inner::quarantine_actions`]) and later receipts queue again.
 pub(super) async fn receipts_queueable<B: KvBackend + Clone>(
     s: &Session<B>,
 ) -> Result<bool, CoreError> {
@@ -534,7 +535,16 @@ where
             let (kind, ranges) = self
                 .rules(&session, &target, state.as_ref(), &me, &req, now)
                 .await?;
-            Box::pin(self.inner.quarantine_actions(&session)).await?;
+            if let Err(e) = Box::pin(self.inner.quarantine_actions(&session)).await {
+                if session.receiver.is_uncommitted() {
+                    // The move was written halfway (it ended the session
+                    // uncommitted): lock, as the other half-writes here.
+                    drop(gate);
+                    drop(aci_guard);
+                    self.lock().await;
+                }
+                return Err(e);
+            }
             if !load_actions(&session.store).await?.has_room() {
                 return Err(perr(ERR_QUEUE_FULL));
             }
@@ -692,7 +702,16 @@ where
                 _ => return Err(nothing()),
             };
             group_check(&session, &target.conv_id).await?;
-            Box::pin(self.inner.quarantine_actions(&session)).await?;
+            if let Err(e) = Box::pin(self.inner.quarantine_actions(&session)).await {
+                if session.receiver.is_uncommitted() {
+                    // The move was written halfway (it ended the session
+                    // uncommitted): lock, as the other half-writes here.
+                    drop(gate);
+                    drop(aci_guard);
+                    self.lock().await;
+                }
+                return Err(e);
+            }
             let q = load_actions(&session.store).await?;
             if ts.is_some_and(|t| q.get(t).is_some()) {
                 return Err(nothing());

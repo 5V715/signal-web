@@ -10428,3 +10428,47 @@ fn a_damaged_sent_flag_is_labelled_as_such() {
     let e = decode_setting(&[9, 1]).unwrap_err();
     assert!(e.to_string().contains("read receipts"), "{e}");
 }
+
+#[test]
+fn a_failed_edit_write_keeps_the_quote_index() {
+    // Residual (as M2): an edit without a quote drops the stored quote; its
+    // index entry goes only after the message is written, so a failed write
+    // leaves the copy indexed for a later delete of its original.
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        rx.handle(
+            &send(&a, &us, &text("first", T0 - 10), T0 - 10).await,
+            T0 - 10,
+        )
+        .await
+        .unwrap();
+        let author = random_aci().service_id_string();
+        let mut m = get_message(&store, &a.aci(), &format!("{}.{}", a.aci(), T0 - 10))
+            .await
+            .unwrap()
+            .unwrap();
+        m.quote = Some(quote_of(&author, T0 - 50, "the secret"));
+        put_message(&store, &m).await.unwrap();
+        quote::note_quoted_by(&store, &m).await.unwrap();
+        assert_eq!(
+            quoted_by_in(&store, &author, T0 - 50).await,
+            vec![m.id.clone()]
+        );
+        *fk.fail_put.borrow_mut() = Some(store.physical_key_for_test(&msg_ns(&a.aci()), &m.id));
+        let r = rx
+            .handle(
+                &send(&a, &us, &edit_of(T0 - 10, "second", T0), T0).await,
+                T0,
+            )
+            .await;
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(
+            quoted_by_in(&store, &author, T0 - 50).await,
+            vec![m.id.clone()],
+            "index entry kept"
+        );
+    });
+}

@@ -453,8 +453,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
         // The old ranges belong to the old body: they never apply to the new
         // one; the edit's own ranges replace them.
         msg.ranges = e.ranges.clone();
-        if !e.has_quote && msg.quote.is_some() {
-            drop_quote_index(&self.store, &msg).await?;
+        // The index entry of a dropped quote goes after the message write
+        // (as `update_outgoing_group`): a failed write leaves the copy
+        // indexed, so a later delete of its original still finds it.
+        let indexed = (!e.has_quote && msg.quote.is_some()).then(|| msg.clone());
+        if indexed.is_some() {
             if let Some(q) = msg.quote.as_mut() {
                 q.text.zeroize();
             }
@@ -467,6 +470,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         msg.index_ts.retain(|t| *t != e.edit_ts);
         self.store.put(NS_EDITIDX, &new_key, &msg.id).await?;
         put_message(&self.store, &msg).await?;
+        if let Some(mut old) = indexed {
+            drop_quote_index(&self.store, &old).await?;
+            if let Some(q) = old.quote.as_mut() {
+                q.text.zeroize();
+            }
+        }
         Ok(Outcome::Applied(Box::new(msg)))
     }
 
