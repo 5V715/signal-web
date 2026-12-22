@@ -116,7 +116,7 @@ async fn etag_and_304() {
 
     for inm in [
         etag.clone(),
-        format!("w/{etag}"),
+        format!("W/{etag}"),
         format!("\"other\", {etag}"),
         "*".to_owned(),
     ] {
@@ -130,6 +130,13 @@ async fn etag_and_304() {
         let r = req(addr, "HEAD", "/plain.wasm", &[&h]).await;
         assert_eq!(r.status, 304, "HEAD If-None-Match {inm}");
     }
+    // Only the uppercase weak prefix is valid (RFC 9110 8.8.3): `w/` is no match.
+    let h = format!("If-None-Match: w/{etag}");
+    assert_eq!(
+        get(addr, "/plain.wasm", &[&h]).await.status,
+        200,
+        "w/ prefix"
+    );
     let r = get(addr, "/plain.wasm", &["If-None-Match: \"nope\""]).await;
     assert_eq!(r.status, 200);
     assert_eq!(r.body, [0, 97, 115, 109]);
@@ -375,4 +382,34 @@ async fn headers_json_still_applied_to_compressed() {
         assert_eq!(r.status, 304);
         check(&r, &format!("304 {hs:?}"));
     }
+}
+
+/// Same length, same mtime, other bytes (an in-place replacement by rename):
+/// the inode and ctime differ, so the cached tag is not reused.
+#[cfg(unix)]
+#[tokio::test]
+async fn etag_follows_a_same_size_same_mtime_replacement() {
+    let d = bundle();
+    let p = d.path();
+    let addr = start(p).await;
+    let first = get(addr, "/plain.wasm", &[]).await;
+    let tag = first.header("etag").unwrap();
+    let mtime = std::fs::metadata(p.join("plain.wasm"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let tmp = p.join("plain.tmp");
+    std::fs::write(&tmp, [9, 9, 9, 9]).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&tmp)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    std::fs::rename(&tmp, p.join("plain.wasm")).unwrap();
+    let h = format!("If-None-Match: {tag}");
+    let r = get(addr, "/plain.wasm", &[&h]).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, [9, 9, 9, 9]);
+    assert_ne!(r.header("etag").unwrap(), tag);
 }

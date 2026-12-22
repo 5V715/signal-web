@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::SeekFrom;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use bytes::{Bytes, BytesMut};
@@ -245,6 +245,7 @@ fn parse_qvalue(s: &str) -> Option<u16> {
 }
 
 /// Does `If-None-Match` match `etag` (weak comparison, RFC 9110 13.1.2)?
+/// The weak prefix is `W/`, case-sensitive (RFC 9110 8.8.3).
 fn none_match(headers: &hyper::HeaderMap, etag: &str) -> bool {
     headers
         .get_all(hyper::header::IF_NONE_MATCH)
@@ -252,33 +253,51 @@ fn none_match(headers: &hyper::HeaderMap, etag: &str) -> bool {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .map(str::trim)
-        .any(|t| {
-            t == "*"
-                || t.strip_prefix("W/")
-                    .or_else(|| t.strip_prefix("w/"))
-                    .unwrap_or(t)
-                    == etag
-        })
+        .any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == etag)
 }
 
-/// ETag cache, keyed by canonical path and the open file's length and mtime,
-/// so a file's bytes are hashed once (the image's bundle never changes).
-type TagKey = (PathBuf, u64, Option<SystemTime>);
-static TAGS: OnceLock<Mutex<HashMap<TagKey, String>>> = OnceLock::new();
+/// ETag cache key: canonical path, and the open file's length, mtime, inode
+/// and ctime, so a replaced file (rename, even with the same length and mtime)
+/// is hashed again. Each file is hashed once while unchanged.
+type TagKey = (PathBuf, u64, Option<SystemTime>, u64, i64, i64);
+type TagCell = Arc<tokio::sync::OnceCell<String>>;
+static TAGS: OnceLock<Mutex<HashMap<TagKey, TagCell>>> = OnceLock::new();
 const MAX_TAGS: usize = 4096;
 
-/// The strong ETag of an open file: a quoted SHA-256 hex of its bytes.
-/// Leaves the file positioned at its start.
-async fn etag(
-    path: &Path,
-    file: &mut tokio::fs::File,
-    meta: &std::fs::Metadata,
-) -> std::io::Result<String> {
-    let key = (path.to_path_buf(), meta.len(), meta.modified().ok());
-    let tags = TAGS.get_or_init(Default::default);
-    if let Some(t) = tags.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Ok(t.clone());
-    }
+fn tag_key(path: &Path, meta: &std::fs::Metadata) -> TagKey {
+    #[cfg(unix)]
+    let (ino, ctime, ctime_ns) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let (ino, ctime, ctime_ns) = (0, 0, 0);
+    (
+        path.to_path_buf(),
+        meta.len(),
+        meta.modified().ok(),
+        ino,
+        ctime,
+        ctime_ns,
+    )
+}
+
+#[cfg(test)]
+static HASHED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// How often `path` was hashed (tests only).
+#[cfg(test)]
+fn hash_count(path: &Path) -> usize {
+    HASHED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.as_path() == path)
+        .count()
+}
+
+/// Quoted lowercase SHA-256 hex of the rest of `file`.
+async fn hash_file(file: &mut tokio::fs::File) -> std::io::Result<String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -288,22 +307,45 @@ async fn etag(
         }
         h.update(&buf[..n]);
     }
-    file.seek(SeekFrom::Start(0)).await?;
-    let tag: String = std::iter::once('"')
-        .chain(h.finalize().iter().flat_map(|b| {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            [
-                HEX[(b >> 4) as usize] as char,
-                HEX[(b & 15) as usize] as char,
-            ]
-        }))
-        .chain(std::iter::once('"'))
-        .collect();
-    let mut map = tags.lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= MAX_TAGS {
-        map.clear();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut tag = String::with_capacity(66);
+    tag.push('"');
+    for b in h.finalize() {
+        tag.push(HEX[(b >> 4) as usize] as char);
+        tag.push(HEX[(b & 15) as usize] as char);
     }
-    map.insert(key, tag.clone());
+    tag.push('"');
+    Ok(tag)
+}
+
+/// The strong ETag of an open file: a quoted SHA-256 hex of its bytes.
+/// Concurrent first requests for one key share a single hash (a per-key
+/// once-cell); the others wait for it. Leaves the file positioned at its start.
+async fn etag(
+    path: &Path,
+    file: &mut tokio::fs::File,
+    meta: &std::fs::Metadata,
+) -> std::io::Result<String> {
+    let key = tag_key(path, meta);
+    let cell = {
+        let mut map = TAGS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_TAGS && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.entry(key).or_default().clone()
+    };
+    let tag = cell
+        .get_or_try_init(|| async {
+            #[cfg(test)]
+            HASHED.lock().unwrap().push(path.to_path_buf());
+            hash_file(file).await
+        })
+        .await?
+        .clone();
+    file.seek(SeekFrom::Start(0)).await?;
     Ok(tag)
 }
 
@@ -409,4 +451,36 @@ pub async fn serve(
         r.headers_mut().insert(k, v);
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_first_requests_hash_once() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("big.wasm");
+        std::fs::write(&path, vec![7u8; 4 * 1024 * 1024]).unwrap();
+        let path = std::fs::canonicalize(&path).unwrap();
+        let tasks: Vec<_> = (0..16)
+            .map(|_| {
+                let path = path.clone();
+                tokio::spawn(async move {
+                    let (mut f, m) = open_file(&path).await.unwrap();
+                    etag(&path, &mut f, &m).await.unwrap()
+                })
+            })
+            .collect();
+        let mut tags = std::collections::BTreeSet::new();
+        for t in tasks {
+            tags.insert(t.await.unwrap());
+        }
+        assert_eq!(tags.len(), 1);
+        assert_eq!(
+            hash_count(&path),
+            1,
+            "hashed once for 16 concurrent first requests"
+        );
+    }
 }
