@@ -161,3 +161,24 @@ Mirror Desktop. Pin the behaviour and strings with cites in a new facts section.
   - `recents_persist_in_vault`
   - `emoji_data_generation_is_deterministic`
 - [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** the full ui, web and core checks. **Step 5: Commit**
+
+### Task 6: ArrowUp edits the last message
+
+Owner, 2026-12-22 15:38: "Pressing up should lead to editing the last message".
+
+Mirror Desktop, `ts/components/CompositionArea.dom.tsx` L536-558 and L976-995:
+- ArrowUp in the focused composer starts editing the last editable message (`lastEditableMessageId`). Pin how Desktop's selector picks it: the newest own message that passes canEditMessage.
+- It does nothing when:
+  - an overlay is open;
+  - an IME composition is active (`event.isComposing`);
+  - the composer isn't focused;
+  - a draft exists (text, files or a quote);
+  - there is no editable message.
+- When it does nothing, it doesn't prevent the default (the caret moves as usual).
+- Reuse PR 4's edit mode (`startEdit`) and its canEdit/editAnyTime flags. Add facts §6.9 cites.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `arrow_up_in_empty_composer_edits_last_editable`
+  - `arrow_up_with_draft_or_overlay_or_ime_does_nothing`
+  - `arrow_up_skips_non_editable`
+- [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** the ui tests, tsc and check-sinks. **Step 5: Commit**
