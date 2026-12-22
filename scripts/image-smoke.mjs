@@ -11,6 +11,8 @@
 //  - every file of the signed manifest, byte for byte, and the manifest's
 //    signature, verified with the service worker's own code (web/verify.mjs)
 //    against the key pinned in the served sw.js,
+//  - br / gzip / identity representations (decoded, each equals the signed
+//    file), ETag + 304, Vary, and no sibling served under its own name,
 //  - no dotfiles or traversal, GET/HEAD only,
 //  - the relay: /healthz, the Origin allowlist on /tunnel and /mailbox (a
 //    foreign or missing Origin is refused, the SSRF guard refuses an unlisted
@@ -19,6 +21,7 @@
 // Nothing is printed but check names and status codes; exit status 1 on failure.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import net from "node:net";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -158,6 +161,64 @@ await check("every manifest file is served byte for byte", async () => {
     if (p.endsWith(".wasm")) eq(r.headers.get("content-type"), "application/wasm", `content-type of /${p}`);
     if (p.endsWith(".js")) eq(r.headers.get("content-type"), "text/javascript; charset=utf-8", `content-type of /${p}`);
   }
+});
+
+// One request on its own connection, read to the end: (status, lowercase headers, body).
+function rawFull(path, headers = []) {
+  return new Promise((resolve, reject) => {
+    const s = net.connect(Number(base.port), base.hostname);
+    s.setTimeout(30000, () => { s.destroy(); reject(new Error("timeout")); });
+    const chunks = [];
+    s.on("data", (d) => chunks.push(d));
+    s.on("error", reject);
+    s.on("end", () => {
+      const buf = Buffer.concat(chunks);
+      const end = buf.indexOf("\r\n\r\n");
+      if (end < 0) return reject(new Error("no header end"));
+      const lines = buf.toString("latin1", 0, end).split("\r\n");
+      const h = {};
+      for (const l of lines.slice(1)) {
+        const i = l.indexOf(":");
+        h[l.slice(0, i).trim().toLowerCase()] = l.slice(i + 1).trim();
+      }
+      resolve({ status: Number(lines[0].slice(9, 12)), headers: h, body: buf.subarray(end + 4) });
+    });
+    s.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, "Connection: close", ...headers].join("\r\n") + "\r\n\r\n");
+  });
+}
+
+await check("br, gzip and identity each decode to the signed file; ETag, 304 and Vary", async () => {
+  for (const p of ["core/signal_web_core_bg.wasm", "shell.js"]) {
+    const want = readFileSync(join(dist, p));
+    const tags = new Set();
+    for (const [ae, enc, decode] of [
+      ["br", "br", brotliDecompressSync],
+      ["gzip", "gzip", gunzipSync],
+      [null, undefined, (b) => b],
+      ["identity", undefined, (b) => b],
+    ]) {
+      const r = await rawFull(`/${p}`, ae ? [`Accept-Encoding: ${ae}`] : []);
+      eq(r.status, 200, `status of /${p} (${ae})`);
+      eq(r.headers["content-encoding"], enc, `content-encoding of /${p} (${ae})`);
+      eq(r.headers["vary"], "accept-encoding", `vary of /${p} (${ae})`);
+      eq(Number(r.headers["content-length"]), r.body.length, `content-length of /${p} (${ae})`);
+      eq(decode(r.body).equals(want), true, `decoded /${p} (${ae}) equals dist/${p}`);
+      eq(await checkFile(p, new Uint8Array(decode(r.body)), manifest), true, `manifest hash of decoded /${p} (${ae})`);
+      const tag = r.headers["etag"];
+      if (!/^"[0-9a-f]{64}"$/.test(tag ?? "")) throw new Error(`strong etag on /${p}: ${tag}`);
+      tags.add(`${enc}:${tag}`);
+      const nm = await rawFull(`/${p}`, [...(ae ? [`Accept-Encoding: ${ae}`] : []), `If-None-Match: ${tag}`]);
+      eq(nm.status, 304, `If-None-Match on /${p} (${ae})`);
+      eq(nm.body.length, 0, `304 body of /${p}`);
+      eq(nm.headers["etag"], tag, `304 etag of /${p}`);
+    }
+    eq(new Set([...tags].map((t) => t.split(":")[1])).size, 3, `one etag per representation of /${p}`);
+  }
+  for (const p of ["/core/signal_web_core_bg.wasm.br", "/core/signal_web_core_bg.wasm.gz"]) {
+    eq((await rawFull(p, ["Accept-Encoding: br, gzip"])).status, 404, p);
+  }
+  const h = await rawFull("/healthz", ["Accept-Encoding: br, gzip"]);
+  eq(h.headers["content-encoding"], undefined, "/healthz is never compressed");
 });
 
 await check("no dotfiles, traversal or writes", async () => {
