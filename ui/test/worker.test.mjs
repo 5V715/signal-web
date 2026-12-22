@@ -2587,7 +2587,7 @@ test("a_held_record_removed_meanwhile_leaves_a_plain_not_sent", async () => {
   assert.equal(out.slice(n).some((e) => e.t === "messages"), false);
 });
 
-// ---- Task 4: what notifications show (facts 5.14) ------------------------------------------
+// ---- Task 4: what notifications show (facts 6.13) ------------------------------------------
 
 const settle = async (n = 6) => { for (let i = 0; i < n; i++) await tick(); };
 
@@ -2679,4 +2679,43 @@ test("setting_persists_in_vault_and_clears_on_lock", async () => {
   await h({ t: "setNotifyContent", content: "name" });
   assert.equal(core.calls.length, calls);
   assert.ok(!out.slice(n).some((e) => e.t === "notifyContent"));
+});
+
+test("incoming_stays_in_order_when_the_setting_changes", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  let finish;
+  core.client.text = () => new Promise((res) => { finish = res; });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.10" }) });
+  await settle(2);
+  await h({ t: "setNotifyContent", content: "count" });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.11" }) });
+  await settle();
+  finish(JSON.stringify({ title: "Bob", body: "slow" }));
+  await settle();
+  assert.deepEqual(out.filter((e) => e.t === "incoming").map((e) => e.msgId), ["a.10", "a.11"],
+    "a fixed-text notification never overtakes one still being built");
+});
+
+test("a_text_that_never_answers_does_not_hold_up_the_next_session", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  core.client.text = () => new Promise(() => {}); // never answers
+  core.emit({ type: "messageAdded", message: msg({ id: "a.12" }) });
+  await settle(2);
+  await h({ t: "lock" });
+  core.client.content = "count";
+  const paired = h({ t: "pair" });
+  await settle();
+  const n = out.length;
+  core.emit({ type: "messageAdded", message: msg({ id: "a.13" }) });
+  assert.deepEqual(out.slice(n).filter((e) => e.t === "incoming"), [{ t: "incoming", convId: "aci:1", msgId: "a.13" }],
+    "at once, not behind the old session's text");
+  await paired;
 });

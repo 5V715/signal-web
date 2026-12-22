@@ -462,6 +462,9 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     progressAt.clear();
     pictureLatest.clear();
     textHold = null; // held core events of the old session's text send go with it
+    // The old session's notification texts are dropped; one hanging never holds up the next.
+    notifyChain = Promise.resolve();
+    notifyQueued = 0;
     return ++generation;
   };
   /**
@@ -497,6 +500,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let notifyContentWrites = 0;
   /** Notification texts are asked of the core one at a time, so they go out in order. */
   let notifyChain: Promise<void> = Promise.resolve();
+  /** Notifications queued on `notifyChain` and not yet posted (a fixed text waits behind them). */
+  let notifyQueued = 0;
 
   let rejectPair: ((e: Error) => void) | null = null;
   let abortReason: CloseReason = "locked"; // reported when a start-up abort (lock / bad SAS) wins
@@ -949,27 +954,37 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
 
   /**
    * The shell's notifier input for message `msgId` of `convId` (ours for a reaction). With
-   * the default setting at once, the fixed text; else the core's text (facts 5.14), asked
+   * the default setting at once, the fixed text; else the core's text (facts 6.13), asked
    * one at a time, in order, and dropped if the session ended meanwhile. Any failure or bad
    * answer: the fixed text.
    */
   function postIncoming(convId: string, msgId: string, reaction: boolean): void {
     const c = client;
-    if (notifyContent === "count" || !c) {
+    const ask = notifyContent !== "count" && c !== null;
+    // The fixed text goes at once unless a text is still being built: then it waits its turn,
+    // so notifications never go out of order.
+    if (!ask && notifyQueued === 0) {
       post({ t: "incoming", convId, msgId });
       return;
     }
     const gen = generation;
+    notifyQueued++;
     notifyChain = notifyChain.then(async () => {
-      if (gen !== generation) return;
-      let text: { title: string; body: string } | null = null;
       try {
-        text = parseCoreNotificationText(await c.notificationText(convId, msgId, reaction));
-      } catch {
-        // Locked meanwhile, or the core failed: the fixed text (or nothing, below).
+        if (gen !== generation) return;
+        let text: { title: string; body: string } | null = null;
+        if (ask && c) {
+          try {
+            text = parseCoreNotificationText(await c.notificationText(convId, msgId, reaction));
+          } catch {
+            // Locked meanwhile, or the core failed: the fixed text (or nothing, below).
+          }
+        }
+        if (gen !== generation) return;
+        post(text ? { t: "incoming", convId, msgId, title: text.title, body: text.body } : { t: "incoming", convId, msgId });
+      } finally {
+        if (gen === generation) notifyQueued--;
       }
-      if (gen !== generation) return;
-      post(text ? { t: "incoming", convId, msgId, title: text.title, body: text.body } : { t: "incoming", convId, msgId });
     });
   }
 
