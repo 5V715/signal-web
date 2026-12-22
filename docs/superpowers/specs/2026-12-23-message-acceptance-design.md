@@ -44,6 +44,20 @@ from blocked senders and blocked groups as Desktop does.
    decryption. No message, notification or receipt is produced.
 4. **DELETE and BLOCK_AND_DELETE** from the phone wipe that chat's local history, as Desktop does.
    SPAM sets a stored reported flag, which nothing shows yet.
+   - **Wiped:** messages, their attachments, pending outgoing sends, and the `sentin` flag (Desktop's
+     sent count goes back to 0).
+   - **Kept:** the conversation record and, for a group, `GroupInfo` (master key, state, endorsements,
+     sender keys), because Desktop does not leave the group on a synced delete.
+5. **Chat list** (Desktop): a chat that was deleted, or whose contact is `hidden` (`removalStage`), is
+   left out of the list the worker gives the renderer until a new message arrives in it. Blocked chats
+   produce no new messages, so they appear only if they already have history.
+6. **Held read receipts** (Desktop `handleReadAndDownloadAttachments`): read receipts held back while a
+   chat is not accepted are kept in a new versioned record. They are sent when the chat becomes
+   accepted, subject to the read-receipt setting. They go only to the senders of those messages, as
+   Desktop does.
+7. **Backup import** (link-and-sync, Desktop): `Contact.blocked`, `profileSharing`, `visibility`
+   (hidden) and `blockedAtTimestamp`, and `Group.whitelisted` and `blocked`, are applied on import. A
+   later storage sync overrides them, because storage is newer.
 
 ## Non-goals
 - **No writes to Signal's servers.** That means:
@@ -52,7 +66,8 @@ from blocked senders and blocked groups as Desktop does.
   - no leaving a group on a synced block;
   - no profile key send on a synced accept.
 
-  The only new outgoing message is the Keys request to our own devices.
+  The only new outgoing messages are the Keys request to our own devices and the held read receipts
+  (goal 6), which Desktop sends.
 - **No accept/block/delete buttons** in the browser, and no message-request screen. The phone stays
   the place to decide. This can be a later feature.
 - **AccountRecord**, and every storage field not listed above, are never decoded.
@@ -85,6 +100,8 @@ from blocked senders and blocked groups as Desktop does.
 - **C:** sync messages plus "who added us", without storage. Old read-only groups would stay requests.
 
 ## Decided by me, open to the owner's correction
+- Builder-check questions 1-3 (delete scope, chat list, held receipts, backup import): answered by
+  mirroring Desktop, in goals 4-7.
 - **Full refetch on change:** a sync fetches every CONTACT and GROUPV2 record when the manifest version
   changes, and stores only the last manifest version. There are no per-chat storage IDs; that is
   simpler, at a cost of a few thousand keys per change.
