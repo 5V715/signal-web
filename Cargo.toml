@@ -18,6 +18,15 @@ vault-mailbox = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd
 vault-server = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = false }
 vault-container = { git = "https://github.com/5V715/vault", rev = "81bd792010a70dd7cd78e749957a93b8f4c73cfb", default-features = false }
 
+# Release builds (the wasm core via `wasm-pack --release`, the relay, the signer):
+# fat LTO and one codegen unit make the core smaller and let LLVM inline across
+# crates. opt-level stays 3 (cargo's default): "s"/"z" would shrink the wasm
+# further but slow the crypto (curve25519, AES, zkgroup) that runs on every
+# message. The CI log's `wasm-size:` line shows the effect.
+[profile.release]
+lto = true
+codegen-units = 1
+
 # The passphrase store (native tests) derives its key with Argon2id; keep that fast in debug builds/tests.
 [profile.dev.package.argon2]
 opt-level = 3

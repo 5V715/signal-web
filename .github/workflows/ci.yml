@@ -83,6 +83,9 @@ jobs:
             wasm-pack build core --target web --release
             # Release wasm size (uncompressed), compared by hand across commits.
             echo "wasm-size: $(stat -c %s core/pkg/signal_web_core_bg.wasm)"
+            # ... and as the relay serves it (the image's .br/.gz siblings, tools/precompress).
+            mkdir -p "$RUNNER_TEMP/pc" && cp core/pkg/signal_web_core_bg.wasm "$RUNNER_TEMP/pc/"
+            cargo run --quiet --locked --release -p precompress -- "$RUNNER_TEMP/pc" | sed -n 's/^signal_web_core_bg\.wasm: /wasm-size-encoded: /p'
             # The 8 MiB stack is in the built core: the initial __stack_pointer (the
             # stack's top, rust-lld puts the stack first) must be at least 8 MiB.
             node scripts/check-wasm-stack.mjs core/pkg/signal_web_core_bg.wasm

@@ -96,6 +96,7 @@ History import: tick "Transfer message history" when linking to import the phone
 | `web/` | Bootstrap page, verifying service worker (`sw-src.mjs` → generated `sw.js`), verify/lock helpers |
 | `relay/` | WebSocket-to-TCP relay and static file server |
 | `tools/signer/` | Offline release signer: `keygen`, `manifest`, `sign`, `verify` |
+| `tools/precompress/` | Image build step: deterministic `.br`/`.gz` siblings of the verified bundle, checked by decoding |
 | `scripts/bundle.sh` | Assembles `dist/` and its manifest |
 | `Dockerfile` | Multi-arch image (amd64, arm64, arm/v7): static relay + signed bundle, `FROM scratch` |
 

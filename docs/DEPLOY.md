@@ -272,6 +272,16 @@ directory listings, no dot-files, no percent-encoded or backslash paths, no
 symlinks. Your proxy must not rewrite or strip these headers, and must pass
 WebSocket upgrades (`/tunnel`, `/mailbox/...`) and `Origin`.
 
+Each file also gets a strong `ETag` (the SHA-256 of the bytes sent), so a
+browser revalidating with `If-None-Match` gets a `304` without a body. A
+browser that accepts `br` or `gzip` gets the file precompressed
+(`Content-Encoding`, `Vary: Accept-Encoding`); the image build writes those
+`.br`/`.gz` siblings of the verified bundle and checks that each decodes back to
+its original. They are never served under their own names, and API and tunnel
+responses are never compressed. The service worker hashes the decoded bytes, so
+verification is the same either way. Your proxy may pass this through as it is;
+it need not (and for the WebSocket routes must not) compress anything itself.
+
 ## Caddy
 
 Caddy gets its certificate on its own and proxies WebSocket upgrades by
