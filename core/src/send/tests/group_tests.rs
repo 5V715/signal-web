@@ -256,6 +256,9 @@ struct FakeRefresh {
     /// A message of the group to delete for everyone during the next
     /// refresh (a delete handled while the send waits for the network).
     wipe: RefCell<Option<String>>,
+    /// A message of the group whose disappearing timer runs out (by
+    /// server time) during the next refresh.
+    expire: RefCell<Option<String>>,
 }
 
 #[async_trait(?Send)]
@@ -269,6 +272,16 @@ impl GroupStateRefresh for FakeRefresh {
         let wipe = self.wipe.borrow_mut().take();
         if let Some(id) = wipe {
             super::wipe_original(&self.store, _conv_id, &id).await;
+        }
+        let expire = self.expire.borrow_mut().take();
+        if let Some(id) = expire {
+            let mut m = crate::receive::get_message(&self.store, _conv_id, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            m.expires_in_ms = Some(1_000);
+            m.expires_at = Some(T0 - 1);
+            crate::receive::put_message(&self.store, &m).await.unwrap();
         }
         Ok(())
     }
@@ -501,6 +514,7 @@ async fn world(n: usize, devices: &[u32]) -> World {
         calls: Cell::new(0),
         next: RefCell::default(),
         wipe: RefCell::default(),
+        expire: RefCell::default(),
     });
     let sender = Sender::new(
         rx.clone(),
@@ -2821,6 +2835,59 @@ mod actions {
                 ))
             );
             assert_eq!(dm.required_protocol_version, Some(6));
+        });
+    }
+
+    /// Minor 5: a group resend whose record's disappearing timer ran out
+    /// during the refresh (after the caller read it, before the ACI lock)
+    /// is never sent: `nothing to retry`, for the upload's resend of its
+    /// pending record and for a text retry to who did not get it.
+    #[test]
+    fn a_group_resend_of_a_message_expired_meanwhile_sends_nothing() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let mut pending = super::super::original(&w.conv, &w.us.aci_str(), T0 - 300);
+            pending.outgoing = true;
+            pending.status = MessageStatus::Failed;
+            super::super::put_original(&w.us.store, &pending).await;
+            *w.refresh.expire.borrow_mut() = Some(pending.id.clone());
+            let before = (w.multi().len(), w.skdm_puts().len(), w.syncs().len());
+            let r = w
+                .sender
+                .send_group_message(
+                    &w.conv,
+                    &pending.body,
+                    pending.attachments.clone(),
+                    &crate::send::compose::Compose::of(&pending),
+                    T0,
+                    Some(&pending),
+                )
+                .await;
+            assert_eq!(perr_text(&r.unwrap_err().error), "nothing to retry");
+            assert_eq!(
+                (w.multi().len(), w.skdm_puts().len(), w.syncs().len()),
+                before,
+                "nothing went out"
+            );
+            // A text retry: member 1 did not get it; it expires during the
+            // retry's refresh.
+            w.gs.keys_denied.borrow_mut().insert(w.sid(1));
+            let out = w.send("brief", T0 + 10).await.unwrap();
+            assert_eq!(out.message.not_delivered.len(), 1);
+            w.gs.keys_denied.borrow_mut().clear();
+            *w.refresh.expire.borrow_mut() = Some(out.message.id.clone());
+            let before = (w.multi().len(), w.skdm_puts().len(), w.syncs().len());
+            let r = w.retry(&out.message.id, T0 + 20).await;
+            assert!(
+                matches!(&r, Err(CoreError::Protocol(m)) if m == "nothing to retry"),
+                "{:?}",
+                r.as_ref().map(|_| ())
+            );
+            assert_eq!(
+                (w.multi().len(), w.skdm_puts().len(), w.syncs().len()),
+                before,
+                "nothing went out"
+            );
         });
     }
 

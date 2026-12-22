@@ -690,7 +690,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // it was read: `nothing to retry`, as the other resend paths say
         // under this lock; nothing is stored or uploaded.
         if let Some(r) = retry {
-            super::resend_still_wanted(self.receiver.store(), conv, r, false).await?;
+            let server_now = self.server_time.fresh_now_ms(now_ms);
+            super::resend_still_wanted(self.receiver.store(), conv, r, false, server_now).await?;
         }
         let ts = match retry {
             Some(r) => r.ts,

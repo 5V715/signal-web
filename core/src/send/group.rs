@@ -775,7 +775,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // (one gone since goes without a record,
         // [`super::resend_still_wanted`]).
         if let Some(r) = retry {
-            super::resend_still_wanted(self.receiver.store(), conv_id, r, true).await?;
+            let server_now = self.server_time.fresh_now_ms(now_ms);
+            super::resend_still_wanted(self.receiver.store(), conv_id, r, true, server_now).await?;
         }
 
         let (ts, skdm_ts) = match retry {
@@ -979,14 +980,20 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Err(crate::receive::wiped_err());
         }
         // The record as it is now, read again under the ACI lock: one
-        // deleted for everyone (or gone) since is never sent, and its
-        // body and attachments go as they are now.
-        let stored =
-            match crate::receive::get_message(self.receiver.store(), conv_id, message_id).await {
-                Ok(Some(m)) if !m.deleted && m.ts == stored.ts => m,
-                Ok(_) | Err(CoreError::Decode(_)) => return Err(nothing()),
-                Err(e) => return Err(e),
-            };
+        // deleted for everyone, gone or expired (by server time) since is
+        // never sent, and its body and attachments go as they are now.
+        let server_now = self.server_time.fresh_now_ms(now_ms);
+        let stored = match crate::receive::get_message(self.receiver.store(), conv_id, message_id)
+            .await
+        {
+            Ok(Some(m))
+                if !m.deleted && m.ts == stored.ts && !super::compose::expired(&m, server_now) =>
+            {
+                m
+            }
+            Ok(_) | Err(CoreError::Decode(_)) => return Err(nothing()),
+            Err(e) => return Err(e),
+        };
         let ts = stored.ts;
         // The distribution messages get a fresh timestamp.
         let skdm_ts = now_ms.max(self.last_ts.get() + 1);
