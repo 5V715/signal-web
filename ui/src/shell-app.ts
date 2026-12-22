@@ -9,12 +9,12 @@
 
 import {
   CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
-  type BuildRefusal, type Notice, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
+  type BuildRefusal, type Notice, type Channel, type CoreState, type NotifyContent, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type ErrorCode, type Message, type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
 import { LOADING_TEXT, loadingIndicator } from "./loading.js";
-import { Notifier, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission } from "./notifier.js";
+import { NOTIFY_BODY, Notifier, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission, type NotifyText } from "./notifier.js";
 
 export interface WorkerPort {
   /** `transfer`: buffers to move, not copy (a file to send). */
@@ -262,6 +262,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   }, () => openConv);
   // The stored setting reported for this session (null: none yet); told to the renderer on chats.
   let notifyOn: boolean | null = null;
+  // What notifications show in this session (facts 5.14; "count" until the worker reports it).
+  // The shell enforces it on every text the worker hands over: nothing the setting does not
+  // allow reaches the OS.
+  let notifyContent: NotifyContent = "count";
+  let notifyContentReported = false;
   // A permission request is in flight (one at a time); `notifyAsk` ties its answer to a session.
   let notifyAsking = false;
   let notifyAsk = 0;
@@ -278,6 +283,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     showFailed = false;
     notifier.clear();
     notifyOn = null;
+    notifyContent = "count";
+    notifyContentReported = false;
     notifyAsking = false;
     notifyAsk++;
     if (askTimer !== null) notifyEnv.clearTimer(askTimer);
@@ -568,6 +575,15 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     overlay.appendChild(box);
     openDialog(overlay);
     cancel.focus?.();
+  }
+
+  /**
+   * What the setting allows of the worker's text: nothing for "count" (the fixed text), the
+   * title with the fixed body for "name", both for "message".
+   */
+  function allowedText(title: string | undefined, body: string | undefined): NotifyText | null {
+    if (title === undefined || body === undefined || notifyContent === "count") return null;
+    return notifyContent === "name" ? { title, body: NOTIFY_BODY } : { title, body };
   }
 
   /** The stored setting for the renderer; on but not allowed (revoked meanwhile): blocked too. */
@@ -1037,6 +1053,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // Applied once the worker reports the choice stored ("themeSetting").
         if (screen === "chats") toWorker({ t: "setTheme", mode: a.mode });
         return;
+      case "setNotifyContent":
+        // Applied once the worker reports it stored ("notifyContent"). The value only.
+        if (screen === "chats") toWorker({ t: "setNotifyContent", content: a.content });
+        return;
       case "setNotify":
         // Applied once the worker reports it stored ("notifySetting").
         if (screen !== "chats") return;
@@ -1226,6 +1246,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     renderer?.post({ t: "screen", screen: state });
     // Reported on the link screen: the renderer learns it once the chats screen shows.
     if (state === "chats" && notifyOn !== null) postNotifySetting(notifyOn);
+    if (state === "chats" && notifyContentReported) renderer?.post({ t: "notifyContent", content: notifyContent });
     if (state === "pair" && pendingNotice) {
       const notice = pendingNotice;
       pendingNotice = null;
@@ -1279,6 +1300,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         notifier.setEnabled(e.on);
         if (screen === "chats") postNotifySetting(e.on);
         return;
+      case "notifyContent":
+        // As notifySetting: only an unlocked session has one; the renderer sees it on chats.
+        if (screen !== "chats" && screen !== "link") return;
+        notifyContent = e.content;
+        notifyContentReported = true;
+        if (screen === "chats") renderer?.post({ t: "notifyContent", content: e.content });
+        return;
       case "unlinked":
         shownContent = true; // force a fresh renderer for the next screen
         pendingNotice = "unlinked";
@@ -1299,6 +1327,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       }
       case "messageRemoved":
+        notifier.forget(e.messageId); // its notification is taken back
         if (e.convId === openConv) { shownMsgs.delete(e.messageId); shownFailed.delete(e.messageId); }
         replyIds.get(e.convId)?.delete(e.messageId);
         renderer?.post(e);
@@ -1382,6 +1411,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       case "messages": {
         if (e.convId === openConv) noteShown(e.convId, e.items, e.update === true);
+        // Deleted for everyone: its notification is taken back (Desktop's removeBy).
+        for (const m of e.items) if (m.deleted === true) notifier.forget(m.id);
         renderer?.post(e);
         return;
       }
@@ -1398,7 +1429,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
             return;
           }
         }
-        notifier.onIncoming(e.convId, openConv, screen !== "chats" || historyPhase === "importing");
+        notifier.onIncoming(e.convId, openConv, screen !== "chats" || historyPhase === "importing",
+          e.msgId ?? null, allowedText(e.title, e.body));
         return;
       case "attachment": {
         const { purpose, ...u } = e;

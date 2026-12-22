@@ -1908,8 +1908,8 @@ function fakeNotify(perm = "default", answers = []) {
       if (a === "granted" || a === "denied") n.perm = a;
       return a instanceof Error ? Promise.reject(a) : Promise.resolve(a);
     },
-    show(onClick) {
-      const x = { onClick, closed: false, close() { x.closed = true; } };
+    show(text, onClick) {
+      const x = { text: { ...text }, onClick, closed: false, close() { x.closed = true; } };
       n.shown.push(x);
       return x;
     },
@@ -3396,4 +3396,92 @@ test("a_stored_record_in_an_answer_becomes_a_shown_message_and_a_direct_failed_t
   w.sent.length = 0;
   r.act({ t: "retryGroupSend", convId: "c", messageId: "me.8" });
   assert.deepEqual(w.sent, []);
+});
+
+// ---- Task 4: what notifications show (facts 5.14) ------------------------------------------
+
+const FIXED = { title: "Signal", body: "New message" };
+const withText = (convId, msgId, title, body) => ({ t: "incoming", convId, msgId, title, body });
+
+test("default_is_no_name_or_content", async () => {
+  const { w, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  // No content setting reported, or "count": the fixed text, whatever the worker sends.
+  w.emit(withText("a", "a.1", "Bob", "secret"));
+  assert.deepEqual(notify.shown[0].text, FIXED);
+  notify.fire(5000);
+  w.emit({ t: "notifyContent", content: "count" });
+  w.emit(withText("a", "a.2", "Bob", "secret"));
+  notify.fire(5000);
+  assert.ok(notify.shown.every((x) => x.text.title === "Signal" && x.text.body === "New message"));
+});
+
+test("name_only_shows_sender_and_group", async () => {
+  const { w, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  w.emit({ t: "notifyContent", content: "name" });
+  w.emit(withText("a", "a.1", "Bob in Team", "the body is not allowed"));
+  assert.deepEqual(notify.shown[0].text, { title: "Bob in Team", body: "New message" }, "the setting's fixed body");
+  notify.fire(5000);
+  w.emit({ t: "incoming", convId: "a", msgId: "a.2" }); // no text from the core: fixed
+  assert.deepEqual(notify.shown.at(-1).text, FIXED);
+});
+
+test("name_and_content_shows_text_per_desktop_rules", async () => {
+  const { w, r, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  w.emit({ t: "notifyContent", content: "message" });
+  assert.deepEqual(r.got.filter((u) => u.t === "notifyContent"), [{ t: "notifyContent", content: "message" }]);
+  w.emit(withText("a", "a.1", "Bob", "hi @Kai"));
+  assert.deepEqual(notify.shown[0].text, { title: "Bob", body: "hi @Kai" });
+  assert.ok(!r.got.some((u) => JSON.stringify(u).includes("hi @Kai")), "the text never reaches the renderer");
+  // A message deleted for everyone, or removed, takes its notification back.
+  w.emit({ t: "messages", convId: "a", append: true, update: true,
+    items: [{ id: "a.1", convId: "a", sender: "s", ts: NOW, body: "", outgoing: false, status: "received", attachments: [], deleted: true }] });
+  assert.ok(notify.shown[0].closed, "deleted: closed");
+  notify.fire(5000);
+  w.emit(withText("a", "a.2", "Bob", "two"));
+  w.emit({ t: "messageRemoved", convId: "a", messageId: "a.2" });
+  assert.ok(notify.shown.at(-1).closed, "removed: closed");
+});
+
+test("set_notify_content_goes_to_the_worker_on_chats_only", async () => {
+  const { env, w, r } = await notifyChats("granted");
+  r.act({ t: "setNotifyContent", content: "message" });
+  r.act({ t: "setNotifyContent", content: "everything" }); // invalid: dropped
+  r.act({ t: "setNotifyContent", content: "name", title: "x" }); // invalid: dropped
+  assert.deepEqual(w.sent.filter((c) => c.t === "setNotifyContent"), [{ t: "setNotifyContent", content: "message" }]);
+  w.emit({ t: "state", state: "pair" });
+  const fresh = env.renderers.at(-1);
+  fresh.act({ t: "setNotifyContent", content: "name" });
+  assert.equal(w.sent.filter((c) => c.t === "setNotifyContent").length, 1, "not off the chats screen");
+});
+
+test("setting_persists_in_vault_and_clears_on_lock", async () => {
+  const notify = fakeNotify("granted");
+  const env = fakeEnv({ notify });
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "notifyContent", content: "message" }); // locked: ignored
+  w.emit({ t: "state", state: "link" });
+  w.emit({ t: "notifyContent", content: "message" });
+  assert.deepEqual(env.renderers.at(-1).got.filter((u) => u.t === "notifyContent"), [], "not on the link screen");
+  w.emit({ t: "state", state: "chats" });
+  const r = env.renderers.at(-1);
+  assert.deepEqual(r.got.filter((u) => u.t === "notifyContent"), [{ t: "notifyContent", content: "message" }], "told once on chats");
+  w.emit(convs("a"));
+  w.emit({ t: "notifySetting", on: true });
+  w.emit(withText("a", "a.1", "Bob", "first"));
+  w.emit(withText("a", "a.2", "Bob", "pending secret"));
+  // Lock: the shown one closes, the pending text is gone, the setting is forgotten.
+  w.emit({ t: "state", state: "pair" });
+  assert.ok(notify.shown[0].closed);
+  notify.fire(5000);
+  assert.equal(notify.shown.length, 1);
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("a"));
+  w.emit({ t: "notifySetting", on: true });
+  w.emit(withText("a", "a.3", "Bob", "next session"));
+  assert.deepEqual(notify.shown.at(-1).text, FIXED, "the next session starts at the default until told");
 });
