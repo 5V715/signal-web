@@ -907,12 +907,17 @@ impl JsClient {
 
     /// Store the default skin tone `tone` (0 None .. 5, Desktop's
     /// `SKIN_TONE_ORDER`). Answers the new settings as `getEmojiPrefs`
-    /// does. Rejects for any other number, or when locked.
+    /// does. Rejects for any other number (a JS number is taken as `f64`,
+    /// so 261 or 5.5 is not wrapped to a tone), or when locked.
     #[wasm_bindgen(js_name = setEmojiSkinTone)]
-    pub fn set_emoji_skin_tone(&self, tone: u8) -> Promise {
+    pub fn set_emoji_skin_tone(&self, tone: f64) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
-            let t = SkinTone::from_index(tone)
+            let t = (0.0..=5.0)
+                .contains(&tone)
+                .then_some(tone)
+                .filter(|v| v.fract() == 0.0)
+                .and_then(|v| SkinTone::from_index(v as u8))
                 .ok_or_else(|| JsValue::from(js_sys::Error::new("unknown skin tone")))?;
             let p = core.set_emoji_skin_tone(t).await.map_err(js_err)?;
             Ok(JsValue::from_str(&p.to_json()))
