@@ -1,0 +1,23 @@
+[package]
+name = "precompress"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Build-time, deterministic .br/.gz siblings of the signed bundle's files for the relay"
+
+[lib]
+name = "precompress"
+path = "src/lib.rs"
+
+[[bin]]
+name = "precompress"
+path = "src/main.rs"
+
+[dependencies]
+# Pure-Rust encoders and decoders (no C code); the decoders check every sibling.
+brotli = "9"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[dev-dependencies]
+tempfile = "3"
