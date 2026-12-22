@@ -6689,3 +6689,21 @@ test("picker_bar_scrolls_the_selected_entry_into_view_as_desktop", () => {
     assert.equal(nav.scrollLeft, 112);
   } finally { if (had) proto.getBoundingClientRect = orig; else delete proto.getBoundingClientRect; }
 });
+
+// ---- Final review T6 ---------------------------------------------------------------------
+test("arrow_up_is_not_held_by_a_running_retry_outside_the_loaded_window", () => {
+  const r = actionChat([mine({ body: "earlier" })]);
+  r.h.enqueue(CONV.id, [outItem()]);
+  r.h.apply({ t: "attachmentSendStarted", convId: CONV.id, messageId: "me.9" });
+  r.h.apply({ t: "attachmentSendFailed", convId: CONV.id, error: "network", notSaved: false });
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [failedMsg({ ts: 2 })] });
+  click(r.document, button(r.document, "Retry"));
+  r.h.apply({ t: "attachmentSendStarted", convId: CONV.id, messageId: "me.9" });
+  // Reopened: the newest page is loaded, the old failed message is not, while it is sent again.
+  const row = (c) => elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(c.title));
+  r.click(row(CONV2));
+  r.click(row(CONV));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [mine({ body: "earlier" })] });
+  arrowUp(r.document);
+  assert.equal(ta(r.document).value, "earlier", "an old message sent again keeps its place: never the newest");
+});

@@ -3007,7 +3007,8 @@ UI string.
   - **DIFFERS:** nothing happens while the chat has a pending bubble (also a failed one), an
     unanswered text, a new file queued, or a running file whose message is not listed yet (the
     core names it at the start and shows it after the upload): Desktop has stored it by then
-    and would pick it. A retry waiting in the queue does not hold the key.
+    and would pick it. A retry, waiting or running (also of a message outside the loaded window), does not hold
+    the key: it keeps its message's id and timestamp, so it never becomes the newest.
   - Nothing happens while an edit is open, so the arrow never replaces what was typed. A
     composer of blanks only counts as a draft (as the menu's Edit treats it).
 

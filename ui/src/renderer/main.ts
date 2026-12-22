@@ -2789,9 +2789,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // A message on its way (or one that failed before it was stored) is newer than any
     // listed: never edit an older one in its place. textRoutes outlives a chat switch.
     if (pendingTexts.some((p) => p.convId === convId) || [...textRoutes.values()].includes(convId)) return false;
-    // A file's message is listed only after its upload, though it is named at the start.
+    // A new file's message is listed only after its upload, though it is named at the start.
+    // A retry keeps its message's id and timestamp: it never becomes the newest, so it holds
+    // nothing (also when that message is outside the loaded window).
     const run = queue.running(convId);
-    if (queue.waitingNew(convId) > 0 || (run !== null && (run.messageId === null || !st.msgs.has(run.messageId)))) return false;
+    const newRun = run !== null && !(run.messageId !== null && queue.pending(convId, run.messageId));
+    if (queue.waitingNew(convId) > 0 || (newRun && (run.messageId === null || !st.msgs.has(run.messageId)))) return false;
     const now = Date.now();
     const msgs = sortedMsgs().filter((x) => x.convId === convId && x.outgoing);
     // Note to Self (no 24 h window): the core offers reactions there, never delete for everyone.
