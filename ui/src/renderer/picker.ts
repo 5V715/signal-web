@@ -198,11 +198,44 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
       e.preventDefault();
       e.stopPropagation();
       const c = cells[to];
-      if (c) c.button.focus?.();
+      if (!c || c.button === b) return;
+      // Desktop's FunKeyboard: focus without the browser's scrolling, then scrollToState.
+      c.button.focus?.({ preventScroll: true });
+      scrollToCell(c);
     });
     cell.appendChild(b);
     cells.push({ section: sectionIndex, row, col, grow, button: b });
     return cell;
+  }
+
+  /**
+   * Cell `x`'s row in the scroll content (px): from the layout boxes and the scroll position,
+   * else from its offsetTop in the (relative) body.
+   */
+  function box(x: Cell): { start: number; end: number } {
+    const row = x.button.closest<HTMLElement>("[role=row]");
+    const r = row?.getBoundingClientRect?.();
+    if (r && r.height > 0) {
+      const start = r.top - (body.getBoundingClientRect?.().top ?? 0) + (body.scrollTop || 0);
+      return { start, end: start + r.height };
+    }
+    const start = row?.offsetTop ?? 0;
+    return { start, end: start + (row?.offsetHeight ?? 0) };
+  }
+
+  /**
+   * Bring cell `x`'s row into view as Desktop's scrollToState does for every key move
+   * (GridKeyboardDelegate L53-58: the virtualizer's scrollToIndex, align "auto", 20 px scroll
+   * paddings): past the bottom edge it ends 20 px above it, past the top it starts 20 px below
+   * it, else nothing scrolls.
+   */
+  function scrollToCell(x: Cell): void {
+    const h = body.clientHeight || 0;
+    if (h <= 0) return;
+    const top = body.scrollTop || 0;
+    const { start, end } = box(x);
+    if (end >= top + h - SCROLL_PADDING) body.scrollTop = end - h + SCROLL_PADDING;
+    else if (start <= top + SCROLL_PADDING) body.scrollTop = Math.max(0, start - SCROLL_PADDING);
   }
 
   /** Desktop's GridKeyboardDelegate: the cell index the key moves to, or null. */
@@ -236,19 +269,6 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
         // Desktop's onPageUp / onPageDown (GridKeyboardDelegate L158-210) on the layout: rows
         // are measured in pixels in the scroll area (headers count), with Desktop's 25% margin
         // and 20 px scroll paddings (useFunVirtualGrid L455-456).
-        const bodyTop = body.getBoundingClientRect?.().top ?? 0;
-        const box = (x: Cell): { start: number; end: number } => {
-          const row = x.button.closest<HTMLElement>("[role=row]");
-          // The row's place in the scroll content: from the layout boxes (whatever the offset
-          // parent is under content-visibility), else its offsetTop in the (relative) body.
-          const r = row?.getBoundingClientRect?.();
-          if (r && r.height > 0) {
-            const start = r.top - bodyTop + (body.scrollTop || 0);
-            return { start, end: start + r.height };
-          }
-          const start = row?.offsetTop ?? 0;
-          return { start, end: start + (row?.offsetHeight ?? 0) };
-        };
         const h = body.clientHeight || 0;
         const top = body.scrollTop || 0;
         const margin = h * PAGE_MARGIN;

@@ -6121,7 +6121,7 @@ test("recents_persist_in_vault", () => {
 });
 
 test("picker_page_up_and_down_page_as_desktop", () => {
-  // Desktop's GridKeyboardDelegate onPageUp / onPageDown (L158-210) on the real layout: a cell
+  // Desktop's GridKeyboardDelegate onPageUp / onPageDown (L158-210) on the offsetTop fallback: a cell
   // not near the viewport's edge first goes to the column's last (first) cell in view; one near
   // it moves a viewport; headers count; 25% margin, 20 px scroll paddings.
   const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
@@ -6144,8 +6144,7 @@ test("picker_page_up_and_down_page_as_desktop", () => {
       y += 12;
     }
     Object.defineProperty(body, "clientHeight", { value: 440, configurable: true });
-    let scrollTop = 0;
-    Object.defineProperty(body, "scrollTop", { get: () => scrollTop, configurable: true });
+    Object.defineProperty(body, "scrollTop", { value: 0, writable: true, configurable: true });
     const smiley = (row) => p.querySelectorAll('[data-section="SMILIES_AND_PEOPLE"] [role=row]')[row].querySelectorAll(".emoji-cell")[0];
     // Smileys row k starts at 144 + 44k. Not near the bottom: to the column's last cell in view (start <= 400).
     keyOn(r.document, smiley(0), "PageDown");
@@ -6154,7 +6153,7 @@ test("picker_page_up_and_down_page_as_desktop", () => {
     keyOn(r.document, smiley(5), "PageDown");
     assert.ok(f.last === smiley(14), "then a page");
     // Scrolled to 400; row 14 is not near the top: to the column's first cell in view (end >= 440).
-    scrollTop = 400;
+    body.scrollTop = 400;
     keyOn(r.document, smiley(14), "PageUp");
     assert.ok(f.last === smiley(6), "first to the first cell in view");
     // Near the top: a viewport back (end >= 452 - 440 + 40), across the header into Recents.
@@ -6480,4 +6479,51 @@ test("view_once_and_deleted_cannot_be_saved", () => {
     click(live.document, lb);
     assert.ok(!menuItems(live.document).some((i) => i.textContent === "Download"), "deleted later");
   }
+});
+
+test("picker_pages_keep_full_steps_and_scroll_as_desktop", () => {
+  // The layout through getBoundingClientRect (the production path): the picker scrolls itself as
+  // Desktop's scrollToIndex (align "auto", 20 px paddings) and focuses without the browser's scroll.
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  const f = trackFocus(r.document);
+  try {
+    click(r.document, emojiButton(r.document));
+    const p = emojiPicker(r.document);
+    const body = p.querySelector(".emoji-body");
+    Object.defineProperty(body, "clientHeight", { value: 440, configurable: true });
+    Object.defineProperty(body, "scrollTop", { value: 0, writable: true, configurable: true });
+    body.getBoundingClientRect = () => ({ top: 0, bottom: 440, height: 440 });
+    let y = 0;
+    for (const sec of p.querySelectorAll(".emoji-section")) {
+      y += 44;
+      for (const row of sec.querySelectorAll("[role=row]")) {
+        const top = y;
+        row.getBoundingClientRect = () => ({ top: top - body.scrollTop, bottom: top + 44 - body.scrollTop, height: 44 });
+        y += 44;
+      }
+      y += 12;
+    }
+    const smiley = (row) => p.querySelectorAll('[data-section="SMILIES_AND_PEOPLE"] [role=row]')[row].querySelectorAll(".emoji-cell")[0];
+    // A category jump put Smileys' header at the top (row k starts at 144 + 44k).
+    body.scrollTop = 100;
+    const steps = [
+      ["PageDown", 8, 120], ["PageDown", 17, 516], ["PageDown", 26, 912],
+      ["PageUp", 18, 912], ["PageUp", 9, 520], ["ArrowUp", 8, 476],
+    ];
+    let at = smiley(0);
+    for (const [k, row, scroll] of steps) {
+      keyOn(r.document, at, k);
+      assert.ok(f.last === smiley(row), `${k}: to row ${row}`);
+      assert.equal(body.scrollTop, scroll, `${k}: scrolled to ${scroll}`);
+      at = f.last;
+    }
+  } finally { f.restore(); }
+});
+
+test("picker_sections_have_no_content_visibility_placeholders", async () => {
+  // A skipped section's placeholder height made PageUp jump categories (real Chrome): not used.
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  assert.ok(!/content-visibility|contain-intrinsic-size/.test(css));
 });

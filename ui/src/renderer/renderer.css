@@ -587,9 +587,6 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .emoji-body { position: relative; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 /* position: relative: the rows' offsetTop is measured in the scroll area (PageUp / PageDown). */
 .emoji-section + .emoji-section { margin-top: 12px; }
-/* Sections out of view are not laid out or painted (all ~1,900 cells are built: no virtualising);
-   they stay in the DOM, focusable and announced. */
-.emoji-section { content-visibility: auto; contain-intrinsic-size: auto 360px; }
 .emoji-section-head { display: flex; align-items: center; justify-content: space-between; min-height: 44px; }
 .emoji-section-title { font-size: 13px; font-weight: 600; color: var(--muted); }
 .emoji-tone-button {

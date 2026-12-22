@@ -3370,9 +3370,13 @@ and a picker". Desktop (Signal-Desktop 8.42.0-alpha.1 checkout, commit 2ad75a9;
   from the scroll position, in pixels (section headers count), with its 25% margin (L16) and 20 px
   scroll paddings (`useFunVirtualGrid.dom.tsx` L455-456). A cell not within 25% of the viewport's
   bottom (top) first goes to the last (first) cell of its column in the viewport; one already near
-  that edge moves a viewport on (back), in the same column, across sections. **DIFFERS:** no virtualisation (all ~1,900 cells are built; sections
-  out of view skip layout and paint with `content-visibility: auto`, still focusable and
-  announced); the bar shows an emoji per entry where Desktop draws icons (hidden from screen
+  that edge moves a viewport on (back), in the same column, across sections. Every key move
+  (arrows, Home/End, pages) focuses the cell without the browser's scrolling and then scrolls as
+  Desktop's `scrollToState` (`GridKeyboardDelegate.dom.tsx` L53-58: `scrollToIndex`, align
+  "auto", the 20 px paddings): a row past the bottom edge ends 20 px above it, one past the top
+  starts 20 px below it, a row in view does not scroll; so pages stay whole. **DIFFERS:** no
+  virtualisation (all ~1,900 cells are built; `content-visibility` was tried and removed: a
+  skipped section's placeholder height made PageUp jump categories in Chrome); the bar shows an emoji per entry where Desktop draws icons (hidden from screen
   readers; the entries are named by Desktop's labels); no sticker or GIF tabs (and so the composer's button is the emoji
   picker's, not the Fun picker's); no "Customize reactions" button (signal-web stores no
   preferred reactions, 6.6); the search field takes at most 64 characters.
