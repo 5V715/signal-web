@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The emoji picker's and the `:shortcode` completion's data and search (facts 6.14), Desktop's
 // `packages/emoji` (Emoji.std.ts, EmojiSearch.std.ts, _internal/*) over the generated table
-// (../emoji-set.ts) and names (../emoji-names.ts). Pure: no DOM. Decoded once, on first use.
+// (../emoji-set.ts) and names (./emoji-names.ts, renderer only). Pure: no DOM. Decoded once, on first use.
 
-import { EMOJI_CATEGORY_SIZES, EMOJI_NAMES } from "../emoji-names.js";
+import { EMOJI_CATEGORY_SIZES, EMOJI_NAMES } from "./emoji-names.js";
 import { parentOf, tableParents } from "../emoji-set.js";
 
 /** Desktop's `Emoji.Category` (Emoji.std.ts L53-62). */

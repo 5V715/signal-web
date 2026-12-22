@@ -5,7 +5,7 @@ Run by hand, never at build time:
 
     python3 -I core/tools/gen_emoji.py PATH/TO/emoji-datasource.json > core/src/emoji.rs
     python3 -I core/tools/gen_emoji.py --table PATH/TO/emoji-datasource.json > ui/src/emoji-table.ts
-    python3 -I core/tools/gen_emoji.py --names PATH/TO/emoji-datasource.json > ui/src/emoji-names.ts
+    python3 -I core/tools/gen_emoji.py --names PATH/TO/emoji-datasource.json > ui/src/renderer/emoji-names.ts
 
 The two TypeScript modules are the UI's copy of the same table (facts 6.14): `--table` the
 emoji (each parent and its skin-tone variants, as templates the generator checks against
