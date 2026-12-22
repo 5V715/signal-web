@@ -316,8 +316,10 @@ interface TextHold {
   text: string;
   /** Newest copy by id, in the order first held. */
   held: Map<string, Message>;
-  /** Held ids the core removed meanwhile (never posted, never brought back by the answer). */
+  /** Held ids the core removed meanwhile (never brought back by the answer). */
   removed: Set<string>;
+  /** Ids passed on to make room (posted already): a removal of one still counts in `removed`. */
+  passed: Set<string>;
 }
 
 /** Whether `m` could be the record of a text send of `text`: ours, live, sent or failed, no attachments, that body. */
@@ -483,8 +485,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    * attachments, the sent text as body) is held until its answer, by id, and so is every
    * later event of a held id (the newest copy replaces the held one), so its stored message
    * reaches the renderer only with the answer. At most LIMITS.pendingTexts are held: the
-   * oldest is passed on to make room. A held message the core removes meanwhile is dropped
-   * (`removed`). Dropped with the session (bumpGeneration).
+   * oldest is passed on to make room (`passed`). A held or passed message the core removes
+   * meanwhile is never brought back by the answer (`removed`). Dropped with the session (bumpGeneration).
    */
   let textHold: TextHold | null = null;
   // Generation whose client is linking (null: none). A link abandoned by
@@ -694,6 +696,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
             if (hold.held.size >= LIMITS.pendingTexts) {
               const [oldId, old] = hold.held.entries().next().value as [string, Message];
               hold.held.delete(oldId);
+              hold.passed.add(oldId);
               post({ t: "messages", convId: old.convId, items: [old], append: true });
             }
             hold.held.set(m.id, m);
@@ -736,7 +739,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         // nobody holds).
         const hold = textHold;
         if (hold !== null && hold.gen === generation && e.convId === hold.convId && typeof e.messageId === "string" &&
-          hold.held.delete(e.messageId)) hold.removed.add(e.messageId);
+          (hold.held.delete(e.messageId) || hold.passed.has(e.messageId))) hold.removed.add(e.messageId);
         post({ t: "messageRemoved", convId: e.convId, messageId: e.messageId } as WorkerEvent);
         return;
       }
@@ -1122,7 +1125,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (gen !== generation) return;
     if (!c) { failed("failed", "locked"); return; }
     const hold: TextHold | null = token !== undefined ?
-      { convId: cmd.convId, gen, text: cmd.text, held: new Map(), removed: new Set() } : null;
+      { convId: cmd.convId, gen, text: cmd.text, held: new Map(), removed: new Set(), passed: new Set() } : null;
     textHold = hold;
     /** The held messages (newest copies) but `except`, posted as the core's events (session still current). */
     const release = (except: (m: Message) => boolean): void => {

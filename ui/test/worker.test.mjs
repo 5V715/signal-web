@@ -2865,3 +2865,27 @@ test("open_errors_name_their_purpose_keep_errors_do_not", async () => {
   await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "save" });
   assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "network", purpose: "save" });
 });
+
+// ---- Final review T3b --------------------------------------------------------------------
+test("a_message_passed_on_by_overflow_then_removed_is_not_brought_back", async () => {
+  const { core, out, h } = await boot();
+  const same = (id, status) => msg({ id, outgoing: true, status, body: "x" });
+  // Done path: the stored message came first, was passed on to make room, then removed.
+  let s = held(core, h, "x");
+  for (let i = 0; i < 4; i++) await tick();
+  core.emit({ type: "messageAdded", message: same("me.7", "sent") });
+  for (let i = 0; i < LIMITS.pendingTexts; i++) core.emit({ type: "messageAdded", message: same("f." + i, "sent") });
+  core.emit({ type: "messageRemoved", convId: "aci:1", messageId: "me.7" });
+  s.finish().res(JSON.stringify({ message: same("me.7", "sent"), syncOk: true, persistError: null }));
+  await s.run;
+  assert.deepEqual(out.at(-1), { t: "textSendDone", convId: "aci:1", token: TKN }, "done without the removed message");
+  // Failed path: a plain "Not sent", not "shown".
+  s = held(core, h, "x");
+  for (let i = 0; i < 4; i++) await tick();
+  core.emit({ type: "messageAdded", message: same("me.8", "failed") });
+  for (let i = 0; i < LIMITS.pendingTexts; i++) core.emit({ type: "messageAdded", message: same("g." + i, "sent") });
+  core.emit({ type: "messageRemoved", convId: "aci:1", messageId: "me.8" });
+  s.finish().rej(Object.assign(new Error("network error: y"), { recordId: "me.8" }));
+  await s.run;
+  assert.deepEqual(out.at(-1), { t: "textSendFailed", convId: "aci:1", token: TKN, code: "failed", message: "network error" });
+});
