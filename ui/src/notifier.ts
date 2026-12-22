@@ -23,6 +23,22 @@ export interface NotifyText { readonly title: string; readonly body: string }
 /** The fixed text (No name or content). */
 export const FIXED_TEXT: NotifyText = Object.freeze({ title: NOTIFY_TITLE, body: NOTIFY_BODY });
 
+/** What notifications show (protocol `NotifyContent`, facts 6.13). */
+export type NotifyLevel = "count" | "name" | "message";
+
+/**
+ * What `content` allows of `text` (null: the fixed text): nothing for "count", the title with
+ * the fixed body for "name", both for "message". Applying it twice gives the stricter one.
+ */
+export function allowedText(content: NotifyLevel, text: NotifyText | null): NotifyText | null {
+  if (text === null || content === "count") return null;
+  return content === "name" ? { title: text.title, body: NOTIFY_BODY } : text;
+}
+
+function sameText(a: NotifyText | null, b: NotifyText | null): boolean {
+  return a === b || (a !== null && b !== null && a.title === b.title && a.body === b.body);
+}
+
 export interface NotifyEnv {
   permission(): NotifyPermission;
   /** Ask the browser; rejects if it refuses (e.g. no user activation) or there is no API. */
@@ -126,8 +142,11 @@ export class Notifier {
   private chat: string | null = null;
   /** The latest notified message (shown or pending) and its text (null: the fixed text). */
   private latest: { msgId: string | null; text: NotifyText | null } = { msgId: null, text: null };
-  /** The message the shown notification stands for. */
+  /** The message the shown notification stands for, and its text (null: the fixed text). */
   private shownMsg: string | null = null;
+  private shownText: NotifyText | null = null;
+  /** What notifications show in this session ("count" until restrict() says more). */
+  private content: NotifyLevel = "count";
   /** Bumped by clear(): a click on a notification of an earlier session does nothing. */
   private gen = 0;
   /** A failed show was reported in this session (reported once). */
@@ -148,7 +167,10 @@ export class Notifier {
   /** The stored setting (reported after unlock and after each change). Off closes and forgets. */
   setEnabled(on: boolean): void {
     if (!on) {
+      // The content setting is the session's: it stays (only clear() at a session's end drops it).
+      const content = this.content;
       this.clear();
+      this.content = content;
       return;
     }
     this.enabled = true;
@@ -167,12 +189,30 @@ export class Notifier {
     if (!this.env.hidden() && convId === openConv) return;
     if (this.env.permission() !== "granted") return;
     this.chat = convId;
-    this.latest = { msgId, text };
+    // Stored as the setting allows now, and checked again when shown.
+    this.latest = { msgId, text: allowedText(this.content, text) };
     if (this.timer !== null) {
       this.pending = true;
       return;
     }
     this.fire();
+  }
+
+  /**
+   * What notifications show (the shell's reported setting). Applied when a notification is
+   * shown, and at once to the pending text; a shown one with more than `content` allows is
+   * closed (it is not replaced: nothing new arrived).
+   */
+  restrict(content: NotifyLevel): void {
+    this.content = content;
+    this.latest = { msgId: this.latest.msgId, text: allowedText(content, this.latest.text) };
+    if (this.shown !== null && !sameText(this.shownText, allowedText(content, this.shownText))) {
+      this.shown.close();
+      this.shown = null;
+      this.shownMsg = null;
+      this.shownText = null;
+      if (!this.pending) this.chat = null;
+    }
   }
 
   /** The chat of the latest notified message (null: none, or forgotten). */
@@ -193,6 +233,7 @@ export class Notifier {
       this.shown?.close();
       this.shown = null;
       this.shownMsg = null; // a click on the closed one does nothing (not the shown one)
+      this.shownText = null;
     }
     if (this.shown === null && !this.pending) this.chat = null;
   }
@@ -204,6 +245,8 @@ export class Notifier {
     this.shown?.close();
     this.shown = null;
     this.shownMsg = null;
+    this.shownText = null;
+    this.content = "count";
     this.latest = { msgId: null, text: null };
     this.chat = null;
     this.pending = false;
@@ -216,9 +259,11 @@ export class Notifier {
     this.shown?.close();
     const gen = this.gen;
     let mine: { close(): void } | null = null;
-    mine = this.env.show(this.latest.text ?? FIXED_TEXT, () => this.clicked(gen, mine));
+    const text = allowedText(this.content, this.latest.text);
+    mine = this.env.show(text ?? FIXED_TEXT, () => this.clicked(gen, mine));
     this.shown = mine;
     this.shownMsg = mine === null ? null : this.latest.msgId;
+    this.shownText = mine === null ? null : text;
     if (mine === null && !this.failReported) {
       this.failReported = true;
       this.onFailed();
@@ -243,6 +288,7 @@ export class Notifier {
     this.shown?.close();
     this.shown = null;
     this.shownMsg = null;
+    this.shownText = null;
     this.latest = { msgId: null, text: null };
     this.pending = false; // the user is looking now: no trailing replacement
     if (this.chat === null) return;

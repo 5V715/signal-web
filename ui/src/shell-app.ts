@@ -14,7 +14,7 @@ import {
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
 import { LOADING_TEXT, loadingIndicator } from "./loading.js";
-import { NOTIFY_BODY, Notifier, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission, type NotifyText } from "./notifier.js";
+import { Notifier, allowedText, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission, type NotifyText } from "./notifier.js";
 
 export interface WorkerPort {
   /** `transfer`: buffers to move, not copy (a file to send). */
@@ -579,11 +579,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
 
   /**
    * What the setting allows of the worker's text: nothing for "count" (the fixed text), the
-   * title with the fixed body for "name", both for "message".
+   * title with the fixed body for "name", both for "message". The notifier applies the
+   * setting in force again when it shows it (a stricter one may come meanwhile).
    */
-  function allowedText(title: string | undefined, body: string | undefined): NotifyText | null {
-    if (title === undefined || body === undefined || notifyContent === "count") return null;
-    return notifyContent === "name" ? { title, body: NOTIFY_BODY } : { title, body };
+  function allowedShellText(title: string | undefined, body: string | undefined): NotifyText | null {
+    if (title === undefined || body === undefined) return null;
+    return allowedText(notifyContent, { title, body });
   }
 
   /** The stored setting for the renderer; on but not allowed (revoked meanwhile): blocked too. */
@@ -1305,6 +1306,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (screen !== "chats" && screen !== "link") return;
         notifyContent = e.content;
         notifyContentReported = true;
+        notifier.restrict(e.content); // pending and shown notifications follow it at once
         if (screen === "chats") renderer?.post({ t: "notifyContent", content: e.content });
         return;
       case "unlinked":
@@ -1429,8 +1431,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
             return;
           }
         }
+        notifier.restrict(notifyContent); // the session's setting, also after a remount cleared it
         notifier.onIncoming(e.convId, openConv, screen !== "chats" || historyPhase === "importing",
-          e.msgId ?? null, allowedText(e.title, e.body));
+          e.msgId ?? null, allowedShellText(e.title, e.body));
         return;
       case "attachment": {
         const { purpose, ...u } = e;

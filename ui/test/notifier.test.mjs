@@ -44,6 +44,7 @@ function setup(opts) {
   let failed = 0;
   const n = new Notifier(env, () => clicked.push(n.clickedChat()), () => { failed++; });
   n.setEnabled(true);
+  n.restrict("message"); // the shell reports the setting; these tests hand over texts as allowed
   return { env, n, clicks: () => clicked, failed: () => failed };
 }
 
@@ -376,4 +377,42 @@ test("browser_shows_the_given_text_only", () => {
   env.show({ title: "Bob in Team", body: "hi @Kai" }, () => {});
   assert.equal(made[0].title, "Bob in Team");
   assert.deepEqual(made[0].options, { body: "hi @Kai", tag: "signal-web", silent: false });
+});
+
+test("the_setting_applies_when_shown_not_when_stored", () => {
+  const { env, n } = setup();
+  n.restrict("message");
+  n.onIncoming("c1", null, false, "a.1", { title: "Bob", body: "shown" });
+  n.onIncoming("c1", null, false, "a.2", { title: "Bob", body: "pending secret" });
+  n.restrict("name");
+  assert.ok(env.shown[0].closed, "showed a body the setting no longer allows");
+  env.advance(NOTIFY_WINDOW_MS);
+  assert.deepEqual(env.shown[1].text, { title: "Bob", body: NOTIFY_BODY });
+  // A wider setting later never brings the text back.
+  n.onIncoming("c1", null, false, "a.3", { title: "Bob", body: "x" });
+  n.restrict("message");
+  env.advance(NOTIFY_WINDOW_MS);
+  assert.deepEqual(env.shown[2].text, { title: "Bob", body: NOTIFY_BODY });
+  // The fixed text stays open on any change; count closes a named one.
+  n.restrict("count");
+  assert.ok(env.shown[2].closed);
+  n.onIncoming("c1", null, false, "a.4", { title: "Bob", body: "y" });
+  env.advance(NOTIFY_WINDOW_MS);
+  assert.deepEqual(env.shown.at(-1).text, FIXED);
+  n.restrict("name");
+  assert.ok(!env.shown.at(-1).closed);
+  // Not set (or cleared): "count".
+  n.clear();
+  n.setEnabled(true);
+  env.advance(NOTIFY_WINDOW_MS);
+  n.onIncoming("c1", null, false, "a.5", { title: "Bob", body: "z" });
+  assert.deepEqual(env.shown.at(-1).text, FIXED);
+});
+
+test("switching_notifications_off_and_on_keeps_the_content_setting", () => {
+  const { env, n } = setup(); // "message"
+  n.setEnabled(false);
+  n.setEnabled(true);
+  n.onIncoming("c1", null, false, "a.1", { title: "Bob", body: "hi" });
+  assert.deepEqual(env.shown[0].text, { title: "Bob", body: "hi" }, "the setting is the session's, not the switch's");
 });

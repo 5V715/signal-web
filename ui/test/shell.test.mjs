@@ -3485,3 +3485,25 @@ test("setting_persists_in_vault_and_clears_on_lock", async () => {
   w.emit(withText("a", "a.3", "Bob", "next session"));
   assert.deepEqual(notify.shown.at(-1).text, FIXED, "the next session starts at the default until told");
 });
+
+test("a_stricter_setting_applies_to_pending_and_shown_notifications", async () => {
+  const { w, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  w.emit({ t: "notifyContent", content: "message" });
+  w.emit(withText("a", "a.1", "Bob", "first secret"));
+  w.emit(withText("a", "a.2", "Bob", "pending secret")); // waits for the window
+  w.emit({ t: "notifyContent", content: "count" });
+  assert.ok(notify.shown[0].closed, "the shown content notification closes on count");
+  notify.fire(5000);
+  assert.deepEqual(notify.shown.at(-1).text, FIXED, "the pending one shows the fixed text");
+  assert.ok(notify.shown.every((x) => !x.text.body.includes("pending secret")));
+  // "message" to "name": the shown one closes (it showed a body), a pending one keeps the title only.
+  notify.fire(5000);
+  w.emit({ t: "notifyContent", content: "message" });
+  w.emit(withText("a", "a.3", "Bob", "third"));
+  w.emit(withText("a", "a.4", "Bob", "fourth secret"));
+  w.emit({ t: "notifyContent", content: "name" });
+  assert.ok(notify.shown.at(-1).closed);
+  notify.fire(5000);
+  assert.deepEqual(notify.shown.at(-1).text, { title: "Bob", body: "New message" });
+});
