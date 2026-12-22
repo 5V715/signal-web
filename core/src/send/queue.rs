@@ -33,9 +33,15 @@
 //! At most [`MAX_ACTIONS`] entries: Desktop's job queue has no count
 //! bound (only the 24 h one); the vault needs one for this single record.
 //! 512 is far above what one person does in the 24 h an entry may live
-//! while offline, and keeps the actions' part of the record under about
-//! 100 KB, the size of the read sync queue's bound. A new action over the
-//! cap is refused before anything is stored or sent. Read receipts may
+//! while offline. A typical entry is a few hundred bytes (512 of them about
+//! 100 KB, the read sync queue's bound), but a group entry may record up to
+//! [`MAX_LIST_ENTRIES`] members (16 bytes each) between `pending` and
+//! `delivered` together, so the worst case the bounds allow is about
+//! 16.5 KB per entry and **8.43 MB** (8 432 643 bytes) for the record,
+//! under [`MAX_RECORD_BYTES`] (10 MiB), which [`ActionQueue::encode`]
+//! enforces as a backstop with a fixed error, well below the vault's
+//! 16 MiB value limit. A new action over the cap is refused before
+//! anything is stored or sent. Read receipts may
 //! take at most [`MAX_RECEIPT_ENTRIES`] of the entries (each up to 100
 //! timestamps, under 1 KB; about 100 KB more at most), so reading never
 //! fills the queue for the user's own actions; receipts over it are not
@@ -72,6 +78,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// Most entries the queue holds (module docs, "Bounds").
 pub const MAX_ACTIONS: usize = 512;
+/// Largest encoded record [`ActionQueue::encode`] gives (module docs,
+/// "Bounds"): above the worst case the entry bounds allow (about 8.5 MB),
+/// well below the vault's `MAX_VALUE` (16 MiB). A backstop: a bigger
+/// record is refused with a fixed error and never reaches the vault.
+pub const MAX_RECORD_BYTES: usize = 10 * 1024 * 1024;
 /// Most read receipt entries among them (module docs, "Bounds").
 pub const MAX_RECEIPT_ENTRIES: usize = 128;
 /// Desktop's `CHUNK_SIZE`: most timestamps in one `ReceiptMessage`
@@ -149,7 +160,7 @@ pub struct ActionEntry {
     /// order they got it: every transcript lists them all in
     /// `unidentifiedStatus` (Desktop's `sendSyncMessage` lists every
     /// recipient sent to so far, `messages/send.preload.ts` L365-389). At
-    /// most [`MAX_LIST_ENTRIES`] (the oldest go first). Empty for direct
+    /// most [`MAX_LIST_ENTRIES`] together with `pending` (the oldest go first). Empty for direct
     /// chats, receipts and entries read from `V1`-`V3`. New in `V4`.
     pub delivered: Vec<[u8; 16]>,
     /// A transcript of it reached our own devices (Desktop's `synced`): the
@@ -271,10 +282,6 @@ impl ActionEntry {
                     self.delivered.push(b);
                 }
             }
-            let over = self.delivered.len().saturating_sub(MAX_LIST_ENTRIES);
-            for mut gone in self.delivered.drain(..over) {
-                gone.zeroize();
-            }
         }
         if let Some(nd) = not_delivered.filter(|_| !self.is_receipt()) {
             if let Some(p) = self.pending.as_mut() {
@@ -285,6 +292,15 @@ impl ActionEntry {
                     .map(|a| uuid::Uuid::from(*a).into_bytes())
                     .collect(),
             );
+        }
+        // Together at most a group's member list: the oldest of those who
+        // have it go first (who is still owed is kept).
+        let owed = self.pending.as_ref().map_or(0, Vec::len);
+        let over = (owed + self.delivered.len())
+            .saturating_sub(MAX_LIST_ENTRIES)
+            .min(self.delivered.len());
+        for mut gone in self.delivered.drain(..over) {
+            gone.zeroize();
         }
     }
 
@@ -310,11 +326,7 @@ impl ActionEntry {
         let emoji_ok = |s: &str| !s.is_empty() && s.len() <= MAX_EMOJI_BYTES;
         id_ok(&self.conv)
             && self.target().is_none_or(id_ok)
-            && self
-                .pending
-                .as_ref()
-                .is_none_or(|p| p.len() <= MAX_LIST_ENTRIES)
-            && self.delivered.len() <= MAX_LIST_ENTRIES
+            && self.pending.as_ref().map_or(0, Vec::len) + self.delivered.len() <= MAX_LIST_ENTRIES
             && (self.delivered.is_empty() || self.conv.starts_with("g:"))
             && match &self.kind {
                 ActionKind::Reaction { emoji, prev, .. } => {
@@ -378,7 +390,12 @@ pub struct ActionQueue {
 
 impl ActionQueue {
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        encode_tagged("action queue", V4, &self.entries)
+        let bytes = encode_tagged("action queue", V4, &self.entries)?;
+        if bytes.len() > MAX_RECORD_BYTES {
+            // (Dropped wiped.)
+            return Err(CoreError::Storage("action queue record too large".into()));
+        }
+        Ok(bytes)
     }
 
     /// The newest `created_ms` among the entries of a record that does not
@@ -935,6 +952,98 @@ mod tests {
         let mut as_v3 = bytes.to_vec();
         as_v3[0] = V3;
         assert!(ActionQueue::decode(&as_v3).is_err());
+    }
+
+    /// The largest entry the bounds allow: a reaction with the longest
+    /// ids and emoji, a previous reaction, and `MAX_LIST_ENTRIES` members
+    /// between `pending` and `delivered`.
+    fn largest(ts: u64) -> ActionEntry {
+        let id = "x".repeat(MAX_ID);
+        let emoji = "e".repeat(MAX_EMOJI_BYTES);
+        let member = |i: usize| uuid::Uuid::from_u128(u128::MAX - i as u128).into_bytes();
+        let half = MAX_LIST_ENTRIES / 2;
+        ActionEntry {
+            conv: format!("g:{}", "a".repeat(MAX_ID - 2)),
+            ts: u64::MAX - ts,
+            kind: ActionKind::Reaction {
+                target: id,
+                target_ts: u64::MAX,
+                emoji: emoji.clone(),
+                remove: true,
+                prev: Some(PrevReaction {
+                    emoji,
+                    sent_ts: u64::MAX,
+                }),
+            },
+            created_ms: u64::MAX,
+            attempts: u32::MAX,
+            due_ms: u64::MAX,
+            pending: Some((0..half).map(member).collect()),
+            reached: true,
+            sync_owed: true,
+            delivered: (half..MAX_LIST_ENTRIES).map(member).collect(),
+            synced: true,
+        }
+    }
+
+    #[test]
+    fn pending_and_delivered_together_stay_within_the_member_bound() {
+        // Minor 1: together never more than a group's member list.
+        let mut over = largest(1);
+        over.delivered.push([0x42; 16]);
+        let q = ActionQueue {
+            entries: vec![over],
+        };
+        assert!(ActionQueue::decode(&q.encode().unwrap()).is_err());
+        let q = ActionQueue {
+            entries: vec![largest(1)],
+        };
+        assert!(ActionQueue::decode(&q.encode().unwrap()).is_ok());
+        // An attempt that would go over drops the oldest delivered first;
+        // who is still owed is kept.
+        let mut e = largest(1);
+        let owed: Vec<Aci> = (0..600u128)
+            .map(|i| Aci::from_uuid_bytes(uuid::Uuid::from_u128(i + 1).into_bytes()))
+            .collect();
+        let newest = Aci::from_uuid_bytes([0x43; 16]);
+        e.after_attempt(1, true, &[newest], Some(&owed), Some(false));
+        assert_eq!(e.pending.as_ref().unwrap().len(), 600);
+        assert_eq!(
+            e.pending.as_ref().unwrap().len() + e.delivered.len(),
+            MAX_LIST_ENTRIES
+        );
+        assert_eq!(e.delivered.last(), Some(&[0x43; 16]), "the newest stays");
+        let q = ActionQueue { entries: vec![e] };
+        assert!(ActionQueue::decode(&q.encode().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn the_largest_queue_fits_and_an_oversized_record_is_refused() {
+        // Minor 1: the worst case the bounds allow encodes well under the
+        // record cap (and so under the vault's value limit).
+        let q = ActionQueue {
+            entries: (0..MAX_ACTIONS as u64).map(largest).collect(),
+        };
+        let bytes = q.encode().unwrap();
+        assert!(bytes.len() <= MAX_RECORD_BYTES, "{}", bytes.len());
+        assert!(bytes.len() > 8_000_000, "the worst case: {}", bytes.len());
+        assert_eq!(
+            ActionQueue::decode(&bytes).unwrap().entries.len(),
+            MAX_ACTIONS
+        );
+        // A record over the cap (out of bounds) is refused with a fixed
+        // error before anything is written.
+        let mut huge = largest(1);
+        huge.delivered = vec![[1; 16]; MAX_RECORD_BYTES / 16 + 1];
+        let e = ActionQueue {
+            entries: vec![huge],
+        }
+        .encode()
+        .unwrap_err();
+        assert!(
+            matches!(&e, CoreError::Storage(m) if m == "action queue record too large"),
+            "{e:?}"
+        );
     }
 
     #[test]

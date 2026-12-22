@@ -2305,7 +2305,9 @@ what Desktop **sends** and when.
   subsection.
 - **signal-web queue (Task 2, built):** `client/action-queue` (`send/queue.rs`, `ActionQueue`
   `V4`; `V3`, `V2` (Task 3, receipts) and `V1` (Task 2) still read, strictly), at most **512** entries (Desktop has no count bound; 512 is far above a day of one
-  person's offline actions and keeps the record near the read sync queue's ~100 KB; a new
+  person's offline actions; typical entries are a few hundred bytes, but a group entry may record up to
+  1001 members between `pending` and `delivered` together, so the worst case is about 8.43 MB, under
+  a 10 MiB encode cap (`MAX_RECORD_BYTES`, fixed error, never written) and the vault's 16 MiB; a new
   action over it is refused, `send queue full`, before anything is stored). An entry holds
   references only (conversation, the action's own timestamp, target id and timestamp; a
   reaction's emoji and our reaction before it; a group send's members still owed), never
