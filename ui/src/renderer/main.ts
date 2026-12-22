@@ -1010,7 +1010,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const changed = state !== notifyFrom;
     notifyFrom = null;
     const n = ui.notifyStatus;
-    if (!changed || !n) return;
+    // A blocked or unsupported note says it: no overlay over that.
+    if (!changed || !n || st.notifyNote !== "none") return;
     clearNotifyStatus();
     n.textContent = NOTIFY_STATE_TEXT[state];
     notifyStatusTimer = win.setTimeout?.(clearNotifyStatus, NOTIFY_STATUS_MS) ?? null;
@@ -3586,6 +3587,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       case "notifyUnsupported":
         st.notify = false;
         st.notifyNote = u.t === "notifyBlocked" ? "blocked" : "unsupported";
+        clearNotifyStatus(); // the shell's "off" may have come first and named it
         notifyAnswered("setting");
         return;
       case "openChat":

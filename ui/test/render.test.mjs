@@ -3695,6 +3695,21 @@ for (const [type, text] of [["notifyBlocked", "Notifications are blocked in this
   });
 }
 
+test("no status line over a blocked or unsupported note", () => {
+  for (const type of ["notifyBlocked", "notifyUnsupported"]) {
+    // The note ends the click; and the shell's fail-closed order: off first, then the note.
+    for (const before of [[], [{ t: "notifySetting", on: false }]]) {
+      const r = bellRenderer();
+      r.report("message");
+      r.click(); // message -> off
+      for (const u of before) r.h.apply(u);
+      r.h.apply({ t: type });
+      assertBell(r, "off");
+      assert.equal(r.status(), "", `${type} after ${before.length} report(s)`);
+    }
+  }
+});
+
 test("an unknown content report is dropped", () => {
   const r = bellRenderer();
   r.report("count");

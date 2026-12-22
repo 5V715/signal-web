@@ -212,7 +212,7 @@ test("the notifications and theme toggles share one rule", () => {
   const rule = (sel) => css.slice(css.indexOf("\n" + sel + " {"), css.indexOf("}", css.indexOf("\n" + sel + " {")));
   // The status line overlays what is under the buttons: nothing moves, clicks go through.
   assert.match(rule(".side-actions"), /position: relative;/);
-  for (const decl of [/position: absolute;/, /top: calc\(100% \+ 4px\);/, /left: 0;/, /right: 0;/, /pointer-events: none;/,
+  for (const decl of [/position: absolute;/, /z-index: 1;/, /top: calc\(100% \+ 4px\);/, /left: 0;/, /right: 0;/, /pointer-events: none;/,
     /background: var\(--surface\);/, /border: 1px solid var\(--border-strong\);/, /color: var\(--text\);/, /animation: notify-fade 2s forwards;/]) {
     assert.match(rule(".notify-status"), decl);
   }
