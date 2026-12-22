@@ -2875,7 +2875,6 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:mediaMessage` | 3183-3186 | `Media Message` | Task 4: 📎, a view-once message (no media type known) |
 | (`SPOILER_REPLACEMENT`, `types/BodyRange.std.ts` L483) | - | `■■■■` | Task 4: each spoiler in a notification (a constant, not a string) |
 | `icu:newMessage` | 3096-3099 | `New Message` | Task 4: used verbatim (`NOTIFY_BODY` and the core's `NEW_MESSAGE`: the fixed body, and the body under "Name only") |
-| (none) | - | `Your device may keep notification text after you lock.` | Task 4: the one-time OS note (INFERRED: Desktop has no such text; owner sign-off) |
 | `icu:FunButton__Label--EmojiPicker` | 4333-4336 | `Add an Emoji` | Task 5 (6.14): the composer's emoji button, and the name of the picker it opens (DIFFERS: Desktop's composer button is the Fun picker's `icu:FunButton__Label--FunPicker` "Add an Emoji, Sticker, or GIF", L4329; no stickers or GIFs here; DIFFERS: the picker is a modal overlay, Desktop's an anchored FunPopover) |
 | `icu:Reactions--more` | 4753-4756 | `More` | Task 5: the reaction picker's More button, and the name of the picker it opens |
 | `icu:FunPanelEmojis__SearchLabel` | 4057-4060 | `Search emoji` | Task 5: the search field's label |
@@ -3253,10 +3252,9 @@ signal-web, as built:
   order, disabled while notifications are off (showing the stored value; DIFFERS: Desktop shows
   no value then, its placeholder "Name, content, and actions"), not optimistic (it shows the
   stored value until the shell reports the new one). The renderer sends only the value, parsed strictly at every
-  hop (`count` / `name` / `message`). The first choice of more than the default in a session
-  shows once, as a polite status line: "Your device may keep notification text after you
-  lock." (INFERRED, no Desktop string; owner sign-off); it goes when the default is chosen
-  again and is not shown again that session.
+  hop (`count` / `name` / `message`). Choosing one applies it, with no warning (same as
+  Desktop): what the OS is shown is the user's choice, and "No name or content" is the private
+  one (owner ruling 2026-12-22).
 
 ### 6.14 Emoji: the `:shortcode` completion and the emoji picker (startup speed, Task 5)
 

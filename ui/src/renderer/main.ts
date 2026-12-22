@@ -92,8 +92,6 @@ interface RendererState {
   notifyContent: NotifyContent;
   /** The emoji settings the shell last reported (facts 6.14; none until it does, and after a lock). Memory only. */
   emoji: { skinTone: SkinTone | null; recents: string[] };
-  /** The OS warning: not yet shown, shown now, or shown once already this session. */
-  notifyWarn: "never" | "shown" | "done";
   /** The last history progress and when it arrived (renderer clock, for "up to N min"). */
   history: { p: HistoryProgress; at: number } | null;
   /** Skip or Stop was pressed and its answer is pending. */
@@ -294,7 +292,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
     release: null, channel: null, signer: null, refused: null, connection: "connecting", listLoaded: false, msgsLoading: false,
     linkStatus: "idle", qr: null, search: "",
-    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark", notify: false, notifyNote: "none", notifyContent: "count", notifyWarn: "never",
+    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark", notify: false, notifyNote: "none", notifyContent: "count",
     emoji: { skinTone: null, recents: [] },
     history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
     media: null, mediaStopping: false, mediaNote: null, mediaStopped: false,
@@ -448,7 +446,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement; composer?: HTMLElement;
     draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement;
     themeToggle?: HTMLButtonElement; notifyToggle?: HTMLButtonElement; notifyNote?: HTMLElement;
-    notifyContent?: HTMLSelectElement; notifyWarn?: HTMLElement; history?: HTMLElement; withHistory?: HTMLInputElement;
+    notifyContent?: HTMLSelectElement; history?: HTMLElement; withHistory?: HTMLInputElement;
     historyDays?: HTMLSelectElement;
     media?: HTMLElement; mediaEntry?: HTMLButtonElement; headAv?: HTMLElement; toast?: HTMLElement;
     composeBar?: HTMLElement; mentionBox?: HTMLElement; sendBtn?: HTMLButtonElement; attachBtn?: HTMLButtonElement;
@@ -917,15 +915,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         refreshNotify();
         return;
       }
-      // The OS may keep what a notification showed: said once, when more is first chosen.
-      if (v !== "count" && st.notifyWarn === "never") st.notifyWarn = "shown";
       send({ t: "setNotifyContent", content: v as NotifyContent });
       refreshNotify();
     });
     contentRow.append(contentLabel, notifyContent);
-    const notifyWarn = el("div", "notify-note", NOTIFY_CONTENT_TEXT.warning, doc);
-    notifyWarn.setAttribute("role", "status");
-    notifyWarn.hidden = true;
     const reset = el("button", "ghost", "Reset", doc);
     reset.setAttribute("type", "button");
     reset.setAttribute("aria-label", "Reset signal-web data");
@@ -938,7 +931,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mediaEntry.addEventListener("click", () => openMediaDialog());
     const actions = el("div", "side-actions", "", doc);
     actions.append(themeToggle, notifyToggle, mediaEntry, reset, lock);
-    head.append(el("h1", "", "Chats", doc), actions, notifyNote, contentRow, notifyWarn);
+    head.append(el("h1", "", "Chats", doc), actions, notifyNote, contentRow);
     const search = el("input", "search", "", doc);
     search.type = "search";
     search.placeholder = "Search";
@@ -979,7 +972,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (id !== null && canDrop() && e.dataTransfer) addFiles(id, e.dataTransfer.files);
     });
     shell.append(aside, pane);
-    ui = { list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyContent, notifyWarn, history, media, mediaEntry };
+    ui = { list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyContent, history, media, mediaEntry };
     refreshTheme();
     refreshNotify();
     refreshPill();
@@ -1020,8 +1013,6 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       // As Desktop: only with notifications on.
       c.disabled = !st.notify;
     }
-    const w = ui.notifyWarn;
-    if (w) w.hidden = st.notifyWarn !== "shown";
   }
 
   /**
@@ -3548,8 +3539,6 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // Parsed already on the port; checked again for direct callers.
         if (!(NOTIFY_CONTENTS as readonly string[]).includes(u.content)) return;
         st.notifyContent = u.content;
-        // Back to the default: the warning goes, and is not shown again this session.
-        if (u.content === "count" && st.notifyWarn === "shown") st.notifyWarn = "done";
         refreshNotify();
         return;
       case "notifyBlocked":

@@ -5763,30 +5763,22 @@ test("name_only_shows_sender_and_group", () => {
   assert.equal(contentSelect(document)[0].value, "name", "a fresh chats screen keeps the last setting");
 });
 
-test("name_and_content_shows_text_per_desktop_rules", () => {
-  // The OS warning: once, on the first choice of more than the default; never for the default.
-  const { h, document } = rendererWithPort();
-  h.apply({ t: "screen", screen: "chats" });
-  h.apply({ t: "notifySetting", on: true });
-  const warn = () => elements(document.body).filter((e) => e.textContent === WARN && !e.hidden);
-  choose(document, contentSelect(document)[0], "count");
-  assert.equal(warn().length, 0);
-  choose(document, contentSelect(document)[0], "message");
-  const [w, ...more] = warn();
-  assert.ok(w && more.length === 0, "shown once");
-  assert.equal(w.getAttribute("role"), "status", "announced politely");
-  h.apply({ t: "notifyContent", content: "message" });
-  assert.equal(warn().length, 1, "kept while more than the default is on");
-  h.apply({ t: "notifyContent", content: "count" });
-  assert.equal(warn().length, 0, "gone with the default");
-  choose(document, contentSelect(document)[0], "name");
-  h.apply({ t: "notifyContent", content: "name" });
-  assert.equal(warn().length, 0, "once: not again in this session");
-  // A stored choice reported at unlock does not warn (it was explained when chosen).
-  const r2 = rendererWithPort();
-  r2.h.apply({ t: "screen", screen: "chats" });
-  r2.h.apply({ t: "notifyContent", content: "message" });
-  assert.equal(elements(r2.document.body).filter((e) => e.textContent === WARN && !e.hidden).length, 0);
+test("choosing_name_content_and_actions_applies_at_once_with_no_warning", () => {
+  // Owner ruling 2026-12-22: what the OS is shown is the user's choice; no note about it.
+  for (const value of ["message", "name"]) {
+    const { h, document, sent } = rendererWithPort();
+    h.apply({ t: "screen", screen: "chats" });
+    h.apply({ t: "notifySetting", on: true });
+    const shown = () => elements(document.body).filter((e) => !e.hidden && (e.textContent === WARN ||
+      e.classList.contains("notify-note") || e.getAttribute("role")?.endsWith("dialog"))).map((e) => e.textContent);
+    choose(document, contentSelect(document)[0], value);
+    assert.deepEqual(sent.filter((a) => a.t === "setNotifyContent"), [{ t: "setNotifyContent", content: value }]);
+    assert.deepEqual(shown(), [], `${value}: nothing else is shown`);
+    h.apply({ t: "notifyContent", content: value });
+    assert.equal(contentSelect(document)[0].value, value);
+    assert.deepEqual(shown(), [], `${value}: nor once stored`);
+    assert.ok(!document.body.textContent.includes(WARN), "not in the page at all");
+  }
 });
 
 test("setting_persists_in_vault_and_clears_on_lock", () => {
