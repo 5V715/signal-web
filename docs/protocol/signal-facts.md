@@ -3501,10 +3501,9 @@ disk". Desktop: Signal-Desktop 8.42.0-alpha.1 checkout (commit 2ad75a9); strings
   downloaded and decrypted (`Client::open_attachment`; core test
   `sent_attachment_can_be_saved`). A sync transcript from our phone stores the same pointer.
 - **DIFFERS:** no folder or file choice (a browser saves to its downloads folder, and renames
-  on a clash). A browser may ask whether the site may download several files, or block later
-  ones (Chrome's automatic-downloads setting; INFERRED, not testable here): a save's blob URL
-  stays valid for `SAVE_REVOKE_MS` (60 s) so a late "Allow" still works, and a lock revokes it
-  at once.
+  on a clash). A save's blob URL lives for `SAVE_REVOKE_MS` (1 s) after the click, and a lock
+  revokes it at once. A browser may ask whether the site may download several files, or block
+  later ones (Chrome's automatic-downloads setting; INFERRED, not testable here).
 - **DIFFERS:** a file still in the send queue or uploading shows as the sending bubble, with
   no Save; one "Not sent" before its upload finished has no stored file (the core's placeholder
   has no locator, and the renderer's retry copy never goes to the shell, which saves only what

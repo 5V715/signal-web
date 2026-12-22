@@ -115,12 +115,8 @@ export const PICTURES_INTERVAL_MS = 250;
 
 /** Attachment opens (views plus saves) the shell lets be in flight at once. */
 export const MAX_ATTACHMENTS_IN_FLIGHT = 4;
-/**
- * How long a save's blob URL lives after the click (a lock revokes it at once): a browser may
- * hold a later download behind its "download multiple files?" question, and a URL revoked
- * meanwhile would fail that download.
- */
-export const SAVE_REVOKE_MS = 60_000;
+/** How long a save's blob URL lives after the click (Firefox and Safari need a moment). */
+export const SAVE_REVOKE_MS = 1000;
 /** After a save notice closes, no notice opens again for this long (a renderer cannot keep one up). */
 export const SAVE_NOTICE_COOLDOWN_MS = 1500;
 

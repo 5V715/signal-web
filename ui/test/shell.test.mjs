@@ -641,10 +641,9 @@ test("shell save sanitizes file name and revokes the URL", async (t) => {
   assert.deepEqual([...new Uint8Array(await env.blobs[0].arrayBuffer())], [1, 2, 3]);
   assert.deepEqual(env.clicks, [{ href: "blob:shell/1", download: "invoicefdp.txt", attached: false, revokedBefore: 0 }],
     "a detached anchor, clicked before the URL is revoked");
-  // A browser may hold the download behind its "download multiple files?" question.
-  assert.equal(S.SAVE_REVOKE_MS, 60_000);
+  assert.equal(S.SAVE_REVOKE_MS, 1000);
   t.mock.timers.tick(S.SAVE_REVOKE_MS - 1);
-  assert.deepEqual(env.revoked, [], "the URL lives on for the download");
+  assert.deepEqual(env.revoked, [], "the URL lives on briefly for the download");
   t.mock.timers.tick(1);
   assert.deepEqual(env.revoked, ["blob:shell/1"]);
   assert.ok(env.doc.querySelector("a") === null, "nothing left in the page");
