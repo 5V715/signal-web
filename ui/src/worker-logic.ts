@@ -164,6 +164,8 @@ export interface CoreModule {
 const DEVICE_NAME = "signal-web (browser)";
 /** Emoji writes (useEmoji, setSkinTone) queued at most: a renderer cannot grow the worker's queue. */
 const EMOJI_WRITES_MAX = 32;
+/** Chats with a notification waiting behind the one being built; past it the oldest goes. */
+const NOTIFY_QUEUE_MAX = 32;
 /** No skin tone chosen, no recents: before the vault is read, after a lock, for an unreadable record. */
 const NO_EMOJI_PREFS: EmojiPrefs = Object.freeze({ t: "emojiPrefs", skinTone: null, recents: [] }) as EmojiPrefs;
 
@@ -475,8 +477,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     pictureLatest.clear();
     textHold = null; // held core events of the old session's text send go with it
     // The old session's notification texts are dropped; one hanging never holds up the next.
-    notifyChain = Promise.resolve();
-    notifyQueued = 0;
+    notifyQueue = [];
+    notifyRunning = false;
     return ++generation;
   };
   /**
@@ -518,10 +520,15 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let emojiWrites = 0;
   /** Emoji writes queued or running; past EMOJI_WRITES_MAX a new one is dropped. */
   let emojiPending = 0;
-  /** Notification texts are asked of the core one at a time, so they go out in order. */
-  let notifyChain: Promise<void> = Promise.resolve();
-  /** Notifications queued on `notifyChain` and not yet posted (a fixed text waits behind them). */
-  let notifyQueued = 0;
+  /**
+   * Notifications waiting behind the one being built, in arrival order, at most one per chat
+   * (the newest: the notifier shows only the latest per window, as Desktop's single
+   * `notificationData`), so a burst costs a bounded number of builds. Per chat, not one slot:
+   * the shell skips the open, visible chat, which the worker cannot see.
+   */
+  let notifyQueue: { convId: string; msgId: string; reaction: boolean }[] = [];
+  /** A runner of this generation is posting `notifyQueue` (a fixed text waits behind it). */
+  let notifyRunning = false;
 
   let rejectPair: ((e: Error) => void) | null = null;
   let abortReason: CloseReason = "locked"; // reported when a start-up abort (lock / bad SAS) wins
@@ -1013,42 +1020,52 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
 
   /**
    * The shell's notifier input for message `msgId` of `convId` (ours for a reaction). With
-   * the default setting at once, the fixed text; else the core's text (facts 6.13), asked
-   * one at a time, in order, and dropped if the session ended meanwhile. Any failure or bad
-   * answer: the fixed text.
+   * notifications off or the default setting, the fixed text (nothing is built that the
+   * shell would not show); else the core's text (facts 6.13), asked one at a time, in order,
+   * and dropped if the session ended meanwhile. Any failure or bad answer: the fixed text.
+   * While one is built, later ones wait in `notifyQueue` (the newest per chat).
    */
   function postIncoming(convId: string, msgId: string, reaction: boolean): void {
-    const c = client;
-    const ask = notifyContent !== "count" && c !== null;
     // The fixed text goes at once unless a text is still being built: then it waits its turn,
     // so notifications never go out of order.
-    if (!ask && notifyQueued === 0) {
+    if (!notifyRunning && !asksText()) {
       post({ t: "incoming", convId, msgId });
       return;
     }
-    const gen = generation;
-    notifyQueued++;
-    notifyChain = notifyChain.then(async () => {
-      try {
-        if (gen !== generation) return;
-        let text: { title: string; body: string } | null = null;
-        if (ask && c) {
-          let answer: unknown = null;
-          try {
-            answer = await c.notificationText(convId, msgId, reaction);
-          } catch {
-            // Locked meanwhile, or the core failed: the fixed text (or nothing, below).
-          }
-          // Nothing to notify for (deleted or gone meanwhile): no notification at all.
-          if (answer === false) return;
-          text = parseCoreNotificationText(answer);
+    notifyQueue = notifyQueue.filter((q) => q.convId !== convId);
+    notifyQueue.push({ convId, msgId, reaction });
+    if (notifyQueue.length > NOTIFY_QUEUE_MAX) notifyQueue.shift();
+    if (!notifyRunning) void runNotifyQueue(generation);
+  }
+
+  /** Whether a notification's text is asked of the core now (on, a setting with more than the count). */
+  const asksText = (): boolean => notifySetting && notifyContent !== "count" && client !== null;
+
+  /** Post `notifyQueue` in order, building each text as the setting is when its turn comes. */
+  async function runNotifyQueue(gen: number): Promise<void> {
+    notifyRunning = true;
+    for (;;) {
+      if (gen !== generation) return; // bumpGeneration reset the queue and the flag
+      const item = notifyQueue.shift();
+      if (item === undefined) break;
+      const c = client;
+      let text: { title: string; body: string } | null = null;
+      if (asksText() && c) {
+        let answer: unknown = null;
+        try {
+          answer = await c.notificationText(item.convId, item.msgId, item.reaction);
+        } catch {
+          // Locked meanwhile, or the core failed: the fixed text (or nothing, below).
         }
         if (gen !== generation) return;
-        post(text ? { t: "incoming", convId, msgId, title: text.title, body: text.body } : { t: "incoming", convId, msgId });
-      } finally {
-        if (gen === generation) notifyQueued--;
+        // Nothing to notify for (deleted or gone meanwhile): no notification at all.
+        if (answer === false) continue;
+        text = parseCoreNotificationText(answer);
       }
-    });
+      post(text ? { t: "incoming", convId: item.convId, msgId: item.msgId, title: text.title, body: text.body } :
+        { t: "incoming", convId: item.convId, msgId: item.msgId });
+    }
+    notifyRunning = false;
   }
 
   /** An unlocked screen and the settings in force, back to back. */

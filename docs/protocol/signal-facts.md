@@ -3204,9 +3204,13 @@ signal-web, as built:
   group's title (`names::group_name`, else `Unknown group`), the mention names of the views
   (`with_member_names`; `Unknown member` without one, DIFFERS from Desktop's contact title).
   Read only (no lock, no write). The renderer never sends text and never receives any.
-- **Path:** the worker asks the core (`notificationText(convId, msgId, reaction)`) only when the
-  setting is not `count`, one at a time in arrival order (a fixed-text notification waits behind
-  one still being built; a lock drops the queue), drops an answer that comes after the
+- **Path:** the worker asks the core (`notificationText(convId, msgId, reaction)`) only while
+  notifications are on and the setting is not `count`, one at a time in arrival order (a
+  fixed-text notification waits behind one still being built; while one is built only the
+  newest of each chat waits, as Desktop keeps one `notificationData`, so a burst costs a
+  bounded number of builds; a lock drops the queue). The core builds only what is shown
+  (`name` or a disappearing message: no message text), and a chat without a sent flag is
+  listed at most once per session for its acceptance (kept in session memory). It drops an answer that comes after the
   session ended, and drops the notification when the core answers `false` (nothing to notify
   for: deleted or gone meanwhile, ours, no reaction left; `null` is the fixed text); it posts `incoming {convId, msgId, title?, body?}` (bounded: title 1024,
   body 4096 UTF-16 units; the core cuts at a character boundary, DIFFERS: Desktop does not

@@ -2624,6 +2624,7 @@ test("default_is_no_name_or_content", async () => {
 test("name_and_content_shows_text_per_desktop_rules", async () => {
   const core = fakeCore();
   core.client.content = "message";
+  core.client.notify = true;
   const out = [];
   startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
   await settle();
@@ -2655,6 +2656,7 @@ test("name_and_content_shows_text_per_desktop_rules", async () => {
 
 test("reaction_notifications_follow_the_setting", async () => {
   const { core, out, h } = await boot();
+  await h({ t: "setNotify", on: true });
   core.emit({ type: "reactionNotify", convId: "g:abc", messageId: "me.1" });
   assert.deepEqual(out.at(-1), { t: "incoming", convId: "g:abc", msgId: "me.1" });
   await h({ t: "setNotifyContent", content: "name" });
@@ -2667,6 +2669,7 @@ test("reaction_notifications_follow_the_setting", async () => {
 
 test("setting_persists_in_vault_and_clears_on_lock", async () => {
   const { core, out, h } = await boot();
+  await h({ t: "setNotify", on: true });
   await h({ t: "setNotifyContent", content: "message" });
   assert.deepEqual(core.calls.at(-1), ["setNotifyContent", "message"]);
   assert.deepEqual(out.at(-1), { t: "notifyContent", content: "message" });
@@ -2695,6 +2698,7 @@ test("setting_persists_in_vault_and_clears_on_lock", async () => {
 test("incoming_stays_in_order_when_the_setting_changes", async () => {
   const core = fakeCore();
   core.client.content = "message";
+  core.client.notify = true;
   const out = [];
   const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
   await settle();
@@ -2714,6 +2718,7 @@ test("incoming_stays_in_order_when_the_setting_changes", async () => {
 test("a_text_that_never_answers_does_not_hold_up_the_next_session", async () => {
   const core = fakeCore();
   core.client.content = "message";
+  core.client.notify = true;
   const out = [];
   const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
   await settle();
@@ -2734,6 +2739,7 @@ test("a_text_that_never_answers_does_not_hold_up_the_next_session", async () => 
 test("nothing_to_notify_is_dropped_not_the_fixed_text", async () => {
   const core = fakeCore();
   core.client.content = "message";
+  core.client.notify = true;
   const out = [];
   startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
   await settle();
@@ -2888,4 +2894,46 @@ test("a_message_passed_on_by_overflow_then_removed_is_not_brought_back", async (
   s.finish().rej(Object.assign(new Error("network error: y"), { recordId: "me.8" }));
   await s.run;
   assert.deepEqual(out.at(-1), { t: "textSendFailed", convId: "aci:1", token: TKN, code: "failed", message: "network error" });
+});
+
+// ---- Final review I1 ---------------------------------------------------------------------
+const textCalls = (core) => core.calls.filter((c) => c[0] === "notificationText");
+
+test("no_notification_text_is_built_while_notifications_are_off", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  core.client.notify = false;
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  core.client.text = JSON.stringify({ title: "Bob", body: "never asked" });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.20" }) });
+  await settle();
+  assert.equal(textCalls(core).length, 0, "the core is not asked");
+  assert.deepEqual(out.filter((e) => e.t === "incoming"), [{ t: "incoming", convId: "aci:1", msgId: "a.20" }]);
+  // Switched on: asked again.
+  await h({ t: "setNotify", on: true });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.21" }) });
+  await settle();
+  assert.equal(textCalls(core).length, 1);
+});
+
+test("a_burst_builds_a_bounded_number_of_texts_and_keeps_order", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  core.client.notify = true;
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  const answers = [];
+  core.client.text = (c, m) => new Promise((res) => answers.push(() => res(JSON.stringify({ title: "Bob", body: "text of " + m }))));
+  for (let i = 0; i < 50; i++) core.emit({ type: "messageAdded", message: msg({ id: "b." + i }) });
+  // Another chat in between keeps its own slot (the shell may skip the open one).
+  core.emit({ type: "messageAdded", message: msg({ id: "o.1", convId: "aci:2" }) });
+  core.emit({ type: "messageAdded", message: msg({ id: "b.50" }) });
+  await settle();
+  while (answers.length > 0) { answers.shift()(); await settle(); }
+  assert.ok(textCalls(core).length <= 3, String(textCalls(core).length));
+  assert.deepEqual(out.filter((e) => e.t === "incoming").map((e) => e.msgId), ["b.0", "o.1", "b.50"],
+    "the first in flight, then the newest of each chat in arrival order");
 });
