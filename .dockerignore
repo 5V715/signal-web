@@ -7,6 +7,8 @@
 !relay/src
 !tools/signer/Cargo.toml
 !tools/signer/src
+!tools/precompress/Cargo.toml
+!tools/precompress/src
 !tools/release-requirements.txt
 !keys/release.pub
 !dist
