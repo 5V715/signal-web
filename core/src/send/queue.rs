@@ -802,21 +802,21 @@ mod tests {
         let q = ActionQueue {
             entries: vec![a, b],
         };
-        let mut v3 = q.encode().unwrap().to_vec();
-        v3.push(0);
-        assert!(ActionQueue::decode(&v3).is_err());
-        assert_eq!(ActionQueue::newest_created(&v3), Some(90));
+        let mut v4 = q.encode().unwrap().to_vec();
+        v4.push(0);
+        assert!(ActionQueue::decode(&v4).is_err());
+        assert_eq!(ActionQueue::newest_created(&v4), Some(90));
         let v2 = encode_tagged("action queue", V2, &legacy(&q)).unwrap();
         assert_eq!(ActionQueue::newest_created(&v2), Some(90));
         for bad in [&[1u8, 0xff, 0xff][..], &[3, 0], &[], &[9, 1, 2], &[200, 1]] {
             assert_eq!(ActionQueue::newest_created(bad), None, "{bad:?}");
         }
-        assert!(ActionQueue::is_newer(&[V4 + 1]) && !ActionQueue::is_newer(&v3));
+        assert!(ActionQueue::is_newer(&[V4 + 1]) && !ActionQueue::is_newer(&v4));
         assert!(!ActionQueue::is_newer(&[200, 1]), "no version tag: damaged");
     }
 
     #[test]
-    fn v3_keeps_who_has_it_and_whether_our_devices_do() {
+    fn v4_keeps_who_has_it_and_whether_our_devices_do() {
         // Task 2 (item 1): `delivered` and `synced` are stored and bounded.
         let mut g = reaction(10);
         g.delivered = vec![[7; 16], [8; 16]];

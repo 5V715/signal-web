@@ -10837,9 +10837,10 @@ fn a_notify_dropped_by_a_tombstone_placed_ahead_of_it() {
     });
 }
 
-/// Fix round 1 (minor 2): the batch filter drops a notification only when
-/// a *later* event takes all its reactions back or tombstones its message;
-/// an add after the take-back stays; take-backs are never left.
+/// Fix round 1 (minor 2): the batch filter drops a notification when a
+/// *later* event takes all its reactions back (an add after the take-back
+/// stays), or when a tombstone of its message stands anywhere in the batch
+/// (`finalize_deleted` may put it first); take-backs are never left.
 #[test]
 fn drop_taken_back_follows_the_batch_order() {
     use crate::model::NotifyKeys;
