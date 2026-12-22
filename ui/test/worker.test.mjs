@@ -2808,3 +2808,43 @@ test("unreadable_emoji_prefs_read_as_none", async () => {
     assert.deepEqual(out.filter((e) => e.t === "emojiPrefs"), [{ t: "emojiPrefs", skinTone: null, recents: [] }], String(stored));
   }
 });
+
+test("emoji_writes_are_capped_while_queued", async () => {
+  const { core, out, h } = await boot();
+  const release = [];
+  core.client.useEmoji = (e) => { core.calls.push(["useEmoji", e]); return new Promise((res) => release.push(() => res(JSON.stringify({ skinTone: null, recents: [] })))); };
+  for (let i = 0; i < 40; i++) void h({ t: "useEmoji", emoji: "\u{1F525}" });
+  void h({ t: "setSkinTone", tone: 1 });
+  await settle();
+  // One runs, 31 wait: 32 pending; the other 9 and the tone are dropped.
+  for (let i = 0; i < 60 && release.length > 0; i++) { release.shift()(); await settle(); }
+  assert.equal(core.calls.filter((c) => c[0] === "useEmoji").length, 32);
+  assert.equal(core.calls.filter((c) => c[0] === "setEmojiSkinTone").length, 0);
+  assert.equal(out.filter((e) => e.t === "emojiPrefs").length, 1 + 32);
+  // Room again: the next write runs.
+  core.client.useEmoji = async (e) => { core.calls.push(["useEmoji", e]); return JSON.stringify({ skinTone: null, recents: [e] }); };
+  await h({ t: "useEmoji", emoji: "\u{1F600}" });
+  await settle();
+  assert.deepEqual(out.at(-1), { t: "emojiPrefs", skinTone: null, recents: ["\u{1F600}"] });
+});
+
+test("an_emoji_write_that_never_answers_does_not_hold_up_the_next_session", async () => {
+  const core = fakeCore();
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  const hung = core.client.useEmoji;
+  core.client.useEmoji = () => new Promise(() => {}); // never answers
+  for (let i = 0; i < 40; i++) void h({ t: "useEmoji", emoji: "\u{1F525}" });
+  await settle();
+  await h({ t: "lock" });
+  core.client.useEmoji = hung;
+  const paired = h({ t: "pair" });
+  await settle();
+  const n = out.length;
+  await h({ t: "useEmoji", emoji: "\u{1F525}" });
+  await settle();
+  assert.deepEqual(out.slice(n).filter((e) => e.t === "emojiPrefs"), [{ t: "emojiPrefs", skinTone: null, recents: ["\u{1F525}"] }],
+    "the new session writes at once, not behind the old one's");
+  await paired;
+});

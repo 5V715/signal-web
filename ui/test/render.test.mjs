@@ -6115,3 +6115,48 @@ test("recents_persist_in_vault", () => {
   click(r.document, emojiButton(r.document));
   assert.equal(emojiPicker(r.document).querySelector('[data-section="Recents"]'), null);
 });
+
+test("picker_page_up_and_down_move_by_the_rows_that_fit", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  const f = trackFocus(r.document);
+  try {
+    click(r.document, emojiButton(r.document));
+    const p = emojiPicker(r.document);
+    // Three rows fit (3 * 44 px): a page is three rows, the same column, across sections.
+    Object.defineProperty(p.querySelector(".emoji-body"), "clientHeight", { value: 140, configurable: true });
+    const rows = (sec) => [...p.querySelectorAll(`[data-section="${sec}"] [role=row]`)];
+    const smileys = rows("SMILIES_AND_PEOPLE");
+    const start = smileys[0].querySelectorAll(".emoji-cell")[2];
+    const ev = keyOn(r.document, start, "PageDown");
+    assert.equal(ev.defaultPrevented, true);
+    assert.ok(f.last === smileys[3].querySelectorAll(".emoji-cell")[2]);
+    keyOn(r.document, f.last, "PageUp");
+    assert.ok(f.last === start);
+    // From Smileys' second row a page up crosses into Recents (its one row).
+    keyOn(r.document, smileys[1].querySelectorAll(".emoji-cell")[0], "PageUp");
+    assert.ok(f.last === cellOf(r.document, FIRE, "Recents"), "into the section before");
+    // At the end: the last row with that column.
+    const flags = rows("FLAGS");
+    keyOn(r.document, flags.at(-2).querySelectorAll(".emoji-cell")[0], "PageDown");
+    assert.ok(f.last === flags.at(-1).querySelectorAll(".emoji-cell")[0]);
+  } finally { f.restore(); }
+});
+
+test("no_completion_while_an_ime_composes", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  const t = ta(r.document);
+  t.value = ":sm";
+  const ev = new r.document.defaultView.Event("input", { bubbles: true });
+  Object.assign(ev, { isComposing: true });
+  t.dispatchEvent(ev);
+  assert.ok(emojiList(r.document) === null, "not while composing");
+  t.value = "hi :smile:";
+  t.dispatchEvent(Object.assign(new r.document.defaultView.Event("input", { bubbles: true }), { isComposing: true }));
+  assert.equal(t.value, "hi :smile:", "nothing replaced while composing");
+  t.dispatchEvent(new r.document.defaultView.Event("compositionend", { bubbles: true }));
+  assert.equal(t.value, `hi ${SMILE}`, "the composed text is completed at its end");
+  t.value = ":sm";
+  t.dispatchEvent(new r.document.defaultView.Event("compositionend", { bubbles: true }));
+  assert.ok(emojiList(r.document));
+});

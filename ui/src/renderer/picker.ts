@@ -13,6 +13,8 @@ import { EMOJI_TEXT } from "./texts.js";
 
 /** Desktop's EMOJI_GRID_COLUMNS (FunPanelEmojis.dom.tsx L104). */
 export const PICKER_COLUMNS = 8;
+/** A cell's size (renderer.css `.emoji-cell`, 44 px targets): a row's height. */
+const CELL_PX = 44;
 
 /** The bar's glyph per entry (Desktop draws icons; here an emoji of the table, hidden from screen readers). */
 const NAV_GLYPH: Readonly<Record<"Recents" | EmojiCategory, string>> = Object.freeze({
@@ -54,7 +56,8 @@ export interface EmojiPicker {
   focus(): void;
 }
 
-interface Cell { section: number; row: number; col: number; button: HTMLButtonElement }
+/** A cell: its section, row and column there, and its row counted across all sections. */
+interface Cell { section: number; row: number; col: number; grow: number; button: HTMLButtonElement }
 
 let pickerIds = 0;
 
@@ -148,7 +151,7 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
     nav.querySelector<HTMLElement>("[aria-selected=true]")?.focus?.();
   }
 
-  function cellButton(emoji: string, key: string, sectionIndex: number, row: number, col: number): HTMLElement {
+  function cellButton(emoji: string, key: string, sectionIndex: number, row: number, col: number, grow: number): HTMLElement {
     const cell = el("div", "emoji-gridcell", "", doc);
     cell.setAttribute("role", "gridcell");
     cell.setAttribute("aria-colindex", String(col + 1));
@@ -196,7 +199,7 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
       if (c) c.button.focus?.();
     });
     cell.appendChild(b);
-    cells.push({ section: sectionIndex, row, col, button: b });
+    cells.push({ section: sectionIndex, row, col, grow, button: b });
     return cell;
   }
 
@@ -226,6 +229,15 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
         to = find((x) => x.section === c.section && x.col === c.col && x.row === c.row + 1);
         if (to < 0) to = find((x) => x.section === c.section + 1 && x.col === c.col);
         break;
+      case "PageUp":
+      case "PageDown": {
+        // Desktop's onPageUp / onPageDown (GridKeyboardDelegate L158-210): a viewport of rows
+        // in the same column, across sections; the nearest cell with that column there.
+        const page = Math.max(1, Math.floor((body.clientHeight || 0) / CELL_PX));
+        if (k.key === "PageUp") to = find((x) => x.col === c.col && x.grow >= c.grow - page && x.grow <= c.grow);
+        else to = find((x) => x.col === c.col && x.grow <= c.grow + page && x.grow >= c.grow, true);
+        break;
+      }
       case "Home":
         to = mod ? 0 : find((x) => x.section === c.section && x.row === c.row);
         break;
@@ -253,6 +265,7 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
       body.replaceChildren(none);
       return;
     }
+    let rowsBefore = 0;
     const parts = sectionsShown.filter((s) => s.emojis.length > 0).map((s) => {
       const si = sectionsShown.indexOf(s);
       const sec = el("div", "emoji-section", "", doc);
@@ -273,11 +286,12 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
         row.setAttribute("role", "row");
         row.setAttribute("aria-rowindex", String(r + 1));
         s.emojis.slice(r * PICKER_COLUMNS, (r + 1) * PICKER_COLUMNS).forEach((e, c) => {
-          row.appendChild(cellButton(e, `${s.id}:${e}`, si, r, c));
+          row.appendChild(cellButton(e, `${s.id}:${e}`, si, r, c, rowsBefore + r));
         });
         grid.appendChild(row);
       }
       sec.append(header, grid);
+      rowsBefore += rows;
       return sec;
     });
     body.replaceChildren(...parts);

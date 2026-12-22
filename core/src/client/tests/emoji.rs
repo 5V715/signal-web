@@ -213,3 +213,21 @@ fn the_ui_sees_the_tone_index_and_the_parents() {
         "{\"skinTone\":null,\"recents\":[]}"
     );
 }
+
+#[test]
+fn reset_data_wipes_the_emoji_settings() {
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    pool.run_until(client.use_emoji("\u{1F525}")).unwrap();
+    pool.run_until(client.set_emoji_skin_tone(SkinTone::Type4))
+        .unwrap();
+    let key = kept_key(&client, NS_SETTINGS, K_EMOJI);
+    assert!(raw_has(&e, &key), "stored before the reset");
+    pool.run_until(client.reset_data(crate::client::RESET_CONFIRM))
+        .unwrap();
+    assert!(!raw_has(&e, &key), "gone with the reset");
+    // A new vault starts with none.
+    let fresh = pool.run_until(e.create());
+    let p = pool.run_until(fresh.get_emoji_prefs()).unwrap();
+    assert_eq!((p.skin_tone, p.recents.len()), (None, 0));
+}

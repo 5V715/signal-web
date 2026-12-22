@@ -162,6 +162,8 @@ export interface CoreModule {
 
 /** Device name shown on the phone for the pairing. */
 const DEVICE_NAME = "signal-web (browser)";
+/** Emoji writes (useEmoji, setSkinTone) queued at most: a renderer cannot grow the worker's queue. */
+const EMOJI_WRITES_MAX = 32;
 /** No skin tone chosen, no recents: before the vault is read, after a lock, for an unreadable record. */
 const NO_EMOJI_PREFS: EmojiPrefs = Object.freeze({ t: "emojiPrefs", skinTone: null, recents: [] }) as EmojiPrefs;
 
@@ -512,6 +514,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let emojiChain: Promise<void> = Promise.resolve();
   /** Bumped by every emoji write: a read that started before one is stale. */
   let emojiWrites = 0;
+  /** Emoji writes queued or running; past EMOJI_WRITES_MAX a new one is dropped. */
+  let emojiPending = 0;
   /** Notification texts are asked of the core one at a time, so they go out in order. */
   let notifyChain: Promise<void> = Promise.resolve();
   /** Notifications queued on `notifyChain` and not yet posted (a fixed text waits behind them). */
@@ -535,6 +539,9 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     notifySetting = false;
     notifyContent = "count";
     emojiPrefs = NO_EMOJI_PREFS;
+    // A write of the ended session (even one that never answers) holds up nothing now.
+    emojiChain = Promise.resolve();
+    emojiPending = 0;
     if (pairing === c) pairing = null;
     bumpGeneration();
     linkingGen = null;
@@ -981,9 +988,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    */
   function emojiWrite(write: (c: CoreClient) => Promise<string>): Promise<void> {
     const c = client;
-    if (!c) return Promise.resolve();
+    if (!c || emojiPending >= EMOJI_WRITES_MAX) return Promise.resolve();
     const gen = generation;
     emojiWrites++;
+    emojiPending++;
     const run = emojiChain.then(async () => {
       if (gen !== generation || client !== c) return;
       try {
@@ -995,7 +1003,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         fail("core", e);
       }
       post(emojiPrefs);
-    });
+    }).finally(() => { if (gen === generation) emojiPending--; });
     emojiChain = run.catch(() => {});
     return run;
   }
@@ -1226,6 +1234,9 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                   notifySetting = false;
                   notifyContent = "count";
                   emojiPrefs = NO_EMOJI_PREFS;
+                  // A write of the ended session (even one that never answers) holds up nothing now.
+                  emojiChain = Promise.resolve();
+                  emojiPending = 0;
                   bumpGeneration();
                   linkingGen = null;
                   // The core is still running this callback: free the handle only once it
@@ -1263,6 +1274,9 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
             notifySetting = false;
             notifyContent = "count";
             emojiPrefs = NO_EMOJI_PREFS;
+            // A write of the ended session (even one that never answers) holds up nothing now.
+            emojiChain = Promise.resolve();
+            emojiPending = 0;
             bumpGeneration();
             c.free?.();
             postClosed(closeReason(e instanceof Error ? e.message : undefined));

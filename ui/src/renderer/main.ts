@@ -1730,10 +1730,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         else stopReply();
       }
     });
-    ta.addEventListener("input", () => {
+    ta.addEventListener("input", (e) => {
       mentions.sync(ta.value, caretOf(ta));
       pickerDismissed = null;
       // Desktop's emoji completion first: a token it turns into an emoji is no mention query.
+      // Not while an IME composes (the text is not final yet): at its end instead.
+      if ((e as InputEvent).isComposing !== true) updateEmoji(ta);
+      updatePicker();
+    });
+    ta.addEventListener("compositionend", () => {
+      mentions.sync(ta.value, caretOf(ta));
       updateEmoji(ta);
       updatePicker();
     });
