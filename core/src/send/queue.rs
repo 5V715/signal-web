@@ -79,7 +79,7 @@ use zeroize::{Zeroize, Zeroizing};
 /// Most entries the queue holds (module docs, "Bounds").
 pub const MAX_ACTIONS: usize = 512;
 /// Largest encoded record [`ActionQueue::encode`] gives (module docs,
-/// "Bounds"): above the worst case the entry bounds allow (about 8.5 MB),
+/// "Bounds"): above the worst case the entry bounds allow (8.43 MB, 8 432 643 bytes),
 /// well below the vault's `MAX_VALUE` (16 MiB). A backstop: a bigger
 /// record is refused with a fixed error and never reaches the vault.
 pub const MAX_RECORD_BYTES: usize = 10 * 1024 * 1024;

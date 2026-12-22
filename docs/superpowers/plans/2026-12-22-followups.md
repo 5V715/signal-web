@@ -30,7 +30,7 @@
 ## Review Focus
 
 1. **A reaction removal, our own reaction, a reaction synced from our phone, or a reaction to someone else's message** never notifies.
-2. **A reaction that arrives while notifications are off or the tab is visible** never shows a notification. This uses the same gates as for messages.
+2. **A reaction that arrives while notifications are off, or the tab is visible with that chat open** never shows a notification. This uses the same gates as for messages.
 3. **A burst of reactions** gives at most one notification per window. It never piles up.
 4. **A corrupt queue record written by a newer build, then read after a downgrade** is never destroyed. Its bytes survive.
 5. **All quarantine slots full** fails closed. Actions are refused, nothing is lost, and nothing grows without bound.
