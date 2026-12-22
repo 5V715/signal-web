@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreMediaBacklog, parseCoreLoadAnswer, parseCoreMediaLoadStatus, LIMITS, MAX_ATTACHMENT_BYTES,
+  parseCoreReactionNotify, parseCoreNotificationText, NOTIFY_CONTENTS,
 } from "../build/protocol.js";
 
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
@@ -1839,4 +1840,68 @@ test("a_failed_answer_may_say_its_record_was_shown_already", () => {
       assert.equal(parse(bad), null, JSON.stringify(bad));
     }
   }
+});
+
+// ---- Task 4: the notification content setting (facts 5.14) --------------------------------
+
+test("notify_content_messages_are_strict_enums_at_every_hop", () => {
+  assert.deepEqual([...NOTIFY_CONTENTS], ["count", "name", "message"], "Desktop's stored values");
+  for (const content of NOTIFY_CONTENTS) {
+    assert.deepEqual(parseRendererAction({ t: "setNotifyContent", content }), { t: "setNotifyContent", content });
+    assert.deepEqual(parseShellCommand({ t: "setNotifyContent", content }), { t: "setNotifyContent", content });
+    assert.deepEqual(parseWorkerEvent({ t: "notifyContent", content }), { t: "notifyContent", content });
+    assert.deepEqual(parseViewUpdate({ t: "notifyContent", content }), { t: "notifyContent", content });
+  }
+  for (const v of ["", "Count", "off", "nameAndMessage", "message ", 1, null, undefined, ["name"], { toString: () => "name" }]) {
+    assert.equal(parseRendererAction({ t: "setNotifyContent", content: v }), null, String(v));
+    assert.equal(parseShellCommand({ t: "setNotifyContent", content: v }), null, String(v));
+    assert.equal(parseWorkerEvent({ t: "notifyContent", content: v }), null, String(v));
+    assert.equal(parseViewUpdate({ t: "notifyContent", content: v }), null, String(v));
+  }
+  // The renderer sends the value only: no text, no extra key.
+  assert.equal(parseRendererAction({ t: "setNotifyContent", content: "name", title: "x" }), null);
+  assert.equal(parseShellCommand({ t: "setNotifyContent", content: "name", x: 1 }), null);
+  assert.equal(parseWorkerEvent({ t: "notifyContent", content: "name", x: 1 }), null);
+  assert.equal(parseRendererAction(Object.assign(Object.create({ content: "name" }), { t: "setNotifyContent" })), null, "inherited");
+  // Never the other direction.
+  assert.equal(parseRendererAction({ t: "notifyContent", content: "name" }), null);
+  assert.equal(parseViewUpdate({ t: "setNotifyContent", content: "name" }), null);
+});
+
+test("name_and_content_shows_text_per_desktop_rules", () => {
+  // incoming may carry the message id and the core's title and body (worker -> shell only).
+  const full = { t: "incoming", convId: "c", msgId: "a.1", title: "Bob", body: "hi" };
+  assert.deepEqual(parseWorkerEvent(full), full);
+  assert.deepEqual(parseWorkerEvent({ t: "incoming", convId: "c", msgId: "a.1" }), { t: "incoming", convId: "c", msgId: "a.1" });
+  // Title and body together, bounded; an empty body is Desktop's empty text.
+  assert.deepEqual(parseWorkerEvent({ ...full, body: "" }), { ...full, body: "" });
+  assert.equal(parseWorkerEvent({ t: "incoming", convId: "c", msgId: "a.1", title: "Bob" }), null, "no body");
+  assert.equal(parseWorkerEvent({ t: "incoming", convId: "c", msgId: "a.1", body: "hi" }), null, "no title");
+  assert.equal(parseWorkerEvent({ t: "incoming", convId: "c", title: "Bob", body: "hi" }), null, "text needs the id");
+  assert.equal(parseWorkerEvent({ ...full, title: "" }), null, "empty title");
+  assert.equal(parseWorkerEvent({ ...full, title: "x".repeat(LIMITS.notifyTitle + 1) }), null);
+  assert.equal(parseWorkerEvent({ ...full, body: "x".repeat(LIMITS.notifyBody + 1) }), null);
+  assert.deepEqual(parseWorkerEvent({ ...full, title: "x".repeat(LIMITS.notifyTitle), body: "y".repeat(LIMITS.notifyBody) }).t, "incoming");
+  assert.equal(parseWorkerEvent({ ...full, msgId: "" }), null);
+  assert.equal(parseWorkerEvent({ ...full, icon: "x" }), null, "extra key");
+  assert.equal(parseViewUpdate(full), null, "never to the renderer");
+  // The core's answer: exactly title and body, or null.
+  assert.deepEqual(parseCoreNotificationText(JSON.stringify({ title: "Bob", body: "hi" })), { title: "Bob", body: "hi" });
+  for (const bad of [null, undefined, "", "{}", "[]", "null", JSON.stringify({ title: "Bob" }), JSON.stringify({ title: "Bob", body: "hi", x: 1 }),
+    JSON.stringify({ title: "", body: "hi" }), JSON.stringify({ title: 1, body: "hi" }), JSON.stringify({ title: "x".repeat(LIMITS.notifyTitle + 1), body: "" }), "{bad"]) {
+    assert.equal(parseCoreNotificationText(bad), null, String(bad));
+  }
+});
+
+test("reaction_notifications_follow_the_setting", () => {
+  // reactionNotify names the conversation and our message only.
+  assert.deepEqual(parseCoreReactionNotify({ type: "reactionNotify", convId: "g:1", messageId: "me.5" }), { convId: "g:1", messageId: "me.5" });
+  for (const bad of [
+    { type: "reactionNotify", convId: "g:1" },
+    { type: "reactionNotify", convId: "g:1", messageId: "" },
+    { type: "reactionNotify", convId: "g:1", messageId: 5 },
+    { type: "reactionNotify", convId: "g:1", messageId: "x".repeat(LIMITS.id + 1) },
+    { type: "reactionNotify", convId: "g:1", messageId: "m", reactor: "aci" },
+    { type: "reactionNotify", messageId: "m" },
+  ]) assert.equal(parseCoreReactionNotify(bad), null, JSON.stringify(bad));
 });

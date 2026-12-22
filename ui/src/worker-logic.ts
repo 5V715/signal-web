@@ -5,9 +5,9 @@
 
 import {
   ACTION_ERRORS, ATTACHMENT_SEND_ERRORS, LIMITS, parseCoreActionAnswer, parseCoreMembers, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
-  parseCoreHistoryStatus, parseCoreReactionNotify, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
+  parseCoreHistoryStatus, parseCoreNotificationText, parseCoreReactionNotify, NOTIFY_CONTENTS, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
-  type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type MemberView, type MentionOut, type EditKeep, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
+  type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type MemberView, type MentionOut, type EditKeep, type CloseReason, type Conversation, type Message, type NotifyContent, type ShellCommand, type ThemeMode,
   type ErrorCode, type WorkerEvent,
 } from "./protocol.js";
 
@@ -89,6 +89,16 @@ export interface CoreClient {
   getNotify(): Promise<boolean>;
   /** Store the notifications setting in the vault. */
   setNotify(on: boolean): Promise<void>;
+  /** What notifications show: "count", "name" or "message" ("count" when none was set). */
+  getNotifyContent(): Promise<string>;
+  /** Store what notifications show; rejects for any other string. */
+  setNotifyContent(content: NotifyContent): Promise<void>;
+  /**
+   * The notification's text for message `msgId` (`reaction`: for the newest reaction from
+   * someone else to it), by the stored setting: JSON `{"title","body"}`, or null for the
+   * fixed text.
+   */
+  notificationText(convId: string, msgId: string, reaction: boolean): Promise<string | null>;
   /** End the history transfer and delete its state; rejects when locked (or racing a lock). */
   skipHistory(): Promise<void>;
   /** Stop this session's history work, keeping its state for the next unlock. */
@@ -481,6 +491,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let notifySetting = false;
   /** Bumped by every setNotify: a read that started before one is stale. */
   let notifyWrites = 0;
+  /** What notifications show in the open session, as last reported ("count" when none). */
+  let notifyContent: NotifyContent = "count";
+  /** Bumped by every setNotifyContent: a read that started before one is stale. */
+  let notifyContentWrites = 0;
+  /** Notification texts are asked of the core one at a time, so they go out in order. */
+  let notifyChain: Promise<void> = Promise.resolve();
 
   let rejectPair: ((e: Error) => void) | null = null;
   let abortReason: CloseReason = "locked"; // reported when a start-up abort (lock / bad SAS) wins
@@ -498,6 +514,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (client === c) client = null;
     themeSetting = "dark";
     notifySetting = false;
+    notifyContent = "count";
     if (pairing === c) pairing = null;
     bumpGeneration();
     linkingGen = null;
@@ -662,7 +679,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         // live receives, deduped, and our own sends; the history import emits none). The
         // shell's notifier needs nothing else; updates (keep, edit, receipts) never count.
         // A message that arrives already deleted for everyone (a tombstone) never notifies.
-        if (e.type === "messageAdded" && m.outgoing === false && m.deleted !== true) post({ t: "incoming", convId: m.convId });
+        if (e.type === "messageAdded" && m.outgoing === false && m.deleted !== true) postIncoming(m.convId, m.id, false);
         return;
       }
       case "reactionNotify": {
@@ -670,8 +687,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         // the commit, never for a removal, our own, a sync or the history import): the same
         // content-free incoming post as a new message, so the shell's notifier shows its one
         // fixed notification under the same setting, visibility and rate window.
-        const id = parseCoreReactionNotify(e);
-        if (id !== null) post({ t: "incoming", convId: id });
+        const r = parseCoreReactionNotify(e);
+        if (r !== null) postIncoming(r.convId, r.messageId, true);
         return;
       }
       case "identityChanged":
@@ -919,6 +936,41 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       // An unreadable record: off.
     }
     if (writes === notifyWrites) notifySetting = on;
+    const contentWrites = notifyContentWrites;
+    let content: NotifyContent = "count";
+    try {
+      const v = await c.getNotifyContent();
+      if ((NOTIFY_CONTENTS as readonly unknown[]).includes(v)) content = v as NotifyContent;
+    } catch {
+      // An unreadable record: the default.
+    }
+    if (contentWrites === notifyContentWrites) notifyContent = content;
+  }
+
+  /**
+   * The shell's notifier input for message `msgId` of `convId` (ours for a reaction). With
+   * the default setting at once, the fixed text; else the core's text (facts 5.14), asked
+   * one at a time, in order, and dropped if the session ended meanwhile. Any failure or bad
+   * answer: the fixed text.
+   */
+  function postIncoming(convId: string, msgId: string, reaction: boolean): void {
+    const c = client;
+    if (notifyContent === "count" || !c) {
+      post({ t: "incoming", convId, msgId });
+      return;
+    }
+    const gen = generation;
+    notifyChain = notifyChain.then(async () => {
+      if (gen !== generation) return;
+      let text: { title: string; body: string } | null = null;
+      try {
+        text = parseCoreNotificationText(await c.notificationText(convId, msgId, reaction));
+      } catch {
+        // Locked meanwhile, or the core failed: the fixed text (or nothing, below).
+      }
+      if (gen !== generation) return;
+      post(text ? { t: "incoming", convId, msgId, title: text.title, body: text.body } : { t: "incoming", convId, msgId });
+    });
   }
 
   /** An unlocked screen and the settings in force, back to back. */
@@ -926,6 +978,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     post({ t: "state", state });
     post({ t: "themeSetting", setting: themeSetting });
     post({ t: "notifySetting", on: notifySetting });
+    post({ t: "notifyContent", content: notifyContent });
   };
 
   async function goOnline(c: CoreClient, gen: number): Promise<void> {
@@ -1103,6 +1156,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                   client = null;
                   themeSetting = "dark";
                   notifySetting = false;
+                  notifyContent = "count";
                   bumpGeneration();
                   linkingGen = null;
                   // The core is still running this callback: free the handle only once it
@@ -1138,6 +1192,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
             client = null;
             themeSetting = "dark";
             notifySetting = false;
+            notifyContent = "count";
             bumpGeneration();
             c.free?.();
             postClosed(closeReason(e instanceof Error ? e.message : undefined));
@@ -1433,6 +1488,22 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           fail("core", e);
         }
         post({ t: "notifySetting", on: notifySetting });
+        return;
+      }
+      case "setNotifyContent": {
+        const c = client;
+        if (!c) return;
+        const gen = generation;
+        notifyContentWrites++;
+        try {
+          await c.setNotifyContent(cmd.content);
+          if (gen !== generation) return;
+          notifyContent = cmd.content;
+        } catch (e) {
+          if (gen !== generation) return;
+          fail("core", e);
+        }
+        post({ t: "notifyContent", content: notifyContent });
         return;
       }
       case "skipHistory":

@@ -39,6 +39,11 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     notify: false,
     getNotify: async () => { calls.push(["getNotify"]); return client.notify; },
     setNotify: async (on) => { calls.push(["setNotify", on]); client.notify = on; },
+    content: "count",
+    getNotifyContent: async () => { calls.push(["getNotifyContent"]); return client.content; },
+    setNotifyContent: async (c) => { calls.push(["setNotifyContent", c]); client.content = c; },
+    text: null,
+    notificationText: async (c, m, r) => { calls.push(["notificationText", c, m, r]); return typeof client.text === "function" ? client.text(c, m, r) : client.text; },
     skipHistory: async () => { calls.push(["skipHistory"]); },
     stopHistory: async () => { calls.push(["stopHistory"]); },
     status: { running: false, progress: null },
@@ -252,6 +257,7 @@ test("connects_and_lists_after_approval", async () => {
     { t: "state", state: "chats" },
     { t: "themeSetting", setting: "dark" },
     { t: "notifySetting", on: false },
+    { t: "notifyContent", content: "count" },
     { t: "connection", state: "connecting" },
     { t: "connection", state: "online" },
     { t: "conversations", items: [conv], complete: true },
@@ -259,7 +265,7 @@ test("connects_and_lists_after_approval", async () => {
   core.emit({ type: "messageAdded", message: msg({ body: "<b>x</b>" }) });
   assert.deepEqual(out.slice(-2), [
     { t: "messages", convId: "aci:1", items: [msg({ body: "<b>x</b>" })], append: true },
-    { t: "incoming", convId: "aci:1" },
+    { t: "incoming", convId: "aci:1", msgId: "a.1" },
   ]);
   core.emit({ type: "identityChanged", convId: "aci:1" });
   assert.deepEqual(out.at(-1), { t: "identityChanged", convId: "aci:1" });
@@ -298,7 +304,7 @@ test("oversized_body_is_truncated_not_dropped", async () => {
 
 test("linking_shows_qr_then_chats", async () => {
   const { core, out, h } = await boot({ linked: false });
-  assert.deepEqual(out.slice(-3), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }]);
+  assert.deepEqual(out.slice(-4), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }, { t: "notifyContent", content: "count" }]);
   const p = h({ t: "startLinking", deviceName: "signal-web (Test)", withHistory: false, historyDays: 45 });
   await tick();
   assert.deepEqual(core.calls.at(-1), ["startLinking", "signal-web (Test)", false, 45]);
@@ -399,7 +405,7 @@ test("lock_during_linking_then_retry_can_link_again", async () => {
   assert.deepEqual(out.at(-1), { t: "pairState", state: "closed", reason: "locked" });
   await h({ t: "pair" });
   for (let i = 0; i < 4; i++) await tick();
-  assert.deepEqual(out.slice(-3), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }]);
+  assert.deepEqual(out.slice(-4), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }, { t: "notifyContent", content: "count" }]);
   const second = h({ t: "startLinking", deviceName: "d", withHistory: false, historyDays: 45 });
   await tick();
   assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 2, "re-pair can link");
@@ -562,7 +568,7 @@ test("theme_setting_on_the_link_screen_and_unreadable_record", async () => {
   for (let i = 0; i < 6; i++) await tick();
   const link = out.findIndex((e) => e.t === "state" && e.state === "link");
   assert.ok(link >= 0);
-  assert.deepEqual(out.slice(link + 1), [{ t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }], "unreadable: dark");
+  assert.deepEqual(out.slice(link + 1), [{ t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }, { t: "notifyContent", content: "count" }], "unreadable: dark");
 });
 
 test("stored system reads as dark", async () => {
@@ -915,7 +921,7 @@ test("pending_conversation_updates_go_out_before_anything_else", async () => {
   assert.deepEqual(out.slice(n), [
     { t: "conversations", items: [conv] },
     { t: "messages", convId: "aci:1", items: [msg()], append: true },
-    { t: "incoming", convId: "aci:1" },
+    { t: "incoming", convId: "aci:1", msgId: "a.1" },
     { t: "conversations", items: [{ ...conv, unread: 3 }] },
   ]);
 });
@@ -1799,7 +1805,7 @@ test("incoming_is_posted_only_for_a_new_incoming_message", async () => {
   core.emit({ type: "messageAdded", message: msg({ id: "a.2" }) });
   assert.deepEqual(out.slice(-2), [
     { t: "messages", convId: "aci:1", items: [msg({ id: "a.2" })], append: true },
-    { t: "incoming", convId: "aci:1" },
+    { t: "incoming", convId: "aci:1", msgId: "a.2" },
   ]);
   assert.equal(incomings().length, 1);
 });
@@ -1813,7 +1819,7 @@ test("incoming_is_posted_in_core_order_before_the_conversation", async () => {
   await Promise.resolve();
   const kinds = out.slice(n).map((e) => e.t);
   assert.deepEqual(kinds.slice(0, 2), ["messages", "incoming"]);
-  assert.deepEqual(out.slice(n)[1], { t: "incoming", convId: "aci:9" });
+  assert.deepEqual(out.slice(n)[1], { t: "incoming", convId: "aci:9", msgId: "n.1" });
   assert.ok(kinds.includes("conversations"));
 });
 
@@ -1914,11 +1920,12 @@ test("reaction_notify_posts_incoming", async () => {
   const { core, out } = await boot();
   const incomings = () => out.filter((e) => e.t === "incoming");
   let n = out.length;
-  core.emit({ type: "reactionNotify", convId: "g:abc" });
-  assert.deepEqual(out.slice(n), [{ t: "incoming", convId: "g:abc" }]);
-  // Strict: exactly type and convId, the id 1..LIMITS.id code units. Anything else: nothing.
+  core.emit({ type: "reactionNotify", convId: "g:abc", messageId: "me.1" });
+  assert.deepEqual(out.slice(n), [{ t: "incoming", convId: "g:abc", msgId: "me.1" }]);
+  // Strict: exactly type, convId and messageId, the ids 1..LIMITS.id code units. Anything else: nothing.
   n = out.length;
-  core.emit({ type: "reactionNotify", convId: "g:abc", emoji: "x" });
+  core.emit({ type: "reactionNotify", convId: "g:abc" });
+  core.emit({ type: "reactionNotify", convId: "g:abc", messageId: "me.1", emoji: "x" });
   core.emit({ type: "reactionNotify" });
   core.emit({ type: "reactionNotify", convId: 7 });
   core.emit({ type: "reactionNotify", convId: "" });
@@ -1926,8 +1933,8 @@ test("reaction_notify_posts_incoming", async () => {
   core.emit({ type: "reactionNotify", convId: "g:abc", message: msg() });
   assert.deepEqual(out.slice(n), []);
   // A burst: one post each; the shell's window collapses them (notifier tests).
-  core.emit({ type: "reactionNotify", convId: "aci:1" });
-  core.emit({ type: "reactionNotify", convId: "aci:1" });
+  core.emit({ type: "reactionNotify", convId: "aci:1", messageId: "me.2" });
+  core.emit({ type: "reactionNotify", convId: "aci:1", messageId: "me.2" });
   assert.equal(incomings().length, 3);
 });
 
@@ -2578,4 +2585,98 @@ test("a_held_record_removed_meanwhile_leaves_a_plain_not_sent", async () => {
   await s.run;
   assert.deepEqual(out.slice(n).at(-1), { t: "textSendFailed", convId: "aci:1", token: TKN, code: "failed", message: "network error" });
   assert.equal(out.slice(n).some((e) => e.t === "messages"), false);
+});
+
+// ---- Task 4: what notifications show (facts 5.14) ------------------------------------------
+
+const settle = async (n = 6) => { for (let i = 0; i < n; i++) await tick(); };
+
+test("default_is_no_name_or_content", async () => {
+  const { core, out } = await boot();
+  assert.deepEqual(out.filter((e) => e.t === "notifyContent"), [{ t: "notifyContent", content: "count" }]);
+  core.client.text = JSON.stringify({ title: "Bob", body: "never asked" });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.5" }) });
+  assert.deepEqual(out.at(-1), { t: "incoming", convId: "aci:1", msgId: "a.5" }, "at once, the fixed text");
+  await settle();
+  assert.ok(!core.calls.some((c) => c[0] === "notificationText"), "the core is not asked");
+  // Unreadable or not one of the three: the default.
+  for (const stored of ["unreadable", "Name", 1, null]) {
+    const c2 = fakeCore();
+    c2.client.getNotifyContent = async () => { if (stored === "unreadable") throw new Error("notify content record: unknown record version 2"); return stored; };
+    const o2 = [];
+    startWorker(c2, "wss://relay.example", "https://app.example", (e) => o2.push(e));
+    await settle();
+    assert.deepEqual(o2.filter((e) => e.t === "notifyContent"), [{ t: "notifyContent", content: "count" }], String(stored));
+  }
+});
+
+test("name_and_content_shows_text_per_desktop_rules", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  assert.deepEqual(out.filter((e) => e.t === "notifyContent"), [{ t: "notifyContent", content: "message" }]);
+  // In order, even when the first answer is slower.
+  const answers = [];
+  core.client.text = (c, m) => new Promise((res) => answers.push(() => res(JSON.stringify({ title: "Bob", body: "text of " + m }))));
+  core.emit({ type: "messageAdded", message: msg({ id: "a.6" }) });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.7" }) });
+  await settle();
+  assert.deepEqual(core.calls.filter((c) => c[0] === "notificationText"), [["notificationText", "aci:1", "a.6", false]]);
+  answers.shift()();
+  await settle();
+  answers.shift()();
+  await settle();
+  assert.deepEqual(out.filter((e) => e.t === "incoming"), [
+    { t: "incoming", convId: "aci:1", msgId: "a.6", title: "Bob", body: "text of a.6" },
+    { t: "incoming", convId: "aci:1", msgId: "a.7", title: "Bob", body: "text of a.7" },
+  ]);
+  // null, a bad answer or a failure: the fixed text (still notified).
+  for (const t of [null, "{bad", JSON.stringify({ title: "Bob" }), () => Promise.reject(new Error("locked"))]) {
+    core.client.text = t;
+    const n = out.length;
+    core.emit({ type: "messageAdded", message: msg({ id: "a.8" }) });
+    await settle();
+    assert.deepEqual(out.slice(n).filter((e) => e.t === "incoming"), [{ t: "incoming", convId: "aci:1", msgId: "a.8" }], String(t));
+  }
+});
+
+test("reaction_notifications_follow_the_setting", async () => {
+  const { core, out, h } = await boot();
+  core.emit({ type: "reactionNotify", convId: "g:abc", messageId: "me.1" });
+  assert.deepEqual(out.at(-1), { t: "incoming", convId: "g:abc", msgId: "me.1" });
+  await h({ t: "setNotifyContent", content: "name" });
+  core.client.text = JSON.stringify({ title: "Bob in Team", body: "New message" });
+  core.emit({ type: "reactionNotify", convId: "g:abc", messageId: "me.1" });
+  await settle();
+  assert.deepEqual(core.calls.filter((c) => c[0] === "notificationText").at(-1), ["notificationText", "g:abc", "me.1", true]);
+  assert.deepEqual(out.at(-1), { t: "incoming", convId: "g:abc", msgId: "me.1", title: "Bob in Team", body: "New message" });
+});
+
+test("setting_persists_in_vault_and_clears_on_lock", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "setNotifyContent", content: "message" });
+  assert.deepEqual(core.calls.at(-1), ["setNotifyContent", "message"]);
+  assert.deepEqual(out.at(-1), { t: "notifyContent", content: "message" });
+  // A failed write reports the stored value.
+  core.client.setNotifyContent = async () => { throw new Error("vault write failed"); };
+  await h({ t: "setNotifyContent", content: "name" });
+  assert.equal(out.at(-2).t, "error");
+  assert.deepEqual(out.at(-1), { t: "notifyContent", content: "message" });
+  // A text still being built when the session locks is never posted.
+  let finish;
+  core.client.text = () => new Promise((res) => { finish = res; });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.9" }) });
+  await settle(2);
+  await h({ t: "lock" });
+  const n = out.length;
+  finish(JSON.stringify({ title: "Bob", body: "after lock" }));
+  await settle();
+  assert.ok(!out.slice(n).some((e) => e.t === "incoming"), "dropped with the session");
+  // Locked: nothing stored, nothing reported.
+  const calls = core.calls.length;
+  await h({ t: "setNotifyContent", content: "name" });
+  assert.equal(core.calls.length, calls);
+  assert.ok(!out.slice(n).some((e) => e.t === "notifyContent"));
 });

@@ -27,6 +27,14 @@ export type MessageStatus = "received" | "sent" | "delivered" | "read" | "failed
 export type ThemeMode = "light" | "dark";
 
 /**
+ * What a notification shows (facts 5.14): Desktop's stored `NotificationSetting` values
+ * (`services/notifications.dom.ts` L125-130): "count" No name or content (the default),
+ * "name" Name only, "message" Name, content, and actions.
+ */
+export type NotifyContent = "count" | "name" | "message";
+export const NOTIFY_CONTENTS: readonly NotifyContent[] = Object.freeze(["count", "name", "message"] as const);
+
+/**
  * Whether a group chat may send (core `SendState`, constraint C3). "unavailable" is the
  * worker's: the group state could not be fetched and none is stored.
  */
@@ -351,6 +359,11 @@ export type RendererAction =
    * first; it answers with "notifySetting" once stored, or "notifyBlocked".
    */
   | { t: "setNotify"; on: boolean }
+  /**
+   * What notifications show (chats screen): the chosen value only. The shell answers with
+   * "notifyContent" once stored.
+   */
+  | { t: "setNotifyContent"; content: NotifyContent }
   /** Ask for the media picker's table (answered with a "mediaBacklog" update). */
   | { t: "mediaBacklog" }
   /** Load the last `days` days of history media, at most `maxBytes` (the core caps it). */
@@ -605,6 +618,8 @@ export type ViewUpdate =
   | { t: "theme"; mode: ThemeMode }
   /** Shell-issued: the stored notifications setting of this session (chats screen). */
   | { t: "notifySetting"; on: boolean }
+  /** Shell-issued: what notifications show, as stored in this session (chats screen). */
+  | { t: "notifyContent"; content: NotifyContent }
   /** Shell-issued: the browser denied notifications (or has none); the setting stays off. */
   | { t: "notifyBlocked" }
   /** Shell-issued: this browser could not show a notification (e.g. Android); the setting stays off. */
@@ -728,13 +743,17 @@ export type WorkerEvent =
   | { t: "themeSetting"; setting: ThemeMode }
   /** The notifications setting of the open vault session (after unlock and after each setNotify): on or off, off by default. */
   | { t: "notifySetting"; on: boolean }
+  /** What notifications show in the open vault session (after unlock and after each change); "count" by default. */
+  | { t: "notifyContent"; content: NotifyContent }
   /**
    * A new incoming message was stored in `convId` (core messageAdded, not ours; after its
    * "messages"), or someone else added a reaction to our message there (core reactionNotify,
-   * after its "messages" update). For the shell's notifier only; never forwarded to the
-   * renderer.
+   * after its "messages" update). `msgId`: that message (ours for a reaction), so a delete
+   * takes its notification back. `title`/`body`: the core's notification text by the stored
+   * setting (facts 5.14), absent for the fixed text. For the shell's notifier only; never
+   * forwarded to the renderer.
    */
-  | { t: "incoming"; convId: string }
+  | { t: "incoming"; convId: string; msgId?: string; title?: string; body?: string }
   /** A reset ended the session: `ok` false if the wipe failed (locked anyway). */
   | { t: "reset"; ok: boolean }
   /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
@@ -771,6 +790,8 @@ export type ShellCommand =
   | { t: "setTheme"; mode: ThemeMode }
   /** Store the notifications setting (the shell sends it once the browser permission is settled). */
   | { t: "setNotify"; on: boolean }
+  /** Store what notifications show. */
+  | { t: "setNotifyContent"; content: NotifyContent }
   | { t: "mediaBacklog" }
   | { t: "loadMedia"; days: number; maxBytes: number }
   | { t: "stopMediaLoad" }
@@ -801,6 +822,10 @@ export const CORE_LOAD_FAILED_TEXT = "could not load the core";
 /** Size limits in UTF-16 code units / items. */
 export const LIMITS = Object.freeze({
   id: 256,
+  /** A notification's title in UTF-16 code units (core `notify::MAX_TITLE_UNITS`). */
+  notifyTitle: 1024,
+  /** A notification's body in UTF-16 code units (core `notify::MAX_BODY_UNITS`). */
+  notifyBody: 4096,
   title: 4096,
   body: 1024 * 1024,
   sendText: 64 * 1024,
@@ -2126,6 +2151,11 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       const on = bool(o, "on");
       return on === null ? null : { t, on };
     }
+    case "setNotifyContent": {
+      if (!exactKeys(o, ["content"])) return null;
+      const content = oneOf(o, "content", NOTIFY_CONTENTS);
+      return content ? { t, content } : null;
+    }
     case "mediaBacklog":
     case "stopMediaLoad":
       return exactKeys(o, []) ? { t } : null;
@@ -2194,18 +2224,46 @@ export function parseCoreSenderNamesChanged(x: unknown): string | null {
 
 /**
  * The core's `reactionNotify` event (someone else added a reaction to our message in this
- * conversation; after the commit that stored it), as the worker reads it: exactly `type` and
- * `convId` (own data properties), the id of 1..LIMITS.id code units. Anything else: null. It
- * never crosses to the shell; the worker posts `incoming` for it.
+ * conversation; after the commit that stored it), as the worker reads it: exactly `type`,
+ * `convId` and `messageId` (own data properties, our message), each id of 1..LIMITS.id code
+ * units. Anything else: null. It never crosses to the shell; the worker posts `incoming` for it.
  */
-export function parseCoreReactionNotify(x: unknown): string | null {
+export function parseCoreReactionNotify(x: unknown): { convId: string; messageId: string } | null {
   const o = rec(x);
-  if (!o) return null;
-  const keys = Reflect.ownKeys(o);
-  if (keys.length !== 2 || !keys.includes("type") || !keys.includes("convId")) return null;
+  if (!o || !onlyKeys(o, ["type", "convId", "messageId"])) return null;
   if (own(o, "type") !== "reactionNotify") return null;
-  const id = own(o, "convId");
-  return typeof id === "string" && id.length >= 1 && id.length <= LIMITS.id ? id : null;
+  const convId = str(o, "convId", LIMITS.id);
+  const messageId = str(o, "messageId", LIMITS.id);
+  return convId && messageId ? { convId, messageId } : null;
+}
+
+/**
+ * The core's `notificationText` answer (JSON `{"title","body"}`, or null for the fixed
+ * text), strictly: exactly own data properties `title` (1..LIMITS.notifyTitle code units)
+ * and `body` (0..LIMITS.notifyBody). Anything else: null (the fixed text). Worker only.
+ */
+export function parseCoreNotificationText(x: unknown): { title: string; body: string } | null {
+  if (typeof x !== "string") return null;
+  const o = rec(parseJsonSafe(x));
+  if (!o || !onlyKeys(o, ["title", "body"])) return null;
+  const title = str(o, "title", LIMITS.notifyTitle);
+  const body = str(o, "body", LIMITS.notifyBody, 0);
+  return title !== null && body !== null ? { title, body } : null;
+}
+
+/** Exactly these own data properties (a core object: no `t`). */
+function onlyKeys(o: Rec, keys: readonly string[]): boolean {
+  const own = Reflect.ownKeys(o);
+  return own.length === keys.length && keys.every((k) => own.includes(k) &&
+    "value" in (Object.getOwnPropertyDescriptor(o, k) as PropertyDescriptor));
+}
+
+function parseJsonSafe(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -2255,10 +2313,22 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     const on = bool(o, "on");
     return on === null ? null : { t, on };
   }
+  if (t === "notifyContent") {
+    if (!exactKeys(o, ["content"])) return null;
+    const content = oneOf(o, "content", NOTIFY_CONTENTS);
+    return content ? { t, content } : null;
+  }
   if (t === "incoming") {
-    if (!exactKeys(o, ["convId"])) return null;
     const convId = str(o, "convId", LIMITS.id);
-    return convId ? { t, convId } : null;
+    if (!convId) return null;
+    if (exactKeys(o, ["convId"])) return { t, convId };
+    const msgId = str(o, "msgId", LIMITS.id);
+    if (!msgId) return null;
+    if (exactKeys(o, ["convId", "msgId"])) return { t, convId, msgId };
+    if (!exactKeys(o, ["convId", "msgId", "title", "body"])) return null;
+    const title = str(o, "title", LIMITS.notifyTitle);
+    const body = str(o, "body", LIMITS.notifyBody, 0);
+    return title !== null && body !== null ? { t, convId, msgId, title, body } : null;
   }
   if (t === "reset") {
     if (!exactKeys(o, ["ok"])) return null;
@@ -2307,6 +2377,11 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     if (!exactKeys(o, ["on"])) return null;
     const on = bool(o, "on");
     return on === null ? null : { t, on };
+  }
+  if (t === "notifyContent") {
+    if (!exactKeys(o, ["content"])) return null;
+    const content = oneOf(o, "content", NOTIFY_CONTENTS);
+    return content ? { t, content } : null;
   }
   if (t === "openChat") {
     if (!exactKeys(o, ["convId"])) return null;
@@ -2401,6 +2476,11 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       if (!exactKeys(o, ["on"])) return null;
       const on = bool(o, "on");
       return on === null ? null : { t, on };
+    }
+    case "setNotifyContent": {
+      if (!exactKeys(o, ["content"])) return null;
+      const content = oneOf(o, "content", NOTIFY_CONTENTS);
+      return content ? { t, content } : null;
     }
     case "mediaBacklog":
     case "stopMediaLoad":

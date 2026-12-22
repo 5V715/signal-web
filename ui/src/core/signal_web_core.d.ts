@@ -72,7 +72,8 @@ export class Client {
   cancelAttachment(msgId: string, index: number): void;
   /**
    * Start the connection loop; `onEvent(json)` gets every event. Among them
-   * `{"type":"reactionNotify","convId"}` (content-free: no emoji, name or message id): someone
+   * `{"type":"reactionNotify","convId","messageId"}` (no emoji, name or reactor; `messageId` is
+   * our message, for notificationText): someone
    * else added a reaction to our outgoing message in `convId`, after the commit that stored it
    * and after its "messageUpdated" (facts 5.11; never for a removal, our own, a sync transcript
    * or the history import).
@@ -265,6 +266,16 @@ export class Client {
   getNotify(): Promise<boolean>;
   /** Store the notifications setting in the vault; rejects when locked. */
   setNotify(on: boolean): Promise<void>;
+  /** What notifications show: "count" (when none was set), "name" or "message"; rejects when locked or unreadable. */
+  getNotifyContent(): Promise<string>;
+  /** Store what notifications show; rejects for any other string or when locked. */
+  setNotifyContent(content: string): Promise<void>;
+  /**
+   * The notification's text for message `msgId` of `convId` (`reaction`: for the newest
+   * reaction from someone else to it) by the stored setting: JSON `{"title","body"}`, or null
+   * for the fixed text. Rejects when locked.
+   */
+  notificationText(convId: string, msgId: string, reaction: boolean): Promise<string | null>;
   lock(): Promise<void>;
   free(): void;
 }
